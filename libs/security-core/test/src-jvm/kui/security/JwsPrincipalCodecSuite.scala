@@ -279,4 +279,51 @@ final class JwsPrincipalCodecSuite extends ScalaCheckSuite {
 
     assertEquals(codec.verify(token, service, digest, Instant.MAX), Right(Right(maxExpiryClaims.principal)))
   }
+
+  test("malformed compact JWS inputs fail as PrincipalError.Malformed") {
+    List("not-a-jws", "only.two", "a.b.c.d", "!!!.!!!.!!!").foreach { raw =>
+      codec.verify(SignedPrincipal.unsafe(raw), service, digest, now) match {
+        case Right(Left(PrincipalError.Malformed(_))) => ()
+        case other => fail(s"expected Malformed for '$raw', got $other")
+      }
+    }
+  }
+
+  test("a token missing a kid header is rejected with UnknownKeyId(\"\")") {
+    val header = new JWSHeader.Builder(JWSAlgorithm.HS256).customParam("iss", "kui-gateway").build()
+    val jws = new JWSObject(header, new Payload(claims().asJson.noSpaces))
+    jws.sign(new MACSigner(newKey.key.value))
+    val token = SignedPrincipal.unsafe(jws.serialize())
+
+    assertEquals(codec.verify(token, service, digest, now), Right(Left(PrincipalError.UnknownKeyId(""))))
+  }
+
+  test("a validly signed token with a non-JSON payload is rejected as Malformed") {
+    val header = new JWSHeader.Builder(JWSAlgorithm.HS256)
+      .keyID(newKey.kid)
+      .customParam("iss", "kui-gateway")
+      .build()
+    val jws = new JWSObject(header, new Payload("not-json"))
+    jws.sign(new MACSigner(newKey.key.value))
+    val token = SignedPrincipal.unsafe(jws.serialize())
+
+    codec.verify(token, service, digest, now) match {
+      case Right(Left(PrincipalError.Malformed(_))) => ()
+      case other => fail(s"expected Malformed for invalid payload JSON, got $other")
+    }
+  }
+
+  test("a token carrying an unsupported critical header is rejected") {
+    val header = new JWSHeader.Builder(JWSAlgorithm.HS256)
+      .keyID(newKey.kid)
+      .customParam("iss", "kui-gateway")
+      .customParam("x-unknown", true)
+      .criticalParams(java.util.Set.of("x-unknown"))
+      .build()
+    val jws = new JWSObject(header, new Payload(claims().asJson.noSpaces))
+    jws.sign(new MACSigner(newKey.key.value))
+    val token = SignedPrincipal.unsafe(jws.serialize())
+
+    assertEquals(codec.verify(token, service, digest, now), Right(Left(PrincipalError.BadSignature)))
+  }
 }

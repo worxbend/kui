@@ -150,12 +150,15 @@ object KeyStoreMaterializer {
       baseDirectory: Option[Path]
   ): F[Path] =
     for {
-      random <- Async[F].delay(java.util.UUID.randomUUID().toString.take(8))
-      base <- baseDirectory.fold(
-        Async[F].delay(Path(System.getProperty("java.io.tmpdir", "/tmp")))
-      )(_.pure[F])
-      directory = base / directoryName(id, random)
-      _ <- secureDirectory(directory)
+      _ <- baseDirectory.traverse_(Files[F].createDirectories(_))
+      directory <- Files[F].createTempDirectory(
+        baseDirectory,
+        directoryName(id, ""),
+        Some(DirectoryPermissions)
+      )
+      _ <- Files[F]
+        .setPosixPermissions(directory, DirectoryPermissions)
+        .onError(_ => Files[F].deleteRecursively(directory).attempt.void)
     } yield directory
 
   /** Creates the directory and leaves it at `rwx------`, whether or not it was this call that created it.

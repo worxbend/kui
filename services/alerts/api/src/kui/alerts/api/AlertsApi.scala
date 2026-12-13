@@ -76,7 +76,7 @@ object AlertsApi {
 
     HealthEndpoints.make[F](readiness, capabilityDocument[F](capabilities, logger)) ++
       AlertsRoutes[F](alerts, secured) ++
-      AlertsRoutes.stream[F](store, secured, telemetry, logger, sse)
+      AlertsRoutes.stream[F](alerts, store, secured, telemetry, logger, sse)
   }
 
   /** The cross-cutting chain, outermost first, in the order `libs/http`'s server wants it: principal, then

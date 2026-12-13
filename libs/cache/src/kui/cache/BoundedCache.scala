@@ -99,11 +99,15 @@ object BoundedCache {
         underlying <- Sync[F].delay(build[K, V](maxSize, ttl, clock))
         inFlight <- Ref.of[F, Map[K, Deferred[F, Option[Either[Throwable, V]]]]](Map.empty)
         lock <- Mutex[F]
-      } yield new Impl[F, K, V](name, cluster, underlying, inFlight, clock, metrics, lock): BoundedCache[
-        F,
-        K,
-        V
-      ]
+      } yield new Impl[F, K, V](
+        name,
+        cluster,
+        underlying,
+        inFlight,
+        clock,
+        CacheMetrics.bestEffort(metrics),
+        lock
+      ): BoundedCache[F, K, V]
     )(cache => cache.invalidateAll)
 
   /** Caffeine reads `System.nanoTime` unless it is given a ticker, and `System.nanoTime` is not the clock the

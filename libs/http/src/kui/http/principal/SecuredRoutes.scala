@@ -93,26 +93,30 @@ final class SecuredRoutes[F[_]: Async](
       logger: StructuredLogger[F]
   ) = this(principals, service, rejections, logger, RbacGuard.allowAll[F])
 
-  import SecuredRoutes.Failure
+  import SecuredRoutes.{Failure, RequestInfo}
 
   /** Binds an endpoint with no request body. Verification happens before anything is decoded. */
   def apply[I, O](endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, O, Any])(
       logic: Principal => I => F[Either[KuiError, O]]
   ): ServerEndpoint[Any, F] =
     endpoint
-      .securityIn(SecuredRoutes.requestContext)
+      .securityIn(SecuredRoutes.requestInfo)
       .errorOut(statusCode)
-      .serverSecurityLogic[(Principal, RequestContext), F] { case (token, ctx) =>
+      .serverSecurityLogic[(Principal, RequestInfo), F] { case (token, info) =>
         PrincipalVerification
-          .secured[F, Failure](principals, service, logger, rejections)(SecuredRoutes.failure[F])(token, ctx)
+          .secured[F, Failure](principals, service, logger, rejections)(SecuredRoutes.failure[F])(
+            token,
+            info.context
+          )
+          .map(_.map { case (principal, _) => (principal, info) })
       }
-      .serverLogic { case (principal, ctx) =>
+      .serverLogic { case (principal, info) =>
         input =>
-          authorized(endpoint, principal, ctx) {
+          authorized(endpoint, principal, info) {
             logic(principal)(input)
           }.flatMap {
             case Right(value) => value.asRight[Failure].pure[F]
-            case Left(error) => SecuredRoutes.failure[F](error, ctx).map(_.asLeft[O])
+            case Left(error) => SecuredRoutes.failure[F](error, info.context).map(_.asLeft[O])
           }
       }
 
@@ -130,19 +134,23 @@ final class SecuredRoutes[F[_]: Async](
       logic: Principal => RequestContext => I => F[Either[KuiError, O]]
   ): ServerEndpoint[Fs2Streams[F], F] =
     endpoint
-      .securityIn(SecuredRoutes.requestContext)
+      .securityIn(SecuredRoutes.requestInfo)
       .errorOut(statusCode)
-      .serverSecurityLogic[(Principal, RequestContext), F] { case (token, ctx) =>
+      .serverSecurityLogic[(Principal, RequestInfo), F] { case (token, info) =>
         PrincipalVerification
-          .secured[F, Failure](principals, service, logger, rejections)(SecuredRoutes.failure[F])(token, ctx)
+          .secured[F, Failure](principals, service, logger, rejections)(SecuredRoutes.failure[F])(
+            token,
+            info.context
+          )
+          .map(_.map { case (principal, _) => (principal, info) })
       }
-      .serverLogic { case (principal, ctx) =>
+      .serverLogic { case (principal, info) =>
         input =>
-          authorized(endpoint, principal, ctx) {
-            logic(principal)(ctx)(input)
+          authorized(endpoint, principal, info) {
+            logic(principal)(info.context)(input)
           }.flatMap {
             case Right(value) => value.asRight[Failure].pure[F]
-            case Left(error) => SecuredRoutes.failure[F](error, ctx).map(_.asLeft[O])
+            case Left(error) => SecuredRoutes.failure[F](error, info.context).map(_.asLeft[O])
           }
       }
 
@@ -157,8 +165,8 @@ final class SecuredRoutes[F[_]: Async](
   def withBody[I, O](endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, O, Any])(
       bodyOf: I => Array[Byte]
   )(logic: Principal => I => F[Either[KuiError, O]]): ServerEndpoint[Any, F] =
-    withBodyGuarded(endpoint)(bodyOf)((principal, bound, _) =>
-      guard.authorize(principal, endpoint, bound.digest.path)
+    withBodyGuarded(endpoint)(bodyOf)((principal, bound, pathSegments, _) =>
+      guard.authorizeSegments(principal, endpoint, bound.digest.path, pathSegments)
     )(logic)
 
   /** Binds a bodied endpoint whose authorization declaration names resource(s) via
@@ -175,8 +183,14 @@ final class SecuredRoutes[F[_]: Async](
   )(
       bodyResources: I => Map[String, List[String]]
   )(logic: Principal => I => F[Either[KuiError, O]]): ServerEndpoint[Any, F] =
-    withBodyGuarded(endpoint)(bodyOf)((principal, bound, input) =>
-      guard.authorizeWithBody(principal, endpoint, bound.digest.path, bodyResources(input))
+    withBodyGuarded(endpoint)(bodyOf)((principal, bound, pathSegments, input) =>
+      guard.authorizeWithBodySegments(
+        principal,
+        endpoint,
+        bound.digest.path,
+        pathSegments,
+        bodyResources(input)
+      )
     )(logic)
 
   /** Authorizes an explicit list of resources on `cluster` against this route set's [[RbacGuard]]. */
@@ -191,19 +205,20 @@ final class SecuredRoutes[F[_]: Async](
   private def withBodyGuarded[I, O](endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, O, Any])(
       bodyOf: I => Array[Byte]
   )(
-      authorizeCall: (Principal, RequestContext, I) => F[Either[KuiError, Unit]]
+      authorizeCall: (Principal, RequestContext, List[String], I) => F[Either[KuiError, Unit]]
   )(logic: Principal => I => F[Either[KuiError, O]]): ServerEndpoint[Any, F] =
     endpoint
-      .securityIn(SecuredRoutes.requestContext)
+      .securityIn(SecuredRoutes.requestInfo)
       .errorOut(statusCode)
       // Carries the token through unverified. Nothing downstream can forget to check it: the only thing
       // that can be done with the pair below is to verify it, which either yields a `Principal` or
       // renders the refusal.
-      .serverSecurityLogic[(SignedPrincipal, RequestContext), F] { case (token, ctx) =>
-        (token, ctx).asRight[Failure].pure[F]
+      .serverSecurityLogic[(SignedPrincipal, RequestInfo), F] { case (token, info) =>
+        (token, info).asRight[Failure].pure[F]
       }
-      .serverLogic { case (token, ctx) =>
+      .serverLogic { case (token, info) =>
         input =>
+          val ctx = info.context
           val bound = ctx.copy(
             digest = RequestDigests.of(ctx.digest.method, ctx.digest.path, bodyOf(input))
           )
@@ -211,7 +226,7 @@ final class SecuredRoutes[F[_]: Async](
           PrincipalVerification.verify[F](principals, service, logger, rejections)(token, bound).flatMap {
             case Left(error) => SecuredRoutes.failure[F](error, bound).map(_.asLeft[O])
             case Right(principal) =>
-              authorizeCall(principal, bound, input)
+              authorizeCall(principal, bound, info.pathSegments, input)
                 .flatMap {
                   case Right(_) => logic(principal)(input)
                   case Left(refusal) => refusal.asLeft[O].pure[F]
@@ -228,16 +243,18 @@ final class SecuredRoutes[F[_]: Async](
     * It short-circuits: the endpoint's logic is a by-name parameter and is never evaluated for a refused
     * call, so a denied request costs this service exactly one decision over data it already had.
     */
-  private def authorized[O](endpoint: Endpoint[?, ?, ?, ?, ?], principal: Principal, ctx: RequestContext)(
+  private def authorized[O](endpoint: Endpoint[?, ?, ?, ?, ?], principal: Principal, info: RequestInfo)(
       logic: => F[Either[KuiError, O]]
   ): F[Either[KuiError, O]] =
-    guard.authorize(principal, endpoint, ctx.digest.path).flatMap {
+    guard.authorizeSegments(principal, endpoint, info.context.digest.path, info.pathSegments).flatMap {
       case Right(_) => logic
       case Left(refusal) => refusal.asLeft[O].pure[F]
     }
 }
 
 object SecuredRoutes {
+
+  final private case class RequestInfo(context: RequestContext, pathSegments: List[String])
 
   /** The two halves of an error response: the body the contract fixes and the status the code decides. */
   type Failure = (ErrorEnvelope, StatusCode)
@@ -254,6 +271,20 @@ object SecuredRoutes {
       RequestContext(
         RequestDigest.ofRequestLine(request.method.method, request.uri.path.mkString("/", "/", "")),
         request.header(Correlation.HeaderName).flatMap(Correlation.accept)
+      )
+    )
+
+  /** Reads [[RequestContext]] alongside Tapir's decoded path segments so RBAC aligns against the exact
+    * segments Tapir routed, even when a path parameter carries `%2F`-encoded `/` characters.
+    */
+  private val requestInfo: EndpointInput[RequestInfo] =
+    extractFromRequest[RequestInfo](request =>
+      RequestInfo(
+        RequestContext(
+          RequestDigest.ofRequestLine(request.method.method, request.uri.path.mkString("/", "/", "")),
+          request.header(Correlation.HeaderName).flatMap(Correlation.accept)
+        ),
+        request.pathSegments
       )
     )
 

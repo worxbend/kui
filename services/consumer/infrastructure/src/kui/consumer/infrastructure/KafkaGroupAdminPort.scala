@@ -84,44 +84,65 @@ object KafkaGroupAdminPort {
         admin.committedOffsets(connection, ids, partitions = None, requireStable = false)
       ).parTupled.flatMap {
         case (Left(error), _) => error.asLeft[Map[GroupId, ConsumerGroup]].pure[F]
-        case (Right(described), _) if ids.size == 1 && requireResult(described, ids.head).isLeft =>
-          requireResult(described, ids.head).map(_ => Map.empty[GroupId, ConsumerGroup]).pure[F]
         case (Right(described), committed) =>
-          val commitsByGroup = committed.toOption.map(_.values).getOrElse(Map.empty)
-          for {
-            _ <- committed.left.toOption.traverse_(error =>
-              logger.debug(context ++ Map("error.code" -> error.code.wire))(
-                s"committed offsets are not available: ${error.message}"
-              )
-            )
-            wanted = partitionsOf(described, commitsByGroup)
-            endsAndBegins <-
-              if wanted.isEmpty then (noEnds, noEnds).pure[F]
-              else
-                (
-                  offsets.endOffsets(connection, wanted),
-                  offsets.beginningOffsets(connection, wanted)
-                ).parTupled
-            (ends, begins) = endsAndBegins
-            _ <- ends.left.toOption.traverse_(error =>
-              logger.debug(context ++ Map("error.code" -> error.code.wire))(
-                s"log end offsets are not available: ${error.message}"
-              )
-            )
-            now <- Async[F].realTimeInstant
-          } yield described.values
-            .map { (id, description) =>
-              id -> groupOf(
-                description,
-                commitsByGroup.getOrElse(id, Nil),
-                committedKnown = committed.exists(requireResult(_, id).isRight),
-                ends = ends,
-                begins = begins,
-                at = now
-              )
-            }
-            .asRight[KuiError]
+          ids match {
+            case single :: Nil =>
+              requireResult(described, single) match {
+                case Left(error) => error.asLeft[Map[GroupId, ConsumerGroup]].pure[F]
+                case Right(_) => describeBatch(described, committed)
+              }
+            case _ => describeBatch(described, committed)
+          }
       }
+
+    private def describeBatch(
+        described: BatchResult[GroupId, GroupDescription],
+        committed: Either[KuiError, BatchResult[GroupId, List[CommittedOffset]]]
+    ): F[Either[KuiError, Map[GroupId, ConsumerGroup]]] = {
+      val commitsByGroup = committed.toOption.map(_.values).getOrElse(Map.empty)
+      for {
+        _ <- committed.left.toOption.traverse_(error =>
+          logger.debug(context ++ Map("error.code" -> error.code.wire))(
+            s"committed offsets are not available: ${error.message}"
+          )
+        )
+        wanted = partitionsOf(described, commitsByGroup)
+        endsAndBegins <-
+          if wanted.isEmpty then (noEnds, noEnds).pure[F]
+          else
+            (
+              offsets.endOffsets(connection, wanted),
+              offsets.beginningOffsets(connection, wanted)
+            ).parTupled
+        (ends, begins) = endsAndBegins
+        _ <- ends.left.toOption.traverse_(error =>
+          logger.debug(context ++ Map("error.code" -> error.code.wire))(
+            s"log end offsets are not available: ${error.message}"
+          )
+        )
+        now <- Async[F].realTimeInstant
+      } yield {
+        val endOffsets = ends.map(_.values).getOrElse(Map.empty)
+        val beginOffsets = begins.map(_.values).getOrElse(Map.empty)
+        val allSkipped = ends.map(_.skipped).getOrElse(Map.empty)
+        val endOffsetsKnown = ends.isRight
+
+        described.values
+          .map { (id, description) =>
+            id -> groupOf(
+              description = description,
+              commits = commitsByGroup.getOrElse(id, Nil),
+              committedKnown = committed.exists(requireResult(_, id).isRight),
+              endOffsetsKnown = endOffsetsKnown,
+              endOffsets = endOffsets,
+              beginOffsets = beginOffsets,
+              allSkipped = allSkipped,
+              at = now
+            )
+          }
+          .asRight[KuiError]
+      }
+    }
 
     /** Everything the planner needs, gathered in one pass (DEVPLAN §10 D7).
       *
@@ -194,12 +215,21 @@ object KafkaGroupAdminPort {
         described: BatchResult[GroupId, GroupDescription],
         commits: Map[GroupId, List[CommittedOffset]]
     ): Set[TopicPartition] = {
-      val assigned = described.values.values.flatMap(_.members.flatMap(_.assignment.partitions)).toSet
-      val committed = commits.values.flatten.map(_.partition).toSet
+      val builder = Set.newBuilder[TopicPartition]
+      described.values.valuesIterator.foreach { description =>
+        description.members.foreach { member =>
+          val _ = builder.addAll(member.assignment.partitions)
+        }
+      }
+      commits.valuesIterator.foreach { offsets =>
+        offsets.foreach { offset =>
+          val _ = builder.addOne(offset.partition)
+        }
+      }
 
       // The union: a partition a member holds but has never committed on still has a row, and a
       // partition with a commit but no member still has its lag. Either one alone loses half a page.
-      assigned ++ committed
+      builder.result()
     }
 
     private def summaryOf(listing: GroupListing): GroupSummary =
@@ -223,40 +253,57 @@ object KafkaGroupAdminPort {
         description: GroupDescription,
         commits: List[CommittedOffset],
         committedKnown: Boolean,
-        ends: Either[KuiError, BatchResult[TopicPartition, Offset]],
-        begins: Either[KuiError, BatchResult[TopicPartition, Offset]],
+        endOffsetsKnown: Boolean,
+        endOffsets: Map[TopicPartition, Offset],
+        beginOffsets: Map[TopicPartition, Offset],
+        allSkipped: Map[TopicPartition, SkipReason],
         at: Instant
     ): ConsumerGroup = {
-      val endOffsets = ends.map(_.values).getOrElse(Map.empty)
-      val beginOffsets = begins.map(_.values).getOrElse(Map.empty)
-      val committed = commits.map(offset => offset.partition -> offset.offset).toMap
-      val holder = description.members.flatMap(member => member.assignment.partitions.map(_ -> member)).toMap
+      val committed = commits.iterator.map(offset => offset.partition -> offset.offset).toMap
+      val holder = description.members.iterator
+        .flatMap(member => member.assignment.partitions.iterator.map(_ -> member))
+        .toMap
 
       val groupPartitions = committed.keySet ++ holder.keySet
       val groupSkipped =
-        ends.map(_.skipped).getOrElse(Map.empty).view.filterKeys(groupPartitions.contains).toMap
-      val partitions = groupPartitions.toList.sorted
+        if allSkipped.isEmpty then Map.empty[TopicPartition, SkipReason]
+        else groupPartitions.iterator.flatMap(tp => allSkipped.get(tp).map(tp -> _)).toMap
 
-      val states = partitions.map { partition =>
-        val member = holder.get(partition)
-        val lag =
-          if groupSkipped.get(partition).contains(SkipReason.NoLeader) then PartitionLag.noLeader
-          else LagMath.lagOf(committed.get(partition), beginOffsets.get(partition), endOffsets.get(partition))
+      val subscriptions = groupPartitions
+        .groupBy(_.topic)
+        .iterator
+        .map { (topic, topicPartitions) =>
+          val states = topicPartitions.iterator
+            .map { partition =>
+              val member = holder.get(partition)
+              val committedOffset = committed.get(partition)
+              val beginOffset = beginOffsets.get(partition)
+              val endOffset = endOffsets.get(partition)
+              val lag =
+                if groupSkipped.get(partition).contains(SkipReason.NoLeader) then PartitionLag.noLeader
+                else LagMath.lagOf(committedOffset, beginOffset, endOffset)
 
-        partition -> PartitionState(
-          partition = partition.partition,
-          committed = committed.get(partition),
-          begin = beginOffsets.get(partition),
-          end = endOffsets.get(partition),
-          memberId = member.map(_.memberId),
-          host = member.map(_.host),
-          lag = lag
-        )
-      }
+              PartitionState(
+                partition = partition.partition,
+                committed = committedOffset,
+                begin = beginOffset,
+                end = endOffset,
+                memberId = member.map(_.memberId),
+                host = member.map(_.host),
+                lag = lag
+              )
+            }
+            .toList
+            .sortBy(_.partition.value)
+
+          TopicSubscription(topic, states)
+        }
+        .toList
+        .sortBy(_.topic.value)
 
       val completeness = groupSkipped.foldLeft(
         GroupCompleteness.Complete
-          .copy(committedOffsetsKnown = committedKnown, endOffsetsKnown = ends.isRight)
+          .copy(committedOffsetsKnown = committedKnown, endOffsetsKnown = endOffsetsKnown)
       ) { case (acc, (partition, reason)) =>
         acc.excluding(partition, reason.message)
       }
@@ -269,11 +316,7 @@ object KafkaGroupAdminPort {
         partitionAssignor = description.partitionAssignor,
         members = description.members.map(memberOf),
         coordinator = description.coordinator.map(c => GroupCoordinatorRef(c.id, c.host, c.port)),
-        subscriptions = states
-          .groupBy(_._1.topic)
-          .toList
-          .map((topic, rows) => TopicSubscription(topic, rows.map(_._2).sortBy(_.partition.value)))
-          .sortBy(_.topic.value),
+        subscriptions = subscriptions,
         completeness = completeness,
         observedAt = at
       )

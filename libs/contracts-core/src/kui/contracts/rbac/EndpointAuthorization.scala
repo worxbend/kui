@@ -173,6 +173,44 @@ object EndpointAuthorization {
     else requestSegments.drop(requestSegments.size - declared.size).lift(index)
   }
 
+  final private[rbac] case class ResolvedAuthorization(
+      declared: EndpointAuthorization,
+      request: AccessRequest
+  )
+
+  private def buildRequest(
+      endpoint: AnyEndpoint,
+      cluster: Option[ClusterId]
+  )(
+      resolve: ResourceRequirement => Either[String, List[ResourceAccess]]
+  ): Either[String, ResolvedAuthorization] =
+    of(endpoint) match {
+      case None =>
+        Left(
+          s"${endpoint.info.name.getOrElse(endpoint.showShort)} declares no authorization requirement, " +
+            "so no permission check can be run for it"
+        )
+
+      case Some(declared) =>
+        declared.requirements
+          .traverse(resolve)
+          .map(resources =>
+            ResolvedAuthorization(
+              declared,
+              AccessRequest(cluster, resources.flatten, OperationName(declared.operation))
+            )
+          )
+    }
+
+  private[rbac] def resolveForDecision(
+      endpoint: AnyEndpoint,
+      cluster: Option[ClusterId],
+      requestSegments: List[String]
+  ): Either[String, ResolvedAuthorization] =
+    buildRequest(endpoint, cluster)(requirement =>
+      access(endpoint, requirement, requestSegments).map(_.toList)
+    )
+
   /** The authorization question this request asks, ready for `Rbac.decide`.
     *
     * `Left` carries the reason it could not be built, and every one of those reasons is a refusal rather than
@@ -185,18 +223,7 @@ object EndpointAuthorization {
       cluster: Option[ClusterId],
       requestSegments: List[String]
   ): Either[String, AccessRequest] =
-    of(endpoint) match {
-      case None =>
-        Left(
-          s"${endpoint.info.name.getOrElse(endpoint.showShort)} declares no authorization requirement, " +
-            "so no permission check can be run for it"
-        )
-
-      case Some(declared) =>
-        declared.requirements
-          .traverse(requirement => access(endpoint, requirement, requestSegments))
-          .map(resources => AccessRequest(cluster, resources.flatten, OperationName(declared.operation)))
-    }
+    resolveForDecision(endpoint, cluster, requestSegments).map(_.request)
 
   /** The complete authorization question when the owning service has already decoded body-named resources.
     *
@@ -209,18 +236,9 @@ object EndpointAuthorization {
       requestSegments: List[String],
       bodyResources: Map[String, List[String]]
   ): Either[String, AccessRequest] =
-    of(endpoint) match {
-      case None =>
-        Left(
-          s"${endpoint.info.name.getOrElse(endpoint.showShort)} declares no authorization requirement, " +
-            "so no permission check can be run for it"
-        )
-
-      case Some(declared) =>
-        declared.requirements
-          .traverse(requirement => accessWithBody(endpoint, requirement, requestSegments, bodyResources))
-          .map(resources => AccessRequest(cluster, resources.flatten, OperationName(declared.operation)))
-    }
+    buildRequest(endpoint, cluster)(requirement =>
+      accessWithBody(endpoint, requirement, requestSegments, bodyResources)
+    ).map(_.request)
 
   private def accessWithBody(
       endpoint: AnyEndpoint,

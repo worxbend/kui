@@ -187,4 +187,36 @@ final class SeriesWindowCellSuite extends KuiIOSuite {
       assertEquals(window.startedAt, start)
     }
   }
+
+  test("failingMetricsNeverBreakRecordOrReads") {
+    val brokenMetrics: CacheMetrics[IO] = new CacheMetrics[IO] {
+      def hit(cache: String, cluster: ClusterId): IO[Unit] =
+        IO.raiseError(new RuntimeException("metrics down"))
+      def miss(cache: String, cluster: ClusterId): IO[Unit] =
+        IO.raiseError(new RuntimeException("metrics down"))
+      def staleRead(cache: String, cluster: ClusterId): IO[Unit] =
+        IO.raiseError(new RuntimeException("metrics down"))
+      def refreshFailed(cache: String, cluster: ClusterId): IO[Unit] =
+        IO.raiseError(new RuntimeException("metrics down"))
+    }
+
+    for {
+      cell <- cellOf(brokenMetrics, start.minusSeconds(3600L))
+      // Empty miss
+      emptyLatest <- cell.latest(start)
+      // Record accepted sample and rejected out-of-horizon sample (refreshFailed)
+      _ <- cell.record(start, 42)
+      _ <- cell.record(start.minusSeconds(86400L), 99)
+      // Fresh hit
+      fresh <- cell.read(start)
+      // Stale hit + staleRead
+      staleBuckets <- cell.bucketsOver(5.minutes, start.plusSeconds(600L))
+      staleLatest <- cell.latest(start.plusSeconds(600L))
+    } yield {
+      assertEquals(emptyLatest, None)
+      assertEquals(fresh.size, 1)
+      assertEquals(staleBuckets.map(_.size), Some(5))
+      assertEquals(staleLatest, Some(SeriesSample(start, 42)))
+    }
+  }
 }

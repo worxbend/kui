@@ -19,6 +19,7 @@ import kui.cluster.contract.ClusterEndpoints
 import kui.config.{SafeUrl, UpstreamServiceConfig, UrlPolicy}
 import kui.contracts.KuiEndpoint
 import kui.gateway.api.client.ServiceClientFixture as Fixture
+import kui.http.health.HealthEndpoints
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError}
 import kui.kernel.{BrokerId, ClusterId}
 import kui.observability.{Correlation, Telemetry}
@@ -480,6 +481,133 @@ final class SttpServiceClientSuite extends CatsEffectSuite {
       assertEquals(parsedEvents.map(_.name), List("alerts", "done"))
       assertEquals(sent.size, 2)
       assert(sent.forall(_.headers.count(_.is(KuiEndpoint.PrincipalHeader)) == 1))
+    }
+  }
+
+  test("streamBytes and stream surface non-2xx ErrorEnvelope as UpstreamRejection") {
+    val endpoint = AlertsStreamEndpoint.endpoint[IO]
+    val failure =
+      ServiceBehaviour.Failure(404, envelope(ErrorCode.TopicNotFound, "topic 'orders' does not exist"))
+
+    for {
+      stub <- Fixture.stub(failure)
+      bytesResult <- Fixture
+        .client(Fixture.Cluster, stub)
+        .use(_.streamBytes(endpoint, cluster)(Fixture.context(Some(cluster))).compile.drain.attempt)
+      eventsResult <- Fixture
+        .client(Fixture.Cluster, stub)
+        .use(_.stream(endpoint, cluster)(Fixture.context(Some(cluster))).compile.drain.attempt)
+    } yield List(bytesResult, eventsResult).foreach {
+      case Left(rejection @ SttpServiceClient.UpstreamRejection(error: ApplicationError.Remote)) =>
+        assertEquals(error.code, ErrorCode.TopicNotFound)
+        assertEquals(error.message, "topic 'orders' does not exist")
+        assertEquals(SttpServiceClient.transportError(rejection), error)
+      case other =>
+        fail(s"expected UpstreamRejection(ApplicationError.Remote), got $other")
+    }
+  }
+
+  test("streamBytes maps an undecodable 500 body to UpstreamRejection(InfrastructureError.Unreachable)") {
+    val endpoint = AlertsStreamEndpoint.endpoint[IO]
+
+    for {
+      stub <- Fixture.stub(ServiceBehaviour.Failure(500, Json.obj("oops" -> Json.True)))
+      result <- Fixture
+        .client(Fixture.Cluster, stub)
+        .use(_.streamBytes(endpoint, cluster)(Fixture.context(Some(cluster))).compile.drain.attempt)
+    } yield result match {
+      case Left(SttpServiceClient.UpstreamRejection(InfrastructureError.Unreachable(upstream, cause))) =>
+        assertEquals(upstream, "cluster")
+        assert(cause.contains("the stream could not be opened"), cause)
+      case other =>
+        fail(s"expected UpstreamRejection(InfrastructureError.Unreachable), got $other")
+    }
+  }
+
+  test("streamBytes fails on connection refusal") {
+    val endpoint = AlertsStreamEndpoint.endpoint[IO]
+
+    for {
+      stub <- Fixture.stub(ServiceBehaviour.Refused)
+      result <- Fixture
+        .client(Fixture.Cluster, stub)
+        .use(_.streamBytes(endpoint, cluster)(Fixture.context(Some(cluster))).compile.drain.attempt)
+    } yield result match {
+      case Left(error) =>
+        SttpServiceClient.transportError(error) match {
+          case InfrastructureError.Unreachable(upstream, cause) =>
+            assertEquals(upstream, "upstream")
+            assert(cause.nonEmpty)
+          case other => fail(s"expected InfrastructureError.Unreachable, got $other")
+        }
+      case Right(_) => fail("expected streamBytes to fail when connection is refused")
+    }
+  }
+
+  test("callPublic sends correlation and optional cluster headers without X-Kui-Principal") {
+    val readyBody = Json.obj(
+      "ready" -> Json.True,
+      "checks" -> Json.arr(),
+      "at" -> Json.fromString("2026-09-03T10:11:12.000Z")
+    )
+
+    for {
+      stub <- Fixture.stub(ServiceBehaviour.Ok(readyBody))
+      results <- Fixture.client(Fixture.Cluster, stub).use { client =>
+        for {
+          withCluster <- client.callPublic(HealthEndpoints.ready, ())(Fixture.context(Some(cluster)))
+          withoutCluster <- client.callPublic(HealthEndpoints.ready, ())(Fixture.context(None))
+        } yield (withCluster, withoutCluster)
+      }
+      sent <- stub.sent
+    } yield {
+      assertEquals(results._1.map(_.ready), Right(true))
+      assertEquals(results._2.map(_.ready), Right(true))
+      assertEquals(sent.size, 2)
+
+      val first = sent.head
+      assertEquals(first.header(Correlation.HeaderName), Some("0123456789abcdef"))
+      assertEquals(first.header(SttpServiceClient.ClusterHeader), Some("prod-eu"))
+      assertEquals(first.header(KuiEndpoint.PrincipalHeader), None)
+
+      val second = sent(1)
+      assertEquals(second.header(Correlation.HeaderName), Some("0123456789abcdef"))
+      assertEquals(second.header(SttpServiceClient.ClusterHeader), None)
+      assertEquals(second.header(KuiEndpoint.PrincipalHeader), None)
+    }
+  }
+
+  test("callPublic decodes ErrorEnvelope responses and maps transport failures") {
+    for {
+      envelopeStub <- Fixture.stub(
+        ServiceBehaviour.Failure(403, envelope(ErrorCode.Forbidden, "probe denied"))
+      )
+      envelopeResult <- Fixture
+        .client(Fixture.Cluster, envelopeStub)
+        .use(_.callPublic(HealthEndpoints.ready, ())(Fixture.context()))
+      badBodyStub <- Fixture.stub(ServiceBehaviour.Failure(500, Json.obj("oops" -> Json.True)))
+      badBodyResult <- Fixture
+        .client(Fixture.Cluster, badBodyStub)
+        .use(_.callPublic(HealthEndpoints.ready, ())(Fixture.context()))
+      refusedStub <- Fixture.stub(ServiceBehaviour.Refused)
+      refusedResult <- Fixture
+        .client(Fixture.Cluster, refusedStub)
+        .use(_.callPublic(HealthEndpoints.ready, ())(Fixture.context()))
+    } yield {
+      envelopeResult match {
+        case Left(error: ApplicationError.Remote) =>
+          assertEquals(error.code, ErrorCode.Forbidden)
+          assertEquals(error.message, "probe denied")
+        case other => fail(s"expected ApplicationError.Remote, got $other")
+      }
+      assert(
+        badBodyResult.left.exists(_.isInstanceOf[InfrastructureError.Unreachable]),
+        s"expected InfrastructureError.Unreachable, got $badBodyResult"
+      )
+      assert(
+        refusedResult.left.exists(_.isInstanceOf[InfrastructureError]),
+        s"expected InfrastructureError on connection refusal, got $refusedResult"
+      )
     }
   }
 }

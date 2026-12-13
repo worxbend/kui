@@ -144,7 +144,11 @@ object TrackUseCase {
           case Left(error) => Stream.emit(TrackEvent.Failed(error))
           case Right(request) =>
             Stream.eval((progress.get, Temporal[F].monotonic).tupled).flatMap { case (before, now) =>
-              val remaining = budget.consume(before.read.toInt, before.bytes, now - startedAt)
+              val remaining = budget.consume(
+                math.min(before.read, Int.MaxValue.toLong).toInt,
+                before.bytes,
+                now - startedAt
+              )
               if before.matched >= query.limit.toLong || remaining.isExhausted then Stream.empty
               else
                 // Once per topic, not once per record, and not once per track: masking rules are scoped

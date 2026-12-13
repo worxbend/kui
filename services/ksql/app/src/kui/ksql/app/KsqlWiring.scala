@@ -134,11 +134,11 @@ object KsqlWiring {
       readiness = List.empty[ReadinessCheck[F]]
 
       // The permission check this service runs for itself, over the same declaration on the same endpoints
-      // the gateway read (ADR-021). Read-only comes from this process's own `kui.clusters[]`, so a
-      // statement on a read-only cluster is refused here whether or not the gateway was asked.
+      // the gateway read (ADR-021). Read-only comes from this process's own `kui.clusters[]`, failing
+      // closed for unknown cluster IDs so altering requests are refused before SQL parsing or auditing.
       permissions = RbacGuard.fromPolicy[F](
         rbac,
-        cluster => ClusterFlags(clusters.find(_.id == cluster).exists(_.readOnly)),
+        cluster => ClusterFlags(clusters.find(_.id == cluster).forall(_.readOnly)),
         logger
       )
     } yield KsqlServer(

@@ -310,17 +310,33 @@ final class ClusterOverviewUseCaseSuite extends CatsEffectSuite {
   test("anInfrastructureFailureIsReportedToTheCapabilitySignals") {
     // An aggregation that swallowed the failure would leave the sidebar green while the page in front of
     // the user showed an outage, with nothing on screen explaining the difference.
-    using(client(Left(InfrastructureError.Unreachable("cluster", "refused")))) { (overview, registry) =>
-      for {
-        _ <- overview.overview(caller, correlationId)
-        _ <- IO.sleep(RegistryConfig.Default.debounce + 50.millis)
-        state <- registry.state(CapabilityKey(clusterService, None))
-      } yield assert(
-        state match {
-          case CapabilityState.Available => false
-          case _ => true
+    val clusterKey = CapabilityKey(clusterService, None)
+    val program = usingWithSignals(client(Left(InfrastructureError.Unreachable("cluster", "refused")))) {
+      (overview, registry, signals) =>
+        for {
+          _ <- signals.updateService(clusterService)(_.copy(readiness = Some(ReadinessSignal.Ready)))
+          baseline <- registry.state(clusterKey)
+          _ <- overview.overview(caller, correlationId)
+          _ <- IO.sleep(RegistryConfig.Default.debounce + 50.millis)
+          state <- registry.state(clusterKey)
+          inputs <- signals.inputs(clusterKey)
+        } yield (baseline, state, inputs)
+    }
+
+    TestControl.executeEmbed(program).map { case (baseline, state, inputs) =>
+      assertEquals(baseline, CapabilityState.Available)
+      state match {
+        case CapabilityState.Unavailable(reason, _, _) =>
+          assertEquals(reason, ReasonCode.UpstreamUnavailable)
+        case other =>
+          fail(s"an unreachable cluster service must be visible in the registry, but the state is $other")
+      }
+      assert(
+        inputs.readiness.exists {
+          case ReadinessSignal.NotReady(ReasonCode.UpstreamUnavailable, _, _) => true
+          case _ => false
         },
-        s"an unreachable cluster service must be visible in the registry, but the state is $state"
+        s"expected NotReady(UpstreamUnavailable) readiness signal, got ${inputs.readiness}"
       )
     }
   }
@@ -328,39 +344,54 @@ final class ClusterOverviewUseCaseSuite extends CatsEffectSuite {
   test("anApplicationFailureIsNotReported") {
     // ADR-039 §6, the other direction: a business failure says something about the request, not about the
     // service, and reporting it would let anyone dim a feature for everyone else.
-    using(client(Left(ApplicationError.Forbidden("no")))) { (overview, registry) =>
-      for {
-        _ <- overview.overview(caller, correlationId)
-        _ <- IO.sleep(RegistryConfig.Default.debounce + 50.millis)
-        state <- registry.state(CapabilityKey(clusterService, None))
-      } yield assert(
-        state match {
-          case CapabilityState.Unavailable(_, _, _) => false
-          case _ => true
-        },
+    val clusterKey = CapabilityKey(clusterService, None)
+    val program = usingWithSignals(client(Left(ApplicationError.Forbidden("no")))) {
+      (overview, registry, signals) =>
+        for {
+          _ <- signals.updateService(clusterService)(_.copy(readiness = Some(ReadinessSignal.Ready)))
+          baseline <- registry.state(clusterKey)
+          _ <- overview.overview(caller, correlationId)
+          _ <- IO.sleep(RegistryConfig.Default.debounce + 50.millis)
+          state <- registry.state(clusterKey)
+          inputs <- signals.inputs(clusterKey)
+        } yield (baseline, state, inputs)
+    }
+
+    TestControl.executeEmbed(program).map { case (baseline, state, inputs) =>
+      assertEquals(baseline, CapabilityState.Available)
+      assertEquals(
+        state,
+        CapabilityState.Available,
         s"a business failure must not dim a capability, but the state is $state"
       )
+      assertEquals(inputs.readiness, Some(ReadinessSignal.Ready))
     }
   }
 
   test("aClusterThatIsUnreachableDoesNotChangeTheServiceCapability") {
     // Decision D4, asserted on the response a user actually sees: one dead Kafka cluster must not dim the
     // cluster feature for the other two.
-    using(client(Right(threeClusters))) { (overview, registry) =>
+    val clusterKey = CapabilityKey(clusterService, None)
+    val program = usingWithSignals(client(Right(threeClusters))) { (overview, registry, signals) =>
       for {
+        _ <- signals.updateService(clusterService)(_.copy(readiness = Some(ReadinessSignal.Ready)))
+        baseline <- registry.state(clusterKey)
         dto <- overview.overview(caller, correlationId)
         _ <- IO.sleep(RegistryConfig.Default.debounce + 50.millis)
-        state <- registry.state(CapabilityKey(clusterService, None))
-      } yield {
-        assertEquals(dto.clusters.status, "ok")
-        assert(
-          state match {
-            case CapabilityState.Unavailable(_, _, _) => false
-            case _ => true
-          },
-          s"one unreachable cluster must not dim the service capability, but the state is $state"
-        )
-      }
+        state <- registry.state(clusterKey)
+        inputs <- signals.inputs(clusterKey)
+      } yield (baseline, dto, state, inputs)
+    }
+
+    TestControl.executeEmbed(program).map { case (baseline, dto, state, inputs) =>
+      assertEquals(baseline, CapabilityState.Available)
+      assertEquals(dto.clusters.status, "ok")
+      assertEquals(
+        state,
+        CapabilityState.Available,
+        s"one unreachable cluster must not dim the service capability, but the state is $state"
+      )
+      assertEquals(inputs.readiness, Some(ReadinessSignal.Ready))
     }
   }
 

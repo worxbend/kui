@@ -271,4 +271,38 @@ final class BoundedCacheSuite extends KuiIOSuite {
       _ <- escaped.get("k").assertEquals(None)
     } yield ()
   }
+
+  test("failing metrics never break get, getOrLoad, or poison concurrent getOrLoad waiters") {
+    val brokenMetrics: CacheMetrics[IO] = new CacheMetrics[IO] {
+      def hit(cache: String, cluster: ClusterId): IO[Unit] =
+        IO.raiseError(new RuntimeException("metrics down"))
+      def miss(cache: String, cluster: ClusterId): IO[Unit] =
+        IO.raiseError(new RuntimeException("metrics down"))
+      def staleRead(cache: String, cluster: ClusterId): IO[Unit] =
+        IO.raiseError(new RuntimeException("metrics down"))
+      def refreshFailed(cache: String, cluster: ClusterId): IO[Unit] =
+        IO.raiseError(new RuntimeException("metrics down"))
+    }
+
+    TestControl.executeEmbed {
+      BoundedCache.make[IO, String, String]("test.cache", cluster, 10, None, brokenMetrics).use { cache =>
+        for {
+          loads <- Ref.of[IO, Int](0)
+          absent <- cache.get("missing")
+          concurrent <- List
+            .fill(20)(cache.getOrLoad("k")(loads.update(_ + 1) >> IO.sleep(100.millis).as("loaded")))
+            .parSequence
+          warm <- cache.get("k")
+          warmOrLoad <- cache.getOrLoad("k")(IO.raiseError(new AssertionError("should not reload")))
+          loadCount <- loads.get
+        } yield {
+          assertEquals(absent, None)
+          assertEquals(concurrent, List.fill(20)("loaded"))
+          assertEquals(warm, Some("loaded"))
+          assertEquals(warmOrLoad, "loaded")
+          assertEquals(loadCount, 1)
+        }
+      }
+    }
+  }
 }

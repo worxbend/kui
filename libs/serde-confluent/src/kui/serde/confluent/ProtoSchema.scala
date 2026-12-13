@@ -228,6 +228,12 @@ final case class ProtoField(
 
 object ProtoSchema {
 
+  /** Maximum nested message definition depth, matching `ProtobufPayload.MaxMessageDepth` so crafted or
+    * corrupted `.proto` schemas fail cleanly with `Left` instead of triggering a `StackOverflowError` during
+    * parsing or symbol resolution.
+    */
+  private[confluent] val MaxMessageDepth: Int = 100
+
   /** Parses `.proto` source text, or says what stopped it.
     *
     * The failure text is written for the operator looking at a record that would not decode, so it names the
@@ -403,7 +409,12 @@ object ProtoSchema {
         }
     }
 
-    private def message(): ProtoMessage = {
+    private def message(depth: Int = 0): ProtoMessage = {
+      if depth >= MaxMessageDepth then
+        fail(
+          s"the schema nests message definitions more than $MaxMessageDepth levels deep, " +
+            "which exceeds KUI's Protobuf parser limit"
+        )
       val name = next()
       expect("{")
       val fields = List.newBuilder[ProtoField]
@@ -419,7 +430,7 @@ object ProtoSchema {
         peek match {
           case Some("message") =>
             val _ = next()
-            nested += message()
+            nested += message(depth + 1)
           case Some("enum") =>
             val _ = next()
             enums += enumeration()

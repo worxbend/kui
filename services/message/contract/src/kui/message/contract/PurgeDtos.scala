@@ -3,7 +3,7 @@ package kui.message.contract
 import java.time.Instant
 
 import io.circe.syntax.*
-import io.circe.{Codec, HCursor, Json}
+import io.circe.{Codec, DecodingFailure, HCursor, Json}
 import sttp.tapir.{FieldName, Schema, SchemaType}
 
 import kui.contracts.ErrorEnvelope.given
@@ -25,7 +25,7 @@ final case class PurgePartitionPlanDto(
     lowWatermark: Offset,
     highWatermark: Offset
 ) {
-  def records: Long = highWatermark.value - lowWatermark.value
+  def records: Long = math.max(0L, highWatermark.value - lowWatermark.value)
 }
 
 object PurgePartitionPlanDto {
@@ -36,7 +36,16 @@ object PurgePartitionPlanDto {
         partition <- cursor.get[PartitionId]("partition")
         lowWatermark <- cursor.get[Offset]("lowWatermark")
         highWatermark <- cursor.get[Offset]("highWatermark")
-      } yield PurgePartitionPlanDto(partition, lowWatermark, highWatermark),
+        checked <-
+          if highWatermark.value < lowWatermark.value then
+            Left(
+              DecodingFailure(
+                s"highWatermark (${highWatermark.value}) is before lowWatermark (${lowWatermark.value})",
+                cursor.history
+              )
+            )
+          else Right(PurgePartitionPlanDto(partition, lowWatermark, highWatermark))
+      } yield checked,
     (dto: PurgePartitionPlanDto) =>
       Json.obj(
         "partition" -> dto.partition.asJson,
@@ -104,7 +113,10 @@ final case class PurgePlanDto(
     expiresAt: Option[Instant],
     computedAt: Instant
 ) {
-  def records: Long = partitions.map(_.records).sum
+  def records: Long = partitions.foldLeft(0L) { (acc, partition) =>
+    val count = partition.records
+    if count > Long.MaxValue - acc then Long.MaxValue else acc + count
+  }
 
   /** True when there is nothing to delete. A screen says so and offers no confirmation: a confirmation
     * dialogue for an operation that changes nothing teaches operators to click through confirmations.

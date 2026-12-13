@@ -91,6 +91,28 @@ final class ClusterConfigStoreAdapterSuite extends KuiIOSuite {
     }
   }
 
+  List(
+    "Long.MinValue" -> Long.MinValue,
+    "Long.MaxValue" -> Long.MaxValue,
+    "just above FiniteDuration ceiling" -> ((Long.MaxValue / 1_000_000L) + 1L)
+  ).foreach { case (label, badMs) =>
+    test(s"listSkipsARecordWithOutOfRangeAdminDurationInsteadOfCrashing-$label") {
+      adapter { (a, store) =>
+        val badProfile = TestProfiles.profile(id = "corrupt-duration")
+        val corruptPayload = ClusterRecordCodec
+          .encode(badProfile)
+          .deepMerge(Json.obj("admin" -> Json.obj("requestTimeoutMs" -> Json.fromLong(badMs))))
+        val corruptRecord = recordFor(badProfile, 1L).copy(payload = corruptPayload)
+
+        for {
+          _ <- store.hold(recordFor(TestProfiles.profile(id = "prod"), 1L))
+          _ <- store.hold(corruptRecord)
+          listed <- a.list
+        } yield assertEquals(listed.map(_.map(_.id.value)), Right(List("prod")))
+      }
+    }
+  }
+
   test("getDistinguishesAnAbsentKeyFromAnUnreadableOne") {
     adapter { (a, store) =>
       val broken = recordFor(TestProfiles.profile(id = "broken"), 1L).copy(payload = Json.obj())

@@ -96,7 +96,7 @@ object ConsumerMutationEndpoints {
       )
       .summary("What resetting this group's offsets would do")
       .description(
-        KuiEndpoint.mutationNote(ResetOffsetsOperation, destructive = false) +
+        KuiEndpoint.planNote(ResetOffsetsOperation) +
           "Resolves the request against the group's live offsets and returns the exact offsets that would be " +
           "written, any clamping as a warning, and a token valid for five minutes. Changes nothing. " +
           "Refused on a read-only cluster, so that the wizard never renders a plan that cannot be applied."
@@ -133,7 +133,7 @@ object ConsumerMutationEndpoints {
       )
       .summary("Write the offsets a plan token names")
       .description(
-        KuiEndpoint.mutationNote(ResetOffsetsOperation, destructive = true) +
+        KuiEndpoint.destructiveNote(ResetOffsetsOperation) +
           "Takes only a plan token. The group's state and member list are re-checked immediately before the " +
           "write, because the group may have become active since the plan was made. An expired or tampered " +
           "token is a validation error, never a silent re-plan."
@@ -157,7 +157,7 @@ object ConsumerMutationEndpoints {
       )
       .summary("Delete a consumer group")
       .description(
-        KuiEndpoint.mutationNote(DeleteGroupOperation, destructive = true) +
+        KuiEndpoint.destructiveNote(DeleteGroupOperation) +
           "Refused with KUI-GROUP-NOT-EMPTY while the group still has members — the one refusal an operator " +
           "can act on directly, by stopping the consumers."
       )
@@ -194,7 +194,7 @@ object ConsumerMutationEndpoints {
       )
       .summary("Delete a group's committed offsets for one topic")
       .description(
-        KuiEndpoint.mutationNote(DeleteOffsetsOperation, destructive = true) +
+        KuiEndpoint.destructiveNote(DeleteOffsetsOperation) +
           "Answers with the partitions whose offsets were removed, so that 'the group had none' and 'they " +
           "were deleted' are distinguishable — which an empty 204 body cannot do."
       )

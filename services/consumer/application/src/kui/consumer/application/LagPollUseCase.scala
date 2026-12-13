@@ -160,24 +160,56 @@ object LagPollUseCase {
       previous: Option[GroupSnapshot],
       current: GroupSnapshot,
       groups: Set[GroupId]
-  ): (List[LagUpdate], List[GroupId]) = {
-    def wanted(id: GroupId): Boolean = groups.isEmpty || groups.contains(id)
-
-    val now =
-      current.summaries.filter(row => wanted(row.groupId)).map(row => row.groupId -> LagUpdate.of(row)).toMap
-
+  ): (List[LagUpdate], List[GroupId]) =
     previous match {
-      case None => (now.values.toList.sortBy(_.groupId.value), Nil)
+      case None =>
+        val changed =
+          if groups.isEmpty then current.summariesById.valuesIterator.map(LagUpdate.of).toList
+          else groups.iterator.flatMap(current.summariesById.get).map(LagUpdate.of).toList
+
+        (changed.sortBy(_.groupId.value), Nil)
+
       case Some(before) =>
-        val was = before.summaries
-          .filter(row => wanted(row.groupId))
-          .map(row => row.groupId -> LagUpdate.of(row))
-          .toMap
+        val currentById = current.summariesById
+        val beforeById = before.summariesById
 
-        val changed = now.collect { case (id, update) if !was.get(id).contains(update) => update }
-        val gone = was.keySet.diff(now.keySet)
+        if groups.isEmpty then {
+          val changed = currentById.valuesIterator
+            .collect {
+              case curr if !beforeById.get(curr.groupId).exists(unchanged(_, curr)) => LagUpdate.of(curr)
+            }
+            .toList
+            .sortBy(_.groupId.value)
+          val gone = beforeById.keysIterator
+            .filterNot(currentById.contains)
+            .toList
+            .sortBy(_.value)
 
-        (changed.toList.sortBy(_.groupId.value), gone.toList.sortBy(_.value))
+          (changed, gone)
+        } else {
+          val changed = List.newBuilder[LagUpdate]
+          val gone = List.newBuilder[GroupId]
+
+          groups.foreach { id =>
+            currentById.get(id) match {
+              case Some(curr) =>
+                if !beforeById.get(id).exists(unchanged(_, curr)) then {
+                  val _ = changed.addOne(LagUpdate.of(curr))
+                }
+              case None =>
+                if beforeById.contains(id) then {
+                  val _ = gone.addOne(id)
+                }
+            }
+          }
+
+          (changed.result().sortBy(_.groupId.value), gone.result().sortBy(_.value))
+        }
     }
-  }
+
+  private def unchanged(before: GroupSummary, after: GroupSummary): Boolean =
+    before.totalLag == after.totalLag &&
+      before.pace == after.pace &&
+      before.state == after.state &&
+      before.memberCount == after.memberCount
 }

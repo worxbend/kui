@@ -200,4 +200,52 @@ final class KsqlPlanTokenSuite extends CatsEffectSuite {
   test("five minutes is the window ADR-045 fixes") {
     assertEquals(KsqlPlanToken.Ttl, java.time.Duration.ofMinutes(5))
   }
+
+  test("trailing or leading separator dots on an otherwise valid token are refused") {
+    for {
+      token <- tokens.mint(cluster, statement, expiry)
+      trailingOne <- tokens.verify(cluster, statement, s"$token.", now)
+      trailingTwo <- tokens.verify(cluster, statement, s"$token..", now)
+      leadingDot <- tokens.verify(cluster, statement, s".$token", now)
+    } yield {
+      assertEquals(trailingOne.left.toOption.map(_.code), Some(ErrorCode.Validation), clue = trailingOne)
+      assertEquals(trailingTwo.left.toOption.map(_.code), Some(ErrorCode.Validation), clue = trailingTwo)
+      assertEquals(leadingDot.left.toOption.map(_.code), Some(ErrorCode.Validation), clue = leadingDot)
+    }
+  }
+
+  test(
+    "non-canonical payload bytes that decode to the same UTF-8 replacement string fail HMAC verification"
+  ) {
+    // A payload containing U+FFFD (UTF-8 bytes EF BF BD) signed legitimately must not verify when those
+    // bytes are replaced with an invalid UTF-8 byte (0xFF) that `new String(bytes, UTF_8)` would map back
+    // to U+FFFD. Verifying HMAC over raw decoded bytes before UTF-8 decoding prevents this bypass.
+    val replacementCluster = ClusterId.unsafe("cluster-\uFFFD")
+    val encoder = java.util.Base64.getUrlEncoder.withoutPadding
+    val decoder = java.util.Base64.getUrlDecoder
+
+    for {
+      token <- tokens.mint(replacementCluster, statement, expiry)
+      parts = token.split("\\.", -1)
+      rawBytes = decoder.decode(parts(0))
+      mutatedBytes = {
+        val ef = 0xef.toByte
+        val bf = 0xbf.toByte
+        val bd = 0xbd.toByte
+        val idx = rawBytes.indices.find(i =>
+          i + 2 < rawBytes.length && rawBytes(i) == ef && rawBytes(i + 1) == bf && rawBytes(i + 2) == bd
+        )
+        val pos = idx.getOrElse(fail("expected UTF-8 encoding of U+FFFD in payload"))
+        rawBytes.slice(0, pos) ++ Array(0xff.toByte) ++ rawBytes.slice(pos + 3, rawBytes.length)
+      }
+      mutatedToken = s"${encoder.encodeToString(mutatedBytes)}.${parts(1)}"
+      verified <- tokens.verify(replacementCluster, statement, mutatedToken, now)
+    } yield {
+      assertEquals(
+        new String(mutatedBytes, java.nio.charset.StandardCharsets.UTF_8),
+        new String(rawBytes, java.nio.charset.StandardCharsets.UTF_8)
+      )
+      assertEquals(verified.left.toOption.map(_.code), Some(ErrorCode.Validation), clue = verified)
+    }
+  }
 }

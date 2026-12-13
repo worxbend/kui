@@ -5,13 +5,14 @@ import java.time.Instant
 import scala.concurrent.duration.{DurationInt, FiniteDuration, MILLISECONDS}
 
 import cats.Applicative
-import cats.effect.kernel.{Clock, Temporal}
+import cats.effect.kernel.{Clock, Fiber, Temporal}
 import cats.effect.std.Supervisor
 import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO, Ref}
 import cats.syntax.all.*
+import fs2.Stream
 
-import kui.cache.{CacheMetrics, SnapshotLoadFailure, SnapshotStatus}
+import kui.cache.{CacheMetrics, Snapshot, SnapshotCell, SnapshotLoadFailure, SnapshotStatus}
 import kui.kernel.error.{ApplicationError, InfrastructureError}
 import kui.kernel.{ClusterId, TopicName}
 import kui.testkit.KuiIOSuite
@@ -246,6 +247,108 @@ final class LiveTopicSnapshotsSuite extends KuiIOSuite {
         assertEquals(result._2.status, SnapshotStatus.Online)
         assertEquals(result._2.value.flatMap(_.get(orders)).flatMap(_.messageCount), Some(42L))
       }
+    }
+  }
+
+  test("requestRefresh bounds supervised fibers to one per cluster and runs one coalesced follow-up pass") {
+    TestControl.executeEmbed {
+      Supervisor[IO].use { underlying =>
+        for {
+          supervisedCount <- Ref.of[IO, Int](0)
+          refreshCount <- Ref.of[IO, Int](0)
+          firstStarted <- Deferred[IO, Unit]
+          releaseFirst <- Deferred[IO, Unit]
+          secondDone <- Deferred[IO, Unit]
+          thirdDone <- Deferred[IO, Unit]
+          countingSupervisor = new Supervisor[IO] {
+            def supervise[A](fa: IO[A]): IO[Fiber[IO, Throwable, A]] =
+              supervisedCount.update(_ + 1) >> underlying.supervise(fa)
+          }
+          snapshot = Snapshot.online(TopicSnapshot.empty(start), start)
+          cell = new SnapshotCell[IO, TopicSnapshot] {
+            def get: IO[Snapshot[TopicSnapshot]] = IO.pure(snapshot)
+            def refresh: IO[Snapshot[TopicSnapshot]] =
+              refreshCount.updateAndGet(_ + 1).flatMap {
+                case 1 => firstStarted.complete(()) >> releaseFirst.get.as(snapshot)
+                case 2 => secondDone.complete(()).as(snapshot)
+                case _ => thirdDone.complete(()).as(snapshot)
+              }
+            def invalidate: IO[Snapshot[TopicSnapshot]] = IO.pure(snapshot)
+            def updates: Stream[IO, Snapshot[TopicSnapshot]] = Stream.emit(snapshot)
+          }
+          states <- Ref.of[IO, Map[ClusterId, LiveTopicSnapshots.RefreshState]](Map.empty)
+          registry = LiveTopicSnapshots.makeWith[IO](Map(cluster -> cell), countingSupervisor, states)
+          first <- registry.requestRefresh(cluster)
+          _ <- firstStarted.get
+          burst <- (1 to 10).toList.traverse(_ => registry.requestRefresh(cluster))
+          fibersDuringBurst <- supervisedCount.get
+          _ <- releaseFirst.complete(())
+          _ <- secondDone.get
+          // Allow the drain loop to transition back to Idle.
+          _ <- IO.sleep(1.milli)
+          refreshesAfterBurst <- refreshCount.get
+          fibersAfterBurst <- supervisedCount.get
+          afterIdle <- registry.requestRefresh(cluster)
+          _ <- thirdDone.get
+          finalFibers <- supervisedCount.get
+          finalRefreshes <- refreshCount.get
+        } yield {
+          assert(first)
+          assert(burst.forall(identity))
+          assertEquals(fibersDuringBurst, 1)
+          assertEquals(fibersAfterBurst, 1)
+          assertEquals(refreshesAfterBurst, 2)
+          assert(afterIdle)
+          assertEquals(finalFibers, 2)
+          assertEquals(finalRefreshes, 3)
+        }
+      }
+    }
+  }
+
+  test("scrape does not overwrite previous with an older timestamp when scrapes finish out of order") {
+    for {
+      now <- Ref.of[IO, Instant](start.plusSeconds(20L))
+      clock = new StoppedClock(now)
+      newerTopics = scraped(400L).fold(err => fail(err.toString), _.topics.toVector)
+      newer = TopicSnapshot.of(newerTopics, start.plusSeconds(20L))
+      previous <- Ref.of[IO, Option[TopicSnapshot]](Some(newer))
+      remaining <- Ref.of[IO, List[Either[TopicError, ScrapeResult]]](List(scraped(200L), scraped(500L)))
+      admin = new ScriptedAdmin(remaining)
+      // Stale/older scrape finishes with an earlier timestamp than `previous`.
+      _ <- now.set(start.plusSeconds(10L))
+      _ <- LiveTopicSnapshots.scrape[IO](cluster, admin, previous)(using Temporal[IO], clock)
+      afterStale <- previous.get
+      // Next scrape at +30s must difference against +20s (400 -> 500 = 10/s), not the stale +10s scrape.
+      _ <- now.set(start.plusSeconds(30L))
+      next <- LiveTopicSnapshots.scrape[IO](cluster, admin, previous)(using Temporal[IO], clock)
+    } yield {
+      assertEquals(afterStale.map(_.scrapedAt), Some(start.plusSeconds(20L)))
+      assertEquals(rateOf(next), Some(10.0d))
+    }
+  }
+
+  test("a failed scrape raises immediately without consulting Clock or modifying previous") {
+    val failingClock = new Clock[IO] {
+      def applicative: Applicative[IO] = Applicative[IO]
+      def monotonic: IO[FiniteDuration] = IO.raiseError(new AssertionError("clock should not be read"))
+      def realTime: IO[FiniteDuration] = IO.raiseError(new AssertionError("clock should not be read"))
+    }
+    val initial = TopicSnapshot.empty(start)
+
+    for {
+      previous <- Ref.of[IO, Option[TopicSnapshot]](Some(initial))
+      remaining <- Ref.of[IO, List[Either[TopicError, ScrapeResult]]](
+        List(Left(TopicError.Unreachable("down", retryable = true)))
+      )
+      admin = new ScriptedAdmin(remaining)
+      outcome <- LiveTopicSnapshots
+        .scrape[IO](cluster, admin, previous)(using Temporal[IO], failingClock)
+        .attempt
+      kept <- previous.get
+    } yield {
+      assert(outcome.isLeft)
+      assertEquals(kept, Some(initial))
     }
   }
 }

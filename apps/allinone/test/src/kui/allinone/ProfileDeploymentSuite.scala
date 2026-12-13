@@ -7,7 +7,7 @@ import javax.management.ObjectName
 import scala.concurrent.duration.DurationInt
 import scala.jdk.CollectionConverters.*
 
-import cats.effect.{IO, Ref}
+import cats.effect.{Deferred, IO, Ref}
 import cats.syntax.all.*
 import fs2.Stream
 import fs2.concurrent.SignallingRef
@@ -54,7 +54,8 @@ final class ProfileDeploymentSuite extends KuiIOSuite {
       .get
 
   private def await[A](read: IO[A])(accept: A => Boolean): IO[A] = {
-    def loop: IO[A] = read.flatMap(value => if accept(value) then IO.pure(value) else IO.cede *> loop)
+    def loop: IO[A] =
+      read.flatMap(value => if accept(value) then IO.pure(value) else IO.sleep(10.millis) *> loop)
     loop.timeout(10.seconds)
   }
 
@@ -72,6 +73,7 @@ final class ProfileDeploymentSuite extends KuiIOSuite {
         RegistrySnapshot(Map.empty, RegistryVersion.Initial, StoreHealth.Online, Instant.EPOCH)
       )
       ready <- Ref.of[IO, Int](0)
+      firstSubscribed <- Deferred[IO, Unit]
       releases <- Ref.of[IO, Int](0)
       registry = new ClusterRegistry[IO] {
         def snapshot = state.get
@@ -86,7 +88,9 @@ final class ProfileDeploymentSuite extends KuiIOSuite {
             )
           )
         def changes: Stream[IO, RegistrySnapshot] = state.discrete.zipWithIndex
-          .evalTap { case (_, index) => if index == 0L then ready.update(_ + 1) else IO.unit }
+          .evalTap { case (_, index) =>
+            if index == 0L then ready.update(_ + 1) *> firstSubscribed.complete(()).void else IO.unit
+          }
           .map(_._1)
           .onFinalize(releases.update(_ + 1))
       }
@@ -120,7 +124,7 @@ final class ProfileDeploymentSuite extends KuiIOSuite {
         state.update(previous =>
           previous.copy(profiles = profiles.map(p => p.id -> p).toMap, version = previous.version.next)
         ),
-      await(ready.get)(_ >= 1).void,
+      firstSubscribed.get.timeout(10.seconds),
       ready,
       releases
     )

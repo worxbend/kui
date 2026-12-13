@@ -582,7 +582,7 @@ final class SchemaRegistrationRoutesSuite extends KuiIOSuite {
   }
 
   test("dot-segment and path-delimiter subjects are rejected before reaching the registry") {
-    val encodedBadSubjects = List("%2e", "%2e%2e", "a%5cb", "a%3fb", "a%23b", "a%00b")
+    val encodedBadSubjects = List("%2e", "%2e%2e", "a%2fb", "a%5cb", "a%3fb", "a%23b", "a%00b")
 
     val withRbac = server(policy = policyGranting(Action.SchemaCreate, Action.SchemaEdit)).use {
       (backend, registry, _) =>
@@ -600,19 +600,25 @@ final class SchemaRegistrationRoutesSuite extends KuiIOSuite {
               assertEquals(body(regRes).hcursor.get[String]("code"), Right("KUI-VALIDATION"))
             }
           }
-          slashCompat <- putCompat(
-            backend,
-            s"/internal/v1/clusters/${cluster.value}/schemas/subjects/a%2fb/compatibility",
-            "NONE",
-            roles = Set(registrar)
-          )
           stored <- registry.stored.get
-        } yield {
-          // With RBAC enabled, an embedded slash fails closed at the RBAC guard before the route runs.
-          assertEquals(slashCompat.code.code, 403, slashCompat.body)
-          assertEquals(body(slashCompat).hcursor.get[String]("code"), Right("KUI-FORBIDDEN"))
-          assertEquals(stored, Nil)
-        }
+        } yield assertEquals(stored, Nil)
+    }
+
+    val unauthorizedSlash = server(policy = policyGranting(Action.SchemaView)).use { (backend, registry, _) =>
+      for {
+        slashCompat <- putCompat(
+          backend,
+          s"/internal/v1/clusters/${cluster.value}/schemas/subjects/a%2fb/compatibility",
+          "NONE",
+          roles = Set(registrar)
+        )
+        stored <- registry.stored.get
+      } yield {
+        // Segment-aware RBAC still denies an unauthorized principal on an embedded-slash subject.
+        assertEquals(slashCompat.code.code, 403, slashCompat.body)
+        assertEquals(body(slashCompat).hcursor.get[String]("code"), Right("KUI-FORBIDDEN"))
+        assertEquals(stored, Nil)
+      }
     }
 
     val withoutRbac = server().use { (backend, registry, _) =>
@@ -627,7 +633,7 @@ final class SchemaRegistrationRoutesSuite extends KuiIOSuite {
       }
     }
 
-    withRbac *> withoutRbac
+    withRbac *> unauthorizedSlash *> withoutRbac
   }
 
   test("compatibility mutations enforce service-side RBAC through SchemaApi.Securing") {

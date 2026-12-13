@@ -110,4 +110,100 @@ final class GroupListUseCaseSuite extends FunSuite {
     val (normalised, _) = GroupQuery.normalise(GroupQuery.Default.copy(search = Some("   ")))
     assertEquals(normalised.search, None)
   }
+
+  test("id sort reverses cleanly in descending order") {
+    assertEquals(
+      ids(GroupQuery.Default.copy(sort = GroupSortField.Id, descending = true)),
+      List("shipping", "orders", "billing", "audit")
+    )
+  }
+
+  test("topics and state sorts break ties on ascending group id in both directions") {
+    val tied = Vector(
+      row("c", state = GroupState.Stable, topics = 2, members = 1),
+      row("a", state = GroupState.Stable, topics = 2, members = 1),
+      row("b", state = GroupState.Dead, topics = 1, members = 1)
+    )
+    val topicsAsc = GroupListUseCase
+      .applyQuery(tied, GroupQuery.Default.copy(sort = GroupSortField.Topics), NameIndex.of(Nil))
+      .items
+      .map(_.groupId.value)
+    val topicsDesc = GroupListUseCase
+      .applyQuery(
+        tied,
+        GroupQuery.Default.copy(sort = GroupSortField.Topics, descending = true),
+        NameIndex.of(Nil)
+      )
+      .items
+      .map(_.groupId.value)
+    val stateDesc = GroupListUseCase
+      .applyQuery(
+        tied,
+        GroupQuery.Default.copy(sort = GroupSortField.State, descending = true),
+        NameIndex.of(Nil)
+      )
+      .items
+      .map(_.groupId.value)
+
+    assertEquals(topicsAsc, List("b", "a", "c"))
+    assertEquals(topicsDesc, List("a", "c", "b"))
+    assertEquals(stateDesc, List("b", "a", "c"))
+  }
+
+  test("multiple groups with unknown lag sort last in ascending id order in both directions") {
+    val mixed = Vector(
+      row("z-none", lag = None, members = 0),
+      row("m-tie", lag = Some(10L), members = 1),
+      row("a-none", lag = None, members = 0),
+      row("b-tie", lag = Some(10L), members = 1),
+      row("c-high", lag = Some(50L), members = 1)
+    )
+    val asc = GroupListUseCase
+      .applyQuery(mixed, GroupQuery.Default.copy(sort = GroupSortField.Lag), NameIndex.of(Nil))
+      .items
+      .map(_.groupId.value)
+    val desc = GroupListUseCase
+      .applyQuery(
+        mixed,
+        GroupQuery.Default.copy(sort = GroupSortField.Lag, descending = true),
+        NameIndex.of(Nil)
+      )
+      .items
+      .map(_.groupId.value)
+
+    assertEquals(asc, List("b-tie", "m-tie", "c-high", "a-none", "z-none"))
+    assertEquals(desc, List("c-high", "b-tie", "m-tie", "a-none", "z-none"))
+  }
+
+  test("a huge page number does not overflow slicing arithmetic") {
+    val page = GroupListUseCase.applyQuery(
+      rows,
+      GroupQuery.Default.copy(page = 100_000_000, pageSize = GroupQuery.MaxPageSize),
+      index
+    )
+
+    assertEquals(page.items, Nil)
+    assertEquals(page.totalItems, Some(4L))
+  }
+
+  test("GroupSnapshot caches per-state counts matching its summaries") {
+    val snapshot = GroupSnapshot(
+      version = 1L,
+      summaries = rows :+ row("extra-stable", GroupState.Stable, Some(1L), members = 1),
+      groups = Map.empty,
+      paceSamples = Map.empty,
+      incompleteCoordinators = 0,
+      takenAt = ConsumerRig.At
+    )
+
+    assertEquals(
+      snapshot.stateCounts,
+      Map(
+        GroupState.Stable -> 2,
+        GroupState.Empty -> 1,
+        GroupState.PreparingRebalance -> 1,
+        GroupState.Dead -> 1
+      )
+    )
+  }
 }

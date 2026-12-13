@@ -70,7 +70,7 @@
           "schema"
         ],
         "summary" : "Set the registry-wide compatibility level",
-        "description" : "Part of the schema.compatibility.global.set flow. This call changes nothing. It applies to every subject that has no level of its own, so lowering it to NONE removes the compatibility check for all of them at once. Refused on a read-only cluster, and audited either way with the level that was in force before the change.",
+        "description" : "Mutation (schema.compatibility.global.set). This call changes state. It applies to every subject that has no level of its own, so lowering it to NONE removes the compatibility check for all of them at once. Refused on a read-only cluster, and audited either way with the level that was in force before the change.",
         "operationId" : "schema.compatibility.global.set",
         "parameters" : [
           {
@@ -320,7 +320,7 @@
           "schema"
         ],
         "summary" : "Set one subject's compatibility level",
-        "description" : "Part of the schema.compatibility.subject.set flow. This call changes nothing. The subject stops following the global level from this point on, which the answer reports as inheritedFromGlobal: false. Refused on a read-only cluster.",
+        "description" : "Mutation (schema.compatibility.subject.set). This call changes state. The subject stops following the global level from this point on, which the answer reports as inheritedFromGlobal: false. Refused on a read-only cluster.",
         "operationId" : "schema.compatibility.subject.set",
         "parameters" : [
           {
@@ -477,7 +477,7 @@
           "schema"
         ],
         "summary" : "Register a schema under this subject",
-        "description" : "Mutation (schema.subject.version.register). This call adds a version to the subject and cannot be undone from KUI. The registry decides whether the schema is accepted; a rejection comes back as 400 KUI-VALIDATION carrying the registry's own explanation in details[0], because that sentence names the field that broke the rule and is the only part of the answer anybody can act on. Registering a schema that is already registered under this subject is what the registry calls idempotent: it answers the existing id and version and adds no version. The answer's version is absent when the registry stored the schema and then would not say which version it became, which is a registration that succeeded and a number KUI does not know.",
+        "description" : "Mutation (schema.subject.version.register). This call changes state. Adds a version to the subject, which cannot be undone from KUI. The registry decides whether the schema is accepted; a rejection comes back as 400 KUI-VALIDATION carrying the registry's own explanation in details[0], because that sentence names the field that broke the rule and is the only part of the answer anybody can act on. Registering a schema that is already registered under this subject is what the registry calls idempotent: it answers the existing id and version and adds no version. The answer's version is absent when the registry stored the schema and then would not say which version it became, which is a registration that succeeded and a number KUI does not know.",
         "operationId" : "schema.subject.version.register",
         "parameters" : [
           {

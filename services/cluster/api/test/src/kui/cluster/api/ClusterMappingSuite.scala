@@ -10,16 +10,18 @@ import org.scalacheck.Prop.forAll
 import kui.cluster.application.{BrokerListRow, SnapshotFreshness}
 import kui.cluster.contract.dto.ClusterProfileDto
 import kui.cluster.domain.{
+  ClusterProfile,
   ControllerMode,
   ControllerUptime,
   LogDirError,
   ProfileOrigin,
+  ProfileVersion,
   QuorumInfo,
   ReplicaState
 }
 import kui.contracts.cluster.ClusterSummaryDto
 import kui.kernel.cluster.*
-import kui.kernel.{BrokerId, Secret}
+import kui.kernel.{BrokerId, ClusterId, Secret}
 
 /** That the mapping tells the truth about a cluster, and never tells anyone a credential.
   *
@@ -85,6 +87,164 @@ final class ClusterMappingSuite extends ScalaCheckSuite {
     // cluster service holds, field for field.
     val decoded = dto.asJson.as[ClusterProfileDto].fold(failure => fail(failure.message), identity)
     assertEquals(ClusterProfileDto.connectionOf(decoded), profile.connection)
+  }
+
+  test("redactedProfileReplacesEverySecretAndSensitivePropertyWhileKeepingWireShape") {
+    val withAllSecrets = ClusterProfile
+      .from(
+        id = ClusterId.unsafe("prod-eu"),
+        displayName = "Production EU",
+        bootstrap = BootstrapServers.unsafe("broker-1.example.com:9093"),
+        security = ClusterSecurity.Sasl(
+          SaslProtocol.SaslSsl,
+          SaslMechanism.ScramSha512("kui-service", Secret(ClusterFixtures.Canary)),
+          Some(
+            TlsConfig(
+              truststore = Some(
+                TrustStoreRef(
+                  StoreSource.Inline(Secret(ClusterFixtures.Canary)),
+                  Some(Secret(ClusterFixtures.Canary)),
+                  StoreType.Jks
+                )
+              ),
+              keystore = Some(
+                KeyStoreRef(
+                  StoreSource.Inline(Secret(ClusterFixtures.Canary)),
+                  Some(Secret(ClusterFixtures.Canary)),
+                  Some(Secret(ClusterFixtures.Canary)),
+                  StoreType.Pkcs12
+                )
+              ),
+              verifyHostname = true,
+              enabledProtocols = Some(List("TLSv1.3")),
+              cipherSuites = None
+            )
+          )
+        ),
+        properties = ClientProperties.fromMap(
+          Map(
+            "ssl.endpoint.identification.algorithm" -> PropertyValue.Plain("https"),
+            "ssl.truststore.password" -> PropertyValue.Sensitive(Secret(ClusterFixtures.Canary)),
+            "custom.token" -> PropertyValue.Plain(ClusterFixtures.Canary)
+          )
+        ),
+        admin = AdminTuning.default,
+        readOnly = false,
+        colour = None,
+        version = ProfileVersion.unsafe(7L),
+        origin = ProfileOrigin.Stored
+      )
+      .fold(error => fail(error.message), identity)
+
+    val dto = ClusterMapping.redactedProfile(withAllSecrets, ClusterFixtures.At)
+    val rendered = dto.asJson.noSpaces
+
+    assert(!rendered.contains(ClusterFixtures.Canary), rendered)
+    assertEquals(dto.id, withAllSecrets.id)
+    assertEquals(dto.name, withAllSecrets.label)
+    assertEquals(dto.version, 7L)
+    assertEquals(dto.bootstrapServers, withAllSecrets.bootstrap)
+    assertEquals(dto.properties.unsafeValues("ssl.endpoint.identification.algorithm"), "https")
+    assertEquals(dto.properties.unsafeValues("ssl.truststore.password"), PropertyValue.RedactedMarker)
+    assertEquals(dto.properties.unsafeValues("custom.token"), PropertyValue.RedactedMarker)
+    dto.security match {
+      case ClusterSecurity.Sasl(
+            SaslProtocol.SaslSsl,
+            SaslMechanism.ScramSha512("kui-service", pw),
+            Some(tls)
+          ) =>
+        assertEquals(pw.value, PropertyValue.RedactedMarker)
+        assertEquals(
+          tls.truststore.map(_.source),
+          Some(StoreSource.Inline(Secret(PropertyValue.RedactedMarker)))
+        )
+        assertEquals(tls.truststore.flatMap(_.password.map(_.value)), Some(PropertyValue.RedactedMarker))
+        assertEquals(
+          tls.keystore.map(_.source),
+          Some(StoreSource.Inline(Secret(PropertyValue.RedactedMarker)))
+        )
+        assertEquals(tls.keystore.flatMap(_.password.map(_.value)), Some(PropertyValue.RedactedMarker))
+        assertEquals(tls.keystore.flatMap(_.keyPassword.map(_.value)), Some(PropertyValue.RedactedMarker))
+      case other => fail(s"unexpected redacted security: $other")
+    }
+  }
+
+  test("redactedProfileRedactsEveryCredentialBearingSaslMechanismAndPreservesNonSecretOnes") {
+    val oauth = ClusterProfile
+      .from(
+        id = ClusterId.unsafe("oauth"),
+        displayName = "OAuth",
+        bootstrap = BootstrapServers.unsafe("broker-1.example.com:9093"),
+        security = ClusterSecurity.Sasl(
+          SaslProtocol.SaslSsl,
+          SaslMechanism
+            .OAuthBearer("https://issuer/token", "kui-client", Secret(ClusterFixtures.Canary), None),
+          None
+        ),
+        properties = ClientProperties.empty,
+        admin = AdminTuning.default,
+        readOnly = false,
+        colour = None,
+        version = ProfileVersion.unsafe(1L),
+        origin = ProfileOrigin.Stored
+      )
+      .fold(error => fail(error.message), identity)
+
+    val redactedOauth = ClusterMapping.redactedProfile(oauth, ClusterFixtures.At)
+    assert(!redactedOauth.asJson.noSpaces.contains(ClusterFixtures.Canary))
+    assertEquals(
+      redactedOauth.security,
+      ClusterSecurity.Sasl(
+        SaslProtocol.SaslSsl,
+        SaslMechanism.OAuthBearer(
+          "https://issuer/token",
+          "kui-client",
+          Secret(PropertyValue.RedactedMarker),
+          None
+        ),
+        None
+      )
+    )
+
+    val sslPath = ClusterProfile
+      .from(
+        id = ClusterId.unsafe("ssl-path"),
+        displayName = "SSL Path",
+        bootstrap = BootstrapServers.unsafe("broker-1.example.com:9093"),
+        security = ClusterSecurity.Ssl(
+          TlsConfig(
+            truststore = Some(
+              TrustStoreRef(
+                StoreSource.FromPath("/etc/kui/truststore.p12"),
+                Some(Secret(ClusterFixtures.Canary)),
+                StoreType.Pkcs12
+              )
+            ),
+            keystore = None,
+            verifyHostname = true,
+            enabledProtocols = None,
+            cipherSuites = None
+          )
+        ),
+        properties = ClientProperties.empty,
+        admin = AdminTuning.default,
+        readOnly = false,
+        colour = None,
+        version = ProfileVersion.unsafe(1L),
+        origin = ProfileOrigin.Stored
+      )
+      .fold(error => fail(error.message), identity)
+
+    val redactedSsl = ClusterMapping.redactedProfile(sslPath, ClusterFixtures.At)
+    assert(!redactedSsl.asJson.noSpaces.contains(ClusterFixtures.Canary))
+    assertEquals(
+      redactedSsl.security.tlsConfig.flatMap(_.truststore.map(_.source)),
+      Some(StoreSource.FromPath("/etc/kui/truststore.p12"))
+    )
+    assertEquals(
+      redactedSsl.security.tlsConfig.flatMap(_.truststore.flatMap(_.password.map(_.value))),
+      Some(PropertyValue.RedactedMarker)
+    )
   }
 
   test("aStaticallyConfiguredClusterCarriesNoStoreVersionRatherThanAZeroOne") {

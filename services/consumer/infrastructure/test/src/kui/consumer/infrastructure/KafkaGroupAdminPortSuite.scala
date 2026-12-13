@@ -517,4 +517,63 @@ final class KafkaGroupAdminPortSuite extends KuiIOSuite {
       )
     }
   }
+
+  test("subscriptions and partitions are sorted per topic across assigned and committed-only partitions") {
+    val topicB = TopicName.unsafe("topic-b")
+    val topicA = TopicName.unsafe("topic-a")
+    val tpB2 = TopicPartition(topicB, PartitionId.unsafe(2))
+    val tpB0 = TopicPartition(topicB, PartitionId.unsafe(0))
+    val tpA1 = TopicPartition(topicA, PartitionId.unsafe(1))
+    val tpA0 = TopicPartition(topicA, PartitionId.unsafe(0))
+
+    val multiDesc = GroupDescription(
+      groupId = orders,
+      isSimple = false,
+      state = GroupState.Stable,
+      protocol = GroupProtocol.Classic,
+      partitionAssignor = "range",
+      members = List(
+        GroupMember.of("m-1", None, "c-1", "10.0.0.1", MemberAssignment(Set(tpB2, tpA1)), None)
+      ),
+      coordinator = Some(GroupCoordinator(kui.kernel.BrokerId.unsafe(1), "broker-1", 9092)),
+      authorizedOperations = None
+    )
+
+    for {
+      rigged <- rig(
+        described = Right(BatchResult.complete(Map(orders -> multiDesc))),
+        committed = Right(
+          BatchResult.complete(
+            Map(
+              orders -> List(
+                CommittedOffset(tpB0, Offset.unsafe(10L), None, None),
+                CommittedOffset(tpA0, Offset.unsafe(5L), None, None),
+                CommittedOffset(tpA1, Offset.unsafe(20L), None, None)
+              )
+            )
+          )
+        ),
+        ends = Right(
+          BatchResult.complete(
+            Map(
+              tpA0 -> Offset.unsafe(15L),
+              tpA1 -> Offset.unsafe(25L),
+              tpB0 -> Offset.unsafe(30L),
+              tpB2 -> Offset.unsafe(40L)
+            )
+          )
+        )
+      )
+      (port, _) = rigged
+      described <- port.describe(List(orders))
+    } yield {
+      val group = described.getOrElse(fail(s"describe failed: $described"))(orders)
+      assertEquals(group.subscriptions.map(_.topic), List(topicA, topicB))
+      assertEquals(
+        group.subscriptions.map(_.partitions.map(_.partition.value)),
+        List(List(0, 1), List(0, 2))
+      )
+      assertEquals(group.lagTotal.value, Some(35L))
+    }
+  }
 }

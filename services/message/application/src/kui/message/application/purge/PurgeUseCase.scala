@@ -150,7 +150,7 @@ object PurgeUseCase {
               // by more people than the topic it describes (ADR-023).
               detail = Map(
                 "partitions" -> planned.size.toString,
-                "records" -> planned.map(_.records).sum.toString,
+                "records" -> plan.records.toString,
                 "deletedBefore" -> planned
                   .sortBy(_.partition.value)
                   .map(one => s"${one.partition.value}:${one.deleteBefore.value}")

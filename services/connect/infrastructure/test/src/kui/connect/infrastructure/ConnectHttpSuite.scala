@@ -1,16 +1,26 @@
 package kui.connect.infrastructure
 
-import cats.effect.{IO, Ref}
+import java.net.InetSocketAddress
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicInteger
+
+import cats.data.NonEmptyList
+import cats.effect.{IO, Ref, Resource}
+import com.sun.net.httpserver.HttpServer
+import sttp.capabilities.StreamMaxLengthExceededException
 import sttp.client4.Backend
 import sttp.client4.impl.cats.implicits.*
 import sttp.client4.testing.{BackendStub, ResponseStub, StubBody}
 import sttp.model.{Method, StatusCode}
 
-import kui.config.SafeUrl
+import kui.config.{HttpTlsConfig, SafeUrl, UrlPolicy}
 import kui.connect.domain.*
+import kui.http.upstream.{CircuitState, HttpTls, UpstreamClient, UpstreamConfig}
 import kui.kernel.error.{ErrorCode, InfrastructureError}
-import kui.kernel.{ConnectName, ConnectorName}
+import kui.kernel.{ConnectName, ConnectorName, ServiceId}
+import kui.observability.Telemetry
 import kui.testkit.KuiIOSuite
+import kui.testkit.fakes.FakeStructuredLogger
 
 /** What the client does with each answer a Kafka Connect cluster can give.
   *
@@ -549,5 +559,140 @@ final class ConnectHttpSuite extends KuiIOSuite {
 
   test("the upstream is named per Connect cluster, so a dashboard says which one is failing") {
     assertEquals(ConnectHttp.upstreamName(payments), "kafka-connect.payments")
+  }
+
+  test("requests carry DefaultMaxResponseBytes by default and honor a custom ceiling") {
+    for {
+      seen <- Ref.of[IO, List[Option[Long]]](Nil)
+      backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF { request =>
+          seen
+            .update(_ :+ request.options.maxResponseBodyLength)
+            .as(ResponseStub.adjust("{}", StatusCode.Ok): sttp.client4.Response[StubBody])
+        }
+      defaultClient = new ConnectHttp[IO](backend, base, payments, ConnectCredentials.anonymous[IO])
+      customClient = new ConnectHttp[IO](backend, base, payments, ConnectCredentials.anonymous[IO], 4096L)
+      clampedClient = new ConnectHttp[IO](backend, base, payments, ConnectCredentials.anonymous[IO], 0L)
+      _ <- defaultClient.connectors
+      _ <- customClient.connectors
+      _ <- clampedClient.connectors
+      observed <- seen.get
+    } yield assertEquals(
+      observed,
+      List(Some(ConnectHttp.DefaultMaxResponseBytes), Some(4096L), Some(1L))
+    )
+  }
+
+  test("oversized Connect responses (ASCII and multi-byte UTF-8) are rejected without leaking bodies") {
+    val limit = 64L
+    val oversizedAscii = s"""{"secret-canary":"${"a" * 80}"}"""
+    // 25 3-byte UTF-8 characters = 75 bytes (> 64), even though String.length is only 39 chars.
+    val oversizedUtf8 = s"""{"euro":"${"\u20ac" * 25}"}"""
+
+    def clientFor(body: String, status: StatusCode): ConnectHttp[IO] = {
+      val backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ => IO.pure(ResponseStub.adjust(body, status): sttp.client4.Response[StubBody]))
+      new ConnectHttp[IO](backend, base, payments, ConnectCredentials.anonymous[IO], limit)
+    }
+
+    for {
+      ascii <- clientFor(oversizedAscii, StatusCode.Ok).connectors
+      utf8 <- clientFor(oversizedUtf8, StatusCode.Ok).connectors
+      oversizedError <- clientFor(oversizedAscii, StatusCode.InternalServerError).connectors
+    } yield List(ascii, utf8, oversizedError).foreach {
+      case Left(InfrastructureError.Remote(code, message, Nil)) =>
+        assertEquals(code, ErrorCode.UpstreamUnavailable)
+        assert(message.contains("payments"), message)
+        assert(message.contains("64-byte limit"), message)
+        assert(!message.contains("secret-canary"), message)
+      case other => fail(s"expected size-limit Remote failure, got $other")
+    }
+  }
+
+  test("StreamMaxLengthExceededException from the backend becomes a size-limit Remote failure") {
+    val backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ =>
+        IO.raiseError[sttp.client4.Response[StubBody]](
+          new RuntimeException("stream failed", new StreamMaxLengthExceededException(64L))
+        )
+      )
+
+    new ConnectHttp[IO](backend, base, payments, ConnectCredentials.anonymous[IO], 64L).connectors.map {
+      case Left(InfrastructureError.Remote(code, message, Nil)) =>
+        assertEquals(code, ErrorCode.UpstreamUnavailable)
+        assert(message.contains("payments"), message)
+        assert(message.contains("64-byte limit"), message)
+      case other => fail(s"expected size-limit Remote failure, got $other")
+    }
+  }
+
+  test("real HttpTls + UpstreamClient loopback accepts bounded bodies and rejects oversized streams") {
+    val oversizedBody = "{" + ("\"k\":\"v\"," * 500) + "\"end\":1}"
+    val requests = new AtomicInteger(0)
+
+    val server: Resource[IO, HttpServer] = Resource.make(IO.blocking {
+      val running = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+      val _ = running.createContext(
+        "/connectors",
+        exchange => {
+          val n = requests.incrementAndGet()
+          val payload =
+            if n == 1 then "{}"
+            else oversizedBody
+          val bytes = payload.getBytes(StandardCharsets.UTF_8)
+          exchange.getResponseHeaders.add("Content-Type", "application/json")
+          exchange.sendResponseHeaders(200, bytes.length.toLong)
+          val out = exchange.getResponseBody
+          out.write(bytes)
+          out.close()
+          exchange.close()
+        }
+      )
+      running.start()
+      running
+    })(running => IO.blocking(running.stop(0)))
+
+    server.use { running =>
+      val url = SafeUrl.unsafe(s"http://127.0.0.1:${running.getAddress.getPort}")
+      val config = UpstreamConfig(
+        name = ConnectHttp.upstreamName(payments),
+        urls = NonEmptyList.one(url),
+        maxRetries = 2,
+        urlPolicy = UrlPolicy.Dev
+      )
+      for {
+        logger <- FakeStructuredLogger[IO]
+        outcome <- HttpTls.resource[IO](HttpTlsConfig.Default, UrlPolicy.Dev).use { transport =>
+          UpstreamClient
+            .resource[IO](config, transport, Telemetry.noop[IO], ServiceId.unsafe("connect"), logger)
+            .use { upstream =>
+              val client = new ConnectHttp[IO](
+                upstream.backend,
+                url,
+                payments,
+                ConnectCredentials.anonymous[IO],
+                maxResponseBytes = 128L
+              )
+              for {
+                small <- client.connectors
+                large <- client.connectors
+                breakerState <- upstream.currentState
+              } yield (small, large, breakerState)
+            }
+        }
+      } yield {
+        val (small, large, breakerState) = outcome
+        assertEquals(small, Right(ConnectorFacts(Nil, Nil)))
+        large match {
+          case Left(InfrastructureError.Remote(code, message, Nil)) =>
+            assertEquals(code, ErrorCode.UpstreamUnavailable)
+            assert(message.contains("128-byte limit"), message)
+          case other => fail(s"expected size-limit Remote failure from HttpTls loopback, got $other")
+        }
+        // Oversized responses must neither be retried (2 total calls: 1 small + 1 large) nor open the circuit.
+        assertEquals(requests.get(), 2)
+        assertEquals(breakerState, CircuitState.Closed)
+      }
+    }
   }
 }

@@ -44,7 +44,7 @@
           {
             "name" : "markRead",
             "in" : "query",
-            "description" : "When true, this principal's read marker moves to now after unreadCount has been computed, so the caller still learns how many it had not seen. Default false, so a card polling the feed does not clear somebody's bell",
+            "description" : "When true, this principal's read marker moves to now before unreadCount is computed, so the returned feed reflects the updated state (unreadCount = 0, lastReadAt = now). Default false, so a card polling the feed does not clear somebody's bell.",
             "required" : false,
             "schema" : {
               "default" : false,
@@ -82,7 +82,7 @@
           "alerts"
         ],
         "summary" : "Mark one alert event acknowledged",
-        "description" : "Part of the alerts.event.acknowledge flow. This call changes nothing. The event stays in the feed with the name of whoever acknowledged it, which is what an incident review reads. An event that is already closed, and an id that names no event, both answer 409 KUI-INVALID-STATE: from the caller's side they are one fact, and neither message says whether the id ever existed.",
+        "description" : "Mutation (alerts.event.acknowledge). This call changes state. The event stays in the feed with the name of whoever acknowledged it, which is what an incident review reads. An event that is already closed, and an id that names no event, both answer 409 KUI-INVALID-STATE: from the caller's side they are one fact, and neither message says whether the id ever existed.",
         "operationId" : "alerts.acknowledge",
         "parameters" : [
           {
@@ -184,7 +184,7 @@
           "cluster"
         ],
         "summary" : "Register or replace one cluster",
-        "description" : "Part of the cluster.write flow. This call changes nothing. Answers only after the write has been read back from the store, so a 200 means every replica that has caught up can already see it. A version that does not match answers 409 KUI-CONFIG-VERSION-CONFLICT; a deployment with no metadata store answers 501. The response is the redacted profile and never an echo of the request.",
+        "description" : "Mutation (cluster.write). This call changes state. Answers only after the write has been read back from the store, so a 200 means every replica that has caught up can already see it. A version that does not match answers 409 KUI-CONFIG-VERSION-CONFLICT; a deployment with no metadata store answers 501. The response is the redacted profile and never an echo of the request.",
         "operationId" : "cluster.put",
         "parameters" : [
           {
@@ -2545,7 +2545,7 @@
           "message"
         ],
         "summary" : "Publish a record to a topic",
-        "description" : "Part of the produce flow. This call changes nothing. The key and the value are text, turned into bytes by the named serde — the same serde the browser would read them back with. An absent value is a tombstone and not an empty one. The answer names the partition, offset and timestamp the broker assigned to every record written; a shorter list than the requested count means the batch failed part-way and what landed stayed landed. Refused with KUI-READ-ONLY on a read-only cluster, before a producer is opened.",
+        "description" : "Mutation (produce). This call changes state. The key and the value are text, turned into bytes by the named serde — the same serde the browser would read them back with. An absent value is a tombstone and not an empty one. The answer names the partition, offset and timestamp the broker assigned to every record written; a shorter list than the requested count means the batch failed part-way and what landed stayed landed. Refused with KUI-READ-ONLY on a read-only cluster, before a producer is opened.",
         "operationId" : "message.produce",
         "parameters" : [
           {
@@ -2616,7 +2616,7 @@
           "message"
         ],
         "summary" : "Copy a range of records into another topic",
-        "description" : "Part of the resend flow. This call changes nothing. The records are re-written byte for byte, headers included, and are never deserialized — so a topic KUI cannot decode can still be replayed, which is the case a resend is most often needed for. It is not atomic: cancelled or failed halfway it leaves what it already wrote, and the answer reports how many records were read and how many were written, which differ whenever retention removed part of the source under the copy.",
+        "description" : "Mutation (resend). This call changes state. The records are re-written byte for byte, headers included, and are never deserialized — so a topic KUI cannot decode can still be replayed, which is the case a resend is most often needed for. It is not atomic: cancelled or failed halfway it leaves what it already wrote, and the answer reports how many records were read and how many were written, which differ whenever retention removed part of the source under the copy.",
         "operationId" : "message.resend",
         "parameters" : [
           {
@@ -3267,7 +3267,7 @@
           "schema"
         ],
         "summary" : "Set the registry-wide compatibility level",
-        "description" : "Part of the schema.compatibility.global.set flow. This call changes nothing. It applies to every subject that has no level of its own, so lowering it to NONE removes the compatibility check for all of them at once. Refused on a read-only cluster, and audited either way with the level that was in force before the change.",
+        "description" : "Mutation (schema.compatibility.global.set). This call changes state. It applies to every subject that has no level of its own, so lowering it to NONE removes the compatibility check for all of them at once. Refused on a read-only cluster, and audited either way with the level that was in force before the change.",
         "operationId" : "schema.compatibility.global.set",
         "parameters" : [
           {
@@ -3463,7 +3463,7 @@
           "schema"
         ],
         "summary" : "Set one subject's compatibility level",
-        "description" : "Part of the schema.compatibility.subject.set flow. This call changes nothing. The subject stops following the global level from this point on, which the answer reports as inheritedFromGlobal: false. Refused on a read-only cluster.",
+        "description" : "Mutation (schema.compatibility.subject.set). This call changes state. The subject stops following the global level from this point on, which the answer reports as inheritedFromGlobal: false. Refused on a read-only cluster.",
         "operationId" : "schema.compatibility.subject.set",
         "parameters" : [
           {
@@ -3584,7 +3584,7 @@
           "schema"
         ],
         "summary" : "Register a schema under this subject",
-        "description" : "Mutation (schema.subject.version.register). This call adds a version to the subject and cannot be undone from KUI. The registry decides whether the schema is accepted; a rejection comes back as 400 KUI-VALIDATION carrying the registry's own explanation in details[0], because that sentence names the field that broke the rule and is the only part of the answer anybody can act on. Registering a schema that is already registered under this subject is what the registry calls idempotent: it answers the existing id and version and adds no version. The answer's version is absent when the registry stored the schema and then would not say which version it became, which is a registration that succeeded and a number KUI does not know.",
+        "description" : "Mutation (schema.subject.version.register). This call changes state. Adds a version to the subject, which cannot be undone from KUI. The registry decides whether the schema is accepted; a rejection comes back as 400 KUI-VALIDATION carrying the registry's own explanation in details[0], because that sentence names the field that broke the rule and is the only part of the answer anybody can act on. Registering a schema that is already registered under this subject is what the registry calls idempotent: it answers the existing id and version and adds no version. The answer's version is absent when the registry stored the schema and then would not say which version it became, which is a registration that succeeded and a number KUI does not know.",
         "operationId" : "schema.subject.version.register",
         "parameters" : [
           {
@@ -3888,7 +3888,7 @@
           "topic"
         ],
         "summary" : "Create a topic",
-        "description" : "Part of the topic.create flow. This call changes nothing. An absent partitions or replicationFactor is passed to the broker as absent, so its own num.partitions and default.replication.factor apply. A name the cluster already has is refused with KUI-INVALID-STATE and 409, which is a different answer from a malformed request.",
+        "description" : "Mutation (topic.create). This call changes state. An absent partitions or replicationFactor is passed to the broker as absent, so its own num.partitions and default.replication.factor apply. A name the cluster already has is refused with KUI-INVALID-STATE and 409, which is a different answer from a malformed request.",
         "operationId" : "topic.create",
         "parameters" : [
           {
@@ -4206,7 +4206,7 @@
           "topic"
         ],
         "summary" : "Set and reset entries of a topic's configuration",
-        "description" : "Part of the topic.config.alter flow. This call changes nothing. Incremental: keys named in neither 'set' nor 'remove' are untouched. A key in 'remove' goes back to the broker's default for it, which is not the same as setting it to that default's current value. The response is the configuration read back afterwards, so a value the broker normalised is the value the caller sees.",
+        "description" : "Mutation (topic.config.alter). This call changes state. Incremental: keys named in neither 'set' nor 'remove' are untouched. A key in 'remove' goes back to the broker's default for it, which is not the same as setting it to that default's current value. The response is the configuration read back afterwards, so a value the broker normalised is the value the caller sees.",
         "operationId" : "topic.config.update",
         "parameters" : [
           {
@@ -4846,7 +4846,16 @@
       "AwsMskIam" : {
         "title" : "AwsMskIam",
         "type" : "object",
+        "required" : [
+          "kind"
+        ],
         "properties" : {
+          "kind" : {
+            "type" : "string",
+            "enum" : [
+              "aws-msk-iam"
+            ]
+          },
           "profile" : {
             "type" : "string"
           },
@@ -4862,9 +4871,16 @@
         "title" : "AzureEntra",
         "type" : "object",
         "required" : [
+          "kind",
           "namespace"
         ],
         "properties" : {
+          "kind" : {
+            "type" : "string",
+            "enum" : [
+              "azure-entra"
+            ]
+          },
           "namespace" : {
             "type" : "string"
           },
@@ -5167,7 +5183,15 @@
           {
             "$ref" : "#/components/schemas/Ssl"
           }
-        ]
+        ],
+        "discriminator" : {
+          "propertyName" : "kind",
+          "mapping" : {
+            "plaintext" : "#/components/schemas/Plaintext",
+            "sasl" : "#/components/schemas/Sasl",
+            "ssl" : "#/components/schemas/Ssl"
+          }
+        }
       },
       "ClusterSecurityDto" : {
         "title" : "ClusterSecurityDto",
@@ -5713,9 +5737,16 @@
         "title" : "FromPath",
         "type" : "object",
         "required" : [
+          "kind",
           "path"
         ],
         "properties" : {
+          "kind" : {
+            "type" : "string",
+            "enum" : [
+              "path"
+            ]
+          },
           "path" : {
             "type" : "string"
           }
@@ -5723,7 +5754,18 @@
       },
       "GcpManagedKafka" : {
         "title" : "GcpManagedKafka",
-        "type" : "object"
+        "type" : "object",
+        "required" : [
+          "kind"
+        ],
+        "properties" : {
+          "kind" : {
+            "type" : "string",
+            "enum" : [
+              "gcp-managed-kafka"
+            ]
+          }
+        }
       },
       "GroupDetailDto" : {
         "title" : "GroupDetailDto",
@@ -5912,12 +5954,19 @@
         "title" : "Gssapi",
         "type" : "object",
         "required" : [
+          "kind",
           "serviceName",
           "principal",
           "useTicketCache",
           "storeKey"
         ],
         "properties" : {
+          "kind" : {
+            "type" : "string",
+            "enum" : [
+              "gssapi"
+            ]
+          },
           "serviceName" : {
             "type" : "string"
           },
@@ -6002,9 +6051,16 @@
         "title" : "Inline",
         "type" : "object",
         "required" : [
+          "kind",
           "base64"
         ],
         "properties" : {
+          "kind" : {
+            "type" : "string",
+            "enum" : [
+              "inline"
+            ]
+          },
           "base64" : {
             "description" : "A credential. Internal channel only; never on /api/v1",
             "type" : "string"
@@ -6322,11 +6378,18 @@
         "title" : "OAuthBearer",
         "type" : "object",
         "required" : [
+          "kind",
           "tokenEndpoint",
           "clientId",
           "clientSecret"
         ],
         "properties" : {
+          "kind" : {
+            "type" : "string",
+            "enum" : [
+              "oauthbearer"
+            ]
+          },
           "tokenEndpoint" : {
             "type" : "string"
           },
@@ -6590,10 +6653,17 @@
         "title" : "Plain",
         "type" : "object",
         "required" : [
+          "kind",
           "username",
           "password"
         ],
         "properties" : {
+          "kind" : {
+            "type" : "string",
+            "enum" : [
+              "plain"
+            ]
+          },
           "username" : {
             "type" : "string"
           },
@@ -6603,21 +6673,20 @@
           }
         }
       },
-      "Plain1" : {
-        "title" : "Plain",
-        "type" : "object",
-        "required" : [
-          "value"
-        ],
-        "properties" : {
-          "value" : {
-            "type" : "string"
-          }
-        }
-      },
       "Plaintext" : {
         "title" : "Plaintext",
-        "type" : "object"
+        "type" : "object",
+        "required" : [
+          "kind"
+        ],
+        "properties" : {
+          "kind" : {
+            "type" : "string",
+            "enum" : [
+              "plaintext"
+            ]
+          }
+        }
       },
       "PlanWarningDto" : {
         "title" : "PlanWarningDto",
@@ -6763,14 +6832,20 @@
       },
       "PropertyValue" : {
         "title" : "PropertyValue",
-        "oneOf" : [
-          {
-            "$ref" : "#/components/schemas/Plain1"
+        "description" : "One Kafka client property override, carrying whether its value is sensitive",
+        "type" : "object",
+        "required" : [
+          "sensitive",
+          "value"
+        ],
+        "properties" : {
+          "sensitive" : {
+            "type" : "boolean"
           },
-          {
-            "$ref" : "#/components/schemas/Sensitive"
+          "value" : {
+            "type" : "string"
           }
-        ]
+        }
       },
       "PurgeConfirmRequest" : {
         "title" : "PurgeConfirmRequest",
@@ -7374,10 +7449,17 @@
         "title" : "Sasl",
         "type" : "object",
         "required" : [
+          "kind",
           "protocol",
           "mechanism"
         ],
         "properties" : {
+          "kind" : {
+            "type" : "string",
+            "enum" : [
+              "sasl"
+            ]
+          },
           "protocol" : {
             "description" : "SASL_PLAINTEXT or SASL_SSL",
             "type" : "string"
@@ -7417,7 +7499,20 @@
           {
             "$ref" : "#/components/schemas/ScramSha512"
           }
-        ]
+        ],
+        "discriminator" : {
+          "propertyName" : "kind",
+          "mapping" : {
+            "aws-msk-iam" : "#/components/schemas/AwsMskIam",
+            "azure-entra" : "#/components/schemas/AzureEntra",
+            "gcp-managed-kafka" : "#/components/schemas/GcpManagedKafka",
+            "gssapi" : "#/components/schemas/Gssapi",
+            "oauthbearer" : "#/components/schemas/OAuthBearer",
+            "plain" : "#/components/schemas/Plain",
+            "scram-sha-256" : "#/components/schemas/ScramSha256",
+            "scram-sha-512" : "#/components/schemas/ScramSha512"
+          }
+        }
       },
       "SchemaDto" : {
         "title" : "SchemaDto",
@@ -7484,10 +7579,17 @@
         "title" : "ScramSha256",
         "type" : "object",
         "required" : [
+          "kind",
           "username",
           "password"
         ],
         "properties" : {
+          "kind" : {
+            "type" : "string",
+            "enum" : [
+              "scram-sha-256"
+            ]
+          },
           "username" : {
             "type" : "string"
           },
@@ -7501,10 +7603,17 @@
         "title" : "ScramSha512",
         "type" : "object",
         "required" : [
+          "kind",
           "username",
           "password"
         ],
         "properties" : {
+          "kind" : {
+            "type" : "string",
+            "enum" : [
+              "scram-sha-512"
+            ]
+          },
           "username" : {
             "type" : "string"
           },
@@ -7559,19 +7668,6 @@
           }
         }
       },
-      "Sensitive" : {
-        "title" : "Sensitive",
-        "type" : "object",
-        "required" : [
-          "value"
-        ],
-        "properties" : {
-          "value" : {
-            "description" : "A credential. Internal channel only; never on /api/v1",
-            "type" : "string"
-          }
-        }
-      },
       "SetCompatibilityRequest" : {
         "title" : "SetCompatibilityRequest",
         "description" : "The level to set: BACKWARD, BACKWARD_TRANSITIVE, FORWARD, FORWARD_TRANSITIVE, FULL, FULL_TRANSITIVE or NONE",
@@ -7601,9 +7697,16 @@
         "title" : "Ssl",
         "type" : "object",
         "required" : [
+          "kind",
           "tls"
         ],
         "properties" : {
+          "kind" : {
+            "type" : "string",
+            "enum" : [
+              "ssl"
+            ]
+          },
           "tls" : {
             "$ref" : "#/components/schemas/TlsConfig"
           }
@@ -7761,7 +7864,14 @@
           {
             "$ref" : "#/components/schemas/Inline"
           }
-        ]
+        ],
+        "discriminator" : {
+          "propertyName" : "kind",
+          "mapping" : {
+            "inline" : "#/components/schemas/Inline",
+            "path" : "#/components/schemas/FromPath"
+          }
+        }
       },
       "SubjectHitDto" : {
         "title" : "SubjectHitDto",

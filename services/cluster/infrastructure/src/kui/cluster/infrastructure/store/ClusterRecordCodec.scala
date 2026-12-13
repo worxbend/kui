@@ -4,11 +4,12 @@ import scala.concurrent.duration.*
 
 import cats.syntax.all.*
 import io.circe.syntax.*
-import io.circe.{Decoder, DecodingFailure, Encoder, Json}
+import io.circe.{ACursor, Decoder, DecodingFailure, Encoder, HCursor, Json}
 
 import kui.cluster.domain.{ClusterProfile, ProfileOrigin, ProfileVersion}
 import kui.config.store.SecretJson
 import kui.kernel.cluster.*
+import kui.kernel.error.DomainError
 import kui.kernel.{ClusterId, Secret}
 
 /** The JSON a `cluster/<id>` record holds, written by hand.
@@ -273,17 +274,49 @@ object ClusterRecordCodec {
   }
 
   private given Decoder[ClientProperties] = Decoder.instance { cursor =>
-    cursor.as[Map[String, Json]].flatMap { raw =>
-      raw.toList
-        .traverse { (key, json) =>
-          val plain = json.hcursor.get[String]("value").map(PropertyValue.Plain.apply)
-          val secret = json.hcursor.get[Secret[String]]("secret").map(PropertyValue.Sensitive.apply)
-
-          plain.orElse(secret).map(key -> _)
-        }
-        .map(entries => ClientProperties.fromMap(entries.toMap))
+    cursor.keys match {
+      case None =>
+        Left(DecodingFailure("properties must be a JSON object", cursor.history))
+      case Some(keys) =>
+        keys.toList.sorted
+          .traverse { key =>
+            val entry = cursor.downField(key)
+            decodePropertyEntry(key, entry).map(key -> _)
+          }
+          .map(entries => ClientProperties.fromMap(entries.toMap))
     }
   }
+
+  private def decodePropertyEntry(key: String, entry: ACursor): Decoder.Result[PropertyValue] =
+    entry.keys match {
+      case None =>
+        Left(DecodingFailure("property entry must be a JSON object", entry.history))
+      case Some(fieldNames) =>
+        val fields = fieldNames.toSet
+        val hasValue = fields.contains("value")
+        val hasSecret = fields.contains("secret")
+
+        if hasValue && hasSecret then
+          Left(
+            DecodingFailure(
+              "property entry must specify either 'value' or 'secret', not both",
+              entry.history
+            )
+          )
+        else if hasValue then
+          entry.get[String]("value").map { raw =>
+            if ClientProperties.isSensitiveKey(key) then PropertyValue.Sensitive(Secret(raw))
+            else PropertyValue.Plain(raw)
+          }
+        else if hasSecret then entry.get[Secret[String]]("secret").map(PropertyValue.Sensitive.apply)
+        else
+          Left(
+            DecodingFailure(
+              "property entry must specify either 'value' or 'secret'",
+              entry.history
+            )
+          )
+    }
 
   /** Durations are milliseconds, as a number. Not a string like `"30s"`: parsing a duration is a second
     * grammar to get wrong, and this record is written by KUI and read by KUI.
@@ -301,25 +334,41 @@ object ClusterRecordCodec {
     )
   }
 
+  private val MaxFiniteDurationMillis: Long = Long.MaxValue / 1_000_000L
+
+  private def decodeMillis(cursor: HCursor, field: String): Decoder.Result[FiniteDuration] = {
+    val fieldCursor = cursor.downField(field)
+    fieldCursor.as[Long].flatMap { value =>
+      if value >= 1L && value <= MaxFiniteDurationMillis then Right(value.millis)
+      else
+        Left(
+          DecodingFailure(
+            s"$field must be between 1 and $MaxFiniteDurationMillis milliseconds, got $value",
+            fieldCursor.history
+          )
+        )
+    }
+  }
+
   private given Decoder[AdminTuning] = Decoder.instance { cursor =>
     for {
-      requestTimeout <- cursor.get[Long]("requestTimeoutMs")
-      apiTimeout <- cursor.get[Long]("apiTimeoutMs")
+      requestTimeout <- decodeMillis(cursor, "requestTimeoutMs")
+      apiTimeout <- decodeMillis(cursor, "apiTimeoutMs")
       topicChunk <- cursor.get[Int]("topicChunkSize")
       partitionChunk <- cursor.get[Int]("partitionChunkSize")
       groupChunk <- cursor.get[Int]("groupChunkSize")
       parallelism <- cursor.get[Int]("parallelism")
-      metadataRefresh <- cursor.get[Long]("metadataRefreshMs")
-      capabilityRefresh <- cursor.get[Long]("capabilityRefreshMs")
+      metadataRefresh <- decodeMillis(cursor, "metadataRefreshMs")
+      capabilityRefresh <- decodeMillis(cursor, "capabilityRefreshMs")
     } yield AdminTuning(
-      requestTimeout.millis,
-      apiTimeout.millis,
+      requestTimeout,
+      apiTimeout,
       topicChunk,
       partitionChunk,
       groupChunk,
       parallelism,
-      metadataRefresh.millis,
-      capabilityRefresh.millis
+      metadataRefresh,
+      capabilityRefresh
     )
   }
 
@@ -371,7 +420,19 @@ object ClusterRecordCodec {
       bootstrap <- BootstrapServers.from(bootstrapRaw).leftMap(_.message)
       profile <- ClusterProfile
         .from(id, displayName, bootstrap, security, properties, admin, readOnly, colour, version, origin)
-        .leftMap(_.message)
+        .leftMap(formatDomainError)
     } yield profile
   }
+
+  private def formatDomainError(error: DomainError): String =
+    if error.details.isEmpty then error.message
+    else {
+      val details = error.details
+        .map { detail =>
+          val rendered = detail.restrictions.mkString(", ")
+          detail.field.fold(rendered)(field => s"$field: $rendered")
+        }
+        .mkString("; ")
+      s"${error.message}: $details"
+    }
 }

@@ -15,9 +15,9 @@ import kui.alerts.contract.dto.*
 import kui.alerts.contract.{AlertsEndpoints, AlertsStreamEndpoint}
 import kui.contracts.Section
 import kui.http.sse.{Sse, SseConfig, SseEvent}
-import kui.kernel.ClusterId
 import kui.kernel.error.KuiError
-import kui.observability.Telemetry
+import kui.kernel.{ClusterId, CorrelationId}
+import kui.observability.{Correlation, Telemetry}
 import kui.security.Principal
 
 /** The two JSON routes, bound to use cases.
@@ -87,11 +87,48 @@ object AlertsRoutes {
       config: SseConfig
   ): List[ServerEndpoint[Fs2Streams[F], F]] =
     List(
-      secured.stream(AlertsStreamEndpoint.endpoint[F]) { principal => _ => cluster =>
+      secured.stream(AlertsStreamEndpoint.endpoint[F]) { principal => ctx => cluster =>
+        openStream[F](store, cluster, principal, ctx.correlationId, telemetry, logger, config)
+      }
+    )
+
+  /** Cluster-validating overload of [[stream]]: rejects unknown clusters with `404 KUI-CLUSTER-NOT-FOUND`
+    * before opening an SSE subscription.
+    */
+  def stream[F[_]: Async](
+      alerts: AlertUseCases[F],
+      store: AlertStore[F],
+      secured: AlertsApi.Securing[F],
+      telemetry: Telemetry[F],
+      logger: StructuredLogger[F],
+      config: SseConfig
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    List(
+      secured.stream(AlertsStreamEndpoint.endpoint[F]) { principal => ctx => cluster =>
+        alerts.validateCluster(cluster).flatMap {
+          case Left(error) => error.asLeft[Stream[F, Byte]].pure[F]
+          case Right(()) =>
+            openStream[F](store, cluster, principal, ctx.correlationId, telemetry, logger, config)
+        }
+      }
+    )
+
+  private def openStream[F[_]: Async](
+      store: AlertStore[F],
+      cluster: ClusterId,
+      principal: Principal,
+      requestCorrelationId: Option[CorrelationId],
+      telemetry: Telemetry[F],
+      logger: StructuredLogger[F],
+      config: SseConfig
+  ): F[Either[KuiError, Stream[F, Byte]]] =
+    requestCorrelationId
+      .fold(Correlation.newRandom[F])(_.pure[F])
+      .map { correlationId =>
         Sse
           .encode(
             Sse.stream(
-              changes[F](store, cluster, principal),
+              Sse.withErrorEvent(changes[F](store, cluster, principal), correlationId),
               config,
               AlertsStreamEndpoint.EventName,
               telemetry,
@@ -99,9 +136,7 @@ object AlertsRoutes {
             )
           )
           .asRight[KuiError]
-          .pure[F]
       }
-    )
 
   /** This cluster's changes, as frames.
     *

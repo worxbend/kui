@@ -7,8 +7,8 @@ import kui.cluster.contract.dto.ClusterProfileDto
 import kui.cluster.domain.*
 import kui.contracts.Section
 import kui.contracts.cluster.*
-import kui.kernel.ClusterId
 import kui.kernel.cluster.*
+import kui.kernel.{ClusterId, Secret}
 
 /** Turning what this service knows into what a browser reads.
   *
@@ -20,11 +20,11 @@ import kui.kernel.cluster.*
   * `Map[BrokerId, BrokerLoad]` because that is how the domain reasons about a cluster; a browser wants a flat
   * row per broker. Neither has to move to accommodate the other.
   *
-  * **Nothing here can leak a credential, and that is a property of the types rather than of this code.** The
-  * only value in the domain that holds a secret is `ClusterProfile`, whose secrets are `Secret[String]`; the
-  * two functions that take one ([[row]] and [[profile]]) read its shape and never its contents, and
-  * everything else in this file starts from a `ClusterTopology`, which holds a `ClusterRef` and has no field
-  * a secret could be in.
+  * **Only [[profile]] emits credentials, and only for the internal profile endpoint (ADR-046).** The only
+  * value in the domain that holds a secret is `ClusterProfile`, whose secrets are `Secret[String]`: [[row]]
+  * reads only its shape through [[security]], [[redactedProfile]] replaces every secret and sensitive
+  * property value with `***`, and everything else in this file starts from a `ClusterTopology`, which holds a
+  * `ClusterRef` and has no field a secret could be in.
   */
 object ClusterMapping {
 
@@ -246,15 +246,12 @@ object ClusterMapping {
     )
   }
 
-  /** The profile another KUI service fetches, with every credential removed and the override map reduced to
-    * its keys (CLAPI-003 explains why the values do not travel in M1).
-    */
   /** The internal profile, credentials and all (ADR-046).
     *
-    * This is the one mapping in the cluster service that does not redact. `ClusterRowDto` and its friends
-    * still map through `security` below, which produces the four-field shape with nothing secret in it, and
-    * `SecretLeakSuite` asserts that the two cannot be confused: the sentinel it plants reaches exactly one
-    * response body.
+    * This is the one mapping in the cluster service that does not redact. `ClusterRowDto` maps through
+    * [[security]], `PUT /internal/v1/clusters/{id}` maps through [[redactedProfile]], and `SecretLeakSuite`
+    * asserts over every declared endpoint that the sentinel it plants reaches only
+    * `GET /internal/v1/clusters/{id}/profile`.
     */
   def profile(profile: ClusterProfile, updatedAt: Instant): ClusterProfileDto =
     ClusterProfileDto(
@@ -268,6 +265,79 @@ object ClusterMapping {
       admin = profile.admin,
       updatedAt = updatedAt
     )
+
+  /** The profile with every secret and sensitive property value replaced by `***`.
+    *
+    * Preserves the exact `ClusterProfileDto` wire shape while ensuring public `/api/v1` write responses (`PUT
+    * /clusters/{clusterId}`) never echo credentials back over the wire or into proxy logs.
+    */
+  def redactedProfile(profile: ClusterProfile, updatedAt: Instant): ClusterProfileDto =
+    ClusterProfileDto(
+      id = profile.id,
+      name = profile.label,
+      version = profile.version.value,
+      readOnly = profile.readOnly,
+      bootstrapServers = profile.bootstrap,
+      security = redactSecurity(profile.security),
+      properties = redactProperties(profile.properties),
+      admin = profile.admin,
+      updatedAt = updatedAt
+    )
+
+  private val RedactedSecret: Secret[String] = Secret(PropertyValue.RedactedMarker)
+
+  private def redactSecurity(security: ClusterSecurity): ClusterSecurity = security match {
+    case ClusterSecurity.Plaintext => ClusterSecurity.Plaintext
+    case ClusterSecurity.Ssl(tls) => ClusterSecurity.Ssl(redactTls(tls))
+    case ClusterSecurity.Sasl(protocol, mechanism, tls) =>
+      ClusterSecurity.Sasl(protocol, redactMechanism(mechanism), tls.map(redactTls))
+  }
+
+  private def redactMechanism(mechanism: SaslMechanism): SaslMechanism = mechanism match {
+    case SaslMechanism.Plain(username, _) => SaslMechanism.Plain(username, RedactedSecret)
+    case SaslMechanism.ScramSha256(username, _) => SaslMechanism.ScramSha256(username, RedactedSecret)
+    case SaslMechanism.ScramSha512(username, _) => SaslMechanism.ScramSha512(username, RedactedSecret)
+    case SaslMechanism.OAuthBearer(tokenEndpoint, clientId, _, scope) =>
+      SaslMechanism.OAuthBearer(tokenEndpoint, clientId, RedactedSecret, scope)
+    case other: (SaslMechanism.Gssapi | SaslMechanism.AwsMskIam | SaslMechanism.AzureEntra |
+          SaslMechanism.GcpManagedKafka.type) =>
+      other
+  }
+
+  private def redactTls(tls: TlsConfig): TlsConfig =
+    tls.copy(
+      truststore = tls.truststore.map(redactTrustStore),
+      keystore = tls.keystore.map(redactKeyStore)
+    )
+
+  private def redactStoreSource(source: StoreSource): StoreSource = source match {
+    case StoreSource.Inline(_) => StoreSource.Inline(RedactedSecret)
+    case path: StoreSource.FromPath => path
+  }
+
+  private def redactTrustStore(ref: TrustStoreRef): TrustStoreRef =
+    ref.copy(
+      source = redactStoreSource(ref.source),
+      password = ref.password.map(_ => RedactedSecret)
+    )
+
+  private def redactKeyStore(ref: KeyStoreRef): KeyStoreRef =
+    ref.copy(
+      source = redactStoreSource(ref.source),
+      password = ref.password.map(_ => RedactedSecret),
+      keyPassword = ref.keyPassword.map(_ => RedactedSecret)
+    )
+
+  private def redactProperties(properties: ClientProperties): ClientProperties =
+    ClientProperties.fromMap(properties.entries.map { (key, value) =>
+      val redacted = value match {
+        case PropertyValue.Sensitive(_) => PropertyValue.Sensitive(RedactedSecret)
+        case PropertyValue.Plain(_) if ClientProperties.isSensitiveKey(key) =>
+          PropertyValue.Sensitive(RedactedSecret)
+        case plain: PropertyValue.Plain => plain
+      }
+      key -> redacted
+    })
 
   /** Divergence from the mean, as a percentage rounded to two decimals, or `None` when there is no mean to
     * diverge from.

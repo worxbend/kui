@@ -81,6 +81,14 @@ object AdminClientPool {
       release: F[Unit]
   )
 
+  /** Pool state held under a single atomic `Ref` so shutdown (`closed = true`) and in-flight client insertion
+    * linearize cleanly without leaking clients or materialized keystores.
+    */
+  final private case class PoolState[F[_]](
+      entries: Map[ClusterId, Entry[F]],
+      closed: Boolean
+  )
+
   /** How a client is built. A parameter so that the pool's own behaviour — sharing, generations,
     * invalidation, measurement — can be tested without a broker, which is a different question from whether
     * `Admin.create` works and is answered by KAFKA-007 against a real one.
@@ -100,11 +108,11 @@ object AdminClientPool {
   ): Resource[F, AdminClientPool[F]] =
     Resource.make(
       for {
-        entries <- Ref.of[F, Map[ClusterId, Entry[F]]](Map.empty)
+        state <- Ref.of[F, PoolState[F]](PoolState(Map.empty, closed = false))
         gates <- Ref.of[F, Map[ClusterId, Semaphore[F]]](Map.empty)
         gateLock <- Semaphore[F](1)
         generations <- Ref.of[F, Long](0L)
-      } yield new Impl[F](entries, gates, gateLock, generations, metrics, factory, log)
+      } yield new Impl[F](state, gates, gateLock, generations, metrics, factory, log)
     )(_.closeAll)
 
   /** `Admin.create` parses the properties and starts a network thread, so it is blocking work and belongs on
@@ -149,7 +157,7 @@ object AdminClientPool {
   }
 
   final private class Impl[F[_]: {Async, Files}](
-      entries: Ref[F, Map[ClusterId, Entry[F]]],
+      state: Ref[F, PoolState[F]],
       gates: Ref[F, Map[ClusterId, Semaphore[F]]],
       gateLock: Semaphore[F],
       generations: Ref[F, Long],
@@ -174,17 +182,33 @@ object AdminClientPool {
       } yield result
 
     def invalidate(id: ClusterId): F[Unit] =
-      entries.get.flatMap(_.get(id).fold(Async[F].unit)(entry => remove(id, entry.generation).void))
+      state.get.flatMap { current =>
+        if current.closed then Async[F].unit
+        else current.entries.get(id).fold(Async[F].unit)(entry => remove(id, entry.generation).void)
+      }
 
     def evict(id: ClusterId): F[Unit] =
-      gateFor(id)
-        .flatMap(
-          _.permit.use { _ =>
-            entries
-              .modify(current => (current - id, current.get(id)))
-              .flatMap(_.fold(Async[F].unit)(_.release))
-          }
-        ) >> logged(_.debug(s"admin client for cluster ${id.value} evicted"))
+      state.get.flatMap { current =>
+        if current.closed then Async[F].unit
+        else
+          gateFor(id)
+            .flatMap(
+              _.permit.use { _ =>
+                state
+                  .modify { inside =>
+                    if inside.closed then (inside, (true, None))
+                    else (inside.copy(entries = inside.entries - id), (false, inside.entries.get(id)))
+                  }
+                  .flatMap { (wasClosed, removed) =>
+                    removed.fold(Async[F].unit)(_.release).as(wasClosed)
+                  }
+              }
+            )
+            .flatMap { wasClosed =>
+              if wasClosed then Async[F].unit
+              else logged(_.debug(s"admin client for cluster ${id.value} evicted"))
+            }
+      }
 
     /** Closes every client the pool still holds. Runs on `Resource` release, including on the cancellation
       * path, which is the only thing standing between a cancelled startup and a process that keeps a Kafka
@@ -196,11 +220,12 @@ object AdminClientPool {
       * [[CloseTimeout]], once per pool, on every shutdown.
       */
     def closeAll: F[Unit] =
-      entries
-        .getAndSet(Map.empty)
+      state
+        .modify { current =>
+          (PoolState[F](Map.empty, closed = true), current.entries.values.toList)
+        }
         .flatMap(
-          _.values.toList
-            .traverse_(entry => (abandonPendingCalls(entry.client).attempt >> entry.release).attempt.void)
+          _.traverse_(entry => (abandonPendingCalls(entry.client).attempt >> entry.release).attempt.void)
         )
 
     /** Moves the client's hard-shutdown deadline to now, which aborts its pending calls.
@@ -213,19 +238,30 @@ object AdminClientPool {
 
     // -------------------------------------------------------------- creation
 
+    private def closedError[A]: F[A] =
+      Async[F].raiseError[A](new IllegalStateException("AdminClientPool is closed"))
+
     private def entryFor(connection: ClusterConnection): F[Entry[F]] =
-      entries.get.map(_.get(connection.id)).flatMap {
-        case Some(entry) => entry.pure[F]
-        case None =>
-          gateFor(connection.id).flatMap { gate =>
-            gate.permit.use { _ =>
-              // Re-read inside the gate: ten concurrent first calls all miss above, and exactly one
-              // of them should create a client.
-              entries.get.map(_.get(connection.id)).flatMap {
-                case Some(entry) => entry.pure[F]
-                case None => create(connection)
+      state.get.flatMap { current =>
+        if current.closed then closedError[Entry[F]]
+        else
+          current.entries.get(connection.id) match {
+            case Some(entry) => entry.pure[F]
+            case None =>
+              gateFor(connection.id).flatMap { gate =>
+                gate.permit.use { _ =>
+                  // Re-read inside the gate: ten concurrent first calls all miss above, and exactly one
+                  // of them should create a client.
+                  state.get.flatMap { inside =>
+                    if inside.closed then closedError[Entry[F]]
+                    else
+                      inside.entries.get(connection.id) match {
+                        case Some(entry) => entry.pure[F]
+                        case None => create(connection)
+                      }
+                  }
+                }
               }
-            }
           }
       }
 
@@ -272,29 +308,41 @@ object AdminClientPool {
         properties: ClientProperties,
         releaseProperties: F[Unit]
     ): F[Entry[F]] =
-      for {
-        generation <- generations.updateAndGet(_ + 1L)
-        allocated <- factory(
-          connection,
-          clientId,
-          withAdminSettings(properties, connection, clientId)
-        ).allocated.onError(_ => releaseProperties)
-        (client, releaseClient) = allocated
-        // Order matters: the client has to stop using the keystore before the keystore is deleted.
-        entry = Entry[F](
-          client,
-          clientId,
-          generation,
-          releaseClient.attempt.void >> releaseProperties.attempt.void
-        )
-        _ <- entries.update(_ + (connection.id -> entry))
-        _ <- logged(
-          _.info(
-            s"admin client ${clientId.value} created for cluster ${connection.id.value} " +
-              s"at ${connection.bootstrapServers.value}"
-          )
-        )
-      } yield entry
+      state.get.flatMap { beforeFactory =>
+        if beforeFactory.closed then releaseProperties.attempt.void >> closedError[Entry[F]]
+        else
+          for {
+            generation <- generations.updateAndGet(_ + 1L)
+            allocated <- factory(
+              connection,
+              clientId,
+              withAdminSettings(properties, connection, clientId)
+            ).allocated.onError(_ => releaseProperties)
+            (client, releaseClient) = allocated
+            // Order matters: the client has to stop using the keystore before the keystore is deleted.
+            entry = Entry[F](
+              client,
+              clientId,
+              generation,
+              releaseClient.attempt.void >> releaseProperties.attempt.void
+            )
+            inserted <- state.modify { current =>
+              if current.closed then (current, false)
+              else (current.copy(entries = current.entries + (connection.id -> entry)), true)
+            }
+            result <-
+              if inserted then
+                logged(
+                  _.info(
+                    s"admin client ${clientId.value} created for cluster ${connection.id.value} " +
+                      s"at ${connection.bootstrapServers.value}"
+                  )
+                ).as(entry)
+              else
+                (abandonPendingCalls(entry.client).attempt >> entry.release).attempt.void >>
+                  closedError[Entry[F]]
+          } yield result
+      }
 
     // -------------------------------------------------------------- invalidation
 
@@ -320,12 +368,15 @@ object AdminClientPool {
       }
 
     private def remove(id: ClusterId, generation: Long): F[Boolean] =
-      entries
+      state
         .modify { current =>
-          current.get(id) match {
-            case Some(entry) if entry.generation == generation => (current - id, Some(entry))
-            case _ => (current, None)
-          }
+          if current.closed then (current, None)
+          else
+            current.entries.get(id) match {
+              case Some(entry) if entry.generation == generation =>
+                (current.copy(entries = current.entries - id), Some(entry))
+              case _ => (current, None)
+            }
         }
         .flatMap {
           case Some(entry) => entry.release.attempt.as(true)

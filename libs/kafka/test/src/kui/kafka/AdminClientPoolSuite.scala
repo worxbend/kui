@@ -426,4 +426,71 @@ final class AdminClientPoolSuite extends KuiIOSuite {
       s"release waited ${elapsed.toMillis}ms, the full close grace, for a call whose caller was gone"
     )
   }
+
+  test("closeAllRacingWithInFlightCreationLeaksNoClientOrKeystoreFiles") {
+    for {
+      t <- tracker
+      creationStarted <- Deferred[IO, Unit]
+      allowCreation <- Deferred[IO, Unit]
+      factory = (
+          (_, _, rendered) =>
+            Resource.make(
+              t.properties.update(_ :+ rendered.unsafeValues) >>
+                creationStarted.complete(()).void >>
+                allowCreation.get >>
+                t.created.update(_ + 1) >>
+                IO(fakeAdmin())
+            )(_ => t.closed.update(_ + 1))
+      ): AdminClientPool.Factory[IO]
+      allocated <- AdminClientPool.resourceWith[IO](AdminMetrics.noop[IO], factory).allocated
+      (pool, release) = allocated
+      inFlight <- pool.run(withKeystore, "describeCluster")(succeed).attempt.start
+      _ <- creationStarted.get
+      // Shutdown completes while factory(...) is still blocked inside openClient.
+      _ <- release
+      _ <- allowCreation.complete(())
+      outcome <- inFlight.joinWithNever
+      created <- t.created.get
+      closed <- t.closed.get
+      seen <- t.properties.get
+    } yield {
+      assert(
+        outcome.left.toOption.exists {
+          case e: IllegalStateException => e.getMessage == "AdminClientPool is closed"
+          case _ => false
+        },
+        s"expected IllegalStateException(AdminClientPool is closed), got: $outcome"
+      )
+      assertEquals(created, 1)
+      assertEquals(closed, 1, "the client created while closeAll ran was leaked")
+      val path = seen.headOption
+        .flatMap(_.get("ssl.truststore.location"))
+        .getOrElse(fail("no truststore was materialized"))
+      assert(!JFiles.exists(JPath.of(path)), s"$path leaked after closeAll raced with creation")
+    }
+  }
+
+  test("callsAfterCloseAllFailFastWithoutCreatingClientsAndInvalidateEvictAreNoOps") {
+    for {
+      t <- tracker
+      allocated <- poolOf(t, AdminMetrics.noop[IO]).allocated
+      (pool, release) = allocated
+      _ <- release
+      outcome <- pool.run(withKeystore, "describeCluster")(succeed).attempt
+      _ <- pool.invalidate(id)
+      _ <- pool.evict(id)
+      created <- t.created.get
+      closed <- t.closed.get
+    } yield {
+      assert(
+        outcome.left.toOption.exists {
+          case e: IllegalStateException => e.getMessage == "AdminClientPool is closed"
+          case _ => false
+        },
+        s"expected IllegalStateException(AdminClientPool is closed), got: $outcome"
+      )
+      assertEquals(created, 0, "a closed pool must not create new clients")
+      assertEquals(closed, 0)
+    }
+  }
 }

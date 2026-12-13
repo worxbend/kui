@@ -6,6 +6,7 @@ import sttp.tapir.*
 
 import kui.contracts.rbac.{EndpointAuthorization, ResourceRequirement}
 import kui.kernel.{ClusterId, RoleName, UserName}
+import kui.observability.ContextKeys
 import kui.security.rbac.*
 import kui.security.{Principal, PrincipalKind}
 import kui.testkit.fakes.FakeStructuredLogger
@@ -369,6 +370,213 @@ final class RbacGuardSuite extends CatsEffectSuite {
 
       val allowAllFilter = allowAll.visibilityFilter(principal(), Cluster, Resource.Topic, Action.TopicView)
       assert(allowAllFilter("secrets"))
+    }
+  }
+
+  private val deleteGroupEndpoint: AnyEndpoint =
+    endpoint.delete
+      .in(
+        "internal" / "v1" / "clusters" / path[String]("clusterId") / "groups" / path[String]("groupId")
+      )
+      .attribute(
+        EndpointAuthorization.Key,
+        EndpointAuthorization.one(
+          "deleteGroup",
+          ResourceRequirement.named(Resource.ConsumerGroup, "groupId", Action.ConsumerGroupDelete)
+        )
+      )
+
+  private val resetGroupWithBodyEndpoint: AnyEndpoint =
+    endpoint.post
+      .in(
+        "internal" / "v1" / "clusters" / path[String]("clusterId") / "groups" / path[String]("groupId") /
+          "offsets"
+      )
+      .attribute(
+        EndpointAuthorization.Key,
+        EndpointAuthorization(
+          "resetGroupOffsets",
+          List(
+            ResourceRequirement.named(Resource.ConsumerGroup, "groupId", Action.ConsumerGroupResetOffsets),
+            ResourceRequirement.inBody(Resource.Topic, "topic", Action.TopicView)
+          )
+        )
+      )
+
+  test(
+    "authorizeSegments preserves %2F-decoded slashes inside path parameters and blocks cluster/read-only bypass"
+  ) {
+    val prod = ClusterId.unsafe("prod")
+    val sandbox = ClusterId.unsafe("sandbox")
+    val rbac = RbacPolicy(
+      roles = List(
+        Role(
+          name = reader,
+          clusters = Set(sandbox),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(
+              Resource.ConsumerGroup,
+              Some(ResourcePattern.compile("allowed|team/.*").getOrElse(fail("invalid regex"))),
+              Set(Action.ConsumerGroupDelete)
+            )
+          )
+        )
+      ),
+      defaultRole = None
+    )
+    val askedClusters = new java.util.concurrent.atomic.AtomicReference[List[String]](Nil)
+    val flagsFor: ClusterId => ClusterFlags = id => {
+      val _ = askedClusters.updateAndGet(_ :+ id.value)
+      if id == prod then ClusterFlags(readOnly = true) else ClusterFlags.Writable
+    }
+
+    FakeStructuredLogger[IO].flatMap { logger =>
+      val guard = RbacGuard.fromPolicy[IO](rbac, flagsFor, logger)
+      val spoofedSegments = List("internal", "v1", "clusters", "prod", "groups", "sandbox/groups/allowed")
+      val allowedSegments = List("internal", "v1", "clusters", "sandbox", "groups", "team/orders")
+      for {
+        denied <- guard.authorizeSegments(
+          principal(reader),
+          deleteGroupEndpoint,
+          "/internal/v1/clusters/prod/groups/sandbox/groups/allowed",
+          spoofedSegments
+        )
+        allowed <- guard.authorizeSegments(
+          principal(reader),
+          deleteGroupEndpoint,
+          "/internal/v1/clusters/sandbox/groups/team/orders",
+          allowedSegments
+        )
+      } yield {
+        assertEquals(denied.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+        assertEquals(allowed, Right(()))
+        assertEquals(askedClusters.get, List("prod", "sandbox"))
+      }
+    }
+  }
+
+  test("authorizeWithBodySegments preserves %2F-decoded slashes and enforces cluster read-only flags") {
+    val prod = ClusterId.unsafe("prod")
+    val sandbox = ClusterId.unsafe("sandbox")
+    val anyPattern = Some(ResourcePattern.compile(".*").getOrElse(fail("invalid regex")))
+    val rbac = RbacPolicy(
+      roles = List(
+        Role(
+          name = reader,
+          clusters = Set(prod, sandbox),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(Resource.ConsumerGroup, anyPattern, Set(Action.ConsumerGroupResetOffsets)),
+            RbacPolicy.permission(Resource.Topic, anyPattern, Set(Action.TopicView))
+          )
+        )
+      ),
+      defaultRole = None
+    )
+    val flagsFor: ClusterId => ClusterFlags =
+      id => if id == prod then ClusterFlags(readOnly = true) else ClusterFlags.Writable
+
+    FakeStructuredLogger[IO].flatMap { logger =>
+      val guard = RbacGuard.fromPolicy[IO](rbac, flagsFor, logger)
+      for {
+        deniedOnReadOnlyProd <- guard.authorizeWithBodySegments(
+          principal(reader),
+          resetGroupWithBodyEndpoint,
+          "/internal/v1/clusters/prod/groups/sandbox/groups/allowed/offsets",
+          List("internal", "v1", "clusters", "prod", "groups", "sandbox/groups/allowed", "offsets"),
+          Map("topic" -> List("orders"))
+        )
+        allowedOnSandbox <- guard.authorizeWithBodySegments(
+          principal(reader),
+          resetGroupWithBodyEndpoint,
+          "/internal/v1/clusters/sandbox/groups/team/orders/offsets",
+          List("internal", "v1", "clusters", "sandbox", "groups", "team/orders", "offsets"),
+          Map("topic" -> List("orders"))
+        )
+      } yield {
+        assertEquals(deniedOnReadOnlyProd.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+        assertEquals(allowedOnSandbox, Right(()))
+      }
+    }
+  }
+
+  test(
+    "denial logs record hashed user.id instead of plaintext username and sanitize control characters in paths"
+  ) {
+    val sensitiveUser = Principal(
+      UserName.unsafe("alice-private-login"),
+      Set(reader),
+      PrincipalKind.Session
+    )
+    val expectedUserId = PrincipalVerification.hashedUserId(sensitiveUser)
+    val injectedPath = s"/internal/v1/clusters/${Cluster.value}/topics/bad\r\nFAKE=1\t\u0000\u007f"
+
+    FakeStructuredLogger[IO].flatMap { logger =>
+      val guard = RbacGuard.fromPolicy[IO](
+        policy(Resource.ConsumerGroup, Action.ConsumerGroupView),
+        _ => ClusterFlags.Writable,
+        logger
+      )
+
+      for {
+        _ <- guard.authorizeSegments(
+          sensitiveUser,
+          declared,
+          injectedPath,
+          List("internal", "v1", "clusters", Cluster.value, "topics")
+        )
+        _ <- guard.authorizeResources(
+          sensitiveUser,
+          Cluster,
+          "track\r\ninjected",
+          List(ResourceAccess.named(Resource.Topic, "secrets", Action.TopicMessagesRead))
+        )
+        _ <- guard.authorizeSegments(
+          sensitiveUser,
+          undeclared,
+          injectedPath,
+          List("internal", "v1", "clusters", Cluster.value, "topics")
+        )
+        entries <- logger.entries
+      } yield {
+        assertEquals(entries.map(_.level), List("warn", "warn", "error"))
+
+        entries.foreach { entry =>
+          assert(
+            !entry.context.contains("principal"),
+            s"unexpected plaintext principal key: ${entry.context}"
+          )
+          assert(
+            !entry.message.contains("alice-private-login"),
+            s"raw username leaked in message: ${entry.message}"
+          )
+          entry.context.values.foreach { value =>
+            assert(!value.contains("alice-private-login"), s"raw username leaked in MDC: ${entry.context}")
+            assert(
+              value.forall(c => c >= 0x20 && c != 0x7f),
+              s"unsanitized control character in MDC value: $value"
+            )
+          }
+        }
+
+        val deniedEndpointEntry = entries(0)
+        assertEquals(deniedEndpointEntry.context.get(ContextKeys.UserId), Some(expectedUserId))
+        val sanitizedPath = deniedEndpointEntry.context.getOrElse("path", fail("missing path key"))
+        assert(sanitizedPath.contains("\\r\\n"), sanitizedPath)
+        assert(!sanitizedPath.contains("\r"), sanitizedPath)
+        assert(!sanitizedPath.contains("\n"), sanitizedPath)
+
+        val deniedResourcesEntry = entries(1)
+        assertEquals(deniedResourcesEntry.context.get(ContextKeys.UserId), Some(expectedUserId))
+        assertEquals(deniedResourcesEntry.context.get("operation"), Some("track\\r\\ninjected"))
+
+        val undecidableEntry = entries(2)
+        assert(
+          undecidableEntry.context.get("path").exists(_.contains("\\r\\n")),
+          undecidableEntry.context.toString
+        )
+      }
     }
   }
 }

@@ -80,7 +80,7 @@ object SeriesWindowCell {
   ): F[SeriesWindowCell[F, A]] =
     Ref
       .of[F, SeriesWindow[A]](SeriesWindow.empty[A](step, maxAge, maxSamples, startedAt))
-      .map(state => new Impl[F, A](name, cluster, state, metrics))
+      .map(state => new Impl[F, A](name, cluster, state, CacheMetrics.bestEffort(metrics)))
 
   final private class Impl[F[_]: Sync, A](
       name: String,

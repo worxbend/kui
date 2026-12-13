@@ -15,7 +15,7 @@ import sttp.client4.*
 import sttp.model.{StatusCode, Uri}
 
 import kui.config.SafeUrl
-import kui.http.upstream.{BoundedResponse, UpstreamClient, UpstreamFailure}
+import kui.http.upstream.{UpstreamClient, UpstreamFailure}
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.ksql.application.KsqlClient
 import kui.ksql.domain.*
@@ -63,10 +63,31 @@ final class KsqlHttp[F[_]: Async](
     streaming: StreamBackend[F, Fs2Streams[F]],
     baseUrl: SafeUrl,
     streamTimeout: FiniteDuration,
-    credentials: KsqlCredentials[F]
+    credentials: KsqlCredentials[F],
+    maxStatementResponseBytes: Long,
+    maxPullQueryResponseBytes: Long
 ) extends KsqlClient[F] {
 
+  def this(
+      calls: Backend[F],
+      streaming: StreamBackend[F, Fs2Streams[F]],
+      baseUrl: SafeUrl,
+      streamTimeout: FiniteDuration,
+      credentials: KsqlCredentials[F]
+  ) = this(
+    calls,
+    streaming,
+    baseUrl,
+    streamTimeout,
+    credentials,
+    KsqlHttp.MaxStatementResponseBytes,
+    KsqlHttp.MaxPullQueryResponseBytes
+  )
+
   import KsqlHttp.*
+
+  private val statementResponseLimit: Long = math.max(1L, maxStatementResponseBytes)
+  private val pullQueryResponseLimit: Long = math.max(1L, maxPullQueryResponseBytes)
 
   /** The address the pooled, broker-protected calls are built against: **path stripped**. */
   private val callRoot: Uri =
@@ -156,7 +177,7 @@ final class KsqlHttp[F[_]: Async](
         .post(callRoot.addPath(KsqlPath))
         .body(payloadFor(text))
         .contentType(MediaType),
-      maxResponseBytes = KsqlHttp.MaxStatementResponseBytes
+      maxResponseBytes = statementResponseLimit
     ).map(_.flatMap(body => entitiesOf(body)))
 
   /** A pull query through `/query`, read to the end because a pull query has one.
@@ -174,7 +195,7 @@ final class KsqlHttp[F[_]: Async](
         .post(callRoot.addPath(QueryPath))
         .body(payloadFor(statement.canonical))
         .contentType(MediaType),
-      maxResponseBytes = KsqlHttp.MaxPullQueryResponseBytes
+      maxResponseBytes = pullQueryResponseLimit
     ).map(_.flatMap { body =>
       parser.parse(body).left.map(_ => malformed("its query answer is not JSON")).flatMap { json =>
         json.asArray.map(_.toList).getOrElse(List(json)).flatMap(decodeFrame).sequence.map { frames =>
@@ -205,32 +226,46 @@ final class KsqlHttp[F[_]: Async](
         request
           .header("Accept", MediaType)
           .maxResponseBodyLength(maxResponseBytes)
-          .response(BoundedResponse.asString(maxResponseBytes))
+          .response(asStringAlways)
       )
       .flatMap {
         case Left(error) => error.asLeft[String].pure[F]
         case Right(authenticated) =>
           authenticated
             .send(calls)
-            .map(response =>
-              if response.code.isSuccess then Right(response.body)
+            .map { response =>
+              // Http4sBackend enforces `maxResponseBodyLength` stream-wise before materialization;
+              // keep a defensive UTF-8 byte check for BackendStub and non-streaming transports.
+              if response.body.getBytes(StandardCharsets.UTF_8).length.toLong > maxResponseBytes then
+                Left(
+                  malformed(
+                    s"its answer was larger than the $maxResponseBytes-byte limit KUI enforces on this call"
+                  )
+                )
+              else if response.code.isSuccess then Right(response.body)
               else Left(errorFrom(response.code, response.body))
-            )
+            }
             .recover {
-              // The resilient backend carries its typed error inside this one exception rather than losing
-              // it in a message. A response past `maxResponseBytes` is reported the same way a malformed one
-              // is, because both are "ksqlDB answered something this call cannot use", not an unreachable
-              // upstream. Anything else is genuinely unexpected and is reported as an upstream that did not
-              // produce a response, which is the honest description.
-              case UpstreamFailure(error) => Left(error)
-              case BoundedResponse.LimitExceeded(limit) =>
-                Left(malformed(s"its answer was larger than the $limit-byte limit KUI enforces on this call"))
+              // Response-limit violations wrapped by UpstreamClient carry a private marker and must be
+              // classified as ErrorCode.UpstreamKsql before the generic UpstreamFailure arm.
+              case failure: UpstreamFailure if UpstreamClient.isResponseLimitFailure(failure) =>
+                Left(
+                  malformed(
+                    s"its answer was larger than the $maxResponseBytes-byte limit KUI enforces on this call"
+                  )
+                )
               case failure if isResponseLimitCause(failure) =>
                 Left(
                   malformed(
                     s"its answer was larger than the $maxResponseBytes-byte limit KUI enforces on this call"
                   )
                 )
+              // The resilient backend carries its typed error inside this one exception rather than losing
+              // it in a message. A response past `maxResponseBytes` is reported the same way a malformed one
+              // is, because both are "ksqlDB answered something this call cannot use", not an unreachable
+              // upstream. Anything else is genuinely unexpected and is reported as an upstream that did not
+              // produce a response, which is the honest description.
+              case UpstreamFailure(error) => Left(error)
               case failure: Exception => Left(thrown(failure))
             }
       }

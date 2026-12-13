@@ -198,13 +198,8 @@ final class ClusterWriteRoutesSuite extends CatsEffectSuite {
   // -----------------------------------------------------------------------------------------------
 
   test("aSuccessfulWriteReadsBackTheStoredProfileAndNotTheRequest") {
-    // The write endpoint is on `/internal/v1` and answers with the same profile the read endpoint serves
-    // (ADR-046), so the credentials do come back — a read-back that dropped them would be a different
-    // document from the one a consumer fetches a moment later, and the difference would be invisible
-    // until a client failed to authenticate.
-    //
-    // What is asserted is that it is the *stored* profile and not an echo of the request: the id comes
-    // from the path and the shape from the store.
+    // What is asserted is that it is the *stored* profile (with credentials redacted) and not an echo of the
+    // request: the id comes from the path and the shape from the store.
     server(new ClusterWriteUseCaseStub()).use(put(_)).map { response =>
       assertEquals(response.code.code, 200, response.body)
       assertEquals(
@@ -214,6 +209,76 @@ final class ClusterWriteRoutesSuite extends CatsEffectSuite {
       assertEquals(
         parse(response.body).flatMap(_.hcursor.downField("security").get[String]("protocol")),
         Right("SASL_SSL")
+      )
+    }
+  }
+
+  test("aSuccessfulWriteRedactsEveryCredentialInItsResponseBody") {
+    val withCredentials = request.copy(
+      security = request.security.copy(
+        username = Some("kui-service"),
+        password = Some(Secret(ClusterFixtures.Canary)),
+        truststore =
+          Some(StoreMaterialWrite(Secret(ClusterFixtures.Canary), Some(Secret(ClusterFixtures.Canary)))),
+        keystore =
+          Some(StoreMaterialWrite(Secret(ClusterFixtures.Canary), Some(Secret(ClusterFixtures.Canary))))
+      ),
+      properties = Map(
+        "ssl.endpoint.identification.algorithm" -> "https",
+        "ssl.truststore.password" -> ClusterFixtures.Canary
+      )
+    )
+
+    server(new ClusterWriteUseCaseStub()).use(put(_, body = withCredentials.asJson)).map { response =>
+      assertEquals(response.code.code, 200, response.body)
+      assert(!response.body.contains(ClusterFixtures.Canary), response.body)
+
+      val cursor = parse(response.body).fold(failure => fail(failure.message), _.hcursor)
+      assertEquals(
+        cursor.downField("security").downField("mechanism").get[String]("username"),
+        Right("kui-service")
+      )
+      assertEquals(cursor.downField("security").downField("mechanism").get[String]("password"), Right("***"))
+      assertEquals(
+        cursor
+          .downField("security")
+          .downField("tls")
+          .downField("truststore")
+          .downField("source")
+          .get[String]("base64"),
+        Right("***")
+      )
+      assertEquals(
+        cursor.downField("security").downField("tls").downField("truststore").get[String]("password"),
+        Right("***")
+      )
+      assertEquals(
+        cursor
+          .downField("security")
+          .downField("tls")
+          .downField("keystore")
+          .downField("source")
+          .get[String]("base64"),
+        Right("***")
+      )
+      assertEquals(
+        cursor.downField("security").downField("tls").downField("keystore").get[String]("password"),
+        Right("***")
+      )
+      assertEquals(
+        cursor.downField("properties").downField("ssl.truststore.password").get[String]("value"),
+        Right("***")
+      )
+      assertEquals(
+        cursor.downField("properties").downField("ssl.truststore.password").get[Boolean]("sensitive"),
+        Right(true)
+      )
+      assertEquals(
+        cursor
+          .downField("properties")
+          .downField("ssl.endpoint.identification.algorithm")
+          .get[String]("value"),
+        Right("https")
       )
     }
   }

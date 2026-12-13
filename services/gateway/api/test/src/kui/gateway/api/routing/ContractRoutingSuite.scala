@@ -6,6 +6,7 @@ import scala.concurrent.duration.DurationInt
 
 import cats.effect.IO
 import cats.effect.kernel.{Ref, Resource}
+import cats.effect.testkit.TestControl
 import cats.syntax.all.*
 import fs2.Stream
 import io.circe.parser.decode
@@ -19,7 +20,12 @@ import kui.contracts.capability.{CapabilityKey, CapabilityState}
 import kui.contracts.cluster.{ClusterRowDto, ClusterSecurityDto, ClusterSummaryDto}
 import kui.contracts.{ErrorEnvelope, KuiEndpoint, Section}
 import kui.gateway.api.GatewayTestServer
-import kui.gateway.application.capability.{CapabilityRegistry, CapabilitySignals, RegistryConfig}
+import kui.gateway.application.capability.{
+  CapabilityRegistry,
+  CapabilitySignals,
+  ReadinessSignal,
+  RegistryConfig
+}
 import kui.gateway.application.client.{CallContext, ServiceClient}
 import kui.http.sse.SseEvent
 import kui.http.upstream.CircuitEvent
@@ -284,20 +290,21 @@ final class ContractRoutingSuite extends CatsEffectSuite {
     }
   }
 
-  test("sseEndpointsAreReStreamedWithoutBuffering") {
-    // A thousand events and a consumer that reads them one at a time. What is being asserted is that
-    // nothing accumulates: the events arrive in order, and the stream is produced lazily rather than
-    // collected before the first byte leaves.
-    val many = Stream.emits(1 to 1000).map(n => SseEvent("tick", io.circe.Json.fromInt(n))).covary[IO]
-
+  test("streamingEndpointsDeriveWithRewrittenPrefixAndPreservedMetadata") {
+    // `ContractRouting.derive` rewrites the `/internal/v1` prefix and preserves Tapir endpoint metadata on
+    // derived `ServerEndpoint[Fs2Streams[IO], IO]` values; live SSE byte relaying without buffering is
+    // handled by `StreamRelay` and verified in `StreamProxySuite`, `MessageStreamRoutesSuite`,
+    // `AlertsStreamRoutesSuite`, and `KsqlStreamRoutesSuite`.
     for {
-      produced <- Ref.of[IO, Int](0)
-      (client, _) <- stubClient(streamed = many.evalTap(_ => produced.update(_ + 1)))
-      result <- signals.use { (signal, _) =>
-        val routes = derived(client, signal, endpoints = List(events))
-        IO.pure(routes.size)
-      }
-    } yield assertEquals(result, 1, "a streaming endpoint must derive a route like any other")
+      (client, _) <- stubClient()
+      routes <- signals.use((signal, _) => IO.pure(derived(client, signal, endpoints = List(events))))
+    } yield {
+      assertEquals(routes.size, 1, "a streaming endpoint must derive a route like any other")
+      val route = routes.head
+      assertEquals(ContractRouting.pathSegments(route.endpoint.input), List("api", "v1", "events"))
+      assertEquals(route.endpoint.info.name, Some("cluster.events"))
+      assertEquals(route.endpoint.info.summary, events.info.summary)
+    }
   }
 
   test("theDerivedRouteRequiresNoPrincipalHeaderFromTheBrowser") {
@@ -321,7 +328,8 @@ final class ContractRoutingSuite extends CatsEffectSuite {
     // between waiting and editing a configuration file.
     def reasonFor(error: KuiError): IO[kui.contracts.capability.ReasonCode] =
       signals.use { (signal, registry) =>
-        ContractRouting.reportIfInfrastructure[IO](cluster, signal, error) *>
+        signal.updateService(cluster)(_.copy(readiness = Some(ReadinessSignal.Ready))) *>
+          ContractRouting.reportIfInfrastructure[IO](cluster, signal, error) *>
           IO.sleep(100.milliseconds) *>
           registry.state(clusterKey).map {
             case CapabilityState.Unavailable(reason, _, _) => reason
@@ -329,12 +337,14 @@ final class ContractRoutingSuite extends CatsEffectSuite {
           }
       }
 
-    for {
+    val program = for {
       open <- reasonFor(InfrastructureError.CircuitOpen("cluster", at))
       slow <- reasonFor(InfrastructureError.Timeout("cluster", 2000))
       refused <- reasonFor(InfrastructureError.AuthFailed("cluster"))
       down <- reasonFor(InfrastructureError.Unreachable("cluster", "connection refused"))
-    } yield {
+    } yield (open, slow, refused, down)
+
+    TestControl.executeEmbed(program).map { case (open, slow, refused, down) =>
       assertEquals(open, kui.contracts.capability.ReasonCode.CircuitOpen)
       assertEquals(slow, kui.contracts.capability.ReasonCode.UpstreamTimeout)
       assertEquals(refused, kui.contracts.capability.ReasonCode.UpstreamAuth)

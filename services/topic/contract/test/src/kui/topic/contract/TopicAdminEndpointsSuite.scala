@@ -92,6 +92,19 @@ final class TopicAdminEndpointsSuite extends munit.FunSuite {
     }
   }
 
+  test("nonDestructiveLiveWritesAdvertiseStateChangesInsteadOfNoOp") {
+    List(TopicAdminEndpoints.create, TopicAdminEndpoints.updateConfig).foreach { endpoint =>
+      assert(
+        endpoint.info.description.exists(_.contains("This call changes state.")),
+        endpoint.info.description.toString
+      )
+      assert(
+        !endpoint.info.description.exists(_.contains("This call changes nothing")),
+        endpoint.info.description.toString
+      )
+    }
+  }
+
   test("theMethodsAreTheOnesTheOperationsMean") {
     assertEquals(
       TopicAdminEndpoints.all.map(endpoint => endpoint.info.name.getOrElse("") -> endpoint.method),

@@ -74,16 +74,9 @@ object PrincipalCodec {
           request: RequestDigest,
           now: Instant
       ): F[Either[PrincipalError, Principal]] =
-        Either
-          .catchNonFatal {
-            decode[PrincipalClaims](token.value)
-              .leftMap(failure => PrincipalError.Malformed(failure.getMessage))
-              .flatMap(claims => checkClaims(claims, expected, request, now))
-          }
-          .leftMap(failure =>
-            PrincipalError.Malformed(Option(failure.getMessage).getOrElse(failure.getClass.getSimpleName))
-          )
-          .flatten
+        decode[PrincipalClaims](token.value)
+          .leftMap(failure => PrincipalError.Malformed(failure.getMessage))
+          .flatMap(claims => checkClaims(claims, expected, request, now))
           .pure[F]
     }
   }

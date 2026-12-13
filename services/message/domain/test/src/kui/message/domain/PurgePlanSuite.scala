@@ -76,4 +76,21 @@ final class PurgePlanSuite extends munit.FunSuite {
 
     assertEquals(plan.partitions.map(_.partition.value), List(0, 2))
   }
+
+  test("invertedWatermarksClampToZeroRatherThanNegative") {
+    val inverted = partition(0, 25L, 10L)
+
+    assertEquals(inverted.records, 0L)
+    assert(inverted.isEmpty)
+  }
+
+  test("totalRecordCountSaturatesAtLongMaxValueInsteadOfWrappingNegative") {
+    val huge = List(partition(0, 0L, Long.MaxValue), partition(1, 0L, Long.MaxValue))
+    val plan = PurgePlan.of(topic, huge, Some("delete"), at)
+
+    assertEquals(plan.records, Long.MaxValue)
+    assert(!plan.isNoOp)
+    assert(plan.warnings.map(_.code).contains(PurgeWarning.RecordsLost))
+    assert(plan.warnings.map(_.code).contains(PurgeWarning.ConsumerOffsets))
+  }
 }

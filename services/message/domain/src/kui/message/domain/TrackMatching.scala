@@ -36,8 +36,8 @@ final class PreparedMatch private (matcher: TrackMatch, compiled: Option[Pattern
   def matches(record: DecodedRecord): Boolean = {
     val subject: Option[String] =
       matcher.source match {
-        case MatchSource.Value => Some(record.value.text)
-        case MatchSource.Key => Some(record.key.text)
+        case MatchSource.Value => Option.unless(record.value.absent)(record.value.text)
+        case MatchSource.Key => Option.unless(record.key.absent)(record.key.text)
         case MatchSource.Header(name) => record.headers.find(_.key == name).map(_.value)
       }
 

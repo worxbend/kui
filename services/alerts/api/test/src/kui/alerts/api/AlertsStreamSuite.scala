@@ -2,16 +2,27 @@ package kui.alerts.api
 
 import java.time.Instant
 
-import cats.effect.IO
+import cats.effect.{IO, Ref}
 import fs2.Stream
 import io.circe.parser.parse
 import munit.CatsEffectSuite
+import org.typelevel.otel4s.metrics.MeterProvider
+import sttp.capabilities.fs2.Fs2Streams
+import sttp.client4.*
+import sttp.client4.impl.cats.implicits.*
+import sttp.client4.testing.StreamBackendStub
+import sttp.tapir.server.stub4.TapirStreamStubInterpreter
 
-import kui.alerts.application.{AlertFeed, AlertStore}
+import kui.alerts.application.*
 import kui.alerts.domain.*
+import kui.contracts.KuiEndpoint
+import kui.http.principal.{PrincipalVerification, RbacGuard}
+import kui.http.sse.SseConfig
 import kui.kernel.ClusterId
 import kui.kernel.error.KuiError
+import kui.observability.{Correlation, Telemetry}
 import kui.security.Principal
+import kui.testkit.fakes.FakeStructuredLogger
 
 /** What one subscriber sees on the change stream.
   *
@@ -139,5 +150,136 @@ final class AlertsStreamSuite extends CatsEffectSuite {
       .map { frames =>
         assertEquals(frames.head.data.hcursor.keys.map(_.toList), Some(List("cluster", "openCount", "at")))
       }
+  }
+
+  private def streamPath(id: ClusterId): String =
+    s"/internal/v1/clusters/${id.value}/alerts/stream"
+
+  private def failingStore(
+      changesStream: Stream[IO, ClusterId],
+      failFeed: Boolean,
+      subscriptions: Ref[IO, Int]
+  ): AlertStore[IO] =
+    new AlertStore[IO] {
+      def feed(id: ClusterId, principal: Principal, limit: Int, markRead: Option[Instant]): IO[AlertFeed] =
+        if failFeed then IO.raiseError(new RuntimeException("store feed failed"))
+        else IO.pure(AlertFeed(Nil, 0, 1, Map.empty, 0, None, Some(at), Nil))
+
+      def acknowledge(
+          id: ClusterId,
+          event: AlertEventId,
+          when: Instant,
+          by: String
+      ): IO[Either[KuiError, AlertEvent]] = IO.raiseError(new IllegalStateException("not under test"))
+
+      def record(id: ClusterId, evaluation: Evaluation, when: Instant): IO[Unit] = IO.unit
+
+      def ruleState(id: ClusterId): IO[AlertRuleState] = IO.pure(AlertRuleState.empty)
+
+      def changes: Stream[IO, ClusterId] =
+        Stream.eval(subscriptions.update(_ + 1)) >> changesStream
+    }
+
+  test("AlertsRoutes.stream rejects an unknown cluster with 404 KUI-CLUSTER-NOT-FOUND and opens no stream") {
+    for {
+      logger <- FakeStructuredLogger[IO]
+      meter <- MeterProvider.noop[IO].get("kui.alerts")
+      rejections <- PrincipalVerification.rejectionCounter[IO](meter)
+      interceptors <- AlertsApi.interceptors[IO](Telemetry.noop[IO], rejections, logger)
+      subscriptions <- Ref.of[IO, Int](0)
+      store = failingStore(Stream.never[IO], failFeed = false, subscriptions)
+      profiles = new AlertsTestServer.Profiles
+      guard = MutationGuard.make[IO](profiles, AcknowledgementSink.noop[IO], logger)
+      useCases = AlertUseCases.make[IO](profiles, store, guard)
+      routes = AlertsApi.routes[IO](
+        useCases,
+        store,
+        Nil,
+        AlertsCapabilities.make[IO](profiles),
+        AlertsTestServer.codec,
+        rejections,
+        Telemetry.noop[IO],
+        logger,
+        RbacGuard.allowAll[IO]
+      )
+      backend = TapirStreamStubInterpreter(interceptors, StreamBackendStub[IO, Fs2Streams[IO]](summon))
+        .whenServerEndpointsRunLogic(routes)
+        .backend()
+      path = streamPath(AlertsTestServer.unknown)
+      signed <- AlertsTestServer.token("GET", path)
+      response <- basicRequest
+        .get(AlertsTestServer.address(path))
+        .header(KuiEndpoint.PrincipalHeader, signed.value)
+        .response(asStringAlways)
+        .send(backend)
+      subscribedCount <- subscriptions.get
+    } yield {
+      assertEquals(response.code.code, 404, response.body)
+      assert(response.body.contains("KUI-CLUSTER-NOT-FOUND"), response.body)
+      assertEquals(subscribedCount, 0, "unknown cluster must never subscribe to store.changes")
+    }
+  }
+
+  test("AlertsRoutes.stream emits a terminal SSE error event when store.feed or store.changes fails") {
+    val correlation = "corr-alerts-stream-err-1"
+
+    def runWithStore(store: AlertStore[IO], useLegacyOverload: Boolean): IO[(Int, String)] =
+      for {
+        logger <- FakeStructuredLogger[IO]
+        meter <- MeterProvider.noop[IO].get("kui.alerts")
+        rejections <- PrincipalVerification.rejectionCounter[IO](meter)
+        interceptors <- AlertsApi.interceptors[IO](Telemetry.noop[IO], rejections, logger)
+        profiles = new AlertsTestServer.Profiles
+        guard = MutationGuard.make[IO](profiles, AcknowledgementSink.noop[IO], logger)
+        useCases = AlertUseCases.make[IO](profiles, store, guard)
+        secured = AlertsApi.Securing[IO](
+          AlertsTestServer.codec,
+          rejections,
+          logger,
+          RbacGuard.allowAll[IO]
+        )
+        routes =
+          if useLegacyOverload then
+            AlertsRoutes.stream[IO](store, secured, Telemetry.noop[IO], logger, SseConfig.default)
+          else
+            AlertsRoutes.stream[IO](useCases, store, secured, Telemetry.noop[IO], logger, SseConfig.default)
+        backend = TapirStreamStubInterpreter(interceptors, StreamBackendStub[IO, Fs2Streams[IO]](summon))
+          .whenServerEndpointsRunLogic(routes)
+          .backend()
+        path = streamPath(AlertsTestServer.cluster)
+        signed <- AlertsTestServer.token("GET", path)
+        response <- basicRequest
+          .get(AlertsTestServer.address(path))
+          .header(KuiEndpoint.PrincipalHeader, signed.value)
+          .header(Correlation.HeaderName, correlation)
+          .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+          .send(backend)
+        wire <- response.body.through(fs2.text.utf8.decode).compile.string
+      } yield (response.code.code, wire)
+
+    for {
+      subs1 <- Ref.of[IO, Int](0)
+      subs2 <- Ref.of[IO, Int](0)
+      subs3 <- Ref.of[IO, Int](0)
+      changesFail <- runWithStore(
+        failingStore(Stream.raiseError[IO](new RuntimeException("topic boom")), failFeed = false, subs1),
+        useLegacyOverload = false
+      )
+      feedFail <- runWithStore(
+        failingStore(Stream.emit(AlertsTestServer.cluster), failFeed = true, subs2),
+        useLegacyOverload = false
+      )
+      legacyFail <- runWithStore(
+        failingStore(Stream.raiseError[IO](new RuntimeException("legacy boom")), failFeed = false, subs3),
+        useLegacyOverload = true
+      )
+    } yield List(changesFail, feedFail, legacyFail).foreach { case (status, wire) =>
+      assertEquals(status, 200, wire)
+      assert(clue(wire).contains("event: error\n"), wire)
+      assert(clue(wire).contains("KUI-INTERNAL"), wire)
+      assert(clue(wire).contains(correlation), wire)
+      assert(!wire.contains("boom"), "internal exception text must never leak onto the SSE wire")
+      assert(!wire.contains("store feed failed"), "internal exception text must never leak")
+    }
   }
 }

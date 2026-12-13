@@ -1,6 +1,7 @@
 package kui.kafka.auth
 
 import java.io.ByteArrayOutputStream
+import java.lang.reflect.{InvocationHandler, Method, Proxy}
 import java.nio.charset.StandardCharsets
 import java.nio.file.attribute.{PosixFilePermission, PosixFilePermissions}
 import java.nio.file.{Files as JFiles, Path as JPath}
@@ -8,12 +9,15 @@ import java.security.KeyStore
 import java.util.Base64
 
 import scala.jdk.CollectionConverters.*
+import scala.util.Using
 
-import cats.effect.{IO, Ref}
-import fs2.io.file.Path
+import cats.effect.{Async, IO, Ref}
+import cats.syntax.all.*
+import fs2.io.file.{Files, Path}
 
 import kui.kafka.auth.ClientPropertyRenderer.StoreRole
 import kui.kernel.cluster.*
+import kui.kernel.error.InfrastructureError
 import kui.kernel.{ClusterId, Secret}
 import kui.testkit.KuiIOSuite
 
@@ -374,5 +378,90 @@ final class KeyStoreMaterializerSuite extends KuiIOSuite {
 
   test("theDirectoryNameCarriesTheClusterId") {
     assertEquals(KeyStoreMaterializer.directoryName(id, "abcd1234"), "kui-kafka-auth-prod-abcd1234")
+  }
+
+  test("atomicTempDirectoryCreationHonoursNonExistentBaseAndSeparatesClients") {
+    val security = inlineTruststore(StoreType.Pkcs12, storeBase64("PKCS12"))
+    val expectedPrefix = KeyStoreMaterializer.directoryName(id, "")
+
+    for {
+      parent <- temporaryBase
+      nestedBase = Path.fromNioPath(parent.toNioPath.resolve("nested-tmpfs"))
+      result <- (
+        KeyStoreMaterializer.resource[IO](connection(security), Some(nestedBase)),
+        KeyStoreMaterializer.resource[IO](connection(security), Some(nestedBase))
+      ).tupled.use { (first, second) =>
+        IO {
+          val firstDir = JPath
+            .of(
+              first
+                .fold(e => fail(e.message), _.getOrElse(StoreRole.TrustStore, fail("no path")))
+            )
+            .getParent
+          val secondDir = JPath
+            .of(
+              second
+                .fold(e => fail(e.message), _.getOrElse(StoreRole.TrustStore, fail("no path")))
+            )
+            .getParent
+
+          assertEquals(firstDir.getParent, nestedBase.toNioPath)
+          assertEquals(secondDir.getParent, nestedBase.toNioPath)
+          assert(firstDir.getFileName.toString.startsWith(expectedPrefix), firstDir.toString)
+          assert(secondDir.getFileName.toString.startsWith(expectedPrefix), secondDir.toString)
+          assertNotEquals(firstDir, secondDir)
+          assertEquals(
+            JFiles.getPosixFilePermissions(firstDir).asScala.toSet,
+            Set(
+              PosixFilePermission.OWNER_READ,
+              PosixFilePermission.OWNER_WRITE,
+              PosixFilePermission.OWNER_EXECUTE
+            )
+          )
+          (firstDir, secondDir)
+        }
+      }
+      remaining <- IO(Using.resource(JFiles.list(nestedBase.toNioPath))(_.toList.asScala.toList))
+    } yield {
+      assert(!JFiles.exists(result._1), s"${result._1} survived release")
+      assert(!JFiles.exists(result._2), s"${result._2} survived release")
+      assertEquals(remaining, Nil)
+    }
+  }
+
+  test("createdDirectoryIsCleanedUpWhenSetPosixPermissionsFails") {
+    val security = inlineTruststore(StoreType.Pkcs12, storeBase64("PKCS12"))
+    val delegate = Files[IO]
+
+    val handler: InvocationHandler = (_: Any, method: Method, args: Array[Object] | Null) =>
+      if method.getName == "setPosixPermissions" then
+        IO.raiseError[Unit](new UnsupportedOperationException("non-POSIX filesystem"))
+      else if args == null then method.invoke(delegate)
+      else method.invoke(delegate, args*)
+
+    val failingPosixFiles: Files[IO] = Proxy
+      .newProxyInstance(classOf[Files[IO]].getClassLoader, Array(classOf[Files[IO]]), handler)
+      .asInstanceOf[Files[IO]]
+
+    for {
+      base <- temporaryBase
+      outcome <- KeyStoreMaterializer
+        .resource[IO](connection(security), Some(base))(using Async[IO], failingPosixFiles)
+        .use(IO.pure)
+      remaining <- IO(Using.resource(JFiles.list(base.toNioPath))(_.toList.asScala.toList))
+    } yield {
+      assert(
+        outcome.left.toOption.exists {
+          case _: InfrastructureError.Unreachable => true
+          case _ => false
+        },
+        s"expected InfrastructureError.Unreachable, got: $outcome"
+      )
+      assertEquals(
+        remaining,
+        Nil,
+        s"temp directory leaked after setPosixPermissions failure: $remaining"
+      )
+    }
   }
 }

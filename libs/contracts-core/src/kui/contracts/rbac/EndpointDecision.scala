@@ -1,10 +1,12 @@
 package kui.contracts.rbac
 
+import scala.annotation.tailrec
+
 import sttp.tapir.AnyEndpoint
 
 import kui.kernel.ClusterId
 import kui.security.Principal
-import kui.security.rbac.{ClusterFlags, Decision, DenialReason, Rbac, RbacPolicy}
+import kui.security.rbac.{ClusterFlags, Decision, DenialReason, Permission, Rbac, RbacPolicy, ResourceAccess}
 
 /** May this principal call this endpoint? — the whole question, in one pure function.
   *
@@ -38,25 +40,19 @@ object EndpointDecision {
       cluster: Option[ClusterId],
       requestSegments: List[String]
   ): Either[String, Decision] =
-    EndpointAuthorization.accessRequest(endpoint, cluster, requestSegments).map { request =>
-      val declared = EndpointAuthorization.of(endpoint).toList.flatMap(_.requirements)
-      val allAltering = declared.flatMap(_.actions).filter(_.isAlter).toSet
-      val readOnlyDenied = cluster match {
-        case Some(id) if flags.readOnly && allAltering.nonEmpty =>
-          Some(Decision.Denied(DenialReason.ReadOnlyCluster(id, allAltering)))
-        case _ => None
-      }
+    EndpointAuthorization.resolveForDecision(endpoint, cluster, requestSegments).map { resolved =>
+      val declared = resolved.declared.requirements
 
-      Rbac.decide(policy, principal, ClusterFlags.Writable, request.copy(resources = Nil)) match {
-        case denied: Decision.Denied => denied
-        case Decision.Allowed =>
-          readOnlyDenied.getOrElse {
-            Rbac.decide(policy, principal, flags, request) match {
-              case denied: Decision.Denied => denied
-              case Decision.Allowed => bodyNamedGate(policy, principal, declared, cluster)
-            }
+      if !policy.enabled then readOnlyGate(flags, cluster, declared).getOrElse(Decision.Allowed)
+      else
+        clusterGate(policy, principal, cluster)
+          .orElse(readOnlyGate(flags, cluster, declared))
+          .getOrElse {
+            val granted = Rbac.effectivePermissions(policy, principal, cluster)
+            resourceGate(granted, resolved.request.resources)
+              .orElse(bodyNamedGate(granted, declared))
+              .getOrElse(Decision.Allowed)
           }
-      }
     }
 
   /** The exact verdict for an endpoint whose [[NameSource.RequestBody]] fields have been extracted by the
@@ -79,10 +75,55 @@ object EndpointDecision {
       .accessRequestWithBody(endpoint, cluster, requestSegments, bodyResources)
       .map(request => Rbac.decide(policy, principal, flags, request))
 
+  private def clusterGate(
+      policy: RbacPolicy,
+      principal: Principal,
+      cluster: Option[ClusterId]
+  ): Option[Decision.Denied] = cluster.flatMap { id =>
+    val covered = policy.defaultRole.isDefined || policy.held(principal.roles).exists(_.clusters.contains(id))
+    Option.when(!covered)(Decision.Denied(DenialReason.NoClusterAccess(id)))
+  }
+
+  private def readOnlyGate(
+      flags: ClusterFlags,
+      cluster: Option[ClusterId],
+      requirements: List[ResourceRequirement]
+  ): Option[Decision.Denied] =
+    if !flags.readOnly then None
+    else
+      cluster.flatMap { id =>
+        val altering = requirements.flatMap(_.actions).filter(_.isAlter).toSet
+        Option.when(altering.nonEmpty)(Decision.Denied(DenialReason.ReadOnlyCluster(id, altering)))
+      }
+
+  private def resourceGate(
+      granted: List[Permission],
+      resources: List[ResourceAccess]
+  ): Option[Decision.Denied] =
+    resources.iterator.map(checkResource(granted, _)).collectFirst { case Some(denied) => denied }
+
+  @tailrec
+  private def checkResource(granted: List[Permission], access: ResourceAccess): Option[Decision.Denied] = {
+    val held = granted
+      .filter(_.covers(access.resource, access.name))
+      .flatMap(_.actions)
+      .toSet
+
+    val missing = access.actions.diff(held)
+
+    if missing.isEmpty then None
+    else
+      access.fallback match {
+        case Some(parent) => checkResource(granted, parent)
+        case None =>
+          Some(Decision.Denied(DenialReason.MissingActions(access.resource, access.name, missing)))
+      }
+  }
+
   /** The coarse half of the check for a resource whose name is only in the request body.
     *
     * [[decide]] above has already applied the cluster gate, the combined read-only gate across both path- and
-    * body-named requirements, and `Rbac.decide` over every requirement whose name this side of the hop can
+    * body-named requirements, and [[resourceGate]] over every requirement whose name this side of the hop can
     * see. What remains is each requirement named [[NameSource.RequestBody]] — a topic create names its topic
     * in the body — where this asserts that **the principal holds each required action on *some* pattern of
     * that resource**: somebody with no topic permissions at all cannot reach the create endpoint; somebody
@@ -95,37 +136,28 @@ object EndpointDecision {
     * that is supposed to know none of them.
     */
   private def bodyNamedGate(
-      policy: RbacPolicy,
-      principal: Principal,
-      requirements: List[ResourceRequirement],
-      cluster: Option[ClusterId]
-  ): Decision = {
-    val bodyNamed = requirements.filter(requirement =>
-      requirement.name match {
-        case NameSource.RequestBody(_) => true
-        case _ => false
+      granted: List[Permission],
+      requirements: List[ResourceRequirement]
+  ): Option[Decision.Denied] =
+    requirements.iterator
+      .collect { case requirement @ ResourceRequirement(_, NameSource.RequestBody(_), _) =>
+        checkBodyNamed(granted, requirement)
       }
+      .collectFirst { case Some(denied) => denied }
+
+  private def checkBodyNamed(
+      granted: List[Permission],
+      requirement: ResourceRequirement
+  ): Option[Decision.Denied] = {
+    val missing = requirement.actions.filterNot(action =>
+      granted.exists(permission =>
+        permission.resource == requirement.resource &&
+          permission.value.isDefined &&
+          permission.actions.contains(action)
+      )
     )
-
-    if bodyNamed.isEmpty || !policy.enabled then Decision.Allowed
-    else {
-      val granted = Rbac.effectivePermissions(policy, principal, cluster)
-
-      bodyNamed
-        .flatMap { requirement =>
-          val missing = requirement.actions.filterNot(action =>
-            granted.exists(permission =>
-              permission.resource == requirement.resource &&
-                permission.value.isDefined &&
-                permission.actions.contains(action)
-            )
-          )
-          Option.when(missing.nonEmpty)(
-            Decision.Denied(DenialReason.MissingActions(requirement.resource, None, missing))
-          )
-        }
-        .headOption
-        .getOrElse(Decision.Allowed)
-    }
+    Option.when(missing.nonEmpty)(
+      Decision.Denied(DenialReason.MissingActions(requirement.resource, None, missing))
+    )
   }
 }

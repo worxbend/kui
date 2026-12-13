@@ -112,6 +112,28 @@ final class ProtobufPayloadSuite extends FunSuite {
     assert(refused.left.exists(_.contains("top level")), refused)
   }
 
+  test("deeply nested message declarations fail cleanly instead of overflowing the stack") {
+    def nestedSchema(levels: Int): String = {
+      val open = (1 to levels).map(i => s"message M$i {").mkString(" ")
+      val close = "}" * levels
+      s"""syntax = "proto3"; $open string leaf = 1; $close"""
+    }
+
+    val atLimit = ProtoSchema.parse(nestedSchema(ProtoSchema.MaxMessageDepth))
+    assert(atLimit.isRight, atLimit)
+    val parsedAtLimit = atLimit.fold(fail(_), identity)
+    assertEquals(parsedAtLimit.messagesByName.size, ProtoSchema.MaxMessageDepth)
+    assertEquals(parsedAtLimit.resolved.messagesByName.size, ProtoSchema.MaxMessageDepth)
+
+    val overLimit = ProtoSchema.parse(nestedSchema(ProtoSchema.MaxMessageDepth + 1))
+    assert(overLimit.isLeft, overLimit)
+    assert(overLimit.left.exists(_.contains("Protobuf parser limit")), overLimit)
+
+    val extreme = ProtoSchema.parse(nestedSchema(5000))
+    assert(extreme.isLeft, extreme)
+    assert(extreme.left.exists(_.contains("Protobuf parser limit")), extreme)
+  }
+
   // -------------------------------------------------------------------------------------------
   // The decoder
   // -------------------------------------------------------------------------------------------

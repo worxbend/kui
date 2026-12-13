@@ -1,6 +1,8 @@
 package kui.kernel.cluster
 
-import kui.kernel.ValidationError
+import cats.syntax.all.*
+
+import kui.kernel.{Host, Port, ValidationError}
 
 /** A comma-separated `host:port` list, exactly as Kafka's `bootstrap.servers` wants it.
   *
@@ -20,9 +22,6 @@ object BootstrapServers {
   private val Expected: String =
     "a comma-separated list of host:port entries, such as 'broker-1:9092,broker-2:9092'"
 
-  private val MinPort: Int = 1
-  private val MaxPort: Int = 65535
-
   /** Accepts `host:port[,host:port]*`.
     *
     * Whitespace around an entry is trimmed, because a YAML list folded across lines produces it and an
@@ -39,21 +38,13 @@ object BootstrapServers {
     if trimmed.forall(_.isEmpty) then Left(ValidationError.Format(Field, Expected, entries.mkString(",")))
     else
       for {
-        checked <- traverseEntries(trimmed)
+        checked <- trimmed.traverse(checkEntry)
         _ <- rejectDuplicates(checked)
       } yield checked.mkString(",")
   }
 
   /** Wraps a value that has already been validated somewhere else. Never call it on user input. */
   def unsafe(raw: String): BootstrapServers = raw
-
-  private def traverseEntries(entries: List[String]): Either[ValidationError, List[String]] =
-    entries.foldLeft[Either[ValidationError, List[String]]](Right(Nil)) { (acc, entry) =>
-      for {
-        soFar <- acc
-        checked <- checkEntry(entry)
-      } yield soFar :+ checked
-    }
 
   /** One `host:port`. A bracketed IPv6 literal (`[::1]:9092`) keeps the colons inside the brackets; any other
     * entry may contain only one colon, so `::1` is a host with no port and not host `:` with port `1`.
@@ -72,23 +63,41 @@ object BootstrapServers {
   }
 
   /** A host that itself contains a colon is an IPv6 literal, and that is a real host only inside non-empty
-    * brackets. Anything else is real unless it is empty or `[]`, so `[]:9092` is a port and nothing else.
+    * brackets with no nested brackets. Any other host must not contain brackets at all. Both forms must also
+    * satisfy [[Host.from]], which refuses whitespace, path separators, control characters, and over-long
+    * names.
     */
-  private def hasRealHost(host: String): Boolean =
-    if host.contains(':') then host.startsWith("[") && host.endsWith("]") && host.length > 2
-    else host.nonEmpty && host != "[]"
+  private def hasRealHost(host: String): Boolean = {
+    val validShape =
+      if host.contains(':') then
+        host.startsWith("[") &&
+        host.endsWith("]") &&
+        host.length > 2 &&
+        !host.substring(1, host.length - 1).exists(c => c == '[' || c == ']')
+      else host.nonEmpty && !host.contains('[') && !host.contains(']')
+
+    validShape && Host.from(host).isRight
+  }
 
   private def formatError(entry: String): Either[ValidationError, String] =
     Left(ValidationError.Format(Field, Expected, entry))
 
+  private def isAsciiDigit(c: Char): Boolean = c >= '0' && c <= '9'
+
   private def checkPort(entry: String, port: String): Either[ValidationError, String] =
-    if !port.forall(_.isDigit) then formatError(entry)
+    if port.isEmpty || !port.forall(isAsciiDigit) then formatError(entry)
     else
       port.toIntOption match {
-        case Some(number) if number >= MinPort && number <= MaxPort => Right(entry)
-        case _ =>
-          Left(ValidationError.Range(Field, Some(MinPort.toString), Some(MaxPort.toString), port))
+        case Some(number) => Port.from(number).leftMap(withBootstrapField).as(entry)
+        case None =>
+          Left(ValidationError.Range(Field, Some(Port.Min.toString), Some(Port.Max.toString), port))
       }
+
+  private def withBootstrapField(error: ValidationError): ValidationError = error match {
+    case ValidationError.Format(_, expected, got) => ValidationError.Format(Field, expected, got)
+    case ValidationError.Range(_, min, max, got) => ValidationError.Range(Field, min, max, got)
+    case ValidationError.Invariant(_, rule) => ValidationError.Invariant(Field, rule)
+  }
 
   private def rejectDuplicates(entries: List[String]): Either[ValidationError, Unit] = {
     val duplicates = entries.diff(entries.distinct).distinct

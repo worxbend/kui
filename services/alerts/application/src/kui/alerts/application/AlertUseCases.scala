@@ -1,8 +1,8 @@
 package kui.alerts.application
 
-import cats.Monad
 import cats.effect.kernel.Clock
 import cats.syntax.all.*
+import cats.{Applicative, Monad}
 
 import kui.alerts.domain.{AlertEvent, AlertEventId}
 import kui.kernel.ClusterId
@@ -52,6 +52,12 @@ trait AlertUseCases[F[_]] {
       cluster: ClusterId,
       event: AlertEventId
   ): F[Either[KuiError, AcknowledgedAlert]]
+
+  /** Checks whether `cluster` is a configured cluster before opening long-lived streams. */
+  def validateCluster(cluster: ClusterId)(using applicative: Applicative[F]): F[Either[KuiError, Unit]] = {
+    val _ = cluster
+    applicative.pure(().asRight[KuiError])
+  }
 }
 
 object AlertUseCases {
@@ -105,5 +111,10 @@ object AlertUseCases {
             )
           } yield answer
         }
+
+      override def validateCluster(
+          cluster: ClusterId
+      )(using applicative: Applicative[F]): F[Either[KuiError, Unit]] =
+        applicative.map(profiles.profileOf(cluster))(_.void)
     }
 }

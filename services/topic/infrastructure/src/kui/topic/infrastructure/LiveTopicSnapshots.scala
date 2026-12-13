@@ -4,8 +4,9 @@ import java.time.Instant
 
 import scala.concurrent.duration.FiniteDuration
 
-import cats.effect.kernel.{Clock, Concurrent, Ref, Resource, Temporal}
+import cats.effect.kernel.{Clock, Concurrent, Outcome, Ref, Resource, Temporal}
 import cats.effect.std.Supervisor
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
 
@@ -44,6 +45,12 @@ object LiveTopicSnapshots {
     */
   val Name: String = "topic.list"
 
+  private[infrastructure] enum RefreshState {
+    case Idle
+    case Running
+    case Pending
+  }
+
   def resource[F[_]: Temporal](
       clusters: List[ClusterId],
       admin: TopicAdmin[F],
@@ -52,8 +59,8 @@ object LiveTopicSnapshots {
       logger: StructuredLogger[F],
       scrapeTimeout: Option[FiniteDuration] = None
   ): Resource[F, TopicSnapshots[F]] =
-    clusters
-      .traverse(cluster =>
+    for {
+      cells <- clusters.traverse(cluster =>
         // One previous-scrape reference per cluster, created with the cell and released with it. It is what
         // the produce rate is differenced against, and it is a `Ref` beside the cell rather than a read of
         // the cell itself because the load runs *inside* the cell's own construction: at the moment the
@@ -70,8 +77,9 @@ object LiveTopicSnapshots {
               .map(cluster -> _)
           )
       )
-      .mproduct(_ => Supervisor[F])
-      .map((cells, supervisor) => make[F](cells.toMap, supervisor))
+      supervisor <- Supervisor[F]
+      states <- Resource.eval(Ref.of[F, Map[ClusterId, RefreshState]](Map.empty))
+    } yield makeWith[F](cells.toMap, supervisor, states)
 
   /** The registry over cells that already exist, so a test can hand in `SnapshotCell.constant`.
     *
@@ -95,7 +103,74 @@ object LiveTopicSnapshots {
         * to the broker no matter how many fibers ask.
         */
       def requestRefresh(cluster: ClusterId): F[Boolean] =
-        cells.get(cluster).traverse(cell => supervisor.supervise(cell.refresh)).map(_.isDefined)
+        cells.get(cluster).traverse(cell => supervisor.supervise(cell.refresh.attempt.void)).map(_.isDefined)
+    }
+
+  /** Coalescing variant used by [[resource]] (and testable directly with a counting `Supervisor`).
+    *
+    * At most one supervised refresh fiber runs per cluster at any time:
+    *   - `Idle -> Running` starts the single supervised loop;
+    *   - `Running -> Pending` and `Pending -> Pending` spawn zero additional fibers and guarantee one
+    *     follow-up `cell.refresh` once the current pass finishes, so a mutation committed mid-scrape is not
+    *     lost by joining the stale pre-mutation scrape.
+    */
+  private[infrastructure] def makeWith[F[_]: Concurrent](
+      cells: Map[ClusterId, SnapshotCell[F, TopicSnapshot]],
+      supervisor: Supervisor[F],
+      states: Ref[F, Map[ClusterId, RefreshState]]
+  ): TopicSnapshots[F] =
+    new TopicSnapshots[F] {
+      def of(cluster: ClusterId): F[Option[SnapshotCell[F, TopicSnapshot]]] = cells.get(cluster).pure[F]
+
+      def requestRefresh(cluster: ClusterId): F[Boolean] =
+        cells.get(cluster) match {
+          case None => false.pure[F]
+          case Some(cell) =>
+            Concurrent[F].uncancelable { _ =>
+              states
+                .modify { current =>
+                  current.getOrElse(cluster, RefreshState.Idle) match {
+                    case RefreshState.Idle =>
+                      (current.updated(cluster, RefreshState.Running), true)
+                    case RefreshState.Running | RefreshState.Pending =>
+                      (current.updated(cluster, RefreshState.Pending), false)
+                  }
+                }
+                .flatMap { shouldStart =>
+                  if shouldStart then
+                    supervisor
+                      .supervise(drainRefresh(cluster, cell, states))
+                      .onError(_ => states.update(_ - cluster))
+                      .as(true)
+                  else true.pure[F]
+                }
+            }
+        }
+    }
+
+  private def drainRefresh[F[_]: Concurrent](
+      cluster: ClusterId,
+      cell: SnapshotCell[F, TopicSnapshot],
+      states: Ref[F, Map[ClusterId, RefreshState]]
+  ): F[Unit] =
+    Concurrent[F].uncancelable { poll =>
+      ().tailRecM { _ =>
+        poll(cell.refresh.attempt.void)
+          .guaranteeCase {
+            case Outcome.Succeeded(_) => Concurrent[F].unit
+            case Outcome.Errored(_) | Outcome.Canceled() => states.update(_ - cluster)
+          }
+          .flatMap { _ =>
+            states.modify { current =>
+              current.getOrElse(cluster, RefreshState.Idle) match {
+                case RefreshState.Pending =>
+                  (current.updated(cluster, RefreshState.Running), Left(()))
+                case RefreshState.Running | RefreshState.Idle =>
+                  (current - cluster, Right(()))
+              }
+            }
+          }
+      }
     }
 
   /** One scrape, as the `load` a cell runs.
@@ -126,23 +201,24 @@ object LiveTopicSnapshots {
       )
     )
 
-    for {
-      result <- boundedScrape
-      now <- Clock[F].realTimeInstant
-      before <- previous.get
-      snapshot <- result match {
-        case Right(scraped) =>
-          TopicSnapshot.of(scraped.topics.toVector, now, scraped.incomplete, before).pure[F]
-        case Left(failure) =>
-          Temporal[F].raiseError[TopicSnapshot](SnapshotLoadFailure(asKuiError(failure)))
-      }
-      // Only a scrape that produced a snapshot becomes the next one's predecessor. A failed pass leaves the
-      // previous one in place, so the rate after an outage is measured across the gap rather than refusing
-      // for ever — and it is measured against a real earlier observation, which is what the arithmetic
-      // needs. The interval is longer than the refresh interval, which is correct: that is how long it
-      // actually was.
-      _ <- previous.set(Some(snapshot))
-    } yield snapshot
+    boundedScrape.flatMap {
+      case Left(failure) =>
+        Temporal[F].raiseError[TopicSnapshot](SnapshotLoadFailure(asKuiError(failure)))
+      case Right(scraped) =>
+        Clock[F].realTimeInstant.flatMap { now =>
+          // Atomically difference against and advance `previous`, ignoring any older concurrent/invalidated
+          // scrape that finishes after a newer snapshot has already been recorded. A failed pass never
+          // reaches here, so the rate after an outage is still measured across the gap against the last real
+          // observation.
+          previous.modify { before =>
+            val snapshot = TopicSnapshot.of(scraped.topics.toVector, now, scraped.incomplete, before)
+            val next =
+              if before.forall(prev => !now.isBefore(prev.scrapedAt)) then Some(snapshot)
+              else before
+            (next, snapshot)
+          }
+        }
+    }
   }
 
   /** A `TopicError` as the `KuiError` a snapshot's `Offline` status carries.

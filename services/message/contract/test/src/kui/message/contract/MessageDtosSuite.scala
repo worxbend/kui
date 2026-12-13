@@ -312,6 +312,36 @@ final class MessageDtosSuite extends FunSuite {
     assertEquals(fieldIsOptional[PurgePlanDto]("records"), false)
   }
 
+  test("aPurgePartitionWithInvertedWatermarksIsRefusedByDecoderAndClampedOnModel") {
+    val invertedJson = """{"partition":0,"lowWatermark":20,"highWatermark":10}"""
+    assert(parse(invertedJson).flatMap(_.as[PurgePartitionPlanDto]).isLeft)
+
+    val emptyJson = """{"partition":0,"lowWatermark":20,"highWatermark":20}"""
+    assertEquals(
+      parse(emptyJson).flatMap(_.as[PurgePartitionPlanDto]).map(_.records),
+      Right(0L)
+    )
+
+    val directInverted = PurgePartitionPlanDto(
+      partition = PartitionId.unsafe(0),
+      lowWatermark = Offset.unsafe(20L),
+      highWatermark = Offset.unsafe(10L)
+    )
+    assertEquals(directInverted.records, 0L)
+  }
+
+  test("purgePlanDtoSaturatesRecordTotalInsteadOfOverflowingNegative") {
+    val hugePlan = purgePlan.copy(
+      partitions = List(
+        PurgePartitionPlanDto(PartitionId.unsafe(0), Offset.unsafe(0L), Offset.unsafe(Long.MaxValue)),
+        PurgePartitionPlanDto(PartitionId.unsafe(1), Offset.unsafe(0L), Offset.unsafe(Long.MaxValue))
+      )
+    )
+
+    assertEquals(hugePlan.records, Long.MaxValue)
+    assert(!hugePlan.isNoOp)
+  }
+
   test("theJvmAndJsEncodersAgree") {
     GoldenDocuments.all.foreach { case (file, document) =>
       assert(parse(document).isRight, s"$file is not JSON on this platform")

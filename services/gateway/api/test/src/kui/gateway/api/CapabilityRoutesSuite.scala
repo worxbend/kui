@@ -5,7 +5,8 @@ import java.time.Instant
 import scala.concurrent.duration.DurationInt
 
 import cats.effect.IO
-import cats.effect.kernel.{Ref, Resource}
+import cats.effect.kernel.{Deferred, Ref, Resource}
+import cats.effect.std.CountDownLatch
 import cats.syntax.all.*
 import io.circe.parser.decode
 import munit.CatsEffectSuite
@@ -13,6 +14,7 @@ import sttp.client4.*
 
 import kui.contracts.ErrorEnvelope
 import kui.contracts.capability.{
+  CapabilityChange,
   CapabilityEntry,
   CapabilityKey,
   CapabilitySnapshot,
@@ -35,6 +37,7 @@ final class CapabilityRoutesSuite extends CatsEffectSuite {
   private val cluster = ServiceId.unsafe("cluster")
   private val topic = ServiceId.unsafe("topic")
   private val clusterKey = CapabilityKey(cluster, None)
+  private val topicKey = CapabilityKey(topic, None)
 
   private val outage: CapabilityState =
     CapabilityState.Unavailable(ReasonCode.UpstreamUnavailable, "refused", Instant.EPOCH)
@@ -75,7 +78,11 @@ final class CapabilityRoutesSuite extends CatsEffectSuite {
   private def streamPath = s"${GatewayEndpoints.ApiPrefix}/capabilities/stream"
 
   /** Reads frames off the live stream until `count` of them have arrived, then gives up the connection. */
-  private def frames(server: GatewayTestServer.Running, count: Int): IO[List[String]] =
+  private def frames(
+      server: GatewayTestServer.Running,
+      count: Int,
+      onFirstFrame: IO[Unit] = IO.unit
+  ): IO[List[String]] =
     basicRequest
       .get(server.at(streamPath))
       .response(asStreamAlwaysUnsafe(sttp.capabilities.fs2.Fs2Streams[IO]))
@@ -87,6 +94,9 @@ final class CapabilityRoutesSuite extends CatsEffectSuite {
           .split(_.isEmpty)
           .map(_.toList.mkString("\n"))
           .filter(_.nonEmpty)
+          .zipWithIndex
+          .evalTap { case (_, index) => if index == 0L then onFirstFrame else IO.unit }
+          .map(_._1)
           .take(count.toLong)
           .compile
           .toList
@@ -113,6 +123,14 @@ final class CapabilityRoutesSuite extends CatsEffectSuite {
 
   private def dataOf(frame: String): String =
     frame.linesIterator.filter(_.startsWith("data: ")).map(_.drop("data: ".length)).mkString("\n")
+
+  private def decodeSnapshot(frame: String): CapabilitySnapshot =
+    decode[CapabilitySnapshot](dataOf(frame))
+      .fold(error => fail(s"expected CapabilitySnapshot in '$frame': ${error.getMessage}"), identity)
+
+  private def decodeChange(frame: String): CapabilityChange =
+    decode[CapabilityChange](dataOf(frame))
+      .fold(error => fail(s"expected CapabilityChange in '$frame': ${error.getMessage}"), identity)
 
   test("snapshotListsEveryConfiguredService") {
     fixture().use { (server, _, _) =>
@@ -161,19 +179,30 @@ final class CapabilityRoutesSuite extends CatsEffectSuite {
   test("streamSendsOneEventPerChangeAfterTheSnapshot") {
     fixture(heartbeat = 30.seconds).use { (server, registry, _) =>
       for {
+        snapshotReceived <- Deferred[IO, Unit]
         received <- (
-          frames(server, 3),
-          IO.sleep(500.millis) *>
+          frames(server, 3, onFirstFrame = snapshotReceived.complete(()).void),
+          snapshotReceived.get *>
             registry.report(clusterKey, outage) *>
-            registry.report(CapabilityKey(topic, None), CapabilityState.Available)
-        ).parMapN((frames, _) => frames)
+            registry.report(topicKey, CapabilityState.Available)
+        ).parMapN((collected, _) => collected)
       } yield {
         assertEquals(received.size, 3)
         received.foreach(frame => assertEquals(eventNameOf(frame), CapabilityRoutes.EventName))
         // The snapshot, then exactly one frame per change, in the order the changes happened.
-        val changes = received.tail.map(dataOf)
-        assert(changes.head.contains("unavailable"), changes.head)
-        assert(changes(1).contains("topic"), changes(1))
+        val snapshot = decodeSnapshot(received.head)
+        val initialByKey = snapshot.entries.map(entry => entry.key -> entry.state).toMap
+        assertEquals(initialByKey.keySet, Set(clusterKey, topicKey))
+
+        val firstChange = decodeChange(received(1))
+        assertEquals(firstChange.entry.key, clusterKey)
+        assertEquals(firstChange.entry.state, outage)
+        assertEquals(firstChange.previous, initialByKey.get(clusterKey))
+
+        val secondChange = decodeChange(received(2))
+        assertEquals(secondChange.entry.key, topicKey)
+        assertEquals(secondChange.entry.state, CapabilityState.Available)
+        assertEquals(secondChange.previous, initialByKey.get(topicKey))
       }
     }
   }
@@ -183,6 +212,8 @@ final class CapabilityRoutesSuite extends CatsEffectSuite {
     // what stops it, so its absence has to fail a test.
     fixture().use { (server, _, _) =>
       frames(server, 2).map { received =>
+        assertEquals(eventNameOf(received.head), CapabilityRoutes.EventName)
+        assertEquals(decodeSnapshot(received.head).entries.map(_.key).toSet, Set(clusterKey, topicKey))
         assertEquals(eventNameOf(received(1)), "heartbeat")
       }
     }
@@ -190,14 +221,24 @@ final class CapabilityRoutesSuite extends CatsEffectSuite {
 
   test("twoConcurrentSubscribersBothReceiveEveryChange") {
     fixture(heartbeat = 30.seconds).use { (server, registry, _) =>
-      (
-        frames(server, 2),
-        frames(server, 2),
-        IO.sleep(700.millis) *> registry.report(clusterKey, outage)
-      ).parMapN { (first, second, _) =>
-        List(first, second).foreach { received =>
-          assertEquals(received.size, 2)
-          assertEquals(eventNameOf(received.head), CapabilityRoutes.EventName)
+      CountDownLatch[IO](2).flatMap { bothSubscribed =>
+        (
+          frames(server, 2, onFirstFrame = bothSubscribed.release),
+          frames(server, 2, onFirstFrame = bothSubscribed.release),
+          bothSubscribed.await *> registry.report(clusterKey, outage)
+        ).parMapN { (first, second, _) =>
+          List(first, second).foreach { received =>
+            assertEquals(received.size, 2)
+            received.foreach(frame => assertEquals(eventNameOf(frame), CapabilityRoutes.EventName))
+            val snapshot = decodeSnapshot(received.head)
+            val initialByKey = snapshot.entries.map(entry => entry.key -> entry.state).toMap
+            assertEquals(initialByKey.keySet, Set(clusterKey, topicKey))
+
+            val change = decodeChange(received(1))
+            assertEquals(change.entry.key, clusterKey)
+            assertEquals(change.entry.state, outage)
+            assertEquals(change.previous, initialByKey.get(clusterKey))
+          }
         }
       }
     }
@@ -207,13 +248,27 @@ final class CapabilityRoutesSuite extends CatsEffectSuite {
     fixture(heartbeat = 30.seconds).use { (server, registry, _) =>
       for {
         // One browser opens the stream, reads its snapshot, and goes away.
-        _ <- frames(server, 1)
+        disconnected <- frames(server, 1)
+        _ = assertEquals(
+          decodeSnapshot(disconnected.head).entries.map(_.key).toSet,
+          Set(clusterKey, topicKey)
+        )
         // The other is still there and still gets its changes.
+        snapshotReceived <- Deferred[IO, Unit]
         received <- (
-          frames(server, 2),
-          IO.sleep(700.millis) *> registry.report(clusterKey, outage)
-        ).parMapN((frames, _) => frames)
-      } yield assertEquals(received.size, 2)
+          frames(server, 2, onFirstFrame = snapshotReceived.complete(()).void),
+          snapshotReceived.get *> registry.report(clusterKey, outage)
+        ).parMapN((collected, _) => collected)
+      } yield {
+        assertEquals(received.size, 2)
+        received.foreach(frame => assertEquals(eventNameOf(frame), CapabilityRoutes.EventName))
+        val snapshot = decodeSnapshot(received.head)
+        val initialByKey = snapshot.entries.map(entry => entry.key -> entry.state).toMap
+        val change = decodeChange(received(1))
+        assertEquals(change.entry.key, clusterKey)
+        assertEquals(change.entry.state, outage)
+        assertEquals(change.previous, initialByKey.get(clusterKey))
+      }
     }
   }
 
@@ -221,28 +276,37 @@ final class CapabilityRoutesSuite extends CatsEffectSuite {
     // Documented behaviour, not an oversight: the capability stream carries no cursor, because capability
     // state is small and idempotent. Resending all of it costs one frame and cannot leave a client
     // holding a half-applied history.
-    fixture().use { (server, _, _) =>
-      basicRequest
-        .get(server.at(streamPath))
-        .header("Last-Event-ID", "whatever-a-browser-remembered")
-        .response(asStreamAlwaysUnsafe(sttp.capabilities.fs2.Fs2Streams[IO]))
-        .send(server.backend)
-        .flatMap(
-          _.body
-            .through(fs2.text.utf8.decode)
-            .through(fs2.text.lines)
-            .split(_.isEmpty)
-            .map(_.toList.mkString("\n"))
-            .filter(_.nonEmpty)
-            .take(1)
-            .compile
-            .toList
-        )
-        .timeout(20.seconds)
-        .map { received =>
-          assertEquals(eventNameOf(received.head), CapabilityRoutes.EventName)
-          assert(decode[CapabilitySnapshot](dataOf(received.head)).isRight, received.head)
+    fixture().use { (server, registry, _) =>
+      for {
+        _ <- registry.report(clusterKey, outage)
+        received <- basicRequest
+          .get(server.at(streamPath))
+          .header("Last-Event-ID", "whatever-a-browser-remembered")
+          .response(asStreamAlwaysUnsafe(sttp.capabilities.fs2.Fs2Streams[IO]))
+          .send(server.backend)
+          .flatMap(
+            _.body
+              .through(fs2.text.utf8.decode)
+              .through(fs2.text.lines)
+              .split(_.isEmpty)
+              .map(_.toList.mkString("\n"))
+              .filter(_.nonEmpty)
+              .take(1)
+              .compile
+              .toList
+          )
+          .timeout(20.seconds)
+      } yield {
+        assertEquals(eventNameOf(received.head), CapabilityRoutes.EventName)
+        val snapshot = decodeSnapshot(received.head)
+        val byKey = snapshot.entries.map(entry => entry.key -> entry.state).toMap
+        assertEquals(byKey.keySet, Set(clusterKey, topicKey))
+        assertEquals(byKey.get(clusterKey), Some(outage))
+        byKey.get(topicKey) match {
+          case Some(CapabilityState.Degraded(reason)) => assertEquals(reason.code, ReasonCode.Starting)
+          case other => fail(s"expected degraded-starting for topic, got $other")
         }
+      }
     }
   }
 

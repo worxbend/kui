@@ -84,4 +84,66 @@ final class LagPollUseCaseSuite extends FunSuite {
       Some((ConsumerRig.Cluster, 7L))
     )
   }
+
+  test("a filtered full poll returns only requested existing groups in id order") {
+    val current = snapshot(1L, List("c" -> 10L, "a" -> 20L, "b" -> 30L))
+    val (changed, gone) = LagPollUseCase.diff(
+      None,
+      current,
+      Set(GroupId.unsafe("c"), GroupId.unsafe("a"), GroupId.unsafe("missing"))
+    )
+
+    assertEquals(changed.map(_.groupId.value), List("a", "c"))
+    assertEquals(gone, Nil)
+  }
+
+  test("a filtered delta reports changed, newly appeared, and gone groups while ignoring unrelated ones") {
+    val before = snapshot(1L, List("a" -> 90L, "b" -> 80L, "c" -> 70L, "d" -> 60L))
+    val after = GroupSnapshot(
+      version = 2L,
+      summaries = Vector(
+        ConsumerRig.group("a", committed = 90L).summary.copy(pace = Some(1.5)),
+        ConsumerRig.group("b", committed = 80L).summary,
+        ConsumerRig.group("d", committed = 65L).summary,
+        ConsumerRig.group("e", committed = 50L).summary
+      ),
+      groups = Map.empty,
+      paceSamples = Map.empty,
+      incompleteCoordinators = 0,
+      takenAt = ConsumerRig.At
+    )
+
+    val requested = Set(
+      GroupId.unsafe("a"),
+      GroupId.unsafe("b"),
+      GroupId.unsafe("c"),
+      GroupId.unsafe("e"),
+      GroupId.unsafe("unknown")
+    )
+    val (changed, gone) = LagPollUseCase.diff(Some(before), after, requested)
+
+    assertEquals(changed.map(_.groupId.value), List("a", "e"))
+    assertEquals(gone.map(_.value), List("c"))
+  }
+
+  test("an unfiltered delta detects member-count and pace changes and sorts multiple gone groups") {
+    val before = snapshot(1L, List("z" -> 90L, "m" -> 80L, "a" -> 70L, "b" -> 60L))
+    val after = GroupSnapshot(
+      version = 2L,
+      summaries = Vector(
+        ConsumerRig.group("a", committed = 70L).summary.copy(memberCount = 4),
+        ConsumerRig.group("b", committed = 60L).summary
+      ),
+      groups = Map.empty,
+      paceSamples = Map.empty,
+      incompleteCoordinators = 0,
+      takenAt = ConsumerRig.At
+    )
+
+    val (changed, gone) = LagPollUseCase.diff(Some(before), after, Set.empty)
+
+    assertEquals(changed.map(_.groupId.value), List("a"))
+    assertEquals(changed.map(_.memberCount), List(4))
+    assertEquals(gone.map(_.value), List("m", "z"))
+  }
 }

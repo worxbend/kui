@@ -1,12 +1,13 @@
 package kui.security
 
+import java.text.ParseException
 import java.time.Instant
 
 import cats.MonadThrow
 import cats.data.NonEmptyList
 import cats.syntax.all.*
 import com.nimbusds.jose.crypto.{MACSigner, MACVerifier}
-import com.nimbusds.jose.{JWSAlgorithm, JWSHeader, JWSObject, Payload}
+import com.nimbusds.jose.{JOSEException, JWSAlgorithm, JWSHeader, JWSObject, Payload}
 import io.circe.parser.decode
 import io.circe.syntax.*
 
@@ -98,33 +99,40 @@ object JwsPrincipalCodec {
         request: RequestDigest,
         now: Instant
     ): F[Either[PrincipalError, Principal]] =
-      MonadThrow[F]
-        .catchNonFatal {
-          val jws = JWSObject.parse(token.value)
-          verifyParsed(jws, expected, request, now)
-        }
-        .handleError(failure => Left(PrincipalError.Malformed(failureText(failure))))
+      MonadThrow[F].catchNonFatal {
+        parseToken(token.value).flatMap(verifyParsed(_, expected, request, now))
+      }
+
+    private def parseToken(raw: String): Either[PrincipalError, JWSObject] =
+      try Right(JWSObject.parse(raw))
+      catch {
+        case failure: ParseException => Left(PrincipalError.Malformed(failureText(failure)))
+      }
+
+    private def verifySignature(jws: JWSObject, key: SigningKey): Either[PrincipalError, Unit] =
+      try Either.cond(jws.verify(new MACVerifier(key.key.value)), (), PrincipalError.BadSignature)
+      catch {
+        case failure: JOSEException => Left(PrincipalError.Malformed(failureText(failure)))
+      }
 
     private def verifyParsed(
         jws: JWSObject,
         expected: ServiceId,
         request: RequestDigest,
         now: Instant
-    ): Either[PrincipalError, Principal] =
+    ): Either[PrincipalError, Principal] = {
+      val kid = Option(jws.getHeader.getKeyID)
+
       for {
         _ <- Either.cond(
           JWSAlgorithm.HS256.equals(jws.getHeader.getAlgorithm),
           (),
           PrincipalError.Malformed("unsupported JWS algorithm")
         )
-        key <- Option(jws.getHeader.getKeyID)
+        key <- kid
           .flatMap(byKid.get)
-          .toRight(PrincipalError.UnknownKeyId(Option(jws.getHeader.getKeyID).getOrElse("")))
-        _ <- Either.cond(
-          Either.catchNonFatal(jws.verify(new MACVerifier(key.key.value))).getOrElse(false),
-          (),
-          PrincipalError.BadSignature
-        )
+          .toRight(PrincipalError.UnknownKeyId(kid.getOrElse("")))
+        _ <- verifySignature(jws, key)
         _ <- Either.cond(
           Option(jws.getHeader.getCustomParam("iss")).map(_.toString).contains(issuer),
           (),
@@ -135,6 +143,7 @@ object JwsPrincipalCodec {
         )
         principal <- PrincipalCodec.checkClaims(claims, expected, request, now)
       } yield principal
+    }
 
     private def signingKeyAt(now: Instant): Option[SigningKey] =
       keys.toList.filter(!_.notBefore.isAfter(now)).maxByOption(_.notBefore)

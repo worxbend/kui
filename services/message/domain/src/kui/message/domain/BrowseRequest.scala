@@ -22,6 +22,31 @@ object BrowseLimits {
     */
   val Default: BrowseLimits = BrowseLimits(default = 100, max = 500)
 
+  /** Builds validated browse limits, enforcing `1 <= default <= max`. */
+  def from(default: Int, max: Int): Either[KuiError, BrowseLimits] =
+    if default < 1 then
+      Left(
+        DomainError.InvariantViolation(
+          "default browse limit must be at least one",
+          List(FieldError.of("default", "a whole number of one or more"))
+        )
+      )
+    else if max < 1 then
+      Left(
+        DomainError.InvariantViolation(
+          "maximum browse limit must be at least one",
+          List(FieldError.of("max", "a whole number of one or more"))
+        )
+      )
+    else if default > max then
+      Left(
+        DomainError.InvariantViolation(
+          "default browse limit cannot exceed the maximum browse limit",
+          List(FieldError.of("default", s"at most $max"))
+        )
+      )
+    else Right(BrowseLimits(default = default, max = max))
+
   given CanEqual[BrowseLimits, BrowseLimits] = CanEqual.derived
 }
 
@@ -152,12 +177,15 @@ object BrowseRequest {
 
   /** The clamping table, in one place: absent, zero, negative and over-large all land on a legal page size.
     */
-  def clamp(limit: Option[Int], limits: BrowseLimits): Int =
+  def clamp(limit: Option[Int], limits: BrowseLimits): Int = {
+    val effectiveMax = math.max(1, limits.max)
+    val effectiveDefault = math.min(effectiveMax, math.max(1, limits.default))
     limit match {
-      case Some(value) if value > 0 && value <= limits.max => value
-      case Some(value) if value > limits.max => limits.max
-      case _ => limits.default
+      case Some(value) if value > 0 && value <= effectiveMax => value
+      case Some(value) if value > effectiveMax => effectiveMax
+      case _ => effectiveDefault
     }
+  }
 
   private def partitionSubset(
       partitions: Option[Set[PartitionId]]

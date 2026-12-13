@@ -205,6 +205,38 @@ final class ProfileRoutesSuite extends CatsEffectSuite {
     )
   }
 
+  test("aSameVersionRecreationWithDifferentSettingsEmitsAnUpdatedEvent") {
+    // SignallingRef.discrete conflates intermediate snapshots for slow SSE subscribers. Deleting and
+    // recreating a cluster at the same store version with different bootstrap servers or credentials must
+    // still emit an updated event rather than being dropped because the version number matches.
+    val recreated = ClusterProfile
+      .from(
+        id = profile.id,
+        displayName = profile.displayName,
+        bootstrap = kui.kernel.cluster.BootstrapServers.unsafe("broker-2.example.com:9093"),
+        security = kui.kernel.cluster.ClusterSecurity.Plaintext,
+        properties = profile.properties,
+        admin = profile.admin,
+        readOnly = profile.readOnly,
+        colour = profile.colour.map(_.token),
+        version = profile.version,
+        origin = profile.origin
+      )
+      .fold(error => fail(error.message), identity)
+
+    val events = ProfileRoutes.diff(
+      snapshotOf(List(profile), 1),
+      snapshotOf(List(recreated), 2),
+      ClusterFixtures.At
+    )
+
+    assertEquals(events.size, 1)
+    assertEquals(events.head.name, "clusters")
+    assertEquals(events.head.data.hcursor.get[String]("id"), Right(profile.id.value))
+    assertEquals(events.head.data.hcursor.get[String]("change"), Right("updated"))
+    assertEquals(events.head.data.hcursor.get[Long]("version"), Right(profile.version.value))
+  }
+
   test("aRemovedClusterIsItsOwnEventRatherThanSilence") {
     // A cluster an operator deleted has to make every consumer drop its clients. "I have heard nothing
     // about it" is indistinguishable from a healthy quiet cluster.

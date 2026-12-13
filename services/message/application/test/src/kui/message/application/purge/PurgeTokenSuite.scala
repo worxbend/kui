@@ -172,4 +172,50 @@ final class PurgeTokenSuite extends munit.CatsEffectSuite {
       assert(wrongCluster.isLeft, wrongCluster.toString)
     }
   }
+
+  test("signedTokensWithMalformedDelimitersDuplicatePartitionsOrInvertedWatermarksAreRejected") {
+    val rawKey = "a key long enough for HMAC-SHA256".getBytes("UTF-8")
+    val enc = java.util.Base64.getUrlEncoder.withoutPadding
+    val expiresMillis = at.plusSeconds(300).toEpochMilli
+
+    def signOffsets(offsetsField: String): String = {
+      val payload = s"v2|${cluster.value}/${topic.value}/|message.purge|$offsetsField|$expiresMillis"
+      val bytes = payload.getBytes("UTF-8")
+      val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+      mac.init(new javax.crypto.spec.SecretKeySpec(rawKey, "HmacSHA256"))
+      s"${enc.encodeToString(bytes)}.${enc.encodeToString(mac.doFinal(bytes))}"
+    }
+
+    val invalidOffsets = List(
+      "0:10:20,",
+      ",0:10:20",
+      "0:10:20,,1:0:5",
+      "0:10:20:",
+      "0:10:20,0:30:40",
+      "0:20:10"
+    )
+
+    for {
+      _ <- invalidOffsets.foldLeft(IO.unit) { (checked, offsetsField) =>
+        val forged = signOffsets(offsetsField)
+        checked.flatMap(_ =>
+          for {
+            verified <- tokens.verify(cluster, topic, forged, later)
+            claims <- tokens.verifyClaims(cluster, topic, forged, later)
+          } yield {
+            assert(verified.isLeft, s"expected verify to reject '$offsetsField', got $verified")
+            assert(claims.isLeft, s"expected verifyClaims to reject '$offsetsField', got $claims")
+          }
+        )
+      }
+      emptyPlan <- tokens.verify(cluster, topic, signOffsets(""), later)
+      zeroWidth <- tokens.verify(cluster, topic, signOffsets("0:10:10"), later)
+    } yield {
+      assertEquals(emptyPlan, Right(Nil))
+      assertEquals(
+        zeroWidth,
+        Right(List(PlannedPurge(PartitionId.unsafe(0), Offset.unsafe(10L), Offset.unsafe(10L))))
+      )
+    }
+  }
 }

@@ -1,6 +1,7 @@
 package kui.gateway.app
 
 import java.net.{InetAddress, ServerSocket, Socket}
+import java.time.Instant
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -17,8 +18,9 @@ import sttp.client4.httpclient.fs2.HttpClientFs2Backend
 import sttp.model.Uri
 import sttp.tapir.{Endpoint, PublicEndpoint}
 
-import kui.config.{GatewayConfig, ServerConfig, UpstreamServiceConfig, UrlPolicy}
+import kui.config.{GatewayConfig, PrincipalKeyConfig, ServerConfig, UpstreamServiceConfig, UrlPolicy}
 import kui.contracts.ErrorEnvelope
+import kui.gateway.api.{GatewayApi, InfoRoutes}
 import kui.gateway.application.client.{CallContext, ServiceClient, ServiceClients}
 import kui.gateway.contract.dto.{AppInfo, TopicOverviewDto}
 import kui.http.KuiServer
@@ -26,11 +28,11 @@ import kui.http.health.HealthEndpoints
 import kui.http.sse.SseEvent
 import kui.http.upstream.CircuitEvent
 import kui.kernel.error.{InfrastructureError, KuiError}
-import kui.kernel.{CorrelationId, Host, Port, PositiveInt, ServiceId}
-import kui.observability.Telemetry
-import kui.security.{Principal, SignedPrincipal}
+import kui.kernel.{CorrelationId, Host, Port, PositiveInt, Secret, ServiceId, UserName}
+import kui.observability.{MetricNames, Telemetry}
+import kui.security.{Principal, PrincipalClaims, PrincipalKind, RequestDigests, SignedPrincipal}
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FakeStructuredLogger, LogEntry}
 
 /** That the gateway can always be built, whatever the rest of the system is doing.
   *
@@ -90,32 +92,21 @@ final class GatewayWiringSuite extends KuiIOSuite {
     private val counter = new AtomicInteger(0)
     private val accepted = new ConcurrentLinkedQueue[Socket]()
 
+    private def acceptLoop(): Unit =
+      try
+        while !socket.isClosed do {
+          val connection = socket.accept()
+          accepted.add(connection)
+          val _ = counter.incrementAndGet()
+        }
+      catch {
+        // Closing the socket is how this thread is asked to stop, so anything thrown after that is
+        // the ordinary shutdown path rather than a failure worth reporting.
+        case _: Throwable => ()
+      }
+
     private val acceptor: Thread = {
-      // The only `// format: off` in the repository, and TD-027 is why. scalafmt's fixed point for
-      // this call packs the thread name onto the line that closes the `catch` — `}, "name"` — and
-      // scalameta, which is the parser `./mill __.fix` uses, rejects that after a *braceless* `try`
-      // even though scalac under `-no-indent` compiles it. The two gates only ever read production
-      // sources before this wave, and no production source writes a braceless `try` as a non-final
-      // argument, so the disagreement had nowhere to show up. Adding braces does not help:
-      // `rewrite.rules = [RedundantBraces]` takes them straight back out. Left in the author's
-      // shape, which both tools accept.
-      // format: off
-      val thread = new Thread(
-        () =>
-          try
-            while !socket.isClosed do {
-              val connection = socket.accept()
-              accepted.add(connection)
-              val _ = counter.incrementAndGet()
-            }
-          catch {
-            // Closing the socket is how this thread is asked to stop, so anything thrown after that is
-            // the ordinary shutdown path rather than a failure worth reporting.
-            case _: Throwable => ()
-          },
-        "gateway-wiring-acceptor"
-      )
-      // format: on
+      val thread = new Thread(() => acceptLoop(), "gateway-wiring-acceptor")
       thread.setDaemon(true)
       thread
     }
@@ -316,8 +307,7 @@ final class GatewayWiringSuite extends KuiIOSuite {
         _ <- IO.sleep(300.milliseconds)
         duringAcquire <- counting.connections
         _ <- IO(new Socket(InetAddress.getLoopbackAddress, counting.socket.getLocalPort).close())
-        _ <- IO.sleep(300.milliseconds)
-        afterwards <- counting.connections
+        afterwards <- counting.awaitConnection(2.seconds)
       } yield {
         assert(gateway.routes.nonEmpty)
         assertEquals(duringAcquire, 0, "the composition root opened a connection to an upstream while wiring")
@@ -357,17 +347,37 @@ final class GatewayWiringSuite extends KuiIOSuite {
     // `KUI_ALLOW_PRIVATE_UPSTREAMS=true` accepted `http://localhost:8081` at start-up and then answered
     // `KUI-UPSTREAM-UNAVAILABLE` for every call to it, with no connection ever attempted — measured here,
     // in both directions, before the policy was threaded.
-    listener.use { counting =>
-      wiring(pointedAt(counting.socket, readinessInterval = 200.milliseconds, policy = UrlPolicy.Strict))
-        .use { gateway =>
-          for {
-            _ <- IO.sleep(3.seconds)
-            seen <- counting.connections
-          } yield {
-            assert(gateway.routes.nonEmpty)
-            assertEquals(seen, 0, "a strict deployment opened a connection to a loopback upstream")
-          }
+    def awaitPollWarning(logger: FakeStructuredLogger[IO], within: FiniteDuration): IO[List[LogEntry]] = {
+      def loop: IO[List[LogEntry]] =
+        logger.entries.flatMap { entries =>
+          val refusals = entries.filter(entry =>
+            entry.level == "warn" &&
+              entry.context.get(MetricNames.Attr.Reason).contains("KUI-UPSTREAM-UNAVAILABLE")
+          )
+          if refusals.nonEmpty then IO.pure(refusals) else IO.sleep(25.milliseconds) *> loop
         }
+
+      loop.timeoutTo(within, logger.entries)
+    }
+
+    listener.use { counting =>
+      val config = pointedAt(counting.socket, readinessInterval = 200.milliseconds, policy = UrlPolicy.Strict)
+      (for {
+        logger <- Resource.eval(FakeStructuredLogger[IO])
+        gateway <- GatewayWiring.make[IO](config, Telemetry.noop[IO], logger)
+      } yield (gateway, logger)).use { case (gateway, logger) =>
+        for {
+          warnings <- awaitPollWarning(logger, within = 5.seconds)
+          seen <- counting.connections
+        } yield {
+          assert(gateway.routes.nonEmpty)
+          assert(
+            warnings.nonEmpty,
+            "expected the readiness poller to attempt a poll and log a URL-policy refusal warning"
+          )
+          assertEquals(seen, 0, "a strict deployment opened a connection to a loopback upstream")
+        }
+      }
     }
   }
 
@@ -516,6 +526,107 @@ final class GatewayWiringSuite extends KuiIOSuite {
             assertEquals(envelope.code, "KUI-FORBIDDEN")
           }
       }
+    }
+  }
+
+  test(
+    "principals uses in-process codec when no keys are configured, JWS when valid, and rejects weak keys"
+  ) {
+    val now = Instant.parse("2026-09-03T10:11:12Z")
+    val claims = PrincipalClaims(
+      subject = UserName.unsafe("ada"),
+      roles = Set.empty,
+      kind = PrincipalKind.Session,
+      sessionRef = None,
+      issuedAt = now,
+      expiresAt = now.plusSeconds(30L),
+      audience = GatewayWiring.ClusterServiceId,
+      requestDigest = RequestDigests.of("GET", "/internal/v1/clusters", Array.emptyByteArray)
+    )
+
+    val noKeys = GatewayWiring.principals[IO](GatewayServiceConfig.Default)
+    val validKey = PrincipalKeyConfig("k1", Secret("a" * 32), Instant.EPOCH)
+    val withValidKey = GatewayWiring.principals[IO](
+      GatewayServiceConfig.Default.copy(
+        gateway = GatewayConfig.Default.copy(principalKeys = List(validKey))
+      )
+    )
+    val weakKey = PrincipalKeyConfig("k-weak", Secret("too-short"), Instant.EPOCH)
+    val withWeakKey = GatewayWiring.principals[IO](
+      GatewayServiceConfig.Default.copy(
+        gateway = GatewayConfig.Default.copy(principalKeys = List(weakKey))
+      )
+    )
+
+    for {
+      inProcessCodec <- IO.fromEither(noKeys.leftMap(msg => new AssertionError(msg)))
+      inProcessToken <- inProcessCodec.sign(claims)
+      jwsCodec <- IO.fromEither(withValidKey.leftMap(msg => new AssertionError(msg)))
+      jwsToken <- jwsCodec.sign(claims)
+    } yield {
+      assert(
+        !inProcessToken.value.startsWith("eyJ"),
+        s"expected plain in-process token, got ${inProcessToken.value}"
+      )
+      assertEquals(jwsToken.value.count(_ == '.'), 2, s"expected compact JWS token, got ${jwsToken.value}")
+      withWeakKey match {
+        case Left(problem) =>
+          assert(problem.contains("kui.gateway.principalKeys"), problem)
+        case Right(_) =>
+          fail("a principal key shorter than HS256 minimum must be rejected")
+      }
+    }
+  }
+
+  test("warnIfInsecureCookies emits a warning only when devInsecureCookies is enabled") {
+    val insecureConfig = GatewayServiceConfig.Default.copy(
+      gateway = GatewayConfig.Default.copy(devInsecureCookies = true)
+    )
+    val secureConfig = GatewayServiceConfig.Default.copy(
+      gateway = GatewayConfig.Default.copy(devInsecureCookies = false)
+    )
+
+    for {
+      insecureLogger <- FakeStructuredLogger[IO]
+      _ <- GatewayWiring.warnIfInsecureCookies[IO](insecureLogger, insecureConfig)
+      insecureEntries <- insecureLogger.entries
+      secureLogger <- FakeStructuredLogger[IO]
+      _ <- GatewayWiring.warnIfInsecureCookies[IO](secureLogger, secureConfig)
+      secureEntries <- secureLogger.entries
+    } yield {
+      assertEquals(insecureEntries.size, 1)
+      assertEquals(insecureEntries.head.level, "warn")
+      assert(insecureEntries.head.message.contains("devInsecureCookies"), insecureEntries.head.message)
+      assert(insecureEntries.head.message.contains("Secure"), insecureEntries.head.message)
+      assertEquals(secureEntries, Nil)
+    }
+  }
+
+  test("startupLog records structured service, port, sorted services, and build metadata") {
+    val startedAt = Instant.parse("2026-09-03T10:11:12Z")
+    val config = unreachableUpstreams.copy(
+      server = ServerConfig(Host.unsafe("localhost"), Port.unsafe(8080), "/kui")
+    )
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      _ <- GatewayWiring.startupLog[IO](logger, config, startedAt)
+      entries <- logger.entries
+    } yield {
+      assertEquals(entries.size, 1)
+      val entry = entries.head
+      assertEquals(entry.level, "info")
+      assertEquals(entry.context.get("service"), Some(GatewayApi.ServiceName))
+      assertEquals(entry.context.get("port"), Some("8080"))
+      assertEquals(entry.context.get("basePath"), Some("/kui"))
+      assertEquals(entry.context.get("services"), Some("cluster,topic"))
+      assertEquals(entry.context.get("version"), Some(InfoRoutes.buildInfo.version))
+      assertEquals(entry.context.get("gitCommit"), Some(InfoRoutes.buildInfo.gitCommitShort))
+      assertEquals(entry.context.get("gitDirty"), Some(InfoRoutes.buildInfo.gitDirty.toString))
+      assertEquals(entry.context.get("builtAt"), Some(InfoRoutes.buildInfo.builtAt.toString))
+      assertEquals(entry.context.get("startedAt"), Some(startedAt.toString))
+      assert(entry.message.contains(GatewayApi.ServiceName), entry.message)
+      assert(entry.message.contains(InfoRoutes.buildInfo.version), entry.message)
     }
   }
 }

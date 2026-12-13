@@ -11,6 +11,7 @@ import sttp.tapir.AnyEndpoint
 import kui.contracts.rbac.{EndpointAuthorization, EndpointDecision}
 import kui.kernel.ClusterId
 import kui.kernel.error.{ApplicationError, KuiError}
+import kui.observability.ContextKeys
 import kui.security.Principal
 import kui.security.rbac.{
   AccessRequest,
@@ -57,6 +58,22 @@ trait RbacGuard[F[_]] {
       requestPath: String
   ): F[Either[KuiError, Unit]]
 
+  /** Segment-aware counterpart to [[authorize]].
+    *
+    * Passing decoded path segments directly prevents `%2F`-encoded `/` characters inside a path parameter
+    * from shifting segment alignment when [[EndpointAuthorization.pathValue]] aligns segments from the right.
+    *
+    * Defaults to [[authorize]] for compatibility with custom implementations; [[RbacGuard.fromPolicy]]
+    * overrides this to pass `requestSegments` directly without re-splitting `requestPath` on `/`.
+    */
+  def authorizeSegments(
+      principal: Principal,
+      endpoint: AnyEndpoint,
+      requestPath: String,
+      @unused requestSegments: List[String]
+  ): F[Either[KuiError, Unit]] =
+    authorize(principal, endpoint, requestPath)
+
   /** Authorizes an endpoint carrying [[kui.contracts.rbac.NameSource.RequestBody]] requirements against the
     * concrete resource names decoded from its request body.
     *
@@ -70,6 +87,21 @@ trait RbacGuard[F[_]] {
       @unused bodyResources: Map[String, List[String]]
   ): F[Either[KuiError, Unit]] =
     authorize(principal, endpoint, requestPath)
+
+  /** Segment-aware counterpart to [[authorizeWithBody]].
+    *
+    * Defaults to [[authorizeWithBody]] for compatibility with custom implementations;
+    * [[RbacGuard.fromPolicy]] overrides this to pass `requestSegments` directly without re-splitting
+    * `requestPath` on `/`.
+    */
+  def authorizeWithBodySegments(
+      principal: Principal,
+      endpoint: AnyEndpoint,
+      requestPath: String,
+      @unused requestSegments: List[String],
+      bodyResources: Map[String, List[String]]
+  ): F[Either[KuiError, Unit]] =
+    authorizeWithBody(principal, endpoint, requestPath, bodyResources)
 
   /** Authorizes an explicit list of resource accesses on `cluster`, used by endpoints whose target resources
     * are carried inside a decoded request body rather than path parameters (for example multi-topic track).
@@ -143,16 +175,23 @@ object RbacGuard {
           principal: Principal,
           endpoint: AnyEndpoint,
           requestPath: String
+      ): F[Either[KuiError, Unit]] =
+        authorizeSegments(principal, endpoint, requestPath, pathSegments(requestPath))
+
+      override def authorizeSegments(
+          principal: Principal,
+          endpoint: AnyEndpoint,
+          requestPath: String,
+          requestSegments: List[String]
       ): F[Either[KuiError, Unit]] = {
-        val segments = pathSegments(requestPath)
-        val cluster = clusterFromPath(endpoint, segments)
+        val cluster = clusterFromPath(endpoint, requestSegments)
         val flags = cluster.fold(ClusterFlags.Writable)(flagsFor)
 
         evaluate(
           principal,
           requestPath,
           cluster,
-          EndpointDecision.decide(policy, principal, flags, endpoint, cluster, segments)
+          EndpointDecision.decide(policy, principal, flags, endpoint, cluster, requestSegments)
         )
       }
 
@@ -161,9 +200,17 @@ object RbacGuard {
           endpoint: AnyEndpoint,
           requestPath: String,
           bodyResources: Map[String, List[String]]
+      ): F[Either[KuiError, Unit]] =
+        authorizeWithBodySegments(principal, endpoint, requestPath, pathSegments(requestPath), bodyResources)
+
+      override def authorizeWithBodySegments(
+          principal: Principal,
+          endpoint: AnyEndpoint,
+          requestPath: String,
+          requestSegments: List[String],
+          bodyResources: Map[String, List[String]]
       ): F[Either[KuiError, Unit]] = {
-        val segments = pathSegments(requestPath)
-        val cluster = clusterFromPath(endpoint, segments)
+        val cluster = clusterFromPath(endpoint, requestSegments)
         val flags = cluster.fold(ClusterFlags.Writable)(flagsFor)
 
         evaluate(
@@ -176,7 +223,7 @@ object RbacGuard {
             flags,
             endpoint,
             cluster,
-            segments,
+            requestSegments,
             bodyResources
           )
         )
@@ -198,10 +245,10 @@ object RbacGuard {
             logger
               .warn(
                 Map(
-                  "principal" -> principal.name.value,
-                  "operation" -> operation,
+                  ContextKeys.UserId -> PrincipalVerification.hashedUserId(principal),
+                  "operation" -> sanitizeForLog(operation),
                   "cluster" -> cluster.value,
-                  "reason" -> reason.describe
+                  "reason" -> sanitizeForLog(reason.describe)
                 )
               )("a request was refused by this service's own permission check")
               .as(refusal.asLeft[Unit])
@@ -241,6 +288,17 @@ object RbacGuard {
           .pathValue(endpoint, ClusterIdParam, segments)
           .flatMap(ClusterId.from(_).toOption)
 
+      private def sanitizeForLog(value: String): String =
+        if value.forall(c => c >= 0x20 && c != 0x7f) then value
+        else
+          value.flatMap {
+            case '\r' => "\\r"
+            case '\n' => "\\n"
+            case '\t' => "\\t"
+            case c if c < 0x20 || c == 0x7f => "?"
+            case c => c.toString
+          }
+
       private def evaluate(
           principal: Principal,
           requestPath: String,
@@ -254,17 +312,17 @@ object RbacGuard {
             logger
               .warn(
                 Map(
-                  "principal" -> principal.name.value,
-                  "path" -> requestPath,
+                  ContextKeys.UserId -> PrincipalVerification.hashedUserId(principal),
+                  "path" -> sanitizeForLog(requestPath),
                   "cluster" -> cluster.fold("-")(_.value),
-                  "reason" -> reason.describe
+                  "reason" -> sanitizeForLog(reason.describe)
                 )
               )("a request was refused by this service's own permission check")
               .as(refusal.asLeft[Unit])
 
           case Left(problem) =>
             logger
-              .error(Map("path" -> requestPath))(
+              .error(Map("path" -> sanitizeForLog(requestPath)))(
                 s"$problem; the request was refused because it could not be authorized"
               )
               .as(refusal.asLeft[Unit])

@@ -126,21 +126,22 @@ object ResendUseCase {
         * The records are filtered to the requested range afterwards anyway: `limit` bounds how many come
         * back, not which, and retention moving underneath the read is a normal condition rather than a fault.
         */
-      private def read(request: ResendRequest): F[Either[KuiError, List[RawRecord]]] =
+      private def read(request: ResendRequest): F[Either[KuiError, List[RawRecord]]] = {
+        val requestedLimit = math.max(1L, math.min(request.source.offsets.size, Int.MaxValue.toLong)).toInt
         BrowseRequest.of(
           cluster = request.cluster,
           topic = request.source.topic,
           seek = SeekMode.AtOffsets(Map(request.source.partition -> request.source.offsets.from)),
           direction = Some(Direction.Forward),
           partitions = Some(Set(request.source.partition)),
-          limit = Some(request.source.offsets.size.toInt),
+          limit = Some(requestedLimit),
           isolation = None,
           keySerde = None,
           valueSerde = None,
           stringFilter = None,
           filter = None,
           live = false,
-          limits = BrowseLimits(request.source.offsets.size.toInt, request.source.offsets.size.toInt)
+          limits = BrowseLimits(requestedLimit, requestedLimit)
         ) match {
           case Left(error) => error.asLeft[List[RawRecord]].pure[F]
           case Right(browse) =>
@@ -172,6 +173,7 @@ object ResendUseCase {
                 }
               )
         }
+      }
 
       private def write(
           producer: RecordProducer[F],

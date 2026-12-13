@@ -103,7 +103,17 @@ object SnapshotCell {
       // then closes `topic`, delivering EOF to every `updates` subscriber.
       topic <- Resource.make(Topic[F, Snapshot[A]])(_.close.void)
       supervisor <- Supervisor[F]
-      cell = new Impl[F, A](name, cluster, state, inFlight, topic, metrics, log, load, lock)
+      cell = new Impl[F, A](
+        name,
+        cluster,
+        state,
+        inFlight,
+        topic,
+        CacheMetrics.bestEffort(metrics),
+        log,
+        load,
+        lock
+      )
       // Sleep *after* the refresh, so a cell has data as soon as it can rather than one interval
       // later. Supervised, so the fiber dies with the resource; errors in auxiliary hooks never
       // kill the periodic loop.
@@ -146,14 +156,12 @@ object SnapshotCell {
 
     def get: F[Snapshot[A]] =
       state.get.flatTap { snapshot =>
-        val recorded =
-          if snapshot.value.isEmpty then metrics.miss(name, cluster)
-          else if snapshot.isStale then
-            // A stale read is a hit *and* a stale read: it did serve data, and whether the data was
-            // old is a separate question an operator asks separately.
-            metrics.hit(name, cluster).attempt.void >> metrics.staleRead(name, cluster)
-          else metrics.hit(name, cluster)
-        recorded.attempt.void
+        if snapshot.value.isEmpty then metrics.miss(name, cluster)
+        else if snapshot.isStale then
+          // A stale read is a hit *and* a stale read: it did serve data, and whether the data was
+          // old is a separate question an operator asks separately.
+          metrics.hit(name, cluster) >> metrics.staleRead(name, cluster)
+        else metrics.hit(name, cluster)
       }
 
     /** One refresh at a time, and everybody waiting gets the result of the refresh that was running when they
@@ -243,7 +251,7 @@ object SnapshotCell {
               } >>
                 topic.publish1(updated).attempt.void.as(updated.some)
             case Some(LoadCommit.Failed(updated, error, wasAlreadyOffline)) =>
-              metrics.refreshFailed(name, cluster).attempt.void >>
+              metrics.refreshFailed(name, cluster) >>
                 (if wasAlreadyOffline then Temporal[F].unit
                  else
                    logged(

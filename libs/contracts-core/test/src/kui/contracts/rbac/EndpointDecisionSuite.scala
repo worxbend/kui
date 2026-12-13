@@ -438,4 +438,81 @@ final class EndpointDecisionSuite extends FunSuite {
       Right(Decision.Denied(DenialReason.MissingActions(Resource.Topic, None, Set(Action.TopicEdit))))
     )
   }
+
+  test("mixed path and body endpoint enforces path resource gate before bodyNamedGate") {
+    val resend: Endpoint[?, ?, ErrorEnvelope, ?, Any] =
+      KuiEndpoint.internal.post
+        .in(
+          "internal" / "v1" / "clusters" / path[String]("clusterId") / "topics" /
+            path[String]("topicName") / "messages" / "resend"
+        )
+        .name("message.resend")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization(
+            "message.resend",
+            List(
+              ResourceRequirement.named(Resource.Topic, "topicName", Action.TopicMessagesRead),
+              ResourceRequirement.inBody(Resource.Topic, "toTopic", Action.TopicMessagesProduce)
+            )
+          )
+        )
+
+    val policy = policyGranting("payments\\..*", Action.TopicMessagesRead)
+
+    assertEquals(
+      EndpointDecision.decide(
+        policy,
+        principal("reader"),
+        ClusterFlags.Writable,
+        resend,
+        Some(cluster),
+        List("api", "v1", "clusters", "local", "topics", "secrets", "messages", "resend")
+      ),
+      Right(
+        Decision.Denied(
+          DenialReason.MissingActions(Resource.Topic, Some("secrets"), Set(Action.TopicMessagesRead))
+        )
+      )
+    )
+
+    assertEquals(
+      EndpointDecision.decide(
+        policy,
+        principal("reader"),
+        ClusterFlags.Writable,
+        resend,
+        Some(cluster),
+        List("api", "v1", "clusters", "local", "topics", "payments.orders", "messages", "resend")
+      ),
+      Right(
+        Decision.Denied(
+          DenialReason.MissingActions(Resource.Topic, None, Set(Action.TopicMessagesProduce))
+        )
+      )
+    )
+  }
+
+  test("KuiEndpoint note helpers distinguish plan, write, and destructive operations") {
+    assertEquals(
+      KuiEndpoint.planNote("topic.delete"),
+      "Part of the topic.delete flow. This call changes nothing. "
+    )
+    assertEquals(
+      KuiEndpoint.writeNote("topic.create"),
+      "Mutation (topic.create). This call changes state. "
+    )
+    assertEquals(
+      KuiEndpoint.destructiveNote("topic.delete"),
+      "Mutation (topic.delete). This call changes the cluster and cannot be undone. "
+    )
+    assertEquals(
+      KuiEndpoint.mutationNote("topic.delete", destructive = false),
+      KuiEndpoint.planNote("topic.delete")
+    )
+    assertEquals(
+      KuiEndpoint.mutationNote("topic.delete", destructive = true),
+      KuiEndpoint.destructiveNote("topic.delete")
+    )
+  }
 }

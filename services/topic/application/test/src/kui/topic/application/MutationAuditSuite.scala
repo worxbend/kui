@@ -2,8 +2,11 @@ package kui.topic.application
 
 import java.time.Instant
 
+import scala.concurrent.duration.DurationInt
+
 import cats.effect.IO
 import cats.effect.kernel.{Deferred, Ref}
+import cats.effect.testkit.TestControl
 import fs2.Stream
 
 import kui.cache.{Snapshot, SnapshotCell}
@@ -77,7 +80,8 @@ final class MutationAuditSuite extends KuiIOSuite {
 
   private def rig(
       readOnly: Boolean = false,
-      sinkOverride: Option[AuditSink[IO]] = None
+      sinkOverride: Option[AuditSink[IO]] = None,
+      snapshotsOverride: Option[TopicSnapshots[IO]] = None
   ): IO[Rig] =
     for {
       logger <- FakeStructuredLogger[IO]
@@ -86,7 +90,13 @@ final class MutationAuditSuite extends KuiIOSuite {
       sink = sinkOverride.getOrElse(new AuditSink[IO] {
         def record(entry: MutationRecord): IO[Unit] = records.update(_ :+ entry)
       })
-      guard = MutationGuard.make[IO](profiles(readOnly), snapshots(refreshes), sink, logger, toKui)
+      guard = MutationGuard.make[IO](
+        profiles(readOnly),
+        snapshotsOverride.getOrElse(snapshots(refreshes)),
+        sink,
+        logger,
+        toKui
+      )
     } yield Rig(guard, records, refreshes, logger)
 
   test("a cancelled mutation is recorded as unknown, and never as a success or a failure") {
@@ -216,6 +226,60 @@ final class MutationAuditSuite extends KuiIOSuite {
     } yield {
       assertEquals(result.left.map(_.code), Left(ErrorCode.ReadOnly))
       assertEquals(records.map(_.outcome), List(MutationOutcome.Refused))
+    }
+  }
+
+  test("cancellation after op completes still writes the Succeeded audit record and requests a refresh") {
+    TestControl.executeEmbed {
+      for {
+        auditStarted <- Deferred[IO, Unit]
+        releaseAudit <- Deferred[IO, Unit]
+        records <- Ref.of[IO, List[MutationRecord]](Nil)
+        blockingSink = new AuditSink[IO] {
+          def record(entry: MutationRecord): IO[Unit] =
+            auditStarted.complete(()) >> releaseAudit.get >> records.update(_ :+ entry)
+        }
+        built <- rig(sinkOverride = Some(blockingSink))
+        running <- built.guard
+          .guard(Caller, cluster, TopicMutation.Create, orders.value)(
+            IO.pure(Right(()): Either[TopicError, Unit])
+          )
+          .start
+        _ <- auditStarted.get
+        cancelFiber <- running.cancel.start
+        _ <- IO.sleep(1.milli)
+        _ <- releaseAudit.complete(())
+        _ <- cancelFiber.joinWithNever
+        recorded <- records.get
+        refreshed <- built.refreshes.get
+      } yield {
+        assertEquals(recorded.map(_.outcome), List(MutationOutcome.Succeeded))
+        assertEquals(refreshed, List(cluster))
+      }
+    }
+  }
+
+  test("a failing snapshot refresh logs a warning without turning a committed mutation into an error") {
+    val refreshFailure = new IllegalStateException("supervisor already finalized")
+    val failingSnapshots = new TopicSnapshots[IO] {
+      def of(id: ClusterId): IO[Option[SnapshotCell[IO, TopicSnapshot]]] = IO.pure(None)
+      def requestRefresh(id: ClusterId): IO[Boolean] = IO.raiseError(refreshFailure)
+    }
+
+    for {
+      built <- rig(snapshotsOverride = Some(failingSnapshots))
+      result <- built.guard.guard(Caller, cluster, TopicMutation.Create, orders.value)(
+        IO.pure(Right(()): Either[TopicError, Unit])
+      )
+      records <- built.records.get
+      entries <- built.logger.entries
+    } yield {
+      assertEquals(result, Right(()))
+      assertEquals(records.map(_.outcome), List(MutationOutcome.Succeeded))
+      val warns = entries.filter(_.level == "warn")
+      assertEquals(warns.size, 1)
+      assertEquals(warns.head.message, "post-mutation topic snapshot refresh could not be scheduled")
+      assertEquals(warns.head.throwable, Some(refreshFailure))
     }
   }
 }

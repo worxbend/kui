@@ -1,6 +1,6 @@
 package kui.kernel
 
-import scala.annotation.nowarn
+import scala.annotation.{nowarn, tailrec}
 
 /** A value that must never be printed: a password, an API key, a signing key, a JAAS string.
   *
@@ -73,22 +73,34 @@ object Secret {
 
   def apply[A](a: A): Secret[A] = new Secret(a)
 
-  /** Compares two strings in time that depends on their lengths but not on their contents. */
-  private def constantTimeEquals(left: String, right: String): Boolean = {
-    val lengthsDiffer = left.length != right.length
-    val compared = if lengthsDiffer then left else right
-    val difference = left
-      .zip(compared)
-      .foldLeft(0)((acc, pair) => acc | (pair._1 ^ pair._2))
-    !lengthsDiffer && difference == 0
-  }
+  /** Compares two strings in time that depends on their lengths but not on their contents, without copying
+    * secret characters into intermediate collections or boxed tuples on the heap.
+    */
+  private def constantTimeEquals(left: String, right: String): Boolean =
+    constantTimeCompare(left, right, _.length, (a, b, idx) => a.charAt(idx) ^ b.charAt(idx))
 
-  /** Compares two byte arrays in time that depends on their lengths but not on their contents. */
-  private def constantTimeEqualsBytes(left: Array[Byte], right: Array[Byte]): Boolean = {
-    val lengthsDiffer = left.length != right.length
+  /** Compares two byte arrays in time that depends on their lengths but not on their contents, without boxing
+    * indices or copying key bytes onto the heap.
+    */
+  private def constantTimeEqualsBytes(left: Array[Byte], right: Array[Byte]): Boolean =
+    constantTimeCompare(left, right, _.length, (a, b, idx) => a(idx) ^ b(idx))
+
+  private inline def constantTimeCompare[A](
+      left: A,
+      right: A,
+      inline lengthOf: A => Int,
+      inline xorAt: (A, A, Int) => Int
+  ): Boolean = {
+    val length = lengthOf(left)
+    val lengthsDiffer = length != lengthOf(right)
     val compared = if lengthsDiffer then left else right
-    val difference = (0 until left.length).foldLeft(0)((acc, idx) => acc | (left(idx) ^ compared(idx)))
-    !lengthsDiffer && difference == 0
+
+    @tailrec
+    def loop(index: Int, diff: Int): Int =
+      if index >= length then diff
+      else loop(index + 1, diff | xorAt(left, compared, index))
+
+    !lengthsDiffer && loop(0, 0) == 0
   }
 
   given [A] => CanEqual[Secret[A], Secret[A]] = CanEqual.derived

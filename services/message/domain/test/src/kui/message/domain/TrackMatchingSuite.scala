@@ -75,4 +75,48 @@ final class TrackMatchingSuite extends FunSuite {
     assert(matches(MatchOperator.NotContains, MatchSource.Value, "refund")(carries))
     assert(!matches(MatchOperator.NotContains, MatchSource.Key, "order")(carries))
   }
+
+  test("an absent key is a miss for positive operators and a hit for negative ones") {
+    val keyless = carries.copy(key = Decoded.absent(SerdeName.unsafe("string")), keySize = 0)
+
+    assert(!matches(MatchOperator.Equals, MatchSource.Key, "")(keyless))
+    assert(!matches(MatchOperator.Contains, MatchSource.Key, "")(keyless))
+    assert(!matches(MatchOperator.Regex, MatchSource.Key, "^$")(keyless))
+    assert(!matches(MatchOperator.Regex, MatchSource.Key, ".*")(keyless))
+
+    assert(matches(MatchOperator.NotEquals, MatchSource.Key, "")(keyless))
+    assert(matches(MatchOperator.NotContains, MatchSource.Key, "")(keyless))
+    assert(matches(MatchOperator.NotEquals, MatchSource.Key, "order-1")(keyless))
+    assert(matches(MatchOperator.NotContains, MatchSource.Key, "order")(keyless))
+  }
+
+  test("a tombstone's absent value is a miss for positive operators and a hit for negative ones") {
+    val tombstone = carries.copy(value = Decoded.absent(SerdeName.unsafe("string")), valueSize = 0)
+
+    assert(!matches(MatchOperator.Equals, MatchSource.Value, "")(tombstone))
+    assert(!matches(MatchOperator.Contains, MatchSource.Value, "")(tombstone))
+    assert(!matches(MatchOperator.Regex, MatchSource.Value, "^$")(tombstone))
+    assert(!matches(MatchOperator.Regex, MatchSource.Value, ".*")(tombstone))
+
+    assert(matches(MatchOperator.NotEquals, MatchSource.Value, "")(tombstone))
+    assert(matches(MatchOperator.NotContains, MatchSource.Value, "")(tombstone))
+    assert(matches(MatchOperator.NotEquals, MatchSource.Value, "payload")(tombstone))
+    assert(matches(MatchOperator.NotContains, MatchSource.Value, "payload")(tombstone))
+  }
+
+  test("a present empty string still matches empty patterns and fails negative empty operators") {
+    val emptyPayload = carries.copy(key = decoded(""), value = decoded(""), keySize = 0, valueSize = 0)
+
+    List(MatchSource.Key, MatchSource.Value).foreach { source =>
+      assert(matches(MatchOperator.Equals, source, "")(emptyPayload))
+      assert(matches(MatchOperator.Contains, source, "")(emptyPayload))
+      assert(matches(MatchOperator.Regex, source, "^$")(emptyPayload))
+      assert(matches(MatchOperator.Regex, source, ".*")(emptyPayload))
+
+      assert(!matches(MatchOperator.NotEquals, source, "")(emptyPayload))
+      assert(!matches(MatchOperator.NotContains, source, "")(emptyPayload))
+      assert(matches(MatchOperator.NotEquals, source, "non-empty")(emptyPayload))
+      assert(matches(MatchOperator.NotContains, source, "non-empty")(emptyPayload))
+    }
+  }
 }

@@ -122,7 +122,7 @@
           "cluster"
         ],
         "summary" : "Register or replace one cluster",
-        "description" : "Part of the cluster.write flow. This call changes nothing. Answers only after the write has been read back from the store, so a 200 means every replica that has caught up can already see it. A version that does not match answers 409 KUI-CONFIG-VERSION-CONFLICT; a deployment with no metadata store answers 501. The response is the redacted profile and never an echo of the request.",
+        "description" : "Mutation (cluster.write). This call changes state. Answers only after the write has been read back from the store, so a 200 means every replica that has caught up can already see it. A version that does not match answers 409 KUI-CONFIG-VERSION-CONFLICT; a deployment with no metadata store answers 501. The response is the redacted profile and never an echo of the request.",
         "operationId" : "cluster.put",
         "parameters" : [
           {
@@ -1202,7 +1202,16 @@
       "AwsMskIam" : {
         "title" : "AwsMskIam",
         "type" : "object",
+        "required" : [
+          "kind"
+        ],
         "properties" : {
+          "kind" : {
+            "type" : "string",
+            "enum" : [
+              "aws-msk-iam"
+            ]
+          },
           "profile" : {
             "type" : "string"
           },
@@ -1218,9 +1227,16 @@
         "title" : "AzureEntra",
         "type" : "object",
         "required" : [
+          "kind",
           "namespace"
         ],
         "properties" : {
+          "kind" : {
+            "type" : "string",
+            "enum" : [
+              "azure-entra"
+            ]
+          },
           "namespace" : {
             "type" : "string"
           },
@@ -1422,7 +1438,15 @@
           {
             "$ref" : "#/components/schemas/Ssl"
           }
-        ]
+        ],
+        "discriminator" : {
+          "propertyName" : "kind",
+          "mapping" : {
+            "plaintext" : "#/components/schemas/Plaintext",
+            "sasl" : "#/components/schemas/Sasl",
+            "ssl" : "#/components/schemas/Ssl"
+          }
+        }
       },
       "ClusterSecurityDto" : {
         "title" : "ClusterSecurityDto",
@@ -1610,9 +1634,16 @@
         "title" : "FromPath",
         "type" : "object",
         "required" : [
+          "kind",
           "path"
         ],
         "properties" : {
+          "kind" : {
+            "type" : "string",
+            "enum" : [
+              "path"
+            ]
+          },
           "path" : {
             "type" : "string"
           }
@@ -1620,18 +1651,36 @@
       },
       "GcpManagedKafka" : {
         "title" : "GcpManagedKafka",
-        "type" : "object"
+        "type" : "object",
+        "required" : [
+          "kind"
+        ],
+        "properties" : {
+          "kind" : {
+            "type" : "string",
+            "enum" : [
+              "gcp-managed-kafka"
+            ]
+          }
+        }
       },
       "Gssapi" : {
         "title" : "Gssapi",
         "type" : "object",
         "required" : [
+          "kind",
           "serviceName",
           "principal",
           "useTicketCache",
           "storeKey"
         ],
         "properties" : {
+          "kind" : {
+            "type" : "string",
+            "enum" : [
+              "gssapi"
+            ]
+          },
           "serviceName" : {
             "type" : "string"
           },
@@ -1653,9 +1702,16 @@
         "title" : "Inline",
         "type" : "object",
         "required" : [
+          "kind",
           "base64"
         ],
         "properties" : {
+          "kind" : {
+            "type" : "string",
+            "enum" : [
+              "inline"
+            ]
+          },
           "base64" : {
             "description" : "A credential. Internal channel only; never on /api/v1",
             "type" : "string"
@@ -1762,11 +1818,18 @@
         "title" : "OAuthBearer",
         "type" : "object",
         "required" : [
+          "kind",
           "tokenEndpoint",
           "clientId",
           "clientSecret"
         ],
         "properties" : {
+          "kind" : {
+            "type" : "string",
+            "enum" : [
+              "oauthbearer"
+            ]
+          },
           "tokenEndpoint" : {
             "type" : "string"
           },
@@ -1786,10 +1849,17 @@
         "title" : "Plain",
         "type" : "object",
         "required" : [
+          "kind",
           "username",
           "password"
         ],
         "properties" : {
+          "kind" : {
+            "type" : "string",
+            "enum" : [
+              "plain"
+            ]
+          },
           "username" : {
             "type" : "string"
           },
@@ -1799,32 +1869,37 @@
           }
         }
       },
-      "Plain1" : {
-        "title" : "Plain",
+      "Plaintext" : {
+        "title" : "Plaintext",
         "type" : "object",
         "required" : [
+          "kind"
+        ],
+        "properties" : {
+          "kind" : {
+            "type" : "string",
+            "enum" : [
+              "plaintext"
+            ]
+          }
+        }
+      },
+      "PropertyValue" : {
+        "title" : "PropertyValue",
+        "description" : "One Kafka client property override, carrying whether its value is sensitive",
+        "type" : "object",
+        "required" : [
+          "sensitive",
           "value"
         ],
         "properties" : {
+          "sensitive" : {
+            "type" : "boolean"
+          },
           "value" : {
             "type" : "string"
           }
         }
-      },
-      "Plaintext" : {
-        "title" : "Plaintext",
-        "type" : "object"
-      },
-      "PropertyValue" : {
-        "title" : "PropertyValue",
-        "oneOf" : [
-          {
-            "$ref" : "#/components/schemas/Plain1"
-          },
-          {
-            "$ref" : "#/components/schemas/Sensitive"
-          }
-        ]
       },
       "QuorumDto" : {
         "title" : "QuorumDto",
@@ -1951,10 +2026,17 @@
         "title" : "Sasl",
         "type" : "object",
         "required" : [
+          "kind",
           "protocol",
           "mechanism"
         ],
         "properties" : {
+          "kind" : {
+            "type" : "string",
+            "enum" : [
+              "sasl"
+            ]
+          },
           "protocol" : {
             "description" : "SASL_PLAINTEXT or SASL_SSL",
             "type" : "string"
@@ -1994,16 +2076,36 @@
           {
             "$ref" : "#/components/schemas/ScramSha512"
           }
-        ]
+        ],
+        "discriminator" : {
+          "propertyName" : "kind",
+          "mapping" : {
+            "aws-msk-iam" : "#/components/schemas/AwsMskIam",
+            "azure-entra" : "#/components/schemas/AzureEntra",
+            "gcp-managed-kafka" : "#/components/schemas/GcpManagedKafka",
+            "gssapi" : "#/components/schemas/Gssapi",
+            "oauthbearer" : "#/components/schemas/OAuthBearer",
+            "plain" : "#/components/schemas/Plain",
+            "scram-sha-256" : "#/components/schemas/ScramSha256",
+            "scram-sha-512" : "#/components/schemas/ScramSha512"
+          }
+        }
       },
       "ScramSha256" : {
         "title" : "ScramSha256",
         "type" : "object",
         "required" : [
+          "kind",
           "username",
           "password"
         ],
         "properties" : {
+          "kind" : {
+            "type" : "string",
+            "enum" : [
+              "scram-sha-256"
+            ]
+          },
           "username" : {
             "type" : "string"
           },
@@ -2017,27 +2119,21 @@
         "title" : "ScramSha512",
         "type" : "object",
         "required" : [
+          "kind",
           "username",
           "password"
         ],
         "properties" : {
+          "kind" : {
+            "type" : "string",
+            "enum" : [
+              "scram-sha-512"
+            ]
+          },
           "username" : {
             "type" : "string"
           },
           "password" : {
-            "description" : "A credential. Internal channel only; never on /api/v1",
-            "type" : "string"
-          }
-        }
-      },
-      "Sensitive" : {
-        "title" : "Sensitive",
-        "type" : "object",
-        "required" : [
-          "value"
-        ],
-        "properties" : {
-          "value" : {
             "description" : "A credential. Internal channel only; never on /api/v1",
             "type" : "string"
           }
@@ -2064,9 +2160,16 @@
         "title" : "Ssl",
         "type" : "object",
         "required" : [
+          "kind",
           "tls"
         ],
         "properties" : {
+          "kind" : {
+            "type" : "string",
+            "enum" : [
+              "ssl"
+            ]
+          },
           "tls" : {
             "$ref" : "#/components/schemas/TlsConfig"
           }
@@ -2099,7 +2202,14 @@
           {
             "$ref" : "#/components/schemas/Inline"
           }
-        ]
+        ],
+        "discriminator" : {
+          "propertyName" : "kind",
+          "mapping" : {
+            "inline" : "#/components/schemas/Inline",
+            "path" : "#/components/schemas/FromPath"
+          }
+        }
       },
       "TlsConfig" : {
         "title" : "TlsConfig",

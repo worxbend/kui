@@ -3,6 +3,7 @@ package kui.topic.infrastructure
 import scala.jdk.CollectionConverters.*
 
 import cats.effect.kernel.Async
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import org.apache.kafka.clients.admin.{
   Config,
@@ -181,24 +182,24 @@ final class KafkaTopicAdmin[F[_]: Async](
         .toList
         .flatTraverse { batch =>
           pool.run(connection, "describeTopics") { admin =>
-            Async[F]
-              .delay(admin.describeTopics(TopicCollection.ofTopicNames(batch.map(_.value).asJava)))
-              .flatMap { result =>
-                result.topicNameValues.asScala.toList.traverse { case (raw, future) =>
-                  KafkaFutures
-                    .fromFuture(Async[F].delay(future))
-                    .map(description => Option(TopicName.unsafe(raw) -> description))
-                    .handleErrorWith { failure =>
-                      if KafkaErrorMapper.suppressible(failure).isDefined then
-                        logger
-                          .debug(KafkaFutures.unwrap(failure))(
-                            s"topic '$raw' could not be described and is reported as incomplete"
-                          )
-                          .as(None)
-                      else Async[F].raiseError(failure)
-                    }
+            KafkaAdminSupport.traverseFutures {
+              val result =
+                admin.describeTopics(TopicCollection.ofTopicNames(batch.map(_.value).asJava))
+              Option(result.topicNameValues).map(_.asScala.toList).getOrElse(Nil)
+            } { (raw, future) =>
+              KafkaFutures
+                .fromFuture(Async[F].pure(future))
+                .map(description => Option(TopicName.unsafe(raw) -> description))
+                .handleErrorWith { failure =>
+                  if KafkaErrorMapper.suppressible(failure).isDefined then
+                    logger
+                      .debug(KafkaFutures.unwrap(failure))(
+                        s"topic '$raw' could not be described and is reported as incomplete"
+                      )
+                      .as(None)
+                  else Async[F].raiseError(failure)
                 }
-              }
+            }
           }
         }
         .map(_.flatten.toMap)
@@ -316,13 +317,25 @@ final class KafkaTopicAdmin[F[_]: Async](
     */
   private def logDirsOf(connection: ClusterConnection, broker: BrokerId): F[List[LogDir]] =
     pool.run(connection, "describeLogDirs") { admin =>
-      val result =
-        admin.describeLogDirs(List(Integer.valueOf(broker.value)).asJava, new DescribeLogDirsOptions())
-
-      Option(result.descriptions.get(Integer.valueOf(broker.value))) match {
-        case Some(future) =>
-          KafkaFutures.fromFuture(Async[F].delay(future)).map(AdminConversions.logDirs)
-        case None => Async[F].pure(List.empty[LogDir])
+      Async[F].uncancelable { poll =>
+        Async[F]
+          .delay {
+            val brokerId = Integer.valueOf(broker.value)
+            val result =
+              admin.describeLogDirs(List(brokerId).asJava, new DescribeLogDirsOptions())
+            Option(result.descriptions).flatMap(map => Option(map.get(brokerId)))
+          }
+          .flatMap {
+            case Some(future) =>
+              poll(KafkaFutures.fromFuture(Async[F].pure(future)))
+                .onCancel(Async[F].delay {
+                  if !future.isDone then {
+                    val _ = future.cancel(true)
+                  }
+                })
+                .map(AdminConversions.logDirs)
+            case None => Async[F].pure(List.empty[LogDir])
+          }
       }
     }
 
@@ -375,28 +388,25 @@ final class KafkaTopicAdmin[F[_]: Async](
         runBatch = batch =>
           pool
             .run(connection, "describeConfigs.batch") { admin =>
-              Async[F]
-                .delay {
-                  val resources =
-                    batch.map(topic => new ConfigResource(ConfigResource.Type.TOPIC, topic.value))
-                  admin.describeConfigs(resources.asJava, new DescribeConfigsOptions())
-                }
-                .flatMap { result =>
-                  result.values.asScala.toList.traverse { case (resource, future) =>
-                    KafkaFutures
-                      .fromFuture(Async[F].delay(future))
-                      .map(config => cleanupPolicyOf(config).map(TopicName.unsafe(resource.name) -> _))
-                      .handleErrorWith { failure =>
-                        if KafkaAdminSupport.isReconnectOrTimeout(failure) then Async[F].raiseError(failure)
-                        else
-                          logger
-                            .debug(KafkaFutures.unwrap(failure))(
-                              s"the cleanup policy of '${resource.name}' could not be read; its row reports none"
-                            )
-                            .as(None)
-                      }
+              KafkaAdminSupport.traverseFutures {
+                val resources =
+                  batch.map(topic => new ConfigResource(ConfigResource.Type.TOPIC, topic.value))
+                val result = admin.describeConfigs(resources.asJava, new DescribeConfigsOptions())
+                Option(result.values).map(_.asScala.toList).getOrElse(Nil)
+              } { (resource, future) =>
+                KafkaFutures
+                  .fromFuture(Async[F].pure(future))
+                  .map(config => cleanupPolicyOf(config).map(TopicName.unsafe(resource.name) -> _))
+                  .handleErrorWith { failure =>
+                    if KafkaAdminSupport.isReconnectOrTimeout(failure) then Async[F].raiseError(failure)
+                    else
+                      logger
+                        .debug(KafkaFutures.unwrap(failure))(
+                          s"the cleanup policy of '${resource.name}' could not be read; its row reports none"
+                        )
+                        .as(None)
                   }
-                }
+              }
             }
             .map(_.flatten),
         onAbort = (unwrapped, remaining) =>

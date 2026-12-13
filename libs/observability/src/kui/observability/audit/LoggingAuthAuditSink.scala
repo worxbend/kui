@@ -28,17 +28,22 @@ object LoggingAuthAuditSink {
   def make[F[_]: Sync](logger: StructuredLogger[F]): AuthAuditSink[F] = new AuthAuditSink[F] {
 
     def record(entry: AuthenticationRecord): F[Unit] = {
+      val subject = AuditLogSanitizer.sanitize(entry.subject)
+      val principal = AuditLogSanitizer.sanitize(AuditPrincipal.render(entry.principal))
       val fields =
         Map(
           LoggingAuditSink.Field.Operation -> entry.event.operation,
-          Field.Subject -> entry.subject,
-          LoggingAuditSink.Field.Principal -> AuditPrincipal.render(entry.principal),
+          Field.Subject -> subject,
+          LoggingAuditSink.Field.Principal -> principal,
           LoggingAuditSink.Field.PrincipalKind -> AuditPrincipal.kindOf(entry.principal),
           LoggingAuditSink.Field.Outcome -> entry.outcome.label
-        ) ++ entry.detail.map((key, value) => s"${LoggingAuditSink.DetailPrefix}$key" -> value)
+        ) ++ entry.detail.map((key, value) =>
+          s"${LoggingAuditSink.DetailPrefix}${AuditLogSanitizer.sanitize(key)}" ->
+            AuditLogSanitizer.sanitize(value)
+        )
 
       logger
-        .info(fields)(s"${entry.event.operation} for ${entry.subject}: ${entry.outcome.label}")
+        .info(fields)(s"${entry.event.operation} for $subject: ${entry.outcome.label}")
         .handleError(_ => ())
     }
   }

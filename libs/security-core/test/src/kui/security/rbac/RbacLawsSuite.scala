@@ -528,6 +528,73 @@ final class RbacLawsSuite extends ScalaCheckSuite {
     }
   }
 
+  property("visibleMatchesFilteringByDecideAcrossFlagsClustersResourcesAndActions") {
+    val setup = for {
+      policy <- Gen.oneOf(Gen.const(RbacPolicy.Disabled), enabledPolicy)
+      principal <- principalIn(policy)
+      flags <- Gen.oneOf(Writable, ReadOnly)
+      cluster <- Gen.oneOf(None, Some(Cluster), Some(ClusterId.unsafe("nowhere")))
+      target <- resource
+      action <- Gen.oneOf(target.allActions.toList)
+    } yield (policy, principal, flags, cluster, target, action)
+
+    forAll(setup) { case (policy, principal, flags, cluster, target, action) =>
+      val items = resourceNames
+      val shown = Rbac.visible(policy, principal, flags, cluster, target, action)(items)(identity)
+      val expected =
+        if !policy.enabled then items
+        else
+          items.filter(item =>
+            Rbac
+              .decide(
+                policy,
+                principal,
+                flags,
+                AccessRequest(
+                  cluster,
+                  List(ResourceAccess(target, Some(item), Set(action), None)),
+                  OperationName(s"list:${target.wire}")
+                )
+              )
+              .isAllowed
+          )
+
+      shown == expected
+    }
+  }
+
+  test("visibleShortCircuitsWithoutEvaluatingNamesWhenClusterOrReadOnlyDenies") {
+    val policy = RbacPolicy(List(readers), None)
+    val items = List("orders", "payments")
+
+    assertEquals(
+      Rbac.visible(
+        policy,
+        user(RoleName.unsafe("readers")),
+        Writable,
+        Some(Cluster),
+        Resource.Topic,
+        Action.TopicView
+      )(
+        items
+      )(_ => fail("nameOf must not be called when cluster gate denies")),
+      Nil
+    )
+
+    val editorPolicy = RbacPolicy(List(editors), None)
+    assertEquals(
+      Rbac.visible(
+        editorPolicy,
+        user(RoleName.unsafe("editors")),
+        ReadOnly,
+        Some(Cluster),
+        Resource.Topic,
+        Action.TopicEdit
+      )(items)(_ => fail("nameOf must not be called when read-only gate denies")),
+      Nil
+    )
+  }
+
   // -- Role resolution ------------------------------------------------------------------------------
 
   test("aSubjectMatchesItsOwnProviderOnly") {

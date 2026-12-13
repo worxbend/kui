@@ -1,8 +1,8 @@
 package kui.cache
 
-import cats.Applicative
 import cats.effect.Async
 import cats.syntax.all.*
+import cats.{Applicative, ApplicativeError}
 import org.typelevel.otel4s.Attribute
 import org.typelevel.otel4s.metrics.{Counter, Meter}
 
@@ -46,6 +46,26 @@ object CacheMetrics {
     def staleRead(cache: String, cluster: ClusterId): F[Unit] = Applicative[F].unit
     def refreshFailed(cache: String, cluster: ClusterId): F[Unit] = Applicative[F].unit
   }
+
+  /** Wraps `underlying` so telemetry failures never fail reads, poison `getOrLoad` waiters, or terminate
+    * background refresh loops.
+    */
+  def bestEffort[F[_]](
+      underlying: CacheMetrics[F]
+  )(using ApplicativeError[F, Throwable]): CacheMetrics[F] =
+    new CacheMetrics[F] {
+      def hit(cache: String, cluster: ClusterId): F[Unit] =
+        underlying.hit(cache, cluster).attempt.void
+
+      def miss(cache: String, cluster: ClusterId): F[Unit] =
+        underlying.miss(cache, cluster).attempt.void
+
+      def staleRead(cache: String, cluster: ClusterId): F[Unit] =
+        underlying.staleRead(cache, cluster).attempt.void
+
+      def refreshFailed(cache: String, cluster: ClusterId): F[Unit] =
+        underlying.refreshFailed(cache, cluster).attempt.void
+    }
 
   def otel4s[F[_]: Async](meter: Meter[F]): F[CacheMetrics[F]] =
     for {

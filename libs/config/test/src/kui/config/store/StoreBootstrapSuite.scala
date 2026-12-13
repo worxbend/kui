@@ -1,0 +1,319 @@
+package kui.config.store
+
+import scala.concurrent.duration.*
+
+import cats.effect.testkit.TestControl
+import cats.effect.{IO, Ref}
+import org.apache.kafka.common.errors.{TopicAuthorizationException, TopicExistsException}
+import org.typelevel.log4cats.{LoggerFactory, SelfAwareStructuredLogger}
+
+import kui.config.StoreConfig
+import kui.kernel.PositiveInt
+import kui.testkit.KuiIOSuite
+import kui.testkit.fakes.FakeStructuredLogger
+
+/** Deterministic unit tests for [[StoreBootstrap]] over its `BootstrapAdmin` seam, running in virtual time
+  * without Docker.
+  */
+final class StoreBootstrapSuite extends KuiIOSuite {
+
+  private val bootstrapServers: String = "kafka-1:9092"
+  private val replicationFactor: Short = 3.toShort
+
+  private val topics: StoreTopics = StoreTopics.of(
+    StoreConfig.Default.copy(
+      replicationFactor = replicationFactor,
+      minInSyncReplicas = PositiveInt.unsafe(2)
+    )
+  )
+
+  private val validShape: StoreBootstrap.TopicShape =
+    StoreBootstrap.TopicShape(partitions = 1, replicationFactor = 3)
+
+  private val validConfigs: Map[String, Map[String, String]] =
+    topics.managedNow.map(topic => topic.name -> topic.creationConfig).toMap
+
+  private def loggerFactory(logger: FakeStructuredLogger[IO]): LoggerFactory[IO] = {
+    val selfAware: SelfAwareStructuredLogger[IO] = new SelfAwareStructuredLogger[IO] {
+      def isTraceEnabled: IO[Boolean] = IO.pure(true)
+      def isDebugEnabled: IO[Boolean] = IO.pure(true)
+      def isInfoEnabled: IO[Boolean] = IO.pure(true)
+      def isWarnEnabled: IO[Boolean] = IO.pure(true)
+      def isErrorEnabled: IO[Boolean] = IO.pure(true)
+
+      def trace(message: => String): IO[Unit] = logger.trace(message)
+      def debug(message: => String): IO[Unit] = logger.debug(message)
+      def info(message: => String): IO[Unit] = logger.info(message)
+      def warn(message: => String): IO[Unit] = logger.warn(message)
+      def error(message: => String): IO[Unit] = logger.error(message)
+
+      def trace(t: Throwable)(message: => String): IO[Unit] = logger.trace(t)(message)
+      def debug(t: Throwable)(message: => String): IO[Unit] = logger.debug(t)(message)
+      def info(t: Throwable)(message: => String): IO[Unit] = logger.info(t)(message)
+      def warn(t: Throwable)(message: => String): IO[Unit] = logger.warn(t)(message)
+      def error(t: Throwable)(message: => String): IO[Unit] = logger.error(t)(message)
+
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = logger.trace(ctx)(message)
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = logger.debug(ctx)(message)
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = logger.info(ctx)(message)
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = logger.warn(ctx)(message)
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = logger.error(ctx)(message)
+
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+        logger.trace(ctx, t)(message)
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+        logger.debug(ctx, t)(message)
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+        logger.info(ctx, t)(message)
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+        logger.warn(ctx, t)(message)
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+        logger.error(ctx, t)(message)
+    }
+
+    new LoggerFactory[IO] {
+      def getLoggerFromName(name: String): SelfAwareStructuredLogger[IO] = selfAware
+      def fromName(name: String): IO[SelfAwareStructuredLogger[IO]] = IO.pure(selfAware)
+    }
+  }
+
+  private def staticAdmin(
+      shapes: Map[String, StoreBootstrap.TopicShape],
+      configs: Map[String, Map[String, String]],
+      describeCalls: Ref[IO, List[String]],
+      createOutcome: StoreTopic => IO[Unit] = _ => IO.unit
+  ): StoreBootstrap.BootstrapAdmin[IO] =
+    new StoreBootstrap.BootstrapAdmin[IO] {
+      def describeTopic(name: String): IO[Option[StoreBootstrap.TopicShape]] =
+        describeCalls.update(_ :+ name).as(shapes.get(name))
+
+      def createTopic(topic: StoreTopic, replicationFactor: Short): IO[Unit] =
+        createOutcome(topic)
+
+      def describeConfigs(names: List[String]): IO[Map[String, Map[String, String]]] =
+        IO.pure(configs.view.filterKeys(names.contains).toMap)
+    }
+
+  test("unset required topic setting fails with TopicIncompatible instead of silently passing") {
+    val missingCleanupPolicy = validConfigs.updated(
+      topics.config.name,
+      validConfigs(topics.config.name) - "cleanup.policy"
+    )
+    val shapes = topics.managedNow.map(_.name -> validShape).toMap
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      describeCalls <- Ref.of[IO, List[String]](Nil)
+      given LoggerFactory[IO] = loggerFactory(logger)
+      result <- StoreBootstrap.ensureTopicsWith[IO](
+        staticAdmin(shapes, missingCleanupPolicy, describeCalls),
+        topics,
+        replicationFactor,
+        bootstrapServers
+      )
+    } yield assertEquals(
+      result,
+      Left(StoreError.TopicIncompatible(topics.config.name, "cleanup.policy", "compact", "<unset>"))
+    )
+  }
+
+  test("unset max.message.bytes on files topic fails with TopicIncompatible(<unset>)") {
+    val missingMaxBytes = validConfigs.updated(
+      topics.files.name,
+      validConfigs(topics.files.name) - "max.message.bytes"
+    )
+    val shapes = topics.managedNow.map(_.name -> validShape).toMap
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      describeCalls <- Ref.of[IO, List[String]](Nil)
+      given LoggerFactory[IO] = loggerFactory(logger)
+      result <- StoreBootstrap.ensureTopicsWith[IO](
+        staticAdmin(shapes, missingMaxBytes, describeCalls),
+        topics,
+        replicationFactor,
+        bootstrapServers
+      )
+    } yield assertEquals(
+      result,
+      Left(
+        StoreError.TopicIncompatible(
+          topics.files.name,
+          "max.message.bytes",
+          topics.files.required("max.message.bytes"),
+          "<unset>"
+        )
+      )
+    )
+  }
+
+  test("existing valid topics skip redundant second describe and succeed") {
+    val shapes = topics.managedNow.map(_.name -> validShape).toMap
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      describeCalls <- Ref.of[IO, List[String]](Nil)
+      given LoggerFactory[IO] = loggerFactory(logger)
+      result <- StoreBootstrap.ensureTopicsWith[IO](
+        staticAdmin(shapes, validConfigs, describeCalls),
+        topics,
+        replicationFactor,
+        bootstrapServers
+      )
+      calls <- describeCalls.get
+      entries <- logger.entries
+    } yield {
+      assertEquals(result, Right(()))
+      // Described once per wanted topic — no redundant describe when created.isEmpty.
+      assertEquals(calls, topics.managedNow.map(_.name))
+      assert(!entries.exists(_.message.contains("store topic created")), entries.map(_.message).toString)
+      assert(entries.exists(_.message.contains("store topics validated")), entries.map(_.message).toString)
+    }
+  }
+
+  test("failed topic creation does not log store topic created") {
+    for {
+      logger <- FakeStructuredLogger[IO]
+      describeCalls <- Ref.of[IO, List[String]](Nil)
+      given LoggerFactory[IO] = loggerFactory(logger)
+      result <- StoreBootstrap.ensureTopicsWith[IO](
+        staticAdmin(
+          shapes = Map.empty,
+          configs = validConfigs,
+          describeCalls = describeCalls,
+          createOutcome = _ => IO.raiseError(new TopicAuthorizationException("denied"))
+        ),
+        topics,
+        replicationFactor,
+        bootstrapServers
+      )
+      entries <- logger.entries
+    } yield {
+      assert(result.isLeft, result.toString)
+      assert(
+        result.swap.exists(_.message.contains("not authorized")),
+        result.toString
+      )
+      assert(
+        !entries.exists(_.message.contains("store topic created")),
+        s"failed create logged creation success: ${entries.map(_.message)}"
+      )
+      assert(entries.exists(_.level == "error"), entries.toString)
+    }
+  }
+
+  test("create retries visibility in virtual time and accepts concurrent TopicExistsException") {
+    val program = for {
+      logger <- FakeStructuredLogger[IO]
+      attempts <- Ref.of[IO, Int](0)
+      created <- Ref.of[IO, List[String]](Nil)
+      given LoggerFactory[IO] = loggerFactory(logger)
+      admin = new StoreBootstrap.BootstrapAdmin[IO] {
+        def describeTopic(name: String): IO[Option[StoreBootstrap.TopicShape]] =
+          attempts.modify { count =>
+            val next = count + 1
+            // Initial describe (calls 1..2): absent. First two visibility polls (calls 3..6): still absent.
+            // Third visibility poll (calls 7..8): both topics visible.
+            val visible = next >= 7
+            (next, Option.when(visible)(validShape))
+          }
+
+        def createTopic(topic: StoreTopic, replicationFactor: Short): IO[Unit] =
+          created.update(_ :+ topic.name) >> {
+            if topic.name == topics.files.name then IO.raiseError(new TopicExistsException("race"))
+            else IO.unit
+          }
+
+        def describeConfigs(names: List[String]): IO[Map[String, Map[String, String]]] =
+          IO.pure(validConfigs.view.filterKeys(names.contains).toMap)
+      }
+      timed <- StoreBootstrap
+        .ensureTopicsWith[IO](admin, topics, replicationFactor, bootstrapServers)
+        .timed
+      createdNames <- created.get
+      entries <- logger.entries
+    } yield (timed, createdNames, entries)
+
+    TestControl.executeEmbed(program).map { case ((elapsed, result), createdNames, entries) =>
+      assertEquals(result, Right(()))
+      assertEquals(createdNames, topics.managedNow.map(_.name))
+      assertEquals(elapsed, 500.millis)
+      assertEquals(entries.count(_.message.contains("store topic created")), 2)
+      assert(entries.exists(_.message.contains("store topics validated")), entries.map(_.message).toString)
+    }
+  }
+
+  test("exhausting visibility retries fails explicitly instead of silently skipping partition validation") {
+    val program = for {
+      logger <- FakeStructuredLogger[IO]
+      describeConfigsCalls <- Ref.of[IO, Int](0)
+      given LoggerFactory[IO] = loggerFactory(logger)
+      admin = new StoreBootstrap.BootstrapAdmin[IO] {
+        def describeTopic(name: String): IO[Option[StoreBootstrap.TopicShape]] =
+          // Only config topic ever becomes visible; files topic stays absent across every retry.
+          IO.pure(Option.when(name == topics.config.name)(validShape))
+
+        def createTopic(topic: StoreTopic, replicationFactor: Short): IO[Unit] = IO.unit
+
+        def describeConfigs(names: List[String]): IO[Map[String, Map[String, String]]] =
+          describeConfigsCalls.update(_ + 1).as(validConfigs)
+      }
+      timed <- StoreBootstrap
+        .ensureTopicsWith[IO](admin, topics, replicationFactor, bootstrapServers)
+        .timed
+      configChecks <- describeConfigsCalls.get
+    } yield (timed, configChecks)
+
+    TestControl.executeEmbed(program).map { case ((elapsed, result), configChecks) =>
+      assertEquals(elapsed, 5.seconds)
+      assertEquals(configChecks, 0)
+      result match {
+        case Left(StoreError.Unreachable(servers, why)) =>
+          assertEquals(servers, bootstrapServers)
+          assert(why.contains("has not settled"), why)
+        case other => fail(s"expected Unreachable after visibility retries exhausted, got $other")
+      }
+    }
+  }
+
+  test("wrong partition count fails with TopicIncompatible while replication factor mismatch only warns") {
+    val wrongPartitions = Map(
+      topics.config.name -> StoreBootstrap.TopicShape(partitions = 3, replicationFactor = 1),
+      topics.files.name -> validShape
+    )
+    val validPartitionsDifferentRf = Map(
+      topics.config.name -> StoreBootstrap.TopicShape(partitions = 1, replicationFactor = 1),
+      topics.files.name -> validShape
+    )
+
+    for {
+      logger1 <- FakeStructuredLogger[IO]
+      calls1 <- Ref.of[IO, List[String]](Nil)
+      badPartitions <- StoreBootstrap.ensureTopicsWith[IO](
+        staticAdmin(wrongPartitions, validConfigs, calls1),
+        topics,
+        replicationFactor,
+        bootstrapServers
+      )(using IO.asyncForIO, loggerFactory(logger1))
+      logger2 <- FakeStructuredLogger[IO]
+      calls2 <- Ref.of[IO, List[String]](Nil)
+      warnOnly <- StoreBootstrap.ensureTopicsWith[IO](
+        staticAdmin(validPartitionsDifferentRf, validConfigs, calls2),
+        topics,
+        replicationFactor,
+        bootstrapServers
+      )(using IO.asyncForIO, loggerFactory(logger2))
+      warnEntries <- logger2.entries
+    } yield {
+      assertEquals(
+        badPartitions,
+        Left(StoreError.TopicIncompatible(topics.config.name, StoreTopics.PartitionsSetting, "1", "3"))
+      )
+      assertEquals(warnOnly, Right(()))
+      assert(
+        warnEntries.exists(e => e.level == "warn" && e.message.contains("replicationFactor=1")),
+        warnEntries.toString
+      )
+    }
+  }
+}

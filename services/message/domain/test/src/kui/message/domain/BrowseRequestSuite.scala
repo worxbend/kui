@@ -161,4 +161,37 @@ final class BrowseRequestSuite extends ScalaCheckSuite {
     assert(FilterRef.of("0123456789abcde", None).isLeft, "fifteen characters")
     assert(FilterRef.of("0123456789abcdef", Some("record.partition == 0")).isRight)
   }
+
+  test("browseLimitsFromEnforcesPositiveOrderedBounds") {
+    assertEquals(BrowseLimits.from(1, 1), Right(BrowseLimits(1, 1)))
+    assertEquals(BrowseLimits.from(100, 500), Right(BrowseLimits(100, 500)))
+    assertEquals(BrowseLimits.from(500, 500), Right(BrowseLimits(500, 500)))
+
+    List(
+      BrowseLimits.from(0, 10) -> "default",
+      BrowseLimits.from(-5, 10) -> "default",
+      BrowseLimits.from(1, 0) -> "max",
+      BrowseLimits.from(1, -1) -> "max",
+      BrowseLimits.from(501, 500) -> "default"
+    ).foreach { case (attempt, expectedField) =>
+      attempt match {
+        case Left(error) =>
+          assertEquals(error.code, ErrorCode.Validation)
+          assertEquals(error.details.flatMap(_.field), List(expectedField))
+        case Right(valid) => fail(s"expected BrowseLimits.from rejection, got $valid")
+      }
+    }
+  }
+
+  property("clampAlwaysReturnsAtLeastOneEvenForMisconfiguredLimits") {
+    forAll(
+      Gen.option(Gen.chooseNum(Int.MinValue, Int.MaxValue)),
+      Gen.chooseNum(Int.MinValue, Int.MaxValue),
+      Gen.chooseNum(Int.MinValue, Int.MaxValue)
+    ) { (asked, defaultLimit, maxLimit) =>
+      val clamped = BrowseRequest.clamp(asked, BrowseLimits(defaultLimit, maxLimit))
+      val effectiveMax = math.max(1, maxLimit)
+      assert(clamped >= 1 && clamped <= effectiveMax, s"clamped=$clamped outside [1, $effectiveMax]")
+    }
+  }
 }

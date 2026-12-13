@@ -1,9 +1,14 @@
 package kui.kafka.admin
 
+import java.time.Instant
+import java.util.concurrent.TimeoutException as JavaTimeoutException
+
+import scala.concurrent.duration.FiniteDuration
 import scala.jdk.CollectionConverters.*
 import scala.jdk.OptionConverters.*
 
 import cats.effect.Async
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import org.apache.kafka.clients.admin.{DescribeClusterOptions, DescribeConfigsOptions, DescribeLogDirsOptions}
 import org.apache.kafka.common.config.ConfigResource
@@ -18,7 +23,7 @@ import org.typelevel.log4cats.Logger
 import kui.kafka.*
 import kui.kernel.BrokerId
 import kui.kernel.cluster.ClusterConnection
-import kui.kernel.error.KuiError
+import kui.kernel.error.{InfrastructureError, KuiError}
 
 /** `ClusterAdmin` over the raw `Admin` client, through `AdminClientPool`.
   *
@@ -35,6 +40,12 @@ object KafkaClusterAdmin {
   private val MetadataVersionFeature: String = "metadata.version"
 
   private val DeleteTopicEnable: String = "delete.topic.enable"
+
+  private enum BrokerLogDirOutcome {
+    case Succeeded(broker: BrokerId, dirs: List[LogDir])
+    case Suppressed(broker: BrokerId, reason: SkipReason)
+    case Failed(broker: BrokerId, failure: Throwable)
+  }
 
   def apply[F[_]: Async](
       pool: AdminClientPool[F],
@@ -99,14 +110,7 @@ object KafkaClusterAdmin {
         // removed `inter.broker.protocol.version` it would answer nothing on exactly the clusters that
         // reach this branch.
         case Right(detected) if detected.source == VersionSource.FeaturesAtLeast =>
-          logged(
-            _.warn(
-              s"cluster ${connection.id.value} reports metadata.version " +
-                s"${detected.raw.getOrElse("?")}, which is newer than this build of KUI knows about " +
-                s"(highest known level ${MetadataVersions.highestKnownLevel}); reporting " +
-                s"${detected.version.fold("?")(_.render)} as a lower bound"
-            )
-          ) >> announce(connection, detected).map(Right(_))
+          announceNewerMetadataLevel(connection, detected).map(Right(_))
 
         case Right(detected) if detected.version.isDefined => announce(connection, detected).map(Right(_))
 
@@ -156,24 +160,36 @@ object KafkaClusterAdmin {
               brokerConfigs(connection, node.id, includeDocs = false).flatMap {
                 case Left(error) => Async[F].pure(Left(error))
                 case Right(entries) =>
-                  val raw = entries.find(_.name == InterBrokerProtocolVersion).flatMap(_.value)
-
-                  val detected = raw match {
-                    case Some(value) =>
-                      BrokerVersion(
-                        KafkaVersion.parse(value),
-                        Some(value),
-                        VersionSource.InterBrokerProtocol
-                      )
-                    // A managed service that reveals no version is not a broken cluster. This is a
-                    // success, and CL-009's cell renders an em dash.
-                    case None => BrokerVersion(None, None, VersionSource.Unknown)
-                  }
-
-                  announce(connection, detected).map(Right(_))
+                  announce(connection, versionFromEntries(entries)).map(Right(_))
               }
           }
       }
+
+    private def versionFromEntries(entries: List[ConfigEntry]): BrokerVersion =
+      entries.find(_.name == InterBrokerProtocolVersion).flatMap(_.value) match {
+        case Some(value) =>
+          BrokerVersion(
+            KafkaVersion.parse(value),
+            Some(value),
+            VersionSource.InterBrokerProtocol
+          )
+        // A managed service that reveals no version is not a broken cluster. This is a
+        // success, and CL-009's cell renders an em dash.
+        case None => BrokerVersion(None, None, VersionSource.Unknown)
+      }
+
+    private def announceNewerMetadataLevel(
+        connection: ClusterConnection,
+        detected: BrokerVersion
+    ): F[BrokerVersion] =
+      logged(
+        _.warn(
+          s"cluster ${connection.id.value} reports metadata.version " +
+            s"${detected.raw.getOrElse("?")}, which is newer than this build of KUI knows about " +
+            s"(highest known level ${MetadataVersions.highestKnownLevel}); reporting " +
+            s"${detected.version.fold("?")(_.render)} as a lower bound"
+        )
+      ) >> announce(connection, detected)
 
     /** The line an operator quotes in a bug report, plus ADR-030's below-minimum warning. */
     private def announce(connection: ClusterConnection, detected: BrokerVersion): F[BrokerVersion] =
@@ -248,23 +264,47 @@ object KafkaClusterAdmin {
     ): F[Either[KuiError, BatchResult[BrokerId, List[LogDir]]]] =
       if brokers.isEmpty then Async[F].pure(Right(BatchResult.empty[BrokerId, List[LogDir]]))
       else
-        AdminBatch
-          .perBroker[F, BrokerId, List[LogDir]](
-            brokers.toList.sortBy(_.value),
-            connection.admin.parallelism,
-            "describeLogDirs"
-          )(broker => logDirsOf(connection, broker))
-          .map(result => Right(result))
-          .recover {
-            // The whole call is unavailable — a broker before 1.0, or a managed service that hides
-            // log directories. Every broker is skipped with a stated reason, so the page says "not
-            // available on this cluster" per row, which is true, rather than showing an error.
-            case failure if isUnsupported(failure) =>
-              Right(
-                BatchResult
-                  .allSkipped[BrokerId, List[LogDir]](brokers, SkipReason.Unsupported("logDirs"))
-              )
+        brokers.toList
+          .sortBy(_.value)
+          .parTraverseN(math.max(1, connection.admin.parallelism)) { broker =>
+            logDirsOf(connection, broker).attempt.map {
+              case Right(dirs) => BrokerLogDirOutcome.Succeeded(broker, dirs)
+              case Left(failure) =>
+                KafkaErrorMapper.suppressible(failure) match {
+                  case Some(reason) => BrokerLogDirOutcome.Suppressed(broker, reason)
+                  case None => BrokerLogDirOutcome.Failed(broker, failure)
+                }
+            }
           }
+          .map { outcomes =>
+            val values = outcomes.collect { case BrokerLogDirOutcome.Succeeded(broker, dirs) =>
+              broker -> dirs
+            }.toMap
+
+            val firstNonSuppressible = outcomes.collectFirst { case BrokerLogDirOutcome.Failed(_, failure) =>
+              failure
+            }
+
+            if values.isEmpty then
+              firstNonSuppressible match {
+                case Some(failure) =>
+                  Left(KafkaErrorMapper.map("describeLogDirs", failure, apiTimeout(connection)))
+                case None =>
+                  Right(BatchResult(values, skippedLogDirs(connection, outcomes)))
+              }
+            else Right(BatchResult(values, skippedLogDirs(connection, outcomes)))
+          }
+
+    private def skippedLogDirs(
+        connection: ClusterConnection,
+        outcomes: List[BrokerLogDirOutcome]
+    ): Map[BrokerId, SkipReason] =
+      outcomes.collect {
+        case BrokerLogDirOutcome.Suppressed(broker, reason) => broker -> reason
+        case BrokerLogDirOutcome.Failed(broker, failure) =>
+          val mapped = KafkaErrorMapper.map("describeLogDirs", failure, apiTimeout(connection))
+          broker -> SkipReason.Failed(mapped.code, mapped.message)
+      }.toMap
 
     /** One call per broker.
       *
@@ -331,44 +371,101 @@ object KafkaClusterAdmin {
 
     // ---------------------------------------------------------------- capabilities
 
-    def capabilities(connection: ClusterConnection): F[ClusterFeatures] =
+    def capabilities(connection: ClusterConnection): F[ClusterFeatures] = {
+      val budget = CapabilityProbe.probeTimeout(connection.admin)
+
+      describeCluster(connection).timeout(budget).attempt.flatMap {
+        case Left(_) | Right(Left(_: InfrastructureError)) =>
+          unprobedNow(connection)
+        case Right(described) =>
+          val description = described.toOption
+
+          for {
+            featuresResult <- fromFeatures(connection).timeout(budget).attempt.map(_.flatten)
+            configs <- primaryBrokerConfigs(connection, description, budget)
+            detected <- resolveCapabilityVersion(connection, featuresResult, configs)
+            deleteEnabled = configs.flatMap(deleteTopicEnabled)
+            features <- CapabilityProbe.probe[F](
+              pool,
+              connection,
+              detected,
+              description,
+              deleteEnabled
+            )
+            _ <- logCapabilities(connection, features)
+          } yield features
+      }
+    }
+
+    private def unprobedNow(connection: ClusterConnection): F[ClusterFeatures] =
       for {
-        detected <- version(connection).map(_.getOrElse(BrokerVersion(None, None, VersionSource.Unknown)))
-        described <- describeCluster(connection)
-        deleteEnabled <- topicDeletionSetting(connection, described.toOption)
-        features <- CapabilityProbe.probe[F](
-          pool,
-          connection,
-          detected,
-          described.toOption,
-          deleteEnabled
-        )
-        _ <- logged(
-          _.info(
-            s"cluster ${connection.id.value} supports [${render(features.present)}]; " +
-              s"not supported [${render(features.absent)}]; undetermined [${render(features.unknown)}]"
-          )
-        )
+        now <- Async[F].realTime.map(elapsed => Instant.ofEpochMilli(elapsed.toMillis))
+        features = ClusterFeatures.unprobed(now)
+        _ <- logCapabilities(connection, features)
       } yield features
+
+    private def logCapabilities(connection: ClusterConnection, features: ClusterFeatures): F[Unit] =
+      logged(
+        _.info(
+          s"cluster ${connection.id.value} supports [${render(features.present)}]; " +
+            s"not supported [${render(features.absent)}]; undetermined [${render(features.unknown)}]"
+        )
+      )
+
+    /** Reads the controller's (or lowest-id broker's) configuration at most once under `budget`, supplying
+      * both `delete.topic.enable` and the `inter.broker.protocol.version` fallback.
+      */
+    private def primaryBrokerConfigs(
+        connection: ClusterConnection,
+        description: Option[ClusterDescription],
+        budget: FiniteDuration
+    ): F[Option[List[ConfigEntry]]] =
+      description.flatMap(d => d.controller.orElse(d.nodes.minByOption(_.id.value))) match {
+        case None => Async[F].pure(None)
+        case Some(node) =>
+          brokerConfigs(connection, node.id, includeDocs = false)
+            .timeout(budget)
+            .attempt
+            .map {
+              case Right(Right(entries)) => Some(entries)
+              case _ => None
+            }
+      }
+
+    private def resolveCapabilityVersion(
+        connection: ClusterConnection,
+        featuresResult: Either[Throwable, BrokerVersion],
+        configs: Option[List[ConfigEntry]]
+    ): F[BrokerVersion] =
+      featuresResult match {
+        case Left(failure) if isReconnectOrTimeout(failure) =>
+          Async[F].pure(BrokerVersion(None, None, VersionSource.Unknown))
+        case Left(_) =>
+          versionFromBrokerConfigs(connection, configs)
+        case Right(detected) if detected.source == VersionSource.FeaturesAtLeast =>
+          announceNewerMetadataLevel(connection, detected)
+        case Right(detected) if detected.version.isDefined =>
+          announce(connection, detected)
+        case Right(_) =>
+          versionFromBrokerConfigs(connection, configs)
+      }
+
+    private def versionFromBrokerConfigs(
+        connection: ClusterConnection,
+        configs: Option[List[ConfigEntry]]
+    ): F[BrokerVersion] =
+      configs match {
+        case None => Async[F].pure(BrokerVersion(None, None, VersionSource.Unknown))
+        case Some(entries) => announce(connection, versionFromEntries(entries))
+      }
 
     /** `delete.topic.enable`, read from the controller's configuration.
       *
       * `None` when the configuration could not be read at all, which is the managed-service downgrade and
       * means "we cannot tell" rather than "deletion is off".
       */
-    private def topicDeletionSetting(
-        connection: ClusterConnection,
-        description: Option[ClusterDescription]
-    ): F[Option[Boolean]] =
-      description.flatMap(d => d.controller.orElse(d.nodes.minByOption(_.id.value))) match {
-        case None => Async[F].pure(None)
-        case Some(node) =>
-          brokerConfigs(connection, node.id, includeDocs = false).map {
-            case Right(entries) =>
-              entries.find(_.name == DeleteTopicEnable).flatMap(_.value).map(_ == "true")
-            case Left(_) => None
-          }
-      }
+    private def deleteTopicEnabled(entries: List[ConfigEntry]): Option[Boolean] =
+      entries.find(_.name == DeleteTopicEnable).flatMap(_.value).map(_ == "true")
 
     private def render(features: Set[ClusterFeature]): String =
       features.toList.map(_.toString).sorted.mkString(", ")
@@ -400,6 +497,9 @@ object KafkaClusterAdmin {
 
     private def isReconnect(failure: Throwable): Boolean =
       AdminInvalidation.isReconnectClass(failure)
+
+    private def isReconnectOrTimeout(failure: Throwable): Boolean =
+      isReconnect(failure) || KafkaFutures.unwrap(failure).isInstanceOf[JavaTimeoutException]
 
     private def logged(write: Logger[F] => F[Unit]): F[Unit] =
       log.fold(Async[F].unit)(write)

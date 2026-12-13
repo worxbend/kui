@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.time.Instant
 import java.util.Base64
+import java.util.regex.Pattern
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
@@ -11,6 +12,7 @@ import scala.util.control.NonFatal
 
 import cats.Functor
 import cats.effect.kernel.Sync
+import cats.syntax.all.*
 
 import kui.kernel.error.{ApplicationError, KuiError}
 import kui.kernel.{ClusterId, Offset, PartitionId, Secret, TopicName}
@@ -89,10 +91,13 @@ object PurgeToken {
   private val Version: String = "v2"
   private val Operation: String = "message.purge"
   private val Separator: Char = '.'
-  private val SeparatorRegex: String = java.util.regex.Pattern.quote(Separator.toString)
+  private val SeparatorRegex: String = Pattern.quote(Separator.toString)
   private val Field: Char = '|'
+  private val FieldRegex: String = Pattern.quote(Field.toString)
   private val Entry: Char = ','
+  private val EntryRegex: String = Pattern.quote(Entry.toString)
   private val Pair: Char = ':'
+  private val PairRegex: String = Pattern.quote(Pair.toString)
 
   /** How long a plan may be confirmed for. ADR-045 fixes five minutes. */
   val Ttl: java.time.Duration = java.time.Duration.ofMinutes(5)
@@ -139,35 +144,28 @@ object PurgeToken {
         token: String,
         now: Instant,
         expectedTopicId: Option[String]
-    ): Either[KuiError, VerifiedPurgeToken] =
+    ): Either[KuiError, VerifiedPurgeToken] = {
       // Reject oversized input before splitting or Base64 decoding allocates from an untrusted request.
-      if token.length > maxBytes then Left(InvalidToken)
-      else
-        token.split(SeparatorRegex, -1) match {
-          case Array(payloadPart, signaturePart) =>
-            decode(payloadPart).zip(decode(signaturePart)) match {
-              case Some((bytes, mac)) =>
-                // Constant-time MAC over raw decoded bytes, before UTF-8 decoding or any parsing.
-                if !MessageDigest.isEqual(sign(bytes), mac) then Left(InvalidToken)
-                else {
-                  val payload = new String(bytes, StandardCharsets.UTF_8)
-                  parse(payload) match {
-                    case Some((subject, partitions, expiresAt)) if !now.isAfter(expiresAt) =>
-                      parseSubject(subject) match {
-                        case Some((parsedCluster, parsedTopic, parsedTopicId))
-                            if parsedCluster == cluster.value &&
-                              parsedTopic == topic.value &&
-                              expectedTopicId.forall(_ == parsedTopicId) =>
-                          Right(VerifiedPurgeToken(partitions, parsedTopicId))
-                        case _ => Left(InvalidToken)
-                      }
-                    case _ => Left(InvalidToken)
-                  }
-                }
-              case None => Left(InvalidToken)
-            }
-          case _ => Left(InvalidToken)
-        }
+      val verified =
+        for {
+          _ <- Option.when(token.length <= maxBytes)(())
+          segments <- splitToken(token)
+          bytes <- decode(segments._1)
+          mac <- decode(segments._2)
+          // Constant-time MAC over raw decoded bytes, before UTF-8 decoding or any parsing.
+          _ <- Option.when(MessageDigest.isEqual(sign(bytes), mac))(())
+          parsed <- parse(new String(bytes, StandardCharsets.UTF_8))
+          _ <- Option.when(!now.isAfter(parsed.expiresAt))(())
+          subject <- parseSubject(parsed.subject)
+          _ <- Option.when(
+            subject.cluster == cluster.value &&
+              subject.topic == topic.value &&
+              expectedTopicId.forall(_ == subject.topicId)
+          )(())
+        } yield VerifiedPurgeToken(parsed.partitions, subject.topicId)
+
+      verified.toRight(InvalidToken)
+    }
 
     private def sign(payload: Array[Byte]): Array[Byte] = {
       val mac = Mac.getInstance(Algorithm)
@@ -189,16 +187,27 @@ object PurgeToken {
     try Some(Base64.getUrlDecoder.decode(raw))
     catch { case NonFatal(_) => None }
 
+  final private case class ParsedPayload(subject: String, partitions: List[PlannedPurge], expiresAt: Instant)
+  final private case class ParsedSubject(cluster: String, topic: String, topicId: String)
+
+  private def splitToken(token: String): Option[(String, String)] =
+    token.split(SeparatorRegex, -1) match {
+      case Array(payloadPart, signaturePart) => Some((payloadPart, signaturePart))
+      case _ => None
+    }
+
   /** A topic name cannot contain `/` — `TopicName`'s own pattern allows only letters, digits, `.`, `_` and
     * `-` — so a cluster and a topic can be joined without a name chosen to look like a pair confusing them.
     */
   private def subjectOf(cluster: ClusterId, topic: TopicName, topicId: String): String =
     s"${cluster.value}/${topic.value}/${encode(topicId.getBytes(StandardCharsets.UTF_8))}"
 
-  private def parseSubject(subject: String): Option[(String, String, String)] =
+  private def parseSubject(subject: String): Option[ParsedSubject] =
     subject.split("/", -1) match {
       case Array(cluster, topic, encodedTopicId) =>
-        decode(encodedTopicId).map(bytes => (cluster, topic, new String(bytes, StandardCharsets.UTF_8)))
+        decode(encodedTopicId).map(bytes =>
+          ParsedSubject(cluster, topic, new String(bytes, StandardCharsets.UTF_8))
+        )
       case _ => None
     }
 
@@ -229,35 +238,36 @@ object PurgeToken {
     * using the `Char` overload keeps the `-1` limit, which is what preserves an empty offsets field — a plan
     * over a topic that is already empty.
     */
-  private def parse(payload: String): Option[(String, List[PlannedPurge], Instant)] =
-    payload.split(java.util.regex.Pattern.quote(Field.toString), -1).toList match {
+  private def parse(payload: String): Option[ParsedPayload] =
+    payload.split(FieldRegex, -1).toList match {
       case version :: subject :: operation :: offsets :: expiry :: Nil
           if version == Version && operation == Operation =>
         for {
           expiresAt <- expiry.toLongOption.map(Instant.ofEpochMilli)
           parsed <- parseOffsets(offsets)
-        } yield (subject, parsed, expiresAt)
+        } yield ParsedPayload(subject, parsed, expiresAt)
       case _ => None
     }
 
   private def parseOffsets(raw: String): Option[List[PlannedPurge]] =
     if raw.isEmpty then Some(Nil)
-    else {
-      val parsed = raw.split(Entry).toList.map { entry =>
-        entry.split(Pair) match {
-          case Array(partition, low, high) =>
-            for {
-              number <- partition.toIntOption
-              start <- low.toLongOption
-              end <- high.toLongOption
-              id <- PartitionId.from(number).toOption
-              from <- Offset.from(start).toOption
-              to <- Offset.from(end).toOption
-            } yield PlannedPurge(id, from, to)
-          case _ => None
+    else
+      raw
+        .split(EntryRegex, -1)
+        .toList
+        .foldLeftM((Set.empty[PartitionId], List.empty[PlannedPurge])) { case ((seen, acc), entry) =>
+          entry.split(PairRegex, -1).toList match {
+            case partition :: low :: high :: Nil =>
+              for {
+                number <- partition.toIntOption
+                start <- low.toLongOption
+                end <- high.toLongOption
+                id <- PartitionId.from(number).toOption.filterNot(seen.contains)
+                from <- Offset.from(start).toOption
+                to <- Offset.from(end).toOption.filter(_.value >= from.value)
+              } yield (seen + id, PlannedPurge(id, from, to) :: acc)
+            case _ => None
+          }
         }
-      }
-
-      if parsed.exists(_.isEmpty) then None else Some(parsed.flatten)
-    }
+        .map((_, parsed) => parsed.reverse)
 }

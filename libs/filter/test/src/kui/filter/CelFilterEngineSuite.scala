@@ -2,10 +2,10 @@ package kui.filter
 
 import scala.concurrent.duration.*
 
-import cats.effect.{IO, Resource}
+import cats.effect.{IO, Ref, Resource}
 import cats.syntax.all.*
 
-import kui.cache.CacheMetrics
+import kui.cache.{BoundedCache, CacheMetrics}
 import kui.kernel.ClusterId
 import kui.kernel.error.{ErrorCode, KuiError}
 import kui.testkit.KuiIOSuite
@@ -479,5 +479,102 @@ final class CelFilterEngineSuite extends KuiIOSuite {
     engine().use(_.test("record.partition ==", record)).map { result =>
       assertEquals(result.swap.toOption.map(_.code), Some(ErrorCode.FilterCompile))
     }
+  }
+
+  // ------------------------------------------------------------------ caching, flyweight, metrics isolation
+
+  test("CelEnvironment shares immutable compiler and runtime flyweights") {
+    assert(CelEnvironment.compiler eq CelEnvironment.compiler)
+    assert(CelEnvironment.runtime eq CelEnvironment.runtime)
+  }
+
+  test("warm cache hits reuse prepared programs without recompiling") {
+    for {
+      compiles <- Ref.of[IO, List[String]](Nil)
+      metrics = new FilterMetrics[IO] {
+        def compiled(outcome: String): IO[Unit] = compiles.update(_ :+ outcome)
+        def errored(kind: String): IO[Unit] = IO.unit
+      }
+      source = "record.value.status == 'FAILED'"
+      results <- CelFilterEngine
+        .resource[IO](cluster, generous, metrics, CacheMetrics.noop[IO])
+        .use { port =>
+          for {
+            id <- orFail(port.register(source))
+            p1 <- orFail(port.predicate(id, Some(source)))
+            p2 <- orFail(port.predicate(id, None))
+            r1 <- p1.test(record)
+            r2 <- p2.test(record)
+            r3 <- port.test(source, record)
+          } yield (r1, r2, r3)
+        }
+      recorded <- compiles.get
+    } yield {
+      assertEquals(results, (Right(true), Right(true), Right(true)))
+      assertEquals(recorded, List("success"))
+    }
+  }
+
+  test("a 64-bit FilterId cache collision is detected and recompiled when source is supplied") {
+    val realSource = "record.partition == 3"
+    val collidingSource = "record.partition == 999"
+    val id = FilterId.of(realSource)
+
+    BoundedCache
+      .make[IO, String, CelFilterEngine.PreparedProgram](
+        "filter.programs",
+        cluster,
+        generous.cacheSize,
+        Some(generous.cacheTtl),
+        CacheMetrics.noop[IO]
+      )
+      .use { cache =>
+        val collidingAst = CelEnvironment.compiler.compile(collidingSource).getAst
+        val collidingEntry = CelFilterEngine.PreparedProgram(
+          source = collidingSource,
+          prepared = Right(CelEnvironment.runtime.createProgram(collidingAst)),
+          neededDynamicFields = Set.empty
+        )
+        val port = CelFilterEngine.fromCache[IO](generous, FilterMetrics.noop[IO], cache)
+
+        for {
+          _ <- cache.put(id.value, collidingEntry)
+          // With source supplied, collision is detected and `realSource` is compiled and evaluated.
+          predicate <- orFail(port.predicate(id, Some(realSource)))
+          matched <- predicate.test(record)
+          // The cache entry is refreshed with `realSource`, so subsequent `test` also matches.
+          tested <- port.test(realSource, record)
+        } yield {
+          assertEquals(matched, Right(true))
+          assertEquals(tested, Right(true))
+        }
+      }
+  }
+
+  test("failing FilterMetrics never break register, predicate, test, or runtime error reporting") {
+    val brokenMetrics: FilterMetrics[IO] = new FilterMetrics[IO] {
+      def compiled(outcome: String): IO[Unit] = IO.raiseError(new RuntimeException("metrics down"))
+      def errored(kind: String): IO[Unit] = IO.raiseError(new RuntimeException("metrics down"))
+    }
+
+    CelFilterEngine
+      .resource[IO](cluster, generous, brokenMetrics, CacheMetrics.noop[IO])
+      .use { port =>
+        for {
+          badCompile <- port.register("record.partition ==")
+          goodId <- orFail(port.register("record.partition == 3"))
+          goodPred <- orFail(port.predicate(goodId, Some("record.partition == 3")))
+          goodResult <- goodPred.test(record)
+          runtimeId <- orFail(port.register("record.value.nosuchfield == 'x'"))
+          runtimePred <- orFail(port.predicate(runtimeId, None))
+          runtimeErr <- runtimePred.test(record)
+          testOk <- port.test("record.partition == 3", record)
+        } yield {
+          assertEquals(badCompile.swap.toOption.map(_.code), Some(ErrorCode.FilterCompile))
+          assertEquals(goodResult, Right(true))
+          assert(runtimeErr.isLeft, runtimeErr.toString)
+          assertEquals(testOk, Right(true))
+        }
+      }
   }
 }

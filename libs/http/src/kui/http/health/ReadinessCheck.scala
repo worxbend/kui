@@ -25,14 +25,18 @@ final case class ReadinessCheck[F[_]](name: String, run: F[CheckResult], timeout
   /** The check, guaranteed to answer inside its budget.
     *
     * A check that exceeds it is reported `healthy = false` with `detail = "timeout"` rather than failing the
-    * endpoint, and a check that raises is reported as failed with its message. Both are information an
-    * operator wants; neither is a reason for the probe itself to break.
+    * endpoint, and a check that raises is reported as failed with only its static exception class name so raw
+    * `Throwable.getMessage` details (hostnames, paths, credentials) never leak on the unauthenticated
+    * `/health/ready` endpoint.
     */
   def bounded(using Temporal[F]): F[CheckResult] =
     run
       .timeoutTo(timeout, CheckResult.timedOut(name).pure[F])
       .handleError(error =>
-        CheckResult.failed(name, Option(error.getMessage).getOrElse(error.getClass.getSimpleName))
+        CheckResult.failed(
+          name,
+          Option(error.getClass.getSimpleName).filter(_.nonEmpty).getOrElse("check failed")
+        )
       )
 }
 

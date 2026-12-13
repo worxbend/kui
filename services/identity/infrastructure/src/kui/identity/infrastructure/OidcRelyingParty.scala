@@ -6,6 +6,7 @@ import java.security.{MessageDigest, SecureRandom}
 import java.time.Instant
 import java.util.Base64
 
+import scala.annotation.tailrec
 import scala.jdk.CollectionConverters.*
 
 import cats.effect.kernel.{Async, Clock, Resource, Sync}
@@ -18,7 +19,8 @@ import com.nimbusds.jwt.JWTClaimsSet
 import com.nimbusds.jwt.proc.DefaultJWTProcessor
 import io.circe.parser
 import org.typelevel.log4cats.StructuredLogger
-import sttp.client4.{basicRequest, Backend}
+import sttp.capabilities.StreamMaxLengthExceededException
+import sttp.client4.{asStringAlways, basicRequest, Backend}
 import sttp.model.{MediaType, Uri}
 
 import kui.config.OidcConfig
@@ -78,6 +80,15 @@ object OidcRelyingParty {
 
   /** The well-known path RFC 8414 fixes. */
   val DiscoveryPath: String = "/.well-known/openid-configuration"
+
+  /** Maximum UTF-8 bytes accepted for an OIDC discovery document. */
+  val MaxDiscoveryResponseBytes: Long = 256L * 1024L
+
+  /** Maximum UTF-8 bytes accepted for an OIDC provider's JWKS document. */
+  val MaxJwksResponseBytes: Long = 1024L * 1024L
+
+  /** Maximum UTF-8 bytes accepted for an OIDC token-exchange response. */
+  val MaxTokenResponseBytes: Long = 256L * 1024L
 
   /** What discovery tells us. Four fields; the rest of the document is ignored. */
   final case class Discovered(
@@ -182,7 +193,11 @@ object OidcRelyingParty {
       }
 
     private def parseDiscovery: F[Either[KuiError, Discovered]] =
-      get(s"${config.issuer.stripSuffix("/")}$DiscoveryPath").map(_.flatMap { body =>
+      get(
+        s"${config.issuer.stripSuffix("/")}$DiscoveryPath",
+        OidcRelyingParty.MaxDiscoveryResponseBytes,
+        "discovery document"
+      ).map(_.flatMap { body =>
         parser
           .parse(body)
           .leftMap(_ => malformed("the discovery document is not JSON"))
@@ -264,28 +279,43 @@ object OidcRelyingParty {
             .body(form)
             .contentType(MediaType.ApplicationXWwwFormUrlencoded)
             .readTimeout(CallTimeout)
+            .maxResponseBodyLength(OidcRelyingParty.MaxTokenResponseBytes)
+            .response(asStringAlways)
             .send(backend)
             .map { response =>
-              response.body match {
-                case Left(_) =>
-                  // The provider's error body is deliberately not read into the answer: it routinely
-                  // echoes the request, client id included, and this string reaches a browser.
-                  InfrastructureError
-                    .Upstream(config.label, response.code.code)
-                    .asLeft[String]
-                case Right(body) =>
-                  parser
-                    .parse(body)
-                    .toOption
-                    .flatMap(_.hcursor.get[String]("id_token").toOption)
-                    .toRight(malformed("the provider's token response carried no id_token"))
-              }
+              if OidcRelyingParty.exceedsLimit(response.body, OidcRelyingParty.MaxTokenResponseBytes) then
+                malformed(
+                  s"the provider's token response exceeded the ${OidcRelyingParty.MaxTokenResponseBytes}-byte limit"
+                ).asLeft[String]
+              else if !response.code.isSuccess then
+                // The provider's error body is deliberately not read into the answer: it routinely
+                // echoes the request, client id included, and this string reaches a browser.
+                InfrastructureError
+                  .Upstream(config.label, response.code.code)
+                  .asLeft[String]
+              else
+                parser
+                  .parse(response.body)
+                  .toOption
+                  .flatMap(_.hcursor.get[String]("id_token").toOption)
+                  .toRight(malformed("the provider's token response carried no id_token"))
             }
-            .handleErrorWith(error =>
-              logger
-                .error(error)("identity: the OIDC token exchange failed")
-                .as(unreachable.asLeft[String])
-            )
+            .handleErrorWith {
+              case error if OidcRelyingParty.isResponseLimitCause(error) =>
+                logger
+                  .warn(Map("limit.bytes" -> OidcRelyingParty.MaxTokenResponseBytes.toString))(
+                    "identity: the OIDC token response exceeded the configured size limit"
+                  )
+                  .as(
+                    malformed(
+                      s"the provider's token response exceeded the ${OidcRelyingParty.MaxTokenResponseBytes}-byte limit"
+                    ).asLeft[String]
+                  )
+              case error =>
+                logger
+                  .error(error)("identity: the OIDC token exchange failed")
+                  .as(unreachable.asLeft[String])
+            }
       }
     }
 
@@ -337,7 +367,7 @@ object OidcRelyingParty {
       !now.isBefore(fetchedAt.plusMillis(OidcRelyingParty.JwksCacheTtl.toMillis))
 
     private def fetchKeys(provider: Discovered): F[Either[KuiError, JWKSet]] =
-      get(provider.jwksUri).map(_.flatMap { body =>
+      get(provider.jwksUri, OidcRelyingParty.MaxJwksResponseBytes, "key set").map(_.flatMap { body =>
         Either
           .catchNonFatal(JWKSet.parse(body))
           .leftMap(_ => malformed("the provider's key set could not be read"))
@@ -441,23 +471,36 @@ object OidcRelyingParty {
 
     // ---------------------------------------------------------------------------------------------
 
-    private def get(url: String): F[Either[KuiError, String]] =
+    private def get(url: String, maxBytes: Long, what: String): F[Either[KuiError, String]] =
       Uri.parse(url) match {
         case Left(_) =>
-          malformed(s"the provider published an address KUI cannot parse").asLeft[String].pure[F]
+          malformed("the provider published an address KUI cannot parse").asLeft[String].pure[F]
         case Right(uri) =>
           basicRequest
             .get(uri)
             .readTimeout(CallTimeout)
+            .maxResponseBodyLength(maxBytes)
+            .response(asStringAlways)
             .send(backend)
-            .map(response =>
-              response.body.leftMap(_ => InfrastructureError.Upstream(config.label, response.code.code))
-            )
-            .handleErrorWith(error =>
-              logger
-                .error(error)(s"identity: $url could not be read")
-                .as(unreachable.asLeft[String])
-            )
+            .map { response =>
+              if OidcRelyingParty.exceedsLimit(response.body, maxBytes) then
+                malformed(s"the provider's $what exceeded the $maxBytes-byte limit").asLeft[String]
+              else if !response.code.isSuccess then
+                InfrastructureError.Upstream(config.label, response.code.code).asLeft[String]
+              else response.body.asRight[KuiError]
+            }
+            .handleErrorWith {
+              case error if OidcRelyingParty.isResponseLimitCause(error) =>
+                logger
+                  .warn(Map("limit.bytes" -> maxBytes.toString))(
+                    s"identity: the OIDC $what exceeded the configured size limit"
+                  )
+                  .as(malformed(s"the provider's $what exceeded the $maxBytes-byte limit").asLeft[String])
+              case error =>
+                logger
+                  .error(error)(s"identity: $url could not be read")
+                  .as(unreachable.asLeft[String])
+            }
       }
 
     private def randomValue: F[String] =
@@ -489,6 +532,27 @@ object OidcRelyingParty {
       .encodeToString(
         MessageDigest.getInstance("SHA-256").digest(verifier.getBytes(StandardCharsets.UTF_8))
       )
+
+  private def exceedsLimit(body: String, maxBytes: Long): Boolean =
+    if body.length.toLong > maxBytes then true
+    else if body.length.toLong * 3L <= maxBytes then false
+    else body.getBytes(StandardCharsets.UTF_8).length.toLong > maxBytes
+
+  private def isResponseLimitCause(error: Throwable): Boolean = {
+    @tailrec
+    def loop(current: Throwable, remaining: Int): Boolean =
+      current match {
+        case _: StreamMaxLengthExceededException => true
+        case _ if remaining <= 0 => false
+        case _ =>
+          Option(current.getCause) match {
+            case Some(cause) if cause ne current => loop(cause, remaining - 1)
+            case _ => false
+          }
+      }
+
+    loop(error, 16)
+  }
 
   private def encode(value: String): String = URLEncoder.encode(value, StandardCharsets.UTF_8)
 }

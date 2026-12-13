@@ -68,6 +68,23 @@ final class SecretSuite extends ScalaCheckSuite {
     assertEquals(first.toString, "KeyHolder(k1,Secret(***))")
   }
 
+  test("constant-time comparison handles empty, prefix, boundary, and negative byte values") {
+    assertEquals(Secret("") == Secret(""), true)
+    assertEquals(Secret("") == Secret("a"), false)
+    assertEquals(Secret("abc") == Secret("ab"), false)
+    assertEquals(Secret("abc") == Secret("xbc"), false)
+    assertEquals(Secret("abc") == Secret("axc"), false)
+    assertEquals(Secret("abc") == Secret("abx"), false)
+
+    val signed = Array[Byte](-128, -1, 0, 1, 127)
+    assertEquals(Secret(Array.emptyByteArray) == Secret(Array.emptyByteArray), true)
+    assertEquals(Secret(Array.emptyByteArray) == Secret(Array[Byte](0)), false)
+    assertEquals(Secret(signed) == Secret(signed.clone()), true)
+    assertEquals(Secret(signed) == Secret(Array[Byte](-127, -1, 0, 1, 127)), false)
+    assertEquals(Secret(signed) == Secret(Array[Byte](-128, -1, 0, 1, 126)), false)
+    assertEquals(Secret(signed) == Secret(signed.init), false)
+  }
+
   test("a secret is never equal to its bare value") {
     assertNotEquals[Any, Any](Secret("hunter2"), "hunter2")
   }

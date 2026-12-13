@@ -1,5 +1,7 @@
 package kui.schema.infrastructure
 
+import java.nio.charset.StandardCharsets
+
 import scala.annotation.tailrec
 
 import cats.effect.kernel.Async
@@ -10,7 +12,7 @@ import sttp.client4.*
 import sttp.model.{MediaType, Method, StatusCode, Uri}
 
 import kui.config.SafeUrl
-import kui.http.upstream.{BoundedResponse, UpstreamClient, UpstreamFailure}
+import kui.http.upstream.{UpstreamClient, UpstreamFailure}
 import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, InfrastructureError, KuiError}
 import kui.kernel.{SchemaId, Subject}
 import kui.schema.domain.*
@@ -312,7 +314,7 @@ final class RegistryHttp[F[_]: Async](
         request
           .header("Accept", AcceptHeader)
           .maxResponseBodyLength(responseLimit)
-          .response(BoundedResponse.asString(responseLimit))
+          .response(asStringAlways)
       )
       .flatMap {
         case Left(error) => error.asLeft[Option[String]].pure[F]
@@ -320,19 +322,24 @@ final class RegistryHttp[F[_]: Async](
           authenticated
             .send(backend)
             .map { response =>
-              if response.code.isSuccess then Right(Some(response.body))
+              // Http4sBackend enforces `maxResponseBodyLength` stream-wise before materialization;
+              // keep a defensive UTF-8 byte check for BackendStub and non-streaming transports.
+              if response.body.getBytes(StandardCharsets.UTF_8).length.toLong > responseLimit then
+                Left(responseTooLarge(responseLimit))
+              else if response.code.isSuccess then Right(Some(response.body))
               else if response.code == StatusCode.NotFound then Right(None)
               else if response.code == StatusCode.Unauthorized || response.code == StatusCode.Forbidden then
                 Left(InfrastructureError.AuthFailed(UpstreamName))
               else Left(errorFrom(response.code, response.body, rejectedField, request.method))
             }
             .recover {
+              case failure: UpstreamFailure if UpstreamClient.isResponseLimitFailure(failure) =>
+                Left(responseTooLarge(responseLimit))
+              case failure if isResponseLimitCause(failure) => Left(responseTooLarge(responseLimit))
               // The resilient backend carries its typed error inside this one exception rather than losing
               // it in a message. Anything else is genuinely unexpected and is reported as an upstream that
               // did not produce a response, which is the honest description.
               case UpstreamFailure(error) => Left(error)
-              case BoundedResponse.LimitExceeded(limit) => Left(responseTooLarge(limit))
-              case failure if isResponseLimitCause(failure) => Left(responseTooLarge(responseLimit))
               case failure: Exception =>
                 Left(InfrastructureError.Unreachable(UpstreamName, UpstreamClient.safeFailureCause(failure)))
             }

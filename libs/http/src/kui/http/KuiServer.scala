@@ -1,13 +1,30 @@
 package kui.http
 
 import java.net.BindException
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
 
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 import cats.effect.kernel.{Async, Resource}
 import cats.effect.std.Dispatcher
 import cats.syntax.all.*
-import io.netty.handler.codec.http.{HttpDecoderConfig, HttpServerCodec}
+import io.netty.buffer.Unpooled
+import io.netty.channel.{ChannelDuplexHandler, ChannelFutureListener, ChannelHandlerContext, ChannelPromise}
+import io.netty.handler.codec.http.{
+  DefaultFullHttpResponse,
+  FullHttpRequest,
+  HttpContent,
+  HttpDecoderConfig,
+  HttpHeaderNames,
+  HttpHeaderValues,
+  HttpRequest,
+  HttpResponse,
+  HttpResponseStatus,
+  HttpServerCodec,
+  HttpUtil,
+  HttpVersion
+}
+import io.netty.util.ReferenceCountUtil
 import org.typelevel.log4cats.StructuredLogger
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.tapir.server.ServerEndpoint
@@ -38,6 +55,14 @@ object KuiServer {
     * envelope aligned with deployment/frontend/entrypoint.sh and any outer proxy.
     */
   val MaxRequestLineBytes: Int = 16 * 1024
+
+  /** Default ceiling for an inbound HTTP request body before Tapir buffers or decodes it.
+    *
+    * Applied in the Netty pipeline directly after `HttpServerCodec` so unauthenticated callers cannot force
+    * unbounded heap buffering on routes that decode JSON bodies before principal verification (for example
+    * `SecuredRoutes.withBody` or public login routes).
+    */
+  val DefaultMaxRequestBodyBytes: Long = 16L * 1024L * 1024L
 
   /** How long a request may take before Netty stops waiting for the handler and closes the connection.
     *
@@ -97,7 +122,21 @@ object KuiServer {
       interceptors: List[Interceptor[F]],
       logger: StructuredLogger[F],
       gracefulShutdown: FiniteDuration = DefaultGracefulShutdown
+  ): Resource[F, ServerBinding] =
+    resource(config, endpoints, interceptors, logger, gracefulShutdown, DefaultMaxRequestBodyBytes)
+
+  /** Starts the server with an explicit inbound request body byte limit, and stops it when the resource
+    * closes.
+    */
+  def resource[F[_]: Async](
+      config: ServerConfig,
+      endpoints: List[ServerEndpoint[Fs2Streams[F], F]],
+      interceptors: List[Interceptor[F]],
+      logger: StructuredLogger[F],
+      gracefulShutdown: FiniteDuration,
+      maxRequestBodyBytes: Long
   ): Resource[F, ServerBinding] = {
+    require(maxRequestBodyBytes >= 0L, "maxRequestBodyBytes must not be negative")
     val basePath = BasePath.normalize(config.basePath)
 
     for {
@@ -108,15 +147,21 @@ object KuiServer {
         options,
         NettyConfig.default
           .withGracefulShutdownTimeout(gracefulShutdown)
-          .copy(requestTimeout = Some(DefaultResponseTimeout))
+          .copy(requestTimeout = Some(DefaultResponseTimeout), serverHeader = None)
           .initPipeline { config => (pipeline, handler) =>
-            // Retain Tapir's TLS, streaming and compression handlers; customize only the decoder limit.
+            // Retain Tapir's TLS, streaming and compression handlers; customize the decoder limit and
+            // enforce the inbound request body byte ceiling before HttpStreamsServerHandler buffers bodies.
             NettyConfig.defaultInitPipeline(config)(pipeline, handler)
             val codecName = pipeline.context(classOf[HttpServerCodec]).name()
             val _ = pipeline.replace(
               classOf[HttpServerCodec],
               codecName,
               new HttpServerCodec(new HttpDecoderConfig().setMaxInitialLineLength(MaxRequestLineBytes))
+            )
+            val _ = pipeline.addAfter(
+              codecName,
+              "requestBodyLimitHandler",
+              new RequestBodyLimitHandler(maxRequestBodyBytes)
             )
             ()
           }
@@ -131,6 +176,79 @@ object KuiServer {
         )(s"listening on http://${binding.hostName}:${binding.port}${basePath}")
       )
     } yield ServerBinding(binding.hostName, binding.port, basePath)
+  }
+
+  /** Enforces a hard inbound request body byte limit directly after `HttpServerCodec`, rejecting both
+    * oversized `Content-Length` headers and chunked streams with `413 Payload Too Large` before downstream
+    * handlers buffer the request body.
+    */
+  final private class RequestBodyLimitHandler(maxRequestBodyBytes: Long) extends ChannelDuplexHandler {
+    private val bytesRead = new AtomicLong(0L)
+    private val rejecting = new AtomicBoolean(false)
+    private val responseStarted = new AtomicBoolean(false)
+    private val protocolVersion = new AtomicReference[HttpVersion](HttpVersion.HTTP_1_1)
+
+    override def channelRead(ctx: ChannelHandlerContext, msg: AnyRef): Unit =
+      if rejecting.get() then {
+        val _ = ReferenceCountUtil.release(msg)
+      } else
+        msg match {
+          case request: HttpRequest =>
+            bytesRead.set(0L)
+            responseStarted.set(false)
+            protocolVersion.set(request.protocolVersion())
+            val declaredLength = HttpUtil.getContentLength(request, -1L)
+            val inlineBytes = request match {
+              case full: FullHttpRequest => full.content().readableBytes().toLong
+              case _ => 0L
+            }
+            if declaredLength > maxRequestBodyBytes || inlineBytes > maxRequestBodyBytes then
+              reject(ctx, request.protocolVersion(), msg)
+            else {
+              if inlineBytes > 0L then bytesRead.set(inlineBytes)
+              val _ = ctx.fireChannelRead(msg)
+            }
+
+          case content: HttpContent =>
+            val chunkBytes = content.content().readableBytes().toLong
+            val previous = bytesRead.getAndAdd(chunkBytes)
+            if chunkBytes > maxRequestBodyBytes - previous then reject(ctx, protocolVersion.get(), msg)
+            else {
+              val _ = ctx.fireChannelRead(msg)
+            }
+
+          case _ =>
+            val _ = ctx.fireChannelRead(msg)
+        }
+
+    override def write(ctx: ChannelHandlerContext, msg: AnyRef, promise: ChannelPromise): Unit =
+      if rejecting.get() then {
+        val _ = ReferenceCountUtil.release(msg)
+        val _ = promise.trySuccess()
+      } else {
+        msg match {
+          case _: HttpResponse => responseStarted.set(true)
+          case _ => ()
+        }
+        val _ = ctx.write(msg, promise)
+      }
+
+    private def reject(ctx: ChannelHandlerContext, version: HttpVersion, msg: AnyRef): Unit = {
+      rejecting.set(true)
+      val _ = ReferenceCountUtil.release(msg)
+      if !responseStarted.getAndSet(true) then {
+        val response = new DefaultFullHttpResponse(
+          version,
+          HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE,
+          Unpooled.EMPTY_BUFFER
+        )
+        val _ = response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, 0)
+        val _ = response.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE)
+        val _ = ctx.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE)
+      } else {
+        val _ = ctx.close()
+      }
+    }
   }
 
   /** Starts, and turns "the port is in use" into a message that says which port.

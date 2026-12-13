@@ -1,7 +1,7 @@
 package kui.topic.application
 
 import cats.Functor
-import cats.effect.kernel.{Outcome, Temporal}
+import cats.effect.kernel.Temporal
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
@@ -176,35 +176,50 @@ object MutationGuard {
               .as(missing.asLeft[A])
 
           case Right(()) =>
-            op.guaranteeCase {
-              // `guaranteeCase`, so a cancelled or errored mutation is recorded too. Kafka gives no
-              // guarantee that a cancelled `deleteTopics` was *not* applied, and a record claiming
-              // either way would be a lie; `Unknown` tells an operator to go and look, which is the
-              // only honest thing this arm can offer. `Errored` is a different fact and stays
-              // `Failed`: the admin client raised, so KUI knows the request did not complete.
-              case Outcome.Succeeded(_) => Temporal[F].unit
-              case Outcome.Errored(failure) =>
-                write(
-                  MutationOutcome.Failed,
-                  Map(
-                    "reason" -> s"${ErrorCode.Internal.wire}: ${MutationAuditPolicy.describeThrowable(failure)}"
+            Temporal[F].uncancelable { poll =>
+              // Only `poll(op)` is cancelable. Once Kafka may have applied the mutation — whether `op`
+              // returned a value, returned a typed error, or raised — the audit write and the post-mutation
+              // snapshot refresh request run uncancelably so cancellation cannot drop the audit trail.
+              // Kafka gives no guarantee that a cancelled `deleteTopics` was *not* applied, so a
+              // cancellation during `op` records `Unknown`, which is the only honest claim this arm can
+              // make.
+              poll(op)
+                .onCancel(
+                  write(
+                    MutationOutcome.Unknown,
+                    Map("reason" -> "the operation was cancelled after the request was sent")
                   )
                 )
-              case Outcome.Canceled() =>
-                write(
-                  MutationOutcome.Unknown,
-                  Map("reason" -> "the operation was cancelled after the request was sent")
-                )
-            }.flatMap {
-              case Right(value) =>
-                write(MutationOutcome.Succeeded, Map.empty) >>
-                  snapshots.requestRefresh(cluster).as(value.asRight[KuiError])
+                .attempt
+                .flatMap {
+                  case Left(failure) =>
+                    write(
+                      MutationOutcome.Failed,
+                      Map(
+                        "reason" ->
+                          s"${ErrorCode.Internal.wire}: ${MutationAuditPolicy.describeThrowable(failure)}"
+                      )
+                    ) >> Temporal[F].raiseError[Either[KuiError, A]](failure)
 
-              case Left(error) =>
-                val wire = toKui(error)
-                val outcome = MutationAuditPolicy.outcomeFor(wire)
+                  case Right(Right(value)) =>
+                    write(MutationOutcome.Succeeded, Map.empty) >>
+                      snapshots
+                        .requestRefresh(cluster)
+                        .handleErrorWith(failure =>
+                          logger
+                            .warn(context, failure)(
+                              "post-mutation topic snapshot refresh could not be scheduled"
+                            )
+                            .as(false)
+                        )
+                        .as(value.asRight[KuiError])
 
-                write(outcome, Map("reason" -> s"${wire.code.wire}: ${wire.message}")).as(wire.asLeft[A])
+                  case Right(Left(error)) =>
+                    val wire = toKui(error)
+                    val outcome = MutationAuditPolicy.outcomeFor(wire)
+
+                    write(outcome, Map("reason" -> s"${wire.code.wire}: ${wire.message}")).as(wire.asLeft[A])
+                }
             }
         }
       }

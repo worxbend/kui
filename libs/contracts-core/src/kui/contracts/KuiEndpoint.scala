@@ -103,8 +103,23 @@ object KuiEndpoint {
       )
       .attribute(MutationKey, MutationMarker(operation, destructive))
 
+  /** Opening sentence for a dry-run, probe, or plan step of a mutation flow that changes no state. */
+  def planNote(operation: String): String =
+    s"Part of the $operation flow. This call changes nothing. "
+
+  /** Opening sentence for a non-destructive write mutation that changes cluster or KUI state. */
+  def writeNote(operation: String): String =
+    s"Mutation ($operation). This call changes state. "
+
+  /** Opening sentence for an irreversible or data-losing mutation. */
+  def destructiveNote(operation: String): String =
+    s"Mutation ($operation). This call changes the cluster and cannot be undone. "
+
   /** The sentence a mutating endpoint's own description starts with, so that an operator reading the
     * generated API reference can see which calls change something without inferring it from the HTTP verb.
+    *
+    * Prefer [[planNote]], [[writeNote]], or [[destructiveNote]] at new call sites: a boolean cannot
+    * distinguish a non-destructive write from a dry-run plan step.
     *
     * It is a function the endpoint calls rather than a `.description` set by [[mutation]], because Tapir's
     * `description` *replaces* — an endpoint that then wrote its own description would silently drop the
@@ -112,6 +127,6 @@ object KuiEndpoint {
     * machine-readable half is [[MutationKey]] and is not affected either way; this is the half a human reads.
     */
   def mutationNote(operation: String, destructive: Boolean): String =
-    if destructive then s"Mutation ($operation). This call changes the cluster and cannot be undone. "
-    else s"Part of the $operation flow. This call changes nothing. "
+    if destructive then destructiveNote(operation)
+    else planNote(operation)
 }

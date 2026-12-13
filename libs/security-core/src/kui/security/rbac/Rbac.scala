@@ -1,5 +1,7 @@
 package kui.security.rbac
 
+import scala.annotation.tailrec
+
 import kui.kernel.{ClusterId, RoleName}
 import kui.security.Principal
 
@@ -232,15 +234,8 @@ object Rbac {
       policy: RbacPolicy,
       principal: Principal,
       cluster: Option[ClusterId]
-  ): List[Permission] = {
-    val fromRoles = policy
-      .held(principal.roles)
-      .filter(role => cluster.forall(role.clusters.contains))
-      .flatMap(_.permissions)
-
-    if fromRoles.nonEmpty then fromRoles
-    else policy.defaultRole.map(_.permissions).getOrElse(List.empty)
-  }
+  ): List[Permission] =
+    effectivePermissionsFor(policy, policy.held(principal.roles), cluster)
 
   /** May this principal do this?
     *
@@ -252,31 +247,22 @@ object Rbac {
       principal: Principal,
       flags: ClusterFlags,
       request: AccessRequest
-  ): Decision = {
-    val altering = request.resources.flatMap(_.actions).filter(_.isAlter).toSet
+  ): Decision =
+    if !policy.enabled then
+      readOnlyGate(flags, request.cluster, request.resources).getOrElse(Decision.Allowed)
+    else {
+      val heldRoles = policy.held(principal.roles)
 
-    val readOnlyGate: Option[Decision.Denied] = request.cluster match {
-      case Some(cluster) if flags.readOnly && altering.nonEmpty =>
-        Some(Decision.Denied(DenialReason.ReadOnlyCluster(cluster, altering)))
-      case _ => None
+      clusterGateFor(policy, heldRoles, request.cluster)
+        .orElse(readOnlyGate(flags, request.cluster, request.resources))
+        .getOrElse {
+          val granted = effectivePermissionsFor(policy, heldRoles, request.cluster)
+          request.resources.iterator
+            .map(access => resourceGate(granted, access))
+            .collectFirst { case denied: Decision.Denied => denied }
+            .getOrElse(Decision.Allowed)
+        }
     }
-
-    if !policy.enabled then readOnlyGate.getOrElse(Decision.Allowed)
-    else
-      clusterGate(policy, principal, request.cluster) match {
-        case Some(denied) => denied
-        case None =>
-          readOnlyGate match {
-            case Some(denied) => denied
-            case None =>
-              val granted = effectivePermissions(policy, principal, request.cluster)
-              request.resources
-                .map(access => resourceGate(granted, access))
-                .collectFirst { case denied: Decision.Denied => denied }
-                .getOrElse(Decision.Allowed)
-          }
-      }
-  }
 
   /** The subset of `items` the principal may see, for a list endpoint.
     *
@@ -296,19 +282,20 @@ object Rbac {
       action: Action
   )(items: List[A])(nameOf: A => String): List[A] =
     if !policy.enabled then items
-    else
-      items.filter(item =>
-        decide(
-          policy,
-          principal,
-          flags,
-          AccessRequest(
-            cluster,
-            List(ResourceAccess(resource, Some(nameOf(item)), Set(action), None)),
-            OperationName(s"list:${resource.wire}")
-          )
-        ).isAllowed
-      )
+    else if items.isEmpty then Nil
+    else {
+      val heldRoles = policy.held(principal.roles)
+
+      if clusterGateFor(policy, heldRoles, cluster).isDefined then Nil
+      else if cluster.isDefined && flags.readOnly && action.isAlter then Nil
+      else {
+        val patterns = effectivePermissionsFor(policy, heldRoles, cluster).collect {
+          case Permission(r, Some(pattern), actions) if r == resource && actions.contains(action) => pattern
+        }
+        if patterns.isEmpty then Nil
+        else items.filter(item => patterns.exists(_.matches(nameOf(item))))
+      }
+    }
 
   /** Everything this principal may do, across every cluster.
     *
@@ -348,20 +335,47 @@ object Rbac {
 
   // -----------------------------------------------------------------------------------------------
 
-  /** The cluster gate: hold a role naming this cluster, or fall through to the default role. */
-  private def clusterGate(
+  private def effectivePermissionsFor(
       policy: RbacPolicy,
-      principal: Principal,
+      heldRoles: List[Role],
+      cluster: Option[ClusterId]
+  ): List[Permission] = {
+    val fromRoles = heldRoles
+      .filter(role => cluster.forall(role.clusters.contains))
+      .flatMap(_.permissions)
+
+    if fromRoles.nonEmpty then fromRoles
+    else policy.defaultRole.map(_.permissions).getOrElse(List.empty)
+  }
+
+  /** The read-only gate: on a read-only cluster, any altering action is refused before resources are checked.
+    */
+  private def readOnlyGate(
+      flags: ClusterFlags,
+      cluster: Option[ClusterId],
+      resources: List[ResourceAccess]
+  ): Option[Decision.Denied] =
+    if !flags.readOnly then None
+    else
+      cluster.flatMap { id =>
+        val altering = resources.flatMap(_.actions).filter(_.isAlter).toSet
+        Option.when(altering.nonEmpty)(Decision.Denied(DenialReason.ReadOnlyCluster(id, altering)))
+      }
+
+  /** The cluster gate: hold a role naming this cluster, or fall through to the default role. */
+  private def clusterGateFor(
+      policy: RbacPolicy,
+      heldRoles: List[Role],
       cluster: Option[ClusterId]
   ): Option[Decision.Denied] = cluster match {
     case None => None
     case Some(id) =>
-      val covered = policy.held(principal.roles).exists(_.clusters.contains(id))
-      if covered || policy.defaultRole.isDefined then None
+      if policy.defaultRole.isDefined || heldRoles.exists(_.clusters.contains(id)) then None
       else Some(Decision.Denied(DenialReason.NoClusterAccess(id)))
   }
 
   /** The resource gate for one access, including its fallback. */
+  @tailrec
   private def resourceGate(granted: List[Permission], access: ResourceAccess): Decision = {
     val held = granted
       .filter(_.covers(access.resource, access.name))

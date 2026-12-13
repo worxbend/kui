@@ -1,14 +1,33 @@
 package kui.ksql.app
 
+import java.nio.charset.StandardCharsets
+import java.time.Instant
+
 import scala.concurrent.duration.DurationInt
 
 import cats.data.NonEmptyList
 import cats.effect.IO
+import io.circe.Printer
+import io.circe.parser.parse
+import io.circe.syntax.*
 import munit.CatsEffectSuite
+import sttp.capabilities.fs2.Fs2Streams
+import sttp.client4.*
+import sttp.client4.impl.cats.implicits.*
+import sttp.client4.testing.StreamBackendStub
+import sttp.model.Uri
+import sttp.tapir.server.stub4.TapirStreamStubInterpreter
 
 import kui.config.{ClusterConfig, KsqlSettings, SafeUrl, UpstreamAuthConfig, UrlPolicy}
+import kui.contracts.{HttpHeaders, KuiEndpoint}
 import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, ClusterSecurity}
-import kui.kernel.{ClusterId, Secret}
+import kui.kernel.{ClusterId, RoleName, Secret, UserName}
+import kui.ksql.api.KsqlApi
+import kui.ksql.contract.dto.StatementRequestDto
+import kui.ksql.contract.dto.StatementRequestDto.given
+import kui.observability.Telemetry
+import kui.security.*
+import kui.security.rbac.*
 import kui.testkit.fakes.FakeStructuredLogger
 
 /** The composition root's decisions, as values.
@@ -157,5 +176,122 @@ final class KsqlWiringSuite extends CatsEffectSuite {
 
   test("the instrumentation scope is the one the audit line and the metrics share") {
     assertEquals(KsqlWiring.Instrumentation, "kui.ksql")
+  }
+
+  test(
+    "unknown cluster reads return 404 KUI-CLUSTER-NOT-FOUND while altering requests fail closed with 403"
+  ) {
+    val adminRole = RoleName.unsafe("ksql-admin")
+    val unknown = ClusterId.unsafe("ghost")
+    val key = SigningKey("test-1", Secret(Array.fill[Byte](32)(7)), Instant.parse("2020-01-01T00:00:00Z"))
+    val codec: PrincipalCodec[IO] =
+      JwsPrincipalCodec
+        .make[IO](NonEmptyList.of(key), "kui-gateway")
+        .getOrElse(fail("test key too short"))
+
+    val policy = RbacPolicy(
+      roles = List(
+        Role(
+          name = adminRole,
+          clusters = Set(cluster, unknown),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(
+              kui.security.rbac.Resource.Ksql,
+              None,
+              Set(Action.KsqlExecute)
+            )
+          )
+        )
+      ),
+      defaultRole = None
+    )
+
+    val payload = StatementRequestDto("CREATE STREAM X (ID STRING);", None)
+    val payloadBytes = Printer.noSpaces.print(payload.asJson).getBytes(StandardCharsets.UTF_8)
+
+    def sign(method: String, path: String, body: Array[Byte]): IO[SignedPrincipal] =
+      IO.realTimeInstant.flatMap(now =>
+        codec.sign(
+          PrincipalClaims(
+            subject = UserName.unsafe("alice"),
+            roles = Set(adminRole),
+            kind = PrincipalKind.Session,
+            sessionRef = None,
+            issuedAt = now,
+            expiresAt = now.plusSeconds(60L),
+            audience = KsqlApi.Id,
+            requestDigest =
+              if body.isEmpty then RequestDigest.ofRequestLine(method, path)
+              else RequestDigests.of(method, path, body)
+          )
+        )
+      )
+
+    FakeStructuredLogger[IO].flatMap { logger =>
+      KsqlWiring
+        .make[IO](
+          clusters = List(configOf(None)),
+          policy = UrlPolicy.Dev,
+          rbac = policy,
+          cursorKey = Some(Secret("test-cursor-key")),
+          telemetry = Telemetry.noop[IO],
+          principals = codec,
+          logger = logger
+        )
+        .use { server =>
+          val backend = TapirStreamStubInterpreter(
+            server.interceptors,
+            StreamBackendStub[IO, Fs2Streams[IO]](summon)
+          )
+            .whenServerEndpointsRunLogic(server.routes)
+            .backend()
+
+          val objectsPath = s"/internal/v1/clusters/${unknown.value}/ksql/objects"
+          val planPath = s"/internal/v1/clusters/${unknown.value}/ksql/statements/plan"
+          val executePath = s"/internal/v1/clusters/${unknown.value}/ksql/statements"
+
+          for {
+            readToken <- sign("GET", objectsPath, Array.emptyByteArray)
+            readRes <- basicRequest
+              .get(Uri.unsafeParse(s"http://ksql$objectsPath"))
+              .header(KuiEndpoint.PrincipalHeader, readToken.value)
+              .response(asStringAlways)
+              .send(backend)
+
+            planToken <- sign("POST", planPath, payloadBytes)
+            planRes <- basicRequest
+              .post(Uri.unsafeParse(s"http://ksql$planPath"))
+              .header(KuiEndpoint.PrincipalHeader, planToken.value)
+              .header(HttpHeaders.Csrf, "csrf")
+              .contentType("application/json")
+              .body(new String(payloadBytes, StandardCharsets.UTF_8))
+              .response(asStringAlways)
+              .send(backend)
+
+            execToken <- sign("POST", executePath, payloadBytes)
+            execRes <- basicRequest
+              .post(Uri.unsafeParse(s"http://ksql$executePath"))
+              .header(KuiEndpoint.PrincipalHeader, execToken.value)
+              .header(HttpHeaders.Csrf, "csrf")
+              .contentType("application/json")
+              .body(new String(payloadBytes, StandardCharsets.UTF_8))
+              .response(asStringAlways)
+              .send(backend)
+          } yield {
+            def codeOf(res: Response[String]): Either[io.circe.Error, String] =
+              parse(res.body).flatMap(_.hcursor.get[String]("code"))
+
+            assertEquals(readRes.code.code, 404, readRes.body)
+            assertEquals(codeOf(readRes), Right("KUI-CLUSTER-NOT-FOUND"))
+
+            assertEquals(planRes.code.code, 403, planRes.body)
+            assertEquals(codeOf(planRes), Right("KUI-FORBIDDEN"))
+
+            assertEquals(execRes.code.code, 403, execRes.body)
+            assertEquals(codeOf(execRes), Right("KUI-FORBIDDEN"))
+          }
+        }
+    }
   }
 }

@@ -122,6 +122,7 @@ object TrackQuery {
       _ <- windowIsOrdered(from, until)
       _ <- windowIsNotTooWide(from, until, maxWindow)
       _ <- matcherIsUsable(matcher)
+      _ <- correlationKeyIsUsable(correlationKey)
     } yield TrackQuery(
       cluster = cluster,
       topics = chosen,
@@ -172,16 +173,35 @@ object TrackQuery {
         )
       )
 
-  /** A regular expression is compiled here, once, rather than per record.
+  /** Validates the match source and operator independently so a valid regex never masks an empty header name.
     *
-    * An invalid pattern is a mistake in the request and deserves a 400 that names it. Discovered per record
-    * it would instead be a failure on every one of a million records, reported as a scan that found nothing.
+    * A regular expression is compiled here, once, rather than per record. An invalid pattern is a mistake in
+    * the request and deserves a 400 that names it. Discovered per record it would instead be a failure on
+    * every one of a million records, reported as a scan that found nothing.
     */
   private def matcherIsUsable(matcher: TrackMatch): Either[KuiError, Unit] =
-    matcher match {
-      case TrackMatch(_, MatchOperator.Regex, pattern) =>
+    for {
+      _ <- sourceIsUsable(matcher.source)
+      _ <- operatorIsUsable(matcher.operator, matcher.value)
+    } yield ()
+
+  private def sourceIsUsable(source: MatchSource): Either[KuiError, Unit] =
+    source match {
+      case MatchSource.Header(name) if name.isEmpty =>
+        Left(
+          DomainError.InvariantViolation(
+            "a header search names no header",
+            List(FieldError.of("match.source", "a header name"))
+          )
+        )
+      case _ => Right(())
+    }
+
+  private def operatorIsUsable(operator: MatchOperator, value: String): Either[KuiError, Unit] =
+    operator match {
+      case MatchOperator.Regex =>
         try {
-          val _ = java.util.regex.Pattern.compile(pattern)
+          val _ = java.util.regex.Pattern.compile(value)
           Right(())
         } catch {
           case NonFatal(error) =>
@@ -192,11 +212,23 @@ object TrackQuery {
               )
             )
         }
-      case TrackMatch(MatchSource.Header(name), _, _) if name.isEmpty =>
+      case _ => Right(())
+    }
+
+  private def correlationKeyIsUsable(correlationKey: Option[CorrelationKey]): Either[KuiError, Unit] =
+    correlationKey match {
+      case Some(CorrelationKey.Header(name)) if name.isEmpty =>
         Left(
           DomainError.InvariantViolation(
-            "a header search names no header",
-            List(FieldError.of("match.source", "a header name"))
+            "a correlation header names no header",
+            List(FieldError.of("correlationKey", "a header name"))
+          )
+        )
+      case Some(CorrelationKey.JsonPath(path)) if path.isEmpty =>
+        Left(
+          DomainError.InvariantViolation(
+            "a correlation json path is empty",
+            List(FieldError.of("correlationKey", "a non-empty JSON path"))
           )
         )
       case _ => Right(())

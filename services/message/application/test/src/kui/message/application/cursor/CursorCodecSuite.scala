@@ -265,6 +265,16 @@ final class CursorCodecSuite extends ScalaCheckSuite {
     assertEquals(backward.perPartitionNext(PartitionId.unsafe(0)).value, 99L)
   }
 
+  test("afterForwardSaturatesAtLongMaxValueInsteadOfWrappingNegative") {
+    val request = browseRequest(Direction.Forward)
+    val partition = PartitionId.unsafe(0)
+    val maxOffset = Offset.unsafe(Long.MaxValue)
+    val forward = BrowseCursor.afterForward(request, Map(partition -> maxOffset), now, 1.hour)
+
+    assertEquals(forward.perPartitionNext(partition), maxOffset)
+    assertEquals(decodedBy(codec, encoded(forward)), Right(forward))
+  }
+
   test("aMintedCursorCarriesTheRequestItContinues") {
     val request = browseRequest(Direction.Forward)
     val cursor = BrowseCursor.afterForward(request, Map.empty, now, 1.hour)

@@ -1,9 +1,14 @@
 package kui.connect.infrastructure
 
+import java.nio.charset.StandardCharsets
+
+import scala.annotation.tailrec
+
 import cats.effect.kernel.Async
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import io.circe.{parser, Json}
+import sttp.capabilities.StreamMaxLengthExceededException
 import sttp.client4.*
 import sttp.model.{StatusCode, Uri}
 
@@ -47,10 +52,20 @@ final class ConnectHttp[F[_]: Async](
     backend: Backend[F],
     baseUrl: SafeUrl,
     val connect: ConnectName,
-    credentials: ConnectCredentials[F]
+    credentials: ConnectCredentials[F],
+    maxResponseBytes: Long
 ) extends ConnectWorkerPort[F] {
 
+  def this(
+      backend: Backend[F],
+      baseUrl: SafeUrl,
+      connect: ConnectName,
+      credentials: ConnectCredentials[F]
+  ) = this(backend, baseUrl, connect, credentials, ConnectHttp.DefaultMaxResponseBytes)
+
   import ConnectHttp.*
+
+  private val responseLimit: Long = math.max(1L, maxResponseBytes)
 
   /** How many `GET /connectors/{name}/status` calls the pre-2.3 fallback keeps in flight at once.
     *
@@ -291,24 +306,36 @@ final class ConnectHttp[F[_]: Async](
       request: Request[Either[String, String]],
       connector: Option[ConnectorName]
   ): F[Either[KuiError, String]] =
-    credentials.authenticate(request.header("Accept", "application/json").response(asStringAlways)).flatMap {
-      case Left(error) => error.asLeft[String].pure[F]
-      case Right(authenticated) =>
-        authenticated
-          .send(backend)
-          .map(response =>
-            if response.code.isSuccess then Right(response.body)
-            else Left(errorFrom(response.code, response.body, connector))
-          )
-          .recover {
-            // The resilient backend carries its typed error inside this one exception rather than losing
-            // it in a message. Anything else is genuinely unexpected and is reported as an upstream that
-            // did not produce a response, which is the honest description.
-            case UpstreamFailure(error) => Left(error)
-            case failure: Exception =>
-              Left(InfrastructureError.Unreachable(upstreamName, UpstreamClient.safeFailureCause(failure)))
-          }
-    }
+    credentials
+      .authenticate(
+        request
+          .header("Accept", "application/json")
+          .maxResponseBodyLength(responseLimit)
+          .response(asStringAlways)
+      )
+      .flatMap {
+        case Left(error) => error.asLeft[String].pure[F]
+        case Right(authenticated) =>
+          authenticated
+            .send(backend)
+            .map { response =>
+              if exceedsLimit(response.body, responseLimit) then Left(responseTooLarge)
+              else if response.code.isSuccess then Right(response.body)
+              else Left(errorFrom(response.code, response.body, connector))
+            }
+            .recover {
+              case failure: UpstreamFailure if UpstreamClient.isResponseLimitFailure(failure) =>
+                Left(responseTooLarge)
+              case failure if isResponseLimitCause(failure) =>
+                Left(responseTooLarge)
+              // The resilient backend carries its typed error inside this one exception rather than losing
+              // it in a message. Anything else is genuinely unexpected and is reported as an upstream that
+              // did not produce a response, which is the honest description.
+              case UpstreamFailure(error) => Left(error)
+              case failure: Exception =>
+                Left(InfrastructureError.Unreachable(upstreamName, UpstreamClient.safeFailureCause(failure)))
+            }
+      }
 
   /** A failure status, classified.
     *
@@ -366,6 +393,13 @@ final class ConnectHttp[F[_]: Async](
       }
   }
 
+  private def responseTooLarge: KuiError =
+    InfrastructureError.Remote(
+      ErrorCode.UpstreamUnavailable,
+      s"the Kafka Connect cluster '${connect.value}' answered more than the $responseLimit-byte limit KUI enforces",
+      Nil
+    )
+
   private def malformed(why: String): KuiError =
     InfrastructureError.Remote(
       ErrorCode.UpstreamUnavailable,
@@ -384,9 +418,33 @@ object ConnectHttp {
   /** The name this kind of upstream is known by, before a Connect cluster's name is added to it. */
   val UpstreamName: String = "kafka-connect"
 
+  /** Default ceiling for one Kafka Connect HTTP response body. */
+  val DefaultMaxResponseBytes: Long = 10L * 1024L * 1024L
+
   /** The one path segment every request in this file starts from. */
   val ConnectorsPath: String = "connectors"
 
   /** `kafka-connect.payments`, which is what appears in a metric label and in an error a screen may show. */
   def upstreamName(connect: ConnectName): String = s"$UpstreamName.${connect.value}"
+
+  private def exceedsLimit(body: String, maxBytes: Long): Boolean =
+    if body.length.toLong > maxBytes then true
+    else if body.length.toLong * 3L <= maxBytes then false
+    else body.getBytes(StandardCharsets.UTF_8).length.toLong > maxBytes
+
+  private def isResponseLimitCause(error: Throwable): Boolean = {
+    @tailrec
+    def loop(current: Throwable, remaining: Int): Boolean =
+      current match {
+        case _: StreamMaxLengthExceededException => true
+        case _ if remaining <= 0 => false
+        case _ =>
+          Option(current.getCause) match {
+            case Some(cause) if cause ne current => loop(cause, remaining - 1)
+            case _ => false
+          }
+      }
+
+    loop(error, 16)
+  }
 }

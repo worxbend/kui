@@ -348,6 +348,85 @@ final class ClusterApiSuite extends CatsEffectSuite {
     assertEquals(KuiInterceptors.missingOperationIds(ClusterApi.documented), Nil)
   }
 
+  test("openApiComponentSchemasForClusterProfileMatchTheWireFormat") {
+    val rendered = OpenApiDocument.render
+    val root = parse(rendered).fold(failure => fail(failure.message), _.hcursor)
+    val schemas = root.downField("components").downField("schemas")
+
+    // No Plain1 schema-name collision from PropertyValue.Plain vs SaslMechanism.Plain.
+    assert(schemas.downField("Plain1").focus.isEmpty, "Plain1 schema collision must not exist")
+    assert(schemas.downField("Sensitive").focus.isEmpty, "PropertyValue must not emit a Sensitive variant")
+
+    // PropertyValue is a single object schema with required sensitive + value fields.
+    val propertyValue = schemas.downField("PropertyValue")
+    assertEquals(propertyValue.get[String]("type"), Right("object"))
+    assertEquals(propertyValue.get[List[String]]("required"), Right(List("sensitive", "value")))
+    assertEquals(
+      propertyValue.downField("properties").downField("sensitive").get[String]("type"),
+      Right("boolean")
+    )
+    assertEquals(
+      propertyValue.downField("properties").downField("value").get[String]("type"),
+      Right("string")
+    )
+
+    // Discriminated coproducts carry explicit kind discriminators and mappings matching the wire codecs.
+    assertEquals(
+      schemas.downField("StoreSource").downField("discriminator").get[String]("propertyName"),
+      Right("kind")
+    )
+    assertEquals(
+      schemas
+        .downField("StoreSource")
+        .downField("discriminator")
+        .downField("mapping")
+        .as[Map[String, String]]
+        .map(_.keySet),
+      Right(Set("inline", "path"))
+    )
+    assertEquals(
+      schemas.downField("ClusterSecurity").downField("discriminator").get[String]("propertyName"),
+      Right("kind")
+    )
+    assertEquals(
+      schemas
+        .downField("ClusterSecurity")
+        .downField("discriminator")
+        .downField("mapping")
+        .as[Map[String, String]]
+        .map(_.keySet),
+      Right(Set("plaintext", "ssl", "sasl"))
+    )
+    assertEquals(
+      schemas.downField("SaslMechanism").downField("discriminator").get[String]("propertyName"),
+      Right("kind")
+    )
+    assertEquals(
+      schemas
+        .downField("SaslMechanism")
+        .downField("discriminator")
+        .downField("mapping")
+        .as[Map[String, String]]
+        .map(_.keySet),
+      Right(
+        Set(
+          "plain",
+          "scram-sha-256",
+          "scram-sha-512",
+          "gssapi",
+          "oauthbearer",
+          "aws-msk-iam",
+          "azure-entra",
+          "gcp-managed-kafka"
+        )
+      )
+    )
+    assertEquals(
+      schemas.downField("ScramSha512").downField("properties").downField("kind").get[List[String]]("enum"),
+      Right(List("scram-sha-512"))
+    )
+  }
+
   private def golden(name: String): String =
     Using
       .resource(Option(getClass.getResourceAsStream(s"/golden/$name")).getOrElse {

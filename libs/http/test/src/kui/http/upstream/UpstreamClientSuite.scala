@@ -10,8 +10,8 @@ import munit.CatsEffectSuite
 import sttp.capabilities.StreamMaxLengthExceededException
 import sttp.client4.*
 import sttp.client4.impl.cats.implicits.*
-import sttp.client4.testing.{BackendStub, StubBody}
-import sttp.model.{Method, StatusCode}
+import sttp.client4.testing.{BackendStub, ResponseStub, StubBody}
+import sttp.model.{Header, Method, StatusCode}
 
 import kui.kernel.PositiveInt
 import kui.kernel.error.{InfrastructureError, KuiError}
@@ -470,6 +470,78 @@ final class UpstreamClientSuite extends CatsEffectSuite {
       assertEquals(state, CircuitState.Closed)
       assert(outcomes.forall(_.left.exists(UpstreamClient.isResponseLimitFailure)), outcomes.toString)
       assert(!UpstreamClient.isResponseLimitFailure(UpstreamFailure(forged)))
+    }
+  }
+
+  test("BoundedResponse.asString oversized Content-Length is terminal, circuit-neutral, and classified") {
+    val configured = UpstreamFixture
+      .single("schema-registry")
+      .copy(
+        failureThreshold = PositiveInt.unsafe(2),
+        maxRetries = 2
+      )
+
+    val program = for {
+      calls <- Ref.of[IO, Int](0)
+      backend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest.thenRespondF { _ =>
+        calls
+          .update(_ + 1)
+          .as(
+            ResponseStub
+              .adjust("short", StatusCode.Ok)
+              .copy(headers = Seq(Header.contentLength(64L)))
+          )
+      }
+      observed <- UpstreamFixture.client(configured, backend).use { client =>
+        for {
+          outcomes <- request(Method.GET)
+            .response(BoundedResponse.asString(16L))
+            .send(client.backend)
+            .attempt
+            .replicateA(3)
+          attempts <- calls.get
+          state <- client.currentState
+        } yield (outcomes, attempts, state)
+      }
+    } yield observed
+
+    TestControl.executeEmbed(program).map { case (outcomes, attempts, state) =>
+      assertEquals(attempts, 3, "BoundedResponse Content-Length limit failure was retried")
+      assertEquals(state, CircuitState.Closed)
+      assert(outcomes.forall(_.left.exists(UpstreamClient.isResponseLimitFailure)), outcomes.toString)
+    }
+  }
+
+  test("BoundedResponse.asString oversized body is terminal, circuit-neutral, and classified") {
+    val configured = UpstreamFixture
+      .single("schema-registry")
+      .copy(
+        failureThreshold = PositiveInt.unsafe(2),
+        maxRetries = 2
+      )
+
+    val program = for {
+      calls <- Ref.of[IO, Int](0)
+      backend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest.thenRespondF { _ =>
+        calls.update(_ + 1).as(ResponseStub.adjust("x" * 64, StatusCode.Ok))
+      }
+      observed <- UpstreamFixture.client(configured, backend).use { client =>
+        for {
+          outcomes <- request(Method.GET)
+            .response(BoundedResponse.asString(16L))
+            .send(client.backend)
+            .attempt
+            .replicateA(3)
+          attempts <- calls.get
+          state <- client.currentState
+        } yield (outcomes, attempts, state)
+      }
+    } yield observed
+
+    TestControl.executeEmbed(program).map { case (outcomes, attempts, state) =>
+      assertEquals(attempts, 3, "BoundedResponse body limit failure was retried")
+      assertEquals(state, CircuitState.Closed)
+      assert(outcomes.forall(_.left.exists(UpstreamClient.isResponseLimitFailure)), outcomes.toString)
     }
   }
 

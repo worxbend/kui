@@ -382,18 +382,13 @@ object BrowseUseCase {
           Option.empty[String].pure[F]
         else
           Clock[F].realTimeInstant.flatMap { now =>
-            request.direction match {
-              case Direction.Forward =>
-                withUnseenPartitions(request, state.last, start => Offset.unsafe(start.value - 1L))
-                  .flatMap(last => cursors.encode(BrowseCursor.afterForward(request, last, now, CursorTtl)))
-                  .map(_.toOption)
-              case Direction.Backward =>
-                withUnseenPartitions(request, state.last, identity)
-                  .flatMap(oldest =>
-                    cursors.encode(BrowseCursor.beforeBackward(request, oldest, now, CursorTtl))
-                  )
-                  .map(_.toOption)
+            val base = request.direction match {
+              case Direction.Forward => BrowseCursor.afterForward(request, state.last, now, CursorTtl)
+              case Direction.Backward => BrowseCursor.beforeBackward(request, state.last, now, CursorTtl)
             }
+            withUnseenPartitions(request, base.perPartitionNext)
+              .flatMap(next => cursors.encode(base.copy(perPartitionNext = next)))
+              .map(_.toOption)
           }
 
       /** `seen`, with an entry added for every assigned partition that never yielded a raw record.
@@ -405,14 +400,13 @@ object BrowseUseCase {
         */
       private def withUnseenPartitions(
           request: BrowseRequest,
-          seen: Map[PartitionId, Offset],
-          fallback: Offset => Offset
+          seen: Map[PartitionId, Offset]
       ): F[Map[PartitionId, Offset]] =
         resolvedStarts(request).map {
           case None => seen
           case Some(starts) =>
             starts.foldLeft(seen) { case (acc, (partition, start)) =>
-              if acc.contains(partition) then acc else acc.updated(partition, fallback(start))
+              if acc.contains(partition) then acc else acc.updated(partition, start)
             }
         }
 

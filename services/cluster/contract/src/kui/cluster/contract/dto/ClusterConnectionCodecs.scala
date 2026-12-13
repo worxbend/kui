@@ -4,7 +4,7 @@ import scala.concurrent.duration.{DurationLong, FiniteDuration}
 
 import io.circe.syntax.*
 import io.circe.{Codec, Decoder, DecodingFailure, Encoder, HCursor, Json}
-import sttp.tapir.Schema
+import sttp.tapir.{FieldName, Schema, SchemaType, Validator}
 
 import kui.kernel.Secret
 import kui.kernel.cluster.{
@@ -93,7 +93,22 @@ object ClusterConnectionCodecs {
     }
   )
 
-  given Schema[StoreSource] = Schema.derived[StoreSource]
+  final private case class InlineStoreSourceDocument(kind: String, base64: Secret[String])
+  final private case class PathStoreSourceDocument(kind: String, path: String)
+
+  given Schema[StoreSource] = discriminatedCoproduct[StoreSource](
+    name = "kui.kernel.cluster.StoreSource",
+    variants = List(
+      "inline" -> Schema
+        .derived[InlineStoreSourceDocument]
+        .modify(_.kind)(kindConstraint("inline"))
+        .name(Schema.SName("kui.kernel.cluster.StoreSource.Inline")),
+      "path" -> Schema
+        .derived[PathStoreSourceDocument]
+        .modify(_.kind)(kindConstraint("path"))
+        .name(Schema.SName("kui.kernel.cluster.StoreSource.FromPath"))
+    )
+  )
 
   given Codec[TrustStoreRef] = Codec.from(
     (cursor: HCursor) =>
@@ -260,7 +275,82 @@ object ClusterConnectionCodecs {
     }
   )
 
-  given Schema[SaslMechanism] = Schema.derived[SaslMechanism]
+  final private case class PlainMechanismDocument(kind: String, username: String, password: Secret[String])
+  final private case class ScramSha256MechanismDocument(
+      kind: String,
+      username: String,
+      password: Secret[String]
+  )
+  final private case class ScramSha512MechanismDocument(
+      kind: String,
+      username: String,
+      password: Secret[String]
+  )
+  final private case class GssapiMechanismDocument(
+      kind: String,
+      serviceName: String,
+      principal: String,
+      keyTab: Option[String],
+      useTicketCache: Boolean,
+      storeKey: Boolean
+  )
+  final private case class OAuthBearerMechanismDocument(
+      kind: String,
+      tokenEndpoint: String,
+      clientId: String,
+      clientSecret: Secret[String],
+      scope: Option[String]
+  )
+  final private case class AwsMskIamMechanismDocument(
+      kind: String,
+      profile: Option[String],
+      roleArn: Option[String],
+      stsRegion: Option[String]
+  )
+  final private case class AzureEntraMechanismDocument(
+      kind: String,
+      namespace: String,
+      tokenEndpoint: Option[String]
+  )
+  final private case class GcpManagedKafkaMechanismDocument(kind: String)
+
+  given Schema[SaslMechanism] = discriminatedCoproduct[SaslMechanism](
+    name = "kui.kernel.cluster.SaslMechanism",
+    variants = List(
+      MechanismKind.Plain -> Schema
+        .derived[PlainMechanismDocument]
+        .modify(_.kind)(kindConstraint(MechanismKind.Plain))
+        .name(Schema.SName("kui.kernel.cluster.SaslMechanism.Plain")),
+      MechanismKind.ScramSha256 -> Schema
+        .derived[ScramSha256MechanismDocument]
+        .modify(_.kind)(kindConstraint(MechanismKind.ScramSha256))
+        .name(Schema.SName("kui.kernel.cluster.SaslMechanism.ScramSha256")),
+      MechanismKind.ScramSha512 -> Schema
+        .derived[ScramSha512MechanismDocument]
+        .modify(_.kind)(kindConstraint(MechanismKind.ScramSha512))
+        .name(Schema.SName("kui.kernel.cluster.SaslMechanism.ScramSha512")),
+      MechanismKind.Gssapi -> Schema
+        .derived[GssapiMechanismDocument]
+        .modify(_.kind)(kindConstraint(MechanismKind.Gssapi))
+        .name(Schema.SName("kui.kernel.cluster.SaslMechanism.Gssapi")),
+      MechanismKind.OAuthBearer -> Schema
+        .derived[OAuthBearerMechanismDocument]
+        .modify(_.kind)(kindConstraint(MechanismKind.OAuthBearer))
+        .name(Schema.SName("kui.kernel.cluster.SaslMechanism.OAuthBearer")),
+      MechanismKind.AwsMskIam -> Schema
+        .derived[AwsMskIamMechanismDocument]
+        .modify(_.kind)(kindConstraint(MechanismKind.AwsMskIam))
+        .name(Schema.SName("kui.kernel.cluster.SaslMechanism.AwsMskIam")),
+      MechanismKind.AzureEntra -> Schema
+        .derived[AzureEntraMechanismDocument]
+        .modify(_.kind)(kindConstraint(MechanismKind.AzureEntra))
+        .name(Schema.SName("kui.kernel.cluster.SaslMechanism.AzureEntra")),
+      MechanismKind.GcpManagedKafka -> Schema
+        .derived[GcpManagedKafkaMechanismDocument]
+        .modify(_.kind)(kindConstraint(MechanismKind.GcpManagedKafka))
+        .name(Schema.SName("kui.kernel.cluster.SaslMechanism.GcpManagedKafka"))
+    )
+  )
 
   private def userAndPassword(cursor: HCursor): Decoder.Result[(String, Secret[String])] =
     for {
@@ -297,7 +387,32 @@ object ClusterConnectionCodecs {
     }
   )
 
-  given Schema[ClusterSecurity] = Schema.derived[ClusterSecurity]
+  final private case class PlaintextSecurityDocument(kind: String)
+  final private case class SslSecurityDocument(kind: String, tls: TlsConfig)
+  final private case class SaslSecurityDocument(
+      kind: String,
+      protocol: SaslProtocol,
+      mechanism: SaslMechanism,
+      tls: Option[TlsConfig]
+  )
+
+  given Schema[ClusterSecurity] = discriminatedCoproduct[ClusterSecurity](
+    name = "kui.kernel.cluster.ClusterSecurity",
+    variants = List(
+      "plaintext" -> Schema
+        .derived[PlaintextSecurityDocument]
+        .modify(_.kind)(kindConstraint("plaintext"))
+        .name(Schema.SName("kui.kernel.cluster.ClusterSecurity.Plaintext")),
+      "ssl" -> Schema
+        .derived[SslSecurityDocument]
+        .modify(_.kind)(kindConstraint("ssl"))
+        .name(Schema.SName("kui.kernel.cluster.ClusterSecurity.Ssl")),
+      "sasl" -> Schema
+        .derived[SaslSecurityDocument]
+        .modify(_.kind)(kindConstraint("sasl"))
+        .name(Schema.SName("kui.kernel.cluster.ClusterSecurity.Sasl"))
+    )
+  )
 
   /** A property value carries whether it is sensitive, so that the consumer rebuilds a `ClientProperties`
     * that still knows which of its own keys must never be logged. Losing that flag in transit would mean the
@@ -307,7 +422,9 @@ object ClusterConnectionCodecs {
   given Codec[PropertyValue] = Codec.from(
     (cursor: HCursor) =>
       for {
-        sensitive <- cursor.getOrElse[Boolean]("sensitive")(false)
+        // No default. Defaulting an omitted `sensitive` flag to `false` would silently downgrade a
+        // credential property to plain text.
+        sensitive <- cursor.get[Boolean]("sensitive")
         value <- cursor.get[String]("value")
       } yield if sensitive then PropertyValue.Sensitive(Secret(value)) else PropertyValue.Plain(value),
     (property: PropertyValue) =>
@@ -320,10 +437,25 @@ object ClusterConnectionCodecs {
       )
   )
 
-  given Schema[PropertyValue] = Schema.derived[PropertyValue]
+  final private case class PropertyValueDocument(sensitive: Boolean, value: String)
+
+  given Schema[PropertyValue] = Schema
+    .derived[PropertyValueDocument]
+    .name(Schema.SName("kui.kernel.cluster.PropertyValue"))
+    .as[PropertyValue]
+    .description("One Kafka client property override, carrying whether its value is sensitive")
 
   given Codec[ClientProperties] = Codec.from(
-    Decoder[Map[String, PropertyValue]].map(ClientProperties.fromMap),
+    Decoder[Map[String, PropertyValue]].map { entries =>
+      ClientProperties.fromMap(entries.map { (key, value) =>
+        val promoted = value match {
+          case PropertyValue.Plain(raw) if ClientProperties.isSensitiveKey(key) =>
+            PropertyValue.Sensitive(Secret(raw))
+          case other => other
+        }
+        key -> promoted
+      })
+    },
     // Keys sorted, so the same overrides always produce the same bytes. A `Map`'s own iteration order is
     // not a contract, and an ETag-driven consumer that re-fetched because two identical profiles hashed
     // differently would rebuild every Kafka client for nothing.
@@ -340,24 +472,28 @@ object ClusterConnectionCodecs {
   given Codec[AdminTuning] = Codec.from(
     (cursor: HCursor) =>
       for {
-        requestTimeoutMs <- cursor.get[Long]("requestTimeoutMs")
-        apiTimeoutMs <- cursor.get[Long]("apiTimeoutMs")
+        requestTimeout <- decodeMillis(cursor, "requestTimeoutMs")
+        apiTimeout <- decodeMillis(cursor, "apiTimeoutMs")
         topicChunkSize <- cursor.get[Int]("topicChunkSize")
         partitionChunkSize <- cursor.get[Int]("partitionChunkSize")
         groupChunkSize <- cursor.get[Int]("groupChunkSize")
         parallelism <- cursor.get[Int]("parallelism")
-        metadataRefreshMs <- cursor.get[Long]("metadataRefreshMs")
-        capabilityRefreshMs <- cursor.get[Long]("capabilityRefreshMs")
-      } yield AdminTuning(
-        requestTimeout = millis(requestTimeoutMs),
-        apiTimeout = millis(apiTimeoutMs),
-        topicChunkSize = topicChunkSize,
-        partitionChunkSize = partitionChunkSize,
-        groupChunkSize = groupChunkSize,
-        parallelism = parallelism,
-        metadataRefresh = millis(metadataRefreshMs),
-        capabilityRefresh = millis(capabilityRefreshMs)
-      ),
+        metadataRefresh <- decodeMillis(cursor, "metadataRefreshMs")
+        capabilityRefresh <- decodeMillis(cursor, "capabilityRefreshMs")
+        tuning = AdminTuning(
+          requestTimeout = requestTimeout,
+          apiTimeout = apiTimeout,
+          topicChunkSize = topicChunkSize,
+          partitionChunkSize = partitionChunkSize,
+          groupChunkSize = groupChunkSize,
+          parallelism = parallelism,
+          metadataRefresh = metadataRefresh,
+          capabilityRefresh = capabilityRefresh
+        )
+        validated <- tuning.validate.left.map(errors =>
+          DecodingFailure(errors.toList.map(_.message).mkString("; "), cursor.history)
+        )
+      } yield validated,
     (admin: AdminTuning) =>
       Json.obj(
         "requestTimeoutMs" -> admin.requestTimeout.toMillis.asJson,
@@ -393,5 +529,39 @@ object ClusterConnectionCodecs {
     .as[AdminTuning]
     .description("Admin client timeouts, chunk sizes and refresh intervals, in whole milliseconds")
 
-  private def millis(value: Long): FiniteDuration = value.millis
+  private val MaxFiniteDurationMillis: Long = Long.MaxValue / 1_000_000L
+
+  private def decodeMillis(cursor: HCursor, field: String): Decoder.Result[FiniteDuration] = {
+    val fieldCursor = cursor.downField(field)
+    fieldCursor.as[Long].flatMap { value =>
+      if value >= 1L && value <= MaxFiniteDurationMillis then Right(value.millis)
+      else
+        Left(
+          DecodingFailure(
+            s"$field must be between 1 and $MaxFiniteDurationMillis milliseconds, got $value",
+            fieldCursor.history
+          )
+        )
+    }
+  }
+
+  private def kindConstraint(value: String): Schema[String] => Schema[String] =
+    _.validate(Validator.enumeration(List(value), Some(_)))
+
+  private def discriminatedCoproduct[A](
+      name: String,
+      variants: List[(String, Schema[?])]
+  ): Schema[A] = {
+    val mapping: Map[String, SchemaType.SRef[?]] = variants.flatMap { (kind, schema) =>
+      schema.name.map(sname => kind -> SchemaType.SRef[Any](sname))
+    }.toMap
+
+    Schema[A](
+      schemaType = SchemaType.SCoproduct[A](
+        subtypes = variants.map(_._2),
+        discriminator = Some(SchemaType.SDiscriminator(FieldName("kind"), mapping))
+      )(_ => None),
+      name = Some(Schema.SName(name))
+    )
+  }
 }

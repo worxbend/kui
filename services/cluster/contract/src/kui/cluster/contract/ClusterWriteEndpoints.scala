@@ -101,7 +101,7 @@ object ClusterWriteEndpoints {
       .attribute(EndpointAuthorization.Key, editsApplicationConfig("cluster.put"))
       .summary("Register or replace one cluster")
       .description(
-        KuiEndpoint.mutationNote(WriteOperation, destructive = false) +
+        KuiEndpoint.writeNote(WriteOperation) +
           "Answers only after the write has been read back from the store, so a 200 means every replica " +
           "that has caught up can already see it. A version that does not match answers 409 " +
           "KUI-CONFIG-VERSION-CONFLICT; a deployment with no metadata store answers 501. The response is " +
@@ -127,7 +127,7 @@ object ClusterWriteEndpoints {
       .attribute(EndpointAuthorization.Key, editsApplicationConfig("cluster.delete"))
       .summary("Remove one cluster from the metadata store")
       .description(
-        KuiEndpoint.mutationNote(DeleteOperation, destructive = true) +
+        KuiEndpoint.destructiveNote(DeleteOperation) +
           "Removes the stored profile and its credentials. A cluster this deployment also declares in its " +
           "configuration file answers 409: the store record would go and the file would put it straight " +
           "back, so the refusal names the file instead of pretending to succeed. A deployment with no " +
@@ -155,7 +155,7 @@ object ClusterWriteEndpoints {
       .attribute(EndpointAuthorization.Key, editsApplicationConfig("cluster.probe"))
       .summary("Can KUI reach this cluster with these settings?")
       .description(
-        KuiEndpoint.mutationNote(WriteOperation, destructive = false) +
+        KuiEndpoint.planNote(WriteOperation) +
           "Opens one bounded connection and describes the cluster, which exercises DNS, TCP, TLS and SASL " +
           "in one call. It stores nothing. The answer distinguishes 'could not reach it' from 'reached it " +
           "and it refused our credentials', because those send an operator to two different forms."

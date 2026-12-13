@@ -159,12 +159,20 @@ object ClusterRig {
     rig.registry.refs
       .flatMap { refs =>
         refs.traverse { ref =>
-          (rig.snapshots.capabilitiesOf(ref.id), rig.snapshots.topologyOf(ref.id)).tupled.flatMap {
-            case (Some(capabilities), Some(topology)) =>
+          (
+            rig.snapshots.capabilitiesOf(ref.id),
+            rig.snapshots.partitionsOf(ref.id),
+            rig.snapshots.topologyOf(ref.id)
+          ).tupled.flatMap {
+            case (Some(capabilities), Some(partitions), Some(topology)) =>
               for {
                 features <- capabilities.get.map(_.value)
+                sweep <- partitions.get.map(_.value)
                 snapshot <- topology.refresh
-              } yield features.forall(probe => snapshot.value.forall(_.features == probe))
+              } yield features.forall(probe => snapshot.value.forall(_.features == probe)) &&
+                sweep.forall(s =>
+                  snapshot.value.forall(t => t.topics.contains(s.topics) && t.census == s.complete)
+                )
             // A cluster with no cells yet is not settled; the caller polls again.
             case _ => false.pure[IO]
           }

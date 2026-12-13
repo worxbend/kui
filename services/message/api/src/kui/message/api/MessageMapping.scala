@@ -67,7 +67,8 @@ object MessageMapping {
             // the user concludes their data is missing.
             filterErrors = filterErrors,
             budget = BudgetDto(
-              recordsLeft = math.max(0, budget.recordsLeft - read.toInt),
+              recordsLeft =
+                math.min(Int.MaxValue.toLong, math.max(0L, budget.recordsLeft.toLong - read)).toInt,
               bytesLeft = math.max(0L, budget.bytesLeft - bytes),
               millisLeft = math.max(0L, budget.deadline.toMillis - elapsed.toMillis)
             )

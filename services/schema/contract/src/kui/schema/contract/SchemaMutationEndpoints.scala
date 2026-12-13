@@ -104,7 +104,7 @@ object SchemaMutationEndpoints {
       .name("schema.compatibility.global.set")
       .summary("Set the registry-wide compatibility level")
       .description(
-        KuiEndpoint.mutationNote(SetGlobalCompatibilityOperation, destructive = false) +
+        KuiEndpoint.writeNote(SetGlobalCompatibilityOperation) +
           "It applies to every subject that has no level of its own, so lowering it to NONE removes the " +
           "compatibility check for all of them at once. Refused on a read-only cluster, and audited either " +
           "way with the level that was in force before the change."
@@ -137,7 +137,7 @@ object SchemaMutationEndpoints {
       .name("schema.compatibility.subject.set")
       .summary("Set one subject's compatibility level")
       .description(
-        KuiEndpoint.mutationNote(SetSubjectCompatibilityOperation, destructive = false) +
+        KuiEndpoint.writeNote(SetSubjectCompatibilityOperation) +
           "The subject stops following the global level from this point on, which the answer reports as " +
           "inheritedFromGlobal: false. Refused on a read-only cluster."
       )
@@ -176,12 +176,8 @@ object SchemaMutationEndpoints {
       .name(RegisterVersionOperation)
       .summary("Register a schema under this subject")
       .description(
-        // Deliberately not `KuiEndpoint.mutationNote`. Its non-destructive text is "This call changes
-        // nothing", which is true of a compatibility level that can be set back and false of a
-        // registration: it adds a version, and a registry has no way to remove one except a soft delete.
-        // The operation name is spelled the same way so the generated reference still reads as one family.
-        s"Mutation ($RegisterVersionOperation). This call adds a version to the subject and cannot be " +
-          "undone from KUI. " +
+        KuiEndpoint.writeNote(RegisterVersionOperation) +
+          "Adds a version to the subject, which cannot be undone from KUI. " +
           "The registry decides whether the schema is accepted; a rejection comes back as 400 " +
           "KUI-VALIDATION carrying the registry's own explanation in details[0], because that sentence " +
           "names the field that broke the rule and is the only part of the answer anybody can act on. " +

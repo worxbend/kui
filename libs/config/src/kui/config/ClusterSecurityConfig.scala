@@ -153,12 +153,23 @@ object ClusterSecurityConfig {
       draft: ClusterSecurityDraft,
       env: Map[String, String]
   ): F[Problems[ClusterSecurity]] =
+    resolve[F](draft, env, _ => None)
+
+  /** Follows the `env:` and `file:` references the draft collected, attributing any resolution problem to the
+    * layer (`Cli`, `Env`, or `File`) that supplied the reference.
+    */
+  def resolve[F[_]: Sync](
+      draft: ClusterSecurityDraft,
+      env: Map[String, String],
+      lookup: Lookup
+  ): F[Problems[ClusterSecurity]] =
     draft.secretRefs.toList
       .sortBy(_._1)
       .traverse { (key, ref) =>
         SecretRef.resolve[F](ref, env).map {
           case Right(secret) => (key -> secret).validNel
-          case Left(problem) => ConfigProblem(key, problem, ConfigSourceName.Default).invalidNel
+          case Left(problem) =>
+            ConfigProblem(key, problem, lookup(key).map(_._1).getOrElse(ConfigSourceName.Default)).invalidNel
         }
       }
       .map(_.sequence.map(pairs => draft.assemble(pairs.toMap)))

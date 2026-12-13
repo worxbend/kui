@@ -130,7 +130,7 @@
           "topic"
         ],
         "summary" : "Create a topic",
-        "description" : "Part of the topic.create flow. This call changes nothing. An absent partitions or replicationFactor is passed to the broker as absent, so its own num.partitions and default.replication.factor apply. A name the cluster already has is refused with KUI-INVALID-STATE and 409, which is a different answer from a malformed request.",
+        "description" : "Mutation (topic.create). This call changes state. An absent partitions or replicationFactor is passed to the broker as absent, so its own num.partitions and default.replication.factor apply. A name the cluster already has is refused with KUI-INVALID-STATE and 409, which is a different answer from a malformed request.",
         "operationId" : "topic.create",
         "parameters" : [
           {
@@ -556,7 +556,7 @@
           "topic"
         ],
         "summary" : "Set and reset entries of a topic's configuration",
-        "description" : "Part of the topic.config.alter flow. This call changes nothing. Incremental: keys named in neither 'set' nor 'remove' are untouched. A key in 'remove' goes back to the broker's default for it, which is not the same as setting it to that default's current value. The response is the configuration read back afterwards, so a value the broker normalised is the value the caller sees.",
+        "description" : "Mutation (topic.config.alter). This call changes state. Incremental: keys named in neither 'set' nor 'remove' are untouched. A key in 'remove' goes back to the broker's default for it, which is not the same as setting it to that default's current value. The response is the configuration read back afterwards, so a value the broker normalised is the value the caller sees.",
         "operationId" : "topic.config.update",
         "parameters" : [
           {

@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets
 import cats.effect.IO
 import cats.effect.kernel.Resource
 import cats.syntax.all.*
+import io.circe.syntax.*
 import munit.CatsEffectSuite
 import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
 import sttp.capabilities.fs2.Fs2Streams
@@ -27,10 +28,16 @@ import kui.cluster.application.{
   UiSettingsStore,
   UiSettingsUseCase
 }
+import kui.cluster.contract.dto.{
+  AdminTuningWrite,
+  ClusterSecurityWrite,
+  ClusterWriteRequest,
+  StoreMaterialWrite
+}
 import kui.cluster.contract.{ClusterEndpoints, ClusterWriteEndpoints, ProfileEndpoints}
 import kui.contracts.KuiEndpoint
 import kui.http.principal.RbacGuard
-import kui.kernel.BrokerId
+import kui.kernel.{BrokerId, Secret}
 import kui.observability.Telemetry
 import kui.security.{Principal, PrincipalClaims, PrincipalKind, RequestDigest, RequestDigests}
 import kui.testkit.fakes.FakeStructuredLogger
@@ -76,29 +83,80 @@ final class SecretLeakSuite extends CatsEffectSuite {
     */
   private val settingsBody = """{"theme":"dark","accent":"teal","density":"compact"}"""
   private val messageBrowserBody = """{"pageSize":250,"mode":"infinite"}"""
+  private val writeBody = ClusterWriteRequest(
+    name = "prod eu",
+    readOnly = false,
+    bootstrapServers = "broker-1.example.com:9093",
+    security = ClusterSecurityWrite(
+      protocol = "SASL_SSL",
+      mechanism = Some("SCRAM-SHA-512"),
+      username = Some("kui-service"),
+      password = Some(Secret(canary)),
+      truststore = Some(StoreMaterialWrite(Secret(canary), Some(Secret(canary)))),
+      keystore = Some(StoreMaterialWrite(Secret(canary), Some(Secret(canary)))),
+      verifyHostname = true
+    ),
+    properties = Map("ssl.truststore.password" -> canary),
+    admin = AdminTuningWrite(timeoutMs = 15000L, batchSize = 200, parallelism = 4)
+  ).asJson.noSpaces
 
-  private val requests: List[(AnyEndpoint, String, String, Option[String])] = List(
-    (ClusterEndpoints.listClusters, "GET", "/internal/v1/clusters", None),
-    (ClusterEndpoints.getCluster, "GET", "/internal/v1/clusters/prod-eu", None),
-    (ClusterEndpoints.listBrokers, "GET", "/internal/v1/clusters/prod-eu/brokers", None),
-    (ClusterEndpoints.brokerConfigs, "GET", "/internal/v1/clusters/prod-eu/brokers/1/configs", None),
-    (ClusterEndpoints.logDirs, "GET", "/internal/v1/clusters/prod-eu/log-dirs", None),
-    (ClusterEndpoints.refresh, "POST", "/internal/v1/clusters/prod-eu/refresh", None),
-    (ClusterEndpoints.getUiSettings, "GET", "/internal/v1/clusters/prod-eu/settings/ui", None),
-    (ClusterEndpoints.putUiSettings, "PUT", "/internal/v1/clusters/prod-eu/settings/ui", Some(settingsBody)),
+  private val requests: List[(AnyEndpoint, String, String, Option[String], Map[String, String])] = List(
+    (ClusterEndpoints.listClusters, "GET", "/internal/v1/clusters", None, Map.empty),
+    (ClusterEndpoints.getCluster, "GET", "/internal/v1/clusters/prod-eu", None, Map.empty),
+    (ClusterEndpoints.listBrokers, "GET", "/internal/v1/clusters/prod-eu/brokers", None, Map.empty),
+    (
+      ClusterEndpoints.brokerConfigs,
+      "GET",
+      "/internal/v1/clusters/prod-eu/brokers/1/configs",
+      None,
+      Map.empty
+    ),
+    (ClusterEndpoints.logDirs, "GET", "/internal/v1/clusters/prod-eu/log-dirs", None, Map.empty),
+    (ClusterEndpoints.refresh, "POST", "/internal/v1/clusters/prod-eu/refresh", None, Map.empty),
+    (ClusterEndpoints.getUiSettings, "GET", "/internal/v1/clusters/prod-eu/settings/ui", None, Map.empty),
+    (
+      ClusterEndpoints.putUiSettings,
+      "PUT",
+      "/internal/v1/clusters/prod-eu/settings/ui",
+      Some(settingsBody),
+      Map.empty
+    ),
     (
       ClusterEndpoints.getMessageBrowserSettings,
       "GET",
       "/internal/v1/clusters/prod-eu/settings/messages",
-      None
+      None,
+      Map.empty
     ),
     (
       ClusterEndpoints.putMessageBrowserSettings,
       "PUT",
       "/internal/v1/clusters/prod-eu/settings/messages",
-      Some(messageBrowserBody)
+      Some(messageBrowserBody),
+      Map.empty
     ),
-    (ProfileEndpoints.profile, "GET", "/internal/v1/clusters/prod-eu/profile", None)
+    (
+      ClusterWriteEndpoints.put,
+      "PUT",
+      "/internal/v1/clusters/prod-eu",
+      Some(writeBody),
+      Map(ClusterWriteEndpoints.IfMatchHeader -> "\"7\"")
+    ),
+    (
+      ClusterWriteEndpoints.delete,
+      "DELETE",
+      "/internal/v1/clusters/prod-eu",
+      None,
+      Map(ClusterWriteEndpoints.IfMatchHeader -> "\"7\"")
+    ),
+    (
+      ClusterWriteEndpoints.probe,
+      "POST",
+      "/internal/v1/clusters/connection-test",
+      Some(writeBody),
+      Map.empty
+    ),
+    (ProfileEndpoints.profile, "GET", "/internal/v1/clusters/prod-eu/profile", None, Map.empty)
   )
 
   /** Answering stubs, not refusing ones: a 404 body carries no secret either, so a walk over routes that all
@@ -148,6 +206,14 @@ final class SecretLeakSuite extends CatsEffectSuite {
               logger,
               RbacGuard.allowAll[IO]
             ) ++
+              ClusterWriteRoutes[IO](
+                new ClusterFixtures.StubWrites(),
+                new ClusterFixtures.StubProbe(),
+                codec,
+                rejections,
+                logger,
+                RbacGuard.allowAll[IO]
+              ) ++
               UiSettingsRoutes[IO](settings, codec, rejections, logger, RbacGuard.allowAll[IO]) ++
               ProfileRoutes[IO](registry, codec, rejections, telemetry, logger, RbacGuard.allowAll[IO])
           )
@@ -162,7 +228,8 @@ final class SecretLeakSuite extends CatsEffectSuite {
       service: ClusterTestServer,
       method: String,
       path: String,
-      body: Option[String]
+      body: Option[String],
+      headers: Map[String, String]
   ): IO[Response[String]] =
     IO.realTimeInstant
       .flatMap(now =>
@@ -186,10 +253,14 @@ final class SecretLeakSuite extends CatsEffectSuite {
         val request = method match {
           case "POST" => basicRequest.post(uri)
           case "PUT" => basicRequest.put(uri)
+          case "DELETE" => basicRequest.delete(uri)
           case _ => basicRequest.get(uri)
         }
         val withBody = body.fold(request)(value => request.contentType("application/json").body(value))
-        withBody
+        val withHeaders = headers.foldLeft(withBody) { case (acc, (name, value)) =>
+          acc.header(name, value)
+        }
+        withHeaders
           .header(KuiEndpoint.PrincipalHeader, token.value)
           .header(kui.contracts.HttpHeaders.Csrf, "test-csrf")
           .response(asStringAlways)
@@ -199,17 +270,20 @@ final class SecretLeakSuite extends CatsEffectSuite {
   private def responses: IO[(ClusterTestServer, List[(String, Response[String])])] =
     server.use { service =>
       requests
-        .traverse((_, method, path, body) => call(service, method, path, body).map(s"$method $path" -> _))
+        .traverse((_, method, path, body, headers) =>
+          call(service, method, path, body, headers).map(s"$method $path" -> _)
+        )
         .map(service -> _)
     }
 
   test("everyDeclaredEndpointIsExercised") {
     // Without this the walk is only as good as whoever last remembered to extend the list. A new
-    // endpoint added to `ClusterEndpoints.all` fails here before it can fail silently below.
-    val exercised = requests.map { (endpoint, _, _, _) =>
+    // endpoint added to `ClusterEndpoints.all`, `ProfileEndpoints.all` or `ClusterWriteEndpoints.all`
+    // fails here before it can fail silently below.
+    val exercised = requests.map { (endpoint, _, _, _, _) =>
       endpoint.method.map(_.method).getOrElse("GET") -> endpoint.showPathTemplate().takeWhile(_ != '?')
     }.toSet
-    val declared = (ClusterEndpoints.all ++ ProfileEndpoints.all)
+    val declared = (ClusterEndpoints.all ++ ProfileEndpoints.all ++ ClusterWriteEndpoints.all)
       .map(endpoint =>
         endpoint.method.map(_.method).getOrElse("GET") -> endpoint.showPathTemplate().takeWhile(_ != '?')
       )
@@ -245,11 +319,14 @@ final class SecretLeakSuite extends CatsEffectSuite {
   }
 
   test("everyResponseIsAnAnswerAndNotARoutingMiss") {
-    // A 404 body contains no secret either, so without this the assertion above would pass just as well
-    // against a suite whose paths had all drifted.
+    // A 404 or 400 body contains no secret either, so without this the assertion above would pass just as
+    // well against a suite whose paths or request shapes had drifted.
     responses.map { (_, answers) =>
-      val missed = answers.collect { case (request, response) if response.code.code == 404 => request }
-      assertEquals(missed, Nil)
+      val failed = answers.collect {
+        case (request, response) if response.code.code < 200 || response.code.code >= 300 =>
+          s"$request -> ${response.code.code}: ${response.body}"
+      }
+      assertEquals(failed, Nil)
     }
   }
 
@@ -259,7 +336,9 @@ final class SecretLeakSuite extends CatsEffectSuite {
     server
       .use { service =>
         for {
-          _ <- requests.traverse_((_, method, path, body) => call(service, method, path, body))
+          _ <- requests.traverse_((_, method, path, body, headers) =>
+            call(service, method, path, body, headers)
+          )
           entries <- service.logger.entries
           spans <- service.telemetry.finishedSpans
         } yield {

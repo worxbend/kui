@@ -238,8 +238,19 @@ object AuthConfigSection {
     * [[SecretRef]] this far instead of as a string somebody could log on the way.
     */
   def resolve[F[_]: Sync](draft: Draft, env: Map[String, String]): F[Problems[AuthConfig]] =
+    resolve[F](draft, env, _ => None)
+
+  /** Follows the `env:` and `file:` references the draft carries, attributing any resolution problem to the
+    * layer (`Cli`, `Env`, or `File`) that supplied the reference.
+    */
+  def resolve[F[_]: Sync](
+      draft: Draft,
+      env: Map[String, String],
+      lookup: Lookup
+  ): F[Problems[AuthConfig]] =
     for {
       users <- draft.users.zipWithIndex.traverse { (user, index) =>
+        val key = s"$UsersPrefix.$index.passwordHash"
         SecretRef
           .resolve[F](user.passwordHash, env)
           .map {
@@ -247,13 +258,14 @@ object AuthConfigSection {
               FormUserConfig(user.name, secret, user.groups, user.mustChangePassword).validNel
             case Left(reason) =>
               ConfigProblem(
-                s"$UsersPrefix.$index.passwordHash",
+                key,
                 reason,
-                ConfigSourceName.Default
+                lookup(key).map(_._1).getOrElse(ConfigSourceName.Default)
               ).invalidNel
           }
       }
       oidcConfig <- draft.oidc.traverse { provider =>
+        val key = s"$OidcPrefix.clientSecret"
         SecretRef
           .resolve[F](provider.clientSecret, env)
           .map {
@@ -269,7 +281,11 @@ object AuthConfigSection {
                 label = provider.label
               ).validNel
             case Left(reason) =>
-              ConfigProblem(s"$OidcPrefix.clientSecret", reason, ConfigSourceName.Default).invalidNel
+              ConfigProblem(
+                key,
+                reason,
+                lookup(key).map(_._1).getOrElse(ConfigSourceName.Default)
+              ).invalidNel
           }
       }
     } yield (ConfigReader.all(users), oidcConfig.sequence).mapN((accounts, provider) =>

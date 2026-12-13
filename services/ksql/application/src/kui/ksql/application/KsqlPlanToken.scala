@@ -87,8 +87,8 @@ object KsqlPlanToken {
 
     def mint(cluster: ClusterId, statement: String, expiresAt: Instant): F[String] =
       Sync[F].delay {
-        val payload = render(cluster, statement, expiresAt)
-        s"${encode(payload.getBytes(StandardCharsets.UTF_8))}$Separator${encode(sign(payload))}"
+        val payloadBytes = render(cluster, statement, expiresAt).getBytes(StandardCharsets.UTF_8)
+        s"${encode(payloadBytes)}$Separator${encode(signBytes(payloadBytes))}"
       }
 
     def verify(
@@ -98,15 +98,14 @@ object KsqlPlanToken {
         now: Instant
     ): F[Either[KuiError, Unit]] =
       Sync[F].delay {
-        token.split(Separator) match {
+        token.split(java.util.regex.Pattern.quote(Separator.toString), -1) match {
           case Array(payloadPart, signaturePart) =>
             decode(payloadPart).zip(decode(signaturePart)) match {
               case Some((bytes, mac)) =>
-                val payload = new String(bytes, StandardCharsets.UTF_8)
-
-                // Constant-time, and before any parsing.
-                if !MessageDigest.isEqual(sign(payload), mac) then Left(invalid)
-                else
+                // Constant-time over raw decoded payload bytes, before UTF-8 decoding or any parsing.
+                if !MessageDigest.isEqual(signBytes(bytes), mac) then Left(invalid)
+                else {
+                  val payload = new String(bytes, StandardCharsets.UTF_8)
                   parse(payload) match {
                     case Some((subject, operation, fingerprint, expiresAt))
                         if subject == cluster.value &&
@@ -122,6 +121,7 @@ object KsqlPlanToken {
                       Right(())
                     case _ => Left(invalid)
                   }
+                }
               case None => Left(invalid)
             }
 
@@ -129,10 +129,10 @@ object KsqlPlanToken {
         }
       }
 
-    private def sign(payload: String): Array[Byte] = {
+    private def signBytes(bytes: Array[Byte]): Array[Byte] = {
       val mac = Mac.getInstance(Algorithm)
       mac.init(new SecretKeySpec(key.value, Algorithm))
-      mac.doFinal(payload.getBytes(StandardCharsets.UTF_8))
+      mac.doFinal(bytes)
     }
   }
 

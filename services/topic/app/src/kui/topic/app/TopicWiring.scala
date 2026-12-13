@@ -192,7 +192,7 @@ object TopicWiring {
           .flatTap(_ => logger.info("plan tokens are signed with the configured kui.streaming.cursorKey"))
       case None =>
         Async[F]
-          .delay(Secret(randomKey()))
+          .blocking(Secret(randomKey()))
           .flatTap(_ =>
             logger.info(
               "no kui.streaming.cursorKey is configured; plan tokens are signed with a key generated for " +
@@ -202,10 +202,10 @@ object TopicWiring {
           )
     }
 
-  /** 256 bits from the platform's secure source. */
+  /** 256 bits from the platform's CSPRNG. */
   private def randomKey(): Array[Byte] = {
     val bytes = new Array[Byte](32)
-    SecureRandom.getInstanceStrong.nextBytes(bytes)
+    new SecureRandom().nextBytes(bytes)
     bytes
   }
 

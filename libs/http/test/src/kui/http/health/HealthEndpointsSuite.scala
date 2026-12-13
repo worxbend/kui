@@ -122,12 +122,31 @@ final class HealthEndpointsSuite extends CatsEffectSuite {
     }
   }
 
-  test("a check that raises is reported as failed, not propagated") {
+  test("a check that raises is reported as failed with only its exception class name") {
     val exploding = ReadinessCheck[IO]("angry", IO.raiseError(new RuntimeException("no")))
 
     HealthEndpoints.report[IO](List(exploding)).map { report =>
       assertEquals(report.ready, false)
-      assertEquals(report.checks.map(_.detail), List(Some("no")))
+      assertEquals(report.checks.map(_.detail), List(Some("RuntimeException")))
+    }
+  }
+
+  test("a throwing readiness check never leaks exception message secrets in /health/ready") {
+    val canary = "readiness-secret-canary-98765"
+    val exploding = ReadinessCheck[IO](
+      "store",
+      IO.raiseError(new IllegalStateException(s"postgres://admin:$canary@db.internal:5432/kui"))
+    )
+
+    TestServer.resource(endpointsFor(List(exploding), healthyCapabilities)).use { server =>
+      server.get("/health/ready").map { response =>
+        assertEquals(response.code.code, 503)
+        assert(!response.body.contains(canary), s"canary leaked in /health/ready: ${response.body}")
+        assert(!response.body.contains("db.internal"), s"host leaked in /health/ready: ${response.body}")
+        val report = decode[ReadinessReport](response.body).fold(f => fail(f.toString), identity)
+        assertEquals(report.ready, false)
+        assertEquals(report.checks.map(_.detail), List(Some("IllegalStateException")))
+      }
     }
   }
 

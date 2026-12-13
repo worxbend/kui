@@ -113,7 +113,7 @@ object TopicAdminEndpoints {
       )
       .summary("Create a topic")
       .description(
-        KuiEndpoint.mutationNote(CreateOperation, destructive = false) +
+        KuiEndpoint.writeNote(CreateOperation) +
           "An absent partitions or replicationFactor is passed to the broker as absent, so its own " +
           "num.partitions and default.replication.factor apply. A name the cluster already has is refused " +
           "with KUI-INVALID-STATE and 409, which is a different answer from a malformed request."
@@ -150,7 +150,7 @@ object TopicAdminEndpoints {
       )
       .summary("Set and reset entries of a topic's configuration")
       .description(
-        KuiEndpoint.mutationNote(AlterConfigOperation, destructive = false) +
+        KuiEndpoint.writeNote(AlterConfigOperation) +
           "Incremental: keys named in neither 'set' nor 'remove' are untouched. A key in 'remove' goes back " +
           "to the broker's default for it, which is not the same as setting it to that default's current " +
           "value. The response is the configuration read back afterwards, so a value the broker normalised " +
@@ -187,7 +187,7 @@ object TopicAdminEndpoints {
       )
       .summary("What raising this topic's partition count would do")
       .description(
-        KuiEndpoint.mutationNote(IncreasePartitionsOperation, destructive = false) +
+        KuiEndpoint.planNote(IncreasePartitionsOperation) +
           "Reads the current partition count and answers with the change, the warning that key-to-partition " +
           "routing is about to change for every future record, and a token valid for five minutes. A target " +
           "that is not greater than the current count is refused here rather than by the broker a screen " +
@@ -225,7 +225,7 @@ object TopicAdminEndpoints {
       )
       .summary("Raise a topic's partition count to what a plan token names")
       .description(
-        KuiEndpoint.mutationNote(IncreasePartitionsOperation, destructive = true) +
+        KuiEndpoint.destructiveNote(IncreasePartitionsOperation) +
           "Takes only a plan token. The current count is re-read immediately before the write, so a token " +
           "for twelve partitions cannot be applied to a topic somebody else has already grown to sixteen. " +
           "Kafka has no way to remove a partition afterwards, and key-to-partition routing changes for every " +
@@ -254,7 +254,7 @@ object TopicAdminEndpoints {
       )
       .summary("What deleting this topic would destroy")
       .description(
-        KuiEndpoint.mutationNote(DeleteOperation, destructive = false) +
+        KuiEndpoint.planNote(DeleteOperation) +
           "Answers with the partition count, the record count where every partition could be counted, " +
           "whether this cluster's auto.create.topics.enable will recreate the topic the moment anything " +
           "names it, and a token valid for five minutes. A record count of null means at least one " +
@@ -293,7 +293,7 @@ object TopicAdminEndpoints {
       )
       .summary("Delete a topic")
       .description(
-        KuiEndpoint.mutationNote(DeleteOperation, destructive = true) +
+        KuiEndpoint.destructiveNote(DeleteOperation) +
           "Takes only a plan token. Kafka's deleteTopics is asynchronous: it answers when the controller " +
           "has accepted the deletion, and the topic can still appear in a listing for a moment afterwards, " +
           "so a caller must not read 'still listed' as a failure. A cluster with delete.topic.enable=false " +

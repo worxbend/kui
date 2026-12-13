@@ -116,7 +116,7 @@ object ProfileRoutes {
   /** The registry's snapshots, as the differences between them.
     *
     * The registry publishes whole snapshots; a consumer wants to know what moved. Comparing consecutive
-    * snapshots here rather than in every consumer means the comparison rule — a version that increased, or a
+    * snapshots here rather than in every consumer means the comparison rule — a profile that changed, or a
     * cluster that disappeared — is written once. The first snapshot produces no events: it is the state a
     * consumer already fetched, not a change to it.
     */
@@ -136,7 +136,7 @@ object ProfileRoutes {
     */
   def diff(previous: RegistrySnapshot, current: RegistrySnapshot, at: Instant): List[SseEvent] = {
     val updated = current.profiles.toList.collect {
-      case (id, profile) if !previous.profiles.get(id).exists(_.version == profile.version) =>
+      case (id, profile) if !previous.profiles.get(id).contains(profile) =>
         ClusterChangeDto(id, profile.version.value, ClusterChangeDto.Updated, at)
     }
 

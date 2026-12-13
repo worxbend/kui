@@ -10,15 +10,16 @@ import com.nimbusds.jose.jwk.gen.RSAKeyGenerator
 import com.nimbusds.jose.jwk.{JWKSet, RSAKey}
 import com.nimbusds.jose.{JWSAlgorithm, JWSHeader}
 import com.nimbusds.jwt.{JWTClaimsSet, SignedJWT}
+import sttp.capabilities.StreamMaxLengthExceededException
 import sttp.client4.Backend
 import sttp.client4.impl.cats.implicits.*
-import sttp.client4.testing.{BackendStub, ResponseStub}
+import sttp.client4.testing.{BackendStub, ResponseStub, StubBody}
 import sttp.model.StatusCode
 
 import kui.config.OidcConfig
 import kui.identity.application.PendingLogin
 import kui.kernel.Secret
-import kui.kernel.error.ErrorCode
+import kui.kernel.error.{ErrorCode, InfrastructureError}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -501,6 +502,145 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
       assertEquals(result._7.map(_.name.value), Right("ada@example.com"))
       assertEquals(result._8, 3)
       assertEquals(result._9.left.toOption.map(_.code), Some(ErrorCode.Unauthenticated))
+    }
+  }
+
+  test("all three outbound OIDC requests attach maxResponseBodyLength ceilings") {
+    for {
+      seen <- IO.ref(List.empty[(String, Option[Long])])
+      backend = BackendStub[IO](summon).whenAnyRequest.thenRespondF { request =>
+        val uri = request.uri.toString
+        val body =
+          if uri.contains("openid-configuration") then discovery
+          else if uri.endsWith("/token") then s"""{"access_token":"opaque","id_token":"${idToken()}"}"""
+          else jwks
+        seen
+          .update(_ :+ (uri -> request.options.maxResponseBodyLength))
+          .as(ResponseStub.adjust(body): sttp.client4.Response[StubBody])
+      }
+      relyingParty <- party(backend)
+      outcome <- relyingParty.complete("the-code", pending)
+      recorded <- seen.get
+    } yield {
+      assertEquals(outcome.map(_.name.value), Right("ada@example.com"))
+      assertEquals(
+        recorded.map(_._2),
+        List(
+          Some(OidcRelyingParty.MaxDiscoveryResponseBytes),
+          Some(OidcRelyingParty.MaxTokenResponseBytes),
+          Some(OidcRelyingParty.MaxJwksResponseBytes)
+        )
+      )
+    }
+  }
+
+  test("oversized discovery responses (ASCII and multi-byte UTF-8) are rejected and not cached") {
+    val oversizedAscii = "x" * (OidcRelyingParty.MaxDiscoveryResponseBytes.toInt + 1)
+    // 90,000 3-byte UTF-8 chars = 270,000 bytes > 256 KiB even though String.length < 256 KiB.
+    val oversizedUtf8 = "\u20ac" * 90_000
+
+    for {
+      attempt <- IO.ref(0)
+      backend = BackendStub[IO](summon)
+        .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+        .thenRespondF(
+          attempt.getAndUpdate(_ + 1).map {
+            case 0 => ResponseStub.adjust(oversizedAscii)
+            case 1 => ResponseStub.adjust(oversizedUtf8)
+            case _ => ResponseStub.adjust(discovery)
+          }
+        )
+        .whenRequestMatches(_.uri.toString.endsWith("/token"))
+        .thenRespondAdjust(s"""{"access_token":"opaque","id_token":"${idToken()}"}""")
+        .whenRequestMatches(_.uri.toString.contains("jwks"))
+        .thenRespondAdjust(jwks)
+      relyingParty <- party(backend)
+      first <- relyingParty.start("s1")
+      second <- relyingParty.start("s2")
+      third <- relyingParty.complete("the-code", pending)
+    } yield {
+      List(first, second).foreach {
+        case Left(InfrastructureError.Unreachable(_, message)) =>
+          assert(message.contains("discovery document"), message)
+          assert(message.contains("limit"), message)
+          assert(!message.contains("xxxxx"), message)
+        case other => fail(s"expected size-limit Unreachable failure, got $other")
+      }
+      assertEquals(third.map(_.name.value), Right("ada@example.com"))
+    }
+  }
+
+  test("oversized JWKS and token responses are rejected without leaking bodies") {
+    val oversizedToken = "secret-canary-" + ("x" * OidcRelyingParty.MaxTokenResponseBytes.toInt)
+    val oversizedJwks = "jwks-canary-" + ("x" * OidcRelyingParty.MaxJwksResponseBytes.toInt)
+
+    val badTokenBackend = BackendStub[IO](summon)
+      .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+      .thenRespondAdjust(discovery)
+      .whenRequestMatches(_.uri.toString.endsWith("/token"))
+      .thenRespondAdjust(oversizedToken)
+
+    val badJwksBackend = BackendStub[IO](summon)
+      .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+      .thenRespondAdjust(discovery)
+      .whenRequestMatches(_.uri.toString.endsWith("/token"))
+      .thenRespondAdjust(s"""{"access_token":"opaque","id_token":"${idToken()}"}""")
+      .whenRequestMatches(_.uri.toString.contains("jwks"))
+      .thenRespondAdjust(oversizedJwks)
+
+    for {
+      tokenResult <- party(badTokenBackend).flatMap(_.complete("the-code", pending))
+      jwksResult <- party(badJwksBackend).flatMap(_.complete("the-code", pending))
+    } yield {
+      tokenResult match {
+        case Left(InfrastructureError.Unreachable(_, message)) =>
+          assert(message.contains("token response"), message)
+          assert(message.contains("limit"), message)
+          assert(!message.contains("secret-canary"), message)
+        case other => fail(s"expected oversized token failure, got $other")
+      }
+      jwksResult match {
+        case Left(InfrastructureError.Unreachable(_, message)) =>
+          assert(message.contains("key set"), message)
+          assert(message.contains("limit"), message)
+          assert(!message.contains("jwks-canary"), message)
+        case other => fail(s"expected oversized JWKS failure, got $other")
+      }
+    }
+  }
+
+  test("StreamMaxLengthExceededException maps cleanly to a size-limit failure on all three OIDC calls") {
+    val streamLimitError =
+      new RuntimeException("body too large", new StreamMaxLengthExceededException(1024L))
+
+    val failingDiscovery = BackendStub[IO](summon)
+      .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+      .thenRespondF(_ => IO.raiseError[sttp.client4.Response[StubBody]](streamLimitError))
+
+    val failingToken = BackendStub[IO](summon)
+      .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+      .thenRespondAdjust(discovery)
+      .whenRequestMatches(_.uri.toString.endsWith("/token"))
+      .thenRespondF(_ => IO.raiseError[sttp.client4.Response[StubBody]](streamLimitError))
+
+    val failingJwks = BackendStub[IO](summon)
+      .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+      .thenRespondAdjust(discovery)
+      .whenRequestMatches(_.uri.toString.endsWith("/token"))
+      .thenRespondAdjust(s"""{"access_token":"opaque","id_token":"${idToken()}"}""")
+      .whenRequestMatches(_.uri.toString.contains("jwks"))
+      .thenRespondF(_ => IO.raiseError[sttp.client4.Response[StubBody]](streamLimitError))
+
+    for {
+      discRes <- party(failingDiscovery).flatMap(_.start("s"))
+      tokRes <- party(failingToken).flatMap(_.complete("c", pending))
+      jwksRes <- party(failingJwks).flatMap(_.complete("c", pending))
+    } yield List(discRes -> "discovery document", tokRes -> "token response", jwksRes -> "key set").foreach {
+      case (Left(InfrastructureError.Unreachable(_, message)), label) =>
+        assert(message.contains(label), s"$label: $message")
+        assert(message.contains("limit"), s"$label: $message")
+      case (other, label) =>
+        fail(s"expected size-limit Unreachable failure for $label, got $other")
     }
   }
 }

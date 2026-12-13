@@ -109,7 +109,7 @@ object MessageMutationEndpoints {
       )
       .summary("Publish a record to a topic")
       .description(
-        KuiEndpoint.mutationNote(ProduceOperation, destructive = false) +
+        KuiEndpoint.writeNote(ProduceOperation) +
           "The key and the value are text, turned into bytes by the named serde — the same serde the " +
           "browser would read them back with. An absent value is a tombstone and not an empty one. " +
           "The answer names the partition, offset and timestamp the broker assigned to every record " +
@@ -151,7 +151,7 @@ object MessageMutationEndpoints {
       )
       .summary("Copy a range of records into another topic")
       .description(
-        KuiEndpoint.mutationNote(ResendOperation, destructive = false) +
+        KuiEndpoint.writeNote(ResendOperation) +
           "The records are re-written byte for byte, headers included, and are never deserialized — so a " +
           "topic KUI cannot decode can still be replayed, which is the case a resend is most often needed " +
           "for. It is not atomic: cancelled or failed halfway it leaves what it already wrote, and the " +
@@ -186,7 +186,7 @@ object MessageMutationEndpoints {
       )
       .summary("What emptying this topic would destroy")
       .description(
-        KuiEndpoint.mutationNote(PurgeOperation, destructive = false) +
+        KuiEndpoint.planNote(PurgeOperation) +
           "Reads each partition's current start and end offset and answers with how many records would go, " +
           "a warning per thing worth knowing — that committed consumer offsets are not moved, and that a " +
           "compacted topic will very likely have the purge refused by the broker — and a token valid for " +
@@ -222,7 +222,7 @@ object MessageMutationEndpoints {
       )
       .summary("Delete every record a purge plan named")
       .description(
-        KuiEndpoint.mutationNote(PurgeOperation, destructive = true) +
+        KuiEndpoint.destructiveNote(PurgeOperation) +
           "Takes only a plan token. It deletes up to the offsets the plan resolved and not to the topic's " +
           "end as it stands now, so records produced between the plan and the confirmation survive — they " +
           "are not what the operator agreed to lose. The topic, its configuration and its partition count " +

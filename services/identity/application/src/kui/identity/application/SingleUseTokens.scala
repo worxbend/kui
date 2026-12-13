@@ -4,10 +4,11 @@ import java.security.SecureRandom
 import java.time.Instant
 import java.util.Base64
 
+import scala.annotation.tailrec
+import scala.collection.immutable.TreeMap
 import scala.concurrent.duration.FiniteDuration
 
-import cats.effect.kernel.{Async, Sync}
-import cats.effect.std.AtomicCell
+import cats.effect.kernel.{Async, Ref, Sync}
 import cats.syntax.all.*
 
 import kui.kernel.Secret
@@ -82,14 +83,70 @@ object SingleUseTokens {
     */
   val DefaultCapacity: Int = 10_000
 
-  final private case class Entry[A](payload: A, expiresAt: Instant)
+  private given Ordering[Instant] = (a: Instant, b: Instant) => a.compareTo(b)
+
+  final private case class IndexedEntry[A](payload: A, expiresAt: Instant, seq: Long)
+
+  final private case class State[A](
+      entries: Map[String, IndexedEntry[A]],
+      byExpiry: TreeMap[(Instant, Long), String],
+      nextSeq: Long
+  ) {
+    def remove(token: String): State[A] =
+      entries.get(token).fold(this)(remove(token, _))
+
+    def remove(token: String, entry: IndexedEntry[A]): State[A] =
+      State(entries - token, byExpiry - ((entry.expiresAt, entry.seq)), nextSeq)
+
+    def prune(now: Instant): State[A] = {
+      @tailrec
+      def loop(
+          curEntries: Map[String, IndexedEntry[A]],
+          curExpiry: TreeMap[(Instant, Long), String],
+          changed: Boolean
+      ): State[A] =
+        curExpiry.headOption match {
+          case Some((expiryKey @ (expiresAt, _), token)) if !expiresAt.isAfter(now) =>
+            loop(curEntries - token, curExpiry - expiryKey, changed = true)
+          case _ =>
+            if changed then State(curEntries, curExpiry, nextSeq) else this
+        }
+
+      loop(entries, byExpiry, changed = false)
+    }
+
+    def put(token: String, payload: A, expiry: Instant, now: Instant, capacity: Int): State[A] = {
+      val live = prune(now).remove(token)
+
+      @tailrec
+      def evictToCapacity(cur: State[A]): State[A] =
+        if cur.entries.size < capacity then cur
+        else
+          cur.byExpiry.headOption match {
+            case Some((oldestKey, oldestToken)) =>
+              evictToCapacity(State(cur.entries - oldestToken, cur.byExpiry - oldestKey, cur.nextSeq))
+            case None => cur
+          }
+
+      val bounded = evictToCapacity(live)
+      val seq = bounded.nextSeq
+      State(
+        entries = bounded.entries.updated(token, IndexedEntry(payload, expiry, seq)),
+        byExpiry = bounded.byExpiry.updated((expiry, seq), token),
+        nextSeq = seq + 1L
+      )
+    }
+  }
+
+  private def emptyState[A]: State[A] =
+    State(Map.empty[String, IndexedEntry[A]], TreeMap.empty[(Instant, Long), String], 0L)
 
   def make[F[_]: Async, A](
       ttl: FiniteDuration = DefaultTtl,
       capacity: Int = DefaultCapacity
   ): F[SingleUseTokens[F, A]] =
     for {
-      cell <- AtomicCell[F].of(Map.empty[String, Entry[A]])
+      stateRef <- Ref.of[F, State[A]](emptyState[A])
       random <- Sync[F].delay(new SecureRandom())
     } yield new SingleUseTokens[F, A] {
 
@@ -100,27 +157,21 @@ object SingleUseTokens {
 
       def remember(token: Secret[String], payload: A, now: Instant): F[Unit] = {
         val expiry = now.plusMillis(ttl.toMillis)
-        cell.evalUpdate { state =>
-          // Expired entries go on every write, which is the only operation that can make the store
-          // grow; the bound then drops whatever is closest to expiring.
-          val alive = state.filter((_, entry) => entry.expiresAt.isAfter(now))
-          val bounded =
-            if alive.sizeIs < capacity then alive
-            else alive.toList.sortBy(_._2.expiresAt).drop(1 + alive.size - capacity).toMap
-          Sync[F].pure(bounded + (token.value -> Entry(payload, expiry)))
-        }
+        // Expired entries go on every write, which is the only operation that can make the store
+        // grow; the bound then drops whatever is closest to expiring.
+        stateRef.update(_.put(token.value, payload, expiry, now, capacity))
       }
 
       def redeem(token: Secret[String], now: Instant): F[Option[A]] =
-        cell.evalModify { state =>
-          state.get(token.value) match {
+        stateRef.modify { state =>
+          state.entries.get(token.value) match {
             case Some(entry) if entry.expiresAt.isAfter(now) =>
-              Sync[F].pure((state - token.value, Some(entry.payload)))
-            case Some(_) =>
+              (state.remove(token.value, entry), Some(entry.payload))
+            case Some(entry) =>
               // Expired. Removed, and reported as absent: the caller must not be able to tell an
               // expired token from one that never existed.
-              Sync[F].pure((state - token.value, None))
-            case None => Sync[F].pure((state, None))
+              (state.remove(token.value, entry), None)
+            case None => (state, None)
           }
         }
 

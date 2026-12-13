@@ -98,7 +98,10 @@ object CelEnvironment {
   private val options: dev.cel.common.CelOptions =
     dev.cel.common.CelOptions.current().enableHeterogeneousNumericComparisons(true).build()
 
-  def compiler: CelCompiler =
+  /** Lazily initialized stateless flyweights shared across all clusters in the JVM. Both `CelCompiler` and
+    * `CelRuntime` are immutable and thread-safe once built.
+    */
+  private lazy val sharedCompiler: CelCompiler =
     CelCompilerFactory
       .standardCelCompilerBuilder()
       .setOptions(options)
@@ -106,7 +109,12 @@ object CelEnvironment {
       .addVar(RecordVariable, RecordType)
       .build()
 
-  def runtime: CelRuntime = CelRuntimeFactory.standardCelRuntimeBuilder().setOptions(options).build()
+  private lazy val sharedRuntime: CelRuntime =
+    CelRuntimeFactory.standardCelRuntimeBuilder().setOptions(options).build()
+
+  def compiler: CelCompiler = sharedCompiler
+
+  def runtime: CelRuntime = sharedRuntime
 
   /** The activation a program is evaluated against: one entry, `record`, holding [[recordFields]].
     *

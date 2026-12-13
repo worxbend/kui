@@ -2,7 +2,7 @@ package kui.message.infrastructure
 
 import scala.jdk.CollectionConverters.*
 
-import cats.effect.kernel.Async
+import cats.effect.kernel.{Async, Outcome}
 import cats.syntax.all.*
 import org.apache.kafka.clients.admin.{DescribeConfigsOptions, OffsetSpec, RecordsToDelete}
 import org.apache.kafka.common.config.ConfigResource
@@ -175,22 +175,48 @@ final class KafkaRecordDeleter[F[_]: Async](
 
             // `lowWatermarks` and not `all`: `all` is one future that fails if any partition fails,
             // which would turn "seven of eight were emptied" into an error naming none of them.
-            val result = admin.deleteRecords(requested.asJava)
+            Async[F].bracketCase(Async[F].delay(admin.deleteRecords(requested.asJava))) { result =>
+              val lowWatermarks = Option(result.lowWatermarks)
 
-            result.lowWatermarks.asScala.toList
-              .traverse { case (partition, future) =>
-                KafkaFutures
-                  .fromFuture(Async[F].delay(future))
-                  .map(deleted =>
-                    PartitionId
-                      .from(partition.partition)
-                      .toOption
-                      .flatMap(id => Offset.from(deleted.lowWatermark).toOption.map(id -> _))
-                      .toLeft(partition.partition -> "the broker reported an impossible low watermark")
-                  )
-                  .handleError(failure => Right(partition.partition -> describe(failure)))
-              }
-              .map(collect)
+              offsets.toList
+                .traverse { case (partition, _) =>
+                  val topicPartition = new TopicPartition(topic.value, partition.value)
+                  lowWatermarks.flatMap(map => Option(map.get(topicPartition))) match {
+                    case None =>
+                      (PartitionDeleteOutcome.Skipped(
+                        partition,
+                        "the broker did not report a result for this partition"
+                      ): PartitionDeleteOutcome).pure[F]
+                    case Some(future) =>
+                      KafkaFutures
+                        .fromFuture(Async[F].delay(future))
+                        .map(deleted =>
+                          Option(deleted)
+                            .flatMap(value => Offset.from(value.lowWatermark).toOption)
+                            .fold[PartitionDeleteOutcome](
+                              PartitionDeleteOutcome.Skipped(
+                                partition,
+                                "the broker reported an impossible low watermark"
+                              )
+                            )(PartitionDeleteOutcome.Purged(partition, _))
+                        )
+                        .handleError(failure => PartitionDeleteOutcome.Skipped(partition, describe(failure)))
+                  }
+                }
+                .map(collect)
+            } {
+              case (_, Outcome.Succeeded(_)) => Async[F].unit
+              case (result, _) =>
+                Async[F].delay {
+                  Option(result.lowWatermarks).foreach { map =>
+                    map.values.asScala.foreach { future =>
+                      if !future.isDone then {
+                        val _ = future.cancel(true)
+                      }
+                    }
+                  }
+                }
+            }
           }
           .attempt
           .map(_.leftMap(failure => KafkaErrorMapper.map("deleteRecords", failure, ApiTimeoutMs)))
@@ -221,18 +247,23 @@ object KafkaRecordDeleter {
     */
   private val ApiTimeoutMs: Long = 30_000L
 
+  private[infrastructure] enum PartitionDeleteOutcome {
+    case Purged(partition: PartitionId, lowWatermark: Offset)
+    case Skipped(partition: PartitionId, reason: String)
+  }
+
   /** Splits the per-partition answers into the two halves `PurgeResult` promises: purged with its new low
     * watermark, or skipped with the broker's reason.
     */
-  private[infrastructure] def collect(
-      answers: List[Either[(PartitionId, Offset), (Int, String)]]
-  ): PurgeResult = {
-    val purged = answers.collect { case Left(entry) => entry }.toMap
-    val skipped = answers.collect { case Right((partition, reason)) =>
-      PartitionId.from(partition).toOption.map(_ -> reason)
-    }.flatten
+  private[infrastructure] def collect(answers: List[PartitionDeleteOutcome]): PurgeResult = {
+    val purged = answers.collect { case PartitionDeleteOutcome.Purged(partition, offset) =>
+      partition -> offset
+    }.toMap
+    val skipped = answers.collect { case PartitionDeleteOutcome.Skipped(partition, reason) =>
+      partition -> reason
+    }.toMap
 
-    PurgeResult(purged, skipped.toMap)
+    PurgeResult(purged, skipped)
   }
 
   /** KUI's words for a failure, from the exception's class and never its message: a Kafka exception's message

@@ -38,9 +38,9 @@ object StoreBootstrap {
   private val VisibilityDelay = 250.millis
 
   /** What `describeTopics` says about a topic that exists. */
-  final private case class TopicShape(partitions: Int, replicationFactor: Int)
+  final private[store] case class TopicShape(partitions: Int, replicationFactor: Int)
 
-  private object TopicShape {
+  private[store] object TopicShape {
 
     /** The replication factor is the replica count of the first partition. Kafka has no topic-level
       * replication factor after creation — it is a property of each partition's assignment — and the store's
@@ -53,8 +53,57 @@ object StoreBootstrap {
       )
   }
 
+  /** The subset of Kafka admin operations topic bootstrap uses.
+    *
+    * Mirrors `KafkaConfigStore.StoreLog[F]` so visibility retries, topic creation races, missing required
+    * settings, and error classification can be tested deterministically with `TestControl` without Docker.
+    */
+  private[store] trait BootstrapAdmin[F[_]] {
+    def describeTopic(name: String): F[Option[TopicShape]]
+    def createTopic(topic: StoreTopic, replicationFactor: Short): F[Unit]
+    def describeConfigs(names: List[String]): F[Map[String, Map[String, String]]]
+  }
+
+  private def kafkaAdmin[F[_]: Async](admin: KafkaAdminClient[F]): BootstrapAdmin[F] =
+    new BootstrapAdmin[F] {
+
+      def describeTopic(name: String): F[Option[TopicShape]] =
+        admin
+          .describeTopics(List(name))
+          .map(_.get(name).map(TopicShape.of))
+          .recover {
+            // A topic that is not there is the normal first-start case, not a failure.
+            case _: UnknownTopicOrPartitionException => None
+          }
+
+      def createTopic(topic: StoreTopic, replicationFactor: Short): F[Unit] =
+        admin.createTopic(
+          new NewTopic(topic.name, topic.partitions, replicationFactor)
+            .configs(topic.creationConfig.asJava)
+        )
+
+      def describeConfigs(names: List[String]): F[Map[String, Map[String, String]]] = {
+        val resources = names.map(name => new ConfigResource(ConfigResource.Type.TOPIC, name))
+        admin
+          .describeConfigs(resources)
+          .map(
+            _.map((resource, entries) =>
+              resource.name -> entries.flatMap(entry => Option(entry.value).map(entry.name -> _)).toMap
+            )
+          )
+      }
+    }
+
   def ensureTopics[F[_]: {Async, LoggerFactory}](
       admin: KafkaAdminClient[F],
+      topics: StoreTopics,
+      replicationFactor: Short,
+      bootstrapServers: String
+  ): F[Either[StoreError, Unit]] =
+    ensureTopicsWith(kafkaAdmin(admin), topics, replicationFactor, bootstrapServers)
+
+  private[store] def ensureTopicsWith[F[_]: {Async, LoggerFactory}](
+      admin: BootstrapAdmin[F],
       topics: StoreTopics,
       replicationFactor: Short,
       bootstrapServers: String
@@ -66,15 +115,14 @@ object StoreBootstrap {
       names
         .traverse(name =>
           admin
-            .describeTopics(List(name))
-            .map(_.get(name).map(description => Option(name -> TopicShape.of(description))))
+            .describeTopic(name)
             .recover {
               // A topic that is not there is the normal first-start case, not a failure.
-              case _: UnknownTopicOrPartitionException => Some(None)
+              case _: UnknownTopicOrPartitionException => None
             }
             .attempt
             .map {
-              case Right(Some(found)) => Right(found.toList)
+              case Right(Some(shape)) => Right(List(name -> shape))
               case Right(None) => Right(Nil)
               case Left(error) => Left(classify(error, bootstrapServers))
             }
@@ -94,8 +142,9 @@ object StoreBootstrap {
      */
     def awaitVisible(remaining: Int): F[Either[StoreError, Map[String, TopicShape]]] =
       describe(wanted.map(_.name)).flatMap {
-        case Right(shapes) if remaining > 0 && wanted.exists(topic => !shapes.contains(topic.name)) =>
-          Async[F].sleep(VisibilityDelay) *> awaitVisible(remaining - 1)
+        case Right(shapes) if wanted.exists(topic => !shapes.contains(topic.name)) =>
+          if remaining > 0 then Async[F].sleep(VisibilityDelay) *> awaitVisible(remaining - 1)
+          else Async[F].pure(Left(topicsNotSettled(bootstrapServers)))
         case settled => Async[F].pure(settled)
       }
 
@@ -106,11 +155,14 @@ object StoreBootstrap {
         case Right(found) =>
           for {
             created <- wanted.filterNot(topic => found.contains(topic.name)).traverse { topic =>
-              create(admin, topic, replicationFactor, bootstrapServers) <*
-                logger.info(
-                  s"store topic created: topic=${topic.name} partitions=${topic.partitions} " +
-                    s"replicationFactor=$replicationFactor"
-                )
+              create(admin, topic, replicationFactor, bootstrapServers).flatTap {
+                case Right(()) =>
+                  logger.info(
+                    s"store topic created: topic=${topic.name} partitions=${topic.partitions} " +
+                      s"replicationFactor=$replicationFactor"
+                  )
+                case Left(_) => Async[F].unit
+              }
             }
             // Re-describe after creating. A concurrent replica may have won the race, and the topic that
             // now exists is not necessarily the one this replica asked for. `awaitVisible` rather than a
@@ -124,7 +176,7 @@ object StoreBootstrap {
                     }
                     .getOrElse(Right(Map.empty[String, TopicShape]))
                 )
-              else if created.isEmpty then describe(wanted.map(_.name))
+              else if created.isEmpty then Async[F].pure(Right(found))
               else awaitVisible(VisibilityAttempts)
             validated <- afterCreate match {
               case Left(error) => Async[F].pure(Left(error))
@@ -143,16 +195,13 @@ object StoreBootstrap {
     * is the normal case, not a race anybody has to lose.
     */
   private def create[F[_]: Async](
-      admin: KafkaAdminClient[F],
+      admin: BootstrapAdmin[F],
       topic: StoreTopic,
       replicationFactor: Short,
       bootstrapServers: String
   ): F[Either[StoreError, Unit]] =
     admin
-      .createTopic(
-        new NewTopic(topic.name, topic.partitions, replicationFactor)
-          .configs(topic.creationConfig.asJava)
-      )
+      .createTopic(topic, replicationFactor)
       .attempt
       .map {
         case Right(_) => Right(())
@@ -169,23 +218,19 @@ object StoreBootstrap {
     * at most a handful of entries.
     */
   private def validate[F[_]: {Async, LoggerFactory}](
-      admin: KafkaAdminClient[F],
+      admin: BootstrapAdmin[F],
       wanted: List[StoreTopic],
       shapes: Map[String, TopicShape],
       replicationFactor: Short,
       bootstrapServers: String
   ): F[Either[StoreError, Unit]] = {
     val logger = LoggerFactory[F].getLogger
-    val resources = wanted.map(topic => new ConfigResource(ConfigResource.Type.TOPIC, topic.name))
     admin
-      .describeConfigs(resources)
+      .describeConfigs(wanted.map(_.name))
       .attempt
       .flatMap {
         case Left(error) => Async[F].pure(Left(classify(error, bootstrapServers)))
-        case Right(described) =>
-          val byTopic = described.map((resource, entries) =>
-            resource.name -> entries.map(entry => entry.name -> entry.value).toMap
-          )
+        case Right(byTopic) =>
           wanted
             .traverse(topic =>
               checkOne(topic, shapes, byTopic.getOrElse(topic.name, Map.empty), replicationFactor, logger)
@@ -203,15 +248,25 @@ object StoreBootstrap {
   ): F[Either[StoreError, Unit]] = {
     val shape = shapes.get(topic.name)
 
-    val partitionProblem = shape.flatMap { found =>
-      Option.when(found.partitions != topic.partitions)(
-        StoreError.TopicIncompatible(
-          topic.name,
-          StoreTopics.PartitionsSetting,
-          topic.partitions.toString,
-          found.partitions.toString
+    val partitionProblem = shape match {
+      case None =>
+        Some(
+          StoreError.TopicIncompatible(
+            topic.name,
+            StoreTopics.PartitionsSetting,
+            topic.partitions.toString,
+            "<unset>"
+          )
         )
-      )
+      case Some(found) =>
+        Option.when(found.partitions != topic.partitions)(
+          StoreError.TopicIncompatible(
+            topic.name,
+            StoreTopics.PartitionsSetting,
+            topic.partitions.toString,
+            found.partitions.toString
+          )
+        )
     }
 
     // The replication factor of an *existing* topic is not validated, only reported. An operator who ran
@@ -226,7 +281,7 @@ object StoreBootstrap {
     // iteration order — an operator comparing two start-up logs should see the same line.
     val settingProblem = topic.required.toList.sortBy(_._1).collectFirst {
       case (setting, expected)
-          if !settings.get(setting).forall(StoreTopics.satisfies(setting, expected, _)) =>
+          if !settings.get(setting).exists(StoreTopics.satisfies(setting, expected, _)) =>
         StoreError.TopicIncompatible(topic.name, setting, expected, settings.getOrElse(setting, "<unset>"))
     }
 
@@ -239,6 +294,13 @@ object StoreBootstrap {
       advisoryDifferences.traverse_(logger.info(_)) *>
       Async[F].pure(partitionProblem.orElse(settingProblem).toLeft(()))
   }
+
+  private def topicsNotSettled(bootstrapServers: String): StoreError =
+    StoreError.Unreachable(
+      bootstrapServers,
+      "the store's topics were accepted by the controller but the brokers are still not serving " +
+        "metadata for them; the cluster is reachable but has not settled"
+    )
 
   /** Turns an admin-client failure into a store error that says which layer to look at.
     *
@@ -254,11 +316,7 @@ object StoreBootstrap {
         // just-created race. Naming it is the point: the catch-all below would render it as a connection
         // failure, and an operator sent to check the network over a metadata-propagation problem is an
         // operator who stops believing the diagnosis.
-        StoreError.Unreachable(
-          bootstrapServers,
-          "the store's topics were accepted by the controller but the brokers are still not serving " +
-            "metadata for them; the cluster is reachable but has not settled"
-        )
+        topicsNotSettled(bootstrapServers)
       case _: TopicAuthorizationException =>
         StoreError.Unreachable(
           bootstrapServers,

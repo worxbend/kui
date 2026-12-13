@@ -86,4 +86,55 @@ final class SecretRefSuite extends KuiSuite {
       assert(rendered.contains(Secret.Redacted), s"expected redacted marker in: $rendered")
     }
   }
+
+  test("clusterSecurityAndAuthResolvePreserveLookupSourceAndRetainTwoArgCompatibility") {
+    val lookup: ConfigReader.Lookup =
+      key => Some(ConfigSourceName.File("/etc/kui.yaml") -> s"env:MISSING_$key")
+    val securityDraft = ClusterSecurityConfig.ClusterSecurityDraft(
+      secretRefs = Map("kui.clusters.0.security.password" -> SecretRef.FromEnv("MISSING_CLUSTER_PW")),
+      assemble = _ => ClusterSecurity.Plaintext
+    )
+    val authDraft = AuthConfigSection.Draft(
+      authType = AuthType.Oidc,
+      users = List(AuthConfigSection.UserDraft("ada", SecretRef.FromEnv("MISSING_HASH"), Set.empty, false)),
+      oidc = Some(
+        AuthConfigSection.OidcDraft(
+          issuer = "https://idp.example.com",
+          clientId = "kui",
+          clientSecret = SecretRef.FromEnv("MISSING_OIDC"),
+          redirectUri = "https://kui.example.com/callback",
+          scopes = List("openid"),
+          usernameClaim = "sub",
+          groupsClaim = None,
+          label = "Example"
+        )
+      )
+    )
+
+    val secDefault = ClusterSecurityConfig.resolve[IO](securityDraft, Map.empty).unsafeRunSync()
+    assertEquals(secDefault.swap.toOption.map(_.head.source), Some(ConfigSourceName.Default))
+
+    val secAttributed = ClusterSecurityConfig.resolve[IO](securityDraft, Map.empty, lookup).unsafeRunSync()
+    assertEquals(
+      secAttributed.swap.toOption.map(_.head.source),
+      Some(ConfigSourceName.File("/etc/kui.yaml"))
+    )
+
+    val authDefault = AuthConfigSection.resolve[IO](authDraft, Map.empty).unsafeRunSync()
+    assertEquals(
+      authDefault.swap.toOption.map(_.toList.map(_.source)),
+      Some(List(ConfigSourceName.Default, ConfigSourceName.Default))
+    )
+
+    val authAttributed = AuthConfigSection.resolve[IO](authDraft, Map.empty, lookup).unsafeRunSync()
+    assertEquals(
+      authAttributed.swap.toOption.map(_.toList.map(p => (p.key, p.source))),
+      Some(
+        List(
+          ("kui.auth.users.0.passwordHash", ConfigSourceName.File("/etc/kui.yaml")),
+          ("kui.auth.oidc.clientSecret", ConfigSourceName.File("/etc/kui.yaml"))
+        )
+      )
+    )
+  }
 }

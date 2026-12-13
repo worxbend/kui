@@ -1,7 +1,9 @@
 package kui.topic.infrastructure
 
-import cats.effect.kernel.Async
+import cats.effect.kernel.{Async, Outcome}
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
+import org.apache.kafka.common.KafkaFuture
 import org.typelevel.log4cats.StructuredLogger
 
 import kui.kafka.{AdminInvalidation, KafkaFutures}
@@ -70,6 +72,35 @@ private[infrastructure] object KafkaAdminSupport {
   def isReconnectOrTimeout(failure: Throwable): Boolean =
     AdminInvalidation.isReconnectClass(failure) ||
       KafkaFutures.unwrap(failure).isInstanceOf[java.util.concurrent.TimeoutException]
+
+  /** Acquires a batch of per-key Kafka futures and awaits them with `awaitEntry`, cancelling every remaining
+    * pending future in the batch if traversal fails or is cancelled.
+    *
+    * `KafkaFutures.fromFuture` cancels only the single future currently awaited. Wrapping acquisition and
+    * traversal in `uncancelable` with a batch-wide `guaranteeCase` ensures that cancellation between
+    * acquisition and traversal, cancellation mid-batch, or an early non-suppressible failure cancels every
+    * other pending `KafkaFuture` from the same admin RPC.
+    */
+  def traverseFutures[F[_]: Async, K, V, A](
+      acquire: => List[(K, KafkaFuture[V])]
+  )(
+      awaitEntry: (K, KafkaFuture[V]) => F[A]
+  ): F[List[A]] =
+    Async[F].uncancelable { poll =>
+      Async[F].delay(acquire).flatMap { entries =>
+        poll(entries.traverse { case (key, future) => awaitEntry(key, future) }).guaranteeCase {
+          case Outcome.Succeeded(_) => Async[F].unit
+          case Outcome.Errored(_) | Outcome.Canceled() =>
+            Async[F].delay {
+              entries.foreach { case (_, future) =>
+                if !future.isDone then {
+                  val _ = future.cancel(true)
+                }
+              }
+            }
+        }
+      }
+    }
 
   /** Runs `runBatch` over `items` chunked by `batchSize`, accumulating key-value results.
     *

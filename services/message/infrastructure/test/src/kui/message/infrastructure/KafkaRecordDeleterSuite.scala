@@ -1,5 +1,6 @@
 package kui.message.infrastructure
 
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicReference
 
 import scala.jdk.CollectionConverters.*
@@ -18,6 +19,7 @@ import org.apache.kafka.clients.admin.{
 }
 import org.apache.kafka.common.config.ConfigResource
 import org.apache.kafka.common.errors.PolicyViolationException
+import org.apache.kafka.common.internals.KafkaFutureImpl
 import org.apache.kafka.common.{KafkaFuture, Node, TopicCollection, TopicPartition, TopicPartitionInfo, Uuid}
 
 import kui.kernel.cluster.{
@@ -288,6 +290,102 @@ final class KafkaRecordDeleterSuite extends KuiIOSuite {
         val reason = purged.skipped.getOrElse(PartitionId.unsafe(1), fail("no reason"))
         assertEquals(reason, "PolicyViolation")
         assert(!reason.contains("kafka-1.internal"), s"the bootstrap address reached the receipt: $reason")
+    }
+  }
+
+  test("a requested partition omitted from DeleteRecordsResult is recorded in skipped rather than dropped") {
+    val admin = StubAdmin { case ("deleteRecords", (request: java.util.Map[?, ?]) :: _) =>
+      new DeleteRecordsResult(
+        request.keySet.asScala.toList
+          .collect { case p: TopicPartition if p.partition == 0 => p }
+          .map(p => p -> KafkaFuture.completedFuture(new DeletedRecords(100L)))
+          .toMap
+          .asJava
+      )
+    }
+
+    for {
+      deleter <- deleterOver(admin)
+      result <- deleter.deleteBefore(
+        cluster,
+        orders,
+        Map(
+          PartitionId.unsafe(0) -> Offset.unsafe(100L),
+          PartitionId.unsafe(1) -> Offset.unsafe(50L)
+        )
+      )
+    } yield result match {
+      case Left(error) => fail(s"omitted partition should be skipped, not fail the call: $error")
+      case Right(purged) =>
+        assertEquals(purged.newLowWatermarks, Map(PartitionId.unsafe(0) -> Offset.unsafe(100L)))
+        assertEquals(
+          purged.skipped,
+          Map(PartitionId.unsafe(1) -> "the broker did not report a result for this partition")
+        )
+    }
+  }
+
+  test("an impossible negative low watermark from the broker is recorded in skipped") {
+    val admin = StubAdmin { case ("deleteRecords", (request: java.util.Map[?, ?]) :: _) =>
+      new DeleteRecordsResult(
+        request.keySet.asScala.toList
+          .collect { case p: TopicPartition => p }
+          .map(p => p -> KafkaFuture.completedFuture(new DeletedRecords(-1L)))
+          .toMap
+          .asJava
+      )
+    }
+
+    for {
+      deleter <- deleterOver(admin)
+      result <- deleter.deleteBefore(
+        cluster,
+        orders,
+        Map(PartitionId.unsafe(0) -> Offset.unsafe(100L))
+      )
+    } yield result match {
+      case Left(error) => fail(s"impossible watermark should be skipped, not fail the call: $error")
+      case Right(purged) =>
+        assertEquals(purged.newLowWatermarks, Map.empty[PartitionId, Offset])
+        assertEquals(
+          purged.skipped,
+          Map(PartitionId.unsafe(0) -> "the broker reported an impossible low watermark")
+        )
+    }
+  }
+
+  test("cancelling deleteBefore cancels remaining pending partition futures") {
+    val pending0 = new KafkaFutureImpl[DeletedRecords]()
+    val pending1 = new KafkaFutureImpl[DeletedRecords]()
+    val entered = new CompletableFuture[Unit]()
+
+    val admin = StubAdmin { case ("deleteRecords", _) =>
+      val _ = entered.complete(())
+      new DeleteRecordsResult(
+        Map[TopicPartition, KafkaFuture[DeletedRecords]](
+          new TopicPartition(orders.value, 0) -> pending0,
+          new TopicPartition(orders.value, 1) -> pending1
+        ).asJava
+      )
+    }
+
+    for {
+      deleter <- deleterOver(admin)
+      fiber <- deleter
+        .deleteBefore(
+          cluster,
+          orders,
+          Map(
+            PartitionId.unsafe(0) -> Offset.unsafe(100L),
+            PartitionId.unsafe(1) -> Offset.unsafe(50L)
+          )
+        )
+        .start
+      _ <- IO.fromCompletableFuture(IO.pure(entered))
+      _ <- fiber.cancel
+    } yield {
+      assert(pending0.isCancelled, "expected partition 0 future to be cancelled")
+      assert(pending1.isCancelled, "expected partition 1 future to be cancelled")
     }
   }
 }

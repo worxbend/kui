@@ -21,7 +21,6 @@ import kui.kernel.search.SearchMode
 import kui.kernel.serde.SerdeName
 import kui.kernel.{ClusterId, ConnectName, Host, PageSize, Port, PositiveInt, Secret, ServiceId}
 import kui.security.masking.MaskingRule
-import kui.security.rbac.RbacPolicy
 
 /** Loads [[KuiConfig]] from the command line, the environment and YAML files.
   *
@@ -92,7 +91,7 @@ object KuiConfigSource {
         case Left(problems) => Async[F].pure(problems.invalid[KuiConfig])
         case Right(loaded) =>
           val layers = Layers(arguments.flags, env, loaded)
-          decode(layers, policy).flatMap(resolveSecrets(_, env))
+          decode(layers, policy)
       }
     } yield result.toEither.leftMap(ConfigErrors.apply)
   }
@@ -502,7 +501,7 @@ object KuiConfigSource {
     if layers.first(field.key).isEmpty then Async[F].pure(none[A].validNel)
     else read[F, A](field, layers).map(_.map(_.some))
 
-  private def decode[F[_]: Async](layers: Layers, policy: UrlPolicy): F[Problems[Draft]] =
+  private def decode[F[_]: Async](layers: Layers, policy: UrlPolicy): F[Problems[KuiConfig]] =
     for {
       unknown <- Async[F].pure(UnknownKeys.check(layers.documents))
       server <- decodeServer[F](layers)
@@ -520,7 +519,10 @@ object KuiConfigSource {
       // not known until the file has been read, and a `Field` names one key. They ask the layers the
       // two questions `ConfigReader` declares — what is at this key, and which indices exist under this
       // prefix — and see nothing else of the precedence chain.
-      auth <- Async[F].pure(AuthConfigSection.decode(layers.first, layers.indicesOf))
+      auth <- AuthConfigSection
+        .decode(layers.first, layers.indicesOf)
+        .traverse(draft => AuthConfigSection.resolve[F](draft, layers.env, layers.first))
+        .map(_.andThen(identity))
       rbac <- Async[F].pure(RbacConfigSection.decode(layers.first, layers.indicesOf))
     } yield (
       unknown,
@@ -536,12 +538,14 @@ object KuiConfigSource {
       rbac,
       metrics,
       alerts
-    ).mapN((_, s, g, t, st, tp, cn, sr, cs, a, r, m, al) => Draft(s, g, t, st, tp, cn, sr, cs, a, r, m, al))
+    ).mapN((_, s, g, t, st, tp, cn, sr, cs, a, r, m, al) =>
+      KuiConfig(s, g, t, st, tp, cn, sr, cs, a, r, m, al)
+    )
       // The one rule that needs two decoded sections at once, so it cannot live in either of them.
       // `.andThen` and not a fourteenth `mapN` argument: if any section above is invalid this stays quiet,
       // which is `checkStoreRules`' discipline applied one level up -- a role naming an unknown cluster is
       // not worth reporting when the cluster list itself did not decode.
-      .andThen(draft => rolesNameConfiguredClusters(draft).map(_ => draft))
+      .andThen(config => rolesNameConfiguredClusters(config).map(_ => config))
 
   /** A role may only name a cluster this deployment has, when this file is the whole list of them.
     *
@@ -566,13 +570,13 @@ object KuiConfigSource {
     * Both exemptions are stated rather than derived, because each is a hole somebody will otherwise find and
     * report as a bug in this rule.
     */
-  private def rolesNameConfiguredClusters(draft: Draft): Problems[Unit] = {
-    val configured = draft.clusters.map(_.id).toSet
-    val storeMayAddMore = draft.store.kafka.isDefined || draft.store.dir.isDefined
+  private def rolesNameConfiguredClusters(config: KuiConfig): Problems[Unit] = {
+    val configured = config.clusters.map(_.id).toSet
+    val storeMayAddMore = config.store.kafka.isDefined || config.store.dir.isDefined
 
     if configured.isEmpty || storeMayAddMore then ().validNel
     else
-      draft.rbac.roles.zipWithIndex.flatMap { (role, index) =>
+      config.rbac.roles.zipWithIndex.flatMap { (role, index) =>
         role.clusters.toList
           .filterNot(configured.contains)
           .sortBy(_.value)
@@ -613,7 +617,7 @@ object KuiConfigSource {
   private def decodeGateway[F[_]: Async](
       layers: Layers,
       policy: UrlPolicy
-  ): F[Problems[GatewayDraft]] =
+  ): F[Problems[GatewayConfig]] =
     for {
       services <- decodeServices[F](layers, policy)
       readiness <- read[F, FiniteDuration](
@@ -636,7 +640,7 @@ object KuiConfigSource {
         ),
         layers
       )
-    } yield (services, readiness, keys, cors, devInsecureCookies).mapN(GatewayDraft.apply)
+    } yield (services, readiness, keys, cors, devInsecureCookies).mapN(GatewayConfig.apply)
 
   private def decodeServices[F[_]: Async](
       layers: Layers,
@@ -704,7 +708,7 @@ object KuiConfigSource {
     * looking straight at one, and the gateway started from the same file and signed nothing. Naming the
     * offending child is the whole difference between a five-minute fix and an evening.
     */
-  private def decodePrincipalKeys[F[_]: Async](layers: Layers): F[Problems[List[KeyDraft]]] = {
+  private def decodePrincipalKeys[F[_]: Async](layers: Layers): F[Problems[List[PrincipalKeyConfig]]] = {
     val prefix = "kui.gateway.principalKeys"
     val (notIndices, indices) =
       layers.childrenOf(prefix).toList.partitionMap(name => name.toIntOption.toRight(name))
@@ -736,25 +740,29 @@ object KuiConfigSource {
       .getOrElse(ConfigSourceName.Default)
   }
 
-  private def decodePrincipalKey[F[_]: Async](layers: Layers, index: Int): F[Problems[KeyDraft]] = {
+  private def decodePrincipalKey[F[_]: Async](
+      layers: Layers,
+      index: Int
+  ): F[Problems[PrincipalKeyConfig]] = {
     val prefix = s"kui.gateway.principalKeys.$index"
+    val keyPath = s"$prefix.key"
     for {
       kid <- read[F, String](field(s"$prefix.kid", "a non-empty key id", readNonEmpty), layers)
       key <- read[F, SecretRef](
         Field(
-          s"$prefix.key",
+          keyPath,
           "a literal secret, env:NAME or file:/path",
           raw => readNonEmpty(raw).map(SecretRef.parse),
           None,
           secret = true
         ),
         layers
-      )
+      ).flatMap(resolveSecretRef[F](layers, keyPath, _))
       notBefore <- read[F, Instant](
         field(s"$prefix.notBefore", "an RFC 3339 instant", readInstant, Instant.EPOCH),
         layers
       )
-    } yield (kid, key, notBefore).mapN(KeyDraft.apply)
+    } yield (kid, key, notBefore).mapN(PrincipalKeyConfig.apply)
   }
 
   private def decodeCors[F[_]: Async](layers: Layers): F[Problems[CorsConfig]] =
@@ -813,7 +821,7 @@ object KuiConfigSource {
     * cross-field rules that no single field can check on its own and which are therefore checked here, each
     * producing its own problem so that an operator sees all of them at once.
     */
-  private def decodeStore[F[_]: Async](layers: Layers): F[Problems[StoreDraft]] =
+  private def decodeStore[F[_]: Async](layers: Layers): F[Problems[StoreConfig]] =
     for {
       prefix <- read[F, String](
         field(
@@ -874,10 +882,10 @@ object KuiConfigSource {
         layers
       )
       kafka <- decodeStoreKafka[F](layers)
-      encryption = decodeStoreEncryption(layers)
+      encryption <- decodeStoreEncryption[F](layers)
       fields = (prefix, replication, minIsr, maxFile, replay, write, dir, kafka, encryption)
-        .mapN(StoreDraft.apply)
-    } yield (fields, checkStoreRules(layers)).mapN((draft, _) => draft)
+        .mapN(StoreConfig.apply)
+    } yield (fields, checkStoreRules(layers)).mapN((store, _) => store)
 
   private def readTopicPrefix(raw: String): Either[String, String] =
     if raw.matches(StoreConfig.TopicPrefixPattern) then Right(raw)
@@ -905,18 +913,21 @@ object KuiConfigSource {
       }
 
   /** The store cluster's connection, or `None` when no bootstrap servers are configured. */
-  private def decodeStoreKafka[F[_]: Async](layers: Layers): F[Problems[Option[StoreKafkaDraft]]] = {
+  private def decodeStoreKafka[F[_]: Async](layers: Layers): F[Problems[Option[StoreKafkaConfig]]] = {
     val key = "kui.store.kafka.bootstrapServers"
-    if layers.first(key).isEmpty then Async[F].pure(none[StoreKafkaDraft].validNel)
+    if layers.first(key).isEmpty then Async[F].pure(none[StoreKafkaConfig].validNel)
     else
-      read[F, BootstrapServers](
-        field(key, "a comma-separated list of host:port entries", readBootstrapServers),
-        layers
-      ).map { servers =>
-        val security = ClusterSecurityConfig.decode("kui.store.kafka.security", layers.first)
-        val properties = propertiesUnder(layers, "kui.store.kafka.properties")
-        (servers, security).mapN((s, sec) => Some(StoreKafkaDraft(s, sec, properties)))
-      }
+      for {
+        servers <- read[F, BootstrapServers](
+          field(key, "a comma-separated list of host:port entries", readBootstrapServers),
+          layers
+        )
+        security <- ClusterSecurityConfig
+          .decode("kui.store.kafka.security", layers.first)
+          .traverse(draft => ClusterSecurityConfig.resolve[F](draft, layers.env, layers.first))
+          .map(_.andThen(identity))
+        properties = propertiesUnder(layers, "kui.store.kafka.properties")
+      } yield (servers, security).mapN((s, sec) => Some(StoreKafkaConfig(s, sec, properties)))
   }
 
   private def readBootstrapServers(raw: String): Either[String, BootstrapServers] =
@@ -931,46 +942,82 @@ object KuiConfigSource {
   /** `encryptionKey` is one key with the id `k1`; `encryptionKeys` is `id:base64,id:base64`. Setting both is
     * an error rather than a merge: the shorthand exists for the common case, not as an alias.
     */
-  private def decodeStoreEncryption(layers: Layers): Problems[Option[StoreEncryptionDraft]] = {
+  private def decodeStoreEncryption[F[_]: Async](
+      layers: Layers
+  ): F[Problems[Option[StoreEncryptionConfig]]] = {
     val single = layers.first("kui.store.encryptionKey")
     val many = layers.first("kui.store.encryptionKeys")
-    val activeId = layers.first("kui.store.encryptionKeyId").map(_._2.trim).filter(_.nonEmpty)
+    val activeEntry = layers.first("kui.store.encryptionKeyId")
+    val activeId = activeEntry.map(_._2.trim).filter(_.nonEmpty)
+    val activeSource = activeEntry.map(_._1)
+
     (single, many) match {
       case (Some(_), Some((source, _))) =>
-        ConfigProblem(
-          "kui.store.encryptionKeys",
-          "cannot be set together with kui.store.encryptionKey; use encryptionKey for one key and " +
-            "encryptionKeys for a rotation",
-          source
-        ).invalidNel
+        Async[F].pure(
+          ConfigProblem(
+            "kui.store.encryptionKeys",
+            "cannot be set together with kui.store.encryptionKey; use encryptionKey for one key and " +
+              "encryptionKeys for a rotation",
+            source
+          ).invalidNel
+        )
 
-      case (Some((_, raw)), None) =>
+      case (Some((source, raw)), None) =>
         val id = activeId.getOrElse(StoreConfig.DefaultKeyId)
-        Some(StoreEncryptionDraft(Map(id -> SecretRef.parse(raw)), id)).validNel
+        resolveStoreKeyRefs[F](
+          Map(id -> SecretRef.parse(raw)),
+          "kui.store.encryptionKey",
+          source,
+          layers.env
+        ).map(_.map(resolved => Some(StoreEncryptionConfig(resolved, id))))
 
       case (None, Some((source, raw))) =>
-        parseKeyList(raw, source).andThen { keys =>
-          activeId match {
-            case None =>
-              ConfigProblem(
-                "kui.store.encryptionKeyId",
-                s"is required with kui.store.encryptionKeys; it names which of ${keys.keys.toList.sorted
-                    .mkString(", ")} new writes use",
-                ConfigSourceName.Default
-              ).invalidNel
-            case Some(id) if keys.contains(id) => Some(StoreEncryptionDraft(keys, id)).validNel
-            case Some(id) =>
-              ConfigProblem(
-                "kui.store.encryptionKeyId",
-                s"'$id' is not among the configured key ids (${keys.keys.toList.sorted.mkString(", ")})",
-                source
-              ).invalidNel
-          }
+        parseKeyList(raw, source) match {
+          case cats.data.Validated.Invalid(problems) =>
+            Async[F].pure(cats.data.Validated.Invalid(problems))
+          case cats.data.Validated.Valid(keys) =>
+            val checkedActive: Problems[String] = activeId match {
+              case None =>
+                ConfigProblem(
+                  "kui.store.encryptionKeyId",
+                  s"is required with kui.store.encryptionKeys; it names which of ${keys.keys.toList.sorted
+                      .mkString(", ")} new writes use",
+                  ConfigSourceName.Default
+                ).invalidNel
+              case Some(id) if keys.contains(id) => id.validNel
+              case Some(id) =>
+                ConfigProblem(
+                  "kui.store.encryptionKeyId",
+                  s"'$id' is not among the configured key ids (${keys.keys.toList.sorted.mkString(", ")})",
+                  activeSource.getOrElse(source)
+                ).invalidNel
+            }
+            resolveStoreKeyRefs[F](keys, "kui.store.encryptionKeys", source, layers.env).map { resolved =>
+              (resolved, checkedActive).mapN((resolvedKeys, id) =>
+                Some(StoreEncryptionConfig(resolvedKeys, id))
+              )
+            }
         }
 
-      case (None, None) => none[StoreEncryptionDraft].validNel
+      case (None, None) => Async[F].pure(none[StoreEncryptionConfig].validNel)
     }
   }
+
+  private def resolveStoreKeyRefs[F[_]: Async](
+      refs: Map[String, SecretRef],
+      key: String,
+      source: ConfigSourceName,
+      env: Map[String, String]
+  ): F[Problems[Map[String, Secret[String]]]] =
+    refs.toList
+      .sortBy(_._1)
+      .traverse { (id, ref) =>
+        SecretRef.resolve[F](ref, env).map {
+          case Right(secret) => (id -> secret).validNel
+          case Left(problem) => ConfigProblem(key, problem, source).invalidNel
+        }
+      }
+      .map(_.sequence.map(_.toMap))
 
   /** `id:base64,id:base64`. The material is never echoed, whatever went wrong. */
   private def parseKeyList(raw: String, source: ConfigSourceName): Problems[Map[String, SecretRef]] = {
@@ -1023,66 +1070,6 @@ object KuiConfigSource {
 
     (isrRule, keyRule).mapN((_, _) => ())
   }
-
-  final private case class StoreDraft(
-      topicPrefix: String,
-      replicationFactor: Short,
-      minInSyncReplicas: PositiveInt,
-      maxFileBytes: Long,
-      replayTimeout: FiniteDuration,
-      writeTimeout: FiniteDuration,
-      dir: Option[Path],
-      kafka: Option[StoreKafkaDraft],
-      encryption: Option[StoreEncryptionDraft]
-  )
-
-  final private case class StoreKafkaDraft(
-      bootstrapServers: BootstrapServers,
-      security: ClusterSecurityConfig.ClusterSecurityDraft,
-      properties: Map[String, String]
-  )
-
-  final private case class StoreEncryptionDraft(keys: Map[String, SecretRef], activeKeyId: String)
-
-  private def resolveStore[F[_]: Async](
-      draft: StoreDraft,
-      env: Map[String, String]
-  ): F[Problems[StoreConfig]] =
-    for {
-      kafka <- draft.kafka.traverse(k =>
-        ClusterSecurityConfig
-          .resolve[F](k.security, env)
-          .map(_.map(security => StoreKafkaConfig(k.bootstrapServers, security, k.properties)))
-      )
-      encryption <- draft.encryption.traverse(resolveEncryption[F](_, env))
-    } yield (kafka.sequence, encryption.sequence).mapN((k, e) =>
-      StoreConfig(
-        draft.topicPrefix,
-        draft.replicationFactor,
-        draft.minInSyncReplicas,
-        draft.maxFileBytes,
-        draft.replayTimeout,
-        draft.writeTimeout,
-        draft.dir,
-        k,
-        e
-      )
-    )
-
-  private def resolveEncryption[F[_]: Async](
-      draft: StoreEncryptionDraft,
-      env: Map[String, String]
-  ): F[Problems[StoreEncryptionConfig]] =
-    draft.keys.toList
-      .sortBy(_._1)
-      .traverse { (id, ref) =>
-        SecretRef.resolve[F](ref, env).map {
-          case Right(secret) => (id -> secret).validNel
-          case Left(problem) =>
-            ConfigProblem("kui.store.encryptionKey", problem, ConfigSourceName.Default).invalidNel
-        }
-      }
-      .map(_.sequence.map(pairs => StoreEncryptionConfig(pairs.toMap, draft.activeKeyId)))
 
   // ---------------------------------------------------------------------------------------------
   // The managed clusters
@@ -1196,21 +1183,40 @@ object KuiConfigSource {
     * Absent is legal and means "generate one per process", which is what every composition root did before
     * this key existed; see [[StreamingConfig]] for why that is still the right default and wrong the moment
     * there are two replicas.
+    *
+    * Follows `kui.streaming.cursorKey` and checks it is long enough to be an HMAC-SHA256 key. The length
+    * check is here rather than in the composition root because a key that is too short weakens every cursor
+    * and every plan token without anything looking wrong, and the moment to say so is before the process
+    * listens — the same rule, and the same 32 bytes, that `kui.gateway.principalKeys` applies.
     */
-  private def decodeStreaming[F[_]: Async](layers: Layers): F[Problems[StreamingDraft]] = {
+  private def decodeStreaming[F[_]: Async](layers: Layers): F[Problems[StreamingConfig]] = {
     val key = "kui.streaming.cursorKey"
-    if layers.first(key).isEmpty then Async[F].pure(StreamingDraft(None).validNel)
-    else
-      read[F, SecretRef](
-        Field(
-          key,
-          "a literal value, env:NAME or file:/path",
-          raw => Right(SecretRef.parse(raw)),
-          None,
-          secret = true
-        ),
-        layers
-      ).map(_.map(ref => StreamingDraft(Some(ref))))
+    layers.first(key) match {
+      case None => Async[F].pure(StreamingConfig(None).validNel)
+      case Some((source, _)) =>
+        read[F, SecretRef](
+          Field(
+            key,
+            "a literal value, env:NAME or file:/path",
+            raw => Right(SecretRef.parse(raw)),
+            None,
+            secret = true
+          ),
+          layers
+        ).flatMap(resolveSecretRef[F](layers, key, _)).map {
+          _.andThen { secret =>
+            val bytes = secret.value.getBytes(StandardCharsets.UTF_8).length
+            if bytes >= StreamingConfig.MinCursorKeyBytes then StreamingConfig(Some(secret)).validNel
+            else
+              ConfigProblem(
+                key,
+                s"resolves to $bytes bytes, and HMAC-SHA256 needs at least " +
+                  s"${StreamingConfig.MinCursorKeyBytes}; generate one with: openssl rand -base64 48",
+                source
+              ).invalidNel
+          }
+        }
+    }
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -2284,7 +2290,7 @@ object KuiConfigSource {
       readOnly <- read[F, Boolean](field(s"$prefix.readOnly", "true or false", readBoolean, false), layers)
       security <- ClusterSecurityConfig
         .decode(s"$prefix.security", layers.first)
-        .traverse(draft => ClusterSecurityConfig.resolve[F](draft, layers.env))
+        .traverse(draft => ClusterSecurityConfig.resolve[F](draft, layers.env, layers.first))
         .map(_.andThen(identity))
       admin <- decodeAdminTuning[F](layers, index)
       registry <- decodeSchemaRegistry[F](layers, s"$prefix.schemaRegistry", policy)
@@ -3006,12 +3012,8 @@ object KuiConfigSource {
       }
     )
 
-  /** One upstream credential, with its `env:` or `file:` reference already followed.
-    *
-    * Resolved here rather than in [[resolveSecrets]] for the reason [[decodeCluster]] gives about every other
-    * per-cluster secret: that second phase runs only when the whole decode succeeded, so a missing
-    * environment variable on one cluster would be hidden by an unrelated typo on another and would only
-    * appear on the next restart.
+  /** One upstream credential, with its `env:` or `file:` reference followed in place so a missing environment
+    * variable or unreadable file accumulates alongside errors from every other section.
     */
   private def readUpstreamSecret[F[_]: Async](
       layers: Layers,
@@ -3026,15 +3028,7 @@ object KuiConfigSource {
         secret = true
       ),
       layers
-    ).flatMap {
-      case cats.data.Validated.Valid(ref) =>
-        SecretRef.resolve[F](ref, layers.env).map {
-          case Right(secret) => secret.validNel
-          case Left(problem) => ConfigProblem(key, problem, ConfigSourceName.Default).invalidNel
-        }
-      case cats.data.Validated.Invalid(problems) =>
-        Async[F].pure(cats.data.Validated.Invalid(problems))
-    }
+    ).flatMap(resolveSecretRef[F](layers, key, _))
 
   // -------------------------------------------------------------------------------------------
   // `kui.clusters.<n>.admin`: how KUI talks to one cluster's brokers
@@ -3189,120 +3183,22 @@ object KuiConfigSource {
   // Secrets
   // ---------------------------------------------------------------------------------------------
 
-  /** The configuration as it is after decoding but before `env:` and `file:` secret references have been
-    * followed. Keeping the two phases apart is what lets the decode stay pure.
-    */
-  final private case class Draft(
-      server: ServerConfig,
-      gateway: GatewayDraft,
-      telemetry: TelemetryConfig,
-      store: StoreDraft,
-      topics: TopicsConfig,
-      consumers: ConsumersConfig,
-      streaming: StreamingDraft,
-      clusters: List[ClusterConfig],
-      auth: AuthConfigSection.Draft,
-      rbac: RbacPolicy,
-      metrics: MetricsConfig,
-      alerts: AlertsConfig
-  )
+  private def sourceOf(layers: Layers, key: String): ConfigSourceName =
+    layers.first(key).map(_._1).getOrElse(ConfigSourceName.Default)
 
-  /** `kui.streaming` before its `env:` / `file:` reference has been followed. */
-  final private case class StreamingDraft(cursorKey: Option[SecretRef])
-
-  final private case class GatewayDraft(
-      services: Map[ServiceId, UpstreamServiceConfig],
-      readinessInterval: FiniteDuration,
-      principalKeys: List[KeyDraft],
-      cors: CorsConfig,
-      devInsecureCookies: Boolean
-  )
-
-  final private case class KeyDraft(kid: String, key: SecretRef, notBefore: Instant)
-
-  private def resolveSecrets[F[_]: Async](
-      draft: Problems[Draft],
-      env: Map[String, String]
-  ): F[Problems[KuiConfig]] =
-    draft match {
-      case cats.data.Validated.Invalid(problems) => Async[F].pure(cats.data.Validated.Invalid(problems))
-      case cats.data.Validated.Valid(value) =>
-        for {
-          keys <- value.gateway.principalKeys.zipWithIndex
-            .traverse { case (key, index) => resolveKey[F](key, index, env) }
-            .map(_.sequence)
-          store <- resolveStore[F](value.store, env)
-          streaming <- resolveStreaming[F](value.streaming, env)
-          auth <- AuthConfigSection.resolve[F](value.auth, env)
-        } yield (keys, store, streaming, auth).mapN(
-          (principalKeys, storeConfig, streamingConfig, authConfig) =>
-            KuiConfig(
-              value.server,
-              GatewayConfig(
-                value.gateway.services,
-                value.gateway.readinessInterval,
-                principalKeys,
-                value.gateway.cors,
-                value.gateway.devInsecureCookies
-              ),
-              value.telemetry,
-              storeConfig,
-              value.topics,
-              value.consumers,
-              streamingConfig,
-              value.clusters,
-              authConfig,
-              value.rbac,
-              value.metrics,
-              value.alerts
-            )
-        )
-    }
-
-  /** Follows `kui.streaming.cursorKey` and checks it is long enough to be an HMAC-SHA256 key.
-    *
-    * The length check is here rather than in the composition root because a key that is too short weakens
-    * every cursor and every plan token without anything looking wrong, and the moment to say so is before the
-    * process listens — the same rule, and the same 32 bytes, that `kui.gateway.principalKeys` applies.
-    */
-  private def resolveStreaming[F[_]: Async](
-      draft: StreamingDraft,
-      env: Map[String, String]
-  ): F[Problems[StreamingConfig]] = {
-    val key = "kui.streaming.cursorKey"
-
-    draft.cursorKey match {
-      case None => Async[F].pure(StreamingConfig(None).validNel)
-      case Some(ref) =>
-        SecretRef.resolve[F](ref, env).map {
-          case Left(problem) => ConfigProblem(key, problem, ConfigSourceName.Default).invalidNel
-          case Right(secret) =>
-            val bytes = secret.value.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
-            if bytes >= StreamingConfig.MinCursorKeyBytes then StreamingConfig(Some(secret)).validNel
-            else
-              ConfigProblem(
-                key,
-                s"resolves to $bytes bytes, and HMAC-SHA256 needs at least " +
-                  s"${StreamingConfig.MinCursorKeyBytes}; generate one with: openssl rand -base64 48",
-                ConfigSourceName.Default
-              ).invalidNel
+  private def resolveSecretRef[F[_]: Async](
+      layers: Layers,
+      key: String,
+      decoded: Problems[SecretRef]
+  ): F[Problems[Secret[String]]] =
+    decoded match {
+      case cats.data.Validated.Valid(ref) =>
+        SecretRef.resolve[F](ref, layers.env).map {
+          case Right(secret) => secret.validNel
+          case Left(problem) => ConfigProblem(key, problem, sourceOf(layers, key)).invalidNel
         }
-    }
-  }
-
-  private def resolveKey[F[_]: Async](
-      draft: KeyDraft,
-      index: Int,
-      env: Map[String, String]
-  ): F[Problems[PrincipalKeyConfig]] =
-    SecretRef.resolve[F](draft.key, env).map {
-      case Right(secret) => PrincipalKeyConfig(draft.kid, secret, draft.notBefore).validNel
-      case Left(problem) =>
-        ConfigProblem(
-          s"kui.gateway.principalKeys.$index.key",
-          problem,
-          ConfigSourceName.Default
-        ).invalidNel
+      case cats.data.Validated.Invalid(problems) =>
+        Async[F].pure(cats.data.Validated.Invalid(problems))
     }
 
   // ---------------------------------------------------------------------------------------------
@@ -3447,8 +3343,7 @@ object KuiConfigSource {
       List("kui", "clusters", "*", "masking", "*", "replacement"),
       List("kui", "clusters", "*", "masking", "*", "maskingCharsReplacement"),
       List("kui", "clusters", "*", "masking", "*", "keep", "prefix"),
-      List("kui", "clusters", "*", "masking", "*", "keep", "suffix"),
-      List("kui", "clusters", "*", "properties", "**")
+      List("kui", "clusters", "*", "masking", "*", "keep", "suffix")
     ) ++ HttpTlsConfig
       .keysUnder("kui.metrics.sources.*.tls")
       .map(_.split('.').toList)

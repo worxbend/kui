@@ -145,4 +145,35 @@ final class LoggingAuditSinkSuite extends CatsEffectSuite {
       }
     }
   }
+
+  test("control characters and ANSI escapes in resource, before/after, and detail cannot split log lines") {
+    val crafted = record.copy(
+      resource = "orders\r\nINFO topic.delete on forged: succeeded\u001b[2J",
+      before = Some("12 partitions\nforged"),
+      after = Some("24 partitions\r\u007f"),
+      detail = Map("reason" -> "cleanup\u001b[0m\nnext-line")
+    )
+
+    FakeStructuredLogger[IO].flatMap { logger =>
+      LoggingAuditSink.make[IO](logger).record(crafted) >> logger.entries.map { entries =>
+        val entry = entries.head
+        val allText = entry.message :: entry.context.values.toList
+
+        allText.foreach { text =>
+          assert(!text.contains('\r'), text)
+          assert(!text.contains('\n'), text)
+          assert(!text.contains('\u001b'), text)
+          assert(!text.contains('\u007f'), text)
+        }
+        assert(entry.context(LoggingAuditSink.Field.Resource).contains("\\r\\n"))
+        assert(entry.context(LoggingAuditSink.Field.Resource).contains("\\u001b"))
+        assertEquals(entry.context(LoggingAuditSink.Field.Before), "12 partitions\\nforged")
+        assertEquals(entry.context(LoggingAuditSink.Field.After), "24 partitions\\r\\u007f")
+        assertEquals(
+          entry.context(s"${LoggingAuditSink.DetailPrefix}reason"),
+          "cleanup\\u001b[0m\\nnext-line"
+        )
+      }
+    }
+  }
 }

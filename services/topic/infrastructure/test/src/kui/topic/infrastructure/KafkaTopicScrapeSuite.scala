@@ -2,7 +2,7 @@ package kui.topic.infrastructure
 
 import scala.jdk.CollectionConverters.*
 
-import cats.effect.{IO, Ref, Resource}
+import cats.effect.{Deferred, IO, Ref, Resource}
 import org.apache.kafka.clients.admin.{
   Admin,
   Config,
@@ -21,6 +21,7 @@ import org.apache.kafka.common.errors.{
   TopicAuthorizationException,
   UnknownTopicOrPartitionException
 }
+import org.apache.kafka.common.internals.KafkaFutureImpl
 import org.apache.kafka.common.{KafkaFuture, Node, TopicCollection, TopicPartition, Uuid}
 
 import kui.kafka.{AdminClientPool, AdminMetrics}
@@ -600,6 +601,232 @@ final class KafkaTopicScrapeSuite extends KuiIOSuite {
         assertEquals(entry.context.get("partition"), Some("1"))
         assert(entry.message.contains("in-sync replica"), entry.message)
       }
+    }
+  }
+
+  test("logDirsOf suspends describeLogDirs so a synchronous TimeoutException invalidates the admin pool") {
+    val syncTimeout = new TimeoutException("synchronous describeLogDirs timeout")
+    val client = StubAdmin {
+      case ("listTopics", _) =>
+        KuiTopicAdminResults.listTopics(
+          Map("orders" -> new TopicListing("orders", Uuid.randomUuid(), false)).asJava
+        )
+      case ("describeTopics", (asked: TopicCollection.TopicNameCollection) :: _) =>
+        KuiTopicAdminResults.describeTopics(
+          asked.topicNames.asScala.toList
+            .map(name => name -> KafkaFuture.completedFuture(description(name, Uuid.ZERO_UUID)))
+            .toMap
+            .asJava
+        )
+      case ("listOffsets", (asked: java.util.Map[?, ?]) :: _) =>
+        new ListOffsetsResult(
+          asked.keySet.asScala.toList
+            .collect { case partition: TopicPartition => partition }
+            .map(partition =>
+              partition -> KafkaFuture.completedFuture(
+                new ListOffsetsResult.ListOffsetsResultInfo(0L, 0L, java.util.Optional.empty[Integer])
+              )
+            )
+            .toMap
+            .asJava
+        )
+      case ("describeLogDirs", _) =>
+        throw syncTimeout
+      case ("describeConfigs", (asked: java.util.Collection[?]) :: _) =>
+        KuiTopicAdminResults.describeConfigs(
+          asked.asScala.toList
+            .collect { case resource: ConfigResource => resource }
+            .map(resource => resource -> KafkaFuture.completedFuture(policyConfig("delete")))
+            .toMap
+            .asJava
+        )
+    }
+
+    pooledAdmin(client).use { case (pooled, created, _) =>
+      for {
+        first <- pooled.scrape(cluster)
+        afterFirst <- created.get
+        second <- pooled.scrape(cluster)
+        afterSecond <- created.get
+      } yield {
+        val result = first.toOption.getOrElse(fail(s"scrape must survive logDirs failure: $first"))
+        assertEquals(result.topics.map(_.sizeBytes), List(None))
+        assert(second.isRight)
+        // Pool observed the suspended TimeoutException inside `logDirsOf`, invalidated generation 1,
+        // and rebuilt generation 2 for `cleanupPolicies` in scrape 1 (then generation 3 in scrape 2).
+        assertEquals(afterFirst, 2)
+        assertEquals(afterSecond, 3)
+      }
+    }
+  }
+
+  test("cancelling a multi-topic describeTopics batch cancels every pending KafkaFuture in the batch") {
+    val names = List("orders", "payments", "shipments")
+    val futures = new java.util.LinkedHashMap[String, KafkaFuture[TopicDescription]]()
+    val pending = names.map { name =>
+      val future = new KafkaFutureImpl[TopicDescription]()
+      futures.put(name, future)
+      future
+    }
+
+    for {
+      called <- Deferred[IO, Unit]
+      client = StubAdmin {
+        case ("listTopics", _) =>
+          KuiTopicAdminResults.listTopics(
+            names.map(name => name -> new TopicListing(name, Uuid.randomUuid(), false)).toMap.asJava
+          )
+        case ("describeTopics", _) =>
+          // Complete synchronously on the stub invocation so the test waits until the batch is in flight.
+          called.complete(()).void.unsafeRunSync()(using munitIORuntime)
+          KuiTopicAdminResults.describeTopics(futures)
+      }
+      (admin, _) <- adminOver(client)
+      fiber <- admin.scrape(cluster).start
+      _ <- called.get
+      _ <- fiber.cancel
+    } yield assert(pending.forall(_.isCancelled), s"expected all pending futures cancelled: $pending")
+  }
+
+  test("early reconnect failure in describeTopics cancels every remaining pending KafkaFuture in the batch") {
+    val names = List("orders", "payments", "shipments")
+    val futures = new java.util.LinkedHashMap[String, KafkaFuture[TopicDescription]]()
+    futures.put("orders", KuiTopicAdminResults.failed[TopicDescription](new TimeoutException("boom")))
+    val remaining = List("payments", "shipments").map { name =>
+      val future = new KafkaFutureImpl[TopicDescription]()
+      futures.put(name, future)
+      future
+    }
+
+    val client = StubAdmin {
+      case ("listTopics", _) =>
+        KuiTopicAdminResults.listTopics(
+          names.map(name => name -> new TopicListing(name, Uuid.randomUuid(), false)).toMap.asJava
+        )
+      case ("describeTopics", _) =>
+        KuiTopicAdminResults.describeTopics(futures)
+    }
+
+    for {
+      (admin, _) <- adminOver(client)
+      scraped <- admin.scrape(cluster)
+    } yield {
+      assertEquals(scraped, Left(TopicError.Unreachable("Timeout", retryable = true)))
+      assert(remaining.forall(_.isCancelled), s"expected remaining futures cancelled: $remaining")
+    }
+  }
+
+  test("cancelling a multi-topic cleanupPolicies batch cancels every pending KafkaFuture in the batch") {
+    val names = List("orders", "payments", "shipments")
+    val futures = new java.util.LinkedHashMap[ConfigResource, KafkaFuture[Config]]()
+    val pending = names.map { name =>
+      val future = new KafkaFutureImpl[Config]()
+      futures.put(new ConfigResource(ConfigResource.Type.TOPIC, name), future)
+      future
+    }
+
+    for {
+      called <- Deferred[IO, Unit]
+      client = StubAdmin {
+        case ("listTopics", _) =>
+          KuiTopicAdminResults.listTopics(
+            names.map(name => name -> new TopicListing(name, Uuid.randomUuid(), false)).toMap.asJava
+          )
+        case ("describeTopics", (asked: TopicCollection.TopicNameCollection) :: _) =>
+          KuiTopicAdminResults.describeTopics(
+            asked.topicNames.asScala.toList
+              .map(name => name -> KafkaFuture.completedFuture(description(name, Uuid.ZERO_UUID)))
+              .toMap
+              .asJava
+          )
+        case ("listOffsets", (asked: java.util.Map[?, ?]) :: _) =>
+          new ListOffsetsResult(
+            asked.keySet.asScala.toList
+              .collect { case partition: TopicPartition => partition }
+              .map(partition =>
+                partition -> KafkaFuture.completedFuture(
+                  new ListOffsetsResult.ListOffsetsResultInfo(0L, 0L, java.util.Optional.empty[Integer])
+                )
+              )
+              .toMap
+              .asJava
+          )
+        case ("describeLogDirs", (asked: java.util.Collection[?]) :: _) =>
+          KuiTopicAdminResults.describeLogDirs(
+            asked.asScala.toList
+              .collect { case id: Integer => id }
+              .map(id => id -> KafkaFuture.completedFuture(Map.empty[String, LogDirDescription].asJava))
+              .toMap
+              .asJava
+          )
+        case ("describeConfigs", _) =>
+          called.complete(()).void.unsafeRunSync()(using munitIORuntime)
+          KuiTopicAdminResults.describeConfigs(futures)
+      }
+      (admin, _) <- adminOver(client)
+      fiber <- admin.scrape(cluster).start
+      _ <- called.get
+      _ <- fiber.cancel
+    } yield assert(pending.forall(_.isCancelled), s"expected all pending config futures cancelled: $pending")
+  }
+
+  test("early reconnect failure in cleanupPolicies cancels remaining pending KafkaFutures in the batch") {
+    val names = List("orders", "payments", "shipments")
+    val futures = new java.util.LinkedHashMap[ConfigResource, KafkaFuture[Config]]()
+    futures.put(
+      new ConfigResource(ConfigResource.Type.TOPIC, "orders"),
+      KuiTopicAdminResults.failed[Config](new TimeoutException("describeConfigs timeout"))
+    )
+    val remaining = List("payments", "shipments").map { name =>
+      val future = new KafkaFutureImpl[Config]()
+      futures.put(new ConfigResource(ConfigResource.Type.TOPIC, name), future)
+      future
+    }
+
+    val client = StubAdmin {
+      case ("listTopics", _) =>
+        KuiTopicAdminResults.listTopics(
+          names.map(name => name -> new TopicListing(name, Uuid.randomUuid(), false)).toMap.asJava
+        )
+      case ("describeTopics", (asked: TopicCollection.TopicNameCollection) :: _) =>
+        KuiTopicAdminResults.describeTopics(
+          asked.topicNames.asScala.toList
+            .map(name => name -> KafkaFuture.completedFuture(description(name, Uuid.ZERO_UUID)))
+            .toMap
+            .asJava
+        )
+      case ("listOffsets", (asked: java.util.Map[?, ?]) :: _) =>
+        new ListOffsetsResult(
+          asked.keySet.asScala.toList
+            .collect { case partition: TopicPartition => partition }
+            .map(partition =>
+              partition -> KafkaFuture.completedFuture(
+                new ListOffsetsResult.ListOffsetsResultInfo(0L, 0L, java.util.Optional.empty[Integer])
+              )
+            )
+            .toMap
+            .asJava
+        )
+      case ("describeLogDirs", (asked: java.util.Collection[?]) :: _) =>
+        KuiTopicAdminResults.describeLogDirs(
+          asked.asScala.toList
+            .collect { case id: Integer => id }
+            .map(id => id -> KafkaFuture.completedFuture(Map.empty[String, LogDirDescription].asJava))
+            .toMap
+            .asJava
+        )
+      case ("describeConfigs", _) =>
+        KuiTopicAdminResults.describeConfigs(futures)
+    }
+
+    for {
+      (admin, _) <- adminOver(client)
+      scraped <- admin.scrape(cluster)
+    } yield {
+      val result = scraped.toOption.getOrElse(fail(s"scrape must survive cleanupPolicies timeout: $scraped"))
+      assertEquals(result.topics.size, 3)
+      assertEquals(result.topics.flatMap(_.cleanupPolicy), Nil)
+      assert(remaining.forall(_.isCancelled), s"expected remaining config futures cancelled: $remaining")
     }
   }
 }

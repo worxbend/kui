@@ -1,17 +1,26 @@
 package kui.schema.infrastructure
 
-import cats.effect.{IO, Ref}
+import java.net.InetSocketAddress
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicInteger
+
+import cats.data.NonEmptyList
+import cats.effect.{IO, Ref, Resource}
 import cats.syntax.all.*
+import com.sun.net.httpserver.HttpServer
 import sttp.client4.Backend
 import sttp.client4.impl.cats.implicits.*
 import sttp.client4.testing.{BackendStub, ResponseStub, StubBody}
 import sttp.model.StatusCode
 
-import kui.config.SafeUrl
-import kui.kernel.Subject
+import kui.config.{HttpTlsConfig, SafeUrl, UrlPolicy}
+import kui.http.upstream.{CircuitState, HttpTls, UpstreamClient, UpstreamConfig}
 import kui.kernel.error.{ErrorCode, InfrastructureError}
+import kui.kernel.{ServiceId, Subject}
+import kui.observability.Telemetry
 import kui.schema.domain.*
 import kui.testkit.KuiIOSuite
+import kui.testkit.fakes.FakeStructuredLogger
 
 /** What the client does with each answer a Schema Registry can give.
   *
@@ -593,6 +602,82 @@ final class RegistryHttpSuite extends KuiIOSuite {
       assertEquals(configuredLimit, Some(limit))
       assertEquals(oversized.left.toOption.map(_.code), Some(ErrorCode.UpstreamUnavailable))
       assertEquals(exact, Right(Nil))
+    }
+  }
+
+  test(
+    "HttpTls loopback handles normal JSON and rejects oversized chunked responses without opening circuit"
+  ) {
+    val oversizedBody = "[" + ("\"subject-name\"," * 50) + "\"last\"]"
+    val requests = new AtomicInteger(0)
+
+    val server: Resource[IO, HttpServer] = Resource.make(IO.blocking {
+      val running = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+      val _ = running.createContext(
+        "/subjects",
+        exchange => {
+          val n = requests.incrementAndGet()
+          val payload =
+            if n == 1 then """["orders-value","payments-value"]"""
+            else oversizedBody
+          val bytes = payload.getBytes(StandardCharsets.UTF_8)
+          exchange.getResponseHeaders.add("Content-Type", "application/vnd.schemaregistry.v1+json")
+          // Response length 0 forces chunked transfer encoding on the oversized second call.
+          val length = if n == 1 then bytes.length.toLong else 0L
+          exchange.sendResponseHeaders(200, length)
+          val out = exchange.getResponseBody
+          out.write(bytes)
+          out.close()
+          exchange.close()
+        }
+      )
+      running.start()
+      running
+    })(running => IO.blocking(running.stop(0)))
+
+    server.use { running =>
+      val url = SafeUrl.unsafe(s"http://127.0.0.1:${running.getAddress.getPort}")
+      val config = UpstreamConfig(
+        name = RegistryHttp.UpstreamName,
+        urls = NonEmptyList.one(url),
+        maxRetries = 2,
+        urlPolicy = UrlPolicy.Dev
+      )
+      for {
+        logger <- FakeStructuredLogger[IO]
+        outcome <- HttpTls.resource[IO](HttpTlsConfig.Default, UrlPolicy.Dev).use { transport =>
+          UpstreamClient
+            .resource[IO](config, transport, Telemetry.noop[IO], ServiceId.unsafe("schema"), logger)
+            .use { upstream =>
+              val client = new RegistryHttp[IO](
+                upstream.backend,
+                url,
+                RegistryCredentials.anonymous[IO],
+                maxResponseBytes = 128L
+              )
+              for {
+                small <- client.subjects
+                large <- client.subjects
+                breakerState <- upstream.currentState
+              } yield (small, large, breakerState)
+            }
+        }
+      } yield {
+        assertEquals(
+          outcome._1.map(_.map(_.value)),
+          Right(List("orders-value", "payments-value"))
+        )
+        outcome._2 match {
+          case Left(InfrastructureError.Remote(code, message, Nil)) =>
+            assertEquals(code, ErrorCode.UpstreamUnavailable)
+            assert(message.contains("128-byte limit"), message)
+          case other =>
+            fail(s"expected size-limit Remote failure from HttpTls loopback, got $other")
+        }
+        // Oversized responses must neither be retried (1 normal + 1 oversized = 2 calls) nor trip the circuit.
+        assertEquals(requests.get(), 2)
+        assertEquals(outcome._3, CircuitState.Closed)
+      }
     }
   }
 }

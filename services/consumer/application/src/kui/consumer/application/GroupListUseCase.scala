@@ -130,7 +130,7 @@ object GroupListUseCase {
                 page = applyQuery(held.summaries, normalised, held.index),
                 freshness = freshness,
                 incompleteCoordinators = held.incompleteCoordinators,
-                stateCounts = held.summaries.groupBy(_.state).view.mapValues(_.size).toMap,
+                stateCounts = held.stateCounts,
                 notes = notes
               ).asRight[KuiError]
             }
@@ -160,42 +160,79 @@ object GroupListUseCase {
     }
 
     val sorted = sortRows(searched, query)
+    val request = PageRequest(PositiveInt.unsafe(query.page), PageSize.unsafe(query.pageSize))
+    val offset = request.offset
+    val end = math.min(offset.toLong + request.pageSize.value.toLong, sorted.size.toLong).toInt
 
-    Page.of(
-      sorted.toList,
-      PageRequest(PositiveInt.unsafe(query.page), PageSize.unsafe(query.pageSize))
+    Page(
+      items = sorted.slice(offset, end).toList,
+      page = request.page.value,
+      pageSize = request.pageSize.value,
+      totalItems = Some(sorted.size.toLong),
+      nextPageToken = None
     )
   }
 
   /** Every sort is stable and ties break on the group id, so page 2 of two identical requests holds the same
     * rows and paging does not silently duplicate or skip one.
     */
-  private def sortRows(rows: Vector[GroupSummary], query: GroupQuery): Vector[GroupSummary] = {
-    val byId = rows.sortBy(_.groupId.value)
+  private def sortRows(rows: Vector[GroupSummary], query: GroupQuery): Vector[GroupSummary] =
+    rows.sorted(using orderingFor(query.sort, query.descending))
 
-    val ordered = query.sort match {
-      case GroupSortField.Id => byId
-      case GroupSortField.Members => stable(byId, query.descending)(_.memberCount)
-      case GroupSortField.Topics => stable(byId, query.descending)(_.topicCount)
-      case GroupSortField.State => stable(byId, query.descending)(row => stateRank(row.state))
-      case GroupSortField.Lag =>
-        // A group with no computable lag sorts last in *both* directions. It is not a zero, so it
-        // must not lead an ascending sort, and it is not the largest, so it must not lead a
-        // descending one. "Unknown last" is the only ordering that is not a lie in one direction.
-        val (known, unknown) = byId.partition(_.totalLag.isDefined)
-        stable(known, query.descending)(_.totalLag.getOrElse(0L)) ++ unknown
+  private def orderingFor(sort: GroupSortField, descending: Boolean): Ordering[GroupSummary] =
+    (sort, descending) match {
+      case (GroupSortField.Id, false) => IdAsc
+      case (GroupSortField.Id, true) => IdDesc
+      case (GroupSortField.Members, false) => MembersAsc
+      case (GroupSortField.Members, true) => MembersDesc
+      case (GroupSortField.Topics, false) => TopicsAsc
+      case (GroupSortField.Topics, true) => TopicsDesc
+      case (GroupSortField.State, false) => StateAsc
+      case (GroupSortField.State, true) => StateDesc
+      case (GroupSortField.Lag, false) => LagAsc
+      case (GroupSortField.Lag, true) => LagDesc
     }
 
-    if query.sort == GroupSortField.Id && query.descending then ordered.reverse else ordered
-  }
+  private val IdAsc: Ordering[GroupSummary] =
+    (a, b) => a.groupId.value.compareTo(b.groupId.value)
 
-  private def stable[A, B](rows: Vector[A], descending: Boolean)(key: A => B)(using
-      order: Ordering[B]
-  ): Vector[A] =
-    // `sortBy` is stable, and `rows` arrives sorted by group id, so ties keep id order in *both*
-    // directions. Reversing the sorted vector instead would reverse the tie-break too, and page 2 of
-    // a descending list would hold different rows from page 2 of the same request a moment later.
-    rows.sortBy(key)(using if descending then order.reverse else order)
+  private val IdDesc: Ordering[GroupSummary] =
+    (a, b) => b.groupId.value.compareTo(a.groupId.value)
+
+  private def byIntWithIdTieBreak(key: GroupSummary => Int, descending: Boolean): Ordering[GroupSummary] =
+    (a, b) => {
+      val cmp =
+        if descending then java.lang.Integer.compare(key(b), key(a))
+        else java.lang.Integer.compare(key(a), key(b))
+      if cmp != 0 then cmp else a.groupId.value.compareTo(b.groupId.value)
+    }
+
+  private val MembersAsc: Ordering[GroupSummary] = byIntWithIdTieBreak(_.memberCount, descending = false)
+  private val MembersDesc: Ordering[GroupSummary] = byIntWithIdTieBreak(_.memberCount, descending = true)
+  private val TopicsAsc: Ordering[GroupSummary] = byIntWithIdTieBreak(_.topicCount, descending = false)
+  private val TopicsDesc: Ordering[GroupSummary] = byIntWithIdTieBreak(_.topicCount, descending = true)
+  private val StateAsc: Ordering[GroupSummary] =
+    byIntWithIdTieBreak(row => stateRank(row.state), descending = false)
+  private val StateDesc: Ordering[GroupSummary] =
+    byIntWithIdTieBreak(row => stateRank(row.state), descending = true)
+
+  // A group with no computable lag sorts last in *both* directions. It is not a zero, so it
+  // must not lead an ascending sort, and it is not the largest, so it must not lead a
+  // descending one. "Unknown last" is the only ordering that is not a lie in one direction.
+  private def byLagWithIdTieBreak(descending: Boolean): Ordering[GroupSummary] =
+    (a, b) => {
+      val cmp = (a.totalLag, b.totalLag) match {
+        case (Some(al), Some(bl)) =>
+          if descending then java.lang.Long.compare(bl, al) else java.lang.Long.compare(al, bl)
+        case (Some(_), None) => -1
+        case (None, Some(_)) => 1
+        case (None, None) => 0
+      }
+      if cmp != 0 then cmp else a.groupId.value.compareTo(b.groupId.value)
+    }
+
+  private val LagAsc: Ordering[GroupSummary] = byLagWithIdTieBreak(descending = false)
+  private val LagDesc: Ordering[GroupSummary] = byLagWithIdTieBreak(descending = true)
 
   /** Operational severity, not the alphabet.
     *

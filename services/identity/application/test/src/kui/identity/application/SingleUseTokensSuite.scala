@@ -104,4 +104,61 @@ final class SingleUseTokensSuite extends KuiIOSuite {
       assertEquals(afterRemembering, Some("ada"))
     }
   }
+
+  test("remembering an existing token replaces payload and expiry without evicting unrelated live entries") {
+    for {
+      tokens <- SingleUseTokens.make[IO, String](ttl = 1.minute, capacity = 2)
+      first <- tokens.issue("first-v1", now)
+      second <- tokens.issue("second", now.plusSeconds(10))
+      // Overwrite `first` with a later expiry; `second` must remain intact.
+      _ <- tokens.remember(first, "first-v2", now.plusSeconds(30))
+      // Advance past `first`'s original expiry (now + 60s) and trigger a write; `first-v2` (expiring at
+      // now + 90s) must NOT be pruned by a stale index entry.
+      third <- tokens.issue("third", now.plusSeconds(75))
+      firstRedeemed <- tokens.redeem(first, now.plusSeconds(75))
+      thirdRedeemed <- tokens.redeem(third, now.plusSeconds(75))
+      secondExpired <- tokens.redeem(second, now.plusSeconds(75))
+    } yield {
+      assertEquals(firstRedeemed, Some("first-v2"))
+      assertEquals(thirdRedeemed, Some("third"))
+      assertEquals(secondExpired, None)
+    }
+  }
+
+  test("equal-expiry capacity eviction drops the earliest inserted entry first") {
+    for {
+      tokens <- SingleUseTokens.make[IO, String](ttl = 5.minutes, capacity = 2)
+      first <- tokens.issue("first", now)
+      second <- tokens.issue("second", now)
+      third <- tokens.issue("third", now)
+      r1 <- tokens.redeem(first, now)
+      r2 <- tokens.redeem(second, now)
+      r3 <- tokens.redeem(third, now)
+    } yield {
+      assertEquals(r1, None)
+      assertEquals(r2, Some("second"))
+      assertEquals(r3, Some("third"))
+    }
+  }
+
+  test("non-positive capacity handles writes without throwing or hanging") {
+    for {
+      tokens <- SingleUseTokens.make[IO, String](capacity = 0)
+      first <- tokens.issue("first", now)
+      second <- tokens.issue("second", now)
+      r1 <- tokens.redeem(first, now)
+      r2 <- tokens.redeem(second, now)
+    } yield {
+      assertEquals(r1, None)
+      assertEquals(r2, Some("second"))
+    }
+  }
+
+  test("concurrent redeems of the same token hand the payload to at most one caller") {
+    for {
+      tokens <- SingleUseTokens.make[IO, String]()
+      token <- tokens.issue("only-once", now)
+      results <- List.fill(16)(tokens.redeem(token, now)).parSequence
+    } yield assertEquals(results.flatten, List("only-once"))
+  }
 }

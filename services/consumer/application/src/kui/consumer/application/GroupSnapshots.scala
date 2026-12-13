@@ -13,6 +13,7 @@ import org.typelevel.log4cats.StructuredLogger
 import kui.cache.{CacheMetrics, SnapshotCell, SnapshotLoadFailure}
 import kui.consumer.domain.*
 import kui.kernel.error.KuiError
+import kui.kernel.group.GroupState
 import kui.kernel.search.NameIndex
 import kui.kernel.{ClusterId, GroupId}
 
@@ -41,6 +42,16 @@ final case class GroupSnapshot(
     * name index per request is the difference between a list that responds and one that does not.
     */
   lazy val index: NameIndex = NameIndex.of(summaries.map(_.groupId.value).toList)
+
+  /** Built once per pass so filtered lag polls look up requested groups in O(|groups|) instead of scanning
+    * the entire snapshot on every poll.
+    */
+  private[application] lazy val summariesById: Map[GroupId, GroupSummary] =
+    summaries.iterator.map(summary => summary.groupId -> summary).toMap
+
+  /** Built once per pass so group-list requests read invariant per-state counts in O(1). */
+  private[application] lazy val stateCounts: Map[GroupState, Int] =
+    summaries.groupMapReduce(_.state)(_ => 1)(_ + _)
 
   def groupsOf(topic: kui.kernel.TopicName): List[ConsumerGroup] =
     groups.values.filter(_.subscriptions.exists(_.topic == topic)).toList.sortBy(_.groupId.value)

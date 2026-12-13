@@ -150,4 +150,32 @@ final class LoggingAuthAuditSinkSuite extends CatsEffectSuite {
       }
     }
   }
+
+  test("untrusted subjects with CR/LF, ANSI escapes, or excessive length cannot forge audit log lines") {
+    val forgedSubject = "alice\r\nINFO auth.login for admin: succeeded\u001b[31m\u0000"
+    val crafted = refusal.copy(
+      subject = forgedSubject,
+      detail =
+        Map("provider" -> "local\nforged=true", "long" -> ("x" * (AuditLogSanitizer.MaxFieldLength + 50)))
+    )
+
+    FakeStructuredLogger[IO].flatMap { logger =>
+      LoggingAuthAuditSink.make[IO](logger).record(crafted) >> logger.entries.map { entries =>
+        val entry = entries.head
+        val sanitizedSubject = entry.context(LoggingAuthAuditSink.Field.Subject)
+
+        assert(!entry.message.contains('\r'), entry.message)
+        assert(!entry.message.contains('\n'), entry.message)
+        assert(!entry.message.contains('\u001b'), entry.message)
+        assert(!entry.message.contains('\u0000'), entry.message)
+        assert(sanitizedSubject.contains("\\r\\n"), sanitizedSubject)
+        assert(sanitizedSubject.contains("\\u001b"), sanitizedSubject)
+        assert(sanitizedSubject.contains("\\u0000"), sanitizedSubject)
+        assertEquals(entry.context(s"${LoggingAuditSink.DetailPrefix}provider"), "local\\nforged=true")
+        val truncated = entry.context(s"${LoggingAuditSink.DetailPrefix}long")
+        assert(truncated.endsWith("...(truncated)"), truncated)
+        assert(truncated.length < AuditLogSanitizer.MaxFieldLength + 32, s"length was ${truncated.length}")
+      }
+    }
+  }
 }

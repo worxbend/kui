@@ -80,9 +80,9 @@ object AlertsEndpoints {
   private val markReadQuery: EndpointInput[Boolean] =
     query[Boolean](MarkReadParam)
       .description(
-        "When true, this principal's read marker moves to now after unreadCount has been computed, so " +
-          "the caller still learns how many it had not seen. Default false, so a card polling the feed " +
-          "does not clear somebody's bell"
+        "When true, this principal's read marker moves to now before unreadCount is computed, so the " +
+          "returned feed reflects the updated state (unreadCount = 0, lastReadAt = now). Default false, " +
+          "so a card polling the feed does not clear somebody's bell."
       )
       .default(false)
 
@@ -140,7 +140,7 @@ object AlertsEndpoints {
       .name("alerts.acknowledge")
       .summary("Mark one alert event acknowledged")
       .description(
-        KuiEndpoint.mutationNote(AcknowledgeOperation, destructive = false) +
+        KuiEndpoint.writeNote(AcknowledgeOperation) +
           "The event stays in the feed with the name of whoever acknowledged it, which is what an " +
           "incident review reads. An event that is already closed, and an id that names no event, both " +
           "answer 409 KUI-INVALID-STATE: from the caller's side they are one fact, and neither message " +

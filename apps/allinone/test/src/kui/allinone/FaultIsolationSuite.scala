@@ -105,18 +105,30 @@ final class FaultIsolationSuite extends KuiIOSuite {
     )
   }
 
-  /** Waits until the registry reports the service as anything other than its starting state, then answers
-    * with the status string the browser would see.
+  /** Waits until the registry reports the service in the expected state, then answers with the status string
+    * the browser would see.
     *
-    * Polling with a deadline rather than sleeping a fixed time: the poller's first run is jittered, so a
-    * fixed sleep would be either slow or flaky, and there is no point pretending otherwise.
+    * Subscribes before reading the snapshot so a transition cannot land in the gap between the check and the
+    * stream, avoiding both fixed sleeps and tight CPU polling loops.
     */
   private def settledStatusOf(registry: CapabilityRegistry[IO], expected: String): IO[String] = {
     val read: IO[String] =
       registry.snapshot.map(_.get(ClusterKey).fold("absent")(_.status))
 
-    read
-      .iterateUntil(_ == expected)
+    registry.subscribe
+      .use { changes =>
+        read.flatMap { status =>
+          if status == expected then IO.pure(status)
+          else
+            changes
+              .collectFirst {
+                case change if change.entry.key == ClusterKey && change.entry.state.status == expected =>
+                  change.entry.state.status
+              }
+              .compile
+              .lastOrError
+        }
+      }
       .timeoutTo(SettleWithin, read)
   }
 

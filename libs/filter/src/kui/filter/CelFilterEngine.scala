@@ -127,6 +127,18 @@ trait MessageFilterPort[F[_]] {
   */
 object CelFilterEngine {
 
+  /** One compiled, ready-to-evaluate CEL program together with its original source and dynamic-field set.
+    *
+    * Both `CelRuntime.Program` and `neededDynamicFields` are immutable and thread-safe, so caching this
+    * bundle eliminates per-call `runtime.createProgram(ast)` and AST walks on every warm `predicate()` and
+    * `test()` call while keeping the original source for 64-bit [[FilterId]] collision verification.
+    */
+  final private[filter] case class PreparedProgram(
+      source: String,
+      prepared: Either[FilterError, CelRuntime.Program],
+      neededDynamicFields: Set[String]
+  )
+
   /** @param cluster
     *   whose filters these are, for the cache metric's attribute. The compiled-program cache is per cluster
     *   because a filter is written against one cluster's data and because an operator reading cache
@@ -139,40 +151,44 @@ object CelFilterEngine {
       cacheMetrics: CacheMetrics[F]
   ): Resource[F, MessageFilterPort[F]] =
     for {
-      cache <- BoundedCache.make[F, String, CelAbstractSyntaxTree](
+      cache <- BoundedCache.make[F, String, PreparedProgram](
         "filter.programs",
         cluster,
         limits.cacheSize,
         Some(limits.cacheTtl),
         cacheMetrics
       )
-      // The compiler and the runtime are built once. Both are documented as thread-safe and immutable once
-      // built, and building a compiler per request would put the standard environment's construction —
-      // which is not cheap — on the path of every record.
+      // The compiler and the runtime are shared immutable flyweights built once per JVM.
       runtime <- Resource.eval(Sync[F].delay(CelEnvironment.runtime))
       compiler <- Resource.eval(Sync[F].delay(CelEnvironment.compiler))
-      // Warmed once, at startup, and this is not a micro-optimisation. CEL's first compile and first
+      // Warmed once per JVM, and this is not a micro-optimisation. CEL's first compile and first
       // evaluation in a JVM initialise the standard function dispatcher and load a good deal of class
       // data, and measured cold that costs more than the ten-millisecond per-record deadline. Without
       // this line the *first* records of the *first* filtered browse after a restart time out, which
       // reaches a user as "the filter mysteriously dropped some rows" and reaches an operator as a
       // timeout counter that is non-zero for no reason anyone can reproduce.
-      _ <- Resource.eval(warm(compiler, runtime))
-    } yield new Impl[F](limits, metrics, cache, compiler, runtime)
+      _ <- Resource.eval(Sync[F].delay(warmedFlyweight))
+    } yield fromCache(limits, metrics, cache, compiler, runtime)
 
-  /** Compiles and evaluates one trivial program, so that nothing a user writes pays for the cold path. */
-  private def warm[F[_]: Sync](
-      compiler: dev.cel.compiler.CelCompiler,
-      runtime: CelRuntime
-  ): F[Unit] =
-    Sync[F]
-      .delay {
-        val ast = compiler.compile("record.partition == 0").getAst
-        val _ = runtime.createProgram(ast).eval(CelEnvironment.activation(WarmUpRecord))
-      }
-      // A failed warm-up is not a reason to refuse to start: the engine still works, the first
-      // evaluation is merely slow. Anything genuinely broken shows up on the first real compile.
-      .handleError(_ => ())
+  private[filter] def fromCache[F[_]: Async](
+      limits: FilterLimits,
+      metrics: FilterMetrics[F],
+      cache: BoundedCache[F, String, PreparedProgram],
+      compiler: dev.cel.compiler.CelCompiler = CelEnvironment.compiler,
+      runtime: CelRuntime = CelEnvironment.runtime
+  ): MessageFilterPort[F] =
+    new Impl[F](limits, metrics, cache, compiler, runtime)
+
+  /** Compiles and evaluates one trivial program once per JVM, so that nothing a user writes pays for the cold
+    * path. A failed warm-up is swallowed: the engine still works and anything genuinely broken shows up on
+    * the first real compile.
+    */
+  private lazy val warmedFlyweight: Unit = {
+    val _ = Either.catchNonFatal {
+      val ast = CelEnvironment.compiler.compile("record.partition == 0").getAst
+      val _ = CelEnvironment.runtime.createProgram(ast).eval(CelEnvironment.activation(WarmUpRecord))
+    }
+  }
 
   private val WarmUpRecord: FilterableRecord =
     FilterableRecord(0, 0L, 0L, "", "", Map.empty)
@@ -246,10 +262,35 @@ object CelFilterEngine {
         )
   }
 
+  private def prepare(
+      compiler: dev.cel.compiler.CelCompiler,
+      runtime: CelRuntime,
+      limits: FilterLimits,
+      source: String
+  ): Either[KuiError, PreparedProgram] =
+    compile(compiler, limits, source).map { ast =>
+      // Build the `Program` and compute `neededDynamicFields` once on cache miss rather than on every
+      // warm `predicate()` or `test()` call. Both are immutable and safe to reuse across fibers.
+      val prepared = Either
+        .catchNonFatal(runtime.createProgram(ast))
+        .leftMap(t => FilterError.Runtime(Option(t.getMessage).getOrElse(t.getClass.getSimpleName)))
+
+      // Computed once per compiled program rather than once per record, so a filter that never mentions
+      // `record.key`/`record.value` — `record.partition == 0` being the obvious one — does not pay to parse
+      // and convert either payload as JSON on every record of the browse. Falls back to converting both, the
+      // pre-existing behaviour, if inspecting the AST itself ever fails; a failure here is a reason to do
+      // the extra work, never a reason to skip a field a filter might actually need.
+      val neededDynamicFields = Either
+        .catchNonFatal(CelEnvironment.referencedDynamicFields(ast))
+        .getOrElse(CelEnvironment.AllDynamicFields)
+
+      PreparedProgram(source, prepared, neededDynamicFields)
+    }
+
   final private class Impl[F[_]: Async](
       limits: FilterLimits,
       metrics: FilterMetrics[F],
-      cache: BoundedCache[F, String, CelAbstractSyntaxTree],
+      cache: BoundedCache[F, String, PreparedProgram],
       compiler: dev.cel.compiler.CelCompiler,
       runtime: CelRuntime
   ) extends MessageFilterPort[F] {
@@ -273,10 +314,11 @@ object CelFilterEngine {
           )
         case verifiedSource =>
           cache.get(id.value).flatMap {
-            case Some(ast) => Sync[F].pure(Right(program(ast)))
-            case None =>
+            case Some(cached) if verifiedSource.forall(_ == cached.source) =>
+              Sync[F].pure(Right(program(cached)))
+            case _ =>
               verifiedSource match {
-                case Some(text) => compiled(text).map(_.map(program))
+                case Some(text) => compileAndCache(id.value, text).map(_.map(program))
                 case None =>
                   Sync[F].pure(
                     Left(
@@ -290,8 +332,8 @@ object CelFilterEngine {
     def test(source: String, sample: FilterableRecord): F[Either[KuiError, Boolean]] =
       compiled(source).flatMap {
         case Left(error) => Sync[F].pure(Left(error))
-        case Right(ast) =>
-          program(ast).test(sample).map {
+        case Right(preparedProgram) =>
+          program(preparedProgram).test(sample).map {
             case Right(matched) => Right(matched)
             // On the test endpoint a runtime error *is* the answer the user needs, so it is reported rather
             // than counted and swallowed the way it is during a browse.
@@ -299,47 +341,27 @@ object CelFilterEngine {
           }
       }
 
-    /** The AST for a source, from the cache or freshly compiled, counted either way. */
-    private def compiled(source: String): F[Either[KuiError, CelAbstractSyntaxTree]] = {
+    /** The prepared program for a source, from the cache or freshly compiled, counted either way. */
+    private def compiled(source: String): F[Either[KuiError, PreparedProgram]] = {
       val key = FilterId.of(source).value
       cache.get(key).flatMap {
-        case Some(ast) => Sync[F].pure(Right(ast))
-        case None =>
-          Sync[F].delay(compile(compiler, limits, source)).flatMap {
-            case Left(error) => metrics.compiled("failure").as(Left(error))
-            case Right(ast) => cache.put(key, ast) >> metrics.compiled("success").as(Right(ast))
-          }
+        case Some(cached) if cached.source == source => Sync[F].pure(Right(cached))
+        case _ => compileAndCache(key, source)
       }
     }
 
-    /** One compiled AST, as a predicate.
-      *
-      * The `Program` is built **once here**, not once per record. That is not an optimisation, it is the
-      * difference between working and not: building a program costs several milliseconds on a cold JIT, and
-      * the per-record deadline is ten. Doing it inside `test` made every first evaluation of every browse
-      * time out — which the suite caught, and which would otherwise have shipped as "the filter mysteriously
-      * drops the first few records".
-      *
-      * A `Program` is immutable and safe to evaluate from many fibers, so one per predicate is also one per
-      * browse rather than one per record.
+    private def compileAndCache(key: String, source: String): F[Either[KuiError, PreparedProgram]] =
+      Sync[F].delay(prepare(compiler, runtime, limits, source)).flatMap {
+        case Left(error) => metrics.compiled("failure").attempt.void.as(Left(error))
+        case Right(preparedProgram) =>
+          cache.put(key, preparedProgram) >>
+            metrics.compiled("success").attempt.void.as(Right(preparedProgram))
+      }
+
+    /** Wraps an already-prepared [[PreparedProgram]] as a `MessagePredicate` in O(1), with no AST traversal
+      * or `runtime.createProgram` on the hot path.
       */
-    private def program(ast: CelAbstractSyntaxTree): MessagePredicate[F] = new MessagePredicate[F] {
-
-      private val prepared: Either[FilterError, CelRuntime.Program] =
-        Either
-          .catchNonFatal(runtime.createProgram(ast))
-          .leftMap(t => FilterError.Runtime(Option(t.getMessage).getOrElse(t.getClass.getSimpleName)))
-
-      /** Computed once per compiled program rather than once per record, so a filter that never mentions
-        * `record.key`/`record.value` — `record.partition == 0` being the obvious one — does not pay to parse
-        * and convert either payload as JSON on every record of the browse. Falls back to converting both, the
-        * pre-existing behaviour, if inspecting the AST itself ever fails; a failure here is a reason to do
-        * the extra work, never a reason to skip a field a filter might actually need.
-        */
-      private val neededDynamicFields: Set[String] =
-        Either
-          .catchNonFatal(CelEnvironment.referencedDynamicFields(ast))
-          .getOrElse(CelEnvironment.AllDynamicFields)
+    private def program(preparedProgram: PreparedProgram): MessagePredicate[F] = new MessagePredicate[F] {
 
       def test(record: FilterableRecord): F[Either[FilterError, Boolean]] = {
         val evaluate = Sync[F]
@@ -353,13 +375,13 @@ object CelFilterEngine {
             // obligated to check for it. `maxJsonValueNodes` is what actually bounds the JSON half of this
             // call regardless (see `CelEnvironment`'s `## The limits`); nothing bounds the CEL half beyond
             // the AST node limit already applied at compile time.
-            prepared.map(
+            preparedProgram.prepared.map(
               _.eval(
                 CelEnvironment.activation(
                   record,
                   limits.maxJsonValueNodes,
                   limits.maxJsonValueChars,
-                  neededDynamicFields
+                  preparedProgram.neededDynamicFields
                 )
               )
             )
@@ -375,7 +397,7 @@ object CelFilterEngine {
             Sync[F].pure(Left(FilterError.Timeout(limits.evaluationDeadline.toMillis)))
           )
           .flatTap {
-            case Left(error) => metrics.errored(error.kind)
+            case Left(error) => metrics.errored(error.kind).attempt.void
             case Right(_) => Sync[F].unit
           }
       }

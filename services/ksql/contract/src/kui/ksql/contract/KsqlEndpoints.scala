@@ -126,7 +126,7 @@ object KsqlEndpoints {
       .name(PlanOperation)
       .summary("What running this statement would do")
       .description(
-        KuiEndpoint.mutationNote(StatementMutation, destructive = false) +
+        KuiEndpoint.planNote(StatementMutation) +
           "Answers what the statement is — a pull query, a push query or a statement — whether it is " +
           "destructive, whether it deletes a Kafka topic, the warnings to show before it is confirmed, " +
           "and a token valid for five minutes and for this statement's exact text. A statement that is " +
@@ -162,7 +162,7 @@ object KsqlEndpoints {
       .name(ExecuteOperation)
       .summary("Run one ksqlDB statement")
       .description(
-        KuiEndpoint.mutationNote(StatementMutation, destructive = true) +
+        KuiEndpoint.destructiveNote(StatementMutation) +
           "One statement per request. A `DROP ... DELETE TOPIC` is refused without the token its plan " +
           "answered with, and the token is checked against the statement's exact text so that a " +
           "confirmed statement cannot be swapped for another one. A `SELECT ... EMIT CHANGES` is refused " +

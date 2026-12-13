@@ -326,4 +326,81 @@ final class ValidationSuite extends KuiSuite {
     assertEquals(lines.size, 3)
     assertEquals(lines.map(_.takeWhile(_ != ':')), lines.map(_.takeWhile(_ != ':')).sorted)
   }
+
+  test(
+    "secret resolution failures accumulate alongside unrelated section errors and keep source attribution"
+  ) {
+    val file = ConfigFixtures.yaml(
+      """kui:
+        |  server:
+        |    port: not-a-port
+        |  gateway:
+        |    principalKeys:
+        |      - kid: "k1"
+        |        key: "env:MISSING_GATEWAY_KEY"
+        |  streaming:
+        |    cursorKey: "env:MISSING_CURSOR_KEY"
+        |  auth:
+        |    type: form
+        |    users:
+        |      - name: ada
+        |        passwordHash: "env:MISSING_ADA_HASH"
+        |  store:
+        |    kafka:
+        |      bootstrapServers: "kafka-1:9092"
+        |      security:
+        |        protocol: SASL_SSL
+        |        mechanism: PLAIN
+        |        username: kui
+        |        password: "env:MISSING_STORE_PW"
+        |    encryptionKey: "env:MISSING_ENC_KEY"
+        |""".stripMargin
+    )
+
+    val found = problems(load(List(file)))
+    val expectedSource = ConfigSourceName.File(file.toString)
+    val byKey = found.map(p => p.key -> p).toMap
+
+    assertEquals(
+      found.map(_.key).sorted,
+      List(
+        "kui.auth.users.0.passwordHash",
+        "kui.gateway.principalKeys.0.key",
+        "kui.server.port",
+        "kui.store.encryptionKey",
+        "kui.store.kafka.security.password",
+        "kui.streaming.cursorKey"
+      )
+    )
+    List(
+      "kui.auth.users.0.passwordHash",
+      "kui.gateway.principalKeys.0.key",
+      "kui.store.encryptionKey",
+      "kui.store.kafka.security.password",
+      "kui.streaming.cursorKey"
+    ).foreach { key =>
+      assertEquals(byKey(key).source, expectedSource, clue = key)
+    }
+  }
+
+  test("secret resolution failures from env and cli layers report Env and Cli sources") {
+    val fromEnv = problems(
+      KuiConfigSource
+        .loadFrom[IO](Nil, Nil, Map("KUI_STREAMING_CURSORKEY" -> "env:MISSING_FROM_ENV"), UrlPolicy.Dev)
+        .unsafeRunSync()
+    )
+    assertEquals(fromEnv.map(p => (p.key, p.source)), List(("kui.streaming.cursorKey", ConfigSourceName.Env)))
+
+    val fromCli = problems(
+      KuiConfigSource
+        .loadFrom[IO](
+          List("--kui.streaming.cursorKey=env:MISSING_FROM_CLI"),
+          Nil,
+          Map.empty,
+          UrlPolicy.Dev
+        )
+        .unsafeRunSync()
+    )
+    assertEquals(fromCli.map(p => (p.key, p.source)), List(("kui.streaming.cursorKey", ConfigSourceName.Cli)))
+  }
 }

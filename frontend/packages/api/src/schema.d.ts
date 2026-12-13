@@ -217,7 +217,7 @@ export interface paths {
         readonly get: operations["cluster.get"];
         /**
          * Register or replace one cluster
-         * @description Part of the cluster.write flow. This call changes nothing. Answers only after the write has been read back from the store, so a 200 means every replica that has caught up can already see it. A version that does not match answers 409 KUI-CONFIG-VERSION-CONFLICT; a deployment with no metadata store answers 501. The response is the redacted profile and never an echo of the request.
+         * @description Mutation (cluster.write). This call changes state. Answers only after the write has been read back from the store, so a 200 means every replica that has caught up can already see it. A version that does not match answers 409 KUI-CONFIG-VERSION-CONFLICT; a deployment with no metadata store answers 501. The response is the redacted profile and never an echo of the request.
          */
         readonly put: operations["cluster.put"];
         readonly post?: never;
@@ -262,7 +262,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Mark one alert event acknowledged
-         * @description Part of the alerts.event.acknowledge flow. This call changes nothing. The event stays in the feed with the name of whoever acknowledged it, which is what an incident review reads. An event that is already closed, and an id that names no event, both answer 409 KUI-INVALID-STATE: from the caller's side they are one fact, and neither message says whether the id ever existed.
+         * @description Mutation (alerts.event.acknowledge). This call changes state. The event stays in the feed with the name of whoever acknowledged it, which is what an incident review reads. An event that is already closed, and an id that names no event, both answer 409 KUI-INVALID-STATE: from the caller's side they are one fact, and neither message says whether the id ever existed.
          */
         readonly post: operations["alerts.acknowledge"];
         readonly delete?: never;
@@ -813,7 +813,7 @@ export interface paths {
         readonly get: operations["schema.compatibility.global"];
         /**
          * Set the registry-wide compatibility level
-         * @description Part of the schema.compatibility.global.set flow. This call changes nothing. It applies to every subject that has no level of its own, so lowering it to NONE removes the compatibility check for all of them at once. Refused on a read-only cluster, and audited either way with the level that was in force before the change.
+         * @description Mutation (schema.compatibility.global.set). This call changes state. It applies to every subject that has no level of its own, so lowering it to NONE removes the compatibility check for all of them at once. Refused on a read-only cluster, and audited either way with the level that was in force before the change.
          */
         readonly put: operations["schema.compatibility.global.set"];
         readonly post?: never;
@@ -857,7 +857,7 @@ export interface paths {
         readonly get: operations["schema.compatibility.subject"];
         /**
          * Set one subject's compatibility level
-         * @description Part of the schema.compatibility.subject.set flow. This call changes nothing. The subject stops following the global level from this point on, which the answer reports as inheritedFromGlobal: false. Refused on a read-only cluster.
+         * @description Mutation (schema.compatibility.subject.set). This call changes state. The subject stops following the global level from this point on, which the answer reports as inheritedFromGlobal: false. Refused on a read-only cluster.
          */
         readonly put: operations["schema.compatibility.subject.set"];
         readonly post?: never;
@@ -882,7 +882,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Register a schema under this subject
-         * @description Mutation (schema.subject.version.register). This call adds a version to the subject and cannot be undone from KUI. The registry decides whether the schema is accepted; a rejection comes back as 400 KUI-VALIDATION carrying the registry's own explanation in details[0], because that sentence names the field that broke the rule and is the only part of the answer anybody can act on. Registering a schema that is already registered under this subject is what the registry calls idempotent: it answers the existing id and version and adds no version. The answer's version is absent when the registry stored the schema and then would not say which version it became, which is a registration that succeeded and a number KUI does not know.
+         * @description Mutation (schema.subject.version.register). This call changes state. Adds a version to the subject, which cannot be undone from KUI. The registry decides whether the schema is accepted; a rejection comes back as 400 KUI-VALIDATION carrying the registry's own explanation in details[0], because that sentence names the field that broke the rule and is the only part of the answer anybody can act on. Registering a schema that is already registered under this subject is what the registry calls idempotent: it answers the existing id and version and adds no version. The answer's version is absent when the registry stored the schema and then would not say which version it became, which is a registration that succeeded and a number KUI does not know.
          */
         readonly post: operations["schema.subject.version.register"];
         readonly delete?: never;
@@ -994,7 +994,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Create a topic
-         * @description Part of the topic.create flow. This call changes nothing. An absent partitions or replicationFactor is passed to the broker as absent, so its own num.partitions and default.replication.factor apply. A name the cluster already has is refused with KUI-INVALID-STATE and 409, which is a different answer from a malformed request.
+         * @description Mutation (topic.create). This call changes state. An absent partitions or replicationFactor is passed to the broker as absent, so its own num.partitions and default.replication.factor apply. A name the cluster already has is refused with KUI-INVALID-STATE and 409, which is a different answer from a malformed request.
          */
         readonly post: operations["topic.create"];
         readonly delete?: never;
@@ -1066,7 +1066,7 @@ export interface paths {
         readonly head?: never;
         /**
          * Set and reset entries of a topic's configuration
-         * @description Part of the topic.config.alter flow. This call changes nothing. Incremental: keys named in neither 'set' nor 'remove' are untouched. A key in 'remove' goes back to the broker's default for it, which is not the same as setting it to that default's current value. The response is the configuration read back afterwards, so a value the broker normalised is the value the caller sees.
+         * @description Mutation (topic.config.alter). This call changes state. Incremental: keys named in neither 'set' nor 'remove' are untouched. A key in 'remove' goes back to the broker's default for it, which is not the same as setting it to that default's current value. The response is the configuration read back afterwards, so a value the broker normalised is the value the caller sees.
          */
         readonly patch: operations["topic.config.update"];
         readonly trace?: never;
@@ -1102,7 +1102,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Publish a record to a topic
-         * @description Part of the produce flow. This call changes nothing. The key and the value are text, turned into bytes by the named serde — the same serde the browser would read them back with. An absent value is a tombstone and not an empty one. The answer names the partition, offset and timestamp the broker assigned to every record written; a shorter list than the requested count means the batch failed part-way and what landed stayed landed. Refused with KUI-READ-ONLY on a read-only cluster, before a producer is opened.
+         * @description Mutation (produce). This call changes state. The key and the value are text, turned into bytes by the named serde — the same serde the browser would read them back with. An absent value is a tombstone and not an empty one. The answer names the partition, offset and timestamp the broker assigned to every record written; a shorter list than the requested count means the batch failed part-way and what landed stayed landed. Refused with KUI-READ-ONLY on a read-only cluster, before a producer is opened.
          */
         readonly post: operations["message.produce"];
         readonly delete?: never;
@@ -1162,7 +1162,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Copy a range of records into another topic
-         * @description Part of the resend flow. This call changes nothing. The records are re-written byte for byte, headers included, and are never deserialized — so a topic KUI cannot decode can still be replayed, which is the case a resend is most often needed for. It is not atomic: cancelled or failed halfway it leaves what it already wrote, and the answer reports how many records were read and how many were written, which differ whenever retention removed part of the source under the copy.
+         * @description Mutation (resend). This call changes state. The records are re-written byte for byte, headers included, and are never deserialized — so a topic KUI cannot decode can still be replayed, which is the case a resend is most often needed for. It is not atomic: cancelled or failed halfway it leaves what it already wrote, and the answer reports how many records were read and how many were written, which differ whenever retention removed part of the source under the copy.
          */
         readonly post: operations["message.resend"];
         readonly delete?: never;
@@ -1496,12 +1496,22 @@ export interface components {
         readonly Available: Record<string, never>;
         /** AwsMskIam */
         readonly AwsMskIam: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            readonly kind: "aws-msk-iam";
             readonly profile?: string;
             readonly roleArn?: string;
             readonly stsRegion?: string;
         };
         /** AzureEntra */
         readonly AzureEntra: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            readonly kind: "azure-entra";
             readonly namespace: string;
             readonly tokenEndpoint?: string;
         };
@@ -1859,10 +1869,21 @@ export interface components {
         };
         /** FromPath */
         readonly FromPath: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            readonly kind: "path";
             readonly path: string;
         };
         /** GcpManagedKafka */
-        readonly GcpManagedKafka: Record<string, never>;
+        readonly GcpManagedKafka: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            readonly kind: "gcp-managed-kafka";
+        };
         /**
          * GroupDetailDto
          * @description One consumer group: its members, their assignments, and its lag per partition
@@ -1946,6 +1967,11 @@ export interface components {
         /** Gssapi */
         readonly Gssapi: {
             readonly keyTab?: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            readonly kind: "gssapi";
             readonly principal: string;
             readonly serviceName: string;
             readonly storeKey: boolean;
@@ -1979,6 +2005,11 @@ export interface components {
         readonly Inline: {
             /** @description A credential. Internal channel only; never on /api/v1 */
             readonly base64: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            readonly kind: "inline";
         };
         /** KeyStoreRef */
         readonly KeyStoreRef: {
@@ -2125,6 +2156,11 @@ export interface components {
             readonly clientId: string;
             /** @description A credential. Internal channel only; never on /api/v1 */
             readonly clientSecret: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            readonly kind: "oauthbearer";
             readonly scope?: string;
             readonly tokenEndpoint: string;
         };
@@ -2243,16 +2279,23 @@ export interface components {
         };
         /** Plain */
         readonly Plain: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            readonly kind: "plain";
             /** @description A credential. Internal channel only; never on /api/v1 */
             readonly password: string;
             readonly username: string;
         };
-        /** Plain */
-        readonly Plain1: {
-            readonly value: string;
-        };
         /** Plaintext */
-        readonly Plaintext: Record<string, never>;
+        readonly Plaintext: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            readonly kind: "plaintext";
+        };
         /**
          * PlannedPartitionDto
          * @description What one partition's committed offset is now and what it would become
@@ -2324,8 +2367,14 @@ export interface components {
         readonly ProduceResultDto: {
             readonly records?: readonly components["schemas"]["ProducedRecordDto"][];
         };
-        /** PropertyValue */
-        readonly PropertyValue: components["schemas"]["Plain1"] | components["schemas"]["Sensitive"];
+        /**
+         * PropertyValue
+         * @description One Kafka client property override, carrying whether its value is sensitive
+         */
+        readonly PropertyValue: {
+            readonly sensitive: boolean;
+            readonly value: string;
+        };
         /**
          * PurgeConfirmRequest
          * @description The plan token to apply. Nothing else: the plan already fixed what will be deleted
@@ -2625,6 +2674,11 @@ export interface components {
         };
         /** Sasl */
         readonly Sasl: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            readonly kind: "sasl";
             readonly mechanism: components["schemas"]["SaslMechanism"];
             /** @description SASL_PLAINTEXT or SASL_SSL */
             readonly protocol: string;
@@ -2660,12 +2714,22 @@ export interface components {
         };
         /** ScramSha256 */
         readonly ScramSha256: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            readonly kind: "scram-sha-256";
             /** @description A credential. Internal channel only; never on /api/v1 */
             readonly password: string;
             readonly username: string;
         };
         /** ScramSha512 */
         readonly ScramSha512: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            readonly kind: "scram-sha-512";
             /** @description A credential. Internal channel only; never on /api/v1 */
             readonly password: string;
             readonly username: string;
@@ -2687,11 +2751,6 @@ export interface components {
             readonly subjects?: readonly components["schemas"]["SubjectHitDto"][];
             readonly topics?: readonly components["schemas"]["TopicHitDto"][];
         };
-        /** Sensitive */
-        readonly Sensitive: {
-            /** @description A credential. Internal channel only; never on /api/v1 */
-            readonly value: string;
-        };
         /**
          * SetCompatibilityRequest
          * @description The level to set: BACKWARD, BACKWARD_TRANSITIVE, FORWARD, FORWARD_TRANSITIVE, FULL, FULL_TRANSITIVE or NONE
@@ -2705,6 +2764,11 @@ export interface components {
         };
         /** Ssl */
         readonly Ssl: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            readonly kind: "ssl";
             readonly tls: components["schemas"]["TlsConfig"];
         };
         /**
@@ -3429,7 +3493,7 @@ export interface operations {
             readonly query?: {
                 /** @description How many events to return, 1 to 200 */
                 readonly limit?: number;
-                /** @description When true, this principal's read marker moves to now after unreadCount has been computed, so the caller still learns how many it had not seen. Default false, so a card polling the feed does not clear somebody's bell */
+                /** @description When true, this principal's read marker moves to now before unreadCount is computed, so the returned feed reflects the updated state (unreadCount = 0, lastReadAt = now). Default false, so a card polling the feed does not clear somebody's bell. */
                 readonly markRead?: boolean;
             };
             readonly header?: never;

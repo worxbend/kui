@@ -135,7 +135,10 @@ object Host {
 opaque type Port = Int
 
 object Port {
-  def from(raw: Int): Either[ValidationError, Port] = Checks.within("port", 1, 65535)(raw)
+  private[kernel] val Min: Int = 1
+  private[kernel] val Max: Int = 65535
+
+  def from(raw: Int): Either[ValidationError, Port] = Checks.within("port", Min, Max)(raw)
 
   /** Wraps a value that has already been validated somewhere else. Never call it on user input. */
   def unsafe(raw: Int): Port = raw

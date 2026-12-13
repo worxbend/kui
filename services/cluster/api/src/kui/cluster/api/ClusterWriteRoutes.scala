@@ -90,7 +90,7 @@ object ClusterWriteRoutes {
                       for {
                         written <- write.put(profile, expected)
                         now <- Clock[F].realTimeInstant
-                      } yield written.map(ClusterMapping.profile(_, now))
+                      } yield written.map(ClusterMapping.redactedProfile(_, now))
                   }
               }
             }

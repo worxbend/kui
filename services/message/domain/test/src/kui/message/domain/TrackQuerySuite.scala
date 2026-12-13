@@ -25,6 +25,7 @@ final class TrackQuerySuite extends ScalaCheckSuite {
       until: Instant = t0.plusSeconds(3600),
       matcher: TrackMatch = TrackMatch(MatchSource.Header("orderId"), MatchOperator.Equals, "4471"),
       limit: Option[Int] = None,
+      correlationKey: Option[CorrelationKey] = None,
       maxWindow: Duration = TrackQuery.DefaultMaxWindow
   ) =
     TrackQuery.of(
@@ -35,7 +36,7 @@ final class TrackQuerySuite extends ScalaCheckSuite {
       matcher = matcher,
       limit = limit,
       isolation = None,
-      correlationKey = None,
+      correlationKey = correlationKey,
       maxWindow = maxWindow
     )
 
@@ -57,8 +58,34 @@ final class TrackQuerySuite extends ScalaCheckSuite {
     // empty string for "the value", which turns a header search with a forgotten name into a value search
     // that returns plausible, wrong results instead of failing.
     assert(build(matcher = TrackMatch(MatchSource.Header(""), MatchOperator.Equals, "x")).isLeft)
+    assert(build(matcher = TrackMatch(MatchSource.Header(""), MatchOperator.Regex, "order-\\d+")).isLeft)
+    assert(
+      build(matcher = TrackMatch(MatchSource.Header("orderId"), MatchOperator.Regex, "order-\\d+")).isRight
+    )
     assert(build(matcher = TrackMatch(MatchSource.Value, MatchOperator.Contains, "x")).isRight)
     assert(build(matcher = TrackMatch(MatchSource.Key, MatchOperator.Contains, "x")).isRight)
+  }
+
+  test("emptyHeaderSourceWithRegexReportsSourceField") {
+    build(matcher = TrackMatch(MatchSource.Header(""), MatchOperator.Regex, "order-\\d+")) match {
+      case Left(error) =>
+        assertEquals(error.code, ErrorCode.Validation)
+        assertEquals(error.details.flatMap(_.field), List("match.source"))
+      case Right(query) => fail(s"expected empty header source under regex to be rejected, got $query")
+    }
+  }
+
+  test("correlationKeyMustBeNonEmptyWhenPresent") {
+    val emptyHeader = build(correlationKey = Some(CorrelationKey.Header("")))
+    val emptyPath = build(correlationKey = Some(CorrelationKey.JsonPath("")))
+
+    assertEquals(emptyHeader.left.map(_.code), Left(ErrorCode.Validation))
+    assertEquals(emptyHeader.left.map(_.details.flatMap(_.field)), Left(List("correlationKey")))
+    assertEquals(emptyPath.left.map(_.code), Left(ErrorCode.Validation))
+    assertEquals(emptyPath.left.map(_.details.flatMap(_.field)), Left(List("correlationKey")))
+
+    assert(build(correlationKey = Some(CorrelationKey.Header("x-correlation-id"))).isRight)
+    assert(build(correlationKey = Some(CorrelationKey.JsonPath("$.orderId"))).isRight)
   }
 
   test("regexIsValidatedAtConstruction") {
@@ -88,7 +115,10 @@ final class TrackQuerySuite extends ScalaCheckSuite {
       build(topics = Nil),
       build(until = t0.minusSeconds(1)),
       build(until = t0.plus(Duration.ofDays(30))),
-      build(matcher = TrackMatch(MatchSource.Value, MatchOperator.Regex, "(("))
+      build(matcher = TrackMatch(MatchSource.Value, MatchOperator.Regex, "((")),
+      build(matcher = TrackMatch(MatchSource.Header(""), MatchOperator.Regex, "order-\\d+")),
+      build(correlationKey = Some(CorrelationKey.Header(""))),
+      build(correlationKey = Some(CorrelationKey.JsonPath("")))
     )
 
     forAll(rejections) { attempt =>

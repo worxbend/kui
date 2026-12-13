@@ -64,7 +64,10 @@ object BrowseCursor {
   ): BrowseCursor =
     from(
       request,
-      lastSeen.map((partition, offset) => partition -> Offset.unsafe(offset.value + 1L)),
+      lastSeen.map { (partition, offset) =>
+        val next = if offset.value == Long.MaxValue then offset else Offset.unsafe(offset.value + 1L)
+        partition -> next
+      },
       now,
       ttl
     )

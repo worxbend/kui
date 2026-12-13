@@ -19,7 +19,7 @@ final case class PlannedPurge(
   /** How many records this partition loses. Zero for a partition that is already empty, which is a fact and
     * not a refusal: a topic where three partitions hold data and one does not is purged in full.
     */
-  def records: Long = highWatermark.value - lowWatermark.value
+  def records: Long = math.max(0L, highWatermark.value - lowWatermark.value)
 
   def isEmpty: Boolean = records <= 0L
 
@@ -58,8 +58,8 @@ final case class PurgePlan(
     computedAt: Instant
 ) {
 
-  /** Every record the purge destroys, summed. */
-  def records: Long = partitions.map(_.records).sum
+  /** Every record the purge destroys, summed with saturation so overflow never wraps negative. */
+  def records: Long = PurgePlan.saturatingSum(partitions.map(_.records))
 
   /** True when there is nothing to delete. The screen says so and offers no confirmation: a confirmation
     * dialogue for an operation that changes nothing teaches operators to click through confirmations.
@@ -119,7 +119,7 @@ object PurgePlan {
       computedAt: Instant
   ): PurgePlan = {
     val ordered = partitions.sortBy(_.partition.value)
-    val total = ordered.map(_.records).sum
+    val total = saturatingSum(ordered.map(_.records))
 
     val lost =
       if total <= 0L then Nil
@@ -161,6 +161,12 @@ object PurgePlan {
 
     PurgePlan(topic, ordered, lost ++ compacted ++ offsets, computedAt)
   }
+
+  private def saturatingSum(counts: List[Long]): Long =
+    counts.foldLeft(0L) { (acc, count) =>
+      val nonNegative = math.max(0L, count)
+      if nonNegative > Long.MaxValue - acc then Long.MaxValue else acc + nonNegative
+    }
 
   given CanEqual[PurgePlan, PurgePlan] = CanEqual.derived
 }

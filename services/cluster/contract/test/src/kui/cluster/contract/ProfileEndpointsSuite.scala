@@ -2,14 +2,16 @@ package kui.cluster.contract
 
 import java.time.Instant
 
+import io.circe.Json
 import io.circe.parser.parse
 import io.circe.syntax.*
 import munit.ScalaCheckSuite
 import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
-import sttp.tapir.{EndpointIO, EndpointInput}
+import sttp.tapir.{EndpointIO, EndpointInput, Schema, SchemaType}
 
 import kui.cluster.contract.dto.*
+import kui.cluster.contract.dto.ClusterConnectionCodecs.given
 import kui.contracts.KuiEndpoint
 import kui.kernel.cluster.{
   AdminTuning,
@@ -17,6 +19,7 @@ import kui.kernel.cluster.{
   ClientProperties,
   ClusterSecurity,
   KeyStoreRef,
+  PropertyValue,
   SaslMechanism,
   SaslProtocol,
   StoreSource,
@@ -240,5 +243,117 @@ final class ProfileEndpointsSuite extends ScalaCheckSuite {
     // /api/v1 as well would add a browser-reachable surface with no browser consumer.
     assert(!ClusterEndpoints.all.exists(_.info.name.contains("cluster.profile")))
     assertEquals(ProfileEndpoints.all.flatMap(_.info.name), List("cluster.profile"))
+  }
+
+  List(
+    "Long.MinValue" -> Long.MinValue,
+    "Long.MaxValue" -> Long.MaxValue,
+    "just above FiniteDuration ceiling" -> ((Long.MaxValue / 1_000_000L) + 1L),
+    "zero" -> 0L,
+    "negative" -> -1L
+  ).foreach { case (label, badMs) =>
+    List("requestTimeoutMs", "apiTimeoutMs", "metadataRefreshMs", "capabilityRefreshMs").foreach { field =>
+      test(s"outOfRangeAdminDurationReturnsDecodingFailureInsteadOfThrowing-$field-$label") {
+        val payload = AdminTuning.default.asJson.mapObject(_.add(field, Json.fromLong(badMs)))
+        val decoded = payload.as[AdminTuning]
+        assert(decoded.isLeft, s"expected Left for $field=$badMs, got $decoded")
+      }
+    }
+  }
+
+  test("adminTuningDecoderEnforcesDomainValidationInvariants") {
+    val requestLongerThanApi = AdminTuning.default.asJson.mapObject(
+      _.add("requestTimeoutMs", Json.fromLong(60_000L)).add("apiTimeoutMs", Json.fromLong(30_000L))
+    )
+    assert(requestLongerThanApi.as[AdminTuning].isLeft)
+
+    val aboveKafkaIntMax = AdminTuning.default.asJson.mapObject(
+      _.add("apiTimeoutMs", Json.fromLong(Int.MaxValue.toLong + 1L))
+    )
+    assert(aboveKafkaIntMax.as[AdminTuning].isLeft)
+
+    val zeroParallelism = AdminTuning.default.asJson.mapObject(_.add("parallelism", Json.fromInt(0)))
+    assert(zeroParallelism.as[AdminTuning].isLeft)
+  }
+
+  test("propertyValueDecoderRequiresExplicitSensitiveField") {
+    val omitted = parse("""{"value":"top-secret"}""").flatMap(_.as[PropertyValue])
+    assert(omitted.isLeft, s"omitting sensitive must fail decoding, got $omitted")
+  }
+
+  test("clientPropertiesDecoderPromotesSensitiveKeysEvenWhenMarkedPlainOnTheWire") {
+    val downgraded = parse(
+      """{
+        |  "ssl.truststore.password": {"sensitive": false, "value": "hunter2"},
+        |  "ssl.endpoint.identification.algorithm": {"sensitive": false, "value": "https"}
+        |}""".stripMargin
+    ).flatMap(_.as[ClientProperties])
+
+    val props = downgraded.fold(failure => fail(failure.getMessage), identity)
+    assertEquals(props.get("ssl.truststore.password"), Some(PropertyValue.Sensitive(Secret("hunter2"))))
+    assertEquals(props.redactedValues("ssl.truststore.password"), PropertyValue.RedactedMarker)
+    assertEquals(props.get("ssl.endpoint.identification.algorithm"), Some(PropertyValue.Plain("https")))
+  }
+
+  test("tapirSchemasMatchHandWrittenDiscriminatedAndPropertyValueWireFormats") {
+    val propertySchema = summon[Schema[PropertyValue]]
+    propertySchema.schemaType match {
+      case product: SchemaType.SProduct[?] =>
+        assertEquals(product.fields.map(_.name.encodedName), List("sensitive", "value"))
+      case other => fail(s"expected SProduct for PropertyValue, got $other")
+    }
+
+    def assertDiscriminated(schema: Schema[?], expectedKinds: Set[String]): Unit =
+      schema.schemaType match {
+        case coproduct: SchemaType.SCoproduct[?] =>
+          val disc = coproduct.discriminator.getOrElse(fail(s"missing discriminator on ${schema.name}"))
+          assertEquals(disc.name.encodedName, "kind")
+          assertEquals(disc.mapping.keySet, expectedKinds)
+          coproduct.subtypes.foreach { subtype =>
+            subtype.schemaType match {
+              case product: SchemaType.SProduct[?] =>
+                assert(
+                  product.fields.exists(_.name.encodedName == "kind"),
+                  s"subtype ${subtype.name} is missing required 'kind' field"
+                )
+              case other => fail(s"expected SProduct subtype on ${schema.name}, got $other")
+            }
+          }
+        case other => fail(s"expected SCoproduct for ${schema.name}, got $other")
+      }
+
+    assertDiscriminated(summon[Schema[StoreSource]], Set("inline", "path"))
+    assertDiscriminated(
+      summon[Schema[SaslMechanism]],
+      Set(
+        "plain",
+        "scram-sha-256",
+        "scram-sha-512",
+        "gssapi",
+        "oauthbearer",
+        "aws-msk-iam",
+        "azure-entra",
+        "gcp-managed-kafka"
+      )
+    )
+    assertDiscriminated(summon[Schema[ClusterSecurity]], Set("plaintext", "ssl", "sasl"))
+
+    // Verify the golden clusterProfile document conforms structurally to these schemas' field shapes.
+    val golden = parse(GoldenDocuments.clusterProfile).fold(failure => fail(failure.message), identity)
+    val security = golden.hcursor.downField("security")
+    assertEquals(security.get[String]("kind"), Right("sasl"))
+    assertEquals(security.downField("mechanism").get[String]("kind"), Right("scram-sha-512"))
+    assertEquals(
+      security.downField("tls").downField("truststore").downField("source").get[String]("kind"),
+      Right("path")
+    )
+    assertEquals(
+      golden.hcursor
+        .downField("properties")
+        .downField("ssl.truststore.password")
+        .keys
+        .map(_.toSet),
+      Some(Set("sensitive", "value"))
+    )
   }
 }

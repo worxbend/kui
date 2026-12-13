@@ -611,4 +611,184 @@ final class SecuredRoutesSuite extends CatsEffectSuite {
       }
     }
   }
+
+  // -----------------------------------------------------------------------------------------------
+  // %2F-encoded path parameters: segment-aligned RBAC enforcement
+  // -----------------------------------------------------------------------------------------------
+
+  private val deleteGroupEndpoint: Endpoint[SignedPrincipal, (String, String), ErrorEnvelope, String, Any] =
+    KuiEndpoint.internal.delete
+      .in("internal" / "v1" / "clusters" / path[String]("clusterId") / "groups" / path[String]("groupId"))
+      .out(stringBody)
+      .attribute(
+        EndpointAuthorization.Key,
+        EndpointAuthorization.one(
+          "deleteGroup",
+          ResourceRequirement.named(Resource.ConsumerGroup, "groupId", Action.ConsumerGroupDelete)
+        )
+      )
+
+  private val resetGroupEndpoint
+      : Endpoint[SignedPrincipal, (String, String, Echo), ErrorEnvelope, Echo, Any] =
+    KuiEndpoint.internal.post
+      .in(
+        "internal" / "v1" / "clusters" / path[String]("clusterId") / "groups" / path[String]("groupId") /
+          "offsets"
+      )
+      .in(jsonBody[Echo])
+      .out(jsonBody[Echo])
+      .attribute(
+        EndpointAuthorization.Key,
+        EndpointAuthorization(
+          "resetGroupOffsets",
+          List(
+            ResourceRequirement.named(Resource.ConsumerGroup, "groupId", Action.ConsumerGroupResetOffsets),
+            ResourceRequirement.inBody(Resource.Topic, "topic", Action.TopicView)
+          )
+        )
+      )
+
+  test("apply refuses %2F path parameter spoofing against unauthorized or read-only clusters") {
+    val prod = ClusterId.unsafe("prod")
+    val sandbox = ClusterId.unsafe("sandbox")
+    val rbac = RbacPolicy(
+      roles = List(
+        Role(
+          name = ReaderRole,
+          clusters = Set(sandbox),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(
+              Resource.ConsumerGroup,
+              Some(ResourcePattern.compile("allowed|team/.*").getOrElse(fail("invalid regex"))),
+              Set(Action.ConsumerGroupDelete)
+            )
+          )
+        )
+      ),
+      defaultRole = None
+    )
+
+    withTestkit { (_, counter, logger) =>
+      val guard = RbacGuard.fromPolicy[IO](
+        rbac,
+        id => if id == prod then ClusterFlags(readOnly = true) else ClusterFlags.Writable,
+        logger
+      )
+      val secured = new SecuredRoutes[IO](PrincipalCodec.inProcess[IO], Service, counter, logger, guard)
+
+      for {
+        invocations <- Ref.of[IO, Int](0)
+        backend = stubBackend(
+          List(
+            secured(deleteGroupEndpoint) { _ => input =>
+              invocations.update(_ + 1).as(s"${input._1}:${input._2}".asRight[KuiError])
+            }
+          )
+        )
+        attackUri = Uri.unsafeParse(
+          "http://message/internal/v1/clusters/prod/groups/sandbox%2Fgroups%2Fallowed"
+        )
+        attackToken <- token(
+          RequestDigest.ofRequestLine("DELETE", attackUri.path.mkString("/", "/", ""))
+        )
+        legitUri = Uri.unsafeParse("http://message/internal/v1/clusters/sandbox/groups/team%2Forders")
+        legitToken <- token(
+          RequestDigest.ofRequestLine("DELETE", legitUri.path.mkString("/", "/", ""))
+        )
+        attackResp <- basicRequest
+          .delete(attackUri)
+          .header(KuiEndpoint.PrincipalHeader, attackToken.value)
+          .response(asStringAlways)
+          .send(backend)
+        callsAfterAttack <- invocations.get
+        legitResp <- basicRequest
+          .delete(legitUri)
+          .header(KuiEndpoint.PrincipalHeader, legitToken.value)
+          .response(asStringAlways)
+          .send(backend)
+      } yield {
+        assertEquals(attackResp.code.code, 403)
+        assertEquals(code(attackResp), Some("KUI-FORBIDDEN"))
+        assertEquals(callsAfterAttack, 0, "handler logic must not run on %2F RBAC bypass attempt")
+        assertEquals(legitResp.code.code, 200)
+        assertEquals(legitResp.body, "sandbox:team/orders")
+      }
+    }
+  }
+
+  test("withBodyAuthorized refuses %2F path parameter spoofing against read-only clusters") {
+    val prod = ClusterId.unsafe("prod")
+    val sandbox = ClusterId.unsafe("sandbox")
+    val anyPattern = Some(ResourcePattern.compile(".*").getOrElse(fail("invalid regex")))
+    val rbac = RbacPolicy(
+      roles = List(
+        Role(
+          name = ReaderRole,
+          clusters = Set(prod, sandbox),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(Resource.ConsumerGroup, anyPattern, Set(Action.ConsumerGroupResetOffsets)),
+            RbacPolicy.permission(Resource.Topic, anyPattern, Set(Action.TopicView))
+          )
+        )
+      ),
+      defaultRole = None
+    )
+
+    withTestkit { (_, counter, logger) =>
+      val guard = RbacGuard.fromPolicy[IO](
+        rbac,
+        id => if id == prod then ClusterFlags(readOnly = true) else ClusterFlags.Writable,
+        logger
+      )
+      val secured = new SecuredRoutes[IO](PrincipalCodec.inProcess[IO], Service, counter, logger, guard)
+      val body = Echo("orders")
+
+      for {
+        invocations <- Ref.of[IO, Int](0)
+        backend = stubBackend(
+          List(
+            secured.withBodyAuthorized(resetGroupEndpoint)(input => SecuredRoutes.bodyBytes(input._3))(
+              input => Map("topic" -> List(input._3.text))
+            ) { _ => input =>
+              invocations.update(_ + 1).as(input._3.asRight[KuiError])
+            }
+          )
+        )
+        attackUri = Uri.unsafeParse(
+          "http://message/internal/v1/clusters/prod/groups/sandbox%2Fgroups%2Fallowed/offsets"
+        )
+        attackToken <- token(
+          RequestDigests.of("POST", attackUri.path.mkString("/", "/", ""), SecuredRoutes.bodyBytes(body))
+        )
+        legitUri = Uri.unsafeParse(
+          "http://message/internal/v1/clusters/sandbox/groups/team%2Forders/offsets"
+        )
+        legitToken <- token(
+          RequestDigests.of("POST", legitUri.path.mkString("/", "/", ""), SecuredRoutes.bodyBytes(body))
+        )
+        attackResp <- basicRequest
+          .post(attackUri)
+          .header(KuiEndpoint.PrincipalHeader, attackToken.value)
+          .header("Content-Type", "application/json")
+          .body(SecuredRoutes.bodyBytes(body))
+          .response(asStringAlways)
+          .send(backend)
+        callsAfterAttack <- invocations.get
+        legitResp <- basicRequest
+          .post(legitUri)
+          .header(KuiEndpoint.PrincipalHeader, legitToken.value)
+          .header("Content-Type", "application/json")
+          .body(SecuredRoutes.bodyBytes(body))
+          .response(asStringAlways)
+          .send(backend)
+      } yield {
+        assertEquals(attackResp.code.code, 403)
+        assertEquals(code(attackResp), Some("KUI-FORBIDDEN"))
+        assertEquals(callsAfterAttack, 0)
+        assertEquals(legitResp.code.code, 200)
+      }
+    }
+  }
 }

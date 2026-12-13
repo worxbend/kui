@@ -1,6 +1,12 @@
 package kui.ksql.infrastructure
 
-import cats.effect.{IO, Ref}
+import java.net.InetSocketAddress
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicInteger
+
+import cats.data.NonEmptyList
+import cats.effect.{IO, Ref, Resource}
+import com.sun.net.httpserver.HttpServer
 import fs2.{Chunk, Stream}
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.impl.cats.implicits.*
@@ -8,10 +14,14 @@ import sttp.client4.testing.{BackendStub, ResponseStub, StreamBackendStub, StubB
 import sttp.client4.{Backend, StreamBackend}
 import sttp.model.StatusCode
 
-import kui.config.SafeUrl
-import kui.kernel.error.ErrorCode
+import kui.config.{HttpTlsConfig, SafeUrl, UrlPolicy}
+import kui.http.upstream.{CircuitState, HttpTls, UpstreamClient, UpstreamConfig}
+import kui.kernel.ServiceId
+import kui.kernel.error.{ErrorCode, InfrastructureError}
 import kui.ksql.domain.*
+import kui.observability.Telemetry
 import kui.testkit.KuiIOSuite
+import kui.testkit.fakes.FakeStructuredLogger
 
 /** What the client does with each answer a ksqlDB server can give.
   *
@@ -716,5 +726,110 @@ final class KsqlHttpSuite extends KuiIOSuite {
         assertEquals(frames.lastOption.flatMap(_.left.toOption.map(_.code)), Some(ErrorCode.UpstreamKsql))
         assertEquals(frames.size, 2)
       }
+  }
+
+  test(
+    "HttpTls loopback serves /ksql and /query normally and maps oversized chunked bodies to UpstreamKsql"
+  ) {
+    val ksqlCalls = new AtomicInteger(0)
+    val queryCalls = new AtomicInteger(0)
+    val smallListing =
+      """[{"@type":"streams","streams":[{"name":"ORDERS","topic":"orders","valueFormat":"JSON"}]}]"""
+    val smallQuery = """[{"header":{"schema":"`ID` STRING"}},{"row":{"columns":["17"]}}]"""
+    val oversizedBody = "[" + ("{\"k\":\"value\"}," * 40) + "{\"end\":1}]"
+
+    val httpServer: Resource[IO, HttpServer] = Resource.make(IO.blocking {
+      val running = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+      val _ = running.createContext(
+        "/ksql",
+        exchange => {
+          val n = ksqlCalls.incrementAndGet()
+          val payload = if n == 1 then smallListing else oversizedBody
+          val bytes = payload.getBytes(StandardCharsets.UTF_8)
+          exchange.getResponseHeaders.add("Content-Type", KsqlHttp.MediaType)
+          exchange.sendResponseHeaders(200, if n == 1 then bytes.length.toLong else 0L)
+          val out = exchange.getResponseBody
+          out.write(bytes)
+          out.close()
+          exchange.close()
+        }
+      )
+      val _ = running.createContext(
+        "/query",
+        exchange => {
+          val n = queryCalls.incrementAndGet()
+          val payload = if n == 1 then smallQuery else oversizedBody
+          val bytes = payload.getBytes(StandardCharsets.UTF_8)
+          exchange.getResponseHeaders.add("Content-Type", KsqlHttp.MediaType)
+          exchange.sendResponseHeaders(200, if n == 1 then bytes.length.toLong else 0L)
+          val out = exchange.getResponseBody
+          out.write(bytes)
+          out.close()
+          exchange.close()
+        }
+      )
+      running.start()
+      running
+    })(running => IO.blocking(running.stop(0)))
+
+    val pullStatement = KsqlStatement.parse("SELECT * FROM ORDERS WHERE ID = '17';").toOption.get
+
+    httpServer.use { running =>
+      val url = SafeUrl.unsafe(s"http://127.0.0.1:${running.getAddress.getPort}")
+      val config = UpstreamConfig(
+        name = KsqlHttp.UpstreamName,
+        urls = NonEmptyList.one(url),
+        maxRetries = 2,
+        urlPolicy = UrlPolicy.Dev
+      )
+      for {
+        logger <- FakeStructuredLogger[IO]
+        outcome <- HttpTls.resource[IO](HttpTlsConfig.Default, UrlPolicy.Dev).use { transport =>
+          UpstreamClient
+            .resource[IO](config, transport, Telemetry.noop[IO], ServiceId.unsafe("ksql"), logger)
+            .use { upstream =>
+              val client = new KsqlHttp[IO](
+                upstream.backend,
+                transport,
+                url,
+                scala.concurrent.duration.Duration(30, "seconds"),
+                KsqlCredentials.anonymous[IO],
+                maxStatementResponseBytes = 256L,
+                maxPullQueryResponseBytes = 256L
+              )
+              for {
+                normalObjects <- client.objects
+                oversizedObjects <- client.objects
+                normalPull <- client.execute(pullStatement)
+                oversizedPull <- client.execute(pullStatement)
+                breakerState <- upstream.currentState
+              } yield (normalObjects, oversizedObjects, normalPull, oversizedPull, breakerState)
+            }
+        }
+      } yield {
+        assertEquals(outcome._1.map(_.items.map(_.name)), Right(List("ORDERS")))
+        outcome._2 match {
+          case Left(InfrastructureError.Remote(code, message, Nil)) =>
+            assertEquals(code, ErrorCode.UpstreamKsql)
+            assert(message.contains("256-byte limit"), message)
+          case other =>
+            fail(s"expected UpstreamKsql size-limit error on /ksql, got $other")
+        }
+        assertEquals(
+          outcome._3,
+          Right(StatementOutcome.Rows(List("ID"), List(List(Some("17")))))
+        )
+        outcome._4 match {
+          case Left(InfrastructureError.Remote(code, message, Nil)) =>
+            assertEquals(code, ErrorCode.UpstreamKsql)
+            assert(message.contains("256-byte limit"), message)
+          case other =>
+            fail(s"expected UpstreamKsql size-limit error on /query, got $other")
+        }
+        assertEquals(ksqlCalls.get(), 2)
+        assertEquals(queryCalls.get(), 2)
+        assertEquals(outcome._5, CircuitState.Closed)
+      }
+    }
   }
 }

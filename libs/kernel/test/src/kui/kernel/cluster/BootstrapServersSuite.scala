@@ -3,6 +3,7 @@ package kui.kernel.cluster
 import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
 
+import kui.kernel.ValidationError
 import kui.testkit.{ClusterGenerators, KuiSuite}
 
 /** What `BootstrapServers` accepts, what it refuses, and which field it blames.
@@ -69,6 +70,45 @@ final class BootstrapServersSuite extends KuiSuite {
   test("rejectsAnUnbracketedHostThatContainsMoreThanOneColon") {
     assertEquals(parsed("host:name:9092"), Left("bootstrapServers"))
     assertEquals(parsed("[]:9092"), Left("bootstrapServers"))
+    assertEquals(parsed("[broker]:9092"), Left("bootstrapServers"))
+    assertEquals(parsed("[[::1]]:9092"), Left("bootstrapServers"))
+    assertEquals(parsed("bro[ker]:9092"), Left("bootstrapServers"))
+  }
+
+  test("rejectsHostsWithWhitespacePathSeparatorsControlCharsOrExcessLength") {
+    List(
+      "broker 1:9092",
+      "broker\t1:9092",
+      "broker/x:9092",
+      "broker\\x:9092",
+      "broker\u0000:9092",
+      "broker\n:9092",
+      s"${"a" * 254}:9092"
+    ).foreach { raw =>
+      BootstrapServers.from(raw) match {
+        case Left(ValidationError.Format("bootstrapServers", _, _)) => ()
+        case other => fail(s"expected Format error on bootstrapServers for '$raw', got $other")
+      }
+    }
+  }
+
+  test("rejectsNonAsciiDigitsInPortAsFormatAndOverflowingAsciiDigitsAsRange") {
+    val arabicPort = "broker:\u0669\u0660\u0669\u0662"
+    BootstrapServers.from(arabicPort) match {
+      case Left(ValidationError.Format("bootstrapServers", _, _)) => ()
+      case other => fail(s"expected Format error for non-ASCII digits, got $other")
+    }
+
+    val devanagariPort = "broker:\u096f\u0966\u096f\u0968"
+    BootstrapServers.from(devanagariPort) match {
+      case Left(ValidationError.Format("bootstrapServers", _, _)) => ()
+      case other => fail(s"expected Format error for Devanagari digits, got $other")
+    }
+
+    BootstrapServers.from("broker:99999999999999") match {
+      case Left(ValidationError.Range("bootstrapServers", Some("1"), Some("65535"), "99999999999999")) => ()
+      case other => fail(s"expected Range error for overflowing ASCII digits, got $other")
+    }
   }
 
   property("valueRoundTripsThroughFromForEveryGeneratedList") {

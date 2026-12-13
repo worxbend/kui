@@ -128,6 +128,24 @@ final class MessageMappingSuite extends FunSuite {
     assertEquals(budget.get[Long]("millisLeft"), Right(0L))
   }
 
+  test("a read count above Int.MaxValue clamps recordsLeft to zero instead of wrapping negative") {
+    val hugeReads = List(Int.MaxValue.toLong + 100L, Long.MaxValue)
+    hugeReads.foreach { readCount =>
+      val budget = frameOf(
+        BrowseEvent.Consumed(
+          bytes = 1024L,
+          read = readCount,
+          delivered = 10L,
+          filterErrors = 0L,
+          elapsed = FiniteDuration(1L, "seconds"),
+          budget = PollBudget.unsafe(100, 2048L, FiniteDuration(30, "seconds"))
+        )
+      ).hcursor.downField("budget")
+
+      assertEquals(budget.get[Int]("recordsLeft"), Right(0), s"for read=$readCount")
+    }
+  }
+
   test("a raw scan budget ending is distinct from an exhausted topic on the wire") {
     assertEquals(MessageMapping.doneReason(BrowseEnd.Budget), DoneReason.Budget)
   }

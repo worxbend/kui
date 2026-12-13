@@ -1,6 +1,9 @@
 package kui.kafka
 
+import scala.concurrent.duration.*
+
 import cats.effect.IO
+import org.apache.kafka.clients.consumer.ConsumerConfig
 
 import kui.kernel.ClusterId
 import kui.kernel.cluster.{
@@ -32,8 +35,11 @@ final class ConsumerFactorySuite extends KuiIOSuite {
     admin = AdminTuning.default
   )
 
-  private def properties(groupId: Option[String]): IO[Map[String, String]] =
-    ConsumerFactory.settings[IO](connection, groupId).use {
+  private def properties(
+      groupId: Option[String],
+      conn: ClusterConnection = connection
+  ): IO[Map[String, String]] =
+    ConsumerFactory.settings[IO](conn, groupId).use {
       case Left(error) => IO.raiseError(new AssertionError(s"settings failed: $error"))
       case Right(settings) => IO.pure(settings.properties)
     }
@@ -54,5 +60,50 @@ final class ConsumerFactorySuite extends KuiIOSuite {
 
   test("noGroupIdWhenNoneIsAskedFor") {
     properties(None).map(props => assertEquals(props.get("group.id"), None))
+  }
+
+  test("clusterTimeoutDefaultsReachConsumerSettings") {
+    val tuned = connection.copy(
+      admin = AdminTuning.default.copy(requestTimeout = 8.seconds, apiTimeout = 15.seconds)
+    )
+
+    properties(None, tuned).map { props =>
+      assertEquals(props.get(ConsumerConfig.REQUEST_TIMEOUT_MS_CONFIG), Some("8000"))
+      assertEquals(props.get(ConsumerConfig.DEFAULT_API_TIMEOUT_MS_CONFIG), Some("15000"))
+    }
+  }
+
+  test("operatorOverridesWinOverTimeoutDefaultsWhileSafetyGuardsHold") {
+    val overridden = connection.copy(
+      overrides = ClientProperties.fromRaw(
+        Map(
+          ConsumerConfig.REQUEST_TIMEOUT_MS_CONFIG -> "4321",
+          ConsumerConfig.DEFAULT_API_TIMEOUT_MS_CONFIG -> "9876",
+          "enable.auto.commit" -> "true",
+          ConsumerFactory.AllowAutoCreateTopicsKey -> "true"
+        )
+      )
+    )
+
+    properties(None, overridden).map { props =>
+      assertEquals(props.get(ConsumerConfig.REQUEST_TIMEOUT_MS_CONFIG), Some("4321"))
+      assertEquals(props.get(ConsumerConfig.DEFAULT_API_TIMEOUT_MS_CONFIG), Some("9876"))
+      assertEquals(props.get("enable.auto.commit"), Some("false"))
+      assertEquals(props.get(ConsumerFactory.AllowAutoCreateTopicsKey), Some("false"))
+    }
+  }
+
+  test("eachConsumerSettingsGetsAUniqueClientId") {
+    for {
+      first <- properties(None)
+      second <- properties(None)
+    } yield {
+      val firstId = first.getOrElse(ConsumerConfig.CLIENT_ID_CONFIG, fail("missing client.id"))
+      val secondId = second.getOrElse(ConsumerConfig.CLIENT_ID_CONFIG, fail("missing client.id"))
+
+      assert(firstId.startsWith("kui-consumer-prod-"), firstId)
+      assert(secondId.startsWith("kui-consumer-prod-"), secondId)
+      assertNotEquals(firstId, secondId)
+    }
   }
 }

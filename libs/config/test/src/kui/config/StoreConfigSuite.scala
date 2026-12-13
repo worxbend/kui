@@ -241,4 +241,18 @@ final class StoreConfigSuite extends KuiSuite {
     assertEquals(encryption.toString, "StoreEncryptionConfig(keys=[k1], active=k1)")
     assert(!StoreConfig.Default.copy(encryption = Some(encryption)).toString.contains(keyMaterial))
   }
+
+  test("unresolvedEncryptionKeysReportsExactKeyNameAndOriginatingSource") {
+    val yaml = ConfigFixtures.yaml(
+      """|kui:
+         |  store:
+         |    encryptionKeys: "k1:env:MISSING_ROTATION_KEY"
+         |    encryptionKeyId: "k1"
+         |""".stripMargin
+    )
+    val found = problems(load(List(yaml)))
+    assertEquals(found.map(_.key), List("kui.store.encryptionKeys"))
+    assertEquals(found.head.source, ConfigSourceName.File(yaml.toString))
+    assert(found.head.problem.contains("MISSING_ROTATION_KEY"), found.head.problem)
+  }
 }

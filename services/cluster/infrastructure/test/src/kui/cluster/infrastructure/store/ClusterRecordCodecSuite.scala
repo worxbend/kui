@@ -218,7 +218,101 @@ final class ClusterRecordCodecSuite extends KuiSuite {
 
     ClusterRecordCodec.decode(loud.id, loud.version, loud.origin, payload) match {
       case Right(profile) => fail(s"a reserved property override must not decode: $profile")
-      case Left(why) => assert(why.contains("not configured correctly"), why)
+      case Left(why) =>
+        assert(why.contains("not configured correctly"), why)
+        assert(why.contains("sasl.jaas.config"), s"expected FieldError details in failure: $why")
+    }
+  }
+
+  List(
+    "Long.MinValue" -> Long.MinValue,
+    "Long.MaxValue" -> Long.MaxValue,
+    "just above FiniteDuration ceiling" -> ((Long.MaxValue / 1_000_000L) + 1L),
+    "zero" -> 0L
+  ).foreach { case (label, badMs) =>
+    List("requestTimeoutMs", "apiTimeoutMs", "metadataRefreshMs", "capabilityRefreshMs").foreach { field =>
+      test(s"outOfRangeAdminDurationReturnsLeftInsteadOfThrowing-$field-$label") {
+        val payload = ClusterRecordCodec
+          .encode(loud)
+          .deepMerge(Json.obj("admin" -> Json.obj(field -> Json.fromLong(badMs))))
+
+        ClusterRecordCodec.decode(loud.id, loud.version, loud.origin, payload) match {
+          case Right(profile) => fail(s"out-of-range $field=$badMs must not decode: $profile")
+          case Left(why) => assert(why.contains(field), s"expected $field in failure: $why")
+        }
+      }
+    }
+  }
+
+  test("clientPropertiesDualKeyEntryIsRefusedWithFullCursorPath") {
+    val payload = ClusterRecordCodec
+      .encode(loud)
+      .deepMerge(
+        Json.obj(
+          "properties" -> Json.obj(
+            "custom.token" -> Json.obj(
+              "value" -> Json.fromString("plain-value"),
+              "secret" -> Json.obj(SecretJson.PlaintextField -> Json.fromString("secret-value"))
+            )
+          )
+        )
+      )
+
+    ClusterRecordCodec.decode(loud.id, loud.version, loud.origin, payload) match {
+      case Right(profile) => fail(s"dual-key property entry must not decode: $profile")
+      case Left(why) =>
+        assert(why.contains(".properties.custom.token"), s"expected cursor path in failure: $why")
+        assert(why.contains("not both"), why)
+    }
+  }
+
+  test("clientPropertiesEmptyEntryIsRefusedWithFullCursorPath") {
+    val payload = ClusterRecordCodec
+      .encode(loud)
+      .deepMerge(Json.obj("properties" -> Json.obj("empty.key" -> Json.obj())))
+
+    ClusterRecordCodec.decode(loud.id, loud.version, loud.origin, payload) match {
+      case Right(profile) => fail(s"empty property entry must not decode: $profile")
+      case Left(why) =>
+        assert(why.contains(".properties.empty.key"), s"expected cursor path in failure: $why")
+    }
+  }
+
+  test("clientPropertiesTypeErrorOnValuePreservesPathAndDiagnosticInsteadOfMaskingWithMissingSecret") {
+    val payload = ClusterRecordCodec
+      .encode(loud)
+      .deepMerge(Json.obj("properties" -> Json.obj("bad.type" -> Json.obj("value" -> Json.fromInt(123)))))
+
+    ClusterRecordCodec.decode(loud.id, loud.version, loud.origin, payload) match {
+      case Right(profile) => fail(s"non-string property value must not decode: $profile")
+      case Left(why) =>
+        assert(why.contains(".properties.bad.type.value"), s"expected cursor path in failure: $why")
+        assert(!why.contains("secret"), s"must not mask value type error with missing secret: $why")
+    }
+  }
+
+  test("clientPropertiesPromotesSensitiveKeysDecodedFromPlainValueEntries") {
+    val payload = ClusterRecordCodec
+      .encode(loud)
+      .deepMerge(
+        Json.obj(
+          "properties" -> Json.obj(
+            "ssl.truststore.password" -> Json.obj("value" -> Json.fromString("stored-in-plain"))
+          )
+        )
+      )
+
+    ClusterRecordCodec.decode(loud.id, loud.version, loud.origin, payload) match {
+      case Left(why) => fail(s"expected valid decode with sensitive-key promotion: $why")
+      case Right(decoded) =>
+        assertEquals(
+          decoded.properties.get("ssl.truststore.password"),
+          Some(PropertyValue.Sensitive(Secret("stored-in-plain")))
+        )
+        assertEquals(
+          decoded.properties.redactedValues("ssl.truststore.password"),
+          PropertyValue.RedactedMarker
+        )
     }
   }
 
