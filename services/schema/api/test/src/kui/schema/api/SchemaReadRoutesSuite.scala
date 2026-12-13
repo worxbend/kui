@@ -17,13 +17,14 @@ import sttp.model.Uri
 import sttp.tapir.server.stub4.TapirStubInterpreter
 
 import kui.contracts.KuiEndpoint
-import kui.http.principal.PrincipalVerification
+import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.kernel.error.KuiError
-import kui.kernel.{ClusterId, SchemaId, Secret, Subject, UserName}
+import kui.kernel.{ClusterId, RoleName, SchemaId, Secret, Subject, UserName}
 import kui.observability.Telemetry
 import kui.schema.application.*
 import kui.schema.domain.*
 import kui.security.*
+import kui.security.rbac.*
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -102,7 +103,9 @@ final class SchemaReadRoutesSuite extends KuiIOSuite {
       IO.pure(Right(None))
   }
 
-  private def server: Resource[IO, Backend[IO]] =
+  private def server: Resource[IO, Backend[IO]] = serverWith(RbacPolicy.Disabled)
+
+  private def serverWith(policy: RbacPolicy): Resource[IO, Backend[IO]] =
     Resource.eval(
       for {
         logger <- FakeStructuredLogger[IO]
@@ -120,12 +123,14 @@ final class SchemaReadRoutesSuite extends KuiIOSuite {
           def registry(id: ClusterId) = IO.pure(Option.when(id == cluster)(port))
         }
 
+        val guard = RbacGuard.fromPolicy[IO](policy, _ => ClusterFlags.Writable, logger)
+
         val routes = SchemaRoutes[IO](
-          SubjectListUseCase.make[IO](registries, logger),
+          SubjectListUseCase.make[IO](registries, logger, policy),
           SubjectVersionsUseCase.make[IO](registries),
           SchemaVersionUseCase.make[IO](registries),
           CompatibilityReadUseCase.make[IO](registries, logger),
-          SchemaApi.Securing[IO](codec, rejections, logger)
+          SchemaApi.Securing[IO](codec, rejections, logger, guard)
         )
 
         TapirStubInterpreter(interceptors, BackendStub[IO](summon))
@@ -146,13 +151,17 @@ final class SchemaReadRoutesSuite extends KuiIOSuite {
 
   private def base(on: ClusterId = cluster): String = s"/internal/v1/clusters/${on.value}/schemas"
 
-  private def get(backend: Backend[IO], path: String): IO[Response[String]] =
+  private def get(
+      backend: Backend[IO],
+      path: String,
+      roles: Set[RoleName] = Set.empty
+  ): IO[Response[String]] =
     IO.realTimeInstant
       .flatMap(now =>
         codec.sign(
           PrincipalClaims(
             subject = UserName.unsafe("alice"),
-            roles = Set.empty,
+            roles = roles,
             kind = PrincipalKind.Session,
             sessionRef = None,
             issuedAt = now,
@@ -315,6 +324,50 @@ final class SchemaReadRoutesSuite extends KuiIOSuite {
         assertEquals(total(spaces), Right(Some(2L)))
         // And the search still searches, or "no search" would be satisfied by ignoring `q` entirely.
         assertEquals(total(real), Right(Some(1L)))
+      }
+    }
+  }
+
+  test("read routes enforce service-side RBAC and refuse unauthorized callers with 403 KUI-FORBIDDEN") {
+    val viewer = RoleName.unsafe("orders-only")
+    val policy = RbacPolicy(
+      roles = List(
+        Role(
+          name = viewer,
+          clusters = Set(cluster),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(
+              kui.security.rbac.Resource.Schema,
+              Some(ResourcePattern.compile("^orders-value$").getOrElse(fail("pattern did not compile"))),
+              Set(Action.SchemaView)
+            )
+          )
+        )
+      ),
+      defaultRole = None
+    )
+
+    serverWith(policy).use { backend =>
+      for {
+        noRoleSubjects <- get(backend, s"${base()}/subjects")
+        noRoleGlobal <- get(backend, s"${base()}/compatibility")
+        deniedVersions <- get(backend, s"${base()}/subjects/payments-value/versions", Set(viewer))
+        deniedSchema <- get(backend, s"${base()}/subjects/payments-value/versions/latest", Set(viewer))
+        deniedCompat <- get(backend, s"${base()}/subjects/payments-value/compatibility", Set(viewer))
+        allowedVersions <- get(backend, s"${base()}/subjects/${orders.value}/versions", Set(viewer))
+      } yield {
+        assertEquals(noRoleSubjects.code.code, 403, noRoleSubjects.body)
+        assertEquals(body(noRoleSubjects).hcursor.get[String]("code"), Right("KUI-FORBIDDEN"))
+        assertEquals(noRoleGlobal.code.code, 403, noRoleGlobal.body)
+        assertEquals(body(noRoleGlobal).hcursor.get[String]("code"), Right("KUI-FORBIDDEN"))
+        assertEquals(deniedVersions.code.code, 403, deniedVersions.body)
+        assertEquals(body(deniedVersions).hcursor.get[String]("code"), Right("KUI-FORBIDDEN"))
+        assertEquals(deniedSchema.code.code, 403, deniedSchema.body)
+        assertEquals(body(deniedSchema).hcursor.get[String]("code"), Right("KUI-FORBIDDEN"))
+        assertEquals(deniedCompat.code.code, 403, deniedCompat.body)
+        assertEquals(body(deniedCompat).hcursor.get[String]("code"), Right("KUI-FORBIDDEN"))
+        assertEquals(allowedVersions.code.code, 200, allowedVersions.body)
       }
     }
   }

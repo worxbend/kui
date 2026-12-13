@@ -178,23 +178,26 @@ object BrowseUseCase {
           filterSource: Option[String],
           limits: BrowseLimits
       ): Either[KuiError, BrowseRequest] =
-        BrowseRequest.of(
-          cluster = cursor.cluster,
-          topic = cursor.topic,
-          seek = SeekMode.AtOffsets(cursor.perPartitionNext),
-          direction = Some(cursor.direction),
-          partitions = Some(cursor.perPartitionNext.keySet),
-          limit = Some(cursor.limit),
-          isolation = Some(cursor.isolation),
-          keySerde = cursor.keySerde,
-          valueSerde = cursor.valueSerde,
-          stringFilter = stringFilter,
-          filter = cursor.filterId.flatMap(id => FilterRef.of(id, filterSource).toOption),
-          // A continuation is never a tail: `live` and a start position are mutually exclusive, and a cursor
-          // is nothing but a start position.
-          live = false,
-          limits = limits
-        )
+        for {
+          filter <- cursor.filterId.traverse(id => FilterRef.of(id, filterSource))
+          request <- BrowseRequest.of(
+            cluster = cursor.cluster,
+            topic = cursor.topic,
+            seek = SeekMode.AtOffsets(cursor.perPartitionNext),
+            direction = Some(cursor.direction),
+            partitions = Some(cursor.perPartitionNext.keySet),
+            limit = Some(cursor.limit),
+            isolation = Some(cursor.isolation),
+            keySerde = cursor.keySerde,
+            valueSerde = cursor.valueSerde,
+            stringFilter = stringFilter,
+            filter = filter,
+            // A continuation is never a tail: `live` and a start position are mutually exclusive, and a cursor
+            // is nothing but a start position.
+            live = false,
+            limits = limits
+          )
+        } yield request
 
       def browse(request: BrowseRequest, budget: PollBudget): Stream[F, BrowseEvent] =
         Stream.emit(BrowseEvent.Phase(ResolvingCluster)) ++
@@ -259,14 +262,14 @@ object BrowseUseCase {
           startedAt: FiniteDuration
       ): Stream[F, BrowseEvent] =
         source
-          .browse(request, budget)
-          // The first failure ends the stream, and is kept: `ending` turns it into the terminal `error`
-          // event. `takeThrough` rather than `takeWhile` because the failing element is the one carrying
-          // the reason.
-          .takeThrough(_.isRight)
+          .scan(request, budget)
           .evalMap {
-            case Left(error) => state.update(_.copy(failure = Some(error))).as(Step.stop)
-            case Right(raw) => deliver(request, budget, state, raw, filter, mask, startedAt)
+            case ScanEvent.Failed(error) =>
+              state.update(_.copy(failure = Some(error))).as(Step.stop)
+            case ScanEvent.Completed(reason) =>
+              state.update(_.copy(completion = Some(reason))).as(Step.stop)
+            case ScanEvent.Record(raw) =>
+              deliver(request, budget, state, raw, filter, mask, startedAt)
           }
           .takeThrough(_.more)
           .flatMap(step => Stream.chunk(step.events))
@@ -336,9 +339,19 @@ object BrowseUseCase {
                 elapsed = elapsed
               )
               val reason =
-                if finalState.delivered >= request.limit.toLong then BrowseEnd.Limit
-                else if remaining.isExhausted then BrowseEnd.Budget
-                else BrowseEnd.Exhausted
+                if !request.live && finalState.delivered >= request.limit.toLong then BrowseEnd.Limit
+                else
+                  finalState.completion match {
+                    case Some(
+                          ScanCompletion.RecordBudget | ScanCompletion.ByteBudget | ScanCompletion.Deadline
+                        ) =>
+                      BrowseEnd.Budget
+                    case Some(ScanCompletion.End) =>
+                      BrowseEnd.Exhausted
+                    case Some(ScanCompletion.Unknown) | None =>
+                      if !request.live && remaining.isExhausted then BrowseEnd.Budget
+                      else BrowseEnd.Exhausted
+                  }
 
               Stream.emit(
                 BrowseEvent.Consumed(
@@ -462,8 +475,8 @@ object BrowseUseCase {
             offset = raw.offset,
             timestamp = raw.timestamp,
             timestampType = raw.timestampType,
-            key = key._1,
-            value = value._1,
+            key = key._1.copy(absent = raw.key.isEmpty),
+            value = value._1.copy(absent = raw.value.isEmpty),
             headers = raw.headers.map(render),
             keySize = raw.keySize,
             valueSize = raw.valueSize,
@@ -536,7 +549,8 @@ object BrowseUseCase {
       delivered: Long,
       filterErrors: Long,
       last: Map[PartitionId, Offset],
-      failure: Option[KuiError]
+      failure: Option[KuiError],
+      completion: Option[ScanCompletion]
   ) {
 
     def saw(raw: RawRecord, matched: Boolean, filterFailed: Boolean): State =
@@ -550,6 +564,6 @@ object BrowseUseCase {
   }
 
   private object State {
-    val empty: State = State(0L, 0L, 0L, 0L, Map.empty, None)
+    val empty: State = State(0L, 0L, 0L, 0L, Map.empty, None, None)
   }
 }

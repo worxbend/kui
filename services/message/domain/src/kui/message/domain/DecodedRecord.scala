@@ -36,7 +36,8 @@ final case class Decoded(
     text: String,
     kind: PayloadKind,
     serde: SerdeName,
-    properties: Map[String, String]
+    properties: Map[String, String],
+    absent: Boolean = false
 )
 
 object Decoded {
@@ -44,7 +45,7 @@ object Decoded {
   /** A record with no key at all, or a tombstone's absent value. Empty text and the serde that was tried, so
     * that a client never has to write a second code path for a field that is sometimes missing.
     */
-  def absent(serde: SerdeName): Decoded = Decoded("", PayloadKind.Text, serde, Map.empty)
+  def absent(serde: SerdeName): Decoded = Decoded("", PayloadKind.Text, serde, Map.empty, absent = true)
 
   given CanEqual[Decoded, Decoded] = CanEqual.derived
 }

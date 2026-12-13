@@ -5,9 +5,9 @@ import java.time.Instant
 import cats.effect.kernel.Temporal
 import cats.syntax.all.*
 
-import kui.consumer.domain.GroupSummary
+import kui.consumer.domain.{GroupSummary, TopicSubscription}
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
-import kui.kernel.{ClusterId, TopicName}
+import kui.kernel.{ClusterId, GroupId, TopicName}
 
 /** The consumer half of the topic page's Consumers tab.
   *
@@ -20,7 +20,8 @@ final case class TopicConsumersView(
     topic: TopicName,
     groups: List[GroupSummary],
     freshness: SnapshotFreshness,
-    computedAt: Instant
+    computedAt: Instant,
+    subscriptions: Map[GroupId, TopicSubscription] = Map.empty
 )
 
 trait GroupsForTopicUseCase[F[_]] {
@@ -53,7 +54,11 @@ object GroupsForTopicUseCase {
               snapshot <- cell.get
               now <- Temporal[F].realTimeInstant
               held = snapshot.value.getOrElse(GroupSnapshot.empty(now))
-              consuming = held.groupsOf(topic).map(_.groupId).toSet
+              topicGroups = held.groupsOf(topic)
+              consuming = topicGroups.map(_.groupId).toSet
+              subscriptions = topicGroups.flatMap { group =>
+                group.subscriptions.find(_.topic == topic).map(group.groupId -> _)
+              }.toMap
             } yield TopicConsumersView(
               topic = topic,
               groups = held.summaries.filter(row => consuming.contains(row.groupId)).toList,
@@ -62,7 +67,8 @@ object GroupsForTopicUseCase {
                 kui.kernel.error.InfrastructureError
                   .Unreachable("kafka", "the group snapshot has not loaded yet")
               ),
-              computedAt = now
+              computedAt = now,
+              subscriptions = subscriptions
             ).asRight[KuiError]
         }
     }

@@ -9,7 +9,7 @@ import kui.kernel.ClusterId
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.ksql.domain.KsqlStatement
 import kui.security.Principal
-import kui.security.audit.MutationOutcome
+import kui.security.audit.{MutationAuditPolicy, MutationOutcome}
 
 /** The only way a statement runs in this service (ADR-047).
   *
@@ -100,7 +100,9 @@ object MutationGuard {
               )
               // The sink never fails the operation it is recording, for `LoggingAuditSink`'s reason.
               .handleErrorWith(failure =>
-                logger.error(context)(s"the audit record could not be written: ${failure.getMessage}")
+                logger.error(context)(
+                  s"the audit record could not be written (${MutationAuditPolicy.describeThrowable(failure)})"
+                )
               )
           } yield ()
 
@@ -124,7 +126,7 @@ object MutationGuard {
               case Outcome.Errored(failure) =>
                 write(
                   MutationOutcome.Failed,
-                  Some(s"${ErrorCode.Internal.wire}: ${Option(failure.getMessage).getOrElse("")}")
+                  Some(s"${ErrorCode.Internal.wire}: ${MutationAuditPolicy.describeThrowable(failure)}")
                 )
               case Outcome.Canceled() =>
                 write(
@@ -139,8 +141,7 @@ object MutationGuard {
                 )
                 write(outcome, reason).as(value.asRight[KuiError])
               case Left(error) =>
-                val outcome =
-                  if error.code.httpStatus < 500 then MutationOutcome.Refused else MutationOutcome.Failed
+                val outcome = MutationAuditPolicy.outcomeFor(error)
 
                 write(outcome, Some(s"${error.code.wire}: ${error.message}")).as(error.asLeft[A])
             }

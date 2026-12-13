@@ -1,0 +1,27 @@
+{
+  "topic" : "orders",
+  "partitions" : [
+    {
+      "partition" : 0,
+      "lowWatermark" : 10,
+      "highWatermark" : 1034,
+      "records" : 1024
+    },
+    {
+      "partition" : 1,
+      "lowWatermark" : 0,
+      "highWatermark" : 256,
+      "records" : 256
+    }
+  ],
+  "records" : 1280,
+  "warnings" : [
+    {
+      "code" : "COMPACTED_TOPIC",
+      "message" : "this topic uses compaction; purging removes existing segments up to the high watermark"
+    }
+  ],
+  "token" : "plan-token-abc",
+  "expiresAt" : "2026-09-03T10:16:12.000Z",
+  "computedAt" : "2026-09-03T10:11:12.000Z"
+}

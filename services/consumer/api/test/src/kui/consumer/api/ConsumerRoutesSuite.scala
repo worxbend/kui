@@ -180,4 +180,59 @@ final class ConsumerRoutesSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("topicConsumersRendersAtomicSubscriptionsFromUseCaseWithoutReadingGroupSnapshots") {
+    val sub = kui.consumer.domain.TopicSubscription(
+      topic = Topic,
+      partitions = List(
+        kui.consumer.domain.PartitionState(
+          partition = kui.kernel.PartitionId.unsafe(0),
+          committed = Some(kui.kernel.Offset.unsafe(90L)),
+          begin = Some(kui.kernel.Offset.unsafe(0L)),
+          end = Some(kui.kernel.Offset.unsafe(100L)),
+          memberId = Some("m-1"),
+          host = Some("10.0.0.1"),
+          lag = kui.consumer.domain.PartitionLag(Some(10L), Set.empty)
+        ),
+        kui.consumer.domain.PartitionState(
+          partition = kui.kernel.PartitionId.unsafe(1),
+          committed = Some(kui.kernel.Offset.unsafe(50L)),
+          begin = Some(kui.kernel.Offset.unsafe(0L)),
+          end = Some(kui.kernel.Offset.unsafe(65L)),
+          memberId = Some("m-1"),
+          host = Some("10.0.0.1"),
+          lag = kui.consumer.domain.PartitionLag(Some(15L), Set.empty)
+        )
+      )
+    )
+    val view = kui.consumer.application.TopicConsumersView(
+      topic = Topic,
+      groups = List(summary(Group, lag = Some(999L))),
+      freshness = Fresh,
+      computedAt = At,
+      subscriptions = Map(Group -> sub)
+    )
+    // A snapshots instance that fails if touched proves the route never performs a second snapshot read.
+    val explodingSnapshots = new kui.consumer.application.GroupSnapshots[IO] {
+      def of(cluster: kui.kernel.ClusterId) =
+        IO.raiseError(new AssertionError("ConsumerRoutes.topicConsumers must not read GroupSnapshots"))
+      def all = IO.pure(Nil)
+      def previousOf(cluster: kui.kernel.ClusterId) = IO.pure(None)
+      def requestRefresh(cluster: kui.kernel.ClusterId) = IO.pure(false)
+      def invalidate(cluster: kui.kernel.ClusterId, reason: String) = IO.unit
+    }
+
+    resource(forTopic = view, snapshots = explodingSnapshots).use { (server, _) =>
+      for {
+        response <- get(server, path(s"/topics/${Topic.value}/consumer-groups"))
+        body = response.body.getOrElse(fail(s"topicConsumers failed: ${response.body}"))
+        json = parse(body).getOrElse(fail(s"topicConsumers did not return JSON: $body"))
+        first = json.hcursor.downField("rows").downArray
+      } yield {
+        assertEquals(response.code, StatusCode.Ok)
+        assertEquals(first.get[Long]("topicLag").toOption, Some(25L))
+        assertEquals(first.get[Int]("partitions").toOption, Some(2))
+      }
+    }
+  }
 }

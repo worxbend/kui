@@ -151,4 +151,38 @@ final class MutationGuardSuite extends CatsEffectSuite {
       }
     }
   }
+
+  test("uncaught exception and audit-sink messages never leak into ksql audit records or error logs") {
+    val opCanary = "https://user:ksql-op-secret@ksql-internal:8088"
+    val sinkCanary = "https://user:ksql-sink-secret@audit-internal"
+
+    val canarySink: KsqlStatementSink[IO] = new KsqlStatementSink[IO] {
+      def record(entry: KsqlStatementRecord): IO[Unit] =
+        IO.raiseError(new IllegalStateException(sinkCanary))
+    }
+
+    for {
+      entries <- cats.effect.Ref.of[IO, List[KsqlStatementRecord]](Nil)
+      sink = new RecordingSink(entries)
+      logger <- kui.testkit.fakes.FakeStructuredLogger[IO]
+      guard = MutationGuard.make[IO](new Source(Map.empty), sink, logger)
+      thrown <- guard
+        .guard(alice, cluster, statement, "ksql.statement")(
+          IO.raiseError[Either[KuiError, Unit]](new RuntimeException(opCanary))
+        )
+        .attempt
+      recorded <- entries.get
+      sinkGuard = MutationGuard.make[IO](new Source(Map.empty), canarySink, logger)
+      _ <- sinkGuard.guard(alice, cluster, statement, "ksql.statement")(IO.pure(Right(())))
+      logs <- logger.entries
+    } yield {
+      assert(thrown.isLeft)
+      assertEquals(recorded.map(_.outcome), List(MutationOutcome.Failed))
+      assertEquals(recorded.head.detail.get("reason"), Some(s"${ErrorCode.Internal.wire}: RuntimeException"))
+      assert(!recorded.head.detail.values.exists(_.contains(opCanary)), recorded.head.detail.toString)
+      val renderedLogs = logs.map(_.message).mkString("\n")
+      assert(renderedLogs.contains("IllegalStateException"), renderedLogs)
+      assert(!renderedLogs.contains(sinkCanary), renderedLogs)
+    }
+  }
 }

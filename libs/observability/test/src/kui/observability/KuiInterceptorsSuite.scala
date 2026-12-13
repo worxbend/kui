@@ -6,6 +6,7 @@ import scala.jdk.CollectionConverters.*
 
 import cats.effect.kernel.{Async, Cont, Deferred, Sync}
 import cats.effect.{Fiber, IO, Outcome, Poll, Ref, Unique}
+import io.opentelemetry.api.common.AttributeKey
 import munit.CatsEffectSuite
 import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
 import sttp.client4.*
@@ -16,6 +17,9 @@ import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.interceptor.metrics.MetricsRequestInterceptor
 import sttp.tapir.server.stub4.TapirStubInterpreter
 import sttp.tapir.server.tracing.otel4s.Otel4sTracing
+
+import kui.kernel.CorrelationId
+import kui.testkit.fakes.FakeStructuredLogger
 
 /** That every endpoint is traced and measured without anyone instrumenting it, and that the three things an
   * incident needs — the span, the log and the response — all carry the same id.
@@ -152,22 +156,69 @@ final class KuiInterceptorsSuite extends CatsEffectSuite {
   }
 
   test("correlationIdAppearsInTheSpanTheLogAndTheResponseHeader") {
-    // The three-way join an incident needs. The response half is asserted by
-    // `ErrorInterceptorSuite` in `libs/http`, which is where the response is built; here the id
-    // that reached the endpoint is compared with the one the span was recorded under, which is
-    // what proves the two halves are talking about the same request.
-    withStub { (backend, testkit) =>
+    // The three-way join an incident needs: the same correlation id appears on the server span,
+    // inside the traced structured log alongside the span's trace_id/span_id, and in the response header.
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      val telemetry = Telemetry.fromProviders(testkit.tracerProvider, testkit.meterProvider)
+      val instrumentation = s"kui.${KuiInterceptors.contextOf(serviceName)}"
+
       for {
-        response <- basicRequest
-          .get(uri"http://x/correlation")
+        interceptors <- KuiInterceptors.serverInterceptors[IO](telemetry, serviceName)
+        tracer <- telemetry.tracer(instrumentation)
+        fakeLogger <- FakeStructuredLogger[IO]
+        tracedLogger = {
+          given org.typelevel.otel4s.trace.Tracer[IO] = tracer
+          KuiLogger.spanAware[IO](fakeLogger)
+        }
+        joiningEndpoint = endpoint.get
+          .in("join")
+          .in(extractFromRequest(KuiInterceptors.correlationIdOf))
+          .out(header[String](Correlation.HeaderName))
+          .out(stringBody)
+          .name("join")
+          .serverLogicSuccess[IO] { maybeId =>
+            val id = maybeId.getOrElse("<none>")
+            val ctx = LogContext.empty.copy(correlationId = CorrelationId.from(id).toOption)
+            KuiLogger.withContext(tracedLogger, ctx).info("handled").as((id, id))
+          }
+        backend = TapirStubInterpreter(interceptors, BackendStub[IO](summon))
+          .whenServerEndpointRunLogic(joiningEndpoint)
+          .backend()
+        supplied <- basicRequest
+          .get(uri"http://x/join")
           .header(Correlation.HeaderName, "shared-id-1")
           .response(asStringAlways)
           .send(backend)
+        generated <- basicRequest
+          .get(uri"http://x/join")
+          .response(asStringAlways)
+          .send(backend)
         spans <- testkit.finishedSpans
+        logs <- fakeLogger.entries
       } yield {
-        assertEquals(response.body, "shared-id-1")
-        assertEquals(spans.size, 1)
-        assertEquals(spans.head.getName, "kui.topic.correlation")
+        val corrKey = AttributeKey.stringKey(ContextKeys.CorrelationId)
+        assertEquals(spans.size, 2)
+        assertEquals(logs.size, 2)
+
+        val firstSpan = spans.head
+        val firstLog = logs.head
+        assertEquals(firstSpan.getName, "kui.topic.join")
+        assertEquals(supplied.body, "shared-id-1")
+        assertEquals(supplied.header(Correlation.HeaderName), Some("shared-id-1"))
+        assertEquals(firstSpan.getAttributes.get(corrKey), "shared-id-1")
+        assertEquals(firstLog.context.get(ContextKeys.CorrelationId), Some("shared-id-1"))
+        assertEquals(firstLog.context.get(ContextKeys.TraceId), Some(firstSpan.getTraceId))
+        assertEquals(firstLog.context.get(ContextKeys.SpanId), Some(firstSpan.getSpanId))
+
+        val secondSpan = spans(1)
+        val secondLog = logs(1)
+        val generatedId = generated.body
+        assertEquals(generatedId.length, 16)
+        assertEquals(generated.header(Correlation.HeaderName), Some(generatedId))
+        assertEquals(secondSpan.getAttributes.get(corrKey), generatedId)
+        assertEquals(secondLog.context.get(ContextKeys.CorrelationId), Some(generatedId))
+        assertEquals(secondLog.context.get(ContextKeys.TraceId), Some(secondSpan.getTraceId))
+        assertEquals(secondLog.context.get(ContextKeys.SpanId), Some(secondSpan.getSpanId))
       }
     }
   }

@@ -1,6 +1,7 @@
 package kui.schema.infrastructure
 
-import cats.effect.IO
+import cats.effect.{IO, Ref}
+import cats.syntax.all.*
 import sttp.client4.Backend
 import sttp.client4.impl.cats.implicits.*
 import sttp.client4.testing.{BackendStub, ResponseStub, StubBody}
@@ -507,5 +508,91 @@ final class RegistryHttpSuite extends KuiIOSuite {
         assert(clue(accept).contains("application/json"), "a registry that only sends JSON answers 406")
         assert(clue(contentType).startsWith("application/vnd.schemaregistry.v1+json"))
       }
+  }
+
+  test("dot-segment, delimiter, blank, and control-char subjects are refused with zero outbound HTTP calls") {
+    val badSubjects = List(
+      ".",
+      "..",
+      " . ",
+      "orders/value",
+      "orders\\value",
+      "orders?global=true",
+      "orders#frag",
+      "orders\u0000value",
+      "orders\nvalue",
+      "orders\u007fvalue",
+      "   "
+    )
+    val proposed = ProposedSchema(SchemaFormat.Avro, "{}", Nil)
+
+    for {
+      calls <- Ref.of[IO, Int](0)
+      backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF { _ =>
+          calls.update(_ + 1).as(ResponseStub.adjust("{}", StatusCode.Ok): sttp.client4.Response[StubBody])
+        }
+      client = new RegistryHttp[IO](backend, base, RegistryCredentials.anonymous[IO])
+      _ <- badSubjects.traverse_ { raw =>
+        val subject = Subject.unsafe(raw)
+        for {
+          setCompat <- client.setSubjectCompatibility(subject, CompatibilityLevel.None)
+          versions <- client.versions(subject)
+          schema <- client.schema(subject, VersionSelector.Latest)
+          compat <- client.subjectCompatibility(subject)
+          registered <- client.register(subject, proposed)
+          checked <- client.checkCompatibility(subject, VersionSelector.Latest, proposed)
+          summary <- client.summary(subject)
+        } yield {
+          assertEquals(setCompat.left.toOption.map(_.code), Some(ErrorCode.Validation), raw)
+          assertEquals(versions.left.toOption.map(_.code), Some(ErrorCode.Validation), raw)
+          assertEquals(schema.left.toOption.map(_.code), Some(ErrorCode.Validation), raw)
+          assertEquals(compat.left.toOption.map(_.code), Some(ErrorCode.Validation), raw)
+          assertEquals(registered.left.toOption.map(_.code), Some(ErrorCode.Validation), raw)
+          assertEquals(checked.left.toOption.map(_.code), Some(ErrorCode.Validation), raw)
+          assertEquals(summary.left.toOption.map(_.code), Some(ErrorCode.Validation), raw)
+        }
+      }
+      totalCalls <- calls.get
+    } yield assertEquals(totalCalls, 0)
+  }
+
+  test("legitimate subject names including dotted and context-prefixed subjects are accepted") {
+    val validSubjects = List("orders-value", "io.example.Order", ":.context:orders-value")
+
+    validSubjects.traverse_ { raw =>
+      val subject = Subject.unsafe(raw)
+      registry {
+        case path if path == s"/config/$raw" => (StatusCode.Ok, """{"compatibilityLevel":"FULL"}""")
+      }.subjectCompatibility(subject)
+        .assertEquals(Right(Some(CompatibilityLevel.Full)))
+    }
+  }
+
+  test("every request configures maxResponseBodyLength and rejects responses exceeding the byte limit") {
+    val limit = 64L
+    for {
+      seenMax <- Ref.of[IO, Option[Long]](None)
+      oversizedBackend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF { request =>
+          seenMax
+            .set(request.options.maxResponseBodyLength)
+            .as(ResponseStub.adjust("[" + ("\"a\"," * 32) + "\"b\"]", StatusCode.Ok))
+        }
+      exactBackend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ => IO.pure(ResponseStub.adjust("[]" + (" " * (limit.toInt - 2)), StatusCode.Ok)))
+      oversized <- new RegistryHttp[IO](
+        oversizedBackend,
+        base,
+        RegistryCredentials.anonymous[IO],
+        limit
+      ).subjects
+      exact <- new RegistryHttp[IO](exactBackend, base, RegistryCredentials.anonymous[IO], limit).subjects
+      configuredLimit <- seenMax.get
+    } yield {
+      assertEquals(configuredLimit, Some(limit))
+      assertEquals(oversized.left.toOption.map(_.code), Some(ErrorCode.UpstreamUnavailable))
+      assertEquals(exact, Right(Nil))
+    }
   }
 }

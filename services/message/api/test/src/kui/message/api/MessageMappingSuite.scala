@@ -58,13 +58,14 @@ final class MessageMappingSuite extends FunSuite {
     )
 
   test("a tombstone's absent value is null on the wire and an empty string is not") {
-    // One byte apart on the wire and opposite in meaning: a tombstone deletes the key at compaction, and
-    // an empty value is a record somebody deliberately wrote.
+    // Opposite in meaning even though both carry zero serialised bytes: a tombstone deletes the key at
+    // compaction, and an empty value is a record somebody deliberately wrote.
     val tombstone = MessageMapping.payload(Decoded.absent(serde), 0)
-    val empty = MessageMapping.payload(Decoded("", PayloadKind.Text, serde, Map.empty), 4)
+    val empty = MessageMapping.payload(Decoded("", PayloadKind.Text, serde, Map.empty), 0)
 
     assertEquals(tombstone.kind, DecodedPayloadDto.Kind.Absent)
     assertEquals(empty.kind, DecodedPayloadDto.Kind.Text)
+    assertEquals(empty.text, "")
   }
 
   test("a payload that decoded carries its text, its kind and the serde that read it") {

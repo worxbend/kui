@@ -19,14 +19,15 @@ import sttp.model.Uri
 import sttp.tapir.server.stub4.TapirStubInterpreter
 
 import kui.contracts.KuiEndpoint
-import kui.http.principal.PrincipalVerification
+import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.kernel.error.{InfrastructureError, KuiError}
-import kui.kernel.{ClusterId, Secret, ServiceId, UserName}
+import kui.kernel.{ClusterId, RoleName, Secret, ServiceId, UserName}
 import kui.metrics.application.{ClusterSources, MetricsUseCases, SourceProfile}
 import kui.metrics.contract.MetricsEndpoints
 import kui.metrics.domain.*
 import kui.observability.Telemetry
 import kui.security.*
+import kui.security.rbac.*
 import kui.testkit.fakes.FakeStructuredLogger
 
 /** That the five endpoints this service has answer the way the whole service was designed around.
@@ -201,7 +202,9 @@ final class MetricsRoutesSuite extends CatsEffectSuite {
     * The telemetry is `Telemetry.noop` and not a recording testkit: nothing here asserts a span or a counter,
     * and the rejection counter exists because `SecuredRoutes` takes one, not because a case reads it back.
     */
-  private def server: Resource[IO, Backend[IO]] =
+  private def server: Resource[IO, Backend[IO]] = serverWith(RbacPolicy.Disabled)
+
+  private def serverWith(policy: RbacPolicy): Resource[IO, Backend[IO]] =
     Resource.eval(
       for {
         logger <- FakeStructuredLogger[IO]
@@ -209,12 +212,13 @@ final class MetricsRoutesSuite extends CatsEffectSuite {
         rejections <- PrincipalVerification.rejectionCounter[IO](meter)
         interceptors <- MetricsApi.interceptors[IO](Telemetry.noop[IO], rejections, logger)
       } yield {
+        val guard = RbacGuard.fromPolicy[IO](policy, _ => ClusterFlags.Writable, logger)
         val routes = MetricsRoutes[IO](
           // The scrape cadence this suite's service is configured with, and therefore the age at which a
           // point-in-time reading becomes `stale`. Both stubs answer with the instant they were asked for,
           // so every case below is a fresh reading unless it says otherwise.
           MetricsUseCases.make[IO](sources, ScrapeInterval),
-          MetricsApi.Securing[IO](codec, rejections, logger)
+          MetricsApi.Securing[IO](codec, rejections, logger, guard)
         )
 
         TapirStubInterpreter(interceptors, BackendStub[IO](summon))
@@ -232,12 +236,16 @@ final class MetricsRoutesSuite extends CatsEffectSuite {
   /** A token for one request line. The digest covers the method and the *path*; a query string is outside it
     * (ADR-020), which is why `?range=` can vary between cases while the token does not.
     */
-  private def token(path: String, validFor: FiniteDuration = 60.seconds): IO[SignedPrincipal] =
+  private def token(
+      path: String,
+      roles: Set[RoleName],
+      validFor: FiniteDuration = 60.seconds
+  ): IO[SignedPrincipal] =
     IO.realTimeInstant.flatMap(now =>
       codec.sign(
         PrincipalClaims(
           subject = UserName.unsafe("alice"),
-          roles = Set.empty,
+          roles = roles,
           kind = PrincipalKind.Session,
           sessionRef = None,
           issuedAt = now,
@@ -248,8 +256,12 @@ final class MetricsRoutesSuite extends CatsEffectSuite {
       )
     )
 
-  private def get(backend: Backend[IO], path: String): IO[Response[String]] =
-    token(path).flatMap(signed =>
+  private def get(
+      backend: Backend[IO],
+      path: String,
+      roles: Set[RoleName] = Set.empty
+  ): IO[Response[String]] =
+    token(path, roles = roles).flatMap(signed =>
       basicRequest
         .get(address(path))
         .header(KuiEndpoint.PrincipalHeader, signed.value)
@@ -630,5 +642,37 @@ final class MetricsRoutesSuite extends CatsEffectSuite {
         )
       )
       .map(_ => ())
+  }
+
+  test("allFiveEndpointsEnforceServiceSideRbacWith403KuiForbidden") {
+    val viewer = RoleName.unsafe("metrics-viewer")
+    val policy = RbacPolicy(
+      roles = List(
+        Role(
+          name = viewer,
+          clusters = Set(measured),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(kui.security.rbac.Resource.Metrics, None, Set(Action.MetricsView))
+          )
+        )
+      ),
+      defaultRole = None
+    )
+    val paths = MetricsEndpoints.all
+      .map(_.showPathTemplate().takeWhile(_ != '?').replace("{clusterId}", measured.value))
+
+    serverWith(policy).use { backend =>
+      paths.traverse_ { path =>
+        for {
+          denied <- get(backend, path, roles = Set.empty)
+          allowed <- get(backend, path, roles = Set(viewer))
+        } yield {
+          assertEquals(denied.code.code, 403, s"$path: ${denied.body}")
+          assertEquals(body(denied).hcursor.get[String]("code"), Right("KUI-FORBIDDEN"))
+          assertEquals(allowed.code.code, 200, s"$path: ${allowed.body}")
+        }
+      }
+    }
   }
 }

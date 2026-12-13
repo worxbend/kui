@@ -321,6 +321,7 @@ final class ClusterWriteRoutesSuite extends CatsEffectSuite {
     "Long.MaxValue" -> Long.MaxValue,
     "negative overflow wrap (-9_223_372_036_855L)" -> -9_223_372_036_855L,
     "zero" -> 0L,
+    "just above Int.MaxValue" -> (Int.MaxValue.toLong + 1L),
     "just above max nanos" -> ((Long.MaxValue / 1_000_000L) + 1L)
   ).foreach { case (label, badTimeout) =>
     test(s"outOfRangeAdminTimeoutIsRejectedAtTheBoundary-$label") {
@@ -356,7 +357,7 @@ final class ClusterWriteRoutesSuite extends CatsEffectSuite {
   }
 
   test("maxValidAdminTimeoutIsAcceptedWithoutOverflow") {
-    val maxTimeoutMs = Long.MaxValue / 1_000_000L
+    val maxTimeoutMs = Int.MaxValue.toLong
     val atMax = request.copy(admin = request.admin.copy(timeoutMs = maxTimeoutMs))
 
     server(new ClusterWriteUseCaseStub()).use(put(_, body = atMax.asJson)).map { response =>

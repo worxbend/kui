@@ -166,4 +166,47 @@ final class SeriesWindowSuite extends KuiSuite {
       window.samples.forall(_.at.toEpochMilli % (stepSeconds.toLong * 1000L) == 0L)
     }
   }
+
+  test("aFullRingRefusesAnOutOfOrderSampleOlderThanItsOldestRetainedBucket") {
+    val start = FakeClock.Epoch
+    val full = windowFrom(start.minusSeconds(3600L), age = 1.hour, cap = 3)
+      .record(start.plusSeconds(120L), 1)
+      .record(start.plusSeconds(180L), 2)
+      .record(start.plusSeconds(240L), 3)
+
+    // Still inside the 1-hour age horizon, but older than the oldest bucket of a full ring.
+    val olderThanOldest = start.plusSeconds(60L)
+    assertEquals(full.accepts(olderThanOldest), false)
+    assertEquals(full.record(olderThanOldest, 99), full)
+
+    // Updating the oldest retained bucket itself is still accepted.
+    assertEquals(full.accepts(start.plusSeconds(120L)), true)
+    assertEquals(full.record(start.plusSeconds(120L), 10).valueAt(start.plusSeconds(120L)), Some(10))
+  }
+
+  property("acceptsAgreesWithRecordOnWhetherASampleSurvives") {
+    val cases = for {
+      stepSeconds <- Gen.chooseNum(1, 300)
+      cap <- Gen.chooseNum(1, 15)
+      ageBuckets <- Gen.chooseNum(1, 40)
+      offsets <- Gen.listOfN(30, Gen.chooseNum(0L, stepSeconds.toLong * ageBuckets.toLong * 2L))
+      probeOffset <- Gen.chooseNum(-stepSeconds.toLong * 5L, stepSeconds.toLong * ageBuckets.toLong * 2L)
+    } yield (stepSeconds, cap, ageBuckets, offsets, probeOffset)
+
+    Prop.forAll(cases) { case (stepSeconds, cap, ageBuckets, offsets, probeOffset) =>
+      val start = FakeClock.Epoch
+      val window = offsets.foldLeft(
+        SeriesWindow.empty[Long](
+          stepSeconds.seconds,
+          (stepSeconds.toLong * ageBuckets.toLong).seconds,
+          cap,
+          start
+        )
+      )((acc, offset) => acc.record(start.plusSeconds(offset), offset))
+
+      val probe = start.plusSeconds(probeOffset)
+      val marker = -999999L
+      window.accepts(probe) == window.record(probe, marker).valueAt(probe).contains(marker)
+    }
+  }
 }

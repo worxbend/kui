@@ -80,6 +80,14 @@ object ProtobufPayload {
   /** Nobody nests messages a hundred deep; a larger count means the bytes are not what they claim. */
   private val MaxIndexDepth: Long = 100L
 
+  /** Maximum nested-message recursion depth, matching Protobuf's own default limit so crafted recursive
+    * payloads fail cleanly instead of throwing `StackOverflowError`.
+    */
+  private val MaxMessageDepth: Int = 100
+
+  /** Maximum legal Protobuf field number (`2^29 - 1 = 536870911`). */
+  private val MaxFieldNumber: Long = (1L << 29) - 1L
+
   @tailrec
   private def readIndexPath(
       bytes: Array[Byte],
@@ -124,7 +132,8 @@ object ProtobufPayload {
       message: ProtoMessage,
       bytes: Array[Byte],
       from: Int,
-      until: Int
+      until: Int,
+      depth: Int = 0
   ): Either[String, Json] = {
 
     @tailrec
@@ -134,15 +143,20 @@ object ProtobufPayload {
         readVarint(bytes, offset, until) match {
           case Left(problem) => Left(problem)
           case Right((tag, afterTag)) =>
-            val number = (tag >>> 3).toInt
+            val rawNumber = tag >>> 3
             val wireType = (tag & 0x7L).toInt
-            if number <= 0 then
-              Left(s"the record contains field number $number, and Protobuf numbers start at 1")
-            else
-              readValue(file, message.byNumber.get(number), wireType, bytes, afterTag, until) match {
+            if rawNumber < 1L || rawNumber > MaxFieldNumber then
+              Left(
+                s"the record contains field number $rawNumber, and Protobuf field numbers must be " +
+                  s"between 1 and $MaxFieldNumber"
+              )
+            else {
+              val number = rawNumber.toInt
+              readValue(file, message.byNumber.get(number), wireType, bytes, afterTag, until, depth) match {
                 case Left(problem) => Left(problem)
                 case Right((value, next)) => loop(next, (number -> value) :: collected)
               }
+            }
         }
 
     loop(from, Nil).map(entries => assemble(file, message, entries))
@@ -215,7 +229,8 @@ object ProtobufPayload {
       wireType: Int,
       bytes: Array[Byte],
       offset: Int,
-      until: Int
+      until: Int,
+      depth: Int
   ): Either[String, (Json, Int)] =
     wireType match {
       case VarintWire =>
@@ -236,7 +251,7 @@ object ProtobufPayload {
             )
           else {
             val end = afterLength + length.toInt
-            lengthDelimited(file, declared, bytes, afterLength, end).map(value => (value, end))
+            lengthDelimited(file, declared, bytes, afterLength, end, depth).map(value => (value, end))
           }
         }
 
@@ -256,7 +271,8 @@ object ProtobufPayload {
       declared: Option[ProtoField],
       bytes: Array[Byte],
       from: Int,
-      until: Int
+      until: Int,
+      depth: Int
   ): Either[String, Json] =
     declared match {
       case Some(field) =>
@@ -266,10 +282,16 @@ object ProtobufPayload {
           case named @ ProtoType.Named(_) if field.label == ProtoLabel.Repeated && isPackable(file, named) =>
             packed(file, field, bytes, from, until)
           case ProtoType.Named(reference) =>
-            resolve(file, field, reference) match {
-              case Right(nested) => decodeMessage(file, nested, bytes, from, until)
-              case Left(problem) => Left(problem)
-            }
+            if depth >= MaxMessageDepth then
+              Left(
+                s"the record nests messages more than $MaxMessageDepth levels deep, which exceeds KUI's " +
+                  "Protobuf recursion limit"
+              )
+            else
+              resolve(file, field, reference) match {
+                case Right(nested) => decodeMessage(file, nested, bytes, from, until, depth + 1)
+                case Left(problem) => Left(problem)
+              }
           case scalar if field.label == ProtoLabel.Repeated && scalar.isPackable =>
             packed(file, field, bytes, from, until)
           case _ =>

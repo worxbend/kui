@@ -68,6 +68,25 @@ object ClusterSnapshots {
       }
     }
 
+  /** Releases each entry independently so one failing finalizer cannot orphan remaining cells. */
+  private[application] def releaseEntries[F[_]: Async](
+      entries: List[(ClusterId, F[Unit])],
+      logger: StructuredLogger[F]
+  ): F[Unit] =
+    entries.traverse_ { (id, release) =>
+      release.attempt.flatMap {
+        case Right(()) => Async[F].unit
+        case Left(failure) =>
+          logger.warn(
+            Map(
+              "service.name" -> ClusterService.Id.value,
+              "operation" -> ClusterTopologyUseCase.Operation,
+              "cluster.id" -> id.value
+            )
+          )(s"failed to release snapshot cells: ${failure.getClass.getName}")
+      }
+    }
+
   val CacheName: String = "cluster.topology"
 
   val CapabilityCacheName: String = "cluster.capabilities"
@@ -123,12 +142,9 @@ object ClusterSnapshots {
       logger: StructuredLogger[F]
   ): Resource[F, ClusterSnapshots[F]] =
     for {
-      supervisor <- Supervisor[F]
       cells <- Resource.eval(Ref.of[F, Map[ClusterId, Entry[F]]](Map.empty))
       gate <- Resource.eval(Semaphore[F](1L))
-      impl = new Impl[F](registry, admin, metrics, tuning, logger, supervisor, cells, gate)
-      // Release every cell before the supervisor goes away, so that a cell's own finalizer runs
-      // while its fiber can still be cancelled rather than after the supervisor has torn it down.
+      impl = new Impl[F](registry, admin, metrics, tuning, logger, cells, gate)
       _ <- Resource.onFinalize(impl.releaseAll)
       _ <- Resource.eval(registry.snapshot.flatMap(impl.sync))
       _ <- registry.changes.evalMap(impl.sync).compile.drain.background
@@ -245,6 +261,7 @@ object ClusterSnapshots {
       capabilities: SnapshotCell[F, ClusterFeatures],
       partitions: SnapshotCell[F, TopicSweep],
       uptime: SeriesWindowCell[F, Boolean],
+      supervisor: Supervisor[F],
       release: F[Unit]
   )
 
@@ -257,7 +274,6 @@ object ClusterSnapshots {
       metrics: CacheMetrics[F],
       tuning: Tuning,
       logger: StructuredLogger[F],
-      supervisor: Supervisor[F],
       cells: Ref[F, Map[ClusterId, Entry[F]]],
       gate: Semaphore[F]
   ) extends ClusterSnapshots[F] {
@@ -283,7 +299,10 @@ object ClusterSnapshots {
         // Sequenced, not parallel: the topology reads whatever the sweep cell holds when it runs, so a
         // sweep started beside it would land a moment too late to be in the topology it was asked for.
         case Some(entry) =>
-          supervisor.supervise(entry.partitions.refresh >> entry.topology.refresh).as(true)
+          entry.supervisor
+            .supervise(entry.partitions.refresh >> entry.topology.refresh)
+            .as(true)
+            .recover { case _: IllegalStateException => false }
       }
 
     /** Starts cells for clusters that appeared, and cancels and drops cells for clusters that disappeared.
@@ -300,14 +319,21 @@ object ClusterSnapshots {
           obsolete = held.filter((id, entry) => !wanted.get(id).contains(entry.profile))
           fresh = wanted.filterNot((id, profile) => held.get(id).exists(_.profile == profile))
           _ <- Async[F].uncancelable(_ =>
-            cells.update(_ -- obsolete.keySet) >> obsolete.values.toList.traverse_(_.release)
+            cells.update(_ -- obsolete.keySet) >>
+              releaseEntries(obsolete.toList.map((id, entry) => id -> entry.release), logger)
           )
           _ <- fresh.values.toList.traverse_(start)
         } yield ()
       }
 
     def releaseAll: F[Unit] =
-      gate.permit.use(_ => cells.getAndSet(Map.empty).flatMap(_.values.toList.traverse_(_.release)))
+      gate.permit.use(_ =>
+        Async[F].uncancelable(_ =>
+          cells
+            .getAndSet(Map.empty)
+            .flatMap(held => releaseEntries(held.toList.map((id, entry) => id -> entry.release), logger))
+        )
+      )
 
     private def start(profile: ClusterProfile): F[Unit] = {
       val capabilities = SnapshotCell.resource[F, ClusterFeatures](
@@ -325,6 +351,10 @@ object ClusterSnapshots {
       )(sweep(profile))
 
       val resource = for {
+        // One supervisor per cluster entry so forced refreshes and reconnect capability probes are
+        // cancelled when the cluster is removed or its profile rotates. Allocated before the cells so
+        // LIFO release stops periodic loops first and then cancels any in-flight supervised fibers.
+        entrySupervisor <- Supervisor[F]
         capsCell <- capabilities
         sweepCell <- partitions
         // The window starts collecting now, and not when the first sample lands: `startedAt` is what
@@ -351,14 +381,17 @@ object ClusterSnapshots {
           profile.id,
           tuning.refreshInterval,
           metrics
-        )(load(profile, capsCell, sweepCell, window, wasOffline))
+        )(load(profile, capsCell, sweepCell, window, wasOffline, entrySupervisor))
         topologyCell <- topology
-      } yield (topologyCell, capsCell, sweepCell, window)
+      } yield (topologyCell, capsCell, sweepCell, window, entrySupervisor)
 
       // Compose before allocating, then mask the handoff to the owning map.
-      handoff(resource) { case ((topologyCell, capsCell, sweepCell, window), release) =>
+      handoff(resource) { case ((topologyCell, capsCell, sweepCell, window, entrySupervisor), release) =>
         cells.update(
-          _.updated(profile.id, Entry(profile, topologyCell, capsCell, sweepCell, window, release))
+          _.updated(
+            profile.id,
+            Entry(profile, topologyCell, capsCell, sweepCell, window, entrySupervisor, release)
+          )
         )
       }
     }
@@ -395,7 +428,8 @@ object ClusterSnapshots {
         capabilities: SnapshotCell[F, ClusterFeatures],
         partitions: SnapshotCell[F, TopicSweep],
         uptime: SeriesWindowCell[F, Boolean],
-        wasOffline: Ref[F, Boolean]
+        wasOffline: Ref[F, Boolean],
+        entrySupervisor: Supervisor[F]
     ): F[ClusterTopology] =
       for {
         probed <- capabilities.get
@@ -422,7 +456,10 @@ object ClusterSnapshots {
               _ <- uptime.record(now, value.description.controller.isDefined)
               measured <- uptimeOf(uptime, now)
               _ <- wasOffline.getAndSet(false).flatMap { recovered =>
-                if recovered then supervisor.supervise(capabilities.refresh).void
+                if recovered then
+                  entrySupervisor.supervise(capabilities.refresh).void.recover {
+                    case _: IllegalStateException => ()
+                  }
                 else Temporal[F].unit
               }
             } yield value.copy(controllerUptime = Some(measured))

@@ -215,33 +215,7 @@ final class KafkaTopicWriter[F[_]: Async](
       cluster: ClusterId,
       topic: Option[TopicName]
   )(call: ClusterConnection => F[Unit]): F[Either[dom.TopicError, Unit]] =
-    connections(cluster) match {
-      case None => dom.TopicError.ClusterNotFound(cluster).asLeft[Unit].pure[F]
-      case Some(connection) =>
-        call(connection).attempt.flatMap {
-          case Right(()) => Right(()).pure[F]
-          case Left(failure) =>
-            val unwrapped = KafkaFutures.unwrap(failure)
-            val mapped = writeError(unwrapped, topic)
-            logFailure(cluster, topic, mapped, unwrapped).as(Left(mapped))
-        }
-    }
-
-  private def logFailure(
-      cluster: ClusterId,
-      topic: Option[TopicName],
-      mapped: dom.TopicError,
-      unwrapped: Throwable
-  ): F[Unit] = {
-    val target = topic.fold(s"cluster '${cluster.value}'")(name =>
-      s"topic '${name.value}' on cluster '${cluster.value}'"
-    )
-    val message = s"Kafka admin write failed for $target (${mapped.getClass.getSimpleName})"
-    mapped match {
-      case _: dom.TopicError.Unreachable => logger.warn(unwrapped)(message)
-      case _ => logger.debug(unwrapped)(message)
-    }
-  }
+    KafkaAdminSupport.withConnection(connections, logger, "write", writeError)(cluster, topic)(call)
 }
 
 object KafkaTopicWriter {
@@ -276,7 +250,7 @@ object KafkaTopicWriter {
         topic.fold(dom.TopicError.Rejected("the topic does not exist"))(dom.TopicError.NotFound.apply)
 
       case _: TopicAuthorizationException | _: ClusterAuthorizationException =>
-        dom.TopicError.Forbidden(describe(unwrapped))
+        dom.TopicError.Forbidden(KafkaAdminSupport.describe(unwrapped))
 
       // Before `InvalidConfigurationException` below, and it has to be: Kafka's `AuthenticationException`
       // (parent of both SASL and SSL authentication failures) is a *subclass* of
@@ -284,7 +258,7 @@ object KafkaTopicWriter {
       // an operator to fix a topic configuration key.
       case _: SaslAuthenticationException | _: SslAuthenticationException | _: ConfigException |
           _: KafkaClientConfigurationFailure =>
-        dom.TopicError.Unreachable(describe(unwrapped), retryable = false)
+        dom.TopicError.Unreachable(KafkaAdminSupport.describe(unwrapped), retryable = false)
 
       case _: TopicDeletionDisabledException =>
         dom.TopicError.Rejected(
@@ -344,13 +318,7 @@ object KafkaTopicWriter {
           retryable = true
         )
 
-      case _ => dom.TopicError.Unreachable(describe(unwrapped), retryable = true)
+      case _ => dom.TopicError.Unreachable(KafkaAdminSupport.describe(unwrapped), retryable = true)
     }
-  }
-
-  /** KUI's words for a failure, from the exception's class and never its message. */
-  private def describe(failure: Throwable): String = {
-    val name = failure.getClass.getSimpleName
-    if name.endsWith("Exception") then name.dropRight("Exception".length) else name
   }
 }

@@ -2,11 +2,7 @@ package kui.allinone
 
 import cats.effect.kernel.{Async, Resource}
 import org.typelevel.log4cats.StructuredLogger
-import sttp.capabilities.fs2.Fs2Streams
-import sttp.client4.impl.cats.implicits.*
-import sttp.client4.testing.StreamBackendStub
 import sttp.model.Uri
-import sttp.tapir.server.stub4.TapirStreamStubInterpreter
 
 import kui.cluster.api.ClusterApi
 import kui.cluster.app.ClusterServer
@@ -26,10 +22,7 @@ private[allinone] object InProcessClusterProfiles {
       principals: PrincipalCodec[F],
       logger: StructuredLogger[F]
   ): Resource[F, ClusterProfiles[F]] = {
-    val backend = TapirStreamStubInterpreter[F, Fs2Streams[F]](
-      cluster.interceptors,
-      StreamBackendStub[F, Fs2Streams[F]](summon)
-    ).whenServerEndpointsRunLogic(cluster.routes).backend()
+    val backend = InProcessServiceClient.stubBackend[F](cluster.routes, cluster.interceptors)
     HttpClusterProfiles.resource[F](
       Uri.unsafeParse(InProcessServiceClient.baseUrlFor(ClusterApi.Id)),
       backend,

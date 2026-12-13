@@ -1,12 +1,21 @@
 package kui.kafka.admin
 
+import java.lang.reflect.{InvocationHandler, Method, Proxy}
+import java.util.concurrent.CopyOnWriteArrayList
+
 import scala.jdk.CollectionConverters.*
 
-import cats.effect.{IO, Ref}
+import cats.effect.{IO, Ref, Resource}
 import org.apache.kafka.clients.admin.{Admin, DescribeTopicsResult, ListOffsetsResult, TopicDescription}
+import org.apache.kafka.common.errors.{
+  TimeoutException,
+  TopicAuthorizationException,
+  UnknownTopicOrPartitionException
+}
+import org.apache.kafka.common.internals.KafkaFutureImpl
 import org.apache.kafka.common.{KafkaFuture, Node, TopicPartition as KafkaTopicPartition, TopicPartitionInfo}
 
-import kui.kafka.SkipReason
+import kui.kafka.{AdminClientPool, FakeAdminMetrics, SkipReason}
 import kui.kernel.cluster.{
   AdminTuning,
   BootstrapServers,
@@ -14,7 +23,7 @@ import kui.kernel.cluster.{
   ClusterConnection,
   ClusterSecurity
 }
-import kui.kernel.error.ErrorCode
+import kui.kernel.error.{ErrorCode, InfrastructureError}
 import kui.kernel.{ClusterId, Offset, PartitionId, TopicName, TopicPartition}
 import kui.testkit.KuiIOSuite
 
@@ -206,5 +215,193 @@ final class OffsetLookupSuite extends KuiIOSuite {
       (lookup, _) = pair
       offline <- lookup.leaderless(connection, Set(partition(0), partition(1)))
     } yield assertEquals(offline, Right(Set(partition(1))))
+  }
+
+  private def topicPartition(topic: String, n: Int): TopicPartition =
+    TopicPartition(TopicName.unsafe(topic), PartitionId.unsafe(n))
+
+  private def kafkaTp(topic: String, n: Int): KafkaTopicPartition =
+    new KafkaTopicPartition(topic, n)
+
+  private def failedFuture[A](failure: Throwable): KafkaFuture[A] = {
+    val future = new KafkaFutureImpl[A]
+    val _ = future.completeExceptionally(failure)
+    future
+  }
+
+  private def describeTopicsMap(
+      futures: Map[String, KafkaFuture[TopicDescription]]
+  ): DescribeTopicsResult = {
+    val factory = classOf[DescribeTopicsResult].getDeclaredMethods
+      .find(m => m.getName == "ofTopicNames")
+      .getOrElse(fail("kafka-clients no longer offers DescribeTopicsResult.ofTopicNames"))
+    factory.setAccessible(true)
+    factory.invoke(null, futures.asJava).asInstanceOf[DescribeTopicsResult]
+  }
+
+  private def listOffsetsMap(
+      futures: Map[KafkaTopicPartition, KafkaFuture[ListOffsetsResult.ListOffsetsResultInfo]]
+  ): ListOffsetsResult = {
+    val constructor = classOf[ListOffsetsResult].getDeclaredConstructors.head
+    constructor.setAccessible(true)
+    constructor.newInstance(futures.asJava).asInstanceOf[ListOffsetsResult]
+  }
+
+  test("deleted and unauthorized topics in describeTopics isolate to skipped partitions") {
+    val orders0 = topicPartition("orders", 0)
+    val deleted0 = topicPartition("deleted", 0)
+    val secret0 = topicPartition("secret", 0)
+
+    val described = describeTopicsMap(
+      Map(
+        "orders" -> KafkaFuture.completedFuture(
+          new TopicDescription("orders", false, List(info(0, hasLeader = true)).asJava)
+        ),
+        "deleted" -> failedFuture(new UnknownTopicOrPartitionException("deleted")),
+        "secret" -> failedFuture(new TopicAuthorizationException("no DESCRIBE on secret"))
+      )
+    )
+    val admin = StubAdmin {
+      case "describeTopics" => described
+      case "listOffsets" => listOffsets(Map(kafkaTp("orders", 0) -> 42L))
+    }
+    val lookup = OffsetLookup.make[IO](StubAdmin.pool(admin))
+
+    for {
+      offsets <- lookup.endOffsets(connection, Set(orders0, deleted0, secret0))
+      offline <- lookup.leaderless(connection, Set(orders0, deleted0, secret0))
+    } yield {
+      assertEquals(offsets.map(_.values), Right(Map(orders0 -> Offset.unsafe(42L))))
+      assertEquals(
+        offsets.map(_.skipped),
+        Right(
+          Map(
+            deleted0 -> SkipReason.NotFound("UnknownTopicOrPartition"),
+            secret0 -> SkipReason.NotAuthorized("TopicAuthorization")
+          )
+        )
+      )
+      assertEquals(offline, Right(Set(deleted0, secret0)))
+    }
+  }
+
+  test("describeTopics chunks topics by topicChunkSize") {
+    val seenChunks = new CopyOnWriteArrayList[List[String]]()
+    val admin = Proxy
+      .newProxyInstance(
+        getClass.getClassLoader,
+        Array(classOf[Admin]),
+        new InvocationHandler {
+          def invoke(proxy: Any, method: Method, args: Array[AnyRef] | Null): AnyRef =
+            if method.getName == "describeTopics" then {
+              val names = Option(args)
+                .flatMap(_.headOption)
+                .collect { case ids: java.util.Collection[?] => ids.asScala.map(_.toString).toList }
+                .getOrElse(Nil)
+              val _ = seenChunks.add(names)
+              describeTopicsMap(
+                names.map { name =>
+                  name -> KafkaFuture.completedFuture(
+                    new TopicDescription(name, false, List(info(0, hasLeader = true)).asJava)
+                  )
+                }.toMap
+              )
+            } else if method.getName == "listOffsets" then {
+              val requested = Option(args)
+                .flatMap(_.headOption)
+                .collect { case map: java.util.Map[?, ?] =>
+                  map.keySet.asScala.collect { case tp: KafkaTopicPartition => tp -> 7L }.toMap
+                }
+                .getOrElse(Map.empty)
+              listOffsets(requested)
+            } else throw new AssertionError(s"unexpected Admin method ${method.getName}")
+        }
+      )
+      .asInstanceOf[Admin]
+
+    val chunkedConn = connection.copy(
+      admin = connection.admin.copy(topicChunkSize = 2, partitionChunkSize = 0)
+    )
+    val wanted = Set("t1", "t2", "t3", "t4", "t5").map(topicPartition(_, 0))
+
+    OffsetLookup.make[IO](StubAdmin.pool(admin)).endOffsets(chunkedConn, wanted).map { answer =>
+      assertEquals(answer.map(_.values.keySet), Right(wanted))
+      assertEquals(answer.map(_.skipped), Right(Map.empty[TopicPartition, SkipReason]))
+      assertEquals(seenChunks.asScala.toList.map(_.size).sorted, List(1, 2, 2))
+    }
+  }
+
+  test("per-partition suppressible failure in listOffsets isolates without failing sibling partitions") {
+    val p0 = partition(0)
+    val p1 = partition(1)
+    val result = listOffsetsMap(
+      Map(
+        kafkaPartition(0) -> KafkaFuture.completedFuture(
+          new ListOffsetsResult.ListOffsetsResultInfo(88L, -1L, java.util.Optional.empty())
+        ),
+        kafkaPartition(1) -> failedFuture(new TopicAuthorizationException("no DESCRIBE"))
+      )
+    )
+    val admin = StubAdmin {
+      case "describeTopics" => describeTopics(List(info(0, hasLeader = true), info(1, hasLeader = true)))
+      case "listOffsets" => result
+    }
+
+    OffsetLookup.make[IO](StubAdmin.pool(admin)).endOffsets(connection, Set(p0, p1)).map { answer =>
+      assertEquals(answer.map(_.values), Right(Map(p0 -> Offset.unsafe(88L))))
+      assertEquals(answer.map(_.skipped), Right(Map(p1 -> SkipReason.NotAuthorized("TopicAuthorization"))))
+    }
+  }
+
+  test("reconnect timeout in listOffsets or describeTopics invalidates the pooled client") {
+    val p0 = partition(0)
+    val timedOutDescribe = describeTopicsMap(
+      Map("orders" -> failedFuture(new TimeoutException("metadata timed out")))
+    )
+    val healthyDescribe = describeTopics(List(info(0, hasLeader = true)))
+    val timedOutOffsets = listOffsetsMap(
+      Map(kafkaPartition(0) -> failedFuture(new TimeoutException("listOffsets timed out")))
+    )
+    val healthyOffsets = listOffsets(Map(kafkaPartition(0) -> 12L))
+
+    for {
+      created <- Ref.of[IO, Int](0)
+      closed <- Ref.of[IO, Int](0)
+      metrics <- FakeAdminMetrics.create[IO]
+      factory: AdminClientPool.Factory[IO] = (_, _, _) =>
+        Resource.make(
+          created.updateAndGet(_ + 1).map { generation =>
+            StubAdmin {
+              case "describeTopics" => if generation == 1 then timedOutDescribe else healthyDescribe
+              case "listOffsets" => if generation == 2 then timedOutOffsets else healthyOffsets
+            }
+          }
+        )(_ => closed.update(_ + 1))
+      outcomes <- AdminClientPool.resourceWith[IO](metrics, factory).use { pool =>
+        val lookup = OffsetLookup.make[IO](pool)
+        for {
+          first <- lookup.endOffsets(connection, Set(p0))
+          second <- lookup.endOffsets(connection, Set(p0))
+          third <- lookup.endOffsets(connection, Set(p0))
+        } yield (first, second, third)
+      }
+      totalCreated <- created.get
+      totalClosed <- closed.get
+      recorded <- metrics.entries
+    } yield {
+      val (first, second, third) = outcomes
+      assertEquals(
+        first,
+        Left(InfrastructureError.Timeout(OffsetLookup.Operation, connection.admin.apiTimeout.toMillis))
+      )
+      assertEquals(
+        second,
+        Left(InfrastructureError.Timeout(OffsetLookup.Operation, connection.admin.apiTimeout.toMillis))
+      )
+      assertEquals(third.map(_.values), Right(Map(p0 -> Offset.unsafe(12L))))
+      assertEquals(totalCreated, 3)
+      assertEquals(totalClosed, 3)
+      assertEquals(recorded.map(_.succeeded), List(false, false, true))
+    }
   }
 }

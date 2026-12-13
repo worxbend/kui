@@ -152,13 +152,41 @@ object SearchUseCase {
 
       calls.parSequence.map { outcomes =>
         val failed = outcomes.collect { case (service, Left(_)) => service }
-        val found = outcomes
-          .collect { case (_, Right(results)) => results }
-          .foldLeft(SearchResultsDto.Empty)(SearchResultsDto.combine)
+        val succeeded = outcomes.collect { case (_, Right(results)) => results }
+        val bounded = SearchResultsDto(
+          topics = takeBounded(succeeded.map(_.topics), query.limit),
+          groups = takeBounded(succeeded.map(_.groups), query.limit),
+          subjects = takeBounded(succeeded.map(_.subjects), query.limit)
+        )
 
-        SearchAnswerDto(SearchResultsDto.take(found, query.limit), partialOf(unrouted ++ failed))
+        SearchAnswerDto(bounded, partialOf(unrouted ++ failed))
       }
     }
+
+    /** Collects up to `limit` hits across ordered category chunks without quadratic `List ++ List` copying.
+      */
+    private def takeBounded[A](chunks: List[List[A]], limit: Int): List[A] =
+      if limit <= 0 then Nil
+      else {
+        val builder = List.newBuilder[A]
+
+        @annotation.tailrec
+        def loop(current: List[A], rest: List[List[A]], remaining: Int): List[A] =
+          if remaining <= 0 then builder.result()
+          else
+            current match {
+              case head :: tail =>
+                val _ = builder.addOne(head)
+                loop(tail, rest, remaining - 1)
+              case Nil =>
+                rest match {
+                  case next :: more => loop(next, more, remaining)
+                  case Nil => builder.result()
+                }
+            }
+
+        loop(Nil, chunks, limit)
+      }
 
     /** The `partial` list: distinct and sorted, so two identical requests produce identical bytes.
       *

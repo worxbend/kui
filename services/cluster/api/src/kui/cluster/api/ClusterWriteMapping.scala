@@ -114,8 +114,10 @@ object ClusterWriteMapping {
       case Left(error) => Validated.invalidNel(FieldError(Some("bootstrapServers"), List(error.message)))
     }
 
-  /** Largest millisecond timeout that fits into a `FiniteDuration` without overflowing `Long` nanoseconds. */
-  private val MaxTimeoutMs: Long = Long.MaxValue / 1_000_000L
+  /** Largest millisecond timeout accepted by both Kafka's `default.api.timeout.ms` (an `Int` config) and
+    * `AdminTuning.validate` (well below `FiniteDuration`'s `Long` nanosecond ceiling).
+    */
+  private val MaxTimeoutMs: Long = Int.MaxValue.toLong
 
   private def tuningOf(request: ClusterWriteRequest): ValidatedNel[FieldError, AdminTuning] = {
     val timeoutMs = request.admin.timeoutMs

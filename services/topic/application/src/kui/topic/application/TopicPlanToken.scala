@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.time.Instant
 import java.util.Base64
+import java.util.regex.Pattern
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
@@ -58,8 +59,8 @@ trait TopicPlanToken[F[_]] {
   /** `Left(KUI-VALIDATION)` for a bad signature, an expired token, or one minted for another cluster, topic
     * or operation. `Right` carries back the `detail` that was signed.
     *
-    * The failures are deliberately not distinguished in the message: telling a caller which part of a forged
-    * token was wrong is an oracle. The log line distinguishes them; the response does not.
+    * The failures are deliberately not distinguished: telling a caller which part of a forged token was wrong
+    * is an oracle.
     */
   def verify(
       cluster: ClusterId,
@@ -75,7 +76,9 @@ object TopicPlanToken {
   private val Algorithm: String = "HmacSHA256"
   private val Version: String = "v1"
   private val Separator: Char = '.'
+  private val SeparatorPattern: String = Pattern.quote(Separator.toString)
   private val Field: Char = '|'
+  private val FieldPattern: String = Pattern.quote(Field.toString)
 
   /** How long a plan may be confirmed for. ADR-045 fixes five minutes: long enough to read a warning and
     * think about it, short enough that the cluster has probably not moved.
@@ -97,8 +100,8 @@ object TopicPlanToken {
         expiresAt: Instant
     ): F[String] =
       Sync[F].delay {
-        val payload = render(cluster, topic, operation, detail, expiresAt)
-        s"${encode(payload.getBytes(StandardCharsets.UTF_8))}$Separator${encode(sign(payload))}"
+        val bytes = render(cluster, topic, operation, detail, expiresAt).getBytes(StandardCharsets.UTF_8)
+        s"${encode(bytes)}$Separator${encode(signBytes(bytes))}"
       }
 
     def verify(
@@ -109,36 +112,44 @@ object TopicPlanToken {
         now: Instant
     ): F[Either[KuiError, String]] =
       Sync[F].delay {
-        token.split(Separator) match {
-          case Array(payloadPart, signaturePart) =>
-            decode(payloadPart).zip(decode(signaturePart)) match {
-              case Some((bytes, mac)) =>
-                val payload = new String(bytes, StandardCharsets.UTF_8)
+        val verified = for {
+          parts <- splitToken(token)
+          payloadBytes <- decode(parts.payload)
+          mac <- decode(parts.signature)
+          // Constant-time MAC check over raw decoded bytes, before UTF-8 decoding or parsing.
+          _ <- Option.when(MessageDigest.isEqual(signBytes(payloadBytes), mac))(())
+          parsed <- parse(new String(payloadBytes, StandardCharsets.UTF_8))
+          _ <- Option.when(
+            parsed.subject == subjectOf(cluster, topic) &&
+              parsed.operation == operation.operation &&
+              !now.isAfter(parsed.expiresAt)
+          )(())
+        } yield parsed.detail
 
-                // Constant-time, and before any parsing.
-                if !MessageDigest.isEqual(sign(payload), mac) then Left(invalid)
-                else
-                  parse(payload) match {
-                    case Some((subject, signedOperation, detail, expiresAt))
-                        if subject == subjectOf(cluster, topic) &&
-                          signedOperation == operation.operation &&
-                          !now.isAfter(expiresAt) =>
-                      Right(detail)
-                    case _ => Left(invalid)
-                  }
-              case None => Left(invalid)
-            }
-
-          case _ => Left(invalid)
-        }
+        verified.toRight(invalid)
       }
 
-    private def sign(payload: String): Array[Byte] = {
+    private def signBytes(payloadBytes: Array[Byte]): Array[Byte] = {
       val mac = Mac.getInstance(Algorithm)
       mac.init(new SecretKeySpec(key.value, Algorithm))
-      mac.doFinal(payload.getBytes(StandardCharsets.UTF_8))
+      mac.doFinal(payloadBytes)
     }
   }
+
+  final private case class TokenParts(payload: String, signature: String)
+
+  final private case class ParsedPayload(
+      subject: String,
+      operation: String,
+      detail: String,
+      expiresAt: Instant
+  )
+
+  private def splitToken(token: String): Option[TokenParts] =
+    token.split(SeparatorPattern, -1) match {
+      case Array(payloadPart, signaturePart) => Some(TokenParts(payloadPart, signaturePart))
+      case _ => None
+    }
 
   private val invalid: KuiError =
     ApplicationError.Invalid(
@@ -176,10 +187,12 @@ object TopicPlanToken {
     * `split(String)` is a regex split and `|` is alternation, so the delimiter is quoted. Quoting rather than
     * using the `Char` overload keeps the `-1` limit, which is what preserves an empty detail field.
     */
-  private def parse(payload: String): Option[(String, String, String, Instant)] =
-    payload.split(java.util.regex.Pattern.quote(Field.toString), -1).toList match {
+  private def parse(payload: String): Option[ParsedPayload] =
+    payload.split(FieldPattern, -1).toList match {
       case version :: subject :: operation :: detail :: expiry :: Nil if version == Version =>
-        expiry.toLongOption.map(millis => (subject, operation, detail, Instant.ofEpochMilli(millis)))
+        expiry.toLongOption.map(millis =>
+          ParsedPayload(subject, operation, detail, Instant.ofEpochMilli(millis))
+        )
       case _ => None
     }
 }

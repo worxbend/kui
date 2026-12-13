@@ -2,7 +2,10 @@ package kui.gateway.api.static
 
 import java.net.{URLConnection, URLDecoder}
 import java.nio.charset.StandardCharsets
-import java.util.Locale
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
+import java.util.{HexFormat, Locale}
 
 import cats.effect.kernel.{Async, Sync}
 import cats.syntax.all.*
@@ -37,6 +40,50 @@ object StaticRoutes {
     * validator. Named because it is now five things and a five-tuple in three signatures is unreadable.
     */
   private type Served = (StatusCode, Array[Byte], String, String, String)
+
+  final private case class CachedAsset(bytes: Array[Byte], contentType: String, etag: String)
+
+  private val Hex: HexFormat = HexFormat.of()
+
+  final private class AssetCache(
+      bootstrap: BootstrapConfig,
+      resourcePrefix: String,
+      loadResource: String => Option[Array[Byte]]
+  ) {
+    private val assets = new ConcurrentHashMap[String, CachedAsset]()
+    private val renderedIndex = new AtomicReference[Option[CachedAsset]](None)
+
+    def asset[F[_]: Sync](segments: List[String]): F[Option[CachedAsset]] = {
+      val path = resourcePath(resourcePrefix, segments)
+      Sync[F].delay(Option(assets.get(path))).flatMap {
+        case found @ Some(_) => Sync[F].pure(found)
+        case None =>
+          Sync[F].blocking(loadResource(path)).map {
+            case Some(bytes) =>
+              val computed = CachedAsset(bytes, contentTypeOf(segments.last), etagOf(bytes))
+              val existing = Option(assets.putIfAbsent(path, computed))
+              Some(existing.getOrElse(computed))
+            case None => None
+          }
+      }
+    }
+
+    def index[F[_]: Sync]: F[Option[CachedAsset]] =
+      Sync[F].delay(renderedIndex.get()).flatMap {
+        case found @ Some(_) => Sync[F].pure(found)
+        case None =>
+          val path = resourcePath(resourcePrefix, List("index.html"))
+          Sync[F].blocking(loadResource(path)).map {
+            case Some(template) =>
+              val rendered = IndexHtml.render(new String(template, StandardCharsets.UTF_8), bootstrap)
+              val bytes = rendered.getBytes(StandardCharsets.UTF_8)
+              val computed = CachedAsset(bytes, ContentTypes("html"), etagOf(bytes))
+              val _ = renderedIndex.compareAndSet(None, Some(computed))
+              renderedIndex.get().orElse(Some(computed))
+            case None => None
+          }
+      }
+  }
 
   /** Extensions this deployment never sends compressed and never varies by request — everything KUI itself
     * ships. The table is deliberately explicit rather than delegated to
@@ -91,11 +138,21 @@ object StaticRoutes {
       bootstrap: BootstrapConfig,
       resourcePrefix: String = "/web"
   ): List[ServerEndpoint[Any, F]] =
+    routesWithLoader[F](basePath, bootstrap, resourcePrefix, readClasspathResource)
+
+  private[static] def routesWithLoader[F[_]: Async](
+      basePath: String,
+      bootstrap: BootstrapConfig,
+      resourcePrefix: String,
+      loadResource: String => Option[Array[Byte]]
+  ): List[ServerEndpoint[Any, F]] = {
+    val cache = new AssetCache(bootstrap, resourcePrefix, loadResource)
     List(
       redirectToUi[F](basePath),
-      serveUi[F](bootstrap, resourcePrefix),
-      headUi[F](bootstrap, resourcePrefix)
+      serveUi[F](cache),
+      headUi[F](cache)
     )
+  }
 
   /** Matches only the exact root path, `GET /`.
     *
@@ -121,10 +178,7 @@ object StaticRoutes {
       .name("gateway.static.rootRedirect")
       .serverLogicSuccess[F](_ => ().pure[F])
 
-  private def serveUi[F[_]: Async](
-      bootstrap: BootstrapConfig,
-      resourcePrefix: String
-  ): ServerEndpoint[Any, F] =
+  private def serveUi[F[_]: Async](cache: AssetCache): ServerEndpoint[Any, F] =
     endpoint.get
       .in("ui")
       .in(paths)
@@ -137,7 +191,7 @@ object StaticRoutes {
       .errorOut(statusCode)
       .errorOut(stringBody)
       .name("gateway.static.ui")
-      .serverLogic[F]((segments, ifNoneMatch) => respond[F](bootstrap, resourcePrefix, segments, ifNoneMatch))
+      .serverLogic[F]((segments, ifNoneMatch) => respond[F](cache, segments, ifNoneMatch))
 
   /** The same route for `HEAD`, answering the headers a `GET` would answer and no body.
     *
@@ -148,14 +202,10 @@ object StaticRoutes {
     * script with `GET`, which is why nothing looked broken on screen.
     *
     * `Content-Length` is set from the bytes the `GET` would have produced, which is what RFC 9110 requires of
-    * a `HEAD`: the headers describe the representation, the body is omitted. The bytes themselves are read
-    * and discarded rather than guessed at, so the length cannot drift from the file. There is no error body
-    * either, for the same reason — a `HEAD` carries no body even when it fails.
+    * a `HEAD`: the headers describe the representation, the body is omitted. There is no error body either,
+    * for the same reason — a `HEAD` carries no body even when it fails.
     */
-  private def headUi[F[_]: Async](
-      bootstrap: BootstrapConfig,
-      resourcePrefix: String
-  ): ServerEndpoint[Any, F] =
+  private def headUi[F[_]: Async](cache: AssetCache): ServerEndpoint[Any, F] =
     endpoint.head
       .in("ui")
       .in(paths)
@@ -168,7 +218,7 @@ object StaticRoutes {
       .errorOut(statusCode)
       .name("gateway.static.uiHead")
       .serverLogic[F]((segments, ifNoneMatch) =>
-        respond[F](bootstrap, resourcePrefix, segments, ifNoneMatch).map(
+        respond[F](cache, segments, ifNoneMatch).map(
           _.bimap(
             (status, _) => status,
             (status, bytes, contentType, cacheControl, etag) =>
@@ -186,44 +236,41 @@ object StaticRoutes {
     * unmistakably a static asset rather than a screen (`404`, see [[namesAnAsset]]).
     */
   private def respond[F[_]: Sync](
-      bootstrap: BootstrapConfig,
-      resourcePrefix: String,
+      cache: AssetCache,
       segments: List[String],
       ifNoneMatch: Option[String]
   ): F[Either[(StatusCode, String), Served]] =
-    Sync[F].delay {
-      sanitize(segments) match {
-        case None =>
-          // A traversal attempt or an otherwise unrepresentable path. Refused outright rather than
-          // resolved and rejected, so that no code path here ever calls `getResourceAsStream` with a
-          // string an attacker chose unfiltered.
-          Left((StatusCode.BadRequest, "invalid path"))
-        case Some(safe) =>
-          // A trailing slash — `/ui/`, or a real directory nested deeper — produces one trailing empty
-          // segment once tapir splits the path. Dropped here rather than resolved: `getResourceAsStream`
-          // answers a *directory* resource with a stream of its child names, not a 404, so without this a
-          // request for `/ui/` would "succeed" by serving the literal text `index.html` — the directory
-          // listing — as if it were a file.
-          val fileSegments = safe match {
-            case init :+ "" => init
-            case other => other
-          }
+    sanitize(segments) match {
+      case None =>
+        // A traversal attempt or an otherwise unrepresentable path. Refused outright rather than
+        // resolved and rejected, so that no code path here ever calls `getResourceAsStream` with a
+        // string an attacker chose unfiltered.
+        Sync[F].pure(Left((StatusCode.BadRequest, "invalid path")))
+      case Some(safe) =>
+        // A trailing slash — `/ui/`, or a real directory nested deeper — produces one trailing empty
+        // segment once tapir splits the path. Dropped here rather than resolved: `getResourceAsStream`
+        // answers a *directory* resource with a stream of its child names, not a 404, so without this a
+        // request for `/ui/` would "succeed" by serving the literal text `index.html` — the directory
+        // listing — as if it were a file.
+        val fileSegments = safe match {
+          case init :+ "" => init
+          case other => other
+        }
 
-          fileSegments match {
-            case Nil => indexOrMissing(bootstrap, resourcePrefix, ifNoneMatch)
-            case nonEmpty =>
-              resourceBytes(resourcePrefix, nonEmpty) match {
-                case Some(bytes) =>
-                  Right(revalidated(bytes, contentTypeOf(nonEmpty.last), CachePolicy, ifNoneMatch))
-                case None if namesAnAsset(nonEmpty.last) =>
-                  // A miss on something that is unmistakably a static asset is a real 404, not a route
-                  // into the single-page application. See [[namesAnAsset]] for why that distinction
-                  // has to be made here.
-                  Left((StatusCode.NotFound, s"no such asset: ${nonEmpty.last}"))
-                case None => indexOrMissing(bootstrap, resourcePrefix, ifNoneMatch)
-              }
-          }
-      }
+        fileSegments match {
+          case Nil => indexOrMissing[F](cache, ifNoneMatch)
+          case nonEmpty =>
+            cache.asset[F](nonEmpty).flatMap {
+              case Some(cached) =>
+                Sync[F].pure(Right(revalidated(cached, ifNoneMatch)))
+              case None if namesAnAsset(nonEmpty.last) =>
+                // A miss on something that is unmistakably a static asset is a real 404, not a route
+                // into the single-page application. See [[namesAnAsset]] for why that distinction
+                // has to be made here.
+                Sync[F].pure(Left((StatusCode.NotFound, s"no such asset: ${nonEmpty.last}")))
+              case None => indexOrMissing[F](cache, ifNoneMatch)
+            }
+        }
     }
 
   /** Whether a final path segment names a file this deployment ships rather than a screen it routes to.
@@ -272,13 +319,14 @@ object StaticRoutes {
     segment != ".." && segment != "." && !segment.contains('\\') && !segment.contains('/') &&
       !segment.contains(' ')
 
-  private def resourceBytes(resourcePrefix: String, segments: List[String]): Option[Array[Byte]] = {
-    val path = (resourcePrefix :: segments).mkString("/").replace("//", "/")
+  private def resourcePath(resourcePrefix: String, segments: List[String]): String =
+    (resourcePrefix :: segments).mkString("/").replace("//", "/")
+
+  private def readClasspathResource(path: String): Option[Array[Byte]] =
     Option(getClass.getResourceAsStream(path)).map { stream =>
       try stream.readAllBytes()
       finally stream.close()
     }
-  }
 
   private def contentTypeOf(name: String): String =
     extensionOf(name).flatMap(ContentTypes.get).getOrElse {
@@ -339,9 +387,21 @@ object StaticRoutes {
     * changes only its configuration still invalidates the page that carries it.
     */
   private def etagOf(bytes: Array[Byte]): String = {
-    val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
-    digest.take(16).map(byte => f"${byte & 0xff}%02x").mkString("\"", "", "\"")
+    val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+    "\"" + Hex.formatHex(digest, 0, 16) + "\""
   }
+
+  private lazy val AssetsMissingBytes: Array[Byte] =
+    AssetsMissingPage.getBytes(StandardCharsets.UTF_8)
+
+  private lazy val AssetsMissingServed: Served =
+    (
+      StatusCode.ServiceUnavailable,
+      AssetsMissingBytes,
+      ContentTypes("html"),
+      CachePolicy,
+      etagOf(AssetsMissingBytes)
+    )
 
   /** The response, answered `304` when the browser already has these exact bytes.
     *
@@ -361,20 +421,12 @@ object StaticRoutes {
     * RFC 9110's *weak* comparison, which ignores the `W/` prefix, so it is stripped before comparing. `*`
     * matches anything the server has, which for a route that always has a representation means always.
     */
-  private def revalidated(
-      bytes: Array[Byte],
-      contentType: String,
-      cacheControl: String,
-      ifNoneMatch: Option[String]
-  ): Served = {
-    val etag = etagOf(bytes)
-
-    if matches(ifNoneMatch, etag) then
+  private def revalidated(asset: CachedAsset, ifNoneMatch: Option[String]): Served =
+    if matches(ifNoneMatch, asset.etag) then
       // No body. RFC 9110 requires a `304` to carry none, and the headers that describe the representation
       // are still sent so a cache can refresh what it holds about it.
-      (StatusCode.NotModified, Array.emptyByteArray, contentType, cacheControl, etag)
-    else (StatusCode.Ok, bytes, contentType, cacheControl, etag)
-  }
+      (StatusCode.NotModified, Array.emptyByteArray, asset.contentType, CachePolicy, asset.etag)
+    else (StatusCode.Ok, asset.bytes, asset.contentType, CachePolicy, asset.etag)
 
   private def matches(ifNoneMatch: Option[String], etag: String): Boolean =
     ifNoneMatch.exists { header =>
@@ -391,35 +443,17 @@ object StaticRoutes {
   /** What a path with no matching file resolves to: the shell, so Waypoint can decide what the path means, or
     * the "not bundled" page when there is no shell to fall back to at all.
     */
-  private def indexOrMissing(
-      bootstrap: BootstrapConfig,
-      resourcePrefix: String,
+  private def indexOrMissing[F[_]: Sync](
+      cache: AssetCache,
       ifNoneMatch: Option[String]
-  ): Either[(StatusCode, String), Served] =
-    resourceBytes(resourcePrefix, List("index.html")) match {
-      case Some(template) =>
-        val rendered = IndexHtml.render(new String(template, StandardCharsets.UTF_8), bootstrap)
-        Right(
-          revalidated(
-            rendered.getBytes(StandardCharsets.UTF_8),
-            ContentTypes("html"),
-            CachePolicy,
-            ifNoneMatch
-          )
-        )
+  ): F[Either[(StatusCode, String), Served]] =
+    cache.index[F].map {
+      case Some(cached) => Right(revalidated(cached, ifNoneMatch))
       case None =>
         // The page is still given a validator, because every response on this route carries one, but this
         // is the one place a `304` is never answered: a browser must not be able to keep serving "the UI is
         // not bundled" out of its cache once a build with the UI in it is deployed. `revalidated` is
         // therefore deliberately not used here, and the status stays `503`.
-        Right(
-          (
-            StatusCode.ServiceUnavailable,
-            AssetsMissingPage.getBytes(StandardCharsets.UTF_8),
-            ContentTypes("html"),
-            CachePolicy,
-            etagOf(AssetsMissingPage.getBytes(StandardCharsets.UTF_8))
-          )
-        )
+        Right(AssetsMissingServed)
     }
 }

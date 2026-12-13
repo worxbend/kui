@@ -2,6 +2,8 @@ package kui.config.store
 
 import java.nio.charset.StandardCharsets
 import java.util.Base64
+import javax.crypto.Cipher
+import javax.crypto.spec.{GCMParameterSpec, SecretKeySpec}
 
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
@@ -154,6 +156,69 @@ final class FieldCryptoSuite extends KuiSuite {
     val tampered = blob.copy(ct = Base64.getEncoder.encodeToString(bytes))
     assertEquals(
       crypto.decryptBytes(FieldCrypto.aad(recordKey, "security.password"), tampered).unsafeRunSync(),
+      Left(StoreError.DecryptionFailed("k1", ""))
+    )
+  }
+
+  test("unknownOrTamperedAlgorithmIsRejected") {
+    val aad = FieldCrypto.aad(recordKey, "security.password")
+    val blob = crypto.encryptBytes(aad, "hunter2".getBytes(StandardCharsets.UTF_8)).unsafeRunSync()
+    List("AES-128-GCM", "NONE", "", "aes-256-gcm").foreach { badAlg =>
+      assertEquals(
+        crypto.decryptBytes(aad, blob.copy(alg = badAlg)).unsafeRunSync(),
+        Left(StoreError.DecryptionFailed("k1", ""))
+      )
+    }
+
+    val encrypted = crypto.encryptPayload(recordKey, payloadWith("hunter2", "trustme")).unsafeRunSync()
+    val tamperedPayload = encrypted.hcursor
+      .downField("security")
+      .downField("password")
+      .downField(SecretJson.CipherField)
+      .downField("alg")
+      .set(Json.fromString("AES-256-CBC"))
+      .top
+      .getOrElse(fail("could not rewrite alg"))
+    assertEquals(
+      crypto.decryptPayload(recordKey, tamperedPayload).unsafeRunSync(),
+      Left(StoreError.DecryptionFailed("k1", "security.password"))
+    )
+  }
+
+  test("nonTwelveByteIvIsRejectedEvenWhenJceAcceptsIt") {
+    val aad = FieldCrypto.aad(recordKey, "security.password")
+    val keyBytes = Base64.getDecoder.decode(k1Material)
+
+    // JCE accepts 16-byte GCM IVs (hashing them via GHASH), so building a genuinely valid 16-byte-IV
+    // ciphertext proves FieldCrypto itself enforces the 12-byte IV contract rather than relying on JCE.
+    val iv16 = Array.tabulate[Byte](16)(_.toByte)
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(
+      Cipher.ENCRYPT_MODE,
+      new SecretKeySpec(keyBytes, "AES"),
+      new GCMParameterSpec(128, iv16)
+    )
+    cipher.updateAAD(aad)
+    val ct16 = cipher.doFinal("hunter2".getBytes(StandardCharsets.UTF_8))
+    val blob16 = CipherBlob(
+      CipherBlob.Algorithm,
+      "k1",
+      Base64.getEncoder.encodeToString(iv16),
+      Base64.getEncoder.encodeToString(ct16)
+    )
+    assertEquals(
+      crypto.decryptBytes(aad, blob16).unsafeRunSync(),
+      Left(StoreError.DecryptionFailed("k1", ""))
+    )
+
+    val shortIvBlob = blob16.copy(iv = Base64.getEncoder.encodeToString(Array.fill[Byte](8)(1.toByte)))
+    val emptyIvBlob = blob16.copy(iv = "")
+    assertEquals(
+      crypto.decryptBytes(aad, shortIvBlob).unsafeRunSync(),
+      Left(StoreError.DecryptionFailed("k1", ""))
+    )
+    assertEquals(
+      crypto.decryptBytes(aad, emptyIvBlob).unsafeRunSync(),
       Left(StoreError.DecryptionFailed("k1", ""))
     )
   }

@@ -1,23 +1,29 @@
 package kui.http.principal
 
-import munit.FunSuite
-import sttp.tapir.{header, query, EndpointInput}
+import scala.jdk.CollectionConverters.*
 
-import kui.contracts.KuiEndpoint
+import cats.effect.IO
+import cats.syntax.all.*
+import io.circe.parser.parse
+import io.opentelemetry.api.common.AttributeKey
+import munit.CatsEffectSuite
+import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
+import sttp.client4.*
+import sttp.client4.impl.cats.implicits.*
+import sttp.client4.testing.BackendStub
+import sttp.tapir.*
+import sttp.tapir.server.stub4.TapirStubInterpreter
 
-/** Which decode failure `PrincipalInterceptor` converts into a 401, asserted in the module that owns it.
-  *
-  * The rule is gated — `services/cluster/api`'s `PrincipalVerificationSuite` and `services/consumer/api`'s
-  * `ConsumerRoutesSuite` both go red when it breaks — but it was gated **nowhere in `libs/http`**, which is
-  * where the interceptor lives and where a reader changing it would look. Inverting `isPrincipalHeader`'s
-  * comparison to `!=` left every one of the 258 cases over 24 suites that
-  * `./mill -k libs.http.test + libs.securityCore.jvm.test` held before this file existed green, and reddened
-  * only once three services' route suites were run — `PrincipalVerificationSuite`, `ClusterWriteRoutesSuite`,
-  * `ConsumerRoutesSuite` and `ConsumerBodyDigestSuite`.
-  *
-  * That distance is the defect this file closes. `libs/http` is the module a second, third and eleventh
-  * service inherit this behaviour from; a rule whose only gate is downstream is a rule the next service can
-  * be built against while it is already broken.
+import kui.contracts.{ErrorEnvelope, KuiEndpoint}
+import kui.http.ErrorInterceptor
+import kui.kernel.error.KuiError
+import kui.kernel.{RoleName, ServiceId, UserName}
+import kui.observability.{ContextKeys, Correlation, MetricNames}
+import kui.security.*
+import kui.testkit.fakes.FakeStructuredLogger
+
+/** Which decode failure `PrincipalInterceptor` converts into a 401, asserted in the module that owns it,
+  * including end-to-end verification alongside [[ErrorInterceptor]].
   *
   * What the rule is: a request that carries **no** `X-Kui-Principal` fails while Tapir is still decoding
   * inputs, so it never reaches the endpoint's security logic. Left to the shared decode-failure handler it
@@ -25,7 +31,15 @@ import kui.contracts.KuiEndpoint
   * fix and answers a different status from every other authentication failure. Everything that is not that
   * header must still fall through untouched, or a genuinely malformed query parameter starts answering 401.
   */
-final class PrincipalDecodeFailureSuite extends FunSuite {
+final class PrincipalDecodeFailureSuite extends CatsEffectSuite {
+
+  private val Service: ServiceId = ServiceId.unsafe("topic")
+
+  private val securedEndpoint: Endpoint[SignedPrincipal, Option[Int], ErrorEnvelope, String, Any] =
+    KuiEndpoint.internal.get
+      .in("internal" / "v1" / "topics")
+      .in(query[Option[Int]]("limit"))
+      .out(stringBody)
 
   test("thePrincipalHeaderIsTheInputTheInterceptorClaims") {
     assert(PrincipalInterceptor.isPrincipalHeader(header[String](KuiEndpoint.PrincipalHeader)))
@@ -46,5 +60,113 @@ final class PrincipalDecodeFailureSuite extends FunSuite {
     val notAHeader: EndpointInput[?] = query[String]("pageSize")
 
     assert(!PrincipalInterceptor.isPrincipalHeader(notAHeader))
+  }
+
+  test("missing principal header returns 401 KUI-UNAUTHENTICATED with correlation header, metric, and log") {
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      for {
+        meter <- testkit.meterProvider.get("test")
+        counter <- PrincipalVerification.rejectionCounter[IO](meter)
+        logger <- FakeStructuredLogger[IO]
+        secured = new SecuredRoutes[IO](PrincipalCodec.inProcess[IO], Service, counter, logger)
+        interceptors = PrincipalInterceptor.interceptor[IO](logger, counter) ::
+          ErrorInterceptor.interceptors[IO](logger)
+        backend = TapirStubInterpreter(interceptors, BackendStub[IO](summon))
+          .whenServerEndpointRunLogic(
+            secured(securedEndpoint)(_ => limit => s"limit=${limit.getOrElse(0)}".asRight[KuiError].pure[IO])
+          )
+          .backend()
+        withCorr <- basicRequest
+          .get(uri"http://topic/internal/v1/topics")
+          .header(Correlation.HeaderName, "corr-missing-1")
+          .response(asStringAlways)
+          .send(backend)
+        withoutCorr <- basicRequest
+          .get(uri"http://topic/internal/v1/topics")
+          .response(asStringAlways)
+          .send(backend)
+        metrics <- testkit.collectMetrics
+        logs <- logger.entries
+      } yield {
+        assertEquals(withCorr.code.code, 401)
+        assertEquals(withCorr.header(Correlation.HeaderName), Some("corr-missing-1"))
+        val env1 = parse(withCorr.body).flatMap(_.as[ErrorEnvelope]).fold(f => fail(f.toString), identity)
+        assertEquals(env1.code, "KUI-UNAUTHENTICATED")
+        assertEquals(env1.message, "Unauthenticated")
+        assertEquals(env1.correlationId, "corr-missing-1")
+
+        assertEquals(withoutCorr.code.code, 401)
+        val env2 = parse(withoutCorr.body).flatMap(_.as[ErrorEnvelope]).fold(f => fail(f.toString), identity)
+        assertEquals(env2.code, "KUI-UNAUTHENTICATED")
+        assertEquals(withoutCorr.header(Correlation.HeaderName), Some(env2.correlationId))
+        assert(env2.correlationId.nonEmpty)
+
+        val reasonKey = AttributeKey.stringKey(MetricNames.Attr.Reason)
+        val counts = metrics
+          .filter(_.getName == MetricNames.PrincipalRejected)
+          .flatMap(_.getLongSumData.getPoints.asScala.toList)
+          .map(point => point.getAttributes.get(reasonKey) -> point.getValue)
+          .toMap
+        assertEquals(counts, Map("missing" -> 2L))
+
+        val warns = logs.filter(_.level == "warn")
+        assertEquals(warns.size, 2, logs.toString)
+        assertEquals(warns.head.context.get(MetricNames.Attr.Reason), Some("missing"))
+        assertEquals(warns.head.context.get(ContextKeys.CorrelationId), Some("corr-missing-1"))
+        assertEquals(warns(1).context.get(MetricNames.Attr.Reason), Some("missing"))
+        assertEquals(warns(1).context.get(ContextKeys.CorrelationId), Some(env2.correlationId))
+      }
+    }
+  }
+
+  test("non-principal decode failure falls through PrincipalInterceptor to ErrorInterceptor as 400") {
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      for {
+        meter <- testkit.meterProvider.get("test")
+        counter <- PrincipalVerification.rejectionCounter[IO](meter)
+        logger <- FakeStructuredLogger[IO]
+        secured = new SecuredRoutes[IO](PrincipalCodec.inProcess[IO], Service, counter, logger)
+        interceptors = PrincipalInterceptor.interceptor[IO](logger, counter) ::
+          ErrorInterceptor.interceptors[IO](logger)
+        backend = TapirStubInterpreter(interceptors, BackendStub[IO](summon))
+          .whenServerEndpointRunLogic(
+            secured(securedEndpoint)(_ => limit => s"limit=${limit.getOrElse(0)}".asRight[KuiError].pure[IO])
+          )
+          .backend()
+        now <- IO.realTimeInstant
+        signed <- PrincipalCodec
+          .inProcess[IO]
+          .sign(
+            PrincipalClaims(
+              subject = UserName.unsafe("operator"),
+              roles = Set(RoleName.unsafe("Reader")),
+              kind = PrincipalKind.Session,
+              sessionRef = None,
+              issuedAt = now,
+              expiresAt = now.plusSeconds(60L),
+              audience = Service,
+              requestDigest = RequestDigest.ofRequestLine("GET", "/internal/v1/topics")
+            )
+          )
+        response <- basicRequest
+          .get(uri"http://topic/internal/v1/topics?limit=not-an-int")
+          .header(KuiEndpoint.PrincipalHeader, signed.value)
+          .header(Correlation.HeaderName, "corr-bad-query")
+          .response(asStringAlways)
+          .send(backend)
+        metrics <- testkit.collectMetrics
+      } yield {
+        assertEquals(response.code.code, 400)
+        assertEquals(response.header(Correlation.HeaderName), Some("corr-bad-query"))
+        val env = parse(response.body).flatMap(_.as[ErrorEnvelope]).fold(f => fail(f.toString), identity)
+        assertEquals(env.code, "KUI-VALIDATION")
+        assertEquals(env.correlationId, "corr-bad-query")
+
+        val rejectedPoints = metrics
+          .filter(_.getName == MetricNames.PrincipalRejected)
+          .flatMap(_.getLongSumData.getPoints.asScala.toList)
+        assertEquals(rejectedPoints, Nil, "a non-principal 400 must not increment kui.principal.rejected")
+      }
+    }
   }
 }

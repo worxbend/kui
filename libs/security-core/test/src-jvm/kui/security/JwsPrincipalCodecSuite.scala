@@ -4,6 +4,9 @@ import java.time.Instant
 import java.util.Locale
 
 import cats.data.NonEmptyList
+import com.nimbusds.jose.crypto.MACSigner
+import com.nimbusds.jose.{JWSAlgorithm, JWSHeader, JWSObject, Payload}
+import io.circe.syntax.*
 import munit.ScalaCheckSuite
 import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
@@ -222,5 +225,58 @@ final class JwsPrincipalCodecSuite extends ScalaCheckSuite {
       RequestDigests.sha256Hex("abc".getBytes("UTF-8")),
       "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     )
+  }
+
+  test("tokens signed with HS384 or HS512 are rejected even with a matching key and issuer") {
+    val wideSecret = Array.fill[Byte](64)(42)
+    val wideKey = SigningKey("k512", Secret(wideSecret), now.minusSeconds(60))
+    val wideCodec = codecOf(wideKey)
+    val payload = new Payload(claims().asJson.noSpaces)
+
+    List(JWSAlgorithm.HS384, JWSAlgorithm.HS512).foreach { alg =>
+      val header = new JWSHeader.Builder(alg).keyID("k512").customParam("iss", "kui-gateway").build()
+      val jws = new JWSObject(header, payload)
+      jws.sign(new MACSigner(wideSecret))
+      val token = SignedPrincipal.unsafe(jws.serialize())
+
+      assertEquals(
+        wideCodec.verify(token, service, digest, now),
+        Right(Left(PrincipalError.Malformed("unsupported JWS algorithm")))
+      )
+    }
+  }
+
+  test("mutating the caller's key byte array after construction does not affect the codec") {
+    val secretBytes = Array.fill[Byte](32)(9)
+    val mutableKey = SigningKey("k-mut", Secret(secretBytes), now.minusSeconds(60))
+    val isolatedCodec = codecOf(mutableKey)
+    val beforeMutation = sign(claims(), by = isolatedCodec)
+
+    java.util.Arrays.fill(secretBytes, 0.toByte)
+
+    assert(isolatedCodec.verify(beforeMutation, service, digest, now).exists(_.isRight))
+    val afterMutation = sign(claims(), by = isolatedCodec)
+    assert(isolatedCodec.verify(afterMutation, service, digest, now).exists(_.isRight))
+  }
+
+  test("signingKeyAt handles extreme Instants and orders sub-millisecond notBefore values") {
+    val ancient = key("ancient", 1, Instant.MIN)
+    val first = key("sub-1", 2, now.minusSeconds(10).plusNanos(1))
+    val second = key("sub-2", 3, now.minusSeconds(10).plusNanos(2))
+    val subMsCodec = codecOf(ancient, first, second)
+
+    val token = sign(claims(), by = subMsCodec)
+    assert(codecOf(second).verify(token, service, digest, now).exists(_.isRight))
+    assertEquals(
+      codecOf(first).verify(token, service, digest, now),
+      Right(Left(PrincipalError.UnknownKeyId("sub-2")))
+    )
+  }
+
+  test("verify handles expiresAt near Instant.MAX without throwing DateTimeException") {
+    val maxExpiryClaims = claims(expiresAt = Instant.MAX)
+    val token = sign(maxExpiryClaims)
+
+    assertEquals(codec.verify(token, service, digest, Instant.MAX), Right(Right(maxExpiryClaims.principal)))
   }
 }

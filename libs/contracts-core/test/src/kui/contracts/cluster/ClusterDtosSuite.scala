@@ -92,6 +92,43 @@ final class ClusterDtosSuite extends ScalaCheckSuite {
     )
   )
 
+  private val quorum = QuorumDto(
+    leaderId = BrokerId.unsafe(1),
+    leaderEpoch = 7L,
+    highWatermark = 4096L,
+    voters = List(
+      QuorumMemberDto(
+        replicaId = BrokerId.unsafe(1),
+        logEndOffset = 4096L,
+        lag = 0L,
+        isLeader = true,
+        isVoter = true,
+        lastFetch = None,
+        lastCaughtUp = Some(at)
+      ),
+      QuorumMemberDto(
+        replicaId = BrokerId.unsafe(2),
+        logEndOffset = 4094L,
+        lag = 2L,
+        isLeader = false,
+        isVoter = true,
+        lastFetch = Some(Instant.parse("2026-09-03T10:11:12.250Z")),
+        lastCaughtUp = Some(at)
+      )
+    ),
+    observers = List(
+      QuorumMemberDto(
+        replicaId = BrokerId.unsafe(3),
+        logEndOffset = 4090L,
+        lag = 6L,
+        isLeader = false,
+        isVoter = false,
+        lastFetch = Some(at),
+        lastCaughtUp = None
+      )
+    )
+  )
+
   private def normalised(raw: String): String =
     parse(raw).fold(failure => fail(s"the golden document is not JSON: ${failure.message}"), _.spaces2)
 
@@ -102,7 +139,8 @@ final class ClusterDtosSuite extends ScalaCheckSuite {
     "cluster-row.json" -> (ClusterGoldenDocuments.clusterRow, row.asJson),
     "broker.json" -> (ClusterGoldenDocuments.broker, broker.asJson),
     "broker-config-entry.json" -> (ClusterGoldenDocuments.brokerConfigEntry, configEntry.asJson),
-    "log-dir.json" -> (ClusterGoldenDocuments.logDir, logDir.asJson)
+    "log-dir.json" -> (ClusterGoldenDocuments.logDir, logDir.asJson),
+    "quorum.json" -> (ClusterGoldenDocuments.quorum, quorum.asJson)
   ).foreach { case (file, (document, encoded)) =>
     test(s"everyGoldenDocumentDecodes: $file is exactly what the encoder writes") {
       assertNoDiff(encoded.spaces2, normalised(document))
@@ -125,6 +163,7 @@ final class ClusterDtosSuite extends ScalaCheckSuite {
       Right(configEntry)
     )
     assertEquals(parse(ClusterGoldenDocuments.logDir).flatMap(_.as[LogDirDto]), Right(logDir))
+    assertEquals(parse(ClusterGoldenDocuments.quorum).flatMap(_.as[QuorumDto]), Right(quorum))
   }
 
   private val instants: Gen[Instant] =
@@ -247,6 +286,24 @@ final class ClusterDtosSuite extends ScalaCheckSuite {
     isFuture <- Gen.oneOf(true, false)
   } yield LogDirReplicaDto(topic, partition, size, lag, isFuture)
 
+  private val quorumMembers: Gen[QuorumMemberDto] = for {
+    replicaId <- Gen.choose(0, 5000)
+    leo <- Gen.choose(0L, 1L << 40)
+    lag <- Gen.choose(0L, 1L << 20)
+    isLeader <- Arbitrary.arbitrary[Boolean]
+    isVoter <- Arbitrary.arbitrary[Boolean]
+    lastFetch <- Gen.option(instants)
+    lastCaughtUp <- Gen.option(instants)
+  } yield QuorumMemberDto(BrokerId.unsafe(replicaId), leo, lag, isLeader, isVoter, lastFetch, lastCaughtUp)
+
+  private val quorums: Gen[QuorumDto] = for {
+    leaderId <- Gen.choose(0, 5000)
+    epoch <- Gen.choose(0L, 100000L)
+    hw <- Gen.choose(0L, 1L << 40)
+    voters <- Gen.listOf(quorumMembers)
+    observers <- Gen.listOf(quorumMembers)
+  } yield QuorumDto(BrokerId.unsafe(leaderId), epoch, hw, voters, observers)
+
   property("everyDtoRoundTrips: a security shape survives the wire") {
     forAll(securities)(dto => assertEquals(dto.asJson.as[ClusterSecurityDto], Right(dto)))
   }
@@ -287,6 +344,14 @@ final class ClusterDtosSuite extends ScalaCheckSuite {
 
   property("everyDtoRoundTrips: a log directory's per-partition entry survives the wire") {
     forAll(replicaEntries)(dto => assertEquals(dto.asJson.as[LogDirReplicaDto], Right(dto)))
+  }
+
+  property("everyDtoRoundTrips: a quorum member survives the wire") {
+    forAll(quorumMembers)(dto => assertEquals(dto.asJson.as[QuorumMemberDto], Right(dto)))
+  }
+
+  property("everyDtoRoundTrips: a quorum survives the wire") {
+    forAll(quorums)(dto => assertEquals(dto.asJson.as[QuorumDto], Right(dto)))
   }
 
   test("aLogDirDecodesWithoutTheReplicaBreakdown") {
@@ -351,7 +416,8 @@ final class ClusterDtosSuite extends ScalaCheckSuite {
       row.copy(security = security.copy(protocol = "SASL_SSL", mechanism = Some("PLAIN"))).asJson,
       summary.asJson,
       broker.asJson,
-      logDir.asJson
+      logDir.asJson,
+      quorum.asJson
     )
 
     // The shape fields are the only strings `ClusterSecurityDto` has, so the canary can appear exactly
@@ -366,8 +432,9 @@ final class ClusterDtosSuite extends ScalaCheckSuite {
 
   test("noSecretFieldExistsOnAnyClusterDto: no DTO has a field whose name suggests a credential") {
     val forbidden = List("password", "jaas", "keystore\"", "truststore\"", "secret", "credential", "username")
-    val encoded = List(row.asJson, summary.asJson, broker.asJson, configEntry.asJson, logDir.asJson)
-      .map(_.noSpaces.toLowerCase)
+    val encoded =
+      List(row.asJson, summary.asJson, broker.asJson, configEntry.asJson, logDir.asJson, quorum.asJson)
+        .map(_.noSpaces.toLowerCase)
 
     encoded.foreach(document =>
       forbidden.foreach(word => assert(!document.contains(word), s"'$word' in $document"))
@@ -382,5 +449,18 @@ final class ClusterDtosSuite extends ScalaCheckSuite {
 
     assertEquals(whole.asJson.hcursor.get[String]("scrapedAt"), Right("2026-09-03T10:11:12.000Z"))
     assertEquals(fractional.asJson.hcursor.get[String]("scrapedAt"), Right("2026-09-03T10:11:12.500Z"))
+
+    val member = QuorumMemberDto(
+      replicaId = BrokerId.unsafe(2),
+      logEndOffset = 100L,
+      lag = 0L,
+      isLeader = false,
+      isVoter = true,
+      lastFetch = Some(Instant.parse("2026-09-03T10:11:12Z")),
+      lastCaughtUp = Some(Instant.parse("2026-09-03T10:11:12.500123456Z"))
+    )
+    val encodedMember = member.asJson.hcursor
+    assertEquals(encodedMember.get[String]("lastFetch"), Right("2026-09-03T10:11:12.000Z"))
+    assertEquals(encodedMember.get[String]("lastCaughtUp"), Right("2026-09-03T10:11:12.500Z"))
   }
 }

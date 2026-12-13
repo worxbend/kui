@@ -12,6 +12,7 @@ import kui.http.principal.RbacGuard
 import kui.kernel.error.KuiError
 import kui.kernel.{ClusterId, TopicName}
 import kui.security.PrincipalCodec
+import kui.security.rbac.{Action, Resource}
 import kui.topic.application.*
 import kui.topic.contract.dto.*
 import kui.topic.contract.{TopicEndpoints, TopicListParams}
@@ -59,9 +60,9 @@ object TopicRoutes {
     // first or both are served as the detail page of a topic with that name. `TopicEndpoints.all` declares
     // the same order for the gateway's proxy routes, which are derived from that list in order.
     List(
-      listTopics(snapshots, secured),
+      listTopics(snapshots, secured, guard),
       topicStatistics(snapshots, secured),
-      topicNames(snapshots, secured),
+      topicNames(snapshots, secured, guard),
       getTopic(detail, secured),
       topicConfig(config, secured),
       topicPartitions(detail, secured),
@@ -80,16 +81,22 @@ object TopicRoutes {
     */
   private def listTopics[F[_]: Async](
       snapshots: TopicSnapshots[F],
-      secured: TopicApi.Securing[F]
+      secured: TopicApi.Securing[F],
+      guard: RbacGuard[F]
   ): ServerEndpoint[Any, F] =
-    secured(TopicEndpoints.listTopics) { _ => (cluster, params) =>
+    secured(TopicEndpoints.listTopics) { principal => (cluster, params) =>
       withSnapshot(snapshots, cluster) { snapshot =>
         Clock[F].realTimeInstant.map { now =>
-          val query = queryOf(params)
+          val isVisible = guard.visibilityFilter(principal, cluster, Resource.Topic, Action.TopicView)
+          val visible: TopicName => Boolean = name => isVisible(name.value)
+          val query = queryOf(params, visible)
           val section =
             TopicSections.of(snapshot, now)(topics => TopicMapping.page(ListTopics(topics, query)))
 
-          TopicsResponse(section, incompleteTopics = snapshot.value.map(_.incomplete.size).getOrElse(0))
+          TopicsResponse(
+            section,
+            incompleteTopics = snapshot.value.map(_.incomplete.keys.count(visible)).getOrElse(0)
+          )
         }
       }
     }
@@ -125,12 +132,16 @@ object TopicRoutes {
     */
   private def topicNames[F[_]: Async](
       snapshots: TopicSnapshots[F],
-      secured: TopicApi.Securing[F]
+      secured: TopicApi.Securing[F],
+      guard: RbacGuard[F]
   ): ServerEndpoint[Any, F] =
-    secured(TopicEndpoints.topicNames) { _ => cluster =>
+    secured(TopicEndpoints.topicNames) { principal => cluster =>
       withSnapshot(snapshots, cluster) { snapshot =>
         Clock[F].realTimeInstant.map { now =>
-          TopicNamesResponse(TopicSections.of(snapshot, now)(_.names.toList))
+          val isVisible = guard.visibilityFilter(principal, cluster, Resource.Topic, Action.TopicView)
+          TopicNamesResponse(
+            TopicSections.of(snapshot, now)(_.names.iterator.filter(name => isVisible(name.value)).toList)
+          )
         }
       }
     }
@@ -143,10 +154,10 @@ object TopicRoutes {
     secured(TopicEndpoints.getTopic) { _ => (cluster, topic) =>
       detailOf(detail, cluster, topic) { (fresh, now) =>
         // The cap and its flag are decided together, by the mapping, so that they cannot disagree.
-        val truncated = fresh.get.partitions.sizeIs > TopicDetailResponse.EmbeddedPartitionLimit
+        val detailed = TopicMapping.detail(fresh.get)
         TopicDetailResponse(
-          TopicSections.ofFresh(fresh, now)(value => TopicMapping.detail(value)._1),
-          partitionsTruncated = truncated
+          TopicSections.ofFresh(fresh, now)(_ => detailed._1),
+          partitionsTruncated = detailed._2
         )
       }
     }
@@ -205,16 +216,15 @@ object TopicRoutes {
   // -----------------------------------------------------------------------------------------------
 
   /** The wire query as the use case's, which is where the two `TopicSortField` enums meet. */
-  private def queryOf(params: TopicListParams): TopicListQuery =
+  private def queryOf(params: TopicListParams, visible: TopicName => Boolean): TopicListQuery =
     TopicListQuery(
       q = params.q,
       mode = params.mode,
       showInternal = params.showInternal,
       sort = params.sort.map(TopicMapping.sort),
       page = params.page,
-      // M6 replaces this with the caller's own permission filter. It is a parameter now, and not a `filter`
-      // applied after paging, because "filter before you page" is the ordering the total depends on.
-      visible = TopicListQuery.EverythingVisible
+      // Applied before paging so page totals never leak unauthorized topics.
+      visible = visible
     )
 
   /** Runs `body` against a configured cluster's snapshot, or answers 404.

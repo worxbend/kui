@@ -37,7 +37,14 @@ object ErrorCodeDoc {
     ) ++ rows).mkString("\n") + "\n"
   }
 
+  private[tools] def escapeCell(value: String): String =
+    value
+      .replace("\r\n", " ")
+      .replace("\r", " ")
+      .replace("\n", " ")
+      .replace("|", "\\|")
+
   private def row(code: ErrorCode): String =
-    s"| `${code.wire}` | ${code.httpStatus} | ${if code.retryable then "yes" else "no"} | " +
-      s"${code.area} | ${code.description} |"
+    s"| `${escapeCell(code.wire)}` | ${code.httpStatus} | ${if code.retryable then "yes" else "no"} | " +
+      s"${escapeCell(code.area)} | ${escapeCell(code.description)} |"
 }

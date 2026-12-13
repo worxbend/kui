@@ -55,9 +55,9 @@ object SchemaRoutes {
       subjects: SubjectListUseCase[F],
       secured: SchemaApi.Securing[F]
   ): ServerEndpoint[Any, F] =
-    secured(SchemaEndpoints.subjects) { _ => (cluster, params) =>
+    secured(SchemaEndpoints.subjects) { principal => (cluster, params) =>
       subjects
-        .list(cluster, SchemaMapping.query(params))
+        .list(principal, cluster, SchemaMapping.query(params))
         .map(_.map(page => PageDto.of(page)(SchemaMapping.summary)))
     }
 
@@ -66,7 +66,11 @@ object SchemaRoutes {
       secured: SchemaApi.Securing[F]
   ): ServerEndpoint[Any, F] =
     secured(SchemaEndpoints.versions) { _ => (cluster, subject) =>
-      versions.versions(cluster, subject).map(_.map(SchemaMapping.versions(subject, _)))
+      SchemaMapping.subject(subject) match {
+        case Left(error) => error.asLeft[SubjectVersionsDto].pure[F]
+        case Right(validSubject) =>
+          versions.versions(cluster, validSubject).map(_.map(SchemaMapping.versions(validSubject, _)))
+      }
     }
 
   private def subjectSchema[F[_]: Async](
@@ -74,10 +78,13 @@ object SchemaRoutes {
       secured: SchemaApi.Securing[F]
   ): ServerEndpoint[Any, F] =
     secured(SchemaEndpoints.schema) { _ => (cluster, subject, rawVersion) =>
-      SchemaMapping.version(rawVersion) match {
+      (for {
+        validSubject <- SchemaMapping.subject(subject)
+        version <- SchemaMapping.version(rawVersion)
+      } yield (validSubject, version)) match {
         case Left(error) => error.asLeft[SchemaDto].pure[F]
-        case Right(version) =>
-          schema.schema(cluster, subject, version).map(_.map(SchemaMapping.schema))
+        case Right((validSubject, version)) =>
+          schema.schema(cluster, validSubject, version).map(_.map(SchemaMapping.schema))
       }
     }
 
@@ -94,6 +101,10 @@ object SchemaRoutes {
       secured: SchemaApi.Securing[F]
   ): ServerEndpoint[Any, F] =
     secured(SchemaEndpoints.subjectCompatibility) { _ => (cluster, subject) =>
-      compatibility.forSubject(cluster, subject).map(_.map(SchemaMapping.subjectCompatibility))
+      SchemaMapping.subject(subject) match {
+        case Left(error) => error.asLeft[CompatibilityDto].pure[F]
+        case Right(validSubject) =>
+          compatibility.forSubject(cluster, validSubject).map(_.map(SchemaMapping.subjectCompatibility))
+      }
     }
 }

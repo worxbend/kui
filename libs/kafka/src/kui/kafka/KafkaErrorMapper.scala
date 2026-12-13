@@ -1,5 +1,7 @@
 package kui.kafka
 
+import java.util.concurrent.TimeoutException as JavaTimeoutException
+
 import org.apache.kafka.common.config.ConfigException
 import org.apache.kafka.common.errors.*
 
@@ -66,8 +68,10 @@ object KafkaErrorMapper {
 
       // ---- Reconnect class. The connection, not the request, is what broke.
       case _: TimeoutException => InfrastructureError.Timeout(operation, apiTimeoutMs)
+      case _: JavaTimeoutException => InfrastructureError.Timeout(operation, apiTimeoutMs)
       case _: SaslAuthenticationException => InfrastructureError.AuthFailed("kafka")
       case _: SslAuthenticationException => InfrastructureError.AuthFailed("kafka")
+      case _: AuthenticationException => InfrastructureError.AuthFailed("kafka")
       case _: BrokerNotAvailableException =>
         InfrastructureError.Unreachable("kafka", s"the broker is not available for $operation")
 
@@ -90,6 +94,7 @@ object KafkaErrorMapper {
       case _: GroupAuthorizationException => forbidden(operation, "one or more consumer groups")
       case _: DelegationTokenAuthorizationException => forbidden(operation, "delegation tokens")
       case _: TransactionalIdAuthorizationException => forbidden(operation, "transactional ids")
+      case _: AuthorizationException => forbidden(operation, "the requested resource")
 
       // ---- Unsupported. The managed-service path: MSK Serverless answers `InvalidRequestException`
       // and an older broker answers `UnsupportedVersionException` to calls they simply do not offer.

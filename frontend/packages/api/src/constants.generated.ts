@@ -174,6 +174,7 @@ export const SseEventNames = {
   Error: "error",
   Heartbeat: "heartbeat",
   Capabilities: "capabilities",
+  Row: "row",
 } as const;
 
 /** The names every stream shares, which a caller must not list among its own data events. */

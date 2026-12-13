@@ -1097,7 +1097,8 @@ object services extends Module {
           // fallback poll, the reconnect backoff, the sticky failure instant — and a suite that
           // waited for those would be slow and flaky at the same time.
           mvn"org.typelevel::cats-effect-testkit::${Versions.catsEffect}",
-          mvn"io.circe::circe-parser::${Versions.circe}"
+          mvn"io.circe::circe-parser::${Versions.circe}",
+          mvn"org.typelevel::otel4s-oteljava-testkit::${Versions.otel4s}"
         )
       }
     }

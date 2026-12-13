@@ -408,7 +408,52 @@ final class KafkaErrorMapperSuite extends KuiSuite {
       assertEquals(KafkaErrorMapper.suppressible(wrapped), None)
     }
   }
+
+  test("javaConcurrentTimeoutExceptionMapsToRetryableInfrastructureTimeout") {
+    val mapped =
+      KafkaErrorMapper.map("describeConfigs", new java.util.concurrent.TimeoutException("timed out"), 30000L)
+
+    assertEquals(mapped, InfrastructureError.Timeout("describeConfigs", 30000L))
+    assertEquals(mapped.code, ErrorCode.Timeout)
+    assert(mapped.code.retryable)
+    assert(mapped.isInstanceOf[InfrastructureError])
+  }
+
+  test("baseAndSiblingAuthenticationExceptionsMapToInfrastructureAuthFailed") {
+    val authFailures: List[Throwable] = List(
+      new AuthenticationException("kUiS3cr3t-auth-detail"),
+      new UnsupportedSaslMechanismException("kUiS3cr3t-mech"),
+      new IllegalSaslStateException("kUiS3cr3t-state")
+    )
+
+    authFailures.foreach { failure =>
+      val mapped = KafkaErrorMapper.map(operation, failure)
+      assertEquals(mapped, InfrastructureError.AuthFailed("kafka"), failure.getClass.getSimpleName)
+      assertEquals(mapped.code, ErrorCode.UpstreamAuth)
+      assert(mapped.isInstanceOf[InfrastructureError])
+      RedactionAssertions.assertNoLeak(mapped.message, "kUiS3cr3t")
+    }
+  }
+
+  test("baseAndAdditionalAuthorizationExceptionsMapToForbidden") {
+    val authzFailures: List[Throwable] = List(
+      new AuthorizationException("kUiS3cr3t-resource"),
+      new CustomAuthorizationException("kUiS3cr3t-custom-resource")
+    )
+
+    authzFailures.foreach { failure =>
+      val mapped = KafkaErrorMapper.map(operation, failure)
+      assertEquals(mapped.code, ErrorCode.Forbidden, failure.getClass.getSimpleName)
+      assert(mapped.isInstanceOf[ApplicationError])
+      assertEquals(KafkaErrorMapper.classify(failure), FailureClass.NotAuthorized)
+      assert(KafkaErrorMapper.suppressible(failure).isDefined)
+      RedactionAssertions.assertNoLeak(mapped.message, "kUiS3cr3t")
+    }
+  }
 }
 
 /** An `ApiException` subclass Kafka does not ship, standing in for one a future release might. */
 final class CustomApiException(message: String) extends ApiException(message)
+
+/** An `AuthorizationException` subclass beyond the five individually named ones. */
+final class CustomAuthorizationException(message: String) extends AuthorizationException(message)

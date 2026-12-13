@@ -5,8 +5,8 @@ import java.util.concurrent.CopyOnWriteArrayList
 
 import scala.jdk.CollectionConverters.*
 
-import cats.effect.IO
 import cats.effect.unsafe.implicits.global
+import cats.effect.{IO, Ref, Resource}
 import munit.ScalaCheckSuite
 import org.apache.kafka.clients.admin.{Admin, AlterConsumerGroupOffsetsResult, DeleteConsumerGroupsResult}
 import org.apache.kafka.common.errors.*
@@ -15,7 +15,7 @@ import org.apache.kafka.common.{KafkaFuture, TopicPartition as KafkaTopicPartiti
 import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
 
-import kui.kafka.{KafkaErrorMapper, SkipReason}
+import kui.kafka.{AdminClientPool, FakeAdminMetrics, KafkaErrorMapper, SkipReason}
 import kui.kernel.cluster.{
   AdminTuning,
   BootstrapServers,
@@ -23,7 +23,7 @@ import kui.kernel.cluster.{
   ClusterConnection,
   ClusterSecurity
 }
-import kui.kernel.error.ErrorCode
+import kui.kernel.error.{ErrorCode, InfrastructureError}
 import kui.kernel.{ClusterId, GroupId, Offset, PartitionId, TopicName, TopicPartition}
 
 /** What the three mutations do, and — mostly — what they say when the cluster refuses.
@@ -253,5 +253,56 @@ final class GroupMutationsSuite extends ScalaCheckSuite {
 
   test("an exception these operations do not have a rule for falls through to the general mapping") {
     assertEquals(KafkaErrorMapper.mapGroupError(new TimeoutException("slow")), None)
+  }
+
+  test("deleteGroups reconnect-class failure invalidates the pooled client and reports apiTimeout") {
+    val constructor = classOf[DeleteConsumerGroupsResult].getDeclaredConstructors.head
+    constructor.setAccessible(true)
+
+    def failedResult(failure: Throwable): DeleteConsumerGroupsResult = {
+      val future = new org.apache.kafka.common.internals.KafkaFutureImpl[Void]
+      val _ = future.completeExceptionally(failure)
+      constructor
+        .newInstance(Map(orders.value -> (future: KafkaFuture[Void])).asJava)
+        .asInstanceOf[DeleteConsumerGroupsResult]
+    }
+
+    val okResult = constructor
+      .newInstance(Map(orders.value -> KafkaFuture.completedFuture(null.asInstanceOf[Void])).asJava)
+      .asInstanceOf[DeleteConsumerGroupsResult]
+
+    val program = for {
+      created <- Ref.of[IO, Int](0)
+      closed <- Ref.of[IO, Int](0)
+      metrics <- FakeAdminMetrics.create[IO]
+      factory: AdminClientPool.Factory[IO] = (_, _, _) =>
+        Resource.make(
+          created.updateAndGet(_ + 1).map { generation =>
+            val result = if generation == 1 then failedResult(new TimeoutException("timed out")) else okResult
+            StubAdmin { case "deleteConsumerGroups" => result }
+          }
+        )(_ => closed.update(_ + 1))
+      outcomes <- AdminClientPool.resourceWith[IO](metrics, factory).use { pool =>
+        val admin = KafkaGroupAdmin[IO](pool)
+        for {
+          first <- admin.deleteGroups(connection, List(orders))
+          second <- admin.deleteGroups(connection, List(orders))
+        } yield (first, second)
+      }
+      totalCreated <- created.get
+      totalClosed <- closed.get
+      recorded <- metrics.entries
+    } yield (outcomes, totalCreated, totalClosed, recorded)
+
+    val ((first, second), totalCreated, totalClosed, recorded) = program.unsafeRunSync()
+    assertEquals(
+      first,
+      Left(InfrastructureError.Timeout(GroupAdmin.Operation.Delete, connection.admin.apiTimeout.toMillis))
+    )
+    assert(first.left.exists(!_.message.contains("within 0ms")), first.toString)
+    assertEquals(second.map(_.values.keySet), Right(Set(orders)))
+    assertEquals(totalCreated, 2)
+    assertEquals(totalClosed, 2)
+    assertEquals(recorded.map(_.succeeded), List(false, true))
   }
 }

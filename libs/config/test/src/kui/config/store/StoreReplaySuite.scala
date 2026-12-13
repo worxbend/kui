@@ -197,12 +197,88 @@ final class StoreReplaySuite extends KuiIOSuite {
 
   test("aPhysicalTombstoneDeletesTheKey") {
     // KUI writes logical tombstones, but a compacted or hand-edited log contains null values, so they
-    // are honoured rather than skipped.
+    // are honoured rather than skipped: deleting a live key emits StoreChange.Deleted and advances
+    // nextVersion so re-creation succeeds, while a physical tombstone for an already-deleted or unseen key
+    // advances the offset without a spurious delete.
     val key = StoreKey(StoreSection.Cluster, "gone")
-    val log = Stream.emits(List(KafkaConfigStore.LogRecord(key.render, None, 0L)))
-    TestControl.executeEmbed(run(1L, log)).map { (outcome, state) =>
-      assert(outcome.isRight, outcome.toString)
-      assertEquals(state.get(key), None)
+    val unseen = StoreKey(StoreSection.Cluster, "never-existed")
+    val test = for {
+      state <- Ref.of[IO, StoreState](StoreState.empty)
+      changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
+      subscribed <- Deferred[IO, Unit]
+      subscriber <- (Stream
+        .eval(subscribed.complete(()).void)
+        .drain ++ changes.subscribe).compile.toList.start
+      _ <- subscribed.get
+      _ <- IO.sleep(10.millis)
+      log = Stream.emits(
+        List(
+          entry("gone", 1L, 0L),
+          KafkaConfigStore.LogRecord(key.render, None, 1L),
+          KafkaConfigStore.LogRecord(key.render, None, 2L),
+          KafkaConfigStore.LogRecord(unseen.render, None, 3L)
+        )
+      )
+      _ <- KafkaConfigStore
+        .replay[IO](fakeLog(4L, log), state, changes, crypto, "__kui_config", 4L, 30.seconds, logger)
+      afterDelete <- state.get
+      recreateLog = Stream.emit(entry("gone", afterDelete.nextVersion(key), 4L))
+      _ <- KafkaConfigStore.follow[IO](fakeLog(5L, recreateLog), state, changes, crypto, None, logger)
+      afterRecreate <- state.get
+      _ <- changes.close
+      observed <- subscriber.joinWithNever
+    } yield (afterDelete, afterRecreate, observed)
+
+    TestControl.executeEmbed(test).map { (afterDelete, afterRecreate, observed) =>
+      assertEquals(afterDelete.get(key), None)
+      assertEquals(afterDelete.nextVersion(key), 3L)
+      assertEquals(afterDelete.lastAppliedOffset, 3L)
+      assertEquals(afterDelete.get(unseen), None)
+      assertEquals(afterRecreate.get(key).map(_.version), Some(3L))
+      assertEquals(
+        observed,
+        List(
+          StoreChange.Upserted(StoreRecord(1, key, 1L, at, "test", deleted = false, Json.obj())),
+          StoreChange.Deleted(key, 2L, Instant.EPOCH),
+          StoreChange.Upserted(StoreRecord(1, key, 3L, at, "test", deleted = false, Json.obj()))
+        )
+      )
+    }
+  }
+
+  test("compactedReplayAcceptsBaselineVersionAboveOneAndEnforcesStrictLiveTail") {
+    val compactedKey = StoreKey(StoreSection.Cluster, "compacted")
+    val liveGapKey = StoreKey(StoreSection.Cluster, "live-gap")
+    val test = for {
+      state <- Ref.of[IO, StoreState](StoreState.empty)
+      changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
+      replayLog = Stream.emits(
+        List(
+          entry("compacted", 5L, 10L),
+          entry("compacted", 5L, 11L),
+          entry("compacted", 6L, 12L)
+        )
+      )
+      _ <- KafkaConfigStore
+        .replay[IO](fakeLog(13L, replayLog), state, changes, crypto, "__kui_config", 13L, 30.seconds, logger)
+      afterReplay <- state.get
+      tailLog = Stream.emits(
+        List(
+          entry("compacted", 7L, 13L),
+          entry("live-gap", 3L, 14L)
+        )
+      )
+      _ <- KafkaConfigStore.follow[IO](fakeLog(15L, tailLog), state, changes, crypto, None, logger)
+      afterFollow <- state.get
+    } yield (afterReplay, afterFollow)
+
+    TestControl.executeEmbed(test).map { (afterReplay, afterFollow) =>
+      assertEquals(afterReplay.get(compactedKey).map(_.version), Some(6L))
+      assertEquals(afterReplay.nextVersion(compactedKey), 7L)
+      assertEquals(afterReplay.outcomeAt(11L), Some(StoreApplied.Ignored(compactedKey, 5L, 6L)))
+      assertEquals(afterFollow.get(compactedKey).map(_.version), Some(7L))
+      assertEquals(afterFollow.get(liveGapKey), None)
+      assertEquals(afterFollow.outcomeAt(14L), Some(StoreApplied.Ignored(liveGapKey, 3L, 1L)))
     }
   }
 

@@ -4,7 +4,8 @@ import java.time.Instant
 
 import scala.concurrent.duration.*
 
-import cats.effect.{IO, Ref}
+import cats.effect.testkit.TestControl
+import cats.effect.{Deferred, IO, Ref}
 
 import kui.cluster.domain.{ClusterProfile, ProfileVersion, StoreHealth as DomainHealth}
 import kui.cluster.infrastructure.TestProfiles
@@ -185,7 +186,7 @@ final class ProfileChangeListenerSuite extends KuiIOSuite {
         watching <- listener.changes.evalMap(event => seen.update(event :: _)).compile.drain.start
         /*
          * Subscribing is not ordered with respect to pushing, and this test used to bridge the two with
-         * `IO.sleep(50.millis)`. `changes` is `topic.subscribeUnbounded`, so the fibre above may still be
+         * `IO.sleep(50.millis)`. `changes` is `topic.subscribe(...)`, so the fibre above may still be
          * starting when the listener publishes, and a publication with no subscriber is dropped: the test
          * then waits out its five-second timeout on an event that was never delivered. That is the shape
          * that failed once under sixteen-way parallel load, and with the sleep at zero it fails three times
@@ -270,6 +271,50 @@ final class ProfileChangeListenerSuite extends KuiIOSuite {
         store.setHealth(ConfigHealth.ReadOnly("running from files", Nil)) *> adapter.health
       }
     } yield assertEquals(health, DomainHealth.NotConfigured)
+  }
+
+  test("releaseCancelsSleepingRetriesImmediatelyAndLeavesStoreFeedUnblocked") {
+    val scenario = for {
+      store <- StubConfigStore()
+      logger <- FakeStructuredLogger[IO]
+      attempts <- Ref.of[IO, Int](0)
+      firstAttempt <- Deferred[IO, Unit]
+      siblingReceived <- Deferred[IO, List[ClusterProfile]]
+      reconcile = (_: List[ClusterProfile]) =>
+        attempts.update(_ + 1) *>
+          firstAttempt.complete(()).void *>
+          IO.raiseError[Unit](new RuntimeException("downstream unavailable"))
+      _ <- ClusterConfigStoreAdapter.resource[IO](store, logger).use { adapter =>
+        for {
+          _ <- adapter.onChange { profiles =>
+            if profiles.exists(_.id.value == "staging") then siblingReceived.complete(profiles).void
+            else IO.unit
+          }
+          allocated <- ProfileChangeListener.resource[IO](adapter, reconcile, logger).allocated
+          release = allocated._2
+          _ <- store.hold(recordFor(profile("prod", 1L), 1L))
+          _ <- store.push(StoreChange.Upserted(recordFor(profile("prod", 1L), 1L)))
+          _ <- firstAttempt.get
+          // Push a second change while the listener worker is sleeping in backoff: a sibling
+          // onChange handler on the same adapter must receive it without waiting for backoff.
+          _ <- store.hold(recordFor(profile("staging", 1L), 1L))
+          _ <- store.push(StoreChange.Upserted(recordFor(profile("staging", 1L), 1L)))
+          siblingProfiles <- siblingReceived.get
+          beforeRelease <- IO.monotonic
+          _ <- release
+          afterRelease <- IO.monotonic
+          attemptsAtRelease <- attempts.get
+          _ <- IO.sleep(5.minutes)
+          attemptsAfterWait <- attempts.get
+        } yield {
+          assert(siblingProfiles.exists(_.id.value == "staging"))
+          assertEquals(afterRelease - beforeRelease, Duration.Zero)
+          assertEquals(attemptsAfterWait, attemptsAtRelease)
+        }
+      }
+    } yield ()
+
+    TestControl.executeEmbed(scenario)
   }
 
   /** Pushes clusters nobody has seen until one comes back, which is the first moment the subscription in

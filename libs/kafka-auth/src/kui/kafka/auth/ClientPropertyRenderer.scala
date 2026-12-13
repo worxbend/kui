@@ -1,9 +1,11 @@
 package kui.kafka.auth
 
-import java.nio.charset.StandardCharsets
+import java.nio.ByteBuffer
+import java.nio.charset.{CodingErrorAction, StandardCharsets}
 import java.util.Base64
 
 import scala.util.Try
+import scala.util.matching.Regex
 
 import cats.data.NonEmptyList
 
@@ -157,14 +159,15 @@ object ClientPropertyRenderer {
 
     (ref.storeType, ref.source) match {
       case (StoreType.Pem, StoreSource.Inline(base64)) =>
-        decode(base64, "ssl.truststore.certificates").map { pem =>
-          ClientProperties.fromMap(
-            Map(
-              "ssl.truststore.type" -> PropertyValue.Plain("PEM"),
-              "ssl.truststore.certificates" -> PropertyValue.Sensitive(Secret(pem))
-            ) ++ password
-          )
-        }
+        for {
+          pem <- decode(base64, "ssl.truststore.certificates")
+          certificates <- extractCertificates(pem, "ssl.truststore.certificates")
+        } yield ClientProperties.fromMap(
+          Map(
+            "ssl.truststore.type" -> PropertyValue.Plain("PEM"),
+            "ssl.truststore.certificates" -> PropertyValue.Sensitive(Secret(certificates))
+          ) ++ password
+        )
 
       case (storeType, StoreSource.FromPath(location)) =>
         Right(
@@ -240,26 +243,83 @@ object ClientPropertyRenderer {
       )
     )
 
+  private val PemBlockPattern: Regex =
+    "(?s)-----BEGIN ([^-\\r\\n]+)-----(?:(?!-----).)*?-----END \\1-----".r
+
+  private val CertificateLabels: Set[String] =
+    Set("CERTIFICATE", "TRUSTED CERTIFICATE", "X509 CERTIFICATE")
+
+  private def isPrivateKeyLabel(label: String): Boolean =
+    label == "PRIVATE KEY" || label.endsWith(" PRIVATE KEY")
+
   private def decode(
       base64: Secret[String],
       field: String
   ): Either[NonEmptyList[ValidationError], String] =
-    Try(Base64.getDecoder.decode(base64.value.replaceAll("\\s", ""))).toEither.left
-      .map(_ =>
+    for {
+      bytes <- Try(Base64.getDecoder.decode(base64.value.replaceAll("\\s", ""))).toEither.left
+        .map(_ =>
+          NonEmptyList.one(
+            ValidationError.Format(field, "valid base64", "<the configured value>")
+          )
+        )
+      text <- decodeUtf8(bytes, field)
+    } yield text
+
+  private def decodeUtf8(
+      bytes: Array[Byte],
+      field: String
+  ): Either[NonEmptyList[ValidationError], String] =
+    Try {
+      val decoder = StandardCharsets.UTF_8
+        .newDecoder()
+        .onMalformedInput(CodingErrorAction.REPORT)
+        .onUnmappableCharacter(CodingErrorAction.REPORT)
+      decoder.decode(ByteBuffer.wrap(bytes)).toString
+    }.toEither.left.map(_ =>
+      NonEmptyList.one(
+        ValidationError.Format(field, "valid UTF-8 PEM text", "<the configured value>")
+      )
+    )
+
+  /** Extracts paired `-----BEGIN <LABEL>----- ... -----END <LABEL>-----` PEM blocks as `(label, block)`. */
+  private def pemBlocks(pem: String): List[(String, String)] =
+    PemBlockPattern.findAllMatchIn(pem).map(m => m.group(1).trim -> m.matched).toList
+
+  private def extractCertificates(
+      pem: String,
+      field: String
+  ): Either[NonEmptyList[ValidationError], String] = {
+    val certificates = pemBlocks(pem).collect {
+      case (label, block) if CertificateLabels.contains(label) => block
+    }
+
+    if certificates.isEmpty then
+      Left(
         NonEmptyList.one(
-          ValidationError.Format(field, "valid base64", "<the configured value>")
+          ValidationError.Invariant(
+            field,
+            "an inline PEM truststore must contain at least one CERTIFICATE block; " +
+              "found 0 certificate block(s)"
+          )
         )
       )
-      .map(bytes => new String(bytes, StandardCharsets.UTF_8))
+    else Right(certificates.mkString("\n"))
+  }
 
   /** Splits a PEM bundle into its private-key blocks and its certificate blocks, which is what Kafka's two
     * inline keystore properties want: `ssl.keystore.key` takes the key, and `ssl.keystore.certificate.chain`
     * takes the certificates. An operator supplies one file containing both, because that is what every tool
     * emits.
+    *
+    * Benign parameter blocks (such as `EC PARAMETERS` emitted by `openssl ecparam -genkey`) and
+    * non-certificate blocks (`PUBLIC KEY`, `CERTIFICATE REQUEST`) are explicitly ignored rather than
+    * misclassified as certificates.
     */
   private def splitPem(pem: String): Either[NonEmptyList[ValidationError], (String, String)] = {
-    val blocks = "(?s)-----BEGIN [^-]+-----.*?-----END [^-]+-----".r.findAllIn(pem).toList
-    val (keys, certificates) = blocks.partition(_.contains("PRIVATE KEY"))
+    val blocks = pemBlocks(pem)
+    val keys = blocks.collect { case (label, block) if isPrivateKeyLabel(label) => block }
+    val certificates = blocks.collect { case (label, block) if CertificateLabels.contains(label) => block }
 
     if keys.isEmpty || certificates.isEmpty then
       Left(

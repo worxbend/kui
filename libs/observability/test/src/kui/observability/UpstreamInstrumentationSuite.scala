@@ -1,0 +1,328 @@
+package kui.observability
+
+import java.net.ConnectException
+import java.util.concurrent.TimeoutException
+
+import scala.jdk.CollectionConverters.*
+
+import cats.effect.{Deferred, IO, Ref}
+import io.opentelemetry.api.common.AttributeKey
+import io.opentelemetry.api.trace.SpanKind as OtelSpanKind
+import munit.CatsEffectSuite
+import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
+import sttp.capabilities.Effect
+import sttp.client4.impl.cats.implicits.*
+import sttp.client4.testing.{BackendStub, ResponseStub, StubBody}
+import sttp.client4.wrappers.DelegateBackend
+import sttp.client4.{basicRequest, Backend, GenericRequest, Response}
+import sttp.model.{StatusCode, Uri}
+
+/** Direct unit coverage of [[UpstreamInstrumentation]] inside `libs/observability`.
+  *
+  * `libs/http/test` exercises `UpstreamInstrumentation` indirectly through `UpstreamClient`; this suite
+  * exercises `wrap`, `measureAttempts`, `outcomeOf`, `record`, W3C `traceparent` handling, custom
+  * classification, and `Succeeded` / `Errored` / `Canceled` exits directly against `OtelJavaTestkit`.
+  */
+final class UpstreamInstrumentationSuite extends CatsEffectSuite {
+
+  final private class CustomCircuitOpen extends RuntimeException("circuit open")
+
+  private val serviceName = "kui-schema"
+  private val upstream = "schema-registry"
+  private val target: Uri = Uri.unsafeParse("http://registry:8081/subjects")
+
+  private val ServiceKey: AttributeKey[String] = AttributeKey.stringKey(MetricNames.Attr.Service)
+  private val UpstreamKey: AttributeKey[String] = AttributeKey.stringKey(MetricNames.Attr.Upstream)
+  private val OutcomeKey: AttributeKey[String] = AttributeKey.stringKey(MetricNames.Attr.Outcome)
+
+  private def telemetryOf(testkit: OtelJavaTestkit[IO]): Telemetry[IO] =
+    Telemetry.fromProviders(testkit.tracerProvider, testkit.meterProvider)
+
+  private def recordingBackend(
+      seen: Ref[IO, List[GenericRequest[?, ?]]],
+      respond: GenericRequest[?, ?] => IO[Response[StubBody]]
+  ): Backend[IO] =
+    BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest.thenRespondF { request =>
+      seen.update(_ :+ request) *> respond(request)
+    }
+
+  private def histogramCountsByOutcome(
+      metrics: List[io.opentelemetry.sdk.metrics.data.MetricData],
+      metricName: String
+  ): Map[(String, String, String), Long] =
+    metrics
+      .filter(_.getName == metricName)
+      .flatMap(_.getHistogramData.getPoints.asScala.toList)
+      .map { point =>
+        val attrs = point.getAttributes
+        (attrs.get(ServiceKey), attrs.get(UpstreamKey), attrs.get(OutcomeKey)) -> point.getCount
+      }
+      .toMap
+
+  // -----------------------------------------------------------------------------------------------
+  // outcomeOf
+  // -----------------------------------------------------------------------------------------------
+
+  test("outcomeOf maps status classes and exceptions to the six upstream outcomes") {
+    assertEquals(UpstreamInstrumentation.outcomeOf(Right(200)), UpstreamOutcome.Success)
+    assertEquals(UpstreamInstrumentation.outcomeOf(Right(204)), UpstreamOutcome.Success)
+    assertEquals(UpstreamInstrumentation.outcomeOf(Right(302)), UpstreamOutcome.Success)
+    assertEquals(UpstreamInstrumentation.outcomeOf(Right(400)), UpstreamOutcome.ClientError)
+    assertEquals(UpstreamInstrumentation.outcomeOf(Right(404)), UpstreamOutcome.ClientError)
+    assertEquals(UpstreamInstrumentation.outcomeOf(Right(500)), UpstreamOutcome.ServerError)
+    assertEquals(UpstreamInstrumentation.outcomeOf(Right(503)), UpstreamOutcome.ServerError)
+    assertEquals(
+      UpstreamInstrumentation.outcomeOf(Left(new TimeoutException("deadline"))),
+      UpstreamOutcome.Timeout
+    )
+    assertEquals(
+      UpstreamInstrumentation.outcomeOf(Left(new ConnectException("refused"))),
+      UpstreamOutcome.Unreachable
+    )
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // record
+  // -----------------------------------------------------------------------------------------------
+
+  test("record writes duration under service, upstream, and outcome attributes") {
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      for {
+        meter <- testkit.meterProvider.get("kui.schema.upstream")
+        histogram <- meter.histogram[Double](MetricNames.UpstreamDuration).withUnit("s").create
+        _ <- UpstreamInstrumentation.record(
+          histogram,
+          serviceName,
+          upstream,
+          UpstreamOutcome.CircuitOpen,
+          0.025
+        )
+        metrics <- testkit.collectMetrics
+      } yield {
+        val points = metrics
+          .filter(_.getName == MetricNames.UpstreamDuration)
+          .flatMap(_.getHistogramData.getPoints.asScala.toList)
+
+        assertEquals(points.size, 1)
+        val point = points.head
+        assertEquals(point.getCount, 1L)
+        assertEquals(point.getSum, 0.025)
+        assertEquals(point.getAttributes.get(ServiceKey), serviceName)
+        assertEquals(point.getAttributes.get(UpstreamKey), upstream)
+        assertEquals(point.getAttributes.get(OutcomeKey), UpstreamOutcome.CircuitOpen.wire)
+      }
+    }
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // wrap: spans, metrics, traceparent, custom classify, exit cases
+  // -----------------------------------------------------------------------------------------------
+
+  test("wrap creates a Client span, injects traceparent, and records success/client/server outcomes") {
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      for {
+        seen <- Ref.of[IO, List[GenericRequest[?, ?]]](Nil)
+        statuses <- Ref.of[IO, List[StatusCode]](
+          List(StatusCode.Ok, StatusCode.NotFound, StatusCode.ServiceUnavailable)
+        )
+        delegate = recordingBackend(
+          seen,
+          _ =>
+            statuses
+              .modify {
+                case head :: tail => (tail, head)
+                case Nil => (Nil, StatusCode.Ok)
+              }
+              .map(code => ResponseStub.adjust("{}", code))
+        )
+        backend <- UpstreamInstrumentation.wrap[IO](delegate, telemetryOf(testkit), serviceName, upstream)
+        _ <- basicRequest.get(target).response(sttp.client4.asStringAlways).send(backend)
+        _ <- basicRequest.post(target).response(sttp.client4.asStringAlways).send(backend)
+        _ <- basicRequest.delete(target).response(sttp.client4.asStringAlways).send(backend)
+        sent <- seen.get
+        spans <- testkit.finishedSpans
+        metrics <- testkit.collectMetrics
+      } yield {
+        assertEquals(
+          spans.map(_.getName),
+          List("GET schema-registry", "POST schema-registry", "DELETE schema-registry")
+        )
+        assertEquals(
+          spans.map(_.getKind),
+          List(OtelSpanKind.CLIENT, OtelSpanKind.CLIENT, OtelSpanKind.CLIENT)
+        )
+        assertEquals(spans.map(_.getAttributes.get(UpstreamKey)), List(upstream, upstream, upstream))
+        assertEquals(
+          spans.map(_.getAttributes.get(OutcomeKey)),
+          List(
+            UpstreamOutcome.Success.wire,
+            UpstreamOutcome.ClientError.wire,
+            UpstreamOutcome.ServerError.wire
+          )
+        )
+
+        sent.zip(spans).foreach { case (req, span) =>
+          assertEquals(
+            req.header(UpstreamInstrumentation.TraceparentHeader),
+            Some(s"00-${span.getTraceId}-${span.getSpanId}-01")
+          )
+        }
+
+        val counts = histogramCountsByOutcome(metrics, MetricNames.UpstreamDuration)
+        assertEquals(
+          counts,
+          Map(
+            (serviceName, upstream, UpstreamOutcome.Success.wire) -> 1L,
+            (serviceName, upstream, UpstreamOutcome.ClientError.wire) -> 1L,
+            (serviceName, upstream, UpstreamOutcome.ServerError.wire) -> 1L
+          )
+        )
+      }
+    }
+  }
+
+  test("wrap preserves caller-supplied traceparent and omits header under noop telemetry") {
+    val supplied = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      for {
+        seenWithTracer <- Ref.of[IO, List[GenericRequest[?, ?]]](Nil)
+        traced <- UpstreamInstrumentation.wrap[IO](
+          recordingBackend(seenWithTracer, _ => IO.pure(ResponseStub.adjust("{}", StatusCode.Ok))),
+          telemetryOf(testkit),
+          serviceName,
+          upstream
+        )
+        _ <- basicRequest
+          .get(target)
+          .header(UpstreamInstrumentation.TraceparentHeader, supplied)
+          .response(sttp.client4.asStringAlways)
+          .send(traced)
+        sentWithTracer <- seenWithTracer.get
+
+        seenNoop <- Ref.of[IO, List[GenericRequest[?, ?]]](Nil)
+        noopBackend <- UpstreamInstrumentation.wrap[IO](
+          recordingBackend(seenNoop, _ => IO.pure(ResponseStub.adjust("{}", StatusCode.Ok))),
+          Telemetry.noop[IO],
+          serviceName,
+          upstream
+        )
+        _ <- basicRequest.get(target).response(sttp.client4.asStringAlways).send(noopBackend)
+        sentNoop <- seenNoop.get
+      } yield {
+        assertEquals(
+          sentWithTracer.head.header(UpstreamInstrumentation.TraceparentHeader),
+          Some(supplied)
+        )
+        assertEquals(sentNoop.head.header(UpstreamInstrumentation.TraceparentHeader), None)
+      }
+    }
+  }
+
+  test("wrap uses custom classify on errors and records Canceled exit on fiber cancellation") {
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      val classify: Either[Throwable, Int] => UpstreamOutcome = {
+        case Left(_: CustomCircuitOpen) => UpstreamOutcome.CircuitOpen
+        case other => UpstreamInstrumentation.outcomeOf(other)
+      }
+
+      for {
+        entered <- Deferred[IO, Unit]
+        mode <- Ref.of[IO, String]("circuit")
+        baseStub = BackendStub[IO](summon[sttp.monad.MonadError[IO]])
+        delegate = new DelegateBackend[IO, Any](baseStub) with Backend[IO] {
+          override def send[T](request: GenericRequest[T, Any & Effect[IO]]): IO[Response[T]] =
+            mode.get.flatMap {
+              case "circuit" => IO.raiseError(new CustomCircuitOpen)
+              case "timeout" => IO.raiseError(new TimeoutException("slow"))
+              case _ => entered.complete(()).void *> IO.never[Response[T]]
+            }
+        }
+        backend <- UpstreamInstrumentation.wrap[IO](
+          delegate,
+          telemetryOf(testkit),
+          serviceName,
+          upstream,
+          classify
+        )
+        first <- basicRequest.get(target).send(backend).attempt
+        _ <- mode.set("timeout")
+        second <- basicRequest.get(target).send(backend).attempt
+        _ <- mode.set("hang")
+        fiber <- basicRequest.get(target).send(backend).start
+        _ <- entered.get *> fiber.cancel
+        spans <- testkit.finishedSpans
+        metrics <- testkit.collectMetrics
+      } yield {
+        assert(first.isLeft)
+        assert(second.isLeft)
+        assertEquals(
+          spans.map(_.getAttributes.get(OutcomeKey)),
+          List(
+            UpstreamOutcome.CircuitOpen.wire,
+            UpstreamOutcome.Timeout.wire,
+            UpstreamOutcome.Canceled.wire
+          )
+        )
+
+        val counts = histogramCountsByOutcome(metrics, MetricNames.UpstreamDuration)
+        assertEquals(
+          counts,
+          Map(
+            (serviceName, upstream, UpstreamOutcome.CircuitOpen.wire) -> 1L,
+            (serviceName, upstream, UpstreamOutcome.Timeout.wire) -> 1L,
+            (serviceName, upstream, UpstreamOutcome.Canceled.wire) -> 1L
+          )
+        )
+      }
+    }
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // measureAttempts
+  // -----------------------------------------------------------------------------------------------
+
+  test("measureAttempts records Succeeded, Errored, and Canceled exits without creating spans") {
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      for {
+        entered <- Deferred[IO, Unit]
+        mode <- Ref.of[IO, String]("ok")
+        delegate = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest.thenRespondF { _ =>
+          mode.get.flatMap {
+            case "ok" => IO.pure(ResponseStub.adjust("{}", StatusCode.Ok))
+            case "error" => IO.raiseError(new ConnectException("refused"))
+            case _ => entered.complete(()).void *> IO.never[Response[StubBody]]
+          }
+        }
+        backend <- UpstreamInstrumentation.measureAttempts[IO](
+          delegate,
+          telemetryOf(testkit),
+          serviceName,
+          upstream
+        )
+        ok <- basicRequest.get(target).response(sttp.client4.asStringAlways).send(backend)
+        _ <- mode.set("error")
+        err <- basicRequest.get(target).send(backend).attempt
+        _ <- mode.set("hang")
+        fiber <- basicRequest.get(target).send(backend).start
+        _ <- entered.get *> fiber.cancel
+        spans <- testkit.finishedSpans
+        metrics <- testkit.collectMetrics
+      } yield {
+        assertEquals(ok.code, StatusCode.Ok)
+        assert(err.isLeft)
+        assertEquals(spans, Nil)
+
+        val counts = histogramCountsByOutcome(metrics, MetricNames.UpstreamAttemptDuration)
+        assertEquals(
+          counts,
+          Map(
+            (serviceName, upstream, UpstreamOutcome.Success.wire) -> 1L,
+            (serviceName, upstream, UpstreamOutcome.Unreachable.wire) -> 1L,
+            (serviceName, upstream, UpstreamOutcome.Canceled.wire) -> 1L
+          )
+        )
+      }
+    }
+  }
+}

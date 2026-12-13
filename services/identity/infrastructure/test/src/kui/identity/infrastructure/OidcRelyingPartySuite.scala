@@ -405,4 +405,102 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
     jwt.sign(new RSASSASigner(key))
     jwt.serialize
   }
+
+  private def fakeClock(ref: cats.effect.Ref[IO, Instant]): cats.effect.kernel.Clock[IO] =
+    new cats.effect.kernel.Clock[IO] {
+      def applicative: cats.Applicative[IO] = cats.Applicative[IO]
+      def monotonic: IO[scala.concurrent.duration.FiniteDuration] =
+        ref.get.map(now =>
+          scala.concurrent.duration
+            .FiniteDuration(now.toEpochMilli, java.util.concurrent.TimeUnit.MILLISECONDS)
+        )
+      def realTime: IO[scala.concurrent.duration.FiniteDuration] = monotonic
+    }
+
+  test("username claim is trimmed and validated via UserName.from, rejecting overlong values") {
+    val overlong = "a" * 256
+    for {
+      trimmed <- party(provider(idToken(subject = "  ada@example.com  ")))
+        .flatMap(_.complete("the-code", pending))
+      tooLong <- party(provider(idToken(subject = overlong))).flatMap(_.complete("the-code", pending))
+    } yield {
+      assertEquals(trimmed.map(_.name.value), Right("ada@example.com"))
+      assertEquals(tooLong.left.toOption.map(_.code), Some(ErrorCode.Unauthenticated))
+      assert(tooLong.left.toOption.exists(_.message.contains("email")), tooLong.toString)
+    }
+  }
+
+  test("JWKS is cached within TTL, refreshes after TTL expiry, and checks token expiry via Clock[F]") {
+    val t0 = Instant.parse("2026-09-10T10:00:00Z")
+    val rotatedKey = new RSAKeyGenerator(2048).keyID("rotated-key").generate()
+    val rotatedJwks = new JWKSet(rotatedKey.toPublicJWK).toString
+
+    for {
+      clockRef <- IO.ref(t0)
+      jwksFetches <- IO.ref(0)
+      currentJwks <- IO.ref(jwks)
+      currentToken <- IO.ref(idToken(expiresAt = t0.plusSeconds(3600)))
+      backend = BackendStub[IO](summon)
+        .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+        .thenRespondAdjust(discovery)
+        .whenRequestMatches(_.uri.toString.endsWith("/token"))
+        .thenRespondF(
+          currentToken.get.map(tok => ResponseStub.adjust(s"""{"access_token":"opaque","id_token":"$tok"}"""))
+        )
+        .whenRequestMatches(_.uri.toString.contains("jwks"))
+        .thenRespondF(
+          jwksFetches.update(_ + 1) *> currentJwks.get.map(body => ResponseStub.adjust(body))
+        )
+      logger <- FakeStructuredLogger[IO]
+      result <- OidcRelyingParty
+        .resourceWithClock[IO](config, backend, fakeClock(clockRef), logger)
+        .use { relyingParty =>
+          for {
+            // First login fetches JWKS once.
+            first <- relyingParty.complete("code-1", pending)
+            afterFirst <- jwksFetches.get
+
+            // Second login within 15m TTL reuses cached JWKS (no extra HTTP GET).
+            _ <- clockRef.set(t0.plusSeconds(60))
+            second <- relyingParty.complete("code-2", pending)
+            afterSecond <- jwksFetches.get
+
+            // Key rotation while cache is warm triggers a single cache-bypass refresh and succeeds.
+            _ <- currentJwks.set(rotatedJwks)
+            _ <- currentToken.set(idToken(signingKey = rotatedKey, expiresAt = t0.plusSeconds(3600)))
+            rotated <- relyingParty.complete("code-3", pending)
+            afterRotation <- jwksFetches.get
+
+            // Advancing Clock past 15m TTL refreshes JWKS automatically.
+            _ <- clockRef.set(t0.plusSeconds(16 * 60))
+            afterTtlLogin <- relyingParty.complete("code-4", pending)
+            afterTtl <- jwksFetches.get
+
+            // Advancing Clock past token expiry refuses the token using Clock[F], not wall clock.
+            _ <- clockRef.set(t0.plusSeconds(4000))
+            expired <- relyingParty.complete("code-5", pending)
+          } yield (
+            first,
+            afterFirst,
+            second,
+            afterSecond,
+            rotated,
+            afterRotation,
+            afterTtlLogin,
+            afterTtl,
+            expired
+          )
+        }
+    } yield {
+      assertEquals(result._1.map(_.name.value), Right("ada@example.com"))
+      assertEquals(result._2, 1)
+      assertEquals(result._3.map(_.name.value), Right("ada@example.com"))
+      assertEquals(result._4, 1)
+      assertEquals(result._5.map(_.name.value), Right("ada@example.com"))
+      assertEquals(result._6, 2)
+      assertEquals(result._7.map(_.name.value), Right("ada@example.com"))
+      assertEquals(result._8, 3)
+      assertEquals(result._9.left.toOption.map(_.code), Some(ErrorCode.Unauthenticated))
+    }
+  }
 }

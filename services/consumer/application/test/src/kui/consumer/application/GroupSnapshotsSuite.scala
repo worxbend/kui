@@ -156,4 +156,43 @@ final class GroupSnapshotsSuite extends KuiIOSuite {
       result <- GroupSnapshots.refreshOne[IO](port, None, logger, ConsumerRig.Cluster)
     } yield assertEquals(result.map(_.groups.get(GroupId.unsafe("ghost"))), Right(None))
   }
+
+  test("GroupsForTopicUseCase populates groups and per-topic subscriptions from a single snapshot read") {
+    for {
+      logger <- FakeStructuredLogger[IO]
+      port <- ConsumerRig.port(
+        ConsumerRig.PortState.Empty.copy(
+          listing = Right(ConsumerRig.listingOf(List(orders))),
+          described = Right(Map(orders.groupId -> orders))
+        )
+      )
+      snap <- GroupSnapshots.refreshOne[IO](port, None, logger, ConsumerRig.Cluster)
+      loaded = snap.getOrElse(fail(s"refresh failed: $snap"))
+      reads <- cats.effect.Ref.of[IO, Int](0)
+      cell = new kui.cache.SnapshotCell[IO, GroupSnapshot] {
+        private val current =
+          kui.cache.Snapshot(Some(loaded), kui.cache.SnapshotStatus.Online, Some(loaded.takenAt))
+        def get = reads.update(_ + 1).as(current)
+        def refresh = IO.pure(current)
+        def invalidate = IO.pure(current)
+        def updates = fs2.Stream.emit(current)
+      }
+      snapshots = new GroupSnapshots[IO] {
+        def of(cluster: kui.kernel.ClusterId) = IO.pure(Option.when(cluster == ConsumerRig.Cluster)(cell))
+        def all = IO.pure(List(ConsumerRig.Cluster -> cell))
+        def previousOf(cluster: kui.kernel.ClusterId) = IO.pure(None)
+        def requestRefresh(cluster: kui.kernel.ClusterId) = IO.pure(false)
+        def invalidate(cluster: kui.kernel.ClusterId, reason: String) = IO.unit
+      }
+      useCase = GroupsForTopicUseCase.make[IO](snapshots)
+      view <- useCase.forTopic(ConsumerRig.Cluster, GroupFixtures.Orders)
+      readCount <- reads.get
+    } yield {
+      val resolved = view.getOrElse(fail(s"forTopic failed: $view"))
+      assertEquals(readCount, 1)
+      assertEquals(resolved.groups.map(_.groupId), List(orders.groupId))
+      assertEquals(resolved.subscriptions.keySet, Set(orders.groupId))
+      assertEquals(resolved.subscriptions(orders.groupId).totalLag, Some(10L))
+    }
+  }
 }

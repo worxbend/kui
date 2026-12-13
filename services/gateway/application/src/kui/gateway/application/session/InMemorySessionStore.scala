@@ -75,18 +75,79 @@ object InMemorySessionStore {
     val Empty: Pool = Pool(Map.empty, TreeMap.empty)
   }
 
+  private given Ordering[Instant] = (a: Instant, b: Instant) => a.compareTo(b)
+
+  final private case class RetiredPool(
+      entries: Map[SessionId, (Instant, Long)],
+      // Ordered by `(expiresAt, seq)` ascending so expired tombstones are pruned in O(k log n) and
+      // capacity overflow evicts the oldest tombstone in O(log n) while `isRetired` stays O(1).
+      byExpiry: TreeMap[(Instant, Long), SessionId]
+  ) {
+    def isRetired(id: SessionId, now: Instant): Boolean =
+      entries.get(id).exists { case (until, _) => now.isBefore(until) }
+
+    def remove(id: SessionId): RetiredPool =
+      entries.get(id).fold(this) { case (until, seq) =>
+        RetiredPool(entries - id, byExpiry - ((until, seq)))
+      }
+
+    def prune(now: Instant): RetiredPool = {
+      @annotation.tailrec
+      def loop(
+          curEntries: Map[SessionId, (Instant, Long)],
+          curExpiry: TreeMap[(Instant, Long), SessionId],
+          changed: Boolean
+      ): RetiredPool =
+        curExpiry.headOption match {
+          case Some((expiryKey @ (until, _), id)) if !now.isBefore(until) =>
+            loop(curEntries - id, curExpiry - expiryKey, changed = true)
+          case _ =>
+            if changed then RetiredPool(curEntries, curExpiry) else this
+        }
+
+      loop(entries, byExpiry, changed = false)
+    }
+
+    def retire(id: SessionId, now: Instant, seq: Long, maxSessions: Int): RetiredPool =
+      if maxSessions <= 0 then RetiredPool.Empty
+      else {
+        val cleaned = prune(now).remove(id)
+
+        @annotation.tailrec
+        def evictToCapacity(pool: RetiredPool): RetiredPool =
+          if pool.entries.size < maxSessions then pool
+          else
+            pool.byExpiry.headOption match {
+              case Some((oldestKey, oldestId)) =>
+                evictToCapacity(RetiredPool(pool.entries - oldestId, pool.byExpiry - oldestKey))
+              case None => pool
+            }
+
+        val bounded = evictToCapacity(cleaned)
+        val until = now.plus(RetirementGrace)
+        RetiredPool(
+          bounded.entries.updated(id, (until, seq)),
+          bounded.byExpiry.updated((until, seq), id)
+        )
+      }
+  }
+
+  private object RetiredPool {
+    val Empty: RetiredPool = RetiredPool(Map.empty, TreeMap.empty[(Instant, Long), SessionId])
+  }
+
   final private case class State(
       // Separate bounded pools: anonymous churn must never spend authenticated capacity.
       anonymous: Pool,
       authenticated: Pool,
       nextSeq: Long,
-      retired: Vector[(SessionId, Instant)]
+      retired: RetiredPool
   ) {
     def find(id: SessionId): Option[Session] =
       authenticated.get(id).orElse(anonymous.get(id))
   }
 
-  private val EmptyState: State = State(Pool.Empty, Pool.Empty, 0L, Vector.empty)
+  private val EmptyState: State = State(Pool.Empty, Pool.Empty, 0L, RetiredPool.Empty)
 
   // Longer than the gateway's request timeout; bounded separately from both live-session pools.
   private val RetirementGrace: java.time.Duration = java.time.Duration.ofMinutes(5)
@@ -155,7 +216,7 @@ object InMemorySessionStore {
       cell.evalUpdate(state => Sync[F].pure(retireState(state, id, now)))
 
     def isRetired(id: SessionId, now: Instant): F[Boolean] =
-      cell.get.map(_.retired.exists { case (key, until) => key == id && now.isBefore(until) })
+      cell.get.map(_.retired.isRetired(id, now))
 
     def sweep(now: Instant): F[Int] =
       cell.evalModify { state =>
@@ -164,7 +225,7 @@ object InMemorySessionStore {
         val next = state.copy(
           anonymous = anonPool,
           authenticated = authPool,
-          retired = state.retired.filter { case (_, until) => now.isBefore(until) }
+          retired = state.retired.prune(now)
         )
         Sync[F].pure((next, anonExpired + authExpired))
       }
@@ -211,9 +272,10 @@ object InMemorySessionStore {
       )
 
     private def retireState(state: State, id: SessionId, now: Instant): State = {
-      val retained = state.retired.filter { case (key, until) => key != id && now.isBefore(until) }
-      remove(state, id).copy(retired =
-        ((id -> now.plus(RetirementGrace)) +: retained).take(config.maxSessions)
+      val seq = state.nextSeq
+      remove(state, id).copy(
+        retired = state.retired.retire(id, now, seq, config.maxSessions),
+        nextSeq = seq + 1L
       )
     }
 

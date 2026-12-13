@@ -15,7 +15,8 @@ import kui.serde.{
   Deserializers,
   RawHeader as SerdeHeader,
   Serde,
-  SerdeAutodetect
+  SerdeAutodetect,
+  SerdeMetrics
 }
 
 /** `libs/serde` behind the message domain's `SerdeSource` port.
@@ -39,7 +40,14 @@ import kui.serde.{
   * records decode through the fallback, which is the terminal case the whole resolution order is built
   * around.
   */
-final class ClusterSerdeSource[F[_]: Sync](serdes: Map[ClusterId, ClusterSerdes[F]]) extends SerdeSource[F] {
+final class ClusterSerdeSource[F[_]](
+    serdes: Map[ClusterId, ClusterSerdes[F]],
+    metrics: SerdeMetrics[F]
+)(using sync: Sync[F])
+    extends SerdeSource[F] {
+
+  def this(serdes: Map[ClusterId, ClusterSerdes[F]])(using sync: Sync[F]) =
+    this(serdes, SerdeMetrics.noop[F](using sync))(using sync)
 
   def decode(
       cluster: ClusterId,
@@ -89,7 +97,7 @@ final class ClusterSerdeSource[F[_]: Sync](serdes: Map[ClusterId, ClusterSerdes[
           fallback <- serdes.fallback.deserializer(topic, target)
           outcome <- Deserializers.withFallback(primary, fallback, Nil, bytes.map(identity))
         } yield outcome match {
-          case (result, None) => (rendered(result, serde.name), skipped)
+          case (result, None) => (rendered(result, serde.name, absent = bytes.isEmpty), skipped)
           // The text on the record is the fallback's, so the serde named on it is the fallback's too:
           // `serde` answers "what produced this text?", and the failure beside it answers "what did I
           // configure wrongly?".
@@ -99,7 +107,10 @@ final class ClusterSerdeSource[F[_]: Sync](serdes: Map[ClusterId, ClusterSerdes[
           // used - the registry could not be reached" names the thing an operator can fix, while "the
           // payload is not valid UTF-8" describes the consequence and points at the data.
           case (result, Some(failure)) =>
-            (rendered(result, serdes.fallback.name), skipped.orElse(Some(failure.cause)))
+            (
+              rendered(result, serdes.fallback.name, absent = bytes.isEmpty),
+              skipped.orElse(Some(failure.cause))
+            )
         }
     }
   }
@@ -113,7 +124,10 @@ final class ClusterSerdeSource[F[_]: Sync](serdes: Map[ClusterId, ClusterSerdes[
     for {
       fallback <- serdes.fallback.deserializer(topic, target)
       outcome <- Deserializers.attempt(fallback, Nil, bytes)
-    } yield (rendered(outcome.getOrElse(Deserializers.NullPayload), serdes.fallback.name), None)
+    } yield (
+      rendered(outcome.getOrElse(Deserializers.NullPayload), serdes.fallback.name, absent = bytes.isEmpty),
+      None
+    )
 
   /** Which serde reads this payload: the caller's choice, then the bytes' own claim, then configuration. */
   private def chosen(
@@ -134,12 +148,13 @@ final class ClusterSerdeSource[F[_]: Sync](serdes: Map[ClusterId, ClusterSerdes[
         }
     }
 
-  private def rendered(result: DeserializeResult, serde: SerdeName): Decoded =
+  private def rendered(result: DeserializeResult, serde: SerdeName, absent: Boolean): Decoded =
     Decoded(
       text = result.text,
       kind = result.kind,
       serde = serde,
-      properties = result.properties.map((key, value) => key -> asText(value))
+      properties = result.properties.map((key, value) => key -> asText(value)),
+      absent = absent
     )
 
   /** A serde property as one line of text.
@@ -176,14 +191,14 @@ final class ClusterSerdeSource[F[_]: Sync](serdes: Map[ClusterId, ClusterSerdes[
                 serde
                   .serializer(topic, target, properties)
                   .flatMap(_.serialize(input, List.empty[SerdeHeader]))
-                  .map {
-                    case Right(bytes) => Some(bytes).asRight[KuiError]
+                  .flatMap {
+                    case Right(bytes) => Some(bytes).asRight[KuiError].pure[F]
                     // Terminal, unlike a decode failure: bytes KUI could not encode would put a record
                     // in a topic that outlives the mistake.
                     case Left(failure) =>
-                      ApplicationError
-                        .Invalid(failure.cause, Nil)
-                        .asLeft[Option[Array[Byte]]]
+                      metrics
+                        .serializeFailed(failure.serde, topic, failure.reason)
+                        .as(failure.toKuiError.asLeft[Option[Array[Byte]]])
                   }
             }
         }

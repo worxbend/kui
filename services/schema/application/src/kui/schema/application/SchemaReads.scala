@@ -1,5 +1,7 @@
 package kui.schema.application
 
+import scala.annotation.unused
+
 import cats.Monad
 import cats.effect.kernel.{Async, Sync}
 import cats.effect.syntax.all.*
@@ -9,6 +11,8 @@ import org.typelevel.log4cats.StructuredLogger
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.{ClusterId, Page, Subject}
 import kui.schema.domain.*
+import kui.security.Principal
+import kui.security.rbac.{Action, ClusterFlags, Rbac, RbacPolicy, Resource}
 
 /** The four things a screen reads out of a registry, each as its own use case.
   *
@@ -87,6 +91,17 @@ object RegistryQuery {
   */
 trait SubjectListUseCase[F[_]] {
   def list(cluster: ClusterId, query: SubjectQuery): F[Either[KuiError, Page[SubjectSummary]]]
+
+  /** Lists subjects visible to `principal` under the deployment's RBAC policy.
+    *
+    * Defaults to [[list(cluster, query)]] for binary/source compatibility with custom implementations.
+    */
+  def list(
+      @unused principal: Principal,
+      cluster: ClusterId,
+      query: SubjectQuery
+  ): F[Either[KuiError, Page[SubjectSummary]]] =
+    list(cluster, query)
 }
 
 object SubjectListUseCase {
@@ -104,15 +119,43 @@ object SubjectListUseCase {
       registries: ClusterRegistries[F],
       logger: StructuredLogger[F]
   ): SubjectListUseCase[F] =
+    make[F](registries, logger, RbacPolicy.Disabled)
+
+  def make[F[_]: Async](
+      registries: ClusterRegistries[F],
+      logger: StructuredLogger[F],
+      rbac: RbacPolicy
+  ): SubjectListUseCase[F] =
     new SubjectListUseCase[F] {
 
       def list(cluster: ClusterId, query: SubjectQuery): F[Either[KuiError, Page[SubjectSummary]]] =
-        RegistryQuery.on(registries, cluster) { port =>
-          port.subjects.flatMap {
-            case Left(error) => error.asLeft[Page[SubjectSummary]].pure[F]
-            case Right(names) =>
-              enrich(port, cluster, SubjectCatalog.page(names, query)).map(_.asRight[KuiError])
-          }
+        list(Principal.Anonymous, cluster, query)
+
+      override def list(
+          principal: Principal,
+          cluster: ClusterId,
+          query: SubjectQuery
+      ): F[Either[KuiError, Page[SubjectSummary]]] =
+        registries.profile(cluster).flatMap {
+          case None => RegistryAccess.unknownCluster(cluster).asLeft[Page[SubjectSummary]].pure[F]
+          case Some(profile) =>
+            registries.registry(cluster).flatMap {
+              case None => RegistryAccess.notConfigured(cluster).asLeft[Page[SubjectSummary]].pure[F]
+              case Some(port) =>
+                port.subjects.flatMap {
+                  case Left(error) => error.asLeft[Page[SubjectSummary]].pure[F]
+                  case Right(names) =>
+                    val visible = Rbac.visible(
+                      rbac,
+                      principal,
+                      ClusterFlags(profile.readOnly),
+                      Some(cluster),
+                      Resource.Schema,
+                      Action.SchemaView
+                    )(names)(_.value)
+                    enrich(port, cluster, SubjectCatalog.page(visible, query)).map(_.asRight[KuiError])
+                }
+            }
         }
 
       /** The page's rows, filled in. The pagination metadata is carried across untouched: it was computed

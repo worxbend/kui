@@ -100,6 +100,32 @@ final class SeriesWindowCellSuite extends KuiIOSuite {
     }
   }
 
+  test("anOutOfOrderSampleRejectedByAFullRingCountsAsAFailedRefresh") {
+    for {
+      metrics <- FakeCacheMetrics.create[IO]
+      cell <- SeriesWindowCell.create[IO, Int](
+        name,
+        cluster,
+        step,
+        1.hour,
+        3,
+        start.minusSeconds(3600L),
+        metrics
+      )
+      _ <- cell.record(start.plusSeconds(120L), 1)
+      _ <- cell.record(start.plusSeconds(180L), 2)
+      _ <- cell.record(start.plusSeconds(240L), 3)
+      // Within maxAge (1h), but older than oldest retained bucket in a ring full at 3 samples.
+      _ <- cell.record(start.plusSeconds(60L), 99)
+      window <- cell.read(start.plusSeconds(240L))
+      failures <- metrics.countOf("refreshFailed")
+    } yield {
+      assertEquals(window.size, 3)
+      assertEquals(window.valueAt(start.plusSeconds(60L)), None)
+      assertEquals(failures, 1)
+    }
+  }
+
   test("readEvictsSoAWindowNobodyIsFeedingEmptiesOnItsOwn") {
     for {
       metrics <- FakeCacheMetrics.create[IO]

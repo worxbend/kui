@@ -524,4 +524,82 @@ final class KafkaTopicScrapeSuite extends KuiIOSuite {
       )
     }
   }
+
+  test("scrape and detail log a warning when dropping malformed partition metadata") {
+    val broker2 = new Node(2, "broker-2.example", 9092)
+    val malformedDescription = new TopicDescription(
+      "orders",
+      false,
+      List(
+        // Valid partition 0
+        new org.apache.kafka.common.TopicPartitionInfo(0, broker, List(broker).asJava, List(broker).asJava),
+        // Impossible partition 1: ISR contains broker2 which is not in replicas
+        new org.apache.kafka.common.TopicPartitionInfo(
+          1,
+          broker,
+          List(broker).asJava,
+          List(broker, broker2).asJava
+        )
+      ).asJava,
+      java.util.Set.of[org.apache.kafka.common.acl.AclOperation](),
+      Uuid.ZERO_UUID
+    )
+
+    val client = StubAdmin {
+      case ("listTopics", _) =>
+        KuiTopicAdminResults.listTopics(
+          Map("orders" -> new TopicListing("orders", Uuid.randomUuid(), false)).asJava
+        )
+      case ("describeTopics", _) =>
+        KuiTopicAdminResults.describeTopics(
+          Map("orders" -> KafkaFuture.completedFuture(malformedDescription)).asJava
+        )
+      case ("listOffsets", (asked: java.util.Map[?, ?]) :: _) =>
+        new ListOffsetsResult(
+          asked.keySet.asScala.toList
+            .collect { case partition: TopicPartition => partition }
+            .map(partition =>
+              partition -> KafkaFuture.completedFuture(
+                new ListOffsetsResult.ListOffsetsResultInfo(0L, 0L, java.util.Optional.empty[Integer])
+              )
+            )
+            .toMap
+            .asJava
+        )
+      case ("describeLogDirs", (asked: java.util.Collection[?]) :: _) =>
+        KuiTopicAdminResults.describeLogDirs(
+          asked.asScala.toList
+            .collect { case id: Integer => id }
+            .map(id => id -> KafkaFuture.completedFuture(Map.empty[String, LogDirDescription].asJava))
+            .toMap
+            .asJava
+        )
+      case ("describeConfigs", (asked: java.util.Collection[?]) :: _) =>
+        KuiTopicAdminResults.describeConfigs(
+          asked.asScala.toList
+            .collect { case resource: ConfigResource => resource }
+            .map(resource => resource -> KafkaFuture.completedFuture(policyConfig("delete")))
+            .toMap
+            .asJava
+        )
+    }
+
+    for {
+      (admin, _, logger) <- adminAndLoggerOver(client)
+      scraped <- admin.scrape(cluster)
+      detailed <- admin.detail(cluster, TopicName.unsafe("orders"))
+      entries <- logger.entries
+    } yield {
+      assertEquals(scraped.map(_.topics.map(_.partitionCount)), Right(List(1)))
+      assertEquals(detailed.map(_.partitions.map(_.partition.value)), Right(List(0)))
+      val warns = entries.filter(_.level == "warn")
+      assertEquals(warns.size, 2)
+      warns.foreach { entry =>
+        assertEquals(entry.context.get("cluster.id"), Some(cluster.value))
+        assertEquals(entry.context.get("topic"), Some("orders"))
+        assertEquals(entry.context.get("partition"), Some("1"))
+        assert(entry.message.contains("in-sync replica"), entry.message)
+      }
+    }
+  }
 }

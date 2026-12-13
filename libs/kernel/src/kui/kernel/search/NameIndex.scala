@@ -80,6 +80,32 @@ object NameIndex {
     */
   def of(names: List[String]): NameIndex = new NameIndex(names.toVector)
 
+  /** Lazily scans `items` for up to `limit` elements whose name matches `query` under [[SearchMode.Plain]].
+    *
+    * Folds `query` once and stops as soon as `limit` matches are found, preserving input order without
+    * building a full [[NameIndex]] when the caller queries a list once and caps the result.
+    */
+  def takePlain[A](items: IterableOnce[A], query: String, limit: Int)(nameOf: A => String): List[A] =
+    if limit <= 0 then Nil
+    else {
+      val needle = fold(query)
+      val iter = items.iterator
+      val acc = List.newBuilder[A]
+
+      @annotation.tailrec
+      def loop(remaining: Int): List[A] =
+        if remaining <= 0 || !iter.hasNext then acc.result()
+        else {
+          val item = iter.next()
+          if needle.isEmpty || fold(nameOf(item)).contains(needle) then {
+            val _ = acc.addOne(item)
+            loop(remaining - 1)
+          } else loop(remaining)
+        }
+
+      loop(limit)
+    }
+
   /** The scoring function, exposed so a suite can assert ranking without building an index.
     *
     * The score is the fraction of the query's distinct trigrams that appear in the name, in `[0.0, 1.0]`. A
@@ -101,15 +127,22 @@ object NameIndex {
     * defined per code point with no locale at all, on the JVM and on Scala.js alike.
     */
   private[search] def fold(raw: String): String = {
-    val builder = new StringBuilder(raw.length)
+    val len = raw.length
+    val builder = new java.lang.StringBuilder(len)
 
     @annotation.tailrec
     def appendAt(index: Int): String =
-      if index >= raw.length then builder.result()
+      if index >= len then builder.toString
       else {
-        val codePoint = raw.codePointAt(index)
-        builder.appendAll(Character.toChars(Character.toLowerCase(codePoint))): Unit
-        appendAt(index + Character.charCount(codePoint))
+        val ch = raw.charAt(index)
+        if !Character.isHighSurrogate(ch) then {
+          val _ = builder.append(Character.toLowerCase(ch))
+          appendAt(index + 1)
+        } else {
+          val codePoint = raw.codePointAt(index)
+          val _ = builder.appendCodePoint(Character.toLowerCase(codePoint))
+          appendAt(index + Character.charCount(codePoint))
+        }
       }
 
     appendAt(0)

@@ -15,7 +15,7 @@ import sttp.tapir.client.sttp4.stream.StreamSttpClientInterpreter
 import sttp.tapir.{DecodeResult, Endpoint, PublicEndpoint}
 
 import kui.config.{UpstreamServiceConfig, UrlPolicy}
-import kui.contracts.ErrorEnvelope
+import kui.contracts.{ErrorEnvelope, KuiEndpoint}
 import kui.gateway.application.client.{CallContext, ServiceClient}
 import kui.http.sse.{SseEvent, SseWire}
 import kui.http.upstream.{CircuitEvent, UpstreamClient, UpstreamConfig}
@@ -225,8 +225,10 @@ object SttpServiceClient {
       def build(token: SignedPrincipal): Request[DecodeResult[Either[ErrorEnvelope, O]]] =
         interpreter.toSecureRequest(endpoint, baseUri).apply(token).apply(input)
 
-      signed(build(Placeholder), ctx).flatMap { token =>
-        send(decorate(build(token), ctx)).map {
+      val draft = build(Placeholder)
+      signed(draft, ctx).flatMap { token =>
+        val ready = withSignedPrincipal(draft, token, () => build(token))
+        send(decorate(ready, ctx)).map {
           case Left(error) => Left(error)
           case Right(response) => decoded(response.code.code, response.body)
         }
@@ -269,7 +271,13 @@ object SttpServiceClient {
     def stream[I](
         endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, Stream[F, Byte], Fs2Streams[F]],
         input: I
-    )(ctx: CallContext): Stream[F, SseEvent] = {
+    )(ctx: CallContext): Stream[F, SseEvent] =
+      streamBytes(endpoint, input)(ctx).through(SseWire.parse)
+
+    override def streamBytes[I](
+        endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, Stream[F, Byte], Fs2Streams[F]],
+        input: I
+    )(ctx: CallContext): Stream[F, Byte] = {
       def build(
           token: SignedPrincipal
       ): StreamRequest[DecodeResult[Either[ErrorEnvelope, Stream[F, Byte]]], Fs2Streams[F]] =
@@ -281,14 +289,16 @@ object SttpServiceClient {
           .apply(token)
           .apply(input)
 
+      val draft = build(Placeholder)
       Stream
-        .eval(signed(build(Placeholder), ctx))
+        .eval(signed(draft, ctx))
         .flatMap { token =>
+          val ready = withSignedPrincipalStream(draft, token, () => build(token))
           Stream
-            .eval(decorateStream(build(token), ctx).send(streaming))
+            .eval(decorateStream(ready, ctx).send(streaming))
             .flatMap { response =>
               response.body match {
-                case DecodeResult.Value(Right(bytes)) => bytes.through(SseWire.parse)
+                case DecodeResult.Value(Right(bytes)) => bytes
                 case DecodeResult.Value(Left(envelope)) =>
                   Stream.raiseError[F](
                     UpstreamRejection(errorOf(service, response.code.code, envelope))
@@ -306,6 +316,24 @@ object SttpServiceClient {
             }
         }
     }
+
+    private def withSignedPrincipal[O](
+        draft: Request[O],
+        token: SignedPrincipal,
+        fallback: () => Request[O]
+    ): Request[O] =
+      if draft.header(KuiEndpoint.PrincipalHeader).contains(Placeholder.value) then
+        draft.header(KuiEndpoint.PrincipalHeader, token.value, DuplicateHeaderBehavior.Replace)
+      else fallback()
+
+    private def withSignedPrincipalStream[O](
+        draft: StreamRequest[O, Fs2Streams[F]],
+        token: SignedPrincipal,
+        fallback: () => StreamRequest[O, Fs2Streams[F]]
+    ): StreamRequest[O, Fs2Streams[F]] =
+      if draft.header(KuiEndpoint.PrincipalHeader).contains(Placeholder.value) then
+        draft.header(KuiEndpoint.PrincipalHeader, token.value, DuplicateHeaderBehavior.Replace)
+      else fallback()
 
     /** Mints a token whose audience is this service and whose digest covers this exact request. */
     private def signed(request: GenericRequest[?, ?], ctx: CallContext): F[SignedPrincipal] =

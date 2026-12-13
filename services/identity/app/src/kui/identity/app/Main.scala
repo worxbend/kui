@@ -2,6 +2,7 @@ package kui.identity.app
 
 import cats.effect.{ExitCode, IO, IOApp}
 
+import kui.config.UrlPolicy
 import kui.http.ServiceMain
 import kui.identity.api.IdentityApi
 
@@ -22,8 +23,19 @@ object Main extends IOApp {
       IdentityApi.ServiceName,
       args,
       (config, telemetry, principals, logger) =>
-        IdentityWiring
-          .make[IO](config.auth, config.rbac, config.store, telemetry, principals, logger)
+        IO.delay(sys.env)
+          .toResource
+          .flatMap(environment =>
+            IdentityWiring.make[IO](
+              config.auth,
+              config.rbac,
+              config.store,
+              UrlPolicy.fromEnv(environment),
+              telemetry,
+              principals,
+              logger
+            )
+          )
           .map(service => ServiceMain.Serving(service.routes, service.interceptors))
     )
 }

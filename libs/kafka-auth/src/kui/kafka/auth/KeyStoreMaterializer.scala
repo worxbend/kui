@@ -9,7 +9,7 @@ import fs2.io.file.{Files, Flags, Path, PosixPermissions}
 
 import kui.kafka.auth.ClientPropertyRenderer.StoreRole
 import kui.kernel.cluster.*
-import kui.kernel.error.{DomainError, InfrastructureError, KuiError}
+import kui.kernel.error.{DomainError, FieldError, InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, Secret, ValidationError}
 
 /** Writes inline keystores to disk for exactly as long as a client needs them.
@@ -93,26 +93,25 @@ object KeyStoreMaterializer {
         (role, field, base64)
     }
 
-    needed.foldLeft[Either[KuiError, List[(StoreRole, Array[Byte])]]](Right(Nil)) { (acc, entry) =>
-      val (role, field, base64) = entry
-
-      for {
-        soFar <- acc
-        bytes <- decode(base64, field)
-      } yield soFar :+ (role -> bytes)
-    }
+    needed
+      .traverse { (role, field, base64) =>
+        decode(base64, field).toValidatedNel.map(role -> _)
+      }
+      .toEither
+      .leftMap(errors =>
+        DomainError.InvariantViolation(
+          errors.toList.map(_.message).mkString("; "),
+          errors.toList.map(FieldError.fromValidation)
+        )
+      )
   }
 
-  private def decode(base64: Secret[String], field: String): Either[KuiError, Array[Byte]] =
+  private def decode(base64: Secret[String], field: String): Either[ValidationError, Array[Byte]] =
     scala.util
       .Try(Base64.getDecoder.decode(base64.value.replaceAll("\\s", "")))
       .toEither
       .left
-      .map(_ =>
-        DomainError.fromValidation(
-          ValidationError.Format(field, "valid base64", "<the configured value>")
-        )
-      )
+      .map(_ => ValidationError.Format(field, "valid base64", "<the configured value>"))
 
   // ------------------------------------------------------------------ writing
 

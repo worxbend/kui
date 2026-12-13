@@ -115,18 +115,21 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
       admin: TopicAdminUseCase[IO],
       writer: FakeWriter,
       records: Ref[IO, List[MutationRecord]],
-      refreshes: Ref[IO, List[ClusterId]]
+      refreshes: Ref[IO, List[ClusterId]],
+      logger: FakeStructuredLogger[IO]
   )
 
   private def fixture(
       readOnly: Boolean = false,
       topics: List[TopicDetail] = List(topicOf(3, 5L)),
       writeAnswer: Either[TopicError, Unit] = Right(()),
-      autoCreate: Option[Boolean] = Some(false)
+      autoCreate: Option[Boolean] = Some(false),
+      adminOverride: Option[TopicAdmin[IO]] = None
   ): IO[Fixture] =
     for {
       logger <- FakeStructuredLogger[IO]
-      reads <- FakeTopicAdmin.of(topics)
+      defaultReads <- FakeTopicAdmin.of(topics)
+      reads = adminOverride.getOrElse(defaultReads)
       calls <- Ref.of[IO, List[String]](Nil)
       records <- Ref.of[IO, List[MutationRecord]](Nil)
       refreshes <- Ref.of[IO, List[ClusterId]](Nil)
@@ -138,7 +141,8 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
       TopicAdminUseCase.make[IO](reads, writer, profileSource, guard, tokens, logger, toKui),
       writer,
       records,
-      refreshes
+      refreshes,
+      logger
     )
 
   /** The api module's mapping is not visible from here (rule A3), and none of these assertions depends on the
@@ -439,6 +443,34 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
       assertEquals(answer.left.map(_.code), Left(ErrorCode.ClusterNotFound))
       assertEquals(records.map(_.outcome), List(MutationOutcome.Failed))
       assertEquals(calls, Nil)
+    }
+  }
+
+  test("post-write read-back failures in create and alterConfig log at warn while preserving responses") {
+    val failingReadBack = new TopicAdmin[IO] {
+      def scrape(id: ClusterId): IO[Either[TopicError, ScrapeResult]] =
+        IO.pure(Left(TopicError.Unreachable("Timeout", retryable = true)))
+      def detail(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicDetail]] =
+        IO.pure(Left(TopicError.Unreachable("Timeout", retryable = true)))
+      def config(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicConfigView]] =
+        IO.pure(Left(TopicError.Unreachable("Timeout", retryable = true)))
+    }
+
+    for {
+      f <- fixture(adminOverride = Some(failingReadBack))
+      spec = NewTopicSpec.of(orders, Some(6), Some(3), Map.empty).getOrElse(fail("spec"))
+      created <- f.admin.create(Caller, cluster, spec)
+      change = TopicConfigChange.of(Map("retention.ms" -> "1000"), Set.empty).getOrElse(fail("change"))
+      altered <- f.admin.alterConfig(Caller, cluster, orders, change)
+      entries <- f.logger.entries
+    } yield {
+      assertEquals(created, Right(CreatedTopic(cluster, orders, Some(6), None)))
+      assertEquals(altered, Right(TopicConfigView.Entries(Nil)))
+      val warns = entries.filter(_.level == "warn")
+      assertEquals(warns.size, 2)
+      assert(warns.exists(_.message.contains("post-create detail read-back failed")), warns.toString)
+      assert(warns.exists(_.message.contains("post-alter config read-back failed")), warns.toString)
+      assert(warns.forall(_.message.contains("Unreachable")), warns.toString)
     }
   }
 }

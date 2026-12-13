@@ -4,8 +4,10 @@ import scala.concurrent.duration.DurationInt
 
 import cats.effect.IO
 
-import kui.kernel.{PageRequest, PageSize, PositiveInt, SortOrder}
+import kui.kernel.{PageRequest, PageSize, PositiveInt, RoleName, SortOrder, UserName}
 import kui.schema.domain.*
+import kui.security.rbac.*
+import kui.security.{Principal, PrincipalKind}
 import kui.testkit.KuiIOSuite
 
 /** What a subject list row costs, and what it says when it could not be filled in.
@@ -270,6 +272,56 @@ final class SubjectSummarySuite extends KuiIOSuite {
       // An empty or nameless list is a claim about the registry's contents. Only a decoration may be lost.
       assertEquals(result, Left(SchemaRig.unreachable))
       assertEquals(asked, Nil)
+    }
+  }
+
+  test("RBAC policy filters subjects before pagination and skips enrichment for hidden subjects") {
+    val ordersRole = RoleName.unsafe("orders-reader")
+    val policy = RbacPolicy(
+      roles = List(
+        Role(
+          name = ordersRole,
+          clusters = Set(SchemaRig.WithRegistry),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(
+              Resource.Schema,
+              Some(ResourcePattern.compile("^orders-.*").getOrElse(fail("pattern did not compile"))),
+              Set(Action.SchemaView)
+            )
+          )
+        )
+      ),
+      defaultRole = None
+    )
+    val allowedPrincipal = Principal(UserName.unsafe("alice"), Set(ordersRole), PrincipalKind.Session)
+    val unprivileged = Principal(UserName.unsafe("bob"), Set.empty, PrincipalKind.Session)
+
+    for {
+      registry <- SchemaRig.registry(
+        subjects = Map(
+          "orders-01-value" -> List(1),
+          "orders-02-value" -> List(1),
+          "payments-01-value" -> List(1),
+          "secrets-01-value" -> List(1)
+        )
+      )
+      logger <- SchemaRig.logger
+      useCase = SubjectListUseCase.make[IO](SchemaRig.registries(registry), logger, policy)
+      visible <- useCase.list(allowedPrincipal, SchemaRig.WithRegistry, SubjectQuery.Default)
+      askedAfterAllowed <- registry.enrichments.get
+      hidden <- useCase.list(unprivileged, SchemaRig.WithRegistry, SubjectQuery.Default)
+      askedAfterHidden <- registry.enrichments.get
+      globalReads <- registry.globalReads.get
+    } yield {
+      assertEquals(rowsOf(visible).map(_.subject.value), List("orders-01-value", "orders-02-value"))
+      assertEquals(visible.map(_.totalItems), Right(Some(2L)))
+      assertEquals(askedAfterAllowed.sorted, List("orders-01-value", "orders-02-value"))
+      assertEquals(rowsOf(hidden), Nil)
+      assertEquals(hidden.map(_.totalItems), Right(Some(0L)))
+      assertEquals(askedAfterHidden.sorted, List("orders-01-value", "orders-02-value"))
+      // Only the non-empty visible page read global compatibility; the empty hidden page short-circuited.
+      assertEquals(globalReads, 1)
     }
   }
 }

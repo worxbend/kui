@@ -394,4 +394,52 @@ final class SearchSuite extends CatsEffectSuite {
     // Otherwise the browser's generated client would have no method for the one field on every screen.
     assertEquals(SearchRoutes.endpoints.flatMap(_.info.name), List("gateway.search"))
   }
+
+  test("multiClusterFanOutPreservesClusterOrderAndCapsEachCategoryAtLimit") {
+    val eu = ClusterId.unsafe("prod-eu")
+    val us = ClusterId.unsafe("prod-us")
+    val ap = ClusterId.unsafe("prod-ap")
+
+    serve(
+      clusters = List(eu, us, ap),
+      topics = List("orders-1", "orders-2", "orders-3"),
+      groups = List("orders-g1", "orders-g2", "orders-g3"),
+      subjects = List("orders-s1", "orders-s2", "orders-s3")
+    ) { (server, _) =>
+      server.get("/api/v1/search?q=orders&limit=5").map { response =>
+        assertEquals(response.code.code, 200, response.body)
+        val results = answerOf(response.body).results
+        assertEquals(
+          results.topics.map(h => (h.cluster, h.name.value)),
+          List(
+            eu -> "orders-1",
+            eu -> "orders-2",
+            eu -> "orders-3",
+            us -> "orders-1",
+            us -> "orders-2"
+          )
+        )
+        assertEquals(
+          results.groups.map(h => (h.cluster, h.groupId.value)),
+          List(
+            eu -> "orders-g1",
+            eu -> "orders-g2",
+            eu -> "orders-g3",
+            us -> "orders-g1",
+            us -> "orders-g2"
+          )
+        )
+        assertEquals(
+          results.subjects.map(h => (h.cluster, h.subject.value)),
+          List(
+            eu -> "orders-s1",
+            eu -> "orders-s2",
+            eu -> "orders-s3",
+            us -> "orders-s1",
+            us -> "orders-s2"
+          )
+        )
+      }
+    }
+  }
 }

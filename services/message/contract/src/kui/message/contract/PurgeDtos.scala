@@ -4,7 +4,7 @@ import java.time.Instant
 
 import io.circe.syntax.*
 import io.circe.{Codec, HCursor, Json}
-import sttp.tapir.Schema
+import sttp.tapir.{FieldName, Schema, SchemaType}
 
 import kui.contracts.ErrorEnvelope.given
 import kui.contracts.KernelCodecs.given
@@ -46,9 +46,15 @@ object PurgePartitionPlanDto {
       )
   )
 
-  given Schema[PurgePartitionPlanDto] = Schema
-    .derived[PurgePartitionPlanDto]
-    .description("One partition's current offset window, and how many records a purge would delete from it")
+  given Schema[PurgePartitionPlanDto] = withComputedField(
+    Schema
+      .derived[PurgePartitionPlanDto]
+      .description(
+        "One partition's current offset window, and how many records a purge would delete from it"
+      ),
+    FieldName("records"),
+    Schema.schemaForLong.description("Number of records a purge would delete from this partition")
+  )(dto => Some(dto.records))
 
   given CanEqual[PurgePartitionPlanDto, PurgePartitionPlanDto] = CanEqual.derived
 }
@@ -130,9 +136,13 @@ object PurgePlanDto {
       )
   )
 
-  given Schema[PurgePlanDto] = Schema
-    .derived[PurgePlanDto]
-    .description("What emptying this topic would destroy, and the token that confirms it")
+  given Schema[PurgePlanDto] = withComputedField(
+    Schema
+      .derived[PurgePlanDto]
+      .description("What emptying this topic would destroy, and the token that confirms it"),
+    FieldName("records"),
+    Schema.schemaForLong.description("Total number of records a purge would delete across all partitions")
+  )(dto => Some(dto.records))
 
   given CanEqual[PurgePlanDto, PurgePlanDto] = CanEqual.derived
 }
@@ -184,3 +194,18 @@ object PurgeReceiptDto {
 
   given CanEqual[PurgeReceiptDto, PurgeReceiptDto] = CanEqual.derived
 }
+
+private def withComputedField[T, F](
+    schema: Schema[T],
+    name: FieldName,
+    fieldSchema: Schema[F]
+)(get: T => Option[F]): Schema[T] =
+  schema.schemaType match {
+    case product: SchemaType.SProduct[T] =>
+      schema.copy(
+        schemaType = product.copy(
+          fields = product.fields :+ SchemaType.SProductField[T, F](name, fieldSchema, get)
+        )
+      )
+    case _ => schema
+  }

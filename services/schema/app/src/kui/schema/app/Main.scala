@@ -38,7 +38,14 @@ object Main extends IOApp {
           .toResource
           .flatMap(environment =>
             SchemaWiring
-              .make[IO](config.clusters, UrlPolicy.fromEnv(environment), telemetry, principals, logger)
+              .make[IO](
+                config.clusters,
+                UrlPolicy.fromEnv(environment),
+                config.rbac,
+                telemetry,
+                principals,
+                logger
+              )
           )
           .map(service => ServiceMain.Serving(service.routes, service.interceptors))
     )

@@ -248,7 +248,7 @@ final class SseSuite extends CatsEffectSuite {
       } yield (events, metrics)
     }
 
-    program.map { (events, metrics) =>
+    TestControl.executeEmbed(program).map { (events, metrics) =>
       val rows = events.filter(_.name == "row")
 
       assert(rows.size < 1000, s"${rows.size} events survived an 8-deep buffer; nothing was dropped")
@@ -257,23 +257,28 @@ final class SseSuite extends CatsEffectSuite {
       // so whatever survives must include the end of the sequence.
       assertEquals(events.lastOption.map(_.name), Some(SseEventName.Done))
 
-      val dropped = metrics
+      val droppedCounts = metrics
         .filter(_.getName == MetricNames.StreamEvents)
-        .flatMap(_.getData.getPoints.asScala.toList)
+        .flatMap(_.getLongSumData.getPoints.asScala.toList)
         .filter(point =>
           point.getAttributes.asMap.asScala.exists((key, value) =>
             key.getKey == MetricNames.Attr.Event && value.toString == Sse.DroppedEvent
           )
         )
+        .map(_.getValue)
 
-      assert(dropped.nonEmpty, s"no drop was counted; ${metrics.map(_.getName)}")
+      val droppedTotal = droppedCounts.sum
+      assert(droppedCounts.nonEmpty, s"no drop was counted; ${metrics.map(_.getName)}")
+      assert(droppedTotal > 0L, s"expected positive dropped count, got $droppedTotal")
+      assertEquals(rows.size.toLong + droppedTotal, 1000L)
 
       // The gauge that is the leak detector: every stream this test opened has been closed.
-      val active = metrics
+      val activeValues = metrics
         .filter(_.getName == MetricNames.StreamActive)
-        .flatMap(_.getData.getPoints.asScala.toList)
+        .flatMap(_.getLongSumData.getPoints.asScala.toList)
+        .map(_.getValue)
 
-      assert(active.nonEmpty, "the open-stream gauge was never recorded")
+      assertEquals(activeValues, List(0L), s"expected open-stream gauge to return to 0, got $activeValues")
     }
   }
 

@@ -1,5 +1,8 @@
 package kui.cluster.infrastructure
 
+import java.util.LinkedHashMap
+import java.util.concurrent.CompletableFuture
+
 import scala.jdk.CollectionConverters.*
 
 import cats.effect.IO
@@ -16,6 +19,7 @@ import org.apache.kafka.common.errors.{
   TimeoutException,
   TopicAuthorizationException
 }
+import org.apache.kafka.common.internals.KafkaFutureImpl
 import org.apache.kafka.common.{KafkaFuture, Node, TopicCollection, TopicPartitionInfo, Uuid}
 
 import kui.kernel.error.ErrorCode
@@ -265,6 +269,73 @@ final class KafkaPartitionSweepSuite extends KuiIOSuite {
       assert(swept.isRight, s"expected suppressible TopicAuthorizationException to produce Right, got $swept")
       assert(entries.exists(_.message.contains("TopicAuthorizationException")), entries.toString)
       assert(!entries.mkString("\n").contains("canary-secret-details"), entries.toString)
+    }
+  }
+
+  test("earlyTimeoutCancelsAllRemainingPendingFuturesInTheChunk") {
+    val pendingB = new KafkaFutureImpl[TopicDescription]()
+    val pendingC = new KafkaFutureImpl[TopicDescription]()
+    val futures = new LinkedHashMap[String, KafkaFuture[TopicDescription]]()
+    val _ =
+      futures.put("a", KuiClusterAdminResults.failed[TopicDescription](new TimeoutException("timed out")))
+    val _ = futures.put("b", pendingB)
+    val _ = futures.put("c", pendingC)
+
+    val admin = StubAdmin {
+      case ("listTopics", _) =>
+        KuiClusterAdminResults.listTopics(
+          List("a", "b", "c")
+            .map(name => name -> new TopicListing(name, Uuid.randomUuid(), false))
+            .toMap
+            .asJava
+        )
+      case ("describeTopics", _) =>
+        KuiClusterAdminResults.describeTopics(futures)
+    }
+
+    for {
+      (sweeper, _) <- sweeperOver(admin)
+      swept <- sweeper.sweep(connection)
+    } yield {
+      assertEquals(swept.left.map(_.code), Left(ErrorCode.Timeout))
+      assert(pendingB.isCancelled, "remaining future b must be cancelled on early TimeoutException")
+      assert(pendingC.isCancelled, "remaining future c must be cancelled on early TimeoutException")
+    }
+  }
+
+  test("fiberCancellationCancelsAllPendingFuturesInTheChunk") {
+    val pendingA = new KafkaFutureImpl[TopicDescription]()
+    val pendingB = new KafkaFutureImpl[TopicDescription]()
+    val pendingC = new KafkaFutureImpl[TopicDescription]()
+    val futures = new LinkedHashMap[String, KafkaFuture[TopicDescription]]()
+    val _ = futures.put("a", pendingA)
+    val _ = futures.put("b", pendingB)
+    val _ = futures.put("c", pendingC)
+    val describeStarted = new CompletableFuture[Unit]()
+
+    val admin = StubAdmin {
+      case ("listTopics", _) =>
+        KuiClusterAdminResults.listTopics(
+          List("a", "b", "c")
+            .map(name => name -> new TopicListing(name, Uuid.randomUuid(), false))
+            .toMap
+            .asJava
+        )
+      case ("describeTopics", _) =>
+        val _ = describeStarted.complete(())
+        KuiClusterAdminResults.describeTopics(futures)
+    }
+
+    for {
+      (sweeper, _) <- sweeperOver(admin)
+      fiber <- sweeper.sweep(connection).start
+      _ <- IO.fromCompletableFuture(IO.pure(describeStarted))
+      _ <- IO.cede
+      _ <- fiber.cancel
+    } yield {
+      assert(pendingA.isCancelled, "awaited future a must be cancelled on fiber cancellation")
+      assert(pendingB.isCancelled, "remaining future b must be cancelled on fiber cancellation")
+      assert(pendingC.isCancelled, "remaining future c must be cancelled on fiber cancellation")
     }
   }
 }

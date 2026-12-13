@@ -6,6 +6,7 @@ import io.circe.Json
 import io.circe.parser.parse
 import io.circe.syntax.*
 import munit.FunSuite
+import sttp.tapir.{Schema, SchemaType}
 
 import kui.contracts.message.{DecodeErrorDto, DecodedPayloadDto, HeaderDto}
 import kui.kernel.{Offset, PartitionId, TopicName}
@@ -73,6 +74,33 @@ final class MessageDtosSuite extends FunSuite {
 
   private val resent = ResendResultDto(TopicName.unsafe("orders-replay"), read = 512L, written = 512L)
 
+  private val purgePartitionPlan = PurgePartitionPlanDto(
+    partition = PartitionId.unsafe(0),
+    lowWatermark = Offset.unsafe(10L),
+    highWatermark = Offset.unsafe(1034L)
+  )
+
+  private val purgePlan = PurgePlanDto(
+    topic = TopicName.unsafe("orders"),
+    partitions = List(
+      purgePartitionPlan,
+      PurgePartitionPlanDto(
+        partition = PartitionId.unsafe(1),
+        lowWatermark = Offset.unsafe(0L),
+        highWatermark = Offset.unsafe(256L)
+      )
+    ),
+    warnings = List(
+      PurgeWarningDto(
+        code = "COMPACTED_TOPIC",
+        message = "this topic uses compaction; purging removes existing segments up to the high watermark"
+      )
+    ),
+    token = Some("plan-token-abc"),
+    expiresAt = Some(at.plusSeconds(300)),
+    computedAt = at
+  )
+
   private val purged = PurgeResultDto(
     purged = List(PurgedPartitionDto(PartitionId.unsafe(0), Offset.unsafe(1024L))),
     failed = List(PurgeFailureDto(PartitionId.unsafe(1), "the partition has no leader"))
@@ -111,6 +139,7 @@ final class MessageDtosSuite extends FunSuite {
     "consumed-event.json" -> (GoldenDocuments.consumedEvent, consumed.asJson),
     "produce-result.json" -> (GoldenDocuments.produceResult, produced.asJson),
     "resend-result.json" -> (GoldenDocuments.resendResult, resent.asJson),
+    "purge-plan.json" -> (GoldenDocuments.purgePlan, purgePlan.asJson),
     "purge-result.json" -> (GoldenDocuments.purgeResult, purged.asJson),
     "track-query.json" -> (GoldenDocuments.trackQuery, track.asJson),
     "serde-suggestion.json" -> (GoldenDocuments.serdeSuggestion, suggestion.asJson),
@@ -131,6 +160,7 @@ final class MessageDtosSuite extends FunSuite {
     assertEquals(parse(GoldenDocuments.consumedEvent).flatMap(_.as[ConsumedDto]), Right(consumed))
     assertEquals(parse(GoldenDocuments.produceResult).flatMap(_.as[ProduceResultDto]), Right(produced))
     assertEquals(parse(GoldenDocuments.resendResult).flatMap(_.as[ResendResultDto]), Right(resent))
+    assertEquals(parse(GoldenDocuments.purgePlan).flatMap(_.as[PurgePlanDto]), Right(purgePlan))
     assertEquals(parse(GoldenDocuments.purgeResult).flatMap(_.as[PurgeResultDto]), Right(purged))
     assertEquals(parse(GoldenDocuments.trackQuery).flatMap(_.as[TrackQueryDto]), Right(track))
     assertEquals(parse(GoldenDocuments.serdeSuggestion).flatMap(_.as[SerdeSuggestionDto]), Right(suggestion))
@@ -181,6 +211,8 @@ final class MessageDtosSuite extends FunSuite {
       "ConsumedDto" -> consumed.asJson,
       "ProduceResultDto" -> produced.asJson,
       "ResendResultDto" -> resent.asJson,
+      "PurgePartitionPlanDto" -> purgePartitionPlan.asJson,
+      "PurgePlanDto" -> purgePlan.asJson,
       "PurgeResultDto" -> purged.asJson,
       "TrackQueryDto" -> track.asJson,
       "SerdeSuggestionDto" -> suggestion.asJson,
@@ -251,6 +283,33 @@ final class MessageDtosSuite extends FunSuite {
     assert(tombstone.asJson.noSpaces.contains("\"value\":null"))
     assert(empty.asJson.noSpaces.contains("\"value\":\"\""))
     assertNotEquals(tombstone.asJson, empty.asJson)
+  }
+
+  test("purgePlanAndPartitionSchemasMatchWireSerializedJsonKeys") {
+    def schemaFieldNames[A](using schema: Schema[A]): Set[String] =
+      schema.schemaType match {
+        case product: SchemaType.SProduct[?] => product.fields.map(_.name.encodedName).toSet
+        case other => fail(s"expected product schema, got $other")
+      }
+
+    def fieldIsOptional[A](name: String)(using schema: Schema[A]): Boolean =
+      schema.schemaType match {
+        case product: SchemaType.SProduct[?] =>
+          product.fields
+            .find(_.name.encodedName == name)
+            .map(_.schema.isOptional)
+            .getOrElse(fail(s"schema is missing field '$name'"))
+        case other => fail(s"expected product schema, got $other")
+      }
+
+    val partitionJsonKeys =
+      purgePartitionPlan.asJson.asObject.getOrElse(fail("expected JSON object")).keys.toSet
+    val planJsonKeys = purgePlan.asJson.asObject.getOrElse(fail("expected JSON object")).keys.toSet
+
+    assertEquals(schemaFieldNames[PurgePartitionPlanDto], partitionJsonKeys)
+    assertEquals(schemaFieldNames[PurgePlanDto], planJsonKeys)
+    assertEquals(fieldIsOptional[PurgePartitionPlanDto]("records"), false)
+    assertEquals(fieldIsOptional[PurgePlanDto]("records"), false)
   }
 
   test("theJvmAndJsEncodersAgree") {

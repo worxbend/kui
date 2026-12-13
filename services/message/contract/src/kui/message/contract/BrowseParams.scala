@@ -115,31 +115,37 @@ object BrowseParams {
 
   // -----------------------------------------------------------------------------------------------
 
-  private def decodeSeek(raw: List[String]): DecodeResult[SeekMode] = {
-    val entries = raw.map(_.trim).filter(_.nonEmpty)
-
-    entries match {
-      case Nil => DecodeResult.Missing
-
-      case single :: Nil if single.equalsIgnoreCase(Beginning) => DecodeResult.Value(SeekMode.Beginning)
-      case single :: Nil if single.equalsIgnoreCase(Latest) => DecodeResult.Value(SeekMode.Latest)
-
-      case single :: Nil if prefixOf(single).contains(OffsetPrefix) =>
-        nonNegativeLong(single, suffixOf(single)).map(SeekMode.AtOffset.apply.compose(Offset.unsafe))
-
-      case single :: Nil if prefixOf(single).contains(TimestampPrefix) =>
-        nonNegativeLong(single, suffixOf(single)).map(SeekMode.AtTimestamp.apply)
-
-      case pairs if pairs.forall(isPair) => perPartition(pairs)
-
-      case mixed =>
+  private def decodeSeek(raw: List[String]): DecodeResult[SeekMode] =
+    if raw.isEmpty then DecodeResult.Missing
+    else {
+      val entries = raw.map(_.trim)
+      if entries.exists(_.isEmpty) then
         failure(
-          mixed.mkString(", "),
-          "seekTo must be one of 'beginning', 'latest', 'offset::<n>', 'timestamp::<millis>', " +
-            "or one or more '<partition>::<offset>' pairs, and the forms may not be mixed"
+          raw.mkString(", "),
+          "seekTo was given an empty value; omit it to use the default seek or pass one of " +
+            "'beginning', 'latest', 'offset::<n>', 'timestamp::<millis>', or '<partition>::<offset>'"
         )
+      else
+        entries match {
+          case single :: Nil if single.equalsIgnoreCase(Beginning) => DecodeResult.Value(SeekMode.Beginning)
+          case single :: Nil if single.equalsIgnoreCase(Latest) => DecodeResult.Value(SeekMode.Latest)
+
+          case single :: Nil if prefixOf(single).contains(OffsetPrefix) =>
+            nonNegativeLong(single, suffixOf(single)).map(SeekMode.AtOffset.apply.compose(Offset.unsafe))
+
+          case single :: Nil if prefixOf(single).contains(TimestampPrefix) =>
+            nonNegativeLong(single, suffixOf(single)).map(SeekMode.AtTimestamp.apply)
+
+          case pairs if pairs.forall(isPair) => perPartition(pairs)
+
+          case mixed =>
+            failure(
+              mixed.mkString(", "),
+              "seekTo must be one of 'beginning', 'latest', 'offset::<n>', 'timestamp::<millis>', " +
+                "or one or more '<partition>::<offset>' pairs, and the forms may not be mixed"
+            )
+        }
     }
-  }
 
   private def perPartition(pairs: List[String]): DecodeResult[SeekMode] =
     pairs
@@ -170,32 +176,37 @@ object BrowseParams {
           .map((partition, offset) => s"${partition.value}$Separator${offset.value}")
     }
 
-  private def decodePartitions(raw: List[String]): DecodeResult[Option[NonEmptySet[PartitionId]]] = {
+  private def decodePartitions(raw: List[String]): DecodeResult[Option[NonEmptySet[PartitionId]]] =
     // Both spellings are accepted — `partition=0&partition=3` and `partition=0,3` — because a person writing
     // a URL reaches for one and a generated client emits the other, and refusing either would be a difference
     // with no meaning behind it.
-    val entries = raw.flatMap(_.split(',').toList).map(_.trim).filter(_.nonEmpty)
-
     if raw.isEmpty then DecodeResult.Value(None)
-    else if entries.isEmpty then
-      failure(
-        raw.mkString(","),
-        "partition was given but names no partition; omit it to read every partition"
-      )
-    else
-      entries
-        .foldLeft[DecodeResult[List[PartitionId]]](DecodeResult.Value(Nil)) { (acc, entry) =>
-          acc.flatMap { seen =>
-            nonNegativeInt(entry, entry).flatMap { id =>
-              val partition = PartitionId.unsafe(id)
-              if seen.contains(partition) then failure(entry, s"partition $id is named twice")
-              else DecodeResult.Value(seen :+ partition)
+    else {
+      val entries = raw.flatMap(_.split(",", -1).toList).map(_.trim)
+      if entries.forall(_.isEmpty) then
+        failure(
+          raw.mkString(","),
+          "partition was given but names no partition; omit it to read every partition"
+        )
+      else if entries.exists(_.isEmpty) then
+        failure(
+          raw.mkString(","),
+          "partition contains an empty entry; each partition must be a whole number from 0"
+        )
+      else
+        entries
+          .foldLeft[DecodeResult[List[PartitionId]]](DecodeResult.Value(Nil)) { (acc, entry) =>
+            acc.flatMap { seen =>
+              nonNegativeInt(entry, entry).flatMap { id =>
+                val partition = PartitionId.unsafe(id)
+                if seen.contains(partition) then failure(entry, s"partition $id is named twice")
+                else DecodeResult.Value(seen :+ partition)
+              }
             }
           }
-        }
-        .map(ids => NonEmptySet.of(ids.head, ids.tail*))
-        .map(Some(_))
-  }
+          .map(ids => NonEmptySet.of(ids.head, ids.tail*))
+          .map(Some(_))
+    }
 
   private def encodePartitions(partitions: Option[NonEmptySet[PartitionId]]): List[String] =
     partitions.toList.flatMap(_.toSortedSet.toList.map(_.value.toString))
@@ -203,7 +214,7 @@ object BrowseParams {
   private def prefixOf(entry: String): Option[String] =
     entry.indexOf(Separator) match {
       case -1 => None
-      case at => Some(entry.substring(0, at))
+      case at => Some(entry.substring(0, at).toLowerCase(Locale.ROOT))
     }
 
   private def suffixOf(entry: String): String =

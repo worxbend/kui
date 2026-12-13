@@ -2381,6 +2381,11 @@ export interface components {
              * @description a partition number, from 0
              */
             readonly partition: number;
+            /**
+             * Format: int64
+             * @description Number of records a purge would delete from this partition
+             */
+            readonly records: number;
         };
         /**
          * PurgePlanDto
@@ -2392,6 +2397,11 @@ export interface components {
             /** @description RFC 3339 timestamp in UTC */
             readonly expiresAt?: string;
             readonly partitions?: readonly components["schemas"]["PurgePartitionPlanDto"][];
+            /**
+             * Format: int64
+             * @description Total number of records a purge would delete across all partitions
+             */
+            readonly records: number;
             readonly token?: string;
             /** @description a Kafka topic name: 1-249 characters from [a-zA-Z0-9._-], not '.' or '..' */
             readonly topic: string;
@@ -2447,9 +2457,9 @@ export interface components {
             readonly isVoter: boolean;
             /** Format: int64 */
             readonly lag: number;
-            /** Format: date-time */
+            /** @description RFC 3339 timestamp in UTC */
             readonly lastCaughtUp?: string;
-            /** Format: date-time */
+            /** @description RFC 3339 timestamp in UTC */
             readonly lastFetch?: string;
             /** Format: int64 */
             readonly logEndOffset: number;

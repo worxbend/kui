@@ -1,5 +1,7 @@
 package kui.config.store
 
+import java.time.Instant
+
 /** What happened when one record from the log was folded into the state. */
 enum StoreApplied {
 
@@ -69,10 +71,63 @@ final case class StoreState(
     * point" (ADR-042 §3) true rather than aspirational — and it is why the version rule, not the pre-write
     * check, is the correctness guarantee.
     */
-  def apply(record: StoreRecord, offset: Long): (StoreState, StoreApplied) = {
+  def apply(record: StoreRecord, offset: Long): (StoreState, StoreApplied) =
+    foldRecord(record, offset, allowCompactedBaseline = false)
+
+  /** Folds one decoded record read during startup replay of a compacted log.
+    *
+    * `__kui_config` uses `cleanup.policy=compact`, so after Kafka compaction removes earlier segments for an
+    * updated key, the first record observed for that key on replay may already be at `version > 1`. When the
+    * key has not been seen yet during replay and `record.version >= 1L`, it is accepted as the compacted
+    * baseline so `nextVersion(key)` becomes `record.version + 1L`. Every subsequent record for the same key
+    * must still satisfy the exact `record.version == nextVersion(key)` rule.
+    */
+  def applyReplayed(record: StoreRecord, offset: Long): (StoreState, StoreApplied) =
+    foldRecord(record, offset, allowCompactedBaseline = true)
+
+  /** Folds a physical Kafka tombstone (a record with a `null` value) into the state.
+    *
+    * KUI writes logical tombstones carrying `version`, `updatedAt` and `updatedBy`, but a compacted or
+    * hand-edited topic may contain physical tombstones. When `key` is live, this writes a logical tombstone
+    * at `nextVersion(key)`, clears any unreadable mark for `key`, advances `lastAppliedOffset`, and emits
+    * `StoreChange.Deleted`. When `key` is already absent or deleted, `lastAppliedOffset` advances and any
+    * unreadable mark is cleared without emitting a spurious delete.
+    */
+  def applyPhysicalTombstone(key: StoreKey, offset: Long): (StoreState, StoreApplied) = {
+    val advanced = copy(lastAppliedOffset = math.max(lastAppliedOffset, offset))
+    if get(key).isDefined then {
+      val version = nextVersion(key)
+      val tombstone = StoreRecord.tombstone(key, version, "compaction", Instant.EPOCH)
+      val applied = StoreApplied.Accepted(StoreChange.Deleted(key, version, tombstone.updatedAt))
+      (
+        advanced
+          .copy(
+            records = advanced.records.updated(key, tombstone),
+            unreadable = advanced.unreadable - key
+          )
+          .withOutcome(offset, applied),
+        applied
+      )
+    } else {
+      val ignored = StoreApplied.Ignored(key, 0L, nextVersion(key))
+      (
+        advanced
+          .copy(unreadable = advanced.unreadable - key)
+          .withOutcome(offset, ignored),
+        ignored
+      )
+    }
+  }
+
+  private def foldRecord(
+      record: StoreRecord,
+      offset: Long,
+      allowCompactedBaseline: Boolean
+  ): (StoreState, StoreApplied) = {
     val expected = nextVersion(record.key)
     val advanced = copy(lastAppliedOffset = math.max(lastAppliedOffset, offset))
-    if record.version != expected then {
+    val acceptedBaseline = allowCompactedBaseline && !records.contains(record.key) && record.version >= 1L
+    if !acceptedBaseline && record.version != expected then {
       val ignored = StoreApplied.Ignored(record.key, record.version, expected)
       (advanced.withOutcome(offset, ignored), ignored)
     } else {

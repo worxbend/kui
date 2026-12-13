@@ -1,12 +1,17 @@
 package kui.http.sse
 
 import scala.concurrent.duration.DurationInt
+import scala.jdk.CollectionConverters.*
 
 import cats.effect.IO
-import cats.effect.kernel.{Deferred, Ref}
+import cats.effect.kernel.{Deferred, Fiber, Ref, Resource}
+import cats.syntax.all.*
 import fs2.Stream
 import io.circe.Json
+import io.opentelemetry.api.common.AttributeKey
 import munit.CatsEffectSuite
+import org.typelevel.otel4s.oteljava.testkit.metrics.MetricsTestkit
+import org.typelevel.otel4s.trace.TracerProvider
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.tapir.*
 import sttp.tapir.json.circe.jsonBody
@@ -16,7 +21,7 @@ import kui.contracts.ErrorEnvelope
 import kui.contracts.ErrorEnvelope.given
 import kui.contracts.sse.DoneReason
 import kui.http.TestServer
-import kui.observability.Telemetry
+import kui.observability.{MetricNames, Telemetry}
 import kui.testkit.fakes.FakeStructuredLogger
 
 /** That a stream stops costing anything the moment the client goes away.
@@ -32,11 +37,15 @@ import kui.testkit.fakes.FakeStructuredLogger
   */
 final class SseCancellationSuite extends CatsEffectSuite {
 
-  /** A stream that never ends on its own, and records when it was torn down. */
-  private def endless(finalised: Deferred[IO, Unit], emitted: Ref[IO, Int]): Stream[IO, SseEvent] =
+  /** A stream that never ends on its own, signals on first emission, and records when it was torn down. */
+  private def endless(
+      started: Deferred[IO, Unit],
+      finalised: Deferred[IO, Unit],
+      emitted: Ref[IO, Int]
+  ): Stream[IO, SseEvent] =
     Stream
       .awakeEvery[IO](50.milliseconds)
-      .evalMap(_ => emitted.update(_ + 1).as(SseEvent.data("row", Json.obj())))
+      .evalMap(_ => emitted.update(_ + 1) *> started.complete(()).void.as(SseEvent.data("row", Json.obj())))
       .onFinalize(finalised.complete(()).void)
 
   private def endpointFor(source: Stream[IO, SseEvent]): IO[ServerEndpoint[Fs2Streams[IO], IO]] =
@@ -61,31 +70,44 @@ final class SseCancellationSuite extends CatsEffectSuite {
         }
     }
 
+  private def activeGaugeValues(
+      testkit: MetricsTestkit[IO],
+      streamName: String
+  ): IO[List[Long]] =
+    testkit.collectMetrics.map { metrics =>
+      val streamKey = AttributeKey.stringKey(MetricNames.Attr.Stream)
+      metrics
+        .filter(_.getName == MetricNames.StreamActive)
+        .flatMap(_.getLongSumData.getPoints.asScala.toList)
+        .filter(_.getAttributes.get(streamKey) == streamName)
+        .map(_.getValue)
+    }
+
   test("clientDisconnectCancelsTheSourceWithinOneElement") {
     val program = for {
+      started <- Deferred[IO, Unit]
       finalised <- Deferred[IO, Unit]
       emitted <- Ref.of[IO, Int](0)
-      endpoint <- endpointFor(endless(finalised, emitted))
+      endpoint <- endpointFor(endless(started, finalised, emitted))
       torn <- TestServer.resource(List(endpoint)).use { server =>
         for {
-          // Read for a moment, then abandon the request. Cancelling the effect is what a browser
-          // closing a tab does to the connection underneath.
+          // Read until the first element has been emitted, then abandon the request. Cancelling the
+          // effect is what a browser closing a tab does to the connection underneath.
           reading <- server.get("/stream").start
-          _ <- IO.sleep(500.milliseconds)
+          _ <- started.get.timeout(5.seconds)
           _ <- reading.cancel
-          // The source registers a finaliser; the flag flipping is the source itself being torn
-          // down, not merely the response being abandoned.
-          cancelled <- finalised.get.timeoutTo(1.second, IO.pure(())).attempt
+          // The source registers a finaliser; timeout fails loudly if the source leaks.
+          _ <- finalised.get.timeout(2.seconds)
           _ <- IO.sleep(100.milliseconds)
           before <- emitted.get
           _ <- IO.sleep(300.milliseconds)
           after <- emitted.get
-        } yield (cancelled, before, after)
+        } yield (before, after)
       }
     } yield torn
 
-    program.map { (cancelled, before, after) =>
-      assert(cancelled.isRight, "the source was never finalised after the client went away")
+    program.map { (before, after) =>
+      assert(before > 0, "the source never emitted an element before disconnect")
       assertEquals(after, before, "the source kept producing after the client had disconnected")
     }
   }
@@ -93,41 +115,70 @@ final class SseCancellationSuite extends CatsEffectSuite {
   test("streamActiveGaugeReturnsToZeroAfterDisconnect") {
     // The leak detector. The gauge is incremented on subscribe and decremented in a resource
     // finaliser, so an open-streams count that never comes back down is the shape a leak has.
-    val program = for {
-      opened <- Ref.of[IO, Int](0)
-      finalised <- Deferred[IO, Unit]
-      emitted <- Ref.of[IO, Int](0)
-      logger <- FakeStructuredLogger[IO]
-      counted = Stream
-        .resource(
-          cats.effect.kernel.Resource.make(opened.update(_ + 1))(_ => opened.update(_ - 1))
-        )
-        .flatMap(_ => endless(finalised, emitted))
-      _ <- Sse
-        .stream[IO](counted, SseConfig.default, "capabilities", Telemetry.noop[IO], logger)
-        .take(3)
-        .compile
-        .drain
-      after <- opened.get
-    } yield after
+    MetricsTestkit.inMemory[IO]().use { testkit =>
+      val telemetry = Telemetry.fromProviders(TracerProvider.noop[IO], testkit.meterProvider)
 
-    program.map(after => assertEquals(after, 0, "an open stream was left behind"))
+      for {
+        opened <- Ref.of[IO, Int](0)
+        started <- Deferred[IO, Unit]
+        release <- Deferred[IO, Unit]
+        finalised <- Deferred[IO, Unit]
+        emitted <- Ref.of[IO, Int](0)
+        logger <- FakeStructuredLogger[IO]
+        counted = Stream
+          .resource(Resource.make(opened.update(_ + 1))(_ => opened.update(_ - 1)))
+          .flatMap(_ =>
+            Stream
+              .eval(emitted.update(_ + 1) *> started.complete(()).void)
+              .as(SseEvent.data("row", Json.obj())) ++
+              Stream.eval(release.get).drain ++
+              endless(started, finalised, emitted)
+          )
+          .onFinalize(finalised.complete(()).void)
+        fiber <- Sse
+          .stream[IO](counted, SseConfig.default, "capabilities", telemetry, logger)
+          .compile
+          .drain
+          .start
+        _ <- started.get.timeout(5.seconds)
+        openCountWhileRunning <- opened.get
+        activeWhileOpen <- activeGaugeValues(testkit, "capabilities")
+        _ <- fiber.cancel
+        _ <- finalised.get.timeout(2.seconds)
+        openCountAfter <- opened.get
+        activeAfterClose <- activeGaugeValues(testkit, "capabilities")
+      } yield {
+        assertEquals(openCountWhileRunning, 1)
+        assertEquals(activeWhileOpen, List(1L), "kui.stream.active was not 1 while stream was open")
+        assertEquals(openCountAfter, 0, "an open stream resource was left behind")
+        assertEquals(activeAfterClose, List(0L), "kui.stream.active did not return to 0 after disconnect")
+      }
+    }
   }
 
   test("serverShutdownEndsOpenStreamsCleanly") {
-    val program = for {
-      finalised <- Deferred[IO, Unit]
-      emitted <- Ref.of[IO, Int](0)
-      endpoint <- endpointFor(endless(finalised, emitted))
-      _ <- TestServer.resource(List(endpoint)).use { server =>
-        server.get("/stream").start *> IO.sleep(300.milliseconds)
-      }
-      // The resource has closed, which stops the server. Any stream still open has to end with it
-      // rather than hold the process open.
-      cancelled <- finalised.get.timeoutTo(2.seconds, IO.pure(())).attempt
-    } yield cancelled
-
-    program.map(cancelled => assert(cancelled.isRight, "a stream outlived the server that served it"))
+    Ref.of[IO, Option[Fiber[IO, Throwable, ?]]](None).flatMap { clientFiber =>
+      (for {
+        started <- Deferred[IO, Unit]
+        finalised <- Deferred[IO, Unit]
+        emitted <- Ref.of[IO, Int](0)
+        endpoint <- endpointFor(endless(started, finalised, emitted))
+        _ <- TestServer.resource(List(endpoint)).use { server =>
+          server.get("/stream").start.flatMap { fiber =>
+            clientFiber.set(Some(fiber)) *> started.get.timeout(5.seconds)
+          }
+        }
+        // The resource has closed, which stops the server. Any stream still open has to end with it
+        // rather than hold the process open.
+        _ <- finalised.get.timeout(5.seconds)
+        before <- emitted.get
+        _ <- IO.sleep(200.milliseconds)
+        after <- emitted.get
+      } yield {
+        assert(before > 0, "the stream never started before server shutdown")
+        assertEquals(after, before, "the source kept producing after server shutdown")
+      }).guarantee(clientFiber.get.flatMap(_.traverse_(_.cancel)))
+    }
   }
 
   test("a terminating stream ends the response rather than hanging on a heartbeat") {

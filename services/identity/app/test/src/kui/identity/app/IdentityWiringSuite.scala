@@ -171,4 +171,44 @@ final class IdentityWiringSuite extends KuiIOSuite {
       }
     )
   }
+
+  List(AuthType.Disabled, AuthType.Form).foreach { inactiveMode =>
+    test(s"$inactiveMode mode suppresses dormant OIDC provider metadata and does not wire OidcRelyingParty") {
+      val auth = authConfig(inactiveMode, Some(provider("Corporate SSO")))
+      val config = IdentityWiring.configOf(auth, RbacPolicy.Disabled)
+
+      assertEquals(config.provider, None)
+
+      FakeStructuredLogger[IO].flatMap { logger =>
+        IdentityWiring.oidcOf[IO](auth, kui.config.UrlPolicy.Strict, logger).use { port =>
+          port.start("state").map { result =>
+            assertEquals(result.left.map(_.code), Left(kui.kernel.error.ErrorCode.Unsupported))
+          }
+        }
+      }
+    }
+  }
+
+  test("make overload accepts an injected UrlPolicy directly without relying on ambient sys.env") {
+    val auth = authConfig(AuthType.Oidc, Some(provider("Corporate SSO")))
+    FakeStructuredLogger[IO].flatMap { logger =>
+      IdentityWiring
+        .make[IO](
+          auth,
+          RbacPolicy.Disabled,
+          kafkaWithoutEncryption,
+          kui.config.UrlPolicy.Strict,
+          Telemetry.noop[IO],
+          codec,
+          logger
+        )
+        .use { server =>
+          server.capabilities.map { _ =>
+            assert(server.routes.nonEmpty)
+            assert(server.interceptors.nonEmpty)
+            assert(server.readiness.nonEmpty)
+          }
+        }
+    }
+  }
 }

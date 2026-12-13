@@ -4,6 +4,7 @@ import scala.concurrent.duration.FiniteDuration
 
 import cats.effect.kernel.Async
 import sttp.capabilities.fs2.Fs2Streams
+import sttp.client4.StreamBackend
 import sttp.client4.impl.cats.implicits.*
 import sttp.client4.testing.StreamBackendStub
 import sttp.tapir.server.ServerEndpoint
@@ -89,6 +90,16 @@ object InProcessServiceClient {
     *   the audience, expiry and request-binding checks still run and are still exercised by every request
     *   this process serves.
     */
+  /** Builds the shared in-process Tapir stub backend for a service's routes and interceptors. */
+  private[allinone] def stubBackend[F[_]: Async](
+      serverEndpoints: List[ServerEndpoint[Fs2Streams[F], F]],
+      interceptors: List[Interceptor[F]]
+  ): StreamBackend[F, Fs2Streams[F]] =
+    TapirStreamStubInterpreter[F, Fs2Streams[F]](
+      interceptors,
+      StreamBackendStub[F, Fs2Streams[F]](summon)
+    ).whenServerEndpointsRunLogic(serverEndpoints).backend()
+
   def make[F[_]: Async](
       service: ServiceId,
       serverEndpoints: List[ServerEndpoint[Fs2Streams[F], F]],
@@ -100,10 +111,7 @@ object InProcessServiceClient {
       service,
       baseUrlFor(service),
       principals,
-      TapirStreamStubInterpreter[F, Fs2Streams[F]](
-        interceptors,
-        StreamBackendStub[F, Fs2Streams[F]](summon)
-      ).whenServerEndpointsRunLogic(serverEndpoints).backend(),
+      stubBackend[F](serverEndpoints, interceptors),
       callTimeout
     )
 }

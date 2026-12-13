@@ -1,11 +1,27 @@
 package kui.message.infrastructure
 
-import cats.effect.IO
 import cats.effect.kernel.Resource
+import cats.effect.{IO, Ref}
 
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError}
 import kui.kernel.serde.{SerdeName, Target}
 import kui.kernel.{ClusterId, TopicName}
-import kui.serde.{ClusterSerdes, Serde, SerdeDescription, SerdeFactory, SerdeProfile, SerdeResolution}
+import kui.serde.{
+  ClusterSerdes,
+  Deserializer,
+  RawHeader,
+  SchemaDescription,
+  Serde,
+  SerdeDescription,
+  SerdeFactory,
+  SerdeMetrics,
+  SerdeParameter,
+  SerdeProfile,
+  SerdeResolution,
+  SerializeFailure,
+  SerializeFailureReason,
+  Serializer
+}
 import kui.testkit.KuiIOSuite
 
 /** Which sentence a record's marker carries when a decode did not go the way the operator configured.
@@ -109,6 +125,134 @@ final class ClusterSerdeSourceSuite extends KuiIOSuite {
           assertEquals(marker, None)
           assertEquals(decoded.serde, SerdeName.Json)
         }
+    }
+  }
+
+  private def failingSerializerFactory(failure: SerializeFailure): SerdeFactory[IO] =
+    new SerdeFactory[IO] {
+      def name: SerdeName = failure.serde
+      def describe: SerdeDescription =
+        SerdeDescription(failure.serde, "Test serde", coveredByIntegrationTest = false)
+      def create(profile: SerdeProfile): Resource[IO, Either[String, Serde[IO]]] =
+        Resource.pure(
+          Right(new Serde[IO] {
+            def name: SerdeName = failure.serde
+            def describe: SerdeDescription =
+              SerdeDescription(failure.serde, "Test serde", coveredByIntegrationTest = false)
+            def canDeserialize(topic: TopicName, target: Target): IO[Boolean] = IO.pure(false)
+            def canSerialize(topic: TopicName, target: Target): IO[Boolean] = IO.pure(true)
+            def preferable(topic: TopicName, target: Target): IO[Boolean] = IO.pure(false)
+            def schema(topic: TopicName, target: Target): IO[Option[SchemaDescription]] = IO.pure(None)
+            def parameters(topic: TopicName, target: Target): IO[List[SerdeParameter]] = IO.pure(Nil)
+            def deserializer(topic: TopicName, target: Target): IO[Deserializer[IO]] =
+              IO.raiseError(new AssertionError("unexpected deserializer call"))
+            def serializer(
+                topic: TopicName,
+                target: Target,
+                params: Map[String, String]
+            ): IO[Serializer[IO]] =
+              IO.pure(new Serializer[IO] {
+                def serde: SerdeName = failure.serde
+                def serialize(
+                    input: String,
+                    headers: List[RawHeader]
+                ): IO[Either[SerializeFailure, Array[Byte]]] = IO.pure(Left(failure))
+              })
+          })
+        )
+    }
+
+  private def recordingMetrics(
+      recorded: Ref[IO, List[(SerdeName, TopicName, SerializeFailureReason)]]
+  ): SerdeMetrics[IO] = new SerdeMetrics[IO] {
+    def deserializeFailed(serde: SerdeName, target: Target, topic: TopicName): IO[Unit] = IO.unit
+    def autodetected(serde: SerdeName): IO[Unit] = IO.unit
+    def serializeFailed(serde: SerdeName, topic: TopicName, reason: SerializeFailureReason): IO[Unit] =
+      recorded.update(_ :+ (serde, topic, reason))
+  }
+
+  test("decode distinguishes absent null payloads from present zero-byte empty payloads") {
+    sourceOver { source =>
+      for {
+        absent <- source.decode(
+          cluster,
+          topic,
+          Target.Value,
+          requested = Some(SerdeName.String),
+          bytes = None
+        )
+        empty <- source.decode(
+          cluster,
+          topic,
+          Target.Value,
+          requested = Some(SerdeName.String),
+          bytes = Some(Array.emptyByteArray)
+        )
+        refusedAbsent <- source.decode(
+          cluster,
+          topic,
+          Target.Value,
+          requested = Some(registry),
+          bytes = None
+        )
+        refusedEmpty <- source.decode(
+          cluster,
+          topic,
+          Target.Value,
+          requested = Some(registry),
+          bytes = Some(Array.emptyByteArray)
+        )
+      } yield {
+        assertEquals(absent._1.absent, true)
+        assertEquals(absent._1.text, "")
+        assertEquals(empty._1.absent, false)
+        assertEquals(empty._1.text, "")
+        assertEquals(refusedAbsent._1.absent, true)
+        assertEquals(refusedEmpty._1.absent, false)
+      }
+    }
+  }
+
+  test("serialize preserves typed KuiError taxonomy and records failure reason metrics") {
+    val outage = InfrastructureError.Unreachable("schema-registry", "connection refused")
+    val cases = List(
+      (
+        SerializeFailure.registry(registry, outage),
+        outage,
+        SerializeFailureReason.Registry
+      ),
+      (
+        SerializeFailure.notFound(registry, "missing subject"),
+        ApplicationError.Refused(ErrorCode.SchemaNotFound, "missing subject"),
+        SerializeFailureReason.Validation
+      ),
+      (
+        SerializeFailure.unsupported(registry, "protobuf writes unsupported"),
+        ApplicationError.Refused(ErrorCode.Unsupported, "protobuf writes unsupported"),
+        SerializeFailureReason.Encode
+      ),
+      (
+        SerializeFailure.validation(registry, "field 'id' is required"),
+        ApplicationError.Invalid("field 'id' is required", Nil),
+        SerializeFailureReason.Validation
+      )
+    )
+
+    cases.foldLeft(IO.unit) { (acc, entry) =>
+      val (failure, expectedError, expectedReason) = entry
+      acc >> (for {
+        recorded <- Ref.of[IO, List[(SerdeName, TopicName, SerializeFailureReason)]](Nil)
+        result <- ClusterSerdes
+          .resource[IO](profile, List(failingSerializerFactory(failure)))
+          .use { serdes =>
+            val source = new ClusterSerdeSource[IO](Map(cluster -> serdes), recordingMetrics(recorded))
+            source.serialize(cluster, topic, Target.Value, Some(registry), Map.empty, Some("{}"))
+          }
+        metrics <- recorded.get
+      } yield {
+        assertEquals(result, Left(expectedError))
+        assertEquals(metrics, List((registry, topic, expectedReason)))
+      })
     }
   }
 }

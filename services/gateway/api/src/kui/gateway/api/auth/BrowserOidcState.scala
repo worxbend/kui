@@ -2,6 +2,8 @@ package kui.gateway.api.auth
 
 import java.time.Instant
 
+import scala.collection.immutable.TreeMap
+
 import cats.effect.kernel.{Clock, Ref, Sync}
 import cats.syntax.all.*
 
@@ -9,7 +11,7 @@ import kui.gateway.application.session.SessionId
 
 /** One short-lived login flow per browser session, consumed before code redemption. */
 final class BrowserOidcState[F[_]: Sync] private (
-    pending: Ref[F, Map[SessionId, (String, Instant)]],
+    pending: Ref[F, BrowserOidcState.State],
     val maxEntries: Int
 ) {
 
@@ -17,23 +19,46 @@ final class BrowserOidcState[F[_]: Sync] private (
     * [[BrowserOidcState.make]].
     */
   def this() =
-    this(Ref.unsafe[F, Map[SessionId, (String, Instant)]](Map.empty), BrowserOidcState.DefaultMaxEntries)
+    this(
+      Ref.unsafe[F, BrowserOidcState.State](BrowserOidcState.State.Empty),
+      BrowserOidcState.DefaultMaxEntries
+    )
 
   def bind(session: SessionId, state: String): F[Boolean] =
     Clock[F].realTimeInstant.flatMap { now =>
-      pending.modify { entries =>
-        val live = entries.filter((_, entry) => entry._2.isAfter(now))
-        if live.size >= maxEntries && !live.contains(session) then (live, false)
-        else (live.updated(session, (state, now.plusSeconds(600))), true)
+      pending.modify { current =>
+        val live = current.prune(now)
+        if live.entries.size >= maxEntries && !live.entries.contains(session) then (live, false)
+        else {
+          val withoutOld = live.entries.get(session) match {
+            case Some(old) => live.byExpiry - ((old.expiresAt, old.seq))
+            case None => live.byExpiry
+          }
+          val expiresAt = now.plusSeconds(BrowserOidcState.TtlSeconds)
+          val seq = live.nextSeq
+          val next = BrowserOidcState.State(
+            entries = live.entries.updated(session, BrowserOidcState.Entry(state, expiresAt, seq)),
+            byExpiry = withoutOld.updated((expiresAt, seq), session),
+            nextSeq = seq + 1L
+          )
+          (next, true)
+        }
       }
     }
 
   def consume(session: SessionId, state: String): F[Boolean] =
     Clock[F].realTimeInstant.flatMap { now =>
-      pending.modify { entries =>
-        val live = entries.filter((_, entry) => entry._2.isAfter(now))
-        val matches = live.get(session).exists(_._1 == state)
-        (if matches then live - session else live, matches)
+      pending.modify { current =>
+        val live = current.prune(now)
+        live.entries.get(session) match {
+          case Some(entry) if entry.state == state =>
+            val next = live.copy(
+              entries = live.entries - session,
+              byExpiry = live.byExpiry - ((entry.expiresAt, entry.seq))
+            )
+            (next, true)
+          case _ => (live, false)
+        }
       }
     }
 }
@@ -41,10 +66,42 @@ final class BrowserOidcState[F[_]: Sync] private (
 object BrowserOidcState {
 
   val DefaultMaxEntries: Int = 10_000
+  private val TtlSeconds: Long = 600L
+
+  private given Ordering[Instant] = (a: Instant, b: Instant) => a.compareTo(b)
+
+  final private case class Entry(state: String, expiresAt: Instant, seq: Long)
+
+  final private case class State(
+      entries: Map[SessionId, Entry],
+      byExpiry: TreeMap[(Instant, Long), SessionId],
+      nextSeq: Long
+  ) {
+    def prune(now: Instant): State = {
+      @annotation.tailrec
+      def loop(
+          curEntries: Map[SessionId, Entry],
+          curExpiry: TreeMap[(Instant, Long), SessionId],
+          changed: Boolean
+      ): State =
+        curExpiry.headOption match {
+          case Some((expiryKey @ (expiresAt, _), session)) if !expiresAt.isAfter(now) =>
+            loop(curEntries - session, curExpiry - expiryKey, changed = true)
+          case _ =>
+            if changed then State(curEntries, curExpiry, nextSeq) else this
+        }
+
+      loop(entries, byExpiry, changed = false)
+    }
+  }
+
+  private object State {
+    val Empty: State = State(Map.empty, TreeMap.empty[(Instant, Long), SessionId], 0L)
+  }
 
   /** Allocates fresh pending-state storage suspended in `F`. Preferred in production wiring (ADR-010). */
   def make[F[_]: Sync](maxEntries: Int = DefaultMaxEntries): F[BrowserOidcState[F]] =
     Ref
-      .of[F, Map[SessionId, (String, Instant)]](Map.empty)
+      .of[F, State](State.Empty)
       .map(new BrowserOidcState[F](_, math.max(1, maxEntries)))
 }

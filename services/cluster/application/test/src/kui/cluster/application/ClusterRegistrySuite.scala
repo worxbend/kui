@@ -2,8 +2,8 @@ package kui.cluster.application
 
 import java.time.Instant
 
-import cats.effect.IO
 import cats.effect.testkit.TestControl
+import cats.effect.{Deferred, IO, Ref}
 import cats.syntax.all.*
 
 import kui.cluster.application.fakes.FakeClusterConfigStore
@@ -189,6 +189,56 @@ final class ClusterRegistrySuite extends munit.CatsEffectSuite {
       // The test that fails if `reload` is written as read-then-write on a `Ref` with no semaphore.
       assert(after.value <= before.value + 1L, s"version moved from $before to $after")
       assertEquals(results.map(_.profiles).distinct.size, 1)
+    }
+
+    TestControl.executeEmbed(scenario)
+  }
+
+  test("aPausedSubscriberCannotBlockReloadsAndObservesTheLatestSnapshot") {
+    val analytics = ClusterProfileFixtures.plaintext("analytics", "Analytics")
+
+    val scenario = for {
+      store <- FakeClusterConfigStore.make[IO](List(prod))
+      clock <- FakeClock[IO]()
+      logger <- FakeStructuredLogger[IO]
+      firstSeen <- Deferred[IO, Unit]
+      resume <- Deferred[IO, Unit]
+      latestSeen <- Deferred[IO, Unit]
+      observed <- Ref.of[IO, List[RegistrySnapshot]](Nil)
+      allocated <- ClusterRegistry.make[IO](Nil, store, clockPort(clock), logger).allocated
+      registryUnderTest = allocated._1
+      release = allocated._2
+      subscriber <- registryUnderTest.changes
+        .evalTap { snap =>
+          observed.update(_ :+ snap) >>
+            firstSeen.tryGet.flatMap {
+              case None => firstSeen.complete(()) >> resume.get
+              case Some(_) =>
+                if snap.profiles.keySet == Set(analytics.id) then latestSeen.complete(()).void
+                else IO.unit
+            }
+        }
+        .compile
+        .drain
+        .start
+      _ <- firstSeen.get
+      // Trigger multiple reloads while the subscriber is paused. With a bounded Topic this would
+      // block `reload` inside `gate`; with `SignallingRef` every reload completes immediately.
+      _ <- store.setProfiles(List(prod, staging))
+      _ <- registryUnderTest.reload
+      _ <- store.setProfiles(List(prod, staging, analytics))
+      _ <- registryUnderTest.reload
+      _ <- store.setProfiles(List(analytics))
+      finalSnap <- registryUnderTest.reload
+      _ <- resume.complete(())
+      _ <- latestSeen.get
+      _ <- release
+      _ <- subscriber.joinWithNever
+      snapshots <- observed.get
+    } yield {
+      assertEquals(snapshots.head.profiles.keySet, Set(prod.id))
+      assertEquals(snapshots.last.profiles.keySet, Set(analytics.id))
+      assertEquals(snapshots.last.version, finalSnap.version)
     }
 
     TestControl.executeEmbed(scenario)

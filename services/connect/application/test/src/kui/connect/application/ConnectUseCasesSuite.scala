@@ -170,4 +170,27 @@ final class ConnectUseCasesSuite extends KuiIOSuite {
       "payments/orders-sink"
     )
   }
+
+  test("operate resolves the cluster profile once instead of re-reading it inside the guard") {
+    for {
+      lookups <- cats.effect.Ref.of[IO, Int](0)
+      worker <- FakeWorker.create()
+      logger <- FakeStructuredLogger[IO]
+      base = new Source(Map((cluster, payments) -> worker))
+      counting = new ClusterConnectSource[IO] {
+        def profileOf(id: ClusterId) = lookups.update(_ + 1) *> base.profileOf(id)
+        def all = base.all
+        def worker(id: ClusterId, connect: kui.kernel.ConnectName) = base.worker(id, connect)
+      }
+      cases = ConnectUseCases.make[IO](
+        counting,
+        MutationGuard.make[IO](counting, ConnectorOperationSink.noop[IO], logger)
+      )
+      answer <- cases.operate(caller, cluster, payments, elastic, ConnectorOperation.Restart)
+      count <- lookups.get
+    } yield {
+      assert(answer.isRight, s"expected success, got $answer")
+      assertEquals(count, 1)
+    }
+  }
 }

@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path, Paths}
 
 import scala.jdk.CollectionConverters.*
+import scala.util.Using
 
 import io.circe.parser.parse
 import io.circe.{Json, Printer}
@@ -91,13 +92,14 @@ object Golden {
     val directory = root
     if !Files.isDirectory(directory) then Nil
     else
-      Files
-        .list(directory)
-        .iterator()
-        .asScala
-        .map(_.getFileName.toString)
-        .filter(_.endsWith(".json"))
-        .toList
-        .sorted
+      Using.resource(Files.list(directory)) { stream =>
+        stream
+          .iterator()
+          .asScala
+          .map(_.getFileName.toString)
+          .filter(_.endsWith(".json"))
+          .toList
+          .sorted
+      }
   }
 }

@@ -5,15 +5,15 @@ import java.util.concurrent.CopyOnWriteArrayList
 
 import scala.jdk.CollectionConverters.*
 
-import cats.effect.IO
+import cats.effect.{IO, Ref, Resource}
 import org.apache.kafka.clients.admin.internals.CoordinatorKey
 import org.apache.kafka.clients.admin.{Admin, ListConsumerGroupOffsetsOptions, ListConsumerGroupOffsetsResult}
 import org.apache.kafka.clients.consumer.OffsetAndMetadata
-import org.apache.kafka.common.errors.{InvalidRequestException, UnsupportedVersionException}
+import org.apache.kafka.common.errors.{InvalidRequestException, TimeoutException, UnsupportedVersionException}
 import org.apache.kafka.common.internals.KafkaFutureImpl
 import org.apache.kafka.common.{KafkaFuture, TopicPartition as KafkaTopicPartition}
 
-import kui.kafka.SkipReason
+import kui.kafka.{AdminClientPool, FakeAdminMetrics, SkipReason}
 import kui.kernel.cluster.{
   AdminTuning,
   BootstrapServers,
@@ -21,6 +21,7 @@ import kui.kernel.cluster.{
   ClusterConnection,
   ClusterSecurity
 }
+import kui.kernel.error.InfrastructureError
 import kui.kernel.{ClusterId, GroupId, PartitionId, TopicName, TopicPartition}
 import kui.testkit.KuiIOSuite
 
@@ -114,6 +115,60 @@ final class CommittedOffsetsSuite extends KuiIOSuite {
           assertEquals(result.skipped.get(orders), Some(SkipReason.Unsupported("UnsupportedVersion")))
         case Left(error) => fail(s"expected per-group unsupported skip, got $error")
       }
+  }
+
+  test(
+    "per-group reconnect timeout invalidates the pooled client, records failure metrics, and reports apiTimeout"
+  ) {
+    val offsets = new java.util.HashMap[KafkaTopicPartition, OffsetAndMetadata]()
+    offsets.put(kafkaPartition(0), new OffsetAndMetadata(21L))
+
+    for {
+      created <- Ref.of[IO, Int](0)
+      closed <- Ref.of[IO, Int](0)
+      metrics <- FakeAdminMetrics.create[IO]
+      factory: AdminClientPool.Factory[IO] = (_, _, _) =>
+        Resource.make(
+          created.updateAndGet(_ + 1).map { generation =>
+            val result =
+              if generation == 1 then failedOffsetsResult(orders, new TimeoutException("timed out"))
+              else offsetsResult(orders, offsets)
+            StubAdmin { case "listConsumerGroupOffsets" => result }
+          }
+        )(_ => closed.update(_ + 1))
+      outcomes <- AdminClientPool.resourceWith[IO](metrics, factory).use { pool =>
+        val admin = KafkaGroupAdmin[IO](pool)
+        for {
+          first <- admin.committedOffsets(connection, List(orders), partitions = None, requireStable = true)
+          second <- admin.committedOffsets(connection, List(orders), partitions = None, requireStable = true)
+        } yield (first, second)
+      }
+      totalCreated <- created.get
+      totalClosed <- closed.get
+      recorded <- metrics.entries
+    } yield {
+      val (first, second) = outcomes
+      assertEquals(
+        first,
+        Left(InfrastructureError.Timeout(GroupAdmin.Operation.Offsets, connection.admin.apiTimeout.toMillis))
+      )
+      assert(first.left.exists(!_.message.contains("within 0ms")), first.toString)
+      assertEquals(second.map(_.values(orders).map(_.offset.value)), Right(List(21L)))
+      assertEquals(totalCreated, 2)
+      assertEquals(totalClosed, 2)
+      assertEquals(recorded.map(_.succeeded), List(false, true))
+    }
+  }
+
+  test("non-positive groupChunkSize is clamped safely by AdminBatch.chunks") {
+    val offsets = new java.util.HashMap[KafkaTopicPartition, OffsetAndMetadata]()
+    offsets.put(kafkaPartition(0), new OffsetAndMetadata(5L))
+    val admin = StubAdmin { case "listConsumerGroupOffsets" => offsetsResult(orders, offsets) }
+    val badChunkConn = connection.copy(admin = connection.admin.copy(groupChunkSize = 0))
+
+    KafkaGroupAdmin[IO](StubAdmin.pool(admin))
+      .committedOffsets(badChunkConn, List(orders), partitions = None, requireStable = false)
+      .map(result => assertEquals(result.map(_.values(orders).map(_.offset.value)), Right(List(5L))))
   }
 
   private def assertPerGroupRequireStableDowngrade(failure: Throwable): IO[Unit] = {

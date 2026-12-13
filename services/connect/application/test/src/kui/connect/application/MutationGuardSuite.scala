@@ -124,4 +124,48 @@ final class MutationGuardSuite extends KuiIOSuite {
       assertEquals(written.map(_.outcome.label), List("failed"))
     }
   }
+
+  test("an uncaught exception carrying secrets does not leak its message into audit detail") {
+    val secret = "connect-worker-basic-auth-canary-secret-12345"
+    for {
+      sink <- RecordingSink.create
+      mutations <- guard(sink)
+      attempt <- mutations
+        .guard(caller, cluster, payments, elastic, ConnectorOperation.Restart)(
+          IO.raiseError[Either[KuiError, Unit]](new IllegalStateException(s"worker auth failed: $secret"))
+        )
+        .attempt
+      written <- sink.written.get
+    } yield {
+      assert(attempt.isLeft)
+      assertEquals(written.map(_.outcome.label), List("failed"))
+      assertEquals(
+        written.head.detail.get("reason"),
+        Some(s"${ErrorCode.Internal.wire}: IllegalStateException")
+      )
+      assert(!written.head.detail.values.exists(_.contains(secret)), s"secret leaked: ${written.head.detail}")
+    }
+  }
+
+  test("an audit sink failure does not leak exception messages into error logs") {
+    val secret = "connect-audit-sink-canary-secret-98765"
+    val broken = new ConnectorOperationSink[IO] {
+      def record(entry: ConnectorOperationRecord): IO[Unit] =
+        IO.raiseError(new IllegalArgumentException(s"sink rejected $secret"))
+    }
+    for {
+      logger <- FakeStructuredLogger[IO]
+      mutations = MutationGuard.make[IO](new Source(Map.empty), broken, logger)
+      result <- mutations.guard(caller, cluster, payments, elastic, ConnectorOperation.Pause)(
+        IO.pure(().asRight[KuiError])
+      )
+      logged <- logger.entries
+    } yield {
+      assertEquals(result, Right(()))
+      assertEquals(logged.map(_.level), List("error"))
+      assert(logged.head.message.contains("IllegalArgumentException"), logged.head.message)
+      assert(!logged.head.message.contains(secret), s"secret leaked into log: ${logged.head.message}")
+      assertEquals(logged.head.throwable, None)
+    }
+  }
 }

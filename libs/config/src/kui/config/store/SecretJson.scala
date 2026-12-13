@@ -35,6 +35,13 @@ object SecretJson {
     */
   def plaintextPaths(payload: Json): List[String] = collect(payload, "", PlaintextField)
 
+  /** Every JSON path in `payload` holding an encrypted secret marker, in document order.
+    *
+    * Uses the same structural marker rule (`isMarker`) and path rendering as [[plaintextPaths]], so literal
+    * string values containing `"$enc"` or objects with sibling keys are never mistaken for cipher nodes.
+    */
+  def cipherPaths(payload: Json): List[String] = collect(payload, "", CipherField)
+
   /** True when no `$secret` marker survives anywhere in the tree.
     *
     * The write path asserts this after encryption, so a section that gains a secret field can never reach the

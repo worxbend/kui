@@ -156,6 +156,7 @@ object ConsumerTestServer {
   /** Records what the reset was asked to plan and to apply, and answers with a fixed plan. */
   final class StubReset(
       val planned: cats.effect.kernel.Ref[IO, List[(GroupId, ResetSpec)]],
+      val plannedScopes: cats.effect.kernel.Ref[IO, List[ResetScope]],
       val applied: cats.effect.kernel.Ref[IO, List[(GroupId, String)]]
   ) extends OffsetResetUseCase[IO] {
 
@@ -165,11 +166,12 @@ object ConsumerTestServer {
         scope: ResetScope,
         spec: ResetSpec
     ): IO[Either[KuiError, PlannedReset]] =
-      planned
-        .update(_ :+ (group -> spec))
-        .as(
-          Right(PlannedReset(emptyPlan(group, scope), "a-plan-token", At.plusSeconds(300)))
-        )
+      planned.update(_ :+ (group -> spec)) *>
+        plannedScopes
+          .update(_ :+ scope)
+          .as(
+            Right(PlannedReset(emptyPlan(group, scope), "a-plan-token", At.plusSeconds(300)))
+          )
 
     def apply(
         principal: Principal,
@@ -290,12 +292,14 @@ object ConsumerTestServer {
   def resource(
       groups: List[GroupSummary] = Nil,
       lag: List[LagUpdate] = Nil,
+      forTopic: TopicConsumersView = TopicConsumersView(Topic, Nil, Fresh, At),
       freshness: SnapshotFreshness = Fresh,
       // What this service allows on its own account, independently of whatever the gateway decided. It
       // defaults to allowing everything so that a suite about consumer groups is about consumer groups;
       // the suite that is about the guard passes a real policy.
       rbac: RbacPolicy = RbacPolicy.Disabled,
-      clusterFlags: Map[ClusterId, ClusterFlags] = Map.empty
+      clusterFlags: Map[ClusterId, ClusterFlags] = Map.empty,
+      snapshots: GroupSnapshots[IO] = new StubSnapshots
   ): Resource[IO, (ConsumerTestServer, Stubs)] =
     OtelJavaTestkit.inMemory[IO]().evalMap { testkit =>
       for {
@@ -303,20 +307,21 @@ object ConsumerTestServer {
         rejections <- rejectionCounter(testkit)
         asked <- cats.effect.kernel.Ref.of[IO, List[GroupId]](Nil)
         planned <- cats.effect.kernel.Ref.of[IO, List[(GroupId, ResetSpec)]](Nil)
+        plannedScopes <- cats.effect.kernel.Ref.of[IO, List[ResetScope]](Nil)
         applied <- cats.effect.kernel.Ref.of[IO, List[(GroupId, String)]](Nil)
         telemetry = Telemetry.fromProviders(testkit.tracerProvider, testkit.meterProvider)
         interceptors <- ConsumerApi.interceptors[IO](telemetry, rejections, logger)
       } yield {
         val catsMonadError: sttp.monad.MonadError[IO] = summon
         val detail = new StubDetail(detailView(Group), asked)
-        val reset = new StubReset(planned, applied)
+        val reset = new StubReset(planned, plannedScopes, applied)
 
         val routes = ConsumerApi.routes[IO](
           new StubList(listView(groups).copy(freshness = freshness)),
           detail,
           new StubLag(lagView(lag)),
-          new StubForTopic(TopicConsumersView(Topic, Nil, Fresh, At)),
-          new StubSnapshots,
+          new StubForTopic(forTopic),
+          snapshots,
           reset,
           new StubDeleteGroup,
           new StubDeleteOffsets,

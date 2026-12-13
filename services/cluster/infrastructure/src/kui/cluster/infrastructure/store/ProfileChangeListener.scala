@@ -2,8 +2,9 @@ package kui.cluster.infrastructure.store
 
 import scala.concurrent.duration.*
 
-import cats.effect.kernel.{Async, Ref, Resource}
+import cats.effect.kernel.{Async, Deferred, Ref, Resource}
 import cats.effect.std.Random
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import fs2.Stream
 import fs2.concurrent.Topic
@@ -57,6 +58,8 @@ object ProfileChangeListener {
   val InitialBackoff: FiniteDuration = 1.second
   val MaxBackoff: FiniteDuration = 30.seconds
 
+  private val MaxSubscriberQueue: Int = 256
+
   /** Subscribes to the store and publishes what genuinely changed.
     *
     * @param reconcile
@@ -70,18 +73,31 @@ object ProfileChangeListener {
       logger: StructuredLogger[F]
   ): Resource[F, ProfileChangeListener[F]] =
     for {
-      topic <- Resource.eval(Topic[F, ProfileChanged])
+      // Closing the topic runs last (LIFO), after the worker has stopped publishing, waking every
+      // subscriber with an end of stream rather than leaving it parked on a topic nobody will publish
+      // to again.
+      topic <- Resource.make(Topic[F, ProfileChanged])(_.close.void)
       versions <- Resource.eval(Ref.of[F, Map[ClusterId, ProfileVersion]](Map.empty))
       degraded <- Resource.eval(Ref.of[F, Boolean](false))
+      pending <- Resource.eval(Ref.of[F, Pending[F]](Pending.empty[F]))
       random <- Resource.eval(Random.scalaUtilRandom[F])
-      listener = new Impl[F](store, reconcile, logger, topic, versions, degraded, random)
-      // Deregistration runs on release, including on the cancellation path: a handler left registered on a
-      // store that outlives this resource would keep calling a reconcile whose owner is gone.
-      _ <- Resource.make(store.onChange(listener.apply))(deregister => deregister)
-      // Closing the topic wakes every subscriber with an end of stream rather than leaving it parked on a
-      // topic nobody will publish to again.
-      _ <- Resource.onFinalize(topic.close.void)
+      listener = new Impl[F](store, reconcile, logger, topic, versions, degraded, pending, random)
+      // Single sequential worker fiber owned by this resource: releasing cancels and joins any
+      // sleeping backoff retry before the topic closes.
+      _ <- listener.runWorker.background
+      // Deregistration runs first (LIFO), including on the cancellation path: a handler left
+      // registered on a store that outlives this resource would keep enqueueing into a closed owner.
+      _ <- Resource.make(store.onChange(listener.enqueue))(deregister => deregister)
     } yield listener
+
+  final private case class Pending[F[_]](
+      latest: Option[List[ClusterProfile]],
+      waiter: Option[Deferred[F, Unit]]
+  )
+
+  private object Pending {
+    def empty[F[_]]: Pending[F] = Pending(None, None)
+  }
 
   /** The changes one emitted list implies, given what is already known.
     *
@@ -145,25 +161,54 @@ object ProfileChangeListener {
       topic: Topic[F, ProfileChanged],
       versions: Ref[F, Map[ClusterId, ProfileVersion]],
       degraded: Ref[F, Boolean],
+      pending: Ref[F, Pending[F]],
       random: Random[F]
   ) extends ProfileChangeListener[F] {
 
-    def changes: Stream[F, ProfileChanged] = topic.subscribeUnbounded
+    def changes: Stream[F, ProfileChanged] = topic.subscribe(ProfileChangeListener.MaxSubscriberQueue)
 
     def known: F[Map[ClusterId, ProfileVersion]] = versions.get
 
-    /** One emission. Applied one at a time, in the order the store delivered them: `__kui_config` has a
-      * single partition precisely so that a total order is available, and processing it concurrently would
-      * throw that away for no gain, since metadata writes are rare.
+    /** Non-blocking handoff from the store's change feed into the listener's conflating latest-snapshot cell.
+      *
+      * Returning immediately prevents slow reconciles or backoff sleeps from head-of-line blocking other
+      * `ClusterConfigStore.onChange` handlers or stalling the store's change hub.
       */
-    def apply(profiles: List[ClusterProfile]): F[Unit] =
-      for {
-        now <- Async[F].realTimeInstant
-        current <- versions.get
-        (merged, events) = ProfileChangeListener.diff(current, profiles, now)
-        _ <- noteHealth
-        _ <- if events.isEmpty then Async[F].unit else applyChange(profiles, merged, events)
-      } yield ()
+    def enqueue(profiles: List[ClusterProfile]): F[Unit] =
+      pending
+        .modify(state => (Pending(latest = Some(profiles), waiter = None), state.waiter))
+        .flatMap(_.traverse_(_.complete(()).void))
+
+    /** Sequential worker loop owned by `ProfileChangeListener.resource`.
+      *
+      * Processes one snapshot at a time in delivery order, conflating any intermediate snapshots that arrive
+      * while a reconcile is running or sleeping in backoff.
+      */
+    def runWorker: F[Unit] =
+      takePending.flatMap(profiles => process(profiles, ProfileChangeListener.InitialBackoff)) >> runWorker
+
+    private def takePending: F[List[ClusterProfile]] =
+      Async[F].uncancelable { poll =>
+        Deferred[F, Unit].flatMap { signal =>
+          pending
+            .modify {
+              case Pending(Some(profiles), _) => (Pending(None, None), Right(profiles))
+              case Pending(None, _) => (Pending(None, Some(signal)), Left(signal))
+            }
+            .flatMap {
+              case Right(profiles) => profiles.pure[F]
+              case Left(waiter) =>
+                poll(waiter.get).onCancel(
+                  pending.update(state =>
+                    if state.waiter.contains(waiter) then state.copy(waiter = None) else state
+                  )
+                ) >> poll(takePending)
+            }
+        }
+      }
+
+    private def pollPending: F[Option[List[ClusterProfile]]] =
+      pending.modify(state => (state.copy(latest = None), state.latest))
 
     /** Reconcile first, record afterwards.
       *
@@ -171,40 +216,47 @@ object ProfileChangeListener {
       * reconcile succeeded would make a failed reconcile permanent: the next identical emission would look
       * like a record already applied, and this replica would keep serving the old profiles for ever with no
       * error after the first line.
-      */
-    private def applyChange(
-        profiles: List[ClusterProfile],
-        merged: Map[ClusterId, ProfileVersion],
-        events: List[ProfileChanged]
-    ): F[Unit] =
-      withBackoff(reconcile(profiles), ProfileChangeListener.InitialBackoff) >>
-        // `max` again at the commit, not a blind overwrite: the retry may have taken long enough for a later
-        // emission to have moved a version on, and a plain `set` would walk it back.
-        versions.update(current => ProfileChangeListener.merge(current, merged)) >>
-        events.traverse_ { event =>
-          logger.info(
-            s"cluster ${event.clusterId.value} ${event.kind.toString.toLowerCase(java.util.Locale.ROOT)} " +
-              s"at profile version ${event.version.value}"
-          ) >> topic.publish1(event).void
-        }
-
-    /** Retries the reconcile rather than letting one failure lose the emission.
       *
-      * A store outage must degrade and never kill: a listener that gave up on the first failure would leave
-      * this replica permanently behind, with no error anywhere after the first line.
+      * Retries on failure with capped, jittered exponential backoff; if a newer snapshot arrived while
+      * waiting, the next attempt reconciles the newer snapshot rather than retrying stale state.
       */
-    private def withBackoff(action: F[Unit], delay: FiniteDuration): F[Unit] =
-      action.handleErrorWith { failure =>
-        for {
-          _ <- logger.warn(
-            s"reconciling the cluster registry failed (${failure.getClass.getName}); " +
-              s"retrying in ${delay.toSeconds}s"
-          )
-          jitter <- random.betweenLong(0L, delay.toMillis / 2 + 1L)
-          _ <- Async[F].sleep(delay + jitter.millis)
-          _ <- withBackoff(action, (delay * 2).min(ProfileChangeListener.MaxBackoff))
-        } yield ()
-      }
+    private def process(profiles: List[ClusterProfile], delay: FiniteDuration): F[Unit] =
+      for {
+        now <- Async[F].realTimeInstant
+        current <- versions.get
+        diffed = ProfileChangeListener.diff(current, profiles, now)
+        merged = diffed._1
+        events = diffed._2
+        _ <- noteHealth.handleErrorWith(failure =>
+          logger.warn(s"failed to read metadata store health (${failure.getClass.getName})")
+        )
+        _ <-
+          if events.isEmpty then Async[F].unit
+          else
+            reconcile(profiles).attempt.flatMap {
+              case Right(()) =>
+                // `max` again at the commit, not a blind overwrite: the retry may have taken long enough
+                // for a later emission to have moved a version on, and a plain `set` would walk it back.
+                versions.update(existing => ProfileChangeListener.merge(existing, merged)) >>
+                  events.traverse_ { event =>
+                    logger.info(
+                      s"cluster ${event.clusterId.value} ${event.kind.toString.toLowerCase(java.util.Locale.ROOT)} " +
+                        s"at profile version ${event.version.value}"
+                    ) >> topic.publish1(event).void
+                  }
+              case Left(failure) =>
+                for {
+                  _ <- logger.warn(
+                    s"reconciling the cluster registry failed (${failure.getClass.getName}); " +
+                      s"retrying in ${delay.toSeconds}s"
+                  )
+                  jitter <- random.betweenLong(0L, delay.toMillis / 2 + 1L)
+                  _ <- Async[F].sleep(delay + jitter.millis)
+                  nextProfiles <- pollPending.map(_.getOrElse(profiles))
+                  _ <- process(nextProfiles, (delay * 2).min(ProfileChangeListener.MaxBackoff))
+                } yield ()
+            }
+      } yield ()
 
     /** Logs the store going away and coming back exactly once in each direction.
       *

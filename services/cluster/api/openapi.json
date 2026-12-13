@@ -1895,12 +1895,12 @@
             "type" : "boolean"
           },
           "lastFetch" : {
-            "type" : "string",
-            "format" : "date-time"
+            "description" : "RFC 3339 timestamp in UTC",
+            "type" : "string"
           },
           "lastCaughtUp" : {
-            "type" : "string",
-            "format" : "date-time"
+            "description" : "RFC 3339 timestamp in UTC",
+            "type" : "string"
           }
         }
       },

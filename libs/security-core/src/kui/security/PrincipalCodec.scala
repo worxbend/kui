@@ -74,9 +74,16 @@ object PrincipalCodec {
           request: RequestDigest,
           now: Instant
       ): F[Either[PrincipalError, Principal]] =
-        decode[PrincipalClaims](token.value)
-          .leftMap(failure => PrincipalError.Malformed(failure.getMessage))
-          .flatMap(claims => checkClaims(claims, expected, request, now))
+        Either
+          .catchNonFatal {
+            decode[PrincipalClaims](token.value)
+              .leftMap(failure => PrincipalError.Malformed(failure.getMessage))
+              .flatMap(claims => checkClaims(claims, expected, request, now))
+          }
+          .leftMap(failure =>
+            PrincipalError.Malformed(Option(failure.getMessage).getOrElse(failure.getClass.getSimpleName))
+          )
+          .flatten
           .pure[F]
     }
   }
@@ -97,8 +104,13 @@ object PrincipalCodec {
   ): Either[PrincipalError, Principal] =
     if claims.audience.value != expected.value then
       Left(PrincipalError.WrongAudience(expected, claims.audience))
-    else if now.isAfter(claims.expiresAt.plusSeconds(ClockSkew.toSeconds)) then
-      Left(PrincipalError.Expired(claims.expiresAt))
+    else if isExpired(claims.expiresAt, now) then Left(PrincipalError.Expired(claims.expiresAt))
     else if claims.requestDigest != request then Left(PrincipalError.RequestMismatch)
     else Right(claims.principal)
+
+  private def isExpired(expiresAt: Instant, now: Instant): Boolean = {
+    val skewSeconds = ClockSkew.toSeconds
+    if expiresAt.getEpochSecond > Instant.MAX.getEpochSecond - skewSeconds then false
+    else now.isAfter(expiresAt.plusSeconds(skewSeconds))
+  }
 }

@@ -2,6 +2,8 @@ package kui.serde
 
 import io.circe.Json
 
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
+
 /** One header exactly as Kafka carries it: a name and bytes that may be absent.
   *
   * `value` is an `Option` because a Kafka header value is genuinely nullable, and a serde that has to
@@ -76,9 +78,66 @@ object DeserializeFailure {
   * Unlike a decode failure this one *is* terminal for its request: producing a record KUI could not encode
   * would put bytes in a topic that outlive the mistake. `cause` names the offending field where the serde can
   * tell (ADR-034), because "invalid payload" sends a user back to guess.
+  *
+  * `reason` and `error` preserve the algebraic distinction between user validation errors, missing subjects,
+  * unsupported write formats, and Schema Registry infrastructure outages so service boundaries do not flatten
+  * an outage into an HTTP 400.
   */
-final case class SerializeFailure(serde: SerdeName, cause: String)
+final case class SerializeFailure(
+    serde: SerdeName,
+    cause: String,
+    reason: SerializeFailureReason = SerializeFailureReason.Validation,
+    error: Option[KuiError] = None
+) {
+
+  def this(serde: SerdeName, cause: String) =
+    this(serde, cause, SerializeFailureReason.Validation, None)
+
+  /** Turns this failure into the typed `KuiError` the service boundary returns.
+    *
+    * When the serializer classified the failure — an unreachable Schema Registry, a missing subject, an
+    * unsupported write format — that `KuiError` survives verbatim so infrastructure outages keep their
+    * 502/503/504 status and report to capability tracking instead of turning into HTTP 400 validation errors.
+    */
+  def toKuiError: KuiError =
+    error.getOrElse(ApplicationError.Invalid(cause, Nil))
+}
 
 object SerializeFailure {
+
+  def validation(serde: SerdeName, cause: String): SerializeFailure =
+    SerializeFailure(serde, cause, SerializeFailureReason.Validation, None)
+
+  def encode(serde: SerdeName, cause: String): SerializeFailure =
+    SerializeFailure(serde, cause, SerializeFailureReason.Encode, None)
+
+  def notFound(
+      serde: SerdeName,
+      cause: String,
+      code: ErrorCode = ErrorCode.SchemaNotFound
+  ): SerializeFailure =
+    SerializeFailure(
+      serde,
+      cause,
+      SerializeFailureReason.Validation,
+      Some(ApplicationError.Refused(code, cause))
+    )
+
+  def unsupported(serde: SerdeName, cause: String): SerializeFailure =
+    SerializeFailure(
+      serde,
+      cause,
+      SerializeFailureReason.Encode,
+      Some(ApplicationError.Refused(ErrorCode.Unsupported, cause))
+    )
+
+  def registry(serde: SerdeName, error: KuiError): SerializeFailure = {
+    val reason = error match {
+      case _: InfrastructureError => SerializeFailureReason.Registry
+      case _ => SerializeFailureReason.Validation
+    }
+    SerializeFailure(serde, error.message, reason, Some(error))
+  }
+
   given CanEqual[SerializeFailure, SerializeFailure] = CanEqual.derived
 }

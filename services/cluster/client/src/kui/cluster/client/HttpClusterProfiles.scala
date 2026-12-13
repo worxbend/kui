@@ -333,17 +333,17 @@ object HttpClusterProfiles {
 
     /** One connection attempt, then the next.
       *
-      * `opened` records whether this attempt got as far as a live stream. It decides two things: whether the
-      * backoff resets — a connection that ran for an hour and then dropped should be retried immediately, not
-      * after the thirty seconds the *previous* outage had backed off to — and whether the up-down counter has
-      * a `+1` to undo.
+      * `opened` records whether this attempt got as far as a live stream. It decides whether the backoff
+      * resets — a connection that ran for an hour and then dropped should be retried immediately, not after
+      * the thirty seconds the *previous* outage had backed off to. The `subscribed` health flag and
+      * `kui.cluster.profile.subscribed` gauge are bracketed inside [[events]] so they unwind on normal EOF,
+      * stream failure, and resource cancellation alike.
       */
     private def connect(attempt: Int): F[Unit] =
       Ref.of[F, Boolean](false).flatMap { opened =>
         events(opened).evalMap(handle).compile.drain.attempt.flatMap { outcome =>
           for {
             wasOpen <- opened.get
-            _ <- Async[F].whenA(wasOpen)(subscribed(false))
             _ <- noteDisconnect(outcome.fold(failure => failure, _ => EndOfStream))
             next = if wasOpen then 1 else attempt
             delay <- jittered(config.backoffFor(next))
@@ -366,12 +366,14 @@ object HttpClusterProfiles {
         )
 
     private def subscribed(open: Boolean): F[Unit] =
-      state.update(current =>
-        current.copy(
-          health = current.health.copy(subscribed = open),
-          disconnectLogged = if open then false else current.disconnectLogged
-        )
-      ) *> metrics.subscribed.add(if open then 1L else -1L)
+      Async[F].uncancelable { _ =>
+        state.update(current =>
+          current.copy(
+            health = current.health.copy(subscribed = open),
+            disconnectLogged = if open then false else current.disconnectLogged
+          )
+        ) *> metrics.subscribed.add(if open then 1L else -1L)
+      }
 
     private def handle(event: kui.http.sse.SseEvent): F[Unit] =
       refreshGate.permit.use(_ => handleLocked(event))
@@ -538,23 +540,48 @@ object HttpClusterProfiles {
       Stream
         .eval(sign("GET", pathOf(uri)))
         .flatMap { token =>
-          Stream
-            .eval(
-              basicRequest
-                .get(uri)
-                .header(KuiEndpoint.PrincipalHeader, token.value)
-                .response(asStreamAlwaysUnsafe(Fs2Streams[F]))
-                .send(backend)
-            )
-            .flatMap { response =>
-              if response.code.isSuccess then
-                Stream.eval(opened.set(true) *> subscribed(true)) >> response.body.through(SseWire.parse)
-              else
-                Stream.eval(response.body.compile.drain.attempt.void) >>
-                  Stream.raiseError[F](UnexpectedStreamStatus(response.code.code))
-            }
+          Stream.eval(Ref.of[F, Boolean](false)).flatMap { bodyEntered =>
+            Stream
+              .bracket(
+                basicRequest
+                  .get(uri)
+                  .header(KuiEndpoint.PrincipalHeader, token.value)
+                  .response(asStreamAlwaysUnsafe(Fs2Streams[F]))
+                  .send(backend)
+              ) { response =>
+                bodyEntered.get.flatMap { entered =>
+                  if entered then Async[F].unit
+                  else releaseUnenteredBody(response.body)
+                }
+              }
+              .flatMap { response =>
+                if response.code.isSuccess then
+                  Stream
+                    .bracket(
+                      Async[F].uncancelable { _ =>
+                        opened.set(true) *> subscribed(true)
+                      }
+                    )(_ => subscribed(false))
+                    .flatMap { _ =>
+                      Stream.eval(bodyEntered.set(true)) >> response.body.through(SseWire.parse)
+                    }
+                else
+                  Stream.eval(
+                    Async[F].uncancelable { _ =>
+                      bodyEntered.set(true) >> response.body.compile.drain.attempt.void
+                    }
+                  ) >> Stream.raiseError[F](UnexpectedStreamStatus(response.code.code))
+              }
+          }
         }
     }
+
+    /** Enters and cancels a streaming response body whose normal consumer was never entered (for example
+      * because cancellation landed right after `send(backend)` returned) so its underlying transport slot is
+      * released without hanging on an infinite SSE stream.
+      */
+    private def releaseUnenteredBody(body: Stream[F, Byte]): F[Unit] =
+      body.compile.drain.start.flatMap(fiber => Async[F].cede >> fiber.cancel).attempt.void
 
     private def sign(method: String, path: String): F[SignedPrincipal] =
       Clock[F].realTimeInstant.flatMap(now =>

@@ -6,7 +6,7 @@ import cats.effect.kernel.{Concurrent, Ref, Resource}
 import cats.effect.std.Semaphore
 import cats.syntax.all.*
 import fs2.Stream
-import fs2.concurrent.Topic
+import fs2.concurrent.SignallingRef
 import org.typelevel.log4cats.StructuredLogger
 
 import kui.cluster.domain.*
@@ -135,9 +135,9 @@ object ClusterRegistry {
 
   /** Builds the registry and performs the first resolution.
     *
-    * `Resource` because `changes` is backed by a `Topic` that must be shut down with the service, and
-    * `Concurrent` because the registry holds a `Ref` and serialises `reload` behind a `Semaphore` — the
-    * weakest bound that works, since nothing here sleeps or times out.
+    * `Resource` because `changes` is backed by a `SignallingRef` that must be terminated when the service
+    * stops, and `Concurrent` because the registry holds a `Ref` and serialises `reload` behind a `Semaphore`
+    * — the weakest bound that works, since nothing here sleeps or times out.
     *
     * **The first resolution never fails.** If the store cannot be read at construction time the registry is
     * built from the static list alone, `storeHealth` is `Degraded`, and one WARN is logged. A cluster service
@@ -152,21 +152,18 @@ object ClusterRegistry {
       logger: StructuredLogger[F]
   ): Resource[F, ClusterRegistry[F]] =
     for {
-      topic <- Resource.eval(Topic[F, RegistrySnapshot])
       gate <- Resource.eval(Semaphore[F](1L))
       // A placeholder the first `reload` immediately replaces. It is never observable: `make` does
       // not yield the registry until that reload has completed.
       now <- Resource.eval(clock.now)
-      state <- Resource.eval(
-        Ref.of[F, RegistrySnapshot](
-          RegistrySnapshot(Map.empty, RegistryVersion.Initial, StoreHealth.NotConfigured, now)
-        )
-      )
-      registry = new Impl[F](static, store, clock, logger, state, topic, gate)
+      initial = RegistrySnapshot(Map.empty, RegistryVersion.Initial, StoreHealth.NotConfigured, now)
+      state <- Resource.eval(Ref.of[F, RegistrySnapshot](initial))
+      signal <- Resource.eval(SignallingRef.of[F, Option[RegistrySnapshot]](Some(initial)))
+      registry = new Impl[F](static, store, clock, logger, state, signal, gate)
       _ <- Resource.eval(registry.firstLoad)
-      // Closing the topic wakes every subscriber with an end-of-stream instead of leaving it
-      // parked on a `Topic` nobody will ever publish to again.
-      _ <- Resource.onFinalize(topic.close.void)
+      // Clearing the signal wakes every subscriber with an end-of-stream instead of leaving it
+      // parked on a `SignallingRef` nobody will ever update again.
+      _ <- Resource.onFinalize(signal.set(None))
     } yield registry
 
   final private class Impl[F[_]: Concurrent](
@@ -175,7 +172,7 @@ object ClusterRegistry {
       clock: ClockPort[F],
       logger: StructuredLogger[F],
       state: Ref[F, RegistrySnapshot],
-      topic: Topic[F, RegistrySnapshot],
+      signal: SignallingRef[F, Option[RegistrySnapshot]],
       gate: Semaphore[F]
   ) extends ClusterRegistry[F] {
 
@@ -196,24 +193,23 @@ object ClusterRegistry {
       }
 
     def changes: Stream[F, RegistrySnapshot] =
-      // `subscribe` first, then the current value: a subscriber that read the value first could
-      // miss a change published in the gap and then never learn about it.
-      Stream.resource(topic.subscribeAwait(1)).flatMap { updates =>
-        Stream.eval(state.get) ++ updates
-      }
+      // `SignallingRef.discrete` delivers the current snapshot immediately without risking a duplicate
+      // emission, conflates intermediate updates for slow subscribers, and never backpressures `reload`.
+      signal.discrete.unNoneTerminate
 
     /** The construction-time load. Identical to `reload` except that it logs its outcome at INFO, because the
       * first resolution is the one line an operator looks for when a deployment comes up.
       */
     def firstLoad: F[Unit] =
       reload.flatMap { resolved =>
-        logger.info(
-          context ++ Map(
-            "cluster.count" -> resolved.size.toString,
-            "store.health" -> healthLabel(resolved.storeHealth),
-            "registry.version" -> resolved.version.tag
-          )
-        )(s"resolved ${resolved.size} configured cluster(s)")
+        signal.update(_.map(_ => resolved)) >>
+          logger.info(
+            context ++ Map(
+              "cluster.count" -> resolved.size.toString,
+              "store.health" -> healthLabel(resolved.storeHealth),
+              "registry.version" -> resolved.version.tag
+            )
+          )(s"resolved ${resolved.size} configured cluster(s)")
       }
 
     def reload: F[RegistrySnapshot] =
@@ -245,7 +241,7 @@ object ClusterRegistry {
         }
         (changed, previous, updated) = change
         _ <- logChange(changed, previous, updated)
-        _ <- if changed then topic.publish1(updated).void else Concurrent[F].unit
+        _ <- if changed then signal.update(_.map(_ => updated)) else Concurrent[F].unit
       } yield updated
 
     /** The store's own verdict, unless reading it failed — in which case the failure *is* the verdict, and

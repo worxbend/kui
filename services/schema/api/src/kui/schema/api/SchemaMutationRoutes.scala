@@ -64,9 +64,13 @@ object SchemaMutationRoutes {
     secured.withBody(SchemaMutationEndpoints.registerVersion)((_, _, _, request) =>
       SecuredRoutes.bodyBytes(request)
     ) { principal => (_, cluster, subject, request) =>
-      register
-        .register(principal, cluster, subject, SchemaMapping.toRegister(request))
-        .map(_.map(SchemaMapping.registered))
+      SchemaMapping.subject(subject) match {
+        case Left(error) => error.asLeft[RegisteredVersionDto].pure[F]
+        case Right(validSubject) =>
+          register
+            .register(principal, cluster, validSubject, SchemaMapping.toRegister(request))
+            .map(_.map(SchemaMapping.registered))
+      }
     }
 
   private def setGlobal[F[_]: Async](
@@ -90,11 +94,14 @@ object SchemaMutationRoutes {
     secured.withBody(SchemaMutationEndpoints.setSubjectCompatibility)((_, _, _, request) =>
       SecuredRoutes.bodyBytes(request)
     ) { principal => (_, cluster, subject, request) =>
-      SchemaMapping.level(request.level) match {
+      (for {
+        validSubject <- SchemaMapping.subject(subject)
+        level <- SchemaMapping.level(request.level)
+      } yield (validSubject, level)) match {
         case Left(error) => error.asLeft[CompatibilityDto].pure[F]
-        case Right(level) =>
+        case Right((validSubject, level)) =>
           set
-            .setForSubject(principal, cluster, subject, level)
+            .setForSubject(principal, cluster, validSubject, level)
             .map(_.map(SchemaMapping.subjectCompatibility))
       }
     }
@@ -106,11 +113,14 @@ object SchemaMutationRoutes {
     secured.withBody(SchemaMutationEndpoints.checkCompatibility)((_, _, _, request) =>
       SecuredRoutes.bodyBytes(request)
     ) { _ => (cluster, subject, rawVersion, request) =>
-      SchemaMapping.version(rawVersion) match {
+      (for {
+        validSubject <- SchemaMapping.subject(subject)
+        version <- SchemaMapping.version(rawVersion)
+      } yield (validSubject, version)) match {
         case Left(error) => error.asLeft[CompatibilityCheckDto].pure[F]
-        case Right(version) =>
+        case Right((validSubject, version)) =>
           check
-            .check(cluster, subject, version, SchemaMapping.proposed(request))
+            .check(cluster, validSubject, version, SchemaMapping.proposed(request))
             .map(_.map(SchemaMapping.verdict))
       }
     }

@@ -355,6 +355,52 @@ final class ProtobufPayloadSuite extends FunSuite {
     malformed.foreach(bytes => assert(ProtobufPayload.decode(schema, bytes).isLeft, bytes.toList))
   }
 
+  test("recursive messages deeper than 100 levels return Left instead of overflowing the stack") {
+    val recursive = ProtoSchema
+      .parse("""syntax = "proto3"; message Node { Node child = 1; string label = 2; }""")
+      .fold(fail(_), identity)
+
+    def nested(levels: Int): Array[Byte] =
+      (1 to levels).foldLeft(Encoder().string(2, "leaf").result()) { (inner, _) =>
+        Encoder().message(1, inner).result()
+      }
+
+    val atLimit = ProtobufPayload.decode(recursive, framed(Nil, nested(100)))
+    assert(atLimit.isRight, atLimit)
+
+    val overLimit = ProtobufPayload.decode(recursive, framed(Nil, nested(101)))
+    assert(overLimit.isLeft, overLimit)
+    assert(overLimit.left.exists(_.contains("recursion limit")), overLimit)
+
+    val deepPayload = ProtobufPayload.decode(recursive, framed(Nil, nested(500)))
+    assert(deepPayload.isLeft, deepPayload)
+  }
+
+  test("corrupt 64-bit varint field tags above 2^29 - 1 return Left instead of truncating to Int") {
+    def rawTagVarint(fieldNumber: Long, value: Long): Array[Byte] = {
+      val out = new ByteArrayOutputStream()
+      writeVarint(out, (fieldNumber << 3) | 0L)
+      writeVarint(out, value)
+      framed(Nil, out.toByteArray)
+    }
+
+    val maxValidFieldNumber = (1L << 29) - 1L
+    val validAtMax = ProtobufPayload
+      .decode(file, rawTagVarint(maxValidFieldNumber, 42L))
+      .flatMap(text => parser.parse(text).left.map(_.getMessage))
+    assertEquals(validAtMax.flatMap(_.hcursor.get[String](s"unknown_$maxValidFieldNumber")), Right("42"))
+
+    // 0x100000001L would have truncated via `.toInt` to field number 1.
+    val truncatedToOne = ProtobufPayload.decode(file, rawTagVarint(0x100000001L, 42L))
+    assert(truncatedToOne.isLeft, truncatedToOne)
+
+    val aboveMax = ProtobufPayload.decode(file, rawTagVarint(maxValidFieldNumber + 1L, 42L))
+    assert(aboveMax.isLeft, aboveMax)
+
+    val zeroField = ProtobufPayload.decode(file, rawTagVarint(0L, 42L))
+    assert(zeroField.isLeft, zeroField)
+  }
+
   private def hex(text: String): Array[Byte] =
     text.grouped(2).map(pair => Integer.parseInt(pair, 16).toByte).toArray
 

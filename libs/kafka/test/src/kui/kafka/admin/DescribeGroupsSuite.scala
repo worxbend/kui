@@ -2,7 +2,7 @@ package kui.kafka.admin
 
 import scala.jdk.CollectionConverters.*
 
-import cats.effect.IO
+import cats.effect.{IO, Ref, Resource}
 import org.apache.kafka.clients.admin.{
   ConsumerGroupDescription,
   DescribeConsumerGroupsResult,
@@ -10,7 +10,11 @@ import org.apache.kafka.clients.admin.{
   MemberDescription
 }
 import org.apache.kafka.common.acl.AclOperation
-import org.apache.kafka.common.errors.{GroupAuthorizationException, GroupIdNotFoundException}
+import org.apache.kafka.common.errors.{
+  GroupAuthorizationException,
+  GroupIdNotFoundException,
+  TimeoutException
+}
 import org.apache.kafka.common.{
   GroupState as KafkaGroupState,
   GroupType,
@@ -19,7 +23,7 @@ import org.apache.kafka.common.{
   TopicPartition as KafkaTopicPartition
 }
 
-import kui.kafka.SkipReason
+import kui.kafka.{AdminClientPool, FakeAdminMetrics, SkipReason}
 import kui.kernel.cluster.{
   AdminTuning,
   BootstrapServers,
@@ -27,6 +31,7 @@ import kui.kernel.cluster.{
   ClusterConnection,
   ClusterSecurity
 }
+import kui.kernel.error.InfrastructureError
 import kui.kernel.group.{GroupProtocol, GroupState}
 import kui.kernel.{ClusterId, GroupId, PartitionId, TopicName, TopicPartition}
 import kui.testkit.KuiIOSuite
@@ -201,5 +206,64 @@ final class DescribeGroupsSuite extends KuiIOSuite {
     exploding.describeGroups(connection, Nil, includeAuthorizedOperations = false).map { result =>
       assertEquals(result.map(_.values.isEmpty), Right(true))
     }
+  }
+
+  test(
+    "reconnect-class timeout invalidates the pooled client, records failure metrics, and reports apiTimeout"
+  ) {
+    val constructor = classOf[DescribeConsumerGroupsResult].getDeclaredConstructors.head
+    constructor.setAccessible(true)
+    val timedOut = constructor
+      .newInstance(Map("orders" -> failed(new TimeoutException("broker stalled"))).asJava)
+      .asInstanceOf[DescribeConsumerGroupsResult]
+    val healthy = constructor
+      .newInstance(
+        Map("orders" -> KafkaFuture.completedFuture(described(Nil, GroupType.CLASSIC, null))).asJava
+      )
+      .asInstanceOf[DescribeConsumerGroupsResult]
+
+    for {
+      created <- Ref.of[IO, Int](0)
+      closed <- Ref.of[IO, Int](0)
+      metrics <- FakeAdminMetrics.create[IO]
+      factory: AdminClientPool.Factory[IO] = (_, _, _) =>
+        Resource.make(
+          created.updateAndGet(_ + 1).map { generation =>
+            val result = if generation == 1 then timedOut else healthy
+            StubAdmin { case "describeConsumerGroups" => result }
+          }
+        )(_ => closed.update(_ + 1))
+      outcomes <- AdminClientPool.resourceWith[IO](metrics, factory).use { pool =>
+        val admin = KafkaGroupAdmin[IO](pool)
+        for {
+          first <- admin.describeGroups(connection, List(orders), includeAuthorizedOperations = false)
+          second <- admin.describeGroups(connection, List(orders), includeAuthorizedOperations = false)
+        } yield (first, second)
+      }
+      totalCreated <- created.get
+      totalClosed <- closed.get
+      recorded <- metrics.entries
+    } yield {
+      val (first, second) = outcomes
+      assertEquals(
+        first,
+        Left(InfrastructureError.Timeout(GroupAdmin.Operation.Describe, connection.admin.apiTimeout.toMillis))
+      )
+      assert(first.left.exists(!_.message.contains("within 0ms")), first.toString)
+      assert(second.isRight, second.toString)
+      assertEquals(totalCreated, 2, "dead Admin client generation was not replaced")
+      assertEquals(totalClosed, 2, "not every Admin client generation was closed")
+      assertEquals(recorded.map(_.succeeded), List(false, true))
+    }
+  }
+
+  test("non-positive groupChunkSize is clamped safely by AdminBatch.chunks") {
+    val answers = Map(
+      "orders" -> KafkaFuture.completedFuture(described(Nil, GroupType.CLASSIC, null))
+    )
+    val badChunkConn = connection.copy(admin = connection.admin.copy(groupChunkSize = 0))
+    port(answers)
+      .describeGroups(badChunkConn, List(orders), includeAuthorizedOperations = false)
+      .map(result => assertEquals(result.map(_.values.keySet), Right(Set(orders))))
   }
 }

@@ -1,16 +1,23 @@
 package kui.gateway.api.client
 
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicInteger
+
 import scala.concurrent.duration.DurationInt
 
 import cats.effect.IO
 import cats.syntax.all.*
-import io.circe.Json
 import io.circe.parser.decode
+import io.circe.{Decoder, Encoder, Json}
 import munit.CatsEffectSuite
 import org.typelevel.otel4s.oteljava.testkit.trace.TracesTestkit
+import sttp.tapir.*
+import sttp.tapir.json.circe.jsonBody
 
+import kui.alerts.contract.AlertsStreamEndpoint
 import kui.cluster.contract.ClusterEndpoints
 import kui.config.{SafeUrl, UpstreamServiceConfig, UrlPolicy}
+import kui.contracts.KuiEndpoint
 import kui.gateway.api.client.ServiceClientFixture as Fixture
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError}
 import kui.kernel.{BrokerId, ClusterId}
@@ -411,6 +418,68 @@ final class SttpServiceClientSuite extends CatsEffectSuite {
       assertEquals(afterRefusal, Nil, "the refused call still reached the upstream")
       assertEquals(allowed.map(_.cluster.name), Right("Production EU"))
       assertEquals(afterAllowed.size, 1, afterAllowed.toString)
+    }
+  }
+
+  test("call serializes a JSON request body once and replaces the principal header in place") {
+    final case class Payload(name: String)
+
+    val encodes = new AtomicInteger(0)
+    given Encoder[Payload] = Encoder.instance { payload =>
+      val _ = encodes.incrementAndGet()
+      Json.obj("name" -> Json.fromString(payload.name))
+    }
+    given Decoder[Payload] = Decoder.forProduct1("name")(Payload.apply)
+    given Schema[Payload] = Schema.derived[Payload]
+
+    val postEndpoint = KuiEndpoint.internal.post
+      .in("internal" / "v1" / "payloads")
+      .in(jsonBody[Payload])
+      .out(jsonBody[Payload])
+
+    val responseBody = Json.obj("name" -> Json.fromString("echo"))
+    val expectedBody = """{"name":"orders"}"""
+
+    for {
+      stub <- Fixture.stub(ServiceBehaviour.Ok(responseBody))
+      result <- Fixture
+        .client(Fixture.Cluster, stub)
+        .use(_.call(postEndpoint, Payload("orders"))(Fixture.context()))
+      sent <- stub.sent.map(_.head)
+      claims = claimsOf(sent.header(KuiEndpoint.PrincipalHeader).getOrElse(fail("missing principal header")))
+    } yield {
+      assertEquals(result, Right(Payload("echo")))
+      assertEquals(encodes.get(), 1, "request body must be serialized only once per call")
+      assertEquals(sent.headers.count(_.is(KuiEndpoint.PrincipalHeader)), 1)
+      assertEquals(claims.requestDigest.method, "POST")
+      assertEquals(claims.requestDigest.path, "/internal/v1/payloads")
+      assertEquals(
+        claims.requestDigest.bodySha256,
+        RequestDigests.sha256Hex(expectedBody.getBytes(StandardCharsets.UTF_8))
+      )
+    }
+  }
+
+  test("streamBytes returns raw upstream bytes without JSON parsing while stream parses SSE frames") {
+    val rawWire =
+      "event: alerts\ndata: {  \"cluster\" : \"prod-eu\", \"unseen\" : 3  }\n\n" +
+        "event: done\ndata: {\"reason\":\"exhausted\",\"cursor\":null}\n\n"
+    val endpoint = AlertsStreamEndpoint.endpoint[IO]
+
+    for {
+      stub <- Fixture.stub(ServiceBehaviour.Events(rawWire))
+      rawBytes <- Fixture
+        .client(Fixture.Cluster, stub)
+        .use(_.streamBytes(endpoint, cluster)(Fixture.context(Some(cluster))).compile.to(Array))
+      parsedEvents <- Fixture
+        .client(Fixture.Cluster, stub)
+        .use(_.stream(endpoint, cluster)(Fixture.context(Some(cluster))).compile.toList)
+      sent <- stub.sent
+    } yield {
+      assertEquals(new String(rawBytes, StandardCharsets.UTF_8), rawWire)
+      assertEquals(parsedEvents.map(_.name), List("alerts", "done"))
+      assertEquals(sent.size, 2)
+      assert(sent.forall(_.headers.count(_.is(KuiEndpoint.PrincipalHeader)) == 1))
     }
   }
 }

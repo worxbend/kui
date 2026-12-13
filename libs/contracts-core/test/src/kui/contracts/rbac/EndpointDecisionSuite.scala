@@ -323,4 +323,119 @@ final class EndpointDecisionSuite extends FunSuite {
       Right(Decision.Denied(DenialReason.ReadOnlyCluster(cluster, Set(Action.TopicCreate))))
     )
   }
+
+  test("a mixed path read + body alter endpoint returns ReadOnlyCluster before MissingActions") {
+    val resend: Endpoint[?, ?, ErrorEnvelope, ?, Any] =
+      KuiEndpoint.internal.post
+        .in(
+          "internal" / "v1" / "clusters" / path[String]("clusterId") / "topics" /
+            path[String]("topicName") / "messages" / "resend"
+        )
+        .name("message.resend")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization(
+            "message.resend",
+            List(
+              ResourceRequirement.named(Resource.Topic, "topicName", Action.TopicMessagesRead),
+              ResourceRequirement.inBody(Resource.Topic, "targetTopic", Action.TopicMessagesProduce)
+            )
+          )
+        )
+
+    // The principal holds a role on the cluster, but does NOT have TopicMessagesRead on `secrets`.
+    val policy = policyGranting("payments\\..*", Action.TopicMessagesRead)
+    val segments = List("api", "v1", "clusters", "local", "topics", "secrets", "messages", "resend")
+
+    assertEquals(
+      EndpointDecision.decide(
+        policy,
+        principal("reader"),
+        ClusterFlags(readOnly = true),
+        resend,
+        Some(cluster),
+        segments
+      ),
+      Right(Decision.Denied(DenialReason.ReadOnlyCluster(cluster, Set(Action.TopicMessagesProduce))))
+    )
+
+    // Cluster gate still runs before the read-only gate when RBAC is enabled.
+    assertEquals(
+      EndpointDecision.decide(
+        policy,
+        principal("outsider"),
+        ClusterFlags(readOnly = true),
+        resend,
+        Some(cluster),
+        segments
+      ),
+      Right(Decision.Denied(DenialReason.NoClusterAccess(cluster)))
+    )
+  }
+
+  test("a mixed path alter + body alter endpoint reports the union of altering actions on read-only") {
+    val move: Endpoint[?, ?, ErrorEnvelope, ?, Any] =
+      KuiEndpoint.internal.post
+        .in(
+          "internal" / "v1" / "clusters" / path[String]("clusterId") / "topics" /
+            path[String]("topicName") / "move"
+        )
+        .name("topic.move")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization(
+            "topic.move",
+            List(
+              ResourceRequirement.named(Resource.Topic, "topicName", Action.TopicDelete),
+              ResourceRequirement.inBody(Resource.Topic, "targetTopic", Action.TopicCreate)
+            )
+          )
+        )
+
+    val policy = policyGranting("payments\\..*", Action.TopicView)
+    val segments = List("api", "v1", "clusters", "local", "topics", "secrets", "move")
+
+    assertEquals(
+      EndpointDecision.decide(
+        policy,
+        principal("reader"),
+        ClusterFlags(readOnly = true),
+        move,
+        Some(cluster),
+        segments
+      ),
+      Right(
+        Decision.Denied(DenialReason.ReadOnlyCluster(cluster, Set(Action.TopicDelete, Action.TopicCreate)))
+      )
+    )
+  }
+
+  test("bodyNamedGate reports only the genuinely missing subset of actions") {
+    val createAndEdit: Endpoint[?, ?, ErrorEnvelope, ?, Any] =
+      KuiEndpoint.internal.post
+        .in("internal" / "v1" / "clusters" / path[String]("clusterId") / "topics")
+        .name("topic.createAndEdit")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization.one(
+            "topic.createAndEdit",
+            ResourceRequirement.inBody(Resource.Topic, "name", Action.TopicCreate, Action.TopicEdit)
+          )
+        )
+
+    val policy = policyGranting("payments\\..*", Action.TopicCreate)
+    val segments = List("api", "v1", "clusters", "local", "topics")
+
+    assertEquals(
+      EndpointDecision.decide(
+        policy,
+        principal("reader"),
+        ClusterFlags.Writable,
+        createAndEdit,
+        Some(cluster),
+        segments
+      ),
+      Right(Decision.Denied(DenialReason.MissingActions(Resource.Topic, None, Set(Action.TopicEdit))))
+    )
+  }
 }

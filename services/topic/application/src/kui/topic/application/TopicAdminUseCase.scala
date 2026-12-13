@@ -7,7 +7,7 @@ import cats.effect.kernel.Temporal
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
 
-import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
+import kui.kernel.error.{ApplicationError, KuiError}
 import kui.kernel.{ClusterId, TopicName}
 import kui.security.Principal
 import kui.topic.domain.*
@@ -155,15 +155,21 @@ object TopicAdminUseCase {
               // failed.
               admin
                 .detail(cluster, spec.name)
-                .map {
+                .flatMap {
                   case Right(detail) =>
                     CreatedTopic(
                       cluster,
                       spec.name,
                       Some(detail.summary.partitionCount),
                       detail.summary.replicationFactor
-                    )
-                  case Left(_) => CreatedTopic(cluster, spec.name, spec.partitions, None)
+                    ).pure[F]
+                  case Left(error) =>
+                    logger
+                      .warn(context(cluster, spec.name))(
+                        s"post-create detail read-back failed (${error.getClass.getSimpleName}: " +
+                          s"${error.message}); returning requested values"
+                      )
+                      .as(CreatedTopic(cluster, spec.name, spec.partitions, None))
                 }
                 .map(_.asRight[KuiError])
           }
@@ -190,11 +196,17 @@ object TopicAdminUseCase {
           .flatMap {
             case Left(error) => error.asLeft[TopicConfigView].pure[F]
             case Right(_) =>
-              admin.config(cluster, topic).map {
-                case Right(view) => view.asRight[KuiError]
+              admin.config(cluster, topic).flatMap {
+                case Right(view) => view.asRight[KuiError].pure[F]
                 // The change was made. Failing the response now would tell the operator their edit did
                 // not happen, which is false and would have them make it a second time.
-                case Left(_) => TopicConfigView.Entries(Nil).asRight[KuiError]
+                case Left(error) =>
+                  logger
+                    .warn(context(cluster, topic))(
+                      s"post-alter config read-back failed (${error.getClass.getSimpleName}: " +
+                        s"${error.message}); returning empty configuration view"
+                    )
+                    .as(TopicConfigView.Entries(Nil).asRight[KuiError])
               }
           }
 
@@ -206,7 +218,7 @@ object TopicAdminUseCase {
           target: Int
       ): F[Either[KuiError, Planned[PartitionPlan]]] =
         (for {
-          _ <- EitherT(writable(cluster, TopicMutation.IncreasePartitions))
+          _ <- EitherT(MutationGuard.checkWritable(profiles, cluster, TopicMutation.IncreasePartitions))
           detail <- EitherT(admin.detail(cluster, topic)).leftMap(toKui)
           now <- EitherT.liftF(Temporal[F].realTimeInstant)
           plan <- EitherT.fromEither[F](
@@ -261,7 +273,7 @@ object TopicAdminUseCase {
 
       def planDelete(cluster: ClusterId, topic: TopicName): F[Either[KuiError, Planned[DeletionPlan]]] =
         (for {
-          _ <- EitherT(writable(cluster, TopicMutation.Delete))
+          _ <- EitherT(MutationGuard.checkWritable(profiles, cluster, TopicMutation.Delete))
           detail <- EitherT(admin.detail(cluster, topic)).leftMap(toKui)
           autoCreate <- EitherT.liftF(writer.autoCreateEnabled(cluster))
           now <- EitherT.liftF(Temporal[F].realTimeInstant)
@@ -275,7 +287,7 @@ object TopicAdminUseCase {
           expiresAt = now.plus(TopicPlanToken.Ttl)
           preconditions <- EitherT.fromEither[F](deletePreconditions(detail, plan))
           token <- EitherT.liftF(
-            tokens.mint(cluster, topic, TopicMutation.Delete, preconditions, expiresAt)
+            tokens.mint(cluster, topic, TopicMutation.Delete, preconditions.tokenDetail, expiresAt)
           )
           _ <- EitherT.liftF(
             logger
@@ -305,7 +317,7 @@ object TopicAdminUseCase {
           )
           preconditions <- EitherT.fromEither[F](deletePreconditions(detail, plan))
           _ <- EitherT.cond[F](
-            preconditions == signed,
+            preconditions.tokenDetail == signed,
             (),
             ApplicationError.InvalidState(
               "topic deletion preconditions changed; preview the deletion again"
@@ -322,39 +334,20 @@ object TopicAdminUseCase {
                 "records" -> plan.records.fold(UnknownRecords)(_.toString),
                 "autoCreateEnabled" -> plan.autoCreateEnabled.fold("unknown")(_.toString)
               )
-            )(writer.deleteById(cluster, topic, detail.topicId.getOrElse("")))
+            )(writer.deleteById(cluster, topic, preconditions.topicId))
           )
         } yield plan).value
-
-      // ------------------------------------------------------------------------------------ plumbing
-
-      /** `Right(())` when this cluster may be changed at all.
-        *
-        * The same refusal the guard makes, made earlier, so that a plan is never rendered for a change that
-        * cannot be applied. It is not a second copy of the *policy* — both read `ClusterRef.readOnly` — and
-        * the guard still makes the decision that matters, immediately before the write.
-        */
-      private def writable(cluster: ClusterId, kind: TopicMutation): F[Either[KuiError, Unit]] =
-        profiles.get(cluster).map {
-          case None =>
-            ApplicationError
-              .NotFound("cluster", cluster.value, ErrorCode.ClusterNotFound)
-              .asLeft[Unit]
-          case Some(profile) if profile.readOnly =>
-            ApplicationError
-              .Refused(
-                ErrorCode.ReadOnly,
-                s"cluster ${profile.name} is configured read-only, so ${kind.operation} is not accepted"
-              )
-              .asLeft[Unit]
-          case Some(_) => ().asRight[KuiError]
-        }
     }
+
+  final private case class DeletePreconditions(topicId: String, tokenDetail: String)
 
   /** Bind identity and every retained range, not merely a count that retention can leave unchanged. Old
     * name-only tokens deliberately cannot match this versioned precondition string.
     */
-  private def deletePreconditions(detail: TopicDetail, plan: DeletionPlan): Either[KuiError, String] =
+  private def deletePreconditions(
+      detail: TopicDetail,
+      plan: DeletionPlan
+  ): Either[KuiError, DeletePreconditions] =
     for {
       id <- detail.topicId
         .filter(_.nonEmpty)
@@ -372,14 +365,17 @@ object TopicAdminUseCase {
         (),
         unknownBounds
       )
-    } yield List(
-      "delete-v2",
-      id,
-      plan.partitions.toString,
-      plan.records.fold(UnknownRecords)(_.toString),
-      plan.autoCreateEnabled.fold(UnknownRecords)(_.toString),
-      ranges.mkString(",")
-    ).mkString(";")
+    } yield DeletePreconditions(
+      topicId = id,
+      tokenDetail = List(
+        "delete-v2",
+        id,
+        plan.partitions.toString,
+        plan.records.fold(UnknownRecords)(_.toString),
+        plan.autoCreateEnabled.fold(UnknownRecords)(_.toString),
+        ranges.mkString(",")
+      ).mkString(";")
+    )
 
   private val unknownBounds: KuiError =
     ApplicationError.InvalidState("topic offset bounds are unavailable; preview the deletion again")

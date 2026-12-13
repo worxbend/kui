@@ -86,8 +86,11 @@ final class MaskingPayloadSuite extends FunSuite {
 
   test("no rule in scope leaves both forms exactly as they arrived") {
     val keyScoped = MaskingRule(stars, None, None, Some("orders".r), None)
+    val prettyJson = "{\n  \"card\" : \"4111\",\n  \"id\" : 7\n}"
 
     assertEquals(mask(List(keyScoped), PayloadKind.Json, """{"card":"4111"}"""), """{"card":"4111"}""")
+    assertEquals(mask(List(keyScoped), PayloadKind.Json, prettyJson), prettyJson)
+    assertEquals(mask(Nil, PayloadKind.Json, prettyJson), prettyJson)
     assertEquals(mask(List(keyScoped), PayloadKind.Text, "4111"), "4111")
   }
 }

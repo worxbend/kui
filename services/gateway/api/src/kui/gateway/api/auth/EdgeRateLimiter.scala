@@ -2,6 +2,7 @@ package kui.gateway.api.auth
 
 import java.time.Instant
 
+import scala.collection.immutable.TreeMap
 import scala.concurrent.duration.FiniteDuration
 
 import cats.effect.kernel.{Clock, Ref, Sync}
@@ -9,12 +10,13 @@ import cats.syntax.all.*
 
 /** Bounded in-memory fixed-window rate limiter owned by the gateway composition root (ADR-010).
   *
-  * Expired windows are pruned on each call. When the table is at [[maxEntries]], unseen keys fail closed
-  * rather than evicting live entries — preventing a distinct-key flood from exhausting heap memory or
-  * resetting another caller's active rate-limit counter.
+  * Expired windows are pruned from an expiry-ordered index on each call (O(1) when none have expired, O(k log
+  * n) for k expired windows). When the table is at [[maxEntries]], unseen keys fail closed rather than
+  * evicting live entries — preventing a distinct-key flood from exhausting heap memory or resetting another
+  * caller's active rate-limit counter.
   */
 final class EdgeRateLimiter[F[_]: Sync] private (
-    state: Ref[F, Map[String, EdgeRateLimiter.Window]],
+    state: Ref[F, EdgeRateLimiter.State],
     val maxEntries: Int
 ) {
 
@@ -23,21 +25,28 @@ final class EdgeRateLimiter[F[_]: Sync] private (
     */
   def tryAcquire(key: String, maxAttempts: Int, window: FiniteDuration): F[Boolean] =
     Clock[F].realTimeInstant.flatMap { now =>
-      state.modify { attempts =>
-        val live = attempts.filterNot { case (_, w) => !now.isBefore(w.expiresAt) }
-        live.get(key) match {
-          case Some(EdgeRateLimiter.Window(count, _)) if count >= maxAttempts => (live, false)
-          case Some(w @ EdgeRateLimiter.Window(count, _)) =>
-            (live.updated(key, w.copy(count = count + 1)), true)
-          case None if live.size >= maxEntries => (live, false)
+      state.modify { current =>
+        val live = current.prune(now)
+        live.entries.get(key) match {
+          case Some(EdgeRateLimiter.Window(count, _, _)) if count >= maxAttempts => (live, false)
+          case Some(w @ EdgeRateLimiter.Window(count, _, _)) =>
+            (live.copy(entries = live.entries.updated(key, w.copy(count = count + 1))), true)
+          case None if live.entries.size >= maxEntries => (live, false)
           case None =>
-            (live.updated(key, EdgeRateLimiter.Window(1, now.plusNanos(window.toNanos))), true)
+            val expiresAt = now.plusNanos(window.toNanos)
+            val seq = live.nextSeq
+            val next = EdgeRateLimiter.State(
+              entries = live.entries.updated(key, EdgeRateLimiter.Window(1, expiresAt, seq)),
+              byExpiry = live.byExpiry.updated((expiresAt, seq), key),
+              nextSeq = seq + 1L
+            )
+            (next, true)
         }
       }
     }
 
   /** Number of currently tracked keys, for deterministic tests. */
-  private[auth] def size: F[Int] = state.get.map(_.size)
+  private[auth] def size: F[Int] = state.get.map(_.entries.size)
 }
 
 object EdgeRateLimiter {
@@ -45,15 +54,44 @@ object EdgeRateLimiter {
   /** Default ceiling on tracked distinct keys within a window. */
   val DefaultMaxEntries: Int = 10_000
 
-  final private case class Window(count: Int, expiresAt: Instant)
+  private given Ordering[Instant] = (a: Instant, b: Instant) => a.compareTo(b)
+
+  final private case class Window(count: Int, expiresAt: Instant, seq: Long)
+
+  final private case class State(
+      entries: Map[String, Window],
+      byExpiry: TreeMap[(Instant, Long), String],
+      nextSeq: Long
+  ) {
+    def prune(now: Instant): State = {
+      @annotation.tailrec
+      def loop(
+          curEntries: Map[String, Window],
+          curExpiry: TreeMap[(Instant, Long), String],
+          changed: Boolean
+      ): State =
+        curExpiry.headOption match {
+          case Some((expiryKey @ (expiresAt, _), key)) if !now.isBefore(expiresAt) =>
+            loop(curEntries - key, curExpiry - expiryKey, changed = true)
+          case _ =>
+            if changed then State(curEntries, curExpiry, nextSeq) else this
+        }
+
+      loop(entries, byExpiry, changed = false)
+    }
+  }
+
+  private object State {
+    val Empty: State = State(Map.empty, TreeMap.empty[(Instant, Long), String], 0L)
+  }
 
   /** Allocates a fresh limiter suspended in `F`. Preferred in production wiring (ADR-010). */
   def make[F[_]: Sync](maxEntries: Int = DefaultMaxEntries): F[EdgeRateLimiter[F]] =
-    Ref.of[F, Map[String, Window]](Map.empty).map(new EdgeRateLimiter[F](_, math.max(1, maxEntries)))
+    Ref.of[F, State](State.Empty).map(new EdgeRateLimiter[F](_, math.max(1, maxEntries)))
 
   /** Backwards-compatible escape hatch for pure factory defaults (`AuthRoutes.apply`,
     * `SessionMiddleware.interceptors`, `GatewayApi.routes`). Production wiring uses [[make]].
     */
   private[api] def unsafe[F[_]: Sync](maxEntries: Int = DefaultMaxEntries): EdgeRateLimiter[F] =
-    new EdgeRateLimiter[F](Ref.unsafe(Map.empty), math.max(1, maxEntries))
+    new EdgeRateLimiter[F](Ref.unsafe(State.Empty), math.max(1, maxEntries))
 }

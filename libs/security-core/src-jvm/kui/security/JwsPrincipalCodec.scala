@@ -41,7 +41,7 @@ final case class WeakSigningKey(kid: String, bits: Int) {
   */
 object JwsPrincipalCodec {
 
-  private val MinimumKeyBits: Int = 256
+  private val MinimumKeyBytes: Int = 32
 
   /** Builds a codec over a key set.
     *
@@ -55,13 +55,16 @@ object JwsPrincipalCodec {
   ): Either[WeakSigningKey, PrincipalCodec[F]] =
     keys.toList
       .collectFirst {
-        case key if key.key.value.length * 8 < MinimumKeyBits =>
+        case key if key.key.value.length < MinimumKeyBytes =>
           WeakSigningKey(key.kid, key.key.value.length * 8)
       }
       .toLeft(new JwsCodec[F](keys, issuer))
 
-  final private class JwsCodec[F[_]: MonadThrow](keys: NonEmptyList[SigningKey], issuer: String)
+  final private class JwsCodec[F[_]: MonadThrow](rawKeys: NonEmptyList[SigningKey], issuer: String)
       extends PrincipalCodec[F] {
+
+    private val keys: NonEmptyList[SigningKey] =
+      rawKeys.map(key => key.copy(key = Secret(key.key.value.clone())))
 
     private val byKid: Map[String, SigningKey] = keys.toList.map(key => key.kid -> key).toMap
 
@@ -96,12 +99,11 @@ object JwsPrincipalCodec {
         now: Instant
     ): F[Either[PrincipalError, Principal]] =
       MonadThrow[F]
-        .catchNonFatal(JWSObject.parse(token.value))
-        .attempt
-        .map {
-          case Left(failure) => Left(PrincipalError.Malformed(failureText(failure)))
-          case Right(jws) => verifyParsed(jws, expected, request, now)
+        .catchNonFatal {
+          val jws = JWSObject.parse(token.value)
+          verifyParsed(jws, expected, request, now)
         }
+        .handleError(failure => Left(PrincipalError.Malformed(failureText(failure))))
 
     private def verifyParsed(
         jws: JWSObject,
@@ -110,6 +112,11 @@ object JwsPrincipalCodec {
         now: Instant
     ): Either[PrincipalError, Principal] =
       for {
+        _ <- Either.cond(
+          JWSAlgorithm.HS256.equals(jws.getHeader.getAlgorithm),
+          (),
+          PrincipalError.Malformed("unsupported JWS algorithm")
+        )
         key <- Option(jws.getHeader.getKeyID)
           .flatMap(byKid.get)
           .toRight(PrincipalError.UnknownKeyId(Option(jws.getHeader.getKeyID).getOrElse("")))
@@ -130,7 +137,7 @@ object JwsPrincipalCodec {
       } yield principal
 
     private def signingKeyAt(now: Instant): Option[SigningKey] =
-      keys.toList.filter(!_.notBefore.isAfter(now)).maxByOption(_.notBefore.toEpochMilli)
+      keys.toList.filter(!_.notBefore.isAfter(now)).maxByOption(_.notBefore)
 
     /** Exception text is for this service's own log; it never reaches an HTTP response, which is always
       * `401 KUI-UNAUTHENTICATED` regardless of what went wrong.

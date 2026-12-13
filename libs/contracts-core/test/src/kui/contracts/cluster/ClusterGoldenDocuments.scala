@@ -137,6 +137,44 @@ object ClusterGoldenDocuments {
       |  ]
       |}""".stripMargin
 
+  val quorum: String =
+    """{
+      |  "leaderId" : 1,
+      |  "leaderEpoch" : 7,
+      |  "highWatermark" : 4096,
+      |  "voters" : [
+      |    {
+      |      "replicaId" : 1,
+      |      "logEndOffset" : 4096,
+      |      "lag" : 0,
+      |      "isLeader" : true,
+      |      "isVoter" : true,
+      |      "lastFetch" : null,
+      |      "lastCaughtUp" : "2026-09-03T10:11:12.000Z"
+      |    },
+      |    {
+      |      "replicaId" : 2,
+      |      "logEndOffset" : 4094,
+      |      "lag" : 2,
+      |      "isLeader" : false,
+      |      "isVoter" : true,
+      |      "lastFetch" : "2026-09-03T10:11:12.250Z",
+      |      "lastCaughtUp" : "2026-09-03T10:11:12.000Z"
+      |    }
+      |  ],
+      |  "observers" : [
+      |    {
+      |      "replicaId" : 3,
+      |      "logEndOffset" : 4090,
+      |      "lag" : 6,
+      |      "isLeader" : false,
+      |      "isVoter" : false,
+      |      "lastFetch" : "2026-09-03T10:11:12.000Z",
+      |      "lastCaughtUp" : null
+      |    }
+      |  ]
+      |}""".stripMargin
+
   /** Every constant above, by the file name it is committed under. */
   val all: List[(String, String)] = List(
     "cluster-security.json" -> clusterSecurity,
@@ -144,6 +182,7 @@ object ClusterGoldenDocuments {
     "cluster-row.json" -> clusterRow,
     "broker.json" -> broker,
     "broker-config-entry.json" -> brokerConfigEntry,
-    "log-dir.json" -> logDir
+    "log-dir.json" -> logDir,
+    "quorum.json" -> quorum
   )
 }

@@ -172,4 +172,82 @@ final class StoreStateSuite extends KuiSuite {
     assertEquals(StoreState.empty.nextVersion(key), 1L)
     assertEquals(StoreState.empty.get(key), None)
   }
+
+  test("applyPhysicalTombstoneDeletesLiveKeyClearsUnreadableAndAdvancesVersion") {
+    val seeded = fold(StoreState.empty, List(record(key, 1L) -> 0L, record(key, 2L) -> 1L))
+    val withUnreadable = seeded.markUnreadable(key, 2L, "corrupt update")._1
+    val result = withUnreadable.applyPhysicalTombstone(key, 3L)
+    val after = result._1
+    val applied = result._2
+
+    assertEquals(applied, StoreApplied.Accepted(StoreChange.Deleted(key, 3L, Instant.EPOCH)))
+    assertEquals(after.get(key), None)
+    assertEquals(after.list(StoreSection.Cluster), Nil)
+    assertEquals(after.unreadableKeys, Nil)
+    assertEquals(after.lastAppliedOffset, 3L)
+    assertEquals(after.outcomeAt(3L), Some(applied))
+    assertEquals(after.nextVersion(key), 4L)
+
+    // Re-creation continues monotonically at nextVersion(key).
+    val recreated = after.apply(record(key, 4L, "replica-b"), 4L)
+    assert(recreated._2.isInstanceOf[StoreApplied.Accepted])
+    assertEquals(recreated._1.get(key).map(_.version), Some(4L))
+  }
+
+  test("applyPhysicalTombstoneOnAbsentOrDeletedKeyAdvancesOffsetWithoutSpuriousDelete") {
+    val absentResult = StoreState.empty.applyPhysicalTombstone(key, 5L)
+    assertEquals(absentResult._2, StoreApplied.Ignored(key, 0L, 1L))
+    assertEquals(absentResult._1.lastAppliedOffset, 5L)
+    assertEquals(absentResult._1.get(key), None)
+    assertEquals(absentResult._1.nextVersion(key), 1L)
+
+    // An unreadable mark on a key with no live record is also cleared by a physical tombstone.
+    val unreadableOnly = StoreState.empty.markUnreadable(key, 6L, "bad json")._1
+    val cleared = unreadableOnly.applyPhysicalTombstone(key, 7L)
+    assertEquals(cleared._2, StoreApplied.Ignored(key, 0L, 1L))
+    assertEquals(cleared._1.unreadableKeys, Nil)
+    assertEquals(cleared._1.lastAppliedOffset, 7L)
+
+    // A physical tombstone after a logical tombstone keeps version monotonic and emits no second delete.
+    val logicallyDeleted =
+      fold(StoreState.empty, List(record(key, 1L) -> 0L, StoreRecord.tombstone(key, 2L, "ops", at) -> 1L))
+    val duplicate = logicallyDeleted.applyPhysicalTombstone(key, 8L)
+    assertEquals(duplicate._2, StoreApplied.Ignored(key, 0L, 3L))
+    assertEquals(duplicate._1.lastAppliedOffset, 8L)
+    assertEquals(duplicate._1.nextVersion(key), 3L)
+  }
+
+  test("applyReplayedAcceptsCompactedBaselineAboveVersionOneAndEnforcesStrictOrderingAfterwards") {
+    val first = StoreState.empty.applyReplayed(record(key, 5L, "replica-a"), 10L)
+    assertEquals(first._2, StoreApplied.Accepted(StoreChange.Upserted(record(key, 5L, "replica-a"))))
+    assertEquals(first._1.get(key).map(_.version), Some(5L))
+    assertEquals(first._1.nextVersion(key), 6L)
+
+    // Once the baseline is established, stale versions and gaps are rejected just like live tail-following.
+    val stale = first._1.applyReplayed(record(key, 5L, "replica-b"), 11L)
+    assertEquals(stale._2, StoreApplied.Ignored(key, 5L, 6L))
+
+    val gap = stale._1.applyReplayed(record(key, 8L, "replica-b"), 12L)
+    assertEquals(gap._2, StoreApplied.Ignored(key, 8L, 6L))
+
+    val next = gap._1.applyReplayed(record(key, 6L, "replica-b"), 13L)
+    assertEquals(next._2, StoreApplied.Accepted(StoreChange.Upserted(record(key, 6L, "replica-b"))))
+    assertEquals(next._1.get(key).map(_.version), Some(6L))
+    assertEquals(next._1.nextVersion(key), 7L)
+
+    // Non-positive versions are never accepted as a compacted baseline.
+    val zero = StoreState.empty.applyReplayed(record(other, 0L), 14L)
+    assertEquals(zero._2, StoreApplied.Ignored(other, 0L, 1L))
+
+    // Compacted logical tombstone baseline keeps version monotonic for later re-creation.
+    val tomb = StoreRecord.tombstone(other, 4L, "ops", at)
+    val replayedTomb = StoreState.empty.applyReplayed(tomb, 15L)
+    assertEquals(replayedTomb._2, StoreApplied.Accepted(StoreChange.Deleted(other, 4L, at)))
+    assertEquals(replayedTomb._1.get(other), None)
+    assertEquals(replayedTomb._1.nextVersion(other), 5L)
+    assert(replayedTomb._1.applyReplayed(record(other, 5L), 16L)._2.isInstanceOf[StoreApplied.Accepted])
+
+    // Live apply remains strict for unseen keys.
+    assertEquals(StoreState.empty.apply(record(key, 5L), 17L)._2, StoreApplied.Ignored(key, 5L, 1L))
+  }
 }

@@ -5,7 +5,7 @@ import sttp.capabilities.fs2.Fs2Streams
 import sttp.tapir.{Endpoint, PublicEndpoint}
 
 import kui.contracts.ErrorEnvelope
-import kui.http.sse.SseEvent
+import kui.http.sse.{Sse, SseEvent}
 import kui.http.upstream.CircuitEvent
 import kui.kernel.error.KuiError
 import kui.kernel.{ClusterId, CorrelationId, ServiceId}
@@ -85,6 +85,18 @@ trait ServiceClient[F[_]] {
       endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, Stream[F, Byte], Fs2Streams[F]],
       input: I
   )(ctx: CallContext): Stream[F, SseEvent]
+
+  /** Calls a streaming endpoint and returns its raw upstream bytes without parsing or re-encoding SSE frames.
+    *
+    * Defaults to encoding [[stream]] for backwards compatibility with test fakes and custom implementations.
+    * Transport implementations such as `SttpServiceClient` override this to stream upstream bytes directly so
+    * relays can forward frames without a Circe parse/print round-trip.
+    */
+  def streamBytes[I](
+      endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, Stream[F, Byte], Fs2Streams[F]],
+      input: I
+  )(ctx: CallContext): Stream[F, Byte] =
+    Sse.encode(stream(endpoint, input)(ctx))
 
   /** Every circuit-breaker transition of this client's upstream.
     *

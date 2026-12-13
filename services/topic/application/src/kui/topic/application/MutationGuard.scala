@@ -1,5 +1,6 @@
 package kui.topic.application
 
+import cats.Functor
 import cats.effect.kernel.{Outcome, Temporal}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
@@ -8,7 +9,7 @@ import org.typelevel.log4cats.StructuredLogger
 import kui.kernel.ClusterId
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.security.Principal
-import kui.security.audit.{AuditSink, MutationKind, MutationOutcome, MutationRecord}
+import kui.security.audit.{AuditSink, MutationAuditPolicy, MutationKind, MutationOutcome, MutationRecord}
 import kui.topic.domain.{ClusterProfiles, TopicError, TopicMutation}
 
 /** The only way this service changes a cluster (ADR-047).
@@ -90,6 +91,26 @@ object MutationGuard {
     case TopicMutation.Delete => MutationKind.DeleteTopic
   }
 
+  /** Checks whether `cluster` exists and accepts writes for `kind`.
+    *
+    * Shared between [[MutationGuard]] (immediately before a write) and [[TopicAdminUseCase]] (before
+    * rendering a plan that could never be applied) so cluster-not-found and read-only refusals stay aligned.
+    */
+  private[application] def checkWritable[F[_]: Functor](
+      profiles: ClusterProfiles[F],
+      cluster: ClusterId,
+      kind: TopicMutation
+  ): F[Either[KuiError, Unit]] =
+    profiles.get(cluster).map {
+      case None =>
+        ApplicationError
+          .NotFound("cluster", cluster.value, ErrorCode.ClusterNotFound)
+          .asLeft[Unit]
+      case Some(profile) if profile.readOnly =>
+        MutationAuditPolicy.readOnlyRefusal(profile.name, kind.operation).asLeft[Unit]
+      case Some(_) => ().asRight[KuiError]
+    }
+
   def make[F[_]: Temporal](
       profiles: ClusterProfiles[F],
       snapshots: TopicSnapshots[F],
@@ -141,28 +162,20 @@ object MutationGuard {
               // refuse a topic delete because a log disk was full, and the operator's cluster matters
               // more than KUI's bookkeeping.
               .handleErrorWith(failure =>
-                logger.error(context)(s"the audit record could not be written: ${failure.getMessage}")
+                logger.error(context, failure)("the audit record could not be written")
               )
           } yield ()
 
-        profiles.get(cluster).flatMap {
-          case None =>
-            val missing: KuiError =
-              ApplicationError.NotFound("cluster", cluster.value, ErrorCode.ClusterNotFound)
-
-            write(MutationOutcome.Failed, Map("reason" -> s"${missing.code.wire}: ${missing.message}"))
-              .as(missing.asLeft[A])
-
-          case Some(profile) if profile.readOnly =>
-            val refusal: KuiError = ApplicationError.Refused(
-              ErrorCode.ReadOnly,
-              s"cluster ${profile.name} is configured read-only, so ${kind.operation} is not accepted"
-            )
-
+        checkWritable(profiles, cluster, kind).flatMap {
+          case Left(refusal) if refusal.code == ErrorCode.ReadOnly =>
             logger.info(context)("refused: the cluster is read-only") >>
               write(MutationOutcome.Refused, Map("reason" -> refusal.message)).as(refusal.asLeft[A])
 
-          case Some(_) =>
+          case Left(missing) =>
+            write(MutationOutcome.Failed, Map("reason" -> s"${missing.code.wire}: ${missing.message}"))
+              .as(missing.asLeft[A])
+
+          case Right(()) =>
             op.guaranteeCase {
               // `guaranteeCase`, so a cancelled or errored mutation is recorded too. Kafka gives no
               // guarantee that a cancelled `deleteTopics` was *not* applied, and a record claiming
@@ -171,7 +184,12 @@ object MutationGuard {
               // `Failed`: the admin client raised, so KUI knows the request did not complete.
               case Outcome.Succeeded(_) => Temporal[F].unit
               case Outcome.Errored(failure) =>
-                write(MutationOutcome.Failed, Map("reason" -> Option(failure.getMessage).getOrElse("")))
+                write(
+                  MutationOutcome.Failed,
+                  Map(
+                    "reason" -> s"${ErrorCode.Internal.wire}: ${MutationAuditPolicy.describeThrowable(failure)}"
+                  )
+                )
               case Outcome.Canceled() =>
                 write(
                   MutationOutcome.Unknown,
@@ -184,8 +202,7 @@ object MutationGuard {
 
               case Left(error) =>
                 val wire = toKui(error)
-                val outcome =
-                  if wire.code.httpStatus < 500 then MutationOutcome.Refused else MutationOutcome.Failed
+                val outcome = MutationAuditPolicy.outcomeFor(wire)
 
                 write(outcome, Map("reason" -> s"${wire.code.wire}: ${wire.message}")).as(wire.asLeft[A])
             }

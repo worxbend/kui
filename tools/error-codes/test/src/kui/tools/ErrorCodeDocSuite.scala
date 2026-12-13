@@ -107,4 +107,11 @@ final class ErrorCodeDocSuite extends FunSuite {
     val fresh = ErrorCodeDocMain.decide(target, checkOnly = true, expected, Some(expected))
     assertEquals(ErrorCodeDocMain.exitStatus(fresh), None)
   }
+
+  test("escapeCell escapes pipes and collapses newlines so Markdown table rows stay intact") {
+    assertEquals(
+      ErrorCodeDoc.escapeCell("a | b\nc\r\nd\re"),
+      "a \\| b c d e"
+    )
+  }
 }

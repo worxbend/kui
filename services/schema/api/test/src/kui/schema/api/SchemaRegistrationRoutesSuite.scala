@@ -6,6 +6,7 @@ import java.time.Instant
 import cats.data.NonEmptyList
 import cats.effect.IO
 import cats.effect.kernel.{Ref, Resource}
+import cats.syntax.all.*
 import io.circe.parser.parse
 import io.circe.syntax.*
 import io.circe.{Json, Printer}
@@ -200,10 +201,12 @@ final class SchemaRegistrationRoutesSuite extends KuiIOSuite {
       path: String,
       body: RegisterSchemaRequest = request,
       roles: Set[RoleName] = Set.empty
-  ): IO[Response[String]] =
-    token(path, bytesOf(body), roles).flatMap(signed =>
+  ): IO[Response[String]] = {
+    val uri = Uri.unsafeParse(s"http://schema$path")
+    val digestPath = uri.path.mkString("/", "/", "")
+    token(digestPath, bytesOf(body), roles).flatMap(signed =>
       basicRequest
-        .post(Uri.unsafeParse(s"http://schema$path"))
+        .post(uri)
         .header(KuiEndpoint.PrincipalHeader, signed.value)
         .header(HttpHeaders.Csrf, Csrf)
         .contentType("application/json")
@@ -211,6 +214,7 @@ final class SchemaRegistrationRoutesSuite extends KuiIOSuite {
         .response(asStringAlways)
         .send(backend)
     )
+  }
 
   private def compatibilityPath(on: ClusterId): String =
     s"/internal/v1/clusters/${on.value}/schemas/subjects/${orders.value}/versions/latest/compatibility"
@@ -237,6 +241,46 @@ final class SchemaRegistrationRoutesSuite extends KuiIOSuite {
 
   private def body(response: Response[String]): Json =
     parse(response.body).fold(failure => fail(s"not JSON: ${failure.message} in ${response.body}"), identity)
+
+  import kui.schema.contract.dto.SetCompatibilityRequest.given
+
+  private def putCompat(
+      backend: Backend[IO],
+      path: String,
+      level: String,
+      roles: Set[RoleName]
+  ): IO[Response[String]] = {
+    val uri = Uri.unsafeParse(s"http://schema$path")
+    val digestPath = uri.path.mkString("/", "/", "")
+    val payload = SetCompatibilityRequest(level)
+    val bytes = Printer.noSpaces.print(payload.asJson).getBytes(StandardCharsets.UTF_8)
+
+    IO.realTimeInstant
+      .flatMap(now =>
+        codec.sign(
+          PrincipalClaims(
+            subject = UserName.unsafe("alice"),
+            roles = roles,
+            kind = PrincipalKind.Session,
+            sessionRef = None,
+            issuedAt = now,
+            expiresAt = now.plusSeconds(60),
+            audience = SchemaApi.Id,
+            requestDigest = RequestDigests.of("PUT", digestPath, bytes)
+          )
+        )
+      )
+      .flatMap(signed =>
+        basicRequest
+          .put(uri)
+          .header(KuiEndpoint.PrincipalHeader, signed.value)
+          .header(HttpHeaders.Csrf, Csrf)
+          .contentType("application/json")
+          .body(new String(bytes, StandardCharsets.UTF_8))
+          .response(asStringAlways)
+          .send(backend)
+      )
+  }
 
   /** A policy granting `registrar` the named actions over every subject on the writable cluster. */
   private def policyGranting(actions: Action*): RbacPolicy =
@@ -535,5 +579,71 @@ final class SchemaRegistrationRoutesSuite extends KuiIOSuite {
     )
 
     assert(decision.exists(_ != Decision.Allowed), decision.toString)
+  }
+
+  test("dot-segment and path-delimiter subjects are rejected before reaching the registry") {
+    val encodedBadSubjects = List("%2e", "%2e%2e", "a%5cb", "a%3fb", "a%23b", "a%00b")
+
+    val withRbac = server(policy = policyGranting(Action.SchemaCreate, Action.SchemaEdit)).use {
+      (backend, registry, _) =>
+        for {
+          _ <- encodedBadSubjects.traverse_ { encoded =>
+            val compatPath = s"/internal/v1/clusters/${cluster.value}/schemas/subjects/$encoded/compatibility"
+            val regPath = s"/internal/v1/clusters/${cluster.value}/schemas/subjects/$encoded/versions"
+            for {
+              compatRes <- putCompat(backend, compatPath, "NONE", roles = Set(registrar))
+              regRes <- post(backend, regPath, roles = Set(registrar))
+            } yield {
+              assertEquals(compatRes.code.code, 400, s"$encoded compat: ${compatRes.body}")
+              assertEquals(body(compatRes).hcursor.get[String]("code"), Right("KUI-VALIDATION"))
+              assertEquals(regRes.code.code, 400, s"$encoded register: ${regRes.body}")
+              assertEquals(body(regRes).hcursor.get[String]("code"), Right("KUI-VALIDATION"))
+            }
+          }
+          slashCompat <- putCompat(
+            backend,
+            s"/internal/v1/clusters/${cluster.value}/schemas/subjects/a%2fb/compatibility",
+            "NONE",
+            roles = Set(registrar)
+          )
+          stored <- registry.stored.get
+        } yield {
+          // With RBAC enabled, an embedded slash fails closed at the RBAC guard before the route runs.
+          assertEquals(slashCompat.code.code, 403, slashCompat.body)
+          assertEquals(body(slashCompat).hcursor.get[String]("code"), Right("KUI-FORBIDDEN"))
+          assertEquals(stored, Nil)
+        }
+    }
+
+    val withoutRbac = server().use { (backend, registry, _) =>
+      val slashPath = s"/internal/v1/clusters/${cluster.value}/schemas/subjects/a%2fb/versions"
+      for {
+        slashRes <- post(backend, slashPath)
+        stored <- registry.stored.get
+      } yield {
+        assertEquals(slashRes.code.code, 400, slashRes.body)
+        assertEquals(body(slashRes).hcursor.get[String]("code"), Right("KUI-VALIDATION"))
+        assertEquals(stored, Nil)
+      }
+    }
+
+    withRbac *> withoutRbac
+  }
+
+  test("compatibility mutations enforce service-side RBAC through SchemaApi.Securing") {
+    val globalPath = s"/internal/v1/clusters/${cluster.value}/schemas/compatibility"
+    val subjectPath = s"/internal/v1/clusters/${cluster.value}/schemas/subjects/${orders.value}/compatibility"
+
+    server(policy = policyGranting(Action.SchemaView)).use { (backend, _, _) =>
+      for {
+        globalDenied <- putCompat(backend, globalPath, "NONE", roles = Set(registrar))
+        subjectDenied <- putCompat(backend, subjectPath, "NONE", roles = Set(registrar))
+      } yield {
+        assertEquals(globalDenied.code.code, 403, globalDenied.body)
+        assertEquals(body(globalDenied).hcursor.get[String]("code"), Right("KUI-FORBIDDEN"))
+        assertEquals(subjectDenied.code.code, 403, subjectDenied.body)
+        assertEquals(body(subjectDenied).hcursor.get[String]("code"), Right("KUI-FORBIDDEN"))
+      }
+    }
   }
 }

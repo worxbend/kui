@@ -120,4 +120,15 @@ final class StoreRecordSuite extends KuiSuite {
     assertEquals(SecretJson.isFullyEncrypted(leaked), false)
     assertEquals(SecretJson.plaintextPaths(leaked), List("token"))
   }
+
+  test("cipherPathsFindsOnlyStructuralCipherMarkers") {
+    val cipher = Json.obj(SecretJson.CipherField -> Json.obj("alg" -> Json.fromString("AES-256-GCM")))
+    val payload = Json.obj(
+      "displayName" -> Json.fromString("$enc"),
+      "nonMarker" -> Json.obj(SecretJson.CipherField -> Json.fromString("x"), "sibling" -> Json.fromInt(1)),
+      "security" -> Json.obj("password" -> cipher),
+      "listeners" -> Json.arr(Json.obj("token" -> cipher))
+    )
+    assertEquals(SecretJson.cipherPaths(payload), List("security.password", "listeners[0].token"))
+  }
 }

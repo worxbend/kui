@@ -3,11 +3,15 @@ package kui.http.principal
 import java.nio.charset.StandardCharsets
 import java.time.Instant
 
-import cats.effect.IO
+import scala.jdk.CollectionConverters.*
+
+import cats.effect.{IO, Ref}
 import cats.syntax.all.*
+import fs2.Stream
 import io.circe.parser.parse
 import io.circe.syntax.*
 import io.circe.{Codec, HCursor, Json}
+import io.opentelemetry.api.common.AttributeKey
 import munit.CatsEffectSuite
 import org.typelevel.otel4s.metrics.Counter
 import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
@@ -18,24 +22,29 @@ import sttp.client4.testing.StreamBackendStub
 import sttp.model.Uri
 import sttp.tapir.*
 import sttp.tapir.json.circe.jsonBody
+import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.stub4.TapirStreamStubInterpreter
 
+import kui.contracts.rbac.{EndpointAuthorization, ResourceRequirement}
 import kui.contracts.{ErrorEnvelope, KuiEndpoint}
-import kui.kernel.error.KuiError
-import kui.kernel.{RoleName, ServiceId, UserName}
+import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
+import kui.kernel.{ClusterId, RoleName, ServiceId, UserName}
+import kui.observability.{Correlation, MetricNames}
 import kui.security.*
+import kui.security.rbac.*
 import kui.testkit.fakes.FakeStructuredLogger
 
-/** ADR-020 Amendment 1, as an executable statement.
+/** ADR-020 Amendment 1 and [[SecuredRoutes]] end-to-end verification.
   *
-  * The rule the amendment settles is invisible in every suite written before it, because an endpoint with an
-  * empty body hashes the same either way. So these cases are all about a body: that a token bound to the
-  * bytes is accepted, that one bound to the request line alone is not, and — the case that actually protects
-  * an operator — that a token minted for one body cannot be replayed with another.
+  * Covers body-bound principal verification (`withBody`), body-resource RBAC (`withBodyAuthorized`),
+  * body-less and streaming endpoints (`apply`, `stream`), explicit resource authorization
+  * (`authorizeResources`), and exact `kui.principal.rejected{reason}` metric assertions.
   */
 final class SecuredRoutesSuite extends CatsEffectSuite {
 
   private val Service: ServiceId = ServiceId.unsafe("message")
+  private val Cluster: ClusterId = ClusterId.unsafe("local")
+  private val ReaderRole: RoleName = RoleName.unsafe("Reader")
   private val Path: String = "/internal/v1/echo"
 
   /** A tiny bodied contract, written out rather than borrowed from a service: `libs/http` may not see one
@@ -53,148 +62,98 @@ final class SecuredRoutesSuite extends CatsEffectSuite {
     given CanEqual[Echo, Echo] = CanEqual.derived
   }
 
-  private val endpoint: Endpoint[SignedPrincipal, Echo, ErrorEnvelope, Echo, Any] =
+  private val echoEndpoint: Endpoint[SignedPrincipal, Echo, ErrorEnvelope, Echo, Any] =
     KuiEndpoint.internal.post.in("internal" / "v1" / "echo").in(jsonBody[Echo]).out(jsonBody[Echo])
 
-  private def server(counter: Counter[IO, Long]): IO[Backend[IO]] =
-    FakeStructuredLogger[IO].map { logger =>
-      val secured = new SecuredRoutes[IO](PrincipalCodec.inProcess[IO], Service, counter, logger)
-
-      TapirStreamStubInterpreter[IO, Fs2Streams[IO]](
-        StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]])
+  private val topicsEndpoint: Endpoint[SignedPrincipal, Option[Int], ErrorEnvelope, String, Any] =
+    KuiEndpoint.internal.get
+      .in("internal" / "v1" / "topics")
+      .in(query[Option[Int]]("limit"))
+      .out(stringBody)
+      .attribute(
+        EndpointAuthorization.Key,
+        EndpointAuthorization.one("listTopics", ResourceRequirement.unnamed(Resource.Topic, Action.TopicView))
       )
-        .whenServerEndpointRunLogic(
-          secured.withBody(endpoint)(SecuredRoutes.bodyBytes[Echo]) { _ => input =>
-            input.asRight[KuiError].pure[IO]
-          }
+
+  private val streamEndpoint
+      : Endpoint[SignedPrincipal, Unit, ErrorEnvelope, Stream[IO, Byte], Fs2Streams[IO]] =
+    KuiEndpoint.internal.get
+      .in("internal" / "v1" / "events")
+      .out(streamTextBody(Fs2Streams[IO])(CodecFormat.TextPlain(), Some(StandardCharsets.UTF_8)))
+      .attribute(
+        EndpointAuthorization.Key,
+        EndpointAuthorization.one(
+          "streamEvents",
+          ResourceRequirement.unnamed(Resource.Topic, Action.TopicMessagesRead)
         )
-        .backend()
+      )
+
+  private val createTopicEndpoint: Endpoint[SignedPrincipal, (String, Echo), ErrorEnvelope, Echo, Any] =
+    KuiEndpoint.internal.post
+      .in("internal" / "v1" / "clusters" / path[String]("clusterId") / "topics")
+      .in(jsonBody[Echo])
+      .out(jsonBody[Echo])
+      .attribute(
+        EndpointAuthorization.Key,
+        EndpointAuthorization.one(
+          "createTopic",
+          ResourceRequirement.inBody(Resource.Topic, "name", Action.TopicCreate)
+        )
+      )
+
+  private def stubBackend(
+      endpoints: List[ServerEndpoint[Fs2Streams[IO], IO]]
+  ): StreamBackend[IO, Fs2Streams[IO]] =
+    TapirStreamStubInterpreter[IO, Fs2Streams[IO]](
+      StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]])
+    )
+      .whenServerEndpointsRunLogic(endpoints)
+      .backend()
+
+  private def rejectionCounts(testkit: OtelJavaTestkit[IO]): IO[Map[String, Long]] =
+    testkit.collectMetrics.map { metrics =>
+      val reasonKey = AttributeKey.stringKey(MetricNames.Attr.Reason)
+      metrics
+        .filter(_.getName == MetricNames.PrincipalRejected)
+        .flatMap(_.getLongSumData.getPoints.asScala.toList)
+        .map(point => point.getAttributes.get(reasonKey) -> point.getValue)
+        .toMap
     }
 
-  /** A token for this call, bound to whatever digest the case wants to try. */
-  private def token(digest: RequestDigest): IO[SignedPrincipal] =
+  private def withTestkit[A](
+      body: (OtelJavaTestkit[IO], Counter[IO, Long], FakeStructuredLogger[IO]) => IO[A]
+  ): IO[A] =
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      for {
+        meter <- testkit.meterProvider.get("test")
+        counter <- PrincipalVerification.rejectionCounter[IO](meter)
+        logger <- FakeStructuredLogger[IO]
+        result <- body(testkit, counter, logger)
+      } yield result
+    }
+
+  /** A token for this call, bound to whatever digest and audience the case wants to try. */
+  private def token(
+      digest: RequestDigest,
+      audience: ServiceId = Service,
+      roles: Set[RoleName] = Set(ReaderRole)
+  ): IO[SignedPrincipal] =
     IO.realTimeInstant.flatMap(now =>
       PrincipalCodec
         .inProcess[IO]
         .sign(
           PrincipalClaims(
             subject = UserName.unsafe("operator"),
-            roles = Set(RoleName.unsafe("Reader")),
+            roles = roles,
             kind = PrincipalKind.Session,
             sessionRef = None,
             issuedAt = now,
             expiresAt = now.plusSeconds(60L),
-            audience = Service,
+            audience = audience,
             requestDigest = digest
           )
         )
     )
-
-  private def post(sent: Echo, digest: Echo => RequestDigest): IO[Response[String]] =
-    for {
-      counter <- OtelJavaTestkit.inMemory[IO]().use(_.meterProvider.get("test").flatMap(rejectionCounter))
-      backend <- server(counter)
-      header <- token(digest(sent))
-      response <- basicRequest
-        .post(Uri.unsafeParse(s"http://message$Path"))
-        .header(KuiEndpoint.PrincipalHeader, header.value)
-        .header("Content-Type", "application/json")
-        .body(SecuredRoutes.bodyBytes(sent))
-        .response(asStringAlways)
-        .send(backend)
-    } yield response
-
-  private def rejectionCounter(meter: org.typelevel.otel4s.metrics.Meter[IO]): IO[Counter[IO, Long]] =
-    PrincipalVerification.rejectionCounter[IO](meter)
-
-  private def bound(echo: Echo): RequestDigest =
-    RequestDigests.of("POST", Path, SecuredRoutes.bodyBytes(echo))
-
-  private def code(response: Response[String]): Option[String] =
-    parse(response.body).toOption.flatMap(_.hcursor.get[String]("code").toOption)
-
-  // -----------------------------------------------------------------------------------------------
-
-  test("aTokenBoundToTheBodyIsAccepted") {
-    post(Echo("orders"), bound).map { response =>
-      assertEquals(response.code.code, 200)
-      assertEquals(
-        parse(response.body).toOption.flatMap(_.hcursor.get[String]("text").toOption),
-        Some("orders")
-      )
-    }
-  }
-
-  test("aTokenBoundToTheRequestLineAloneIsRefused") {
-    // This is the shape the gateway would produce under the alternative the amendment rejected, and the
-    // shape every service checked before it. It must not be accepted, or the body binding is decoration.
-    post(Echo("orders"), _ => RequestDigest.ofRequestLine("POST", Path)).map { response =>
-      assertEquals(response.code.code, 401)
-      assertEquals(code(response), Some("KUI-UNAUTHENTICATED"))
-    }
-  }
-
-  test("aTokenMintedForADifferentBodyCannotBeReplayed") {
-    // The property that protects an operator: a token intercepted on its way to publish one record is
-    // useless for publishing another.
-    post(Echo("orders"), _ => bound(Echo("payments"))).map { response =>
-      assertEquals(response.code.code, 401)
-      assertEquals(code(response), Some("KUI-UNAUTHENTICATED"))
-    }
-  }
-
-  test("theRefusalIsTheSameFourOhOneWhicheverCheckFailed") {
-    // Two different forgeries, one indistinguishable answer. An endpoint that answered "wrong body" for
-    // one and "wrong audience" for another is an oracle.
-    for {
-      wrongBody <- post(Echo("orders"), _ => bound(Echo("payments")))
-      wrongLine <- post(Echo("orders"), _ => RequestDigest.ofRequestLine("POST", Path))
-    } yield {
-      assertEquals(wrongBody.code.code, wrongLine.code.code)
-      assertEquals(messageOf(wrongBody), messageOf(wrongLine))
-    }
-  }
-
-  private def messageOf(response: Response[String]): Option[String] =
-    parse(response.body).toOption.flatMap(_.hcursor.get[String]("message").toOption)
-
-  test("bodyBytesIsTheCompactPrinterBothSidesUse") {
-    // The two hashes agree by construction only while this stays `Printer.noSpaces` over the contract's
-    // own encoder. A pretty printer here would refuse every bodied call with a 401 naming nothing.
-    assertEquals(
-      new String(SecuredRoutes.bodyBytes(Echo("orders")), StandardCharsets.UTF_8),
-      """{"text":"orders"}"""
-    )
-  }
-
-  test("theRequestLineDigestIgnoresTheQueryString") {
-    // Documented here because the gateway hashes `request.uri.path` and the service hashes the same, and a
-    // change to either that started including the query would refuse every filtered call.
-    val digest = RequestDigest.ofRequestLine("GET", "/internal/v1/topics")
-    assertEquals(digest.path, "/internal/v1/topics")
-    assertEquals(digest.method, "GET")
-  }
-
-  test("anExpiredTokenIsStillRefusedOnABodiedCall") {
-    // `withBody` verifies later than `apply` does; it must not verify *less*. Everything `checkClaims`
-    // does still runs, expiry included.
-    for {
-      counter <- OtelJavaTestkit.inMemory[IO]().use(_.meterProvider.get("test").flatMap(rejectionCounter))
-      backend <- server(counter)
-      sent = Echo("orders")
-      stale <- staleToken(bound(sent))
-      response <- basicRequest
-        .post(Uri.unsafeParse(s"http://message$Path"))
-        .header(KuiEndpoint.PrincipalHeader, stale.value)
-        .header("Content-Type", "application/json")
-        .body(SecuredRoutes.bodyBytes(sent))
-        .response(asStringAlways)
-        .send(backend)
-    } yield {
-      assertEquals(response.code.code, 401)
-      assertEquals(code(response), Some("KUI-UNAUTHENTICATED"))
-    }
-  }
 
   private def staleToken(digest: RequestDigest): IO[SignedPrincipal] =
     PrincipalCodec
@@ -211,4 +170,445 @@ final class SecuredRoutesSuite extends CatsEffectSuite {
           requestDigest = digest
         )
       )
+
+  private def post(
+      sent: Echo,
+      digest: Echo => RequestDigest
+  ): IO[(Response[String], Map[String, Long])] =
+    withTestkit { (testkit, counter, logger) =>
+      val secured = new SecuredRoutes[IO](PrincipalCodec.inProcess[IO], Service, counter, logger)
+      val backend = stubBackend(
+        List(
+          secured.withBody(echoEndpoint)(SecuredRoutes.bodyBytes[Echo]) { _ => input =>
+            input.asRight[KuiError].pure[IO]
+          }
+        )
+      )
+      for {
+        header <- token(digest(sent))
+        response <- basicRequest
+          .post(Uri.unsafeParse(s"http://message$Path"))
+          .header(KuiEndpoint.PrincipalHeader, header.value)
+          .header("Content-Type", "application/json")
+          .body(SecuredRoutes.bodyBytes(sent))
+          .response(asStringAlways)
+          .send(backend)
+        rejections <- rejectionCounts(testkit)
+      } yield (response, rejections)
+    }
+
+  private def bound(echo: Echo): RequestDigest =
+    RequestDigests.of("POST", Path, SecuredRoutes.bodyBytes(echo))
+
+  private def code(response: Response[String]): Option[String] =
+    parse(response.body).toOption.flatMap(_.hcursor.get[String]("code").toOption)
+
+  private def messageOf(response: Response[String]): Option[String] =
+    parse(response.body).toOption.flatMap(_.hcursor.get[String]("message").toOption)
+
+  private def topicPolicy(pattern: Option[String], actions: Action*): RbacPolicy =
+    RbacPolicy(
+      roles = List(
+        Role(
+          name = ReaderRole,
+          clusters = Set(Cluster),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(
+              Resource.Topic,
+              pattern.map(p => ResourcePattern.compile(p).getOrElse(fail(s"invalid regex: $p"))),
+              actions.toSet
+            )
+          )
+        )
+      ),
+      defaultRole = None
+    )
+
+  // -----------------------------------------------------------------------------------------------
+  // withBody (ADR-020 Amendment 1)
+  // -----------------------------------------------------------------------------------------------
+
+  test("aTokenBoundToTheBodyIsAccepted") {
+    post(Echo("orders"), bound).map { (response, rejections) =>
+      assertEquals(response.code.code, 200)
+      assertEquals(
+        parse(response.body).toOption.flatMap(_.hcursor.get[String]("text").toOption),
+        Some("orders")
+      )
+      assertEquals(rejections, Map.empty[String, Long])
+    }
+  }
+
+  test("aTokenBoundToTheRequestLineAloneIsRefused") {
+    // This is the shape the gateway would produce under the alternative the amendment rejected, and the
+    // shape every service checked before it. It must not be accepted, or the body binding is decoration.
+    post(Echo("orders"), _ => RequestDigest.ofRequestLine("POST", Path)).map { (response, rejections) =>
+      assertEquals(response.code.code, 401)
+      assertEquals(code(response), Some("KUI-UNAUTHENTICATED"))
+      assertEquals(rejections, Map("request_mismatch" -> 1L))
+    }
+  }
+
+  test("aTokenMintedForADifferentBodyCannotBeReplayed") {
+    // The property that protects an operator: a token intercepted on its way to publish one record is
+    // useless for publishing another.
+    post(Echo("orders"), _ => bound(Echo("payments"))).map { (response, rejections) =>
+      assertEquals(response.code.code, 401)
+      assertEquals(code(response), Some("KUI-UNAUTHENTICATED"))
+      assertEquals(rejections, Map("request_mismatch" -> 1L))
+    }
+  }
+
+  test("theRefusalIsTheSameFourOhOneWhicheverCheckFailed") {
+    // Two different forgeries, one indistinguishable answer. An endpoint that answered "wrong body" for
+    // one and "wrong audience" for another is an oracle.
+    for {
+      wrongBody <- post(Echo("orders"), _ => bound(Echo("payments")))
+      wrongLine <- post(Echo("orders"), _ => RequestDigest.ofRequestLine("POST", Path))
+    } yield {
+      assertEquals(wrongBody._1.code.code, wrongLine._1.code.code)
+      assertEquals(messageOf(wrongBody._1), messageOf(wrongLine._1))
+      assertEquals(wrongBody._2, Map("request_mismatch" -> 1L))
+      assertEquals(wrongLine._2, Map("request_mismatch" -> 1L))
+    }
+  }
+
+  test("bodyBytesIsTheCompactPrinterBothSidesUse") {
+    // The two hashes agree by construction only while this stays `Printer.noSpaces` over the contract's
+    // own encoder. A pretty printer here would refuse every bodied call with a 401 naming nothing.
+    assertEquals(
+      new String(SecuredRoutes.bodyBytes(Echo("orders")), StandardCharsets.UTF_8),
+      """{"text":"orders"}"""
+    )
+  }
+
+  test("anExpiredTokenIsStillRefusedOnABodiedCall") {
+    // `withBody` verifies later than `apply` does; it must not verify *less*. Everything `checkClaims`
+    // does still runs, expiry included.
+    withTestkit { (testkit, counter, logger) =>
+      val secured = new SecuredRoutes[IO](PrincipalCodec.inProcess[IO], Service, counter, logger)
+      val backend = stubBackend(
+        List(
+          secured.withBody(echoEndpoint)(SecuredRoutes.bodyBytes[Echo]) { _ => input =>
+            input.asRight[KuiError].pure[IO]
+          }
+        )
+      )
+      val sent = Echo("orders")
+      for {
+        stale <- staleToken(bound(sent))
+        response <- basicRequest
+          .post(Uri.unsafeParse(s"http://message$Path"))
+          .header(KuiEndpoint.PrincipalHeader, stale.value)
+          .header("Content-Type", "application/json")
+          .body(SecuredRoutes.bodyBytes(sent))
+          .response(asStringAlways)
+          .send(backend)
+        rejections <- rejectionCounts(testkit)
+      } yield {
+        assertEquals(response.code.code, 401)
+        assertEquals(code(response), Some("KUI-UNAUTHENTICATED"))
+        assertEquals(rejections, Map("expired" -> 1L))
+      }
+    }
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // apply: request-line digest, query-string handling, authn, RBAC 403, domain errors
+  // -----------------------------------------------------------------------------------------------
+
+  test("theRequestLineDigestIgnoresTheQueryString") {
+    // Exercised through a real stub request to `/internal/v1/topics?limit=50` via `SecuredRoutes.apply`:
+    // a token bound to the path without the query string succeeds, while a token that includes the query
+    // string is refused as `request_mismatch`.
+    withTestkit { (testkit, counter, logger) =>
+      val secured = new SecuredRoutes[IO](PrincipalCodec.inProcess[IO], Service, counter, logger)
+      val backend = stubBackend(
+        List(
+          secured(topicsEndpoint) { principal => limit =>
+            s"${principal.name.value}:${limit.getOrElse(0)}".asRight[KuiError].pure[IO]
+          }
+        )
+      )
+      for {
+        pathOnlyToken <- token(RequestDigest.ofRequestLine("GET", "/internal/v1/topics"))
+        withQueryToken <- token(RequestDigest.ofRequestLine("GET", "/internal/v1/topics?limit=50"))
+        accepted <- basicRequest
+          .get(uri"http://message/internal/v1/topics?limit=50")
+          .header(KuiEndpoint.PrincipalHeader, pathOnlyToken.value)
+          .response(asStringAlways)
+          .send(backend)
+        rejected <- basicRequest
+          .get(uri"http://message/internal/v1/topics?limit=50")
+          .header(KuiEndpoint.PrincipalHeader, withQueryToken.value)
+          .response(asStringAlways)
+          .send(backend)
+        rejections <- rejectionCounts(testkit)
+      } yield {
+        assertEquals(accepted.code.code, 200)
+        assertEquals(accepted.body, "operator:50")
+        assertEquals(rejected.code.code, 401)
+        assertEquals(code(rejected), Some("KUI-UNAUTHENTICATED"))
+        assertEquals(rejections, Map("request_mismatch" -> 1L))
+      }
+    }
+  }
+
+  test("apply enforces audience verification, RBAC 403 short-circuiting, and KuiError mapping") {
+    withTestkit { (testkit, counter, logger) =>
+      val guard = RbacGuard.fromPolicy[IO](
+        topicPolicy(None, Action.TopicView),
+        _ => ClusterFlags.Writable,
+        logger
+      )
+      val secured = new SecuredRoutes[IO](PrincipalCodec.inProcess[IO], Service, counter, logger, guard)
+
+      for {
+        invocations <- Ref.of[IO, Int](0)
+        backend = stubBackend(
+          List(
+            secured(topicsEndpoint) { _ => limit =>
+              invocations.update(_ + 1).flatMap { _ =>
+                if limit.contains(-1) then
+                  ApplicationError
+                    .NotFound("topic", "missing", ErrorCode.TopicNotFound)
+                    .asLeft[String]
+                    .pure[IO]
+                else "ok".asRight[KuiError].pure[IO]
+              }
+            }
+          )
+        )
+        digest = RequestDigest.ofRequestLine("GET", "/internal/v1/topics")
+        wrongAud <- token(digest, audience = ServiceId.unsafe("topic"))
+        unprivileged <- token(digest, roles = Set(RoleName.unsafe("Guest")))
+        authorized <- token(digest)
+        resp401 <- basicRequest
+          .get(uri"http://message/internal/v1/topics")
+          .header(KuiEndpoint.PrincipalHeader, wrongAud.value)
+          .response(asStringAlways)
+          .send(backend)
+        resp403 <- basicRequest
+          .get(uri"http://message/internal/v1/topics")
+          .header(KuiEndpoint.PrincipalHeader, unprivileged.value)
+          .response(asStringAlways)
+          .send(backend)
+        callsAfter403 <- invocations.get
+        resp404 <- basicRequest
+          .get(uri"http://message/internal/v1/topics?limit=-1")
+          .header(KuiEndpoint.PrincipalHeader, authorized.value)
+          .response(asStringAlways)
+          .send(backend)
+        rejections <- rejectionCounts(testkit)
+      } yield {
+        assertEquals(resp401.code.code, 401)
+        assertEquals(code(resp401), Some("KUI-UNAUTHENTICATED"))
+        assertEquals(resp403.code.code, 403)
+        assertEquals(code(resp403), Some("KUI-FORBIDDEN"))
+        assertEquals(callsAfter403, 0, "handler logic must not run when RBAC denies")
+        assertEquals(resp404.code.code, 404)
+        assertEquals(code(resp404), Some(ErrorCode.TopicNotFound.wire))
+        assertEquals(rejections, Map("wrong_audience" -> 1L))
+      }
+    }
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // stream
+  // -----------------------------------------------------------------------------------------------
+
+  test("stream passes verified principal and correlation id, enforces RBAC 403, and maps errors") {
+    withTestkit { (testkit, counter, logger) =>
+      val guard = RbacGuard.fromPolicy[IO](
+        topicPolicy(None, Action.TopicMessagesRead),
+        _ => ClusterFlags.Writable,
+        logger
+      )
+      val secured = new SecuredRoutes[IO](PrincipalCodec.inProcess[IO], Service, counter, logger, guard)
+
+      for {
+        invocations <- Ref.of[IO, Int](0)
+        failLogic <- Ref.of[IO, Boolean](false)
+        backend = stubBackend(
+          List(
+            secured.stream(streamEndpoint) { principal => ctx => _ =>
+              invocations.update(_ + 1) *> failLogic.get.map {
+                case true =>
+                  ApplicationError
+                    .NotFound("stream", "gone", ErrorCode.TopicNotFound)
+                    .asLeft[Stream[IO, Byte]]
+                case false =>
+                  val payload = s"${principal.name.value}:${ctx.correlationId.map(_.value).getOrElse("none")}"
+                  Stream.emits(payload.getBytes(StandardCharsets.UTF_8)).covary[IO].asRight[KuiError]
+              }
+            }
+          )
+        )
+        digest = RequestDigest.ofRequestLine("GET", "/internal/v1/events")
+        valid <- token(digest)
+        denied <- token(digest, roles = Set(RoleName.unsafe("Guest")))
+        wrongPath <- token(RequestDigest.ofRequestLine("GET", "/internal/v1/other"))
+
+        readStream = asStream(Fs2Streams[IO])(_.through(fs2.text.utf8.decode).compile.string)
+
+        resp401 <- basicRequest
+          .get(uri"http://message/internal/v1/events")
+          .header(KuiEndpoint.PrincipalHeader, wrongPath.value)
+          .response(readStream)
+          .send(backend)
+        resp403 <- basicRequest
+          .get(uri"http://message/internal/v1/events")
+          .header(KuiEndpoint.PrincipalHeader, denied.value)
+          .response(readStream)
+          .send(backend)
+        callsBeforeAllow <- invocations.get
+        resp200 <- basicRequest
+          .get(uri"http://message/internal/v1/events")
+          .header(KuiEndpoint.PrincipalHeader, valid.value)
+          .header(Correlation.HeaderName, "corr-stream-1")
+          .response(readStream)
+          .send(backend)
+        _ <- failLogic.set(true)
+        resp404 <- basicRequest
+          .get(uri"http://message/internal/v1/events")
+          .header(KuiEndpoint.PrincipalHeader, valid.value)
+          .response(readStream)
+          .send(backend)
+        rejections <- rejectionCounts(testkit)
+      } yield {
+        assertEquals(resp401.code.code, 401)
+        assertEquals(
+          resp401.body.left.toOption.flatMap(b =>
+            parse(b).toOption.flatMap(_.hcursor.get[String]("code").toOption)
+          ),
+          Some("KUI-UNAUTHENTICATED")
+        )
+        assertEquals(resp403.code.code, 403)
+        assertEquals(
+          resp403.body.left.toOption.flatMap(b =>
+            parse(b).toOption.flatMap(_.hcursor.get[String]("code").toOption)
+          ),
+          Some("KUI-FORBIDDEN")
+        )
+        assertEquals(callsBeforeAllow, 0, "stream logic must not run when RBAC denies")
+        assertEquals(resp200.code.code, 200)
+        assertEquals(resp200.body, Right("operator:corr-stream-1"))
+        assertEquals(resp404.code.code, 404)
+        assertEquals(
+          resp404.body.left.toOption.flatMap(b =>
+            parse(b).toOption.flatMap(_.hcursor.get[String]("code").toOption)
+          ),
+          Some(ErrorCode.TopicNotFound.wire)
+        )
+        assertEquals(rejections, Map("request_mismatch" -> 1L))
+      }
+    }
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // withBodyAuthorized & authorizeResources
+  // -----------------------------------------------------------------------------------------------
+
+  test("withBodyAuthorized checks body-named resources before running logic and maps errors") {
+    val reqPath = s"/internal/v1/clusters/${Cluster.value}/topics"
+
+    withTestkit { (testkit, counter, logger) =>
+      val guard = RbacGuard.fromPolicy[IO](
+        topicPolicy(Some("sandbox\\..*"), Action.TopicCreate),
+        _ => ClusterFlags.Writable,
+        logger
+      )
+      val secured = new SecuredRoutes[IO](PrincipalCodec.inProcess[IO], Service, counter, logger, guard)
+
+      for {
+        invocations <- Ref.of[IO, Int](0)
+        backend = stubBackend(
+          List(
+            secured.withBodyAuthorized(createTopicEndpoint)(input => SecuredRoutes.bodyBytes(input._2))(
+              input => Map("name" -> List(input._2.text))
+            ) { _ => input =>
+              invocations.update(_ + 1).flatMap { _ =>
+                if input._2.text == "sandbox.conflict" then
+                  ApplicationError.Conflict("topic already exists").asLeft[Echo].pure[IO]
+                else input._2.asRight[KuiError].pure[IO]
+              }
+            }
+          )
+        )
+        deniedBody = Echo("prod.orders")
+        allowedBody = Echo("sandbox.orders")
+        conflictBody = Echo("sandbox.conflict")
+        deniedToken <- token(RequestDigests.of("POST", reqPath, SecuredRoutes.bodyBytes(deniedBody)))
+        allowedToken <- token(RequestDigests.of("POST", reqPath, SecuredRoutes.bodyBytes(allowedBody)))
+        conflictToken <- token(RequestDigests.of("POST", reqPath, SecuredRoutes.bodyBytes(conflictBody)))
+
+        resp403 <- basicRequest
+          .post(Uri.unsafeParse(s"http://message$reqPath"))
+          .header(KuiEndpoint.PrincipalHeader, deniedToken.value)
+          .header("Content-Type", "application/json")
+          .body(SecuredRoutes.bodyBytes(deniedBody))
+          .response(asStringAlways)
+          .send(backend)
+        callsAfter403 <- invocations.get
+        resp200 <- basicRequest
+          .post(Uri.unsafeParse(s"http://message$reqPath"))
+          .header(KuiEndpoint.PrincipalHeader, allowedToken.value)
+          .header("Content-Type", "application/json")
+          .body(SecuredRoutes.bodyBytes(allowedBody))
+          .response(asStringAlways)
+          .send(backend)
+        resp409 <- basicRequest
+          .post(Uri.unsafeParse(s"http://message$reqPath"))
+          .header(KuiEndpoint.PrincipalHeader, conflictToken.value)
+          .header("Content-Type", "application/json")
+          .body(SecuredRoutes.bodyBytes(conflictBody))
+          .response(asStringAlways)
+          .send(backend)
+        rejections <- rejectionCounts(testkit)
+      } yield {
+        assertEquals(resp403.code.code, 403)
+        assertEquals(code(resp403), Some("KUI-FORBIDDEN"))
+        assertEquals(callsAfter403, 0, "handler logic must not run when body-resource RBAC denies")
+        assertEquals(resp200.code.code, 200)
+        assertEquals(
+          parse(resp200.body).toOption.flatMap(_.hcursor.get[String]("text").toOption),
+          Some("sandbox.orders")
+        )
+        assertEquals(resp409.code.code, 409)
+        assertEquals(code(resp409), Some(ErrorCode.InvalidState.wire))
+        assertEquals(rejections, Map.empty[String, Long])
+      }
+    }
+  }
+
+  test("authorizeResources delegates to the route set's RbacGuard") {
+    withTestkit { (_, counter, logger) =>
+      val guard = RbacGuard.fromPolicy[IO](
+        topicPolicy(Some("payments\\..*"), Action.TopicMessagesRead),
+        _ => ClusterFlags.Writable,
+        logger
+      )
+      val secured = new SecuredRoutes[IO](PrincipalCodec.inProcess[IO], Service, counter, logger, guard)
+      val caller = Principal(UserName.unsafe("operator"), Set(ReaderRole), PrincipalKind.Session)
+
+      for {
+        allowed <- secured.authorizeResources(
+          caller,
+          Cluster,
+          "track",
+          List(ResourceAccess.named(Resource.Topic, "payments.orders", Action.TopicMessagesRead))
+        )
+        denied <- secured.authorizeResources(
+          caller,
+          Cluster,
+          "track",
+          List(ResourceAccess.named(Resource.Topic, "secrets", Action.TopicMessagesRead))
+        )
+      } yield {
+        assertEquals(allowed, Right(()))
+        assertEquals(denied.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+      }
+    }
+  }
 }

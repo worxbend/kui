@@ -316,4 +316,118 @@ final class KuiLoggerSuite extends CatsEffectSuite {
       def warn(t: Throwable)(msg: => String): IO[Unit] = record("warn", Map.empty, msg)
       def error(t: Throwable)(msg: => String): IO[Unit] = record("error", Map.empty, msg)
     }
+
+  test("plain StructuredLogger uses SpanAwareLogger across all overloads and preserves non-SelfAware type") {
+    TracesTestkit.inMemory[IO]().use { testkit =>
+      for {
+        tracer <- testkit.tracerProvider.get("kui.test")
+        recorded <- Ref.of[IO, List[(String, Map[String, String], String, Option[Throwable])]](Nil)
+        plain = plainStructuredLogger(recorded)
+        withCtx = KuiLogger.withContext(plain, fullContext)
+        wrapped = {
+          given Tracer[IO] = tracer
+          KuiLogger.spanAware[IO](plain)
+        }
+        boom = new RuntimeException("boom")
+        _ <- withCtx.info("ctx-only")
+        _ <- wrapped.info(Map("k" -> "outside"))("outside-span")
+        spanIds <- tracer.span("plain-op").use { span =>
+          val ctx = Map("custom" -> "v")
+          (wrapped.trace("t1") *>
+            wrapped.debug("d1") *>
+            wrapped.info("i1") *>
+            wrapped.warn("w1") *>
+            wrapped.error("e1") *>
+            wrapped.trace(ctx)("t2") *>
+            wrapped.debug(ctx)("d2") *>
+            wrapped.info(ctx)("i2") *>
+            wrapped.warn(ctx)("w2") *>
+            wrapped.error(ctx)("e2") *>
+            wrapped.trace(boom)("t3") *>
+            wrapped.debug(boom)("d3") *>
+            wrapped.info(boom)("i3") *>
+            wrapped.warn(boom)("w3") *>
+            wrapped.error(boom)("e3") *>
+            wrapped.trace(ctx, boom)("t4") *>
+            wrapped.debug(ctx, boom)("d4") *>
+            wrapped.info(ctx, boom)("i4") *>
+            wrapped.warn(ctx, boom)("w4") *>
+            wrapped.error(ctx, boom)("e4")).as((span.context.traceIdHex, span.context.spanIdHex))
+        }
+        entries <- recorded.get
+      } yield {
+        assert(!withCtx.isInstanceOf[SelfAwareStructuredLogger[?]])
+        assert(!wrapped.isInstanceOf[SelfAwareStructuredLogger[?]])
+
+        val byMsg = entries.map(e => e._3 -> e).toMap
+        assertEquals(byMsg("ctx-only")._2.get(ContextKeys.Operation), fullContext.operation)
+        assert(!byMsg("outside-span")._2.contains(ContextKeys.TraceId))
+        assertEquals(byMsg("outside-span")._2.get("k"), Some("outside"))
+
+        val traceId = spanIds._1
+        val spanId = spanIds._2
+        val plainMessages = List("t1", "d1", "i1", "w1", "e1", "t3", "d3", "i3", "w3", "e3")
+        plainMessages.foreach { msg =>
+          val entry = byMsg(msg)
+          assertEquals(entry._2.get(ContextKeys.TraceId), Some(traceId), msg)
+          assertEquals(entry._2.get(ContextKeys.SpanId), Some(spanId), msg)
+        }
+
+        val ctxMessages = List("t2", "d2", "i2", "w2", "e2", "t4", "d4", "i4", "w4", "e4")
+        ctxMessages.foreach { msg =>
+          val entry = byMsg(msg)
+          assertEquals(entry._2.get(ContextKeys.TraceId), Some(traceId), msg)
+          assertEquals(entry._2.get(ContextKeys.SpanId), Some(spanId), msg)
+          assertEquals(entry._2.get("custom"), Some("v"), msg)
+        }
+
+        val errorMessages = List("t3", "d3", "i3", "w3", "e3", "t4", "d4", "i4", "w4", "e4")
+        errorMessages.foreach { msg =>
+          assertEquals(byMsg(msg)._4, Some(boom), msg)
+        }
+      }
+    }
+  }
+
+  private def plainStructuredLogger(
+      recorded: Ref[IO, List[(String, Map[String, String], String, Option[Throwable])]]
+  ): StructuredLogger[IO] =
+    new StructuredLogger[IO] {
+      private def record(
+          level: String,
+          ctx: Map[String, String],
+          msg: String,
+          cause: Option[Throwable]
+      ): IO[Unit] =
+        recorded.update(_ :+ ((level, ctx, msg, cause)))
+
+      def trace(ctx: Map[String, String])(msg: => String): IO[Unit] = record("trace", ctx, msg, None)
+      def debug(ctx: Map[String, String])(msg: => String): IO[Unit] = record("debug", ctx, msg, None)
+      def info(ctx: Map[String, String])(msg: => String): IO[Unit] = record("info", ctx, msg, None)
+      def warn(ctx: Map[String, String])(msg: => String): IO[Unit] = record("warn", ctx, msg, None)
+      def error(ctx: Map[String, String])(msg: => String): IO[Unit] = record("error", ctx, msg, None)
+
+      def trace(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] =
+        record("trace", ctx, msg, Some(t))
+      def debug(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] =
+        record("debug", ctx, msg, Some(t))
+      def info(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] =
+        record("info", ctx, msg, Some(t))
+      def warn(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] =
+        record("warn", ctx, msg, Some(t))
+      def error(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] =
+        record("error", ctx, msg, Some(t))
+
+      def trace(msg: => String): IO[Unit] = record("trace", Map.empty, msg, None)
+      def debug(msg: => String): IO[Unit] = record("debug", Map.empty, msg, None)
+      def info(msg: => String): IO[Unit] = record("info", Map.empty, msg, None)
+      def warn(msg: => String): IO[Unit] = record("warn", Map.empty, msg, None)
+      def error(msg: => String): IO[Unit] = record("error", Map.empty, msg, None)
+
+      def trace(t: Throwable)(msg: => String): IO[Unit] = record("trace", Map.empty, msg, Some(t))
+      def debug(t: Throwable)(msg: => String): IO[Unit] = record("debug", Map.empty, msg, Some(t))
+      def info(t: Throwable)(msg: => String): IO[Unit] = record("info", Map.empty, msg, Some(t))
+      def warn(t: Throwable)(msg: => String): IO[Unit] = record("warn", Map.empty, msg, Some(t))
+      def error(t: Throwable)(msg: => String): IO[Unit] = record("error", Map.empty, msg, Some(t))
+    }
 }

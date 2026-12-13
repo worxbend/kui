@@ -7,9 +7,21 @@ import org.typelevel.log4cats.StructuredLogger
 
 import kui.consumer.domain.AuditOffsets
 import kui.kernel.ClusterId
-import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
+import kui.kernel.error.{ErrorCode, KuiError}
 import kui.security.Principal
-import kui.security.audit.{AuditSink, MutationKind, MutationOutcome, MutationRecord}
+import kui.security.audit.{AuditSink, MutationAuditPolicy, MutationKind, MutationOutcome, MutationRecord}
+
+/** Result of a guarded consumer mutation paired with the before/after offset maps to audit.
+  *
+  * Carrying the offset maps out of the guarded operation lets use cases run Kafka preconditions inside
+  * [[MutationGuard.guardAudited]] rather than before it — so read-only refusal and audit recording always
+  * happen before any Kafka client call.
+  */
+final case class AuditedOutcome[A](
+    value: A,
+    before: Map[String, Long] = Map.empty,
+    after: Map[String, Long] = Map.empty
+)
 
 /** This service's three mutations, out of the shared vocabulary.
   *
@@ -55,6 +67,18 @@ trait MutationGuard[F[_]] {
       before: Map[String, Long],
       after: Map[String, Long]
   )(op: F[Either[KuiError, A]]): F[Either[KuiError, A]]
+
+  /** Wraps one mutation whose before/after offset snapshots are computed inside `op`.
+    *
+    * Read-only refusal and audit recording happen before `op` runs, so Kafka preconditions never touch a
+    * read-only cluster and failed preconditions are still audited.
+    */
+  def guardAudited[A](
+      principal: Principal,
+      cluster: ClusterId,
+      kind: MutationKind,
+      resource: String
+  )(op: F[Either[KuiError, AuditedOutcome[A]]]): F[Either[KuiError, A]]
 }
 
 object MutationGuard {
@@ -74,7 +98,27 @@ object MutationGuard {
           resource: String,
           before: Map[String, Long],
           after: Map[String, Long]
-      )(op: F[Either[KuiError, A]]): F[Either[KuiError, A]] = {
+      )(op: F[Either[KuiError, A]]): F[Either[KuiError, A]] =
+        execute(principal, cluster, kind, resource, defaultBefore = before, defaultAfter = after)(
+          op.map(_.map(AuditedOutcome(_, before, after)))
+        )
+
+      def guardAudited[A](
+          principal: Principal,
+          cluster: ClusterId,
+          kind: MutationKind,
+          resource: String
+      )(op: F[Either[KuiError, AuditedOutcome[A]]]): F[Either[KuiError, A]] =
+        execute(principal, cluster, kind, resource, defaultBefore = Map.empty, defaultAfter = Map.empty)(op)
+
+      private def execute[A](
+          principal: Principal,
+          cluster: ClusterId,
+          kind: MutationKind,
+          resource: String,
+          defaultBefore: Map[String, Long],
+          defaultAfter: Map[String, Long]
+      )(op: F[Either[KuiError, AuditedOutcome[A]]]): F[Either[KuiError, A]] = {
         val context = Map(
           "service.name" -> ConsumerService.Id.value,
           "cluster.id" -> cluster.value,
@@ -82,7 +126,12 @@ object MutationGuard {
           "resource" -> resource
         )
 
-        def write(outcome: MutationOutcome, reason: Option[String]): F[Unit] =
+        def write(
+            outcome: MutationOutcome,
+            reason: Option[String],
+            before: Map[String, Long],
+            after: Map[String, Long]
+        ): F[Unit] =
           for {
             at <- Temporal[F].realTimeInstant
             _ <- audit
@@ -105,23 +154,31 @@ object MutationGuard {
               // refuse an offset reset because a log disk was full, and the operator's cluster
               // matters more than KUI's bookkeeping.
               .handleErrorWith(failure =>
-                logger.error(context)(s"the audit record could not be written: ${failure.getMessage}")
+                logger.error(context)(
+                  s"the audit record could not be written (${MutationAuditPolicy.describeThrowable(failure)})"
+                )
               )
           } yield ()
 
         profiles.profileOf(cluster).flatMap {
           case Left(error) =>
-            write(MutationOutcome.Failed, Some(s"${error.code.wire}: ${error.message}")).as(error.asLeft[A])
+            write(
+              MutationOutcome.Failed,
+              Some(s"${error.code.wire}: ${error.message}"),
+              defaultBefore,
+              defaultAfter
+            ).as(error.asLeft[A])
 
           case Right(profile) if profile.readOnly =>
-            val refusal = ApplicationError.Refused(
-              ErrorCode.ReadOnly,
-              s"cluster ${profile.displayName} is configured read-only, so ${kind.operation} is not accepted"
-            )
+            val refusal = MutationAuditPolicy.readOnlyRefusal(profile.displayName, kind.operation)
 
             logger.info(context)("refused: the cluster is read-only") >>
-              write(MutationOutcome.Refused, Some(s"${refusal.code.wire}: ${refusal.message}"))
-                .as(refusal.asLeft[A])
+              write(
+                MutationOutcome.Refused,
+                Some(s"${refusal.code.wire}: ${refusal.message}"),
+                defaultBefore,
+                defaultAfter
+              ).as(refusal.asLeft[A])
 
           case Right(_) =>
             op.guaranteeCase {
@@ -132,22 +189,32 @@ object MutationGuard {
               case cats.effect.kernel.Outcome.Errored(failure) =>
                 write(
                   MutationOutcome.Failed,
-                  Some(s"${ErrorCode.Internal.wire}: ${Option(failure.getMessage).getOrElse("")}")
+                  Some(s"${ErrorCode.Internal.wire}: ${MutationAuditPolicy.describeThrowable(failure)}"),
+                  defaultBefore,
+                  defaultAfter
                 )
               case cats.effect.kernel.Outcome.Canceled() =>
                 write(
                   MutationOutcome.Unknown,
-                  Some("the operation was cancelled after the request was sent")
+                  Some("the operation was cancelled after the request was sent"),
+                  defaultBefore,
+                  defaultAfter
                 )
             }.flatMap {
-              case Right(value) =>
-                write(MutationOutcome.Succeeded, None) >>
-                  snapshots.invalidate(cluster, s"${kind.operation} on $resource").as(value.asRight[KuiError])
+              case Right(audited) =>
+                write(MutationOutcome.Succeeded, None, audited.before, audited.after) >>
+                  snapshots
+                    .invalidate(cluster, s"${kind.operation} on $resource")
+                    .as(audited.value.asRight[KuiError])
               case Left(error) =>
-                val outcome =
-                  if error.code.httpStatus < 500 then MutationOutcome.Refused else MutationOutcome.Failed
+                val outcome = MutationAuditPolicy.outcomeFor(error)
 
-                write(outcome, Some(s"${error.code.wire}: ${error.message}")).as(error.asLeft[A])
+                write(
+                  outcome,
+                  Some(s"${error.code.wire}: ${error.message}"),
+                  defaultBefore,
+                  defaultAfter
+                ).as(error.asLeft[A])
             }
         }
       }

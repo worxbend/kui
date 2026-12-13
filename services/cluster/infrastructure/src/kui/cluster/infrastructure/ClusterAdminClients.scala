@@ -1,7 +1,10 @@
 package kui.cluster.infrastructure
 
-import cats.effect.kernel.{Async, Resource}
-import cats.effect.std.Semaphore
+import scala.annotation.tailrec
+import scala.collection.immutable.Queue
+
+import cats.effect.kernel.{Async, Deferred, Poll, Ref, Resource}
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
 
@@ -68,73 +71,231 @@ object ClusterAdminClients {
   ): Resource[F, ClusterAdminClients[F]] =
     Resource.make(
       for {
-        known <- cats.effect.Ref.of[F, Map[ClusterId, ClusterProfile]](Map.empty)
-        gates <- cats.effect.Ref.of[F, Map[ClusterId, Semaphore[F]]](Map.empty)
-        closed <- cats.effect.Ref.of[F, Boolean](false)
+        known <- Ref.of[F, Map[ClusterId, ClusterProfile]](Map.empty)
+        gates <- Ref.of[F, Map[ClusterId, GateState[F]]](Map.empty)
+        closed <- Ref.of[F, Boolean](false)
       } yield new Impl[F](pool, logger, known, gates, closed, resolve)
     )(_.releaseAll)
+
+  private enum Waiter[F[_]] {
+    case Reader(gate: Deferred[F, Unit])
+    case Writer(gate: Deferred[F, Unit])
+  }
+
+  final private case class GateState[F[_]](
+      readers: Int,
+      writerActive: Boolean,
+      waiters: Queue[Waiter[F]]
+  ) {
+    def isIdle: Boolean = readers == 0 && !writerActive && waiters.isEmpty
+  }
+
+  private object GateState {
+    def empty[F[_]]: GateState[F] = GateState(0, writerActive = false, Queue.empty)
+  }
 
   final private class Impl[F[_]: Async](
       pool: AdminClientPool[F],
       logger: StructuredLogger[F],
-      known: cats.effect.Ref[F, Map[ClusterId, ClusterProfile]],
-      gates: cats.effect.Ref[F, Map[ClusterId, Semaphore[F]]],
-      closed: cats.effect.Ref[F, Boolean],
+      known: Ref[F, Map[ClusterId, ClusterProfile]],
+      gates: Ref[F, Map[ClusterId, GateState[F]]],
+      closed: Ref[F, Boolean],
       resolve: Option[ClusterId => F[Option[ClusterProfile]]]
   ) extends ClusterAdminClients[F] {
 
-    private def gateFor(id: ClusterId): F[Semaphore[F]] =
-      Semaphore[F](1L).flatMap(fresh =>
-        gates.modify(current =>
-          (current.updated(id, current.getOrElse(id, fresh)), current.getOrElse(id, fresh))
-        )
-      )
+    @tailrec
+    private def spanReaders(
+        waiters: Queue[Waiter[F]],
+        acc: List[Deferred[F, Unit]]
+    ): (List[Deferred[F, Unit]], Queue[Waiter[F]]) =
+      waiters.dequeueOption match {
+        case Some((Waiter.Reader(gate), rest)) => spanReaders(rest, gate :: acc)
+        case _ => (acc.reverse, waiters)
+      }
+
+    private def dispatch(state: GateState[F]): (GateState[F], F[Unit]) =
+      if state.writerActive then (state, Async[F].unit)
+      else
+        state.waiters.dequeueOption match {
+          case None => (state, Async[F].unit)
+          case Some((Waiter.Writer(gate), rest)) =>
+            if state.readers == 0 then
+              (state.copy(writerActive = true, waiters = rest), gate.complete(()).void)
+            else (state, Async[F].unit)
+          case Some((Waiter.Reader(_), _)) =>
+            spanReaders(state.waiters, Nil) match {
+              case (readers, rest) =>
+                (
+                  state.copy(readers = state.readers + readers.size, waiters = rest),
+                  readers.traverse_(_.complete(()).void)
+                )
+            }
+        }
+
+    private def updateGate(id: ClusterId)(f: GateState[F] => (GateState[F], F[Unit])): F[Unit] =
+      gates.modify { map =>
+        val current = map.getOrElse(id, GateState.empty[F])
+        f(current) match {
+          case (next, effect) =>
+            val updated = if next.isIdle then map.removed(id) else map.updated(id, next)
+            (updated, effect)
+        }
+      }.flatten
+
+    private def acquireReadWithPoll(id: ClusterId, poll: Poll[F]): F[Unit] =
+      Deferred[F, Unit].flatMap { gate =>
+        val waiter = Waiter.Reader(gate)
+        gates
+          .modify { map =>
+            val current = map.getOrElse(id, GateState.empty[F])
+            if !current.writerActive && current.waiters.isEmpty then
+              (map.updated(id, current.copy(readers = current.readers + 1)), true)
+            else (map.updated(id, current.copy(waiters = current.waiters.enqueue(waiter))), false)
+          }
+          .flatMap { granted =>
+            if granted then Async[F].unit
+            else poll(gate.get).onCancel(cancelReader(id, waiter))
+          }
+      }
+
+    private def cancelReader(id: ClusterId, waiter: Waiter[F]): F[Unit] =
+      updateGate(id) { current =>
+        val remaining = current.waiters.filterNot(_ == waiter)
+        if remaining.size < current.waiters.size then dispatch(current.copy(waiters = remaining))
+        else dispatch(current.copy(readers = math.max(0, current.readers - 1)))
+      }
+
+    private def releaseRead(id: ClusterId): F[Unit] =
+      updateGate(id)(current => dispatch(current.copy(readers = math.max(0, current.readers - 1))))
+
+    private def readLease(id: ClusterId): Resource[F, Unit] =
+      Resource.makeFull((poll: Poll[F]) => acquireReadWithPoll(id, poll))(_ => releaseRead(id))
+
+    private def acquireWriteWithPoll(id: ClusterId, poll: Poll[F]): F[Unit] =
+      Deferred[F, Unit].flatMap { gate =>
+        val waiter = Waiter.Writer(gate)
+        gates
+          .modify { map =>
+            val current = map.getOrElse(id, GateState.empty[F])
+            if !current.writerActive && current.readers == 0 && current.waiters.isEmpty then
+              (map.updated(id, current.copy(writerActive = true)), true)
+            else (map.updated(id, current.copy(waiters = current.waiters.enqueue(waiter))), false)
+          }
+          .flatMap { granted =>
+            if granted then Async[F].unit
+            else poll(gate.get).onCancel(cancelWriter(id, waiter))
+          }
+      }
+
+    private def cancelWriter(id: ClusterId, waiter: Waiter[F]): F[Unit] =
+      updateGate(id) { current =>
+        val remaining = current.waiters.filterNot(_ == waiter)
+        if remaining.size < current.waiters.size then dispatch(current.copy(waiters = remaining))
+        else dispatch(current.copy(writerActive = false))
+      }
+
+    private def releaseWrite(id: ClusterId): F[Unit] =
+      updateGate(id)(current => dispatch(current.copy(writerActive = false)))
+
+    private def downgradeWriteToRead(id: ClusterId): F[Unit] =
+      updateGate(id)(current => dispatch(current.copy(writerActive = false, readers = current.readers + 1)))
+
+    private def writeLease(id: ClusterId): Resource[F, Unit] =
+      Resource.makeFull((poll: Poll[F]) => acquireWriteWithPoll(id, poll))(_ => releaseWrite(id))
 
     def connectionFor(profile: ClusterProfile): F[ClusterConnection] =
       withConnection(profile)(_.pure[F])
 
     def withConnection[A](profile: ClusterProfile)(call: ClusterConnection => F[A]): F[A] =
-      gateFor(profile.id).flatMap(
-        _.permit.use(_ =>
-          closed.get.flatMap {
-            case true => Async[F].raiseError(new IllegalStateException("cluster admin clients are closed"))
-            case false =>
-              resolve match {
-                case None => select(profile, authoritative = false).flatMap(call)
-                case Some(current) =>
-                  current(profile.id).flatMap {
-                    case Some(latest) => select(latest, authoritative = true).flatMap(call)
-                    case None => Async[F].raiseError(new IllegalStateException("cluster profile was removed"))
-                  }
-              }
-          }
-        )
-      )
+      tryReadFastPath(profile, call).flatMap {
+        case Some(result) => result.pure[F]
+        case None => writeThenRunAsReader(profile, call)
+      }
 
-    private def select(profile: ClusterProfile, authoritative: Boolean): F[ClusterConnection] =
-      // The gate spans selection, eviction and use. Evict before publishing the generation;
-      // a failed eviction must be retried. The live registry also handles removal/recreation,
-      // whose store version can restart rather than being globally monotonic.
-      Async[F]
-        .uncancelable { _ =>
+    private def tryReadFastPath[A](
+        profile: ClusterProfile,
+        call: ClusterConnection => F[A]
+    ): F[Option[A]] =
+      readLease(profile.id).use { _ =>
+        resolveTarget(profile).flatMap { case (target, authoritative) =>
           known.get.flatMap { current =>
-            val (selected, stale) = current.get(profile.id) match {
-              case Some(seen)
-                  if (!authoritative && seen.version.value > profile.version.value) || seen == profile =>
-                (seen, false)
-              case Some(_) => (profile, true)
-              case None => (profile, false)
+            matched(current, target, authoritative) match {
+              case Some(selected) => call(ClusterProfileConnection.of(selected)).map(Some(_))
+              case None => none[A].pure[F]
             }
-            (if stale then
-               logger.info(
-                 s"cluster ${profile.id.value} moved to profile version ${profile.version.value}; " +
-                   "its admin client will be rebuilt"
-               ) >> pool.evict(profile.id)
-             else Async[F].unit) >> known
-              .update(_.updated(profile.id, selected))
-              .as(ClusterProfileConnection.of(selected))
           }
         }
+      }
+
+    private def writeThenRunAsReader[A](
+        profile: ClusterProfile,
+        call: ClusterConnection => F[A]
+    ): F[A] =
+      Async[F].uncancelable { poll =>
+        acquireWriteWithPoll(profile.id, poll).flatMap { _ =>
+          selectAndDowngrade(profile.id, profile).flatMap { connection =>
+            poll(call(connection)).guarantee(releaseRead(profile.id))
+          }
+        }
+      }
+
+    private def selectAndDowngrade(
+        id: ClusterId,
+        profile: ClusterProfile
+    ): F[ClusterConnection] =
+      (for {
+        resolved <- resolveTarget(profile)
+        connection <- select(resolved._1, resolved._2)
+        _ <- downgradeWriteToRead(id)
+      } yield connection).onError(_ => releaseWrite(id))
+
+    private def resolveTarget(profile: ClusterProfile): F[(ClusterProfile, Boolean)] =
+      closed.get.flatMap {
+        case true => Async[F].raiseError(new IllegalStateException("cluster admin clients are closed"))
+        case false =>
+          resolve match {
+            case None => (profile, false).pure[F]
+            case Some(current) =>
+              current(profile.id).flatMap {
+                case Some(latest) => (latest, true).pure[F]
+                case None => Async[F].raiseError(new IllegalStateException("cluster profile was removed"))
+              }
+          }
+      }
+
+    private def matched(
+        current: Map[ClusterId, ClusterProfile],
+        profile: ClusterProfile,
+        authoritative: Boolean
+    ): Option[ClusterProfile] =
+      current.get(profile.id).collect {
+        case seen if (!authoritative && seen.version.value > profile.version.value) || seen == profile =>
+          seen
+      }
+
+    private def select(profile: ClusterProfile, authoritative: Boolean): F[ClusterConnection] =
+      // Held under the exclusive write lease inside an uncancelable region. Evict before publishing
+      // the new generation so a failed eviction is retried. The live registry also handles
+      // removal/recreation, whose store version can restart rather than being globally monotonic.
+      known.get.flatMap { current =>
+        val decision = current.get(profile.id) match {
+          case Some(seen)
+              if (!authoritative && seen.version.value > profile.version.value) || seen == profile =>
+            (seen, false)
+          case Some(_) => (profile, true)
+          case None => (profile, false)
+        }
+        val selected = decision._1
+        val stale = decision._2
+        (if stale then
+           logger.info(
+             s"cluster ${profile.id.value} moved to profile version ${profile.version.value}; " +
+               "its admin client will be rebuilt"
+           ) >> pool.evict(profile.id)
+         else Async[F].unit) >> known
+          .update(_.updated(profile.id, selected))
+          .as(ClusterProfileConnection.of(selected))
+      }
 
     def invalidate(id: ClusterId): F[Unit] =
       Async[F].uncancelable(_ => pool.invalidate(id))
@@ -144,9 +305,29 @@ object ClusterAdminClients {
     /** Evicts every cluster this registry registered, whether or not the caller was cancelled. */
     def releaseAll: F[Unit] =
       Async[F].uncancelable { _ =>
-        closed.set(true) >> gates.get.flatMap(_.toList.traverse_ { (id, gate) =>
-          gate.permit.use(_ => pool.evict(id))
-        }) >> known.set(Map.empty)
+        for {
+          _ <- closed.set(true)
+          knownIds <- known.get.map(_.keySet)
+          activeIds <- gates.get.map(_.keySet)
+          allIds = (knownIds ++ activeIds).toList.sortBy(_.value)
+          _ <- allIds.traverse_ { id =>
+            writeLease(id).use { _ =>
+              known.modify(current => (current.removed(id), current.contains(id))).flatMap { wasKnown =>
+                if wasKnown then
+                  pool.evict(id).attempt.flatMap {
+                    case Right(()) => Async[F].unit
+                    case Left(failure) =>
+                      logger.warn(
+                        s"failed to evict admin client for cluster ${id.value} during shutdown " +
+                          s"(${failure.getClass.getName})"
+                      )
+                  }
+                else Async[F].unit
+              }
+            }
+          }
+          _ <- known.set(Map.empty)
+        } yield ()
       }
   }
 }

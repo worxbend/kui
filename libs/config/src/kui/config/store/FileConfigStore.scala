@@ -73,7 +73,7 @@ object FileConfigStore {
         listing(root).filter(Files.isDirectory(_)).flatMap(listing).filter(_.toString.endsWith(".json"))
       files.sortBy(_.toString).foldLeft(Scanned(Map.empty, Nil, Nil)) { (acc, path) =>
         readOne(root, path) match {
-          case Right(record) if SecretJson.plaintextPaths(record.payload).isEmpty && hasCipher(record) =>
+          case Right(record) if SecretJson.cipherPaths(record.payload).nonEmpty =>
             // Decision 1's second half: a ciphertext in a file adapter is unusable, and pretending
             // otherwise defers the failure to a connection attempt that cannot explain itself.
             acc.copy(
@@ -87,9 +87,6 @@ object FileConfigStore {
         }
       }
     }
-
-  private def hasCipher(record: StoreRecord): Boolean =
-    record.payload.noSpaces.contains(s""""${SecretJson.CipherField}"""")
 
   /** Reads one file. The `Left` carries why it was skipped and, when the path named a usable key, that key,
     * so that an operator sees which piece of their configuration went missing.

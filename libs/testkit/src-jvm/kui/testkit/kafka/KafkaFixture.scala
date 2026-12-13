@@ -6,6 +6,7 @@ import java.util.Locale
 
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import scala.jdk.CollectionConverters.*
+import scala.util.Using
 
 import cats.effect.{Async, Resource}
 import cats.syntax.all.*
@@ -321,9 +322,7 @@ object KafkaFixture {
     )
 
   private def deleteTree(directory: Path): Unit = {
-    val walked = Files.walk(directory)
-    val paths = walked.iterator().asScala.toList.reverse
-    walked.close()
+    val paths = Using.resource(Files.walk(directory))(_.iterator().asScala.toList.reverse)
     paths.foreach(path => Files.deleteIfExists(path).discard())
   }
 

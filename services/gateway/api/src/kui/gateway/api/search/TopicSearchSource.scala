@@ -8,7 +8,7 @@ import kui.gateway.application.search.SearchSource
 import kui.gateway.contract.SearchQuery
 import kui.gateway.contract.dto.{SearchResultsDto, TopicHitDto}
 import kui.kernel.error.KuiError
-import kui.kernel.search.{NameIndex, SearchMode}
+import kui.kernel.search.NameIndex
 import kui.kernel.{ClusterId, ServiceId, TopicName}
 import kui.topic.contract.TopicEndpoints
 
@@ -44,20 +44,13 @@ object TopicSearchSource {
           })
     }
 
-  /** The matching names, in the index's own order, capped at what the caller asked for.
+  /** The matching names, in input order, capped at what the caller asked for.
     *
-    * The index is built over the raw strings, so the typed names are recovered through a lookup rather than
-    * re-parsed: a `TopicName` that arrived from the topic service has already been validated once, and
-    * validating it a second time here would only be a way to lose it.
+    * Scans lazily with [[NameIndex.takePlain]] so the gateway avoids allocating a throwaway index or copying
+    * the full topic list on every keystroke, while preserving the exact locale-independent matching rules.
     */
-  private def hits(cluster: ClusterId, names: List[TopicName], query: SearchQuery): List[TopicHitDto] = {
-    val byValue = names.map(name => name.value -> name).toMap
-
+  private def hits(cluster: ClusterId, names: List[TopicName], query: SearchQuery): List[TopicHitDto] =
     NameIndex
-      .of(names.map(_.value))
-      .search(query.q, SearchMode.Plain)
-      .take(query.limit)
-      .flatMap(byValue.get)
+      .takePlain(names, query.q, query.limit)(_.value)
       .map(TopicHitDto(cluster, _))
-  }
 }

@@ -9,7 +9,7 @@ import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.{ClusterId, Subject}
 import kui.schema.domain.*
 import kui.security.Principal
-import kui.security.audit.{AuditSink, MutationKind, MutationOutcome, MutationRecord}
+import kui.security.audit.{AuditSink, MutationAuditPolicy, MutationKind, MutationOutcome, MutationRecord}
 
 /** Would the registry accept this schema for this subject?
   *
@@ -198,7 +198,9 @@ object SetCompatibilityUseCase {
               // The sink never fails the operation it is recording, for the reason every other guard in
               // KUI gives: an operator's registry matters more than KUI's bookkeeping.
               .handleErrorWith(failure =>
-                logger.error(context)(s"the audit record could not be written: ${failure.getMessage}")
+                logger.error(context)(
+                  s"the audit record could not be written (${MutationAuditPolicy.describeThrowable(failure)})"
+                )
               )
           } yield ()
 
@@ -245,7 +247,7 @@ object SetCompatibilityUseCase {
                       write(
                         MutationOutcome.Failed,
                         None,
-                        Some(s"${ErrorCode.Internal.wire}: ${Option(failure.getMessage).getOrElse("")}")
+                        Some(s"${ErrorCode.Internal.wire}: ${MutationAuditPolicy.describeThrowable(failure)}")
                       )
                     case cats.effect.kernel.Outcome.Canceled() =>
                       write(

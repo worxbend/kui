@@ -171,6 +171,58 @@ final class CursorCodecSuite extends ScalaCheckSuite {
     assertEquals(CursorCodec.parse(future).swap.map(_.code), Right(ErrorCode.CursorInvalid))
   }
 
+  test("trailingDotsOnSignedCursorAreRejected") {
+    val valid = encoded(cursorOf(Map(PartitionId.unsafe(0) -> Offset.unsafe(42L))))
+    List(s"$valid.", s"$valid...", s".$valid").foreach { malformed =>
+      assertEquals(decodedBy(codec, malformed).swap.map(_.code), Right(ErrorCode.CursorInvalid), malformed)
+    }
+  }
+
+  test("duplicatePartitionsAndMalformedOffsetDelimitersAreRejected") {
+    val base = CursorCodec.render(cursorOf(Map(PartitionId.unsafe(0) -> Offset.unsafe(10L))))
+    List(
+      base.replace("0:10", "0:10,0:20"),
+      base.replace("0:10", "0:10,"),
+      base.replace("0:10", ",0:10"),
+      base.replace("0:10", "0:10:"),
+      base.replace("0:10", "0:10,,1:20")
+    ).foreach { malformed =>
+      assertEquals(CursorCodec.parse(malformed).swap.map(_.code), Right(ErrorCode.CursorInvalid), malformed)
+    }
+  }
+
+  test("nonPositiveOrOverflowingLimitAndPartitionAreRejected") {
+    val base = CursorCodec.render(cursorOf(Map(PartitionId.unsafe(0) -> Offset.unsafe(10L))))
+    // 4294967297L narrows to 1 via `.toInt`, and 4294967296L narrows to 0 via `.toInt`.
+    val fields = base.split("\\|", -1)
+    val badLimits = List("0", "-1", "4294967297", "2147483648")
+    badLimits.foreach { bad =>
+      val payload = fields.updated(8, bad).mkString("|")
+      assertEquals(CursorCodec.parse(payload).swap.map(_.code), Right(ErrorCode.CursorInvalid), payload)
+    }
+    val badPartitions = List("-1:10", "4294967296:10", "2147483648:10")
+    badPartitions.foreach { bad =>
+      val payload = fields.updated(4, bad).mkString("|")
+      assertEquals(CursorCodec.parse(payload).swap.map(_.code), Right(ErrorCode.CursorInvalid), payload)
+    }
+  }
+
+  test("outOfRangeExpiryAndInvalidIdentifiersAreRejectedWithoutThrowing") {
+    val base = CursorCodec.render(cursorOf(Map(PartitionId.unsafe(0) -> Offset.unsafe(10L))))
+    val fields = base.split("\\|", -1)
+    val cases = List(
+      fields.updated(10, Long.MaxValue.toString).mkString("|"),
+      fields.updated(10, Long.MinValue.toString).mkString("|"),
+      fields.updated(1, "INVALID CLUSTER!").mkString("|"),
+      fields.updated(2, "..").mkString("|"),
+      fields.updated(6, "123-bad-serde").mkString("|"),
+      fields.updated(7, "bad serde").mkString("|")
+    )
+    cases.foreach { payload =>
+      assertEquals(CursorCodec.parse(payload).swap.map(_.code), Right(ErrorCode.CursorInvalid), payload)
+    }
+  }
+
   test("oversizeIsRejectedAtEncodeNotTruncated") {
     val thousandPartitions =
       (0 until 1000).map(index => PartitionId.unsafe(index) -> Offset.unsafe(1234567L)).toMap

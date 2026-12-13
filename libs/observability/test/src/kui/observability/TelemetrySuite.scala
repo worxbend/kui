@@ -1,6 +1,8 @@
 package kui.observability
 
-import cats.effect.IO
+import java.net.ServerSocket
+
+import cats.effect.{IO, Resource}
 import munit.CatsEffectSuite
 import org.typelevel.otel4s.oteljava.testkit.trace.TracesTestkit
 
@@ -35,8 +37,22 @@ final class TelemetrySuite extends CatsEffectSuite {
   test("a process with no collector configured still gets a working Telemetry") {
     Telemetry
       .resource[IO](serviceName, TelemetryConfig.Default)
-      .use(telemetry => telemetry.meter("kui.test").as(()))
-      .map(_ => assert(cond = true))
+      .use { telemetry =>
+        for {
+          tracer <- telemetry.tracer("kui.test")
+          meter <- telemetry.meter("kui.test")
+          counter <- meter.counter[Long]("kui.test.calls").create
+          _ <- counter.inc()
+          enabled <- tracer.meta.isEnabled
+          spanContext <- tracer.span("kui.test.work").use(span => IO.pure(span.context))
+        } yield (enabled, spanContext.isValid, spanContext.traceIdHex.length, spanContext.spanIdHex.length)
+      }
+      .map { case (enabled, valid, traceLen, spanLen) =>
+        assertEquals(enabled, true)
+        assertEquals(valid, true)
+        assertEquals(traceLen, 32)
+        assertEquals(spanLen, 16)
+      }
   }
 
   test("an unreachable collector is not a startup failure") {
@@ -47,8 +63,41 @@ final class TelemetrySuite extends CatsEffectSuite {
 
     Telemetry
       .resource[IO](serviceName, config)
-      .use(telemetry => telemetry.tracer("kui.test"))
-      .map(_ => assert(cond = true))
+      .use { telemetry =>
+        for {
+          tracer <- telemetry.tracer("kui.test")
+          meter <- telemetry.meter("kui.test")
+          counter <- meter.counter[Long]("kui.test.unreachable").create
+          _ <- counter.inc()
+          recorded <- tracer.span("kui.test.unreachable").use(span => IO.pure(span.context.isValid))
+        } yield recorded
+      }
+      .map(recorded => assert(recorded, "expected telemetry resource to produce a valid span"))
+  }
+
+  test("SDK initialization failure falls back to Telemetry.noop rather than crashing startup") {
+    val occupiedPort: Resource[IO, Port] =
+      Resource
+        .fromAutoCloseable(IO.blocking(new ServerSocket(0)))
+        .map(socket => Port.unsafe(socket.getLocalPort))
+
+    occupiedPort.use { busyPort =>
+      val config = TelemetryConfig.Default.copy(prometheusPort = Some(busyPort))
+
+      Telemetry
+        .resource[IO](serviceName, config)
+        .use { telemetry =>
+          for {
+            tracer <- telemetry.tracer("kui.test")
+            enabled <- tracer.meta.isEnabled
+            valid <- tracer.span("fallback").use(span => IO.pure(span.context.isValid))
+          } yield (enabled, valid)
+        }
+        .map { case (enabled, valid) =>
+          assertEquals(enabled, false)
+          assertEquals(valid, false)
+        }
+    }
   }
 
   test("noopEmitsNothing") {
@@ -107,6 +156,21 @@ final class TelemetrySuite extends CatsEffectSuite {
     assertEquals(properties("otel.traces.exporter"), "none")
     assertEquals(properties("otel.metrics.exporter"), "prometheus")
     assertEquals(properties("otel.exporter.prometheus.port"), "9464")
+  }
+
+  test("both an OTLP endpoint and a scrape port export traces via OTLP and metrics via both") {
+    val config = TelemetryConfig.Default.copy(
+      otlpEndpoint = Some(url("http://collector:4318")),
+      prometheusPort = Some(Port.unsafe(9464))
+    )
+    val properties = Telemetry.properties(serviceName, config)
+
+    assertEquals(properties("otel.traces.exporter"), "otlp")
+    assertEquals(properties("otel.metrics.exporter"), "otlp,prometheus")
+    assertEquals(properties("otel.exporter.otlp.endpoint"), "http://collector:4318")
+    assertEquals(properties("otel.exporter.prometheus.port"), "9464")
+    assertEquals(properties("otel.service.name"), serviceName)
+    assertEquals(properties("otel.logs.exporter"), "none")
   }
 
   test("logs are never exported through OpenTelemetry, because Logback already ships them") {

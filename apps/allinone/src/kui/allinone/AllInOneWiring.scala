@@ -7,6 +7,9 @@ import cats.effect.kernel.{Async, Resource}
 import cats.syntax.all.*
 import fs2.io.file.Files
 import org.typelevel.log4cats.StructuredLogger
+import sttp.capabilities.fs2.Fs2Streams
+import sttp.tapir.server.ServerEndpoint
+import sttp.tapir.server.interceptor.Interceptor
 
 import kui.alerts.api.AlertsApi
 import kui.alerts.app.AlertsWiring
@@ -132,21 +135,7 @@ object AllInOneWiring {
       // Until this line existed the all-in-one handed the service `ClusterServiceConfig.Default`, so
       // `kui.clusters[]` and `kui.store.*` were silently dropped: the quickstart's configuration named a
       // broker, the startup log said "resolved 0 configured cluster(s)", and the dashboard was empty.
-      clients <- services[F](
-        config.clusterView,
-        config.clusters,
-        config.topics,
-        config.consumers,
-        config.streaming,
-        config.auth,
-        config.rbac,
-        config.store,
-        config.metrics,
-        config.alerts,
-        telemetry,
-        principals,
-        logger
-      )
+      clients <- services[F](config, telemetry, principals, logger)
       gateway <- GatewayWiring.over[F](
         config.gatewayView,
         telemetry,
@@ -183,11 +172,21 @@ object AllInOneWiring {
 
   /** Every KUI service, wired in this process and reachable in memory.
     *
-    * This list is the one place all-in-one grows as services arrive: M1 adds the topic service, M2 the schema
-    * service, and each is three lines — call its `<Name>Wiring.make`, turn the result into a client, add it
-    * here. Nothing else in this file or in the gateway changes, which is the property ADR-005 was written to
-    * buy.
+    * Resolves the outbound [[UrlPolicy]] once inside `F` (when not explicitly supplied) and threads it
+    * consistently to every service that performs outbound HTTP requests. Dynamic profile consumers (consumer,
+    * metrics, alerts) attach to the shared in-process `ClusterProfiles` subscription from the cluster
+    * service.
     */
+  def services[F[_]: {Async, Parallel, Files}](
+      config: AllInOneConfig,
+      telemetry: Telemetry[F],
+      principals: PrincipalCodec[F],
+      logger: StructuredLogger[F],
+      urlPolicy: Option[UrlPolicy] = None
+  ): Resource[F, ServiceClients[F]] =
+    wireServices[F](config.clusterView, config, telemetry, principals, logger, urlPolicy)
+
+  /** Compatibility overload preserving the positional parameter list for existing callers and tests. */
   def services[F[_]: {Async, Parallel, Files}](
       cluster: ClusterServiceConfig,
       clusters: List[ClusterConfig],
@@ -197,110 +196,103 @@ object AllInOneWiring {
       auth: AuthConfig,
       rbac: RbacPolicy,
       store: StoreConfig,
-      // Passed rather than defaulted. It used to carry `MetricsConfig.Default` because `AllInOneConfig`
-      // had no field to pass, which made the all-in-one deployment answer as though the operator had
-      // configured nothing — the same status as a real source with no collector behind it, and a
-      // different *reason*, which is the only thing separating "you configured nothing" from "we cannot
-      // measure what you configured". Nothing observable differed while no collector existed; the reason
-      // did, and a reason is what an operator reads.
       metrics: MetricsConfig,
-      // Passed for the reason `metrics` above is passed, and the reason is worth repeating because the
-      // defect it prevents is silent in a different way. A dropped `kui.metrics` makes a configured
-      // deployment answer as though nothing were configured, which an operator eventually notices. A
-      // dropped `kui.alerts` changes no status anywhere: the feed answers `ok`, the rules run, and the
-      // thresholds are simply the defaults instead of the ones somebody wrote -- so a cluster tuned to
-      // tolerate a migration starts opening events again and nothing says why.
       alerts: AlertsConfig,
       telemetry: Telemetry[F],
       principals: PrincipalCodec[F],
       logger: StructuredLogger[F]
   ): Resource[F, ServiceClients[F]] =
+    wireServices[F](
+      cluster,
+      AllInOneConfig.Default.copy(
+        server = cluster.server,
+        telemetry = cluster.telemetry,
+        clusters = clusters,
+        store = store,
+        topics = topics,
+        consumers = consumers,
+        streaming = streaming,
+        auth = auth,
+        rbac = rbac,
+        metrics = metrics,
+        alerts = alerts
+      ),
+      telemetry,
+      principals,
+      logger,
+      urlPolicy = None
+    )
+
+  private def wireServices[F[_]: {Async, Parallel, Files}](
+      cluster: ClusterServiceConfig,
+      config: AllInOneConfig,
+      telemetry: Telemetry[F],
+      principals: PrincipalCodec[F],
+      logger: StructuredLogger[F],
+      urlPolicy: Option[UrlPolicy]
+  ): Resource[F, ServiceClients[F]] = {
+    def inProcess(
+        service: ServiceId,
+        routes: List[ServerEndpoint[Fs2Streams[F], F]],
+        interceptors: List[Interceptor[F]]
+    ): ServiceClient[F] =
+      InProcessServiceClient.make[F](service, routes, interceptors, principals)
+
     for {
+      policy <- urlPolicy.fold(Resource.eval(Async[F].delay(UrlPolicy.fromEnv(sys.env))))(Resource.pure)
       clusterService <- ClusterWiring.make[F](cluster, telemetry, principals, logger)
       collectorProfiles <- InProcessClusterProfiles.resource(clusterService, telemetry, principals, logger)
-      collectorConfig = KuiConfig.Default.copy(metrics = metrics, alerts = alerts, store = store, rbac = rbac)
-      // The topic service reads the same `kui.clusters[]` this process already loaded rather than
-      // asking the cluster service for it over HTTP (ADR-046's profile client). One process calling
-      // itself over a socket to read a list it is holding in memory would add a listener, a timeout
-      // and a failure mode to a lookup that cannot fail; see `ConfiguredClusterProfiles`.
-      //
-      // It takes `kui.streaming.cursorKey` for the same reason the consumer service does: M5's topic
-      // deletion and partition increase are confirmed against a signed plan (ADR-045), and the key
-      // that signs one is the key ADR-026 already made an operator configure. One secret, one
-      // rotation procedure.
+      collectorConfig = KuiConfig.Default.copy(
+        metrics = config.metrics,
+        alerts = config.alerts,
+        store = config.store,
+        rbac = config.rbac
+      )
       topicService <- TopicWiring
         .make[F](
-          clusters,
-          rbac,
-          topics.refreshInterval,
-          topics.internalPrefix,
-          streaming.cursorKey,
+          config.clusters,
+          config.rbac,
+          config.topics.refreshInterval,
+          config.topics.internalPrefix,
+          config.streaming.cursorKey,
           telemetry,
           principals,
           logger,
-          scrapeTimeout = Some(topics.scrapeTimeout)
+          scrapeTimeout = Some(config.topics.scrapeTimeout)
         )
-      // The consumer service reads the same `kui.clusters[]`, for the same reason the topic service
-      // does: this process is already holding the list, and calling itself over a socket to read it
-      // would add a listener, a timeout and a failure mode to a lookup that cannot fail.
-      //
-      // Its refresh interval comes from `kui.consumers.refreshInterval` and not from
-      // `kui.topics.refreshInterval`. Describing every consumer group on a cluster and describing its
-      // topics are different costs against different broker paths, and one knob for both would mean
-      // tuning the cheaper one by the expensive one.
-      consumerService <- ConsumerWiring.make[F](
-        clusters,
-        rbac,
-        consumers.refreshInterval,
-        streaming.cursorKey,
+      // Consumer, metrics and alerts attach to the cluster service's live resolved profiles so dynamic
+      // cluster additions, updates, removals and readOnly toggles reach them without restart.
+      consumerService <- ConsumerWiring.fromProfiles[F](
+        collectorProfiles,
+        config.rbac,
+        config.consumers.refreshInterval,
+        config.streaming.cursorKey,
         telemetry,
         principals,
         logger
       )
-      // The message service reads the same `kui.clusters[]` again, and holds nothing else. Unlike the
-      // topic and consumer services it keeps no snapshot and runs no background scrape: it opens a
-      // Kafka consumer when somebody browses, streams what was asked for, and closes it again. So
-      // there is no interval to configure here and nothing for a broker outage to make stale.
       messageService <- MessageWiring
-        .make[F](clusters, rbac, streaming.cursorKey, telemetry, principals, logger)
-      // The schema service, which is the first one that may have nothing to do. A deployment where no
-      // cluster configures `schemaRegistry` still wires it, still serves its routes and still reports
-      // every cluster as not_configured — because "this deployment has no registry" is an answer the
-      // browser needs in order to hide the feature, and a service left out of the process altogether
-      // would instead look like a service that is down.
-      //
-      // Its URL policy comes from the process environment, exactly as the configuration loader's does:
-      // a registry at `http://schema-registry:8081` is the ordinary arrangement inside a Compose
-      // network, and a stricter policy here than the one that accepted the address would mean a
-      // registry KUI logged at startup and could never call.
-      schemaEnvironment <- Resource.eval(Async[F].delay(sys.env))
-      // The identity service, which in a deployment with `kui.auth.type: disabled` — the default, and the
-      // demonstration environment — holds no accounts, opens no connection and answers `settings` with
-      // `disabled`. It is wired in every shape rather than only in the ones that authenticate, so that
-      // "this deployment has no login" is an answer the browser gets from a running service rather than a
-      // route that is missing in half the builds.
-      identityService <- IdentityWiring.make[F](auth, rbac, store, telemetry, principals, logger)
-      schemaService <- SchemaWiring.make[F](
-        clusters,
-        UrlPolicy.fromEnv(schemaEnvironment),
+        .make[F](config.clusters, config.rbac, config.streaming.cursorKey, telemetry, principals, logger)
+      identityService <- IdentityWiring.make[F](
+        config.auth,
+        config.rbac,
+        config.store,
+        policy,
         telemetry,
         principals,
         logger
       )
-      // Both collectors consume the cluster service's resolved profiles (including stored overlays),
-      // not the configuration bootstrap list. The shared client owns its change subscription and is
-      // released after both services, so replacement/removal reaches every running collector.
+      schemaService <- SchemaWiring.make[F](
+        config.clusters,
+        policy,
+        config.rbac,
+        telemetry,
+        principals,
+        logger
+      )
       metricsService <- MetricsWiring
-        .fromProfiles[F](collectorProfiles, collectorConfig, telemetry, principals, logger)
-      //
-      // It takes `rbac` because an acknowledgement is a mutation -- `AlertsAcknowledge` on
-      // `Resource.Alerts` -- and is refused on a read-only cluster. It takes no cursor key: an
-      // acknowledgement loses nothing, so it carries no ADR-045 plan token and there is nothing here to
-      // sign.
-      //
-      // And the line before it, which is the only thing in this process that can tell a tuned deployment
-      // from an untuned one. See `logAlertThresholds`.
-      _ <- Resource.eval(logAlertThresholds[F](logger, alerts))
+        .fromProfiles[F](collectorProfiles, collectorConfig, telemetry, principals, logger, policy)
+      _ <- Resource.eval(logAlertThresholds[F](logger, config.alerts))
       alertsService <- AlertsWiring.fromProfiles[F](
         collectorProfiles,
         collectorConfig,
@@ -308,116 +300,38 @@ object AllInOneWiring {
         principals,
         logger
       )
-      // The connect service, and the tenth. It reads the same `kui.clusters[]` as the four services
-      // above -- the Connect workers' addresses are a per-cluster key, `kui.clusters.<n>.connect[]` --
-      // and it holds no Kafka client at all: every fact it reports comes from a worker's REST API.
-      //
-      // It takes `rbac` because pause, resume and restart are mutations on `Resource.Connect` and are
-      // refused on a read-only cluster. It takes no cursor key: none of the three loses anything the
-      // opposite button cannot undo, so none carries an ADR-045 plan token and there is nothing to sign.
-      //
-      // Its URL policy comes from the process environment, exactly as the schema service's does and for
-      // the same reason: a worker at `http://kafka-connect:8083` is the ordinary arrangement inside a
-      // Compose network, and a stricter policy here than the one that accepted the address would mean a
-      // worker KUI logged at startup and could never call.
       connectService <- ConnectWiring.make[F](
-        clusters,
-        UrlPolicy.fromEnv(schemaEnvironment),
-        rbac,
+        config.clusters,
+        policy,
+        config.rbac,
         telemetry,
         principals,
         logger
       )
-      // The ksql service, and the eleventh. It reads the same `kui.clusters[]` as the five services
-      // above -- a ksqlDB address is the per-cluster key `kui.clusters.<n>.ksql` -- and, like the
-      // connect service, it holds no Kafka client at all: every fact it reports comes from a ksqlDB
-      // server's REST API.
-      //
-      // Its URL policy comes from the process environment, for the reason the schema and connect
-      // services' does: a server at `http://ksqldb-server:8088` is the ordinary arrangement inside a
-      // Compose network, and a stricter policy here than the one that accepted the address would mean
-      // a server KUI logged at startup and could never call.
-      //
-      // IT IS THE ONLY OPTIONAL SERVICE IN THIS PROCESS THAT TAKES THE CURSOR KEY. A statement that
-      // drops a stream, a table or a topic loses data that no opposite button restores, so it is an
-      // ADR-045 plan->token->confirm mutation and `streaming.cursorKey` is what signs the token --
-      // the same key ADR-026 already made an operator configure for the browse cursor, so a
-      // deployment configures one secret rather than two. `KsqlWiring` decides what to do when the
-      // key is absent and says so in its own start-up line; this file's job is only to hand it the
-      // one the operator configured rather than a default of its own.
       ksqlService <- KsqlWiring.make[F](
-        clusters,
-        UrlPolicy.fromEnv(schemaEnvironment),
-        rbac,
-        streaming.cursorKey,
+        config.clusters,
+        policy,
+        config.rbac,
+        config.streaming.cursorKey,
         telemetry,
         principals,
         logger
       )
     } yield ServiceClients.of[F](
-      List[ServiceClient[F]](
-        InProcessServiceClient.make[F](
-          ClusterApi.Id,
-          clusterService.routes,
-          clusterService.interceptors,
-          principals
-        ),
-        InProcessServiceClient.make[F](
-          TopicApi.Id,
-          topicService.routes,
-          topicService.interceptors,
-          principals
-        ),
-        InProcessServiceClient.make[F](
-          ConsumerApi.Id,
-          consumerService.routes,
-          consumerService.interceptors,
-          principals
-        ),
-        InProcessServiceClient.make[F](
-          MessageApi.Id,
-          messageService.routes,
-          messageService.interceptors,
-          principals
-        ),
-        InProcessServiceClient.make[F](
-          SchemaApi.Id,
-          schemaService.routes,
-          schemaService.interceptors,
-          principals
-        ),
-        InProcessServiceClient.make[F](
-          IdentityApi.Id,
-          identityService.routes,
-          identityService.interceptors,
-          principals
-        ),
-        InProcessServiceClient.make[F](
-          MetricsApi.Id,
-          metricsService.routes,
-          metricsService.interceptors,
-          principals
-        ),
-        InProcessServiceClient.make[F](
-          AlertsApi.Id,
-          alertsService.routes,
-          alertsService.interceptors,
-          principals
-        ),
-        InProcessServiceClient.make[F](
-          ConnectApi.Id,
-          connectService.routes,
-          connectService.interceptors,
-          principals
-        ),
-        InProcessServiceClient.make[F](
-          KsqlApi.Id,
-          ksqlService.routes,
-          ksqlService.interceptors,
-          principals
-        )
+      List(
+        inProcess(ClusterApi.Id, clusterService.routes, clusterService.interceptors),
+        inProcess(TopicApi.Id, topicService.routes, topicService.interceptors),
+        inProcess(ConsumerApi.Id, consumerService.routes, consumerService.interceptors),
+        inProcess(MessageApi.Id, messageService.routes, messageService.interceptors),
+        inProcess(SchemaApi.Id, schemaService.routes, schemaService.interceptors),
+        inProcess(IdentityApi.Id, identityService.routes, identityService.interceptors),
+        inProcess(MetricsApi.Id, metricsService.routes, metricsService.interceptors),
+        inProcess(AlertsApi.Id, alertsService.routes, alertsService.interceptors),
+        inProcess(ConnectApi.Id, connectService.routes, connectService.interceptors),
+        inProcess(KsqlApi.Id, ksqlService.routes, ksqlService.interceptors)
       )
     )
+  }
 
   /** The numbers the alert rules in this process will actually compare against.
     *

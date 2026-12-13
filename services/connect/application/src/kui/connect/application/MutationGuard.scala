@@ -1,15 +1,18 @@
 package kui.connect.application
 
+import scala.annotation.unused
+
+import cats.Monad
 import cats.effect.kernel.{Outcome, Temporal}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
 
 import kui.connect.domain.ConnectorOperation
-import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
+import kui.kernel.error.{ErrorCode, KuiError}
 import kui.kernel.{ClusterId, ConnectName, ConnectorName}
 import kui.security.Principal
-import kui.security.audit.MutationOutcome
+import kui.security.audit.{MutationAuditPolicy, MutationOutcome}
 
 /** The only way a mutation happens in this service (ADR-047).
   *
@@ -52,6 +55,28 @@ trait MutationGuard[F[_]] {
       connector: ConnectorName,
       operation: ConnectorOperation
   )(op: F[Either[KuiError, A]]): F[Either[KuiError, A]]
+
+  /** Guarded mutation variant that hands the already-resolved writable profile to `op` so callers do not
+    * resolve `profileOf(cluster)` a second time.
+    *
+    * Defaults to resolving via `fallback` inside [[guard]] for source/binary compatibility with custom
+    * `MutationGuard` implementations; [[MutationGuard.make]] overrides this to reuse its resolved profile.
+    */
+  private[application] def guardWithProfile[A](
+      principal: Principal,
+      cluster: ClusterId,
+      connect: ConnectName,
+      connector: ConnectorName,
+      operation: ConnectorOperation
+  )(op: ConnectProfileView => F[Either[KuiError, A]])(
+      fallback: => F[Either[KuiError, ConnectProfileView]]
+  )(using Monad[F]): F[Either[KuiError, A]] =
+    guard(principal, cluster, connect, connector, operation)(
+      fallback.flatMap {
+        case Left(error) => error.asLeft[A].pure[F]
+        case Right(profile) => op(profile)
+      }
+    )
 }
 
 object MutationGuard {
@@ -69,7 +94,27 @@ object MutationGuard {
           connect: ConnectName,
           connector: ConnectorName,
           operation: ConnectorOperation
-      )(op: F[Either[KuiError, A]]): F[Either[KuiError, A]] = {
+      )(op: F[Either[KuiError, A]]): F[Either[KuiError, A]] =
+        execute(principal, cluster, connect, connector, operation)(_ => op)
+
+      override private[application] def guardWithProfile[A](
+          principal: Principal,
+          cluster: ClusterId,
+          connect: ConnectName,
+          connector: ConnectorName,
+          operation: ConnectorOperation
+      )(op: ConnectProfileView => F[Either[KuiError, A]])(
+          @unused fallback: => F[Either[KuiError, ConnectProfileView]]
+      )(using Monad[F]): F[Either[KuiError, A]] =
+        execute(principal, cluster, connect, connector, operation)(op)
+
+      private def execute[A](
+          principal: Principal,
+          cluster: ClusterId,
+          connect: ConnectName,
+          connector: ConnectorName,
+          operation: ConnectorOperation
+      )(op: ConnectProfileView => F[Either[KuiError, A]]): F[Either[KuiError, A]] = {
         val resource = ConnectorOperationRecord.resourceOf(connect, connector)
 
         val context = Map(
@@ -97,7 +142,9 @@ object MutationGuard {
               )
               // The sink never fails the operation it is recording, for `LoggingAuditSink`'s reason.
               .handleErrorWith(failure =>
-                logger.error(context)(s"the audit record could not be written: ${failure.getMessage}")
+                logger.error(context)(
+                  s"the audit record could not be written (${MutationAuditPolicy.describeThrowable(failure)})"
+                )
               )
           } yield ()
 
@@ -106,37 +153,34 @@ object MutationGuard {
             write(MutationOutcome.Failed, Some(s"${error.code.wire}: ${error.message}")).as(error.asLeft[A])
 
           case Right(profile) if profile.readOnly =>
-            val refusal = ApplicationError.Refused(
-              ErrorCode.ReadOnly,
-              s"cluster ${profile.displayName} is configured read-only, so ${operation.operation} is " +
-                "not accepted"
-            )
+            val refusal = MutationAuditPolicy.readOnlyRefusal(profile.displayName, operation.operation)
 
             logger.info(context)("refused: the cluster is read-only") >>
               write(MutationOutcome.Refused, Some(s"${refusal.code.wire}: ${refusal.message}"))
                 .as(refusal.asLeft[A])
 
-          case Right(_) =>
-            op.guaranteeCase {
-              case Outcome.Succeeded(_) => Temporal[F].unit
-              case Outcome.Errored(failure) =>
-                write(
-                  MutationOutcome.Failed,
-                  Some(s"${ErrorCode.Internal.wire}: ${Option(failure.getMessage).getOrElse("")}")
-                )
-              case Outcome.Canceled() =>
-                write(
-                  MutationOutcome.Unknown,
-                  Some("the operation was cancelled after the Connect cluster was asked to apply it")
-                )
-            }.flatMap {
-              case Right(value) => write(MutationOutcome.Succeeded, None).as(value.asRight[KuiError])
-              case Left(error) =>
-                val outcome =
-                  if error.code.httpStatus < 500 then MutationOutcome.Refused else MutationOutcome.Failed
+          case Right(profile) =>
+            op(profile)
+              .guaranteeCase {
+                case Outcome.Succeeded(_) => Temporal[F].unit
+                case Outcome.Errored(failure) =>
+                  write(
+                    MutationOutcome.Failed,
+                    Some(s"${ErrorCode.Internal.wire}: ${MutationAuditPolicy.describeThrowable(failure)}")
+                  )
+                case Outcome.Canceled() =>
+                  write(
+                    MutationOutcome.Unknown,
+                    Some("the operation was cancelled after the Connect cluster was asked to apply it")
+                  )
+              }
+              .flatMap {
+                case Right(value) => write(MutationOutcome.Succeeded, None).as(value.asRight[KuiError])
+                case Left(error) =>
+                  val outcome = MutationAuditPolicy.outcomeFor(error)
 
-                write(outcome, Some(s"${error.code.wire}: ${error.message}")).as(error.asLeft[A])
-            }
+                  write(outcome, Some(s"${error.code.wire}: ${error.message}")).as(error.asLeft[A])
+              }
         }
       }
     }

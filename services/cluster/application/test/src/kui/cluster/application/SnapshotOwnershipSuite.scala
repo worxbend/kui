@@ -1,12 +1,20 @@
 package kui.cluster.application
 
+import java.time.Instant
+
 import scala.concurrent.duration.*
 
+import cats.data.NonEmptyList
 import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
 
-import kui.cluster.domain.ClusterProfileFixtures
+import kui.cache.{CacheMetrics, SnapshotStatus}
+import kui.cluster.application.fakes.FakeClusterConfigStore
+import kui.cluster.domain.*
+import kui.kernel.error.KuiError
+import kui.kernel.{BrokerId, ClusterId}
+import kui.testkit.fakes.{FakeClock, FakeStructuredLogger}
 
 final class SnapshotOwnershipSuite extends munit.CatsEffectSuite {
   test("cancellation between allocation and registration cannot orphan finalizers") {
@@ -67,5 +75,100 @@ final class SnapshotOwnershipSuite extends munit.CatsEffectSuite {
       assertEquals(after, before)
       assertEquals(cells, None)
     })
+  }
+
+  List("removal", "rotation").foreach { mode =>
+    test(s"inFlightRequestRefreshIsCancelledOnCluster-$mode") {
+      val profile = ClusterProfileFixtures.plaintext("prod", "Production")
+      val rotated = ClusterProfileFixtures.at(profile, "rotated:9092")
+
+      TestControl.executeEmbed(for {
+        clock <- FakeClock[IO]()
+        logger <- FakeStructuredLogger[IO]
+        store <- FakeClusterConfigStore.make[IO](List(profile))
+        blockSweep <- Ref.of[IO, Boolean](false)
+        sweepStarted <- Deferred[IO, ClusterProfile]
+        sweepCancelled <- Deferred[IO, ClusterProfile]
+        admin = new ClusterAdmin[IO] {
+          def describeCluster(p: ClusterProfile): IO[Either[KuiError, ClusterDescription]] =
+            IO.pure(Right(TopologyFixtures.defaultDescription))
+          def detectVersion(p: ClusterProfile): IO[Either[KuiError, Option[KafkaVersion]]] =
+            IO.pure(Right(TopologyFixtures.defaultVersion))
+          def describeQuorum(p: ClusterProfile): IO[Either[KuiError, Option[QuorumInfo]]] =
+            IO.pure(Right(None))
+          def brokerConfigs(
+              p: ClusterProfile,
+              broker: BrokerId,
+              docs: Boolean
+          ): IO[Either[KuiError, List[ConfigEntry]]] =
+            IO.pure(Right(Nil))
+          def describeLogDirs(
+              p: ClusterProfile,
+              brokers: NonEmptyList[BrokerId]
+          ): IO[Either[KuiError, PartialResult[BrokerId, List[LogDir]]]] =
+            IO.pure(Right(PartialResult.empty[BrokerId, List[LogDir]]))
+          def sweepPartitions(p: ClusterProfile): IO[Either[KuiError, TopicSweep]] =
+            blockSweep.get.flatMap { blocking =>
+              if blocking && p.bootstrap == profile.bootstrap then
+                sweepStarted.complete(p) >>
+                  IO.never.onCancel(sweepCancelled.complete(p).void)
+              else IO.pure(Right(TopicSweep.emptyCluster))
+            }
+          def capabilities(p: ClusterProfile): IO[ClusterFeatures] =
+            IO.pure(TopologyFixtures.allFeatures)
+        }
+        clockPort = new ClockPort[IO] {
+          def now: IO[Instant] = clock.now
+        }
+        _ <- ClusterRegistry.make[IO](Nil, store, clockPort, logger).use { registry =>
+          ClusterSnapshots
+            .resource[IO](registry, admin, CacheMetrics.noop[IO], ClusterRig.Tuning, logger)
+            .use { snapshots =>
+              for {
+                _ <- ClusterRig.eventually(
+                  snapshots
+                    .partitionsOf(profile.id)
+                    .flatMap(_.fold(IO.pure(false))(_.get.map(_.status == SnapshotStatus.Online)))
+                )(identity)
+                _ <- blockSweep.set(true)
+                requested <- snapshots.requestRefresh(profile.id)
+                startedFor <- sweepStarted.get
+                _ <-
+                  if mode == "removal" then store.setProfiles(Nil)
+                  else store.setProfiles(List(rotated))
+                _ <- registry.reload
+                cancelledFor <- sweepCancelled.get
+              } yield {
+                assert(requested)
+                assertEquals(startedFor.bootstrap, profile.bootstrap)
+                assertEquals(cancelledFor.bootstrap, profile.bootstrap)
+              }
+            }
+        }
+      } yield ())
+    }
+  }
+
+  test("releaseEntriesIsolatesFailingFinalizersAndReleasesRemainingCells") {
+    val first = ClusterId.unsafe("first")
+    val second = ClusterId.unsafe("second")
+    val third = ClusterId.unsafe("third")
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      released <- Ref.of[IO, List[ClusterId]](Nil)
+      entries = List(
+        first -> IO.raiseError[Unit](new RuntimeException("boom")),
+        second -> released.update(_ :+ second),
+        third -> released.update(_ :+ third)
+      )
+      _ <- ClusterSnapshots.releaseEntries[IO](entries, logger)
+      done <- released.get
+      logs <- logger.entries
+    } yield {
+      assertEquals(done, List(second, third))
+      assertEquals(logs.count(_.level == "warn"), 1)
+      assert(logs.exists(_.context.get("cluster.id").contains("first")), logs.toString)
+    }
   }
 }

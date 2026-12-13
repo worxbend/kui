@@ -3,6 +3,8 @@ package kui.topic.api
 import java.time.Instant
 
 import cats.effect.IO
+import io.circe.Json
+import io.circe.parser.parse
 import munit.CatsEffectSuite
 import sttp.client4.*
 
@@ -32,24 +34,36 @@ final class ServiceRbacGuardSuite extends CatsEffectSuite {
   private val cluster: ClusterId = TopicTestServer.Cluster
   private val reader: RoleName = RoleName.unsafe("reader")
 
+  private def summaryOf(name: String): TopicSummary =
+    TopicSummary(
+      name = TopicName.unsafe(name),
+      isInternal = false,
+      partitionCount = 1,
+      replicationFactor = Some(1),
+      outOfSyncReplicas = 0,
+      offlinePartitions = 0,
+      messageCount = Some(0L),
+      sizeBytes = Some(0L)
+    )
+
   private def snapshot: Snapshot[TopicSnapshot] =
     TopicTestServer.online(
       TopicSnapshot.of(
-        Vector(
-          TopicSummary(
-            name = TopicName.unsafe("payments.orders"),
-            isInternal = false,
-            partitionCount = 1,
-            replicationFactor = Some(1),
-            outOfSyncReplicas = 0,
-            offlinePartitions = 0,
-            messageCount = Some(0L),
-            sizeBytes = Some(0L)
-          )
-        ),
-        Instant.parse("2026-09-04T09:00:00Z")
+        Vector(summaryOf("payments.orders"), summaryOf("secrets")),
+        Instant.parse("2026-09-04T09:00:00Z"),
+        incomplete = Map(
+          TopicName.unsafe("payments.incomplete") -> "unreadable",
+          TopicName.unsafe("secrets.incomplete") -> "unreadable"
+        )
       )
     )
+
+  private def body(response: Response[Either[String, String]]): Json =
+    parse(response.body.fold(identity, identity))
+      .fold(failure => fail(s"the response is not JSON: ${failure.message}"), identity)
+
+  private def field(json: Json, path: String*): Option[Json] =
+    path.foldLeft(Option(json))((current, key) => current.flatMap(_.hcursor.downField(key).focus))
 
   /** A policy granting `reader` the named actions over topics matching `pattern`, on this cluster only. */
   private def policy(pattern: String, actions: Action*): RbacPolicy =
@@ -147,8 +161,32 @@ final class ServiceRbacGuardSuite extends CatsEffectSuite {
     TopicTestServer
       .resource(snapshot, rbac = policy("payments\\..*", Action.TopicView))
       .use { server =>
-        get(server, path("/topics"), Set(reader)).map { response =>
-          assertEquals(response.code.code, 200, response.body.fold(identity, identity))
+        for {
+          listResponse <- get(server, path("/topics"), Set(reader))
+          namesResponse <- get(server, path("/topics/names"), Set(reader))
+        } yield {
+          assertEquals(listResponse.code.code, 200, listResponse.body.fold(identity, identity))
+          val listJson = body(listResponse)
+          val itemNames = field(listJson, "topics", "data", "items")
+            .flatMap(_.asArray)
+            .map(_.flatMap(row => field(row, "name").flatMap(_.asString)).toList)
+
+          assertEquals(itemNames, Some(List("payments.orders")))
+          assertEquals(field(listJson, "topics", "data", "page", "totalItems"), Some(Json.fromInt(1)))
+          assertEquals(field(listJson, "incompleteTopics"), Some(Json.fromInt(1)))
+          assert(!listJson.noSpaces.contains("secrets"), s"unauthorized topic leaked in /topics: $listJson")
+
+          assertEquals(namesResponse.code.code, 200, namesResponse.body.fold(identity, identity))
+          val namesJson = body(namesResponse)
+          val returnedNames = field(namesJson, "names", "data")
+            .flatMap(_.asArray)
+            .map(_.flatMap(_.asString).toList)
+
+          assertEquals(returnedNames, Some(List("payments.incomplete", "payments.orders")))
+          assert(
+            !namesJson.noSpaces.contains("secrets"),
+            s"unauthorized topic leaked in /topics/names: $namesJson"
+          )
         }
       }
   }
@@ -161,8 +199,21 @@ final class ServiceRbacGuardSuite extends CatsEffectSuite {
           Right(Fresh.Live(TopicDetail.of(TopicName.unsafe("secrets"), isInternal = false, partitions = Nil)))
       )
       .use { server =>
-        get(server, path("/topics/secrets"), Set.empty).map { response =>
-          assertEquals(response.code.code, 200, response.body.fold(identity, identity))
+        for {
+          detailResponse <- get(server, path("/topics/secrets"), Set.empty)
+          listResponse <- get(server, path("/topics"), Set.empty)
+          namesResponse <- get(server, path("/topics/names"), Set.empty)
+        } yield {
+          assertEquals(detailResponse.code.code, 200, detailResponse.body.fold(identity, identity))
+          assertEquals(
+            field(body(listResponse), "topics", "data", "page", "totalItems"),
+            Some(Json.fromInt(2))
+          )
+          assertEquals(field(body(listResponse), "incompleteTopics"), Some(Json.fromInt(2)))
+          assertEquals(
+            field(body(namesResponse), "names", "data").flatMap(_.asArray).map(_.size),
+            Some(4)
+          )
         }
       }
   }

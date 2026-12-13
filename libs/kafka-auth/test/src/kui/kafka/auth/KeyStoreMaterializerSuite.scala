@@ -342,6 +342,36 @@ final class KeyStoreMaterializerSuite extends KuiIOSuite {
       }
   }
 
+  test("dualInvalidBase64StoresAccumulateBothFieldErrors") {
+    val security = ClusterSecurity.Ssl(
+      TlsConfig.default.copy(
+        truststore = Some(
+          TrustStoreRef(StoreSource.Inline(Secret("!!!! bad truststore !!!!")), None, StoreType.Pkcs12)
+        ),
+        keystore = Some(
+          KeyStoreRef(StoreSource.Inline(Secret("@@@@ bad keystore @@@@")), None, None, StoreType.Jks)
+        )
+      )
+    )
+
+    KeyStoreMaterializer
+      .resource[IO](connection(security))
+      .use {
+        case Right(_) => IO(fail("malformed base64 stores were accepted"))
+        case Left(error) =>
+          IO {
+            assertEquals(
+              error.details.flatMap(_.field),
+              List("ssl.truststore.location", "ssl.keystore.location")
+            )
+            assert(error.message.contains("ssl.truststore.location"), error.message)
+            assert(error.message.contains("ssl.keystore.location"), error.message)
+            assert(!error.message.contains("!!!!"), "the error echoed the truststore value")
+            assert(!error.message.contains("@@@@"), "the error echoed the keystore value")
+          }
+      }
+  }
+
   test("theDirectoryNameCarriesTheClusterId") {
     assertEquals(KeyStoreMaterializer.directoryName(id, "abcd1234"), "kui-kafka-auth-prod-abcd1234")
   }

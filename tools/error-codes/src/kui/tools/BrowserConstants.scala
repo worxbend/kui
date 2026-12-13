@@ -64,55 +64,59 @@ object BrowserConstants {
     * that reads them. So the pairs are a parameter here: a case can hand `render` a vocabulary whose fallback
     * is spelled differently and watch the whole rendering be refused, which is the seam and not the function.
     */
-  def render(codes: List[ErrorCode], fallbacks: List[(String, String)]): Either[String, String] = {
-    val sorted = codes.sortBy(_.wire)
+  def render(codes: List[ErrorCode], fallbacks: List[(String, String)]): Either[String, String] =
+    for {
+      _ <- validateCodeWires(codes.map(_.wire))
+      rbac <- vocabulary(fallbacks)
+    } yield {
+      val sorted = codes.sortBy(_.wire)
 
-    val entries = sorted.map { code =>
-      s"""  /** HTTP ${code.httpStatus}${if code.retryable then ", retryable" else ""}. ${code.description} */
-         |  ${identifier(code)}: "${code.wire}",""".stripMargin
-    }
+      val entries = sorted.map { code =>
+        s"""  /** HTTP ${code.httpStatus}${if code.retryable then ", retryable" else ""}. ${jsdoc(
+            code.description
+          )} */
+           |  ${identifier(code)}: ${quoted(code.wire)},""".stripMargin
+      }
 
-    val preamble = List(
-      GeneratedWarning,
-      "",
-      "/**",
-      " * The strings the browser and the server must spell identically.",
-      " *",
-      " * `ErrorCodes` is the vocabulary of the error envelope's `code` field (ADR-034). Branch on these",
-      " * constants and never on a message: a message is display text and may be reworded in any release,",
-      " * while a code is a contract and renaming one is a breaking change.",
-      " *",
-      " * A code KUI does not know is still a valid code — a browser built against an older server must",
-      " * render a response from a newer one — so `ErrorCode` is a union of the known names *plus* string,",
-      " * and code that switches on it always needs a default branch.",
-      " */",
-      "export const CsrfHeaderName = " + quoted(HttpHeaders.Csrf) + " as const;",
-      "",
-      "export const ErrorCodes = {"
-    )
+      val preamble = List(
+        GeneratedWarning,
+        "",
+        "/**",
+        " * The strings the browser and the server must spell identically.",
+        " *",
+        " * `ErrorCodes` is the vocabulary of the error envelope's `code` field (ADR-034). Branch on these",
+        " * constants and never on a message: a message is display text and may be reworded in any release,",
+        " * while a code is a contract and renaming one is a breaking change.",
+        " *",
+        " * A code KUI does not know is still a valid code — a browser built against an older server must",
+        " * render a response from a newer one — so `ErrorCode` is a union of the known names *plus* string,",
+        " * and code that switches on it always needs a default branch.",
+        " */",
+        "export const CsrfHeaderName = " + quoted(HttpHeaders.Csrf) + " as const;",
+        "",
+        "export const ErrorCodes = {"
+      )
 
-    val closing = List(
-      "} as const;",
-      "",
-      "/** One of the codes this build knows about. */",
-      "export type KnownErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes];",
-      "",
-      "/**",
-      " * Any code an envelope can carry. The `(string & {})` arm keeps a code from a newer server",
-      " * decodable while still offering the known names to autocompletion.",
-      " */",
-      "// eslint-disable-next-line @typescript-eslint/ban-types",
-      "export type ErrorCode = KnownErrorCode | (string & {});",
-      "",
-      "/** Every known code, for tests and for exhaustiveness checks over the vocabulary. */",
-      "export const AllErrorCodes: readonly KnownErrorCode[] = Object.values(ErrorCodes);",
-      ""
-    )
+      val closing = List(
+        "} as const;",
+        "",
+        "/** One of the codes this build knows about. */",
+        "export type KnownErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes];",
+        "",
+        "/**",
+        " * Any code an envelope can carry. The `(string & {})` arm keeps a code from a newer server",
+        " * decodable while still offering the known names to autocompletion.",
+        " */",
+        "// eslint-disable-next-line @typescript-eslint/ban-types",
+        "export type ErrorCode = KnownErrorCode | (string & {});",
+        "",
+        "/** Every known code, for tests and for exhaustiveness checks over the vocabulary. */",
+        "export const AllErrorCodes: readonly KnownErrorCode[] = Object.values(ErrorCodes);",
+        ""
+      )
 
-    vocabulary(fallbacks).map { rbac =>
       (preamble ++ entries ++ closing ++ capabilitySection ++ streamEvents ++ rbac).mkString("\n") + "\n"
     }
-  }
 
   /** The capability vocabulary: the `status` discriminator, the reason codes, and their sentences.
     *
@@ -135,7 +139,7 @@ object BrowserConstants {
     }
 
     val reasonEntries = ReasonCode.values.toList.map { code =>
-      s"""  /** ${code.sentence.capitalize}. */
+      s"""  /** ${jsdoc(code.sentence.capitalize)}. */
          |  ${code.productPrefix}: ${quoted(code.wire)},""".stripMargin
     }
 
@@ -211,6 +215,7 @@ object BrowserConstants {
     s"  Error: ${quoted(SseEventName.Error)},",
     s"  Heartbeat: ${quoted(SseEventName.Heartbeat)},",
     s"  Capabilities: ${quoted(SseEventName.Capabilities)},",
+    s"  Row: ${quoted(SseEventName.Row)},",
     "} as const;",
     "",
     "/** The names every stream shares, which a caller must not list among its own data events. */",
@@ -319,7 +324,56 @@ object BrowserConstants {
     ) ++ parents ++ List("];")
   }
 
-  private def quoted(value: String): String = "\"" + value + "\""
+  private[tools] def validateCodeWires(wires: List[String]): Either[String, Unit] = {
+    val duplicateWires = wires
+      .groupBy(identity)
+      .collect { case (wire, occurrences) if occurrences.size > 1 => wire }
+      .toList
+      .sorted
+
+    if duplicateWires.nonEmpty then
+      Left(s"duplicate error code wire values: ${duplicateWires.mkString(", ")}")
+    else {
+      val collisions = wires
+        .groupBy(identifierForWire)
+        .collect { case (id, group) if group.size > 1 => s"$id (${group.sorted.mkString(", ")})" }
+        .toList
+        .sorted
+
+      if collisions.nonEmpty then
+        Left(s"colliding TypeScript error code identifiers: ${collisions.mkString("; ")}")
+      else Right(())
+    }
+  }
+
+  private[tools] def quoted(value: String): String = {
+    val sb = new java.lang.StringBuilder(value.length + 2)
+    val _ = sb.append('"')
+    var index = 0
+    while index < value.length do {
+      value.charAt(index) match {
+        case '\\' => val _ = sb.append("\\\\")
+        case '"' => val _ = sb.append("\\\"")
+        case '\n' => val _ = sb.append("\\n")
+        case '\r' => val _ = sb.append("\\r")
+        case '\t' => val _ = sb.append("\\t")
+        case '\u2028' => val _ = sb.append("\\u2028")
+        case '\u2029' => val _ = sb.append("\\u2029")
+        case ch if ch < 0x20 => val _ = sb.append(f"\\u${ch.toInt}%04x")
+        case ch => val _ = sb.append(ch)
+      }
+      index += 1
+    }
+    val _ = sb.append('"')
+    sb.toString
+  }
+
+  private[tools] def jsdoc(text: String): String =
+    text
+      .replace("\r\n", " ")
+      .replace("\r", " ")
+      .replace("\n", " ")
+      .replace("*/", "*\\/")
 
   /** `KUI-TOPIC-NOT-FOUND` becomes `TopicNotFound`: the enum case's own name, rebuilt from the wire string.
     *
@@ -328,7 +382,10 @@ object BrowserConstants {
     * the contract, so the TypeScript name is derived from it and changes when it does.
     */
   private def identifier(code: ErrorCode): String =
-    code.wire
+    identifierForWire(code.wire)
+
+  private[tools] def identifierForWire(wire: String): String =
+    wire
       .stripPrefix("KUI-")
       .split('-')
       .map(part => part.take(1) + part.drop(1).toLowerCase(Locale.ROOT))

@@ -2,10 +2,10 @@ package kui.cluster.infrastructure
 
 import scala.jdk.CollectionConverters.*
 
-import cats.effect.kernel.Async
+import cats.effect.kernel.{Async, Resource}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
-import org.apache.kafka.clients.admin.{ListTopicsOptions, TopicDescription}
+import org.apache.kafka.clients.admin.{DescribeTopicsResult, ListTopicsOptions, TopicDescription}
 import org.apache.kafka.common.{Node, TopicCollection, TopicPartitionInfo}
 import org.typelevel.log4cats.StructuredLogger
 
@@ -129,11 +129,17 @@ final class KafkaPartitionSweeper[F[_]: Async](
       chunk: List[TopicName]
   ): F[Map[TopicName, PartitionCensus]] =
     pool.run(connection, DescribeTopics) { admin =>
-      Async[F]
-        .delay(admin.describeTopics(TopicCollection.ofTopicNames(chunk.map(_.value).asJava)))
-        .flatMap { result =>
+      Resource
+        .makeCase(
+          Async[F].delay(admin.describeTopics(TopicCollection.ofTopicNames(chunk.map(_.value).asJava)))
+        ) {
+          case (_, Resource.ExitCase.Succeeded) => Async[F].unit
+          case (result, Resource.ExitCase.Errored(_) | Resource.ExitCase.Canceled) =>
+            cancelPending(result)
+        }
+        .use { result =>
           result.topicNameValues.asScala.toList
-            .traverse { case (raw, future) =>
+            .traverse { (raw, future) =>
               KafkaFutures
                 .fromFuture(Async[F].delay(future))
                 .map(description => Option(TopicName.unsafe(raw) -> censusOf(description)))
@@ -150,6 +156,15 @@ final class KafkaPartitionSweeper[F[_]: Async](
             }
             .map(_.flatten.toMap)
         }
+    }
+
+  private def cancelPending(result: DescribeTopicsResult): F[Unit] =
+    Async[F].delay {
+      result.topicNameValues.values.asScala.foreach { future =>
+        if !future.isDone then {
+          val _ = future.cancel(true)
+        }
+      }
     }
 }
 

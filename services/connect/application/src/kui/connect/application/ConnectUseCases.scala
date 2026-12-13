@@ -128,44 +128,39 @@ object ConnectUseCases {
           connector: ConnectorName,
           operation: ConnectorOperation
       ): F[Either[KuiError, AcceptedOperation]] =
-        guard.guard(principal, cluster, connect, connector, operation) {
-          profiles.profileOf(cluster).flatMap {
-            case Left(error) => error.asLeft[AcceptedOperation].pure[F]
+        guard.guardWithProfile(principal, cluster, connect, connector, operation) { profile =>
+          // A Connect cluster this deployment did not configure is `KUI-UNSUPPORTED`, which is the same
+          // classification the read gives a cluster with no Connect at all: one fact, one code, whether
+          // it arrives as a section or as a status. It is checked here rather than left to `worker`
+          // answering `None`, so that "you named something that is not here" and "KUI could not build a
+          // client for something that is" stay two different sentences.
+          if !profile.has(connect) then
+            ApplicationError
+              .Unsupported(
+                s"the Kafka Connect cluster '${connect.value}' is not configured for cluster " +
+                  s"'${cluster.value}'"
+              )
+              .asLeft[AcceptedOperation]
+              .pure[F]
+          else
+            profiles.worker(cluster, connect).flatMap {
+              case None =>
+                ApplicationError
+                  .InvalidState(
+                    s"the Kafka Connect cluster '${connect.value}' is configured and this process " +
+                      "could not build a client for it"
+                  )
+                  .asLeft[AcceptedOperation]
+                  .pure[F]
 
-            // A Connect cluster this deployment did not configure is `KUI-UNSUPPORTED`, which is the same
-            // classification the read gives a cluster with no Connect at all: one fact, one code, whether
-            // it arrives as a section or as a status. It is checked here rather than left to `worker`
-            // answering `None`, so that "you named something that is not here" and "KUI could not build a
-            // client for something that is" stay two different sentences.
-            case Right(profile) if !profile.has(connect) =>
-              ApplicationError
-                .Unsupported(
-                  s"the Kafka Connect cluster '${connect.value}' is not configured for cluster " +
-                    s"'${cluster.value}'"
-                )
-                .asLeft[AcceptedOperation]
-                .pure[F]
-
-            case Right(_) =>
-              profiles.worker(cluster, connect).flatMap {
-                case None =>
-                  ApplicationError
-                    .InvalidState(
-                      s"the Kafka Connect cluster '${connect.value}' is configured and this process " +
-                        "could not build a client for it"
-                    )
-                    .asLeft[AcceptedOperation]
-                    .pure[F]
-
-                case Some(port) =>
-                  port.operate(connector, operation).flatMap {
-                    case Left(error) => error.asLeft[AcceptedOperation].pure[F]
-                    case Right(_) =>
-                      Clock[F].realTimeInstant
-                        .map(now => AcceptedOperation(connect, connector, operation, now).asRight[KuiError])
-                  }
-              }
-          }
-        }
+              case Some(port) =>
+                port.operate(connector, operation).flatMap {
+                  case Left(error) => error.asLeft[AcceptedOperation].pure[F]
+                  case Right(_) =>
+                    Clock[F].realTimeInstant
+                      .map(now => AcceptedOperation(connect, connector, operation, now).asRight[KuiError])
+                }
+            }
+        }(profiles.profileOf(cluster))
     }
 }

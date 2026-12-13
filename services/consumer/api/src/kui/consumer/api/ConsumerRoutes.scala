@@ -1,5 +1,7 @@
 package kui.consumer.api
 
+import scala.annotation.unused
+
 import cats.effect.kernel.Async
 import cats.syntax.all.*
 import sttp.tapir.server.ServerEndpoint
@@ -36,7 +38,7 @@ object ConsumerRoutes {
       detail: GroupDetailUseCase[F],
       lag: LagPollUseCase[F],
       forTopic: GroupsForTopicUseCase[F],
-      snapshots: GroupSnapshots[F],
+      @unused snapshots: GroupSnapshots[F],
       secured: ConsumerApi.Securing[F]
   ): List[ServerEndpoint[Any, F]] =
     // `lagPoll` before `groupDetail`, for the reason `ConsumerEndpoints.all` records at length: both match
@@ -46,7 +48,7 @@ object ConsumerRoutes {
       listGroups(list, secured),
       lagPoll(lag, secured),
       groupDetail(detail, secured),
-      topicConsumers(forTopic, snapshots, secured)
+      topicConsumers(forTopic, secured)
     )
 
   /** One page of a cluster's consumer groups, cut out of the 30-second snapshot.
@@ -119,21 +121,10 @@ object ConsumerRoutes {
     */
   private def topicConsumers[F[_]: Async](
       forTopic: GroupsForTopicUseCase[F],
-      snapshots: GroupSnapshots[F],
       secured: ConsumerApi.Securing[F]
   ): ServerEndpoint[Any, F] =
     secured(ConsumerEndpoints.forTopic) { _ => (cluster, topic) =>
-      for {
-        answer <- forTopic.forTopic(cluster, topic)
-        // The per-topic lag needs the whole group, and the use case's view carries only the row. The
-        // groups come from the same cell the row did; a refresh landing between the two reads makes a
-        // group present in one and absent from the other, and the row then reports a `null` topic lag
-        // rather than a number from a different pass.
-        cell <- snapshots.of(cluster)
-        groups <- cell.fold(Map.empty[kui.kernel.GroupId, kui.consumer.domain.ConsumerGroup].pure[F])(
-          _.get.map(_.value.fold(Map.empty)(_.groups))
-        )
-      } yield answer.map(view => ConsumerMapping.topicConsumers(view, groups.get))
+      forTopic.forTopic(cluster, topic).map(_.map(ConsumerMapping.topicConsumers))
     }
 
   /** The wire query as the use case's, which is where the two `GroupSortField` enums meet.

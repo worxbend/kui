@@ -44,4 +44,34 @@ final class BrowserOidcStateSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("rebinding an existing session at capacity replaces its expiry index without premature eviction") {
+    TestControl.executeEmbed {
+      val s1 = SessionId.unsafe("s1")
+      val s2 = SessionId.unsafe("s2")
+      val s3 = SessionId.unsafe("s3")
+      for {
+        states <- BrowserOidcState.make[IO](maxEntries = 2)
+        b1 <- states.bind(s1, "st1-old")
+        b2 <- states.bind(s2, "st2")
+        // Advance 5 minutes and re-bind s1 while at capacity.
+        _ <- IO.sleep(5.minutes)
+        rebindS1 <- states.bind(s1, "st1-new")
+        // Advance another 5 minutes (10m total): s2 expires, s1's OLD expiry passes,
+        // but s1's NEW binding still has 5 minutes left!
+        _ <- IO.sleep(5.minutes)
+        s2Expired <- states.consume(s2, "st2")
+        b3 <- states.bind(s3, "st3")
+        wrongState <- states.consume(s1, "st1-old")
+        rightState <- states.consume(s1, "st1-new")
+        s3Consumed <- states.consume(s3, "st3")
+      } yield {
+        assert(b1 && b2 && rebindS1 && b3)
+        assertEquals(s2Expired, false)
+        assertEquals(wrongState, false)
+        assertEquals(rightState, true)
+        assertEquals(s3Consumed, true)
+      }
+    }
+  }
 }

@@ -41,8 +41,8 @@ final case class AdminTuning(
     */
   def validate: Either[NonEmptyList[ValidationError], AdminTuning] = {
     val problems = List(
-      positive("admin.requestTimeout", requestTimeout),
-      positive("admin.apiTimeout", apiTimeout),
+      kafkaTimeout("admin.requestTimeout", requestTimeout),
+      kafkaTimeout("admin.apiTimeout", apiTimeout),
       positive("admin.metadataRefresh", metadataRefresh),
       positive("admin.capabilityRefresh", capabilityRefresh),
       positiveCount("admin.topicChunkSize", topicChunkSize),
@@ -60,8 +60,13 @@ final case class AdminTuning(
     NonEmptyList.fromList(problems).toLeft(this)
   }
 
+  private def kafkaTimeout(field: String, value: FiniteDuration): Option[ValidationError] =
+    Option.when(value < 1.millisecond || value.toMillis > Int.MaxValue.toLong)(
+      ValidationError.Range(field, Some("1ms"), Some(s"${Int.MaxValue}ms"), value.toString)
+    )
+
   private def positive(field: String, value: FiniteDuration): Option[ValidationError] =
-    Option.when(value <= Duration.Zero)(
+    Option.when(value < 1.millisecond)(
       ValidationError.Range(field, Some("1ms"), None, value.toString)
     )
 

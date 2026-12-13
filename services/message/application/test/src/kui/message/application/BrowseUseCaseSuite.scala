@@ -282,6 +282,32 @@ final class BrowseUseCaseSuite extends KuiIOSuite {
     } yield assert(resumed.isLeft, "a cursor for another topic was accepted")
   }
 
+  test("a cursor with an invalid filterId fails closed rather than resuming unfiltered") {
+    val signedBadFilter = CursorCodec
+      .hmacSha256[IO](key)
+      .encode(
+        BrowseCursor(
+          v = BrowseCursor.Version,
+          cluster = cluster,
+          topic = topic,
+          direction = Direction.Forward,
+          perPartitionNext = Map(PartitionId.unsafe(0) -> Offset.unsafe(1L)),
+          filterId = Some("not-a-hex-id"),
+          keySerde = None,
+          valueSerde = None,
+          limit = 50,
+          isolation = kui.kernel.browse.IsolationLevel.Default,
+          expiresAt = Instant.now().plusSeconds(600)
+        )
+      )
+      .map(_.getOrElse(fail("the cursor under test could not be signed")))
+
+    for {
+      cursor <- signedBadFilter
+      resumed <- useCase(Nil).resume(cluster, topic, cursor, None, BrowseLimits.Default)
+    } yield assert(resumed.isLeft, s"expected invalid filterId to fail closed, got $resumed")
+  }
+
   test("a tampered cursor is refused rather than read as if the change were absent") {
     for {
       cursor <- cursorFor(Map(PartitionId.unsafe(0) -> Offset.unsafe(1L)))
@@ -456,9 +482,132 @@ final class BrowseUseCaseSuite extends KuiIOSuite {
     // `limit` would be a Follow control that worked once.
     val records = List(raw(0, "one"), raw(1, "two"), raw(2, "three")).map(_.asRight[KuiError])
 
-    events(useCase(records), request(limit = 1, live = true)).map(produced =>
+    events(useCase(records), request(limit = 1, live = true)).map { produced =>
       assertEquals(delivered(produced), List("one", "two", "three"))
+      assertEquals(produced.lastOption, Some(BrowseEvent.Finished(BrowseEnd.Exhausted, None)))
+    }
+  }
+
+  test("a scan deadline expiry emits consumed plus finished(budget) with a resumable cursor") {
+    val partition = PartitionId.unsafe(0)
+    val available = List(raw(0, "skip-0"), raw(1, "skip-1"), raw(2, "match-2"))
+    val deadlineSource: RecordSource[IO] = new RecordSource[IO] {
+      private def startOf(request: BrowseRequest): Long = request.seek match {
+        case SeekMode.Beginning => 0L
+        case SeekMode.AtOffsets(offsets) => offsets(partition).value
+        case other => fail(s"expected a beginning or resumed seek, got $other")
+      }
+
+      override def scan(
+          request: BrowseRequest,
+          budget: PollBudget,
+          upperOffsets: Map[PartitionId, Offset]
+      ): Stream[IO, ScanEvent] = {
+        val from = startOf(request)
+        if from == 0L then
+          Stream.emits(available.take(2).map(ScanEvent.Record.apply)) ++
+            Stream.emit(ScanEvent.Completed(ScanCompletion.Deadline))
+        else
+          Stream.emits(available.filter(_.offset.value >= from).map(ScanEvent.Record.apply)) ++
+            Stream.emit(ScanEvent.Completed(ScanCompletion.End))
+      }
+
+      def browse(request: BrowseRequest, budget: PollBudget): Stream[IO, Either[KuiError, RawRecord]] =
+        Stream.raiseError[IO](new AssertionError("BrowseUseCase must consume scan, not browse"))
+
+      def assignedStarts(request: BrowseRequest): IO[Either[KuiError, Map[PartitionId, Offset]]] =
+        IO.pure(Right(Map(partition -> Offset.unsafe(startOf(request)))))
+    }
+
+    val browse = BrowseUseCase.make[IO](
+      clusters,
+      serdes("<nothing fails>"),
+      deadlineSource,
+      CursorCodec.hmacSha256[IO](key),
+      FilterSource.unsupported[IO],
+      RecordMasking.none[IO]
     )
+
+    for {
+      first <- browse.browse(request(limit = 1, filter = Some("match")), budget).compile.toList
+      _ = assert(
+        first.forall {
+          case BrowseEvent.Failed(_) => false
+          case _ => true
+        },
+        s"deadline expiry must not emit Failed: $first"
+      )
+      _ = assert(
+        first.exists {
+          case _: BrowseEvent.Consumed => true
+          case _ => false
+        },
+        s"deadline expiry must emit Consumed: $first"
+      )
+      token = first.lastOption match {
+        case Some(BrowseEvent.Finished(BrowseEnd.Budget, Some(cursor))) => cursor
+        case other => fail(s"expected Finished(Budget, Some(cursor)), got $other")
+      }
+      resumed <- browse.resume(cluster, topic, token, Some("match"), BrowseLimits.Default)
+      secondRequest = resumed.getOrElse(fail(s"deadline cursor did not resume: $resumed"))
+      second <- browse.browse(secondRequest, budget).compile.toList
+    } yield {
+      assertEquals(delivered(first), Nil)
+      assertEquals(delivered(second), List("match-2"))
+      assertEquals(
+        second.lastOption.map {
+          case BrowseEvent.Finished(reason, _) => reason
+          case other => fail(s"expected Finished, got $other")
+        },
+        Some(BrowseEnd.Limit)
+      )
+    }
+  }
+
+  test("scan completion reasons distinguish budget exhaustion from reaching the captured end") {
+    val partition = PartitionId.unsafe(0)
+    def sourceEndingWith(completion: ScanCompletion): RecordSource[IO] = new RecordSource[IO] {
+      override def scan(
+          request: BrowseRequest,
+          budget: PollBudget,
+          upperOffsets: Map[PartitionId, Offset]
+      ): Stream[IO, ScanEvent] =
+        Stream.emit(ScanEvent.Record(raw(0, "skip"))) ++ Stream.emit(ScanEvent.Completed(completion))
+
+      def browse(request: BrowseRequest, budget: PollBudget): Stream[IO, Either[KuiError, RawRecord]] =
+        Stream.raiseError[IO](new AssertionError("BrowseUseCase must consume scan, not browse"))
+
+      def assignedStarts(request: BrowseRequest): IO[Either[KuiError, Map[PartitionId, Offset]]] =
+        IO.pure(Right(Map(partition -> Offset.unsafe(0L))))
+    }
+
+    def runWith(completion: ScanCompletion): IO[Option[BrowseEvent]] = {
+      val browse = BrowseUseCase.make[IO](
+        clusters,
+        serdes("<nothing fails>"),
+        sourceEndingWith(completion),
+        CursorCodec.hmacSha256[IO](key),
+        FilterSource.unsupported[IO],
+        RecordMasking.none[IO]
+      )
+      browse.browse(request(limit = 5, filter = Some("nomatch")), budget).compile.toList.map(_.lastOption)
+    }
+
+    for {
+      recordBudget <- runWith(ScanCompletion.RecordBudget)
+      byteBudget <- runWith(ScanCompletion.ByteBudget)
+      end <- runWith(ScanCompletion.End)
+    } yield {
+      assert(recordBudget match {
+        case Some(BrowseEvent.Finished(BrowseEnd.Budget, Some(_))) => true
+        case _ => false
+      })
+      assert(byteBudget match {
+        case Some(BrowseEvent.Finished(BrowseEnd.Budget, Some(_))) => true
+        case _ => false
+      })
+      assertEquals(end, Some(BrowseEvent.Finished(BrowseEnd.Exhausted, None)))
+    }
   }
 
   test("a browse that hit its limit says so and hands back a cursor") {
@@ -818,6 +967,26 @@ final class BrowseUseCaseSuite extends KuiIOSuite {
     } yield {
       assertEquals(pairs, List((cluster, topic)))
       assertEquals(delivered(produced), List("****", "****"))
+    }
+  }
+
+  test("empty string payloads stay non-absent while null tombstones are marked absent") {
+    val tombstone = raw(0, "").copy(key = None, value = None, keySize = 0, valueSize = 0)
+    val emptyValue = raw(1, "").copy(
+      key = Some(Array.emptyByteArray),
+      value = Some(Array.emptyByteArray),
+      keySize = 0,
+      valueSize = 0
+    )
+
+    events(useCase(List(tombstone.asRight, emptyValue.asRight)), request(10)).map { produced =>
+      val records = produced.collect { case BrowseEvent.Record(r) => r }
+      assertEquals(records.size, 2)
+      assertEquals(records(0).key.absent, true)
+      assertEquals(records(0).value.absent, true)
+      assertEquals(records(1).key.absent, false)
+      assertEquals(records(1).value.absent, false)
+      assertEquals(records(1).value.text, "")
     }
   }
 

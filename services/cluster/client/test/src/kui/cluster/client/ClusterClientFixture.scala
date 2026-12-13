@@ -187,7 +187,8 @@ object ClusterClientFixture {
 
   def client(
       fake: Fake,
-      config: ClusterProfilesConfig = ClusterProfilesConfig.default
+      config: ClusterProfilesConfig = ClusterProfilesConfig.default,
+      telemetry: Telemetry[IO] = Telemetry.noop[IO]
   ): Resource[IO, (ClusterProfiles[IO], FakeStructuredLogger[IO])] =
     for {
       logger <- Resource.eval(FakeStructuredLogger[IO])
@@ -197,7 +198,7 @@ object ClusterClientFixture {
         PrincipalCodec.inProcess[IO],
         UserName.unsafe("kui-topic-service"),
         config,
-        Telemetry.noop[IO],
+        telemetry,
         logger
       )
     } yield (profiles, logger)

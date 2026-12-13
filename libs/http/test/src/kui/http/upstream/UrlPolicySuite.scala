@@ -3,8 +3,11 @@ package kui.http.upstream
 import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicInteger
 
+import scala.concurrent.duration.DurationInt
+
 import cats.data.NonEmptyList
-import cats.effect.{IO, Resource}
+import cats.effect.testkit.TestControl
+import cats.effect.{IO, Ref, Resource}
 import cats.syntax.all.*
 import com.sun.net.httpserver.HttpServer
 import munit.CatsEffectSuite
@@ -77,20 +80,85 @@ final class UrlPolicySuite extends CatsEffectSuite {
   }
 
   test("a policy refusal is not retried and does not fail over to the next address") {
-    // The next address would be refused for the same reason, and repeating a refusal only delays
-    // the answer. It is a policy decision, not a transport wobble.
+    // The next address is allowed under Strict, so any failover would contact the stub, and any retry
+    // would sleep for backoff under virtual time. A policy refusal must fail immediately with zero
+    // elapsed time and zero upstream calls.
     val config = UpstreamFixture
-      .config("registry", NonEmptyList.of(url("http://10.0.0.1"), url("http://10.0.0.2")))
-      .copy(urlPolicy = UrlPolicy.Strict)
+      .config("registry", NonEmptyList.of(url("http://10.0.0.1"), url("https://registry.example.com")))
+      .copy(urlPolicy = UrlPolicy.Strict, maxRetries = 3, retryBase = 1.second)
 
-    UpstreamFixture.recording(ResponseKind.Ok).flatMap { stub =>
+    val program = UpstreamFixture.recording(ResponseKind.Ok).flatMap { stub =>
       UpstreamFixture.client(config, stub.backend).use { client =>
         for {
-          _ <- basicRequest.get(uri"http://ignored/x").send(client.backend).attempt
+          timed <- basicRequest.get(uri"http://ignored/x").send(client.backend).attempt.timed
           reached <- stub.calls
-        } yield assertEquals(reached, 0)
+        } yield (timed._1, timed._2, reached)
       }
     }
+
+    TestControl.executeEmbed(program).map { (elapsed, outcome, reached) =>
+      assertEquals(elapsed, 0.millis, "URL policy refusal waited on retry backoff")
+      assertEquals(reached, 0, "URL policy refusal failed over to the allowed address")
+      outcome match {
+        case Left(UpstreamFailure(error: InfrastructureError.Unreachable)) =>
+          assertEquals(error.upstream, "registry")
+          assert(error.cause.contains("refused by the URL policy"), error.cause)
+        case other =>
+          fail(s"expected Left(UpstreamFailure(InfrastructureError.Unreachable)), got $other")
+      }
+    }
+  }
+
+  test("HttpTls.AddressRejected (direct or wrapped) is neither retried nor failed over") {
+    val config = UpstreamFixture
+      .config(
+        "registry",
+        NonEmptyList.of(url("https://blocked.example.com"), url("https://allowed.example.com"))
+      )
+      .copy(urlPolicy = UrlPolicy.Strict, maxRetries = 3, retryBase = 1.second)
+
+    def runCase(failure: Throwable) = {
+      val program = for {
+        calls <- Ref.of[IO, Int](0)
+        hosts <- Ref.of[IO, List[String]](Nil)
+        stub = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest.thenRespondF { request =>
+          val host = request.uri.host.getOrElse("")
+          calls.update(_ + 1) *> hosts.update(_ :+ host) *> {
+            if host == "blocked.example.com" then IO.raiseError(failure)
+            else IO.pure(ResponseStub.adjust("ok", StatusCode.Ok))
+          }
+        }
+        result <- UpstreamFixture.client(config, stub).use { client =>
+          for {
+            timed <- basicRequest.get(uri"https://ignored/subjects").send(client.backend).attempt.timed
+            count <- calls.get
+            contacted <- hosts.get
+          } yield (timed._1, timed._2, count, contacted)
+        }
+      } yield result
+
+      TestControl.executeEmbed(program).map { (elapsed, outcome, count, contacted) =>
+        assertEquals(elapsed, 0.millis, s"AddressRejected ($failure) waited on retry backoff")
+        assertEquals(count, 1, s"AddressRejected ($failure) retried or failed over")
+        assertEquals(contacted, List("blocked.example.com"))
+        outcome match {
+          case Left(UpstreamFailure(error: InfrastructureError.Unreachable)) =>
+            assertEquals(error.upstream, "registry")
+          case other =>
+            fail(s"expected Left(UpstreamFailure(InfrastructureError.Unreachable)), got $other")
+        }
+      }
+    }
+
+    val wrappedConnect = {
+      val ex = new java.net.ConnectException("dns check rejected")
+      val _ = ex.initCause(HttpTls.AddressRejected())
+      ex
+    }
+
+    runCase(HttpTls.AddressRejected()) *>
+      runCase(new RuntimeException("transport wrapped", HttpTls.AddressRejected())) *>
+      runCase(wrappedConnect)
   }
 
   test("the transport cannot follow redirects outside the configured endpoint set") {

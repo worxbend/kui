@@ -174,6 +174,40 @@ final class FileConfigStoreSuite extends KuiIOSuite {
     }
   }
 
+  test("mixedPlaintextSecretAndCipherNodeIsRejectedAndRecordedAsUnreadable") {
+    val root = StoreFixtures.fileStoreRoot(List("settings/global.json"))
+    StoreFixtures.writeInto(
+      root,
+      "cluster/mixed.json",
+      """{"envelopeVersion":1,"key":"cluster/mixed","version":1,"updatedAt":"2026-09-03T09:00:00Z","updatedBy":"gitops","deleted":false,"payload":{"security":{"password":{"$secret":"plain"},"truststorePassword":{"$enc":{"alg":"AES-256-GCM","keyId":"k1","iv":"AAAA","ct":"BBBB"}}}}}"""
+    )
+    for {
+      store <- storeAt(root)
+      mixed <- store.get(StoreKey(StoreSection.Cluster, "mixed"))
+      health <- store.health
+    } yield {
+      assertEquals(mixed, None)
+      assertEquals(health.unreadableKeys, List(StoreKey(StoreSection.Cluster, "mixed")))
+    }
+  }
+
+  test("literalEncTextAndNonMarkerObjectsAreAccepted") {
+    val root = StoreFixtures.fileStoreRoot(List("settings/global.json"))
+    StoreFixtures.writeInto(
+      root,
+      "cluster/literal-enc.json",
+      """{"envelopeVersion":1,"key":"cluster/literal-enc","version":1,"updatedAt":"2026-09-03T09:00:00Z","updatedBy":"gitops","deleted":false,"payload":{"displayName":"$enc","note":"mentions \"$enc\" in prose","metadata":{"$enc":"not-a-marker","other":true}}}"""
+    )
+    for {
+      store <- storeAt(root)
+      loaded <- store.get(StoreKey(StoreSection.Cluster, "literal-enc"))
+      health <- store.health
+    } yield {
+      assert(loaded.isDefined, "literal \"$enc\" text and non-marker objects must not false-positive")
+      assertEquals(health.unreadableKeys, Nil)
+    }
+  }
+
   test("emptyStoreSatisfiesTheSameContract") {
     val store = ConfigStore.empty[IO]
     for {

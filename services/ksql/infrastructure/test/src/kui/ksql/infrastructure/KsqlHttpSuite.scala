@@ -1,7 +1,7 @@
 package kui.ksql.infrastructure
 
-import cats.effect.IO
-import fs2.Stream
+import cats.effect.{IO, Ref}
+import fs2.{Chunk, Stream}
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.impl.cats.implicits.*
 import sttp.client4.testing.{BackendStub, ResponseStub, StreamBackendStub, StubBody}
@@ -628,5 +628,93 @@ final class KsqlHttpSuite extends KuiIOSuite {
         assertEquals(error.message, "the ksqlDB cluster refused this statement and gave no reason")
       case Right(other) => fail(s"expected a refusal, got $other")
     }
+  }
+
+  test("a /ksql statement response past the byte ceiling fails and configures maxResponseBodyLength") {
+    val oversized = "x" * (KsqlHttp.MaxStatementResponseBytes.toInt + 1)
+
+    for {
+      seenMax <- Ref.of[IO, Option[Long]](None)
+      calls: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF { request =>
+          seenMax
+            .set(request.options.maxResponseBodyLength)
+            .as(ResponseStub.adjust(oversized, StatusCode.Ok): sttp.client4.Response[StubBody])
+        }
+      streaming: StreamBackend[IO, Fs2Streams[IO]] =
+        StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+          .thenRespondF(_ => IO.pure(ResponseStub.adjust(Stream.empty.covaryAll[IO, Byte], StatusCode.Ok)))
+      client = new KsqlHttp[IO](
+        calls,
+        streaming,
+        base,
+        scala.concurrent.duration.Duration(30, "seconds"),
+        KsqlCredentials.anonymous[IO]
+      )
+      result <- client.objects
+      configuredMax <- seenMax.get
+    } yield {
+      assertEquals(configuredMax, Some(KsqlHttp.MaxStatementResponseBytes))
+      assertEquals(result.left.toOption.map(_.code), Some(ErrorCode.UpstreamKsql))
+    }
+  }
+
+  test("a non-2xx push-query error body is capped at MaxErrorResponseBytes without exhausting memory") {
+    val infiniteErrorBody: Stream[IO, Byte] =
+      Stream.chunk(Chunk.array(Array.fill[Byte](8192)('e'.toByte))).repeat
+    val calls: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ => IO.pure(ResponseStub.adjust("[]", StatusCode.Ok): sttp.client4.Response[StubBody]))
+    val streaming: StreamBackend[IO, Fs2Streams[IO]] =
+      StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ => IO.pure(ResponseStub.adjust(infiniteErrorBody, StatusCode.InternalServerError)))
+    val client = new KsqlHttp[IO](
+      calls,
+      streaming,
+      base,
+      scala.concurrent.duration.Duration(30, "seconds"),
+      KsqlCredentials.anonymous[IO]
+    )
+    val statement = KsqlStatement.parse("SELECT * FROM ORDERS EMIT CHANGES;").toOption.get
+
+    client
+      .rows(statement)
+      .compile
+      .toList
+      .timeout(scala.concurrent.duration.Duration(5, "seconds"))
+      .map { frames =>
+        assertEquals(frames.size, 1)
+        assertEquals(frames.head.left.toOption.map(_.code), Some(ErrorCode.UpstreamUnusable))
+      }
+  }
+
+  test("a newline-free push-query stream exceeding MaxStreamFrameBytes fails cleanly with UpstreamKsql") {
+    val header = "[{\"header\":{\"queryId\":\"q\",\"schema\":\"`ID` STRING\"}},\n"
+    val infiniteLine: Stream[IO, Byte] =
+      Stream.chunk(Chunk.array(header.getBytes("UTF-8"))) ++
+        Stream.chunk(Chunk.array(Array.fill[Byte](8192)('a'.toByte))).repeat
+    val calls: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ => IO.pure(ResponseStub.adjust("[]", StatusCode.Ok): sttp.client4.Response[StubBody]))
+    val streaming: StreamBackend[IO, Fs2Streams[IO]] =
+      StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ => IO.pure(ResponseStub.adjust(infiniteLine, StatusCode.Ok)))
+    val client = new KsqlHttp[IO](
+      calls,
+      streaming,
+      base,
+      scala.concurrent.duration.Duration(30, "seconds"),
+      KsqlCredentials.anonymous[IO]
+    )
+    val statement = KsqlStatement.parse("SELECT * FROM ORDERS EMIT CHANGES;").toOption.get
+
+    client
+      .rows(statement)
+      .compile
+      .toList
+      .timeout(scala.concurrent.duration.Duration(5, "seconds"))
+      .map { frames =>
+        assertEquals(frames.headOption, Some(Right(QueryFrame.Header(List("ID")))))
+        assertEquals(frames.lastOption.flatMap(_.left.toOption.map(_.code)), Some(ErrorCode.UpstreamKsql))
+        assertEquals(frames.size, 2)
+      }
   }
 }

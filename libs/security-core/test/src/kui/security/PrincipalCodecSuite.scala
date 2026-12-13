@@ -78,6 +78,29 @@ final class PrincipalCodecSuite extends FunSuite {
     )
   }
 
+  test("checkClaims handles expiresAt near Instant.MAX without DateTimeException overflow") {
+    val atMax = claims(expiresAt = Instant.MAX)
+    assertEquals(
+      PrincipalCodec.checkClaims(atMax, service, digest, Instant.MAX),
+      Right(atMax.principal)
+    )
+
+    val nearMax = claims(expiresAt = Instant.MAX.minusSeconds(2))
+    assertEquals(
+      PrincipalCodec.checkClaims(nearMax, service, digest, Instant.MAX),
+      Right(nearMax.principal)
+    )
+
+    val token = codec.sign(atMax)
+    assertEquals(codec.verify(token, service, digest, Instant.MAX), Right(atMax.principal))
+
+    val expiredBeforeMax = claims(expiresAt = Instant.MAX.minusSeconds(6))
+    assertEquals(
+      PrincipalCodec.checkClaims(expiredBeforeMax, service, digest, Instant.MAX),
+      Left(PrincipalError.Expired(expiredBeforeMax.expiresAt))
+    )
+  }
+
   test("a token minted for another call is refused even though everything else matches") {
     val token = codec.sign(claims(request = RequestDigest.ofRequestLine("DELETE", "/topics/orders")))
     assertEquals(codec.verify(token, service, digest, now), Left(PrincipalError.RequestMismatch))

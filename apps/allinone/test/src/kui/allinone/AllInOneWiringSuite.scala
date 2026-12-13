@@ -25,15 +25,19 @@ import kui.config.{
   StoreConfig,
   StreamingConfig,
   TopicsConfig,
-  UpstreamServiceConfig
+  UpstreamServiceConfig,
+  UrlPolicy
 }
 import kui.gateway.api.routing.ContractRouting
 import kui.gateway.app.GatewayServer
 import kui.http.KuiServer
 import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, ClusterSecurity}
-import kui.kernel.{ClusterId, Host, Port, PositiveInt, Secret, ServiceId}
+import kui.kernel.error.ErrorCode
+import kui.kernel.{ClusterId, Host, Port, PositiveInt, Secret, ServiceId, Subject}
 import kui.observability.Telemetry
-import kui.security.rbac.RbacPolicy
+import kui.schema.api.SchemaApi
+import kui.schema.contract.SchemaEndpoints
+import kui.security.rbac.{DefaultRole, RbacPolicy}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -160,6 +164,40 @@ final class AllInOneWiringSuite extends KuiIOSuite {
           logger
         )
         .use(clients => IO(assertEquals(clients.all.map(_.service), AllInOneWiring.Services)))
+    }
+  }
+
+  test("configOverloadOfServicesWiresEveryServiceAndEnforcesSchemaRbac") {
+    val denyAllRbac = RbacPolicy(roles = Nil, defaultRole = Some(DefaultRole(Nil)))
+    val config = AllInOneConfig.Default.copy(
+      clusters = List(unmeasuredCluster),
+      rbac = denyAllRbac
+    )
+
+    FakeStructuredLogger[IO].flatMap { logger =>
+      AllInOneWiring
+        .services[IO](
+          config,
+          Telemetry.noop[IO],
+          AllInOneFixture.principals,
+          logger,
+          urlPolicy = Some(UrlPolicy.Strict)
+        )
+        .use { clients =>
+          val schemaClient = clients.get(SchemaApi.Id).getOrElse(fail("missing schema client"))
+          schemaClient
+            .call(SchemaEndpoints.versions, (unmeasuredCluster.id, Subject.unsafe("orders-value")))(
+              AllInOneFixture.context
+            )
+            .map { result =>
+              assertEquals(clients.all.map(_.service), AllInOneWiring.Services)
+              assertEquals(
+                result.left.map(_.code),
+                Left(ErrorCode.Forbidden),
+                s"schema service must enforce config.rbac, got $result"
+              )
+            }
+        }
     }
   }
 

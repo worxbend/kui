@@ -240,6 +240,24 @@ object UpstreamClient {
     loop(error, 16)
   }
 
+  /** Policy refusals — either from the per-call URL check (`UpstreamFailure`) or from the transport's
+    * resolved-address check (`HttpTls.AddressRejected`) — must fail immediately without retry backoff or
+    * failover to another address.
+    */
+  private[upstream] def isPolicyRefusalCause(error: Throwable): Boolean = {
+    @annotation.tailrec
+    def loop(current: Throwable, remaining: Int): Boolean =
+      if current.isInstanceOf[UpstreamFailure] || current.isInstanceOf[HttpTls.AddressRejected] then true
+      else if remaining <= 0 then false
+      else
+        Option(current.getCause) match {
+          case Some(cause) if cause ne current => loop(cause, remaining - 1)
+          case _ => false
+        }
+
+    loop(error, 16)
+  }
+
   /** Stable classification for a streamed response that crossed its configured byte ceiling.
     *
     * The marker is private and attached only while translating the typed transport failure. Callers can
@@ -312,10 +330,13 @@ object UpstreamClient {
 
           case Left(error) =>
             val retryable = RetryPolicy.shouldRetry(request.method, Left(error), config.retryableStatuses)
-            // The circuit's own refusal is never retried: it exists precisely to stop calls, and a
-            // retry loop around it would defeat it entirely.
+            // Circuit, bulkhead, and URL/DNS policy refusals are never retried: each exists to stop
+            // calls immediately, and retrying around them would either defeat backpressure or stall on
+            // pointless backoff sleeps.
             val isRefusal =
-              error.isInstanceOf[CircuitOpenException] || error.isInstanceOf[BulkheadFullException]
+              error.isInstanceOf[CircuitOpenException] ||
+                error.isInstanceOf[BulkheadFullException] ||
+                isPolicyRefusalCause(error)
 
             val isResponseLimit = isResponseLimitCause(error)
 
@@ -345,7 +366,8 @@ object UpstreamClient {
       urls.tail.foldLeft(sendTo(request, urls.head)) { (previous, url) =>
         previous.handleErrorWith {
           case error
-              if Failover.isConnectionFailure(error) &&
+              if !isPolicyRefusalCause(error) &&
+                Failover.isConnectionFailure(error) &&
                 (RetryPolicy.isIdempotent(request.method) || Failover.isBeforeTransmission(error)) =>
             sendTo(request, url)
           case other => Async[F].raiseError(other)
@@ -377,7 +399,7 @@ object UpstreamClient {
             .attempt
             .flatMap {
               case Right(response) => failover.markHealthy(url).as(response)
-              case Left(error) if Failover.isConnectionFailure(error) =>
+              case Left(error) if !isPolicyRefusalCause(error) && Failover.isConnectionFailure(error) =>
                 failover.markFailed(url) *> Async[F].raiseError(error)
               case Left(error) => Async[F].raiseError(error)
             }

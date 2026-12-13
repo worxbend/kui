@@ -103,13 +103,15 @@ final case class SeriesWindow[A] private (
 
   /** Whether a sample at this instant would be kept rather than dropped as already too old.
     *
-    * Only an out-of-order sample can fail this — one that arrives after a newer one and is more than `maxAge`
-    * behind it. That happens when an operator corrects a clock backwards, and silently keeping it would push
-    * a point off the left edge of every chart drawn from this window.
+    * Only an out-of-order sample can fail this — one that arrives after a newer one and is either more than
+    * `maxAge` behind it or older than the oldest retained bucket in a ring already full at `maxSamples`. That
+    * happens when an operator corrects a clock backwards, and silently keeping it would push a point off the
+    * left edge of every chart drawn from this window.
     */
   def accepts(at: Instant): Boolean = {
     val start = bucketStart(at)
-    !start.isBefore(horizonFor(start))
+    !start.isBefore(horizonFor(start)) &&
+    !(samples.size >= maxSamples && oldest.exists(o => start.isBefore(o.at)))
   }
 
   /** Files a reading under its bucket and evicts whatever that made too old.

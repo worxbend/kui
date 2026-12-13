@@ -118,6 +118,34 @@ final class NameIndexSuite extends ScalaCheckSuite {
 
     assertEquals(NameIndex.fold(capital), small)
     assertEquals(NameIndex.of(List(name)).search(small, SearchMode.Plain), List(name))
+    assertEquals(NameIndex.takePlain(List(name), small, 5)(identity), List(name))
+  }
+
+  property("takePlainMatchesIndexPlainSearchTakenToLimit") {
+    forAll(namesGen, queryGen, Gen.chooseNum(-1, 20)) { (names: List[String], query: String, limit: Int) =>
+      val expected = NameIndex.of(names).search(query, SearchMode.Plain).take(limit)
+      assertEquals(NameIndex.takePlain(names, query, limit)(identity), expected)
+    }
+  }
+
+  test("takePlainStopsScanningOnceLimitMatchesAreFound") {
+    val visited = new java.util.concurrent.atomic.AtomicInteger(0)
+    val items = Iterator.from(1).map { i =>
+      val _ = visited.incrementAndGet()
+      (i, if i % 2 == 0 then s"orders-$i" else s"payments-$i")
+    }
+
+    val hits = NameIndex.takePlain(items, "ORDERS", 3)(_._2)
+    assertEquals(hits.map(_._1), List(2, 4, 6))
+    assertEquals(visited.get(), 6, "takePlain must stop scanning as soon as limit matches are collected")
+
+    val zeroVisited = new java.util.concurrent.atomic.AtomicInteger(0)
+    val zeroItems = Iterator.from(1).map { i =>
+      val _ = zeroVisited.incrementAndGet()
+      s"orders-$i"
+    }
+    assertEquals(NameIndex.takePlain(zeroItems, "orders", 0)(identity), Nil)
+    assertEquals(zeroVisited.get(), 0)
   }
 
   // -------------------------------------------------------------------------------------------

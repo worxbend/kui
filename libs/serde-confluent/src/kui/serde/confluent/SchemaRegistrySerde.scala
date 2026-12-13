@@ -192,12 +192,15 @@ object SchemaRegistrySerde {
 
         def serialize(input: String, headers: List[RawHeader]): F[Either[SerializeFailure, Array[Byte]]] =
           registry.latestForSubject(subject).flatMap {
-            case Left(error) => encodeFail(error.message).pure[F]
+            case Left(error) => Left(SerializeFailure.registry(name, error)).pure[F]
             case Right(None) =>
-              encodeFail(
-                s"the registry has no subject '$subject', so KUI does not know what schema to write this " +
-                  s"record against. Register one, or set the '$SubjectParameter' parameter to the subject " +
-                  "this topic actually uses"
+              Left(
+                SerializeFailure.notFound(
+                  name,
+                  s"the registry has no subject '$subject', so KUI does not know what schema to write this " +
+                    s"record against. Register one, or set the '$SubjectParameter' parameter to the subject " +
+                    "this topic actually uses"
+                )
               ).pure[F]
             case Right(Some(found)) => encodeWith(found, input)
           }
@@ -209,12 +212,19 @@ object SchemaRegistrySerde {
         input: String
     ): F[Either[SerializeFailure, Array[Byte]]] =
       parseAndCache(found).map {
-        case Left(why) => encodeFail(why)
+        case Left(why) => Left(SerializeFailure.encode(name, why))
         case Right(ParsedSchema.Avro(schema)) =>
-          AvroPayload.encode(schema, input).map(WireFormat.frame(found.id, _)).leftFlatMap(encodeFail)
+          AvroPayload
+            .encode(schema, input)
+            .map(WireFormat.frame(found.id, _))
+            .leftMap(SerializeFailure.validation(name, _))
         case Right(ParsedSchema.Json(schema)) =>
-          JsonSchemaPayload.encode(schema, input).map(WireFormat.frame(found.id, _)).leftFlatMap(encodeFail)
-        case Right(ParsedSchema.Protobuf(_)) => encodeFail(protobufWriteUnsupported(found.id))
+          JsonSchemaPayload
+            .encode(schema, input)
+            .map(WireFormat.frame(found.id, _))
+            .leftMap(SerializeFailure.validation(name, _))
+        case Right(ParsedSchema.Protobuf(_)) =>
+          Left(SerializeFailure.unsupported(name, protobufWriteUnsupported(found.id)))
       }
 
     /** Parses a schema, or returns the one already parsed. Only successes are cached: a schema KUI could not
@@ -253,8 +263,5 @@ object SchemaRegistrySerde {
 
     private def fail(cause: String): Either[DeserializeFailure, DeserializeResult] =
       Left(DeserializeFailure(name, cause))
-
-    private def encodeFail(cause: String): Either[SerializeFailure, Array[Byte]] =
-      Left(SerializeFailure(name, cause))
   }
 }

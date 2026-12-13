@@ -2,6 +2,7 @@ package kui.consumer.infrastructure
 
 import java.time.Instant
 
+import cats.data.EitherT
 import cats.effect.kernel.Async
 import cats.effect.kernel.implicits.parallelForGenSpawn
 import cats.syntax.all.*
@@ -135,21 +136,21 @@ object KafkaGroupAdminPort {
       val partitions = scope.partitions
 
       (for {
-        offline <- eitherT(offsets.leaderless(connection, partitions))
+        offline <- EitherT(offsets.leaderless(connection, partitions))
         askable = partitions.diff(offline)
-        begin <- eitherT(
+        begin <- EitherT(
           offsets.beginningOffsets(connection, askable).map(_.flatMap(requireResults(_, askable)))
         )
-        end <- eitherT(offsets.endOffsets(connection, askable).map(_.flatMap(requireResults(_, askable))))
-        committed <- eitherT(
+        end <- EitherT(offsets.endOffsets(connection, askable).map(_.flatMap(requireResults(_, askable))))
+        committed <- EitherT(
           admin
             .committedOffsets(connection, List(group), Some(partitions), requireStable = true)
             .map(_.flatMap(requireResult(_, group)))
         )
         timestamps <- at match {
-          case None => eitherT(Map.empty[TopicPartition, Option[Offset]].asRight[KuiError].pure[F])
+          case None => EitherT.pure[F, KuiError](Map.empty[TopicPartition, Option[Offset]])
           case Some(instant) =>
-            eitherT(
+            EitherT(
               offsets
                 .offsetsForTimes(connection, askable.map(_ -> instant.toEpochMilli).toMap)
                 .map(_.flatMap(requireResults(_, askable)))
@@ -306,20 +307,6 @@ object KafkaGroupAdminPort {
       case SkipReason.Unsupported(feature) => kui.kernel.error.ApplicationError.Unsupported(feature)
       case SkipReason.NoLeader => kui.kernel.error.ApplicationError.InvalidState(reason.message)
       case SkipReason.Failed(code, detail) => kui.kernel.error.ApplicationError.Refused(code, detail)
-    }
-
-    /** A three-line `EitherT`, for the same reason the reset use case has one: the window is a sequence of
-      * calls where any one can fail, and a `for` over `Either` inside `F` reads as that sequence.
-      */
-    private def eitherT[A](fa: F[Either[KuiError, A]]): EitherStep[A] = EitherStep(fa)
-
-    final private case class EitherStep[A](value: F[Either[KuiError, A]]) {
-      def map[B](f: A => B): EitherStep[B] = EitherStep(value.map(_.map(f)))
-      def flatMap[B](f: A => EitherStep[B]): EitherStep[B] =
-        EitherStep(value.flatMap {
-          case Right(a) => f(a).value
-          case Left(error) => error.asLeft[B].pure[F]
-        })
     }
   }
 }

@@ -2,6 +2,8 @@ package kui.message.api
 
 import java.time.Instant
 
+import scala.annotation.unused
+
 import io.circe.syntax.*
 
 import kui.contracts.ErrorEnvelope
@@ -112,13 +114,12 @@ object MessageMapping {
 
   /** A decoded half of a record.
     *
-    * A payload with no bytes and no text is reported as `kind = "null"`, which is how a tombstone's absent
-    * value and a record with no key are told apart from a value that really is the empty string. The two
-    * render differently and mean entirely different things.
+    * An absent payload (no key, or a tombstone's null value) is reported as `kind = "null"`, while a present
+    * zero-byte payload (such as the empty string `""`) keeps its decoded kind. The two render differently and
+    * mean entirely different things.
     */
-  def payload(decoded: Decoded, serialisedSize: Int): DecodedPayloadDto =
-    if serialisedSize == 0 && decoded.text.isEmpty then
-      DecodedPayloadDto.absent(decoded.serde.value).copy(properties = decoded.properties)
+  def payload(decoded: Decoded, @unused serialisedSize: Int): DecodedPayloadDto =
+    if decoded.absent then DecodedPayloadDto.absent(decoded.serde.value).copy(properties = decoded.properties)
     else
       DecodedPayloadDto(
         text = decoded.text,

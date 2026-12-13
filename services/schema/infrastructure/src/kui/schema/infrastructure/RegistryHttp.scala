@@ -1,13 +1,16 @@
 package kui.schema.infrastructure
 
+import scala.annotation.tailrec
+
 import cats.effect.kernel.Async
 import cats.syntax.all.*
 import io.circe.{parser, Decoder, HCursor, Json}
+import sttp.capabilities.StreamMaxLengthExceededException
 import sttp.client4.*
 import sttp.model.{MediaType, Method, StatusCode, Uri}
 
 import kui.config.SafeUrl
-import kui.http.upstream.{UpstreamClient, UpstreamFailure}
+import kui.http.upstream.{BoundedResponse, UpstreamClient, UpstreamFailure}
 import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, InfrastructureError, KuiError}
 import kui.kernel.{SchemaId, Subject}
 import kui.schema.domain.*
@@ -43,10 +46,19 @@ import kui.schema.domain.*
 final class RegistryHttp[F[_]: Async](
     backend: Backend[F],
     baseUrl: SafeUrl,
-    credentials: RegistryCredentials[F]
+    credentials: RegistryCredentials[F],
+    maxResponseBytes: Long
 ) extends SchemaRegistryPort[F] {
 
+  def this(
+      backend: Backend[F],
+      baseUrl: SafeUrl,
+      credentials: RegistryCredentials[F]
+  ) = this(backend, baseUrl, credentials, RegistryHttp.DefaultMaxResponseBytes)
+
   import RegistryHttp.*
+
+  private val responseLimit: Long = math.max(1L, maxResponseBytes)
 
   /** The address every request below is built against, with the configured **path stripped**.
     *
@@ -94,39 +106,45 @@ final class RegistryHttp[F[_]: Async](
     * there is nothing left to ask them about.
     */
   def summary(subject: Subject): F[Either[KuiError, Option[SubjectSummary]]] =
-    versions(subject).flatMap {
-      case Left(error) => error.asLeft[Option[SubjectSummary]].pure[F]
-      case Right(None) => none[SubjectSummary].asRight[KuiError].pure[F]
-      case Right(Some(numbers)) =>
-        (schema(subject, VersionSelector.Latest), subjectCompatibility(subject)).tupled.map {
-          case (Left(error), _) => error.asLeft[Option[SubjectSummary]]
-          case (_, Left(error)) => error.asLeft[Option[SubjectSummary]]
-          case (Right(latest), Right(ownLevel)) =>
-            SubjectSummary(
-              subject = subject,
-              // Absent when the latest version went away between the two requests. The count still
-              // stands: it was measured, and a row with a count and no format says exactly that.
-              format = latest.map(_.format),
-              versionCount = Some(numbers.size),
-              compatibility = ownLevel.map(SubjectCompatibility.own)
-            ).some.asRight[KuiError]
-        }
+    withValidSubject(subject) { _ =>
+      versions(subject).flatMap {
+        case Left(error) => error.asLeft[Option[SubjectSummary]].pure[F]
+        case Right(None) => none[SubjectSummary].asRight[KuiError].pure[F]
+        case Right(Some(numbers)) =>
+          (schema(subject, VersionSelector.Latest), subjectCompatibility(subject)).tupled.map {
+            case (Left(error), _) => error.asLeft[Option[SubjectSummary]]
+            case (_, Left(error)) => error.asLeft[Option[SubjectSummary]]
+            case (Right(latest), Right(ownLevel)) =>
+              SubjectSummary(
+                subject = subject,
+                // Absent when the latest version went away between the two requests. The count still
+                // stands: it was measured, and a row with a count and no format says exactly that.
+                format = latest.map(_.format),
+                versionCount = Some(numbers.size),
+                compatibility = ownLevel.map(SubjectCompatibility.own)
+              ).some.asRight[KuiError]
+          }
+      }
     }
 
   def versions(subject: Subject): F[Either[KuiError, Option[List[SchemaVersion]]]] =
-    get(root.addPath("subjects", subject.value, "versions")).map(_.flatMap {
-      case None => Right(None)
-      case Some(body) =>
-        decode[List[Int]](body, "a JSON array of version numbers").map(numbers =>
-          Some(numbers.filter(_ >= 1).sorted.map(SchemaVersion.unsafe))
-        )
-    })
+    withValidSubject(subject) { valid =>
+      get(root.addPath("subjects", valid, "versions")).map(_.flatMap {
+        case None => Right(None)
+        case Some(body) =>
+          decode[List[Int]](body, "a JSON array of version numbers").map(numbers =>
+            Some(numbers.filter(_ >= 1).sorted.map(SchemaVersion.unsafe))
+          )
+      })
+    }
 
   def schema(subject: Subject, version: VersionSelector): F[Either[KuiError, Option[RegisteredSchema]]] =
-    get(root.addPath("subjects", subject.value, "versions", version.path)).map(_.flatMap {
-      case None => Right(None)
-      case Some(body) => parseSchema(body, subject).map(Some(_))
-    })
+    withValidSubject(subject) { valid =>
+      get(root.addPath("subjects", valid, "versions", version.path)).map(_.flatMap {
+        case None => Right(None)
+        case Some(body) => parseSchema(body, subject).map(Some(_))
+      })
+    }
 
   def globalCompatibility: F[Either[KuiError, CompatibilityLevel]] =
     get(root.addPath("config")).map(_.flatMap {
@@ -141,10 +159,12 @@ final class RegistryHttp[F[_]: Async](
     // is why it is `None` rather than an error. It is also, unhelpfully, what a registry answers for a
     // subject that does not exist at all; the two are told apart by the caller, which has already looked
     // the subject up, rather than by a second request from here.
-    get(root.addPath("config", subject.value)).map(_.flatMap {
-      case None => Right(None)
-      case Some(body) => parseLevel(body)
-    })
+    withValidSubject(subject) { valid =>
+      get(root.addPath("config", valid)).map(_.flatMap {
+        case None => Right(None)
+        case Some(body) => parseLevel(body)
+      })
+    }
 
   /** Two requests, because the Confluent API answers registration with an id and no version.
     *
@@ -164,27 +184,28 @@ final class RegistryHttp[F[_]: Async](
     * because that sentence — "Schema being registered is incompatible with an earlier schema" and the reason
     * it gives — is the only part of the answer an operator can act on.
     */
-  def register(subject: Subject, proposed: ProposedSchema): F[Either[KuiError, RegisteredVersion]] = {
-    val body = schemaBody(proposed)
+  def register(subject: Subject, proposed: ProposedSchema): F[Either[KuiError, RegisteredVersion]] =
+    withValidSubject(subject) { valid =>
+      val body = schemaBody(proposed)
 
-    post(root.addPath("subjects", subject.value, "versions"), body, RegisteredField).flatMap {
-      // A 404 on registration is not an absence: the subject is *created* by this call, so there is nothing
-      // that could be missing. It is the same misconfigured address `subjects` reports.
-      case Left(error) => error.asLeft[RegisteredVersion].pure[F]
-      case Right(None) =>
-        notARegistry(s"POST /subjects/${subject.value}/versions answered 404")
-          .asLeft[RegisteredVersion]
-          .pure[F]
-      case Right(Some(answer)) =>
-        parseId(answer) match {
-          case Left(error) => error.asLeft[RegisteredVersion].pure[F]
-          case Right(id) =>
-            lookupVersion(subject, body).map(version =>
-              RegisteredVersion(subject, id, version).asRight[KuiError]
-            )
-        }
+      post(root.addPath("subjects", valid, "versions"), body, RegisteredField).flatMap {
+        // A 404 on registration is not an absence: the subject is *created* by this call, so there is nothing
+        // that could be missing. It is the same misconfigured address `subjects` reports.
+        case Left(error) => error.asLeft[RegisteredVersion].pure[F]
+        case Right(None) =>
+          notARegistry(s"POST /subjects/$valid/versions answered 404")
+            .asLeft[RegisteredVersion]
+            .pure[F]
+        case Right(Some(answer)) =>
+          parseId(answer) match {
+            case Left(error) => error.asLeft[RegisteredVersion].pure[F]
+            case Right(id) =>
+              lookupVersion(valid, body).map(version =>
+                RegisteredVersion(subject, id, version).asRight[KuiError]
+              )
+          }
+      }
     }
-  }
 
   /** Which version the schema just registered became, or `None` when the registry would not say.
     *
@@ -192,8 +213,8 @@ final class RegistryHttp[F[_]: Async](
     * swallows one. The registration has already succeeded; there is no failure left to report that would not
     * be a lie about what happened to the operator's schema.
     */
-  private def lookupVersion(subject: Subject, body: Json): F[Option[SchemaVersion]] =
-    post(root.addPath("subjects", subject.value), body).map {
+  private def lookupVersion(validSubject: String, body: Json): F[Option[SchemaVersion]] =
+    post(root.addPath("subjects", validSubject), body).map {
       case Right(Some(answer)) =>
         parser
           .parse(answer)
@@ -216,24 +237,33 @@ final class RegistryHttp[F[_]: Async](
     put(root.addPath("config"), levelBody(level)).map(_.void)
 
   def setSubjectCompatibility(subject: Subject, level: CompatibilityLevel): F[Either[KuiError, Unit]] =
-    put(root.addPath("config", subject.value), levelBody(level)).map(_.void)
+    withValidSubject(subject)(valid => put(root.addPath("config", valid), levelBody(level)).map(_.void))
 
   def checkCompatibility(
       subject: Subject,
       version: VersionSelector,
       proposed: ProposedSchema
-  ): F[Either[KuiError, Option[CompatibilityVerdict]]] = {
-    val uri = root
-      .addPath("compatibility", "subjects", subject.value, "versions", version.path)
-      // Without this the registry answers a bare `{"is_compatible": false}` and the operator is told
-      // "no" with no reason, which is the least useful possible answer to "why will this not register".
-      .addParam("verbose", "true")
+  ): F[Either[KuiError, Option[CompatibilityVerdict]]] =
+    withValidSubject(subject) { valid =>
+      val uri = root
+        .addPath("compatibility", "subjects", valid, "versions", version.path)
+        // Without this the registry answers a bare `{"is_compatible": false}` and the operator is told
+        // "no" with no reason, which is the least useful possible answer to "why will this not register".
+        .addParam("verbose", "true")
 
-    post(uri, schemaBody(proposed)).map(_.flatMap {
-      case None => Right(None)
-      case Some(body) => parseVerdict(body).map(Some(_))
-    })
-  }
+      post(uri, schemaBody(proposed)).map(_.flatMap {
+        case None => Right(None)
+        case Some(body) => parseVerdict(body).map(Some(_))
+      })
+    }
+
+  private def withValidSubject[A](subject: Subject)(
+      run: String => F[Either[KuiError, A]]
+  ): F[Either[KuiError, A]] =
+    validateSubject(subject) match {
+      case Left(error) => error.asLeft[A].pure[F]
+      case Right(valid) => run(valid)
+    }
 
   // -----------------------------------------------------------------------------------------------
   // The three verbs
@@ -277,27 +307,36 @@ final class RegistryHttp[F[_]: Async](
       request: Request[Either[String, String]],
       rejectedField: Option[String] = None
   ): F[Either[KuiError, Option[String]]] =
-    credentials.authenticate(request.header("Accept", AcceptHeader).response(asStringAlways)).flatMap {
-      case Left(error) => error.asLeft[Option[String]].pure[F]
-      case Right(authenticated) =>
-        authenticated
-          .send(backend)
-          .map { response =>
-            if response.code.isSuccess then Right(Some(response.body))
-            else if response.code == StatusCode.NotFound then Right(None)
-            else if response.code == StatusCode.Unauthorized || response.code == StatusCode.Forbidden then
-              Left(InfrastructureError.AuthFailed(UpstreamName))
-            else Left(errorFrom(response.code, response.body, rejectedField, request.method))
-          }
-          .recover {
-            // The resilient backend carries its typed error inside this one exception rather than losing
-            // it in a message. Anything else is genuinely unexpected and is reported as an upstream that
-            // did not produce a response, which is the honest description.
-            case UpstreamFailure(error) => Left(error)
-            case failure: Exception =>
-              Left(InfrastructureError.Unreachable(UpstreamName, UpstreamClient.safeFailureCause(failure)))
-          }
-    }
+    credentials
+      .authenticate(
+        request
+          .header("Accept", AcceptHeader)
+          .maxResponseBodyLength(responseLimit)
+          .response(BoundedResponse.asString(responseLimit))
+      )
+      .flatMap {
+        case Left(error) => error.asLeft[Option[String]].pure[F]
+        case Right(authenticated) =>
+          authenticated
+            .send(backend)
+            .map { response =>
+              if response.code.isSuccess then Right(Some(response.body))
+              else if response.code == StatusCode.NotFound then Right(None)
+              else if response.code == StatusCode.Unauthorized || response.code == StatusCode.Forbidden then
+                Left(InfrastructureError.AuthFailed(UpstreamName))
+              else Left(errorFrom(response.code, response.body, rejectedField, request.method))
+            }
+            .recover {
+              // The resilient backend carries its typed error inside this one exception rather than losing
+              // it in a message. Anything else is genuinely unexpected and is reported as an upstream that
+              // did not produce a response, which is the honest description.
+              case UpstreamFailure(error) => Left(error)
+              case BoundedResponse.LimitExceeded(limit) => Left(responseTooLarge(limit))
+              case failure if isResponseLimitCause(failure) => Left(responseTooLarge(responseLimit))
+              case failure: Exception =>
+                Left(InfrastructureError.Unreachable(UpstreamName, UpstreamClient.safeFailureCause(failure)))
+            }
+      }
 
   // -----------------------------------------------------------------------------------------------
   // Reading what came back
@@ -469,6 +508,13 @@ final class RegistryHttp[F[_]: Async](
     * Separate from [[malformed]] so that the message can say the thing an operator can act on: the address
     * they configured is answering, and it is not a Schema Registry.
     */
+  private def responseTooLarge(limit: Long): KuiError =
+    InfrastructureError.Remote(
+      ErrorCode.UpstreamUnavailable,
+      s"the schema registry's answer exceeded the $limit-byte limit KUI enforces",
+      Nil
+    )
+
   private def notARegistry(what: String): KuiError =
     InfrastructureError.Remote(
       ErrorCode.UpstreamUnavailable,
@@ -481,6 +527,63 @@ object RegistryHttp {
 
   /** The name this upstream is known by in metrics, spans and errors. A name, never a URL. */
   val UpstreamName: String = "schema-registry"
+
+  /** Default ceiling for one Schema Registry HTTP response body. */
+  val DefaultMaxResponseBytes: Long = 10L * 1024L * 1024L
+
+  /** Validates that a subject name cannot alter upstream Schema Registry path resolution or inject query,
+    * fragment, or control characters when interpolated as a single path segment.
+    */
+  private[infrastructure] def validateSubject(subject: Subject): Either[KuiError, String] = {
+    val raw = subject.value
+    val trimmed = raw.trim
+
+    if trimmed.isEmpty then
+      Left(
+        ApplicationError.Invalid(
+          "schema registry subject must not be blank",
+          List(FieldError.of("subject", "must not be blank"))
+        )
+      )
+    else if raw == "." || raw == ".." || trimmed == "." || trimmed == ".." then
+      Left(
+        ApplicationError.Invalid(
+          "schema registry subject must not be a dot path segment",
+          List(FieldError.of("subject", "must not be '.' or '..'"))
+        )
+      )
+    else if raw.exists(ch => ch == '/' || ch == '\\' || ch == '?' || ch == '#') then
+      Left(
+        ApplicationError.Invalid(
+          "schema registry subject must not contain '/', '\\', '?' or '#'",
+          List(FieldError.of("subject", "must not contain '/', '\\', '?' or '#'"))
+        )
+      )
+    else if raw.exists(ch => ch <= 0x1f || ch == 0x7f) then
+      Left(
+        ApplicationError.Invalid(
+          "schema registry subject must not contain control characters",
+          List(FieldError.of("subject", "must not contain control characters"))
+        )
+      )
+    else Right(raw)
+  }
+
+  private def isResponseLimitCause(error: Throwable): Boolean = {
+    @tailrec
+    def loop(current: Throwable, remaining: Int): Boolean =
+      current match {
+        case _: StreamMaxLengthExceededException => true
+        case _ if remaining <= 0 => false
+        case _ =>
+          Option(current.getCause) match {
+            case Some(cause) if cause ne current => loop(cause, remaining - 1)
+            case _ => false
+          }
+      }
+
+    loop(error, 16)
+  }
 
   /** The request field a registration refusal belongs beside: the schema text the operator pasted.
     *

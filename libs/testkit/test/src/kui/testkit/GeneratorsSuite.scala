@@ -1,8 +1,11 @@
 package kui.testkit
 
+import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
+import org.scalacheck.rng.Seed
 
 import kui.kernel.*
+import kui.kernel.cluster.*
 
 /** That the generators generate what they claim.
   *
@@ -14,8 +17,31 @@ final class GeneratorsSuite extends KuiSuite {
 
   import Generators.given
 
-  property("every generated cluster id is one the kernel accepts") {
-    forAll(Generators.validSlug)(raw => assert(ClusterId.from(raw).isRight, raw))
+  property("every generated cluster id and service id is one the kernel accepts") {
+    forAll(Generators.validSlug) { raw =>
+      assert(raw.nonEmpty && raw.length <= 64, raw)
+      assert(ClusterId.from(raw).isRight, raw)
+      assert(ServiceId.from(raw).isRight, raw)
+    }
+  }
+
+  test(
+    "validSlug covers the full [1, 64] length domain including 1-char, 33..63-char, and 64-char boundaries"
+  ) {
+    val samples = (1 to 400).toList.flatMap { i =>
+      Generators.validSlug.apply(Gen.Parameters.default, Seed(i.toLong))
+    }
+
+    assert(samples.exists(_.length == 1), "validSlug never generated a 1-char slug")
+    assert(samples.exists(_.length == 2), "validSlug never generated a 2-char slug")
+    assert(
+      samples.exists(s => s.length >= 33 && s.length <= 63),
+      "validSlug never generated a 33..63-char slug"
+    )
+    assert(samples.exists(_.length == 64), "validSlug never generated a 64-char slug")
+    samples.foreach { raw =>
+      assert(ClusterId.from(raw).isRight, raw)
+    }
   }
 
   property("every generated topic name is one the kernel accepts") {
@@ -42,6 +68,14 @@ final class GeneratorsSuite extends KuiSuite {
     forAll(Generators.invalidTopicName)(raw => assert(TopicName.from(raw).isLeft, raw))
   }
 
+  property("every invalid bounded name is one the kernel refuses") {
+    forAll(Generators.invalidBoundedName)(raw => assert(GroupId.from(raw).isLeft, raw))
+  }
+
+  property("every invalid correlation id is one the kernel refuses") {
+    forAll(Generators.invalidCorrelationId)(raw => assert(CorrelationId.from(raw).isLeft, raw))
+  }
+
   property("every invalid page size is one the kernel refuses") {
     forAll(Generators.invalidPageSize)(raw => assert(PageSize.from(raw).isLeft, raw.toString))
   }
@@ -55,10 +89,58 @@ final class GeneratorsSuite extends KuiSuite {
   }
 
   property("arbitrary identifiers are always valid values of their type") {
-    forAll { (topic: TopicName, partition: PartitionId, offset: Offset) =>
-      assert(TopicName.from(topic.value).isRight)
-      assert(PartitionId.from(partition.value).isRight)
-      assert(Offset.from(offset.value).isRight)
+    forAll {
+      (
+          cluster: ClusterId,
+          service: ServiceId,
+          kafkaCluster: KafkaClusterId,
+          topic: TopicName,
+          group: GroupId,
+          subject: Subject
+      ) =>
+        assert(ClusterId.from(cluster.value).isRight)
+        assert(ServiceId.from(service.value).isRight)
+        assert(KafkaClusterId.from(kafkaCluster.value).isRight)
+        assert(TopicName.from(topic.value).isRight)
+        assert(GroupId.from(group.value).isRight)
+        assert(Subject.from(subject.value).isRight)
+    }
+  }
+
+  property("remaining arbitrary identifiers and numeric ids are always valid") {
+    forAll {
+      (
+          connect: ConnectName,
+          connector: ConnectorName,
+          user: UserName,
+          role: RoleName,
+          correlation: CorrelationId,
+          host: Host
+      ) =>
+        assert(ConnectName.from(connect.value).isRight)
+        assert(ConnectorName.from(connector.value).isRight)
+        assert(UserName.from(user.value).isRight)
+        assert(RoleName.from(role.value).isRight)
+        assert(CorrelationId.from(correlation.value).isRight)
+        assert(Host.from(host.value).isRight)
+    }
+  }
+
+  property("arbitrary numeric and composite identifiers are valid") {
+    forAll {
+      (
+          tp: TopicPartition,
+          replica: TopicPartitionReplica,
+          schemaId: SchemaId,
+          taskId: TaskId,
+          offset: Offset
+      ) =>
+        assert(TopicName.from(tp.topic.value).isRight)
+        assert(PartitionId.from(tp.partition.value).isRight)
+        assert(BrokerId.from(replica.broker.value).isRight)
+        assert(SchemaId.from(schemaId.value).isRight)
+        assert(TaskId.from(taskId.value).isRight)
+        assert(Offset.from(offset.value).isRight)
     }
   }
 
@@ -70,10 +152,12 @@ final class GeneratorsSuite extends KuiSuite {
   }
 
   property("an arbitrary page's metadata agrees with its contents") {
-    forAll(Generators.pageOf[Int]) { page =>
+    forAll { (page: Page[Int], order: SortOrder, token: PageToken) =>
       assertEquals(page.totalItems, Some(page.items.size.toLong))
       assert(page.items.sizeIs <= page.pageSize)
       assert(page.page >= 1)
+      assert(order == SortOrder.Asc || order == SortOrder.Desc)
+      assert(PageToken.from(token.value).isRight)
     }
   }
 
@@ -89,6 +173,51 @@ final class GeneratorsSuite extends KuiSuite {
       assert(Port.from(port.value).isRight)
       assert(ByteSize.from(size.value).isRight)
       assert(PositiveInt.from(positive.value).isRight)
+    }
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // ClusterGenerators invariants
+  // -----------------------------------------------------------------------------------------------
+
+  property("ClusterGenerators.genBootstrapServers produces valid, duplicate-free bootstrap lists") {
+    forAll(ClusterGenerators.genBootstrapServers) { bootstrap =>
+      assert(BootstrapServers.from(bootstrap.value).isRight, bootstrap.value)
+      val entries = bootstrap.value.split(",").toList
+      assert(entries.nonEmpty)
+      assertEquals(entries.distinct, entries)
+    }
+  }
+
+  property("ClusterGenerators.genAwkwardSecretString always carries the marker and no line breaks") {
+    forAll(ClusterGenerators.genAwkwardSecretString) { secret =>
+      assert(secret.startsWith(ClusterGenerators.SecretMarker), secret)
+      assert(secret.length > ClusterGenerators.SecretMarker.length, secret)
+      assert(!secret.contains('\n') && !secret.contains('\r'), secret)
+    }
+  }
+
+  property("ClusterGenerators.genClusterConnection satisfies tuning and secret-extraction invariants") {
+    forAll(ClusterGenerators.genClusterConnection) { connection =>
+      assert(ClusterId.from(connection.id.value).isRight, connection.id.value)
+      assert(BootstrapServers.from(connection.bootstrapServers.value).isRight)
+      assert(connection.admin.apiTimeout >= connection.admin.requestTimeout)
+      assert(connection.admin.topicChunkSize > 0)
+      assert(connection.admin.partitionChunkSize > 0)
+      assert(connection.admin.groupChunkSize > 0)
+      assert(connection.admin.parallelism > 0)
+
+      val secrets = ClusterGenerators.secretsOf(connection)
+      secrets.foreach { secret =>
+        assert(secret.startsWith(ClusterGenerators.SecretMarker), secret)
+      }
+
+      val sensitiveOverrideValues = connection.overrides.keys.toList.flatMap { key =>
+        connection.overrides.get(key).collect { case PropertyValue.Sensitive(s) => s.value }
+      }
+      sensitiveOverrideValues.foreach { value =>
+        assert(secrets.contains(value), s"secretsOf missed sensitive override $value")
+      }
     }
   }
 }

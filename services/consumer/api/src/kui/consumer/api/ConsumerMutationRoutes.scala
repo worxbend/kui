@@ -2,6 +2,7 @@ package kui.consumer.api
 
 import java.time.Instant
 
+import scala.annotation.unused
 import scala.concurrent.duration.FiniteDuration
 
 import cats.effect.kernel.{Async, Clock}
@@ -52,11 +53,11 @@ object ConsumerMutationRoutes {
       reset: OffsetResetUseCase[F],
       deleteGroup: DeleteGroupUseCase[F],
       deleteOffsets: DeleteOffsetsUseCase[F],
-      snapshots: GroupSnapshots[F],
+      @unused snapshots: GroupSnapshots[F],
       secured: ConsumerApi.Securing[F]
   ): List[ServerEndpoint[Any, F]] =
     List(
-      planReset(reset, snapshots, secured),
+      planReset(reset, secured),
       applyReset(reset, secured),
       deleteGroupRoute(deleteGroup, secured),
       deleteOffsetsRoute(deleteOffsets, secured)
@@ -65,7 +66,6 @@ object ConsumerMutationRoutes {
   /** What a reset would do. Changes nothing. */
   private def planReset[F[_]: Async](
       reset: OffsetResetUseCase[F],
-      snapshots: GroupSnapshots[F],
       secured: ConsumerApi.Securing[F]
   ): ServerEndpoint[Any, F] =
     secured.withBody(ConsumerMutationEndpoints.planReset)((_, _, _, request) =>
@@ -79,9 +79,9 @@ object ConsumerMutationRoutes {
       validated match {
         case Left(error) => error.asLeft[ResetPlanDto].pure[F]
         case Right((spec, explicitPartitions)) =>
-          scopeOf(snapshots, cluster, group, request.topic, explicitPartitions).flatMap(scope =>
-            reset.plan(cluster, group, scope, spec).map(_.map(ConsumerMapping.plan))
-          )
+          reset
+            .plan(cluster, group, ResetScope(request.topic, explicitPartitions), spec)
+            .map(_.map(ConsumerMapping.plan))
       }
     }
 
@@ -151,45 +151,6 @@ object ConsumerMutationRoutes {
           .map(TopicPartition(request.topic, _))
       }
       .map(_.toSet)
-
-  /** Which partitions the reset covers.
-    *
-    * An empty `partitions` means "every partition of this topic the group holds an offset for", which the
-    * contract documents as the ordinary case — and which nothing below this layer expands, because the port
-    * takes an explicit set. Expanding it here rather than letting an empty set through is the difference
-    * between the common request working and it being refused with "the reset names no partitions", which is
-    * what it did the first time it was called against a real cluster.
-    *
-    * The set comes from the last snapshot pass, so it is the partitions the group was *known* to hold an
-    * offset for up to thirty seconds ago. That staleness is visible rather than hidden: the plan that comes
-    * back names every partition that would be written, so an operator who expected a twelfth partition can
-    * see that only eleven are listed and re-plan. Resolving it live would mean a describe on the request path
-    * for a number the plan is about to re-read anyway.
-    */
-  private def scopeOf[F[_]: Async](
-      snapshots: GroupSnapshots[F],
-      cluster: kui.kernel.ClusterId,
-      group: kui.kernel.GroupId,
-      topic: TopicName,
-      explicitPartitions: Set[TopicPartition]
-  ): F[ResetScope] =
-    if explicitPartitions.nonEmpty then ResetScope(topic, explicitPartitions).pure[F]
-    else
-      snapshots
-        .of(cluster)
-        .flatMap {
-          case None => Set.empty[TopicPartition].pure[F]
-          case Some(cell) =>
-            cell.get.map(
-              _.value
-                .flatMap(_.groups.get(group))
-                .toList
-                .flatMap(_.subscriptions.filter(_.topic == topic))
-                .flatMap(_.partitions.map(state => TopicPartition(topic, state.partition)))
-                .toSet
-            )
-        }
-        .map(ResetScope(topic, _))
 
   /** The wire request as the domain's specification.
     *

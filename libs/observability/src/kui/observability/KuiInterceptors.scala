@@ -135,8 +135,12 @@ object KuiInterceptors {
   private def tracingConfig[F[_]](tracer: Tracer[F], serviceName: String): Otel4sTracingConfig[F] =
     Otel4sTracingConfig(
       tracer = tracer,
-      spanNameFromEndpointAndAttributes = (request, endpoint) =>
-        (spanName(serviceName, endpoint), Otel4sTracingConfig.Defaults.requestAttributes(request))
+      spanNameFromEndpointAndAttributes = (request, endpoint) => {
+        val base = Otel4sTracingConfig.Defaults.requestAttributes(request)
+        val attributes =
+          correlationIdOf(request).fold(base)(id => base + Attribute(ContextKeys.CorrelationId, id))
+        (spanName(serviceName, endpoint), attributes)
+      }
     )
 
   /** `kui.<context>.<operation>` (PLAN §30).

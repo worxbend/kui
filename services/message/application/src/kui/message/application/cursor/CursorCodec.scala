@@ -2,8 +2,9 @@ package kui.message.application.cursor
 
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
-import java.time.Instant
+import java.time.{DateTimeException, Instant}
 import java.util.Base64
+import java.util.regex.Pattern
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
@@ -55,6 +56,10 @@ object CursorCodec {
   private val Field: Char = '|'
   private val Pair: Char = ':'
   private val Entry: Char = ','
+  private val SeparatorPattern: String = Pattern.quote(Separator.toString)
+  private val FieldPattern: String = Pattern.quote(Field.toString)
+  private val PairPattern: String = Pattern.quote(Pair.toString)
+  private val EntryPattern: String = Pattern.quote(Entry.toString)
   private val Absent: String = ""
   private val Algorithm: String = "HmacSHA256"
 
@@ -108,7 +113,7 @@ object CursorCodec {
         else verifiedWithinLimit(raw)
 
       private def verifiedWithinLimit(raw: String): Either[KuiError, String] = {
-        val parts = raw.split(Separator).toList
+        val parts = raw.split(SeparatorPattern, -1).toList
         parts match {
           case encodedPayload :: encodedSignature :: Nil =>
             try {
@@ -163,7 +168,7 @@ object CursorCodec {
   private[cursor] def parse(payload: String): Either[KuiError, BrowseCursor] = {
     // `Pattern.quote`, because `String.split` takes a *regular expression* and a bare "|" is the
     // alternation operator: it matches the empty string between every character and shreds the payload.
-    val fields = payload.split(java.util.regex.Pattern.quote(Field.toString), -1).toList
+    val fields = payload.split(FieldPattern, -1).toList
     fields match {
       case List(
             version,
@@ -180,6 +185,12 @@ object CursorCodec {
           ) =>
         for {
           _ <- knownVersion(version)
+          parsedCluster <- ClusterId
+            .from(cluster)
+            .leftMap(_ => invalid("its cluster id is malformed"))
+          parsedTopic <- TopicName
+            .from(topic)
+            .leftMap(_ => invalid("its topic name is malformed"))
           parsedDirection <- Direction
             .from(direction)
             .leftMap(_ => invalid("its direction is not one KUI mints"))
@@ -187,20 +198,29 @@ object CursorCodec {
             .from(isolation)
             .leftMap(_ => invalid("its isolation level is not one KUI mints"))
           parsedOffsets <- offsetsOf(offsets)
-          parsedLimit <- numeric(limit, "limit").map(_.toInt)
-          parsedExpiry <- numeric(expiry, "expiry")
+          parsedKeySerde <- Option
+            .when(keySerde.nonEmpty)(keySerde)
+            .traverse(SerdeName.fromString)
+            .leftMap(_ => invalid("its key serde is malformed"))
+          parsedValueSerde <- Option
+            .when(valueSerde.nonEmpty)(valueSerde)
+            .traverse(SerdeName.fromString)
+            .leftMap(_ => invalid("its value serde is malformed"))
+          parsedLimit <- positiveInt(limit, "limit")
+          parsedExpirySeconds <- numeric(expiry, "expiry")
+          parsedExpiry <- instantOf(parsedExpirySeconds)
         } yield BrowseCursor(
           v = BrowseCursor.Version,
-          cluster = ClusterId.unsafe(cluster),
-          topic = TopicName.unsafe(topic),
+          cluster = parsedCluster,
+          topic = parsedTopic,
           direction = parsedDirection,
           perPartitionNext = parsedOffsets,
           filterId = Option.when(filterId.nonEmpty)(filterId),
-          keySerde = Option.when(keySerde.nonEmpty)(SerdeName.unsafe(keySerde)),
-          valueSerde = Option.when(valueSerde.nonEmpty)(SerdeName.unsafe(valueSerde)),
+          keySerde = parsedKeySerde,
+          valueSerde = parsedValueSerde,
           limit = parsedLimit,
           isolation = parsedIsolation,
-          expiresAt = Instant.ofEpochSecond(parsedExpiry)
+          expiresAt = parsedExpiry
         )
       case other => Left(invalid(s"it has ${other.size} fields rather than 11"))
     }
@@ -217,23 +237,41 @@ object CursorCodec {
     if raw.isEmpty then Right(Map.empty)
     else
       raw
-        .split(Entry)
+        .split(EntryPattern, -1)
         .toList
-        .traverse { pair =>
-          pair.split(Pair).toList match {
+        .foldLeftM(Map.empty[PartitionId, Offset]) { (acc, pair) =>
+          pair.split(PairPattern, -1).toList match {
             case partition :: offset :: Nil =>
               for {
-                p <- numeric(partition, "partition").map(_.toInt)
+                p <- partition.toIntOption.toRight(invalid("its partition is not a valid integer"))
+                partitionId <- PartitionId
+                  .from(p)
+                  .leftMap(_ => invalid("it carries a negative partition or offset"))
                 o <- numeric(offset, "offset")
-                _ <- Either.cond(p >= 0 && o >= 0L, (), invalid("it carries a negative partition or offset"))
-              } yield PartitionId.unsafe(p) -> Offset.unsafe(o)
+                offsetValue <- Offset
+                  .from(o)
+                  .leftMap(_ => invalid("it carries a negative partition or offset"))
+                _ <- Either.cond(
+                  !acc.contains(partitionId),
+                  (),
+                  invalid("its offset map names a partition twice")
+                )
+              } yield acc.updated(partitionId, offsetValue)
             case _ => Left(invalid("its offset map is malformed"))
           }
         }
-        .map(_.toMap)
+
+  private def positiveInt(raw: String, what: String): Either[KuiError, Int] =
+    raw.toIntOption.filter(_ >= 1).toRight(invalid(s"its $what is not a positive integer"))
 
   private def numeric(raw: String, what: String): Either[KuiError, Long] =
     raw.toLongOption.toRight(invalid(s"its $what is not a number"))
+
+  private def instantOf(epochSeconds: Long): Either[KuiError, Instant] =
+    try Right(Instant.ofEpochSecond(epochSeconds))
+    catch {
+      case _: DateTimeException => Left(invalid("its expiry is out of range"))
+    }
 
   private def notExpired(cursor: BrowseCursor, now: Instant): Either[KuiError, Unit] =
     if cursor.expiresAt.isAfter(now) then Right(())

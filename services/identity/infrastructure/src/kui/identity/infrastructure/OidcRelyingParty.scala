@@ -3,11 +3,12 @@ package kui.identity.infrastructure
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.security.{MessageDigest, SecureRandom}
+import java.time.Instant
 import java.util.Base64
 
 import scala.jdk.CollectionConverters.*
 
-import cats.effect.kernel.{Async, Resource, Sync}
+import cats.effect.kernel.{Async, Clock, Resource, Sync}
 import cats.syntax.all.*
 import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.jwk.JWKSet
@@ -71,6 +72,10 @@ object OidcRelyingParty {
   val CallTimeout: scala.concurrent.duration.FiniteDuration =
     scala.concurrent.duration.FiniteDuration(10, java.util.concurrent.TimeUnit.SECONDS)
 
+  /** How long a fetched JWKS key set is reused before refreshing from the provider. */
+  val JwksCacheTtl: scala.concurrent.duration.FiniteDuration =
+    scala.concurrent.duration.FiniteDuration(15, java.util.concurrent.TimeUnit.MINUTES)
+
   /** The well-known path RFC 8414 fixes. */
   val DiscoveryPath: String = "/.well-known/openid-configuration"
 
@@ -87,11 +92,20 @@ object OidcRelyingParty {
       backend: Backend[F],
       logger: StructuredLogger[F]
   ): Resource[F, OidcProviderPort[F]] =
+    resourceWithClock[F](config, backend, Clock[F], logger)
+
+  private[infrastructure] def resourceWithClock[F[_]: Async](
+      config: OidcConfig,
+      backend: Backend[F],
+      clock: Clock[F],
+      logger: StructuredLogger[F]
+  ): Resource[F, OidcProviderPort[F]] =
     Resource.eval(
       for {
         random <- Sync[F].delay(new SecureRandom())
         cache <- cats.effect.std.AtomicCell[F].of(none[Discovered])
-      } yield new Impl[F](config, backend, random, cache, logger)
+        jwksCache <- cats.effect.std.AtomicCell[F].of(none[(JWKSet, Instant)])
+      } yield new Impl[F](config, backend, random, cache, jwksCache, clock, logger)
     )
 
   final private class Impl[F[_]: Async](
@@ -99,6 +113,8 @@ object OidcRelyingParty {
       backend: Backend[F],
       random: SecureRandom,
       discovery: cats.effect.std.AtomicCell[F, Option[Discovered]],
+      jwksCache: cats.effect.std.AtomicCell[F, Option[(JWKSet, Instant)]],
+      clock: Clock[F],
       logger: StructuredLogger[F]
   ) extends OidcProviderPort[F] {
 
@@ -123,7 +139,7 @@ object OidcRelyingParty {
           exchange(provider, code, pending).flatMap {
             case Left(error) => error.asLeft[Identity].pure[F]
             case Right(idToken) =>
-              keys(provider).map(_.flatMap(verify(_, idToken, pending.nonce)))
+              clock.realTimeInstant.flatMap(now => validateToken(provider, idToken, pending.nonce, now))
           }
       }
 
@@ -277,19 +293,63 @@ object OidcRelyingParty {
     // ID token validation
     // ---------------------------------------------------------------------------------------------
 
-    private def keys(provider: Discovered): F[Either[KuiError, JWKSet]] =
+    private def validateToken(
+        provider: Discovered,
+        idToken: String,
+        nonce: String,
+        now: Instant
+    ): F[Either[KuiError, Identity]] =
+      keys(provider, now, forceRefresh = false).flatMap {
+        case Left(error) => error.asLeft[Identity].pure[F]
+        case Right((keySet, fromCache)) =>
+          verifySignature(keySet, idToken) match {
+            case Right(claims) => checkClaims(claims, nonce, now).pure[F]
+            case Left(_) if fromCache =>
+              // Key rotation recovery: if verification failed against a cached JWKS, bypass the cache once
+              // to fetch freshly published keys and retry verification a single time.
+              keys(provider, now, forceRefresh = true).map(
+                _.flatMap((freshKeys, _) =>
+                  verifySignature(freshKeys, idToken).flatMap(claims => checkClaims(claims, nonce, now))
+                )
+              )
+            case Left(error) => error.asLeft[Identity].pure[F]
+          }
+      }
+
+    private def keys(
+        provider: Discovered,
+        now: Instant,
+        forceRefresh: Boolean
+    ): F[Either[KuiError, (JWKSet, Boolean)]] =
+      jwksCache.evalModify {
+        case Some(cached @ (keySet, fetchedAt)) if !forceRefresh && !isExpired(fetchedAt, now) =>
+          (cached.some, (keySet, true).asRight[KuiError]).pure[F]
+        case previous =>
+          fetchKeys(provider).map {
+            case Right(fresh) => ((fresh, now).some, (fresh, false).asRight[KuiError])
+            case Left(error) =>
+              val retained = previous.filter((_, fetchedAt) => !isExpired(fetchedAt, now))
+              (retained, error.asLeft[(JWKSet, Boolean)])
+          }
+      }
+
+    private def isExpired(fetchedAt: Instant, now: Instant): Boolean =
+      !now.isBefore(fetchedAt.plusMillis(OidcRelyingParty.JwksCacheTtl.toMillis))
+
+    private def fetchKeys(provider: Discovered): F[Either[KuiError, JWKSet]] =
       get(provider.jwksUri).map(_.flatMap { body =>
         Either
           .catchNonFatal(JWKSet.parse(body))
           .leftMap(_ => malformed("the provider's key set could not be read"))
       })
 
-    /** Signature, issuer, audience, expiry and nonce — all five, or no identity. */
-    private def verify(
+    /** Signature check (RS256) against `keySet`; claims and expiry are checked explicitly in [[checkClaims]]
+      * using `Clock[F].realTimeInstant` rather than Nimbus's wall-clock default verifier.
+      */
+    private def verifySignature(
         keySet: JWKSet,
-        idToken: String,
-        nonce: String
-    ): Either[KuiError, Identity] =
+        idToken: String
+    ): Either[KuiError, JWTClaimsSet] =
       Either
         .catchNonFatal {
           val processor = new DefaultJWTProcessor[SecurityContext]()
@@ -302,6 +362,7 @@ object OidcRelyingParty {
               new ImmutableJWKSet[SecurityContext](keySet)
             )
           )
+          processor.setJWTClaimsSetVerifier((_, _) => ())
           // Nimbus's `SecurityContext` is its hook for callers that select keys per request; this process
           // selects one fixed key set, so there is nothing to pass and the library's own documented value
           // for "no context" is `null`. There is no Option-shaped overload to use instead.
@@ -310,30 +371,43 @@ object OidcRelyingParty {
           // scalafix:on DisableSyntax.null
         }
         .leftMap(_ => OidcRelyingParty.Invalid)
-        .flatMap(claims => checkClaims(claims, nonce))
 
+    /** Issuer, audience, expiry, not-before, nonce, username and groups — all checked against `now`. */
     private def checkClaims(
         claims: JWTClaimsSet,
-        nonce: String
+        nonce: String,
+        now: Instant
     ): Either[KuiError, Identity] = {
       val audiences = Option(claims.getAudience).map(_.toArray.toList.map(String.valueOf)).getOrElse(Nil)
       val expiry = Option(claims.getExpirationTime).map(_.toInstant)
+      val notBefore = Option(claims.getNotBeforeTime).map(_.toInstant)
       val presentedNonce = Option(claims.getStringClaim("nonce"))
 
       // The configured issuer, not the discovered one: discovery is trusted only once it has agreed with it.
       if Option(claims.getIssuer).forall(_ != config.issuer) then OidcRelyingParty.Invalid.asLeft
       else if !audiences.contains(config.clientId) then OidcRelyingParty.Invalid.asLeft
-      else if expiry.forall(_.isBefore(java.time.Instant.now())) then OidcRelyingParty.Invalid.asLeft
+      else if expiry.forall(_.isBefore(now)) then OidcRelyingParty.Invalid.asLeft
+      else if notBefore.exists(_.isAfter(now)) then OidcRelyingParty.Invalid.asLeft
       else if !presentedNonce.contains(nonce) then OidcRelyingParty.Invalid.asLeft
       else
         Option(claims.getStringClaim(config.usernameClaim))
-          .filter(_.trim.nonEmpty)
+          .map(_.trim)
+          .filter(_.nonEmpty)
           .toRight(
             ApplicationError.Unauthenticated(
               s"the provider's token carries no '${config.usernameClaim}' claim to use as a username"
-            )
+            ): KuiError
           )
-          .flatMap(name => groupsOf(claims).map(groups => Identity(UserName.unsafe(name), groups)))
+          .flatMap(raw =>
+            UserName
+              .from(raw)
+              .leftMap(_ =>
+                ApplicationError.Unauthenticated(
+                  s"the provider's '${config.usernameClaim}' claim is not a valid username"
+                ): KuiError
+              )
+          )
+          .flatMap(name => groupsOf(claims).map(groups => Identity(name, groups)))
     }
 
     /** The groups claim, decoded from the raw claim value rather than through nimbus's typed getters, which

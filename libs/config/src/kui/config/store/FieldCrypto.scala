@@ -129,26 +129,32 @@ object FieldCrypto {
 
     def decryptBytes(aad: Array[Byte], blob: CipherBlob): F[Either[StoreError, Array[Byte]]] =
       Sync[F].blocking {
-        keyring.find(blob.keyId) match {
-          case None => Left(StoreError.UnknownKeyId(blob.keyId, keyring.all.keySet))
-          case Some(key) =>
-            try {
-              val cipher = Cipher.getInstance(Transformation)
-              cipher.init(
-                Cipher.DECRYPT_MODE,
-                new SecretKeySpec(key.material.value, "AES"),
-                new GCMParameterSpec(TagLengthBits, decode(blob.iv))
-              )
-              cipher.updateAAD(aad)
-              Right(cipher.doFinal(decode(blob.ct)))
-            } catch {
-              // Every JCE failure collapses to one named error on purpose. A bad tag, a truncated
-              // ciphertext and a malformed IV are the same fact to a caller — this record cannot be
-              // read with this key — and the exception messages that distinguish them are not worth
-              // the chance of one of them quoting the input.
-              case NonFatal(_) => Left(StoreError.DecryptionFailed(blob.keyId, ""))
-            }
-        }
+        if blob.alg != CipherBlob.Algorithm then Left(StoreError.DecryptionFailed(blob.keyId, ""))
+        else
+          keyring.find(blob.keyId) match {
+            case None => Left(StoreError.UnknownKeyId(blob.keyId, keyring.all.keySet))
+            case Some(key) =>
+              try {
+                val ivBytes = decode(blob.iv)
+                if ivBytes.length != IvLengthBytes then Left(StoreError.DecryptionFailed(blob.keyId, ""))
+                else {
+                  val cipher = Cipher.getInstance(Transformation)
+                  cipher.init(
+                    Cipher.DECRYPT_MODE,
+                    new SecretKeySpec(key.material.value, "AES"),
+                    new GCMParameterSpec(TagLengthBits, ivBytes)
+                  )
+                  cipher.updateAAD(aad)
+                  Right(cipher.doFinal(decode(blob.ct)))
+                }
+              } catch {
+                // Every JCE failure collapses to one named error on purpose. A bad tag, a truncated
+                // ciphertext and a malformed IV are the same fact to a caller — this record cannot be
+                // read with this key — and the exception messages that distinguish them are not worth
+                // the chance of one of them quoting the input.
+                case NonFatal(_) => Left(StoreError.DecryptionFailed(blob.keyId, ""))
+              }
+          }
       }
 
     def encryptPayload(key: StoreKey, payload: Json): F[Json] =

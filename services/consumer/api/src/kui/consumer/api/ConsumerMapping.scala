@@ -201,13 +201,25 @@ object ConsumerMapping {
 
   // ------------------------------------------------------------------ the topic page's Consumers tab
 
+  def topicConsumers(view: TopicConsumersView): TopicConsumersDto =
+    topicConsumersRows(view, row => view.subscriptions.get(row.groupId))
+
   def topicConsumers(
       view: TopicConsumersView,
       groupsOf: GroupId => Option[ConsumerGroup]
   ): TopicConsumersDto =
+    topicConsumersRows(
+      view,
+      row => groupsOf(row.groupId).flatMap(_.subscriptions.find(_.topic == view.topic))
+    )
+
+  private def topicConsumersRows(
+      view: TopicConsumersView,
+      subscriptionOf: GroupSummary => Option[TopicSubscription]
+  ): TopicConsumersDto =
     TopicConsumersDto(
       view.groups.map { row =>
-        val onThisTopic = groupsOf(row.groupId).flatMap(_.subscriptions.find(_.topic == view.topic))
+        val onThisTopic = subscriptionOf(row)
 
         TopicConsumerRowDto(
           group = summary(row),

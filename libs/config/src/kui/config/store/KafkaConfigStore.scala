@@ -354,7 +354,7 @@ object KafkaConfigStore {
       for {
         started <- Clock[F].monotonic
         outcome <- log.records
-          .through(applyEach(state, changes, crypto, None, logger))
+          .through(applyEach(state, changes, crypto, None, logger, replaying = true))
           .takeThrough(offset => offset < endOffset - 1L)
           .compile
           .drain
@@ -391,7 +391,10 @@ object KafkaConfigStore {
       waiter: Option[WriteWaiter[F]],
       logger: Logger[F]
   ): F[Unit] =
-    log.records.through(applyEach(state, changes, crypto, waiter, logger)).compile.drain
+    log.records
+      .through(applyEach(state, changes, crypto, waiter, logger, replaying = false))
+      .compile
+      .drain
 
   /** The follower, restarted for ever with bounded backoff.
     *
@@ -469,6 +472,11 @@ object KafkaConfigStore {
     )
   }
 
+  private enum DecodedRecord {
+    case Envelope(record: StoreRecord)
+    case PhysicalTombstone(key: StoreKey)
+  }
+
   /** Decodes, decrypts and folds one record, publishing what changed. Yields each record's offset.
     *
     * Every failure here costs one key and no more. One record that will not decode, or that was encrypted
@@ -480,7 +488,8 @@ object KafkaConfigStore {
       changes: ChangeHub[F],
       crypto: FieldCrypto[F],
       waiter: Option[WriteWaiter[F]],
-      logger: Logger[F]
+      logger: Logger[F],
+      replaying: Boolean
   ): fs2.Pipe[F, LogRecord, Long] =
     _.evalMap { record =>
       val offset = record.offset
@@ -488,25 +497,46 @@ object KafkaConfigStore {
         Async[F]
           .uncancelable { _ =>
             val folded = decoded match {
-              case Right(store) =>
+              case Right(DecodedRecord.Envelope(store)) =>
                 // Uncancelable: the state update, change publication and waiter advance are one
                 // observable step. A cancellation between them would leave a subscriber never told
                 // about a record that reads can already see, or leave a writer waiting after its
                 // record has already landed.
-                state.modify(_.apply(store, offset)).flatMap {
-                  case StoreApplied.Accepted(change) =>
-                    changes.publish(change) *>
+                state
+                  .modify(current =>
+                    if replaying then current.applyReplayed(store, offset) else current.apply(store, offset)
+                  )
+                  .flatMap {
+                    case StoreApplied.Accepted(change) =>
+                      changes.publish(change) *>
+                        logger
+                          .info(
+                            s"store change applied: key=${store.key.render} version=${store.version} offset=$offset"
+                          )
+                          .attempt
+                          .void
+                    case StoreApplied.Ignored(key, recordVersion, expectedVersion) =>
                       logger
-                        .info(
-                          s"store change applied: key=${store.key.render} version=${store.version} offset=$offset"
+                        .warn(
+                          s"store record ignored: key=${key.render} recordVersion=$recordVersion " +
+                            s"expectedVersion=$expectedVersion offset=$offset"
                         )
                         .attempt
                         .void
-                  case StoreApplied.Ignored(key, recordVersion, expectedVersion) =>
+                    case StoreApplied.Unreadable(_, _) => Async[F].unit
+                  }
+              case Right(DecodedRecord.PhysicalTombstone(key)) =>
+                state.modify(_.applyPhysicalTombstone(key, offset)).flatMap {
+                  case StoreApplied.Accepted(change) =>
+                    changes.publish(change) *>
+                      logger
+                        .info(s"store physical tombstone applied: key=${key.render} offset=$offset")
+                        .attempt
+                        .void
+                  case StoreApplied.Ignored(_, _, _) =>
                     logger
-                      .warn(
-                        s"store record ignored: key=${key.render} recordVersion=$recordVersion " +
-                          s"expectedVersion=$expectedVersion offset=$offset"
+                      .debug(
+                        s"store physical tombstone ignored for absent or deleted key: key=${key.render} offset=$offset"
                       )
                       .attempt
                       .void
@@ -527,7 +557,8 @@ object KafkaConfigStore {
       }
     }
 
-  /** Turns one Kafka record into a decrypted `StoreRecord`, or names the key and why it could not.
+  /** Turns one Kafka record into a decrypted envelope or physical tombstone, or names the key and why it
+    * could not.
     *
     * A `null` value is a physical tombstone. KUI writes logical ones — a `null` carries no timestamp and no
     * author, so it cannot answer "who deleted this cluster" — but a compacted log or a hand-edited topic will
@@ -537,7 +568,7 @@ object KafkaConfigStore {
       rawKey: String,
       rawValue: Option[String],
       crypto: FieldCrypto[F]
-  ): F[Either[(StoreKey, String), StoreRecord]] =
+  ): F[Either[(StoreKey, String), DecodedRecord]] =
     StoreKey.parse(rawKey) match {
       case Left(error) =>
         // A key that will not parse cannot be named, so it is reported under a placeholder rather than
@@ -545,8 +576,7 @@ object KafkaConfigStore {
         Async[F].pure(Left((StoreKey(StoreSection.Other("unparseable"), "key"), error.message)))
       case Right(key) =>
         rawValue match {
-          case None =>
-            Async[F].pure(Right(StoreRecord.tombstone(key, 0L, "compaction", java.time.Instant.EPOCH)))
+          case None => Async[F].pure(Right(DecodedRecord.PhysicalTombstone(key)))
           case Some(text) =>
             parse(text) match {
               case Left(failure) => Async[F].pure(Left((key, s"it is not valid JSON (${failure.message})")))
@@ -555,7 +585,7 @@ object KafkaConfigStore {
                   case Left(error) => Async[F].pure(Left((key, error.message)))
                   case Right(record) =>
                     crypto.decryptPayload(key, record.payload).map {
-                      case Right(payload) => Right(record.copy(payload = payload))
+                      case Right(payload) => Right(DecodedRecord.Envelope(record.copy(payload = payload)))
                       case Left(error) => Left((key, error.message))
                     }
                 }

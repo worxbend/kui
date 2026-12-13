@@ -226,4 +226,41 @@ final class InMemorySessionStoreSuite extends CatsEffectSuite {
       }
     }
   }
+
+  test(
+    "re-retiring refreshes expiry without consuming extra tombstone capacity and expired entries are pruned"
+  ) {
+    val t0 = java.time.Instant.EPOCH
+    val t1 = t0.plusSeconds(120)
+    val t2 = t0.plusSeconds(300)
+    val t3 = t0.plusSeconds(419)
+    val t4 = t0.plusSeconds(420)
+
+    InMemorySessionStore.resource[IO](shortConfig.copy(maxSessions = 2)).use { sessions =>
+      for {
+        s1 <- sessions.create(Principal.Anonymous, t0)
+        s2 <- sessions.create(Principal.Anonymous, t0)
+        s3 <- sessions.create(Principal.Anonymous, t0)
+        _ <- sessions.retire(s1.id, t0)
+        _ <- sessions.retire(s2.id, t0)
+        // Refresh s1 at t1 (now expires at t1 + 5m = t0 + 7m = t4), keeping s2 alive at t0 + 5m = t2.
+        _ <- sessions.retire(s1.id, t1)
+        bothAliveAtT1 <- (sessions.isRetired(s1.id, t1), sessions.isRetired(s2.id, t1)).tupled
+        // At t2, s2 has expired; retiring s3 must prune s2 rather than evicting still-live s1.
+        _ <- sessions.retire(s3.id, t2)
+        s1AliveAtT3 <- sessions.isRetired(s1.id, t3)
+        s1ExpiredAtT4 <- sessions.isRetired(s1.id, t4)
+        s2ExpiredAtT2 <- sessions.isRetired(s2.id, t2)
+        s3AliveAtT4 <- sessions.isRetired(s3.id, t4)
+        forged <- sessions.isRetired(SessionId.unsafe("forged-unknown-session-id"), t2)
+      } yield {
+        assertEquals(bothAliveAtT1, (true, true))
+        assert(s1AliveAtT3)
+        assert(!s1ExpiredAtT4)
+        assert(!s2ExpiredAtT2)
+        assert(s3AliveAtT4)
+        assert(!forged)
+      }
+    }
+  }
 }

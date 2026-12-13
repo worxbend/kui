@@ -6,9 +6,18 @@ import cats.syntax.all.*
 
 import kui.cache.{BoundedCache, CacheMetrics}
 import kui.config.SafeUrl
-import kui.kernel.error.{InfrastructureError, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, TopicName}
-import kui.serde.{DeserializeResult, PayloadKind, Serde, SerdeAutodetect, SerdeName, Target}
+import kui.serde.{
+  DeserializeResult,
+  PayloadKind,
+  Serde,
+  SerdeAutodetect,
+  SerdeName,
+  SerializeFailure,
+  SerializeFailureReason,
+  Target
+}
 import kui.testkit.KuiIOSuite
 
 /** The serde end to end, against a registry that is a `Map` rather than a server.
@@ -292,6 +301,75 @@ final class SchemaRegistrySerdeSuite extends KuiIOSuite {
     } yield {
       assertEquals(params.map(_.name), List(SchemaRegistrySerde.SubjectParameter))
       assertEquals(params.headOption.flatMap(_.default), Some("orders-v2-value"))
+    }
+  }
+
+  test("producing classifies registry outages, missing subjects, unsupported writes, and validation errors") {
+    val outage = InfrastructureError.Unreachable("schema-registry", "connection refused")
+    val brokenSchema = RegistrySchema(14, SchemaType.Avro, "not valid avro schema")
+
+    for {
+      calls <- Ref.of[IO, Int](0)
+      outageResult <- serde(fake(Map.empty, Map.empty, calls, Some(outage))).use(s =>
+        s.serializer(topic, Target.Value, Map.empty).flatMap(_.serialize("""{"id":"o-1"}""", Nil))
+      )
+      missingResult <- serde(fake(Map.empty, Map.empty, calls)).use(s =>
+        s.serializer(topic, Target.Value, Map.empty).flatMap(_.serialize("""{"id":"o-1"}""", Nil))
+      )
+      protobufResult <- serde(
+        fake(Map(13 -> protobufSchema), Map(s"${topic.value}-value" -> protobufSchema), calls)
+      ).use(s => s.serializer(topic, Target.Value, Map.empty).flatMap(_.serialize("""{"id":"o-1"}""", Nil)))
+      validationResult <- serde(
+        fake(Map(12 -> jsonSchema), Map(s"${topic.value}-value" -> jsonSchema), calls)
+      ).use(s => s.serializer(topic, Target.Value, Map.empty).flatMap(_.serialize("""{"wrong":1}""", Nil)))
+      unparseableResult <- serde(
+        fake(Map(14 -> brokenSchema), Map(s"${topic.value}-value" -> brokenSchema), calls)
+      ).use(s => s.serializer(topic, Target.Value, Map.empty).flatMap(_.serialize("""{"id":"o-1"}""", Nil)))
+    } yield {
+      outageResult match {
+        case Left(failure) =>
+          assertEquals(failure.reason, SerializeFailureReason.Registry)
+          assertEquals(failure.toKuiError, outage)
+          assert(failure.toKuiError.isInstanceOf[InfrastructureError])
+        case Right(_) => fail("expected registry outage failure")
+      }
+
+      missingResult match {
+        case Left(failure) =>
+          assertEquals(failure.reason, SerializeFailureReason.Validation)
+          assertEquals(failure.toKuiError.code, ErrorCode.SchemaNotFound)
+          assert(failure.toKuiError.isInstanceOf[ApplicationError])
+        case Right(_) => fail("expected missing subject failure")
+      }
+
+      protobufResult match {
+        case Left(failure) =>
+          assertEquals(failure.reason, SerializeFailureReason.Encode)
+          assertEquals(failure.toKuiError.code, ErrorCode.Unsupported)
+          assert(failure.toKuiError.isInstanceOf[ApplicationError])
+        case Right(_) => fail("expected unsupported Protobuf write failure")
+      }
+
+      validationResult match {
+        case Left(failure) =>
+          assertEquals(failure.reason, SerializeFailureReason.Validation)
+          assertEquals(failure.toKuiError.code, ErrorCode.Validation)
+        case Right(_) => fail("expected JSON Schema validation failure")
+      }
+
+      unparseableResult match {
+        case Left(failure) =>
+          assertEquals(failure.reason, SerializeFailureReason.Encode)
+        case Right(_) => fail("expected unparseable schema encode failure")
+      }
+
+      // Compatibility: 2-arg apply, 2-arg auxiliary constructor, and copy remain source/binary compatible.
+      val compatApply = SerializeFailure(SerdeName.SchemaRegistry, "bad payload")
+      val compatCtor = new SerializeFailure(SerdeName.SchemaRegistry, "bad payload")
+      assertEquals(compatApply, compatCtor)
+      assertEquals(compatApply.reason, SerializeFailureReason.Validation)
+      assertEquals(compatApply.toKuiError, ApplicationError.Invalid("bad payload", Nil))
+      assertEquals(compatApply.copy(cause = "updated").toKuiError, ApplicationError.Invalid("updated", Nil))
     }
   }
 }

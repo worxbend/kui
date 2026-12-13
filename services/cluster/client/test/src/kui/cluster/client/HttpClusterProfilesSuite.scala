@@ -1,6 +1,7 @@
 package kui.cluster.client
 
 import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 
 import cats.effect.IO
 import cats.effect.kernel.Ref
@@ -10,10 +11,12 @@ import fs2.Stream
 import munit.{CatsEffectSuite, ScalaCheckSuite}
 import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
+import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
 import sttp.model.StatusCode
 
 import kui.cluster.client.ClusterClientFixture.*
 import kui.cluster.contract.dto.ClusterChangeDto
+import kui.observability.{MetricNames, Telemetry}
 
 /** What this client does over time, on a virtual clock.
   *
@@ -620,6 +623,85 @@ final class HttpClusterProfilesSuite extends CatsEffectSuite {
         after <- IO.monotonic
       } yield assertEquals(after - before, 10.seconds)
     )
+  }
+
+  test("releasingAnActiveClientDecrementsSubscribedGaugeAndResetsHealth") {
+    val program = OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      val telemetry = Telemetry.fromProviders(testkit.tracerProvider, testkit.meterProvider)
+
+      def subscribedGauge: IO[Long] =
+        testkit.collectMetrics.map { metrics =>
+          metrics
+            .filter(_.getName == MetricNames.ClusterProfileSubscribed)
+            .flatMap(_.getLongSumData.getPoints.asScala.toList)
+            .map(_.getValue)
+            .sum
+        }
+
+      for {
+        bodyReleased <- Ref.of[IO, Boolean](false)
+        body = Stream.bracket(IO.unit)(_ => bodyReleased.set(true)).flatMap(_ => Stream.never[IO])
+        fake <- fake(Behaviour.of(profile(Prod, 1L)).copy(events = Some(body)))
+        allocated <- client(fake, fastConfig, telemetry).allocated
+        profiles = allocated._1._1
+        release = allocated._2
+        _ <- IO.sleep(1.second)
+        healthWhileOpen <- profiles.health
+        gaugeWhileOpen <- subscribedGauge
+        _ <- release
+        healthAfterRelease <- profiles.health
+        gaugeAfterRelease <- subscribedGauge
+        streamClosed <- bodyReleased.get
+      } yield {
+        assertEquals(healthWhileOpen.subscribed, true)
+        assertEquals(gaugeWhileOpen, 1L)
+        assertEquals(healthAfterRelease.subscribed, false)
+        assertEquals(gaugeAfterRelease, 0L)
+        assertEquals(streamClosed, true)
+      }
+    }
+
+    TestControl.executeEmbed(program)
+  }
+
+  test("reconnectAfterCleanStreamEndKeepsSubscribedGaugeBalanced") {
+    val program = OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      val telemetry = Telemetry.fromProviders(testkit.tracerProvider, testkit.meterProvider)
+
+      def subscribedGauge: IO[Long] =
+        testkit.collectMetrics.map { metrics =>
+          metrics
+            .filter(_.getName == MetricNames.ClusterProfileSubscribed)
+            .flatMap(_.getLongSumData.getPoints.asScala.toList)
+            .map(_.getValue)
+            .sum
+        }
+
+      for {
+        attempts <- Ref.of[IO, Int](0)
+        // First connection ends cleanly (EOF), second stays open.
+        firstBody = Stream.eval(attempts.update(_ + 1)).drain
+        fake <- fake(Behaviour.of(profile(Prod, 1L)).copy(events = Some(firstBody)))
+        allocated <- client(fake, fastConfig, telemetry).allocated
+        profiles = allocated._1._1
+        release = allocated._2
+        _ <- IO.sleep(100.millis)
+        _ <- fake.update(_.copy(events = silent))
+        _ <- IO.sleep(5.seconds)
+        healthReconnected <- profiles.health
+        gaugeReconnected <- subscribedGauge
+        _ <- release
+        healthAfterRelease <- profiles.health
+        gaugeAfterRelease <- subscribedGauge
+      } yield {
+        assertEquals(healthReconnected.subscribed, true)
+        assertEquals(gaugeReconnected, 1L)
+        assertEquals(healthAfterRelease.subscribed, false)
+        assertEquals(gaugeAfterRelease, 0L)
+      }
+    }
+
+    TestControl.executeEmbed(program)
   }
 }
 

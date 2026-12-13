@@ -191,4 +191,45 @@ final class BrowserConstantsSuite extends FunSuite {
     val refused = BrowserConstantsMain.decide(target, checkOnly = false, Left("a renamed fallback"), None)
     assertEquals(BrowserConstantsMain.exitStatus(refused), Some(1))
   }
+
+  test("generated SseEventNames includes Row while SharedSseEventNames omits it") {
+    val rendered = BrowserConstants.render(ErrorCode.values.toList).fold(fail(_), identity)
+    assert(rendered.contains("""  Row: "row","""), rendered)
+
+    val sharedBlock = rendered.linesIterator
+      .dropWhile(!_.startsWith("export const SharedSseEventNames"))
+      .takeWhile(_ != "];")
+      .mkString("\n")
+    assert(!sharedBlock.contains("\"row\""), sharedBlock)
+  }
+
+  test("render rejects duplicate wire codes and validateCodeWires rejects colliding TS identifiers") {
+    val dupResult = BrowserConstants.render(List(ErrorCode.Timeout, ErrorCode.Timeout))
+    dupResult match {
+      case Left(message) => assert(message.contains("KUI-TIMEOUT"), message)
+      case Right(_) => fail("duplicate wire codes must be rejected")
+    }
+
+    val collisionResult = BrowserConstants.validateCodeWires(List("KUI-FOO-BAR", "KUI-FOO--BAR"))
+    collisionResult match {
+      case Left(message) =>
+        assert(message.contains("FooBar"), message)
+        assert(message.contains("KUI-FOO-BAR"), message)
+        assert(message.contains("KUI-FOO--BAR"), message)
+      case Right(_) => fail("colliding TypeScript identifiers must be rejected")
+    }
+
+    assertEquals(BrowserConstants.validateCodeWires(ErrorCode.values.toList.map(_.wire)), Right(()))
+  }
+
+  test("quoted and jsdoc escape special characters safely") {
+    assertEquals(
+      BrowserConstants.quoted("a\\b\"c\nd\re\tf\u2028g\u2029h\u0000"),
+      "\"a\\\\b\\\"c\\nd\\re\\tf\\u2028g\\u2029h\\u0000\""
+    )
+    assertEquals(
+      BrowserConstants.jsdoc("closes */ comment\non two\r\nlines"),
+      "closes *\\/ comment on two lines"
+    )
+  }
 }

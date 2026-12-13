@@ -2,14 +2,15 @@ package kui.metrics.app
 
 import java.time.Instant
 
-import cats.Parallel
 import cats.data.NonEmptyList
 import cats.effect.kernel.{Async, Resource}
 import cats.syntax.all.*
+import cats.{Applicative, Parallel}
 import fs2.Stream
 import org.typelevel.log4cats.StructuredLogger
 import org.typelevel.otel4s.metrics.Meter
 import sttp.client4.Backend
+import sttp.tapir.AnyEndpoint
 import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.interceptor.Interceptor
 
@@ -18,8 +19,9 @@ import kui.cluster.client.ClusterProfiles
 import kui.config.{ClusterConfig, HttpTlsConfig, KuiConfig, MetricsConfig, MetricsSourceSettings, UrlPolicy}
 import kui.contracts.capability.ServiceCapabilities
 import kui.http.health.ReadinessCheck
-import kui.http.principal.PrincipalVerification
+import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.http.upstream.{HttpTls, UpstreamClient, UpstreamConfig, UpstreamCredentials}
+import kui.kernel.error.KuiError
 import kui.kernel.{ClusterId, PositiveInt}
 import kui.metrics.api.{MetricsApi, MetricsCapabilities}
 import kui.metrics.application.{ClusterSources, MetricsUseCases, SourceAccess, SourceProfile}
@@ -27,7 +29,8 @@ import kui.metrics.domain.MetricsSourcePort
 import kui.metrics.infrastructure.prometheus.{PrometheusQueryClient, PrometheusQueryMetrics}
 import kui.metrics.infrastructure.{ConfiguredClusterSources, MetricsBuffer, PrometheusBrokerScrape}
 import kui.observability.Telemetry
-import kui.security.PrincipalCodec
+import kui.security.rbac.{ClusterFlags, RbacPolicy, ResourceAccess}
+import kui.security.{Principal, PrincipalCodec}
 
 /** Everything the metrics service needs in order to be served, with no listener started.
   *
@@ -94,7 +97,8 @@ object MetricsWiring {
         telemetry,
         principals,
         logger,
-        clusterChanges = Some(ClusterProfileSource.changes(profiles))
+        clusterChanges = Some(ClusterProfileSource.changes(profiles)),
+        rbac = config.rbac
       )
     }
 
@@ -139,6 +143,27 @@ object MetricsWiring {
       logger: StructuredLogger[F],
       clusterChanges: Option[Stream[F, List[ClusterConfig]]] = None
   ): Resource[F, MetricsServer[F]] =
+    make[F](clusters, metrics, RbacPolicy.Disabled, telemetry, principals, logger, clusterChanges)
+
+  def make[F[_]: {Async, Parallel}](
+      clusters: List[ClusterConfig],
+      metrics: MetricsConfig,
+      rbac: RbacPolicy,
+      telemetry: Telemetry[F],
+      principals: PrincipalCodec[F],
+      logger: StructuredLogger[F]
+  ): Resource[F, MetricsServer[F]] =
+    make[F](clusters, metrics, rbac, telemetry, principals, logger, None)
+
+  def make[F[_]: {Async, Parallel}](
+      clusters: List[ClusterConfig],
+      metrics: MetricsConfig,
+      rbac: RbacPolicy,
+      telemetry: Telemetry[F],
+      principals: PrincipalCodec[F],
+      logger: StructuredLogger[F],
+      clusterChanges: Option[Stream[F, List[ClusterConfig]]]
+  ): Resource[F, MetricsServer[F]] =
     // The address rule is read here rather than taken as a parameter of this method, so that the all-in-one
     // and the stand-alone process cannot apply two different ones. A JMX exporter at
     // `http://kafka-metrics:5556/metrics` inside a Compose
@@ -146,7 +171,7 @@ object MetricsWiring {
     Resource
       .eval(Async[F].delay(UrlPolicy.fromEnv(sys.env)))
       .flatMap(policy =>
-        makeWith[F](clusters, metrics, policy, telemetry, principals, logger, clusterChanges)
+        makeWith[F](clusters, metrics, policy, telemetry, principals, logger, clusterChanges, rbac)
       )
 
   /** The same wiring with the address rule handed in.
@@ -164,7 +189,8 @@ object MetricsWiring {
       telemetry: Telemetry[F],
       principals: PrincipalCodec[F],
       logger: StructuredLogger[F],
-      clusterChanges: Option[Stream[F, List[ClusterConfig]]] = None
+      clusterChanges: Option[Stream[F, List[ClusterConfig]]] = None,
+      rbac: RbacPolicy = RbacPolicy.Disabled
   ): Resource[F, MetricsServer[F]] =
     for {
       meter <- Resource.eval(telemetry.meter(Instrumentation))
@@ -200,13 +226,51 @@ object MetricsWiring {
       useCases = MetricsUseCases.make[F](sources, metrics.scrapeInterval)
       capabilities = MetricsCapabilities.make[F](sources)
 
+      // The permission check this service runs for itself, over the same declaration on the same
+      // endpoints the gateway read (ADR-021). Read-only flags track the live resolved cluster profiles
+      // and fail closed to read-only for unknown clusters, matching `AlertsWiring`.
+      permissions = new RbacGuard[F] {
+        private def currentGuard: F[RbacGuard[F]] =
+          live.current.map(current =>
+            RbacGuard.fromPolicy[F](
+              rbac,
+              cluster => ClusterFlags(current.get(cluster).forall(_._1.readOnly)),
+              logger
+            )
+          )
+
+        def authorize(
+            principal: Principal,
+            endpoint: AnyEndpoint,
+            requestPath: String
+        ): F[Either[KuiError, Unit]] =
+          currentGuard.flatMap(_.authorize(principal, endpoint, requestPath))
+
+        override def authorizeWithBody(
+            principal: Principal,
+            endpoint: AnyEndpoint,
+            requestPath: String,
+            bodyResources: Map[String, List[String]]
+        ): F[Either[KuiError, Unit]] =
+          currentGuard.flatMap(_.authorizeWithBody(principal, endpoint, requestPath, bodyResources))
+
+        override def authorizeResources(
+            principal: Principal,
+            cluster: ClusterId,
+            operation: String,
+            resources: List[ResourceAccess]
+        )(using Applicative[F]): F[Either[KuiError, Unit]] =
+          currentGuard.flatMap(_.authorizeResources(principal, cluster, operation, resources))
+      }
+
       // Readiness is deliberately empty. "Can this service answer" is true as soon as it is wired: every
       // route answers a `Section` whatever the state of a source, so there is nothing an upstream could
       // make untrue. A check that waited for an exporter would take this service out of rotation because
       // an *optional* dependency was slow, which is the schema service's argument and holds here too.
       readiness = List.empty[ReadinessCheck[F]]
     } yield MetricsServer(
-      routes = MetricsApi.routes[F](useCases, readiness, capabilities, principals, rejections, logger),
+      routes =
+        MetricsApi.routes[F](useCases, readiness, capabilities, principals, rejections, logger, permissions),
       interceptors = interceptors,
       readiness = readiness,
       capabilities = MetricsApi.capabilityDocument[F](capabilities, logger)

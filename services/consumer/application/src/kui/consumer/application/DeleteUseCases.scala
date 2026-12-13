@@ -1,5 +1,6 @@
 package kui.consumer.application
 
+import cats.data.EitherT
 import cats.effect.kernel.Temporal
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
@@ -58,28 +59,21 @@ object DeleteGroupUseCase {
   ): DeleteGroupUseCase[F] =
     new DeleteGroupUseCase[F] {
 
-      def delete(principal: Principal, cluster: ClusterId, group: GroupId): F[Either[KuiError, Unit]] = {
-        val port = admin(cluster)
+      def delete(principal: Principal, cluster: ClusterId, group: GroupId): F[Either[KuiError, Unit]] =
+        guard.guardAudited(principal, cluster, MutationKind.DeleteGroup, group.value) {
+          val port = admin(cluster)
 
-        GroupPreconditions.existsAndEmpty(port, group).flatMap {
-          case Left(error) => error.asLeft[Unit].pure[F]
-          case Right(found) =>
-            val before = GroupPreconditions.committedOf(found)
-            for {
-              _ <- logger.info(
+          (for {
+            found <- EitherT(GroupPreconditions.existsAndEmpty(port, group, requireCommittedOffsets = true))
+            before = GroupPreconditions.committedOf(found)
+            _ <- EitherT.liftF(
+              logger.info(
                 Map("cluster.id" -> cluster.value, "group.id" -> group.value, "operation" -> Operation)
               )(s"deleting consumer group ${group.value}")
-              result <- guard.guard(
-                principal,
-                cluster,
-                MutationKind.DeleteGroup,
-                group.value,
-                AuditOffsets.of(before),
-                Map.empty
-              )(port.deleteGroup(group))
-            } yield result
+            )
+            _ <- EitherT(port.deleteGroup(group))
+          } yield AuditedOutcome((), before = AuditOffsets.of(before), after = Map.empty)).value
         }
-      }
     }
 }
 
@@ -99,40 +93,44 @@ object DeleteOffsetsUseCase {
           cluster: ClusterId,
           group: GroupId,
           topic: TopicName
-      ): F[Either[KuiError, DeletedOffsets]] = {
-        val port = admin(cluster)
+      ): F[Either[KuiError, DeletedOffsets]] =
+        guard.guardAudited(
+          principal,
+          cluster,
+          MutationKind.DeleteOffsets,
+          s"${group.value}/${topic.value}"
+        ) {
+          val port = admin(cluster)
 
-        GroupPreconditions.existsAndEmpty(port, group).flatMap {
-          case Left(error) => error.asLeft[DeletedOffsets].pure[F]
-          case Right(found) =>
-            val committed = GroupPreconditions.committedOf(found)
-            val partitions = committed.keySet.filter(_.topic == topic)
-
-            if partitions.isEmpty then
-              // Nothing to delete is not a failure and not a lie: the group holds no committed
-              // offsets for this topic, which is the state the caller asked for.
-              DeletedOffsets(topic, Set.empty).asRight[KuiError].pure[F]
-            else
-              logger.info(
-                Map("cluster.id" -> cluster.value, "group.id" -> group.value, "operation" -> Operation)
-              )(s"deleting ${partitions.size} committed offset(s) of ${group.value} for ${topic.value}") >>
-                guard
-                  .guard(
-                    principal,
-                    cluster,
-                    MutationKind.DeleteOffsets,
-                    s"${group.value}/${topic.value}",
-                    AuditOffsets.of(committed.view.filterKeys(partitions.contains).toMap),
-                    Map.empty
-                  )(port.deleteOffsets(group, partitions))
-                  .map(_.map(_ => DeletedOffsets(topic, partitions)))
+          (for {
+            found <- EitherT(GroupPreconditions.existsAndEmpty(port, group, requireCommittedOffsets = true))
+            committed = GroupPreconditions.committedOf(found)
+            partitions = committed.keySet.filter(_.topic == topic)
+            outcome <-
+              if partitions.isEmpty then
+                // Nothing to delete is not a failure and not a lie: the group holds no committed
+                // offsets for this topic, which is the state the caller asked for.
+                EitherT.pure[F, KuiError](AuditedOutcome(DeletedOffsets(topic, Set.empty)))
+              else
+                for {
+                  _ <- EitherT.liftF(
+                    logger.info(
+                      Map("cluster.id" -> cluster.value, "group.id" -> group.value, "operation" -> Operation)
+                    )(s"deleting ${partitions.size} committed offset(s) of ${group.value} for ${topic.value}")
+                  )
+                  _ <- EitherT(port.deleteOffsets(group, partitions))
+                } yield AuditedOutcome(
+                  DeletedOffsets(topic, partitions),
+                  before = AuditOffsets.of(committed.view.filterKeys(partitions.contains).toMap),
+                  after = Map.empty
+                )
+          } yield outcome).value
         }
-      }
     }
 }
 
 /** The two checks every consumer-group mutation makes, in one place so they cannot drift apart. */
-private object GroupPreconditions {
+private[application] object GroupPreconditions {
 
   /** The group is really there, and it is empty in both senses (DEVPLAN §10 D4).
     *
@@ -141,7 +139,8 @@ private object GroupPreconditions {
     */
   def existsAndEmpty[F[_]: Temporal](
       port: GroupAdminPort[F],
-      group: GroupId
+      group: GroupId,
+      requireCommittedOffsets: Boolean = true
   ): F[Either[KuiError, ConsumerGroup]] =
     port.exists(group).flatMap {
       case Left(error) => error.asLeft[ConsumerGroup].pure[F]
@@ -160,9 +159,13 @@ private object GroupPreconditions {
                   .InvalidState(s"consumer group ${group.value} could not be described")
                   .asLeft[ConsumerGroup]
               case Some(found)
-                  if !found.completeness.membersKnown || !found.completeness.committedOffsetsKnown =>
+                  if !found.completeness.membersKnown ||
+                    (requireCommittedOffsets && !found.completeness.committedOffsetsKnown) =>
+                val missing =
+                  if requireCommittedOffsets then "members or committed offsets are unknown"
+                  else "members are unknown"
                 ApplicationError
-                  .InvalidState(s"consumer group ${group.value} members or committed offsets are unknown")
+                  .InvalidState(s"consumer group ${group.value} $missing")
                   .asLeft[ConsumerGroup]
               case Some(found) =>
                 found.offsetChangeRefusal match {

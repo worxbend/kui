@@ -165,4 +165,34 @@ final class ConsumerMutationRoutesSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("emptyPartitionsAreForwardedDirectlyToPlannerWithoutReadingGroupSnapshots") {
+    val request = ResetPlanRequest(
+      topic = Topic,
+      partitions = Nil,
+      target = ResetTarget.Earliest,
+      timestamp = None,
+      offsets = None,
+      shiftBy = None,
+      durationMs = None
+    )
+    val explodingSnapshots = new kui.consumer.application.GroupSnapshots[IO] {
+      def of(cluster: kui.kernel.ClusterId) =
+        IO.raiseError(new AssertionError("ConsumerMutationRoutes.planReset must not read GroupSnapshots"))
+      def all = IO.pure(Nil)
+      def previousOf(cluster: kui.kernel.ClusterId) = IO.pure(None)
+      def requestRefresh(cluster: kui.kernel.ClusterId) = IO.pure(false)
+      def invalidate(cluster: kui.kernel.ClusterId, reason: String) = IO.unit
+    }
+
+    resource(snapshots = explodingSnapshots).use { (server, stubs) =>
+      for {
+        response <- postPlan(server, request)
+        scopes <- stubs.reset.plannedScopes.get
+      } yield {
+        assertEquals(response.code, StatusCode.Ok, clue = response.body.swap.getOrElse(""))
+        assertEquals(scopes, List(kui.consumer.domain.ResetScope(Topic, Set.empty)))
+      }
+    }
+  }
 }

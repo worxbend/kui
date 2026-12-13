@@ -19,7 +19,7 @@ import kui.config.{
 }
 import kui.contracts.capability.ServiceCapabilities
 import kui.http.health.ReadinessCheck
-import kui.http.principal.PrincipalVerification
+import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.http.upstream.{HttpTls, UpstreamClient, UpstreamConfig}
 import kui.kernel.{ClusterId, PositiveInt}
 import kui.observability.Telemetry
@@ -29,6 +29,7 @@ import kui.schema.application.*
 import kui.schema.domain.SchemaRegistryPort
 import kui.schema.infrastructure.{ConfiguredClusterRegistries, RegistryCredentials, RegistryHttp}
 import kui.security.PrincipalCodec
+import kui.security.rbac.{ClusterFlags, RbacPolicy}
 
 /** Everything the schema service needs in order to be served, with no listener started.
   *
@@ -105,6 +106,16 @@ object SchemaWiring {
       principals: PrincipalCodec[F],
       logger: StructuredLogger[F]
   ): Resource[F, SchemaServer[F]] =
+    make[F](clusters, policy, RbacPolicy.Disabled, telemetry, principals, logger)
+
+  def make[F[_]: {Async, Parallel}](
+      clusters: List[ClusterConfig],
+      policy: UrlPolicy,
+      rbac: RbacPolicy,
+      telemetry: Telemetry[F],
+      principals: PrincipalCodec[F],
+      logger: StructuredLogger[F]
+  ): Resource[F, SchemaServer[F]] =
     for {
       meter <- Resource.eval(telemetry.meter(Instrumentation))
       rejections <- Resource.eval(PrincipalVerification.rejectionCounter[F](meter))
@@ -122,7 +133,7 @@ object SchemaWiring {
 
       audit = LoggingAuditSink.make[F](logger)
 
-      subjects = SubjectListUseCase.make[F](registries, logger)
+      subjects = SubjectListUseCase.make[F](registries, logger, rbac)
       versions = SubjectVersionsUseCase.make[F](registries)
       schema = SchemaVersionUseCase.make[F](registries)
       compatibility = CompatibilityReadUseCase.make[F](registries, logger)
@@ -130,6 +141,13 @@ object SchemaWiring {
       register = RegisterSchemaUseCase.make[F](registries, audit, logger)
       check = CompatibilityCheckUseCase.make[F](registries)
       capabilities = SchemaCapabilities.make[F](registries, logger)
+
+      // Fail closed to read-only for unknown clusters so mutations are never admitted on unconfigured ids.
+      guard = RbacGuard.fromPolicy[F](
+        rbac,
+        cluster => ClusterFlags(clusters.find(_.id == cluster).forall(_.readOnly)),
+        logger
+      )
 
       // Readiness is deliberately empty. "Can this service answer" is true as soon as it is wired, and a
       // check that waited for a registry would take the schema service out of rotation whenever an
@@ -149,7 +167,8 @@ object SchemaWiring {
         capabilities,
         principals,
         rejections,
-        logger
+        logger,
+        guard
       ),
       interceptors = interceptors,
       readiness = readiness,

@@ -93,4 +93,37 @@ final class ConsumerMappingSuite extends FunSuite {
     assertEquals(undescribed.coordinatorHost, None)
     assertEquals(undescribed.coordinatorPort, None)
   }
+
+  test("singleArgTopicConsumersUsesSubscriptionsCarriedOnTheView") {
+    val topic = kui.kernel.TopicName.unsafe("orders")
+    val row = summary(Some(coordinator))
+    val subscription = kui.consumer.domain.TopicSubscription(
+      topic = topic,
+      partitions = List(
+        kui.consumer.domain.PartitionState(
+          partition = kui.kernel.PartitionId.unsafe(0),
+          committed = Some(kui.kernel.Offset.unsafe(80L)),
+          begin = Some(kui.kernel.Offset.unsafe(0L)),
+          end = Some(kui.kernel.Offset.unsafe(100L)),
+          memberId = Some("m-1"),
+          host = Some("10.0.0.1"),
+          lag = kui.consumer.domain.PartitionLag(Some(20L), Set.empty)
+        )
+      )
+    )
+    val view = kui.consumer.application.TopicConsumersView(
+      topic = topic,
+      groups = List(row),
+      freshness = SnapshotFreshness.Fresh(At),
+      computedAt = At,
+      subscriptions = Map(row.groupId -> subscription)
+    )
+
+    val dto = ConsumerMapping.topicConsumers(view)
+
+    assertEquals(dto.rows.size, 1)
+    assertEquals(dto.rows.head.topicLag, Some(20L))
+    assertEquals(dto.rows.head.partitions, 1)
+    assertEquals(dto.rows.head.dormant, false)
+  }
 }

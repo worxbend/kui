@@ -205,4 +205,58 @@ final class MessageStreamRoutesSuite extends CatsEffectSuite {
       assertEquals(callsAfterAllowance, 1)
     }
   }
+
+  test("relays raw streamBytes passthrough without invoking parsed stream") {
+    val rawFrame =
+      "event: record\ndata: {  \"offset\" : 7, \"kept\" : true  }\n\n" +
+        "event: done\ndata: {\"reason\":\"exhausted\",\"cursor\":null}\n\n"
+
+    for {
+      rawCalls <- Ref.of[IO, Int](0)
+      passthroughClient = new ServiceClient[IO] {
+        val service: ServiceId = message
+
+        def call[I, O](endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, O, Any], input: I)(
+            ctx: CallContext
+        ): IO[Either[KuiError, O]] = IO.raiseError(new UnsupportedOperationException)
+
+        def callPublic[I, O](endpoint: PublicEndpoint[I, ErrorEnvelope, O, Any], input: I)(
+            ctx: CallContext
+        ): IO[Either[KuiError, O]] = IO.raiseError(new UnsupportedOperationException)
+
+        def stream[I](
+            endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, Stream[IO, Byte], Fs2Streams[IO]],
+            input: I
+        )(ctx: CallContext): Stream[IO, SseEvent] =
+          Stream.raiseError[IO](new AssertionError("StreamRelay must use streamBytes rather than stream"))
+
+        override def streamBytes[I](
+            endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, Stream[IO, Byte], Fs2Streams[IO]],
+            input: I
+        )(ctx: CallContext): Stream[IO, Byte] =
+          Stream.eval(rawCalls.update(_ + 1)).drain ++
+            Stream.emits(rawFrame.getBytes(StandardCharsets.UTF_8)).covary[IO]
+
+        def circuitStates: Stream[IO, CircuitEvent] = Stream.empty
+      }
+      answer <- GatewayTestServer
+        .resource(extraRoutes = MessageStreamRoutes[IO](passthroughClient))
+        .use { server =>
+          basicRequest
+            .get(server.at(path))
+            .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+            .send(server.backend)
+            .flatMap(response =>
+              response.body.compile
+                .to(Array)
+                .map(bytes => response.code.code -> new String(bytes, StandardCharsets.UTF_8))
+            )
+        }
+      opened <- rawCalls.get
+    } yield {
+      assertEquals(answer._1, 200)
+      assertEquals(answer._2, rawFrame)
+      assertEquals(opened, 1)
+    }
+  }
 }

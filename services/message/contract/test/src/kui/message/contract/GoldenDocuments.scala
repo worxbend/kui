@@ -128,6 +128,36 @@ object GoldenDocuments {
       |  "rangeFailures" : []
       |}""".stripMargin
 
+  /** A purge plan: per-partition offset windows, their derived record counts, and the total record count. */
+  val purgePlan: String =
+    """{
+      |  "topic" : "orders",
+      |  "partitions" : [
+      |    {
+      |      "partition" : 0,
+      |      "lowWatermark" : 10,
+      |      "highWatermark" : 1034,
+      |      "records" : 1024
+      |    },
+      |    {
+      |      "partition" : 1,
+      |      "lowWatermark" : 0,
+      |      "highWatermark" : 256,
+      |      "records" : 256
+      |    }
+      |  ],
+      |  "records" : 1280,
+      |  "warnings" : [
+      |    {
+      |      "code" : "COMPACTED_TOPIC",
+      |      "message" : "this topic uses compaction; purging removes existing segments up to the high watermark"
+      |    }
+      |  ],
+      |  "token" : "plan-token-abc",
+      |  "expiresAt" : "2026-09-03T10:16:12.000Z",
+      |  "computedAt" : "2026-09-03T10:11:12.000Z"
+      |}""".stripMargin
+
   /** A purge that one partition refused. Seven partitions were still purged, and saying so is the point. */
   val purgeResult: String =
     """{
@@ -188,6 +218,7 @@ object GoldenDocuments {
     "consumed-event.json" -> consumedEvent,
     "produce-result.json" -> produceResult,
     "resend-result.json" -> resendResult,
+    "purge-plan.json" -> purgePlan,
     "purge-result.json" -> purgeResult,
     "track-query.json" -> trackQuery,
     "serde-suggestion.json" -> serdeSuggestion,

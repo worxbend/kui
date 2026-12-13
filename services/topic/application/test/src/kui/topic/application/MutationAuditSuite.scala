@@ -71,17 +71,23 @@ final class MutationAuditSuite extends KuiIOSuite {
   private case class Rig(
       guard: MutationGuard[IO],
       records: Ref[IO, List[MutationRecord]],
-      refreshes: Ref[IO, List[ClusterId]]
+      refreshes: Ref[IO, List[ClusterId]],
+      logger: FakeStructuredLogger[IO]
   )
 
-  private def rig(readOnly: Boolean = false): IO[Rig] =
+  private def rig(
+      readOnly: Boolean = false,
+      sinkOverride: Option[AuditSink[IO]] = None
+  ): IO[Rig] =
     for {
       logger <- FakeStructuredLogger[IO]
       records <- Ref.of[IO, List[MutationRecord]](Nil)
       refreshes <- Ref.of[IO, List[ClusterId]](Nil)
-      sink = new AuditSink[IO] { def record(entry: MutationRecord): IO[Unit] = records.update(_ :+ entry) }
+      sink = sinkOverride.getOrElse(new AuditSink[IO] {
+        def record(entry: MutationRecord): IO[Unit] = records.update(_ :+ entry)
+      })
       guard = MutationGuard.make[IO](profiles(readOnly), snapshots(refreshes), sink, logger, toKui)
-    } yield Rig(guard, records, refreshes)
+    } yield Rig(guard, records, refreshes, logger)
 
   test("a cancelled mutation is recorded as unknown, and never as a success or a failure") {
     for {
@@ -113,13 +119,40 @@ final class MutationAuditSuite extends KuiIOSuite {
       built <- rig()
       result <- built.guard
         .guard(Caller, cluster, TopicMutation.Delete, orders.value)(
-          IO.raiseError[Either[TopicError, Unit]](new RuntimeException("the admin client threw"))
+          IO.raiseError[Either[TopicError, Unit]](
+            new RuntimeException("secret-pass@kafka-1.internal:9093")
+          )
         )
         .attempt
       records <- built.records.get
     } yield {
       assert(result.isLeft, "an operation that raised must not be reported as an answer")
       assertEquals(records.map(_.outcome), List(MutationOutcome.Failed))
+      val reason = records.head.detail.getOrElse("reason", "")
+      assertEquals(reason, "KUI-INTERNAL: RuntimeException")
+      assert(!reason.contains("secret-pass"), s"raw exception message leaked into audit detail: $reason")
+    }
+  }
+
+  test("an audit sink failure logs the throwable without leaking raw message or failing the mutation") {
+    val sinkFailure = new IllegalStateException("disk full: /var/lib/kui/secret-audit-path")
+    val failingSink = new AuditSink[IO] {
+      def record(entry: MutationRecord): IO[Unit] = IO.raiseError(sinkFailure)
+    }
+
+    for {
+      built <- rig(sinkOverride = Some(failingSink))
+      result <- built.guard.guard(Caller, cluster, TopicMutation.Create, orders.value)(
+        IO.pure(Right(()): Either[TopicError, Unit])
+      )
+      entries <- built.logger.entries
+    } yield {
+      assertEquals(result, Right(()))
+      val errors = entries.filter(_.level == "error")
+      assertEquals(errors.size, 1)
+      assertEquals(errors.head.message, "the audit record could not be written")
+      assertEquals(errors.head.throwable, Some(sinkFailure))
+      assert(!errors.head.message.contains("secret-audit-path"), errors.head.message)
     }
   }
 

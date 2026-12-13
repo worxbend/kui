@@ -3,6 +3,8 @@ package kui.testkit
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
 
+import scala.util.Using
+
 import io.circe.Json
 import io.circe.syntax.*
 import munit.FunSuite
@@ -19,7 +21,7 @@ final class GoldenSuite extends FunSuite {
   private val scratch = FunFixture[Path](
     setup = _ => Files.createTempDirectory("kui-golden"),
     teardown = directory => {
-      Files.list(directory).forEach(file => Files.delete(file))
+      Using.resource(Files.list(directory))(_.forEach(file => Files.delete(file)))
       Files.delete(directory)
     }
   )

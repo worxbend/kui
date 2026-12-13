@@ -122,7 +122,7 @@ final class KafkaFixtureSuite extends FunSuite {
   }
 
   test("ClusterConfigs.forBroker describes each broker in ADR-022's typed model") {
-    requireDocker(KafkaTopology.Plaintext)
+    requireDocker(KafkaTopology.SaslScram)
 
     KafkaFixture[IO](KafkaTopology.SaslScram)
       .use { broker =>

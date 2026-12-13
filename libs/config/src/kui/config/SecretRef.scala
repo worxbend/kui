@@ -38,6 +38,18 @@ enum SecretRef {
     case FromEnv(name) => s"environment variable $name"
     case FromFile(path) => s"file $path"
   }
+
+  /** Renders references without ever printing a literal secret's value.
+    *
+    * Draft configuration case classes (`AuthConfigSection.Draft`, `ClusterSecurityDraft`, `TlsDraft`) hold
+    * `SecretRef` values before resolution. Overriding `toString` here guarantees that logging or formatting
+    * either a `SecretRef` or any enclosing draft cannot leak literal secret bytes.
+    */
+  final override def toString: String = this match {
+    case Literal(_) => s"SecretRef.Literal(${Secret.Redacted})"
+    case FromEnv(name) => s"SecretRef.FromEnv($name)"
+    case FromFile(path) => s"SecretRef.FromFile($path)"
+  }
 }
 
 object SecretRef {

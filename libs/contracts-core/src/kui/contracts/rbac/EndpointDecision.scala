@@ -39,9 +39,23 @@ object EndpointDecision {
       requestSegments: List[String]
   ): Either[String, Decision] =
     EndpointAuthorization.accessRequest(endpoint, cluster, requestSegments).map { request =>
-      Rbac.decide(policy, principal, flags, request) match {
+      val declared = EndpointAuthorization.of(endpoint).toList.flatMap(_.requirements)
+      val allAltering = declared.flatMap(_.actions).filter(_.isAlter).toSet
+      val readOnlyDenied = cluster match {
+        case Some(id) if flags.readOnly && allAltering.nonEmpty =>
+          Some(Decision.Denied(DenialReason.ReadOnlyCluster(id, allAltering)))
+        case _ => None
+      }
+
+      Rbac.decide(policy, principal, ClusterFlags.Writable, request.copy(resources = Nil)) match {
         case denied: Decision.Denied => denied
-        case Decision.Allowed => bodyNamedGate(policy, principal, flags, endpoint, cluster)
+        case Decision.Allowed =>
+          readOnlyDenied.getOrElse {
+            Rbac.decide(policy, principal, flags, request) match {
+              case denied: Decision.Denied => denied
+              case Decision.Allowed => bodyNamedGate(policy, principal, declared, cluster)
+            }
+          }
       }
     }
 
@@ -67,16 +81,13 @@ object EndpointDecision {
 
   /** The coarse half of the check for a resource whose name is only in the request body.
     *
-    * `Rbac.decide` above has already applied the cluster gate, and the read-only gate over every requirement
-    * whose name this side of the hop can see. What it could not consider is a requirement named
-    * [[NameSource.RequestBody]] — a topic create names its topic in the body — so those are handled here, and
-    * exactly two things are asserted about them:
-    *
-    *   1. **read-only still refuses.** A create on a read-only cluster is refused at the edge, which is the
-    *      whole point of the flag and does not depend on knowing the name.
-    *   1. **the principal holds the action on *some* pattern of that resource.** Somebody with no topic
-    *      permissions at all cannot reach the create endpoint. Somebody whose grant is `payments\..*` can,
-    *      and if they then ask to create `orders` the service refuses them with the name in hand.
+    * [[decide]] above has already applied the cluster gate, the combined read-only gate across both path- and
+    * body-named requirements, and `Rbac.decide` over every requirement whose name this side of the hop can
+    * see. What remains is each requirement named [[NameSource.RequestBody]] — a topic create names its topic
+    * in the body — where this asserts that **the principal holds each required action on *some* pattern of
+    * that resource**: somebody with no topic permissions at all cannot reach the create endpoint; somebody
+    * whose grant is `payments\..*` can, and if they then ask to create `orders` the service refuses them with
+    * the name in hand.
     *
     * This is stated as a deliberate weakening rather than hidden as an implementation detail, because a
     * reader has to be able to see where the exact check lives. The alternative — the gateway decoding every
@@ -86,53 +97,35 @@ object EndpointDecision {
   private def bodyNamedGate(
       policy: RbacPolicy,
       principal: Principal,
-      flags: ClusterFlags,
-      endpoint: AnyEndpoint,
+      requirements: List[ResourceRequirement],
       cluster: Option[ClusterId]
   ): Decision = {
-    val bodyNamed = EndpointAuthorization
-      .of(endpoint)
-      .toList
-      .flatMap(_.requirements)
-      .filter(requirement =>
-        requirement.name match {
-          case NameSource.RequestBody(_) => true
-          case _ => false
-        }
-      )
-
-    if bodyNamed.isEmpty then Decision.Allowed
-    else {
-      val altering = bodyNamed.flatMap(_.actions).filter(_.isAlter).toSet
-
-      cluster match {
-        case Some(id) if flags.readOnly && altering.nonEmpty =>
-          Decision.Denied(DenialReason.ReadOnlyCluster(id, altering))
-
-        case _ if !policy.enabled => Decision.Allowed
-
-        case _ =>
-          val granted = Rbac.effectivePermissions(policy, principal, cluster)
-
-          bodyNamed
-            .flatMap(requirement =>
-              requirement.actions.toList
-                .filterNot(action =>
-                  granted.exists(permission =>
-                    permission.resource == requirement.resource &&
-                      permission.value.isDefined &&
-                      permission.actions.contains(action)
-                  )
-                )
-                .map(action => (requirement, action))
-            )
-            .headOption
-            .fold(Decision.Allowed) { case (requirement, _) =>
-              Decision.Denied(
-                DenialReason.MissingActions(requirement.resource, None, requirement.actions)
-              )
-            }
+    val bodyNamed = requirements.filter(requirement =>
+      requirement.name match {
+        case NameSource.RequestBody(_) => true
+        case _ => false
       }
+    )
+
+    if bodyNamed.isEmpty || !policy.enabled then Decision.Allowed
+    else {
+      val granted = Rbac.effectivePermissions(policy, principal, cluster)
+
+      bodyNamed
+        .flatMap { requirement =>
+          val missing = requirement.actions.filterNot(action =>
+            granted.exists(permission =>
+              permission.resource == requirement.resource &&
+                permission.value.isDefined &&
+                permission.actions.contains(action)
+            )
+          )
+          Option.when(missing.nonEmpty)(
+            Decision.Denied(DenialReason.MissingActions(requirement.resource, None, missing))
+          )
+        }
+        .headOption
+        .getOrElse(Decision.Allowed)
     }
   }
 }

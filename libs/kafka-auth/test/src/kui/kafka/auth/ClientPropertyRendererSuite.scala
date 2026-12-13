@@ -172,6 +172,105 @@ final class ClientPropertyRendererSuite extends KuiSuite {
     assertEquals(render(pem), Left(List("ssl.keystore.key")))
   }
 
+  test("pemKeystoreIgnoresEcParametersAndNonCertificateBlocks") {
+    val ecParams = "-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----"
+    val ecKey = "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEE\n-----END EC PRIVATE KEY-----"
+    val pubKey = "-----BEGIN PUBLIC KEY-----\nMFkw\n-----END PUBLIC KEY-----"
+    val csr = "-----BEGIN CERTIFICATE REQUEST-----\nMIIB\n-----END CERTIFICATE REQUEST-----"
+    val certificate = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"
+    val trustedCert = "-----BEGIN TRUSTED CERTIFICATE-----\nMIIC\n-----END TRUSTED CERTIFICATE-----"
+    val x509Cert = "-----BEGIN X509 CERTIFICATE-----\nMIID\n-----END X509 CERTIFICATE-----"
+
+    def inlineStore(text: String): StoreSource.Inline =
+      StoreSource.Inline(
+        Secret(Base64.getEncoder.encodeToString(text.getBytes(StandardCharsets.UTF_8)))
+      )
+
+    val withParams = ClusterSecurity.Ssl(
+      TlsConfig.default.copy(
+        keystore = Some(
+          KeyStoreRef(
+            inlineStore(s"$ecParams\n$ecKey\n$pubKey\n$csr\n$certificate\n$trustedCert\n$x509Cert"),
+            None,
+            None,
+            StoreType.Pem
+          )
+        )
+      )
+    )
+
+    val rendered = values(withParams)
+    assertEquals(rendered.get("ssl.keystore.key"), Some(ecKey))
+    assertEquals(
+      rendered.get("ssl.keystore.certificate.chain"),
+      Some(s"$certificate\n$trustedCert\n$x509Cert")
+    )
+
+    // EC PARAMETERS + PRIVATE KEY with no CERTIFICATE must fail rather than treating EC PARAMETERS as a cert.
+    val noCert = ClusterSecurity.Ssl(
+      TlsConfig.default.copy(
+        keystore = Some(KeyStoreRef(inlineStore(s"$ecParams\n$ecKey\n$pubKey"), None, None, StoreType.Pem))
+      )
+    )
+    assertEquals(render(noCert), Left(List("ssl.keystore.key")))
+
+    // Mismatched BEGIN/END labels must not be accepted as a valid block.
+    val mismatched =
+      "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END CERTIFICATE-----\n" +
+        "-----BEGIN CERTIFICATE-----\nMIIB\n-----END PRIVATE KEY-----"
+    val withMismatched = ClusterSecurity.Ssl(
+      TlsConfig.default.copy(
+        keystore = Some(KeyStoreRef(inlineStore(mismatched), None, None, StoreType.Pem))
+      )
+    )
+    assertEquals(render(withMismatched), Left(List("ssl.keystore.key")))
+  }
+
+  test("inlinePemRejectsInvalidUtf8Bytes") {
+    val invalidUtf8Base64 = Base64.getEncoder.encodeToString(Array[Byte](0xc3.toByte, 0x28.toByte))
+
+    val badTruststore = ClusterSecurity.Ssl(
+      TlsConfig.default.copy(
+        truststore = Some(TrustStoreRef(StoreSource.Inline(Secret(invalidUtf8Base64)), None, StoreType.Pem))
+      )
+    )
+    assertEquals(render(badTruststore), Left(List("ssl.truststore.certificates")))
+
+    val badKeystore = ClusterSecurity.Ssl(
+      TlsConfig.default.copy(
+        keystore = Some(KeyStoreRef(StoreSource.Inline(Secret(invalidUtf8Base64)), None, None, StoreType.Pem))
+      )
+    )
+    assertEquals(render(badKeystore), Left(List("ssl.keystore.key")))
+  }
+
+  test("inlinePemTruststoreWithoutACertificateBlockIsAnError") {
+    def inlineStore(text: String): StoreSource.Inline =
+      StoreSource.Inline(
+        Secret(Base64.getEncoder.encodeToString(text.getBytes(StandardCharsets.UTF_8)))
+      )
+
+    val emptyPem = ClusterSecurity.Ssl(
+      TlsConfig.default.copy(
+        truststore = Some(TrustStoreRef(inlineStore("not a pem block"), None, StoreType.Pem))
+      )
+    )
+    assertEquals(render(emptyPem), Left(List("ssl.truststore.certificates")))
+
+    val onlyParams = ClusterSecurity.Ssl(
+      TlsConfig.default.copy(
+        truststore = Some(
+          TrustStoreRef(
+            inlineStore("-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----"),
+            None,
+            StoreType.Pem
+          )
+        )
+      )
+    )
+    assertEquals(render(onlyParams), Left(List("ssl.truststore.certificates")))
+  }
+
   test("everyRenderedSensitiveKeyIsMarkedSensitive") {
     val everything = ClusterSecurity.Sasl(
       SaslProtocol.SaslSsl,

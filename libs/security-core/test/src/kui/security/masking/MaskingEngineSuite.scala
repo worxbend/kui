@@ -322,6 +322,67 @@ final class MaskingEngineSuite extends ScalaCheckSuite {
     assertEquals(masked, """{"pin":"**🎉"}""")
   }
 
+  test("multi-codepoint surrogate and emoji masking keeps both ends and cycles emoji replacements") {
+    assertEquals(
+      MaskingEngine.maskText(
+        List(MaskingRule.everything(MaskingKind.Mask("*", KeepEnds(1, 1)))),
+        topic,
+        Target.Value,
+        "🎉🎊🎈🎁"
+      ),
+      "🎉**🎁"
+    )
+    assertEquals(
+      MaskingEngine.maskText(
+        List(MaskingRule.everything(MaskingKind.Mask("🔒🔑", KeepEnds(1, 1)))),
+        topic,
+        Target.Value,
+        "🎉abcdef🎁"
+      ),
+      "🎉🔒🔑🔒🔑🔒🔑🎁"
+    )
+    assertEquals(
+      MaskingEngine.maskText(
+        List(MaskingRule.everything(MaskingKind.Mask("🔒🔑", KeepEnds(10, 10)))),
+        topic,
+        Target.Value,
+        "🎉🎊🎈"
+      ),
+      "🔒🔑🔒"
+    )
+  }
+
+  test("deeply nested 10000-level JSON objects and arrays mask without StackOverflowError") {
+    val depth = 10000
+
+    val deepObject = (1 to depth).foldLeft(Json.obj("secret" -> Json.fromString("1234"))) { (acc, _) =>
+      Json.obj("nested" -> acc)
+    }
+    val maskedObject =
+      MaskingEngine.maskJson(List(onField(stars, "secret")), topic, Target.Value, deepObject)
+    val leafObject = (1 to depth).foldLeft(maskedObject) { (curr, _) =>
+      curr.asObject.flatMap(_("nested")).getOrElse(fail("missing nested object"))
+    }
+    assertEquals(leafObject, Json.obj("secret" -> Json.fromString("****")))
+
+    val wholeMaskedObject =
+      MaskingEngine.maskJson(List(MaskingRule.everything(stars)), topic, Target.Value, deepObject)
+    val wholeLeafObject = (1 to depth).foldLeft(wholeMaskedObject) { (curr, _) =>
+      curr.asObject.flatMap(_("nested")).getOrElse(fail("missing nested object"))
+    }
+    assertEquals(wholeLeafObject, Json.obj("secret" -> Json.fromString("****")))
+
+    val deepArray = (1 to depth).foldLeft(Json.fromString("1234")) { (acc, _) =>
+      Json.arr(acc)
+    }
+    val maskedArray =
+      MaskingEngine.maskJson(List(MaskingRule.everything(stars)), topic, Target.Value, deepArray)
+    val leafArray = (1 to depth).foldLeft(maskedArray) { (curr, _) =>
+      curr.asArray.flatMap(_.headOption).getOrElse(fail("missing nested array"))
+    }
+    assertEquals(leafArray, Json.fromString("****"))
+  }
+
   test("a rule that keeps a negative number of characters masks everything and lengthens nothing") {
     // `maskKeepingEnds` clamps both ends, and only the two `.max(0)` clamps do anything: with either one
     // removed the masked value comes out *longer than the value it replaced* and keeps none of the

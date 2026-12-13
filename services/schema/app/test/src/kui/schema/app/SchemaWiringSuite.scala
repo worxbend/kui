@@ -1,11 +1,29 @@
 package kui.schema.app
 
+import java.nio.charset.StandardCharsets
+import java.time.Instant
+
 import cats.data.NonEmptyList
 import cats.effect.IO
+import io.circe.Printer
+import io.circe.parser.parse
+import io.circe.syntax.*
+import sttp.client4.*
+import sttp.client4.impl.cats.implicits.*
+import sttp.client4.testing.BackendStub
+import sttp.model.Uri
+import sttp.tapir.server.stub4.TapirStubInterpreter
 
 import kui.config.{ClusterConfig, RegistryAuthConfig, SafeUrl, SchemaRegistrySettings, UrlPolicy}
+import kui.contracts.{HttpHeaders, KuiEndpoint}
 import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, ClusterSecurity}
-import kui.kernel.{ClusterId, Secret}
+import kui.kernel.{ClusterId, RoleName, Secret, UserName}
+import kui.observability.Telemetry
+import kui.schema.api.SchemaApi
+import kui.schema.contract.dto.SetCompatibilityRequest
+import kui.schema.contract.dto.SetCompatibilityRequest.given
+import kui.security.*
+import kui.security.rbac.*
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -175,4 +193,136 @@ final class SchemaWiringSuite extends KuiIOSuite {
         )
       )
     )
+
+  test(
+    "SchemaWiring enforces RBAC at the service boundary and fails closed to read-only for unknown clusters"
+  ) {
+    val viewerRole = RoleName.unsafe("schema-viewer")
+    val adminRole = RoleName.unsafe("schema-admin")
+    val key = SigningKey("test-1", Secret(Array.fill[Byte](32)(7)), Instant.parse("2020-01-01T00:00:00Z"))
+    val codec: PrincipalCodec[IO] =
+      JwsPrincipalCodec
+        .make[IO](NonEmptyList.of(key), "kui-gateway")
+        .getOrElse(fail("test key too short"))
+
+    val policy = RbacPolicy(
+      roles = List(
+        Role(
+          name = viewerRole,
+          clusters = Set(bare.id),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(
+              kui.security.rbac.Resource.Schema,
+              Some(ResourcePattern.compile("^orders-.*").getOrElse(fail("pattern did not compile"))),
+              Set(Action.SchemaView)
+            )
+          )
+        ),
+        Role(
+          name = adminRole,
+          clusters = Set(bare.id, ClusterId.unsafe("ghost")),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(
+              kui.security.rbac.Resource.Schema,
+              Some(ResourcePattern.Everything),
+              Set(Action.SchemaModifyGlobalCompatibility, Action.SchemaEdit, Action.SchemaView)
+            )
+          )
+        )
+      ),
+      defaultRole = None
+    )
+
+    val payload = SetCompatibilityRequest("NONE")
+    val payloadBytes = Printer.noSpaces.print(payload.asJson).getBytes(StandardCharsets.UTF_8)
+
+    def sign(method: String, path: String, body: Array[Byte], roles: Set[RoleName]): IO[SignedPrincipal] =
+      IO.realTimeInstant.flatMap(now =>
+        codec.sign(
+          PrincipalClaims(
+            subject = UserName.unsafe("alice"),
+            roles = roles,
+            kind = PrincipalKind.Session,
+            sessionRef = None,
+            issuedAt = now,
+            expiresAt = now.plusSeconds(60L),
+            audience = SchemaApi.Id,
+            requestDigest =
+              if body.isEmpty then RequestDigest.ofRequestLine(method, path)
+              else RequestDigests.of(method, path, body)
+          )
+        )
+      )
+
+    FakeStructuredLogger[IO].flatMap { logger =>
+      SchemaWiring.make[IO](List(bare), UrlPolicy.Dev, policy, Telemetry.noop[IO], codec, logger).use {
+        server =>
+          val backend = TapirStubInterpreter(server.interceptors, BackendStub[IO](summon))
+            .whenServerEndpointsRunLogic(server.routes)
+            .backend()
+
+          val hiddenVersionsPath =
+            s"/internal/v1/clusters/${bare.id.value}/schemas/subjects/payments-value/versions"
+          val allowedVersionsPath =
+            s"/internal/v1/clusters/${bare.id.value}/schemas/subjects/orders-value/versions"
+          val globalPutPath = s"/internal/v1/clusters/${bare.id.value}/schemas/compatibility"
+          val unknownClusterPutPath = "/internal/v1/clusters/ghost/schemas/compatibility"
+
+          for {
+            deniedReadToken <- sign("GET", hiddenVersionsPath, Array.emptyByteArray, Set(viewerRole))
+            deniedRead <- basicRequest
+              .get(Uri.unsafeParse(s"http://schema$hiddenVersionsPath"))
+              .header(KuiEndpoint.PrincipalHeader, deniedReadToken.value)
+              .response(asStringAlways)
+              .send(backend)
+
+            allowedReadToken <- sign("GET", allowedVersionsPath, Array.emptyByteArray, Set(viewerRole))
+            allowedRead <- basicRequest
+              .get(Uri.unsafeParse(s"http://schema$allowedVersionsPath"))
+              .header(KuiEndpoint.PrincipalHeader, allowedReadToken.value)
+              .response(asStringAlways)
+              .send(backend)
+
+            deniedWriteToken <- sign("PUT", globalPutPath, payloadBytes, Set(viewerRole))
+            deniedWrite <- basicRequest
+              .put(Uri.unsafeParse(s"http://schema$globalPutPath"))
+              .header(KuiEndpoint.PrincipalHeader, deniedWriteToken.value)
+              .header(HttpHeaders.Csrf, "csrf")
+              .contentType("application/json")
+              .body(new String(payloadBytes, StandardCharsets.UTF_8))
+              .response(asStringAlways)
+              .send(backend)
+
+            unknownWriteToken <- sign("PUT", unknownClusterPutPath, payloadBytes, Set(adminRole))
+            unknownWrite <- basicRequest
+              .put(Uri.unsafeParse(s"http://schema$unknownClusterPutPath"))
+              .header(KuiEndpoint.PrincipalHeader, unknownWriteToken.value)
+              .header(HttpHeaders.Csrf, "csrf")
+              .contentType("application/json")
+              .body(new String(payloadBytes, StandardCharsets.UTF_8))
+              .response(asStringAlways)
+              .send(backend)
+          } yield {
+            def codeOf(res: Response[String]): Either[io.circe.Error, String] =
+              parse(res.body).flatMap(_.hcursor.get[String]("code"))
+
+            assertEquals(deniedRead.code.code, 403, deniedRead.body)
+            assertEquals(codeOf(deniedRead), Right("KUI-FORBIDDEN"))
+
+            // Allowed by RBAC, so it reaches the use case (which returns KUI-UNSUPPORTED because `bare` has no registry).
+            assertNotEquals(allowedRead.code.code, 403, allowedRead.body)
+            assertEquals(codeOf(allowedRead), Right("KUI-UNSUPPORTED"))
+
+            assertEquals(deniedWrite.code.code, 403, deniedWrite.body)
+            assertEquals(codeOf(deniedWrite), Right("KUI-FORBIDDEN"))
+
+            // Unknown cluster fails closed to read-only at the RBAC guard, so even adminRole is refused with 403.
+            assertEquals(unknownWrite.code.code, 403, unknownWrite.body)
+            assertEquals(codeOf(unknownWrite), Right("KUI-FORBIDDEN"))
+          }
+      }
+    }
+  }
 }

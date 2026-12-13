@@ -2,10 +2,14 @@ package kui.cluster.infrastructure
 
 import scala.concurrent.duration.*
 
-import cats.effect.IO
 import cats.effect.testkit.TestControl
+import cats.effect.{Deferred, IO, Ref}
 import cats.syntax.all.*
+import org.apache.kafka.clients.admin.Admin
 
+import kui.kafka.AdminClientPool
+import kui.kernel.ClusterId
+import kui.kernel.cluster.ClusterConnection
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -249,5 +253,109 @@ final class ClusterAdminClientsSuite extends KuiIOSuite {
         )
       }
     }
+  }
+
+  test("sameGenerationCallsOverlapConcurrentlyAndRotationWaitsForAllReaders") {
+    TestControl.executeEmbed(registry { (clients, pool) =>
+      val v1 = TestProfiles.profile(version = 1L)
+      val v2 = TestProfiles.profile(version = 2L, bootstrap = "rotated:9092")
+
+      for {
+        _ <- clients.connectionFor(v1)
+        firstEntered <- Deferred[IO, Unit]
+        secondEntered <- Deferred[IO, Unit]
+        releaseReaders <- Deferred[IO, Unit]
+        // Both readers synchronize with each other while holding connections: this deadlocks under an
+        // exclusive per-cluster Semaphore(1) and succeeds only when same-generation calls overlap.
+        first <- clients
+          .withConnection(v1)(_ => firstEntered.complete(()) >> secondEntered.get >> releaseReaders.get)
+          .start
+        second <- clients
+          .withConnection(v1)(_ => secondEntered.complete(()) >> firstEntered.get >> releaseReaders.get)
+          .start
+        _ <- firstEntered.get
+        _ <- secondEntered.get
+        rotation <- clients.withConnection(v2)(c => IO.pure(c.bootstrapServers.value)).start
+        _ <- IO.sleep(1.millisecond)
+        eventsWhileReading <- pool.events.get
+        _ <- releaseReaders.complete(())
+        _ <- first.joinWithNever
+        _ <- second.joinWithNever
+        rotatedBootstrap <- rotation.joinWithNever
+        eventsAfter <- pool.events.get
+      } yield {
+        assertEquals(eventsWhileReading, Nil, "rotation must wait for all active readers to drain")
+        assertEquals(rotatedBootstrap, "rotated:9092")
+        assertEquals(eventsAfter, List("evict:local"))
+      }
+    })
+  }
+
+  test("releaseAllIsolatesFailingEvictionsAndStillEvictsRemainingClusters") {
+    for {
+      evicted <- Ref.of[IO, List[String]](Nil)
+      logger <- FakeStructuredLogger[IO]
+      failingPool = new AdminClientPool[IO] {
+        def run[A](connection: ClusterConnection, operation: String)(call: Admin => IO[A]): IO[A] =
+          IO.raiseError(new UnsupportedOperationException("unused"))
+        def invalidate(id: ClusterId): IO[Unit] = IO.unit
+        def evict(id: ClusterId): IO[Unit] =
+          if id.value == "alpha" then IO.raiseError(new RuntimeException("evict failed"))
+          else evicted.update(_ :+ id.value)
+      }
+      allocated <- ClusterAdminClients.resource[IO](failingPool, logger).allocated
+      clients = allocated._1
+      release = allocated._2
+      _ <- clients.connectionFor(TestProfiles.profile(id = "alpha"))
+      _ <- clients.connectionFor(TestProfiles.profile(id = "beta"))
+      _ <- clients.connectionFor(TestProfiles.profile(id = "gamma"))
+      _ <- release
+      done <- evicted.get
+      openAfter <- clients.openClients
+      logs <- logger.entries
+    } yield {
+      assertEquals(done.sorted, List("beta", "gamma"))
+      assertEquals(openAfter, 0)
+      assertEquals(logs.count(_.level == "warn"), 1)
+      assert(logs.exists(_.message.contains("alpha")), logs.toString)
+    }
+  }
+
+  test("queuedReaderBehindActiveWriterCancelsImmediatelyWithoutDeadlocking") {
+    TestControl.executeEmbed(for {
+      evictEntered <- Deferred[IO, Unit]
+      releaseEvict <- Deferred[IO, Unit]
+      logger <- FakeStructuredLogger[IO]
+      blockingPool = new AdminClientPool[IO] {
+        def run[A](connection: ClusterConnection, operation: String)(call: Admin => IO[A]): IO[A] =
+          IO.raiseError(new UnsupportedOperationException("unused"))
+        def invalidate(id: ClusterId): IO[Unit] = IO.unit
+        def evict(id: ClusterId): IO[Unit] =
+          evictEntered.complete(()) >> releaseEvict.get
+      }
+      v1 = TestProfiles.profile(version = 1L)
+      v2 = TestProfiles.profile(version = 2L, bootstrap = "v2-broker:9092")
+      _ <- ClusterAdminClients.resource[IO](blockingPool, logger).use { clients =>
+        for {
+          _ <- clients.connectionFor(v1)
+          writer <- clients.withConnection(v2)(c => IO.pure(c.bootstrapServers.value)).start
+          _ <- evictEntered.get
+          // Queued in `readLease` behind the active writer; cancelling must return immediately
+          // (without waiting for `releaseEvict`) and leave the gate healthy afterwards.
+          queuedReader <- clients.withConnection(v2)(c => IO.pure(c.bootstrapServers.value)).start
+          _ <- IO.sleep(1.millisecond)
+          beforeCancel <- IO.monotonic
+          _ <- queuedReader.cancel
+          afterCancel <- IO.monotonic
+          _ <- releaseEvict.complete(())
+          writerResult <- writer.joinWithNever
+          afterResult <- clients.withConnection(v2)(c => IO.pure(c.bootstrapServers.value))
+        } yield {
+          assertEquals(afterCancel - beforeCancel, Duration.Zero)
+          assertEquals(writerResult, "v2-broker:9092")
+          assertEquals(afterResult, "v2-broker:9092")
+        }
+      }
+    } yield ())
   }
 }

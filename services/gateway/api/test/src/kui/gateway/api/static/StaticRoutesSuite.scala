@@ -1,6 +1,8 @@
 package kui.gateway.api.static
 
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.duration.DurationInt
 
@@ -50,6 +52,27 @@ final class StaticRoutesSuite extends KuiIOSuite {
       backend <- HttpClientFs2Backend.resource[IO]()
     } yield Running(binding, backend)
 
+  private def serverWithLoader(
+      loadResource: String => Option[Array[Byte]],
+      basePath: String = "/",
+      resourcePrefix: String = "/web-test"
+  ): Resource[IO, Running] =
+    for {
+      logger <- Resource.eval(FakeStructuredLogger[IO])
+      normalised = if basePath == "/" then "" else basePath
+      routes = StaticRoutes
+        .routesWithLoader[IO](normalised, bootstrapFor(normalised), resourcePrefix, loadResource)
+      config = ServerConfig(Host.unsafe("localhost"), Port.unsafe(0), basePath)
+      binding <- KuiServer.resource[IO](
+        config,
+        routes,
+        ErrorInterceptor.interceptors[IO](logger),
+        logger,
+        gracefulShutdown = 10.millis
+      )
+      backend <- HttpClientFs2Backend.resource[IO]()
+    } yield Running(binding, backend)
+
   final private case class Running(binding: KuiServer.ServerBinding, backend: Backend[IO]) {
     def get(path: String): IO[Response[String]] =
       basicRequest
@@ -69,6 +92,14 @@ final class StaticRoutesSuite extends KuiIOSuite {
     def head(path: String): IO[Response[String]] =
       basicRequest
         .head(Uri.unsafeParse(s"http://localhost:${binding.port}$path"))
+        .response(asStringAlways)
+        .followRedirects(false)
+        .send(backend)
+
+    def headIfNoneMatch(path: String, etag: String): IO[Response[String]] =
+      basicRequest
+        .head(Uri.unsafeParse(s"http://localhost:${binding.port}$path"))
+        .header("If-None-Match", etag)
         .response(asStringAlways)
         .followRedirects(false)
         .send(backend)
@@ -396,9 +427,89 @@ final class StaticRoutesSuite extends KuiIOSuite {
   }
 
   test("theAssetsMissingPageAnswersWhenTheFrontendWasNeverLinked") {
-    server(resourcePrefix = "/web-nonexistent").use(_.get("/ui/")).map { response =>
-      assertEquals(response.code.code, 503, response.body)
-      assert(response.body.contains("not bundled"), response.body)
+    server(resourcePrefix = "/web-nonexistent").use { running =>
+      for {
+        first <- running.get("/ui/")
+        etag = first.header("ETag").getOrElse(fail("503 missing page must still carry an ETag"))
+        second <- running.getIfNoneMatch("/ui/", etag)
+      } yield {
+        assertEquals(first.code.code, 503, first.body)
+        assert(first.body.contains("not bundled"), first.body)
+        assertEquals(second.code.code, 503, "503 missing page must never be answered 304")
+        assertEquals(second.header("ETag"), Some(etag))
+      }
+    }
+  }
+
+  test("foundAssetsAndRenderedIndexAreCachedAcrossGet304AndHeadRequests") {
+    val reads = new ConcurrentHashMap[String, AtomicInteger]()
+    val countingLoader: String => Option[Array[Byte]] = path => {
+      val counter = reads.computeIfAbsent(path, _ => new AtomicInteger(0))
+      val _ = counter.incrementAndGet()
+      Option(getClass.getResourceAsStream(path)).map { stream =>
+        try stream.readAllBytes()
+        finally stream.close()
+      }
+    }
+
+    serverWithLoader(countingLoader).use { running =>
+      for {
+        firstAsset <- running.get("/ui/main.js")
+        assetEtag = firstAsset.header("ETag").getOrElse(fail("missing ETag"))
+        secondAsset <- running.get("/ui/main.js")
+        asset304 <- running.getIfNoneMatch("/ui/main.js", assetEtag)
+        assetHead <- running.head("/ui/main.js")
+        assetHead304 <- running.headIfNoneMatch("/ui/main.js", assetEtag)
+        firstIndex <- running.get("/ui/")
+        indexEtag = firstIndex.header("ETag").getOrElse(fail("missing index ETag"))
+        deepLink <- running.get("/ui/clusters/prod/topics")
+        index304 <- running.getIfNoneMatch("/ui/clusters/prod/topics", indexEtag)
+        indexHead <- running.head("/ui/")
+      } yield {
+        assertEquals(firstAsset.code.code, 200)
+        assertEquals(secondAsset.code.code, 200)
+        assertEquals(secondAsset.body, firstAsset.body)
+        assertEquals(asset304.code.code, 304)
+        assertEquals(asset304.body, "")
+        assertEquals(assetHead.code.code, 200)
+        assertEquals(assetHead.header("ETag"), Some(assetEtag))
+        assertEquals(
+          assetHead.header("Content-Length"),
+          Some(firstAsset.body.getBytes("UTF-8").length.toString)
+        )
+        assertEquals(assetHead304.code.code, 304)
+        assertEquals(assetHead304.header("ETag"), Some(assetEtag))
+        assertEquals(assetHead304.body, "")
+
+        assertEquals(firstIndex.code.code, 200)
+        assertEquals(deepLink.code.code, 200)
+        assertEquals(deepLink.body, firstIndex.body)
+        assertEquals(index304.code.code, 304)
+        assertEquals(indexHead.code.code, 200)
+        assertEquals(indexHead.header("ETag"), Some(indexEtag))
+
+        assertEquals(Option(reads.get("/web-test/main.js")).map(_.get()), Some(1))
+        assertEquals(Option(reads.get("/web-test/index.html")).map(_.get()), Some(1))
+      }
+    }
+  }
+
+  test("missingAssetsAreNeverCached") {
+    val reads = new AtomicInteger(0)
+    val missingLoader: String => Option[Array[Byte]] = _ => {
+      val _ = reads.incrementAndGet()
+      None
+    }
+
+    serverWithLoader(missingLoader).use { running =>
+      for {
+        first <- running.get("/ui/missing.js")
+        second <- running.get("/ui/missing.js")
+      } yield {
+        assertEquals(first.code.code, 404)
+        assertEquals(second.code.code, 404)
+        assertEquals(reads.get(), 2, "404 misses must not be cached")
+      }
     }
   }
 }

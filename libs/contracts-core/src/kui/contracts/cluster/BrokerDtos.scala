@@ -6,6 +6,7 @@ import io.circe.syntax.*
 import io.circe.{Codec, HCursor, Json}
 import sttp.tapir.Schema
 
+import kui.contracts.ErrorEnvelope.given
 import kui.contracts.KernelCodecs.given
 import kui.contracts.KernelSchemas.given
 import kui.kernel.BrokerId

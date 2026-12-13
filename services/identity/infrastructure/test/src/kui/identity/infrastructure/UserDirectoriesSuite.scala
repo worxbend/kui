@@ -206,6 +206,31 @@ final class UserDirectoriesSuite extends KuiIOSuite {
     }
   }
 
+  test(
+    "ConfiguredUserDirectory.make validates and trims configured usernames, failing fast on invalid names"
+  ) {
+    val validUser = kui.config.FormUserConfig(
+      name = "  Ada  ",
+      passwordHash = Secret(hash.encoded),
+      groups = Set("operators"),
+      mustChangePassword = false
+    )
+    val blankUser = validUser.copy(name = "   ")
+    val overlongUser = validUser.copy(name = "u" * 256)
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      dir <- ConfiguredUserDirectory.make[IO](List(validUser), logger)
+      found <- dir.find("ada")
+      blankResult <- ConfiguredUserDirectory.make[IO](List(blankUser), logger).attempt
+      overlongResult <- ConfiguredUserDirectory.make[IO](List(overlongUser), logger).attempt
+    } yield {
+      assertEquals(found.map(_.name.value), Some("Ada"))
+      assert(blankResult.isLeft, "blank configured username must fail fast")
+      assert(overlongResult.isLeft, "overlong configured username must fail fast")
+    }
+  }
+
   /** A store that records what was written and reports whether the key already held anything. */
   private def recording(
       writes: Ref[IO, List[(String, Option[Long], Json)]],

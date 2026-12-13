@@ -34,14 +34,22 @@ object ConfiguredUserDirectory {
     users
       .traverse(user =>
         Sync[F].fromEither(
-          PasswordHash
-            .parse(user.passwordHash)
-            .map(hash => UserRecord(UserName.unsafe(user.name), hash, user.groups, user.mustChangePassword))
-            .leftMap(problem =>
-              new IllegalArgumentException(
-                s"kui.auth.users '${user.name}' has an unusable passwordHash: ${problem.message}"
+          for {
+            name <- UserName
+              .from(user.name.trim)
+              .leftMap(problem =>
+                new IllegalArgumentException(
+                  s"kui.auth.users entry has an unusable username: ${problem.message}"
+                )
               )
-            )
+            hash <- PasswordHash
+              .parse(user.passwordHash)
+              .leftMap(problem =>
+                new IllegalArgumentException(
+                  s"kui.auth.users '${name.value}' has an unusable passwordHash: ${problem.message}"
+                )
+              )
+          } yield UserRecord(name, hash, user.groups, user.mustChangePassword)
         )
       )
       .flatTap(records =>

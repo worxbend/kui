@@ -1,5 +1,8 @@
 package kui.security.masking
 
+import scala.annotation.tailrec
+
+import cats.Eval
 import io.circe.{parser, Json, JsonObject}
 
 import kui.kernel.TopicName
@@ -83,14 +86,16 @@ object MaskingEngine {
       kind: PayloadKind,
       text: String
   ): String =
-    kind match {
-      case PayloadKind.Text => maskText(rules, topic, target, text)
-      case PayloadKind.Json =>
-        parser.parse(text) match {
-          case Right(json) => maskJson(rules, topic, target, json).noSpaces
-          case Left(_) => maskText(rules, topic, target, text)
-        }
-    }
+    if !applies(rules, topic, target) then text
+    else
+      kind match {
+        case PayloadKind.Text => maskText(rules, topic, target, text)
+        case PayloadKind.Json =>
+          parser.parse(text) match {
+            case Right(json) => maskJson(rules, topic, target, json).noSpaces
+            case Left(_) => maskText(rules, topic, target, text)
+          }
+      }
 
   /** Header values, masked by header name against the same field rules.
     *
@@ -164,31 +169,41 @@ object MaskingEngine {
   // -------------------------------------------------------------------------------------------
 
   private def apply(rule: MaskingRule, json: Json): Json =
-    if isWholeValueRule(rule) then maskLeaf(rule.kind, json).getOrElse(Json.Null)
-    else walk(rule, json)
+    if isWholeValueRule(rule) then maskLeaf(rule.kind, json).value.getOrElse(Json.Null)
+    else walk(rule, json).value
 
   /** Objects and arrays, to any depth.
     *
-    * Recursion terminates without a depth counter because `Json` is a finite tree: circe has no way to
-    * express a cycle, so there is no cycle to guard against.
+    * Trampolined on `cats.Eval` so arbitrarily deep JSON documents cannot exhaust the JVM call stack, and
+    * terminating without a depth counter because `Json` is a finite tree.
     */
-  private def walk(rule: MaskingRule, json: Json): Json =
+  private def walk(rule: MaskingRule, json: Json): Eval[Json] =
     json.fold(
-      jsonNull = json,
-      jsonBoolean = _ => json,
-      jsonNumber = _ => json,
-      jsonString = _ => json,
-      jsonArray = values => Json.fromValues(values.map(walk(rule, _))),
-      jsonObject = obj => Json.fromJsonObject(walkObject(rule, obj))
+      jsonNull = Eval.now(json),
+      jsonBoolean = _ => Eval.now(json),
+      jsonNumber = _ => Eval.now(json),
+      jsonString = _ => Eval.now(json),
+      jsonArray = values => traverseEval(values)(v => walk(rule, v)).map(Json.fromValues),
+      jsonObject = obj => walkObject(rule, obj).map(Json.fromJsonObject)
     )
 
-  private def walkObject(rule: MaskingRule, obj: JsonObject): JsonObject =
-    JsonObject.fromIterable(
-      obj.toList.flatMap { (name, value) =>
-        if fieldMatches(rule, name) then maskLeaf(rule.kind, value).map(name -> _)
-        else List(name -> walk(rule, value))
+  private def walkObject(rule: MaskingRule, obj: JsonObject): Eval[JsonObject] = {
+    val entries = obj.toVector
+    def loop(index: Int, acc: Vector[(String, Json)]): Eval[JsonObject] =
+      if index >= entries.length then Eval.now(JsonObject.fromIterable(acc))
+      else {
+        val entry = entries(index)
+        val name = entry._1
+        val value = entry._2
+        if fieldMatches(rule, name) then
+          Eval.defer(maskLeaf(rule.kind, value)).flatMap {
+            case Some(masked) => loop(index + 1, acc :+ (name -> masked))
+            case None => loop(index + 1, acc)
+          }
+        else Eval.defer(walk(rule, value)).flatMap(walked => loop(index + 1, acc :+ (name -> walked)))
       }
-    )
+    loop(0, Vector.empty)
+  }
 
   /** One matched value.
     *
@@ -196,26 +211,35 @@ object MaskingEngine {
     * its array. Every other kind produces a value, and a masked or replaced value is always a JSON string —
     * masking a number and keeping it a number would either change its magnitude or fail to hide it.
     */
-  private def maskLeaf(kind: MaskingKind, value: Json): Option[Json] =
+  private def maskLeaf(kind: MaskingKind, value: Json): Eval[Option[Json]] =
     kind match {
-      case MaskingKind.Remove => None
-      case MaskingKind.Replace(replacement) => Some(Json.fromString(replacement))
+      case MaskingKind.Remove => Eval.now(None)
+      case MaskingKind.Replace(replacement) => Eval.now(Some(Json.fromString(replacement)))
       case mask @ MaskingKind.Mask(_, _) =>
         // A matched object or array is masked leaf by leaf rather than flattened to its JSON text: replacing
         // `{"a":"secret"}` with `*************` would tell the reader how long the document was, and would
         // turn an object into a string in a way that breaks the table view's flattener two layers away.
-        Some(
-          value.fold(
-            jsonNull = value,
-            jsonBoolean = flag => Json.fromString(maskString(mask, flag.toString)),
-            jsonNumber = number => Json.fromString(maskString(mask, number.toString)),
-            jsonString = text => Json.fromString(maskString(mask, text)),
-            jsonArray = values => Json.fromValues(values.map(v => maskLeaf(mask, v).getOrElse(Json.Null))),
-            jsonObject =
-              obj => Json.fromJsonObject(obj.mapValues(v => maskLeaf(mask, v).getOrElse(Json.Null)))
-          )
-        )
+        maskJsonValue(mask, value).map(Some(_))
     }
+
+  private def maskJsonValue(mask: MaskingKind.Mask, value: Json): Eval[Json] =
+    value.fold(
+      jsonNull = Eval.now(value),
+      jsonBoolean = flag => Eval.now(Json.fromString(maskString(mask, flag.toString))),
+      jsonNumber = number => Eval.now(Json.fromString(maskString(mask, number.toString))),
+      jsonString = text => Eval.now(Json.fromString(maskString(mask, text))),
+      jsonArray = values => traverseEval(values)(v => maskJsonValue(mask, v)).map(Json.fromValues),
+      jsonObject = obj =>
+        traverseEval(obj.toVector)(entry => maskJsonValue(mask, entry._2).map(entry._1 -> _))
+          .map(entries => Json.fromJsonObject(JsonObject.fromIterable(entries)))
+    )
+
+  private def traverseEval[A, B](items: Vector[A])(f: A => Eval[B]): Eval[Vector[B]] = {
+    def loop(index: Int, acc: Vector[B]): Eval[Vector[B]] =
+      if index >= items.length then Eval.now(acc)
+      else Eval.defer(f(items(index))).flatMap(mapped => loop(index + 1, acc :+ mapped))
+    loop(0, Vector.empty)
+  }
 
   /** The string form of a rule, which is what a non-JSON payload and a header value get.
     *
@@ -248,8 +272,7 @@ object MaskingEngine {
     * point is written per input code point.
     */
   private def maskKeepingEnds(text: String, chars: String, keep: KeepEnds): String = {
-    val points: Vector[Int] = codePoints(text)
-    val total = points.length
+    val total = countCodePoints(text, 0, 0)
     val prefix = keep.prefix.max(0).min(total)
     // If the two kept ends would overlap, the suffix yields: keeping more than the input has would mean
     // returning the input unmasked, and a rule that silently does nothing is worse than one that masks
@@ -258,10 +281,23 @@ object MaskingEngine {
     val maskedCount = total - prefix - suffix
 
     if maskedCount <= 0 then replacementFor(chars, total)
-    else
-      new String(points.take(prefix).flatMap(Character.toChars).toArray) +
-        replacementFor(chars, maskedCount) +
-        new String(points.takeRight(suffix).flatMap(Character.toChars).toArray)
+    else {
+      val prefixEnd = offsetOfCodePoint(text, 0, prefix)
+      val suffixStart = offsetOfCodePoint(text, prefixEnd, maskedCount)
+      val cycle = replacementCycle(chars)
+      val estimated = math
+        .min(
+          Int.MaxValue.toLong,
+          prefixEnd.toLong + (text.length - suffixStart).toLong +
+            replacementCharLength(cycle, chars.length, maskedCount).toLong
+        )
+        .toInt
+      val sb = new java.lang.StringBuilder(estimated)
+      val _ = sb.append(text, 0, prefixEnd)
+      appendReplacement(sb, cycle, maskedCount)
+      val _ = sb.append(text, suffixStart, text.length)
+      sb.toString
+    }
   }
 
   /** `count` replacement code points, cycling through `chars`.
@@ -270,13 +306,61 @@ object MaskingEngine {
     * more — which is what keeps the result no longer than the input.
     */
   private def replacementFor(chars: String, count: Int): String =
-    if chars.isEmpty then "*" * count
+    if count <= 0 then ""
     else {
-      val cycle = codePoints(chars)
-      (0 until count)
-        .map(index => new String(Character.toChars(cycle(index % cycle.length))))
-        .mkString
+      val cycle = replacementCycle(chars)
+      val sb = new java.lang.StringBuilder(replacementCharLength(cycle, chars.length, count))
+      appendReplacement(sb, cycle, count)
+      sb.toString
     }
+
+  private def replacementCycle(chars: String): Vector[String] =
+    if chars.isEmpty then Vector("*")
+    else codePointStrings(chars)
+
+  private def replacementCharLength(cycle: Vector[String], rawLength: Int, count: Int): Int = {
+    val cycleLen = cycle.length
+    val unitChars = if rawLength == 0 then 1 else rawLength
+    val full = (count.toLong / cycleLen.toLong) * unitChars.toLong
+    val rem = count % cycleLen
+    val tail = (0 until rem).foldLeft(0L)((acc, index) => acc + cycle(index).length.toLong)
+    math.min(Int.MaxValue.toLong, full + tail).toInt
+  }
+
+  private def appendReplacement(sb: java.lang.StringBuilder, cycle: Vector[String], count: Int): Unit =
+    if cycle.length == 1 then appendRepeated(sb, cycle(0), count)
+    else appendCycle(sb, cycle, 0, count)
+
+  @tailrec
+  private def appendRepeated(sb: java.lang.StringBuilder, piece: String, remaining: Int): Unit =
+    if remaining <= 0 then ()
+    else {
+      val _ = sb.append(piece)
+      appendRepeated(sb, piece, remaining - 1)
+    }
+
+  @tailrec
+  private def appendCycle(
+      sb: java.lang.StringBuilder,
+      cycle: Vector[String],
+      index: Int,
+      count: Int
+  ): Unit =
+    if index >= count then ()
+    else {
+      val _ = sb.append(cycle(index % cycle.length))
+      appendCycle(sb, cycle, index + 1, count)
+    }
+
+  @tailrec
+  private def countCodePoints(text: String, charIndex: Int, count: Int): Int =
+    if charIndex >= text.length then count
+    else countCodePoints(text, charIndex + Character.charCount(text.codePointAt(charIndex)), count + 1)
+
+  @tailrec
+  private def offsetOfCodePoint(text: String, charIndex: Int, remaining: Int): Int =
+    if remaining <= 0 || charIndex >= text.length then charIndex
+    else offsetOfCodePoint(text, charIndex + Character.charCount(text.codePointAt(charIndex)), remaining - 1)
 
   /** Code points, not `Char`s. A `Char` is half of an emoji, and half of an emoji is invalid text.
     *
@@ -286,11 +370,11 @@ object MaskingEngine {
     * browser build — which is only discovered by running the JS suite, not by compiling. `codePointAt` and
     * `charCount` exist on both platforms.
     */
-  private def codePoints(text: String): Vector[Int] =
+  private def codePointStrings(text: String): Vector[String] =
     Vector.unfold(0) { index =>
       Option.when(index < text.length) {
-        val point = text.codePointAt(index)
-        (point, index + Character.charCount(point))
+        val len = Character.charCount(text.codePointAt(index))
+        (text.substring(index, index + len), index + len)
       }
     }
 }

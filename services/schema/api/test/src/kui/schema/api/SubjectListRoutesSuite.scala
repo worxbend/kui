@@ -17,14 +17,15 @@ import sttp.model.Uri
 import sttp.tapir.server.stub4.TapirStubInterpreter
 
 import kui.contracts.KuiEndpoint
-import kui.http.principal.PrincipalVerification
+import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.kernel.error.{InfrastructureError, KuiError}
-import kui.kernel.{ClusterId, SchemaId, Secret, Subject, UserName}
+import kui.kernel.{ClusterId, RoleName, SchemaId, Secret, Subject, UserName}
 import kui.observability.Telemetry
 import kui.schema.application.*
 import kui.schema.contract.SchemaEndpoints
 import kui.schema.domain.*
 import kui.security.*
+import kui.security.rbac.*
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -120,7 +121,8 @@ final class SubjectListRoutesSuite extends KuiIOSuite {
   /** The service, with no socket, over one cluster whose registry counts. */
   private def server(
       names: List[String] = many,
-      broken: Set[String] = Set.empty
+      broken: Set[String] = Set.empty,
+      policy: RbacPolicy = RbacPolicy.Disabled
   ): Resource[IO, (Backend[IO], CountingRegistry)] =
     Resource.eval(
       for {
@@ -141,12 +143,14 @@ final class SubjectListRoutesSuite extends KuiIOSuite {
           def registry(id: ClusterId) = IO.pure(Option.when(id == cluster)(port))
         }
 
+        val guard = RbacGuard.fromPolicy[IO](policy, _ => ClusterFlags.Writable, logger)
+
         val routes = SchemaRoutes[IO](
-          SubjectListUseCase.make[IO](registries, logger),
+          SubjectListUseCase.make[IO](registries, logger, policy),
           SubjectVersionsUseCase.make[IO](registries),
           SchemaVersionUseCase.make[IO](registries),
           CompatibilityReadUseCase.make[IO](registries, logger),
-          SchemaApi.Securing[IO](codec, rejections, logger)
+          SchemaApi.Securing[IO](codec, rejections, logger, guard)
         )
 
         val backend = TapirStubInterpreter(interceptors, BackendStub[IO](summon))
@@ -175,12 +179,16 @@ final class SubjectListRoutesSuite extends KuiIOSuite {
   /** A token for one request line. The digest covers the method and the path and not the query string
     * (ADR-020), which is why every case here can vary `?pageSize=` against one token.
     */
-  private def token(path: String, validFor: FiniteDuration = 60.seconds): IO[SignedPrincipal] =
+  private def token(
+      path: String,
+      roles: Set[RoleName],
+      validFor: FiniteDuration = 60.seconds
+  ): IO[SignedPrincipal] =
     IO.realTimeInstant.flatMap(now =>
       codec.sign(
         PrincipalClaims(
           subject = UserName.unsafe("alice"),
-          roles = Set.empty,
+          roles = roles,
           kind = PrincipalKind.Session,
           sessionRef = None,
           issuedAt = now,
@@ -191,8 +199,12 @@ final class SubjectListRoutesSuite extends KuiIOSuite {
       )
     )
 
-  private def get(backend: Backend[IO], path: String): IO[Response[String]] =
-    token(path).flatMap(signed =>
+  private def get(
+      backend: Backend[IO],
+      path: String,
+      roles: Set[RoleName] = Set.empty
+  ): IO[Response[String]] =
+    token(path, roles = roles).flatMap(signed =>
       basicRequest
         .get(Uri.unsafeParse(s"http://schema$path"))
         .header(KuiEndpoint.PrincipalHeader, signed.value)
@@ -339,6 +351,47 @@ final class SubjectListRoutesSuite extends KuiIOSuite {
         assertEquals(json.downField("page").get[Int]("pageSize"), Right(1))
         assertEquals(json.downField("items").as[List[Json]].map(_.size), Right(1))
         assertEquals(enriched, List(many.head))
+      }
+    }
+  }
+
+  test("subject list filters unauthorized subjects via Rbac.visible before pagination and enrichment") {
+    val ordersReader = RoleName.unsafe("orders-reader")
+    val policy = RbacPolicy(
+      roles = List(
+        Role(
+          name = ordersReader,
+          clusters = Set(cluster),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(
+              kui.security.rbac.Resource.Schema,
+              Some(ResourcePattern.compile("^orders-.*").getOrElse(fail("pattern did not compile"))),
+              Set(Action.SchemaView)
+            )
+          )
+        )
+      ),
+      defaultRole = None
+    )
+    val mixed = List("orders-a-value", "orders-b-value", "payments-secret-value", "users-pii-value")
+
+    server(names = mixed, policy = policy).use { (backend, registry) =>
+      for {
+        response <- get(backend, s"$subjectsPath?pageSize=25", roles = Set(ordersReader))
+        enriched <- registry.enriched.get
+      } yield {
+        val json = body(response).hcursor
+        val subjects = json
+          .downField("items")
+          .as[List[Json]]
+          .getOrElse(Nil)
+          .flatMap(_.hcursor.get[String]("subject").toOption)
+
+        assertEquals(response.code.code, 200, response.body)
+        assertEquals(subjects, List("orders-a-value", "orders-b-value"))
+        assertEquals(json.downField("page").get[Option[Long]]("totalItems"), Right(Some(2L)))
+        assertEquals(enriched.sorted, List("orders-a-value", "orders-b-value"))
       }
     }
   }

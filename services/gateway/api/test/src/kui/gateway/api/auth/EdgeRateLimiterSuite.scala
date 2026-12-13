@@ -56,4 +56,36 @@ final class EdgeRateLimiterSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("prunes only expired staggered windows while preserving live entries and identical-expiry keys") {
+    TestControl.executeEmbed {
+      for {
+        limiter <- EdgeRateLimiter.make[IO](maxEntries = 3)
+        // Two keys sharing the exact same expiry instant (30s) and one longer-lived key (2m).
+        a1 <- limiter.tryAcquire("short-a", maxAttempts = 1, window = 30.seconds)
+        b1 <- limiter.tryAcquire("short-b", maxAttempts = 1, window = 30.seconds)
+        long1 <- limiter.tryAcquire("long", maxAttempts = 2, window = 2.minutes)
+        fullBlocked <- limiter.tryAcquire("overflow", maxAttempts = 1, window = 30.seconds)
+        // Just before 30s, both short keys are still active and exhausted.
+        _ <- IO.sleep(29.seconds)
+        aStillBlocked <- limiter.tryAcquire("short-a", maxAttempts = 1, window = 30.seconds)
+        bStillBlocked <- limiter.tryAcquire("short-b", maxAttempts = 1, window = 30.seconds)
+        // At exact 30s boundary, both short keys expire while `long` stays live with count = 1.
+        _ <- IO.sleep(1.second)
+        newKey <- limiter.tryAcquire("fresh", maxAttempts = 1, window = 30.seconds)
+        sizeAfterPartialPrune <- limiter.size
+        long2 <- limiter.tryAcquire("long", maxAttempts = 2, window = 2.minutes)
+        long3 <- limiter.tryAcquire("long", maxAttempts = 2, window = 2.minutes)
+      } yield {
+        assert(a1 && b1 && long1)
+        assertEquals(fullBlocked, false)
+        assertEquals(aStillBlocked, false)
+        assertEquals(bStillBlocked, false)
+        assertEquals(newKey, true)
+        assertEquals(sizeAfterPartialPrune, 2)
+        assertEquals(long2, true)
+        assertEquals(long3, false)
+      }
+    }
+  }
 }

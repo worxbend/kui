@@ -11,6 +11,7 @@ import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import cats.data.NonEmptyList
 import cats.effect.kernel.Resource
 import cats.effect.{Deferred, IO, Ref}
+import cats.syntax.all.*
 import com.sun.net.httpserver.{HttpExchange, HttpServer}
 import fs2.Stream
 import io.circe.Json
@@ -27,8 +28,9 @@ import kui.config.*
 import kui.contracts.KuiEndpoint
 import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, ClusterSecurity}
 import kui.kernel.error.{InfrastructureError, KuiError}
-import kui.kernel.{ClusterId, PositiveInt, Secret, UserName}
+import kui.kernel.{ClusterId, PositiveInt, RoleName, Secret, UserName}
 import kui.metrics.api.MetricsApi
+import kui.metrics.contract.MetricsEndpoints
 import kui.metrics.domain.{BrokerSample, ThroughputRange}
 import kui.metrics.infrastructure.MetricsBuffer
 import kui.metrics.infrastructure.prometheus.{
@@ -41,6 +43,7 @@ import kui.metrics.infrastructure.prometheus.{
 }
 import kui.observability.Telemetry
 import kui.security.*
+import kui.security.rbac.*
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -768,6 +771,78 @@ final class MetricsWiringSuite extends KuiIOSuite {
     buffersFor(metricsConfig(SafeUrl.unsafe("http://127.0.0.1:1/metrics"))).use(buffers =>
       IO(assertEquals(buffers.keySet, Set(quickstart)))
     )
+  }
+
+  test("MetricsWiring enforces config.rbac with 403 KUI-FORBIDDEN across all five endpoints") {
+    val viewer = RoleName.unsafe("metrics-viewer")
+    val policy = RbacPolicy(
+      roles = List(
+        Role(
+          name = viewer,
+          clusters = Set(quickstart),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(kui.security.rbac.Resource.Metrics, None, Set(Action.MetricsView))
+          )
+        )
+      ),
+      defaultRole = None
+    )
+    val paths = MetricsEndpoints.all
+      .map(_.showPathTemplate().takeWhile(_ != '?').replace("{clusterId}", quickstart.value))
+
+    def request(backend: Backend[IO], path: String, roles: Set[RoleName]): IO[Response[String]] =
+      IO.realTimeInstant
+        .flatMap(now =>
+          codec.sign(
+            PrincipalClaims(
+              subject = UserName.unsafe("alice"),
+              roles = roles,
+              kind = PrincipalKind.Session,
+              sessionRef = None,
+              issuedAt = now,
+              expiresAt = now.plusSeconds(60L),
+              audience = MetricsApi.Id,
+              requestDigest = RequestDigest.ofRequestLine("GET", path)
+            )
+          )
+        )
+        .flatMap(signed =>
+          basicRequest
+            .get(Uri.unsafeParse(s"http://metrics$path"))
+            .header(KuiEndpoint.PrincipalHeader, signed.value)
+            .response(asStringAlways)
+            .send(backend)
+        )
+
+    FakeStructuredLogger[IO].flatMap { logger =>
+      MetricsWiring
+        .makeWith[IO](
+          List(cluster(quickstart)),
+          MetricsConfig.Default,
+          UrlPolicy.Dev,
+          Telemetry.noop[IO],
+          codec,
+          logger,
+          rbac = policy
+        )
+        .use { service =>
+          val backend = backendFor(service)
+          paths.traverse_ { path =>
+            for {
+              denied <- request(backend, path, Set.empty)
+              allowed <- request(backend, path, Set(viewer))
+            } yield {
+              assertEquals(denied.code.code, 403, s"$path: ${denied.body}")
+              assertEquals(
+                parse(denied.body).flatMap(_.hcursor.get[String]("code")),
+                Right("KUI-FORBIDDEN")
+              )
+              assertEquals(allowed.code.code, 200, s"$path: ${allowed.body}")
+            }
+          }
+        }
+    }
   }
 }
 

@@ -18,15 +18,27 @@ import kui.kernel.*
 object Generators {
 
   private val lowerAlphaNum: Gen[Char] = Gen.oneOf(('a' to 'z') ++ ('0' to '9'))
+  private val slugMiddleChar: Gen[Char] = Gen.oneOf(lowerAlphaNum, Gen.const('-'))
+
+  private def slugOfLength(length: Int): Gen[String] =
+    if length <= 1 then lowerAlphaNum.map(_.toString)
+    else
+      for {
+        first <- lowerAlphaNum
+        middle <- Gen.listOfN(length - 2, slugMiddleChar)
+        last <- lowerAlphaNum
+      } yield (first +: middle :+ last).mkString
 
   /** A slug: lowercase letters, digits and dashes, 1 to 64 characters, never starting or ending with a dash
     * (ADR-031).
     */
-  val validSlug: Gen[String] = for {
-    first <- lowerAlphaNum
-    middle <- Gen.listOfN(30, Gen.oneOf(lowerAlphaNum, Gen.const('-'))).flatMap(Gen.someOf(_))
-    last <- lowerAlphaNum
-  } yield (first +: middle.toList :+ last).mkString
+  val validSlug: Gen[String] =
+    Gen.frequency(
+      1 -> slugOfLength(1),
+      1 -> slugOfLength(2),
+      1 -> slugOfLength(64),
+      7 -> Gen.chooseNum(1, 64).flatMap(slugOfLength)
+    )
 
   val invalidClusterId: Gen[String] = Gen.oneOf(
     Gen.const(""),

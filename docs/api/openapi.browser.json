@@ -6811,7 +6811,8 @@
         "required" : [
           "partition",
           "lowWatermark",
-          "highWatermark"
+          "highWatermark",
+          "records"
         ],
         "properties" : {
           "partition" : {
@@ -6828,6 +6829,11 @@
             "description" : "a record's position in a partition, from 0",
             "type" : "integer",
             "format" : "int64"
+          },
+          "records" : {
+            "description" : "Number of records a purge would delete from this partition",
+            "type" : "integer",
+            "format" : "int64"
           }
         }
       },
@@ -6837,7 +6843,8 @@
         "type" : "object",
         "required" : [
           "topic",
-          "computedAt"
+          "computedAt",
+          "records"
         ],
         "properties" : {
           "topic" : {
@@ -6866,6 +6873,11 @@
           "computedAt" : {
             "description" : "RFC 3339 timestamp in UTC",
             "type" : "string"
+          },
+          "records" : {
+            "description" : "Total number of records a purge would delete across all partitions",
+            "type" : "integer",
+            "format" : "int64"
           }
         }
       },
@@ -7012,12 +7024,12 @@
             "type" : "boolean"
           },
           "lastFetch" : {
-            "type" : "string",
-            "format" : "date-time"
+            "description" : "RFC 3339 timestamp in UTC",
+            "type" : "string"
           },
           "lastCaughtUp" : {
-            "type" : "string",
-            "format" : "date-time"
+            "description" : "RFC 3339 timestamp in UTC",
+            "type" : "string"
           }
         }
       },

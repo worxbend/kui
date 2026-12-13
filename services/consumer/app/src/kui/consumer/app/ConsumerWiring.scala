@@ -5,32 +5,34 @@ import java.security.SecureRandom
 
 import scala.concurrent.duration.*
 
-import cats.Parallel
 import cats.effect.kernel.{Async, Resource}
 import cats.syntax.all.*
+import cats.{Applicative, Parallel}
 import fs2.io.file.Files
 import org.typelevel.log4cats.StructuredLogger
+import sttp.tapir.AnyEndpoint
 import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.interceptor.Interceptor
 
 import kui.cache.CacheMetrics
+import kui.cluster.client.ClusterProfiles
 import kui.config.{ClusterConfig, ConsumersConfig}
 import kui.consumer.api.{ConsumerApi, ConsumerCapabilities}
 import kui.consumer.application.*
 import kui.consumer.domain.{ConsumerGroup, GroupAdminPort, GroupListingPage, OffsetWindow, ResetScope}
-import kui.consumer.infrastructure.{ConfiguredProfileSource, KafkaGroupAdminPort}
+import kui.consumer.infrastructure.{ClusterProfileSourceAdapter, ConfiguredProfileSource, KafkaGroupAdminPort}
 import kui.contracts.capability.ServiceCapabilities
 import kui.http.health.ReadinessCheck
 import kui.http.principal.{PrincipalVerification, RbacGuard}
-import kui.kafka.admin.{KafkaGroupAdmin, OffsetLookup}
+import kui.kafka.admin.{GroupAdmin, KafkaGroupAdmin, OffsetLookup}
 import kui.kafka.{AdminClientPool, AdminMetrics}
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.group.GroupState
 import kui.kernel.{ClusterId, GroupId, Offset, Secret, TopicPartition}
 import kui.observability.Telemetry
 import kui.observability.audit.LoggingAuditSink
-import kui.security.PrincipalCodec
-import kui.security.rbac.{ClusterFlags, RbacPolicy}
+import kui.security.rbac.{ClusterFlags, RbacPolicy, ResourceAccess}
+import kui.security.{Principal, PrincipalCodec}
 
 /** Everything the consumer service needs in order to be served, with no listener started.
   *
@@ -97,18 +99,71 @@ object ConsumerWiring {
       telemetry: Telemetry[F],
       principals: PrincipalCodec[F],
       logger: StructuredLogger[F]
+  ): Resource[F, ConsumerServer[F]] = {
+    val profiles = new ConfiguredProfileSource[F](clusters)
+    wire[F](
+      profiles = profiles,
+      portsBuilder = (groupAdmin, offsets) => portsFor[F](profiles, groupAdmin, offsets, logger),
+      permissions = RbacGuard.fromPolicy[F](
+        rbac,
+        cluster => ClusterFlags(clusters.find(_.id == cluster).exists(_.readOnly)),
+        logger
+      ),
+      refreshInterval = refreshInterval,
+      cursorKey = cursorKey,
+      telemetry = telemetry,
+      principals = principals,
+      logger = logger
+    )
+  }
+
+  /** Dynamic composition root backed by `services/cluster/client`'s live `ClusterProfiles` (ADR-046).
+    *
+    * Observes runtime cluster additions, removals, connection updates, and `readOnly` toggles across
+    * snapshots, Kafka admin port resolution, mutation guards, and RBAC checks.
+    */
+  def fromProfiles[F[_]: {Async, Parallel, Files}](
+      profiles: ClusterProfiles[F],
+      rbac: RbacPolicy,
+      refreshInterval: FiniteDuration,
+      cursorKey: Option[Secret[String]],
+      telemetry: Telemetry[F],
+      principals: PrincipalCodec[F],
+      logger: StructuredLogger[F]
+  ): Resource[F, ConsumerServer[F]] =
+    ClusterProfileSourceAdapter.resource[F](profiles).flatMap { profileSource =>
+      wire[F](
+        profiles = profileSource,
+        portsBuilder = (groupAdmin, offsets) => dynamicPortsFor[F](profiles, groupAdmin, offsets, logger),
+        permissions = liveRbacGuard[F](rbac, profiles, logger),
+        refreshInterval = refreshInterval,
+        cursorKey = cursorKey,
+        telemetry = telemetry,
+        principals = principals,
+        logger = logger
+      )
+    }
+
+  private def wire[F[_]: {Async, Parallel, Files}](
+      profiles: ClusterProfileSource[F],
+      portsBuilder: (GroupAdmin[F], OffsetLookup[F]) => ClusterId => GroupAdminPort[F],
+      permissions: RbacGuard[F],
+      refreshInterval: FiniteDuration,
+      cursorKey: Option[Secret[String]],
+      telemetry: Telemetry[F],
+      principals: PrincipalCodec[F],
+      logger: StructuredLogger[F]
   ): Resource[F, ConsumerServer[F]] =
     for {
       meter <- Resource.eval(telemetry.meter(Instrumentation))
       rejections <- Resource.eval(PrincipalVerification.rejectionCounter[F](meter))
       interceptors <- Resource.eval(ConsumerApi.interceptors[F](telemetry, rejections, logger))
 
-      profiles = new ConfiguredProfileSource[F](clusters)
       adminMetrics <- Resource.eval(AdminMetrics.otel[F](telemetry))
       pool <- AdminClientPool.resource[F](adminMetrics, Some(logger))
       groupAdmin = KafkaGroupAdmin[F](pool, Some(logger))
       offsets = OffsetLookup.make[F](pool, Some(logger))
-      ports = portsFor[F](profiles, groupAdmin, offsets, logger)
+      ports = portsBuilder(groupAdmin, offsets)
 
       cacheMetrics <- Resource.eval(CacheMetrics.otel4s[F](meter))
       snapshots <- GroupSnapshots.resource[F](profiles, ports, refreshInterval, cacheMetrics, logger)
@@ -149,15 +204,6 @@ object ConsumerWiring {
       // consumer service out of rotation whenever a coordinator was slow, which is exactly the coupling
       // the snapshot exists to break.
       readiness = List.empty[ReadinessCheck[F]]
-
-      // The permission check this service runs for itself, over the same declaration on the same
-      // endpoints the gateway read (ADR-021). Read-only comes from this process's own `kui.clusters[]`,
-      // so an offset reset on a read-only cluster is refused here whether or not the gateway was asked.
-      permissions = RbacGuard.fromPolicy[F](
-        rbac,
-        cluster => ClusterFlags(clusters.find(_.id == cluster).exists(_.readOnly)),
-        logger
-      )
     } yield ConsumerServer(
       routes = ConsumerApi.routes[F](
         list,
@@ -197,7 +243,7 @@ object ConsumerWiring {
     */
   private def portsFor[F[_]: Async](
       profiles: ConfiguredProfileSource[F],
-      admin: kui.kafka.admin.GroupAdmin[F],
+      admin: GroupAdmin[F],
       offsets: OffsetLookup[F],
       logger: StructuredLogger[F]
   ): ClusterId => GroupAdminPort[F] =
@@ -206,6 +252,84 @@ object ConsumerWiring {
         case Some(connection) => KafkaGroupAdminPort.make[F](admin, offsets, connection, logger)
         case None => notConfigured[F](cluster)
       }
+
+  /** Dynamic `GroupAdminPort` resolving the live `ClusterConnection` from `ClusterProfiles` on each call. */
+  private def dynamicPortsFor[F[_]: Async](
+      profiles: ClusterProfiles[F],
+      admin: GroupAdmin[F],
+      offsets: OffsetLookup[F],
+      logger: StructuredLogger[F]
+  ): ClusterId => GroupAdminPort[F] =
+    cluster =>
+      new GroupAdminPort[F] {
+        private def withPort[A](run: GroupAdminPort[F] => F[Either[KuiError, A]]): F[Either[KuiError, A]] =
+          ClusterProfileSourceAdapter.connectionOf[F](profiles, cluster).flatMap {
+            case Left(error) => error.asLeft[A].pure[F]
+            case Right(connection) => run(KafkaGroupAdminPort.make[F](admin, offsets, connection, logger))
+          }
+
+        def list(states: Set[GroupState]): F[Either[KuiError, GroupListingPage]] =
+          withPort(_.list(states))
+        def describe(ids: List[GroupId]): F[Either[KuiError, Map[GroupId, ConsumerGroup]]] =
+          withPort(_.describe(ids))
+        def exists(id: GroupId): F[Either[KuiError, Boolean]] =
+          withPort(_.exists(id))
+        def offsetWindow(
+            group: GroupId,
+            scope: ResetScope,
+            at: Option[java.time.Instant]
+        ): F[Either[KuiError, OffsetWindow]] =
+          withPort(_.offsetWindow(group, scope, at))
+        def applyOffsets(
+            group: GroupId,
+            targetOffsets: Map[TopicPartition, Offset]
+        ): F[Either[KuiError, Unit]] =
+          withPort(_.applyOffsets(group, targetOffsets))
+        def deleteOffsets(group: GroupId, partitions: Set[TopicPartition]): F[Either[KuiError, Unit]] =
+          withPort(_.deleteOffsets(group, partitions))
+        def deleteGroup(id: GroupId): F[Either[KuiError, Unit]] =
+          withPort(_.deleteGroup(id))
+      }
+
+  /** Evaluates RBAC and per-cluster `readOnly` flags against the live `ClusterProfiles` snapshot. */
+  private[app] def liveRbacGuard[F[_]: Async](
+      rbac: RbacPolicy,
+      profiles: ClusterProfiles[F],
+      logger: StructuredLogger[F]
+  ): RbacGuard[F] =
+    new RbacGuard[F] {
+      private def currentGuard: F[RbacGuard[F]] =
+        profiles.all.map { current =>
+          RbacGuard.fromPolicy[F](
+            rbac,
+            cluster => ClusterFlags(current.get(cluster).exists(_.readOnly)),
+            logger
+          )
+        }
+
+      def authorize(
+          principal: Principal,
+          endpoint: AnyEndpoint,
+          requestPath: String
+      ): F[Either[KuiError, Unit]] =
+        currentGuard.flatMap(_.authorize(principal, endpoint, requestPath))
+
+      override def authorizeWithBody(
+          principal: Principal,
+          endpoint: AnyEndpoint,
+          requestPath: String,
+          bodyResources: Map[String, List[String]]
+      ): F[Either[KuiError, Unit]] =
+        currentGuard.flatMap(_.authorizeWithBody(principal, endpoint, requestPath, bodyResources))
+
+      override def authorizeResources(
+          principal: Principal,
+          cluster: ClusterId,
+          operation: String,
+          resources: List[ResourceAccess]
+      )(using Applicative[F]): F[Either[KuiError, Unit]] =
+        currentGuard.flatMap(_.authorizeResources(principal, cluster, operation, resources))
+    }
 
   /** The port for a cluster KUI has never been told about. Every method is the same 404. */
   private def notConfigured[F[_]: Async](cluster: ClusterId): GroupAdminPort[F] = {

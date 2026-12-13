@@ -144,4 +144,37 @@ final class AcknowledgementSuite extends CatsEffectSuite {
       assertEquals(record.detail, Map.empty[String, String])
     }
   }
+
+  test("uncaught exception and audit-sink messages never leak into audit records or error logs") {
+    val opCanary = "jdbc:secret-op-canary@internal-store:5432"
+    val sinkCanary = "https://user:sink-secret-canary@audit.internal"
+
+    val failingAudit: AcknowledgementSink[IO] = new AcknowledgementSink[IO] {
+      def record(entry: AcknowledgementRecord): IO[Unit] =
+        IO.raiseError(new IllegalStateException(sinkCanary))
+    }
+
+    for {
+      audit <- RecordingSink.create
+      logger <- FakeStructuredLogger[IO]
+      guard = MutationGuard.make[IO](new Profiles, audit, logger)
+      outcome <- guard
+        .guard(caller, cluster, "disk-usage.broker-1.0")(
+          IO.raiseError[Either[kui.kernel.error.KuiError, Unit]](new RuntimeException(opCanary))
+        )
+        .attempt
+      records <- audit.written.get
+      sinkGuard = MutationGuard.make[IO](new Profiles, failingAudit, logger)
+      _ <- sinkGuard.guard(caller, cluster, "disk-usage.broker-1.0")(IO.pure(Right(())))
+      logEntries <- logger.entries
+    } yield {
+      assert(outcome.isLeft)
+      assertEquals(records.map(_.outcome), List(MutationOutcome.Failed))
+      assertEquals(records.head.detail.get("reason"), Some(s"${ErrorCode.Internal.wire}: RuntimeException"))
+      assert(!records.head.detail.values.exists(_.contains(opCanary)), records.head.detail.toString)
+      val renderedLogs = logEntries.map(_.message).mkString("\n")
+      assert(renderedLogs.contains("IllegalStateException"), renderedLogs)
+      assert(!renderedLogs.contains(sinkCanary), renderedLogs)
+    }
+  }
 }

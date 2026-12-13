@@ -46,7 +46,7 @@ final class ProfileCompositionSuite extends KuiIOSuite {
           logger
         )
         .use { clients =>
-          List("alerts", "metrics").traverse_ { name =>
+          List("alerts", "consumer", "metrics").traverse_ { name =>
             val client = clients.get(ServiceId.unsafe(name)).getOrElse(fail(s"missing $name"))
             client.callPublic(HealthEndpoints.capabilities, ())(AllInOneFixture.context).map { result =>
               val document = result.toOption.getOrElse(fail(s"$name capabilities failed"))

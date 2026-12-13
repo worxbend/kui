@@ -1,6 +1,6 @@
 package kui.schema.api
 
-import kui.kernel.error.{ApplicationError, KuiError}
+import kui.kernel.error.{ApplicationError, FieldError, KuiError}
 import kui.kernel.{PageRequest, PageSize, PositiveInt, Subject}
 import kui.schema.contract.dto.*
 import kui.schema.contract.{SchemaEndpoints, SubjectListParams}
@@ -123,6 +123,44 @@ object SchemaMapping {
       ),
       countOnly = params.pageSize == SchemaEndpoints.CountOnlyPageSize
     )
+
+  /** Validates that a subject path parameter cannot traverse upstream Schema Registry paths or inject
+    * delimiters or control characters.
+    */
+  def subject(subject: Subject): Either[KuiError, Subject] = {
+    val raw = subject.value
+    val trimmed = raw.trim
+
+    if trimmed.isEmpty then
+      Left(
+        ApplicationError.Invalid(
+          "schema registry subject must not be blank",
+          List(FieldError.of("subject", "must not be blank"))
+        )
+      )
+    else if raw == "." || raw == ".." || trimmed == "." || trimmed == ".." then
+      Left(
+        ApplicationError.Invalid(
+          "schema registry subject must not be a dot path segment",
+          List(FieldError.of("subject", "must not be '.' or '..'"))
+        )
+      )
+    else if raw.exists(ch => ch == '/' || ch == '\\' || ch == '?' || ch == '#') then
+      Left(
+        ApplicationError.Invalid(
+          "schema registry subject must not contain '/', '\\', '?' or '#'",
+          List(FieldError.of("subject", "must not contain '/', '\\', '?' or '#'"))
+        )
+      )
+    else if raw.exists(ch => ch <= 0x1f || ch == 0x7f) then
+      Left(
+        ApplicationError.Invalid(
+          "schema registry subject must not contain control characters",
+          List(FieldError.of("subject", "must not contain control characters"))
+        )
+      )
+    else Right(subject)
+  }
 
   /** The version path segment as a selector.
     *

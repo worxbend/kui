@@ -526,4 +526,233 @@ final class MutationSuite extends KuiIOSuite {
       assertEquals(record.detail, Map.empty[String, String])
     }
   }
+
+  test("an uncaught exception carrying secrets does not leak its message into consumer audit detail") {
+    val secret = "sasl.jaas.config=consumer-canary-secret-12345"
+    for {
+      rigged <- rig(emptyGroup)
+      (_, audit, guard, _) = rigged
+      result <- guard
+        .guard(Caller, ConsumerRig.Cluster, MutationKind.DeleteGroup, group.value, Map.empty, Map.empty)(
+          IO.raiseError[Either[KuiError, Unit]](new IllegalStateException(s"broker auth failed: $secret"))
+        )
+        .attempt
+      records <- audit.written.get
+    } yield {
+      assert(result.isLeft)
+      assertEquals(records.map(_.outcome), List(MutationOutcome.Failed))
+      assertEquals(
+        records.head.detail.get("reason"),
+        Some(s"${ErrorCode.Internal.wire}: IllegalStateException")
+      )
+      assert(!records.head.detail.values.exists(_.contains(secret)), s"secret leaked: ${records.head.detail}")
+    }
+  }
+
+  test("an audit sink failure does not leak exception messages into consumer error logs") {
+    val secret = "consumer-audit-sink-canary-secret-98765"
+    val brokenAudit = new kui.security.audit.AuditSink[IO] {
+      def record(entry: kui.security.audit.MutationRecord): IO[Unit] =
+        IO.raiseError(new IllegalArgumentException(s"sink rejected $secret"))
+    }
+    for {
+      profiles <- ConsumerRig.profiles(readOnly = false)
+      logger <- FakeStructuredLogger[IO]
+      snapshots = new GroupSnapshots[IO] {
+        def of(cluster: kui.kernel.ClusterId) = IO.pure(None)
+        def all = IO.pure(Nil)
+        def previousOf(cluster: kui.kernel.ClusterId) = IO.pure(None)
+        def requestRefresh(cluster: kui.kernel.ClusterId) = IO.pure(false)
+        def invalidate(cluster: kui.kernel.ClusterId, reason: String) = IO.unit
+      }
+      guard = MutationGuard.make[IO](profiles, brokenAudit, snapshots, logger)
+      result <- guard.guard(
+        Caller,
+        ConsumerRig.Cluster,
+        MutationKind.DeleteGroup,
+        group.value,
+        Map.empty,
+        Map.empty
+      )(
+        IO.pure(Right(()): Either[KuiError, Unit])
+      )
+      logged <- logger.entries
+    } yield {
+      assertEquals(result, Right(()))
+      assertEquals(logged.map(_.level), List("error"))
+      assert(logged.head.message.contains("IllegalArgumentException"), logged.head.message)
+      assert(!logged.head.message.contains(secret), s"secret leaked into log: ${logged.head.message}")
+      assertEquals(logged.head.throwable, None)
+    }
+  }
+
+  test(
+    "read-only clusters refuse deleteGroup, deleteOffsets (even empty), and reset apply without touching Kafka"
+  ) {
+    val neverPort: GroupAdminPort[IO] = new GroupAdminPort[IO] {
+      private def boom[A](op: String): IO[Either[KuiError, A]] =
+        IO.raiseError(new AssertionError(s"Kafka port.$op was called on a read-only cluster"))
+      def list(states: Set[GroupState]) = boom("list")
+      def describe(ids: List[GroupId]) = boom("describe")
+      def exists(id: GroupId) = boom("exists")
+      def offsetWindow(g: GroupId, s: ResetScope, at: Option[Instant]) = boom("offsetWindow")
+      def applyOffsets(g: GroupId, offsets: Map[TopicPartition, Offset]) = boom("applyOffsets")
+      def deleteOffsets(g: GroupId, partitions: Set[TopicPartition]) = boom("deleteOffsets")
+      def deleteGroup(id: GroupId) = boom("deleteGroup")
+    }
+
+    for {
+      rigged <- rig(emptyGroup, readOnly = true)
+      (_, audit, guard, _) = rigged
+      logger <- FakeStructuredLogger[IO]
+      profiles <- ConsumerRig.profiles(readOnly = true)
+      deleteGroup = DeleteGroupUseCase.make[IO](_ => neverPort, guard, logger)
+      deleteOffsets = DeleteOffsetsUseCase.make[IO](_ => neverPort, guard, logger)
+      reset = OffsetResetUseCase.make[IO](_ => neverPort, guard, profiles, tokens, logger)
+
+      // Mint a valid token directly to simulate a cluster turned read-only between plan and apply.
+      plan = ResetPlan(
+        group,
+        scope,
+        ResetSpec.ToEarliest,
+        List(
+          PlannedPartition(
+            GroupFixtures.partition(0),
+            Some(Offset.unsafe(40L)),
+            Offset.unsafe(0L),
+            Some(-40L)
+          )
+        ),
+        Nil,
+        ConsumerRig.At
+      )
+      now <- IO.realTimeInstant
+      token <- tokens.mint(ConsumerRig.Cluster, plan, now.plusSeconds(300))
+
+      groupRefused <- deleteGroup.delete(Caller, ConsumerRig.Cluster, group)
+      offsetsRefused <- deleteOffsets.delete(
+        Caller,
+        ConsumerRig.Cluster,
+        group,
+        kui.kernel.TopicName.unsafe("untouched")
+      )
+      applyRefused <- reset.apply(Caller, ConsumerRig.Cluster, group, token)
+      planRefused <- reset.plan(ConsumerRig.Cluster, group, scope, ResetSpec.ToEarliest)
+      records <- audit.written.get
+    } yield {
+      assertEquals(groupRefused.left.map(_.code), Left(ErrorCode.ReadOnly))
+      assertEquals(offsetsRefused.left.map(_.code), Left(ErrorCode.ReadOnly))
+      assertEquals(applyRefused.left.map(_.code), Left(ErrorCode.ReadOnly))
+      assertEquals(planRefused.left.map(_.code), Left(ErrorCode.ReadOnly))
+      assertEquals(
+        records.map(r => (r.kind, r.outcome)),
+        List(
+          MutationKind.DeleteGroup -> MutationOutcome.Refused,
+          MutationKind.DeleteOffsets -> MutationOutcome.Refused,
+          MutationKind.ResetOffsets -> MutationOutcome.Refused
+        )
+      )
+    }
+  }
+
+  test("failed Kafka preconditions are audited as Refused for delete and reset apply") {
+    for {
+      rigged <- rig(liveGroup)
+      (port, audit, guard, _) = rigged
+      logger <- FakeStructuredLogger[IO]
+      profiles <- ConsumerRig.profiles(readOnly = false)
+      deleteGroup = DeleteGroupUseCase.make[IO](_ => port, guard, logger)
+      deleteOffsets = DeleteOffsetsUseCase.make[IO](_ => port, guard, logger)
+      reset = OffsetResetUseCase.make[IO](_ => port, guard, profiles, tokens, logger)
+
+      plan = ResetPlan(
+        group,
+        scope,
+        ResetSpec.ToEarliest,
+        List(
+          PlannedPartition(
+            GroupFixtures.partition(0),
+            Some(Offset.unsafe(40L)),
+            Offset.unsafe(0L),
+            Some(-40L)
+          )
+        ),
+        Nil,
+        ConsumerRig.At
+      )
+      now <- IO.realTimeInstant
+      token <- tokens.mint(ConsumerRig.Cluster, plan, now.plusSeconds(300))
+
+      groupRefused <- deleteGroup.delete(Caller, ConsumerRig.Cluster, group)
+      offsetsRefused <- deleteOffsets.delete(Caller, ConsumerRig.Cluster, group, GroupFixtures.Orders)
+      applyRefused <- reset.apply(Caller, ConsumerRig.Cluster, group, token)
+      records <- audit.written.get
+    } yield {
+      assertEquals(groupRefused.left.map(_.code), Left(ErrorCode.GroupNotEmpty))
+      assertEquals(offsetsRefused.left.map(_.code), Left(ErrorCode.GroupNotEmpty))
+      assertEquals(applyRefused.left.map(_.code), Left(ErrorCode.GroupNotEmpty))
+      assertEquals(
+        records.map(r => (r.kind, r.outcome)),
+        List(
+          MutationKind.DeleteGroup -> MutationOutcome.Refused,
+          MutationKind.DeleteOffsets -> MutationOutcome.Refused,
+          MutationKind.ResetOffsets -> MutationOutcome.Refused
+        )
+      )
+    }
+  }
+
+  test("reset plan expands an empty partition set from the live described group") {
+    val twoPartitionGroup = GroupFixtures.group(
+      id = group.value,
+      state = GroupState.Empty,
+      partitions = List(
+        GroupFixtures.state(0, Some(40L)),
+        GroupFixtures.state(1, Some(75L))
+      )
+    )
+    val twoPartitionWindow = OffsetWindow(
+      begin = Map(
+        GroupFixtures.partition(0) -> Offset.unsafe(0L),
+        GroupFixtures.partition(1) -> Offset.unsafe(10L)
+      ),
+      end = Map(
+        GroupFixtures.partition(0) -> Offset.unsafe(100L),
+        GroupFixtures.partition(1) -> Offset.unsafe(200L)
+      ),
+      committed = Map(
+        GroupFixtures.partition(0) -> Offset.unsafe(40L),
+        GroupFixtures.partition(1) -> Offset.unsafe(75L)
+      ),
+      atTimestamp = Map.empty,
+      leaderless = Set.empty
+    )
+
+    for {
+      rigged <- rig(twoPartitionGroup)
+      (port, _, guard, _) = rigged
+      _ <- port.state.update(_.copy(window = Right(twoPartitionWindow)))
+      reset <- resetUseCase(port, guard, readOnly = false)
+      planned <- reset.plan(
+        ConsumerRig.Cluster,
+        group,
+        ResetScope(GroupFixtures.Orders, Set.empty),
+        ResetSpec.ToEarliest
+      )
+      unmatched <- reset.plan(
+        ConsumerRig.Cluster,
+        group,
+        ResetScope(kui.kernel.TopicName.unsafe("unsubscribed"), Set.empty),
+        ResetSpec.ToEarliest
+      )
+    } yield {
+      val resolved = planned.getOrElse(fail(s"expected expanded plan, got $planned"))
+      assertEquals(
+        resolved.plan.scope.partitions,
+        Set(GroupFixtures.partition(0), GroupFixtures.partition(1))
+      )
+      assertEquals(resolved.plan.partitions.map(_.proposed.value), List(0L, 10L))
+      assertEquals(unmatched.left.map(_.code), Left(ErrorCode.Validation))
+    }
+  }
 }

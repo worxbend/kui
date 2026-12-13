@@ -141,4 +141,111 @@ final class ConsumerWiringSuite extends CatsEffectSuite {
     assertEquals(ConsumerWiring.DefaultRefreshInterval, ConsumersConfig.DefaultRefreshInterval)
     assertEquals(ConsumerWiring.DefaultRefreshInterval, 30.seconds)
   }
+
+  test("fromProfilesServesAllEndpointsAndTracksRuntimeClusterAddRemoveAndReadOnlyFlips") {
+    import cats.effect.Ref
+    import cats.syntax.all.*
+    import kui.cluster.client.{ClusterProfile, ClusterProfiles, ProfileChange, ProfileClientHealth}
+    import kui.kernel.ClusterId
+    import kui.kernel.cluster.{
+      AdminTuning,
+      BootstrapServers,
+      ClientProperties,
+      ClusterConnection,
+      ClusterSecurity
+    }
+    import kui.security.Principal
+    import kui.security.rbac.RbacPolicy
+
+    def clusterProfile(id: ClusterId, readOnly: Boolean, version: Long): ClusterProfile =
+      ClusterProfile(
+        id = id,
+        name = s"Cluster ${id.value}",
+        readOnly = readOnly,
+        connection = ClusterConnection(
+          id = id,
+          bootstrapServers = BootstrapServers.unsafe("broker.invalid:9092"),
+          security = ClusterSecurity.Plaintext,
+          overrides = ClientProperties.empty,
+          admin = AdminTuning.default
+        ),
+        version = version
+      )
+
+    val alpha = ClusterId.unsafe("alpha")
+    val deletePath = s"/internal/v1/clusters/${alpha.value}/consumer-groups/orders"
+
+    for {
+      state <- Ref.of[IO, Map[ClusterId, ClusterProfile]](Map.empty)
+      handlers <- Ref.of[IO, Map[Int, ProfileChange => IO[Unit]]](Map.empty)
+      nextId <- Ref.of[IO, Int](0)
+      profiles = new ClusterProfiles[IO] {
+        def all: IO[Map[ClusterId, ClusterProfile]] = state.get
+        def get(id: ClusterId): IO[Option[ClusterProfile]] = state.get.map(_.get(id))
+        def onChange(handler: ProfileChange => IO[Unit]): IO[IO[Unit]] =
+          nextId
+            .getAndUpdate(_ + 1)
+            .flatMap(id => handlers.update(_ + (id -> handler)).as(handlers.update(_ - id)))
+        def health: IO[ProfileClientHealth] = IO.pure(ProfileClientHealth.initial)
+      }
+      emit = (change: ProfileChange) => handlers.get.flatMap(_.values.toList.traverse_(h => h(change)))
+      logger <- FakeStructuredLogger[IO]
+      _ <- ConsumerWiring
+        .fromProfiles[IO](
+          profiles,
+          RbacPolicy.Disabled,
+          refreshInterval = 30.seconds,
+          cursorKey = Some(Secret("0123456789abcdef0123456789abcdef")),
+          Telemetry.noop[IO],
+          PrincipalCodec.inProcess[IO],
+          logger
+        )
+        .use { server =>
+          val guard = ConsumerWiring.liveRbacGuard[IO](RbacPolicy.Disabled, profiles, logger)
+          for {
+            initialCaps <- server.capabilities
+            _ = assertEquals(
+              server.routes.size,
+              ConsumerEndpoints.all.size + ConsumerMutationEndpoints.all.size + 3
+            )
+            _ = assertEquals(initialCaps.clusters.keySet, Set.empty[ClusterId])
+
+            // Add writable cluster at runtime.
+            _ <- state.set(Map(alpha -> clusterProfile(alpha, readOnly = false, version = 1L)))
+            _ <- emit(ProfileChange.Updated(alpha, None, 1L))
+            allowedWhileWritable <- guard.authorize(
+              Principal.Anonymous,
+              ConsumerMutationEndpoints.deleteGroup,
+              deletePath
+            )
+
+            // Flip cluster to read-only at runtime: live RBAC guard immediately refuses mutations.
+            _ <- state.set(Map(alpha -> clusterProfile(alpha, readOnly = true, version = 2L)))
+            _ <- emit(ProfileChange.Updated(alpha, Some(1L), 2L))
+            refusedWhileReadOnly <- guard.authorize(
+              Principal.Anonymous,
+              ConsumerMutationEndpoints.deleteGroup,
+              deletePath
+            )
+            withBodyRefused <- guard.authorizeWithBody(
+              Principal.Anonymous,
+              ConsumerMutationEndpoints.planReset,
+              s"/internal/v1/clusters/${alpha.value}/consumer-groups/orders/offsets/plan",
+              Map.empty
+            )
+
+            // Remove cluster at runtime.
+            _ <- state.set(Map.empty)
+            _ <- emit(ProfileChange.Removed(alpha))
+            capsAfterRemove <- server.capabilities
+          } yield {
+            assertEquals(allowedWhileWritable, Right(()))
+            assert(refusedWhileReadOnly.isLeft, "readOnly=true cluster must be refused by live RBAC guard")
+            assert(withBodyRefused.isLeft, "planReset on readOnly=true cluster must be refused")
+            assertEquals(capsAfterRemove.clusters.keySet, Set.empty[ClusterId])
+          }
+        }
+      remainingHandlers <- handlers.get.map(_.size)
+    } yield assertEquals(remainingHandlers, 0)
+  }
 }

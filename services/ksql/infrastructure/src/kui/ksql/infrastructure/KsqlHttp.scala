@@ -1,11 +1,15 @@
 package kui.ksql.infrastructure
 
+import java.nio.charset.StandardCharsets
+
+import scala.annotation.tailrec
 import scala.concurrent.duration.FiniteDuration
 
 import cats.effect.kernel.Async
 import cats.syntax.all.*
-import fs2.Stream
+import fs2.{Chunk, Pipe, Pull, Stream}
 import io.circe.{parser, Json}
+import sttp.capabilities.StreamMaxLengthExceededException
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.*
 import sttp.model.{StatusCode, Uri}
@@ -117,16 +121,24 @@ final class KsqlHttp[F[_]: Async](
             .flatMap { response =>
               if response.code.isSuccess then
                 response.body
-                  .through(fs2.text.utf8.decode)
-                  .through(fs2.text.lines)
-                  .map(frameOf)
+                  .through(boundedLines(MaxStreamFrameBytes))
+                  .map {
+                    case Left(error) => Some(Left(error))
+                    case Right(line) => frameOf(line)
+                  }
                   .unNone
               else
                 // A failure status on a stream arrives before any frame, so it is the whole answer.
                 // `asStreamAlwaysUnsafe` has already handed the body over as a stream, so it is drained
-                // into a string in order to recover ksqlDB's own sentence about what was wrong.
+                // under a strict byte ceiling in order to recover ksqlDB's own sentence about what was wrong.
                 Stream
-                  .eval(response.body.through(fs2.text.utf8.decode).compile.string)
+                  .eval(
+                    response.body
+                      .take(MaxErrorResponseBytes)
+                      .through(fs2.text.utf8.decode)
+                      .compile
+                      .string
+                  )
                   .map(body => errorFrom(response.code, body).asLeft[QueryFrame])
             }
             .handleErrorWith(failure => Stream.emit(thrown(failure).asLeft[QueryFrame]))
@@ -143,7 +155,8 @@ final class KsqlHttp[F[_]: Async](
       basicRequest
         .post(callRoot.addPath(KsqlPath))
         .body(payloadFor(text))
-        .contentType(MediaType)
+        .contentType(MediaType),
+      maxResponseBytes = KsqlHttp.MaxStatementResponseBytes
     ).map(_.flatMap(body => entitiesOf(body)))
 
   /** A pull query through `/query`, read to the end because a pull query has one.
@@ -161,7 +174,7 @@ final class KsqlHttp[F[_]: Async](
         .post(callRoot.addPath(QueryPath))
         .body(payloadFor(statement.canonical))
         .contentType(MediaType),
-      maxResponseBytes = Some(KsqlHttp.MaxPullQueryResponseBytes)
+      maxResponseBytes = KsqlHttp.MaxPullQueryResponseBytes
     ).map(_.flatMap { body =>
       parser.parse(body).left.map(_ => malformed("its query answer is not JSON")).flatMap { json =>
         json.asArray.map(_.toList).getOrElse(List(json)).flatMap(decodeFrame).sequence.map { frames =>
@@ -185,32 +198,42 @@ final class KsqlHttp[F[_]: Async](
     */
   private def send(
       request: Request[Either[String, String]],
-      maxResponseBytes: Option[Long] = None
-  ): F[Either[KuiError, String]] = {
-    val responseAs = maxResponseBytes.fold(asStringAlways)(BoundedResponse.asString)
-
-    credentials.authenticate(request.header("Accept", MediaType).response(responseAs)).flatMap {
-      case Left(error) => error.asLeft[String].pure[F]
-      case Right(authenticated) =>
-        authenticated
-          .send(calls)
-          .map(response =>
-            if response.code.isSuccess then Right(response.body)
-            else Left(errorFrom(response.code, response.body))
-          )
-          .recover {
-            // The resilient backend carries its typed error inside this one exception rather than losing
-            // it in a message. A response past `maxResponseBytes` is reported the same way a malformed one
-            // is, because both are "ksqlDB answered something this call cannot use", not an unreachable
-            // upstream. Anything else is genuinely unexpected and is reported as an upstream that did not
-            // produce a response, which is the honest description.
-            case UpstreamFailure(error) => Left(error)
-            case BoundedResponse.LimitExceeded(limit) =>
-              Left(malformed(s"its answer was larger than the $limit-byte limit KUI enforces on this call"))
-            case failure: Exception => Left(thrown(failure))
-          }
-    }
-  }
+      maxResponseBytes: Long
+  ): F[Either[KuiError, String]] =
+    credentials
+      .authenticate(
+        request
+          .header("Accept", MediaType)
+          .maxResponseBodyLength(maxResponseBytes)
+          .response(BoundedResponse.asString(maxResponseBytes))
+      )
+      .flatMap {
+        case Left(error) => error.asLeft[String].pure[F]
+        case Right(authenticated) =>
+          authenticated
+            .send(calls)
+            .map(response =>
+              if response.code.isSuccess then Right(response.body)
+              else Left(errorFrom(response.code, response.body))
+            )
+            .recover {
+              // The resilient backend carries its typed error inside this one exception rather than losing
+              // it in a message. A response past `maxResponseBytes` is reported the same way a malformed one
+              // is, because both are "ksqlDB answered something this call cannot use", not an unreachable
+              // upstream. Anything else is genuinely unexpected and is reported as an upstream that did not
+              // produce a response, which is the honest description.
+              case UpstreamFailure(error) => Left(error)
+              case BoundedResponse.LimitExceeded(limit) =>
+                Left(malformed(s"its answer was larger than the $limit-byte limit KUI enforces on this call"))
+              case failure if isResponseLimitCause(failure) =>
+                Left(
+                  malformed(
+                    s"its answer was larger than the $maxResponseBytes-byte limit KUI enforces on this call"
+                  )
+                )
+              case failure: Exception => Left(thrown(failure))
+            }
+      }
 
   private def upstreamName: String = UpstreamName
 
@@ -303,6 +326,10 @@ object KsqlHttp {
   val KsqlPath: String = "ksql"
   val QueryPath: String = "query"
 
+  /** The most bytes a single `/ksql` statement or listing answer may occupy before this call gives up on it.
+    */
+  val MaxStatementResponseBytes: Long = 16L * 1024 * 1024
+
   /** The most bytes a single pull-query answer may occupy before this call gives up on it.
     *
     * A pull query completes and is read whole (see [[KsqlHttp.pullQuery]]), unlike a push query, which
@@ -311,6 +338,98 @@ object KsqlHttp {
     * answers every other cluster's schema, connect and cluster calls.
     */
   val MaxPullQueryResponseBytes: Long = 16L * 1024 * 1024
+
+  /** The most bytes read from a non-2xx push-query error response body before parsing its message. */
+  val MaxErrorResponseBytes: Long = 64L * 1024
+
+  /** The most bytes buffered for a single newline-delimited push-query frame before terminating the stream.
+    */
+  val MaxStreamFrameBytes: Int = 1024 * 1024
+
+  /** Splits an upstream byte stream into UTF-8 lines while enforcing a strict per-line byte ceiling so a
+    * hostile or newline-free upstream cannot exhaust JVM heap.
+    */
+  private[infrastructure] def boundedLines[F[_]](
+      maxLineBytes: Int
+  ): Pipe[F, Byte, Either[KuiError, String]] = {
+    require(maxLineBytes > 0, "maxLineBytes must be positive")
+
+    @tailrec
+    def indexOfNewline(chunk: Chunk[Byte], idx: Int): Int =
+      if idx >= chunk.size then -1
+      else if chunk(idx) == '\n'.toByte then idx
+      else indexOfNewline(chunk, idx + 1)
+
+    def toLine(chunks: Vector[Chunk[Byte]]): String = {
+      val merged = Chunk.concat(chunks)
+      val withoutCr =
+        if merged.size > 0 && merged(merged.size - 1) == '\r'.toByte then merged.take(merged.size - 1)
+        else merged
+      new String(withoutCr.toArray, StandardCharsets.UTF_8)
+    }
+
+    def frameTooLarge: KuiError =
+      InfrastructureError.Remote(
+        ErrorCode.UpstreamKsql,
+        s"the ksqlDB cluster sent a query frame larger than the $maxLineBytes-byte limit KUI enforces",
+        Nil
+      )
+
+    def processChunk(
+        chunk: Chunk[Byte],
+        acc: Vector[Chunk[Byte]],
+        accLen: Int,
+        tail: Stream[F, Byte]
+    ): Pull[F, Either[KuiError, String], Unit] =
+      if chunk.isEmpty then go(tail, acc, accLen)
+      else {
+        val nlIdx = indexOfNewline(chunk, 0)
+        if nlIdx >= 0 then
+          if accLen + nlIdx > maxLineBytes then Pull.output1(Left(frameTooLarge))
+          else {
+            val head = chunk.take(nlIdx)
+            val lineChunks = if head.isEmpty then acc else acc :+ head
+            Pull.output1(Right(toLine(lineChunks))) >>
+              processChunk(chunk.drop(nlIdx + 1), Vector.empty, 0, tail)
+          }
+        else {
+          val nextLen = accLen + chunk.size
+          if nextLen > maxLineBytes then Pull.output1(Left(frameTooLarge))
+          else go(tail, acc :+ chunk, nextLen)
+        }
+      }
+
+    def go(
+        stream: Stream[F, Byte],
+        acc: Vector[Chunk[Byte]],
+        accLen: Int
+    ): Pull[F, Either[KuiError, String], Unit] =
+      stream.pull.uncons.flatMap {
+        case None =>
+          if accLen > 0 then Pull.output1(Right(toLine(acc)))
+          else Pull.done
+        case Some((chunk, tail)) =>
+          processChunk(chunk, acc, accLen, tail)
+      }
+
+    in => go(in, Vector.empty, 0).stream
+  }
+
+  private def isResponseLimitCause(error: Throwable): Boolean = {
+    @tailrec
+    def loop(current: Throwable, remaining: Int): Boolean =
+      current match {
+        case _: StreamMaxLengthExceededException => true
+        case _ if remaining <= 0 => false
+        case _ =>
+          Option(current.getCause) match {
+            case Some(cause) if cause ne current => loop(cause, remaining - 1)
+            case _ => false
+          }
+      }
+
+    loop(error, 16)
+  }
 
   /** ksqlDB's own media type, sent and accepted.
     *

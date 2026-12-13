@@ -11,7 +11,6 @@ import sttp.tapir.{extractFromRequest, statusCode, Endpoint}
 import kui.contracts.ErrorEnvelope
 import kui.gateway.api.routing.{ContractRouting, RbacPreCheck}
 import kui.gateway.application.client.{CallContext, ServiceClient}
-import kui.http.sse.Sse
 import kui.kernel.ClusterId
 import kui.kernel.error.InfrastructureError
 import kui.security.SignedPrincipal
@@ -62,7 +61,7 @@ private[api] object StreamRelay {
       upstreamName: String
   ): Stream[F, Byte] = {
     val context = CallContext(authorized.principal, authorized.correlationId, Some(cluster))
-    val upstream = Sse.encode(client.stream(internal, input)(context))
+    val upstream = client.streamBytes(internal, input)(context)
 
     StreamProxy.withTerminalEventF(
       upstream,

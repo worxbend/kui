@@ -339,4 +339,36 @@ final class RbacGuardSuite extends CatsEffectSuite {
       }
     }
   }
+
+  test("visibilityFilter enforces resource patterns when RBAC is enabled and fast-paths when disabled") {
+    val rbac = patternPolicy("payments\\..*", Action.TopicView)
+
+    FakeStructuredLogger[IO].map { logger =>
+      val enabled = RbacGuard.fromPolicy[IO](rbac, _ => ClusterFlags.Writable, logger)
+      val disabled = RbacGuard.fromPolicy[IO](RbacPolicy.Disabled, _ => ClusterFlags.Writable, logger)
+      val allowAll = RbacGuard.allowAll[IO]
+
+      val readerFilter =
+        enabled.visibilityFilter(principal(reader), Cluster, Resource.Topic, Action.TopicView)
+      assert(readerFilter("payments.orders"))
+      assert(!readerFilter("secrets"))
+
+      val noRoleFilter = enabled.visibilityFilter(principal(), Cluster, Resource.Topic, Action.TopicView)
+      assert(!noRoleFilter("payments.orders"))
+
+      val otherCluster = enabled.visibilityFilter(
+        principal(reader),
+        ClusterId.unsafe("other"),
+        Resource.Topic,
+        Action.TopicView
+      )
+      assert(!otherCluster("payments.orders"))
+
+      val disabledFilter = disabled.visibilityFilter(principal(), Cluster, Resource.Topic, Action.TopicView)
+      assert(disabledFilter("secrets"))
+
+      val allowAllFilter = allowAll.visibilityFilter(principal(), Cluster, Resource.Topic, Action.TopicView)
+      assert(allowAllFilter("secrets"))
+    }
+  }
 }

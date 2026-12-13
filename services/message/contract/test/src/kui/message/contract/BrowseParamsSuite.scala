@@ -63,10 +63,31 @@ final class BrowseParamsSuite extends FunSuite {
     )
   }
 
-  test("seekToIsCaseInsensitiveForTheTwoWordForms") {
+  test("seekToIsCaseInsensitiveForWordAndPrefixedForms") {
     // A person types a URL by hand. Failing on a capital letter is a failure with nothing behind it.
     assertEquals(seek("BEGINNING"), DecodeResult.Value(SeekMode.Beginning))
     assertEquals(seek("Latest"), DecodeResult.Value(SeekMode.Latest))
+    assertEquals(seek("OFFSET::41284"), DecodeResult.Value(SeekMode.AtOffset(offset(41284L))))
+    assertEquals(seek("Offset::0"), DecodeResult.Value(SeekMode.AtOffset(offset(0L))))
+    assertEquals(seek("TIMESTAMP::1767225600000"), DecodeResult.Value(SeekMode.AtTimestamp(1767225600000L)))
+    assertEquals(seek("Timestamp::42"), DecodeResult.Value(SeekMode.AtTimestamp(42L)))
+  }
+
+  test("seekToRejectsBlankValuesAndMixedBlankListsAsErrorsRatherThanMissing") {
+    // `?seekTo=` on an optional query param must decode as an explicit Error, never as Missing (which
+    // ErrorInterceptor renders as "seekTo is required" even though the parameter is optional).
+    List(
+      List(""),
+      List("   "),
+      List("beginning", ""),
+      List("", "beginning"),
+      List("0::100", "   ")
+    ).foreach { raw =>
+      val requiredResult = BrowseParams.seekModeCodec.decode(raw)
+      val optionalResult = BrowseParams.optionalSeekModeCodec.decode(raw)
+      assert(requiredResult.isInstanceOf[DecodeResult.Error], s"expected Error for $raw, got $requiredResult")
+      assert(optionalResult.isInstanceOf[DecodeResult.Error], s"expected Error for $raw, got $optionalResult")
+    }
   }
 
   test("aPerPartitionSeekEncodesInPartitionOrder") {
@@ -123,12 +144,24 @@ final class BrowseParamsSuite extends FunSuite {
     assert(partitions("banana").isInstanceOf[DecodeResult.Failure])
   }
 
-  test("anAbsentPartitionListMeansEveryPartitionButAnEmptyOneIsAFailure") {
+  test("anAbsentPartitionListMeansEveryPartitionButAnEmptyOrBlankEntryIsAFailure") {
     // A client whose partition filter produced nothing has a bug. Reading the whole topic instead would be
-    // the most expensive possible way to hide it.
+    // the most expensive possible way to hide it, and blank segments inside a mixed list must not be
+    // silently dropped.
     assertEquals(partitions(), DecodeResult.Value(None))
-    assert(partitions("").isInstanceOf[DecodeResult.Failure])
-    assert(partitions(",").isInstanceOf[DecodeResult.Failure])
+    List(
+      List(""),
+      List("   "),
+      List(","),
+      List("0,,3"),
+      List("0,"),
+      List(",0"),
+      List("0", ""),
+      List("0", "   ", "3")
+    ).foreach { raw =>
+      val result = BrowseParams.partitionsCodec.decode(raw)
+      assert(result.isInstanceOf[DecodeResult.Error], s"expected Error for $raw, got $result")
+    }
   }
 
   test("aPartitionListIsAcceptedRepeatedOrCommaSeparatedAndMeansTheSameThing") {
@@ -169,6 +202,10 @@ final class BrowseParamsSuite extends FunSuite {
       assertEquals(
         BrowseParams.isolationCodec.decode("read_committed"),
         DecodeResult.Value(IsolationLevel.ReadCommitted)
+      )
+      assertEquals(
+        seek("TIMESTAMP::1767225600000"),
+        DecodeResult.Value(SeekMode.AtTimestamp(1767225600000L))
       )
     } finally Locale.setDefault(previous)
   }

@@ -14,11 +14,13 @@ import kui.kernel.error.{ApplicationError, KuiError}
 import kui.security.Principal
 import kui.security.rbac.{
   AccessRequest,
+  Action,
   ClusterFlags,
   Decision,
   OperationName,
   Rbac,
   RbacPolicy,
+  Resource,
   ResourceAccess
 }
 
@@ -82,6 +84,20 @@ trait RbacGuard[F[_]] {
       @unused resources: List[ResourceAccess]
   )(using Applicative[F]): F[Either[KuiError, Unit]] =
     ().asRight[KuiError].pure[F]
+
+  /** Returns a per-resource visibility predicate for list/index endpoints on `cluster`.
+    *
+    * List endpoints filter rather than refusing with 403 (ADR-021): a denial would leak the existence of
+    * unauthorized resources. Defaults to `_ => true` for compatibility with custom implementations;
+    * [[RbacGuard.fromPolicy]] overrides this to evaluate `Rbac.decide` against each named resource.
+    */
+  def visibilityFilter(
+      @unused principal: Principal,
+      @unused cluster: ClusterId,
+      @unused resource: Resource,
+      @unused action: Action
+  ): String => Boolean =
+    _ => true
 }
 
 object RbacGuard {
@@ -191,6 +207,31 @@ object RbacGuard {
               .as(refusal.asLeft[Unit])
         }
       }
+
+      override def visibilityFilter(
+          principal: Principal,
+          cluster: ClusterId,
+          resource: Resource,
+          action: Action
+      ): String => Boolean =
+        if !policy.enabled then _ => true
+        else {
+          val flags = flagsFor(cluster)
+          val operation = OperationName(s"list:${resource.wire}")
+          name =>
+            Rbac
+              .decide(
+                policy,
+                principal,
+                flags,
+                AccessRequest(
+                  Some(cluster),
+                  List(ResourceAccess.named(resource, name, action)),
+                  operation
+                )
+              )
+              .isAllowed
+        }
 
       private def pathSegments(requestPath: String): List[String] =
         requestPath.split('/').iterator.filter(_.nonEmpty).toList

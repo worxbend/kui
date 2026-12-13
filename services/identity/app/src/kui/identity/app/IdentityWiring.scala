@@ -74,6 +74,19 @@ object IdentityWiring {
       telemetry: Telemetry[F],
       principals: PrincipalCodec[F],
       logger: StructuredLogger[F]
+  ): Resource[F, IdentityServer[F]] =
+    Resource
+      .eval(Async[F].delay(UrlPolicy.fromEnv(sys.env)))
+      .flatMap(policy => make[F](auth, rbac, store, policy, telemetry, principals, logger))
+
+  def make[F[_]: {Async, Parallel}](
+      auth: AuthConfig,
+      rbac: RbacPolicy,
+      store: StoreConfig,
+      policy: UrlPolicy,
+      telemetry: Telemetry[F],
+      principals: PrincipalCodec[F],
+      logger: StructuredLogger[F]
   ): Resource[F, IdentityServer[F]] = {
     // The metadata store's own components ask for a logger through log4cats' factory rather than taking
     // one as a parameter, so the process's logger is adapted into one here — the same three lines, and the
@@ -98,7 +111,7 @@ object IdentityWiring {
       }
       challenges <- Resource.eval(SingleUseTokens.make[F, UserName]())
       pending <- Resource.eval(SingleUseTokens.make[F, PendingLogin]())
-      oidc <- oidcOf[F](auth, logger)
+      oidc <- oidcOf[F](auth, policy, logger)
       interceptors <- Resource.eval(IdentityApi.interceptors[F](telemetry, rejections, logger))
     } yield IdentityServer(
       routes = IdentityApi.routes[F](
@@ -131,7 +144,9 @@ object IdentityWiring {
         case AuthType.Form => AuthMode.Form
         case AuthType.Oidc => AuthMode.Oidc
       },
-      provider = auth.oidc.map(provider => ProviderSummary(provider.label)),
+      provider =
+        if auth.authType == AuthType.Oidc then auth.oidc.map(provider => ProviderSummary(provider.label))
+        else None,
       policy = rbac
     )
 
@@ -167,22 +182,24 @@ object IdentityWiring {
     ConfigStoreResource.resource[F](store, "kui-identity", logger)
   }
 
-  private def oidcOf[F[_]: Async](
+  private[app] def oidcOf[F[_]: Async](
       auth: AuthConfig,
+      policy: UrlPolicy,
       logger: StructuredLogger[F]
   ): Resource[F, OidcProviderPort[F]] =
-    auth.oidc match {
-      case Some(provider) =>
-        // The HTTP client exists only in a deployment that configured a provider. A KUI with
-        // authentication disabled — the default — opens no connection pool it will never use.
-        Resource
-          .eval(Async[F].delay(UrlPolicy.fromEnv(sys.env)))
-          .flatMap(policy =>
+    auth.authType match {
+      case AuthType.Oidc =>
+        auth.oidc match {
+          case Some(provider) =>
+            // The HTTP client exists only when OIDC is active and a provider is configured. A KUI in
+            // disabled or form mode opens no connection pool it will never use.
             HttpTls
               .resource[F](HttpTlsConfig.Default, policy)
-          )
-          .flatMap(backend => OidcRelyingParty.resource[F](provider, backend, logger))
-      case None => Resource.pure[F, OidcProviderPort[F]](UnconfiguredOidcProvider[F])
+              .flatMap(backend => OidcRelyingParty.resource[F](provider, backend, logger))
+          case None => Resource.pure[F, OidcProviderPort[F]](UnconfiguredOidcProvider[F])
+        }
+      case AuthType.Disabled | AuthType.Form =>
+        Resource.pure[F, OidcProviderPort[F]](UnconfiguredOidcProvider[F])
     }
 
   /** The identity service is ready as soon as it is built.
