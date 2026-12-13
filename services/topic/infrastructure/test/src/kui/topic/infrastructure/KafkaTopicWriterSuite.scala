@@ -1,15 +1,22 @@
 package kui.topic.infrastructure
 
+import java.util.concurrent.TimeoutException as JTimeoutException
+
 import munit.FunSuite
+import org.apache.kafka.common.config.ConfigException
 import org.apache.kafka.common.errors.{
   InvalidConfigurationException,
   InvalidRequestException,
+  SaslAuthenticationException,
+  SslAuthenticationException,
   TimeoutException,
   TopicAuthorizationException,
   UnsupportedVersionException
 }
 
+import kui.kafka.KafkaClientConfigurationFailure
 import kui.kernel.TopicName
+import kui.kernel.error.InfrastructureError
 import kui.topic.domain as dom
 
 /** How a refused write is told apart from an unreachable cluster, and what KUI is allowed to say about it.
@@ -83,6 +90,51 @@ final class KafkaTopicWriterSuite extends FunSuite {
         assertEquals(detail, "the cluster did not answer in time; the change may still have been applied")
         assertEquals(retryable, true)
       case other => fail(s"a timeout must be a retryable Unreachable, not $other")
+    }
+
+    KafkaTopicWriter.writeError(new JTimeoutException("future timed out"), orders) match {
+      case dom.TopicError.Unreachable(detail, retryable) =>
+        assertEquals(detail, "the cluster did not answer in time; the change may still have been applied")
+        assertEquals(retryable, true)
+      case other => fail(s"a java TimeoutException must be a retryable Unreachable, not $other")
+    }
+  }
+
+  test("permanent auth and config failures are non-retryable Unreachable and never leak raw text") {
+    val sasl = KafkaTopicWriter.writeError(
+      new SaslAuthenticationException("bad credentials for User:CN=svc-kui"),
+      orders
+    )
+    val ssl = KafkaTopicWriter.writeError(
+      new SslAuthenticationException("invalid keystore secret"),
+      orders
+    )
+    val config = KafkaTopicWriter.writeError(
+      new ConfigException("invalid bootstrap secret.internal:9092"),
+      orders
+    )
+    val clientConfig = KafkaTopicWriter.writeError(
+      KafkaClientConfigurationFailure(InfrastructureError.AuthFailed("kafka")),
+      orders
+    )
+
+    assertEquals(sasl, dom.TopicError.Unreachable("SaslAuthentication", retryable = false))
+    assertEquals(ssl, dom.TopicError.Unreachable("SslAuthentication", retryable = false))
+    assertEquals(config, dom.TopicError.Unreachable("Config", retryable = false))
+    assertEquals(
+      clientConfig,
+      dom.TopicError.Unreachable("KafkaClientConfigurationFailure", retryable = false)
+    )
+    assert(!sasl.message.contains("svc-kui"))
+    assert(!ssl.message.contains("secret"))
+    assert(!config.message.contains("secret.internal"))
+  }
+
+  test("illegal argument failures map to Rejected rather than a retryable timeout") {
+    KafkaTopicWriter.writeError(new IllegalArgumentException("bad uuid: raw-secret"), orders) match {
+      case dom.TopicError.Rejected(detail) =>
+        assert(!detail.contains("raw-secret"))
+      case other => fail(s"expected Rejected, got $other")
     }
   }
 }

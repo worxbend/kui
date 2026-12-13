@@ -11,11 +11,11 @@ import org.typelevel.otel4s.metrics.Counter
 import kui.contracts.Section
 import kui.contracts.capability.ReasonCode
 import kui.contracts.topic.TopicDetailDto
-import kui.gateway.application.capability.{CapabilitySignals, ReadinessSignal}
+import kui.gateway.application.capability.CapabilitySignals
 import kui.gateway.application.client.{CallContext, ServiceClient}
 import kui.gateway.contract.dto.TopicOverviewDto
 import kui.kernel.error.{InfrastructureError, KuiError}
-import kui.kernel.{ClusterId, CorrelationId, TopicName}
+import kui.kernel.{ClusterId, CorrelationId, ServiceId, TopicName}
 import kui.observability.{MetricNames, Telemetry}
 import kui.security.Principal
 import kui.topic.contract.TopicEndpoints
@@ -65,6 +65,12 @@ object TopicOverviewUseCase {
     * fails gives its own section an `Unavailable` and leaves the other four alone.
     */
   trait SectionSource[F[_]] {
+
+    /** The upstream service backing this section, when known, so transport failures dim its capability
+      * (ADR-039 §6).
+      */
+    def service: Option[ServiceId] = None
+
     def fetch(cluster: ClusterId, topic: TopicName, context: CallContext): F[Either[KuiError, List[Json]]]
   }
 
@@ -100,12 +106,7 @@ object TopicOverviewUseCase {
   /** Why a section is not `Ok`, classified by failure *case* rather than by error code: "could not connect"
     * and "the breaker is open" share a code and mean different things on a screen.
     */
-  def reasonOf(error: KuiError): ReasonCode = error match {
-    case InfrastructureError.CircuitOpen(_, _) => ReasonCode.CircuitOpen
-    case InfrastructureError.Timeout(_, _) => ReasonCode.UpstreamTimeout
-    case InfrastructureError.AuthFailed(_) => ReasonCode.UpstreamAuth
-    case _ => ReasonCode.UpstreamUnavailable
-  }
+  def reasonOf(error: KuiError): ReasonCode = CapabilitySignals.reasonOf(error)
 
   final private class Impl[F[_]: Async](
       topics: ServiceClient[F],
@@ -136,7 +137,9 @@ object TopicOverviewUseCase {
       } yield document
     }
 
-    /** The topic section from the upstream answer, the other four from whatever is registered. */
+    /** The topic section from the upstream answer, the other four from whatever is registered, fetched in
+      * parallel so one slow secondary service does not add its timeout onto the others.
+      */
     private def assemble(
         answer: Either[KuiError, kui.topic.contract.dto.TopicDetailResponse],
         cluster: ClusterId,
@@ -147,20 +150,28 @@ object TopicOverviewUseCase {
       for {
         topicSection <- answer match {
           case Right(response) => Async[F].pure(response.topic)
-          case Left(error) => report(error, now).as(unavailable[TopicDetailDto](error, now))
+          case Left(error) =>
+            signals.reportTransportFailure(topics.service, error).as(unavailable[TopicDetailDto](error, now))
         }
-        consumerGroups <- sectionOf(TopicOverviewDto.ConsumerGroupsSection, cluster, topic, context, now)
-        connectors <- sectionOf(TopicOverviewDto.ConnectorsSection, cluster, topic, context, now)
-        acls <- sectionOf(TopicOverviewDto.AclsSection, cluster, topic, context, now)
-        schemas <- sectionOf(TopicOverviewDto.SchemasSection, cluster, topic, context, now)
+        sections <- par4(
+          sectionOf(TopicOverviewDto.ConsumerGroupsSection, cluster, topic, context, now),
+          sectionOf(TopicOverviewDto.ConnectorsSection, cluster, topic, context, now),
+          sectionOf(TopicOverviewDto.AclsSection, cluster, topic, context, now),
+          sectionOf(TopicOverviewDto.SchemasSection, cluster, topic, context, now)
+        )
       } yield TopicOverviewDto(
         topic = topicSection,
-        consumerGroups = consumerGroups,
-        connectors = connectors,
-        acls = acls,
-        schemas = asOne(schemas),
+        consumerGroups = sections._1,
+        connectors = sections._2,
+        acls = sections._3,
+        schemas = asOne(sections._4),
         generatedAt = now
       )
+
+    private def par4[A, B, C, D](fa: F[A], fb: F[B], fc: F[C], fd: F[D]): F[(A, B, C, D)] =
+      Async[F].both(Async[F].both(fa, fb), Async[F].both(fc, fd)).map { case ((a, b), (c, d)) =>
+        (a, b, c, d)
+      }
 
     /** A section with no registered source is `NotConfigured` — hidden, not shown as an error.
       *
@@ -177,9 +188,12 @@ object TopicOverviewUseCase {
       sources.get(name) match {
         case None => Async[F].pure(Section.NotConfigured)
         case Some(source) =>
-          source.fetch(cluster, topic, context).map {
-            case Right(values) => Section.Ok(values, now)
-            case Left(error) => unavailable[List[Json]](error, now)
+          source.fetch(cluster, topic, context).flatMap {
+            case Right(values) => Async[F].pure(Section.Ok(values, now))
+            case Left(error) =>
+              source.service
+                .traverse_(signals.reportTransportFailure(_, error))
+                .as(unavailable[List[Json]](error, now))
           }
       }
 
@@ -197,20 +211,6 @@ object TopicOverviewUseCase {
 
     private def unavailable[A](error: KuiError, now: Instant): Section[A] =
       Section.Unavailable(reasonOf(error), error.message, Some(now))
-
-    /** Only a transport failure dims a capability (ADR-039 §6).
-      *
-      * A Kafka cluster the topic service cannot reach is *not* one of these: that is the topic service
-      * answering correctly, with a stale or unavailable section inside its own response, and dimming the
-      * whole feature for it would take the topic list away for every other cluster in the deployment.
-      */
-    private def report(error: KuiError, now: Instant): F[Unit] = error match {
-      case transport: InfrastructureError =>
-        signals.updateService(topics.service)(
-          _.copy(readiness = Some(ReadinessSignal.NotReady(reasonOf(transport), transport.message, now)))
-        )
-      case _ => Async[F].unit
-    }
 
     private def isTransport(error: KuiError): Boolean = error match {
       case _: InfrastructureError => true

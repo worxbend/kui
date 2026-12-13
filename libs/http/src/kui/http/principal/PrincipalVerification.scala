@@ -1,23 +1,20 @@
 package kui.http.principal
 
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.HexFormat
+
 import cats.Monad
 import cats.effect.kernel.Clock
 import cats.syntax.all.*
-import org.typelevel.log4cats.StructuredLogger
+import org.typelevel.log4cats.{SelfAwareStructuredLogger, StructuredLogger}
 import org.typelevel.otel4s.Attribute
 import org.typelevel.otel4s.metrics.{Counter, Meter}
 
 import kui.kernel.error.{ApplicationError, KuiError}
 import kui.kernel.{CorrelationId, ServiceId}
 import kui.observability.{ContextKeys, MetricNames}
-import kui.security.{
-  Principal,
-  PrincipalCodec,
-  PrincipalError,
-  RequestDigest,
-  RequestDigests,
-  SignedPrincipal
-}
+import kui.security.{Principal, PrincipalCodec, PrincipalError, RequestDigest, SignedPrincipal}
 
 /** What this service knows about the call a principal arrived on.
   *
@@ -122,6 +119,8 @@ object PrincipalVerification {
       case Left(error) => render(error, ctx).map(_.asLeft[(Principal, RequestContext)])
     }
 
+  private val Hex: HexFormat = HexFormat.of()
+
   /** The identity a log line may carry.
     *
     * A login name in a log file is personal data in a place that is read by more people, kept for longer and
@@ -130,8 +129,12 @@ object PrincipalVerification {
     * The first sixteen hex characters are eight bytes of the digest, which is far more than enough to tell
     * the users of one deployment apart and short enough to read.
     */
-  def hashedUserId(principal: Principal): String =
-    RequestDigests.sha256Hex(principal.name.value.getBytes("UTF-8")).take(16)
+  def hashedUserId(principal: Principal): String = {
+    val digest = MessageDigest
+      .getInstance("SHA-256")
+      .digest(principal.name.value.getBytes(StandardCharsets.UTF_8))
+    Hex.formatHex(digest, 0, 8)
+  }
 
   // -----------------------------------------------------------------------------------------------
 
@@ -146,12 +149,21 @@ object PrincipalVerification {
       service: ServiceId,
       ctx: RequestContext,
       principal: Principal
-  ): F[Either[KuiError, Principal]] =
-    logger
-      .debug(context(service, ctx) + (ContextKeys.UserId -> hashedUserId(principal)))(
+  ): F[Either[KuiError, Principal]] = {
+    def logDebug: F[Unit] =
+      logger.debug(context(service, ctx) + (ContextKeys.UserId -> hashedUserId(principal)))(
         s"verified a ${principal.kind.wire} principal"
       )
-      .as(principal.asRight[KuiError])
+
+    val emit: F[Unit] = logger match {
+      case selfAware: SelfAwareStructuredLogger[F] =>
+        selfAware.isDebugEnabled.ifM(logDebug, Monad[F].unit)
+      case _ =>
+        logDebug
+    }
+
+    emit.as(principal.asRight[KuiError])
+  }
 
   /** The specific reason, logged and counted; the uniform refusal, returned.
     *
@@ -173,8 +185,17 @@ object PrincipalVerification {
         .as(Unauthenticated.asLeft[Principal])
 
   private def context(service: ServiceId, ctx: RequestContext): Map[String, String] =
-    Map(
-      ContextKeys.ServiceName -> service.value,
-      ContextKeys.Operation -> s"${ctx.digest.method} ${ctx.digest.path}"
-    ) ++ ctx.correlationId.map(id => ContextKeys.CorrelationId -> id.value)
+    ctx.correlationId match {
+      case Some(id) =>
+        Map(
+          ContextKeys.ServiceName -> service.value,
+          ContextKeys.Operation -> s"${ctx.digest.method} ${ctx.digest.path}",
+          ContextKeys.CorrelationId -> id.value
+        )
+      case None =>
+        Map(
+          ContextKeys.ServiceName -> service.value,
+          ContextKeys.Operation -> s"${ctx.digest.method} ${ctx.digest.path}"
+        )
+    }
 }

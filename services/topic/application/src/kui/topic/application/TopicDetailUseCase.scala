@@ -62,21 +62,25 @@ object TopicDetailUseCase {
       def detail(cluster: ClusterId, topic: TopicName): F[Either[TopicError, Fresh[TopicDetail]]] =
         admin.detail(cluster, topic).flatMap {
           case Right(live) => Fresh.Live(live).asRight[TopicError].pure[F].widen
-          // A topic that does not exist and a cluster that does not exist are answers, not failures, and the
-          // snapshot must not be allowed to overrule either of them. A topic deleted since the last scrape
-          // would otherwise be resurrected by its own fallback, which is worse than a 404: the page would
-          // show partitions for something that is gone.
-          case Left(definitive: TopicError.NotFound) => definitive.asLeft[Fresh[TopicDetail]].pure[F].widen
-          case Left(definitive: TopicError.ClusterNotFound) =>
+          // Only reachability failures may fall back to the cached snapshot. Definitive answers — an absent
+          // topic or cluster, an authorization refusal, or a domain refusal — must never be overruled by
+          // cached data: a deleted topic would be resurrected, and an ACL revocation would either serve
+          // stale data as 200 or turn 403 Forbidden into 404 NotFound for an incomplete topic.
+          case Left(failure: TopicError.Unreachable) => fallback(cluster, topic, failure)
+          case Left(
+                definitive @ (
+                  _: TopicError.NotFound | _: TopicError.ClusterNotFound | _: TopicError.Forbidden |
+                  _: TopicError.AlreadyExists | _: TopicError.Rejected
+                )
+              ) =>
             definitive.asLeft[Fresh[TopicDetail]].pure[F].widen
-          case Left(failure) => fallback(cluster, topic, failure)
         }
 
       /** The snapshot's row for this topic, if there is a snapshot and it knows the topic. */
       private def fallback(
           cluster: ClusterId,
           topic: TopicName,
-          failure: TopicError
+          failure: TopicError.Unreachable
       ): F[Either[TopicError, Fresh[TopicDetail]]] =
         snapshots.of(cluster).flatMap {
           case None => failure.asLeft[Fresh[TopicDetail]].pure[F].widen
@@ -86,8 +90,12 @@ object TopicDetailUseCase {
                 case (Some(taken), Some(at)) =>
                   rowOf(taken, topic) match {
                     case Some(row) => Right(Fresh.FromSnapshot(detailOf(row), at, failure.message))
-                    // The snapshot is real and does not contain this topic. That is a 404 and not the live
-                    // read's failure: KUI has evidence the topic is absent.
+                    // The snapshot saw this topic during listTopics but could not describe it, so it has no
+                    // row to fall back to. Mapping it to NotFound would be a false 404; surface the live
+                    // reachability failure instead.
+                    case None if taken.incomplete.contains(topic) => Left(failure)
+                    // The snapshot is real and neither lists nor holds this topic. That is a 404 and not the
+                    // live read's failure: KUI has evidence the topic is absent.
                     case None => Left(TopicError.NotFound(topic))
                   }
                 case _ => Left(failure)

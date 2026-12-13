@@ -1,18 +1,16 @@
 package kui.gateway.api
 
-import cats.effect.kernel.{Async, Clock}
+import cats.effect.kernel.Async
 import fs2.Stream
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.tapir.model.ServerRequest
 import sttp.tapir.server.ServerEndpoint
-import sttp.tapir.{extractFromRequest, statusCode, AnyEndpoint, Endpoint}
+import sttp.tapir.{AnyEndpoint, Endpoint}
 
 import kui.contracts.ErrorEnvelope
-import kui.gateway.api.routing.{ContractRouting, RbacPreCheck}
-import kui.gateway.application.client.{CallContext, ServiceClient}
-import kui.http.sse.Sse
+import kui.gateway.api.routing.RbacPreCheck
+import kui.gateway.application.client.ServiceClient
 import kui.kernel.ClusterId
-import kui.kernel.error.InfrastructureError
 import kui.ksql.contract.KsqlStreamEndpoint
 
 /** `GET /api/v1/clusters/{clusterId}/ksql/stream?statement=…`, relayed to the ksql service.
@@ -22,8 +20,8 @@ import kui.ksql.contract.KsqlStreamEndpoint
   * states: `ContractRouting.derive` waits for a complete response value, decodes it and re-encodes it, so a
   * derived route over a push query would answer nothing until the query ended — and a push query ends only
   * when somebody goes away. `services/alerts` shipped complete and unreachable in wave 6 for want of this
-  * file's equivalent. Their shared security stage now lives in [[StreamAuthorization]]; each route keeps its
-  * own stream contract and relay because their inputs and upstream protocols remain distinct.
+  * file's equivalent. Their shared security stage and relay scaffolding live in [[StreamAuthorization]] and
+  * [[StreamRelay]].
   *
   * Three things it does that the derivation would not:
   *
@@ -51,12 +49,7 @@ object KsqlStreamRoutes {
       rbac: RbacPreCheck[F]
   ): List[ServerEndpoint[Fs2Streams[F], F]] =
     List(
-      publicEndpoint[F]
-        .errorOut(statusCode)
-        .serverSecurityLogic[StreamAuthorization.Authorized, F](request =>
-          StreamAuthorization.authorize[F](request, KsqlStreamEndpoint.endpoint[F], rbac)
-        )
-        .serverLogicSuccess(authorized => input => Async[F].pure(relay[F](client, authorized, input)))
+      StreamRelay.route[F, (ClusterId, String)](KsqlStreamEndpoint.endpoint[F], client, rbac, Upstream)(_._1)
     )
 
   /** The service's own stream contract with `/internal/v1` changed to `/api/v1` and the signed principal
@@ -67,17 +60,8 @@ object KsqlStreamRoutes {
     * would be a second answer to "is this a push query" with nothing keeping the two equal.
     */
   def publicEndpoint[F[_]]
-      : Endpoint[ServerRequest, (ClusterId, String), ErrorEnvelope, Stream[F, Byte], Fs2Streams[F]] = {
-    val internal = KsqlStreamEndpoint.endpoint[F]
-
-    Endpoint(
-      securityInput = extractFromRequest[ServerRequest](identity),
-      input = ContractRouting.rewritePrefix(internal.input),
-      errorOutput = internal.errorOutput,
-      output = internal.output,
-      info = internal.info
-    )
-  }
+      : Endpoint[ServerRequest, (ClusterId, String), ErrorEnvelope, Stream[F, Byte], Fs2Streams[F]] =
+    StreamRelay.publicEndpoint[F, (ClusterId, String)](KsqlStreamEndpoint.endpoint[F])
 
   /** Every endpoint this relay serves, for the merged OpenAPI document. */
   def endpoints[F[_]]: List[AnyEndpoint] = List(publicEndpoint[F])
@@ -89,20 +73,13 @@ object KsqlStreamRoutes {
       client: ServiceClient[F],
       authorized: StreamAuthorization.Authorized,
       input: (ClusterId, String)
-  ): Stream[F, Byte] = {
-    val (cluster, _) = input
-    val context = CallContext(authorized.principal, authorized.correlationId, Some(cluster))
-    val upstream = Sse.encode(client.stream(KsqlStreamEndpoint.endpoint[F], input)(context))
-
-    Stream.eval(Clock[F].realTimeInstant).flatMap { now =>
-      StreamProxy.withTerminalEvent(
-        upstream,
-        ErrorEnvelope.of(
-          InfrastructureError.Unreachable(Upstream, "the stream ended without saying why"),
-          authorized.correlationId,
-          now
-        )
-      )
-    }
-  }
+  ): Stream[F, Byte] =
+    StreamRelay.relay[F, (ClusterId, String)](
+      KsqlStreamEndpoint.endpoint[F],
+      client,
+      authorized,
+      input,
+      input._1,
+      Upstream
+    )
 }

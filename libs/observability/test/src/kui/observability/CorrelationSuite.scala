@@ -17,7 +17,18 @@ final class CorrelationSuite extends CatsEffectSuite {
   test("outside a span a random id is generated, and it is a valid CorrelationId") {
     Correlation.newRandom[IO].replicateA(100).map { ids =>
       assertEquals(ids.distinct.size, 100, "the generator repeated itself")
-      ids.foreach(id => assertEquals(id.value.length, 16))
+      ids.foreach { id =>
+        assertEquals(id.value.length, 16)
+        assert(id.value.forall(ch => "0123456789abcdef".contains(ch)), id.value)
+        assertEquals(Correlation.accept(id.value), Some(id))
+      }
+    }
+  }
+
+  test("concurrent random ids are unique 16-character lowercase hex strings") {
+    Correlation.newRandom[IO].parReplicateA(200).map { ids =>
+      assertEquals(ids.distinct.size, 200)
+      assert(ids.forall(id => id.value.length == 16 && id.value.forall("0123456789abcdef".contains)))
     }
   }
 

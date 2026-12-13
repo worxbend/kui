@@ -77,6 +77,55 @@ final class SectionSuite extends FunSuite {
       )
     ),
     (
+      "a serde unavailable error",
+      InfrastructureError.SerdeUnavailable("avro", "schema registry unreachable"),
+      Section.Unavailable(
+        ReasonCode.UpstreamUnavailable,
+        "the serde 'avro' cannot be used right now: schema registry unreachable",
+        Some(at)
+      )
+    ),
+    (
+      "a proxied forbidden error",
+      ApplicationError.Remote(ErrorCode.Forbidden, "no role permits this", Nil),
+      Section.Forbidden
+    ),
+    (
+      "a proxied unsupported error",
+      ApplicationError.Remote(ErrorCode.Unsupported, "feature unsupported", Nil),
+      Section.NotConfigured
+    ),
+    (
+      "a proxied store-not-configured error",
+      ApplicationError.Remote(ErrorCode.StoreNotConfigured, "no store configured", Nil),
+      Section.NotConfigured
+    ),
+    (
+      "a proxied timeout error",
+      InfrastructureError.Remote(ErrorCode.Timeout, "timed out", Nil),
+      Section.Unavailable(ReasonCode.UpstreamTimeout, "timed out", Some(at))
+    ),
+    (
+      "a proxied upstream-auth error",
+      InfrastructureError.Remote(ErrorCode.UpstreamAuth, "bad credentials", Nil),
+      Section.Unavailable(ReasonCode.UpstreamAuth, "bad credentials", Some(at))
+    ),
+    (
+      "a proxied store-unavailable error",
+      InfrastructureError.Remote(ErrorCode.StoreUnavailable, "store unreachable", Nil),
+      Section.Unavailable(ReasonCode.UpstreamUnavailable, "store unreachable", Some(at))
+    ),
+    (
+      "a proxied serde-unavailable error",
+      InfrastructureError.Remote(ErrorCode.SerdeUnavailable, "serde down", Nil),
+      Section.Unavailable(ReasonCode.UpstreamUnavailable, "serde down", Some(at))
+    ),
+    (
+      "a refused forbidden error",
+      ApplicationError.Refused(ErrorCode.Forbidden, "denied"),
+      Section.Forbidden
+    ),
+    (
       "anything else",
       ApplicationError.Conflict("someone else changed it"),
       Section.Unavailable(ReasonCode.Unknown, "someone else changed it", Some(at))

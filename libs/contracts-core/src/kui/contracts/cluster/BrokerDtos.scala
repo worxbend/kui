@@ -141,7 +141,10 @@ object BrokerConfigEntryDto {
     (dto: BrokerConfigEntryDto) =>
       Json.obj(
         "name" -> dto.name.asJson,
-        "value" -> dto.value.asJson,
+        // A sensitive entry's value never reaches the wire, whatever the producer put in the field.
+        // Enforcing it in the encoder mirrors `TopicConfigEntryDto` and keeps wire-level redaction in one
+        // place.
+        "value" -> (if dto.isSensitive then Json.Null else dto.value.asJson),
         "source" -> dto.source.asJson,
         "isSensitive" -> dto.isSensitive.asJson,
         "isReadOnly" -> dto.isReadOnly.asJson,

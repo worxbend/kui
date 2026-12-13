@@ -58,11 +58,14 @@ object KuiInterceptors {
   val UnmeasuredRoutes: Set[String] = Set("/health/live", "/health/ready")
 
   /** Whether this endpoint's duration belongs in the histogram at all. */
-  def isMeasured(endpoint: AnyEndpoint): Boolean = {
-    val route = routeLabel(endpoint)
-    !endpoint.info.name.exists(UnmeasuredOperations.contains) &&
-    !UnmeasuredRoutes.exists(excluded => route == excluded || route.endsWith(excluded))
-  }
+  def isMeasured(endpoint: AnyEndpoint): Boolean =
+    !isUnmeasuredOperation(endpoint) && !isUnmeasuredRoute(routeLabel(endpoint))
+
+  private def isUnmeasuredOperation(endpoint: AnyEndpoint): Boolean =
+    endpoint.info.name.exists(UnmeasuredOperations.contains)
+
+  private def isUnmeasuredRoute(route: String): Boolean =
+    UnmeasuredRoutes.exists(excluded => route == excluded || route.endsWith(excluded))
 
   /** The instrumentation interceptors, outermost first.
     *
@@ -176,7 +179,9 @@ object KuiInterceptors {
   def httpServerDuration[F[_]: Async](
       meter: Meter[F],
       serviceName: String
-  ): F[Metric[F, Histogram[F, Double]]] =
+  ): F[Metric[F, Histogram[F, Double]]] = {
+    val serviceAttr = Attribute(MetricNames.Attr.Service, serviceName)
+
     meter
       .histogram[Double](MetricNames.HttpServerDuration)
       .withUnit("s")
@@ -186,39 +191,42 @@ object KuiInterceptors {
         Metric[F, Histogram[F, Double]](
           histogram,
           (_, instrument, _) =>
-            Async[F].realTime.map { startedAt =>
+            Async[F].monotonic.map { startedAt =>
               EndpointMetric[F]()
                 .onResponseHeaders((endpoint, response) =>
-                  record(instrument, serviceName, endpoint, response.code.code, startedAt)
+                  record(instrument, serviceAttr, endpoint, response.code.code, startedAt)
                 )
                 // An exception that escaped the endpoint still took time, and it is the case an
                 // operator most wants in the histogram. Without this the p99 would improve every
                 // time the service broke.
-                .onException((endpoint, _) => record(instrument, serviceName, endpoint, 500, startedAt))
+                .onException((endpoint, _) => record(instrument, serviceAttr, endpoint, 500, startedAt))
             }
         )
       }
+  }
 
   private def record[F[_]: Async](
       histogram: Histogram[F, Double],
-      serviceName: String,
+      serviceAttr: Attribute[String],
       endpoint: AnyEndpoint,
       status: Int,
       startedAt: scala.concurrent.duration.FiniteDuration
-  ): F[Unit] = {
-    val route = routeLabel(endpoint)
+  ): F[Unit] =
+    if isUnmeasuredOperation(endpoint) then Async[F].unit
+    else {
+      val route = routeLabel(endpoint)
 
-    if !isMeasured(endpoint) then Async[F].unit
-    else
-      Async[F].realTime.flatMap { endedAt =>
-        histogram.record(
-          (endedAt - startedAt).toNanos.toDouble / 1e9,
-          Attribute(MetricNames.Attr.Service, serviceName),
-          Attribute(MetricNames.Attr.Route, route),
-          Attribute(MetricNames.Attr.Status, status.toLong)
-        )
-      }
-  }
+      if isUnmeasuredRoute(route) then Async[F].unit
+      else
+        Async[F].monotonic.flatMap { endedAt =>
+          histogram.record(
+            math.max(0L, (endedAt - startedAt).toNanos).toDouble / 1e9,
+            serviceAttr,
+            Attribute(MetricNames.Attr.Route, route),
+            Attribute(MetricNames.Attr.Status, status.toLong)
+          )
+        }
+    }
 
   /** The path template, with query parameters left out.
     *

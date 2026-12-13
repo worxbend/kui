@@ -1,15 +1,20 @@
 package kui.consumer.application
 
+import java.nio.charset.StandardCharsets
 import java.time.Instant
+import java.util.Base64
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 import scala.concurrent.duration.*
 
 import cats.effect.IO
 import cats.effect.kernel.Ref
+import cats.syntax.all.*
 
 import kui.consumer.domain.*
 import kui.consumer.domain.fixtures.GroupFixtures
-import kui.kernel.group.GroupState
+import kui.kernel.group.{GroupState, ResetTarget}
 import kui.kernel.{GroupId, Offset, Secret}
 import kui.security.Principal
 import kui.testkit.KuiIOSuite
@@ -113,6 +118,113 @@ final class ResetPlanTokenSuite extends KuiIOSuite {
           Map(0 -> 10L, 1 -> 20L, 2 -> 30L)
         )
       case Left(error) => fail(s"the token did not verify: $error")
+    }
+  }
+
+  test("groupIdsContainingSlashAndPipeRoundTripLosslessly") {
+    val now = Instant.parse("2026-09-11T09:00:00Z")
+    val specialGroups = List(
+      "team/orders-consumer",
+      "org/sub/orders-consumer",
+      "orders|billing|consumer",
+      "org/team|orders:v1,beta.2"
+    ).map(raw => GroupId.from(raw).fold(err => fail(err.message), identity))
+
+    specialGroups.traverse_ { specialGroup =>
+      val plan = ResetPlan(
+        group = specialGroup,
+        scope = ResetScope(GroupFixtures.Orders, Set(GroupFixtures.partition(0))),
+        spec = ResetSpec.ToEarliest,
+        partitions = List(plannedPartition(0, 12L)),
+        warnings = Nil,
+        computedAt = now
+      )
+      for {
+        token <- tokens.mint(ConsumerRig.Cluster, plan, now.plusSeconds(60L))
+        verified <- tokens.verify(ConsumerRig.Cluster, specialGroup, token, now)
+        wrongGroup <- tokens.verify(ConsumerRig.Cluster, group, token, now)
+      } yield {
+        verified match {
+          case Right(decoded) =>
+            assertEquals(decoded.group, specialGroup)
+            assertEquals(decoded.offsets.map((p, o) => p.partition.value -> o.value), Map(0 -> 12L))
+          case Left(error) =>
+            fail(s"groupId '${specialGroup.value}' failed round-trip: $error")
+        }
+        assert(wrongGroup.isLeft, s"token for '${specialGroup.value}' accepted for '${group.value}'")
+      }
+    }
+  }
+
+  test("everyResetTargetRoundTripsThroughPlanTokenWithoutCorruption") {
+    val now = Instant.parse("2026-09-11T09:00:00Z")
+    val specs: List[(ResetTarget, ResetSpec)] = List(
+      ResetTarget.Earliest -> ResetSpec.ToEarliest,
+      ResetTarget.Latest -> ResetSpec.ToLatest,
+      ResetTarget.Timestamp -> ResetSpec.ToTimestamp(Instant.parse("2026-09-10T00:00:00Z")),
+      ResetTarget.Offset -> ResetSpec.ToOffsets(Map(GroupFixtures.partition(0) -> Offset.unsafe(42L))),
+      ResetTarget.ShiftBy -> ResetSpec.ShiftBy(-250L),
+      ResetTarget.Duration -> ResetSpec.ByDuration(30.minutes)
+    )
+    assertEquals(specs.map(_._1).toSet, ResetTarget.All.toSet)
+
+    specs.traverse_ { (expectedTarget, spec) =>
+      val plan = planOf(List(plannedPartition(0, 42L))).copy(spec = spec)
+      for {
+        token <- tokens.mint(ConsumerRig.Cluster, plan, now.plusSeconds(60L))
+        verified <- tokens.verify(ConsumerRig.Cluster, group, token, now)
+      } yield verified match {
+        case Right(decoded) =>
+          assertEquals(
+            decoded.spec.target,
+            expectedTarget,
+            clue = s"target ${expectedTarget.wire} was corrupted to ${decoded.spec.target.wire}"
+          )
+        case Left(error) => fail(s"target ${expectedTarget.wire} failed verification: $error")
+      }
+    }
+  }
+
+  test("legacyV1TokensRemainVerifiableDuringRollingDeployIncludingSlashGroupIds") {
+    val keyBytes = "a-test-key".getBytes(StandardCharsets.UTF_8)
+    val now = Instant.parse("2026-09-11T09:00:00Z")
+    val expiresAt = now.plusSeconds(60L)
+    val slashGroup = GroupId.from("team/orders-consumer").fold(err => fail(err.message), identity)
+    val payload =
+      s"v1|${PlanToken.qualify(ConsumerRig.Cluster, slashGroup)}|${GroupFixtures.Orders.value}|TIMESTAMP|0:42|${expiresAt.toEpochMilli}"
+    val encoder = Base64.getUrlEncoder.withoutPadding
+    val mac = Mac.getInstance("HmacSHA256")
+    mac.init(new SecretKeySpec(keyBytes, "HmacSHA256"))
+    val sig = mac.doFinal(payload.getBytes(StandardCharsets.UTF_8))
+    val v1Token =
+      s"${encoder.encodeToString(payload.getBytes(StandardCharsets.UTF_8))}.${encoder.encodeToString(sig)}"
+
+    for {
+      verified <- tokens.verify(ConsumerRig.Cluster, slashGroup, v1Token, now)
+      wrongCluster <- tokens.verify(kui.kernel.ClusterId.unsafe("staging"), slashGroup, v1Token, now)
+      wrongGroup <- tokens.verify(ConsumerRig.Cluster, group, v1Token, now)
+    } yield {
+      verified match {
+        case Right(decoded) =>
+          assertEquals(decoded.group, slashGroup)
+          assertEquals(decoded.spec.target, ResetTarget.Timestamp)
+          assertEquals(decoded.offsets.map((p, o) => p.partition.value -> o.value), Map(0 -> 42L))
+        case Left(error) => fail(s"legacy v1 token failed verification: $error")
+      }
+      assert(wrongCluster.isLeft)
+      assert(wrongGroup.isLeft)
+    }
+  }
+
+  test("aTokenWithTrailingDotDelimiterIsRefused") {
+    val now = Instant.parse("2026-09-11T09:00:00Z")
+    for {
+      token <- tokens.mint(ConsumerRig.Cluster, planOf(List(plannedPartition(0, 10L))), now.plusSeconds(60L))
+      withTrailingDot <- tokens.verify(ConsumerRig.Cluster, group, s"$token.", now)
+      withTwoDots <- tokens.verify(ConsumerRig.Cluster, group, s"$token..", now)
+    } yield {
+      assert(withTrailingDot.isLeft, "token with trailing '.' was accepted")
+      assert(withTwoDots.isLeft, "token with trailing '..' was accepted")
     }
   }
 

@@ -8,7 +8,7 @@ import org.typelevel.log4cats.StructuredLogger
 import kui.cluster.domain.{ClusterConfigStore, ClusterProfile, ProfileOrigin, ProfileVersion, StoreHealth}
 import kui.config.store.{ConfigStore, StoreChange, StoreKey, StoreRecord, StoreSection}
 import kui.kernel.ClusterId
-import kui.kernel.error.KuiError
+import kui.kernel.error.{ApplicationError, FieldError, KuiError}
 
 /** The cluster context's view of the metadata store: profiles under `cluster/<id>`, and nothing else.
   *
@@ -81,7 +81,15 @@ final class ClusterConfigStoreAdapter[F[_]: Async] private (
         // A create-versioned delete makes no sense — there is nothing to remove at version zero — so the
         // static version is refused here rather than being handed to the store as a base version no record
         // can have.
-        if expected.isStatic then Async[F].pure(Right(()))
+        if expected.isStatic then
+          Async[F].pure(
+            Left(
+              ApplicationError.Invalid(
+                "a delete must specify the stored profile version rather than version 0",
+                List(FieldError.of("version", "must be greater than 0"))
+              )
+            )
+          )
         else
           store
             .delete(key = key, baseVersion = expected.value, updatedBy = ClusterConfigStoreAdapter.WrittenBy)

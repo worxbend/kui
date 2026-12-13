@@ -157,7 +157,7 @@ final class PrometheusQueryClientSuite extends CatsEffectSuite {
         (server.calls, server.requests).mapN { (calls, requests) =>
           assertEquals(calls, 1)
           assert(requests.head.header("Authorization").headOption.exists(_.startsWith("Basic ")))
-          assertEquals(result.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+          assertEquals(result.left.map(_.code), Left(ErrorCode.UpstreamUnusable))
           assertSafe(
             result,
             "redirect-body-canary",
@@ -177,9 +177,9 @@ final class PrometheusQueryClientSuite extends CatsEffectSuite {
       403 -> ErrorCode.UpstreamAuth,
       404 -> ErrorCode.UpstreamUnavailable,
       422 -> ErrorCode.InvalidState,
-      429 -> ErrorCode.UpstreamUnavailable,
+      429 -> ErrorCode.UpstreamUnusable,
       503 -> ErrorCode.Timeout,
-      500 -> ErrorCode.UpstreamUnavailable
+      500 -> ErrorCode.UpstreamUnusable
     )
 
     cases.foldLeft(IO.unit) { case (tested, (status, expected)) =>

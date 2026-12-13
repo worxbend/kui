@@ -316,6 +316,54 @@ final class ClusterWriteRoutesSuite extends CatsEffectSuite {
     }
   }
 
+  List(
+    "Long.MinValue" -> Long.MinValue,
+    "Long.MaxValue" -> Long.MaxValue,
+    "negative overflow wrap (-9_223_372_036_855L)" -> -9_223_372_036_855L,
+    "zero" -> 0L,
+    "just above max nanos" -> ((Long.MaxValue / 1_000_000L) + 1L)
+  ).foreach { case (label, badTimeout) =>
+    test(s"outOfRangeAdminTimeoutIsRejectedAtTheBoundary-$label") {
+      Ref.of[IO, List[(ClusterProfile, ProfileVersion)]](Nil).flatMap { seen =>
+        val broken = request.copy(admin = request.admin.copy(timeoutMs = badTimeout))
+
+        server(new ClusterWriteUseCaseStub(seen = Some(seen)))
+          .use(put(_, body = broken.asJson))
+          .flatMap(response => seen.get.map((response, _)))
+          .map { (response, written) =>
+            assertEquals(response.code.code, 400, response.body)
+            assertEquals(code(response), Some(ErrorCode.Validation.wire))
+            assert(response.body.contains("admin.timeoutMs"), response.body)
+            assertEquals(written, Nil)
+          }
+      }
+    }
+  }
+
+  test("invalidAdminTimeoutAndBatchSizeAreAccumulatedTogether") {
+    val broken =
+      request.copy(admin = AdminTuningWrite(timeoutMs = Long.MaxValue, batchSize = 0, parallelism = 4))
+
+    server(new ClusterWriteUseCaseStub()).use(put(_, body = broken.asJson)).map { response =>
+      val details = parse(response.body)
+        .flatMap(_.hcursor.downField("details").as[List[Json]])
+        .getOrElse(Nil)
+
+      assertEquals(response.code.code, 400, response.body)
+      assertEquals(code(response), Some(ErrorCode.Validation.wire))
+      assert(details.size >= 2, s"expected timeout and batchSize errors together, got ${response.body}")
+    }
+  }
+
+  test("maxValidAdminTimeoutIsAcceptedWithoutOverflow") {
+    val maxTimeoutMs = Long.MaxValue / 1_000_000L
+    val atMax = request.copy(admin = request.admin.copy(timeoutMs = maxTimeoutMs))
+
+    server(new ClusterWriteUseCaseStub()).use(put(_, body = atMax.asJson)).map { response =>
+      assertEquals(response.code.code, 200, response.body)
+    }
+  }
+
   test("aPrincipalWithoutThePermissionIsForbiddenAndTheWriteNeverHappens") {
     Ref.of[IO, List[(ClusterProfile, ProfileVersion)]](Nil).flatMap { seen =>
       val writes = new ClusterWriteUseCaseStub(seen = Some(seen))

@@ -1,5 +1,6 @@
 package kui.cluster.api
 
+import cats.data.Validated
 import cats.effect.Async
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
@@ -66,22 +67,28 @@ object UiSettingsRoutes {
     )
   }
 
+  private val AllowedThemes: String = AppearanceTheme.values.map(_.wire).mkString(", ")
+  private val AllowedAccents: String = AppearanceAccent.values.map(_.wire).mkString(", ")
+  private val AllowedDensities: String = AppearanceDensity.values.map(_.wire).mkString(", ")
+  private val AllowedModes: String = MessageViewMode.values.map(_.wire).mkString(", ")
+
   private def toWire(appearance: UiAppearance): UiAppearanceDto =
     UiAppearanceDto(appearance.theme.wire, appearance.accent.wire, appearance.density.wire)
 
-  private def fromWire(dto: UiAppearanceDto): Either[KuiError, UiAppearance] = {
-    val theme = AppearanceTheme.fromWire(dto.theme)
-    val accent = AppearanceAccent.fromWire(dto.accent)
-    val density = AppearanceDensity.fromWire(dto.density)
-    val problems = List(
-      Option.when(theme.isEmpty)(FieldError.of("theme", "must be one of auto, light, dark")),
-      Option.when(accent.isEmpty)(FieldError.of("accent", "must be one of blue, teal, green, amber")),
-      Option.when(density.isEmpty)(FieldError.of("density", "must be one of comfortable, compact"))
-    ).flatten
-
-    if problems.nonEmpty then Left(ApplicationError.Invalid("appearance settings are not valid", problems))
-    else Right(UiAppearance(theme.get, accent.get, density.get))
-  }
+  private def fromWire(dto: UiAppearanceDto): Either[KuiError, UiAppearance] =
+    (
+      AppearanceTheme
+        .fromWire(dto.theme)
+        .toValidNel(FieldError.of("theme", s"must be one of $AllowedThemes")),
+      AppearanceAccent
+        .fromWire(dto.accent)
+        .toValidNel(FieldError.of("accent", s"must be one of $AllowedAccents")),
+      AppearanceDensity
+        .fromWire(dto.density)
+        .toValidNel(FieldError.of("density", s"must be one of $AllowedDensities"))
+    ).mapN(UiAppearance.apply)
+      .toEither
+      .leftMap(problems => ApplicationError.Invalid("appearance settings are not valid", problems.toList))
 
   private def toMessageBrowserWire(settings: MessageBrowserSettings): MessageBrowserSettingsDto =
     MessageBrowserSettingsDto(settings.pageSize, settings.mode.wire)
@@ -89,19 +96,23 @@ object UiSettingsRoutes {
   private def fromMessageBrowserWire(
       dto: MessageBrowserSettingsDto
   ): Either[KuiError, MessageBrowserSettings] = {
-    val mode = MessageViewMode.fromWire(dto.mode)
-    val problems = List(
-      Option.when(!MessageBrowserSettings.validPageSize(dto.pageSize))(
-        FieldError.of(
-          "pageSize",
-          s"must be between ${MessageBrowserSettings.MinPageSize} and ${MessageBrowserSettings.MaxPageSize}"
-        )
-      ),
-      Option.when(mode.isEmpty)(FieldError.of("mode", "must be one of pages, infinite"))
-    ).flatten
+    val pageSize = Validated.condNel(
+      MessageBrowserSettings.validPageSize(dto.pageSize),
+      dto.pageSize,
+      FieldError.of(
+        "pageSize",
+        s"must be between ${MessageBrowserSettings.MinPageSize} and ${MessageBrowserSettings.MaxPageSize}"
+      )
+    )
+    val mode = MessageViewMode
+      .fromWire(dto.mode)
+      .toValidNel(FieldError.of("mode", s"must be one of $AllowedModes"))
 
-    if problems.nonEmpty then
-      Left(ApplicationError.Invalid("message browser settings are not valid", problems))
-    else Right(MessageBrowserSettings(dto.pageSize, mode.get))
+    (pageSize, mode)
+      .mapN(MessageBrowserSettings.apply)
+      .toEither
+      .leftMap(problems =>
+        ApplicationError.Invalid("message browser settings are not valid", problems.toList)
+      )
   }
 }

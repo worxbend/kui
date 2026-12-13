@@ -1,14 +1,24 @@
 package kui.topic.infrastructure
 
+import java.util.concurrent.{CompletionException, TimeoutException as JTimeoutException}
+
 import scala.jdk.CollectionConverters.*
 
 import org.apache.kafka.clients.admin.{Config, ConfigEntry, KuiTopicTestSynonyms}
+import org.apache.kafka.common.config.ConfigException
+import org.apache.kafka.common.errors.{
+  SaslAuthenticationException,
+  SslAuthenticationException,
+  TimeoutException
+}
 import org.apache.kafka.common.{Node, TopicPartition, TopicPartitionInfo}
 
+import kui.kafka.KafkaClientConfigurationFailure
 import kui.kafka.admin.{LogDir, ReplicaInfo}
+import kui.kernel.error.InfrastructureError
 import kui.kernel.{BrokerId, PartitionId, TopicName}
 import kui.testkit.KuiSuite
-import kui.topic.domain.ConfigSource
+import kui.topic.domain.{ConfigSource, TopicError}
 
 /** The conversions from Kafka's vocabulary to the topic domain's.
   *
@@ -238,5 +248,48 @@ final class KafkaTopicAdminSuite extends KuiSuite {
     assertEquals(entry.defaultValue, None)
     assertEquals(entry.documentation, None)
     assert(!entry.isOverridden, "a value KUI cannot see cannot be compared with a default")
+  }
+
+  // ---------------------------------------------------------------------------- error classification
+
+  test("permanent auth and configuration failures are non-retryable and never leak raw messages") {
+    val sasl = KafkaTopicAdmin.topicError(
+      new SaslAuthenticationException("failed for User:CN=svc-kui at kafka-1.internal:9093"),
+      Some(topic)
+    )
+    val ssl = KafkaTopicAdmin.topicError(
+      new SslAuthenticationException("keystore secret-pass rejected"),
+      Some(topic)
+    )
+    val config = KafkaTopicAdmin.topicError(
+      new ConfigException("No resolvable bootstrap urls: secret.internal:9092"),
+      Some(topic)
+    )
+    val clientConfig = KafkaTopicAdmin.topicError(
+      KafkaClientConfigurationFailure(InfrastructureError.AuthFailed("kafka")),
+      None
+    )
+
+    assertEquals(sasl, TopicError.Unreachable("SaslAuthentication", retryable = false))
+    assertEquals(ssl, TopicError.Unreachable("SslAuthentication", retryable = false))
+    assertEquals(config, TopicError.Unreachable("Config", retryable = false))
+    assertEquals(clientConfig, TopicError.Unreachable("KafkaClientConfigurationFailure", retryable = false))
+    assert(!sasl.message.contains("svc-kui"))
+    assert(!ssl.message.contains("secret-pass"))
+    assert(!config.message.contains("secret.internal"))
+  }
+
+  test("both Kafka and java.util.concurrent timeouts are classified as retryable") {
+    val kafkaTimeout = KafkaTopicAdmin.topicError(
+      new CompletionException(new TimeoutException("request timed out")),
+      Some(topic)
+    )
+    val javaTimeout = KafkaTopicAdmin.topicError(
+      new JTimeoutException("future timed out"),
+      None
+    )
+
+    assertEquals(kafkaTimeout, TopicError.Unreachable("Timeout", retryable = true))
+    assertEquals(javaTimeout, TopicError.Unreachable("Timeout", retryable = true))
   }
 }

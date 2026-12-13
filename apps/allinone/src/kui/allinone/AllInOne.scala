@@ -5,7 +5,7 @@ import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import cats.effect.kernel.Clock
 import cats.effect.{ExitCode, IO, IOApp, Resource}
 
-import kui.config.{ConfigErrors, KuiConfigSource}
+import kui.config.{ConfigErrors, KuiConfig, KuiConfigSource, UrlPolicy}
 import kui.http.KuiServer
 import kui.observability.{KuiLogger, LogbackSelection, Telemetry}
 
@@ -57,10 +57,23 @@ object AllInOne extends IOApp {
   val DrainTimeout: FiniteDuration = 15.seconds
 
   def run(args: List[String]): IO[ExitCode] =
-    KuiConfigSource.load[IO](args, files = Nil).flatMap {
+    IO.delay(sys.env).flatMap(loadConfig(args, _)).flatMap {
       case Left(errors) => refuseToStart(configProblems(errors))
       case Right(loaded) => serve(AllInOneConfig.from(loaded))
     }
+
+  /** Loads and validates configuration with the URL policy chosen from the environment.
+    *
+    * Matches `ServiceMain.run` and `gateway.app.Main.loadConfig` so `KUI_ALLOW_PRIVATE_UPSTREAMS=true` allows
+    * loopback and private-network upstreams in all-in-one mode while leaving it unset preserves
+    * `UrlPolicy.Strict`. Taking the environment as an argument keeps the choice testable without mutating
+    * process environment variables.
+    */
+  private[allinone] def loadConfig(
+      args: List[String],
+      environment: Map[String, String]
+  ): IO[Either[ConfigErrors, KuiConfig]] =
+    KuiConfigSource.loadFrom[IO](args, files = Nil, environment, UrlPolicy.fromEnv(environment))
 
   /** Runs until the process is asked to stop.
     *

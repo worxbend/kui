@@ -25,27 +25,30 @@ final class WriteWaiter[F[_]: Async] private (state: Ref[F, WriteWaiter.State[F]
     * gone by.
     */
   def await(offset: Long, timeout: FiniteDuration): F[Either[StoreError, Unit]] =
-    Deferred[F, Either[StoreError, Unit]].flatMap { gate =>
-      state
-        .modify { current =>
-          current.failure match {
-            case Some(reason) => (current, Left(reason).some)
-            case None if current.applied >= offset => (current, Right(()).some)
-            case None => (current.copy(waiting = current.waiting :+ (offset -> gate)), none)
+    Async[F].uncancelable { poll =>
+      Deferred[F, Either[StoreError, Unit]].flatMap { gate =>
+        state
+          .modify { current =>
+            current.failure match {
+              case Some(reason) => (current, Left(reason).some)
+              case None if current.applied >= offset => (current, Right(()).some)
+              case None => (current.copy(waiting = current.waiting :+ (offset -> gate)), none)
+            }
           }
-        }
-        .flatMap {
-          case Some(immediate) => Async[F].pure(immediate)
-          case None =>
-            gate.get
-              .timeoutTo(
-                timeout,
-                Async[F].pure(Left(StoreError.WriteTimeout(offset, timeout.toMillis)))
+          .flatMap {
+            case Some(immediate) => Async[F].pure(immediate)
+            case None =>
+              poll(
+                gate.get.timeoutTo(
+                  timeout,
+                  Async[F].pure(Left(StoreError.WriteTimeout(offset, timeout.toMillis)))
+                )
               )
-              // A waiter left in the map after its fiber is gone is a slow leak that only appears under
-              // load, which is the worst time to find one. Cancellation and timeout both clean up.
-              .guarantee(state.update(_.remove(gate)))
-        }
+                // A waiter left in the map after its fiber is gone is a slow leak that only appears under
+                // load, which is the worst time to find one. Cancellation and timeout both clean up.
+                .guarantee(state.update(_.remove(gate)))
+          }
+      }
     }
 
   /** Called by the tail follower for every applied record, in order.
@@ -54,13 +57,15 @@ final class WriteWaiter[F[_]: Async] private (state: Ref[F, WriteWaiter.State[F]
     * resurrects a waiter that has already been completed.
     */
   def advance(offset: Long): F[Unit] =
-    state
-      .modify { current =>
-        val reached = math.max(current.applied, offset)
-        val (ready, still) = current.waiting.partition((wanted, _) => wanted <= reached)
-        (current.copy(applied = reached, waiting = still), ready.map(_._2))
-      }
-      .flatMap(_.traverse_(_.complete(Right(())).void))
+    Async[F].uncancelable { _ =>
+      state
+        .modify { current =>
+          val reached = math.max(current.applied, offset)
+          val (ready, still) = current.waiting.partition((wanted, _) => wanted <= reached)
+          (current.copy(applied = reached, waiting = still), ready.map(_._2))
+        }
+        .flatMap(_.traverse_(_.complete(Right(())).void))
+    }
 
   /** Called when the follower dies, so writers fail fast instead of waiting out their timeout.
     *
@@ -68,9 +73,14 @@ final class WriteWaiter[F[_]: Async] private (state: Ref[F, WriteWaiter.State[F]
     * parked against a log nobody is reading any more.
     */
   def fail(reason: StoreError): F[Unit] =
-    state
-      .modify(current => (current.copy(failure = Some(reason), waiting = Nil), current.waiting.map(_._2)))
-      .flatMap(_.traverse_(_.complete(Left(reason)).void))
+    Async[F].uncancelable { _ =>
+      state
+        .modify(current => (current.copy(failure = Some(reason), waiting = Nil), current.waiting.map(_._2)))
+        .flatMap(_.traverse_(_.complete(Left(reason)).void))
+    }
+
+  /** Clears a sticky failure once the tail follower has reconnected to the broker. */
+  def recover: F[Unit] = state.update(_.copy(failure = None))
 
   /** How many writers are parked. For tests and for the health surface, never for a decision. */
   def pending: F[Int] = state.get.map(_.waiting.size)

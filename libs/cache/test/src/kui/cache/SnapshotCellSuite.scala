@@ -313,7 +313,7 @@ final class SnapshotCellSuite extends KuiIOSuite {
     TestControl.executeEmbed(program).map { snapshot =>
       snapshot.status match {
         case SnapshotStatus.Offline(error, _) =>
-          assertEquals(error.code, ErrorCode.UpstreamUnavailable)
+          assertEquals(error.code, ErrorCode.UpstreamUnusable)
           assert(error.isInstanceOf[InfrastructureError])
           assert(!error.message.contains("something odd"), "the raw failure text leaked")
         case other => fail(s"expected Offline, got $other")
@@ -486,6 +486,102 @@ final class SnapshotCellSuite extends KuiIOSuite {
       // error and not a hang.
       assertEquals(woken.value, Some("v0"))
       assertEquals(renewed.value, Some("v1"))
+    }
+  }
+
+  test("releasingTheResourceClosesUpdatesSubscribersWithEof") {
+    val program = for {
+      allocated <- cellOf(IO.pure("v1")).allocated
+      (cell, release) = allocated
+      seen <- Ref.of[IO, List[Snapshot[String]]](Nil)
+      subscriber <- cell.updates.evalTap(s => seen.update(_ :+ s)).compile.drain.start
+      _ <- IO.sleep(1.second)
+      _ <- cell.refresh
+      _ <- IO.sleep(1.second)
+      _ <- release
+      // Must terminate cleanly on EOF rather than parking indefinitely.
+      _ <- subscriber.joinWithNever.timeout(5.seconds)
+      snapshots <- seen.get
+    } yield snapshots
+
+    TestControl.executeEmbed(program).map { snapshots =>
+      assert(snapshots.nonEmpty, "subscriber should have received published snapshots before EOF")
+      assert(snapshots.forall(_.value == Some("v1")))
+    }
+  }
+
+  test("failingMetricsDoNotBreakGetOrTerminatePeriodicRefresh") {
+    val brokenMetrics: CacheMetrics[IO] = new CacheMetrics[IO] {
+      def hit(cache: String, cluster: ClusterId): IO[Unit] =
+        IO.raiseError(new RuntimeException("metrics down"))
+      def miss(cache: String, cluster: ClusterId): IO[Unit] =
+        IO.raiseError(new RuntimeException("metrics down"))
+      def staleRead(cache: String, cluster: ClusterId): IO[Unit] =
+        IO.raiseError(new RuntimeException("metrics down"))
+      def refreshFailed(cache: String, cluster: ClusterId): IO[Unit] =
+        IO.raiseError(new RuntimeException("metrics down"))
+    }
+
+    val program = for {
+      failing <- Ref.of[IO, Boolean](true)
+      result <- cellOf(
+        failing.get.flatMap(broken =>
+          if broken then IO.raiseError(new RuntimeException("upstream down")) else IO.pure("recovered")
+        ),
+        metrics = brokenMetrics
+      ).use { cell =>
+        for {
+          initial <- cell.get
+          _ <- IO.sleep(1.second)
+          offline <- cell.get
+          _ <- failing.set(false)
+          // Next periodic refresh must still fire despite `refreshFailed` having thrown.
+          _ <- IO.sleep(31.seconds)
+          online <- cell.get
+        } yield (initial, offline, online)
+      }
+    } yield result
+
+    TestControl.executeEmbed(program).map { (initial, offline, online) =>
+      assertEquals(initial.status, SnapshotStatus.Initializing)
+      assert(offline.status.isOffline, s"expected Offline, got ${offline.status}")
+      assertEquals(online.status, SnapshotStatus.Online)
+      assertEquals(online.value, Some("recovered"))
+    }
+  }
+
+  test("slowMetricsHookDoesNotHoldMutexAcrossInvalidate") {
+    val program = for {
+      metricsEntered <- Deferred[IO, Unit]
+      releaseMetrics <- Deferred[IO, Unit]
+      failing <- Ref.of[IO, Boolean](true)
+      blockingMetrics = new CacheMetrics[IO] {
+        def hit(cache: String, cluster: ClusterId): IO[Unit] = IO.unit
+        def miss(cache: String, cluster: ClusterId): IO[Unit] = IO.unit
+        def staleRead(cache: String, cluster: ClusterId): IO[Unit] = IO.unit
+        def refreshFailed(cache: String, cluster: ClusterId): IO[Unit] =
+          metricsEntered.complete(()).void >> releaseMetrics.get
+      }
+      result <- cellOf(
+        failing.get.flatMap(broken =>
+          if broken then IO.raiseError(new RuntimeException("down")) else IO.pure("fresh")
+        ),
+        metrics = blockingMetrics
+      ).use { cell =>
+        for {
+          // Wait until the initial background refresh has failed and entered `metrics.refreshFailed`.
+          _ <- metricsEntered.get
+          _ <- failing.set(false)
+          // `invalidate` must acquire the mutex and complete without waiting for `releaseMetrics`.
+          invalidated <- cell.invalidate.timeout(2.seconds)
+          _ <- releaseMetrics.complete(())
+        } yield invalidated
+      }
+    } yield result
+
+    TestControl.executeEmbed(program).map { invalidated =>
+      assertEquals(invalidated.status, SnapshotStatus.Online)
+      assertEquals(invalidated.value, Some("fresh"))
     }
   }
 }

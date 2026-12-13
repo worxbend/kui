@@ -102,8 +102,17 @@ object NameIndex {
     */
   private[search] def fold(raw: String): String = {
     val builder = new StringBuilder(raw.length)
-    raw.foreach(ch => builder.append(Character.toLowerCase(ch)): Unit)
-    builder.result()
+
+    @annotation.tailrec
+    def appendAt(index: Int): String =
+      if index >= raw.length then builder.result()
+      else {
+        val codePoint = raw.codePointAt(index)
+        builder.appendAll(Character.toChars(Character.toLowerCase(codePoint))): Unit
+        appendAt(index + Character.charCount(codePoint))
+      }
+
+    appendAt(0)
   }
 
   /** The distinct trigrams of an already folded string. Shorter than [[NGram]] gives the empty set. */

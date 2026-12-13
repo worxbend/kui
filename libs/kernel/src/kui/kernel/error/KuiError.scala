@@ -198,7 +198,7 @@ object InfrastructureError {
     * body: an upstream body is the most reliable way to leak a secret into a user-visible response (ADR-034).
     */
   final case class Upstream(upstream: String, status: Int) extends InfrastructureError {
-    val code: ErrorCode = ErrorCode.UpstreamUnavailable
+    val code: ErrorCode = ErrorCode.UpstreamUnusable
     val message: String = s"$upstream answered with status $status"
   }
 
@@ -235,36 +235,47 @@ object InfrastructureError {
 
 object KuiError {
 
+  /** Whether a code describes a failure of a *system* (infrastructure), as opposed to a failure of a request
+    * (application).
+    *
+    * Written as an exhaustive match over `ErrorCode` with no wildcard so that adding a new `ErrorCode` forces
+    * a conscious decision at compile time (`-Werror`). Getting this classification wrong has a visible
+    * consequence: ADR-039 §6 reports only infrastructure failures to the capability registry, so a code
+    * wrongly returning `true` would let any user dim a feature for everyone else by typing a bad URL.
+    */
+  def isInfrastructure(code: ErrorCode): Boolean = code match {
+    case ErrorCode.UpstreamUnavailable | ErrorCode.UpstreamUnusable | ErrorCode.UpstreamAuth |
+        ErrorCode.UpstreamKsql | ErrorCode.Timeout | ErrorCode.Internal |
+        // KUI's own metadata store is an upstream like any other: when it cannot be reached, replayed, or
+        // decoded/decrypted/validated, the features that depend on it are genuinely unavailable and the
+        // capability that carries them should say so.
+        ErrorCode.StoreUnavailable | ErrorCode.StoreReplayTimeout | ErrorCode.StoreTopicIncompatible |
+        ErrorCode.StoreEnvelope | ErrorCode.StoreCrypto |
+        // A Schema Registry that is not answering is an upstream that is not answering: the serde picker
+        // genuinely cannot offer Avro, and the capability should say so rather than let every user
+        // rediscover it one topic at a time.
+        ErrorCode.SerdeUnavailable =>
+      true
+
+    // Request, state, auth, routing, and deployment-choice codes are application failures.
+    // Notably, `StoreNotConfigured` is a deployment choice (not a failure), and `ConfigVersionConflict` is a
+    // user's stale form; either one returning `true` would let an ordinary action dim a feature for everyone
+    // else (ADR-039 §6).
+    case ErrorCode.ClusterNotFound | ErrorCode.TopicNotFound | ErrorCode.SchemaNotFound |
+        ErrorCode.Validation | ErrorCode.ReadOnly | ErrorCode.ConnectRebalancing | ErrorCode.GroupNotFound |
+        ErrorCode.GroupNotEmpty | ErrorCode.InvalidState | ErrorCode.FilterCompile |
+        ErrorCode.ConnectorOffsets | ErrorCode.Unsupported | ErrorCode.Forbidden | ErrorCode.Unauthenticated |
+        ErrorCode.CursorExpired | ErrorCode.CursorInvalid | ErrorCode.CursorTooLarge |
+        ErrorCode.ConfigVersionConflict | ErrorCode.StoreNotConfigured | ErrorCode.RouteNotFound =>
+      false
+  }
+
   /** The codes that describe a failure of a *system*, as opposed to a failure of a request.
     *
-    * The list is short and closed on purpose. Everything not named here is a statement about what the caller
-    * asked for — a bad field, a missing resource, a forbidden operation — and so is an `ApplicationError`.
-    * Getting this classification wrong has a visible consequence: ADR-039 §6 reports only infrastructure
-    * failures to the capability registry, so a code wrongly listed here would let any user dim a feature for
-    * everyone else by typing a bad URL.
+    * Derived from [[isInfrastructure]] so the set and the exhaustive classifier can never drift apart.
     */
   val InfrastructureCodes: Set[ErrorCode] =
-    Set(
-      ErrorCode.UpstreamUnavailable,
-      ErrorCode.UpstreamAuth,
-      ErrorCode.UpstreamKsql,
-      ErrorCode.Timeout,
-      ErrorCode.Internal,
-      // KUI's own metadata store is an upstream like any other: when it cannot be reached, the features
-      // that depend on it are genuinely unavailable and the capability that carries them should say so.
-      //
-      // Two neighbouring store codes are deliberately absent. `StoreNotConfigured` is a deployment
-      // choice, not a failure — a deployment that runs from files has no store to lose. And
-      // `ConfigVersionConflict` is a user's stale form. Either one listed here would let an ordinary
-      // action dim a feature for everybody else, which is exactly what this classification exists to
-      // prevent (ADR-039 §6).
-      ErrorCode.StoreUnavailable,
-      ErrorCode.StoreReplayTimeout,
-      // A Schema Registry that is not answering is an upstream that is not answering: the serde picker
-      // genuinely cannot offer Avro, and the capability should say so rather than let every user
-      // rediscover it one topic at a time.
-      ErrorCode.SerdeUnavailable
-    )
+    ErrorCode.values.filter(isInfrastructure).toSet
 
   /** Rebuilds the error another KUI process reported, on the correct side of the application / infrastructure
     * split.
@@ -275,6 +286,6 @@ object KuiError {
     * about what kind of failure it was.
     */
   def remote(code: ErrorCode, message: String, fields: List[FieldError] = Nil): KuiError =
-    if InfrastructureCodes.contains(code) then InfrastructureError.Remote(code, message, fields)
+    if isInfrastructure(code) then InfrastructureError.Remote(code, message, fields)
     else ApplicationError.Remote(code, message, fields)
 }

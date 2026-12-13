@@ -331,7 +331,7 @@ object Rbac {
       Resource.values.toList.map(resource =>
         ClusterPermission(
           ClusterScope.Every,
-          RbacPolicy.allPermission(resource, Some(ResourcePattern.Everything))
+          RbacPolicy.allPermission(resource, Option.when(resource.isNamed)(ResourcePattern.Everything))
         )
       )
     else {

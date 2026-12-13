@@ -67,6 +67,7 @@ object ClusterClientFixture {
       profileFails: Boolean = false,
       /** `None` means the change stream cannot be opened at all. */
       events: Option[Stream[IO, Byte]] = Some(Stream.never[IO]),
+      streamStatus: StatusCode = StatusCode.Ok,
       beforeProfileAnswer: IO[Unit] = IO.unit
   )
 
@@ -112,7 +113,7 @@ object ClusterClientFixture {
       if path.endsWith("/stream") then
         current.events match {
           case None => IO.raiseError(new RuntimeException("connection refused"))
-          case Some(body) => IO.pure(ResponseStub.adjust(body, StatusCode.Ok))
+          case Some(body) => IO.pure(ResponseStub.adjust(body, current.streamStatus))
         }
       else if path.endsWith("/profile") then
         if current.profileFails then IO.raiseError(new RuntimeException("connection refused"))

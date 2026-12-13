@@ -7,11 +7,12 @@ import scala.concurrent.duration.DurationInt
 import cats.effect.{Deferred, IO, Ref}
 import fs2.Stream
 import io.circe.Json
+import io.circe.syntax.*
 
 import kui.alerts.domain.*
 import kui.config.store.*
-import kui.kernel.error.KuiError
-import kui.kernel.{ClusterId, UserName}
+import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
+import kui.kernel.{ClusterId, GroupId, UserName}
 import kui.security.{Principal, PrincipalKind}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
@@ -196,10 +197,438 @@ final class DurableAlertStoreSuite extends KuiIOSuite {
       )
     } yield ()
   }
+
+  // -----------------------------------------------------------------------------------------------
+  // Change stream filtering and desynchronization reload
+  // -----------------------------------------------------------------------------------------------
+
+  test("changes emits cluster ids for alert upserts and deletes and filters non-alert or invalid keys") {
+    val other = ClusterId.unsafe("staging-us")
+    val emptyProjection = Json.obj(
+      "formatVersion" -> Json.fromInt(DurableAlertStore.CurrentFormatVersion),
+      "events" -> Json.arr(),
+      "ruleState" -> Json.obj("rebalancingSince" -> Json.obj()),
+      "evaluatedAt" -> Json.Null,
+      "reports" -> Json.arr()
+    )
+    val alertsRecord =
+      StoreRecord.create(StoreKey(StoreSection.Alerts, cluster.value), emptyProjection, "t", at)
+    val clusterRecord = StoreRecord.create(StoreKey(StoreSection.Cluster, cluster.value), Json.obj(), "t", at)
+    val invalidAlertRecord =
+      StoreRecord.create(StoreKey(StoreSection.Alerts, "NOT_A_VALID_CLUSTER!"), emptyProjection, "t", at)
+    val emitted = Stream.emits[IO, StoreChange](
+      List(
+        StoreChange.Upserted(clusterRecord),
+        StoreChange.Upserted(alertsRecord),
+        StoreChange.Upserted(invalidAlertRecord),
+        StoreChange.Deleted(StoreKey(StoreSection.Settings, "global"), 1L, at),
+        StoreChange.Deleted(StoreKey(StoreSection.Alerts, other.value), 2L, at)
+      )
+    )
+
+    for {
+      metadata <- TestConfigStore.withChanges(emitted)
+      logger <- FakeStructuredLogger[IO]
+      store = DurableAlertStore[IO](metadata, 7.days, logger)
+      clusters <- store.changes.compile.toList
+    } yield assertEquals(clusters, List(cluster, other))
+  }
+
+  test("changes logs a warning and reloads all alert clusters on Desynchronized") {
+    val alpha = ClusterId.unsafe("alpha")
+    val beta = ClusterId.unsafe("beta")
+
+    for {
+      metadata <- TestConfigStore.withChanges(Stream.emit[IO, StoreChange](StoreChange.Desynchronized(42L)))
+      logger <- FakeStructuredLogger[IO]
+      store = DurableAlertStore[IO](metadata, 7.days, logger)
+      _ <- store.record(beta, opening(event), at)
+      _ <- store.record(alpha, opening(event), at)
+      _ <- metadata.put(StoreKey(StoreSection.Cluster, "ignored"), Json.obj(), None, "test")
+      _ <- metadata.put(StoreKey(StoreSection.Alerts, "INVALID_SLUG!"), Json.obj(), None, "test")
+      reloaded <- store.changes.compile.toList
+      entries <- logger.entries
+    } yield {
+      assertEquals(reloaded, List(alpha, beta))
+      assert(
+        entries.exists(entry => entry.level == "warn" && entry.message.contains("lost 42 changes")),
+        entries
+      )
+    }
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Acknowledge error handling, contention retries, and actor truncation
+  // -----------------------------------------------------------------------------------------------
+
+  test("acknowledge returns 409 InvalidState for unknown and already-closed events") {
+    val missingId = AlertEventId.of(AlertKey(AlertRule.OfflinePartitions, ""), at.plusSeconds(99))
+
+    for {
+      metadata <- TestConfigStore.create
+      logger <- FakeStructuredLogger[IO]
+      store = DurableAlertStore[IO](metadata, 7.days, logger)
+      _ <- store.record(cluster, opening(event), at)
+      unknown <- store.acknowledge(cluster, missingId, at.plusSeconds(10), "ada")
+      _ = assertEquals(unknown.left.map(_.code), Left(ErrorCode.InvalidState))
+      _ = assertEquals(unknown.left.map(_.code.httpStatus), Left(409))
+      firstAck <- store.acknowledge(cluster, event.id, at.plusSeconds(20), "ada")
+      _ = assert(firstAck.isRight, firstAck)
+      secondAck <- store.acknowledge(cluster, event.id, at.plusSeconds(30), "grace")
+      _ = assertEquals(secondAck.left.map(_.code), Left(ErrorCode.InvalidState))
+      _ = assertEquals(secondAck.left.map(_.code.httpStatus), Left(409))
+    } yield ()
+  }
+
+  test("acknowledge retries on ConfigVersionConflict and succeeds when the event remains open") {
+    val secondEvent = AlertEvent.open(
+      AlertKey.cluster(AlertRule.OfflinePartitions),
+      AlertSeverity.Critical,
+      at.plusSeconds(5),
+      "Offline partitions",
+      "1 offline"
+    )
+
+    for {
+      metadata <- TestConfigStore.create
+      logger <- FakeStructuredLogger[IO]
+      conflictsLeft <- Ref.of[IO, Int](2)
+      flaky = new ConfigStore[IO] {
+        def get(key: StoreKey) = metadata.get(key)
+        def list(section: StoreSection) = metadata.list(section)
+        def health = metadata.health
+        def changes = metadata.changes
+        def delete(key: StoreKey, version: Long, by: String) = metadata.delete(key, version, by)
+        def put(key: StoreKey, payload: Json, baseVersion: Option[Long], updatedBy: String) =
+          conflictsLeft.modify(n => if n > 0 then (n - 1, true) else (0, false)).flatMap { failOnce =>
+            if failOnce then IO.pure(Left(TestConfigStore.conflict))
+            else metadata.put(key, payload, baseVersion, updatedBy)
+          }
+      }
+      writer = DurableAlertStore[IO](metadata, 7.days, logger)
+      _ <- writer.record(cluster, opening(event), at)
+      _ <- writer.record(cluster, opening(secondEvent), at.plusSeconds(5))
+      acknowledger = DurableAlertStore[IO](flaky, 7.days, logger)
+      ack <- acknowledger.acknowledge(cluster, event.id, at.plusSeconds(30), "ada")
+      remaining <- conflictsLeft.get
+    } yield {
+      assertEquals(remaining, 0)
+      assertEquals(ack.map(_.id), Right(event.id))
+      assertEquals(ack.map(_.resolution.map(_.kind)), Right(Some(AlertResolutionKind.Acknowledged)))
+    }
+  }
+
+  test("acknowledge returns ConfigVersionConflict after exhausting MaxWriteAttempts") {
+    for {
+      metadata <- TestConfigStore.create
+      logger <- FakeStructuredLogger[IO]
+      attempts <- Ref.of[IO, Int](0)
+      alwaysConflict = new ConfigStore[IO] {
+        def get(key: StoreKey) = metadata.get(key)
+        def list(section: StoreSection) = metadata.list(section)
+        def health = metadata.health
+        def changes = metadata.changes
+        def delete(key: StoreKey, version: Long, by: String) = metadata.delete(key, version, by)
+        def put(key: StoreKey, payload: Json, baseVersion: Option[Long], updatedBy: String) =
+          attempts.update(_ + 1).as(Left(TestConfigStore.conflict))
+      }
+      seeder = DurableAlertStore[IO](metadata, 7.days, logger)
+      _ <- seeder.record(cluster, opening(event), at)
+      acknowledger = DurableAlertStore[IO](alwaysConflict, 7.days, logger)
+      result <- acknowledger.acknowledge(cluster, event.id, at.plusSeconds(30), "ada")
+      tried <- attempts.get
+    } yield {
+      assertEquals(tried, DurableAlertStore.MaxWriteAttempts)
+      assertEquals(result.left.map(_.code), Left(ErrorCode.ConfigVersionConflict))
+    }
+  }
+
+  test("acknowledge truncates actor names exceeding 512 characters and round-trips cleanly") {
+    val longActor = "a" * 600
+
+    for {
+      metadata <- TestConfigStore.create
+      logger <- FakeStructuredLogger[IO]
+      first = DurableAlertStore[IO](metadata, 7.days, logger)
+      _ <- first.record(cluster, opening(event), at)
+      acknowledged <- first.acknowledge(cluster, event.id, at.plusSeconds(15), longActor)
+      _ = assertEquals(acknowledged.toOption.flatMap(_.resolution).flatMap(_.by).map(_.length), Some(512))
+      restored = DurableAlertStore[IO](metadata, 7.days, logger)
+      feed <- restored.feed(cluster, reader, 10, None)
+      storedActor = feed.events.headOption.flatMap(_.resolution).flatMap(_.by)
+    } yield assertEquals(storedActor, Some("a" * 512))
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // ruleState, boundRuleState, retention, 500-event cap, and RuleOutcome round-trip
+  // -----------------------------------------------------------------------------------------------
+
+  test("ruleState round-trips and bounds rebalancingSince to MaxRebalancingGroups") {
+    val totalGroups = DurableAlertStore.MaxRebalancingGroups + 15
+    val entries = (0 until totalGroups).map { i =>
+      val name = f"group-$i%04d"
+      GroupId.unsafe(name) -> at.plusSeconds(i.toLong)
+    }.toMap
+    val state = AlertRuleState(entries)
+
+    for {
+      metadata <- TestConfigStore.create
+      logger <- FakeStructuredLogger[IO]
+      first = DurableAlertStore[IO](metadata, 7.days, logger)
+      initial <- first.ruleState(cluster)
+      _ = assertEquals(initial, AlertRuleState.empty)
+      _ <- first.record(cluster, Evaluation(Nil, Nil, Nil, state, Nil), at)
+      second = DurableAlertStore[IO](metadata, 7.days, logger)
+      restored <- second.ruleState(cluster)
+    } yield {
+      assertEquals(restored.rebalancingSince.size, DurableAlertStore.MaxRebalancingGroups)
+      assert(restored.rebalancingSince.contains(GroupId.unsafe("group-0000")))
+      assert(restored.rebalancingSince.contains(GroupId.unsafe("group-1999")))
+      assert(!restored.rebalancingSince.contains(GroupId.unsafe("group-2000")))
+    }
+  }
+
+  test("record evicts events older than retention and caps stored events at MaxEventsPerCluster") {
+    val retention = 1.hour
+    val tooOld = AlertEvent.open(
+      AlertKey(AlertRule.DiskUsage, "broker-old"),
+      AlertSeverity.Warning,
+      at.minusSeconds(3601),
+      "Old disk alert",
+      "81% used"
+    )
+    val atBoundary = AlertEvent.open(
+      AlertKey(AlertRule.DiskUsage, "broker-boundary"),
+      AlertSeverity.Warning,
+      at.minusSeconds(3600),
+      "Boundary disk alert",
+      "81% used"
+    )
+    val overflow = (0 until (InMemoryAlertStore.MaxEventsPerCluster + 25)).toList.map { i =>
+      AlertEvent.open(
+        AlertKey(AlertRule.DiskUsage, s"broker-$i"),
+        AlertSeverity.Warning,
+        at.plusMillis(i.toLong),
+        s"Disk alert $i",
+        "85% used"
+      )
+    }
+
+    for {
+      metadata <- TestConfigStore.create
+      logger <- FakeStructuredLogger[IO]
+      store = DurableAlertStore[IO](metadata, retention, logger)
+      _ <- store.record(
+        cluster,
+        Evaluation(List(tooOld, atBoundary), Nil, Nil, AlertRuleState.empty, Nil),
+        at
+      )
+      afterRetention <- store.feed(cluster, reader, 100, None)
+      _ = assertEquals(afterRetention.events.map(_.id), List(atBoundary.id))
+      latestAt = at.plusSeconds(10)
+      _ <- store.record(cluster, Evaluation(overflow, Nil, Nil, AlertRuleState.empty, Nil), latestAt)
+      capped <- store.feed(cluster, reader, 600, None)
+    } yield {
+      assertEquals(capped.total, InMemoryAlertStore.MaxEventsPerCluster)
+      assertEquals(capped.events.size, InMemoryAlertStore.MaxEventsPerCluster)
+      assertEquals(capped.events.head.id, overflow.last.id)
+      assert(!capped.events.exists(_.id == atBoundary.id))
+    }
+  }
+
+  test("reports round-trip both Evaluated with unmeasured subjects and NotEvaluated outcomes") {
+    val reports = List(
+      RuleReport(AlertRule.OfflinePartitions, RuleOutcome.Evaluated(3)),
+      RuleReport(
+        AlertRule.DiskUsage,
+        RuleOutcome.NotEvaluated(
+          InfrastructureError.Remote(ErrorCode.UpstreamUnavailable, "broker down", Nil)
+        )
+      )
+    )
+
+    for {
+      metadata <- TestConfigStore.create
+      logger <- FakeStructuredLogger[IO]
+      first = DurableAlertStore[IO](metadata, 7.days, logger)
+      _ <- first.record(cluster, Evaluation(Nil, Nil, Nil, AlertRuleState.empty, reports), at)
+      restored = DurableAlertStore[IO](metadata, 7.days, logger)
+      feed <- restored.feed(cluster, reader, 10, None)
+    } yield assertEquals(feed.reports, reports)
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Fail-closed JSON decode guards
+  // -----------------------------------------------------------------------------------------------
+
+  private def projectionJson(
+      events: Json = Json.arr(),
+      ruleState: Json = Json.obj("rebalancingSince" -> Json.obj()),
+      evaluatedAt: Json = at.asJson,
+      reports: Json = Json.arr()
+  ): Json =
+    Json.obj(
+      "formatVersion" -> Json.fromInt(DurableAlertStore.CurrentFormatVersion),
+      "events" -> events,
+      "ruleState" -> ruleState,
+      "evaluatedAt" -> evaluatedAt,
+      "reports" -> reports
+    )
+
+  private def eventJson(
+      id: String = event.id.value,
+      rule: String = event.key.rule.wire,
+      subject: String = event.key.subject,
+      severity: String = event.severity.wire,
+      openedAt: Instant = event.openedAt,
+      lastSeenAt: Instant = event.lastSeenAt,
+      title: String = event.title,
+      detail: String = event.detail,
+      resolution: Json = Json.Null
+  ): Json =
+    Json.obj(
+      "id" -> Json.fromString(id),
+      "rule" -> Json.fromString(rule),
+      "subject" -> Json.fromString(subject),
+      "severity" -> Json.fromString(severity),
+      "openedAt" -> openedAt.asJson,
+      "lastSeenAt" -> lastSeenAt.asJson,
+      "title" -> Json.fromString(title),
+      "detail" -> Json.fromString(detail),
+      "resolution" -> resolution
+    )
+
+  private def assertFailsClosed(payload: Json, expectedFragment: String): IO[Unit] = {
+    val key = StoreKey(StoreSection.Alerts, cluster.value)
+    for {
+      metadata <- TestConfigStore.create
+      _ <- metadata.put(key, payload, None, "test")
+      logger <- FakeStructuredLogger[IO]
+      store = DurableAlertStore[IO](metadata, 7.days, logger)
+      result <- store.feed(cluster, reader, 10, None).attempt
+    } yield {
+      assert(result.isLeft, s"expected fail-closed decode error containing '$expectedFragment', got $result")
+      assert(
+        result.swap.toOption.exists(_.getMessage.contains(expectedFragment)),
+        s"expected '$expectedFragment' in failure message, got $result"
+      )
+    }
+  }
+
+  test("codec fails closed when events exceed MaxEventsPerCluster") {
+    val tooMany = (0 to InMemoryAlertStore.MaxEventsPerCluster).toList.map { i =>
+      val item = AlertEvent.open(
+        AlertKey(AlertRule.DiskUsage, s"b-$i"),
+        AlertSeverity.Warning,
+        at.plusMillis(i.toLong),
+        "disk",
+        "85%"
+      )
+      eventJson(
+        id = item.id.value,
+        subject = item.key.subject,
+        openedAt = item.openedAt,
+        lastSeenAt = item.lastSeenAt,
+        title = item.title,
+        detail = item.detail
+      )
+    }
+    assertFailsClosed(projectionJson(events = Json.fromValues(tooMany)), "events contains 501 entries")
+  }
+
+  test("codec fails closed when reports exceed AlertRule.All.size") {
+    val extraReports = List.fill(AlertRule.All.size + 1)(
+      Json.obj(
+        "rule" -> Json.fromString(AlertRule.DiskUsage.wire),
+        "outcome" -> Json.obj("kind" -> Json.fromString("evaluated"), "unmeasuredSubjects" -> Json.fromInt(0))
+      )
+    )
+    assertFailsClosed(
+      projectionJson(reports = Json.fromValues(extraReports)),
+      s"reports contains ${AlertRule.All.size + 1} entries"
+    )
+  }
+
+  test("codec fails closed when an event id does not match its key and openedAt") {
+    val wrongId = AlertEventId.of(AlertKey.cluster(AlertRule.OfflinePartitions), at.plusSeconds(1))
+    assertFailsClosed(
+      projectionJson(events = Json.arr(eventJson(id = wrongId.value))),
+      "id does not match the event key and openedAt"
+    )
+  }
+
+  test("codec fails closed when lastSeenAt is before openedAt") {
+    assertFailsClosed(
+      projectionJson(events = Json.arr(eventJson(lastSeenAt = event.openedAt.minusSeconds(1)))),
+      "lastSeenAt is before openedAt"
+    )
+  }
+
+  test("codec fails closed on negative unmeasuredSubjects, unknown error code, and unknown outcome kind") {
+    val negativeUnmeasured = projectionJson(
+      reports = Json.arr(
+        Json.obj(
+          "rule" -> Json.fromString(AlertRule.DiskUsage.wire),
+          "outcome" -> Json.obj(
+            "kind" -> Json.fromString("evaluated"),
+            "unmeasuredSubjects" -> Json.fromInt(-1)
+          )
+        )
+      )
+    )
+    val unknownErrorCode = projectionJson(
+      reports = Json.arr(
+        Json.obj(
+          "rule" -> Json.fromString(AlertRule.DiskUsage.wire),
+          "outcome" -> Json.obj(
+            "kind" -> Json.fromString("not-evaluated"),
+            "code" -> Json.fromString("KUI-NO-SUCH-CODE"),
+            "message" -> Json.fromString("boom")
+          )
+        )
+      )
+    )
+    val unknownOutcome = projectionJson(
+      reports = Json.arr(
+        Json.obj(
+          "rule" -> Json.fromString(AlertRule.DiskUsage.wire),
+          "outcome" -> Json.obj("kind" -> Json.fromString("mystery"))
+        )
+      )
+    )
+
+    assertFailsClosed(negativeUnmeasured, "unmeasuredSubjects must be non-negative") *>
+      assertFailsClosed(unknownErrorCode, "unknown error code 'KUI-NO-SUCH-CODE'") *>
+      assertFailsClosed(unknownOutcome, "unknown rule outcome 'mystery'")
+  }
+
+  test(
+    "codec fails closed when resolution actor exceeds MaxActorLength or rebalancingSince has invalid group"
+  ) {
+    val oversizedActor = projectionJson(
+      events = Json.arr(
+        eventJson(
+          resolution = Json.obj(
+            "at" -> at.plusSeconds(10).asJson,
+            "kind" -> Json.fromString(AlertResolutionKind.Acknowledged.wire),
+            "by" -> Json.fromString("x" * 513)
+          )
+        )
+      )
+    )
+    val badGroup = projectionJson(
+      ruleState = Json.obj("rebalancingSince" -> Json.obj("" -> at.asJson))
+    )
+
+    assertFailsClosed(oversizedActor, "by exceeds 512 characters") *>
+      assertFailsClosed(badGroup, "rebalancingSince contains an invalid group id")
+  }
 }
 
-final private class TestConfigStore private (records: Ref[IO, Map[StoreKey, StoreRecord]])
-    extends ConfigStore[IO] {
+final private class TestConfigStore private (
+    records: Ref[IO, Map[StoreKey, StoreRecord]],
+    changeStream: Stream[IO, StoreChange]
+) extends ConfigStore[IO] {
   def get(key: StoreKey): IO[Option[StoreRecord]] = records.get.map(_.get(key))
   def list(section: StoreSection): IO[List[StoreRecord]] =
     records.get.map(_.values.filter(_.key.section == section).toList.sortBy(_.key.render))
@@ -221,7 +650,7 @@ final private class TestConfigStore private (records: Ref[IO, Map[StoreKey, Stor
     }
   def delete(key: StoreKey, baseVersion: Long, updatedBy: String): IO[Either[KuiError, Unit]] =
     records.update(_ - key).as(Right(()))
-  def changes: Stream[IO, StoreChange] = Stream.never
+  def changes: Stream[IO, StoreChange] = changeStream
   def health: IO[StoreHealth] = IO.pure(StoreHealth.Healthy(0L, TestConfigStore.At, Nil))
 }
 
@@ -232,6 +661,7 @@ private object TestConfigStore {
     "conflict",
     Nil
   )
-  def create: IO[TestConfigStore] =
-    Ref.of[IO, Map[StoreKey, StoreRecord]](Map.empty).map(new TestConfigStore(_))
+  def create: IO[TestConfigStore] = withChanges(Stream.never)
+  def withChanges(changeStream: Stream[IO, StoreChange]): IO[TestConfigStore] =
+    Ref.of[IO, Map[StoreKey, StoreRecord]](Map.empty).map(new TestConfigStore(_, changeStream))
 }

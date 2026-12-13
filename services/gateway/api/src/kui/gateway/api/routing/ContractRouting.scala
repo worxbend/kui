@@ -8,13 +8,12 @@ import sttp.tapir.*
 import sttp.tapir.model.ServerRequest
 import sttp.tapir.server.ServerEndpoint
 
-import kui.contracts.capability.ReasonCode
 import kui.contracts.{ErrorEnvelope, PublicApi}
 import kui.gateway.api.auth.SessionMiddleware
-import kui.gateway.application.capability.{CapabilitySignals, ReadinessSignal}
+import kui.gateway.application.capability.CapabilitySignals
 import kui.gateway.application.client.{CallContext, ServiceClient}
 import kui.http.ErrorInterceptor
-import kui.kernel.error.{ApplicationError, FieldError, InfrastructureError, KuiError}
+import kui.kernel.error.{ApplicationError, FieldError, KuiError}
 import kui.kernel.{ClusterId, CorrelationId, ServiceId}
 import kui.security.Principal
 
@@ -203,30 +202,12 @@ object ContractRouting {
     * upstream *must* be reported, or the page shows an error while the sidebar still looks green and nothing
     * on screen explains the failure.
     */
-  def reportIfInfrastructure[F[_]: Async](
+  def reportIfInfrastructure[F[_]](
       service: ServiceId,
       signals: CapabilitySignals[F],
       error: KuiError
   ): F[Unit] =
-    error match {
-      case infrastructure: InfrastructureError =>
-        Clock[F].realTimeInstant.flatMap { now =>
-          signals.updateService(service)(
-            _.copy(readiness =
-              Some(ReadinessSignal.NotReady(reasonOf(infrastructure), infrastructure.message, now))
-            )
-          )
-        }
-      case _ => Async[F].unit
-    }
-
-  private def reasonOf(error: InfrastructureError): ReasonCode =
-    error match {
-      case InfrastructureError.CircuitOpen(_, _) => ReasonCode.CircuitOpen
-      case InfrastructureError.Timeout(_, _) => ReasonCode.UpstreamTimeout
-      case InfrastructureError.AuthFailed(_) => ReasonCode.UpstreamAuth
-      case _ => ReasonCode.UpstreamUnavailable
-    }
+    signals.reportTransportFailure(service, error)
 
   /** Who is calling, and under which correlation id.
     *

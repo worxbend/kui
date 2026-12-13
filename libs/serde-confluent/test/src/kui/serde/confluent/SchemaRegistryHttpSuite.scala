@@ -1,14 +1,18 @@
 package kui.serde.confluent
 
-import cats.effect.IO
+import cats.data.NonEmptyList
+import cats.effect.{IO, Ref}
+import cats.syntax.all.*
+import sttp.capabilities.StreamMaxLengthExceededException
 import sttp.client4.Backend
 import sttp.client4.impl.cats.implicits.*
 import sttp.client4.testing.{BackendStub, ResponseStub, StubBody}
 import sttp.model.StatusCode
 
 import kui.config.SafeUrl
-import kui.kernel.error.{ErrorCode, InfrastructureError}
-import kui.testkit.KuiIOSuite
+import kui.kernel.Secret
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError}
+import kui.testkit.{KuiIOSuite, RedactionAssertions}
 
 /** What the registry client does with each answer a registry can give.
   *
@@ -130,6 +134,205 @@ final class SchemaRegistryHttpSuite extends KuiIOSuite {
   test("the subject of a topic is the topic, a dash, and which half of the record it is") {
     assertEquals(SchemaRegistry.subjectFor("orders-v2", "value"), "orders-v2-value")
     assertEquals(SchemaRegistry.subjectFor("orders-v2", "key"), "orders-v2-key")
+  }
+
+  test("SchemaRegistryAuth and SchemaRegistryConfig redact passwords and bearer tokens in toString") {
+    val password = "kui-super-secret-password"
+    val token = "kui-super-secret-bearer-token"
+
+    val basic = SchemaRegistryAuth.Basic("kui-user", password)
+    val basicFromSecret = SchemaRegistryAuth.basic("kui-user", Secret(password))
+    val bearer = SchemaRegistryAuth.Bearer(token)
+    val bearerFromSecret = SchemaRegistryAuth.bearer(Secret(token))
+
+    assertEquals(SchemaRegistryAuth.Anonymous.toString, "Anonymous")
+    assertEquals(basic.toString, "Basic(kui-user, ***)")
+    assertEquals(basicFromSecret, basic)
+    assertEquals(bearer.toString, "Bearer(***)")
+    assertEquals(bearerFromSecret, bearer)
+
+    RedactionAssertions.assertNoLeak(basic.toString, password)
+    RedactionAssertions.assertNoLeak(bearer.toString, token)
+
+    val basicConfig = SchemaRegistryConfig(NonEmptyList.one(base), auth = basic)
+    val bearerConfig = SchemaRegistryConfig(NonEmptyList.one(base), auth = bearer)
+
+    RedactionAssertions.assertNoLeak(basicConfig.toString, password)
+    RedactionAssertions.assertNoLeak(bearerConfig.toString, token)
+    assert(basicConfig.toString.contains("Basic(kui-user, ***)"), basicConfig.toString)
+    assert(bearerConfig.toString.contains("Bearer(***)"), bearerConfig.toString)
+  }
+
+  test("every request sends the Schema Registry Accept header and configures maxResponseBodyLength") {
+    for {
+      seenHeaders <- Ref.of[IO, List[(Option[String], Option[Long])]](Nil)
+      backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF { request =>
+          val accept = request.headers.find(_.name.equalsIgnoreCase("Accept")).map(_.value)
+          val maxLen = request.options.maxResponseBodyLength
+          val body =
+            if request.uri.path.startsWith(List("subjects")) then
+              """{"subject":"orders-value","version":1,"id":5,"schema":"\"string\""}"""
+            else """{"schema":"\"string\""}"""
+          seenHeaders.update(_ :+ (accept, maxLen)).as(ResponseStub.adjust(body, StatusCode.Ok))
+        }
+      defaultClient = SchemaRegistry.http[IO](backend, base, SchemaRegistryAuth.Anonymous)
+      customClient = SchemaRegistry.http[IO](backend, base, SchemaRegistryAuth.Anonymous, 4096L)
+      _ <- defaultClient.schemaById(5)
+      _ <- customClient.latestForSubject("orders-value")
+      observed <- seenHeaders.get
+    } yield assertEquals(
+      observed,
+      List(
+        (Some(SchemaRegistry.AcceptHeader), Some(SchemaRegistry.DefaultMaxResponseBytes)),
+        (Some(SchemaRegistry.AcceptHeader), Some(4096L))
+      )
+    )
+  }
+
+  test("oversized registry responses are rejected before parsing, including multi-byte UTF-8 bodies") {
+    val limit = 64L
+    val oversizedAscii = s"""{"schema":"${"a" * 80}"}"""
+    // 25 3-byte UTF-8 characters = 75 bytes (> 64), even though String.length is only 39 chars.
+    val oversizedUtf8 = s"""{"schema":"${"\u20ac" * 25}"}"""
+
+    def clientFor(body: String): SchemaRegistry[IO] = {
+      val backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ => IO.pure(ResponseStub.adjust(body, StatusCode.Ok)))
+      SchemaRegistry.http[IO](backend, base, SchemaRegistryAuth.Anonymous, limit)
+    }
+
+    for {
+      ascii <- clientFor(oversizedAscii).schemaById(1)
+      utf8 <- clientFor(oversizedUtf8).schemaById(1)
+    } yield List(ascii, utf8).foreach {
+      case Left(InfrastructureError.Remote(code, message, Nil)) =>
+        assertEquals(code, ErrorCode.UpstreamUnavailable)
+        assert(message.contains("exceeded its configured size limit"), message)
+      case other => fail(s"expected size-limit Remote failure, got $other")
+    }
+  }
+
+  test("StreamMaxLengthExceededException from the HTTP backend becomes a size-limit Remote failure") {
+    val backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ =>
+        IO.raiseError[sttp.client4.Response[StubBody]](
+          new RuntimeException("stream failed", new StreamMaxLengthExceededException(64L))
+        )
+      )
+
+    SchemaRegistry
+      .http[IO](backend, base, SchemaRegistryAuth.Anonymous, 64L)
+      .schemaById(1)
+      .map {
+        case Left(InfrastructureError.Remote(code, message, Nil)) =>
+          assertEquals(code, ErrorCode.UpstreamUnavailable)
+          assert(message.contains("exceeded its configured size limit"), message)
+        case other => fail(s"expected size-limit Remote failure, got $other")
+      }
+  }
+
+  test("latestForSubject rejects invalid or dot-segment subjects before issuing any HTTP request") {
+    val invalidSubjects = List(
+      "",
+      "   ",
+      ".",
+      "..",
+      " . ",
+      " .. ",
+      "orders\r\nvalue",
+      "orders\u0000value",
+      "orders\u007fvalue",
+      "a" * 256
+    )
+
+    for {
+      calls <- Ref.of[IO, Int](0)
+      backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ => calls.update(_ + 1).as(ResponseStub.adjust("", StatusCode.Ok)))
+      client = SchemaRegistry.http[IO](backend, base, SchemaRegistryAuth.Basic("kui", "secret"))
+      results <- invalidSubjects.traverse(subject => client.latestForSubject(subject).map(subject -> _))
+      made <- calls.get
+    } yield {
+      assertEquals(made, 0, "invalid subjects must never reach the HTTP backend")
+      results.foreach { (subject, result) =>
+        result match {
+          case Left(ApplicationError.Invalid(_, fields)) =>
+            assertEquals(fields.map(_.field), List(Some("subject")), s"subject=$subject")
+          case other => fail(s"expected ApplicationError.Invalid for subject '$subject', got $other")
+        }
+      }
+    }
+  }
+
+  test("latestForSubject accepts a 255-character subject") {
+    val subject = "a" * 255
+    val client = registry() {
+      case path if path == s"/subjects/$subject/versions/latest" =>
+        (StatusCode.Ok, s"""{"subject":"$subject","version":1,"id":9,"schema":"\\"string\\""}""")
+    }
+
+    client.latestForSubject(subject).map(_.map(_.map(_.id))).assertEquals(Right(Some(9)))
+  }
+
+  test("schemaById rejects non-positive schema ids before issuing any HTTP request") {
+    for {
+      calls <- Ref.of[IO, Int](0)
+      backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ => calls.update(_ + 1).as(ResponseStub.adjust("", StatusCode.Ok)))
+      client = SchemaRegistry.http[IO](backend, base, SchemaRegistryAuth.Anonymous)
+      results <- List(0, -1, Int.MinValue).traverse(id => client.schemaById(id).map(id -> _))
+      made <- calls.get
+    } yield {
+      assertEquals(made, 0, "non-positive ids must never reach the HTTP backend")
+      results.foreach { (id, result) =>
+        result match {
+          case Left(ApplicationError.Invalid(_, fields)) =>
+            assertEquals(fields.map(_.field), List(Some("id")), s"id=$id")
+          case other => fail(s"expected ApplicationError.Invalid for id $id, got $other")
+        }
+      }
+    }
+  }
+
+  test("parseSchema rejects non-string schemaType instead of coercing it to Avro") {
+    val malformedBodies = List(
+      """{"schema":"\"string\"","schemaType":123}""",
+      """{"schema":"\"string\"","schemaType":true}""",
+      """{"schema":"\"string\"","schemaType":["AVRO"]}""",
+      """{"schema":"\"string\"","schemaType":{"type":"AVRO"}}"""
+    )
+
+    malformedBodies.traverse_ { body =>
+      val client = registry() { case "/schemas/ids/1" => (StatusCode.Ok, body) }
+      client.schemaById(1).map {
+        case Left(InfrastructureError.Remote(code, message, Nil)) =>
+          assertEquals(code, ErrorCode.UpstreamUnavailable)
+          assert(message.contains("schemaType"), message)
+        case other => fail(s"expected malformed schemaType failure for $body, got $other")
+      }
+    }
+  }
+
+  test("parseSchema treats null schemaType as Avro") {
+    val client = registry() { case "/schemas/ids/1" =>
+      (StatusCode.Ok, """{"schema":"\"string\"","schemaType":null}""")
+    }
+    client.schemaById(1).map(_.map(_.schemaType)).assertEquals(Right(SchemaType.Avro))
+  }
+
+  test("parseSchema rejects non-positive schema ids returned for a subject") {
+    List(0, -7).traverse_ { badId =>
+      val client = registry() { case "/subjects/orders-value/versions/latest" =>
+        (StatusCode.Ok, s"""{"subject":"orders-value","version":1,"id":$badId,"schema":"\\"string\\""}""")
+      }
+      client.latestForSubject("orders-value").map {
+        case Left(InfrastructureError.Remote(code, message, Nil)) =>
+          assertEquals(code, ErrorCode.UpstreamUnavailable)
+          assert(message.contains("positive"), message)
+        case other => fail(s"expected malformed id failure for id=$badId, got $other")
+      }
+    }
   }
 
 }

@@ -10,7 +10,7 @@ import kui.topic.domain.TopicError
   * | `NotFound(topic)`            | `KUI-TOPIC-NOT-FOUND`      | 404    |
   * | `ClusterNotFound(id)`        | `KUI-CLUSTER-NOT-FOUND`    | 404    |
   * | `Forbidden(detail)`          | `KUI-FORBIDDEN`            | 403    |
-  * | `Unreachable(detail, true)`  | `KUI-TIMEOUT`              | 408    |
+  * | `Unreachable(detail, true)`  | `KUI-TIMEOUT`              | 504    |
   * | `Unreachable(detail, false)` | `KUI-UPSTREAM-UNAVAILABLE` | 503    |
   * | `AlreadyExists(topic)`       | `KUI-INVALID-STATE`        | 409    |
   * | `Rejected(detail)`           | `KUI-VALIDATION`           | 400    |

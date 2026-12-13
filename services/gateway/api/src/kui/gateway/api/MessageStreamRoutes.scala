@@ -1,22 +1,16 @@
 package kui.gateway.api
 
-import cats.effect.kernel.{Async, Clock}
-import cats.syntax.all.*
+import cats.effect.kernel.Async
 import fs2.Stream
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.tapir.model.ServerRequest
 import sttp.tapir.server.ServerEndpoint
-import sttp.tapir.{extractFromRequest, statusCode, AnyEndpoint, Endpoint}
+import sttp.tapir.{AnyEndpoint, Endpoint}
 
 import kui.contracts.ErrorEnvelope
-import kui.gateway.api.auth.SessionMiddleware
-import kui.gateway.api.routing.{ClusterScope, ContractRouting}
-import kui.gateway.application.client.{CallContext, ServiceClient}
-import kui.http.ErrorInterceptor
-import kui.http.sse.Sse
-import kui.kernel.error.InfrastructureError
+import kui.gateway.api.routing.{ClusterScope, RbacPreCheck}
+import kui.gateway.application.client.ServiceClient
 import kui.message.contract.{BrowseStreamParams, MessageEndpoints}
-import kui.security.Principal
 
 /** `GET /api/v1/clusters/{clusterId}/topics/{topicName}/messages/stream`, relayed to the message service.
   *
@@ -51,67 +45,27 @@ object MessageStreamRoutes {
   val Upstream: String = "message"
 
   def apply[F[_]: Async](client: ServiceClient[F]): List[ServerEndpoint[Fs2Streams[F], F]] =
+    apply[F](client, RbacPreCheck.allowAll[F])
+
+  def apply[F[_]: Async](
+      client: ServiceClient[F],
+      rbac: RbacPreCheck[F]
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
     List(
-      publicEndpoint[F]
-        .errorOut(statusCode)
-        .serverSecurityLogicSuccess[ServerRequest, F](request => Async[F].pure(request))
-        .serverLogicSuccess(request => params => Async[F].pure(relay[F](client, request, params)))
+      StreamRelay.route[F, BrowseStreamParams](MessageEndpoints.browseStream[F], client, rbac, Upstream)(
+        _.cluster
+      )
     )
 
   /** The public shape of the message service's stream endpoint: its own inputs and outputs, with the internal
     * prefix rewritten and the signed principal replaced by the inbound request.
     */
   def publicEndpoint[F[_]]
-      : Endpoint[ServerRequest, BrowseStreamParams, ErrorEnvelope, Stream[F, Byte], Fs2Streams[F]] = {
-    val internal = MessageEndpoints.browseStream[F]
-
-    Endpoint(
-      securityInput = extractFromRequest[ServerRequest](identity),
-      input = ContractRouting.rewritePrefix(internal.input),
-      errorOutput = internal.errorOutput,
-      output = internal.output,
-      info = internal.info
-    )
-  }
+      : Endpoint[ServerRequest, BrowseStreamParams, ErrorEnvelope, Stream[F, Byte], Fs2Streams[F]] =
+    StreamRelay.publicEndpoint[F, BrowseStreamParams](MessageEndpoints.browseStream[F])
 
   /** Every endpoint this file serves, for the merged OpenAPI document. */
   def endpoints[F[_]]: List[AnyEndpoint] = List(publicEndpoint[F])
-
-  private def relay[F[_]: Async](
-      client: ServiceClient[F],
-      request: ServerRequest,
-      params: BrowseStreamParams
-  ): Stream[F, Byte] =
-    Stream.eval(context[F](request, params)).flatMap { ctx =>
-      val upstream = Sse.encode(client.stream(MessageEndpoints.browseStream[F], params)(ctx))
-
-      Stream.eval(Clock[F].realTimeInstant).flatMap { now =>
-        StreamProxy.withTerminalEvent(
-          upstream,
-          ErrorEnvelope.of(
-            InfrastructureError.Unreachable(Upstream, "the stream ended without saying why"),
-            ctx.correlationId,
-            now
-          )
-        )
-      }
-    }
-
-  /** Who is asking, under which correlation id, and about which cluster.
-    *
-    * The correlation id is read off the request and never minted here: `EdgeHeaders` has already attached the
-    * authoritative one, and a second id would mean the value a user quotes from an error event matches no log
-    * line anywhere.
-    */
-  private def context[F[_]: Async](request: ServerRequest, params: BrowseStreamParams): F[CallContext] =
-    ErrorInterceptor.correlationIdOf[F](request).map { correlationId =>
-      val principal = request
-        .attribute(SessionMiddleware.Attribute)
-        .map(_.principal)
-        .getOrElse(Principal.Anonymous)
-
-      CallContext(principal, correlationId, Some(params.cluster))
-    }
 
   /** The cluster a request is about, for anything that keys on it. It comes from the path, never from an
     * inbound header, which the edge strips (ADR-040) so that a caller cannot label another cluster's metrics

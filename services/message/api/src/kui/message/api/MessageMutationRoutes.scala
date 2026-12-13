@@ -146,7 +146,9 @@ object MessageMutationRoutes {
       resend: ResendUseCase[F],
       secured: MessageApi.Securing[F]
   ): ServerEndpoint[Any, F] =
-    secured.withBody(MessageMutationEndpoints.resend)((_, _, _, request) => SecuredRoutes.bodyBytes(request)) {
+    secured.withBodyAuthorized(MessageMutationEndpoints.resend)((_, _, _, request) =>
+      SecuredRoutes.bodyBytes(request)
+    )((_, _, _, request) => Map("toTopic" -> List(request.toTopic.value))) {
       principal => (_, cluster, topic, request) =>
         resendRequests(cluster, topic, request) match {
           case Left(error) => error.asLeft[ResendResultDto].pure[F]
@@ -258,6 +260,14 @@ object MessageMutationRoutes {
           List(FieldError.of("ranges", "at least one partition range"))
         )
       )
+    else if request.ranges.size.toLong > limits.maxRecords then
+      Left(
+        ApplicationError.Invalid(
+          s"a resend may carry at most ${limits.maxRecords} partition ranges at a time, and this request " +
+            s"names ${request.ranges.size}; split it into several requests",
+          List(FieldError.of("ranges", s"at most ${limits.maxRecords} partition ranges"))
+        )
+      )
     else
       for {
         offsetsByRange <- request.ranges.traverse(range =>
@@ -269,9 +279,22 @@ object MessageMutationRoutes {
             )
             .map(range.partition -> _)
         )
-        // Checked once, on the total, rather than per range: a caller cannot turn a single request into
-        // an unbounded copy by splitting it into many ranges that are each individually under the cap.
-        total = offsetsByRange.map(_._2.size).sum
+        _ <- offsetsByRange
+          .find((_, range) => range.size > limits.maxRecords)
+          .fold(Right(()): Either[KuiError, Unit]) { case (_, range) =>
+            Left(
+              ApplicationError.Invalid(
+                s"a resend may copy at most ${limits.maxRecords} records at a time, and one range holds " +
+                  s"${range.size}; copy it in several requests",
+                List(FieldError.of("ranges", s"ranges totalling at most ${limits.maxRecords} offsets"))
+              )
+            )
+          }
+        // Checked once, on the total, with saturating addition so an oversized range cannot wrap a signed
+        // Long sum negative and bypass the aggregate cap.
+        total = offsetsByRange.foldLeft(0L) { case (acc, (_, range)) =>
+          if range.size > Long.MaxValue - acc then Long.MaxValue else acc + range.size
+        }
         _ <-
           if total > limits.maxRecords then
             Left(

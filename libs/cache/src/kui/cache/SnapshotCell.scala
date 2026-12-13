@@ -99,13 +99,18 @@ object SnapshotCell {
       state <- Resource.eval(Ref.of[F, Snapshot[A]](Snapshot.initializing[A]))
       inFlight <- Resource.eval(Ref.of[F, Option[Deferred[F, Option[Snapshot[A]]]]](None))
       lock <- Resource.eval(Mutex[F])
-      topic <- Resource.eval(Topic[F, Snapshot[A]])
+      // Acquire `topic` before `supervisor` so LIFO release cancels the refresh loop first and
+      // then closes `topic`, delivering EOF to every `updates` subscriber.
+      topic <- Resource.make(Topic[F, Snapshot[A]])(_.close.void)
       supervisor <- Supervisor[F]
       cell = new Impl[F, A](name, cluster, state, inFlight, topic, metrics, log, load, lock)
       // Sleep *after* the refresh, so a cell has data as soon as it can rather than one interval
-      // later. Supervised, so the fiber dies with the resource.
+      // later. Supervised, so the fiber dies with the resource; errors in auxiliary hooks never
+      // kill the periodic loop.
       _ <- Resource.eval(
-        supervisor.supervise((cell.refresh >> Temporal[F].sleep(interval)).foreverM)
+        supervisor.supervise(
+          (cell.refresh.void.handleErrorWith(_ => Temporal[F].unit) >> Temporal[F].sleep(interval)).foreverM
+        )
       )
     } yield cell
 
@@ -122,6 +127,11 @@ object SnapshotCell {
       def updates: Stream[F, Snapshot[A]] = Stream.emit(snapshot)
     }
 
+  private enum LoadCommit[A] {
+    case Succeeded(updated: Snapshot[A], recoveredAfterSeconds: Option[Long])
+    case Failed(updated: Snapshot[A], error: KuiError, wasAlreadyOffline: Boolean)
+  }
+
   final private class Impl[F[_]: Temporal, A](
       name: String,
       cluster: ClusterId,
@@ -136,12 +146,14 @@ object SnapshotCell {
 
     def get: F[Snapshot[A]] =
       state.get.flatTap { snapshot =>
-        if snapshot.value.isEmpty then metrics.miss(name, cluster)
-        else if snapshot.isStale then
-          // A stale read is a hit *and* a stale read: it did serve data, and whether the data was
-          // old is a separate question an operator asks separately.
-          metrics.hit(name, cluster) >> metrics.staleRead(name, cluster)
-        else metrics.hit(name, cluster)
+        val recorded =
+          if snapshot.value.isEmpty then metrics.miss(name, cluster)
+          else if snapshot.isStale then
+            // A stale read is a hit *and* a stale read: it did serve data, and whether the data was
+            // old is a separate question an operator asks separately.
+            metrics.hit(name, cluster).attempt.void >> metrics.staleRead(name, cluster)
+          else metrics.hit(name, cluster)
+        recorded.attempt.void
       }
 
     /** One refresh at a time, and everybody waiting gets the result of the refresh that was running when they
@@ -202,47 +214,69 @@ object SnapshotCell {
     def updates: Stream[F, Snapshot[A]] = topic.subscribeUnbounded
 
     private def runLoad(generation: Deferred[F, Option[Snapshot[A]]]): F[Option[Snapshot[A]]] =
-      load.attempt.flatMap { result =>
-        lock.lock.surround {
-          inFlight.get.flatMap { current =>
-            if !current.contains(generation) then none[Snapshot[A]].pure[F]
-            else
-              (result match {
-                case Right(value) => recordSuccess(value)
-                case Left(failure) => recordFailure(failure)
-              }).map(_.some)
+      Temporal[F].uncancelable { poll =>
+        poll(load.attempt).flatMap { result =>
+          // Hold `lock` only across the `inFlight` generation check and atomic `state` update.
+          // Logging, metrics and topic publication run outside `lock` so slow or failing hooks
+          // never block concurrent `invalidate` or `refresh` callers, and stay inside the
+          // uncancelable post-commit region so cancellation after a state commit cannot drop them.
+          val commit: F[Option[LoadCommit[A]]] = lock.lock.surround {
+            inFlight.get.flatMap { current =>
+              if !current.contains(generation) then none[LoadCommit[A]].pure[F]
+              else
+                result match {
+                  case Right(value) => commitSuccess(value).map(_.some)
+                  case Left(failure) => commitFailure(failure).map(_.some)
+                }
+            }
+          }
+
+          commit.flatMap {
+            case None => none[Snapshot[A]].pure[F]
+            case Some(LoadCommit.Succeeded(updated, recoveredAfterSeconds)) =>
+              recoveredAfterSeconds.traverse_ { offlineSeconds =>
+                logged(
+                  _.info(
+                    s"$name for cluster ${cluster.value} recovered after ${offlineSeconds}s offline"
+                  )
+                ).attempt.void
+              } >>
+                topic.publish1(updated).attempt.void.as(updated.some)
+            case Some(LoadCommit.Failed(updated, error, wasAlreadyOffline)) =>
+              metrics.refreshFailed(name, cluster).attempt.void >>
+                (if wasAlreadyOffline then Temporal[F].unit
+                 else
+                   logged(
+                     _.warn(s"$name for cluster ${cluster.value} is offline: ${error.code.wire}")
+                   ).attempt.void
+                )
+                  .as(updated.some)
           }
         }
       }
 
-    private def recordSuccess(value: A): F[Snapshot[A]] =
+    private def commitSuccess(value: A): F[LoadCommit[A]] =
       for {
         now <- nowInstant
         // One atomic write, so a reader sees the old snapshot or the new one and never a
         // half-updated pair of value and timestamp.
         updated = Snapshot.online(value, now)
         previous <- state.getAndSet(updated)
-        _ <- previous.status match {
+        recoveredAfter = previous.status match {
           case SnapshotStatus.Offline(_, since) =>
-            logged(
-              _.info(
-                s"$name for cluster ${cluster.value} recovered after " +
-                  s"${java.time.Duration.between(since, now).toSeconds}s offline"
-              )
-            )
+            Some(java.time.Duration.between(since, now).toSeconds)
           // Nothing at all on a success after a success. A per-cluster INFO line every thirty
           // seconds is a log file nobody can read. Slow to complain, quick to say it is better.
-          case SnapshotStatus.Online | SnapshotStatus.Initializing => Temporal[F].unit
+          case SnapshotStatus.Online | SnapshotStatus.Initializing => None
         }
-        _ <- topic.publish1(updated).void
-      } yield updated
+      } yield LoadCommit.Succeeded(updated, recoveredAfter)
 
-    private def recordFailure(failure: Throwable): F[Snapshot[A]] = {
+    private def commitFailure(failure: Throwable): F[LoadCommit[A]] = {
       val error = asKuiError(failure)
 
       for {
         now <- nowInstant
-        change <- state.modify { previous =>
+        commit <- state.modify { previous =>
           val since = previous.status match {
             // Sticky: the question about a greyed-out row is "how long has this been down", and a
             // `since` that resets on every retry answers "thirty seconds" for ever.
@@ -254,14 +288,9 @@ object SnapshotCell {
           // failed refresh would have the UI say "as of just now" about data that did not change.
           val updated = previous.copy(status = SnapshotStatus.Offline(error, since))
 
-          (updated, (previous.status.isOffline, updated))
+          (updated, LoadCommit.Failed(updated, error, previous.status.isOffline))
         }
-        (wasAlreadyOffline, updated) = change
-        _ <- metrics.refreshFailed(name, cluster)
-        _ <-
-          if wasAlreadyOffline then Temporal[F].unit
-          else logged(_.warn(s"$name for cluster ${cluster.value} is offline: ${error.code.wire}"))
-      } yield updated
+      } yield commit
     }
 
     private def nowInstant: F[Instant] =

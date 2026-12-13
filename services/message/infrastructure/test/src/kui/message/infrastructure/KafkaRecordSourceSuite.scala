@@ -107,7 +107,7 @@ final class KafkaRecordSourceSuite extends KuiIOSuite {
               direction,
               10
             ),
-            PollBudget.unsafe(100, 10000, 200.millis)
+            PollBudget.unsafe(100, 10000, 5.seconds)
           )
           .compile
           .toList

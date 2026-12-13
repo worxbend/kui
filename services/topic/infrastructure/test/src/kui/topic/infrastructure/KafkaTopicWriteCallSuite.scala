@@ -14,6 +14,7 @@ import org.apache.kafka.clients.admin.{
 }
 import org.apache.kafka.common.KafkaFuture
 import org.apache.kafka.common.config.ConfigResource
+import org.apache.kafka.common.errors.{TimeoutException, TopicAuthorizationException}
 
 import kui.kernel.cluster.{
   AdminTuning,
@@ -25,7 +26,7 @@ import kui.kernel.cluster.{
 import kui.kernel.{ClusterId, TopicName}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
-import kui.topic.domain.{NewTopicSpec, TopicConfigChange}
+import kui.topic.domain.{NewTopicSpec, TopicConfigChange, TopicError}
 
 /** What `KafkaTopicWriter` actually asks the broker for, rather than what it does with the answer.
   *
@@ -58,10 +59,19 @@ final class KafkaTopicWriteCallSuite extends KuiIOSuite {
   )
 
   private def writerOver(admin: Admin): IO[KafkaTopicWriter[IO]] =
+    writerAndLoggerOver(admin).map(_._1)
+
+  private def writerAndLoggerOver(
+      admin: Admin
+  ): IO[(KafkaTopicWriter[IO], RecordingAdminPool, FakeStructuredLogger[IO])] =
     for {
       pool <- RecordingAdminPool(admin)
       logger <- FakeStructuredLogger[IO]
-    } yield new KafkaTopicWriter[IO](pool, id => Option.when(id == cluster)(connection), logger)
+    } yield (
+      new KafkaTopicWriter[IO](pool, id => Option.when(id == cluster)(connection), logger),
+      pool,
+      logger
+    )
 
   test("confirmed deletion sends the approved UUID, never the reusable topic name") {
     val id = org.apache.kafka.common.Uuid.fromString("AAAAAAAAAAAAAAAAAAAAAQ")
@@ -199,6 +209,47 @@ final class KafkaTopicWriteCallSuite extends KuiIOSuite {
       assertEquals(created.head.numPartitions, 6)
       assertEquals(created.head.replicationFactor.toInt, 3)
       assertEquals(created.head.configs.asScala.toMap, Map("retention.ms" -> "1"))
+    }
+  }
+
+  test("deleteById rejects malformed or zero UUIDs as Rejected and logs at debug without calling Kafka") {
+    val admin = StubAdmin(PartialFunction.empty)
+
+    for {
+      (writer, pool, logger) <- writerAndLoggerOver(admin)
+      malformed <- writer.deleteById(cluster, orders, "not-a-valid-uuid")
+      zero <- writer.deleteById(cluster, orders, org.apache.kafka.common.Uuid.ZERO_UUID.toString)
+      runs <- pool.runs.get
+      entries <- logger.entries
+    } yield {
+      assert(malformed.left.exists(_.isInstanceOf[TopicError.Rejected]), s"got $malformed")
+      assert(zero.left.exists(_.isInstanceOf[TopicError.Rejected]), s"got $zero")
+      assertEquals(runs, Nil)
+      assertEquals(entries.map(_.level), List("debug", "debug"))
+      assert(entries.forall(_.throwable.exists(_.isInstanceOf[IllegalArgumentException])))
+    }
+  }
+
+  test("withConnection logs infrastructure failures at warn and authorization refusals at debug") {
+    val timeout = new TimeoutException("timed out deleting")
+    val forbidden = new TopicAuthorizationException("no delete acl")
+    val admin = StubAdmin {
+      case ("deleteTopics", (asked: org.apache.kafka.common.TopicCollection.TopicNameCollection) :: _) =>
+        val name = asked.topicNames.asScala.head
+        val err = if name == "forbidden.v1" then forbidden else timeout
+        KuiTopicAdminResults.deleteTopicNames(Map(name -> KuiTopicAdminResults.failed[Void](err)).asJava)
+    }
+
+    for {
+      (writer, _, logger) <- writerAndLoggerOver(admin)
+      timedOut <- writer.delete(cluster, orders)
+      refused <- writer.delete(cluster, TopicName.unsafe("forbidden.v1"))
+      entries <- logger.entries
+    } yield {
+      assert(timedOut.left.exists(_.isInstanceOf[TopicError.Unreachable]), s"got $timedOut")
+      assertEquals(refused, Left(TopicError.Forbidden("TopicAuthorization")))
+      assert(entries.exists(e => e.level == "warn" && e.throwable.contains(timeout)))
+      assert(entries.exists(e => e.level == "debug" && e.throwable.contains(forbidden)))
     }
   }
 }

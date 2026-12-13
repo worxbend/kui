@@ -451,4 +451,70 @@ final class KafkaGroupAdminPortSuite extends KuiIOSuite {
       assertEquals((summary.memberCount, summary.topicCount, summary.partitionCount), (0, 0, 0))
     }
   }
+
+  test("skipped end offsets for one group do not pollute unrelated groups in the same batch") {
+    val healthyGroup = orders
+    val brokenGroup = GroupId.unsafe("broken-consumer")
+    val brokenTopic = TopicName.unsafe("topic-z")
+    val brokenPartition = TopicPartition(brokenTopic, PartitionId.unsafe(0))
+    val healthyPartition = partition(0)
+
+    val healthyDescription = description(List(member(Set(0))))
+    val brokenDescription = GroupDescription(
+      groupId = brokenGroup,
+      isSimple = false,
+      state = GroupState.Stable,
+      protocol = GroupProtocol.Classic,
+      partitionAssignor = "range",
+      members = List(
+        GroupMember.of("m-2", None, "client-z", "10.0.0.8", MemberAssignment(Set(brokenPartition)), None)
+      ),
+      coordinator = Some(GroupCoordinator(kui.kernel.BrokerId.unsafe(1), "broker-1", 9092)),
+      authorizedOperations = None
+    )
+
+    for {
+      rigged <- rig(
+        described = Right(
+          BatchResult.complete(
+            Map(
+              healthyGroup -> healthyDescription,
+              brokenGroup -> brokenDescription
+            )
+          )
+        ),
+        committed = Right(
+          BatchResult.complete(
+            Map(
+              healthyGroup -> List(CommittedOffset(healthyPartition, Offset.unsafe(90L), None, None)),
+              brokenGroup -> List(CommittedOffset(brokenPartition, Offset.unsafe(50L), None, None))
+            )
+          )
+        ),
+        ends = Right(BatchResult.complete(Map(healthyPartition -> Offset.unsafe(100L)))),
+        endsSkipped = Map(brokenPartition -> SkipReason.NoLeader)
+      )
+      (port, _) = rigged
+      described <- port.describe(List(healthyGroup, brokenGroup))
+    } yield {
+      val groups = described.getOrElse(fail(s"describe failed: $described"))
+      val healthy = groups(healthyGroup)
+      val broken = groups(brokenGroup)
+
+      assert(
+        healthy.completeness.isComplete,
+        clue = s"unrelated healthy group marked incomplete: ${healthy.completeness}"
+      )
+      assertEquals(healthy.completeness.excludedPartitions, Map.empty[TopicPartition, String])
+      assertEquals(healthy.lagTotal.value, Some(10L))
+
+      assert(!broken.completeness.isComplete)
+      assertEquals(broken.completeness.excludedPartitions.keySet, Set(brokenPartition))
+      assertEquals(broken.lagTotal.value, None)
+      assertEquals(
+        broken.partitions.find(_.partition == brokenPartition.partition).map(_.lag.anomalies),
+        Some(Set(LagAnomaly.NoLeader))
+      )
+    }
+  }
 }

@@ -2,12 +2,12 @@ package kui.alerts.api
 
 import munit.FunSuite
 import sttp.model.Method
-import sttp.tapir.AnyEndpoint
+import sttp.tapir.{AnyEndpoint, EndpointIO, EndpointInput}
 
 import kui.alerts.application.AcknowledgementRecord
 import kui.alerts.contract.{AlertsEndpoints, AlertsStreamEndpoint}
-import kui.contracts.KuiEndpoint
 import kui.contracts.rbac.EndpointAuthorization
+import kui.contracts.{HttpHeaders, KuiEndpoint}
 import kui.security.rbac.{Action, Resource}
 
 /** The properties every endpoint of this service has to have, enumerated rather than spot-checked.
@@ -69,11 +69,38 @@ final class AlertsContractSuite extends FunSuite {
     assertEquals(marker.map(_.destructive), Some(false))
   }
 
-  test("the write requires the CSRF header from the day it exists") {
+  private def leaves(input: EndpointInput[?]): List[EndpointInput[?]] =
+    input match {
+      case EndpointInput.Pair(left, right, _, _) => leaves(left) ++ leaves(right)
+      case EndpointIO.Pair(left, right, _, _) => leaves(left) ++ leaves(right)
+      case EndpointInput.MappedPair(wrapped, _) => leaves(wrapped)
+      case EndpointIO.MappedPair(wrapped, _) => leaves(wrapped)
+      case leaf => List(leaf)
+    }
+
+  private def hasRequiredHeader(endpoint: AnyEndpoint, headerName: String): Boolean =
+    (leaves(endpoint.securityInput) ++ leaves(endpoint.input)).exists {
+      case header: EndpointIO.Header[?] => header.name == headerName && !header.codec.schema.isOptional
+      case _ => false
+    }
+
+  test("the write requires the CSRF header from the day it exists, and reads do not") {
     // A header added later has to be added to every client that already shipped, and the clients that were
     // not updated start failing with a 403 that looks like a permissions problem.
-    assert(AlertsEndpoints.acknowledge.showPathTemplate().nonEmpty)
     assertEquals(AlertsEndpoints.acknowledge.method, Some(Method.POST))
+    assert(
+      hasRequiredHeader(AlertsEndpoints.acknowledge, HttpHeaders.Csrf),
+      s"alerts.acknowledge does not require ${HttpHeaders.Csrf}: ${AlertsEndpoints.acknowledge.show}"
+    )
+
+    val reads = List(AlertsEndpoints.events) ++ AlertsStreamEndpoint.endpoints[cats.Id]
+    reads.foreach { endpoint =>
+      assertEquals(endpoint.method, Some(Method.GET), clue = endpoint.showPathTemplate())
+      assert(
+        !hasRequiredHeader(endpoint, HttpHeaders.Csrf),
+        s"read endpoint ${endpoint.showPathTemplate()} must not require ${HttpHeaders.Csrf}: ${endpoint.show}"
+      )
+    }
   }
 
   test("every endpoint has a name, a summary and the alerts tag") {

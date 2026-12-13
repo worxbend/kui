@@ -1,5 +1,9 @@
 package kui.cluster.api
 
+import java.util.concurrent.TimeUnit
+
+import scala.concurrent.duration.FiniteDuration
+
 import cats.data.{Validated, ValidatedNel}
 import cats.syntax.all.*
 
@@ -110,24 +114,44 @@ object ClusterWriteMapping {
       case Left(error) => Validated.invalidNel(FieldError(Some("bootstrapServers"), List(error.message)))
     }
 
+  /** Largest millisecond timeout that fits into a `FiniteDuration` without overflowing `Long` nanoseconds. */
+  private val MaxTimeoutMs: Long = Long.MaxValue / 1_000_000L
+
   private def tuningOf(request: ClusterWriteRequest): ValidatedNel[FieldError, AdminTuning] = {
-    val apiTimeout = scala.concurrent.duration.Duration.fromNanos(request.admin.timeoutMs * 1000000L)
+    val timeoutMs = request.admin.timeoutMs
+    val validatedTimeout =
+      if timeoutMs > 0L && timeoutMs <= MaxTimeoutMs then
+        Validated.validNel(FiniteDuration(timeoutMs, TimeUnit.MILLISECONDS))
+      else
+        Validated.invalidNel(
+          FieldError(
+            Some("admin.timeoutMs"),
+            List(s"must be between 1 and $MaxTimeoutMs milliseconds")
+          )
+        )
 
-    val tuning = AdminTuning.default.copy(
-      apiTimeout = apiTimeout,
-      // A caller sets one number: how long a whole admin call may take. The per-round-trip timeout is
-      // capped to it rather than left at its default, because a per-request bound larger than the whole
-      // call's bound can never be reached - the domain refuses that combination, and it would be refusing
-      // a number the caller never wrote.
-      requestTimeout = AdminTuning.default.requestTimeout.min(apiTimeout),
-      topicChunkSize = request.admin.batchSize,
-      parallelism = request.admin.parallelism
-    )
+    val validatedCounts = AdminTuning.default
+      .copy(
+        topicChunkSize = request.admin.batchSize,
+        parallelism = request.admin.parallelism
+      )
+      .validate
+      .leftMap(_.map(error => FieldError(Some("admin"), List(error.message))))
+      .toValidated
 
-    tuning.validate match {
-      case Right(valid) => Validated.validNel(valid)
-      case Left(problems) =>
-        Validated.invalid(problems.map(error => FieldError(Some("admin"), List(error.message))))
+    (validatedTimeout, validatedCounts).tupled.andThen { (apiTimeout, base) =>
+      base
+        .copy(
+          apiTimeout = apiTimeout,
+          // A caller sets one number: how long a whole admin call may take. The per-round-trip timeout is
+          // capped to it rather than left at its default, because a per-request bound larger than the whole
+          // call's bound can never be reached - the domain refuses that combination, and it would be refusing
+          // a number the caller never wrote.
+          requestTimeout = AdminTuning.default.requestTimeout.min(apiTimeout)
+        )
+        .validate
+        .leftMap(_.map(error => FieldError(Some("admin"), List(error.message))))
+        .toValidated
     }
   }
 

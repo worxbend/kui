@@ -220,9 +220,9 @@ final class ClusterDtosSuite extends ScalaCheckSuite {
 
   private val configEntries: Gen[BrokerConfigEntryDto] = for {
     name <- Gen.identifier
-    value <- Gen.option(Gen.alphaNumStr)
-    source <- Gen.oneOf("DYNAMIC_BROKER_CONFIG", "STATIC_BROKER_CONFIG", "DEFAULT_CONFIG")
     sensitive <- Arbitrary.arbitrary[Boolean]
+    value <- if sensitive then Gen.const(None) else Gen.option(Gen.alphaNumStr)
+    source <- Gen.oneOf("DYNAMIC_BROKER_CONFIG", "STATIC_BROKER_CONFIG", "DEFAULT_CONFIG")
     readOnly <- Arbitrary.arbitrary[Boolean]
     documentation <- Gen.option(Gen.alphaNumStr)
     synonyms <- Gen.listOf(Gen.identifier)
@@ -265,6 +265,20 @@ final class ClusterDtosSuite extends ScalaCheckSuite {
 
   property("everyDtoRoundTrips: a config entry survives the wire") {
     forAll(configEntries)(dto => assertEquals(dto.asJson.as[BrokerConfigEntryDto], Right(dto)))
+  }
+
+  test("aSensitiveConfigEntryHasNoValueOnTheWire") {
+    // Mirrors `TopicDtosSuite.aSensitiveConfigEntryHasNoValueOnTheWire`: a sensitive broker setting never
+    // leaks its plaintext value onto the wire, even if a caller populates `value`.
+    val sensitive = configEntry.copy(
+      name = "ssl.key.password",
+      value = Some("hunter2"),
+      isSensitive = true
+    )
+    val json = sensitive.asJson.noSpaces
+    assert(json.contains("\"value\":null"), json)
+    assert(!json.contains("hunter2"), json)
+    assertEquals(parse(json).flatMap(_.as[BrokerConfigEntryDto]).map(_.value), Right(None))
   }
 
   property("everyDtoRoundTrips: a log directory survives the wire") {

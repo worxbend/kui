@@ -11,6 +11,7 @@ import kui.kernel.error.KuiError
 import kui.message.application.{TrackEvent, TrackUseCase}
 import kui.message.contract.{TrackEndpoints, TrackHitDto, TrackMatchDto, TrackQueryDto, TrackResultDto}
 import kui.message.domain.{CorrelationKey, MatchOperator, MatchSource, TrackMatch, TrackQuery}
+import kui.security.rbac.{Action, Resource, ResourceAccess}
 
 /** `POST /internal/v1/clusters/{clusterId}/messages/track` (ET-001).
   *
@@ -47,15 +48,23 @@ object TrackRoutes {
   ): List[ServerEndpoint[Any, F]] =
     List(
       secured.withBody(TrackEndpoints.track)((_, request) => SecuredRoutes.bodyBytes(request)) {
-        _ => (cluster, request) =>
-          queryFor(cluster, request) match {
+        principal => (cluster, request) =>
+          val topicAccesses = request.topics.distinct.map(topic =>
+            ResourceAccess.named(Resource.Topic, topic.value, Action.TopicMessagesRead)
+          )
+
+          secured.authorizeResources(principal, cluster, "track", topicAccesses).flatMap {
             case Left(error) => error.asLeft[TrackResultDto].pure[F]
-            case Right(query) =>
-              track
-                .track(query, budget)
-                .compile
-                .toList
-                .map(collect)
+            case Right(_) =>
+              queryFor(cluster, request) match {
+                case Left(error) => error.asLeft[TrackResultDto].pure[F]
+                case Right(query) =>
+                  track
+                    .track(query, budget)
+                    .compile
+                    .toList
+                    .map(collect)
+              }
           }
       }
     )

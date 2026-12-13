@@ -1,6 +1,7 @@
 package kui.observability
 
-import java.security.SecureRandom
+import java.util.HexFormat
+import java.util.concurrent.ThreadLocalRandom
 
 import cats.effect.kernel.Sync
 import cats.syntax.all.*
@@ -20,9 +21,7 @@ object Correlation {
   /** The request and response header the id travels in. */
   val HeaderName: String = "X-Kui-Correlation-Id"
 
-  private val Length: Int = 16
-
-  private val random: SecureRandom = new SecureRandom()
+  private val Hex: HexFormat = HexFormat.of()
 
   /** The current span's id when there is a span, and a fresh random one otherwise.
     *
@@ -40,11 +39,7 @@ object Correlation {
 
   /** A fresh id, with no span involved. */
   def newRandom[F[_]: Sync]: F[CorrelationId] =
-    Sync[F].delay {
-      val bytes = new Array[Byte](Length / 2)
-      random.nextBytes(bytes)
-      CorrelationId.unsafe(bytes.map(byte => f"${byte & 0xff}%02x").mkString)
-    }
+    Sync[F].delay(CorrelationId.unsafe(Hex.toHexDigits(ThreadLocalRandom.current().nextLong())))
 
   /** Accepts a caller-supplied id, or `None` when it is not one KUI can use.
     *

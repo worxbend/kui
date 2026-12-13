@@ -25,7 +25,7 @@ final class ErrorCodeDocSuite extends FunSuite {
          || Code | HTTP | Retryable | Area | Meaning |
          || --- | --- | --- | --- | --- |
          || `KUI-CLUSTER-NOT-FOUND` | 404 | no | CLUSTER | No cluster with this id is configured in KUI. |
-         || `KUI-TIMEOUT` | 408 | yes | TIMEOUT | The operation did not finish inside its time budget. |
+         || `KUI-TIMEOUT` | 504 | yes | TIMEOUT | The operation did not finish inside its time budget. |
          |""".stripMargin
     )
   }

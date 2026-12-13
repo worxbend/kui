@@ -90,6 +90,37 @@ final class PrincipalCodecSuite extends FunSuite {
     }
   }
 
+  test("claims with invalid opaque identifiers or out-of-range timestamps fail as malformed") {
+    val validJson = io.circe.syntax.EncoderOps(claims()).asJson
+
+    def mutate(field: String, value: io.circe.Json): SignedPrincipal =
+      SignedPrincipal.unsafe(validJson.mapObject(_.add(field, value)).noSpaces)
+
+    val invalidPayloads = List(
+      "empty sub" -> mutate("sub", io.circe.Json.fromString("")),
+      "over-long sub" -> mutate("sub", io.circe.Json.fromString("a" * 256)),
+      "invalid aud" -> mutate("aud", io.circe.Json.fromString("Not A Valid Slug")),
+      "empty aud" -> mutate("aud", io.circe.Json.fromString("")),
+      "empty role" -> mutate("roles", io.circe.Json.arr(io.circe.Json.fromString(""))),
+      "over-long role" -> mutate("roles", io.circe.Json.arr(io.circe.Json.fromString("r" * 256))),
+      "overflow iat" -> mutate("iat", io.circe.Json.fromLong(Long.MaxValue)),
+      "underflow iat" -> mutate("iat", io.circe.Json.fromLong(Long.MinValue)),
+      "overflow exp" -> mutate("exp", io.circe.Json.fromLong(Long.MaxValue)),
+      "underflow exp" -> mutate("exp", io.circe.Json.fromLong(Long.MinValue))
+    )
+
+    invalidPayloads.foreach { case (label, token) =>
+      assert(
+        io.circe.parser.decode[PrincipalClaims](token.value).isLeft,
+        s"expected decode failure for $label"
+      )
+      codec.verify(token, service, digest, now) match {
+        case Left(PrincipalError.Malformed(_)) => ()
+        case other => fail(s"expected PrincipalError.Malformed for $label, got $other")
+      }
+    }
+  }
+
   test("an empty header is not a token") {
     assertEquals(SignedPrincipal.from(""), Left(PrincipalError.Missing))
     assertEquals(SignedPrincipal.from("   "), Left(PrincipalError.Missing))

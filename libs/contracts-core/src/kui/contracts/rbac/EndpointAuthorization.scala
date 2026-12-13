@@ -198,6 +198,54 @@ object EndpointAuthorization {
           .map(resources => AccessRequest(cluster, resources.flatten, OperationName(declared.operation)))
     }
 
+  /** The complete authorization question when the owning service has already decoded body-named resources.
+    *
+    * Every [[NameSource.RequestBody]] requirement must be present and non-empty in `bodyResources`; an absent
+    * or empty entry returns `Left` so callers fail closed instead of dropping the check.
+    */
+  def accessRequestWithBody(
+      endpoint: AnyEndpoint,
+      cluster: Option[ClusterId],
+      requestSegments: List[String],
+      bodyResources: Map[String, List[String]]
+  ): Either[String, AccessRequest] =
+    of(endpoint) match {
+      case None =>
+        Left(
+          s"${endpoint.info.name.getOrElse(endpoint.showShort)} declares no authorization requirement, " +
+            "so no permission check can be run for it"
+        )
+
+      case Some(declared) =>
+        declared.requirements
+          .traverse(requirement => accessWithBody(endpoint, requirement, requestSegments, bodyResources))
+          .map(resources => AccessRequest(cluster, resources.flatten, OperationName(declared.operation)))
+    }
+
+  private def accessWithBody(
+      endpoint: AnyEndpoint,
+      requirement: ResourceRequirement,
+      requestSegments: List[String],
+      bodyResources: Map[String, List[String]]
+  ): Either[String, List[ResourceAccess]] =
+    requirement.name match {
+      case NameSource.RequestBody(field) =>
+        bodyResources.get(field) match {
+          case Some(names) if names.nonEmpty =>
+            Right(
+              names.map(value => ResourceAccess(requirement.resource, Some(value), requirement.actions, None))
+            )
+          case _ =>
+            Left(
+              s"${endpoint.info.name.getOrElse(endpoint.showShort)} names its resource with the body " +
+                s"field '$field', which was not supplied for authorization"
+            )
+        }
+
+      case _ =>
+        access(endpoint, requirement, requestSegments).map(_.toList)
+    }
+
   private def access(
       endpoint: AnyEndpoint,
       requirement: ResourceRequirement,

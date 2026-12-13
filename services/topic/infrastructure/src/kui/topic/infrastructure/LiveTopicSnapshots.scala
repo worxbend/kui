@@ -49,7 +49,8 @@ object LiveTopicSnapshots {
       admin: TopicAdmin[F],
       interval: FiniteDuration,
       metrics: CacheMetrics[F],
-      logger: StructuredLogger[F]
+      logger: StructuredLogger[F],
+      scrapeTimeout: Option[FiniteDuration] = None
   ): Resource[F, TopicSnapshots[F]] =
     clusters
       .traverse(cluster =>
@@ -64,7 +65,7 @@ object LiveTopicSnapshots {
           .flatMap(previous =>
             SnapshotCell
               .resource[F, TopicSnapshot](Name, cluster, interval, metrics, Some(logger))(
-                scrape[F](cluster, admin, previous)
+                scrape[F](cluster, admin, previous, scrapeTimeout)
               )
               .map(cluster -> _)
           )
@@ -111,10 +112,22 @@ object LiveTopicSnapshots {
   def scrape[F[_]: {Temporal, Clock}](
       cluster: ClusterId,
       admin: TopicAdmin[F],
-      previous: Ref[F, Option[TopicSnapshot]]
-  ): F[TopicSnapshot] =
+      previous: Ref[F, Option[TopicSnapshot]],
+      scrapeTimeout: Option[FiniteDuration] = None
+  ): F[TopicSnapshot] = {
+    val rawScrape = admin.scrape(cluster)
+    val boundedScrape = scrapeTimeout.fold(rawScrape)(budget =>
+      Temporal[F].timeoutTo(
+        rawScrape,
+        budget,
+        Temporal[F].raiseError(
+          SnapshotLoadFailure(InfrastructureError.Timeout("kafka.scrape", budget.toMillis))
+        )
+      )
+    )
+
     for {
-      result <- admin.scrape(cluster)
+      result <- boundedScrape
       now <- Clock[F].realTimeInstant
       before <- previous.get
       snapshot <- result match {
@@ -130,6 +143,7 @@ object LiveTopicSnapshots {
       // actually was.
       _ <- previous.set(Some(snapshot))
     } yield snapshot
+  }
 
   /** A `TopicError` as the `KuiError` a snapshot's `Offline` status carries.
     *
@@ -142,6 +156,10 @@ object LiveTopicSnapshots {
     failure match {
       case TopicError.Forbidden(detail) =>
         kui.kernel.error.ApplicationError.Forbidden(s"KUI is not authorized: $detail")
+      case TopicError.Unreachable(detail, true) =>
+        InfrastructureError.Timeout(s"kafka: $detail", 0L)
+      case TopicError.Unreachable(detail, false) =>
+        InfrastructureError.Unreachable("kafka", detail)
       case other => InfrastructureError.Unreachable("kafka", other.message)
     }
 

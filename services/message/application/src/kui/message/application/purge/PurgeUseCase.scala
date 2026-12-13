@@ -112,9 +112,20 @@ object PurgeUseCase {
           token: String
       ): F[Either[KuiError, (PurgePlan, PurgeResult)]] =
         (for {
+          // ADR-047: refuse read-only (and unknown) clusters before any Kafka AdminClient RPC.
+          _ <- EitherT(writable(cluster))
           now <- EitherT.liftF(Temporal[F].realTimeInstant)
+          // Verify token length, HMAC signature, expiry, cluster, and topic before contacting Kafka.
+          verified <- EitherT(tokens.verifyClaims(cluster, topic, token, now))
+          planned = verified.partitions
           identity <- EitherT(deleter.topicId(cluster, topic))
-          planned <- EitherT(tokens.verify(cluster, topic, token, now, identity))
+          _ <- EitherT.fromEither[F](
+            Either.cond(
+              identity.nonEmpty && verified.topicId == identity,
+              (),
+              PurgeToken.InvalidToken
+            )
+          )
           plan = PurgePlan.of(topic, planned, None, now)
           _ <- EitherT.fromEither[F](
             // A token over no partitions is a plan for a topic that was already empty. Applying it would

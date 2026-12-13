@@ -1,0 +1,9 @@
+{
+  "subject" : "orders-value",
+  "format" : "AVRO",
+  "versionCount" : 3,
+  "compatibility" : {
+    "level" : "BACKWARD_TRANSITIVE",
+    "inheritedFromGlobal" : true
+  }
+}

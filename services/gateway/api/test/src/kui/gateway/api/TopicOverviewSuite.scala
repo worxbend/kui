@@ -4,6 +4,7 @@ import scala.concurrent.duration.DurationInt
 
 import cats.effect.IO
 import cats.effect.kernel.Resource
+import cats.effect.testkit.TestControl
 import fs2.Stream
 import io.circe.Json
 import io.circe.parser.parse
@@ -12,7 +13,7 @@ import sttp.capabilities.fs2.Fs2Streams
 import sttp.tapir.{Endpoint, PublicEndpoint}
 
 import kui.contracts.ErrorEnvelope
-import kui.contracts.capability.CapabilityKey
+import kui.contracts.capability.{CapabilityKey, ReasonCode}
 import kui.gateway.application.capability.{
   CapabilityRegistry,
   CapabilitySignals,
@@ -20,7 +21,7 @@ import kui.gateway.application.capability.{
   RegistryConfig
 }
 import kui.gateway.application.client.{CallContext, ServiceClient}
-import kui.gateway.application.topic.TopicOverviewUseCase
+import kui.gateway.application.topic.{ConsumerGroupsSource, TopicOverviewUseCase}
 import kui.gateway.contract.TopicOverviewEndpoints
 import kui.gateway.contract.dto.TopicOverviewDto
 import kui.http.sse.SseEvent
@@ -279,5 +280,83 @@ final class TopicOverviewSuite extends CatsEffectSuite {
       !proxied.contains(TopicOverviewEndpoints.overview.showPathTemplate().takeWhile(_ != '?')),
       proxied.toString
     )
+  }
+
+  test("secondary section sources report transport failures to capability signals") {
+    val consumer = ServiceId.unsafe("consumer")
+    val unreachable = InfrastructureError.Timeout("consumer", 3000L)
+    val failingConsumers = new ServiceClient[IO] {
+      val service: ServiceId = consumer
+      def circuitStates: Stream[IO, CircuitEvent] = Stream.empty
+      def call[I, O](endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, O, Any], input: I)(
+          ctx: CallContext
+      ): IO[Either[KuiError, O]] = IO.pure(Left(unreachable))
+      def callPublic[I, O](endpoint: PublicEndpoint[I, ErrorEnvelope, O, Any], input: I)(
+          ctx: CallContext
+      ): IO[Either[KuiError, O]] = IO.raiseError(new UnsupportedOperationException)
+      def stream[I](
+          endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, Stream[IO, Byte], Fs2Streams[IO]],
+          input: I
+      )(ctx: CallContext): Stream[IO, SseEvent] = Stream.empty
+    }
+
+    val consumerSource = ConsumerGroupsSource[IO](failingConsumers)
+
+    overviewOf(Right(detailResponse), Map(TopicOverviewDto.ConsumerGroupsSection -> consumerSource)).use {
+      case (useCase, signal) =>
+        for {
+          result <- useCase.overview(
+            ClusterId.unsafe("prod-eu"),
+            TopicName.unsafe("orders"),
+            kui.security.Principal.Anonymous,
+            kui.kernel.CorrelationId.unsafe("11111111-1111-1111-1111-111111111111")
+          )
+          consumerInputs <- signal.inputs(CapabilityKey(consumer, None))
+        } yield {
+          assertEquals(statuses(result).get("consumerGroups"), Some("unavailable"))
+          assertEquals(statuses(result).get("topic"), Some("ok"))
+          assert(
+            consumerInputs.readiness.exists {
+              case ReadinessSignal.NotReady(ReasonCode.UpstreamTimeout, _, _) => true
+              case _ => false
+            },
+            s"secondary source timeout was not reported to capability signals: ${consumerInputs.readiness}"
+          )
+        }
+    }
+  }
+
+  test("registered secondary section sources are fetched in parallel") {
+    def delayedSource(value: String): TopicOverviewUseCase.SectionSource[IO] =
+      new TopicOverviewUseCase.SectionSource[IO] {
+        def fetch(
+            cluster: ClusterId,
+            topic: TopicName,
+            context: CallContext
+        ): IO[Either[KuiError, List[Json]]] =
+          IO.sleep(1.second).as(Right(List(Json.fromString(value))))
+      }
+
+    val sources = Map(
+      TopicOverviewDto.ConsumerGroupsSection -> delayedSource("g"),
+      TopicOverviewDto.ConnectorsSection -> delayedSource("c"),
+      TopicOverviewDto.AclsSection -> delayedSource("a"),
+      TopicOverviewDto.SchemasSection -> delayedSource("s")
+    )
+
+    val program =
+      for {
+        started <- IO.monotonic
+        result <- ask(Right(detailResponse), sources)
+        ended <- IO.monotonic
+      } yield (result, ended - started)
+
+    TestControl.executeEmbed(program).map { case (result, elapsed) =>
+      assertEquals(statuses(result).get("consumerGroups"), Some("ok"))
+      assertEquals(statuses(result).get("connectors"), Some("ok"))
+      assertEquals(statuses(result).get("acls"), Some("ok"))
+      assertEquals(statuses(result).get("schemas"), Some("ok"))
+      assertEquals(elapsed, 1.second, s"four 1s sources ran sequentially instead of in parallel: $elapsed")
+    }
   }
 }

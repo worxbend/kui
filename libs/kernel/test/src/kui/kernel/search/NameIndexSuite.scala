@@ -111,6 +111,15 @@ final class NameIndexSuite extends ScalaCheckSuite {
     assertEquals(NameIndex.of(List("INVENTORY")).search("inv", SearchMode.Plain), List("INVENTORY"))
   }
 
+  test("a supplementary capital letter matches its lowercase form") {
+    val capital = new String(Character.toChars(0x10400))
+    val small = new String(Character.toChars(0x10428))
+    val name = s"topic-$capital"
+
+    assertEquals(NameIndex.fold(capital), small)
+    assertEquals(NameIndex.of(List(name)).search(small, SearchMode.Plain), List(name))
+  }
+
   // -------------------------------------------------------------------------------------------
   // Scoring
   // -------------------------------------------------------------------------------------------
@@ -163,6 +172,19 @@ final class NameIndexSuite extends ScalaCheckSuite {
     )
   }
 
-  /** Locale-independent lowercasing, restated here so the expectation cannot borrow the bug it checks. */
-  private def lower(raw: String): String = raw.map(_.toLower)
+  /** Locale-independent lowercasing, per code point, so the oracle does not copy a UTF-16 fold. */
+  private def lower(raw: String): String = {
+    val builder = new StringBuilder(raw.length)
+
+    @annotation.tailrec
+    def appendAt(index: Int): String =
+      if index >= raw.length then builder.result()
+      else {
+        val codePoint = raw.codePointAt(index)
+        builder.append(new String(Character.toChars(Character.toLowerCase(codePoint)))): Unit
+        appendAt(index + Character.charCount(codePoint))
+      }
+
+    appendAt(0)
+  }
 }

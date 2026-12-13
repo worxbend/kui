@@ -1,0 +1,14 @@
+{
+  "subject" : "orders-value",
+  "version" : 3,
+  "id" : 42,
+  "schemaType" : "AVRO",
+  "definition" : "{\"type\":\"record\",\"name\":\"Order\",\"fields\":[{\"name\":\"id\",\"type\":\"string\"}]}",
+  "references" : [
+    {
+      "name" : "Address",
+      "subject" : "address-value",
+      "version" : 2
+    }
+  ]
+}

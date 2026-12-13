@@ -57,6 +57,18 @@ final class BootstrapServersSuite extends KuiSuite {
 
   test("acceptsABracketedIpv6Literal") {
     assertEquals(hosts("[::1]:9092"), Right(List("[::1]:9092")))
+    assertEquals(hosts("[::1]:9092,broker:9092"), Right(List("[::1]:9092", "broker:9092")))
+  }
+
+  test("rejectsAnIpv6LiteralThatHasNoPort") {
+    assertEquals(parsed("::1"), Left("bootstrapServers"))
+    assertEquals(parsed("a:9092,::1"), Left("bootstrapServers"))
+    assertEquals(parsed("[::1]"), Left("bootstrapServers"))
+  }
+
+  test("rejectsAnUnbracketedHostThatContainsMoreThanOneColon") {
+    assertEquals(parsed("host:name:9092"), Left("bootstrapServers"))
+    assertEquals(parsed("[]:9092"), Left("bootstrapServers"))
   }
 
   property("valueRoundTripsThroughFromForEveryGeneratedList") {

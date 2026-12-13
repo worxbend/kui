@@ -29,7 +29,7 @@ final class TopicErrorsSuite extends FunSuite {
     assertEquals(codeAndStatus(TopicError.Forbidden("no DESCRIBE")), (ErrorCode.Forbidden, 403))
     assertEquals(
       codeAndStatus(TopicError.Unreachable("leader election", retryable = true)),
-      (ErrorCode.Timeout, 408)
+      (ErrorCode.Timeout, 504)
     )
     assertEquals(
       codeAndStatus(TopicError.Unreachable("bad truststore", retryable = false)),

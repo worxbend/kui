@@ -1,11 +1,17 @@
 package kui.http.principal
 
+import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 
-import munit.FunSuite
+import cats.effect.{IO, Ref}
+import munit.CatsEffectSuite
+import org.typelevel.log4cats.SelfAwareStructuredLogger
+import org.typelevel.otel4s.metrics.Counter
 
-import kui.kernel.UserName
-import kui.security.{Principal, PrincipalKind}
+import kui.kernel.{CorrelationId, ServiceId, UserName}
+import kui.observability.ContextKeys
+import kui.security.{Principal, PrincipalClaims, PrincipalCodec, PrincipalKind, RequestDigest}
+import kui.testkit.fakes.FakeStructuredLogger
 
 /** The identity a log line may carry, pinned against a digest this file computes for itself.
   *
@@ -20,7 +26,12 @@ import kui.security.{Principal, PrincipalKind}
   * deployment apart, and short enough to read — and the reason the log carries a hash at all is that a log
   * file is read by more people, kept for longer and exported more often than any other store in the system.
   */
-final class PrincipalIdentitySuite extends FunSuite {
+final class PrincipalIdentitySuite extends CatsEffectSuite {
+
+  private val service: ServiceId = ServiceId.unsafe("cluster")
+  private val digest: RequestDigest = RequestDigest.ofRequestLine("GET", "/internal/v1/clusters")
+  private val requestContext: RequestContext =
+    RequestContext(digest, Some(CorrelationId.unsafe("corr-123")))
 
   private def principal(name: String): Principal =
     Principal(UserName.unsafe(name), Set.empty, PrincipalKind.Session)
@@ -29,9 +40,64 @@ final class PrincipalIdentitySuite extends FunSuite {
   private def sha256Hex(text: String): String =
     MessageDigest
       .getInstance("SHA-256")
-      .digest(text.getBytes("UTF-8"))
+      .digest(text.getBytes(StandardCharsets.UTF_8))
       .map(byte => f"${byte & 0xff}%02x")
       .mkString
+
+  private def signedToken(codec: PrincipalCodec[IO], user: String): IO[kui.security.SignedPrincipal] =
+    IO.realTimeInstant.flatMap { now =>
+      codec.sign(
+        PrincipalClaims(
+          subject = UserName.unsafe(user),
+          roles = Set.empty,
+          kind = PrincipalKind.Session,
+          sessionRef = None,
+          issuedAt = now,
+          expiresAt = now.plusSeconds(60L),
+          audience = service,
+          requestDigest = digest
+        )
+      )
+    }
+
+  private def selfAwareLogger(
+      debugEnabled: Boolean,
+      recorded: Ref[IO, List[(Map[String, String], String)]]
+  ): SelfAwareStructuredLogger[IO] =
+    new SelfAwareStructuredLogger[IO] {
+      def isTraceEnabled: IO[Boolean] = IO.pure(false)
+      def isDebugEnabled: IO[Boolean] = IO.pure(debugEnabled)
+      def isInfoEnabled: IO[Boolean] = IO.pure(true)
+      def isWarnEnabled: IO[Boolean] = IO.pure(true)
+      def isErrorEnabled: IO[Boolean] = IO.pure(true)
+
+      def trace(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+      def debug(ctx: Map[String, String])(msg: => String): IO[Unit] =
+        recorded.update(_ :+ (ctx -> msg))
+      def info(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+      def warn(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+      def error(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+
+      def trace(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+      def debug(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] =
+        recorded.update(_ :+ (ctx -> msg))
+      def info(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+      def warn(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+      def error(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+
+      def trace(msg: => String): IO[Unit] = IO.unit
+      def debug(msg: => String): IO[Unit] = recorded.update(_ :+ (Map.empty[String, String] -> msg))
+      def info(msg: => String): IO[Unit] = IO.unit
+      def warn(msg: => String): IO[Unit] = IO.unit
+      def error(msg: => String): IO[Unit] = IO.unit
+
+      def trace(t: Throwable)(msg: => String): IO[Unit] = IO.unit
+      def debug(t: Throwable)(msg: => String): IO[Unit] =
+        recorded.update(_ :+ (Map.empty[String, String] -> msg))
+      def info(t: Throwable)(msg: => String): IO[Unit] = IO.unit
+      def warn(t: Throwable)(msg: => String): IO[Unit] = IO.unit
+      def error(t: Throwable)(msg: => String): IO[Unit] = IO.unit
+    }
 
   test("a hashed user id is the first sixteen hex characters of the SHA-256 of the login name") {
     val hashed = PrincipalVerification.hashedUserId(principal("alice"))
@@ -60,5 +126,66 @@ final class PrincipalIdentitySuite extends FunSuite {
       PrincipalVerification.hashedUserId(principal("alice")),
       PrincipalVerification.hashedUserId(principal("bob"))
     )
+  }
+
+  test("verify skips debug emission on a SelfAwareStructuredLogger when debug is disabled") {
+    val codec = PrincipalCodec.inProcess[IO]
+
+    for {
+      recorded <- Ref.of[IO, List[(Map[String, String], String)]](Nil)
+      logger = selfAwareLogger(debugEnabled = false, recorded)
+      token <- signedToken(codec, "alice")
+      outcome <- PrincipalVerification.verify[IO](codec, service, logger, Counter.noop[IO, Long])(
+        token,
+        requestContext
+      )
+      debugLogs <- recorded.get
+    } yield {
+      assertEquals(outcome.map(_.name.value), Right("alice"))
+      assertEquals(debugLogs, Nil)
+    }
+  }
+
+  test("verify emits user.id debug entry when debug is enabled on a SelfAwareStructuredLogger") {
+    val codec = PrincipalCodec.inProcess[IO]
+
+    for {
+      recorded <- Ref.of[IO, List[(Map[String, String], String)]](Nil)
+      logger = selfAwareLogger(debugEnabled = true, recorded)
+      token <- signedToken(codec, "alice")
+      outcome <- PrincipalVerification.verify[IO](codec, service, logger, Counter.noop[IO, Long])(
+        token,
+        requestContext
+      )
+      debugLogs <- recorded.get
+    } yield {
+      assertEquals(outcome.map(_.name.value), Right("alice"))
+      assertEquals(debugLogs.size, 1)
+      val (ctx, message) = debugLogs.head
+      assertEquals(ctx.get(ContextKeys.UserId), Some(sha256Hex("alice").take(16)))
+      assertEquals(ctx.get(ContextKeys.ServiceName), Some(service.value))
+      assertEquals(ctx.get(ContextKeys.Operation), Some("GET /internal/v1/clusters"))
+      assertEquals(ctx.get(ContextKeys.CorrelationId), Some("corr-123"))
+      assertEquals(message, "verified a session principal")
+    }
+  }
+
+  test("verify still emits debug entry for plain non-self-aware StructuredLogger test doubles") {
+    val codec = PrincipalCodec.inProcess[IO]
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      token <- signedToken(codec, "alice")
+      outcome <- PrincipalVerification.verify[IO](codec, service, logger, Counter.noop[IO, Long])(
+        token,
+        requestContext
+      )
+      entries <- logger.entries
+    } yield {
+      assertEquals(outcome.map(_.name.value), Right("alice"))
+      assertEquals(entries.size, 1)
+      assertEquals(entries.head.level, "debug")
+      assertEquals(entries.head.context.get(ContextKeys.UserId), Some(sha256Hex("alice").take(16)))
+    }
   }
 }

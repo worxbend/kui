@@ -2,7 +2,7 @@ package kui.topic.infrastructure
 
 import scala.jdk.CollectionConverters.*
 
-import cats.effect.IO
+import cats.effect.{IO, Ref, Resource}
 import org.apache.kafka.clients.admin.{
   Admin,
   Config,
@@ -15,9 +15,15 @@ import org.apache.kafka.clients.admin.{
   TopicListing
 }
 import org.apache.kafka.common.config.ConfigResource
-import org.apache.kafka.common.errors.TopicAuthorizationException
+import org.apache.kafka.common.errors.{
+  SaslAuthenticationException,
+  TimeoutException,
+  TopicAuthorizationException,
+  UnknownTopicOrPartitionException
+}
 import org.apache.kafka.common.{KafkaFuture, Node, TopicCollection, TopicPartition, Uuid}
 
+import kui.kafka.{AdminClientPool, AdminMetrics}
 import kui.kernel.cluster.{
   AdminTuning,
   BootstrapServers,
@@ -28,6 +34,7 @@ import kui.kernel.cluster.{
 import kui.kernel.{ClusterId, TopicName}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
+import kui.topic.domain.TopicError
 
 /** The batched cleanup-policy read, driven through the adapter rather than around it.
   *
@@ -160,10 +167,25 @@ final class KafkaTopicScrapeSuite extends KuiIOSuite {
     }
 
   private def adminOver(client: Admin): IO[(KafkaTopicAdmin[IO], RecordingAdminPool)] =
+    adminAndLoggerOver(client).map { case (admin, pool, _) => (admin, pool) }
+
+  private def adminAndLoggerOver(
+      client: Admin
+  ): IO[(KafkaTopicAdmin[IO], RecordingAdminPool, FakeStructuredLogger[IO])] =
     for {
       pool <- RecordingAdminPool(client)
       logger <- FakeStructuredLogger[IO]
-    } yield (new KafkaTopicAdmin[IO](pool, _ => Some(connection), "__", logger), pool)
+    } yield (new KafkaTopicAdmin[IO](pool, _ => Some(connection), "__", logger), pool, logger)
+
+  private def pooledAdmin(
+      client: Admin
+  ): Resource[IO, (KafkaTopicAdmin[IO], Ref[IO, Int], FakeStructuredLogger[IO])] =
+    for {
+      created <- Resource.eval(Ref.of[IO, Int](0))
+      logger <- Resource.eval(FakeStructuredLogger[IO])
+      factory: AdminClientPool.Factory[IO] = (_, _, _) => Resource.eval(created.update(_ + 1).as(client))
+      pool <- AdminClientPool.resourceWith[IO](AdminMetrics.noop[IO], factory, Some(logger))
+    } yield (new KafkaTopicAdmin[IO](pool, _ => Some(connection), "__", logger), created, logger)
 
   test("topic detail retains Kafka identity but never treats the zero UUID as known") {
     val id = Uuid.fromString("AAAAAAAAAAAAAAAAAAAAAQ")
@@ -262,6 +284,244 @@ final class KafkaTopicScrapeSuite extends KuiIOSuite {
     } yield {
       assertEquals(scraped.toOption.map(_.topics.size), Some(10000))
       assertEquals(configCalls, 50)
+    }
+  }
+
+  test("describeTopics propagates reconnect failures, invalidates the client, and aborts remaining batches") {
+    val names = (1 to 1200).toList.map(index => f"topic-$index%04d")
+    val timeout = new TimeoutException("timed out talking to broker")
+    val client = StubAdmin {
+      case ("listTopics", _) =>
+        KuiTopicAdminResults.listTopics(
+          names.map(name => name -> new TopicListing(name, Uuid.randomUuid(), false)).toMap.asJava
+        )
+      case ("describeTopics", (asked: TopicCollection.TopicNameCollection) :: _) =>
+        KuiTopicAdminResults.describeTopics(
+          asked.topicNames.asScala.toList
+            .map(name => name -> KuiTopicAdminResults.failed[TopicDescription](timeout))
+            .toMap
+            .asJava
+        )
+    }
+
+    for {
+      (admin, pool, logger) <- adminAndLoggerOver(client)
+      scraped <- admin.scrape(cluster)
+      describeCalls <- pool.runsOf("describeTopics")
+      entries <- logger.entries
+      rebuilt <- pooledAdmin(client).use { case (pooled, created, _) =>
+        for {
+          first <- pooled.scrape(cluster)
+          second <- pooled.scrape(cluster)
+          count <- created.get
+        } yield (first, second, count)
+      }
+    } yield {
+      assertEquals(scraped, Left(TopicError.Unreachable("Timeout", retryable = true)))
+      // 1200 topics = 3 batches of 500; aborting on the first batch avoids 3x timeout amplification.
+      assertEquals(describeCalls, 1)
+      assert(
+        entries.exists(e => e.level == "warn" && e.throwable.contains(timeout)),
+        s"expected warn log with unwrapped timeout, got $entries"
+      )
+      // Real AdminClientPool saw the escaped TimeoutException and invalidated the client between scrapes.
+      assertEquals(rebuilt._1, Left(TopicError.Unreachable("Timeout", retryable = true)))
+      assertEquals(rebuilt._2, Left(TopicError.Unreachable("Timeout", retryable = true)))
+      assertEquals(rebuilt._3, 2)
+    }
+  }
+
+  test("describeTopics suppresses per-topic authorization failures into incomplete without invalidating") {
+    val names = List("orders", "secret")
+    val client = StubAdmin {
+      case ("listTopics", _) =>
+        KuiTopicAdminResults.listTopics(
+          names.map(name => name -> new TopicListing(name, Uuid.randomUuid(), false)).toMap.asJava
+        )
+      case ("describeTopics", (asked: TopicCollection.TopicNameCollection) :: _) =>
+        KuiTopicAdminResults.describeTopics(
+          asked.topicNames.asScala.toList
+            .map {
+              case "secret" =>
+                "secret" -> KuiTopicAdminResults.failed[TopicDescription](
+                  new TopicAuthorizationException("no acl")
+                )
+              case name => name -> KafkaFuture.completedFuture(description(name, Uuid.ZERO_UUID))
+            }
+            .toMap
+            .asJava
+        )
+      case ("listOffsets", (asked: java.util.Map[?, ?]) :: _) =>
+        new ListOffsetsResult(
+          asked.keySet.asScala.toList
+            .collect { case partition: TopicPartition => partition }
+            .map(partition =>
+              partition -> KafkaFuture.completedFuture(
+                new ListOffsetsResult.ListOffsetsResultInfo(0L, 0L, java.util.Optional.empty[Integer])
+              )
+            )
+            .toMap
+            .asJava
+        )
+      case ("describeLogDirs", (asked: java.util.Collection[?]) :: _) =>
+        KuiTopicAdminResults.describeLogDirs(
+          asked.asScala.toList
+            .collect { case id: Integer => id }
+            .map(id => id -> KafkaFuture.completedFuture(Map.empty[String, LogDirDescription].asJava))
+            .toMap
+            .asJava
+        )
+      case ("describeConfigs", (asked: java.util.Collection[?]) :: _) =>
+        KuiTopicAdminResults.describeConfigs(
+          asked.asScala.toList
+            .collect { case resource: ConfigResource => resource }
+            .map(resource => resource -> KafkaFuture.completedFuture(policyConfig("delete")))
+            .toMap
+            .asJava
+        )
+    }
+
+    pooledAdmin(client).use { case (pooled, created, _) =>
+      for {
+        first <- pooled.scrape(cluster)
+        second <- pooled.scrape(cluster)
+        count <- created.get
+      } yield {
+        val result = first.toOption.getOrElse(fail(s"expected partial scrape success, got $first"))
+        assertEquals(result.topics.map(_.name), List(TopicName.unsafe("orders")))
+        assertEquals(result.incomplete.keySet, Set(TopicName.unsafe("secret")))
+        assert(second.isRight)
+        // Client was NOT invalidated because TopicAuthorizationException is suppressible.
+        assertEquals(count, 1)
+      }
+    }
+  }
+
+  test("cleanupPolicies lets reconnect failures invalidate the client and short-circuits remaining batches") {
+    val names = (1 to 600).toList.map(index => f"topic-$index%04d")
+    val timeout = new TimeoutException("describeConfigs timed out")
+    val client = cluster(names, _ => Left(timeout))
+
+    for {
+      (admin, pool, logger) <- adminAndLoggerOver(client)
+      scraped <- admin.scrape(cluster)
+      configCalls <- pool.runsOf("describeConfigs.batch")
+      entries <- logger.entries
+      rebuilt <- pooledAdmin(client).use { case (pooled, created, _) =>
+        for {
+          _ <- pooled.scrape(cluster)
+          _ <- pooled.scrape(cluster)
+          count <- created.get
+        } yield count
+      }
+    } yield {
+      val result = scraped.toOption.getOrElse(fail(s"cleanupPolicies failure must not drop rows: $scraped"))
+      assertEquals(result.topics.size, 600)
+      assertEquals(result.topics.flatMap(_.cleanupPolicy), Nil)
+      // 600 topics = 3 batches of 200; short-circuiting stops after batch 1.
+      assertEquals(configCalls, 1)
+      assert(entries.exists(e => e.level == "warn" && e.throwable.contains(timeout)))
+      // Real pool invalidated the client on the escaped TimeoutException and rebuilt it for the second scrape.
+      assertEquals(rebuilt, 2)
+    }
+  }
+
+  test("listOffsets short-circuits remaining batches and latest bound on reconnect timeout") {
+    val names = (1 to 2500).toList.map(index => f"topic-$index%04d")
+    val timeout = new TimeoutException("listOffsets timed out")
+    val client = StubAdmin {
+      case ("listTopics", _) =>
+        KuiTopicAdminResults.listTopics(
+          names.map(name => name -> new TopicListing(name, Uuid.randomUuid(), false)).toMap.asJava
+        )
+      case ("describeTopics", (asked: TopicCollection.TopicNameCollection) :: _) =>
+        KuiTopicAdminResults.describeTopics(
+          asked.topicNames.asScala.toList
+            .map(name => name -> KafkaFuture.completedFuture(description(name, Uuid.ZERO_UUID)))
+            .toMap
+            .asJava
+        )
+      case ("listOffsets", (asked: java.util.Map[?, ?]) :: _) =>
+        new ListOffsetsResult(
+          asked.keySet.asScala.toList
+            .collect { case partition: TopicPartition => partition }
+            .map(partition =>
+              partition -> KuiTopicAdminResults.failed[ListOffsetsResult.ListOffsetsResultInfo](timeout)
+            )
+            .toMap
+            .asJava
+        )
+      case ("describeLogDirs", (asked: java.util.Collection[?]) :: _) =>
+        KuiTopicAdminResults.describeLogDirs(
+          asked.asScala.toList
+            .collect { case id: Integer => id }
+            .map(id => id -> KafkaFuture.completedFuture(Map.empty[String, LogDirDescription].asJava))
+            .toMap
+            .asJava
+        )
+      case ("describeConfigs", (asked: java.util.Collection[?]) :: _) =>
+        KuiTopicAdminResults.describeConfigs(
+          asked.asScala.toList
+            .collect { case resource: ConfigResource => resource }
+            .map(resource => resource -> KafkaFuture.completedFuture(policyConfig("delete")))
+            .toMap
+            .asJava
+        )
+    }
+
+    for {
+      (admin, pool, logger) <- adminAndLoggerOver(client)
+      scraped <- admin.scrape(cluster)
+      earliestCalls <- pool.runsOf("listOffsets.earliest")
+      latestCalls <- pool.runsOf("listOffsets.latest")
+      entries <- logger.entries
+    } yield {
+      val result = scraped.toOption.getOrElse(fail(s"listOffsets failure must not drop rows: $scraped"))
+      assertEquals(result.topics.size, 2500)
+      assertEquals(earliestCalls, 1)
+      assertEquals(latestCalls, 0)
+      assert(entries.exists(e => e.level == "warn" && e.throwable.contains(timeout)))
+    }
+  }
+
+  test("withConnection logs infra failures at warn and domain refusals at debug without leaking text") {
+    val authErr = new SaslAuthenticationException("bad secret for User:CN=svc-kui")
+    val notFoundErr = new UnknownTopicOrPartitionException("missing topic")
+    val client = StubAdmin { case ("describeTopics", (asked: TopicCollection.TopicNameCollection) :: _) =>
+      val name = asked.topicNames.asScala.head
+      val err = if name == "missing" then notFoundErr else authErr
+      KuiTopicAdminResults.describeTopics(
+        Map(name -> KuiTopicAdminResults.failed[TopicDescription](err)).asJava
+      )
+    }
+
+    for {
+      (admin, _, logger) <- adminAndLoggerOver(client)
+      missing <- admin.detail(cluster, TopicName.unsafe("missing"))
+      authFailed <- admin.detail(cluster, TopicName.unsafe("orders"))
+      entries <- logger.entries
+    } yield {
+      assertEquals(missing, Left(TopicError.NotFound(TopicName.unsafe("missing"))))
+      assertEquals(authFailed, Left(TopicError.Unreachable("SaslAuthentication", retryable = false)))
+      assert(entries.exists(e => e.level == "debug" && e.throwable.contains(notFoundErr)))
+      assert(entries.exists(e => e.level == "warn" && e.throwable.contains(authErr)))
+    }
+  }
+
+  test("detail logs cleanupPolicy config read failures at debug rather than swallowing silently") {
+    val refusal = new TopicAuthorizationException("no describeConfigs acl")
+    val client = cluster(List("orders"), _ => Left(refusal))
+
+    for {
+      (admin, _, logger) <- adminAndLoggerOver(client)
+      detail <- admin.detail(cluster, TopicName.unsafe("orders"))
+      entries <- logger.entries
+    } yield {
+      assertEquals(detail.map(_.cleanupPolicy), Right(None))
+      assert(
+        entries.exists(e => e.level == "debug" && e.throwable.contains(refusal)),
+        s"expected debug log with unwrapped cleanupPolicy failure, got $entries"
+      )
     }
   }
 }

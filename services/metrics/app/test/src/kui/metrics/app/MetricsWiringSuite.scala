@@ -109,7 +109,8 @@ final class MetricsWiringSuite extends KuiIOSuite {
         IO.blocking {
           val counter = new AtomicInteger(0)
           val server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
-          server.setExecutor(Executors.newCachedThreadPool())
+          val executor = Executors.newCachedThreadPool()
+          server.setExecutor(executor)
           server.createContext(
             "/",
             (exchange: HttpExchange) => {
@@ -123,10 +124,15 @@ final class MetricsWiringSuite extends KuiIOSuite {
             }
           )
           server.start()
-          (server, new Exporter(server.getAddress.getPort, counter))
+          (server, executor, new Exporter(server.getAddress.getPort, counter))
         }
-      )((server, _) => IO.blocking(server.stop(0)))
-      .map((_, handle) => handle)
+      )((server, executor, _) =>
+        IO.blocking {
+          server.stop(0)
+          val _ = executor.shutdownNow()
+        }
+      )
+      .map((_, _, handle) => handle)
 
   // -----------------------------------------------------------------------------------------------
   // The configuration the wiring is built from
@@ -402,23 +408,46 @@ final class MetricsWiringSuite extends KuiIOSuite {
     // says why. ARCHITECTURE.md §14 is the rule; a card that quietly stayed empty would be the bug.
     for {
       log <- FakeStructuredLogger[IO]
-      document <- exporter(_ => exposition(1.0)).use { serving =>
+      observed <- exporter(_ => exposition(1.0)).use { serving =>
+        // Verify directly that `UrlPolicy.Strict` rejects this loopback address before wiring runs.
+        val policyCheck = SafeUrl.from(serving.url.value, UrlPolicy.Strict)
         wiring(metricsConfig(serving.url), UrlPolicy.Strict, log).use { server =>
-          IO.sleep(500.millis) *> throughputOf(server, quickstart)
+          for {
+            refusals <- untilNonEmpty(
+              log.entries.map(
+                _.filter(entry =>
+                  entry.level == "warn" && entry.message.toLowerCase.contains("could not be read")
+                )
+              ),
+              within = 10.seconds
+            )
+            document <- throughputOf(server, quickstart)
+            hits <- serving.hits
+          } yield (document, hits, refusals, policyCheck)
         }
       }
-      hits <- IO.pure(0)
       entries <- log.entries
     } yield {
+      val (document, hits, refusals, policyCheck) = observed
+      assert(
+        policyCheck.left.exists(_.message.toLowerCase.contains("loopback")),
+        s"expected strict URL policy to reject loopback address; got $policyCheck"
+      )
       assertEquals(measuredRates(document), Nil)
       // Still `ok` with a full axis of gaps, not a 500: the endpoint answers, and the operator's evidence
-      // is the log line naming the policy rather than a red panel naming nothing.
+      // is the log line naming the refused upstream rather than a red panel naming nothing.
       assertEquals(sectionStatus(document), "ok")
       assert(
-        entries.exists(entry => entry.message.toLowerCase.contains("could not be read")),
-        s"a refused address must be reported; entries were ${entries.map(_.message)}"
+        refusals.exists(entry =>
+          entry.level == "warn" &&
+            entry.context.get("cluster").contains(quickstart.value) &&
+            entry.context.get("error.code").contains("KUI-UPSTREAM-UNAVAILABLE") &&
+            entry.message.contains(s"metrics-exporter-${quickstart.value} could not be reached")
+        ),
+        s"a refused address must be reported with upstream name and error code; entries were " +
+          s"${entries.map(e => (e.level, e.context, e.message))}"
       )
-      assertEquals(hits, 0)
+      assertEquals(hits, 0, s"strict URL policy must never dial the loopback exporter; got $hits hits")
     }
   }
 

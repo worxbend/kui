@@ -13,7 +13,7 @@ import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.interceptor.Interceptor
 
 import kui.config.{HttpTlsConfig, PrincipalKeyConfig}
-import kui.gateway.api.auth.SessionMiddleware
+import kui.gateway.api.auth.{BrowserOidcState, EdgeRateLimiter, SessionMiddleware}
 import kui.gateway.api.client.SttpServiceClient
 import kui.gateway.api.openapi.DocsRoutes
 import kui.gateway.api.routing.{ContractRouting, PolicyRbacPreCheck, RbacPreCheck, ServiceContracts}
@@ -40,7 +40,7 @@ import kui.gateway.application.capability.{
 import kui.gateway.application.client.{ServiceClient, ServiceClients}
 import kui.gateway.application.cluster.ClusterOverviewUseCase
 import kui.gateway.application.search.{SearchSource, SearchUseCase}
-import kui.gateway.application.session.{InMemorySessionStore, SessionConfig}
+import kui.gateway.application.session.{InMemorySessionStore, SessionConfig, SessionSweep}
 import kui.gateway.application.topic.{ConsumerGroupsSource, TopicOverviewUseCase}
 import kui.http.health.ReadinessCheck
 import kui.http.upstream.HttpTls
@@ -152,6 +152,10 @@ object GatewayWiring {
     for {
       _ <- Resource.eval(warnIfInsecureCookies[F](logger, config))
       sessions <- InMemorySessionStore.resource[F](SessionConfig.Default)
+      _ <- SessionSweep.resource[F](sessions, SessionConfig.Default.sweepInterval, logger)
+      loginLimiter <- Resource.eval(EdgeRateLimiter.make[F]())
+      sessionCreationLimiter <- Resource.eval(EdgeRateLimiter.make[F]())
+      oidcStates <- Resource.eval(BrowserOidcState.make[F]())
       registry <- CapabilityRegistry.resource[F](RegistryConfig.Default, telemetry, logger)
       clients <- clients
       // The service list comes from the clients rather than from `config.gateway.services`, because those
@@ -202,7 +206,15 @@ object GatewayWiring {
         .find(_.service == ClusterServiceId)
         .traverse(
           ClusterOverviewUseCase
-            .resource[F](_, registry, signals, logger, topics = topicClient, groups = consumerClient)
+            .resource[F](
+              _,
+              registry,
+              signals,
+              logger,
+              topics = topicClient,
+              groups = consumerClient,
+              rbac = config.rbac
+            )
         )
       // The topic page's aggregation, on the same terms: a deployment with no topic service configured has
       // no client and therefore no route, so `/overview` 404s rather than answering a document whose topic
@@ -251,12 +263,15 @@ object GatewayWiring {
           overview.toList.flatMap(ClusterOverviewRoutes[F](_)) ++
           topicOverview.toList.flatMap(TopicOverviewRoutes[F](_)) ++
           search.toList.flatMap(SearchRoutes[F](_)) ++
-          messages.toList.flatMap(MessageStreamRoutes[F](_)) ++
+          messages.toList.flatMap(MessageStreamRoutes[F](_, rbac)) ++
           alerts.toList.flatMap(AlertsStreamRoutes[F](_, rbac)) ++
           ksql.toList.flatMap(KsqlStreamRoutes[F](_, rbac)) ++
           proxied ++
           DocsRoutes[F](docs, BasePath.normalize(config.server.basePath)),
-        identity
+        identity,
+        routedServices = Some(routed),
+        loginLimiter = Some(loginLimiter),
+        oidcStates = Some(oidcStates)
       ),
       interceptors = Cors.interceptor[F](config.gateway.cors).toList ++
         EdgeHeaders.interceptors[F] ++
@@ -266,7 +281,8 @@ object GatewayWiring {
           BasePath.normalize(config.server.basePath),
           secureCookies = !config.gateway.devInsecureCookies,
           authenticationRequired = config.auth.authType != kui.config.AuthType.Disabled,
-          trustedProxies = config.auth.trustedProxies
+          trustedProxies = config.auth.trustedProxies,
+          creationLimiter = Some(sessionCreationLimiter)
         ) ++
         instrumentation ++
         ErrorInterceptor.interceptors[F](logger),

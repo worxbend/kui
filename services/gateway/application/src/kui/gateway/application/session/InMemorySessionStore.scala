@@ -4,6 +4,8 @@ import java.security.SecureRandom
 import java.time.Instant
 import java.util.Base64
 
+import scala.collection.immutable.TreeMap
+
 import cats.effect.kernel.{Async, Resource, Sync}
 import cats.effect.std.AtomicCell
 import cats.syntax.all.*
@@ -32,16 +34,59 @@ object InMemorySessionStore {
 
   private val IdBytes: Int = 32
 
-  final private case class State(
-      sessions: Map[SessionId, Session],
-      // Most recently touched first. A separate ordering rather than sorting `sessions` by `lastSeenAt` on
-      // every eviction, because eviction happens on every `create` once the store is full, and re-sorting a
-      // map of ten thousand entries on every request a flood sends is the cost this exists to avoid.
-      order: Vector[SessionId],
-      retired: Vector[(SessionId, Instant)]
-  )
+  final private case class Pool(
+      sessions: Map[SessionId, (Long, Session)],
+      // Ordered by monotonic sequence number ascending, so `order.headOption` is the least-recently-touched
+      // entry in O(log n) rather than scanning every session on every create/touch.
+      order: TreeMap[Long, SessionId]
+  ) {
+    def get(id: SessionId): Option[Session] =
+      sessions.get(id).map(_._2)
 
-  private val EmptyState: State = State(Map.empty, Vector.empty, Vector.empty)
+    def remove(id: SessionId): Pool =
+      sessions.get(id).fold(this) { case (seq, _) =>
+        Pool(sessions - id, order - seq)
+      }
+
+    def put(session: Session, seq: Long, maxSessions: Int): Pool = {
+      val withoutOld = remove(session.id)
+      val bounded =
+        if withoutOld.sessions.size >= maxSessions then
+          withoutOld.order.headOption.fold(withoutOld) { case (oldestSeq, oldestId) =>
+            Pool(withoutOld.sessions - oldestId, withoutOld.order - oldestSeq)
+          }
+        else withoutOld
+      Pool(bounded.sessions + (session.id -> (seq, session)), bounded.order + (seq -> session.id))
+    }
+
+    def sweep(now: Instant, idleTimeout: java.time.Duration): (Pool, Int) = {
+      val (expired, alive) = sessions.partition { case (_, (_, session)) =>
+        session.isExpired(now, idleTimeout)
+      }
+      if expired.isEmpty then (this, 0)
+      else {
+        val nextOrder = expired.values.foldLeft(order) { case (acc, (seq, _)) => acc - seq }
+        (Pool(alive, nextOrder), expired.size)
+      }
+    }
+  }
+
+  private object Pool {
+    val Empty: Pool = Pool(Map.empty, TreeMap.empty)
+  }
+
+  final private case class State(
+      // Separate bounded pools: anonymous churn must never spend authenticated capacity.
+      anonymous: Pool,
+      authenticated: Pool,
+      nextSeq: Long,
+      retired: Vector[(SessionId, Instant)]
+  ) {
+    def find(id: SessionId): Option[Session] =
+      authenticated.get(id).orElse(anonymous.get(id))
+  }
+
+  private val EmptyState: State = State(Pool.Empty, Pool.Empty, 0L, Vector.empty)
 
   // Longer than the gateway's request timeout; bounded separately from both live-session pools.
   private val RetirementGrace: java.time.Duration = java.time.Duration.ofMinutes(5)
@@ -78,10 +123,10 @@ object InMemorySessionStore {
 
     def get(id: SessionId, now: Instant): F[Option[Session]] =
       cell.evalModify { state =>
-        state.sessions.get(id) match {
+        state.find(id) match {
           case Some(session) if !session.isExpired(now, idleTimeout) =>
             val touched = session.copy(lastSeenAt = now)
-            Sync[F].pure((touch(state, touched), Some(touched)))
+            Sync[F].pure((insert(state, touched), Some(touched)))
           case Some(_) =>
             // Expired, but not yet swept. Reported as absent — the caller must not be able to tell "expired"
             // from "never existed", which is the same information a forged id would otherwise leak.
@@ -94,7 +139,7 @@ object InMemorySessionStore {
     def rotate(id: SessionId, now: Instant): F[Option[Session]] =
       randomToken.flatMap { newId =>
         cell.evalModify { state =>
-          state.sessions.get(id) match {
+          state.find(id) match {
             case Some(existing) if !existing.isExpired(now, idleTimeout) =>
               val rotated = existing.copy(id = SessionId.unsafe(newId), lastSeenAt = now)
               Sync[F].pure((insert(retireState(state, id, now), rotated), Some(rotated)))
@@ -114,13 +159,14 @@ object InMemorySessionStore {
 
     def sweep(now: Instant): F[Int] =
       cell.evalModify { state =>
-        val (expired, alive) = state.sessions.partition((_, session) => session.isExpired(now, idleTimeout))
+        val (anonPool, anonExpired) = state.anonymous.sweep(now, idleTimeout)
+        val (authPool, authExpired) = state.authenticated.sweep(now, idleTimeout)
         val next = state.copy(
-          sessions = alive,
-          order = state.order.filter(alive.contains),
+          anonymous = anonPool,
+          authenticated = authPool,
           retired = state.retired.filter { case (_, until) => now.isBefore(until) }
         )
-        Sync[F].pure((next, expired.size))
+        Sync[F].pure((next, anonExpired + authExpired))
       }
 
     // -----------------------------------------------------------------------------------------------------
@@ -143,24 +189,26 @@ object InMemorySessionStore {
     /** Adds a session, evicting the least-recently-touched entry first if the store is already at capacity.
       */
     private def insert(state: State, session: Session): State = {
-      val withoutOld = remove(state, session.id)
-      // Separate bounded pools: anonymous churn must never spend authenticated capacity.
-      val samePool = withoutOld.order.filter(id =>
-        (withoutOld.sessions(id).principal.kind == PrincipalKind.Anonymous) ==
-          (session.principal.kind == PrincipalKind.Anonymous)
-      )
-      val bounded =
-        if samePool.sizeIs >= config.maxSessions then
-          samePool.lastOption.fold(withoutOld)(remove(withoutOld, _))
-        else withoutOld
-      bounded.copy(sessions = bounded.sessions + (session.id -> session), order = session.id +: bounded.order)
+      val seq = state.nextSeq
+      if session.principal.kind == PrincipalKind.Anonymous then
+        state.copy(
+          anonymous = state.anonymous.put(session, seq, config.maxSessions),
+          authenticated = state.authenticated.remove(session.id),
+          nextSeq = seq + 1L
+        )
+      else
+        state.copy(
+          anonymous = state.anonymous.remove(session.id),
+          authenticated = state.authenticated.put(session, seq, config.maxSessions),
+          nextSeq = seq + 1L
+        )
     }
 
-    private def touch(state: State, session: Session): State =
-      insert(remove(state, session.id), session)
-
     private def remove(state: State, id: SessionId): State =
-      state.copy(sessions = state.sessions - id, order = state.order.filterNot(_ == id))
+      state.copy(
+        anonymous = state.anonymous.remove(id),
+        authenticated = state.authenticated.remove(id)
+      )
 
     private def retireState(state: State, id: SessionId, now: Instant): State = {
       val retained = state.retired.filter { case (key, until) => key != id && now.isBefore(until) }

@@ -36,12 +36,13 @@ final class PurgeUseCaseSuite extends KuiIOSuite {
   /** A deleter that answers a fixed set of watermarks and remembers what it was asked to delete. */
   final private class FakeDeleter(
       val asked: Ref[IO, List[Map[PartitionId, Offset]]],
+      val topicIdCalls: Ref[IO, Int],
       watermarksOf: List[PlannedPurge],
       val identity: Ref[IO, String]
   ) extends RecordDeleter[IO] {
 
     def topicId(cluster: ClusterId, topic: TopicName): IO[Either[KuiError, String]] =
-      identity.get.map(Right(_))
+      topicIdCalls.update(_ + 1) >> identity.get.map(Right(_))
 
     def watermarks(cluster: ClusterId, topic: TopicName): IO[Either[KuiError, List[PlannedPurge]]] =
       IO.pure(Right(watermarksOf))
@@ -67,8 +68,9 @@ final class PurgeUseCaseSuite extends KuiIOSuite {
       logger <- FakeStructuredLogger[IO]
       audit <- ProduceRig.RecordingAudit.make
       asked <- Ref.of[IO, List[Map[PartitionId, Offset]]](Nil)
+      topicIdCalls <- Ref.of[IO, Int](0)
       identity <- Ref.of[IO, String]("original-topic-uuid")
-      deleter = new FakeDeleter(asked, watermarks, identity)
+      deleter = new FakeDeleter(asked, topicIdCalls, watermarks, identity)
       profiles = new ProduceRig.Profiles(readOnly)
       guard = MutationGuard.make[IO](profiles, audit, logger)
       tokens = PurgeToken.make[IO](Secret("a key long enough for HMAC-SHA256".getBytes("UTF-8")))
@@ -148,6 +150,51 @@ final class PurgeUseCaseSuite extends KuiIOSuite {
       asked <- built.deleter.asked.get
     } yield {
       assert(applied.isLeft, s"a token names the topic it was planned for: $applied")
+      assertEquals(asked, Nil)
+    }
+  }
+
+  test("applying a purge on a read-only cluster refuses before any Kafka AdminClient RPC") {
+    for {
+      built <- rig(List(planned(0, 0L, 100L)), readOnly = true)
+      applied <- built.purge.apply(Caller, ProduceRig.Cluster, ProduceRig.Topic, "forged.token")
+      topicIdCalls <- built.deleter.topicIdCalls.get
+      asked <- built.deleter.asked.get
+    } yield {
+      assertEquals(applied.left.map(_.code), Left(ErrorCode.ReadOnly))
+      assertEquals(topicIdCalls, 0)
+      assertEquals(asked, Nil)
+    }
+  }
+
+  test("applying a purge with a forged or oversized token refuses before calling describeTopics") {
+    val oversized = s"${"A" * (PurgeToken.DefaultMaxBytes + 1)}.sig"
+    for {
+      built <- rig(List(planned(0, 0L, 100L)))
+      forgedResult <- built.purge.apply(Caller, ProduceRig.Cluster, ProduceRig.Topic, "not.valid")
+      oversizedResult <- built.purge.apply(Caller, ProduceRig.Cluster, ProduceRig.Topic, oversized)
+      topicIdCalls <- built.deleter.topicIdCalls.get
+      asked <- built.deleter.asked.get
+    } yield {
+      assertEquals(forgedResult.left.map(_.code), Left(ErrorCode.Validation))
+      assertEquals(oversizedResult.left.map(_.code), Left(ErrorCode.Validation))
+      assertEquals(topicIdCalls, 0)
+      assertEquals(asked, Nil)
+    }
+  }
+
+  test("applying a token minted for another topic refuses before calling describeTopics") {
+    for {
+      built <- rig(List(planned(0, 0L, 100L)))
+      offer <- built.purge.plan(ProduceRig.Cluster, ProduceRig.Topic)
+      token = offer.getOrElse(fail("the plan must be offered")).token
+      _ <- built.deleter.topicIdCalls.set(0)
+      applied <- built.purge.apply(Caller, ProduceRig.Cluster, ProduceRig.ReplayTopic, token)
+      topicIdCalls <- built.deleter.topicIdCalls.get
+      asked <- built.deleter.asked.get
+    } yield {
+      assertEquals(applied.left.map(_.code), Left(ErrorCode.Validation))
+      assertEquals(topicIdCalls, 0)
       assertEquals(asked, Nil)
     }
   }

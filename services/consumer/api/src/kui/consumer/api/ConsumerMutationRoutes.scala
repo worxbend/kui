@@ -71,10 +71,15 @@ object ConsumerMutationRoutes {
     secured.withBody(ConsumerMutationEndpoints.planReset)((_, _, _, request) =>
       SecuredRoutes.bodyBytes(request)
     ) { _ => (_, cluster, group, request) =>
-      specOf(request) match {
+      val validated = for {
+        spec <- specOf(request)
+        explicitPartitions <- explicitPartitionsOf(request)
+      } yield (spec, explicitPartitions)
+
+      validated match {
         case Left(error) => error.asLeft[ResetPlanDto].pure[F]
-        case Right(spec) =>
-          scopeOf(snapshots, cluster, group, request).flatMap(scope =>
+        case Right((spec, explicitPartitions)) =>
+          scopeOf(snapshots, cluster, group, request.topic, explicitPartitions).flatMap(scope =>
             reset.plan(cluster, group, scope, spec).map(_.map(ConsumerMapping.plan))
           )
       }
@@ -129,7 +134,23 @@ object ConsumerMutationRoutes {
   /** How long an applied plan's receipt claims to be valid for. Zero: it is already spent. */
   private val AppliedTokenTtl: FiniteDuration = scala.concurrent.duration.Duration.Zero
 
+  /** `FiniteDuration` represents durations in signed 64-bit nanoseconds; anything larger throws on
+    * construction.
+    */
+  private val MaxDurationMs: Long = Long.MaxValue / 1_000_000L
+
   private def expiryOf(now: Instant): Instant = now.plusMillis(AppliedTokenTtl.toMillis)
+
+  private def explicitPartitionsOf(request: ResetPlanRequest): Either[KuiError, Set[TopicPartition]] =
+    request.partitions
+      .traverse { raw =>
+        PartitionId
+          .from(raw)
+          .left
+          .map(_ => ApplicationError.Invalid(s"$raw is not a valid partition number", Nil): KuiError)
+          .map(TopicPartition(request.topic, _))
+      }
+      .map(_.toSet)
 
   /** Which partitions the reset covers.
     *
@@ -149,13 +170,10 @@ object ConsumerMutationRoutes {
       snapshots: GroupSnapshots[F],
       cluster: kui.kernel.ClusterId,
       group: kui.kernel.GroupId,
-      request: ResetPlanRequest
+      topic: TopicName,
+      explicitPartitions: Set[TopicPartition]
   ): F[ResetScope] =
-    if request.partitions.nonEmpty then
-      ResetScope(
-        request.topic,
-        request.partitions.map(p => TopicPartition(request.topic, PartitionId.unsafe(p))).toSet
-      ).pure[F]
+    if explicitPartitions.nonEmpty then ResetScope(topic, explicitPartitions).pure[F]
     else
       snapshots
         .of(cluster)
@@ -166,12 +184,12 @@ object ConsumerMutationRoutes {
               _.value
                 .flatMap(_.groups.get(group))
                 .toList
-                .flatMap(_.subscriptions.filter(_.topic == request.topic))
-                .flatMap(_.partitions.map(state => TopicPartition(request.topic, state.partition)))
+                .flatMap(_.subscriptions.filter(_.topic == topic))
+                .flatMap(_.partitions.map(state => TopicPartition(topic, state.partition)))
                 .toSet
             )
         }
-        .map(ResetScope(request.topic, _))
+        .map(ResetScope(topic, _))
 
   /** The wire request as the domain's specification.
     *
@@ -198,9 +216,16 @@ object ConsumerMutationRoutes {
         request.timestamp.fold(missing("timestamp"))(at => Right(ResetSpec.ToTimestamp(at)))
       case ResetTarget.ShiftBy => request.shiftBy.fold(missing("shiftBy"))(by => Right(ResetSpec.ShiftBy(by)))
       case ResetTarget.Duration =>
-        request.durationMs.fold(missing("durationMs"))(ms =>
-          Right(ResetSpec.ByDuration(FiniteDuration(ms, java.util.concurrent.TimeUnit.MILLISECONDS)))
-        )
+        request.durationMs.fold(missing("durationMs")) { ms =>
+          if ms <= 0L || ms > MaxDurationMs then
+            Left(
+              ApplicationError.Invalid(
+                s"durationMs must be between 1 and $MaxDurationMs milliseconds",
+                Nil
+              )
+            )
+          else Right(ResetSpec.ByDuration(FiniteDuration(ms, java.util.concurrent.TimeUnit.MILLISECONDS)))
+        }
       case ResetTarget.Offset =>
         request.offsets.filter(_.nonEmpty) match {
           case None => missing("offsets")

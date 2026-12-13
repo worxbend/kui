@@ -10,13 +10,18 @@ import cats.effect.IO
 import cats.effect.kernel.{Ref, Resource}
 import cats.syntax.all.*
 import fs2.Stream
+import io.circe.parser.decode
 import sttp.capabilities.fs2.Fs2Streams
+import sttp.client4.*
+import sttp.client4.httpclient.fs2.HttpClientFs2Backend
+import sttp.model.Uri
 import sttp.tapir.{Endpoint, PublicEndpoint}
 
 import kui.config.{GatewayConfig, ServerConfig, UpstreamServiceConfig, UrlPolicy}
 import kui.contracts.ErrorEnvelope
 import kui.gateway.application.client.{CallContext, ServiceClient, ServiceClients}
-import kui.gateway.contract.dto.TopicOverviewDto
+import kui.gateway.contract.dto.{AppInfo, TopicOverviewDto}
+import kui.http.KuiServer
 import kui.http.health.HealthEndpoints
 import kui.http.sse.SseEvent
 import kui.http.upstream.CircuitEvent
@@ -427,5 +432,90 @@ final class GatewayWiringSuite extends KuiIOSuite {
       plain.interceptors.size + 1,
       "enabling CORS adds exactly one interceptor, and disabling it adds none"
     )
+  }
+
+  test("infoEndpointReportsWiredServiceClientsEvenWhenGatewayConfigServicesIsEmpty") {
+    // All-in-one deployments wire in-process ServiceClients with no URLs in `config.gateway.services`.
+    // `/api/v1/info` must report the wired clients rather than returning `"services": []`.
+    val allInOneConfig = GatewayServiceConfig.Default.copy(
+      server = ServerConfig(Host.unsafe("localhost"), Port.unsafe(0), "/"),
+      gateway = GatewayConfig.Default.copy(readinessInterval = 1.hour)
+    )
+
+    Ref.of[IO, List[String]](Nil).flatMap { calls =>
+      val wired = ServiceClients.of[IO](
+        List(
+          recordingClient(calls, GatewayWiring.TopicServiceId),
+          recordingClient(calls, GatewayWiring.ClusterServiceId)
+        )
+      )
+
+      (for {
+        logger <- Resource.eval(FakeStructuredLogger[IO])
+        gateway <- GatewayWiring.over[IO](allInOneConfig, Telemetry.noop[IO], logger, Resource.pure(wired))
+        binding <- KuiServer.resource[IO](
+          allInOneConfig.server,
+          gateway.routes,
+          gateway.interceptors,
+          logger,
+          gracefulShutdown = 10.millis
+        )
+        backend <- HttpClientFs2Backend.resource[IO]()
+      } yield (binding, backend)).use { case (binding, backend) =>
+        basicRequest
+          .get(Uri.unsafeParse(s"http://localhost:${binding.port}/api/v1/info"))
+          .response(asStringAlways)
+          .send(backend)
+          .map { response =>
+            assertEquals(response.code.code, 200, response.body)
+            val info =
+              decode[AppInfo](response.body).fold(error => fail(s"${response.body} ($error)"), identity)
+            assertEquals(info.services, List("cluster", "topic"))
+          }
+      }
+    }
+  }
+
+  test("wiredMessageStreamRouteEnforcesEdgeRbacBeforeOpeningUpstream") {
+    val restrictedConfig = GatewayServiceConfig.Default.copy(
+      server = ServerConfig(Host.unsafe("localhost"), Port.unsafe(0), "/"),
+      gateway = GatewayConfig.Default.copy(readinessInterval = 1.hour),
+      rbac = kui.security.rbac.RbacPolicy(
+        roles = Nil,
+        defaultRole = Some(kui.security.rbac.DefaultRole(Nil))
+      )
+    )
+
+    Ref.of[IO, List[String]](Nil).flatMap { calls =>
+      val wired = ServiceClients.of[IO](List(recordingClient(calls, GatewayWiring.MessageServiceId)))
+
+      (for {
+        logger <- Resource.eval(FakeStructuredLogger[IO])
+        gateway <- GatewayWiring.over[IO](restrictedConfig, Telemetry.noop[IO], logger, Resource.pure(wired))
+        binding <- KuiServer.resource[IO](
+          restrictedConfig.server,
+          gateway.routes,
+          gateway.interceptors,
+          logger,
+          gracefulShutdown = 10.millis
+        )
+        backend <- HttpClientFs2Backend.resource[IO]()
+      } yield (binding, backend)).use { case (binding, backend) =>
+        basicRequest
+          .get(
+            Uri.unsafeParse(
+              s"http://localhost:${binding.port}/api/v1/clusters/prod-eu/topics/orders/messages/stream"
+            )
+          )
+          .response(asStringAlways)
+          .send(backend)
+          .map { response =>
+            assertEquals(response.code.code, 403, response.body)
+            val envelope =
+              decode[ErrorEnvelope](response.body).fold(error => fail(s"${response.body} ($error)"), identity)
+            assertEquals(envelope.code, "KUI-FORBIDDEN")
+          }
+      }
+    }
   }
 }

@@ -1,6 +1,7 @@
 package kui.identity.domain
 
-import java.util.Locale
+import java.util.regex.Pattern
+import java.util.{Base64, Locale}
 
 import kui.kernel.{Secret, ValidationError}
 
@@ -43,6 +44,8 @@ final case class PasswordHash(
 
   /** The single string that goes into `kui.auth.users[].passwordHash`. */
   def encoded: String = s"${algorithm.wire}$$$iterations$$$saltBase64$$$hashBase64"
+
+  override def toString: String = s"PasswordHash(${algorithm.wire},iterations=$iterations,***)"
 }
 
 object PasswordHash {
@@ -53,6 +56,14 @@ object PasswordHash {
 
   private val Field: String = "passwordHash"
 
+  private val Decoder: Base64.Decoder = Base64.getUrlDecoder
+
+  private def isValidBase64Url(segment: String): Boolean =
+    segment.nonEmpty && !segment.contains('=') && {
+      try Decoder.decode(segment).nonEmpty
+      catch { case _: IllegalArgumentException => false }
+    }
+
   /** Reads an encoded hash, or says why it is not one.
     *
     * A `Secret` in, because the caller holds the hash as one — it is not a password, but it is the input to
@@ -60,7 +71,7 @@ object PasswordHash {
     * that was expected and never the value that was found, for the same reason.
     */
   def parse(encoded: Secret[String]): Either[ValidationError, PasswordHash] = {
-    val parts = encoded.value.split(Separator).toList
+    val parts = encoded.value.split(Pattern.quote(Separator.toString), -1).toList
 
     parts match {
       case algorithm :: iterations :: salt :: hash :: Nil =>
@@ -71,16 +82,27 @@ object PasswordHash {
               ValidationError.Format(
                 Field,
                 s"an encoded hash whose algorithm is one of ${PasswordAlgorithm.values.map(_.wire).mkString(", ")}",
-                algorithm
+                "an unrecognised algorithm"
               )
             )
           cost <- iterations.toIntOption
             .filter(_ > 0)
-            .toRight(ValidationError.Format(Field, "an iteration count above zero", iterations))
+            .toRight(
+              ValidationError.Format(Field, "an iteration count above zero", "an invalid iteration count")
+            )
           _ <- Either.cond(
             salt.nonEmpty && hash.nonEmpty,
             (),
             ValidationError.Format(Field, "a non-empty salt and derived key", "an empty segment")
+          )
+          _ <- Either.cond(
+            isValidBase64Url(salt) && isValidBase64Url(hash),
+            (),
+            ValidationError.Format(
+              Field,
+              "unpadded base64url salt and derived key encoding non-empty bytes",
+              "an invalid base64url segment"
+            )
           )
         } yield PasswordHash(named, cost, salt, hash)
 

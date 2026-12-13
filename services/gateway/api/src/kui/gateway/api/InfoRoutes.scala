@@ -10,6 +10,7 @@ import kui.config.{AuthType, GatewayConfig, ServerConfig}
 import kui.gateway.contract.InfoEndpoints
 import kui.gateway.contract.dto.{AppInfo, BuildInfoDto}
 import kui.http.BasePath
+import kui.kernel.ServiceId
 
 /** Serving `GET /api/v1/info`.
   *
@@ -43,7 +44,8 @@ object InfoRoutes {
       server: ServerConfig,
       gateway: GatewayConfig,
       build: BuildInfoDto,
-      authType: AuthType = AuthType.Disabled
+      authType: AuthType = AuthType.Disabled,
+      routedServices: Option[List[ServiceId]] = None
   ): AppInfo =
     AppInfo(
       build = build,
@@ -51,7 +53,7 @@ object InfoRoutes {
       // Normalised, so `"/"` and `""` — which an operator writes interchangeably — produce the same
       // document, and the shell does not have to cope with a double slash it did not create.
       basePath = BasePath.normalize(server.basePath),
-      services = gateway.services.keys.map(_.value).toList.sorted,
+      services = routedServices.getOrElse(gateway.services.keys.toList).map(_.value).distinct.sorted,
       features = features(gateway)
     )
 
@@ -77,10 +79,13 @@ object InfoRoutes {
   def apply[F[_]: Sync](
       server: ServerConfig,
       gateway: GatewayConfig,
-      authType: AuthType = AuthType.Disabled
+      authType: AuthType = AuthType.Disabled,
+      routedServices: Option[List[ServiceId]] = None
   ): List[ServerEndpoint[Any, F]] =
     List(
-      InfoEndpoints.info.serverLogicSuccess[F](_ => appInfo(server, gateway, buildInfo, authType).pure[F])
+      InfoEndpoints.info.serverLogicSuccess[F](_ =>
+        appInfo(server, gateway, buildInfo, authType, routedServices).pure[F]
+      )
     )
 
   private def parseInstant(raw: String): Instant =

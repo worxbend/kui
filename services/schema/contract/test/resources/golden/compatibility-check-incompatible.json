@@ -1,0 +1,6 @@
+{
+  "compatible" : false,
+  "messages" : [
+    "READER_FIELD_MISSING_DEFAULT_VALUE: field 'currency' has no default"
+  ]
+}

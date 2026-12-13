@@ -5,13 +5,15 @@ import java.time.Instant
 import scala.concurrent.duration.DurationInt
 import scala.jdk.CollectionConverters.*
 
-import cats.effect.IO
 import cats.effect.testkit.TestControl
+import cats.effect.{IO, Ref}
 import cats.syntax.all.*
-import fs2.Stream
+import fs2.{Chunk, Stream}
 import io.circe.Json
 import munit.CatsEffectSuite
+import org.typelevel.otel4s.metrics.Meter
 import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
+import org.typelevel.otel4s.trace.Tracer
 
 import kui.contracts.ErrorEnvelope
 import kui.contracts.sse.{DoneReason, SseEventName}
@@ -334,6 +336,87 @@ final class SseSuite extends CatsEffectSuite {
     assert(SseEvent.error(envelope).isTerminal)
     assert(!SseEvent.heartbeat.isTerminal)
     assert(!SseEvent.data("row", Json.obj()).isTerminal)
+  }
+
+  test("atMostOneTerminal truncates multi-element chunks in place and logs dropped count") {
+    val chunk = Chunk(
+      SseEvent.data("row", Json.fromInt(1)),
+      SseEvent.done(DoneReason.Limit, None),
+      SseEvent.data("row", Json.fromInt(2)),
+      SseEvent.error(envelope)
+    )
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      events <- Stream.chunk(chunk).through(Sse.atMostOneTerminal(streamName, logger)).compile.toList
+      entries <- logger.entries
+    } yield {
+      assertEquals(events.map(_.name), List("row", SseEventName.Done))
+      assertEquals(entries.size, 1)
+      assertEquals(entries.head.level, "warn")
+      assertEquals(entries.head.context.get(MetricNames.Attr.Stream), Some(streamName))
+      assertEquals(entries.head.context.get("dropped"), Some("2"))
+    }
+  }
+
+  test("pre-created Sse.Instruments are reused across connections without re-querying telemetry") {
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      for {
+        meterLookups <- Ref.of[IO, Int](0)
+        telemetry = new Telemetry[IO] {
+          def tracer(name: String): IO[Tracer[IO]] = testkit.tracerProvider.get(name)
+          def meter(name: String): IO[Meter[IO]] =
+            meterLookups.update(_ + 1) *> testkit.meterProvider.get(name)
+        }
+        instruments <- Sse.instruments[IO](telemetry, streamName)
+        logger <- FakeStructuredLogger[IO]
+        first <- Sse
+          .stream[IO](
+            Stream.emits(
+              List(
+                SseEvent.data(SseEventName.Row, Json.fromInt(1)),
+                SseEvent.data("custom", Json.fromInt(2)),
+                SseEvent.done(DoneReason.Exhausted, None)
+              )
+            ),
+            SseConfig.default,
+            streamName,
+            instruments,
+            logger
+          )
+          .compile
+          .toList
+        second <- Sse
+          .stream[IO](
+            Stream.emit(SseEvent.done(DoneReason.Limit, None)),
+            SseConfig.default,
+            streamName,
+            instruments,
+            logger
+          )
+          .compile
+          .toList
+        lookups <- meterLookups.get
+        metrics <- testkit.collectMetrics
+      } yield {
+        assertEquals(lookups, 1)
+        assertEquals(first.map(_.name), List(SseEventName.Row, "custom", SseEventName.Done))
+        assertEquals(second.map(_.name), List(SseEventName.Done))
+
+        val eventCounts = metrics
+          .filter(_.getName == MetricNames.StreamEvents)
+          .flatMap(_.getLongSumData.getPoints.asScala.toList)
+          .map { point =>
+            val attrs = point.getAttributes.asMap.asScala.map((k, v) => k.getKey -> v.toString).toMap
+            attrs.getOrElse(MetricNames.Attr.Event, "") -> point.getValue
+          }
+          .toMap
+
+        assertEquals(eventCounts.get(SseEventName.Row), Some(1L))
+        assertEquals(eventCounts.get("custom"), Some(1L))
+        assertEquals(eventCounts.get(SseEventName.Done), Some(2L))
+      }
+    }
   }
 
   private val envelope = ErrorEnvelope(

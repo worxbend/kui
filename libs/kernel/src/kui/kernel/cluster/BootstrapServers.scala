@@ -55,28 +55,40 @@ object BootstrapServers {
       } yield soFar :+ checked
     }
 
-  /** One `host:port`. The port is taken from the last colon so that a bracketed IPv6 literal (`[::1]:9092`)
-    * keeps its own colons.
+  /** One `host:port`. A bracketed IPv6 literal (`[::1]:9092`) keeps the colons inside the brackets; any other
+    * entry may contain only one colon, so `::1` is a host with no port and not host `:` with port `1`.
     */
   private def checkEntry(entry: String): Either[ValidationError, String] = {
     val separator = entry.lastIndexOf(':')
 
-    if separator <= 0 || separator == entry.length - 1 then
-      Left(ValidationError.Format(Field, Expected, entry))
+    if separator <= 0 || separator == entry.length - 1 then formatError(entry)
     else {
+      val host = entry.substring(0, separator)
       val port = entry.substring(separator + 1)
 
-      if !port.forall(_.isDigit) then Left(ValidationError.Format(Field, Expected, entry))
-      else
-        port.toIntOption match {
-          case Some(number) if number >= MinPort && number <= MaxPort => Right(entry)
-          case _ =>
-            Left(
-              ValidationError.Range(Field, Some(MinPort.toString), Some(MaxPort.toString), port)
-            )
-        }
+      if !hasRealHost(host) then formatError(entry)
+      else checkPort(entry, port)
     }
   }
+
+  /** A host that itself contains a colon is an IPv6 literal, and that is a real host only inside non-empty
+    * brackets. Anything else is real unless it is empty or `[]`, so `[]:9092` is a port and nothing else.
+    */
+  private def hasRealHost(host: String): Boolean =
+    if host.contains(':') then host.startsWith("[") && host.endsWith("]") && host.length > 2
+    else host.nonEmpty && host != "[]"
+
+  private def formatError(entry: String): Either[ValidationError, String] =
+    Left(ValidationError.Format(Field, Expected, entry))
+
+  private def checkPort(entry: String, port: String): Either[ValidationError, String] =
+    if !port.forall(_.isDigit) then formatError(entry)
+    else
+      port.toIntOption match {
+        case Some(number) if number >= MinPort && number <= MaxPort => Right(entry)
+        case _ =>
+          Left(ValidationError.Range(Field, Some(MinPort.toString), Some(MaxPort.toString), port))
+      }
 
   private def rejectDuplicates(entries: List[String]): Either[ValidationError, Unit] = {
     val duplicates = entries.diff(entries.distinct).distinct

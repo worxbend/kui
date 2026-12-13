@@ -75,11 +75,11 @@ final class PrometheusBrokerScrapeSuite extends KuiIOSuite {
     }
   }
 
-  test("an address that answers 500 is upstream-unavailable and names no URL") {
+  test("an address that answers 500 is an unusable upstream response and names no URL") {
     answering(StatusCode.InternalServerError, "").sample(at).map {
       case Right(sample) => fail(s"expected a refusal, got $sample")
       case Left(failure) =>
-        assertEquals(failure.code, ErrorCode.UpstreamUnavailable)
+        assertEquals(failure.code, ErrorCode.UpstreamUnusable)
         // ADR-034: a message that carried the address would put a host and a port in front of whoever
         // opened the dashboard.
         assert(!failure.message.contains("kafka-metrics"), failure.message)

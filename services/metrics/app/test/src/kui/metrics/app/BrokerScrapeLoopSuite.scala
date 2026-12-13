@@ -4,6 +4,7 @@ import java.time.Instant
 
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
+import cats.effect.testkit.TestControl
 import cats.effect.{IO, Ref, Resource}
 import cats.syntax.all.*
 
@@ -225,53 +226,113 @@ final class BrokerScrapeLoopSuite extends KuiIOSuite {
   private def counting(calls: Ref[IO, Int]): BrokerScrape[IO] =
     (at: Instant) => calls.update(_ + 1).as(Right(BrokerSample.empty(at).copy(bytesInPerSecond = Some(1.0))))
 
-  private def loop(scrape: BrokerScrape[IO], interval: FiniteDuration): Resource[IO, Unit] =
+  private def loop(
+      scrape: BrokerScrape[IO],
+      interval: FiniteDuration,
+      log: FakeStructuredLogger[IO]
+  ): Resource[IO, Unit] =
     Resource
-      .eval((buffer(step = 1.second), logger).tupled)
-      .flatMap((held, log) => BrokerScrapeLoop.resource[IO](quickstart, scrape, held, interval, log))
+      .eval(buffer(step = 1.second))
+      .flatMap(held => BrokerScrapeLoop.resource[IO](quickstart, scrape, held, interval, log))
+
+  private def loop(scrape: BrokerScrape[IO], interval: FiniteDuration): Resource[IO, Unit] =
+    Resource.eval(logger).flatMap(log => loop(scrape, interval, log))
 
   test("the loop's first pass is immediate rather than one interval away") {
     // The operator watching a fresh deployment is the one most likely to be looking, and a process that
     // slept for its interval first would answer every request in its first `scrapeInterval` with an empty
-    // axis. The interval here is a hundred times the window the case waits, so a loop that slept first
-    // would be counted at zero.
-    for {
-      calls <- Ref.of[IO, Int](0)
-      seen <- loop(counting(calls), 30.seconds).use(_ => IO.sleep(300.millis) *> calls.get)
-    } yield assertEquals(seen, 1, "the first pass must run before the first wait")
+    // axis.
+    val interval = 30.seconds
+    TestControl
+      .executeEmbed(
+        for {
+          calls <- Ref.of[IO, Int](0)
+          seen <- loop(counting(calls), interval).use(_ => IO.sleep(1.second) *> calls.get)
+        } yield seen
+      )
+      .map(seen => assertEquals(seen, 1, "the first pass must run before the first wait"))
   }
 
   test("the loop repeats, at the interval it was given") {
-    // Two claims in one count. A loop that ran once would answer 1; a loop that waited sixty times its
-    // interval — the mutation this packet reports — would also answer 1. Six hundred milliseconds at a
-    // fifty-millisecond cadence is a dozen passes, so the bound is generous in both directions.
-    for {
-      calls <- Ref.of[IO, Int](0)
-      seen <- loop(counting(calls), 50.millis).use(_ => IO.sleep(600.millis) *> calls.get)
-    } yield {
-      assert(seen >= 4, s"expected the loop to repeat at 50ms over 600ms; it scraped $seen times")
-      assert(seen <= 40, s"expected roughly one scrape per interval; it scraped $seen times")
-    }
+    // Two claims in one exact count under virtual time: pass 1 at t=0, pass 2 at t=30s, pass 3 at t=60s,
+    // pass 4 at t=90s. A loop that ran once or waited sixty times its interval would answer 1 instead of 4.
+    val interval = 30.seconds
+    TestControl
+      .executeEmbed(
+        for {
+          calls <- Ref.of[IO, Int](0)
+          seen <- loop(counting(calls), interval).use(_ => IO.sleep(interval * 3 + 1.second) *> calls.get)
+        } yield seen
+      )
+      .map(seen => assertEquals(seen, 4))
   }
 
   test("the loop runs in the background, so an exporter that never answers delays no start-up") {
     // The scrape is bounded by `callTimeout` inside the upstream client, but the composition root must
-    // not be waiting on it at all: a `Resource` that ran the loop in the foreground would never yield,
+    // not be waiting on it at all: a `Resource` that ran the loop in the foreground would deadlock here,
     // and a process whose exporter is unreachable would fail to start rather than start unmeasured.
     val never: BrokerScrape[IO] = (_: Instant) => IO.never
 
-    loop(never, 50.millis).use(_ => IO.pure("allocated")).timeout(5.seconds).map(assertEquals(_, "allocated"))
+    TestControl
+      .executeEmbed(loop(never, 30.seconds).use(_ => IO.pure("allocated")))
+      .map(assertEquals(_, "allocated"))
   }
 
   test("the loop stops when the resource that owns it is released") {
     // The other half of `background`: a fibre that outlived its `Resource` would keep a socket open and
     // keep filing samples into a window nobody can read, for the life of the process.
-    for {
-      calls <- Ref.of[IO, Int](0)
-      _ <- loop(counting(calls), 50.millis).use(_ => IO.sleep(300.millis))
-      afterRelease <- calls.get
-      _ <- IO.sleep(300.millis)
-      later <- calls.get
-    } yield assertEquals(later, afterRelease, "a released loop must stop scraping")
+    val interval = 30.seconds
+    TestControl
+      .executeEmbed(
+        for {
+          calls <- Ref.of[IO, Int](0)
+          _ <- loop(counting(calls), interval).use(_ => IO.sleep(interval + 1.second))
+          afterRelease <- calls.get
+          _ <- IO.sleep(interval * 5)
+          later <- calls.get
+        } yield (afterRelease, later)
+      )
+      .map { (afterRelease, later) =>
+        assertEquals(afterRelease, 2)
+        assertEquals(later, afterRelease, "a released loop must stop scraping")
+      }
+  }
+
+  test("the loop logs and continues on cadence after a raising pass") {
+    // A raising pass is an adapter bug; the fibre must log it as an error and still run the subsequent
+    // scheduled passes on cadence rather than terminating the cluster's collector.
+    val interval = 30.seconds
+    TestControl
+      .executeEmbed(
+        for {
+          attempts <- Ref.of[IO, Int](0)
+          succeeded <- Ref.of[IO, Int](0)
+          log <- logger
+          flaky: BrokerScrape[IO] = (at: Instant) =>
+            attempts.updateAndGet(_ + 1).flatMap {
+              case 1 => IO.raiseError(new RuntimeException("boom"))
+              case _ =>
+                succeeded
+                  .update(_ + 1)
+                  .as(Right(BrokerSample.empty(at).copy(bytesInPerSecond = Some(42.0))))
+            }
+          _ <- loop(flaky, interval, log).use(_ => IO.sleep(interval * 2 + 1.second))
+          totalAttempts <- attempts.get
+          totalSucceeded <- succeeded.get
+          entries <- log.entries
+        } yield (totalAttempts, totalSucceeded, entries)
+      )
+      .map { (totalAttempts, totalSucceeded, entries) =>
+        assertEquals(totalAttempts, 3)
+        assertEquals(totalSucceeded, 2)
+        assertEquals(
+          entries.count(entry =>
+            entry.level == "error" &&
+              entry.throwable.isDefined &&
+              entry.message.contains("raised instead of answering")
+          ),
+          1
+        )
+      }
   }
 }

@@ -14,11 +14,11 @@ import org.apache.kafka.clients.admin.{
   NewPartitions,
   NewTopic
 }
-import org.apache.kafka.common.config.ConfigResource
+import org.apache.kafka.common.config.{ConfigException, ConfigResource}
 import org.apache.kafka.common.errors.*
 import org.typelevel.log4cats.StructuredLogger
 
-import kui.kafka.{AdminClientPool, KafkaFutures}
+import kui.kafka.{AdminClientPool, KafkaClientConfigurationFailure, KafkaFutures}
 import kui.kernel.cluster.ClusterConnection
 import kui.kernel.{ClusterId, TopicName}
 import kui.topic.domain as dom
@@ -142,15 +142,22 @@ final class KafkaTopicWriter[F[_]: Async](
 
   def deleteById(cluster: ClusterId, topic: TopicName, topicId: String): F[Either[dom.TopicError, Unit]] =
     withConnection(cluster, Some(topic)) { connection =>
-      pool.run(connection, "deleteTopics") { admin =>
-        KafkaFutures
-          .fromFuture(Async[F].delay {
-            val id = org.apache.kafka.common.Uuid.fromString(topicId)
-            require(id != org.apache.kafka.common.Uuid.ZERO_UUID, "topic identity must be known")
-            admin.deleteTopics(org.apache.kafka.common.TopicCollection.ofTopicIds(List(id).asJava)).all()
-          })
-          .void
-      }
+      for {
+        id <- Async[F].delay {
+          val parsed = org.apache.kafka.common.Uuid.fromString(topicId)
+          require(parsed != org.apache.kafka.common.Uuid.ZERO_UUID, "topic identity must be known")
+          parsed
+        }
+        _ <- pool.run(connection, "deleteTopics") { admin =>
+          KafkaFutures
+            .fromFuture(
+              Async[F].delay(
+                admin.deleteTopics(org.apache.kafka.common.TopicCollection.ofTopicIds(List(id).asJava)).all()
+              )
+            )
+            .void
+        }
+      } yield ()
     }
 
   /** `auto.create.topics.enable`, read off any one broker.
@@ -210,8 +217,31 @@ final class KafkaTopicWriter[F[_]: Async](
   )(call: ClusterConnection => F[Unit]): F[Either[dom.TopicError, Unit]] =
     connections(cluster) match {
       case None => dom.TopicError.ClusterNotFound(cluster).asLeft[Unit].pure[F]
-      case Some(connection) => call(connection).attempt.map(_.leftMap(writeError(_, topic)))
+      case Some(connection) =>
+        call(connection).attempt.flatMap {
+          case Right(()) => Right(()).pure[F]
+          case Left(failure) =>
+            val unwrapped = KafkaFutures.unwrap(failure)
+            val mapped = writeError(unwrapped, topic)
+            logFailure(cluster, topic, mapped, unwrapped).as(Left(mapped))
+        }
     }
+
+  private def logFailure(
+      cluster: ClusterId,
+      topic: Option[TopicName],
+      mapped: dom.TopicError,
+      unwrapped: Throwable
+  ): F[Unit] = {
+    val target = topic.fold(s"cluster '${cluster.value}'")(name =>
+      s"topic '${name.value}' on cluster '${cluster.value}'"
+    )
+    val message = s"Kafka admin write failed for $target (${mapped.getClass.getSimpleName})"
+    mapped match {
+      case _: dom.TopicError.Unreachable => logger.warn(unwrapped)(message)
+      case _ => logger.debug(unwrapped)(message)
+    }
+  }
 }
 
 object KafkaTopicWriter {
@@ -247,6 +277,14 @@ object KafkaTopicWriter {
 
       case _: TopicAuthorizationException | _: ClusterAuthorizationException =>
         dom.TopicError.Forbidden(describe(unwrapped))
+
+      // Before `InvalidConfigurationException` below, and it has to be: Kafka's `AuthenticationException`
+      // (parent of both SASL and SSL authentication failures) is a *subclass* of
+      // `InvalidConfigurationException`, so matching the parent first would swallow auth failures and tell
+      // an operator to fix a topic configuration key.
+      case _: SaslAuthenticationException | _: SslAuthenticationException | _: ConfigException |
+          _: KafkaClientConfigurationFailure =>
+        dom.TopicError.Unreachable(describe(unwrapped), retryable = false)
 
       case _: TopicDeletionDisabledException =>
         dom.TopicError.Rejected(
@@ -294,7 +332,10 @@ object KafkaTopicWriter {
           "a partition reassignment is already running on this topic; wait for it to finish and try again"
         )
 
-      case _: TimeoutException =>
+      case _: IllegalArgumentException =>
+        dom.TopicError.Rejected("the broker request carried an invalid identifier or parameter")
+
+      case _: TimeoutException | _: java.util.concurrent.TimeoutException =>
         // Retryable, and worth stating plainly in the message the caller will show: a timed-out
         // mutation is not a mutation that did not happen. `deleteTopics` in particular can be accepted
         // by the controller and still time out on the way back.

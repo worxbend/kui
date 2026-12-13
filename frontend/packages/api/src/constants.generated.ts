@@ -63,7 +63,7 @@ export const ErrorCodes = {
   StoreTopicIncompatible: "KUI-STORE-TOPIC-INCOMPATIBLE",
   /** HTTP 503, retryable. KUI's metadata store could not be reached; reads are served from the last replayed state and writes are rejected. */
   StoreUnavailable: "KUI-STORE-UNAVAILABLE",
-  /** HTTP 408, retryable. The operation did not finish inside its time budget. */
+  /** HTTP 504, retryable. The operation did not finish inside its time budget. */
   Timeout: "KUI-TIMEOUT",
   /** HTTP 404. The topic does not exist on this cluster. */
   TopicNotFound: "KUI-TOPIC-NOT-FOUND",
@@ -77,6 +77,8 @@ export const ErrorCodes = {
   UpstreamKsql: "KUI-UPSTREAM-KSQL",
   /** HTTP 503, retryable. The upstream system could not be reached, or its circuit breaker is open. */
   UpstreamUnavailable: "KUI-UPSTREAM-UNAVAILABLE",
+  /** HTTP 502. The upstream answered with an unusable response. */
+  UpstreamUnusable: "KUI-UPSTREAM-UNUSABLE",
   /** HTTP 400. The request is not valid; the details array names each field and what it must satisfy. */
   Validation: "KUI-VALIDATION",
 } as const;

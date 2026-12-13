@@ -9,7 +9,7 @@ import sttp.tapir.Schema
 import kui.contracts.ErrorEnvelope.given
 import kui.contracts.KernelCodecs.given
 import kui.contracts.KernelSchemas.given
-import kui.kernel.error.{ApplicationError, InfrastructureError, KuiError}
+import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, ServiceId}
 
 /** Why a feature is not fully available.
@@ -66,24 +66,57 @@ object ReasonCode {
   /** Anything unrecognised becomes `Unknown` rather than a decode failure (ADR-032). */
   def fromWire(raw: String): ReasonCode = values.find(_.wire == raw).getOrElse(Unknown)
 
+  /** Maps a wire [[ErrorCode]] to the coarse [[ReasonCode]] vocabulary used by capabilities and sections.
+    *
+    * Exhaustive over `ErrorCode` with no wildcard so that adding a new error code forces a conscious decision
+    * at compile time (`-Werror`).
+    */
+  def ofCode(code: ErrorCode): ReasonCode = code match {
+    case ErrorCode.Forbidden => Forbidden
+    case ErrorCode.Unsupported | ErrorCode.StoreNotConfigured => NotConfigured
+    case ErrorCode.Timeout | ErrorCode.StoreReplayTimeout => UpstreamTimeout
+    case ErrorCode.UpstreamAuth => UpstreamAuth
+    case ErrorCode.UpstreamUnavailable | ErrorCode.UpstreamUnusable | ErrorCode.UpstreamKsql |
+        ErrorCode.StoreUnavailable | ErrorCode.SerdeUnavailable =>
+      UpstreamUnavailable
+    case ErrorCode.ConnectRebalancing => Starting
+    case ErrorCode.ClusterNotFound | ErrorCode.TopicNotFound | ErrorCode.SchemaNotFound |
+        ErrorCode.Validation | ErrorCode.ReadOnly | ErrorCode.GroupNotFound | ErrorCode.GroupNotEmpty |
+        ErrorCode.InvalidState | ErrorCode.FilterCompile | ErrorCode.ConnectorOffsets |
+        ErrorCode.Unauthenticated | ErrorCode.CursorExpired | ErrorCode.CursorInvalid |
+        ErrorCode.CursorTooLarge | ErrorCode.ConfigVersionConflict | ErrorCode.StoreTopicIncompatible |
+        ErrorCode.StoreEnvelope | ErrorCode.StoreCrypto | ErrorCode.RouteNotFound | ErrorCode.Internal =>
+      Unknown
+  }
+
   /** Why a section or a capability is not `Ok`, from the error that made it so.
     *
-    * Classified by failure *case* rather than by error code, because "could not connect" and "the breaker is
-    * open" share the code `KUI-UPSTREAM-UNAVAILABLE` and mean different things on a screen: one is a cluster
-    * to go and look at, the other is KUI deliberately not calling one for a while.
+    * Classified by failure *case* rather than solely by error code, because "could not connect" and "the
+    * breaker is open" share the code `KUI-UPSTREAM-UNAVAILABLE` and mean different things on a screen: one is
+    * a cluster to go and look at, the other is KUI deliberately not calling one for a while. Proxied
+    * (`Remote`) and coded (`Refused`) failures delegate to [[ofCode]] so cross-service failures retain their
+    * reason instead of collapsing into [[Unknown]].
     *
-    * It lives beside the enum rather than in any one service because more than one service has to make this
-    * translation — the topic list and the consumer-group list both do — and two hand-written copies of it are
-    * two chances for two screens to describe the same outage differently.
+    * Exhaustive over the sealed `KuiError` hierarchy with no wildcard so adding a new error case is checked
+    * at compile time (`-Werror`).
     */
   def of(error: KuiError): ReasonCode = error match {
+    case DomainError.InvariantViolation(_, _) => Unknown
     case ApplicationError.Forbidden(_) => Forbidden
     case ApplicationError.Unsupported(_) => NotConfigured
+    case ApplicationError.Refused(code, _) => ofCode(code)
+    case ApplicationError.Remote(code, _, _) => ofCode(code)
+    case ApplicationError.NotFound(_, _, _) | ApplicationError.Conflict(_) |
+        ApplicationError.Unauthenticated(_) | ApplicationError.InvalidState(_) |
+        ApplicationError.FilterCompile(_, _) | ApplicationError.Invalid(_, _) =>
+      Unknown
     case InfrastructureError.CircuitOpen(_, _) => CircuitOpen
     case InfrastructureError.Timeout(_, _) => UpstreamTimeout
     case InfrastructureError.AuthFailed(_) => UpstreamAuth
-    case InfrastructureError.Unreachable(_, _) | InfrastructureError.Upstream(_, _) => UpstreamUnavailable
-    case _ => Unknown
+    case InfrastructureError.Unreachable(_, _) | InfrastructureError.Upstream(_, _) |
+        InfrastructureError.SerdeUnavailable(_, _) =>
+      UpstreamUnavailable
+    case InfrastructureError.Remote(code, _, _) => ofCode(code)
   }
 
   given Codec[ReasonCode] =

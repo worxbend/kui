@@ -1,18 +1,21 @@
 package kui.kafka.admin
 
+import java.lang.reflect.{InvocationHandler, Method, Proxy}
+import java.util.concurrent.CopyOnWriteArrayList
+
 import scala.jdk.CollectionConverters.*
 
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import munit.ScalaCheckSuite
-import org.apache.kafka.clients.admin.{AlterConsumerGroupOffsetsResult, DeleteConsumerGroupsResult}
+import org.apache.kafka.clients.admin.{Admin, AlterConsumerGroupOffsetsResult, DeleteConsumerGroupsResult}
 import org.apache.kafka.common.errors.*
 import org.apache.kafka.common.protocol.Errors
 import org.apache.kafka.common.{KafkaFuture, TopicPartition as KafkaTopicPartition}
 import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
 
-import kui.kafka.KafkaErrorMapper
+import kui.kafka.{KafkaErrorMapper, SkipReason}
 import kui.kernel.cluster.{
   AdminTuning,
   BootstrapServers,
@@ -123,7 +126,107 @@ final class GroupMutationsSuite extends ScalaCheckSuite {
       case Right(batch) =>
         assertEquals(batch.values.keySet.map(_.value), Set("orders", "audit"))
         assertEquals(batch.skipped.keySet.map(_.value), Set("live"))
+        assertEquals(batch.skipped.get(GroupId.unsafe("live")), Some(SkipReason.NotFound("live")))
       case Left(error) => fail(s"one refusal failed the whole batch: $error")
+    }
+  }
+
+  test("deleteGroups maps per-group refusals through KafkaErrorMapper.mapGroupError") {
+    val active = GroupId.unsafe("active")
+    val rejoining = GroupId.unsafe("rejoining")
+    val staleGen = GroupId.unsafe("stale-gen")
+    val denied = GroupId.unsafe("denied")
+
+    def failedVoid(failure: Throwable): KafkaFuture[Void] = {
+      val future = new org.apache.kafka.common.internals.KafkaFutureImpl[Void]
+      val _ = future.completeExceptionally(failure)
+      future
+    }
+
+    val futures: java.util.Map[String, KafkaFuture[Void]] = Map(
+      orders.value -> KafkaFuture.completedFuture(null.asInstanceOf[Void]),
+      active.value -> failedVoid(new GroupNotEmptyException("active has 2 members")),
+      rejoining.value -> failedVoid(new UnknownMemberIdException("m-1")),
+      staleGen.value -> failedVoid(new IllegalGenerationException("gen mismatch")),
+      denied.value -> failedVoid(new GroupAuthorizationException("not allowed"))
+    ).asJava
+
+    val constructor = classOf[DeleteConsumerGroupsResult].getDeclaredConstructors.head
+    constructor.setAccessible(true)
+    val result = constructor.newInstance(futures).asInstanceOf[DeleteConsumerGroupsResult]
+
+    val port = KafkaGroupAdmin[IO](
+      StubAdmin.pool(StubAdmin { case "deleteConsumerGroups" => result })
+    )
+
+    val answer = port
+      .deleteGroups(connection, List(orders, active, rejoining, staleGen, denied))
+      .unsafeRunSync()
+
+    answer match {
+      case Right(batch) =>
+        assertEquals(batch.values.keySet, Set(orders))
+        batch.skipped.get(active) match {
+          case Some(SkipReason.Failed(code, detail)) =>
+            assertEquals(code, ErrorCode.GroupNotEmpty)
+            assert(detail.contains("stop its consumers"), detail)
+          case other => fail(s"expected GroupNotEmpty Failed skip for active, got $other")
+        }
+        batch.skipped.get(rejoining) match {
+          case Some(SkipReason.Failed(code, _)) => assertEquals(code, ErrorCode.GroupNotEmpty)
+          case other => fail(s"expected GroupNotEmpty Failed skip for rejoining, got $other")
+        }
+        batch.skipped.get(staleGen) match {
+          case Some(SkipReason.Failed(code, _)) => assertEquals(code, ErrorCode.GroupNotEmpty)
+          case other => fail(s"expected GroupNotEmpty Failed skip for staleGen, got $other")
+        }
+        assertEquals(
+          batch.skipped.get(denied),
+          Some(SkipReason.NotAuthorized("KUI is not permitted to change this consumer group"))
+        )
+      case Left(error) => fail(s"expected per-group skips, got $error")
+    }
+  }
+
+  test("deleteGroups deduplicates and chunks by groupChunkSize") {
+    val seenChunks = new CopyOnWriteArrayList[List[String]]()
+    val constructor = classOf[DeleteConsumerGroupsResult].getDeclaredConstructors.head
+    constructor.setAccessible(true)
+
+    val admin = Proxy
+      .newProxyInstance(
+        getClass.getClassLoader,
+        Array(classOf[Admin]),
+        new InvocationHandler {
+          def invoke(proxy: Any, method: Method, args: Array[AnyRef] | Null): AnyRef =
+            if method.getName == "deleteConsumerGroups" then {
+              val groupIds = Option(args)
+                .flatMap(_.headOption)
+                .collect { case ids: java.util.Collection[?] => ids.asScala.map(_.toString).toList }
+                .getOrElse(Nil)
+              val _ = seenChunks.add(groupIds)
+              val futures: java.util.Map[String, KafkaFuture[Void]] =
+                groupIds.map(id => id -> KafkaFuture.completedFuture(null.asInstanceOf[Void])).toMap.asJava
+              constructor.newInstance(futures).asInstanceOf[DeleteConsumerGroupsResult]
+            } else throw new AssertionError(s"this test's Admin does not answer ${method.getName}")
+        }
+      )
+      .asInstanceOf[Admin]
+
+    val chunkedConnection = connection.copy(admin = connection.admin.copy(groupChunkSize = 2))
+    val groups = List("g1", "g2", "g1", "g3", "g4", "g5").map(GroupId.unsafe)
+
+    val answer = KafkaGroupAdmin[IO](StubAdmin.pool(admin))
+      .deleteGroups(chunkedConnection, groups)
+      .unsafeRunSync()
+
+    answer match {
+      case Right(batch) =>
+        assertEquals(batch.values.keySet.map(_.value), Set("g1", "g2", "g3", "g4", "g5"))
+        assert(batch.skipped.isEmpty)
+        assertEquals(seenChunks.asScala.toList.map(_.size).sorted, List(1, 2, 2))
+        assertEquals(seenChunks.asScala.toList.flatten.toSet, Set("g1", "g2", "g3", "g4", "g5"))
+      case Left(error) => fail(s"expected chunked delete to succeed, got $error")
     }
   }
 

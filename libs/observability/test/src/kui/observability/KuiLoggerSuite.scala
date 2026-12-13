@@ -2,13 +2,15 @@ package kui.observability
 
 import scala.jdk.CollectionConverters.*
 
-import cats.effect.IO
+import cats.effect.{IO, Ref}
+import cats.mtl.LiftKind
+import cats.~>
 import ch.qos.logback.classic.Logger as LogbackLogger
 import ch.qos.logback.classic.spi.ILoggingEvent
 import ch.qos.logback.core.read.ListAppender
 import munit.CatsEffectSuite
 import org.slf4j.LoggerFactory
-import org.typelevel.log4cats.StructuredLogger
+import org.typelevel.log4cats.{SelfAwareStructuredLogger, StructuredLogger}
 import org.typelevel.otel4s.metrics.MeterProvider
 import org.typelevel.otel4s.oteljava.testkit.trace.TracesTestkit
 import org.typelevel.otel4s.trace.Tracer
@@ -202,4 +204,116 @@ final class KuiLoggerSuite extends CatsEffectSuite {
       assertEquals(events.size, 100)
     }
   }
+
+  test("make, withContext, spanAware and traced preserve SelfAwareStructuredLogger capability") {
+    TracesTestkit.inMemory[IO]().use { testkit =>
+      val telemetry = Telemetry.fromProviders(testkit.tracerProvider, MeterProvider.noop[IO])
+
+      for {
+        base <- KuiLogger.make[IO](serviceName)
+        traced <- KuiLogger.traced[IO](serviceName, telemetry, "kui.test")
+        tracer <- testkit.tracerProvider.get("kui.test")
+        withCtx = KuiLogger.withContext(base, fullContext)
+        withSpan <- {
+          given Tracer[IO] = tracer
+          KuiLogger.withSpanContext[IO](base, fullContext)
+        }
+      } yield {
+        assert(base.isInstanceOf[SelfAwareStructuredLogger[?]], base.getClass.getName)
+        assert(traced.isInstanceOf[SelfAwareStructuredLogger[?]], traced.getClass.getName)
+        assert(withCtx.isInstanceOf[SelfAwareStructuredLogger[?]], withCtx.getClass.getName)
+        assert(withSpan.isInstanceOf[SelfAwareStructuredLogger[?]], withSpan.getClass.getName)
+      }
+    }
+  }
+
+  test("spanAware skips MdcBridge span lookup when debug or trace is disabled on SelfAwareStructuredLogger") {
+    TracesTestkit.inMemory[IO]().use { testkit =>
+      for {
+        realTracer <- testkit.tracerProvider.get("kui.test")
+        spanLookups <- Ref.of[IO, Int](0)
+        recorded <- Ref.of[IO, List[(String, Map[String, String], String)]](Nil)
+        countingTracer = {
+          given LiftKind[IO, IO] = new LiftKind[IO, IO] {
+            def applicativeF: cats.Applicative[IO] = summon
+            def applicativeG: cats.Applicative[IO] = summon
+            def apply[A](fa: IO[A]): IO[A] = spanLookups.update(_ + 1) *> fa
+            def limitedMapK[A](ga: IO[A])(scope: IO ~> IO): IO[A] = scope(ga)
+          }
+          realTracer.liftTo[IO]
+        }
+        disabledLogger = toggleLogger(recorded, traceEnabled = false, debugEnabled = false)
+        enabledLogger = toggleLogger(recorded, traceEnabled = true, debugEnabled = true)
+        wrappedDisabled = {
+          given Tracer[IO] = countingTracer
+          KuiLogger.spanAware[IO](disabledLogger)
+        }
+        wrappedEnabled = {
+          given Tracer[IO] = countingTracer
+          KuiLogger.spanAware[IO](enabledLogger)
+        }
+        _ <- realTracer.span("req").use { _ =>
+          wrappedDisabled.debug(Map("k" -> "v"))("skip-debug") *>
+            wrappedDisabled.trace(Map("k" -> "v"))("skip-trace")
+        }
+        lookupsAfterDisabled <- spanLookups.get
+        entriesAfterDisabled <- recorded.get
+        _ <- realTracer.span("req-enabled").use { _ =>
+          wrappedEnabled.debug(Map("k" -> "v"))("emit-debug")
+        }
+        lookupsAfterEnabled <- spanLookups.get
+        entriesAfterEnabled <- recorded.get
+      } yield {
+        assertEquals(lookupsAfterDisabled, 0)
+        assertEquals(entriesAfterDisabled, Nil)
+        assertEquals(lookupsAfterEnabled, 1)
+        assertEquals(entriesAfterEnabled.size, 1)
+        assertEquals(entriesAfterEnabled.head._1, "debug")
+        assertEquals(entriesAfterEnabled.head._3, "emit-debug")
+        assert(entriesAfterEnabled.head._2.contains(ContextKeys.TraceId), entriesAfterEnabled.toString)
+        assert(entriesAfterEnabled.head._2.contains(ContextKeys.SpanId), entriesAfterEnabled.toString)
+        assertEquals(entriesAfterEnabled.head._2.get("k"), Some("v"))
+      }
+    }
+  }
+
+  private def toggleLogger(
+      recorded: Ref[IO, List[(String, Map[String, String], String)]],
+      traceEnabled: Boolean,
+      debugEnabled: Boolean
+  ): SelfAwareStructuredLogger[IO] =
+    new SelfAwareStructuredLogger[IO] {
+      def isTraceEnabled: IO[Boolean] = IO.pure(traceEnabled)
+      def isDebugEnabled: IO[Boolean] = IO.pure(debugEnabled)
+      def isInfoEnabled: IO[Boolean] = IO.pure(true)
+      def isWarnEnabled: IO[Boolean] = IO.pure(true)
+      def isErrorEnabled: IO[Boolean] = IO.pure(true)
+
+      private def record(level: String, ctx: Map[String, String], msg: String): IO[Unit] =
+        recorded.update(_ :+ ((level, ctx, msg)))
+
+      def trace(ctx: Map[String, String])(msg: => String): IO[Unit] = record("trace", ctx, msg)
+      def debug(ctx: Map[String, String])(msg: => String): IO[Unit] = record("debug", ctx, msg)
+      def info(ctx: Map[String, String])(msg: => String): IO[Unit] = record("info", ctx, msg)
+      def warn(ctx: Map[String, String])(msg: => String): IO[Unit] = record("warn", ctx, msg)
+      def error(ctx: Map[String, String])(msg: => String): IO[Unit] = record("error", ctx, msg)
+
+      def trace(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = record("trace", ctx, msg)
+      def debug(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = record("debug", ctx, msg)
+      def info(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = record("info", ctx, msg)
+      def warn(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = record("warn", ctx, msg)
+      def error(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = record("error", ctx, msg)
+
+      def trace(msg: => String): IO[Unit] = record("trace", Map.empty, msg)
+      def debug(msg: => String): IO[Unit] = record("debug", Map.empty, msg)
+      def info(msg: => String): IO[Unit] = record("info", Map.empty, msg)
+      def warn(msg: => String): IO[Unit] = record("warn", Map.empty, msg)
+      def error(msg: => String): IO[Unit] = record("error", Map.empty, msg)
+
+      def trace(t: Throwable)(msg: => String): IO[Unit] = record("trace", Map.empty, msg)
+      def debug(t: Throwable)(msg: => String): IO[Unit] = record("debug", Map.empty, msg)
+      def info(t: Throwable)(msg: => String): IO[Unit] = record("info", Map.empty, msg)
+      def warn(t: Throwable)(msg: => String): IO[Unit] = record("warn", Map.empty, msg)
+      def error(t: Throwable)(msg: => String): IO[Unit] = record("error", Map.empty, msg)
+    }
 }

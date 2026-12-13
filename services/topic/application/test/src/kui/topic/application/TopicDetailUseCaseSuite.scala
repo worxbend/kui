@@ -120,6 +120,59 @@ final class TopicDetailUseCaseSuite extends munit.CatsEffectSuite {
       .map(result => assertEquals(result, Left(TopicError.ClusterNotFound(elsewhere))))
   }
 
+  private def failingWith(error: TopicError): TopicAdmin[IO] = new TopicAdmin[IO] {
+    def scrape(id: ClusterId) = IO.pure(Left(error))
+    def detail(id: ClusterId, topic: TopicName) = IO.pure(Left(error))
+    def config(id: ClusterId, topic: TopicName) = IO.pure(Left(error))
+  }
+
+  test("forbiddenIsDefinitiveAndDoesNotServeStaleSnapshotData") {
+    val forbidden = TopicError.Forbidden("TopicAuthorization")
+
+    TopicDetailUseCase
+      .make[IO](failingWith(forbidden), snapshotsOf(Some(withStaleRow)))
+      .detail(cluster, orders)
+      .map(result => assertEquals(result, Left(forbidden)))
+  }
+
+  test("forbiddenIsDefinitiveAndDoesNotBecomeNotFoundForIncompleteOrAbsentTopic") {
+    val forbidden = TopicError.Forbidden("TopicAuthorization")
+    val incompleteSnapshot =
+      holding(Snapshot.online(TopicSnapshot.of(Vector.empty, at, Map(orders -> "unreadable")), at))
+
+    TopicDetailUseCase
+      .make[IO](failingWith(forbidden), snapshotsOf(Some(incompleteSnapshot)))
+      .detail(cluster, orders)
+      .map(result => assertEquals(result, Left(forbidden)))
+  }
+
+  test("alreadyExistsAndRejectedAreDefinitiveWithoutSnapshotFallback") {
+    val alreadyExists = TopicError.AlreadyExists(orders)
+    val rejected = TopicError.Rejected("refused")
+
+    for {
+      first <- TopicDetailUseCase
+        .make[IO](failingWith(alreadyExists), snapshotsOf(Some(withStaleRow)))
+        .detail(cluster, orders)
+      second <- TopicDetailUseCase
+        .make[IO](failingWith(rejected), snapshotsOf(Some(withStaleRow)))
+        .detail(cluster, orders)
+    } yield {
+      assertEquals(first, Left(alreadyExists))
+      assertEquals(second, Left(rejected))
+    }
+  }
+
+  test("anUnreachableLiveReadForATopicInSnapshotIncompleteSurfacesUnreachableNotNotFound") {
+    val incompleteSnapshot =
+      holding(Snapshot.online(TopicSnapshot.of(Vector.empty, at, Map(orders -> "unreadable")), at))
+
+    TopicDetailUseCase
+      .make[IO](unreachable, snapshotsOf(Some(incompleteSnapshot)))
+      .detail(cluster, orders)
+      .map(result => assertEquals(result, Left(TopicError.Unreachable("timed out", retryable = true))))
+  }
+
   test("cancellingTheRequestCancelsTheAdminCall") {
     for {
       started <- Deferred[IO, Unit]

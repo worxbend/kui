@@ -255,7 +255,7 @@ final class RegistryHttpSuite extends KuiIOSuite {
 
   test("a 503 becomes an upstream failure rather than an empty answer") {
     registry { case "/subjects" => (StatusCode.ServiceUnavailable, "") }.subjects.map {
-      case Left(error) => assertEquals(error.code, ErrorCode.UpstreamUnavailable)
+      case Left(error) => assertEquals(error.code, ErrorCode.UpstreamUnusable)
       case Right(found) => fail(s"expected a failure, got $found")
     }
   }
@@ -330,7 +330,7 @@ final class RegistryHttpSuite extends KuiIOSuite {
         (StatusCode.Ok, """{"version":1,"id":1,"schema":"\"string\""}""")
       case "/config/orders-value" => (StatusCode.ServiceUnavailable, "")
     }.summary(orders).map {
-      case Left(error) => assertEquals(error.code, ErrorCode.UpstreamUnavailable)
+      case Left(error) => assertEquals(error.code, ErrorCode.UpstreamUnusable)
       case Right(found) => fail(s"expected a failure, got $found")
     }
   }

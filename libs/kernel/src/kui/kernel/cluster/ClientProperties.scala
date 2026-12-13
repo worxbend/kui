@@ -67,16 +67,20 @@ object ClientProperties {
     * and a rule that is not here does not exist.
     */
   val sensitiveKeyRules: List[String] = List(
-    "sasl.jaas.config",
+    "*sasl.jaas.config",
     "*.password",
+    "*.passphrase",
+    "*ssl.keystore.key",
+    "*ssl.keystore.certificate.chain",
     "*secret*",
     "*credential*",
     "*token*"
   )
 
-  /** `true` for a key that names a secret: `sasl.jaas.config`, anything ending in `.password` (which is where
-    * `ssl.key.password` and `ssl.keystore.password` come from), and anything containing `secret`,
-    * `credential` or `token`.
+  /** `true` for a key that names a secret: anything ending in `sasl.jaas.config` (so a client prefix such as
+    * `producer.override.sasl.jaas.config` is covered, not only the bare key), anything ending in `.password`
+    * or `.passphrase`, the PEM private key `ssl.keystore.key` and its certificate chain, and anything
+    * containing `secret`, `credential` or `token`.
     *
     * Deliberately *not* true for `ssl.truststore.location`: a path is what an operator needs to see in the
     * error message that says the file is missing.

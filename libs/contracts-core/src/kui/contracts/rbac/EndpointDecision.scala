@@ -45,6 +45,26 @@ object EndpointDecision {
       }
     }
 
+  /** The exact verdict for an endpoint whose [[NameSource.RequestBody]] fields have been extracted by the
+    * owning service.
+    *
+    * Unlike [[decide]] — which runs the gateway's coarse [[bodyNamedGate]] — this resolves every declared
+    * `RequestBody` field against `bodyResources` and enforces full pattern matching in `Rbac.decide`, failing
+    * closed (`Left`) if any declared body field is missing or empty.
+    */
+  def decideWithBody(
+      policy: RbacPolicy,
+      principal: Principal,
+      flags: ClusterFlags,
+      endpoint: AnyEndpoint,
+      cluster: Option[ClusterId],
+      requestSegments: List[String],
+      bodyResources: Map[String, List[String]]
+  ): Either[String, Decision] =
+    EndpointAuthorization
+      .accessRequestWithBody(endpoint, cluster, requestSegments, bodyResources)
+      .map(request => Rbac.decide(policy, principal, flags, request))
+
   /** The coarse half of the check for a resource whose name is only in the request body.
     *
     * `Rbac.decide` above has already applied the cluster gate, and the read-only gate over every requirement

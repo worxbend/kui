@@ -71,7 +71,12 @@ final class SessionMiddlewareSuite extends KuiIOSuite {
 
         assertEquals(body.permissions.map(_.resource).toSet, Resource.values.map(_.wire).toSet)
         assert(body.permissions.forall(_.clusters == List(ClusterScope.EveryWire)))
-        assert(body.permissions.forall(_.value.contains(".*")))
+        body.permissions.foreach { grant =>
+          val resource =
+            Resource.fromWire(grant.resource).getOrElse(fail(s"unknown resource ${grant.resource}"))
+          val expectedValue = Option.when(resource.isNamed)(".*")
+          assertEquals(grant.value, expectedValue, s"resource=${grant.resource}")
+        }
 
         val topic = body.permissions.find(_.resource == Resource.Topic.wire).getOrElse(fail("no TOPIC grant"))
         assertEquals(topic.actions.toSet, Resource.Topic.allActions.map(_.wire))

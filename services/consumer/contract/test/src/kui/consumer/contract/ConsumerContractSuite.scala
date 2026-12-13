@@ -322,6 +322,52 @@ final class ConsumerContractSuite extends ScalaCheckSuite {
     assert(decode[ResetPlanRequest]("""{"topic":"orders","target":"OFFSET","offsets":{}}""").isLeft)
   }
 
+  test("theResetPlanRequestRejectsConflictingModeParameters") {
+    def body(target: String, extra: String): String =
+      s"""{"topic":"orders","partitions":[],"target":"$target"$extra}"""
+
+    // Parameterless targets refuse any mode-specific field.
+    assert(decode[ResetPlanRequest](body("EARLIEST", ""","timestamp":"2026-09-04T09:00:00Z"""")).isLeft)
+    assert(decode[ResetPlanRequest](body("EARLIEST", ""","offsets":{"0":1}""")).isLeft)
+    assert(decode[ResetPlanRequest](body("EARLIEST", ""","offsets":{}""")).isLeft)
+    assert(decode[ResetPlanRequest](body("EARLIEST", ""","shiftBy":10""")).isLeft)
+    assert(decode[ResetPlanRequest](body("LATEST", ""","durationMs":60000""")).isLeft)
+
+    // Parameterised targets refuse every other mode's field alongside their own.
+    assert(
+      decode[ResetPlanRequest](
+        body("TIMESTAMP", ""","timestamp":"2026-09-04T09:00:00Z","offsets":{"0":1}""")
+      ).isLeft
+    )
+    assert(
+      decode[ResetPlanRequest](
+        body("OFFSET", ""","offsets":{"0":1},"shiftBy":-5""")
+      ).isLeft
+    )
+    assert(
+      decode[ResetPlanRequest](
+        body("SHIFT_BY", ""","shiftBy":-5,"durationMs":60000""")
+      ).isLeft
+    )
+    assert(
+      decode[ResetPlanRequest](
+        body("DURATION", ""","durationMs":60000,"timestamp":"2026-09-04T09:00:00Z"""")
+      ).isLeft
+    )
+
+    // Explicit nulls for unused mode-specific fields remain valid (matching the wire encoder).
+    assert(
+      decode[ResetPlanRequest](
+        body("EARLIEST", ""","timestamp":null,"offsets":null,"shiftBy":null,"durationMs":null""")
+      ).isRight
+    )
+    assert(
+      decode[ResetPlanRequest](
+        body("DURATION", ""","timestamp":null,"offsets":null,"shiftBy":null,"durationMs":60000""")
+      ).isRight
+    )
+  }
+
   test("pageCountIsNotOnTheWireAsASecondNumber") {
     // `PageInfo` writes `pageCount` but never reads it back, and it is derived from `totalItems`. One number
     // computed from another cannot disagree with it, which is the whole fix for the reference product's

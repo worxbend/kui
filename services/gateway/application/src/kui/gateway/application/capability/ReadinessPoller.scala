@@ -115,11 +115,8 @@ object ReadinessPoller {
     */
   def reasonOf(error: KuiError): ReasonCode =
     error match {
-      case InfrastructureError.CircuitOpen(_, _) => ReasonCode.CircuitOpen
-      case InfrastructureError.Timeout(_, _) => ReasonCode.UpstreamTimeout
-      case InfrastructureError.AuthFailed(_) => ReasonCode.UpstreamAuth
       case other if other.code == ErrorCode.Unsupported => ReasonCode.NotConfigured
-      case _ => ReasonCode.UpstreamUnavailable
+      case other => CapabilitySignals.reasonOf(other)
     }
 
   /** The gateway polls on nobody's behalf, so the call carries the anonymous principal. The health and

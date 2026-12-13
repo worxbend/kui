@@ -111,7 +111,9 @@ object MutationGuard {
                 )
               )
               .handleErrorWith(failure =>
-                logger.error(context)(s"the audit record could not be written: ${failure.getMessage}")
+                logger.error(context)(
+                  s"the audit record could not be written (${MutationGuard.describeFailure(failure)})"
+                )
               )
           } yield ()
 
@@ -138,7 +140,7 @@ object MutationGuard {
               // producer raised, so KUI knows the send did not complete.
               case Outcome.Succeeded(_) => Temporal[F].unit
               case Outcome.Errored(failure) =>
-                write(MutationOutcome.Failed, Map("reason" -> Option(failure.getMessage).getOrElse("")))
+                write(MutationOutcome.Failed, Map("reason" -> MutationGuard.describeFailure(failure)))
               case Outcome.Canceled() =>
                 write(
                   MutationOutcome.Unknown,
@@ -161,4 +163,13 @@ object MutationGuard {
         }
       }
     }
+
+  /** Sanitized label for an uncaught throwable, derived from its class name and never its message.
+    *
+    * Kafka and infrastructure exceptions routinely carry bootstrap strings, SASL principals, or rejected
+    * configuration secrets in `getMessage`; writing raw exception messages into the audit trail or error logs
+    * violates ADR-023 and this guard's own contract.
+    */
+  private[produce] def describeFailure(failure: Throwable): String =
+    Option(failure.getClass.getSimpleName).filter(_.nonEmpty).getOrElse(failure.getClass.getName)
 }

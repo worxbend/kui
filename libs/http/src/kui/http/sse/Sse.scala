@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets
 
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
+import cats.Monad
 import cats.effect.kernel.{Clock, Resource, Sync, Temporal}
 import cats.effect.std.Queue
 import cats.syntax.all.*
@@ -15,6 +16,7 @@ import sttp.capabilities.fs2.Fs2Streams
 import sttp.tapir.{streamTextBody, CodecFormat, StreamBodyIO}
 
 import kui.contracts.ErrorEnvelope
+import kui.contracts.sse.SseEventName
 import kui.kernel.CorrelationId
 import kui.kernel.error.ErrorCode
 import kui.observability.{MetricNames, Telemetry}
@@ -61,6 +63,12 @@ object SseConfig {
   */
 object Sse {
 
+  /** Pre-allocates the OpenTelemetry instruments for a named SSE stream so long-lived route factories can
+    * create them once at startup rather than re-registering instruments on every connection.
+    */
+  def instruments[F[_]: Monad](telemetry: Telemetry[F], streamName: String): F[Instruments[F]] =
+    Instruments.make[F](telemetry, streamName)
+
   /** Everything above, applied to `source`.
     *
     * The order of the layers matters, and one part of it is subtle. Rate limiting and the terminal rule apply
@@ -82,19 +90,29 @@ object Sse {
       telemetry: Telemetry[F],
       logger: StructuredLogger[F]
   ): Stream[F, SseEvent] =
-    Stream.eval(Instruments.make[F](telemetry, streamName)).flatMap { instruments =>
-      Stream
-        .resource(instruments.active)
-        .flatMap(_ =>
-          buffered(
-            rateLimited(source, config).through(atMostOneTerminal(streamName, logger)),
-            config,
-            instruments
-          )
-            .through(heartbeats(config.heartbeatInterval))
-            .evalTap(instruments.emitted)
+    Stream
+      .eval(instruments[F](telemetry, streamName))
+      .flatMap(inst => stream(source, config, streamName, inst, logger))
+
+  /** Same as [[stream]], reusing pre-created [[Instruments]] across connections. */
+  def stream[F[_]: Temporal](
+      source: Stream[F, SseEvent],
+      config: SseConfig,
+      streamName: String,
+      instruments: Instruments[F],
+      logger: StructuredLogger[F]
+  ): Stream[F, SseEvent] =
+    Stream
+      .resource(instruments.active)
+      .flatMap(_ =>
+        buffered(
+          rateLimited(source, config).through(atMostOneTerminal(streamName, logger)),
+          config,
+          instruments
         )
-    }
+          .through(heartbeats(config.heartbeatInterval))
+          .evalTap(instruments.emitted)
+      )
 
   /** Turns a failed effect into a terminal `error` event instead of a broken connection.
     *
@@ -173,10 +191,10 @@ object Sse {
         case None => Pull.done
 
         case Some((chunk, rest)) =>
-          chunk.toList.indexWhere(_.isTerminal) match {
-            case -1 => Pull.output(chunk) >> go(rest)
+          chunk.indexWhere(_.isTerminal) match {
+            case None => Pull.output(chunk) >> go(rest)
 
-            case at =>
+            case Some(at) =>
               // Emit up to and including the terminal event, then stop pulling entirely: the
               // source is cancelled rather than drained, so a caller whose stream keeps producing
               // after it said `done` cannot spin here forever.
@@ -266,31 +284,39 @@ object Sse {
   /** The two stream metrics of `ARCHITECTURE.md` §13, wired once so every stream in every milestone is
     * measured without extra code.
     */
-  final private class Instruments[F[_]: Temporal](
-      streamName: String,
+  final class Instruments[F[_]: cats.Functor] private[sse] (
+      val streamName: String,
       openStreams: UpDownCounter[F, Long],
       events: Counter[F, Long]
   ) {
 
     private val stream = Attribute(MetricNames.Attr.Stream, streamName)
 
+    private val knownEventEmitted: Map[String, F[Unit]] =
+      KnownEventAttrs.map { (name, attr) =>
+        name -> events.inc(stream, attr)
+      }
+
     /** Held for as long as the stream is open.
       *
       * The decrement is a resource finaliser, so a leaked stream shows up as a gauge that never returns to
       * zero — which is exactly what makes it a leak detector rather than a statistic.
       */
-    val active: Resource[F, Unit] =
+    private[sse] val active: Resource[F, Unit] =
       Resource.make(openStreams.inc(stream))(_ => openStreams.dec(stream))
 
-    def emitted(event: SseEvent): F[Unit] =
-      events.inc(stream, Attribute(MetricNames.Attr.Event, event.name))
+    private[sse] def emitted(event: SseEvent): F[Unit] =
+      knownEventEmitted.getOrElse(
+        event.name,
+        events.inc(stream, Attribute(MetricNames.Attr.Event, event.name))
+      )
 
-    val dropped: F[Unit] =
-      events.inc(stream, Attribute(MetricNames.Attr.Event, DroppedEvent))
+    private[sse] val dropped: F[Unit] =
+      events.inc(stream, DroppedEventAttr)
   }
 
   private object Instruments {
-    def make[F[_]: Temporal](telemetry: Telemetry[F], streamName: String): F[Instruments[F]] =
+    def make[F[_]: Monad](telemetry: Telemetry[F], streamName: String): F[Instruments[F]] =
       for {
         meter <- telemetry.meter("kui.stream")
         open <- meter
@@ -311,6 +337,17 @@ object Sse {
     * series and can be graphed against each other.
     */
   val DroppedEvent: String = "dropped"
+
+  private val DroppedEventAttr: Attribute[String] = Attribute(MetricNames.Attr.Event, DroppedEvent)
+
+  private val KnownEventAttrs: Map[String, Attribute[String]] = Map(
+    SseEventName.Phase -> Attribute(MetricNames.Attr.Event, SseEventName.Phase),
+    SseEventName.Done -> Attribute(MetricNames.Attr.Event, SseEventName.Done),
+    SseEventName.Error -> Attribute(MetricNames.Attr.Event, SseEventName.Error),
+    SseEventName.Heartbeat -> Attribute(MetricNames.Attr.Event, SseEventName.Heartbeat),
+    SseEventName.Capabilities -> Attribute(MetricNames.Attr.Event, SseEventName.Capabilities),
+    SseEventName.Row -> Attribute(MetricNames.Attr.Event, SseEventName.Row)
+  )
 
   /** How long the terminator waits for room in a full buffer before it starts making room itself.
     *

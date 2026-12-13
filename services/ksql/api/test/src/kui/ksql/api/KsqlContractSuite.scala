@@ -3,10 +3,10 @@ package kui.ksql.api
 import cats.Id
 import munit.FunSuite
 import sttp.model.Method
-import sttp.tapir.AnyEndpoint
+import sttp.tapir.{AnyEndpoint, EndpointIO, EndpointInput}
 
-import kui.contracts.KuiEndpoint
 import kui.contracts.rbac.{EndpointAuthorization, NameSource}
+import kui.contracts.{HttpHeaders, KuiEndpoint}
 import kui.ksql.contract.{KsqlEndpoints, KsqlStreamEndpoint}
 import kui.security.rbac.{Action, Resource}
 
@@ -92,12 +92,40 @@ final class KsqlContractSuite extends FunSuite {
     assertEquals(markers.map(_.operation).distinct, List(KsqlEndpoints.StatementMutation))
   }
 
-  test("both writes are POSTs, so the CSRF header is required from the day they exist") {
+  private def leaves(input: EndpointInput[?]): List[EndpointInput[?]] =
+    input match {
+      case EndpointInput.Pair(left, right, _, _) => leaves(left) ++ leaves(right)
+      case EndpointIO.Pair(left, right, _, _) => leaves(left) ++ leaves(right)
+      case EndpointInput.MappedPair(wrapped, _) => leaves(wrapped)
+      case EndpointIO.MappedPair(wrapped, _) => leaves(wrapped)
+      case leaf => List(leaf)
+    }
+
+  private def hasRequiredHeader(endpoint: AnyEndpoint, headerName: String): Boolean =
+    (leaves(endpoint.securityInput) ++ leaves(endpoint.input)).exists {
+      case header: EndpointIO.Header[?] => header.name == headerName && !header.codec.schema.isOptional
+      case _ => false
+    }
+
+  test("both writes are POSTs requiring the CSRF header, and reads are GETs without it") {
     // A header added later has to be added to every client that already shipped, and the clients that were
     // not updated start failing with a 403 that looks like a permissions problem.
-    assert(KsqlEndpoints.writes.forall(_.method.contains(Method.POST)))
-    assertEquals(KsqlEndpoints.objects.method, Some(Method.GET))
-    assertEquals(KsqlStreamEndpoint.endpoint[Id].method, Some(Method.GET))
+    KsqlEndpoints.writes.foreach { endpoint =>
+      assertEquals(endpoint.method, Some(Method.POST), clue = endpoint.showPathTemplate())
+      assert(
+        hasRequiredHeader(endpoint, HttpHeaders.Csrf),
+        s"${endpoint.showPathTemplate()} does not require ${HttpHeaders.Csrf}: ${endpoint.show}"
+      )
+    }
+
+    val reads = List(KsqlEndpoints.objects, KsqlStreamEndpoint.endpoint[Id])
+    reads.foreach { endpoint =>
+      assertEquals(endpoint.method, Some(Method.GET), clue = endpoint.showPathTemplate())
+      assert(
+        !hasRequiredHeader(endpoint, HttpHeaders.Csrf),
+        s"read endpoint ${endpoint.showPathTemplate()} must not require ${HttpHeaders.Csrf}: ${endpoint.show}"
+      )
+    }
   }
 
   test("every endpoint has a name, a summary and the ksql tag") {

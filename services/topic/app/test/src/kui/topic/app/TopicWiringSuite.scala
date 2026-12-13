@@ -4,9 +4,12 @@ import java.nio.charset.StandardCharsets
 
 import cats.effect.IO
 
+import kui.contracts.capability.ReasonCode
 import kui.kernel.Secret
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
+import kui.topic.domain.TopicError
+import kui.topic.infrastructure.LiveTopicSnapshots
 
 /** The plan-signing key, and the line an operator needs when it was not configured.
   *
@@ -70,5 +73,22 @@ final class TopicWiringSuite extends KuiIOSuite {
     assertEquals(TopicWiring.Instrumentation, "kui.topic")
     assertEquals(kui.topic.api.TopicApi.ServiceName, "kui-topic")
     assertEquals(kui.topic.api.TopicApi.Id.value, "topic")
+  }
+
+  test(
+    "LiveTopicSnapshots.asKuiError maps retryable timeouts to UpstreamTimeout and permanent ones to UpstreamUnavailable"
+  ) {
+    assertEquals(
+      ReasonCode.of(LiveTopicSnapshots.asKuiError(TopicError.Unreachable("Timeout", retryable = true))),
+      ReasonCode.UpstreamTimeout
+    )
+    assertEquals(
+      ReasonCode.of(LiveTopicSnapshots.asKuiError(TopicError.Unreachable("Config", retryable = false))),
+      ReasonCode.UpstreamUnavailable
+    )
+    assertEquals(
+      ReasonCode.of(LiveTopicSnapshots.asKuiError(TopicError.Forbidden("TopicAuthorization"))),
+      ReasonCode.Forbidden
+    )
   }
 }

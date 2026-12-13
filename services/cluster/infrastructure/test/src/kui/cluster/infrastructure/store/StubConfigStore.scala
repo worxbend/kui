@@ -20,7 +20,9 @@ import kui.kernel.error.KuiError
 final class StubConfigStore(
     val records: Ref[IO, Map[StoreKey, StoreRecord]],
     val writes: Ref[IO, List[(StoreKey, Option[Long])]],
+    val deletes: Ref[IO, List[(StoreKey, Long, String)]],
     writeOutcome: Ref[IO, Either[KuiError, Long]],
+    deleteOutcome: Ref[IO, Either[KuiError, Unit]],
     healthRef: Ref[IO, StoreHealth],
     pushed: Queue[IO, StoreChange]
 ) extends ConfigStore[IO] {
@@ -50,7 +52,14 @@ final class StubConfigStore(
     } yield result
 
   def delete(key: StoreKey, baseVersion: Long, updatedBy: String): IO[Either[KuiError, Unit]] =
-    IO.pure(Left(ConfigStore.notConfigured))
+    for {
+      _ <- deletes.update((key, baseVersion, updatedBy) :: _)
+      outcome <- deleteOutcome.get
+      result <- outcome match {
+        case Left(error) => IO.pure(Left(error))
+        case Right(()) => records.update(_ - key).as(Right(()))
+      }
+    } yield result
 
   def changes: Stream[IO, StoreChange] = Stream.fromQueueUnterminated(pushed)
 
@@ -64,6 +73,8 @@ final class StubConfigStore(
 
   def failWritesWith(error: KuiError): IO[Unit] = writeOutcome.set(Left(error))
 
+  def failDeletesWith(error: KuiError): IO[Unit] = deleteOutcome.set(Left(error))
+
   def setHealth(value: StoreHealth): IO[Unit] = healthRef.set(value)
 }
 
@@ -75,8 +86,10 @@ object StubConfigStore {
     for {
       records <- Ref.of[IO, Map[StoreKey, StoreRecord]](Map.empty)
       writes <- Ref.of[IO, List[(StoreKey, Option[Long])]](Nil)
+      deletes <- Ref.of[IO, List[(StoreKey, Long, String)]](Nil)
       outcome <- Ref.of[IO, Either[KuiError, Long]](Right(nextVersion))
+      delOutcome <- Ref.of[IO, Either[KuiError, Unit]](Right(()))
       health <- Ref.of[IO, StoreHealth](StoreHealth.Healthy(0L, At, Nil))
       queue <- Queue.unbounded[IO, StoreChange]
-    } yield new StubConfigStore(records, writes, outcome, health, queue)
+    } yield new StubConfigStore(records, writes, deletes, outcome, delOutcome, health, queue)
 }

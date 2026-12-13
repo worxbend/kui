@@ -9,7 +9,7 @@ import kui.consumer.contract.ConsumerEndpoints
 import kui.gateway.application.client.{CallContext, ServiceClient}
 import kui.gateway.application.topic.TopicOverviewUseCase.SectionSource
 import kui.kernel.error.KuiError
-import kui.kernel.{ClusterId, TopicName}
+import kui.kernel.{ClusterId, ServiceId, TopicName}
 
 /** The topic page's Consumers tab, filled from the consumer service.
   *
@@ -41,6 +41,8 @@ object ConsumerGroupsSource {
 
   def apply[F[_]: Async](consumers: ServiceClient[F]): SectionSource[F] =
     new SectionSource[F] {
+      override def service: Option[ServiceId] = Some(consumers.service)
+
       def fetch(
           cluster: ClusterId,
           topic: TopicName,

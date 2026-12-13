@@ -60,6 +60,10 @@ object KafkaErrorMapper {
   def map(operation: String, t: Throwable, apiTimeoutMs: Long = 0L): KuiError =
     KafkaFutures.unwrap(t) match {
 
+      // ---- Client configuration failures already classified by `ConnectionProperties` and carried
+      // across `AdminClientPool.run` without flattening their code or field details.
+      case KafkaClientConfigurationFailure(error) => error
+
       // ---- Reconnect class. The connection, not the request, is what broke.
       case _: TimeoutException => InfrastructureError.Timeout(operation, apiTimeoutMs)
       case _: SaslAuthenticationException => InfrastructureError.AuthFailed("kafka")

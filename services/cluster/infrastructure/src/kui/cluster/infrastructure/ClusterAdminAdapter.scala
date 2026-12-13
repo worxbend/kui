@@ -164,13 +164,10 @@ final class ClusterAdminAdapter[F[_]: Async](
           )
           _ <- if extra.isEmpty then Async[F].unit else span.addAttributes(extra*)
           outcome <- clients
-            .withConnection(profile)(connection =>
-              call(connection).attempt
-                .map(flatten[A](profile))
-                .flatTap(_.fold(reportFailure(profile, operation), _ => Async[F].unit))
-            )
+            .withConnection(profile)(call)
             .attempt
             .map(flatten[A](profile))
+            .flatTap(_.fold(reportFailure(profile, operation), _ => Async[F].unit))
           _ <- span.addAttributes(
             Attribute(MetricNames.Attr.Outcome, outcome.fold(_.code.wire, _ => "ok"))
           )

@@ -1,0 +1,168 @@
+package kui.consumer.api
+
+import java.nio.charset.StandardCharsets
+
+import scala.concurrent.duration.DurationLong
+
+import cats.effect.IO
+import io.circe.Printer
+import io.circe.syntax.*
+import sttp.client4.*
+import sttp.model.StatusCode
+
+import kui.consumer.contract.dto.ResetPlanRequest
+import kui.consumer.domain.ResetSpec
+import kui.kernel.group.ResetTarget
+import kui.testkit.KuiIOSuite
+
+/** Boundary validation on `ConsumerMutationRoutes.planReset` through the real Tapir interpreter.
+  *
+  * Ensures untrusted JSON values — negative partition ids, conflicting mode fields, non-positive durations,
+  * and millisecond values that would overflow `FiniteDuration`'s nanosecond range — are refused as 400
+  * `KUI-VALIDATION` before reaching the reset use case rather than throwing 500s or constructing invalid
+  * kernel values.
+  */
+final class ConsumerMutationRoutesSuite extends KuiIOSuite {
+
+  import ConsumerTestServer.*
+
+  private val Csrf: String = "a-csrf-token"
+  private val MaxDurationMs: Long = Long.MaxValue / 1_000_000L
+  private val planPath: String = path(s"/consumer-groups/${Group.value}/offsets/plan")
+
+  private def postRaw(server: ConsumerTestServer, rawJson: String): IO[Response[Either[String, String]]] = {
+    val bytes = rawJson.getBytes(StandardCharsets.UTF_8)
+    token(planPath, method = "POST", body = bytes).flatMap(principal =>
+      basicRequest
+        .post(uri"${uri(planPath)}")
+        .header(kui.contracts.KuiEndpoint.PrincipalHeader, principal.value)
+        .header(kui.contracts.HttpHeaders.Csrf, Csrf)
+        .header("Content-Type", "application/json")
+        .body(rawJson)
+        .send(server.backend)
+    )
+  }
+
+  private def postPlan(
+      server: ConsumerTestServer,
+      request: ResetPlanRequest
+  ): IO[Response[Either[String, String]]] =
+    postRaw(server, Printer.noSpaces.print(request.asJson))
+
+  test("negativePartitionsInResetPlanRequestAreRefusedWithValidationError") {
+    val request = ResetPlanRequest(
+      topic = Topic,
+      partitions = List(0, -1),
+      target = ResetTarget.Earliest,
+      timestamp = None,
+      offsets = None,
+      shiftBy = None,
+      durationMs = None
+    )
+
+    resource().use { (server, stubs) =>
+      for {
+        response <- postPlan(server, request)
+        planned <- stubs.reset.planned.get
+      } yield {
+        assertEquals(response.code, StatusCode.BadRequest)
+        assert(
+          response.body.swap.getOrElse("").contains("KUI-VALIDATION"),
+          clue = s"expected KUI-VALIDATION envelope, got ${response.body}"
+        )
+        assertEquals(planned, Nil)
+      }
+    }
+  }
+
+  test("negativeAndZeroDurationMsAreRefusedWithValidationError") {
+    List(-1000L, -1L, 0L).foldLeft(IO.unit) { (acc, badDuration) =>
+      acc *> resource().use { (server, stubs) =>
+        val request = ResetPlanRequest(
+          topic = Topic,
+          partitions = List(0),
+          target = ResetTarget.Duration,
+          timestamp = None,
+          offsets = None,
+          shiftBy = None,
+          durationMs = Some(badDuration)
+        )
+        for {
+          response <- postPlan(server, request)
+          planned <- stubs.reset.planned.get
+        } yield {
+          assertEquals(response.code, StatusCode.BadRequest, clue = s"durationMs=$badDuration")
+          assert(
+            response.body.swap.getOrElse("").contains("KUI-VALIDATION"),
+            clue = s"durationMs=$badDuration, got ${response.body}"
+          )
+          assertEquals(planned, Nil)
+        }
+      }
+    }
+  }
+
+  test("overflowingDurationMsReturnsValidationErrorInsteadOfServerError") {
+    List(MaxDurationMs + 1L, Long.MaxValue).foldLeft(IO.unit) { (acc, hugeDuration) =>
+      acc *> resource().use { (server, stubs) =>
+        val request = ResetPlanRequest(
+          topic = Topic,
+          partitions = List(0),
+          target = ResetTarget.Duration,
+          timestamp = None,
+          offsets = None,
+          shiftBy = None,
+          durationMs = Some(hugeDuration)
+        )
+        for {
+          response <- postPlan(server, request)
+          planned <- stubs.reset.planned.get
+        } yield {
+          assertEquals(response.code, StatusCode.BadRequest, clue = s"durationMs=$hugeDuration")
+          assert(
+            response.body.swap.getOrElse("").contains("KUI-VALIDATION"),
+            clue = s"durationMs=$hugeDuration, got ${response.body}"
+          )
+          assertEquals(planned, Nil)
+        }
+      }
+    }
+  }
+
+  test("conflictingModeFieldsAreRefusedAtDecodeTime") {
+    val conflicting =
+      s"""{"topic":"${Topic.value}","partitions":[0],"target":"TIMESTAMP","timestamp":"2026-09-04T09:00:00Z","offsets":{"0":1}}"""
+
+    resource().use { (server, stubs) =>
+      for {
+        response <- postRaw(server, conflicting)
+        planned <- stubs.reset.planned.get
+      } yield {
+        assertEquals(response.code, StatusCode.BadRequest)
+        assertEquals(planned, Nil)
+      }
+    }
+  }
+
+  test("validDurationAndExplicitPartitionsReachThePlanner") {
+    val request = ResetPlanRequest(
+      topic = Topic,
+      partitions = List(0, 2),
+      target = ResetTarget.Duration,
+      timestamp = None,
+      offsets = None,
+      shiftBy = None,
+      durationMs = Some(MaxDurationMs)
+    )
+
+    resource().use { (server, stubs) =>
+      for {
+        response <- postPlan(server, request)
+        planned <- stubs.reset.planned.get
+      } yield {
+        assertEquals(response.code, StatusCode.Ok, clue = response.body.swap.getOrElse(""))
+        assertEquals(planned, List(Group -> ResetSpec.ByDuration(MaxDurationMs.millis)))
+      }
+    }
+  }
+}

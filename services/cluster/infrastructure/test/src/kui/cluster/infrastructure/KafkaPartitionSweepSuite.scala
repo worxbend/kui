@@ -10,9 +10,15 @@ import org.apache.kafka.clients.admin.{
   TopicDescription,
   TopicListing
 }
-import org.apache.kafka.common.errors.TopicAuthorizationException
+import org.apache.kafka.common.errors.{
+  BrokerNotAvailableException,
+  SaslAuthenticationException,
+  TimeoutException,
+  TopicAuthorizationException
+}
 import org.apache.kafka.common.{KafkaFuture, Node, TopicCollection, TopicPartitionInfo, Uuid}
 
+import kui.kernel.error.ErrorCode
 import kui.kernel.{BrokerId, TopicName}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
@@ -205,6 +211,60 @@ final class KafkaPartitionSweepSuite extends KuiIOSuite {
     } yield {
       assertEquals(swept.toOption.flatMap(_.complete).map(_.partitions), Some(0))
       assertEquals(describes, 0)
+    }
+  }
+
+  test("aTimeoutDuringDescribeTopicsReturnsLeftRatherThanAnUnreadableSweep") {
+    val admin = cluster(
+      List("orders", "payments"),
+      {
+        case "payments" => Left(new TimeoutException("broker timed out"))
+        case name => Right(description(name, 3))
+      }
+    )
+
+    for {
+      (sweeper, _) <- sweeperOver(admin)
+      swept <- sweeper.sweep(connection)
+    } yield assertEquals(swept.left.map(_.code), Left(ErrorCode.Timeout))
+  }
+
+  test("brokerDisconnectAndAuthFailureDuringDescribeTopicsReturnLeft") {
+    val cases = List(
+      new BrokerNotAvailableException("broker offline") -> ErrorCode.UpstreamUnavailable,
+      new SaslAuthenticationException("sasl auth failed") -> ErrorCode.UpstreamAuth
+    )
+
+    cases.foldLeft(IO.unit) { case (acc, (failure, expectedCode)) =>
+      acc *> {
+        val admin = cluster(List("orders"), _ => Left(failure))
+        for {
+          (sweeper, _) <- sweeperOver(admin)
+          swept <- sweeper.sweep(connection)
+        } yield assertEquals(swept.left.map(_.code), Left(expectedCode))
+      }
+    }
+  }
+
+  test("suppressibleTopicFailureLogsOnlyExceptionClassNameNotRawMessage") {
+    val admin = cluster(
+      List("orders", "secret-topic"),
+      {
+        case "secret-topic" => Left(new TopicAuthorizationException("canary-secret-details"))
+        case name => Right(description(name, 2))
+      }
+    )
+
+    for {
+      pool <- RecordingAdminPool(Some(admin))
+      logger <- FakeStructuredLogger[IO]
+      sweeper = new KafkaPartitionSweeper[IO](pool, logger)
+      swept <- sweeper.sweep(connection)
+      entries <- logger.entries
+    } yield {
+      assert(swept.isRight, s"expected suppressible TopicAuthorizationException to produce Right, got $swept")
+      assert(entries.exists(_.message.contains("TopicAuthorizationException")), entries.toString)
+      assert(!entries.mkString("\n").contains("canary-secret-details"), entries.toString)
     }
   }
 }

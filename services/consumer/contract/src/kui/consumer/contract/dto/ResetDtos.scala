@@ -201,6 +201,14 @@ object ResetPlanRequest {
     case _ => false
   }
 
+  private def suppliedParameters(request: ResetPlanRequest): List[String] =
+    List(
+      Option.when(request.timestamp.isDefined)("timestamp"),
+      Option.when(request.offsets.isDefined)("offsets"),
+      Option.when(request.shiftBy.isDefined)("shiftBy"),
+      Option.when(request.durationMs.isDefined)("durationMs")
+    ).flatten
+
   private val decoder: Decoder[ResetPlanRequest] = (cursor: HCursor) =>
     for {
       topic <- cursor.get[TopicName]("topic")
@@ -211,16 +219,27 @@ object ResetPlanRequest {
       shiftBy <- cursor.get[Option[Long]]("shiftBy")
       durationMs <- cursor.get[Option[Long]]("durationMs")
       request = ResetPlanRequest(topic, partitions, target, timestamp, offsets, shiftBy, durationMs)
-      checked <- requiredParameter(target) match {
-        case Some(name) if !parameterIsPresent(request, name) =>
+      required = requiredParameter(target)
+      conflicting = suppliedParameters(request).filterNot(required.contains)
+      checked <-
+        if conflicting.nonEmpty then
           Left(
             DecodingFailure(
-              s"target '${target.wire}' requires '$name'; without it there is nothing to reset to",
+              s"target '${target.wire}' does not accept ${conflicting.map(name => s"'$name'").mkString(", ")}",
               cursor.history
             )
           )
-        case _ => Right(request)
-      }
+        else
+          required match {
+            case Some(name) if !parameterIsPresent(request, name) =>
+              Left(
+                DecodingFailure(
+                  s"target '${target.wire}' requires '$name'; without it there is nothing to reset to",
+                  cursor.history
+                )
+              )
+            case _ => Right(request)
+          }
     } yield checked
 
   given Codec[ResetPlanRequest] = Codec.from(

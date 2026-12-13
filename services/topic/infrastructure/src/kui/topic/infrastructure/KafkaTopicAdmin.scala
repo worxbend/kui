@@ -13,12 +13,24 @@ import org.apache.kafka.clients.admin.{
   OffsetSpec,
   TopicDescription
 }
-import org.apache.kafka.common.config.ConfigResource
+import org.apache.kafka.common.config.{ConfigException, ConfigResource}
+import org.apache.kafka.common.errors.{
+  SaslAuthenticationException,
+  SslAuthenticationException,
+  TimeoutException
+}
 import org.apache.kafka.common.{Node, TopicCollection, TopicPartition, TopicPartitionInfo}
 import org.typelevel.log4cats.StructuredLogger
 
 import kui.kafka.admin.{AdminConversions, LogDir}
-import kui.kafka.{AdminBatch, AdminClientPool, KafkaErrorMapper, KafkaFutures}
+import kui.kafka.{
+  AdminBatch,
+  AdminClientPool,
+  AdminInvalidation,
+  KafkaClientConfigurationFailure,
+  KafkaErrorMapper,
+  KafkaFutures
+}
 import kui.kernel.cluster.ClusterConnection
 import kui.kernel.{BrokerId, ClusterId, PartitionId, TopicName}
 import kui.topic.application.InternalTopics
@@ -168,18 +180,24 @@ final class KafkaTopicAdmin[F[_]: Async](
         .toList
         .flatTraverse { batch =>
           pool.run(connection, "describeTopics") { admin =>
-            val result = admin.describeTopics(TopicCollection.ofTopicNames(batch.map(_.value).asJava))
-
-            result.topicNameValues.asScala.toList.traverse { case (raw, future) =>
-              KafkaFutures
-                .fromFuture(Async[F].delay(future))
-                .map(description => Option(TopicName.unsafe(raw) -> description))
-                .handleErrorWith(failure =>
-                  logger
-                    .debug(failure)(s"topic '$raw' could not be described and is reported as incomplete")
-                    .as(None)
-                )
-            }
+            Async[F]
+              .delay(admin.describeTopics(TopicCollection.ofTopicNames(batch.map(_.value).asJava)))
+              .flatMap { result =>
+                result.topicNameValues.asScala.toList.traverse { case (raw, future) =>
+                  KafkaFutures
+                    .fromFuture(Async[F].delay(future))
+                    .map(description => Option(TopicName.unsafe(raw) -> description))
+                    .handleErrorWith { failure =>
+                      if KafkaErrorMapper.suppressible(failure).isDefined then
+                        logger
+                          .debug(KafkaFutures.unwrap(failure))(
+                            s"topic '$raw' could not be described and is reported as incomplete"
+                          )
+                          .as(None)
+                      else Async[F].raiseError(failure)
+                    }
+                }
+              }
           }
         }
         .map(_.flatten.toMap)
@@ -207,36 +225,47 @@ final class KafkaTopicAdmin[F[_]: Async](
   ): F[OffsetBounds] =
     if partitions.isEmpty then OffsetBounds.empty.pure[F]
     else
-      (
-        bound(connection, partitions, OffsetSpec.earliest(), "listOffsets.earliest"),
-        bound(connection, partitions, OffsetSpec.latest(), "listOffsets.latest")
-      ).tupled.map(OffsetBounds.apply)
+      bound(connection, partitions, OffsetSpec.earliest(), "listOffsets.earliest").flatMap {
+        case (earliest, true) => OffsetBounds(earliest, Map.empty).pure[F]
+        case (earliest, false) =>
+          bound(connection, partitions, OffsetSpec.latest(), "listOffsets.latest").map { case (latest, _) =>
+            OffsetBounds(earliest, latest)
+          }
+      }
 
   private def bound(
       connection: ClusterConnection,
       partitions: List[TopicPartition],
       spec: OffsetSpec,
       operation: String
-  ): F[Map[TopicPartition, Long]] =
-    partitions
-      .grouped(OffsetBatch)
-      .toList
-      .flatTraverse { batch =>
+  ): F[(Map[TopicPartition, Long], Boolean)] =
+    (partitions.grouped(OffsetBatch).toList, Map.empty[TopicPartition, Long]).tailRecM {
+      case (Nil, acc) => Right((acc, false)).pure[F]
+      case (batch :: rest, acc) =>
         pool
           .run(connection, operation) { admin =>
             KafkaFutures
               .fromFuture(Async[F].delay(admin.listOffsets(batch.map(_ -> spec).toMap.asJava).all()))
               .map(_.asScala.toList.map((partition, info) => partition -> info.offset))
           }
-          .handleErrorWith(failure =>
-            logger
-              .warn(failure)(
-                s"cluster ${connection.id.value} did not answer $operation; message counts will be absent"
-              )
-              .as(Nil)
-          )
-      }
-      .map(_.toMap)
+          .attempt
+          .flatMap {
+            case Right(entries) => Left((rest, acc ++ entries)).pure[F]
+            case Left(failure) if isReconnectOrTimeout(failure) =>
+              logger
+                .warn(KafkaFutures.unwrap(failure))(
+                  s"cluster ${connection.id.value} did not answer $operation; " +
+                    s"aborting remaining ${rest.size + 1} batch(es) so message counts will be absent"
+                )
+                .as(Right((acc, true)))
+            case Left(failure) =>
+              logger
+                .warn(KafkaFutures.unwrap(failure))(
+                  s"cluster ${connection.id.value} did not answer $operation; message counts will be absent"
+                )
+                .as(Left((rest, acc)))
+          }
+    }
 
   /** How many bytes each topic-partition occupies on disk, read from the brokers' log directories.
     *
@@ -322,7 +351,14 @@ final class KafkaTopicAdmin[F[_]: Async](
   private def cleanupPolicy(connection: ClusterConnection, topic: TopicName): F[Option[String]] =
     describeConfigs(connection, topic)
       .map(_.find(_.name == CleanupPolicy).flatMap(_.value))
-      .handleError(_ => None)
+      .handleErrorWith { failure =>
+        logger
+          .debug(KafkaFutures.unwrap(failure))(
+            s"cluster ${connection.id.value} could not read $CleanupPolicy for topic '${topic.value}'; " +
+              "detail header will report none"
+          )
+          .as(None)
+      }
 
   /** Every topic's `cleanup.policy`, batched, for the topics the batch could cover.
     *
@@ -330,10 +366,10 @@ final class KafkaTopicAdmin[F[_]: Async](
     *
     * `describeConfigs` takes a collection of resources, and its `values` map gives a future per resource, so
     * this borrows [[describeTopics]]'s shape for the same reason: a topic KUI may see and may not describe
-    * costs that topic's policy and not the whole batch. A batch that fails as a whole — the call refused, the
-    * connection dropped — costs the policies of the topics in it and nothing else. Either way the rows are
-    * still returned with `cleanupPolicy = None`, because a scrape that dropped its rows over a cosmetic
-    * column would be a worse answer than the em dash.
+    * costs that topic's policy and not the whole batch. Reconnect-class failures escape `pool.run` so the
+    * pool invalidates the broken client and remaining batches are short-circuited instead of multiplying
+    * timeouts across batches. Either way the rows are still returned with `cleanupPolicy = None`, because a
+    * scrape that dropped its rows over a cosmetic column would be a worse answer than the em dash.
     *
     * No synonyms and no documentation: this asks for one key of each topic's configuration and the Settings
     * tab's own read is what needs the rest. Including them here would multiply the size of a response
@@ -345,42 +381,59 @@ final class KafkaTopicAdmin[F[_]: Async](
   ): F[Map[TopicName, String]] =
     if topics.isEmpty then Map.empty[TopicName, String].pure[F]
     else
-      topics
-        .grouped(ConfigBatch)
-        .toList
-        .flatTraverse { batch =>
+      (topics.grouped(ConfigBatch).toList, Map.empty[TopicName, String]).tailRecM {
+        case (Nil, acc) => Right(acc).pure[F]
+        case (batch :: rest, acc) =>
           pool
             .run(connection, "describeConfigs.batch") { admin =>
-              val resources = batch.map(topic => new ConfigResource(ConfigResource.Type.TOPIC, topic.value))
-              val result = admin.describeConfigs(resources.asJava, new DescribeConfigsOptions())
-
-              result.values.asScala.toList.traverse { case (resource, future) =>
-                KafkaFutures
-                  .fromFuture(Async[F].delay(future))
-                  .map(config => cleanupPolicyOf(config).map(TopicName.unsafe(resource.name) -> _))
-                  .handleErrorWith(failure =>
-                    logger
-                      .debug(failure)(
-                        s"the cleanup policy of '${resource.name}' could not be read; its row reports none"
-                      )
-                      .as(None)
-                  )
-              }
+              Async[F]
+                .delay {
+                  val resources =
+                    batch.map(topic => new ConfigResource(ConfigResource.Type.TOPIC, topic.value))
+                  admin.describeConfigs(resources.asJava, new DescribeConfigsOptions())
+                }
+                .flatMap { result =>
+                  result.values.asScala.toList.traverse { case (resource, future) =>
+                    KafkaFutures
+                      .fromFuture(Async[F].delay(future))
+                      .map(config => cleanupPolicyOf(config).map(TopicName.unsafe(resource.name) -> _))
+                      .handleErrorWith { failure =>
+                        if isReconnectOrTimeout(failure) then Async[F].raiseError(failure)
+                        else
+                          logger
+                            .debug(KafkaFutures.unwrap(failure))(
+                              s"the cleanup policy of '${resource.name}' could not be read; its row reports none"
+                            )
+                            .as(None)
+                      }
+                  }
+                }
             }
-            .handleErrorWith(failure =>
-              logger
-                .debug(failure)(
-                  s"cluster ${connection.id.value} did not answer describeConfigs for a batch of " +
-                    s"${batch.size} topics; those rows report no cleanup policy"
-                )
-                .as(Nil)
-            )
-        }
-        .map(_.flatten.toMap)
+            .attempt
+            .flatMap {
+              case Right(entries) => Left((rest, acc ++ entries.flatten)).pure[F]
+              case Left(failure) if isReconnectOrTimeout(failure) =>
+                logger
+                  .warn(KafkaFutures.unwrap(failure))(
+                    s"cluster ${connection.id.value} did not answer describeConfigs; " +
+                      s"aborting remaining ${rest.size + 1} batch(es) so rows report no cleanup policy"
+                  )
+                  .as(Right(acc))
+              case Left(failure) =>
+                logger
+                  .debug(KafkaFutures.unwrap(failure))(
+                    s"cluster ${connection.id.value} did not answer describeConfigs for a batch of " +
+                      s"${batch.size} topics; those rows report no cleanup policy"
+                  )
+                  .as(Left((rest, acc)))
+            }
+      }
 
   // ---------------------------------------------------------------------------------- plumbing
 
-  /** Resolves the cluster, runs the call, and turns anything thrown into a `TopicError`. */
+  /** Resolves the cluster, runs the call, logs the original exception with its stack trace, and turns
+    * anything thrown into a `TopicError`.
+    */
   private def withConnection[A](
       cluster: ClusterId,
       topic: Option[TopicName] = None
@@ -388,28 +441,30 @@ final class KafkaTopicAdmin[F[_]: Async](
     connections(cluster) match {
       case None => dom.TopicError.ClusterNotFound(cluster).asLeft[A].pure[F]
       case Some(connection) =>
-        call(connection).attempt.map(_.leftMap(topicError(_, topic)))
+        call(connection).attempt.flatMap {
+          case Right(value) => value.asRight[dom.TopicError].pure[F]
+          case Left(failure) =>
+            val unwrapped = KafkaFutures.unwrap(failure)
+            val mapped = KafkaTopicAdmin.topicError(unwrapped, topic)
+            logFailure(cluster, topic, mapped, unwrapped).as(Left(mapped))
+        }
     }
 
-  /** @param topic
-    *   the topic the call was about, when it was about one. It is what lets `UnknownTopicOrPartition` become
-    *   a `NotFound` that names the topic the user asked for; a scrape is about no topic in particular, so the
-    *   same exception there is reported as an unreachable cluster rather than as a 404 for a name nobody
-    *   typed.
-    */
-  private def topicError(failure: Throwable, topic: Option[TopicName]): dom.TopicError =
-    KafkaErrorMapper.classify(failure) match {
-      case KafkaErrorMapper.FailureClass.NotAuthorized =>
-        dom.TopicError.Forbidden(KafkaTopicAdmin.describe(failure))
-      case KafkaErrorMapper.FailureClass.NotFound =>
-        topic.fold(dom.TopicError.Unreachable(KafkaTopicAdmin.describe(failure), retryable = true))(
-          dom.TopicError.NotFound.apply
-        )
-      case KafkaErrorMapper.FailureClass.Unsupported =>
-        dom.TopicError.Unreachable(KafkaTopicAdmin.describe(failure), retryable = false)
-      case _ =>
-        dom.TopicError.Unreachable(KafkaTopicAdmin.describe(failure), retryable = true)
+  private def logFailure(
+      cluster: ClusterId,
+      topic: Option[TopicName],
+      mapped: dom.TopicError,
+      unwrapped: Throwable
+  ): F[Unit] = {
+    val target = topic.fold(s"cluster '${cluster.value}'")(name =>
+      s"topic '${name.value}' on cluster '${cluster.value}'"
+    )
+    val message = s"Kafka admin read failed for $target (${mapped.getClass.getSimpleName})"
+    mapped match {
+      case _: dom.TopicError.Unreachable => logger.warn(unwrapped)(message)
+      case _ => logger.debug(unwrapped)(message)
     }
+  }
 }
 
 object KafkaTopicAdmin {
@@ -450,6 +505,41 @@ object KafkaTopicAdmin {
   private def describe(failure: Throwable): String = {
     val name = KafkaFutures.unwrap(failure).getClass.getSimpleName
     if name.endsWith("Exception") then name.dropRight("Exception".length) else name
+  }
+
+  private def isReconnectOrTimeout(failure: Throwable): Boolean =
+    AdminInvalidation.isReconnectClass(failure) ||
+      KafkaFutures.unwrap(failure).isInstanceOf[java.util.concurrent.TimeoutException]
+
+  /** @param topic
+    *   the topic the call was about, when it was about one. It is what lets `UnknownTopicOrPartition` become
+    *   a `NotFound` that names the topic the user asked for; a scrape is about no topic in particular, so the
+    *   same exception there is reported as an unreachable cluster rather than as a 404 for a name nobody
+    *   typed.
+    */
+  private[infrastructure] def topicError(failure: Throwable, topic: Option[TopicName]): dom.TopicError = {
+    val unwrapped = KafkaFutures.unwrap(failure)
+
+    unwrapped match {
+      case _: SaslAuthenticationException | _: SslAuthenticationException | _: ConfigException |
+          _: KafkaClientConfigurationFailure =>
+        dom.TopicError.Unreachable(describe(unwrapped), retryable = false)
+      case _: TimeoutException | _: java.util.concurrent.TimeoutException =>
+        dom.TopicError.Unreachable(describe(unwrapped), retryable = true)
+      case _ =>
+        KafkaErrorMapper.classify(unwrapped) match {
+          case KafkaErrorMapper.FailureClass.NotAuthorized =>
+            dom.TopicError.Forbidden(describe(unwrapped))
+          case KafkaErrorMapper.FailureClass.NotFound =>
+            topic.fold(dom.TopicError.Unreachable(describe(unwrapped), retryable = true))(
+              dom.TopicError.NotFound.apply
+            )
+          case KafkaErrorMapper.FailureClass.Unsupported =>
+            dom.TopicError.Unreachable(describe(unwrapped), retryable = false)
+          case _ =>
+            dom.TopicError.Unreachable(describe(unwrapped), retryable = true)
+        }
+    }
   }
 
   /** The earliest and latest offset of each partition, whichever of the two calls answered. */

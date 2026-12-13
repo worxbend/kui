@@ -97,15 +97,42 @@ object SessionMiddleware {
       basePath: String,
       secureCookies: Boolean,
       authenticationRequired: Boolean = false,
-      trustedProxies: Set[String] = Set.empty
-  ): List[Interceptor[F]] = {
-    val creation = AuthRoutes.RateLimiter[F]
+      trustedProxies: Set[String] = Set.empty,
+      creationLimiter: Option[EdgeRateLimiter[F]] = None
+  ): List[Interceptor[F]] =
     List(
-      attachInterceptor[F](store, basePath, creation, trustedProxies),
+      attachInterceptor[F](
+        store,
+        basePath,
+        creationLimiter.getOrElse(EdgeRateLimiter.unsafe[F]()),
+        trustedProxies
+      ),
       CsrfInterceptor[F](logger, basePath, authenticationRequired),
       stampCookieInterceptor[F](basePath, secureCookies)
     )
-  }
+
+  /** Pure `F`-allocated variant owning a bounded [[EdgeRateLimiter]] for anonymous session creation. */
+  def makeInterceptors[F[_]: Sync](
+      store: SessionStore[F],
+      logger: StructuredLogger[F],
+      basePath: String,
+      secureCookies: Boolean,
+      authenticationRequired: Boolean = false,
+      trustedProxies: Set[String] = Set.empty
+  ): F[List[Interceptor[F]]] =
+    EdgeRateLimiter
+      .make[F]()
+      .map(limiter =>
+        interceptors[F](
+          store,
+          logger,
+          basePath,
+          secureCookies,
+          authenticationRequired,
+          trustedProxies,
+          Some(limiter)
+        )
+      )
 
   /** The session this request should carry, if it should carry one at all.
     *
@@ -238,7 +265,7 @@ object SessionMiddleware {
   private def attachInterceptor[F[_]: Sync](
       store: SessionStore[F],
       basePath: String,
-      creation: AuthRoutes.RateLimiter[F],
+      creation: EdgeRateLimiter[F],
       trustedProxies: Set[String]
   ): RequestInterceptor[F] =
     RequestInterceptor.transformServerRequest[F] { request =>

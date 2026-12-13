@@ -10,6 +10,7 @@ import fs2.Stream
 import munit.{CatsEffectSuite, ScalaCheckSuite}
 import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
+import sttp.model.StatusCode
 
 import kui.cluster.client.ClusterClientFixture.*
 import kui.cluster.contract.dto.ClusterChangeDto
@@ -534,6 +535,51 @@ final class HttpClusterProfilesSuite extends CatsEffectSuite {
         assertEquals(open.subscribed, true)
       }
     )
+  }
+
+  List(StatusCode.ServiceUnavailable, StatusCode.Unauthorized).foreach { status =>
+    test(s"non2xxStreamStatusPreservesBackoffAndLogsOnce-${status.code}") {
+      TestControl.executeEmbed(
+        for {
+          drained <- Ref.of[IO, Int](0)
+          errorBody = Stream.emits("{\"error\":\"unavailable\"}".getBytes("UTF-8").toList).covary[IO] ++
+            Stream.eval(drained.update(_ + 1)).drain
+          fake <- fake(
+            Behaviour
+              .of(profile(Prod, 1L))
+              .copy(events = Some(errorBody), streamStatus = status)
+          )
+          outcome <- client(fake, fastConfig).use { (profiles, logger) =>
+            for {
+              _ <- IO.sleep(10.minutes)
+              healthDuringOutage <- profiles.health
+              warnings <- logger.entries.map(_.filter(_.level == "warn"))
+              callsDuringOutage <- fake.recorded
+              drainedCount <- drained.get
+              // Once the stream recovers to 200, subscription opens normally.
+              _ <- fake.update(_.copy(events = silent, streamStatus = StatusCode.Ok))
+              _ <- IO.sleep(1.minute)
+              healthAfterRecovery <- profiles.health
+            } yield (healthDuringOutage, warnings, callsDuringOutage, drainedCount, healthAfterRecovery)
+          }
+        } yield {
+          val streamCalls = outcome._3.count(_.path.endsWith("/stream"))
+          assertEquals(outcome._1.subscribed, false, "non-2xx must never mark subscribed=true")
+          assertEquals(outcome._2.size, 1, outcome._2.map(_.message).mkString("\n"))
+          assert(
+            outcome._2.head.context.get("reason").exists(_.contains(status.code.toString)),
+            s"expected warning reason to mention HTTP ${status.code}, got ${outcome._2.head}"
+          )
+          // With exponential backoff (1+2+4+8+16+30*N), 10 minutes is ~24 attempts, not ~500+ from 1s resets.
+          assert(
+            streamCalls < 40,
+            s"backoff was reset on non-2xx: $streamCalls stream attempts in 10 minutes"
+          )
+          assertEquals(outcome._4, streamCalls, "every non-2xx error body must be drained")
+          assertEquals(outcome._5.subscribed, true, "subscription must open once HTTP 200 resumes")
+        }
+      )
+    }
   }
 
   // ---------------------------------------------------------------------------------------------

@@ -53,9 +53,39 @@ final class ClientPropertiesSuite extends KuiSuite {
     notSensitive.foreach(key => assert(!ClientProperties.isSensitiveKey(key), key))
   }
 
+  test("pemKeyMaterialAndPrefixedSecretsAreNotPrintable") {
+    val sensitive = List(
+      "ssl.keystore.key",
+      "ssl.keystore.certificate.chain",
+      "producer.override.ssl.keystore.key",
+      "producer.override.ssl.keystore.certificate.chain",
+      "listener.name.internal.ssl.keystore.key",
+      "producer.override.sasl.jaas.config",
+      "sasl.oauthbearer.assertion.private.key.passphrase",
+      "listener.name.internal.sasl.oauthbearer.assertion.private.key.passphrase"
+    )
+    val secret = "canary-not-a-real-secret"
+
+    sensitive.foreach(key => assert(ClientProperties.isSensitiveKey(key), key))
+
+    val properties = ClientProperties.fromRaw(sensitive.map(key => key -> secret).toMap)
+    val connection = ClusterConnection(
+      kui.kernel.ClusterId.unsafe("prod"),
+      BootstrapServers.unsafe("broker:9092"),
+      ClusterSecurity.Plaintext,
+      properties,
+      AdminTuning.default
+    )
+    val rendered = properties.render + properties.redactedValues.mkString(",") + connection.toString
+
+    assert(!rendered.contains(secret), rendered)
+    assert(rendered.contains(PropertyValue.RedactedMarker), rendered)
+  }
+
   test("theClassificationRulesAreReadableAndNonEmpty") {
     assert(ClientProperties.sensitiveKeyRules.nonEmpty)
-    assert(ClientProperties.sensitiveKeyRules.contains("sasl.jaas.config"))
+    assert(ClientProperties.sensitiveKeyRules.contains("*sasl.jaas.config"))
+    assert(ClientProperties.sensitiveKeyRules.contains("*.passphrase"))
   }
 
   test("aSensitiveValueIsAvailableThroughUnsafeValuesAndNowhereElse") {

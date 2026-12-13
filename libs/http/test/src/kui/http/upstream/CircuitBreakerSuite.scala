@@ -1,10 +1,10 @@
 package kui.http.upstream
 
-import scala.concurrent.duration.DurationInt
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
-import cats.effect.IO
-import cats.effect.kernel.Ref
+import cats.effect.kernel.{Deferred, Ref, Temporal}
 import cats.effect.testkit.TestControl
+import cats.effect.{Fiber, IO, Outcome, Poll, Unique}
 import cats.syntax.all.*
 import munit.CatsEffectSuite
 import sttp.capabilities.StreamMaxLengthExceededException
@@ -278,4 +278,71 @@ final class CircuitBreakerSuite extends CatsEffectSuite {
     assertEquals(CircuitState.Open.code, 1L)
     assertEquals(CircuitState.HalfOpen.code, 2L)
   }
+
+  test("healthy closed calls take the lock-free fast path without reading the wall clock") {
+    val program = for {
+      realTimeReads <- Ref.of[IO, Int](0)
+      given Temporal[IO] = countingRealTimeTemporal(Temporal[IO], realTimeReads)
+      b <- CircuitBreaker.make[IO](upstream, threshold, reset)
+      results <- b.protect(IO.pure(1)).replicateA(20)
+      readsWhileHealthy <- realTimeReads.get
+      // A failure followed by a success resets the failure streak cleanly without publishing an event
+      // (so onSuccess still avoids a clock read when staying Closed).
+      _ <- fail(b)
+      readsAfterFailure <- realTimeReads.get
+      _ <- succeed(b)
+      readsAfterRecoveryReset <- realTimeReads.get
+      // Two more failures do not open the circuit because the streak was reset.
+      _ <- fail(b) *> fail(b)
+      stateAfterTwoMore <- b.state
+    } yield (
+      results.sum,
+      readsWhileHealthy,
+      readsAfterFailure,
+      readsAfterRecoveryReset,
+      stateAfterTwoMore
+    )
+
+    TestControl.executeEmbed(program).map {
+      case (sum, readsWhileHealthy, readsAfterFailure, readsAfterRecoveryReset, stateAfterTwoMore) =>
+        assertEquals(sum, 20)
+        assertEquals(readsWhileHealthy, 0)
+        assertEquals(readsAfterFailure, 1)
+        assertEquals(readsAfterRecoveryReset, 1)
+        assertEquals(stateAfterTwoMore, CircuitState.Closed)
+    }
+  }
+
+  private def countingRealTimeTemporal(
+      base: Temporal[IO],
+      realTimeReads: Ref[IO, Int]
+  ): Temporal[IO] =
+    new Temporal[IO] {
+      def pure[A](x: A): IO[A] = base.pure(x)
+      def flatMap[A, B](fa: IO[A])(f: A => IO[B]): IO[B] = base.flatMap(fa)(f)
+      def tailRecM[A, B](a: A)(f: A => IO[Either[A, B]]): IO[B] = base.tailRecM(a)(f)
+      def raiseError[A](e: Throwable): IO[A] = base.raiseError(e)
+      def handleErrorWith[A](fa: IO[A])(f: Throwable => IO[A]): IO[A] = base.handleErrorWith(fa)(f)
+      def forceR[A, B](fa: IO[A])(fb: IO[B]): IO[B] = base.forceR(fa)(fb)
+      def uncancelable[A](body: Poll[IO] => IO[A]): IO[A] = base.uncancelable(body)
+      def canceled: IO[Unit] = base.canceled
+      def onCancel[A](fa: IO[A], fin: IO[Unit]): IO[A] = base.onCancel(fa, fin)
+      def unique: IO[Unique.Token] = base.unique
+      def start[A](fa: IO[A]): IO[Fiber[IO, Throwable, A]] = base.start(fa)
+      def never[A]: IO[A] = base.never
+      def cede: IO[Unit] = base.cede
+      override def racePair[A, B](
+          fa: IO[A],
+          fb: IO[B]
+      ): IO[Either[
+        (Outcome[IO, Throwable, A], Fiber[IO, Throwable, B]),
+        (Fiber[IO, Throwable, A], Outcome[IO, Throwable, B])
+      ]] =
+        base.racePair(fa, fb)
+      def ref[A](a: A): IO[Ref[IO, A]] = base.ref(a)
+      def deferred[A]: IO[Deferred[IO, A]] = base.deferred
+      def monotonic: IO[FiniteDuration] = base.monotonic
+      def realTime: IO[FiniteDuration] = realTimeReads.update(_ + 1) *> base.realTime
+      def sleep(time: FiniteDuration): IO[Unit] = base.sleep(time)
+    }
 }

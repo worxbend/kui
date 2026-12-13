@@ -145,4 +145,84 @@ final class WriteWaiterSuite extends KuiIOSuite {
       assertEquals(pending, 0)
     }
   }
+
+  test("recoverClearsStickyFailureAndPreservesAppliedOffset") {
+    val reason = StoreError.Unreachable("kafka-1:9092", "connection refused")
+    val test = for {
+      waiter <- WriteWaiter.create[IO]
+      _ <- waiter.advance(5L)
+      _ <- waiter.fail(reason)
+      whileFailed <- waiter.await(5L, 10.seconds)
+      _ <- waiter.recover
+      // Already-applied offset is still satisfied immediately after recovery.
+      alreadyPast <- waiter.await(5L, 10.seconds)
+      fiber <- waiter.await(6L, 10.seconds).start
+      _ <- IO.sleep(1.second)
+      _ <- waiter.advance(6L)
+      futureOffset <- fiber.joinWithNever
+      pending <- waiter.pending
+    } yield (whileFailed, alreadyPast, futureOffset, pending)
+
+    TestControl.executeEmbed(test).map { (whileFailed, alreadyPast, futureOffset, pending) =>
+      assertEquals(whileFailed, Left(reason))
+      assertEquals(alreadyPast, Right(()))
+      assertEquals(futureOffset, Right(()))
+      assertEquals(pending, 0)
+    }
+  }
+
+  test("cancellingAdvanceMidWakeStillCompletesEveryPoppedWaiter") {
+    // 1000 waiters cross Cats Effect's auto-cede boundary inside `traverse_`. Without `uncancelable`,
+    // cancelling `advance` once `state.modify` pops the waiters strands the remaining ones until timeout.
+    val test = for {
+      waiter <- WriteWaiter.create[IO]
+      waiters <- (1 to 1000).toList.traverse(o => waiter.await(o.toLong, 1.hour).start)
+      _ <- IO.sleep(1.second)
+      advFiber <- waiter.advance(1000L).start
+      _ <- IO.cede.whileM_(waiter.pending.map(_ > 0))
+      _ <- advFiber.cancel
+      pending <- waiter.pending
+      results <- waiters.traverse(_.joinWithNever.timeout(1.second))
+    } yield (pending, results)
+
+    TestControl.executeEmbed(test).map { (pending, results) =>
+      assertEquals(pending, 0)
+      assertEquals(results.distinct, List(Right(())))
+    }
+  }
+
+  test("cancellingFailMidWakeStillCompletesEveryPoppedWaiter") {
+    val reason = StoreError.Unreachable("kafka-1:9092", "disconnect")
+    val test = for {
+      waiter <- WriteWaiter.create[IO]
+      waiters <- (1 to 1000).toList.traverse(o => waiter.await(o.toLong, 1.hour).start)
+      _ <- IO.sleep(1.second)
+      failFiber <- waiter.fail(reason).start
+      _ <- IO.cede.whileM_(waiter.pending.map(_ > 0))
+      _ <- failFiber.cancel
+      pending <- waiter.pending
+      results <- waiters.traverse(_.joinWithNever.timeout(1.second))
+    } yield (pending, results)
+
+    TestControl.executeEmbed(test).map { (pending, results) =>
+      assertEquals(pending, 0)
+      assertEquals(results.distinct, List(Left(reason)))
+    }
+  }
+
+  test("immediatelyCancelledAwaitNeverLeaksWaiter") {
+    val test = for {
+      waiter <- WriteWaiter.create[IO]
+      _ <- (1 to 50).toList.traverse_ { offset =>
+        for {
+          fiber <- waiter.await(offset.toLong, 1.hour).start
+          _ <- if offset % 2 == 0 then IO.cede else IO.unit
+          _ <- fiber.cancel
+        } yield ()
+      }
+      pending <- waiter.pending
+    } yield pending
+
+    TestControl.executeEmbed(test).map(pending => assertEquals(pending, 0))
+  }
 }

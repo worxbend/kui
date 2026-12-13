@@ -26,21 +26,14 @@ object ConfigStoreResource {
       case Some(kafka) =>
         for {
           keyring <- Resource.eval(keyringOf[F](config))
-          _ <- StoreClients
-            .admin[F](kafka, s"$clientId-bootstrap")
-            .evalMap(admin =>
-              StoreBootstrap
-                .ensureTopics[F](
-                  admin,
-                  StoreTopics.of(config),
-                  config.replicationFactor,
-                  kafka.bootstrapServers.value
-                )
-                .flatMap {
-                  case Right(()) => Async[F].unit
-                  case Left(error) => Async[F].raiseError[Unit](asThrowable(error))
-                }
+          _ <- runBootstrap(StoreClients.admin[F](kafka, s"$clientId-bootstrap"))(admin =>
+            StoreBootstrap.ensureTopics[F](
+              admin,
+              StoreTopics.of(config),
+              config.replicationFactor,
+              kafka.bootstrapServers.value
             )
+          )
           store <- KafkaConfigStore.resource[F](config, kafka, FieldCrypto[F](keyring), clientId)
           _ <- Resource.eval(
             logger.info(s"metadata store: client=$clientId replay complete, following the log")
@@ -76,6 +69,21 @@ object ConfigStoreResource {
           .leftMap(asThrowable)
           .liftTo[F]
     }
+
+  /** Runs the one-shot topic bootstrap in a tightly scoped resource so the admin client, its I/O thread, and
+    * any materialized TLS files are released before replay begins.
+    */
+  private[store] def runBootstrap[F[_]: Async, A](
+      adminResource: Resource[F, A]
+  )(ensure: A => F[Either[StoreError, Unit]]): Resource[F, Unit] =
+    Resource.eval(
+      adminResource.use(admin =>
+        ensure(admin).flatMap {
+          case Right(()) => Async[F].unit
+          case Left(error) => Async[F].raiseError[Unit](asThrowable(error))
+        }
+      )
+    )
 
   private def asThrowable(error: StoreError): Throwable = {
     val kui: KuiError = StoreError.toKuiError(error)

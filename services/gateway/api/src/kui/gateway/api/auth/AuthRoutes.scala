@@ -2,7 +2,7 @@ package kui.gateway.api.auth
 
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
-import cats.effect.kernel.{Clock, Ref, Sync}
+import cats.effect.kernel.{Clock, Sync}
 import cats.syntax.all.*
 import sttp.model.StatusCode
 import sttp.model.headers.CookieValueWithMeta
@@ -74,24 +74,46 @@ object AuthRoutes {
       auth: AuthConfig = AuthConfig.Default,
       identity: Option[ServiceClient[F]] = None,
       basePath: String = "",
-      secureCookies: Boolean = true
+      secureCookies: Boolean = true,
+      loginLimiter: Option[EdgeRateLimiter[F]] = None,
+      oidcStates: Option[BrowserOidcState[F]] = None
   ): List[ServerEndpoint[Any, F]] = {
-    // One limiter for the whole gateway instance, shared by every request `apply` ever answers, because
-    // the point of throttling a login is to remember attempts *across* requests. See `RateLimiter` below:
-    // the identity service's own contract leans on the edge to do this, and until now nothing here did.
-    val loginLimiter: RateLimiter[F] = RateLimiter[F]
-    val oidcStates = new BrowserOidcState[F]
+    val resolvedLimiter = loginLimiter.getOrElse(EdgeRateLimiter.unsafe[F]())
+    val resolvedOidc = oidcStates.getOrElse(new BrowserOidcState[F])
 
     List(
       me[F](policy, auth),
       settings[F](auth, policy),
-      login[F](store, identity, basePath, secureCookies, loginLimiter, auth.trustedProxies),
-      changePassword[F](identity, loginLimiter, auth.trustedProxies),
-      oidcStart[F](identity, oidcStates),
-      oidcCallback[F](store, identity, basePath, secureCookies, oidcStates),
+      login[F](store, identity, basePath, secureCookies, resolvedLimiter, auth.trustedProxies),
+      changePassword[F](identity, resolvedLimiter, auth.trustedProxies),
+      oidcStart[F](identity, resolvedOidc),
+      oidcCallback[F](store, identity, basePath, secureCookies, resolvedOidc),
       logout[F](store)
     )
   }
+
+  /** Pure `F`-allocated factory owning its own [[EdgeRateLimiter]] and [[BrowserOidcState]]. */
+  def make[F[_]: Sync](
+      store: SessionStore[F],
+      policy: RbacPolicy = RbacPolicy.Disabled,
+      auth: AuthConfig = AuthConfig.Default,
+      identity: Option[ServiceClient[F]] = None,
+      basePath: String = "",
+      secureCookies: Boolean = true
+  ): F[List[ServerEndpoint[Any, F]]] =
+    for {
+      loginLimiter <- EdgeRateLimiter.make[F]()
+      oidcStates <- BrowserOidcState.make[F]()
+    } yield apply[F](
+      store,
+      policy,
+      auth,
+      identity,
+      basePath,
+      secureCookies,
+      Some(loginLimiter),
+      Some(oidcStates)
+    )
 
   // -----------------------------------------------------------------------------------------------
   // Reads, answered from this process alone
@@ -131,7 +153,7 @@ object AuthRoutes {
       identity: Option[ServiceClient[F]],
       basePath: String,
       secureCookies: Boolean,
-      limiter: RateLimiter[F],
+      limiter: EdgeRateLimiter[F],
       trustedProxies: Set[String]
   ): ServerEndpoint[Any, F] =
     AuthEndpoints.loginWithSession
@@ -167,7 +189,7 @@ object AuthRoutes {
 
   private def changePassword[F[_]: Sync](
       identity: Option[ServiceClient[F]],
-      limiter: RateLimiter[F],
+      limiter: EdgeRateLimiter[F],
       trustedProxies: Set[String]
   ): ServerEndpoint[Any, F] =
     AuthEndpoints.changePassword
@@ -287,7 +309,7 @@ object AuthRoutes {
     * out of the other.
     */
   private def withinRateLimit[F[_]: Sync, A](
-      limiter: RateLimiter[F],
+      limiter: EdgeRateLimiter[F],
       req: ServerRequest,
       limits: List[(String, Int)]
   )(action: => F[Either[(ErrorEnvelope, StatusCode), A]]): F[Either[(ErrorEnvelope, StatusCode), A]] =
@@ -318,43 +340,6 @@ object AuthRoutes {
       ),
       StatusCode.TooManyRequests
     ).asLeft[A]
-
-  /** An in-memory fixed-window counter, one per gateway process. It is not a `KuiError` case because it never
-    * reaches business logic — a refused request stops here, at the edge, exactly where the identity service's
-    * own contract says the throttle has to live.
-    *
-    * Fixed-window rather than a sliding one: a login screen does not need the precision, and a window that
-    * resets on a clean boundary is a counter and an instant, not a log of every attempt's timestamp. Expired
-    * windows are dropped on every call so that a process fielding attempts from many distinct addresses does
-    * not grow this map without bound.
-    */
-  final private[auth] class RateLimiter[F[_]: Sync] private (state: Ref[F, Map[String, RateLimiter.Window]]) {
-
-    /** `true` when `key` still had budget left in its current window, which this call then spends one unit
-      * of; `false` when it did not, in which case nothing is spent.
-      */
-    def tryAcquire(key: String, maxAttempts: Int, window: FiniteDuration): F[Boolean] =
-      Clock[F].realTimeInstant.flatMap { now =>
-        state.modify { attempts =>
-          val live = attempts.filterNot { case (_, w) => RateLimiter.expired(w, now, window) }
-          live.get(key) match {
-            case Some(RateLimiter.Window(count, _)) if count >= maxAttempts => (live, false)
-            case Some(w @ RateLimiter.Window(count, _)) =>
-              (live.updated(key, w.copy(count = count + 1)), true)
-            case None => (live.updated(key, RateLimiter.Window(1, now)), true)
-          }
-        }
-      }
-  }
-
-  private[auth] object RateLimiter {
-    final case class Window(count: Int, start: java.time.Instant)
-
-    private def expired(window: Window, now: java.time.Instant, ttl: FiniteDuration): Boolean =
-      java.time.Duration.between(window.start, now).toMillis >= ttl.toMillis
-
-    def apply[F[_]: Sync]: RateLimiter[F] = new RateLimiter[F](Ref.unsafe(Map.empty))
-  }
 
   /** Replaces the session with a new one for `principal`, and answers with the cookie for it.
     *

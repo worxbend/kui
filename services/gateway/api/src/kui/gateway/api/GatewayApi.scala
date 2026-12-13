@@ -6,7 +6,7 @@ import sttp.capabilities.fs2.Fs2Streams
 import sttp.tapir.server.ServerEndpoint
 
 import kui.config.{AuthConfig, GatewayConfig, ServerConfig}
-import kui.gateway.api.auth.AuthRoutes
+import kui.gateway.api.auth.{AuthRoutes, BrowserOidcState, EdgeRateLimiter}
 import kui.gateway.api.static.{BootstrapConfig, StaticRoutes}
 import kui.gateway.application.Gateway
 import kui.gateway.application.client.ServiceClient
@@ -14,6 +14,7 @@ import kui.gateway.application.session.SessionStore
 import kui.gateway.contract.GatewayEndpoints
 import kui.http.BasePath
 import kui.http.health.{HealthEndpoints, ReadinessCheck}
+import kui.kernel.ServiceId
 import kui.security.rbac.RbacPolicy
 
 /** Every route the gateway serves, assembled in one place.
@@ -59,7 +60,10 @@ object GatewayApi {
       // The identity service, when this deployment has one. It is an `Option` for the same reason every
       // other upstream is: the gateway starts and serves whatever it can reach, and a missing identity
       // service becomes a sentence on the sign-in routes rather than a process that will not boot.
-      identity: Option[ServiceClient[F]] = None
+      identity: Option[ServiceClient[F]] = None,
+      routedServices: Option[List[ServiceId]] = None,
+      loginLimiter: Option[EdgeRateLimiter[F]] = None,
+      oidcStates: Option[BrowserOidcState[F]] = None
   ): List[ServerEndpoint[Fs2Streams[F], F]] =
     // Two kinds of route, prefixed differently, and the difference is worth stating rather than
     // discovering. The gateway's own endpoints are built from `GatewayEndpoints.base`, which already
@@ -73,14 +77,16 @@ object GatewayApi {
     // capability stream (GW-005) and the re-streamed message browser. `ServerEndpoint` is contravariant in
     // that parameter, so an endpoint requiring nothing fits wherever one that may require streaming does.
     BasePath.prefixAll(GatewayEndpoints.ApiPrefix, HealthEndpoints.probes[F](readiness)) ++
-      InfoRoutes[F](config.server, config.gateway, config.auth.authType) ++
+      InfoRoutes[F](config.server, config.gateway, config.auth.authType, routedServices) ++
       AuthRoutes[F](
         sessions,
         config.rbac,
         config.auth,
         identity,
         BasePath.normalize(config.server.basePath),
-        config.secureCookies
+        config.secureCookies,
+        loginLimiter,
+        oidcStates
       ) ++
       // The capability, proxy and documentation routes the composition root builds, which need
       // components (the registry, the service clients) that this module must not construct itself.

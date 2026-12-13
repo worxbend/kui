@@ -1,20 +1,23 @@
 package kui.serde.confluent
 
+import java.nio.charset.StandardCharsets
 import java.util.Locale
 
+import scala.annotation.tailrec
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 import cats.data.NonEmptyList
 import cats.effect.Async
 import cats.syntax.all.*
 import io.circe.parser
+import sttp.capabilities.StreamMaxLengthExceededException
 import sttp.client4.*
 import sttp.model.{StatusCode, Uri}
 
 import kui.config.{SafeUrl, UrlPolicy}
 import kui.http.upstream.{UpstreamClient, UpstreamConfig, UpstreamFailure}
-import kui.kernel.PositiveInt
-import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, InfrastructureError, KuiError}
+import kui.kernel.{PositiveInt, Secret}
 import kui.serde.SchemaDescription
 
 /** Which of the three registry schema languages a schema is written in.
@@ -80,9 +83,22 @@ enum SchemaRegistryAuth {
   case Anonymous
   case Basic(user: String, password: String)
   case Bearer(token: String)
+
+  final override def toString: String = this match {
+    case Anonymous => "Anonymous"
+    case Basic(user, _) => s"Basic($user, ***)"
+    case Bearer(_) => "Bearer(***)"
+  }
 }
 
 object SchemaRegistryAuth {
+
+  def basic(user: String, password: Secret[String]): SchemaRegistryAuth =
+    Basic(user, password.value)
+
+  def bearer(token: Secret[String]): SchemaRegistryAuth =
+    Bearer(token.value)
+
   given CanEqual[SchemaRegistryAuth, SchemaRegistryAuth] = CanEqual.derived
 }
 
@@ -130,6 +146,10 @@ final case class SchemaRegistryConfig(
       maxConcurrent = PositiveInt.unsafe(16),
       urlPolicy = urlPolicy
     )
+
+  override def toString: String =
+    s"SchemaRegistryConfig(${urls.toList.map(_.value).mkString(", ")}, $auth, $callTimeout, " +
+      s"$urlPolicy, $schemaCacheSize, $subjectCacheTtl)"
 }
 
 /** The registry, reduced to the three questions decoding and encoding actually ask.
@@ -158,6 +178,15 @@ object SchemaRegistry {
   /** The name this upstream is known by in metrics, spans and errors. A name, never a URL. */
   val UpstreamName: String = "schema-registry"
 
+  /** Default ceiling for one Schema Registry HTTP response body. */
+  val DefaultMaxResponseBytes: Long = 10L * 1024L * 1024L
+
+  /** What KUI accepts from the registry: the vendor type first, then plain JSON for compatible registries. */
+  val AcceptHeader: String =
+    "application/vnd.schemaregistry.v1+json, application/vnd.schemaregistry+json, application/json"
+
+  private val MaxSubjectLength: Int = 255
+
   /** The default `TopicNameStrategy` subject: the topic, a dash, then `key` or `value`.
     *
     * The other two Confluent strategies (`RecordNameStrategy`, `TopicRecordNameStrategy`) need the record's
@@ -181,10 +210,22 @@ object SchemaRegistry {
     *   because failover may send it to the second address.
     */
   def http[F[_]: Async](backend: Backend[F], baseUrl: SafeUrl, auth: SchemaRegistryAuth): SchemaRegistry[F] =
-    new Http[F](backend, baseUrl, auth)
+    http[F](backend, baseUrl, auth, DefaultMaxResponseBytes)
 
-  final private class Http[F[_]: Async](backend: Backend[F], baseUrl: SafeUrl, auth: SchemaRegistryAuth)
-      extends SchemaRegistry[F] {
+  def http[F[_]: Async](
+      backend: Backend[F],
+      baseUrl: SafeUrl,
+      auth: SchemaRegistryAuth,
+      maxResponseBytes: Long
+  ): SchemaRegistry[F] =
+    new Http[F](backend, baseUrl, auth, math.max(1L, maxResponseBytes))
+
+  final private class Http[F[_]: Async](
+      backend: Backend[F],
+      baseUrl: SafeUrl,
+      auth: SchemaRegistryAuth,
+      maxResponseBytes: Long
+  ) extends SchemaRegistry[F] {
 
     /** The origin of the configured address, with its path dropped for the reason given above. */
     private val root: Uri =
@@ -194,19 +235,66 @@ object SchemaRegistry {
         .withPath(Nil)
 
     def schemaById(id: Int): F[Either[KuiError, RegistrySchema]] =
-      get(root.addPath("schemas", "ids", id.toString)).map(_.flatMap {
-        case None =>
+      if id <= 0 then
+        Async[F].pure(
           Left(
-            ApplicationError.NotFound("schema", id.toString, ErrorCode.SchemaNotFound): KuiError
+            ApplicationError.Invalid(
+              s"schema id must be positive, got $id",
+              List(FieldError.of("id", "must be greater than 0"))
+            )
           )
-        case Some(body) => parseSchema(body, Some(id))
-      })
+        )
+      else
+        get(root.addPath("schemas", "ids", id.toString)).map(_.flatMap {
+          case None =>
+            Left(
+              ApplicationError.NotFound("schema", id.toString, ErrorCode.SchemaNotFound): KuiError
+            )
+          case Some(body) => parseSchema(body, Some(id))
+        })
 
     def latestForSubject(subject: String): F[Either[KuiError, Option[RegistrySchema]]] =
-      get(root.addPath("subjects", subject, "versions", "latest")).map(_.flatMap {
-        case None => Right(None)
-        case Some(body) => parseSchema(body, None).map(Some(_))
-      })
+      validateSubject(subject) match {
+        case Left(error) => Async[F].pure(Left(error))
+        case Right(valid) =>
+          get(root.addPath("subjects", valid, "versions", "latest")).map(_.flatMap {
+            case None => Right(None)
+            case Some(body) => parseSchema(body, None).map(Some(_))
+          })
+      }
+
+    private def validateSubject(subject: String): Either[KuiError, String] = {
+      val trimmed = subject.trim
+      if trimmed.isEmpty then
+        Left(
+          ApplicationError.Invalid(
+            "schema registry subject must not be blank",
+            List(FieldError.of("subject", "must not be blank"))
+          )
+        )
+      else if subject.length > MaxSubjectLength then
+        Left(
+          ApplicationError.Invalid(
+            s"schema registry subject must be at most $MaxSubjectLength characters",
+            List(FieldError.of("subject", s"must be at most $MaxSubjectLength characters"))
+          )
+        )
+      else if subject == "." || subject == ".." || trimmed == "." || trimmed == ".." then
+        Left(
+          ApplicationError.Invalid(
+            "schema registry subject must not be a dot path segment",
+            List(FieldError.of("subject", "must not be '.' or '..'"))
+          )
+        )
+      else if subject.exists(ch => ch < 0x20 || ch == 0x7f) then
+        Left(
+          ApplicationError.Invalid(
+            "schema registry subject must not contain control characters",
+            List(FieldError.of("subject", "must not contain control characters"))
+          )
+        )
+      else Right(subject)
+    }
 
     /** One GET. `None` is a 404, which both callers treat as an answer rather than a failure.
       *
@@ -215,10 +303,22 @@ object SchemaRegistry {
       * so this returns the absence and says nothing about what it means.
       */
     private def get(uri: Uri): F[Either[KuiError, Option[String]]] =
-      authenticated(basicRequest.get(uri).response(asStringAlways))
+      authenticated(
+        basicRequest
+          .get(uri)
+          .header("Accept", AcceptHeader)
+          // sttp's JVM backend enforces this while receiving the stream, before `asStringAlways` buffers an
+          // unbounded body.
+          .maxResponseBodyLength(maxResponseBytes)
+          .response(asStringAlways)
+      )
         .send(backend)
         .map { response =>
-          if response.code == StatusCode.NotFound then Right(None)
+          // BackendStub does not enforce request options, and non-JVM backends may only expose a
+          // materialized body, so enforce the UTF-8 byte ceiling defensively here as well.
+          if response.body.getBytes(StandardCharsets.UTF_8).length.toLong > maxResponseBytes then
+            Left(responseTooLarge)
+          else if response.code == StatusCode.NotFound then Right(None)
           else if response.code.isSuccess then Right(Some(response.body))
           else if response.code == StatusCode.Unauthorized || response.code == StatusCode.Forbidden then
             Left(InfrastructureError.AuthFailed(UpstreamName))
@@ -229,6 +329,7 @@ object SchemaRegistry {
           // a message. Anything else really is unexpected and is reported as an unreachable upstream, which
           // is the honest description of "the call did not produce a response".
           case UpstreamFailure(error) => Left(error)
+          case failure if isResponseLimitCause(failure) => Left(responseTooLarge)
           case failure: Exception =>
             Left(InfrastructureError.Unreachable(UpstreamName, UpstreamClient.safeFailureCause(failure)))
         }
@@ -254,13 +355,45 @@ object SchemaRegistry {
             .get[String]("schema")
             .left
             .map(_ => malformed("it has no 'schema' field holding the schema text"))
-          rawType = cursor.get[String]("schemaType").toOption
+          rawType <- cursor
+            .get[Option[String]]("schemaType")
+            .left
+            .map(_ => malformed("its 'schemaType' field is not a string"))
           schemaType <- SchemaType.fromRegistry(rawType).left.map(malformed)
-          id <- expectedId
-            .orElse(cursor.get[Int]("id").toOption)
-            .toRight(malformed("it has no 'id' field"))
-        } yield RegistrySchema(id, schemaType, definition)
+          id <- expectedId match {
+            case Some(expected) => Right(expected)
+            case None =>
+              cursor
+                .get[Int]("id")
+                .left
+                .map(_ => malformed("it has no 'id' field"))
+          }
+          validId <-
+            if id > 0 then Right(id)
+            else Left(malformed(s"its 'id' field must be positive, got $id"))
+        } yield RegistrySchema(validId, schemaType, definition)
       }
+
+    private def responseTooLarge: KuiError =
+      InfrastructureError.Remote(
+        ErrorCode.UpstreamUnavailable,
+        s"$UpstreamName response exceeded its configured size limit",
+        Nil
+      )
+
+    private def isResponseLimitCause(error: Throwable): Boolean = {
+      @tailrec
+      def loop(current: Throwable, remaining: Int): Boolean =
+        if current.isInstanceOf[StreamMaxLengthExceededException] then true
+        else if remaining <= 0 then false
+        else
+          Option(current.getCause) match {
+            case Some(cause) if cause ne current => loop(cause, remaining - 1)
+            case _ => false
+          }
+
+      loop(error, 16)
+    }
 
     /** The registry answered, and the answer was not one KUI can use.
       *

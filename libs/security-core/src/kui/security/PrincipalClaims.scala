@@ -2,10 +2,11 @@ package kui.security
 
 import java.time.Instant
 
+import cats.syntax.all.*
 import io.circe.syntax.*
-import io.circe.{Codec, Decoder, Encoder, HCursor, Json}
+import io.circe.{Codec, Decoder, DecodingFailure, Encoder, HCursor, Json}
 
-import kui.kernel.{RoleName, ServiceId, UserName}
+import kui.kernel.{RoleName, ServiceId, UserName, ValidationError}
 
 /** What the gateway asserts about one request, and what a service checks before trusting it.
   *
@@ -44,25 +45,30 @@ object PrincipalClaims {
   given Codec[PrincipalClaims] = Codec.from(
     (cursor: HCursor) =>
       for {
-        subject <- cursor.get[String]("sub")
-        roles <- cursor.get[Set[String]]("roles")
+        subjectRaw <- cursor.get[String]("sub")
+        subject <- validated(UserName.from(subjectRaw), cursor.downField("sub").history)
+        rolesRaw <- cursor.get[List[String]]("roles")
+        roles <- validated(rolesRaw.traverse(RoleName.from), cursor.downField("roles").history)
         kindRaw <- cursor.get[String]("kind")
         kind <- kindFromWire(kindRaw, cursor)
         sessionRef <- cursor.get[Option[String]]("sid")
-        issuedAt <- cursor.get[Long]("iat")
-        expiresAt <- cursor.get[Long]("exp")
-        audience <- cursor.get[String]("aud")
+        issuedAtRaw <- cursor.get[Long]("iat")
+        issuedAt <- epochSecond(issuedAtRaw, "iat", cursor.downField("iat").history)
+        expiresAtRaw <- cursor.get[Long]("exp")
+        expiresAt <- epochSecond(expiresAtRaw, "exp", cursor.downField("exp").history)
+        audienceRaw <- cursor.get[String]("aud")
+        audience <- validated(ServiceId.from(audienceRaw), cursor.downField("aud").history)
         method <- cursor.downField("req").get[String]("m")
         path <- cursor.downField("req").get[String]("p")
         bodyHash <- cursor.downField("req").get[String]("b")
       } yield PrincipalClaims(
-        subject = UserName.unsafe(subject),
-        roles = roles.map(RoleName.unsafe),
+        subject = subject,
+        roles = roles.toSet,
         kind = kind,
         sessionRef = sessionRef.map(SessionRef.apply),
-        issuedAt = Instant.ofEpochSecond(issuedAt),
-        expiresAt = Instant.ofEpochSecond(expiresAt),
-        audience = ServiceId.unsafe(audience),
+        issuedAt = issuedAt,
+        expiresAt = expiresAt,
+        audience = audience,
         requestDigest = RequestDigest(method, path, bodyHash)
       ),
     (claims: PrincipalClaims) =>
@@ -82,10 +88,25 @@ object PrincipalClaims {
       )
   )
 
+  private def validated[A](
+      result: Either[ValidationError, A],
+      history: List[io.circe.CursorOp]
+  ): Decoder.Result[A] =
+    result.leftMap(err => DecodingFailure(err.message, history))
+
+  private def epochSecond(
+      raw: Long,
+      field: String,
+      history: List[io.circe.CursorOp]
+  ): Decoder.Result[Instant] =
+    if raw < Instant.MIN.getEpochSecond || raw > Instant.MAX.getEpochSecond then
+      Left(DecodingFailure(s"'$field' epoch second $raw is out of Instant range", history))
+    else Right(Instant.ofEpochSecond(raw))
+
   private def kindFromWire(raw: String, cursor: HCursor): Decoder.Result[PrincipalKind] =
     PrincipalKind
       .fromWire(raw)
-      .toRight(io.circe.DecodingFailure(s"'$raw' is not a principal kind", cursor.history))
+      .toRight(DecodingFailure(s"'$raw' is not a principal kind", cursor.history))
 
   given CanEqual[PrincipalClaims, PrincipalClaims] = CanEqual.derived
 

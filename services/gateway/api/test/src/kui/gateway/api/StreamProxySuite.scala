@@ -451,4 +451,37 @@ final class StreamProxySuite extends CatsEffectSuite {
       assert(terminal, "discarding a data line must not break detection on the following line")
     }
   }
+
+  test("withTerminalEventF evaluates fallback lazily at failure time and skips it when terminal is seen") {
+    val program =
+      for {
+        evalCount <- Ref.of[IO, Int](0)
+        // Stream that emits its own terminal event: fallback must never be evaluated.
+        withDone = render(List(messageEvent(1), SseEvent.done(DoneReason.Exhausted, None)))
+        _ <- StreamProxy
+          .withTerminalEventF(withDone, evalCount.update(_ + 1).as(envelope))
+          .compile
+          .drain
+        countAfterDone <- evalCount.get
+        // Stream that runs for 5 minutes and then terminates without a terminal event:
+        // fallback must be evaluated once, at t = 5 minutes (not t = 0).
+        start <- IO.realTimeInstant
+        delayedIncomplete =
+          Stream.chunk(bytesOf(messageEvent(2))) ++ Stream.sleep_[IO](5.minutes)
+        bytes <- StreamProxy
+          .withTerminalEventF(
+            delayedIncomplete,
+            evalCount.update(_ + 1) *> IO.realTimeInstant.map(now => envelope.copy(timestamp = now))
+          )
+          .compile
+          .to(Array)
+        countAfterIncomplete <- evalCount.get
+      } yield (countAfterDone, countAfterIncomplete, start, SseFrames.terminalError(bytes).timestamp)
+
+    TestControl.executeEmbed(program).map { case (countAfterDone, countAfterIncomplete, start, ts) =>
+      assertEquals(countAfterDone, 0, "fallback effect must not run when upstream sent a terminal frame")
+      assertEquals(countAfterIncomplete, 1)
+      assertEquals(ts, start.plusSeconds(300))
+    }
+  }
 }

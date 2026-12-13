@@ -101,7 +101,7 @@ enum ErrorCode(
   case Timeout
       extends ErrorCode(
         "KUI-TIMEOUT",
-        408,
+        504,
         true,
         "The operation did not finish inside its time budget."
       )
@@ -136,6 +136,17 @@ enum ErrorCode(
         502,
         false,
         "KUI's credentials for the upstream system were rejected; the configuration needs fixing."
+      )
+
+  /** The upstream did answer. Distinct from [[UpstreamUnavailable]], which is only "not reached" or an open
+    * circuit, and not retryable: the same request will meet the same unusable response.
+    */
+  case UpstreamUnusable
+      extends ErrorCode(
+        "KUI-UPSTREAM-UNUSABLE",
+        502,
+        false,
+        "The upstream answered with an unusable response."
       )
 
   case UpstreamUnavailable

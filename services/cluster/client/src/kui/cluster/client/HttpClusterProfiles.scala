@@ -464,19 +464,10 @@ object HttpClusterProfiles {
             io.circe.parser
               .parse(response.body)
               .flatMap(_.as[ErrorEnvelope])
-              .toOption
-              .flatMap(envelope =>
-                ErrorEnvelope
-                  .codeOf(envelope)
-                  .map(code =>
-                    KuiError.remote(
-                      code,
-                      envelope.message,
-                      envelope.details.map(detail => FieldError(detail.field, detail.restrictions))
-                    )
-                  )
+              .fold(
+                _ => InfrastructureError.Upstream(ServiceName, status),
+                errorFromEnvelope(status, _)
               )
-              .getOrElse(InfrastructureError.Upstream(ServiceName, status))
           )
       }
     }
@@ -517,22 +508,23 @@ object HttpClusterProfiles {
         // "there is no such cluster", which a consumer answers by releasing its snapshot — not
         // "the cluster service is broken", which would dim the whole feature (ADR-039 §6).
         case DecodeResult.Value(Left(envelope)) =>
-          Left(
-            ErrorEnvelope
-              .codeOf(envelope)
-              .fold[KuiError](InfrastructureError.Upstream(ServiceName, status))(code =>
-                KuiError.remote(
-                  code,
-                  envelope.message,
-                  envelope.details.map(detail => FieldError(detail.field, detail.restrictions))
-                )
-              )
-          )
+          Left(errorFromEnvelope(status, envelope))
         case failure: DecodeResult.Failure =>
           // A profile this version cannot decode leaves that cluster at the profile it already has, and
           // says so once. One malformed cluster must not blind a service to the other thirty-nine.
           Left(InfrastructureError.Unreachable(ServiceName, s"the response could not be decoded: $failure"))
       }
+
+    private def errorFromEnvelope(status: Int, envelope: ErrorEnvelope): KuiError =
+      ErrorEnvelope
+        .codeOf(envelope)
+        .fold[KuiError](InfrastructureError.Upstream(ServiceName, status))(code =>
+          KuiError.remote(
+            code,
+            envelope.message,
+            envelope.details.map(detail => FieldError(detail.field, detail.restrictions))
+          )
+        )
 
     /** The change stream, as parsed events. Opened once per connection attempt.
       *
@@ -555,7 +547,11 @@ object HttpClusterProfiles {
                 .send(backend)
             )
             .flatMap { response =>
-              Stream.eval(opened.set(true) *> subscribed(true)) >> response.body.through(SseWire.parse)
+              if response.code.isSuccess then
+                Stream.eval(opened.set(true) *> subscribed(true)) >> response.body.through(SseWire.parse)
+              else
+                Stream.eval(response.body.compile.drain.attempt.void) >>
+                  Stream.raiseError[F](UnexpectedStreamStatus(response.code.code))
             }
         }
     }
@@ -646,6 +642,13 @@ object HttpClusterProfiles {
     * still a disconnect from this side's point of view, and it still means a reconnect.
     */
   private val EndOfStream: Throwable = new RuntimeException("the stream ended")
+
+  /** Raised when the SSE endpoint responds with a non-2xx HTTP status so `connect` keeps `wasOpen = false`,
+    * preserves exponential backoff, and logs a single warning per outage.
+    */
+  final private case class UnexpectedStreamStatus(status: Int)
+      extends RuntimeException(s"the cluster change stream answered HTTP $status")
+      with scala.util.control.NoStackTrace
 
   /** The token used only to shape the request that is about to be signed. It never leaves the process. */
   private val Placeholder: SignedPrincipal = SignedPrincipal.unsafe("unsigned")

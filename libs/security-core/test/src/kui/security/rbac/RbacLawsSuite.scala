@@ -457,6 +457,31 @@ final class RbacLawsSuite extends ScalaCheckSuite {
     assert(granted.forall(_.clusters == ClusterScope.Every))
     assert(granted.forall(_.clusters.includes(Cluster)))
     assert(granted.forall(entry => entry.permission.actions == entry.permission.resource.allActions))
+    granted.foreach { entry =>
+      val resource = entry.permission.resource
+      val sampleName = Option.when(resource.isNamed)("example")
+      assertEquals(
+        entry.permission.value,
+        Option.when(resource.isNamed)(ResourcePattern.Everything),
+        s"unexpected pattern for ${resource.wire}"
+      )
+      assert(
+        entry.permission.covers(resource, sampleName),
+        s"disabled grant for ${resource.wire} failed to cover $sampleName"
+      )
+      resource.allActions.foreach { action =>
+        val request = AccessRequest(
+          Some(Cluster),
+          List(ResourceAccess(resource, sampleName, Set(action), None)),
+          OperationName(s"disabled:${resource.wire}:${action.wire}")
+        )
+        assertEquals(
+          entry.permission.covers(resource, sampleName) && entry.permission.actions.contains(action),
+          Rbac.decide(RbacPolicy.Disabled, user(), Writable, request).isAllowed,
+          s"grant/decide mismatch for ${resource.wire}.${action.wire}"
+        )
+      }
+    }
   }
 
   // -- Visibility filtering -------------------------------------------------------------------------

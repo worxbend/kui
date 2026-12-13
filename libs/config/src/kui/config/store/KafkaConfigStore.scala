@@ -6,12 +6,11 @@ import cats.Parallel
 import cats.data.NonEmptySet
 import cats.effect.std.Supervisor
 import cats.effect.syntax.all.*
-import cats.effect.{Async, Clock, Ref, Resource}
+import cats.effect.{Async, Clock, Deferred, Ref, Resource}
 import cats.syntax.all.*
-import fs2.Stream
-import fs2.concurrent.Topic
 import fs2.io.file.Files
 import fs2.kafka.{KafkaConsumer, KafkaProducer}
+import fs2.{Chunk, Stream}
 import io.circe.Json
 import io.circe.parser.parse
 import io.circe.syntax.*
@@ -52,8 +51,149 @@ object KafkaConfigStore {
     /** Where the log ends, read once before anything is consumed. */
     def endOffset: F[Long]
 
+    /** Verifies broker reachability and positions the consumer at `nextOffset` (or the beginning when
+      * `nextOffset <= 0L`), returning the current end offset.
+      */
+    def resumeFrom(nextOffset: Long): F[Long]
+
     /** Every record from the current position onward. Does not complete while the log is open. */
     def records: Stream[F, LogRecord]
+  }
+
+  /** Non-blocking bounded broadcast hub for `StoreChange` subscribers.
+    *
+    * A slow subscriber must never back-pressure the tail follower (which applies state and advances
+    * `WriteWaiter`). Each subscriber holds a bounded `Vector` of at most `maxQueued` changes; when full,
+    * `publish` drops the oldest entry and increments `missed`. On its next pull the subscriber receives
+    * `StoreChange.Desynchronized(missed)` followed by the retained tail, and on `close` every subscriber
+    * drains cleanly to EOF.
+    */
+  final private[store] class ChangeHub[F[_]: Async] private (
+      maxQueued: Int,
+      state: Ref[F, ChangeHub.HubState[F]]
+  ) {
+
+    def publish(change: StoreChange): F[Unit] =
+      Async[F].uncancelable { _ =>
+        state
+          .modify { current =>
+            if current.closed || current.subscribers.isEmpty then (current, Nil)
+            else {
+              val toWake = List.newBuilder[Deferred[F, Unit]]
+              val updatedSubs = current.subscribers.view.mapValues { sub =>
+                sub.waiter.foreach(toWake += _)
+                if sub.buffer.size >= maxQueued then
+                  ChangeHub.Subscriber[F](sub.buffer.drop(1) :+ change, sub.missed + 1L, None)
+                else ChangeHub.Subscriber[F](sub.buffer :+ change, sub.missed, None)
+              }.toMap
+              (current.copy(subscribers = updatedSubs), toWake.result())
+            }
+          }
+          .flatMap(_.traverse_(_.complete(()).void))
+      }
+
+    def close: F[Unit] =
+      Async[F].uncancelable { _ =>
+        state
+          .modify { current =>
+            if current.closed then (current, Nil)
+            else {
+              val waiters = current.subscribers.values.flatMap(_.waiter).toList
+              val remaining = current.subscribers.collect {
+                case (id, sub) if sub.buffer.nonEmpty || sub.missed > 0L =>
+                  id -> sub.copy(waiter = none[Deferred[F, Unit]])
+              }
+              (current.copy(closed = true, subscribers = remaining), waiters)
+            }
+          }
+          .flatMap(_.traverse_(_.complete(()).void))
+      }
+
+    def subscribe: Stream[F, StoreChange] =
+      Stream
+        .bracket(register)(unregister)
+        .flatMap {
+          case None => Stream.empty
+          case Some(id) => Stream.repeatEval(nextChunk(id)).unNoneTerminate.flatMap(Stream.chunk)
+        }
+
+    private def register: F[Option[Long]] =
+      state.modify { current =>
+        if current.closed then (current, None)
+        else {
+          val id = current.nextId
+          val next = current.copy(
+            nextId = id + 1L,
+            subscribers = current.subscribers.updated(id, ChangeHub.Subscriber(Vector.empty, 0L, None))
+          )
+          (next, Some(id))
+        }
+      }
+
+    private def unregister(id: Option[Long]): F[Unit] =
+      id.traverse_(subId => state.update(current => current.copy(subscribers = current.subscribers - subId)))
+
+    private def clearWaiter(id: Long, gate: Deferred[F, Unit]): F[Unit] =
+      state.update { current =>
+        current.subscribers.get(id) match {
+          case Some(sub) if sub.waiter.exists(_ eq gate) =>
+            current.copy(subscribers = current.subscribers.updated(id, sub.copy(waiter = None)))
+          case _ => current
+        }
+      }
+
+    private def nextChunk(id: Long): F[Option[Chunk[StoreChange]]] =
+      Async[F].uncancelable { poll =>
+        Deferred[F, Unit].flatMap { gate =>
+          state
+            .modify { current =>
+              current.subscribers.get(id) match {
+                case None => (current, Right(none[Chunk[StoreChange]]))
+                case Some(sub) if sub.missed > 0L || sub.buffer.nonEmpty =>
+                  val chunk =
+                    if sub.missed > 0L then Chunk.from(StoreChange.Desynchronized(sub.missed) +: sub.buffer)
+                    else Chunk.from(sub.buffer)
+                  val nextSubs =
+                    if current.closed then current.subscribers - id
+                    else current.subscribers.updated(id, ChangeHub.Subscriber(Vector.empty, 0L, None))
+                  (current.copy(subscribers = nextSubs), Right(Some(chunk)))
+                case Some(_) if current.closed =>
+                  (current.copy(subscribers = current.subscribers - id), Right(none[Chunk[StoreChange]]))
+                case Some(sub) =>
+                  (
+                    current
+                      .copy(subscribers = current.subscribers.updated(id, sub.copy(waiter = Some(gate)))),
+                    Left(gate)
+                  )
+              }
+            }
+            .flatMap {
+              case Right(result) => Async[F].pure(result)
+              case Left(waiting) =>
+                poll(waiting.get).onCancel(clearWaiter(id, waiting)) *> poll(nextChunk(id))
+            }
+        }
+      }
+  }
+
+  private[store] object ChangeHub {
+
+    final private[ChangeHub] case class Subscriber[F[_]](
+        buffer: Vector[StoreChange],
+        missed: Long,
+        waiter: Option[Deferred[F, Unit]]
+    )
+
+    final private[ChangeHub] case class HubState[F[_]](
+        nextId: Long,
+        closed: Boolean,
+        subscribers: Map[Long, Subscriber[F]]
+    )
+
+    def create[F[_]: Async](maxQueued: Int): F[ChangeHub[F]] = {
+      val bounded = math.max(1, maxQueued)
+      Ref.of[F, HubState[F]](HubState(0L, closed = false, Map.empty)).map(new ChangeHub(bounded, _))
+    }
   }
 
   /** How many changes a subscriber may fall behind before it starts losing the oldest ones.
@@ -77,7 +217,9 @@ object KafkaConfigStore {
 
     for {
       state <- Resource.eval(Ref.of[F, StoreState](StoreState.empty))
-      changes <- Resource.eval(Topic[F, StoreChange])
+      // Acquire `changes` before `supervisor` so LIFO release cancels the follower first and then
+      // closes the hub, delivering clean EOF to every active subscriber.
+      changes <- Resource.make(ChangeHub.create[F](ChangeBufferSize))(_.close)
       waiter <- Resource.eval(WriteWaiter.create[F])
       health <- Resource.eval(
         StoreHealthRef.of[F](StoreHealth.Healthy(-1L, java.time.Instant.EPOCH, Nil))
@@ -87,11 +229,13 @@ object KafkaConfigStore {
       log = kafkaLog(consumer, topic, partition)
       endOffset <- Resource.eval(prepare(log, topic, config.replayTimeout, logger))
       _ <- Resource.eval(replay(log, state, changes, crypto, topic, endOffset, config.replayTimeout, logger))
-      _ <- Resource.eval(waiter.advance(endOffset - 1L))
+      _ <- Resource.eval(seekAfterReplay(log, state, topic, endOffset, config.replayTimeout, logger))
+      applied <- Resource.eval(state.get.map(current => math.max(current.lastAppliedOffset, endOffset - 1L)))
+      _ <- Resource.eval(waiter.advance(applied))
       // The follower is started under a supervisor owned by this resource, so releasing the resource
       // cancels the fiber *before* the consumer resource above it is finalized. A consumer closed
       // underneath a running poll is how an orderly shutdown turns into a stack trace.
-      _ <- Resource.eval(health.markHealthy(endOffset - 1L))
+      _ <- Resource.eval(health.markHealthy(applied))
       supervisor <- Supervisor[F]
       _ <- Resource.eval(
         supervisor.supervise(
@@ -120,24 +264,74 @@ object KafkaConfigStore {
           offsets <- consumer.endOffsets(Set(partition))
         } yield offsets.getOrElse(partition, 0L)
 
+      def resumeFrom(nextOffset: Long): F[Long] =
+        for {
+          offsets <- consumer.endOffsets(Set(partition))
+          _ <-
+            if nextOffset <= 0L then consumer.seekToBeginning
+            else consumer.seek(partition, nextOffset)
+        } yield offsets.getOrElse(partition, 0L)
+
       def records: Stream[F, LogRecord] =
         consumer.records.map(committable =>
           LogRecord(committable.record.key, committable.record.value, committable.record.offset)
         )
     }
 
-  private def prepare[F[_]: Async](
+  private[store] def prepare[F[_]: Async](
       log: StoreLog[F],
       topic: String,
       timeout: FiniteDuration,
       logger: Logger[F]
   ): F[Long] =
     for {
+      started <- Clock[F].monotonic
       // Taken once, before a single record is consumed. Replay that chased a moving end offset would
-      // never terminate on a busy topic, which is the other way a startup hangs.
-      end <- log.endOffset
-      _ <- logger.info(s"store replay started: topic=$topic endOffset=$end timeoutMs=${timeout.toMillis}")
+      // never terminate on a busy topic, which is the other way a startup hangs. Bounded by the same
+      // replay timeout so an unreachable broker cannot hang startup either.
+      outcome <- log.endOffset.timeout(timeout).attempt
+      elapsed <- Clock[F].monotonic.map(_ - started)
+      end <- outcome match {
+        case Right(offset) =>
+          logger
+            .info(s"store replay started: topic=$topic endOffset=$offset timeoutMs=${timeout.toMillis}")
+            .as(offset)
+        case Left(_: java.util.concurrent.TimeoutException) =>
+          val error = StoreError.ReplayTimeout(topic, -1L, -1L, elapsed.toMillis)
+          logger.error(s"${error.code.wire}: ${error.message}") *>
+            Async[F].raiseError[Long](new StoreFailure(error))
+        case Left(other) => Async[F].raiseError[Long](other)
+      }
     } yield end
+
+  /** Positions the consumer explicitly at `lastAppliedOffset + 1L` before `followForever` starts.
+    *
+    * `replay` stops with `takeThrough`, which discards any records fetched beyond `endOffset - 1L` in the
+    * final poll chunk while the underlying Kafka consumer has already advanced past them. Seeking back to
+    * `lastAppliedOffset + 1L` guarantees zero skipped records across the replay-to-follow handoff.
+    */
+  private[store] def seekAfterReplay[F[_]: Async](
+      log: StoreLog[F],
+      state: Ref[F, StoreState],
+      topic: String,
+      endOffset: Long,
+      timeout: FiniteDuration,
+      logger: Logger[F]
+  ): F[Unit] =
+    for {
+      started <- Clock[F].monotonic
+      nextOffset <- state.get.map(_.lastAppliedOffset + 1L)
+      outcome <- log.resumeFrom(nextOffset).timeout(timeout).attempt
+      elapsed <- Clock[F].monotonic.map(_ - started)
+      _ <- outcome match {
+        case Right(_) => Async[F].unit
+        case Left(_: java.util.concurrent.TimeoutException) =>
+          val error = StoreError.ReplayTimeout(topic, nextOffset - 1L, endOffset, elapsed.toMillis)
+          logger.error(s"${error.code.wire}: ${error.message}") *>
+            Async[F].raiseError[Unit](new StoreFailure(error))
+        case Left(other) => Async[F].raiseError[Unit](other)
+      }
+    } yield ()
 
   /** Fold the log into the state until the end offset is reached, or fail by name.
     *
@@ -147,7 +341,7 @@ object KafkaConfigStore {
   private[store] def replay[F[_]: Async](
       log: StoreLog[F],
       state: Ref[F, StoreState],
-      changes: Topic[F, StoreChange],
+      changes: ChangeHub[F],
       crypto: FieldCrypto[F],
       topic: String,
       endOffset: Long,
@@ -192,7 +386,7 @@ object KafkaConfigStore {
   private[store] def follow[F[_]: Async](
       log: StoreLog[F],
       state: Ref[F, StoreState],
-      changes: Topic[F, StoreChange],
+      changes: ChangeHub[F],
       crypto: FieldCrypto[F],
       waiter: Option[WriteWaiter[F]],
       logger: Logger[F]
@@ -208,37 +402,71 @@ object KafkaConfigStore {
     * — and every parked writer is freed at once instead of each waiting out its own timeout.
     *
     * Every step is cancellable, including the sleep: a shutdown must not have to wait out a thirty-second
-    * backoff.
+    * backoff. On recovery, `resumeFrom` verifies broker liveness and seeks to `lastAppliedOffset + 1L` before
+    * restoring `Healthy` health and clearing the sticky failure in `WriteWaiter`.
     */
-  private def followForever[F[_]: Async](
+  private[store] def followForever[F[_]: Async](
       log: StoreLog[F],
       state: Ref[F, StoreState],
-      changes: Topic[F, StoreChange],
+      changes: ChangeHub[F],
       crypto: FieldCrypto[F],
       waiter: WriteWaiter[F],
       health: StoreHealthRef[F],
       bootstrapServers: String,
-      logger: Logger[F]
+      logger: Logger[F],
+      retryPolicy: StoreRetryPolicy = StoreRetryPolicy.Default
   ): F[Unit] = {
-    def attempt(number: Int): F[Unit] =
-      follow(log, state, changes, crypto, Some(waiter), logger).attempt.flatMap {
-        case Right(_) =>
-          // The log ended, which for a live topic means the client was closed under us.
-          logger.info("store tail follower completed; the store is closing")
-        case Left(error) =>
-          val reason = StoreHealthRef.classify(error)
-          val pause = StoreRetryPolicy.Default.delay(number, scala.util.Random.nextDouble())
-          health.markDegraded(reason) *>
-            waiter.fail(StoreError.Unreachable(bootstrapServers, reason)) *>
-            logger.warn(
-              s"store tail follower failed: reason=$reason attempt=${number + 1} delayMs=${pause.toMillis}; " +
-                "reads continue from the last replayed state and writes are rejected until it recovers"
-            ) *>
-            Async[F].sleep(pause) *>
-            attempt(number + 1)
-      }
+    def handleFailure(error: Throwable, attemptNumber: Int): F[Unit] = {
+      val reason = StoreHealthRef.classify(error)
+      val pause = retryPolicy.delay(attemptNumber, scala.util.Random.nextDouble())
+      Async[F].uncancelable { _ =>
+        health.markDegraded(reason) *>
+          waiter.fail(StoreError.Unreachable(bootstrapServers, reason))
+      } *>
+        logger
+          .warn(
+            s"store tail follower failed: reason=$reason attempt=${attemptNumber + 1} delayMs=${pause.toMillis}; " +
+              "reads continue from the last replayed state and writes are rejected until it recovers"
+          )
+          .attempt
+          .void *>
+        Async[F].sleep(pause) *>
+        attempt(attemptNumber + 1, degraded = true)
+    }
 
-    attempt(0)
+    def attempt(number: Int, degraded: Boolean): F[Unit] = {
+      val prepareResume: F[Either[Throwable, Int]] =
+        if !degraded then Async[F].pure(Right(number))
+        else
+          (for {
+            nextOffset <- state.get.map(_.lastAppliedOffset + 1L)
+            _ <- log.resumeFrom(nextOffset)
+            _ <- Async[F].uncancelable { _ =>
+              waiter.recover *>
+                state.get.flatMap(current => health.markHealthy(current.lastAppliedOffset))
+            }
+            _ <- logger
+              .info(s"store tail follower recovered; resuming from offset $nextOffset")
+              .attempt
+              .void
+          } yield 0).attempt
+
+      prepareResume.flatMap {
+        case Left(error) => handleFailure(error, number)
+        case Right(effectiveAttempt) =>
+          follow(log, state, changes, crypto, Some(waiter), logger).attempt.flatMap {
+            case Right(_) =>
+              // The log ended, which for a live topic means the client was closed under us.
+              logger.info("store tail follower completed; the store is closing").attempt.void
+            case Left(error) =>
+              handleFailure(error, effectiveAttempt)
+          }
+      }
+    }
+
+    attempt(0, degraded = false).guarantee(
+      waiter.fail(StoreError.Unreachable(bootstrapServers, "the store is closing"))
+    )
   }
 
   /** Decodes, decrypts and folds one record, publishing what changed. Yields each record's offset.
@@ -249,7 +477,7 @@ object KafkaConfigStore {
     */
   private def applyEach[F[_]: Async](
       state: Ref[F, StoreState],
-      changes: Topic[F, StoreChange],
+      changes: ChangeHub[F],
       crypto: FieldCrypto[F],
       waiter: Option[WriteWaiter[F]],
       logger: Logger[F]
@@ -257,35 +485,45 @@ object KafkaConfigStore {
     _.evalMap { record =>
       val offset = record.offset
       decode(record.key, record.value, crypto).flatMap { decoded =>
-        val folded = decoded match {
-          case Right(store) =>
-            // Uncancelable: the state update and the change publication are one observable step. A
-            // cancellation between them would leave a subscriber never told about a record that reads
-            // can already see.
-            Async[F].uncancelable(_ =>
-              state.modify(_.apply(store, offset)).flatMap {
-                case StoreApplied.Accepted(change) =>
-                  logger.info(
-                    s"store change applied: key=${store.key.render} version=${store.version} offset=$offset"
-                  ) *>
-                    changes.publish1(change).void
-                case ignored @ StoreApplied.Ignored(key, recordVersion, expectedVersion) =>
-                  logger.warn(
-                    s"store record ignored: key=${key.render} recordVersion=$recordVersion " +
-                      s"expectedVersion=$expectedVersion offset=$offset"
-                  ) *> Async[F].pure(ignored).void
-                case _ => Async[F].unit
-              }
-            )
-          case Left((key, reason)) =>
-            Async[F].uncancelable(_ =>
-              state.modify(_.markUnreadable(key, offset, reason)) *>
-                logger.warn(s"store record unreadable: key=${key.render} offset=$offset reason=$reason")
-            )
-        }
-        // The waiter is advanced *after* the state has been updated, so a writer that is woken and then
-        // reads the state cannot see a moment in which its own record has not landed yet.
-        (folded *> waiter.traverse_(_.advance(offset))).as(offset)
+        Async[F]
+          .uncancelable { _ =>
+            val folded = decoded match {
+              case Right(store) =>
+                // Uncancelable: the state update, change publication and waiter advance are one
+                // observable step. A cancellation between them would leave a subscriber never told
+                // about a record that reads can already see, or leave a writer waiting after its
+                // record has already landed.
+                state.modify(_.apply(store, offset)).flatMap {
+                  case StoreApplied.Accepted(change) =>
+                    changes.publish(change) *>
+                      logger
+                        .info(
+                          s"store change applied: key=${store.key.render} version=${store.version} offset=$offset"
+                        )
+                        .attempt
+                        .void
+                  case StoreApplied.Ignored(key, recordVersion, expectedVersion) =>
+                    logger
+                      .warn(
+                        s"store record ignored: key=${key.render} recordVersion=$recordVersion " +
+                          s"expectedVersion=$expectedVersion offset=$offset"
+                      )
+                      .attempt
+                      .void
+                  case StoreApplied.Unreadable(_, _) => Async[F].unit
+                }
+              case Left((key, reason)) =>
+                state.modify(_.markUnreadable(key, offset, reason)) *>
+                  logger
+                    .warn(s"store record unreadable: key=${key.render} offset=$offset reason=$reason")
+                    .attempt
+                    .void
+            }
+            // The waiter is advanced *after* the state has been updated, so a writer that is woken and
+            // then reads the state cannot see a moment in which its own record has not landed yet.
+            folded *> waiter.traverse_(_.advance(offset))
+          }
+          .as(offset)
       }
     }
 
@@ -333,7 +571,7 @@ object KafkaConfigStore {
     */
   private def writable[F[_]: Async](
       state: Ref[F, StoreState],
-      changeTopic: Topic[F, StoreChange],
+      changeHub: ChangeHub[F],
       waiter: WriteWaiter[F],
       healthRef: StoreHealthRef[F],
       producer: KafkaProducer[F, String, Option[String]],
@@ -348,7 +586,7 @@ object KafkaConfigStore {
 
       def list(section: StoreSection): F[List[StoreRecord]] = state.get.map(_.list(section))
 
-      def changes: Stream[F, StoreChange] = changeTopic.subscribe(ChangeBufferSize)
+      def changes: Stream[F, StoreChange] = changeHub.subscribe
 
       /** The health value, assembled from the two things that know a piece of it: the follower's own
         * lifecycle (is the store reachable, and since when) and the replayed state (how far the log has been

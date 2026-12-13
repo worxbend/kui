@@ -1,5 +1,7 @@
 package kui.http.principal
 
+import scala.annotation.unused
+
 import cats.Applicative
 import cats.effect.kernel.Sync
 import cats.syntax.all.*
@@ -10,7 +12,15 @@ import kui.contracts.rbac.{EndpointAuthorization, EndpointDecision}
 import kui.kernel.ClusterId
 import kui.kernel.error.{ApplicationError, KuiError}
 import kui.security.Principal
-import kui.security.rbac.{ClusterFlags, Decision, RbacPolicy}
+import kui.security.rbac.{
+  AccessRequest,
+  ClusterFlags,
+  Decision,
+  OperationName,
+  Rbac,
+  RbacPolicy,
+  ResourceAccess
+}
 
 /** A service's own permission check, run on every route it serves.
   *
@@ -44,6 +54,34 @@ trait RbacGuard[F[_]] {
       endpoint: AnyEndpoint,
       requestPath: String
   ): F[Either[KuiError, Unit]]
+
+  /** Authorizes an endpoint carrying [[kui.contracts.rbac.NameSource.RequestBody]] requirements against the
+    * concrete resource names decoded from its request body.
+    *
+    * Defaults to [[authorize]] for compatibility with custom implementations; [[RbacGuard.fromPolicy]]
+    * overrides this to enforce exact pattern matching via [[EndpointDecision.decideWithBody]].
+    */
+  def authorizeWithBody(
+      principal: Principal,
+      endpoint: AnyEndpoint,
+      requestPath: String,
+      @unused bodyResources: Map[String, List[String]]
+  ): F[Either[KuiError, Unit]] =
+    authorize(principal, endpoint, requestPath)
+
+  /** Authorizes an explicit list of resource accesses on `cluster`, used by endpoints whose target resources
+    * are carried inside a decoded request body rather than path parameters (for example multi-topic track).
+    *
+    * Defaults to `Right(())` for compatibility with custom implementations; [[RbacGuard.fromPolicy]]
+    * overrides this to evaluate `Rbac.decide` and refuse unauthorized accesses uniformly with 403.
+    */
+  def authorizeResources(
+      @unused principal: Principal,
+      @unused cluster: ClusterId,
+      @unused operation: String,
+      @unused resources: List[ResourceAccess]
+  )(using Applicative[F]): F[Either[KuiError, Unit]] =
+    ().asRight[KuiError].pure[F]
 }
 
 object RbacGuard {
@@ -90,15 +128,85 @@ object RbacGuard {
           endpoint: AnyEndpoint,
           requestPath: String
       ): F[Either[KuiError, Unit]] = {
-        val segments = requestPath.split('/').iterator.filter(_.nonEmpty).toList
+        val segments = pathSegments(requestPath)
+        val cluster = clusterFromPath(endpoint, segments)
+        val flags = cluster.fold(ClusterFlags.Writable)(flagsFor)
 
-        val cluster = EndpointAuthorization
+        evaluate(
+          principal,
+          requestPath,
+          cluster,
+          EndpointDecision.decide(policy, principal, flags, endpoint, cluster, segments)
+        )
+      }
+
+      override def authorizeWithBody(
+          principal: Principal,
+          endpoint: AnyEndpoint,
+          requestPath: String,
+          bodyResources: Map[String, List[String]]
+      ): F[Either[KuiError, Unit]] = {
+        val segments = pathSegments(requestPath)
+        val cluster = clusterFromPath(endpoint, segments)
+        val flags = cluster.fold(ClusterFlags.Writable)(flagsFor)
+
+        evaluate(
+          principal,
+          requestPath,
+          cluster,
+          EndpointDecision.decideWithBody(
+            policy,
+            principal,
+            flags,
+            endpoint,
+            cluster,
+            segments,
+            bodyResources
+          )
+        )
+      }
+
+      override def authorizeResources(
+          principal: Principal,
+          cluster: ClusterId,
+          operation: String,
+          resources: List[ResourceAccess]
+      )(using F: Applicative[F]): F[Either[KuiError, Unit]] = {
+        val flags = flagsFor(cluster)
+        val request = AccessRequest(Some(cluster), resources, OperationName(operation))
+
+        Rbac.decide(policy, principal, flags, request) match {
+          case Decision.Allowed => F.pure(().asRight[KuiError])
+
+          case Decision.Denied(reason) =>
+            logger
+              .warn(
+                Map(
+                  "principal" -> principal.name.value,
+                  "operation" -> operation,
+                  "cluster" -> cluster.value,
+                  "reason" -> reason.describe
+                )
+              )("a request was refused by this service's own permission check")
+              .as(refusal.asLeft[Unit])
+        }
+      }
+
+      private def pathSegments(requestPath: String): List[String] =
+        requestPath.split('/').iterator.filter(_.nonEmpty).toList
+
+      private def clusterFromPath(endpoint: AnyEndpoint, segments: List[String]): Option[ClusterId] =
+        EndpointAuthorization
           .pathValue(endpoint, ClusterIdParam, segments)
           .flatMap(ClusterId.from(_).toOption)
 
-        val flags = cluster.fold(ClusterFlags.Writable)(flagsFor)
-
-        EndpointDecision.decide(policy, principal, flags, endpoint, cluster, segments) match {
+      private def evaluate(
+          principal: Principal,
+          requestPath: String,
+          cluster: Option[ClusterId],
+          outcome: Either[String, Decision]
+      ): F[Either[KuiError, Unit]] =
+        outcome match {
           case Right(Decision.Allowed) => ().asRight[KuiError].pure[F]
 
           case Right(Decision.Denied(reason)) =>
@@ -120,6 +228,5 @@ object RbacGuard {
               )
               .as(refusal.asLeft[Unit])
         }
-      }
     }
 }

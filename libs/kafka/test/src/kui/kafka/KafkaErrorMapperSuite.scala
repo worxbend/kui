@@ -8,7 +8,7 @@ import org.scalacheck.Prop.forAll
 import org.scalacheck.{Gen, Prop}
 
 import kui.kafka.KafkaErrorMapper.FailureClass
-import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
+import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, FieldError, InfrastructureError, KuiError}
 import kui.testkit.{KuiSuite, RedactionAssertions}
 
 /** The mapping table, asserted row by row, plus the three properties that make it trustworthy.
@@ -210,7 +210,7 @@ final class KafkaErrorMapperSuite extends KuiSuite {
     Row(
       new UnknownServerException("t"),
       FailureClass.Request,
-      ErrorCode.UpstreamUnavailable,
+      ErrorCode.UpstreamUnusable,
       true,
       true
     )
@@ -317,7 +317,7 @@ final class KafkaErrorMapperSuite extends KuiSuite {
   test("anInterruptedExceptionIsAnUpstreamFailureAndNotAValidationError") {
     val mapped = KafkaErrorMapper.map(operation, new InterruptedException("interrupted"))
 
-    assertEquals(mapped.code, ErrorCode.UpstreamUnavailable)
+    assertEquals(mapped.code, ErrorCode.UpstreamUnusable)
     assert(mapped.isInstanceOf[InfrastructureError])
   }
 
@@ -385,6 +385,27 @@ final class KafkaErrorMapperSuite extends KuiSuite {
           s"the client's own message names the setting to fix, and must survive: $message"
         )
       case other => fail(s"an unresolvable bootstrap address is unreachability, not $other")
+    }
+  }
+
+  test("clientConfigurationFailurePreservesOriginalErrorAcrossBareAndWrappedThrowables") {
+    val cases: List[KuiError] = List(
+      ApplicationError.Unsupported("SASL OAUTHBEARER"),
+      DomainError.InvariantViolation(
+        "TLS keystore configuration is invalid",
+        List(FieldError.of("security.keystoreLocation", "file does not exist"))
+      ),
+      InfrastructureError.Unreachable("kafka", "keystore could not be loaded")
+    )
+
+    cases.foreach { original =>
+      val bare = KafkaClientConfigurationFailure(original)
+      val wrapped = new CompletionException(new ExecutionException(bare))
+
+      assertEquals(KafkaErrorMapper.map("describeCluster", bare), original)
+      assertEquals(KafkaErrorMapper.map("describeCluster", wrapped), original)
+      assertEquals(KafkaErrorMapper.suppressible(bare), None)
+      assertEquals(KafkaErrorMapper.suppressible(wrapped), None)
     }
   }
 }

@@ -56,7 +56,7 @@ final class KuiErrorSuite extends FunSuite {
     (
       "an upstream error status",
       InfrastructureError.Upstream("connect", 500),
-      ErrorCode.UpstreamUnavailable
+      ErrorCode.UpstreamUnusable
     ),
     (
       "an open circuit",
@@ -76,6 +76,17 @@ final class KuiErrorSuite extends FunSuite {
       assert(row._2.message.nonEmpty, s"${row._1} has no message")
       assert(!row._2.message.contains("\n"), s"${row._1} has a multi-line message")
     }
+  }
+
+  test("an upstream that answered is a non-retryable bad gateway") {
+    val error = InfrastructureError.Upstream("connect", 500)
+
+    assertEquals(error.code.httpStatus, 502)
+    assertEquals(error.code.retryable, false)
+    assert(error.code.description.contains("unusable"))
+    assertNotEquals(error.code, ErrorCode.UpstreamUnavailable)
+    assertNotEquals(error.code, ErrorCode.UpstreamAuth)
+    assertNotEquals(error.code, ErrorCode.UpstreamKsql)
   }
 
   test("an upstream failure's message names the upstream and the status but nothing else") {
@@ -105,10 +116,15 @@ final class KuiErrorSuite extends FunSuite {
   }
 
   test("storeCodesAreInfrastructureCodes") {
-    // KUI's own metadata store is an upstream like any other: unreachable, the features that depend on it
+    // KUI's own metadata store is an upstream like any other: unreachable, slow to replay, or unreadable
+    // due to incompatible topic settings, envelope format, or crypto failure, the features that depend on it
     // are genuinely unavailable, so the capability carrying them should dim.
+    assert(KuiError.InfrastructureCodes.contains(ErrorCode.UpstreamUnusable))
     assert(KuiError.InfrastructureCodes.contains(ErrorCode.StoreUnavailable))
     assert(KuiError.InfrastructureCodes.contains(ErrorCode.StoreReplayTimeout))
+    assert(KuiError.InfrastructureCodes.contains(ErrorCode.StoreTopicIncompatible))
+    assert(KuiError.InfrastructureCodes.contains(ErrorCode.StoreEnvelope))
+    assert(KuiError.InfrastructureCodes.contains(ErrorCode.StoreCrypto))
 
     // These two must never dim a capability. A store that is not configured is a deployment choice, not
     // a failure; a version conflict is somebody's stale form. Listing either would let one user's
@@ -117,10 +133,28 @@ final class KuiErrorSuite extends FunSuite {
     assert(!KuiError.InfrastructureCodes.contains(ErrorCode.StoreNotConfigured))
     assert(!KuiError.InfrastructureCodes.contains(ErrorCode.ConfigVersionConflict))
 
-    assertEquals(KuiError.remote(ErrorCode.StoreUnavailable, "gone").isInstanceOf[InfrastructureError], true)
+    List(
+      ErrorCode.StoreUnavailable,
+      ErrorCode.StoreReplayTimeout,
+      ErrorCode.StoreTopicIncompatible,
+      ErrorCode.StoreEnvelope,
+      ErrorCode.StoreCrypto
+    ).foreach { code =>
+      assert(KuiError.isInfrastructure(code), s"${code.wire} should be an infrastructure code")
+      assertEquals(
+        KuiError.remote(code, "store failure").isInstanceOf[InfrastructureError],
+        true,
+        s"remote ${code.wire} should decode to InfrastructureError"
+      )
+    }
+
     assertEquals(
       KuiError.remote(ErrorCode.StoreNotConfigured, "no store").isInstanceOf[ApplicationError],
       true
+    )
+    assertEquals(
+      KuiError.InfrastructureCodes,
+      ErrorCode.values.filter(KuiError.isInfrastructure).toSet
     )
   }
 

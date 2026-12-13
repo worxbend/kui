@@ -242,4 +242,85 @@ final class EndpointDecisionSuite extends FunSuite {
       Right(Decision.Allowed)
     )
   }
+
+  // -- exact body-named resource decisions --------------------------------------------------------
+
+  test("decideWithBody enforces exact pattern matching on RequestBody resource names") {
+    val policy = policyGranting("payments\\..*", Action.TopicCreate)
+    val segments = List("internal", "v1", "clusters", "local", "topics")
+
+    assertEquals(
+      EndpointDecision.decideWithBody(
+        policy,
+        principal("reader"),
+        ClusterFlags.Writable,
+        createTopic,
+        Some(cluster),
+        segments,
+        Map("name" -> List("payments.orders"))
+      ),
+      Right(Decision.Allowed)
+    )
+
+    assertEquals(
+      EndpointDecision.decideWithBody(
+        policy,
+        principal("reader"),
+        ClusterFlags.Writable,
+        createTopic,
+        Some(cluster),
+        segments,
+        Map("name" -> List("secrets.orders"))
+      ),
+      Right(
+        Decision.Denied(
+          DenialReason.MissingActions(Resource.Topic, Some("secrets.orders"), Set(Action.TopicCreate))
+        )
+      )
+    )
+  }
+
+  test("decideWithBody fails closed when a declared RequestBody field is missing or empty") {
+    val policy = policyGranting("payments\\..*", Action.TopicCreate)
+    val segments = List("internal", "v1", "clusters", "local", "topics")
+
+    val missing = EndpointDecision.decideWithBody(
+      policy,
+      principal("reader"),
+      ClusterFlags.Writable,
+      createTopic,
+      Some(cluster),
+      segments,
+      Map.empty
+    )
+    val empty = EndpointDecision.decideWithBody(
+      policy,
+      principal("reader"),
+      ClusterFlags.Writable,
+      createTopic,
+      Some(cluster),
+      segments,
+      Map("name" -> Nil)
+    )
+
+    assert(missing.isLeft, s"missing body field must fail closed, got $missing")
+    assert(empty.isLeft, s"empty body field must fail closed, got $empty")
+  }
+
+  test("decideWithBody refuses altering body-named resources on a read-only cluster even with RBAC off") {
+    val outcome = EndpointDecision.decideWithBody(
+      RbacPolicy.Disabled,
+      Principal.Anonymous,
+      ClusterFlags(readOnly = true),
+      createTopic,
+      Some(cluster),
+      List("internal", "v1", "clusters", "local", "topics"),
+      Map("name" -> List("payments.orders"))
+    )
+
+    assertEquals(
+      outcome,
+      Right(Decision.Denied(DenialReason.ReadOnlyCluster(cluster, Set(Action.TopicCreate))))
+    )
+  }
 }

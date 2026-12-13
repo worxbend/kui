@@ -77,14 +77,29 @@ object SseEvent {
     */
   def render(event: SseEvent): String = {
     val payload = event.data.noSpaces
-    val dataLines = payload.split('\n').toList match {
-      case Nil => List("data: ")
-      case lines => lines.map(line => s"data: $line")
+    val idExtra = event.id.fold(0)(cursor => cursor.length + 5)
+    val sb = new java.lang.StringBuilder(event.name.length + idExtra + payload.length + 16)
+
+    val _ = sb.append("event: ").append(event.name).append('\n')
+    event.id.foreach { cursor =>
+      val _ = sb.append("id: ").append(cursor).append('\n')
     }
 
-    val head = s"event: ${event.name}" :: event.id.map(cursor => s"id: $cursor").toList
+    if payload.indexOf('\n') < 0 then {
+      val _ = sb.append("data: ").append(payload).append("\n\n")
+    } else {
+      val lines = payload.split('\n')
+      if lines.isEmpty then {
+        val _ = sb.append("data: \n\n")
+      } else {
+        lines.foreach { line =>
+          val _ = sb.append("data: ").append(line).append('\n')
+        }
+        val _ = sb.append('\n')
+      }
+    }
 
-    (head ++ dataLines).mkString("", "\n", "\n\n")
+    sb.toString
   }
 
   /** UTF-8, with no byte-order mark: the SSE specification fixes the encoding, and a BOM would be delivered

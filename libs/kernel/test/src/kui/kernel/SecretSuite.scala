@@ -41,6 +41,33 @@ final class SecretSuite extends ScalaCheckSuite {
     }
   }
 
+  property("two byte-array secrets compare structurally by content across distinct arrays") {
+    forAll { (left: Array[Byte], right: Array[Byte]) =>
+      assertEquals(Secret(left) == Secret(left.clone()), true)
+      assertEquals(Secret(left) == Secret(right), left.sameElements(right))
+    }
+  }
+
+  property("byte-array secrets redact toString and share the constant hash code") {
+    forAll { (raw: Array[Byte]) =>
+      val secret = Secret(raw)
+      assertEquals(secret.toString, Secret.Redacted)
+      assertEquals(secret.hashCode, Secret(Array.emptyByteArray).hashCode)
+    }
+  }
+
+  test("case classes containing Secret[Array[Byte]] compare equal for identical key material") {
+    final case class KeyHolder(id: String, key: Secret[Array[Byte]])
+    val raw = "0123456789abcdef0123456789abcdef".getBytes("UTF-8")
+    val first = KeyHolder("k1", Secret(raw))
+    val second = KeyHolder("k1", Secret(raw.clone()))
+    val different = KeyHolder("k1", Secret(raw.reverse))
+
+    assertEquals(first, second)
+    assertNotEquals(first, different)
+    assertEquals(first.toString, "KeyHolder(k1,Secret(***))")
+  }
+
   test("a secret is never equal to its bare value") {
     assertNotEquals[Any, Any](Secret("hunter2"), "hunter2")
   }

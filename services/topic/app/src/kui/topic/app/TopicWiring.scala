@@ -95,7 +95,8 @@ object TopicWiring {
       cursorKey: Option[Secret[String]],
       telemetry: Telemetry[F],
       principals: PrincipalCodec[F],
-      logger: StructuredLogger[F]
+      logger: StructuredLogger[F],
+      scrapeTimeout: Option[FiniteDuration] = None
   ): Resource[F, TopicServer[F]] =
     for {
       meter <- Resource.eval(telemetry.meter(Instrumentation))
@@ -107,7 +108,14 @@ object TopicWiring {
       admin = new KafkaTopicAdmin[F](pool, profiles.connectionFor, internalPrefix, logger)
       writer = new KafkaTopicWriter[F](pool, profiles.connectionFor, logger)
       cacheMetrics <- Resource.eval(CacheMetrics.otel4s[F](meter))
-      snapshots <- LiveTopicSnapshots.resource[F](profiles.ids, admin, scrapeInterval, cacheMetrics, logger)
+      snapshots <- LiveTopicSnapshots.resource[F](
+        profiles.ids,
+        admin,
+        scrapeInterval,
+        cacheMetrics,
+        logger,
+        scrapeTimeout
+      )
       detail = TopicDetailUseCase.make[F](admin, snapshots)
       config = TopicConfigUseCase.make[F](admin)
 

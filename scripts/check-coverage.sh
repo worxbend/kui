@@ -26,6 +26,7 @@
 #   ./scripts/check-coverage.sh            # after any `./mill __.test` (or run-tests.sh) run
 
 set -euo pipefail
+export LC_NUMERIC=C
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
@@ -58,7 +59,7 @@ fi
 # plumbing and is never tested, so it is the one expected entry.
 unmeasured=0
 while IFS= read -r data_dir; do
-  if ! ls "$data_dir" | grep -q 'scoverage\.measurements\.'; then
+  if ! compgen -G "$data_dir/scoverage.measurements.*" >/dev/null; then
     case "$data_dir" in
       *scoverage/workerModule/*) ;;
       *)

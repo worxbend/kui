@@ -1,8 +1,11 @@
 package kui.observability
 
+import scala.concurrent.ExecutionContext
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import scala.jdk.CollectionConverters.*
 
-import cats.effect.IO
+import cats.effect.kernel.{Async, Cont, Deferred, Sync}
+import cats.effect.{Fiber, IO, Outcome, Poll, Ref, Unique}
 import munit.CatsEffectSuite
 import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
 import sttp.client4.*
@@ -287,4 +290,78 @@ final class KuiInterceptorsSuite extends CatsEffectSuite {
     )
     assert(KuiInterceptors.isMeasured(listTopics.endpoint))
   }
+
+  test("httpServerDuration measures sub-millisecond monotonic time and ignores backward wall-clock steps") {
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      for {
+        monotonicNow <- Ref.of[IO, FiniteDuration](100.seconds)
+        wallNow <- Ref.of[IO, FiniteDuration](1_700_000_000.seconds)
+        given Async[IO] = scriptedClockAsync(Async[IO], monotonicNow, wallNow)
+        meter <- testkit.meterProvider.get("kui.topic")
+        durationMetric <- KuiInterceptors.httpServerDuration[IO](meter, serviceName)
+        interceptor = new MetricsRequestInterceptor[IO](List(durationMetric), Seq.empty)
+        scriptedEndpoint = endpoint.get
+          .in("clusters" / "fast")
+          .out(stringBody)
+          .name("fast")
+          .serverLogicSuccess[IO](_ =>
+            // Advance monotonic clock by 500 microseconds while wall clock jumps backwards by 10s.
+            monotonicNow.update(_ + 500.microseconds) *>
+              wallNow.update(_ - 10.seconds) *>
+              IO.pure("ok")
+          )
+        backend = TapirStubInterpreter(List(interceptor), BackendStub[IO](summon))
+          .whenServerEndpointRunLogic(scriptedEndpoint)
+          .backend()
+        _ <- basicRequest.get(uri"http://x/clusters/fast").response(asStringAlways).send(backend)
+        metrics <- testkit.collectMetrics
+      } yield {
+        val sum = metrics
+          .filter(_.getName == MetricNames.HttpServerDuration)
+          .flatMap(_.getHistogramData.getPoints.asScala.toList)
+          .map(_.getSum)
+          .headOption
+
+        assertEquals(sum, Some(0.0005))
+      }
+    }
+  }
+
+  private def scriptedClockAsync(
+      base: Async[IO],
+      monotonicNow: Ref[IO, FiniteDuration],
+      wallNow: Ref[IO, FiniteDuration]
+  ): Async[IO] =
+    new Async[IO] {
+      def pure[A](x: A): IO[A] = base.pure(x)
+      def flatMap[A, B](fa: IO[A])(f: A => IO[B]): IO[B] = base.flatMap(fa)(f)
+      def tailRecM[A, B](a: A)(f: A => IO[Either[A, B]]): IO[B] = base.tailRecM(a)(f)
+      def raiseError[A](e: Throwable): IO[A] = base.raiseError(e)
+      def handleErrorWith[A](fa: IO[A])(f: Throwable => IO[A]): IO[A] = base.handleErrorWith(fa)(f)
+      def forceR[A, B](fa: IO[A])(fb: IO[B]): IO[B] = base.forceR(fa)(fb)
+      def uncancelable[A](body: Poll[IO] => IO[A]): IO[A] = base.uncancelable(body)
+      def canceled: IO[Unit] = base.canceled
+      def onCancel[A](fa: IO[A], fin: IO[Unit]): IO[A] = base.onCancel(fa, fin)
+      override def unique: IO[Unique.Token] = base.unique
+      def start[A](fa: IO[A]): IO[Fiber[IO, Throwable, A]] = base.start(fa)
+      def cede: IO[Unit] = base.cede
+      override def racePair[A, B](
+          fa: IO[A],
+          fb: IO[B]
+      ): IO[
+        Either[
+          (Outcome[IO, Throwable, A], Fiber[IO, Throwable, B]),
+          (Fiber[IO, Throwable, A], Outcome[IO, Throwable, B])
+        ]
+      ] = base.racePair(fa, fb)
+      def ref[A](a: A): IO[Ref[IO, A]] = base.ref(a)
+      def deferred[A]: IO[Deferred[IO, A]] = base.deferred
+      def monotonic: IO[FiniteDuration] = monotonicNow.get
+      def realTime: IO[FiniteDuration] = wallNow.get
+      def sleep(time: FiniteDuration): IO[Unit] = base.sleep(time)
+      def suspend[A](hint: Sync.Type)(thunk: => A): IO[A] = base.suspend(hint)(thunk)
+      def evalOn[A](fa: IO[A], ec: ExecutionContext): IO[A] = base.evalOn(fa, ec)
+      def executionContext: IO[ExecutionContext] = base.executionContext
+      def cont[K, R](body: Cont[IO, K, R]): IO[R] = base.cont(body)
+    }
 }

@@ -228,16 +228,18 @@ object KafkaGroupAdminPort {
     ): ConsumerGroup = {
       val endOffsets = ends.map(_.values).getOrElse(Map.empty)
       val beginOffsets = begins.map(_.values).getOrElse(Map.empty)
-      val skipped = ends.map(_.skipped).getOrElse(Map.empty)
       val committed = commits.map(offset => offset.partition -> offset.offset).toMap
       val holder = description.members.flatMap(member => member.assignment.partitions.map(_ -> member)).toMap
 
-      val partitions = (committed.keySet ++ holder.keySet).toList.sorted
+      val groupPartitions = committed.keySet ++ holder.keySet
+      val groupSkipped =
+        ends.map(_.skipped).getOrElse(Map.empty).view.filterKeys(groupPartitions.contains).toMap
+      val partitions = groupPartitions.toList.sorted
 
       val states = partitions.map { partition =>
         val member = holder.get(partition)
         val lag =
-          if skipped.get(partition).contains(SkipReason.NoLeader) then PartitionLag.noLeader
+          if groupSkipped.get(partition).contains(SkipReason.NoLeader) then PartitionLag.noLeader
           else LagMath.lagOf(committed.get(partition), beginOffsets.get(partition), endOffsets.get(partition))
 
         partition -> PartitionState(
@@ -251,11 +253,10 @@ object KafkaGroupAdminPort {
         )
       }
 
-      val completeness = skipped.foldLeft(
+      val completeness = groupSkipped.foldLeft(
         GroupCompleteness.Complete
           .copy(committedOffsetsKnown = committedKnown, endOffsetsKnown = ends.isRight)
-      ) { (acc, entry) =>
-        val (partition, reason) = entry
+      ) { case (acc, (partition, reason)) =>
         acc.excluding(partition, reason.message)
       }
 

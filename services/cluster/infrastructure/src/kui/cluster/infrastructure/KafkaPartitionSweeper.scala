@@ -3,6 +3,7 @@ package kui.cluster.infrastructure
 import scala.jdk.CollectionConverters.*
 
 import cats.effect.kernel.Async
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import org.apache.kafka.clients.admin.{ListTopicsOptions, TopicDescription}
 import org.apache.kafka.common.{Node, TopicCollection, TopicPartitionInfo}
@@ -48,9 +49,10 @@ final class KafkaPartitionSweeper[F[_]: Async](
 
   /** The whole sweep, or the reason there is none.
     *
-    * `Left` is a sweep that did not happen: `listTopics` failed, or the cluster refused it. Once the listing
-    * is in hand every later failure is per topic and lands in `TopicSweep.unreadable`, because a cluster that
-    * will not let KUI describe one namespace must still produce a broker list.
+    * `Left` is a sweep that did not happen: `listTopics` failed, the cluster refused it, or `describeTopics`
+    * hit a non-suppressible failure (such as a timeout, disconnect, or authentication error). Suppressible
+    * per-topic failures (such as missing ACLs or a topic deleted mid-sweep) land in `TopicSweep.unreadable`,
+    * because a cluster that will not let KUI describe one namespace must still produce a broker list.
     */
   def sweep(connection: ClusterConnection): F[Either[KuiError, TopicSweep]] =
     listTopics(connection).flatMap {
@@ -59,7 +61,7 @@ final class KafkaPartitionSweeper[F[_]: Async](
         // A cluster with no topics is completely counted, and its counts are zeros. That is a
         // measurement, and it must not be confused with the refusal a partial sweep produces.
         TopicSweep.emptyCluster.asRight[KuiError].pure[F]
-      case Right(names) => describe(connection, names).map(_.asRight[KuiError])
+      case Right(names) => describe(connection, names)
     }
 
   private def listTopics(connection: ClusterConnection): F[Either[KuiError, List[TopicName]]] =
@@ -80,48 +82,74 @@ final class KafkaPartitionSweeper[F[_]: Async](
         _.leftMap(failure => KafkaErrorMapper.map(ListTopics, failure, connection.admin.apiTimeout.toMillis))
       )
 
-  /** Chunked, with a bounded number of chunks in flight, through the batching every other large admin call in
-    * this repository goes through. A `describeTopics` of ten thousand names is one response the broker has to
-    * build in memory before it can send any of it.
+  /** Chunked, with a bounded number of chunks in flight, using the same chunk sizing and bounded parallelism
+    * as `AdminBatch`. A `describeTopics` of ten thousand names is one response the broker has to build in
+    * memory before it can send any of it.
+    *
+    * Unlike `AdminBatch.chunked`, a non-suppressible failure (timeout, disconnect, authentication error)
+    * fails the sweep as a `Left` rather than turning every topic into `unreadable`, so `ClusterAdminAdapter`
+    * invalidates the broken client and `SnapshotCell` transitions to `Stale`/`Offline`.
     */
-  private def describe(connection: ClusterConnection, names: List[TopicName]): F[TopicSweep] =
+  private def describe(
+      connection: ClusterConnection,
+      names: List[TopicName]
+  ): F[Either[KuiError, TopicSweep]] =
     AdminBatch
-      .chunked[F, TopicName, PartitionCensus](
-        names,
-        AdminBatch.topicChunk(connection.admin),
-        connection.admin.parallelism,
-        DescribeTopics
-      )(chunk => describeChunk(connection, chunk))
-      .map { batch =>
+      .chunks(names, AdminBatch.topicChunk(connection.admin))
+      .parTraverseN(math.max(1, connection.admin.parallelism))(chunk =>
+        describeChunk(connection, chunk).map { values =>
+          ChunkSummary(
+            census = values.values.foldLeft(PartitionCensus.empty)(_.combine(_)),
+            unreadable = chunk.filterNot(values.contains).toSet
+          )
+        }
+      )
+      .map { parts =>
+        val summary = parts.foldLeft(ChunkSummary.empty)(_.combine(_))
         TopicSweep(
-          census = batch.values.values.foldLeft(PartitionCensus.empty)(_.combine(_)),
+          census = summary.census,
           topics = names.size,
-          unreadable = batch.skipped.keySet
+          unreadable = summary.unreadable
         )
       }
+      .attempt
+      .map(
+        _.leftMap(failure =>
+          KafkaErrorMapper.map(DescribeTopics, failure, connection.admin.apiTimeout.toMillis)
+        )
+      )
 
-  /** One chunk. A topic whose own future failed is simply left out of the map, which `AdminBatch` turns into
-    * a skip for that key — so one unauthorized topic costs its own row and not the chunk's.
+  /** One chunk. A topic whose own future failed with a suppressible per-topic error (such as missing ACLs or
+    * a topic deleted mid-sweep) is left out of the map and recorded as unreadable, so one unauthorized topic
+    * costs its own row and not the sweep. Non-suppressible transport/timeout/auth failures propagate so the
+    * pool invalidates the broken client and the sweep returns `Left`.
     */
   private def describeChunk(
       connection: ClusterConnection,
       chunk: List[TopicName]
   ): F[Map[TopicName, PartitionCensus]] =
     pool.run(connection, DescribeTopics) { admin =>
-      val result = admin.describeTopics(TopicCollection.ofTopicNames(chunk.map(_.value).asJava))
-
-      result.topicNameValues.asScala.toList
-        .traverse { case (raw, future) =>
-          KafkaFutures
-            .fromFuture(Async[F].delay(future))
-            .map(description => Option(TopicName.unsafe(raw) -> censusOf(description)))
-            .handleErrorWith(failure =>
-              logger
-                .debug(failure)(s"topic '$raw' could not be described; its partitions will not be counted")
-                .as(None)
-            )
+      Async[F]
+        .delay(admin.describeTopics(TopicCollection.ofTopicNames(chunk.map(_.value).asJava)))
+        .flatMap { result =>
+          result.topicNameValues.asScala.toList
+            .traverse { case (raw, future) =>
+              KafkaFutures
+                .fromFuture(Async[F].delay(future))
+                .map(description => Option(TopicName.unsafe(raw) -> censusOf(description)))
+                .handleErrorWith { failure =>
+                  if KafkaErrorMapper.suppressible(failure).isDefined then
+                    logger
+                      .debug(
+                        s"topic '$raw' could not be described (${failure.getClass.getName}); " +
+                          "its partitions will not be counted"
+                      )
+                      .as(None)
+                  else Async[F].raiseError(failure)
+                }
+            }
+            .map(_.flatten.toMap)
         }
-        .map(_.flatten.toMap)
     }
 }
 
@@ -153,4 +181,13 @@ object KafkaPartitionSweeper {
 
   private def brokerOf(node: Node): Option[BrokerId] =
     Option(node).filterNot(_.isEmpty).map(found => BrokerId.unsafe(found.id))
+
+  final private case class ChunkSummary(census: PartitionCensus, unreadable: Set[TopicName]) {
+    def combine(other: ChunkSummary): ChunkSummary =
+      ChunkSummary(census.combine(other.census), unreadable ++ other.unreadable)
+  }
+
+  private object ChunkSummary {
+    val empty: ChunkSummary = ChunkSummary(PartitionCensus.empty, Set.empty)
+  }
 }

@@ -3,7 +3,7 @@ package kui.gateway.application.cluster
 import java.time.Instant
 
 import cats.Parallel
-import cats.effect.kernel.{Async, Clock, Resource}
+import cats.effect.kernel.{Async, Clock, Ref, Resource}
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
 
@@ -16,7 +16,7 @@ import kui.contracts.cluster.ClusterRowDto
 import kui.contracts.consumer.GroupSortField
 import kui.contracts.paging.PageDto
 import kui.contracts.topic.TopicRowDto
-import kui.gateway.application.capability.{CapabilityRegistry, CapabilitySignals, ReadinessSignal}
+import kui.gateway.application.capability.{CapabilityRegistry, CapabilitySignals}
 import kui.gateway.application.client.{CallContext, ServiceClient}
 import kui.gateway.contract.dto.{
   ClusterOverviewDto,
@@ -25,9 +25,10 @@ import kui.gateway.contract.dto.{
   TopicMagnitudeDto,
   TopicTotalsDto
 }
-import kui.kernel.error.{InfrastructureError, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.{CorrelationId, PageRequest, PageSize, PositiveInt, SortOrder}
 import kui.security.Principal
+import kui.security.rbac.{AccessRequest, ClusterFlags, Rbac, RbacPolicy}
 import kui.topic.contract.{TopicEndpoints, TopicListParams}
 
 /** The dashboard's answer, assembled from one upstream call and the gateway's own knowledge.
@@ -77,27 +78,26 @@ object ClusterOverviewUseCase {
   /** The same, for consumer groups. The group list clamps rather than refuses, and 200 is where it clamps. */
   val GroupSample: Int = 200
 
+  /** Maximum number of distinct principal scopes retained in the stale-overview fallback cache. */
+  val MaxCachedScopes: Int = 1024
+
   def resource[F[_]: {Async, Parallel}](
       clusters: ServiceClient[F],
       registry: CapabilityRegistry[F],
       signals: CapabilitySignals[F],
       logger: StructuredLogger[F],
       topics: Option[ServiceClient[F]] = None,
-      groups: Option[ServiceClient[F]] = None
+      groups: Option[ServiceClient[F]] = None,
+      rbac: RbacPolicy = RbacPolicy.Disabled
   ): Resource[F, ClusterOverviewUseCase[F]] =
     Resource
-      .eval(LastKnown.of[F, List[ClusterRowDto]])
-      .map(cache => new Impl[F](clusters, registry, signals, logger, cache, topics, groups))
+      .eval(ScopedCache.of[F](MaxCachedScopes))
+      .map(cache => new Impl[F](clusters, registry, signals, logger, cache, topics, groups, rbac))
 
   /** Why the outer section is not `Ok`, classified by failure *case* rather than by error code: "could not
     * connect" and "the breaker is open" share a code and mean different things on a screen.
     */
-  def reasonOf(error: KuiError): ReasonCode = error match {
-    case InfrastructureError.CircuitOpen(_, _) => ReasonCode.CircuitOpen
-    case InfrastructureError.Timeout(_, _) => ReasonCode.UpstreamTimeout
-    case InfrastructureError.AuthFailed(_) => ReasonCode.UpstreamAuth
-    case _ => ReasonCode.UpstreamUnavailable
-  }
+  def reasonOf(error: KuiError): ReasonCode = CapabilitySignals.reasonOf(error)
 
   /** What a row says when the registry has no entry for it yet.
     *
@@ -114,14 +114,50 @@ object ClusterOverviewUseCase {
         )
     }
 
+  /** Bounded per-principal last-known fallback cache so that one caller's RBAC-filtered view never leaks to
+    * or evicts another caller's view on an upstream outage.
+    */
+  final private class ScopedCache[F[_]: cats.Functor] private (
+      ref: Ref[F, ScopedCache.State],
+      maxEntries: Int
+  ) {
+    def get(principal: Principal): F[Option[(List[ClusterRowDto], Instant)]] =
+      ref.get.map(_.entries.get(principal))
+
+    def put(principal: Principal, rows: List[ClusterRowDto], at: Instant): F[Unit] =
+      ref.update { state =>
+        val reordered = principal +: state.order.filterNot(_ == principal)
+        val trimmedOrder =
+          if reordered.size > maxEntries then reordered.take(maxEntries) else reordered
+        val evicted =
+          if reordered.size > maxEntries then reordered.drop(maxEntries) else Vector.empty
+        val updatedEntries =
+          evicted.foldLeft(state.entries.updated(principal, (rows, at)))(_ - _)
+        ScopedCache.State(updatedEntries, trimmedOrder)
+      }
+  }
+
+  private object ScopedCache {
+    final case class State(
+        entries: Map[Principal, (List[ClusterRowDto], Instant)],
+        order: Vector[Principal]
+    )
+
+    def of[F[_]: Async](maxEntries: Int): F[ScopedCache[F]] =
+      Ref
+        .of[F, State](State(Map.empty, Vector.empty))
+        .map(new ScopedCache[F](_, math.max(1, maxEntries)))
+  }
+
   final private class Impl[F[_]: {Async, Parallel}](
       clusters: ServiceClient[F],
       registry: CapabilityRegistry[F],
       signals: CapabilitySignals[F],
       logger: StructuredLogger[F],
-      cache: LastKnown[F, List[ClusterRowDto]],
+      cache: ScopedCache[F],
       topics: Option[ServiceClient[F]],
-      groups: Option[ServiceClient[F]]
+      groups: Option[ServiceClient[F]],
+      rbac: RbacPolicy
   ) extends ClusterOverviewUseCase[F] {
 
     private val context: Map[String, String] =
@@ -136,42 +172,46 @@ object ClusterOverviewUseCase {
         section <- answer match {
           case Right(response) =>
             cache
-              .put(response.items, now)
+              .put(principal, response.items, now)
               .as(Section.Ok(response.items, now): Section[List[ClusterRowDto]])
 
-          case Left(error) => degraded(error, now)
+          case Left(error) if isForbidden(error) =>
+            Async[F].pure(Section.Forbidden: Section[List[ClusterRowDto]])
+
+          case Left(error) => degraded(error, principal, now)
         }
         decorated <- decorate(section, principal, correlationId, now)
       } yield ClusterOverviewDto(decorated, now)
 
-    /** The upstream failed. Serve what is known, say why, and tell the registry. */
-    private def degraded(error: KuiError, now: Instant): F[Section[List[ClusterRowDto]]] =
+    private def isForbidden(error: KuiError): Boolean = error match {
+      case _: ApplicationError.Forbidden => true
+      case other => other.code == ErrorCode.Forbidden
+    }
+
+    /** The upstream failed. Serve what is known for this principal, say why, and tell the registry. */
+    private def degraded(
+        error: KuiError,
+        principal: Principal,
+        now: Instant
+    ): F[Section[List[ClusterRowDto]]] =
       for {
-        _ <- report(error, now)
-        cached <- cache.get
+        _ <- signals.reportTransportFailure(clusters.service, error)
+        cached <- cache.get(principal)
         _ <- logger.warn(context ++ Map("reason" -> reasonOf(error).wire))(
           s"the cluster list could not be fetched: ${error.message}"
         )
       } yield cached match {
-        case Some((rows, fetchedAt)) => Section.Stale(rows, fetchedAt, reasonOf(error))
+        case Some((rows, fetchedAt)) =>
+          Section.Stale(filterVisible(rows, principal), fetchedAt, reasonOf(error))
         case None => Section.Unavailable(reasonOf(error), error.message, Some(now))
       }
 
-    /** Only a transport failure dims a capability (ADR-039 §6).
-      *
-      * A cluster that is unreachable is *not* one of these: it is the cluster service answering correctly
-      * about a broker it cannot reach, and dimming the service's capability for it would take the whole
-      * cluster feature away from every other cluster in the deployment.
-      */
-    private def report(error: KuiError, now: Instant): F[Unit] = error match {
-      case infrastructure: InfrastructureError =>
-        signals.updateService(clusters.service)(
-          _.copy(readiness =
-            Some(ReadinessSignal.NotReady(reasonOf(infrastructure), infrastructure.message, now))
-          )
+    private def filterVisible(rows: List[ClusterRowDto], principal: Principal): List[ClusterRowDto] =
+      if !rbac.enabled then rows
+      else
+        rows.filter(row =>
+          Rbac.decide(rbac, principal, ClusterFlags.Writable, AccessRequest(row.id, "cluster.get")).isAllowed
         )
-      case _ => Async[F].unit
-    }
 
     /** Adds each row's capability state, its topic totals and its group totals.
       *
@@ -258,13 +298,16 @@ object ClusterOverviewUseCase {
               )
             )
           )(context)
-          .map {
-            case Left(error) => unavailable[TopicTotalsDto](error, now)
+          .flatMap {
+            case Left(error) =>
+              signals
+                .reportTransportFailure(client.service, error)
+                .as(unavailable[TopicTotalsDto](error, now))
             // The topic service answers with its own `Section` inside a 200 when it is serving a stale or
             // failed snapshot, and that inner state is the truth about this cluster. It is carried through
             // rather than flattened to `Ok`: a dashboard that relabelled a stale topic count as current
             // would be the consumer-group screen's defect repeated on a bigger screen.
-            case Right(response) => totalsOf(response.topics)
+            case Right(response) => Async[F].pure(totalsOf(response.topics))
           }
       }
 
@@ -313,13 +356,16 @@ object ClusterOverviewUseCase {
               )
             )
           )(context)
-          .map {
-            case Left(error) => unavailable[GroupTotalsDto](error, now)
+          .flatMap {
+            case Left(error) =>
+              signals
+                .reportTransportFailure(client.service, error)
+                .as(unavailable[GroupTotalsDto](error, now))
             // The consumer service's own freshness is carried through rather than replaced with `now`.
             // These totals are computed from rows that service may already have marked as coming from
             // before the cluster stopped answering, and a total derived from stale rows is stale — the
             // dashboard must not launder it into a current figure by restamping it.
-            case Right(response) => groupTotalsIn(response.groups)
+            case Right(response) => Async[F].pure(groupTotalsIn(response.groups))
           }
       }
 

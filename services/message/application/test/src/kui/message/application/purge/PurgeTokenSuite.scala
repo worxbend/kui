@@ -126,4 +126,50 @@ final class PurgeTokenSuite extends munit.CatsEffectSuite {
         )
       )
   }
+
+  test("anOversizedTokenIsRefusedBeforeDecoding") {
+    val oversized = s"${"A" * (PurgeToken.DefaultMaxBytes + 1)}.sig"
+    for {
+      verified <- tokens.verify(cluster, topic, oversized, later)
+      claims <- tokens.verifyClaims(cluster, topic, oversized, later)
+    } yield {
+      assert(verified.isLeft, verified.toString)
+      assert(claims.isLeft, claims.toString)
+    }
+  }
+
+  test("aTokenWithTrailingSeparatorIsRefused") {
+    for {
+      token <- mint
+      verified <- tokens.verify(cluster, topic, s"$token.", later)
+    } yield assert(verified.isLeft, verified.toString)
+  }
+
+  test("hmacIsVerifiedOverRawDecodedBytesNotReplacementUtf8") {
+    // Bytes 0x80 and 0x81 are invalid UTF-8 and both decode to U+FFFD under new String(bytes, UTF_8).
+    // Signing raw decoded bytes rejects a payload whose raw bytes differ from what was signed.
+    val rawKey = "a key long enough for HMAC-SHA256".getBytes("UTF-8")
+    val invalidUtf8Payload = Array[Byte](0x80.toByte, 0x81.toByte)
+    val replacementBytes = new String(invalidUtf8Payload, "UTF-8").getBytes("UTF-8")
+    val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+    mac.init(new javax.crypto.spec.SecretKeySpec(rawKey, "HmacSHA256"))
+    val sigOverReplacement = mac.doFinal(replacementBytes)
+    val enc = java.util.Base64.getUrlEncoder.withoutPadding
+    val forged = s"${enc.encodeToString(invalidUtf8Payload)}.${enc.encodeToString(sigOverReplacement)}"
+
+    tokens.verify(cluster, topic, forged, later).map(verified => assert(verified.isLeft, verified.toString))
+  }
+
+  test("verifyClaimsRecoversSignedTopicIdAndRejectsWrongSubject") {
+    for {
+      token <- tokens.mint(cluster, topic, planned, at.plusSeconds(300), "topic-uuid-42")
+      verified <- tokens.verifyClaims(cluster, topic, token, later)
+      wrongTopic <- tokens.verifyClaims(cluster, TopicName.unsafe("payments.v1"), token, later)
+      wrongCluster <- tokens.verifyClaims(ClusterId.unsafe("staging"), topic, token, later)
+    } yield {
+      assertEquals(verified, Right(VerifiedPurgeToken(planned, "topic-uuid-42")))
+      assert(wrongTopic.isLeft, wrongTopic.toString)
+      assert(wrongCluster.isLeft, wrongCluster.toString)
+    }
+  }
 }

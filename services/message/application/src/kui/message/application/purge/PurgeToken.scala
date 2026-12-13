@@ -9,6 +9,7 @@ import javax.crypto.spec.SecretKeySpec
 
 import scala.util.control.NonFatal
 
+import cats.Functor
 import cats.effect.kernel.Sync
 
 import kui.kernel.error.{ApplicationError, KuiError}
@@ -31,6 +32,17 @@ import kui.message.domain.PlannedPurge
   * secret, one rotation procedure, and the two uses kept apart by the payload's version prefix and by the
   * operation name inside it.
   */
+/** Authenticated payload recovered from a [[PurgeToken]] after HMAC, expiry, cluster, and topic verification.
+  *
+  * Carrying `topicId` out lets `PurgeUseCase.apply` verify the token completely before issuing a live Kafka
+  * `describeTopics` RPC, and then compare the signed `topicId` against the broker's current topic UUID.
+  */
+final case class VerifiedPurgeToken(partitions: List[PlannedPurge], topicId: String)
+
+object VerifiedPurgeToken {
+  given CanEqual[VerifiedPurgeToken, VerifiedPurgeToken] = CanEqual.derived
+}
+
 trait PurgeToken[F[_]] {
 
   def mint(
@@ -54,14 +66,30 @@ trait PurgeToken[F[_]] {
       now: Instant,
       topicId: String = ""
   ): F[Either[KuiError, List[PlannedPurge]]]
+
+  /** Verifies length, HMAC signature, expiry, cluster, and topic without requiring the live topic UUID first,
+    * returning both the signed partition plan and the signed `topicId` for caller-side comparison against the
+    * broker.
+    */
+  def verifyClaims(
+      cluster: ClusterId,
+      topic: TopicName,
+      token: String,
+      now: Instant
+  )(using Functor[F]): F[Either[KuiError, VerifiedPurgeToken]] =
+    Functor[F].map(verify(cluster, topic, token, now, ""))(_.map(VerifiedPurgeToken(_, "")))
 }
 
 object PurgeToken {
+
+  /** Maximum accepted raw token length before splitting or Base64 decoding, matching `CursorCodec`. */
+  val DefaultMaxBytes: Int = 8 * 1024
 
   private val Algorithm: String = "HmacSHA256"
   private val Version: String = "v2"
   private val Operation: String = "message.purge"
   private val Separator: Char = '.'
+  private val SeparatorRegex: String = java.util.regex.Pattern.quote(Separator.toString)
   private val Field: Char = '|'
   private val Entry: Char = ','
   private val Pair: Char = ':'
@@ -69,9 +97,12 @@ object PurgeToken {
   /** How long a plan may be confirmed for. ADR-045 fixes five minutes. */
   val Ttl: java.time.Duration = java.time.Duration.ofMinutes(5)
 
-  def make[F[_]: Sync](key: Secret[Array[Byte]]): PurgeToken[F] = new Impl[F](key)
+  def make[F[_]: Sync](key: Secret[Array[Byte]]): PurgeToken[F] = make(key, DefaultMaxBytes)
 
-  final private class Impl[F[_]: Sync](key: Secret[Array[Byte]]) extends PurgeToken[F] {
+  def make[F[_]: Sync](key: Secret[Array[Byte]], maxBytes: Int): PurgeToken[F] =
+    new Impl[F](key, maxBytes)
+
+  final private class Impl[F[_]: Sync](key: Secret[Array[Byte]], maxBytes: Int) extends PurgeToken[F] {
 
     def mint(
         cluster: ClusterId,
@@ -81,8 +112,8 @@ object PurgeToken {
         topicId: String
     ): F[String] =
       Sync[F].delay {
-        val payload = render(cluster, topic, partitions, expiresAt, topicId)
-        s"${encode(payload.getBytes(StandardCharsets.UTF_8))}$Separator${encode(sign(payload))}"
+        val payload = render(cluster, topic, partitions, expiresAt, topicId).getBytes(StandardCharsets.UTF_8)
+        s"${encode(payload)}$Separator${encode(sign(payload))}"
       }
 
     def verify(
@@ -92,36 +123,60 @@ object PurgeToken {
         now: Instant,
         topicId: String
     ): F[Either[KuiError, List[PlannedPurge]]] =
-      Sync[F].delay {
-        token.split(Separator) match {
+      Sync[F].delay(verifySync(cluster, topic, token, now, Some(topicId)).map(_.partitions))
+
+    override def verifyClaims(
+        cluster: ClusterId,
+        topic: TopicName,
+        token: String,
+        now: Instant
+    )(using Functor[F]): F[Either[KuiError, VerifiedPurgeToken]] =
+      Sync[F].delay(verifySync(cluster, topic, token, now, None))
+
+    private def verifySync(
+        cluster: ClusterId,
+        topic: TopicName,
+        token: String,
+        now: Instant,
+        expectedTopicId: Option[String]
+    ): Either[KuiError, VerifiedPurgeToken] =
+      // Reject oversized input before splitting or Base64 decoding allocates from an untrusted request.
+      if token.length > maxBytes then Left(InvalidToken)
+      else
+        token.split(SeparatorRegex, -1) match {
           case Array(payloadPart, signaturePart) =>
             decode(payloadPart).zip(decode(signaturePart)) match {
               case Some((bytes, mac)) =>
-                val payload = new String(bytes, StandardCharsets.UTF_8)
-
-                // Constant-time, and before any parsing.
-                if !MessageDigest.isEqual(sign(payload), mac) then Left(invalid)
-                else
+                // Constant-time MAC over raw decoded bytes, before UTF-8 decoding or any parsing.
+                if !MessageDigest.isEqual(sign(bytes), mac) then Left(InvalidToken)
+                else {
+                  val payload = new String(bytes, StandardCharsets.UTF_8)
                   parse(payload) match {
-                    case Some((subject, partitions, expiresAt))
-                        if subject == subjectOf(cluster, topic, topicId) && !now.isAfter(expiresAt) =>
-                      Right(partitions)
-                    case _ => Left(invalid)
+                    case Some((subject, partitions, expiresAt)) if !now.isAfter(expiresAt) =>
+                      parseSubject(subject) match {
+                        case Some((parsedCluster, parsedTopic, parsedTopicId))
+                            if parsedCluster == cluster.value &&
+                              parsedTopic == topic.value &&
+                              expectedTopicId.forall(_ == parsedTopicId) =>
+                          Right(VerifiedPurgeToken(partitions, parsedTopicId))
+                        case _ => Left(InvalidToken)
+                      }
+                    case _ => Left(InvalidToken)
                   }
-              case None => Left(invalid)
+                }
+              case None => Left(InvalidToken)
             }
-          case _ => Left(invalid)
+          case _ => Left(InvalidToken)
         }
-      }
 
-    private def sign(payload: String): Array[Byte] = {
+    private def sign(payload: Array[Byte]): Array[Byte] = {
       val mac = Mac.getInstance(Algorithm)
       mac.init(new SecretKeySpec(key.value, Algorithm))
-      mac.doFinal(payload.getBytes(StandardCharsets.UTF_8))
+      mac.doFinal(payload)
     }
   }
 
-  private val invalid: KuiError =
+  private[purge] val InvalidToken: KuiError =
     ApplicationError.Invalid(
       "this purge confirmation is not valid; ask for the purge to be planned again and confirm the plan " +
         "that comes back",
@@ -139,6 +194,13 @@ object PurgeToken {
     */
   private def subjectOf(cluster: ClusterId, topic: TopicName, topicId: String): String =
     s"${cluster.value}/${topic.value}/${encode(topicId.getBytes(StandardCharsets.UTF_8))}"
+
+  private def parseSubject(subject: String): Option[(String, String, String)] =
+    subject.split("/", -1) match {
+      case Array(cluster, topic, encodedTopicId) =>
+        decode(encodedTopicId).map(bytes => (cluster, topic, new String(bytes, StandardCharsets.UTF_8)))
+      case _ => None
+    }
 
   /** The canonical rendering. Partitions are sorted, because the token is only as good as the guarantee that
     * the same plan renders to the same bytes.

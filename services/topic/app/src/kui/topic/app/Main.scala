@@ -44,7 +44,8 @@ object Main extends IOApp {
             config.streaming.cursorKey,
             telemetry,
             principals,
-            logger
+            logger,
+            scrapeTimeout = Some(config.topics.scrapeTimeout)
           )
           .map(service => ServiceMain.Serving(service.routes, service.interceptors))
     )

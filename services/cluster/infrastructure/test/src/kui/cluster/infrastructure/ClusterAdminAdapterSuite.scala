@@ -48,7 +48,7 @@ final class ClusterAdminAdapterSuite extends ClusterAdminContract {
       .map {
         case Left(raised) => fail(s"the adapter must not raise, it raised $raised")
         case Right(Right(swept)) => fail(s"the recording pool opens nothing, so this cannot succeed: $swept")
-        case Right(Left(error)) => assertEquals(error.code, ErrorCode.UpstreamUnavailable)
+        case Right(Left(error)) => assertEquals(error.code, ErrorCode.UpstreamUnusable)
       }
   }
 
@@ -235,6 +235,49 @@ final class ClusterAdminAdapterSuite extends ClusterAdminContract {
       case Right(Left(error)) =>
         assertEquals(error.code, ErrorCode.UpstreamUnavailable)
         assert(!error.message.contains("secret-host"), s"the message leaked the bootstrap string: $error")
+    }
+  }
+
+  test("aWithConnectionFailureLogsWarningAndInvalidatesTheClient") {
+    val resource =
+      for {
+        stub <- Resource.eval(StubKafkaClusterAdmin())
+        pool <- Resource.eval(RecordingAdminPool())
+        logger <- Resource.eval(FakeStructuredLogger[IO])
+        clients <- ClusterAdminClients.resource[IO](
+          pool,
+          logger,
+          resolve = Some(_ => IO.raiseError(new IllegalStateException("bootstrap=secret-host:9092")))
+        )
+        adapter <- Resource.eval(
+          ClusterAdminAdapter.create[IO](
+            stub,
+            new KafkaPartitionSweeper[IO](pool, logger),
+            clients,
+            Telemetry.noop[IO],
+            logger
+          )
+        )
+      } yield (adapter, pool, logger)
+
+    resource.use { case (adapter, pool, logger) =>
+      for {
+        result <- adapter.describeCluster(profile)
+        events <- pool.events.get
+        entries <- logger.entries
+      } yield {
+        assertEquals(result.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+        assert(
+          events.contains(s"invalidate:${profile.id.value}"),
+          s"expected client invalidation after withConnection failure, got $events"
+        )
+        val warnings = entries.filter(_.level == "warn")
+        assert(
+          warnings.exists(_.message.contains("java.lang.IllegalStateException")),
+          s"expected warning with exception class name, got $warnings"
+        )
+        assert(!entries.mkString("\n").contains("secret-host"), s"log leaked secret message: $entries")
+      }
     }
   }
 }

@@ -34,8 +34,9 @@ final class Secret[+A] private (private val underlying: A) {
 
   /** Compares two secrets without leaking how much of them matched.
     *
-    * For strings the comparison looks at every character even after a mismatch. That is not theatre: an
-    * attacker who can time an equality check that returns early learns the value one character at a time.
+    * For strings and byte arrays the comparison looks at every element even after a mismatch. That is not
+    * theatre: an attacker who can time an equality check that returns early learns the value one character or
+    * byte at a time, and byte arrays also need structural equality rather than JVM/JS reference identity.
     * Other value types fall back to ordinary equality, because the timing channel is about the
     * length-prefixed scan, not about `Int` comparison.
     */
@@ -47,6 +48,7 @@ final class Secret[+A] private (private val underlying: A) {
     case other: Secret[?] =>
       (underlying, other.underlying) match {
         case (mine: String, theirs: String) => Secret.constantTimeEquals(mine, theirs)
+        case (mine: Array[Byte], theirs: Array[Byte]) => Secret.constantTimeEqualsBytes(mine, theirs)
         case (mine, theirs) => mine == theirs
       }
     case _ => false
@@ -78,6 +80,14 @@ object Secret {
     val difference = left
       .zip(compared)
       .foldLeft(0)((acc, pair) => acc | (pair._1 ^ pair._2))
+    !lengthsDiffer && difference == 0
+  }
+
+  /** Compares two byte arrays in time that depends on their lengths but not on their contents. */
+  private def constantTimeEqualsBytes(left: Array[Byte], right: Array[Byte]): Boolean = {
+    val lengthsDiffer = left.length != right.length
+    val compared = if lengthsDiffer then left else right
+    val difference = (0 until left.length).foldLeft(0)((acc, idx) => acc | (left(idx) ^ compared(idx)))
     !lengthsDiffer && difference == 0
   }
 

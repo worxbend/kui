@@ -135,6 +135,8 @@ object CircuitBreaker {
 
   private val initial: Memory = Memory(CircuitState.Closed, 0, None, probeInFlight = false, None)
 
+  private val AdmittedNonProbe: Either[Instant, Boolean] = Right(false)
+
   /** A breaker for one upstream.
     *
     * @param failureThreshold
@@ -171,60 +173,64 @@ object CircuitBreaker {
     def protectClassified[A](call: F[A])(succeeded: A => Boolean)(
         countsAsFailure: Throwable => Boolean
     ): F[A] =
-      Clock[F].realTimeInstant.flatMap { now =>
-        admit(now).flatMap {
-          case Left(openSince) => Temporal[F].raiseError[A](CircuitOpenException(upstream, openSince))
-          case Right(isProbe) =>
-            // `guaranteeCase` and not a plain `flatMap`: `attempt` sees a value or an error, but
-            // never a cancellation, and a cancelled probe that released nothing would leave the
-            // claim set with no path that could ever clear it. A call timeout cancels, and so does
-            // a client disconnect, so that is the *likeliest* fate of a probe at a hung upstream.
-            call.attempt
-              .guaranteeCase {
-                case Outcome.Canceled() => onCancelled(isProbe)
-                case _ => Temporal[F].unit
-              }
-              .flatMap {
-                case Right(value) if succeeded(value) => onSuccess() *> Temporal[F].pure(value)
-                case Right(value) =>
-                  onFailure(isProbe, UnsuccessfulResponse) *> Temporal[F].pure(value)
-                case Left(error) if countsAsFailure(error) =>
-                  onFailure(isProbe, error) *> Temporal[F].raiseError[A](error)
-                case Left(error) => onIgnoredFailure(isProbe) *> Temporal[F].raiseError[A](error)
-              }
-        }
+      admit.flatMap {
+        case Left(openSince) => Temporal[F].raiseError[A](CircuitOpenException(upstream, openSince))
+        case Right(isProbe) =>
+          // `guaranteeCase` and not a plain `flatMap`: `attempt` sees a value or an error, but
+          // never a cancellation, and a cancelled probe that released nothing would leave the
+          // claim set with no path that could ever clear it. A call timeout cancels, and so does
+          // a client disconnect, so that is the *likeliest* fate of a probe at a hung upstream.
+          call.attempt
+            .guaranteeCase {
+              case Outcome.Canceled() => onCancelled(isProbe)
+              case _ => Temporal[F].unit
+            }
+            .flatMap {
+              case Right(value) if succeeded(value) => onSuccess() *> Temporal[F].pure(value)
+              case Right(value) =>
+                onFailure(isProbe, UnsuccessfulResponse) *> Temporal[F].pure(value)
+              case Left(error) if countsAsFailure(error) =>
+                onFailure(isProbe, error) *> Temporal[F].raiseError[A](error)
+              case Left(error) => onIgnoredFailure(isProbe) *> Temporal[F].raiseError[A](error)
+            }
       }
 
     /** Decides, atomically, whether this caller may proceed and whether it is the probe.
       *
-      * Atomically matters: `half-open admits exactly one probe` is only true if the check and the claim
-      * happen in one step. Two callers arriving in the same instant must not both come back holding the
-      * probe.
+      * Healthy closed calls take a lock-free `memory.get` fast path with no clock read and no contending CAS
+      * write. Open and half-open states still read the clock and run an atomic `memory.modify` so that two
+      * callers arriving at the same instant can never both claim the single probe.
       */
-    private def admit(now: Instant): F[Either[Instant, Boolean]] =
-      memory
-        .modify { current =>
-          current.state match {
-            case CircuitState.Closed => (current, Right(false))
+    private def admit: F[Either[Instant, Boolean]] =
+      memory.get.flatMap { current =>
+        if current.state == CircuitState.Closed then Temporal[F].pure(AdmittedNonProbe)
+        else
+          Clock[F].realTimeInstant.flatMap { now =>
+            memory
+              .modify { state =>
+                state.state match {
+                  case CircuitState.Closed => (state, AdmittedNonProbe)
 
-            case CircuitState.Open =>
-              val since = current.openedAt.getOrElse(now)
-              if now.toEpochMilli - since.toEpochMilli >= resetTimeout.toMillis then
-                (current.copy(state = CircuitState.HalfOpen, probeInFlight = true), Right(true))
-              else (current, Left(since))
+                  case CircuitState.Open =>
+                    val since = state.openedAt.getOrElse(now)
+                    if now.toEpochMilli - since.toEpochMilli >= resetTimeout.toMillis then
+                      (state.copy(state = CircuitState.HalfOpen, probeInFlight = true), Right(true))
+                    else (state, Left(since))
 
-            case CircuitState.HalfOpen =>
-              if current.probeInFlight then (current, Left(current.openedAt.getOrElse(now)))
-              else (current.copy(probeInFlight = true), Right(true))
+                  case CircuitState.HalfOpen =>
+                    if state.probeInFlight then (state, Left(state.openedAt.getOrElse(now)))
+                    else (state.copy(probeInFlight = true), Right(true))
+                }
+              }
+              .flatMap { decision =>
+                // The transition into half-open is a transition like any other, and the registry needs it.
+                decision match {
+                  case Right(true) => publish(CircuitState.HalfOpen, now, None).as(decision)
+                  case _ => Temporal[F].pure(decision)
+                }
+              }
           }
-        }
-        .flatMap { decision =>
-          // The transition into half-open is a transition like any other, and the registry needs it.
-          decision match {
-            case Right(true) => publish(CircuitState.HalfOpen, now, None).as(decision)
-            case _ => Temporal[F].pure(decision)
-          }
-        }
+      }
 
     /** A success clears everything: the failure run, the probe claim and the open timer.
       *
@@ -233,15 +239,18 @@ object CircuitBreaker {
       * circuit on it and lose the two calls that were working.
       */
     private def onSuccess(): F[Unit] =
-      Clock[F].realTimeInstant.flatMap { now =>
-        memory
-          .modify { current =>
-            (initial, Option.when(current.state != CircuitState.Closed)(CircuitState.Closed))
-          }
-          .flatMap {
-            case Some(next) => publish(next, now, None)
-            case None => Temporal[F].unit
-          }
+      memory.get.flatMap { current =>
+        if current.state == CircuitState.Closed && current.consecutiveFailures == 0 then Temporal[F].unit
+        else
+          memory
+            .modify { state =>
+              if state.state == CircuitState.Closed && state.consecutiveFailures == 0 then (state, None)
+              else (initial, Option.when(state.state != CircuitState.Closed)(CircuitState.Closed))
+            }
+            .flatMap {
+              case Some(next) => Clock[F].realTimeInstant.flatMap(now => publish(next, now, None))
+              case None => Temporal[F].unit
+            }
       }
 
     private def onFailure(isProbe: Boolean, error: Throwable): F[Unit] =

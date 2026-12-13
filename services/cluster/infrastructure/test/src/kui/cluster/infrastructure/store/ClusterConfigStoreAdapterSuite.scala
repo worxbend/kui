@@ -163,6 +163,62 @@ final class ClusterConfigStoreAdapterSuite extends KuiIOSuite {
     }
   }
 
+  test("deleteWithStaticVersionZeroIsRefusedWithoutTouchingTheStore") {
+    adapter { (a, store) =>
+      val id = ClusterId.unsafe("prod")
+      for {
+        _ <- store.hold(recordFor(TestProfiles.profile(id = "prod"), 3L))
+        result <- a.delete(id, ProfileVersion.Static)
+        recorded <- store.deletes.get
+        stillPresent <- a.get(id)
+      } yield {
+        result match {
+          case Right(()) => fail("delete with ProfileVersion.Static must fail, not return fake success")
+          case Left(invalid: ApplicationError.Invalid) =>
+            assertEquals(invalid.code, ErrorCode.Validation)
+            assertEquals(invalid.details.flatMap(_.field), List("version"))
+          case Left(other) => fail(s"expected ApplicationError.Invalid, got $other")
+        }
+        assertEquals(recorded, Nil)
+        assert(stillPresent.toOption.flatten.isDefined, "stored profile must not be deleted")
+      }
+    }
+  }
+
+  test("deleteForwardsKeyVersionAndWriterToTheStore") {
+    adapter { (a, store) =>
+      val id = ClusterId.unsafe("prod")
+      val expectedKey = ClusterConfigStoreAdapter.keyFor(id).toOption.get
+      for {
+        _ <- store.hold(recordFor(TestProfiles.profile(id = "prod"), 4L))
+        result <- a.delete(id, ProfileVersion.unsafe(4L))
+        recorded <- store.deletes.get
+        after <- a.get(id)
+      } yield {
+        assertEquals(result, Right(()))
+        assertEquals(recorded, List((expectedKey, 4L, ClusterConfigStoreAdapter.WrittenBy)))
+        assertEquals(after, Right(None))
+      }
+    }
+  }
+
+  test("deletePropagatesVersionConflictAndStoreErrors") {
+    adapter { (a, store) =>
+      val id = ClusterId.unsafe("prod")
+      for {
+        _ <- store.failDeletesWith(
+          ApplicationError.Remote(ErrorCode.ConfigVersionConflict, "stale version", Nil)
+        )
+        conflict <- a.delete(id, ProfileVersion.unsafe(2L))
+        _ <- store.failDeletesWith(InfrastructureError.Unreachable("kui-store", "TimeoutException"))
+        unreachable <- a.delete(id, ProfileVersion.unsafe(2L))
+      } yield {
+        assertEquals(conflict.left.map(_.code), Left(ErrorCode.ConfigVersionConflict))
+        assertEquals(unreachable.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+      }
+    }
+  }
+
   test("healthIsProjectedOntoTheThreeCasesTheDomainReasonsAbout") {
     adapter { (a, store) =>
       for {

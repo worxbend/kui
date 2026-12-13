@@ -6,8 +6,8 @@ import scala.concurrent.duration.*
 
 import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO, Ref}
-import fs2.Stream
-import fs2.concurrent.Topic
+import cats.syntax.all.*
+import fs2.{Chunk, Stream}
 import io.circe.Json
 import io.circe.syntax.*
 import org.typelevel.log4cats.Logger
@@ -57,6 +57,7 @@ final class StoreReplaySuite extends KuiIOSuite {
   ): KafkaConfigStore.StoreLog[IO] =
     new KafkaConfigStore.StoreLog[IO] {
       def endOffset: IO[Long] = IO.pure(end)
+      def resumeFrom(nextOffset: Long): IO[Long] = IO.pure(end)
       def records: Stream[IO, KafkaConfigStore.LogRecord] = entries
     }
 
@@ -67,7 +68,7 @@ final class StoreReplaySuite extends KuiIOSuite {
   ): IO[(Either[Throwable, Unit], StoreState)] =
     for {
       state <- Ref.of[IO, StoreState](StoreState.empty)
-      changes <- Topic[IO, StoreChange]
+      changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
       outcome <- KafkaConfigStore
         .replay[IO](fakeLog(end, records), state, changes, crypto, "__kui_config", end, timeout, logger)
         .attempt
@@ -142,7 +143,7 @@ final class StoreReplaySuite extends KuiIOSuite {
       released <- Ref.of[IO, Int](0)
       started <- Deferred[IO, Unit]
       state <- Ref.of[IO, StoreState](StoreState.empty)
-      changes <- Topic[IO, StoreChange]
+      changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
       log = (Stream.eval(started.complete(()).void).drain ++ Stream.never[IO])
         .onFinalize(released.update(_ + 1))
       fiber <- KafkaConfigStore.follow[IO](fakeLog(0L, log), state, changes, crypto, None, logger).start
@@ -202,6 +203,228 @@ final class StoreReplaySuite extends KuiIOSuite {
     TestControl.executeEmbed(run(1L, log)).map { (outcome, state) =>
       assert(outcome.isRight, outcome.toString)
       assertEquals(state.get(key), None)
+    }
+  }
+
+  test("aStalledSubscriberReceivesDesynchronizedWithoutBlockingFollowerOrShutdown") {
+    val test = for {
+      state <- Ref.of[IO, StoreState](StoreState.empty)
+      changes <- KafkaConfigStore.ChangeHub.create[IO](maxQueued = 4)
+      waiter <- WriteWaiter.create[IO]
+      subscribed <- Deferred[IO, Unit]
+      unblockSubscriber <- Deferred[IO, Unit]
+      // Subscribe and immediately stall before consuming any published changes.
+      subscriber <- (Stream.eval(subscribed.complete(()).void).drain ++
+        changes.subscribe.evalTap(_ => unblockSubscriber.get)).compile.toList.start
+      _ <- subscribed.get
+      // Give the subscriber fiber a turn to register on `changes.subscribe`.
+      _ <- IO.sleep(10.millis)
+      records = Stream.emits((0 until 10).toList.map(i => entry(s"c$i", 1L, i.toLong)))
+      // Follower must complete all 10 records and wake `waiter` without stalling on the slow subscriber.
+      _ <- KafkaConfigStore
+        .follow[IO](fakeLog(10L, records), state, changes, crypto, Some(waiter), logger)
+        .timeout(2.seconds)
+      waiterResult <- waiter.await(9L, 1.second)
+      // Closing the hub must also complete immediately without waiting for the stalled subscriber.
+      _ <- changes.close.timeout(1.second)
+      _ <- unblockSubscriber.complete(())
+      observed <- subscriber.joinWithNever.timeout(2.seconds)
+      finalState <- state.get
+    } yield (waiterResult, observed, finalState)
+
+    TestControl.executeEmbed(test).map { (waiterResult, observed, finalState) =>
+      assertEquals(waiterResult, Right(()))
+      assertEquals(finalState.lastAppliedOffset, 9L)
+      assertEquals(finalState.records.size, 10)
+      observed.headOption match {
+        case Some(StoreChange.Desynchronized(missed)) => assertEquals(missed, 6L)
+        case other => fail(s"expected leading Desynchronized(6), got $other (all: $observed)")
+      }
+      val tailKeys = observed.drop(1).flatMap(_.keyOption.map(_.id))
+      assertEquals(tailKeys, List("c6", "c7", "c8", "c9"))
+    }
+  }
+
+  test("followerRecoversFromTransientFailureRestoringHealthAndWriteWaiter") {
+    val test = for {
+      state <- Ref.of[IO, StoreState](StoreState.empty)
+      changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
+      waiter <- WriteWaiter.create[IO]
+      health <- StoreHealthRef.of[IO](StoreHealth.Healthy(0L, Instant.EPOCH, Nil))
+      resumeCalls <- Ref.of[IO, Int](0)
+      resumeOffsets <- Ref.of[IO, List[Long]](Nil)
+      allowRecovery <- Deferred[IO, Unit]
+      recoveredGate <- Deferred[IO, Unit]
+      emitNext <- Deferred[IO, Unit]
+      firstAttempt <- Ref.of[IO, Boolean](true)
+      log = new KafkaConfigStore.StoreLog[IO] {
+        def endOffset: IO[Long] = IO.pure(1L)
+        def resumeFrom(nextOffset: Long): IO[Long] =
+          for {
+            _ <- resumeOffsets.update(_ :+ nextOffset)
+            n <- resumeCalls.updateAndGet(_ + 1)
+            _ <- if n == 1 then allowRecovery.get else IO.unit
+            end <-
+              if n == 1 then
+                IO.raiseError[Long](new org.apache.kafka.common.errors.DisconnectException("still down"))
+              else IO.pure(2L)
+          } yield end
+        def records: Stream[IO, KafkaConfigStore.LogRecord] =
+          Stream.eval(firstAttempt.getAndSet(false)).flatMap { isFirst =>
+            if isFirst then
+              Stream.emit(entry("c0", 1L, 0L)) ++
+                Stream.raiseError[IO](new org.apache.kafka.common.errors.DisconnectException("broker blip"))
+            else
+              Stream.eval(recoveredGate.complete(()).void).drain ++
+                Stream.eval(emitNext.get).as(entry("c1", 1L, 1L)) ++
+                Stream.never[IO]
+          }
+      }
+      policy = StoreRetryPolicy(1.second, 4.seconds, 0.0)
+      fiber <- KafkaConfigStore
+        .followForever[IO](log, state, changes, crypto, waiter, health, "kafka:9092", logger, policy)
+        .start
+      // Wait for initial failure to mark Degraded and fail WriteWaiter.
+      _ <- IO.sleep(100.millis)
+      degradedHealth <- health.get
+      rejectedWhileDegraded <- waiter.await(1L, 1.second)
+      // Allow retries to proceed through one failed resumeFrom and then a healthy resumeFrom.
+      _ <- allowRecovery.complete(())
+      _ <- recoveredGate.get
+      recoveredHealth <- health.get
+      // Now a writer can park on offset 1 and be woken once the recovered follower applies it.
+      waitingWriter <- waiter.await(1L, 10.seconds).start
+      _ <- IO.sleep(100.millis)
+      _ <- emitNext.complete(())
+      writerAfterRecovery <- waitingWriter.joinWithNever.timeout(2.seconds)
+      // Cancelling the follower on shutdown must fail any newly parked writer promptly.
+      shutdownWriter <- waiter.await(99L, 1.hour).start
+      _ <- IO.sleep(100.millis)
+      _ <- fiber.cancel
+      writerOnShutdown <- shutdownWriter.joinWithNever.timeout(1.second)
+      seeks <- resumeOffsets.get
+    } yield (
+      degradedHealth,
+      rejectedWhileDegraded,
+      recoveredHealth,
+      writerAfterRecovery,
+      writerOnShutdown,
+      seeks
+    )
+
+    TestControl.executeEmbed(test).map {
+      (
+          degradedHealth,
+          rejectedWhileDegraded,
+          recoveredHealth,
+          writerAfterRecovery,
+          writerOnShutdown,
+          seeks
+      ) =>
+        assert(!degradedHealth.writable, s"expected Degraded, got $degradedHealth")
+        assert(rejectedWhileDegraded.isLeft, s"expected rejection while degraded, got $rejectedWhileDegraded")
+        assert(recoveredHealth.writable, s"expected Healthy after recovery, got $recoveredHealth")
+        assertEquals(writerAfterRecovery, Right(()))
+        assert(writerOnShutdown.isLeft, s"expected fast failure on shutdown, got $writerOnShutdown")
+        assertEquals(seeks, List(1L, 1L))
+    }
+  }
+
+  test("replayToFollowHandoffSeeksBackSoOverFetchedRecordsAreNotDropped") {
+    // Mimics fs2-kafka's consumer cursor advancing to the end of a poll chunk (0..4) even though
+    // `replay`'s `takeThrough` stopped after offset 2. Without `seekAfterReplay`, offsets 3 and 4
+    // would be permanently skipped when `follow` starts.
+    val allRecords = (0 until 5).toList.map(i => entry(s"c$i", 1L, i.toLong))
+    val test = for {
+      cursor <- Ref.of[IO, Int](0)
+      state <- Ref.of[IO, StoreState](StoreState.empty)
+      changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
+      log = new KafkaConfigStore.StoreLog[IO] {
+        def endOffset: IO[Long] = IO.pure(3L)
+        def resumeFrom(nextOffset: Long): IO[Long] =
+          cursor.set(nextOffset.toInt).as(allRecords.size.toLong)
+        def records: Stream[IO, KafkaConfigStore.LogRecord] =
+          Stream.eval(cursor.getAndSet(allRecords.size)).flatMap { start =>
+            Stream.chunk(Chunk.from(allRecords.drop(start)))
+          }
+      }
+      _ <- KafkaConfigStore.replay[IO](log, state, changes, crypto, "__kui_config", 3L, 30.seconds, logger)
+      afterReplay <- state.get
+      _ <- KafkaConfigStore.seekAfterReplay[IO](log, state, "__kui_config", 3L, 30.seconds, logger)
+      _ <- KafkaConfigStore.follow[IO](log, state, changes, crypto, None, logger)
+      afterFollow <- state.get
+    } yield (afterReplay, afterFollow)
+
+    TestControl.executeEmbed(test).map { (afterReplay, afterFollow) =>
+      assertEquals(afterReplay.lastAppliedOffset, 2L)
+      assertEquals(afterReplay.records.size, 3)
+      assertEquals(afterFollow.lastAppliedOffset, 4L)
+      assertEquals(afterFollow.records.size, 5)
+      assertEquals(
+        (0 until 5).toList.forall(i => afterFollow.get(StoreKey(StoreSection.Cluster, s"c$i")).isDefined),
+        true
+      )
+    }
+  }
+
+  test("midChunkFollowerFailureSeeksToLastAppliedPlusOneOnRetry") {
+    val allRecords = (0 until 4).toList.map(i => entry(s"k$i", 1L, i.toLong))
+    val test = for {
+      cursor <- Ref.of[IO, Int](0)
+      failedOnce <- Ref.of[IO, Boolean](false)
+      state <- Ref.of[IO, StoreState](StoreState.empty)
+      changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
+      waiter <- WriteWaiter.create[IO]
+      health <- StoreHealthRef.of[IO](StoreHealth.Healthy(-1L, Instant.EPOCH, Nil))
+      log = new KafkaConfigStore.StoreLog[IO] {
+        def endOffset: IO[Long] = IO.pure(allRecords.size.toLong)
+        def resumeFrom(nextOffset: Long): IO[Long] =
+          cursor.set(nextOffset.toInt).as(allRecords.size.toLong)
+        def records: Stream[IO, KafkaConfigStore.LogRecord] =
+          Stream.eval((cursor.getAndSet(allRecords.size), failedOnce.getAndSet(true)).tupled).flatMap {
+            (start, alreadyFailed) =>
+              val remaining = allRecords.drop(start)
+              if !alreadyFailed then
+                // Emit offset 0 then fail while cursor has already jumped to 4.
+                Stream.emits(remaining.take(1)) ++
+                  Stream.raiseError[IO](new org.apache.kafka.common.errors.DisconnectException("mid-chunk"))
+              else Stream.emits(remaining)
+          }
+      }
+      policy = StoreRetryPolicy(1.second, 2.seconds, 0.0)
+      _ <- KafkaConfigStore
+        .followForever[IO](log, state, changes, crypto, waiter, health, "kafka:9092", logger, policy)
+      finalState <- state.get
+    } yield finalState
+
+    TestControl.executeEmbed(test).map { finalState =>
+      assertEquals(finalState.lastAppliedOffset, 3L)
+      assertEquals(finalState.records.size, 4)
+      assertEquals(
+        (0 until 4).toList.forall(i => finalState.get(StoreKey(StoreSection.Cluster, s"k$i")).isDefined),
+        true
+      )
+    }
+  }
+
+  test("prepareFailsWithReplayTimeoutWhenEndOffsetHangs") {
+    val hangingLog = new KafkaConfigStore.StoreLog[IO] {
+      def endOffset: IO[Long] = IO.never
+      def resumeFrom(nextOffset: Long): IO[Long] = IO.never
+      def records: Stream[IO, KafkaConfigStore.LogRecord] = Stream.never[IO]
+    }
+    val test = KafkaConfigStore.prepare[IO](hangingLog, "__kui_config", 15.seconds, logger).attempt
+    TestControl.executeEmbed(test).map {
+      case Left(failure: StoreFailure) =>
+        failure.error match {
+          case StoreError.ReplayTimeout(topic, reached, endOffset, afterMs) =>
+            assertEquals(topic, "__kui_config")
+            assertEquals(reached, -1L)
+            assertEquals(endOffset, -1L)
+            assertEquals(afterMs, 15000L)
+          case other => fail(s"expected ReplayTimeout, got $other")
+        }
+      case other => fail(s"expected StoreFailure(ReplayTimeout), got $other")
     }
   }
 }

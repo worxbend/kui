@@ -3,8 +3,8 @@ package kui.observability
 import cats.Monad
 import cats.effect.kernel.Sync
 import cats.syntax.all.*
-import org.typelevel.log4cats.StructuredLogger
 import org.typelevel.log4cats.slf4j.Slf4jLogger
+import org.typelevel.log4cats.{SelfAwareStructuredLogger, StructuredLogger}
 import org.typelevel.otel4s.trace.Tracer
 
 /** The one way KUI code obtains a logger.
@@ -23,7 +23,9 @@ object KuiLogger {
   def make[F[_]: Sync](serviceName: String): F[StructuredLogger[F]] =
     Slf4jLogger
       .create[F]
-      .map(logger => StructuredLogger.withContext(logger)(Map(ContextKeys.ServiceName -> serviceName)))
+      .map(logger =>
+        SelfAwareStructuredLogger.withContext(logger)(Map(ContextKeys.ServiceName -> serviceName))
+      )
 
   /** Adds the request-scoped keys to every entry the returned logger produces.
     *
@@ -31,7 +33,7 @@ object KuiLogger {
     * [[withSpanContext]] for the version that also carries the trace and span ids.
     */
   def withContext[F[_]](logger: StructuredLogger[F], ctx: LogContext): StructuredLogger[F] =
-    StructuredLogger.withContext(logger)(ctx.toMap)
+    addContext(logger, ctx.toMap)
 
   /** The logger a process should actually run with: [[make]] plus the trace and span ids.
     *
@@ -67,30 +69,97 @@ object KuiLogger {
     * exist.
     */
   def spanAware[F[_]: {Sync, Tracer}](logger: StructuredLogger[F]): StructuredLogger[F] =
-    new SpanAwareLogger[F](logger)
+    logger match {
+      case selfAware: SelfAwareStructuredLogger[F] => new SelfAwareSpanAwareLogger[F](selfAware)
+      case plain => new SpanAwareLogger[F](plain)
+    }
+
+  private def addContext[F[_]](
+      logger: StructuredLogger[F],
+      ctx: Map[String, String]
+  ): StructuredLogger[F] =
+    logger match {
+      case selfAware: SelfAwareStructuredLogger[F] => SelfAwareStructuredLogger.withContext(selfAware)(ctx)
+      case plain => StructuredLogger.withContext(plain)(ctx)
+    }
+
+  private def mergeSpanIds[F[_]: {Sync, Tracer}](ctx: Map[String, String])(
+      emit: Map[String, String] => F[Unit]
+  ): F[Unit] =
+    MdcBridge.currentSpanIds[F].flatMap { ids =>
+      val merged =
+        if ids.isEmpty then ctx
+        else if ctx.isEmpty then ids
+        else ctx ++ ids
+      emit(merged)
+    }
 
   final private class SpanAwareLogger[F[_]: {Sync, Tracer}](under: StructuredLogger[F])
       extends StructuredLogger[F] {
 
-    private def withIds(ctx: Map[String, String])(emit: Map[String, String] => F[Unit]): F[Unit] =
-      MdcBridge.currentSpanIds[F].flatMap(ids => emit(ctx ++ ids))
-
-    def trace(ctx: Map[String, String])(msg: => String): F[Unit] = withIds(ctx)(under.trace(_)(msg))
-    def debug(ctx: Map[String, String])(msg: => String): F[Unit] = withIds(ctx)(under.debug(_)(msg))
-    def info(ctx: Map[String, String])(msg: => String): F[Unit] = withIds(ctx)(under.info(_)(msg))
-    def warn(ctx: Map[String, String])(msg: => String): F[Unit] = withIds(ctx)(under.warn(_)(msg))
-    def error(ctx: Map[String, String])(msg: => String): F[Unit] = withIds(ctx)(under.error(_)(msg))
+    def trace(ctx: Map[String, String])(msg: => String): F[Unit] = mergeSpanIds(ctx)(under.trace(_)(msg))
+    def debug(ctx: Map[String, String])(msg: => String): F[Unit] = mergeSpanIds(ctx)(under.debug(_)(msg))
+    def info(ctx: Map[String, String])(msg: => String): F[Unit] = mergeSpanIds(ctx)(under.info(_)(msg))
+    def warn(ctx: Map[String, String])(msg: => String): F[Unit] = mergeSpanIds(ctx)(under.warn(_)(msg))
+    def error(ctx: Map[String, String])(msg: => String): F[Unit] = mergeSpanIds(ctx)(under.error(_)(msg))
 
     def trace(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] =
-      withIds(ctx)(under.trace(_, t)(msg))
+      mergeSpanIds(ctx)(under.trace(_, t)(msg))
     def debug(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] =
-      withIds(ctx)(under.debug(_, t)(msg))
+      mergeSpanIds(ctx)(under.debug(_, t)(msg))
     def info(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] =
-      withIds(ctx)(under.info(_, t)(msg))
+      mergeSpanIds(ctx)(under.info(_, t)(msg))
     def warn(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] =
-      withIds(ctx)(under.warn(_, t)(msg))
+      mergeSpanIds(ctx)(under.warn(_, t)(msg))
     def error(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] =
-      withIds(ctx)(under.error(_, t)(msg))
+      mergeSpanIds(ctx)(under.error(_, t)(msg))
+
+    def trace(msg: => String): F[Unit] = trace(Map.empty[String, String])(msg)
+    def debug(msg: => String): F[Unit] = debug(Map.empty[String, String])(msg)
+    def info(msg: => String): F[Unit] = info(Map.empty[String, String])(msg)
+    def warn(msg: => String): F[Unit] = warn(Map.empty[String, String])(msg)
+    def error(msg: => String): F[Unit] = error(Map.empty[String, String])(msg)
+
+    def trace(t: Throwable)(msg: => String): F[Unit] = trace(Map.empty[String, String], t)(msg)
+    def debug(t: Throwable)(msg: => String): F[Unit] = debug(Map.empty[String, String], t)(msg)
+    def info(t: Throwable)(msg: => String): F[Unit] = info(Map.empty[String, String], t)(msg)
+    def warn(t: Throwable)(msg: => String): F[Unit] = warn(Map.empty[String, String], t)(msg)
+    def error(t: Throwable)(msg: => String): F[Unit] = error(Map.empty[String, String], t)(msg)
+  }
+
+  final private class SelfAwareSpanAwareLogger[F[_]: {Sync, Tracer}](under: SelfAwareStructuredLogger[F])
+      extends SelfAwareStructuredLogger[F] {
+
+    private def whenEnabled(enabled: F[Boolean])(run: => F[Unit]): F[Unit] =
+      enabled.ifM(run, Sync[F].unit)
+
+    def isTraceEnabled: F[Boolean] = under.isTraceEnabled
+    def isDebugEnabled: F[Boolean] = under.isDebugEnabled
+    def isInfoEnabled: F[Boolean] = under.isInfoEnabled
+    def isWarnEnabled: F[Boolean] = under.isWarnEnabled
+    def isErrorEnabled: F[Boolean] = under.isErrorEnabled
+
+    def trace(ctx: Map[String, String])(msg: => String): F[Unit] =
+      whenEnabled(under.isTraceEnabled)(mergeSpanIds(ctx)(under.trace(_)(msg)))
+    def debug(ctx: Map[String, String])(msg: => String): F[Unit] =
+      whenEnabled(under.isDebugEnabled)(mergeSpanIds(ctx)(under.debug(_)(msg)))
+    def info(ctx: Map[String, String])(msg: => String): F[Unit] =
+      whenEnabled(under.isInfoEnabled)(mergeSpanIds(ctx)(under.info(_)(msg)))
+    def warn(ctx: Map[String, String])(msg: => String): F[Unit] =
+      whenEnabled(under.isWarnEnabled)(mergeSpanIds(ctx)(under.warn(_)(msg)))
+    def error(ctx: Map[String, String])(msg: => String): F[Unit] =
+      whenEnabled(under.isErrorEnabled)(mergeSpanIds(ctx)(under.error(_)(msg)))
+
+    def trace(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] =
+      whenEnabled(under.isTraceEnabled)(mergeSpanIds(ctx)(under.trace(_, t)(msg)))
+    def debug(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] =
+      whenEnabled(under.isDebugEnabled)(mergeSpanIds(ctx)(under.debug(_, t)(msg)))
+    def info(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] =
+      whenEnabled(under.isInfoEnabled)(mergeSpanIds(ctx)(under.info(_, t)(msg)))
+    def warn(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] =
+      whenEnabled(under.isWarnEnabled)(mergeSpanIds(ctx)(under.warn(_, t)(msg)))
+    def error(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] =
+      whenEnabled(under.isErrorEnabled)(mergeSpanIds(ctx)(under.error(_, t)(msg)))
 
     def trace(msg: => String): F[Unit] = trace(Map.empty[String, String])(msg)
     def debug(msg: => String): F[Unit] = debug(Map.empty[String, String])(msg)
@@ -117,5 +186,5 @@ object KuiLogger {
   ): F[StructuredLogger[F]] =
     MdcBridge
       .currentSpanIds[F]
-      .map(spanIds => StructuredLogger.withContext(logger)(ctx.toMap ++ spanIds))
+      .map(spanIds => addContext(logger, ctx.toMap ++ spanIds))
 }

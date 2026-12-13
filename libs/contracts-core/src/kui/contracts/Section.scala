@@ -119,17 +119,14 @@ object Section {
     case Right(value) => Ok(value, at)
     case Left(error) =>
       error match {
-        case ApplicationError.Forbidden(_) => Forbidden
-        case ApplicationError.Unsupported(_) => NotConfigured
         case InfrastructureError.CircuitOpen(_, since) =>
           Unavailable(ReasonCode.CircuitOpen, error.message, Some(since))
-        case InfrastructureError.Timeout(_, _) =>
-          Unavailable(ReasonCode.UpstreamTimeout, error.message, Some(at))
-        case InfrastructureError.AuthFailed(_) =>
-          Unavailable(ReasonCode.UpstreamAuth, error.message, Some(at))
-        case InfrastructureError.Unreachable(_, _) | InfrastructureError.Upstream(_, _) =>
-          Unavailable(ReasonCode.UpstreamUnavailable, error.message, Some(at))
-        case _ => Unavailable(ReasonCode.Unknown, error.message, Some(at))
+        case other =>
+          ReasonCode.of(other) match {
+            case ReasonCode.Forbidden => Forbidden
+            case ReasonCode.NotConfigured => NotConfigured
+            case reason => Unavailable(reason, other.message, Some(at))
+          }
       }
   }
 

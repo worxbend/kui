@@ -7,6 +7,7 @@ import io.circe.syntax.*
 import munit.FunSuite
 
 import kui.contracts.GoldenDocuments
+import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, InfrastructureError}
 import kui.kernel.{ClusterId, ServiceId}
 
 /** The capability contract: the strings a browser switches on, and what happens when it meets a value from a
@@ -144,5 +145,60 @@ final class CapabilityDtosSuite extends FunSuite {
   test("a capability key without a cluster keeps the field, as null") {
     assertEquals(key.asJson.noSpaces, """{"service":"cluster","cluster":null}""")
     assertEquals(decode[CapabilityKey](key.asJson.noSpaces), Right(key))
+  }
+
+  test("ReasonCode.of classifies proxied Remote, Refused, and SerdeUnavailable errors without collapsing") {
+    assertEquals(ReasonCode.of(ApplicationError.Forbidden("no")), ReasonCode.Forbidden)
+    assertEquals(ReasonCode.of(ApplicationError.Remote(ErrorCode.Forbidden, "no", Nil)), ReasonCode.Forbidden)
+    assertEquals(ReasonCode.of(ApplicationError.Refused(ErrorCode.Forbidden, "no")), ReasonCode.Forbidden)
+    assertEquals(ReasonCode.of(ApplicationError.Unsupported("x")), ReasonCode.NotConfigured)
+    assertEquals(
+      ReasonCode.of(ApplicationError.Remote(ErrorCode.Unsupported, "x", Nil)),
+      ReasonCode.NotConfigured
+    )
+    assertEquals(
+      ReasonCode.of(ApplicationError.Remote(ErrorCode.StoreNotConfigured, "no store", Nil)),
+      ReasonCode.NotConfigured
+    )
+    assertEquals(
+      ReasonCode.of(ApplicationError.Refused(ErrorCode.ConnectRebalancing, "rebalancing")),
+      ReasonCode.Starting
+    )
+    assertEquals(
+      ReasonCode.of(InfrastructureError.CircuitOpen("kafka", at)),
+      ReasonCode.CircuitOpen
+    )
+    assertEquals(
+      ReasonCode.of(InfrastructureError.Remote(ErrorCode.Timeout, "slow", Nil)),
+      ReasonCode.UpstreamTimeout
+    )
+    assertEquals(
+      ReasonCode.of(InfrastructureError.Remote(ErrorCode.StoreReplayTimeout, "replay", Nil)),
+      ReasonCode.UpstreamTimeout
+    )
+    assertEquals(
+      ReasonCode.of(InfrastructureError.Remote(ErrorCode.UpstreamAuth, "auth", Nil)),
+      ReasonCode.UpstreamAuth
+    )
+    assertEquals(
+      ReasonCode.of(InfrastructureError.SerdeUnavailable("avro", "down")),
+      ReasonCode.UpstreamUnavailable
+    )
+    assertEquals(
+      ReasonCode.of(InfrastructureError.Remote(ErrorCode.UpstreamUnavailable, "down", Nil)),
+      ReasonCode.UpstreamUnavailable
+    )
+    assertEquals(
+      ReasonCode.of(InfrastructureError.Remote(ErrorCode.StoreUnavailable, "down", Nil)),
+      ReasonCode.UpstreamUnavailable
+    )
+    assertEquals(
+      ReasonCode.of(InfrastructureError.Remote(ErrorCode.SerdeUnavailable, "down", Nil)),
+      ReasonCode.UpstreamUnavailable
+    )
+    assertEquals(
+      ReasonCode.of(DomainError.InvariantViolation("bad input")),
+      ReasonCode.Unknown
+    )
   }
 }

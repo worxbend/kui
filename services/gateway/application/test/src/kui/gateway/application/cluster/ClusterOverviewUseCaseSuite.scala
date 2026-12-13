@@ -22,15 +22,21 @@ import kui.contracts.consumer.GroupSummaryDto
 import kui.contracts.paging.{PageDto, PageInfo}
 import kui.contracts.topic.TopicRowDto
 import kui.contracts.{ErrorEnvelope, Section}
-import kui.gateway.application.capability.{CapabilityRegistry, CapabilitySignals, RegistryConfig}
+import kui.gateway.application.capability.{
+  CapabilityRegistry,
+  CapabilitySignals,
+  ReadinessSignal,
+  RegistryConfig
+}
 import kui.gateway.application.client.{CallContext, ServiceClient}
 import kui.http.sse.SseEvent
 import kui.http.upstream.CircuitEvent
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.group.{GroupProtocol, GroupState}
-import kui.kernel.{ClusterId, CorrelationId, GroupId, ServiceId, TopicName}
+import kui.kernel.{ClusterId, CorrelationId, GroupId, RoleName, ServiceId, TopicName, UserName}
 import kui.observability.Telemetry
-import kui.security.{Principal, SignedPrincipal}
+import kui.security.rbac.{Action, RbacPolicy, Resource as RbacResource, Role}
+import kui.security.{Principal, PrincipalKind, SignedPrincipal}
 import kui.testkit.fakes.FakeStructuredLogger
 import kui.topic.contract.dto.TopicsResponse
 
@@ -118,17 +124,27 @@ final class ClusterOverviewUseCaseSuite extends CatsEffectSuite {
   private def using[A](
       service: ServiceClient[IO],
       topics: Option[ServiceClient[IO]] = None,
-      groups: Option[ServiceClient[IO]] = None
+      groups: Option[ServiceClient[IO]] = None,
+      rbac: RbacPolicy = RbacPolicy.Disabled
   )(body: (ClusterOverviewUseCase[IO], CapabilityRegistry[IO]) => IO[A]): IO[A] =
+    usingWithSignals(service, topics, groups, rbac)((overview, registry, _) => body(overview, registry))
+
+  private def usingWithSignals[A](
+      service: ServiceClient[IO],
+      topics: Option[ServiceClient[IO]] = None,
+      groups: Option[ServiceClient[IO]] = None,
+      rbac: RbacPolicy = RbacPolicy.Disabled
+  )(body: (ClusterOverviewUseCase[IO], CapabilityRegistry[IO], CapabilitySignals[IO]) => IO[A]): IO[A] = {
+    val allServices =
+      (List(clusterService) ++ topics.map(_.service).toList ++ groups.map(_.service).toList).distinct
     (for {
       logger <- Resource.eval(FakeStructuredLogger[IO])
       registry <- CapabilityRegistry.resource[IO](RegistryConfig.Default, Telemetry.noop[IO], logger)
-      signals <- Resource.eval(
-        CapabilitySignals.make[IO](RegistryConfig.Default, registry, List(clusterService))
-      )
+      signals <- Resource.eval(CapabilitySignals.make[IO](RegistryConfig.Default, registry, allServices))
       overview <- ClusterOverviewUseCase
-        .resource[IO](service, registry, signals, logger, topics = topics, groups = groups)
-    } yield (overview, registry)).use(body.tupled)
+        .resource[IO](service, registry, signals, logger, topics = topics, groups = groups, rbac = rbac)
+    } yield (overview, registry, signals)).use(body.tupled)
+  }
 
   private def topicPage(rows: (String, Int)*): TopicsResponse =
     TopicsResponse(
@@ -475,6 +491,195 @@ final class ClusterOverviewUseCaseSuite extends CatsEffectSuite {
           totals.byState.map(entry => entry.state.wire -> entry.count),
           List("STABLE" -> 1, "EMPTY" -> 1)
         )
+      }
+    }
+  }
+
+  // --- Secondary transport-failure signal reporting (ADR-039 §6) -------------------------------
+
+  test("secondary topic and consumer transport failures are reported to capability signals") {
+    val topicService = ServiceId.unsafe("topic")
+    val consumerService = ServiceId.unsafe("consumer")
+
+    usingWithSignals(
+      client(Right(threeClusters)),
+      topics = Some(
+        answering[TopicsResponse](topicService, Left(InfrastructureError.Timeout("topic", 5000L)))
+      ),
+      groups = Some(
+        answering[GroupsResponse](
+          consumerService,
+          Left(InfrastructureError.Unreachable("consumer", "connection refused"))
+        )
+      )
+    ) { (overview, _, signals) =>
+      for {
+        _ <- overview.overview(caller, correlationId)
+        topicInputs <- signals.inputs(CapabilityKey(topicService, None))
+        consumerInputs <- signals.inputs(CapabilityKey(consumerService, None))
+      } yield {
+        assert(
+          topicInputs.readiness.exists {
+            case ReadinessSignal.NotReady(ReasonCode.UpstreamTimeout, _, _) => true
+            case _ => false
+          },
+          s"topic transport timeout was not reported to signals: ${topicInputs.readiness}"
+        )
+        assert(
+          consumerInputs.readiness.exists {
+            case ReadinessSignal.NotReady(ReasonCode.UpstreamUnavailable, _, _) => true
+            case _ => false
+          },
+          s"consumer transport failure was not reported to signals: ${consumerInputs.readiness}"
+        )
+      }
+    }
+  }
+
+  test("secondary application errors do not dim topic or consumer capability signals") {
+    val topicService = ServiceId.unsafe("topic")
+    val consumerService = ServiceId.unsafe("consumer")
+
+    usingWithSignals(
+      client(Right(threeClusters)),
+      topics = Some(answering[TopicsResponse](topicService, Left(ApplicationError.Forbidden("no")))),
+      groups = Some(answering[GroupsResponse](consumerService, Left(ApplicationError.Forbidden("no"))))
+    ) { (overview, _, signals) =>
+      for {
+        _ <- overview.overview(caller, correlationId)
+        topicInputs <- signals.inputs(CapabilityKey(topicService, None))
+        consumerInputs <- signals.inputs(CapabilityKey(consumerService, None))
+      } yield {
+        assertEquals(topicInputs.readiness, Some(ReadinessSignal.Unknown))
+        assertEquals(consumerInputs.readiness, Some(ReadinessSignal.Unknown))
+      }
+    }
+  }
+
+  // --- Multi-principal fallback cache isolation & Forbidden handling ---------------------------
+
+  test("a forbidden response returns Section.Forbidden directly even when cached rows exist") {
+    val admin = Principal(UserName.unsafe("admin"), Set(RoleName.unsafe("admins")), PrincipalKind.Session)
+
+    Ref.of[IO, Either[KuiError, ClustersResponse]](Right(threeClusters)).flatMap { script =>
+      val scripted = new ServiceClient[IO] {
+        val service: ServiceId = clusterService
+        def circuitStates: Stream[IO, CircuitEvent] = Stream.empty
+
+        def call[I, O](endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, O, Any], input: I)(
+            ctx: CallContext
+        ): IO[Either[KuiError, O]] = script.get.map(_.map(_.asInstanceOf[O]))
+
+        def callPublic[I, O](endpoint: PublicEndpoint[I, ErrorEnvelope, O, Any], input: I)(
+            ctx: CallContext
+        ): IO[Either[KuiError, O]] = IO.raiseError(new UnsupportedOperationException)
+
+        def stream[I](
+            endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, Stream[IO, Byte], Fs2Streams[IO]],
+            input: I
+        )(ctx: CallContext): Stream[IO, SseEvent] = Stream.empty
+      }
+
+      usingWithSignals(scripted) { (overview, _, signals) =>
+        for {
+          _ <- overview.overview(admin, correlationId)
+          _ <- script.set(Left(ApplicationError.Forbidden("denied")))
+          denied <- overview.overview(admin, correlationId)
+          inputs <- signals.inputs(CapabilityKey(clusterService, None))
+        } yield {
+          assertEquals(denied.clusters, Section.Forbidden)
+          assertEquals(inputs.readiness, Some(ReadinessSignal.Unknown))
+        }
+      }
+    }
+  }
+
+  test("stale fallback cache is isolated per principal and role scope under outages") {
+    val adminRole = RoleName.unsafe("admins")
+    val stagingRole = RoleName.unsafe("staging-viewers")
+    val admin = Principal(UserName.unsafe("alice"), Set(adminRole), PrincipalKind.Session)
+    val restricted = Principal(UserName.unsafe("bob"), Set(stagingRole), PrincipalKind.Session)
+    val unauthorized = Principal(UserName.unsafe("carol"), Set.empty, PrincipalKind.Session)
+    val demotedAdmin = Principal(UserName.unsafe("alice"), Set(stagingRole), PrincipalKind.Session)
+
+    val policy = RbacPolicy(
+      roles = List(
+        Role(
+          name = adminRole,
+          clusters = Set(ClusterId.unsafe("prod-eu"), ClusterId.unsafe("staging"), ClusterId.unsafe("dead")),
+          subjects = Nil,
+          permissions = List(RbacPolicy.permission(RbacResource.Topic, None, Set(Action.TopicView)))
+        ),
+        Role(
+          name = stagingRole,
+          clusters = Set(ClusterId.unsafe("staging")),
+          subjects = Nil,
+          permissions = List(RbacPolicy.permission(RbacResource.Topic, None, Set(Action.TopicView)))
+        )
+      ),
+      defaultRole = None
+    )
+
+    Ref.of[IO, Boolean](false).flatMap { failing =>
+      val scripted = new ServiceClient[IO] {
+        val service: ServiceId = clusterService
+        def circuitStates: Stream[IO, CircuitEvent] = Stream.empty
+
+        def call[I, O](endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, O, Any], input: I)(
+            ctx: CallContext
+        ): IO[Either[KuiError, O]] =
+          failing.get.map {
+            case true => Left(InfrastructureError.Unreachable("cluster", "down"))
+            case false =>
+              val visible =
+                if ctx.principal.roles.contains(adminRole) then threeClusters.items
+                else if ctx.principal.roles.contains(stagingRole) then
+                  threeClusters.items.filter(_.id.value == "staging")
+                else Nil
+              Right(ClustersResponse(visible, at).asInstanceOf[O])
+          }
+
+        def callPublic[I, O](endpoint: PublicEndpoint[I, ErrorEnvelope, O, Any], input: I)(
+            ctx: CallContext
+        ): IO[Either[KuiError, O]] = IO.raiseError(new UnsupportedOperationException)
+
+        def stream[I](
+            endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, Stream[IO, Byte], Fs2Streams[IO]],
+            input: I
+        )(ctx: CallContext): Stream[IO, SseEvent] = Stream.empty
+      }
+
+      using(scripted, rbac = policy) { (overview, _) =>
+        for {
+          _ <- overview.overview(admin, correlationId)
+          // A lower-privilege caller must not overwrite or evict the admin's cached rows.
+          _ <- overview.overview(restricted, correlationId)
+          _ <- failing.set(true)
+          adminStale <- overview.overview(admin, correlationId)
+          restrictedStale <- overview.overview(restricted, correlationId)
+          unseenOutage <- overview.overview(unauthorized, correlationId)
+          demotedOutage <- overview.overview(demotedAdmin, correlationId)
+        } yield {
+          assertEquals(
+            adminStale.clusters.toOption.map(_.map(_.cluster.id.value)),
+            Some(List("prod-eu", "staging", "dead"))
+          )
+          assertEquals(adminStale.clusters.status, "stale")
+
+          assertEquals(
+            restrictedStale.clusters.toOption.map(_.map(_.cluster.id.value)),
+            Some(List("staging"))
+          )
+          assertEquals(restrictedStale.clusters.status, "stale")
+
+          // Never leaks admin's cached rows to an unauthorized principal.
+          assertEquals(unseenOutage.clusters.status, "unavailable")
+          assertEquals(unseenOutage.clusters.toOption, None)
+
+          // Same username with reduced roles does not inherit the old admin cache slot.
+          assertEquals(demotedOutage.clusters.status, "unavailable")
+          assertEquals(demotedOutage.clusters.toOption, None)
+        }
       }
     }
   }

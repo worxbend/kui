@@ -27,4 +27,21 @@ final class BrowserOidcStateSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("make allocates bounded F-suspended state that fails closed at capacity") {
+    TestControl.executeEmbed {
+      for {
+        states <- BrowserOidcState.make[IO](maxEntries = 2)
+        s1 <- states.bind(SessionId.unsafe("s1"), "st1")
+        s2 <- states.bind(SessionId.unsafe("s2"), "st2")
+        s3 <- states.bind(SessionId.unsafe("s3"), "st3")
+        _ <- IO.sleep(10.minutes)
+        afterExpiry <- states.bind(SessionId.unsafe("s3"), "st3")
+      } yield {
+        assert(s1 && s2)
+        assertEquals(s3, false)
+        assertEquals(afterExpiry, true)
+      }
+    }
+  }
 }

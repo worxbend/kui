@@ -1,14 +1,19 @@
 package kui.kafka.admin
 
+import java.lang.reflect.{InvocationHandler, Method, Proxy}
+import java.util.concurrent.CopyOnWriteArrayList
+
 import scala.jdk.CollectionConverters.*
 
 import cats.effect.IO
-import org.apache.kafka.clients.admin.ListConsumerGroupOffsetsResult
 import org.apache.kafka.clients.admin.internals.CoordinatorKey
+import org.apache.kafka.clients.admin.{Admin, ListConsumerGroupOffsetsOptions, ListConsumerGroupOffsetsResult}
 import org.apache.kafka.clients.consumer.OffsetAndMetadata
-import org.apache.kafka.common.errors.UnsupportedVersionException
+import org.apache.kafka.common.errors.{InvalidRequestException, UnsupportedVersionException}
+import org.apache.kafka.common.internals.KafkaFutureImpl
 import org.apache.kafka.common.{KafkaFuture, TopicPartition as KafkaTopicPartition}
 
+import kui.kafka.SkipReason
 import kui.kernel.cluster.{
   AdminTuning,
   BootstrapServers,
@@ -84,6 +89,91 @@ final class CommittedOffsetsSuite extends KuiIOSuite {
       case Right(result) => assertEquals(result.values(orders).map(_.offset.value), List(9L))
       case Left(error) => fail(s"the downgrade did not happen: $error")
     }
+  }
+
+  test("per-group future failing with UnsupportedVersionException downgrades requireStable and retries") {
+    assertPerGroupRequireStableDowngrade(new UnsupportedVersionException("requireStable is 2.6+"))
+  }
+
+  test("per-group future failing with InvalidRequestException downgrades requireStable and retries") {
+    assertPerGroupRequireStableDowngrade(new InvalidRequestException("requireStable not supported"))
+  }
+
+  test("per-group UnsupportedVersionException when requireStable is already false does not loop") {
+    val seenFlags = new CopyOnWriteArrayList[Boolean]()
+    val admin = offsetsAdmin(seenFlags) { _ =>
+      failedOffsetsResult(orders, new UnsupportedVersionException("listConsumerGroupOffsets unsupported"))
+    }
+
+    KafkaGroupAdmin[IO](StubAdmin.pool(admin))
+      .committedOffsets(connection, List(orders), partitions = None, requireStable = false)
+      .map {
+        case Right(result) =>
+          assertEquals(seenFlags.asScala.toList, List(false))
+          assert(result.values.isEmpty)
+          assertEquals(result.skipped.get(orders), Some(SkipReason.Unsupported("UnsupportedVersion")))
+        case Left(error) => fail(s"expected per-group unsupported skip, got $error")
+      }
+  }
+
+  private def assertPerGroupRequireStableDowngrade(failure: Throwable): IO[Unit] = {
+    val offsets = new java.util.HashMap[KafkaTopicPartition, OffsetAndMetadata]()
+    offsets.put(kafkaPartition(0), new OffsetAndMetadata(15L))
+
+    val seenFlags = new CopyOnWriteArrayList[Boolean]()
+    val admin = offsetsAdmin(seenFlags) { requireStable =>
+      if requireStable then failedOffsetsResult(orders, failure)
+      else offsetsResult(orders, offsets)
+    }
+
+    KafkaGroupAdmin[IO](StubAdmin.pool(admin))
+      .committedOffsets(connection, List(orders), partitions = None, requireStable = true)
+      .map {
+        case Right(result) =>
+          assertEquals(seenFlags.asScala.toList, List(true, false))
+          assertEquals(result.values(orders).map(_.offset.value), List(15L))
+          assert(result.skipped.isEmpty)
+        case Left(error) => fail(s"the async per-group downgrade did not happen: $error")
+      }
+  }
+
+  private def offsetsAdmin(
+      seenFlags: CopyOnWriteArrayList[Boolean]
+  )(respond: Boolean => ListConsumerGroupOffsetsResult): Admin =
+    Proxy
+      .newProxyInstance(
+        getClass.getClassLoader,
+        Array(classOf[Admin]),
+        new InvocationHandler {
+          def invoke(proxy: Any, method: Method, args: Array[AnyRef] | Null): AnyRef =
+            if method.getName == "listConsumerGroupOffsets" then {
+              val requireStable = Option(args)
+                .flatMap(_.collectFirst { case opts: ListConsumerGroupOffsetsOptions =>
+                  opts.requireStable()
+                })
+                .getOrElse(false)
+              val _ = seenFlags.add(requireStable)
+              respond(requireStable)
+            } else throw new AssertionError(s"this test's Admin does not answer ${method.getName}")
+        }
+      )
+      .asInstanceOf[Admin]
+
+  private def failedOffsetsResult(
+      group: GroupId,
+      failure: Throwable
+  ): ListConsumerGroupOffsetsResult = {
+    val future = new KafkaFutureImpl[java.util.Map[KafkaTopicPartition, OffsetAndMetadata]]
+    val _ = future.completeExceptionally(failure)
+    val futures = Map(
+      CoordinatorKey.byGroupId(group.value) -> (future: KafkaFuture[
+        java.util.Map[KafkaTopicPartition, OffsetAndMetadata]
+      ])
+    ).asJava
+
+    val constructor = classOf[ListConsumerGroupOffsetsResult].getDeclaredConstructors.head
+    constructor.setAccessible(true)
+    constructor.newInstance(futures).asInstanceOf[ListConsumerGroupOffsetsResult]
   }
 
   /** `ListConsumerGroupOffsetsResult`'s constructor is package-private — the client builds these and

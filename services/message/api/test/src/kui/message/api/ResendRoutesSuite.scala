@@ -17,13 +17,14 @@ import sttp.tapir.server.stub4.TapirStubInterpreter
 import kui.contracts.{ErrorEnvelope, HttpHeaders, KuiEndpoint}
 import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, KuiError}
-import kui.kernel.{ClusterId, Offset, PartitionId, Secret, TopicName, UserName}
-import kui.message.application.produce.{ProduceUseCase, ResendUseCase}
+import kui.kernel.{ClusterId, Offset, PartitionId, RoleName, Secret, TopicName, UserName}
+import kui.message.application.produce.{ProduceUseCase, ResendLimits, ResendUseCase}
 import kui.message.application.purge.PurgeUseCase
 import kui.message.contract.{OffsetRangeDto, ResendRequestDto, ResendResultDto}
 import kui.message.domain.*
 import kui.observability.Telemetry
 import kui.security.*
+import kui.security.rbac.*
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -41,6 +42,22 @@ final class ResendRoutesSuite extends KuiIOSuite {
 
   private def run(
       outcomes: List[Either[KuiError, ResendResult]]
+  ): IO[(Response[String], List[Int])] =
+    runRequest(
+      request = ResendRequestDto(
+        destination,
+        outcomes.indices.toList.map(index =>
+          OffsetRangeDto(PartitionId.unsafe(index), Offset.unsafe(10), Offset.unsafe(13))
+        )
+      ),
+      outcomes = outcomes
+    )
+
+  private def runRequest(
+      request: ResendRequestDto,
+      outcomes: List[Either[KuiError, ResendResult]],
+      roles: Set[RoleName] = Set.empty,
+      rbac: Option[RbacPolicy] = None
   ): IO[(Response[String], List[Int])] =
     for {
       attempted <- Ref.of[IO, List[Int]](Nil)
@@ -61,22 +78,19 @@ final class ResendRoutesSuite extends KuiIOSuite {
         def apply(principal: Principal, cluster: ClusterId, topic: TopicName, token: String) =
           IO.raiseError(new AssertionError("purge"))
       }
-      secured = MessageApi.Securing[IO](codec, rejections, logger, RbacGuard.allowAll[IO])
+      guard = rbac.fold(RbacGuard.allowAll[IO])(policy =>
+        RbacGuard.fromPolicy[IO](policy, _ => ClusterFlags.Writable, logger)
+      )
+      secured = MessageApi.Securing[IO](codec, rejections, logger, guard)
       backend = TapirStubInterpreter(interceptors, BackendStub[IO](summon))
         .whenServerEndpointsRunLogic(MessageMutationRoutes[IO](produce, resend, purge, secured))
         .backend()
-      request = ResendRequestDto(
-        destination,
-        outcomes.indices.toList.map(index =>
-          OffsetRangeDto(PartitionId.unsafe(index), Offset.unsafe(10), Offset.unsafe(13))
-        )
-      )
       body = request.asJson.noSpaces
       now <- IO.realTimeInstant
       signed <- codec.sign(
         PrincipalClaims(
           subject = UserName.unsafe("alice"),
-          roles = Set.empty,
+          roles = roles,
           kind = PrincipalKind.Session,
           sessionRef = None,
           issuedAt = now,
@@ -181,4 +195,107 @@ final class ResendRoutesSuite extends KuiIOSuite {
         assertEquals(receipt.rangeFailures.map(_.code), List(error.code.wire))
       }
     }
+
+  test("signed Long overflow in resend ranges is rejected with 400 and zero resend calls") {
+    val overflowRequest = ResendRequestDto(
+      destination,
+      List(
+        OffsetRangeDto(PartitionId.unsafe(0), Offset.unsafe(0L), Offset.unsafe(6000L)),
+        OffsetRangeDto(PartitionId.unsafe(1), Offset.unsafe(0L), Offset.unsafe(6000L)),
+        OffsetRangeDto(PartitionId.unsafe(2), Offset.unsafe(0L), Offset.unsafe(Long.MaxValue))
+      )
+    )
+
+    runRequest(overflowRequest, Nil).map { (response, calls) =>
+      assertEquals(response.code.code, 400, response.body)
+      assertEquals(calls, Nil)
+      val envelope = decode[ErrorEnvelope](response.body).toOption.get
+      assertEquals(envelope.code, ErrorCode.Validation.wire)
+    }
+  }
+
+  test("saturating Long sum rejects two large ranges whose sum would wrap signed 64-bit Long") {
+    val halfMax = Long.MaxValue / 2L + 10L
+    val request = ResendRequestDto(
+      destination,
+      List(
+        OffsetRangeDto(PartitionId.unsafe(0), Offset.unsafe(0L), Offset.unsafe(halfMax)),
+        OffsetRangeDto(PartitionId.unsafe(1), Offset.unsafe(0L), Offset.unsafe(halfMax))
+      )
+    )
+    val result = MessageMutationRoutes.resendRequests(
+      ClusterId.unsafe("local"),
+      TopicName.unsafe("source"),
+      request,
+      ResendLimits(maxRecords = halfMax + 100L)
+    )
+
+    assertEquals(result.left.map(_.code), Left(ErrorCode.Validation))
+  }
+
+  test("excessive partition range count is rejected upfront") {
+    val ranges =
+      List.tabulate(5)(i => OffsetRangeDto(PartitionId.unsafe(i), Offset.unsafe(0L), Offset.unsafe(0L)))
+    val result = MessageMutationRoutes.resendRequests(
+      ClusterId.unsafe("local"),
+      TopicName.unsafe("source"),
+      ResendRequestDto(destination, ranges),
+      ResendLimits(maxRecords = 3L)
+    )
+
+    assertEquals(result.left.map(_.code), Left(ErrorCode.Validation))
+  }
+
+  test("destination topic RBAC pattern is enforced on resendRoute before executing any resend") {
+    val sandboxRole = RoleName.unsafe("sandbox-operator")
+    val cluster = ClusterId.unsafe("local")
+    val policy = RbacPolicy(
+      roles = List(
+        Role(
+          name = sandboxRole,
+          clusters = Set(cluster),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(
+              Resource.Topic,
+              Some(ResourcePattern.compile("source").getOrElse(fail("source regex"))),
+              Set(Action.TopicMessagesRead)
+            ),
+            RbacPolicy.permission(
+              Resource.Topic,
+              Some(ResourcePattern.compile("sandbox\\..*").getOrElse(fail("sandbox regex"))),
+              Set(Action.TopicMessagesProduce)
+            )
+          )
+        )
+      ),
+      defaultRole = None
+    )
+
+    val range = List(OffsetRangeDto(PartitionId.unsafe(0), Offset.unsafe(10L), Offset.unsafe(13L)))
+    val forbiddenRequest = ResendRequestDto(TopicName.unsafe("production.orders"), range)
+    val allowedRequest = ResendRequestDto(TopicName.unsafe("sandbox.replay"), range)
+
+    for {
+      forbidden <- runRequest(
+        forbiddenRequest,
+        List(Right(ResendResult(3L, 3L, Nil))),
+        roles = Set(sandboxRole),
+        rbac = Some(policy)
+      )
+      allowed <- runRequest(
+        allowedRequest,
+        List(Right(ResendResult(3L, 3L, Nil))),
+        roles = Set(sandboxRole),
+        rbac = Some(policy)
+      )
+    } yield {
+      assertEquals(forbidden._1.code.code, 403, forbidden._1.body)
+      assert(forbidden._1.body.contains("KUI-FORBIDDEN"), forbidden._1.body)
+      assertEquals(forbidden._2, Nil)
+
+      assertEquals(allowed._1.code.code, 200, allowed._1.body)
+      assertEquals(allowed._2, List(0))
+    }
+  }
 }

@@ -99,6 +99,17 @@ object StreamProxy {
       onMissingTerminal: => ErrorEnvelope,
       queueSize: Int = DefaultQueueSize
   ): Stream[F, Byte] =
+    withTerminalEventF(upstream, Async[F].delay(onMissingTerminal), queueSize)
+
+  /** Effectful variant of [[withTerminalEvent]] that computes the fallback envelope lazily only if the
+    * upstream actually finishes or fails without a terminal event — so timestamps reflect the failure time
+    * rather than the stream's start time.
+    */
+  def withTerminalEventF[F[_]: Async](
+      upstream: Stream[F, Byte],
+      onMissingTerminal: F[ErrorEnvelope],
+      queueSize: Int = DefaultQueueSize
+  ): Stream[F, Byte] =
     Stream.eval(TerminalWatch[F]).flatMap { watch =>
       val body = relay(upstream, queueSize).chunks.evalTap(watch.observe).flatMap(Stream.chunk)
 
@@ -108,7 +119,10 @@ object StreamProxy {
         .eval(watch.sawTerminal)
         .flatMap {
           case true => Stream.empty
-          case false => Stream.emits(SseEvent.bytes(SseEvent.error(onMissingTerminal)))
+          case false =>
+            Stream
+              .eval(onMissingTerminal)
+              .flatMap(envelope => Stream.emits(SseEvent.bytes(SseEvent.error(envelope))))
         }
     }
 

@@ -71,6 +71,73 @@ final class PasswordHashSuite extends KuiSuite {
     assert(PasswordHash.parse(Secret("pbkdf2-sha256$210000$$aGFzaA")).isLeft)
     assert(PasswordHash.parse(Secret("pbkdf2-sha256$210000$c2FsdA$")).isLeft)
   }
+
+  test("toString redacts the salt and derived key on PasswordHash and UserRecord") {
+    val parsed = PasswordHash.parse(Secret(encoded)).fold(problem => fail(problem.message), identity)
+    val rendered = parsed.toString
+
+    assertEquals(rendered, "PasswordHash(pbkdf2-sha256,iterations=210000,***)")
+    assert(!rendered.contains("c2FsdHktc2FsdA"), rendered)
+    assert(!rendered.contains("ZGVyaXZlZC1rZXk"), rendered)
+
+    val user = UserRecord(kui.kernel.UserName.unsafe("alice"), parsed, Set("ops"), mustChangePassword = false)
+    val userRendered = user.toString
+    assert(!userRendered.contains("c2FsdHktc2FsdA"), userRendered)
+    assert(!userRendered.contains("ZGVyaXZlZC1rZXk"), userRendered)
+    assert(userRendered.contains("PasswordHash(pbkdf2-sha256,iterations=210000,***)"), userRendered)
+  }
+
+  test("parse failures never echo raw algorithm, iteration, salt, or key segments") {
+    val secretAlg = "secret-raw-password-alg"
+    val badAlg = PasswordHash
+      .parse(Secret(s"$secretAlg$$210000$$c2FsdA$$aGFzaA"))
+      .fold(identity, _ => fail("expected bad algorithm to be refused"))
+    assert(!badAlg.message.contains(secretAlg), badAlg.message)
+
+    val secretIter = "not-an-iter-secret"
+    val badIter = PasswordHash
+      .parse(Secret(s"pbkdf2-sha256$$$secretIter$$c2FsdA$$aGFzaA"))
+      .fold(identity, _ => fail("expected bad iteration count to be refused"))
+    assert(!badIter.message.contains(secretIter), badIter.message)
+
+    val badSalt = "not!base64!salt"
+    val badB64 = PasswordHash
+      .parse(Secret(s"pbkdf2-sha256$$210000$$$badSalt$$aGFzaA"))
+      .fold(identity, _ => fail("expected invalid base64url salt to be refused"))
+    assert(!badB64.message.contains(badSalt), badB64.message)
+  }
+
+  test("trailing delimiters are refused rather than silently stripped") {
+    List(
+      s"$encoded$$",
+      s"$encoded$$$$",
+      "pbkdf2-sha256$210000$c2FsdA$aGFzaA$"
+    ).foreach { trailing =>
+      assert(PasswordHash.parse(Secret(trailing)).isLeft, s"accepted trailing delimiter: $trailing")
+    }
+  }
+
+  test("salt and derived key must be unpadded valid base64url decoding to non-empty bytes") {
+    List(
+      // Standard base64 padding '=' is refused
+      "pbkdf2-sha256$210000$c2FsdA==$aGFzaA",
+      "pbkdf2-sha256$210000$c2FsdA$aGFzaA==",
+      // Standard base64 '+' and '/' are illegal in base64url
+      "pbkdf2-sha256$210000$c2Fs+A$aGFzaA",
+      "pbkdf2-sha256$210000$c2FsdA$aGFz/A",
+      // Illegal characters and invalid base64 lengths (length % 4 == 1)
+      "pbkdf2-sha256$210000$not base64!$aGFzaA",
+      "pbkdf2-sha256$210000$c2FsdA$not base64!",
+      "pbkdf2-sha256$210000$a$aGFzaA",
+      "pbkdf2-sha256$210000$c2FsdA$a"
+    ).foreach { malformed =>
+      assert(PasswordHash.parse(Secret(malformed)).isLeft, s"accepted invalid base64url: $malformed")
+    }
+
+    // Valid base64url characters '-' and '_' without padding are accepted
+    val withUrlChars = "pbkdf2-sha256$210000$ab-_cd$ef-_gh"
+    assert(PasswordHash.parse(Secret(withUrlChars)).isRight, withUrlChars)
+  }
 }
 
 /** That the password rules are the ones NIST still recommends, and that they are enforced as values. */

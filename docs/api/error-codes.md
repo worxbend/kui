@@ -31,11 +31,12 @@ one is a breaking change. `Retryable` means the same request, unchanged, could s
 | `KUI-STORE-REPLAY-TIMEOUT` | 503 | yes | STORE | The metadata store's log could not be replayed to its end within the configured timeout. |
 | `KUI-STORE-TOPIC-INCOMPATIBLE` | 500 | no | STORE | An existing metadata-store topic has settings KUI cannot use, and KUI never rewrites an existing topic's configuration. |
 | `KUI-STORE-UNAVAILABLE` | 503 | yes | STORE | KUI's metadata store could not be reached; reads are served from the last replayed state and writes are rejected. |
-| `KUI-TIMEOUT` | 408 | yes | TIMEOUT | The operation did not finish inside its time budget. |
+| `KUI-TIMEOUT` | 504 | yes | TIMEOUT | The operation did not finish inside its time budget. |
 | `KUI-TOPIC-NOT-FOUND` | 404 | no | TOPIC | The topic does not exist on this cluster. |
 | `KUI-UNAUTHENTICATED` | 401 | no | UNAUTHENTICATED | The request carried no valid identity; sign in, or check the signed principal header. |
 | `KUI-UNSUPPORTED` | 501 | no | UNSUPPORTED | This cluster or upstream does not support the requested feature. |
 | `KUI-UPSTREAM-AUTH` | 502 | no | UPSTREAM | KUI's credentials for the upstream system were rejected; the configuration needs fixing. |
 | `KUI-UPSTREAM-KSQL` | 502 | yes | UPSTREAM | ksqlDB answered with an error or an unusable response. |
 | `KUI-UPSTREAM-UNAVAILABLE` | 503 | yes | UPSTREAM | The upstream system could not be reached, or its circuit breaker is open. |
+| `KUI-UPSTREAM-UNUSABLE` | 502 | no | UPSTREAM | The upstream answered with an unusable response. |
 | `KUI-VALIDATION` | 400 | no | VALIDATION | The request is not valid; the details array names each field and what it must satisfy. |

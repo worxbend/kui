@@ -14,9 +14,10 @@ import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.{extractFromRequest, statusCode, Endpoint, EndpointInput}
 
 import kui.contracts.ErrorEnvelope
-import kui.kernel.ServiceId
 import kui.kernel.error.KuiError
+import kui.kernel.{ClusterId, ServiceId}
 import kui.observability.Correlation
+import kui.security.rbac.ResourceAccess
 import kui.security.{Principal, PrincipalCodec, RequestDigest, RequestDigests, SignedPrincipal}
 
 /** Binding a `/internal/v1` endpoint to the code behind it, with the gateway's signature checked first.
@@ -156,6 +157,42 @@ final class SecuredRoutes[F[_]: Async](
   def withBody[I, O](endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, O, Any])(
       bodyOf: I => Array[Byte]
   )(logic: Principal => I => F[Either[KuiError, O]]): ServerEndpoint[Any, F] =
+    withBodyGuarded(endpoint)(bodyOf)((principal, bound, _) =>
+      guard.authorize(principal, endpoint, bound.digest.path)
+    )(logic)
+
+  /** Binds a bodied endpoint whose authorization declaration names resource(s) via
+    * [[kui.contracts.rbac.NameSource.RequestBody]], enforcing exact pattern matching on those body-named
+    * resources before running `logic`.
+    *
+    * @param bodyOf
+    *   the decoded input as the exact bytes the gateway signed (ADR-020 Amendment 1).
+    * @param bodyResources
+    *   maps each declared `RequestBody(field)` name to the resource name(s) decoded from the request body.
+    */
+  def withBodyAuthorized[I, O](endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, O, Any])(
+      bodyOf: I => Array[Byte]
+  )(
+      bodyResources: I => Map[String, List[String]]
+  )(logic: Principal => I => F[Either[KuiError, O]]): ServerEndpoint[Any, F] =
+    withBodyGuarded(endpoint)(bodyOf)((principal, bound, input) =>
+      guard.authorizeWithBody(principal, endpoint, bound.digest.path, bodyResources(input))
+    )(logic)
+
+  /** Authorizes an explicit list of resources on `cluster` against this route set's [[RbacGuard]]. */
+  def authorizeResources(
+      principal: Principal,
+      cluster: ClusterId,
+      operation: String,
+      resources: List[ResourceAccess]
+  ): F[Either[KuiError, Unit]] =
+    guard.authorizeResources(principal, cluster, operation, resources)
+
+  private def withBodyGuarded[I, O](endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, O, Any])(
+      bodyOf: I => Array[Byte]
+  )(
+      authorizeCall: (Principal, RequestContext, I) => F[Either[KuiError, Unit]]
+  )(logic: Principal => I => F[Either[KuiError, O]]): ServerEndpoint[Any, F] =
     endpoint
       .securityIn(SecuredRoutes.requestContext)
       .errorOut(statusCode)
@@ -174,12 +211,15 @@ final class SecuredRoutes[F[_]: Async](
           PrincipalVerification.verify[F](principals, service, logger, rejections)(token, bound).flatMap {
             case Left(error) => SecuredRoutes.failure[F](error, bound).map(_.asLeft[O])
             case Right(principal) =>
-              authorized(endpoint, principal, bound) {
-                logic(principal)(input)
-              }.flatMap {
-                case Right(value) => value.asRight[Failure].pure[F]
-                case Left(error) => SecuredRoutes.failure[F](error, bound).map(_.asLeft[O])
-              }
+              authorizeCall(principal, bound, input)
+                .flatMap {
+                  case Right(_) => logic(principal)(input)
+                  case Left(refusal) => refusal.asLeft[O].pure[F]
+                }
+                .flatMap {
+                  case Right(value) => value.asRight[Failure].pure[F]
+                  case Left(error) => SecuredRoutes.failure[F](error, bound).map(_.asLeft[O])
+                }
           }
       }
 

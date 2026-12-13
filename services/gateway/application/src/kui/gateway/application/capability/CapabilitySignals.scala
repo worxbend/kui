@@ -3,8 +3,9 @@ package kui.gateway.application.capability
 import cats.effect.kernel.{Async, Clock, Ref}
 import cats.syntax.all.*
 
-import kui.contracts.capability.CapabilityKey
+import kui.contracts.capability.{CapabilityKey, ReasonCode}
 import kui.kernel.ServiceId
+import kui.kernel.error.{InfrastructureError, KuiError}
 
 /** Where the four raw inputs of the fold are kept between observations.
   *
@@ -63,6 +64,31 @@ final class CapabilitySignals[F[_]: Async] private (
   def updateService(service: ServiceId)(observe: CapabilityInputs => CapabilityInputs): F[Unit] =
     update(CapabilityKey(service, None))(observe)
 
+  /** Reports a transport failure for `service`, dimming its service-wide capability (ADR-039 §6).
+    *
+    * Non-infrastructure errors (such as 404, 403 or validation failures) are ignored: they describe the
+    * caller's request rather than the upstream service's health, and reporting them would let a single bad
+    * request dim a feature for every user.
+    */
+  def reportTransportFailure(service: ServiceId, error: KuiError): F[Unit] =
+    error match {
+      case infrastructure: InfrastructureError =>
+        Clock[F].realTimeInstant.flatMap { now =>
+          updateService(service)(
+            _.copy(readiness =
+              Some(
+                ReadinessSignal.NotReady(
+                  CapabilitySignals.reasonOf(infrastructure),
+                  infrastructure.message,
+                  now
+                )
+              )
+            )
+          )
+        }
+      case _ => Async[F].unit
+    }
+
   /** What is currently known about one key. Used by tests and by `probeNow`'s caller. */
   def inputs(key: CapabilityKey): F[CapabilityInputs] =
     store.get.map(_.getOrElse(key, CapabilityInputs.unknown))
@@ -78,6 +104,16 @@ final class CapabilitySignals[F[_]: Async] private (
 }
 
 object CapabilitySignals {
+
+  /** Maps a transport failure to the capability [[ReasonCode]] shown to operators, classified by failure case
+    * rather than by HTTP status or error code.
+    */
+  def reasonOf(error: KuiError): ReasonCode = error match {
+    case InfrastructureError.CircuitOpen(_, _) => ReasonCode.CircuitOpen
+    case InfrastructureError.Timeout(_, _) => ReasonCode.UpstreamTimeout
+    case InfrastructureError.AuthFailed(_) => ReasonCode.UpstreamAuth
+    case _ => ReasonCode.UpstreamUnavailable
+  }
 
   def make[F[_]: Async](
       config: RegistryConfig,

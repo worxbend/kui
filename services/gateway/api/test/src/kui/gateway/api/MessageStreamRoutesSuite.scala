@@ -1,20 +1,35 @@
 package kui.gateway.api
 
+import java.nio.charset.StandardCharsets
+
+import scala.concurrent.duration.DurationInt
+
 import cats.effect.{IO, Ref}
 import fs2.Stream
 import io.circe.Json
+import io.circe.parser.decode
 import munit.CatsEffectSuite
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.*
 import sttp.tapir.{Endpoint, PublicEndpoint}
 
 import kui.contracts.ErrorEnvelope
+import kui.gateway.api.routing.{PolicyRbacPreCheck, RbacPreCheck}
 import kui.gateway.application.client.{CallContext, ServiceClient}
 import kui.http.sse.SseEvent
 import kui.http.upstream.CircuitEvent
 import kui.kernel.ServiceId
 import kui.kernel.error.KuiError
 import kui.security.SignedPrincipal
+import kui.security.rbac.{
+  Action,
+  ClusterFlags,
+  DefaultRole,
+  RbacPolicy,
+  Resource as RbacResource,
+  ResourcePattern
+}
+import kui.testkit.fakes.FakeStructuredLogger
 
 /** The browse relay's terminal-event promise, driven through a real listener.
   *
@@ -95,6 +110,99 @@ final class MessageStreamRoutesSuite extends CatsEffectSuite {
         envelope.message.contains(MessageStreamRoutes.Upstream),
         s"the terminal frame does not say which upstream went away: ${envelope.message}"
       )
+    }
+  }
+
+  test("an RBAC denial is answered with HTTP 403 KUI-FORBIDDEN before opening the upstream browse") {
+    val source = Stream.never[IO]
+
+    for {
+      built <- client(source)
+      upstream = built._1
+      opened = built._2
+      response <- GatewayTestServer
+        .resource(extraRoutes = MessageStreamRoutes[IO](upstream, RbacPreCheck.denyAll[IO]("denied")))
+        .use(_.get(path))
+      calls <- opened.get
+    } yield {
+      assertEquals(response.code.code, 403, response.body)
+      val envelope = decode[ErrorEnvelope](response.body).fold(error => fail(error.getMessage), identity)
+      assertEquals(envelope.code, "KUI-FORBIDDEN")
+      assertEquals(calls, 0, "the denied request opened an upstream browse stream")
+    }
+  }
+
+  test("a principal without TOPIC:MESSAGES_READ is refused at the edge while an authorized caller succeeds") {
+    val topicViewOnly = RbacPolicy(
+      Nil,
+      Some(
+        DefaultRole(
+          List(
+            RbacPolicy.permission(RbacResource.Topic, Some(ResourcePattern.Everything), Set(Action.TopicView))
+          )
+        )
+      )
+    )
+    val messagesReadOnly = RbacPolicy(
+      Nil,
+      Some(
+        DefaultRole(
+          List(
+            RbacPolicy.permission(
+              RbacResource.Topic,
+              Some(ResourcePattern.Everything),
+              Set(Action.TopicMessagesRead)
+            )
+          )
+        )
+      )
+    )
+
+    val source =
+      Stream.emit(SseEvent.data("record", Json.obj("offset" -> Json.fromInt(1)))).covary[IO] ++
+        Stream.never[IO]
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      built <- client(source)
+      upstream = built._1
+      opened = built._2
+      check = (policy: RbacPolicy) =>
+        new PolicyRbacPreCheck[IO](policy, _ => IO.pure(ClusterFlags.Writable), logger)
+      refused <- GatewayTestServer
+        .resource(extraRoutes = MessageStreamRoutes[IO](upstream, check(topicViewOnly)))
+        .use { server =>
+          basicRequest
+            .get(server.at(path))
+            .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+            .send(server.backend)
+            .flatMap(response =>
+              response.body
+                .interruptAfter(2.seconds)
+                .compile
+                .to(Array)
+                .map(bytes => response.code.code -> new String(bytes, StandardCharsets.UTF_8))
+            )
+        }
+      callsAfterRefusal <- opened.get
+      allowedStatus <- GatewayTestServer
+        .resource(extraRoutes = MessageStreamRoutes[IO](upstream, check(messagesReadOnly)))
+        .use { server =>
+          basicRequest
+            .get(server.at(path))
+            .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+            .send(server.backend)
+            .flatMap(response => response.body.take(1).compile.drain.as(response.code.code))
+        }
+      callsAfterAllowance <- opened.get
+    } yield {
+      assertEquals(refused._1, 403, refused._2)
+      val envelope = decode[ErrorEnvelope](refused._2).fold(error => fail(error.getMessage), identity)
+      assertEquals(envelope.code, "KUI-FORBIDDEN")
+      assertEquals(callsAfterRefusal, 0, "a caller with only TOPIC:VIEW opened an upstream browse")
+
+      assertEquals(allowedStatus, 200)
+      assertEquals(callsAfterAllowance, 1)
     }
   }
 }

@@ -239,4 +239,104 @@ final class RbacGuardSuite extends CatsEffectSuite {
         .map(_ => assertEquals(asked.get, List("frozen")))
     }
   }
+
+  private val bodyNamedEndpoint: AnyEndpoint =
+    endpoint.post
+      .in("internal" / "v1" / "clusters" / path[String]("clusterId") / "topics")
+      .attribute(
+        EndpointAuthorization.Key,
+        EndpointAuthorization.one(
+          "createTopic",
+          ResourceRequirement.inBody(Resource.Topic, "name", Action.TopicCreate)
+        )
+      )
+
+  private def patternPolicy(pattern: String, actions: Action*): RbacPolicy =
+    RbacPolicy(
+      roles = List(
+        Role(
+          name = reader,
+          clusters = Set(Cluster),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(
+              Resource.Topic,
+              Some(ResourcePattern.compile(pattern).getOrElse(fail(s"'$pattern' does not compile"))),
+              actions.toSet
+            )
+          )
+        )
+      ),
+      defaultRole = None
+    )
+
+  test("authorizeWithBody enforces exact pattern matching and fails closed on missing body fields") {
+    val rbac = patternPolicy("sandbox\\..*", Action.TopicCreate)
+    val reqPath = s"/internal/v1/clusters/${Cluster.value}/topics"
+
+    FakeStructuredLogger[IO].flatMap { logger =>
+      val guard = RbacGuard.fromPolicy[IO](rbac, _ => ClusterFlags.Writable, logger)
+      for {
+        allowed <- guard.authorizeWithBody(
+          principal(reader),
+          bodyNamedEndpoint,
+          reqPath,
+          Map("name" -> List("sandbox.orders"))
+        )
+        denied <- guard.authorizeWithBody(
+          principal(reader),
+          bodyNamedEndpoint,
+          reqPath,
+          Map("name" -> List("production.orders"))
+        )
+        missing <- guard.authorizeWithBody(principal(reader), bodyNamedEndpoint, reqPath, Map.empty)
+        logged <- logger.entries
+      } yield {
+        assertEquals(allowed, Right(()))
+        assertEquals(denied.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+        assertEquals(missing.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+        assertEquals(logged.map(_.level), List("warn", "error"))
+      }
+    }
+  }
+
+  test("authorizeResources enforces every resource in the list and respects read-only cluster flags") {
+    val rbac = patternPolicy("payments\\..*", Action.TopicMessagesRead, Action.TopicMessagesProduce)
+
+    FakeStructuredLogger[IO].flatMap { logger =>
+      val writableGuard = RbacGuard.fromPolicy[IO](rbac, _ => ClusterFlags.Writable, logger)
+      val readOnlyGuard = RbacGuard.fromPolicy[IO](rbac, _ => ClusterFlags(readOnly = true), logger)
+
+      for {
+        allowed <- writableGuard.authorizeResources(
+          principal(reader),
+          Cluster,
+          "track",
+          List(
+            ResourceAccess.named(Resource.Topic, "payments.orders", Action.TopicMessagesRead),
+            ResourceAccess.named(Resource.Topic, "payments.refunds", Action.TopicMessagesRead)
+          )
+        )
+        deniedOne <- writableGuard.authorizeResources(
+          principal(reader),
+          Cluster,
+          "track",
+          List(
+            ResourceAccess.named(Resource.Topic, "payments.orders", Action.TopicMessagesRead),
+            ResourceAccess.named(Resource.Topic, "secrets", Action.TopicMessagesRead)
+          )
+        )
+        deniedReadOnly <- readOnlyGuard.authorizeResources(
+          principal(reader),
+          Cluster,
+          "resend",
+          List(ResourceAccess.named(Resource.Topic, "payments.orders", Action.TopicMessagesProduce))
+        )
+      } yield {
+        assertEquals(allowed, Right(()))
+        assertEquals(deniedOne.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+        assertEquals(deniedReadOnly.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+      }
+    }
+  }
 }

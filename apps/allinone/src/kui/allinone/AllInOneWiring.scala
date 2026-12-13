@@ -237,7 +237,8 @@ object AllInOneWiring {
           streaming.cursorKey,
           telemetry,
           principals,
-          logger
+          logger,
+          scrapeTimeout = Some(topics.scrapeTimeout)
         )
       // The consumer service reads the same `kui.clusters[]`, for the same reason the topic service
       // does: this process is already holding the list, and calling itself over a socket to read it

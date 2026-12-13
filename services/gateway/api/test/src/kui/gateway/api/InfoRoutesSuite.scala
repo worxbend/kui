@@ -58,6 +58,27 @@ final class InfoRoutesSuite extends KuiIOSuite {
     assertEquals(info(GatewayConfig.Default).services, Nil)
   }
 
+  test("routedServicesOverridesGatewayConfigServicesForAllInOneAndWiredDeployments") {
+    val wired = List(ServiceId.unsafe("topic"), ServiceId.unsafe("alerts"), ServiceId.unsafe("topic"))
+    // All-in-one configures no upstream URLs in GatewayConfig.services, yet routes every wired client.
+    val allInOne = InfoRoutes.appInfo(
+      server("/"),
+      GatewayConfig.Default,
+      InfoRoutes.buildInfo,
+      routedServices = Some(wired)
+    )
+    assertEquals(allInOne.services, List("alerts", "topic"))
+
+    // When routedServices is provided, ignored config URLs are not reported either.
+    val overridden = InfoRoutes.appInfo(
+      server("/"),
+      configured,
+      InfoRoutes.buildInfo,
+      routedServices = Some(List(ServiceId.unsafe("schema")))
+    )
+    assertEquals(overridden.services, List("schema"))
+  }
+
   test("infoContainsNoUrlOrHostname") {
     // The leak guard. `/api/v1/info` is unauthenticated, so everything in it is public — and the natural
     // mistake is to add an upstream URL because it looked useful while debugging. The configuration this is
