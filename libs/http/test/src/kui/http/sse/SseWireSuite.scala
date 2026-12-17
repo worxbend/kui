@@ -213,4 +213,53 @@ final class SseWireSuite extends ScalaCheckSuite {
       assertEquals(parsed, events)
     }
   }
+
+  test("truncated trailing frame at EOF without blank line is discarded rather than fabricated") {
+    val completePlusTruncated =
+      "event: row\ndata: {\"n\":1}\n\n" +
+        "event: done\ndata: {\"reason\":\"exhausted\",\"cursor\":null}\n"
+    val truncatedMidLine =
+      "event: done\ndata: {\"reason\":\"exhausted\"}"
+
+    val parsed1 =
+      Stream
+        .emits(completePlusTruncated.getBytes(StandardCharsets.UTF_8))
+        .through(SseWire.parse)
+        .compile
+        .toList
+    val parsed2 =
+      Stream
+        .emits(truncatedMidLine.getBytes(StandardCharsets.UTF_8))
+        .through(SseWire.parse)
+        .compile
+        .toList
+
+    assertEquals(parsed1, List(SseEvent("row", Json.obj("n" -> Json.fromInt(1)), None)))
+    assertEquals(parsed2, Nil)
+  }
+
+  test("parseFrame applies WHATWG last-wins semantics for repeated event and id fields and ignores NUL ids") {
+    assertEquals(
+      SseWire.parseFrame(List("event: first", "event: second", "id: 1", "id: 2", "data: 42")),
+      Some(SseEvent("second", Json.fromInt(42), Some("2")))
+    )
+    assertEquals(
+      SseWire.parseFrame(List("event: row", "id: good", "id: bad\u0000id", "data: 1")),
+      Some(SseEvent("row", Json.fromInt(1), Some("good")))
+    )
+    assertEquals(
+      SseWire.parseFrame(List("event: row", "id: bad\u0000only", "data: 1")),
+      Some(SseEvent("row", Json.fromInt(1), None))
+    )
+  }
+
+  test("SseWire.parse strips a single optional leading UTF-8 BOM on the first line") {
+    val withBom = "\uFEFFevent: row\ndata: {\"ok\":true}\n\n".getBytes(StandardCharsets.UTF_8)
+    val parsed = splitIntoChunks(withBom, List(1)).through(SseWire.parse).compile.toList
+
+    assertEquals(
+      parsed,
+      List(SseEvent("row", Json.obj("ok" -> Json.fromBoolean(true)), None))
+    )
+  }
 }

@@ -70,23 +70,25 @@ object JwsPrincipalCodec {
     private val byKid: Map[String, SigningKey] = keys.toList.map(key => key.kid -> key).toMap
 
     def sign(claims: PrincipalClaims): F[SignedPrincipal] =
-      signingKeyAt(claims.issuedAt) match {
-        case None =>
-          MonadThrow[F].raiseError(
-            new IllegalStateException(
-              "no signing key is active yet; every configured key has a notBefore in the future"
+      MonadThrow[F].unit.flatMap { _ =>
+        signingKeyAt(claims.issuedAt) match {
+          case None =>
+            MonadThrow[F].raiseError(
+              new IllegalStateException(
+                "no signing key is active yet; every configured key has a notBefore in the future"
+              )
             )
-          )
-        case Some(key) =>
-          MonadThrow[F].catchNonFatal {
-            val header = new JWSHeader.Builder(JWSAlgorithm.HS256)
-              .keyID(key.kid)
-              .customParam("iss", issuer)
-              .build()
-            val jws = new JWSObject(header, new Payload(claims.asJson.noSpaces))
-            jws.sign(new MACSigner(key.key.value))
-            SignedPrincipal.unsafe(jws.serialize())
-          }
+          case Some(key) =>
+            MonadThrow[F].catchNonFatal {
+              val header = new JWSHeader.Builder(JWSAlgorithm.HS256)
+                .keyID(key.kid)
+                .customParam("iss", issuer)
+                .build()
+              val jws = new JWSObject(header, new Payload(claims.asJson.noSpaces))
+              jws.sign(new MACSigner(key.key.value))
+              SignedPrincipal.unsafe(jws.serialize())
+            }
+        }
       }
 
     /** The verification order of ADR-020: parse, find the key, check the signature, then check the claims.
@@ -99,8 +101,10 @@ object JwsPrincipalCodec {
         request: RequestDigest,
         now: Instant
     ): F[Either[PrincipalError, Principal]] =
-      MonadThrow[F].catchNonFatal {
-        parseToken(token.value).flatMap(verifyParsed(_, expected, request, now))
+      MonadThrow[F].unit.flatMap { _ =>
+        MonadThrow[F].catchNonFatal {
+          parseToken(token.value).flatMap(verifyParsed(_, expected, request, now))
+        }
       }
 
     private def parseToken(raw: String): Either[PrincipalError, JWSObject] =

@@ -4,8 +4,8 @@ import java.time.Instant
 
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
-import cats.Applicative
 import cats.syntax.all.*
+import cats.{Applicative, Monad}
 import io.circe.parser.decode
 import io.circe.syntax.*
 
@@ -46,6 +46,17 @@ object PrincipalCodec {
     */
   val ClockSkew: FiniteDuration = 5.seconds
 
+  /** Startup warning emitted when KUI runs with unsigned in-process tokens.
+    *
+    * Kept as a constant so effectful composition roots (which construct the codec via [[unsigned]]) can emit
+    * it through their structured logger during resource acquisition rather than blocking on `System.err`
+    * during value construction.
+    */
+  val InProcessWarning: String =
+    "WARNING: KUI is using the in-process principal codec. Tokens are not signed, so this is " +
+      "only safe in the single-process all-in-one deployment. Configure kui.gateway.principalKeys " +
+      "before running the gateway and the services as separate processes."
+
   /** The all-in-one codec: the claims travel as their own JSON, with no signature at all.
     *
     * This is safe in exactly one deployment shape — the single process of ADR-005, where the "gateway" and
@@ -58,15 +69,11 @@ object PrincipalCodec {
     * mistake in those rules is found by the cheap tests rather than the expensive ones.
     */
   def inProcess[F[_]: Applicative]: PrincipalCodec[F] = {
-    Console.err.println(
-      "WARNING: KUI is using the in-process principal codec. Tokens are not signed, so this is " +
-        "only safe in the single-process all-in-one deployment. Configure kui.gateway.principalKeys " +
-        "before running the gateway and the services as separate processes."
-    )
+    Console.err.println(InProcessWarning)
     new PrincipalCodec[F] {
 
       def sign(claims: PrincipalClaims): F[SignedPrincipal] =
-        SignedPrincipal.unsafe(claims.asJson.noSpaces).pure[F]
+        encodeClaims(claims).pure[F]
 
       def verify(
           token: SignedPrincipal,
@@ -74,12 +81,48 @@ object PrincipalCodec {
           request: RequestDigest,
           now: Instant
       ): F[Either[PrincipalError, Principal]] =
-        decode[PrincipalClaims](token.value)
-          .leftMap(failure => PrincipalError.Malformed(failure.getMessage))
-          .flatMap(claims => checkClaims(claims, expected, request, now))
-          .pure[F]
+        decodeAndCheck(token, expected, request, now).pure[F]
     }
   }
+
+  /** Pure, non-printing unsigned codec whose `sign` and `verify` suspend JSON work in `F`.
+    *
+    * Shares the exact wire format and claim validation rules of [[inProcess]], without performing a blocking
+    * `Console.err.println` side effect at construction time or evaluating JSON eagerly before `F` runs.
+    * Callers are responsible for surfacing [[InProcessWarning]] (or their own structured warning) during
+    * resource acquisition.
+    */
+  def unsigned[F[_]: Monad]: PrincipalCodec[F] =
+    new PrincipalCodec[F] {
+
+      def sign(claims: PrincipalClaims): F[SignedPrincipal] =
+        Monad[F].unit.flatMap { _ =>
+          encodeClaims(claims).pure[F]
+        }
+
+      def verify(
+          token: SignedPrincipal,
+          expected: ServiceId,
+          request: RequestDigest,
+          now: Instant
+      ): F[Either[PrincipalError, Principal]] =
+        Monad[F].unit.flatMap { _ =>
+          decodeAndCheck(token, expected, request, now).pure[F]
+        }
+    }
+
+  private def encodeClaims(claims: PrincipalClaims): SignedPrincipal =
+    SignedPrincipal.unsafe(claims.asJson.noSpaces)
+
+  private def decodeAndCheck(
+      token: SignedPrincipal,
+      expected: ServiceId,
+      request: RequestDigest,
+      now: Instant
+  ): Either[PrincipalError, Principal] =
+    decode[PrincipalClaims](token.value)
+      .leftMap(failure => PrincipalError.Malformed(failure.getMessage))
+      .flatMap(claims => checkClaims(claims, expected, request, now))
 
   /** The checks that follow a successful parse, shared by every implementation so that the signed and the
     * unsigned codec cannot disagree about what a valid token is.

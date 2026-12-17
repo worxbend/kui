@@ -6,16 +6,19 @@ import cats.effect.IO
 import io.circe.parser.decode
 import munit.CatsEffectSuite
 import sttp.capabilities.fs2.Fs2Streams
+import sttp.model.{Method, Uri}
 import sttp.tapir.*
 import sttp.tapir.json.circe.jsonBody
+import sttp.tapir.model.{ConnectionInfo, ServerRequest}
 import sttp.tapir.server.ServerEndpoint
+import sttp.tapir.server.interceptor.DecodeFailureContext
 
 import kui.contracts.ErrorEnvelope
 import kui.contracts.ErrorEnvelope.given
 import kui.contracts.KernelSchemas.given
 import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, FieldError, InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, CorrelationId}
-import kui.observability.Correlation
+import kui.observability.{ContextKeys, Correlation}
 
 /** That every way a request can fail produces the same body, with the right code, and that nothing escapes in
   * it that should not.
@@ -241,6 +244,140 @@ final class ErrorInterceptorSuite extends CatsEffectSuite {
           entry.context("error.code") -> entry.level
         }
         assertEquals(byCode.toSet, Set("KUI-ROUTE-NOT-FOUND" -> "warn", "KUI-INTERNAL" -> "error"))
+      }
+    }
+  }
+
+  test("404 rejectHandler sanitizes CRLF and control characters and bounds overlong paths") {
+    val overlong = "/" + ("a" * 800)
+
+    TestServer.resource(endpoints).use { server =>
+      for {
+        injected <- server.get("/x%0d%0aFORGED%09LINE")
+        longResp <- server.get(overlong)
+        entries <- server.logger.entries
+      } yield {
+        assertEquals(injected.code.code, 404)
+        val injectedEnv = envelopeOf(injected.body)
+        assertEquals(injectedEnv.code, "KUI-ROUTE-NOT-FOUND")
+        assert(!injectedEnv.message.contains('\r'), injectedEnv.message)
+        assert(!injectedEnv.message.contains('\n'), injectedEnv.message)
+        assert(!injectedEnv.message.contains('\t'), injectedEnv.message)
+
+        val warnLogs = entries.filter(_.context.get("error.code").contains("KUI-ROUTE-NOT-FOUND"))
+        assertEquals(warnLogs.size, 2, warnLogs.toString)
+        val injectedLog = warnLogs.head
+        assert(!injectedLog.message.contains('\r'), injectedLog.message)
+        assert(!injectedLog.message.contains('\n'), injectedLog.message)
+        assert(!injectedLog.message.contains('\t'), injectedLog.message)
+        assert(!injectedLog.context("route").contains('\n'), injectedLog.context.toString)
+        assert(!injectedLog.context(ContextKeys.Operation).contains('\n'), injectedLog.context.toString)
+
+        assertEquals(longResp.code.code, 404)
+        val longEnv = envelopeOf(longResp.body)
+        val renderedPath = longEnv.message.stripPrefix("No route for GET ")
+        assert(renderedPath.length <= 512, s"expected capped path length <= 512, got ${renderedPath.length}")
+        assert(renderedPath.endsWith("..."), renderedPath)
+      }
+    }
+  }
+
+  test("detailOf never reflects raw input on null-message Error or sensitive Mismatch") {
+    val dummyRequest: ServerRequest = new ServerRequest {
+      def protocol: String = "HTTP/1.1"
+      def connectionInfo: ConnectionInfo = ConnectionInfo(None, None, None)
+      def underlying: Any = ()
+      def pathSegments: List[String] = List("test")
+      def queryParameters: sttp.model.QueryParams = sttp.model.QueryParams.fromSeq(Nil)
+      def method: Method = Method.GET
+      def uri: Uri = Uri.unsafeParse("http://localhost/test")
+      def headers: scala.collection.immutable.Seq[sttp.model.Header] = Nil
+      def attribute[T](k: AttributeKey[T]): Option[T] = None
+      def attribute[T](k: AttributeKey[T], v: T): ServerRequest = this
+      def withUnderlying(underlying: Any): ServerRequest = this
+    }
+    val dummyEndpoint: AnyEndpoint = endpoint.get.in("test")
+
+    val nullMessageCause = new RuntimeException()
+    val errorCtx = DecodeFailureContext(
+      failingInput = header[String]("Authorization"),
+      failure = DecodeResult.Error("Bearer SECRET_CANARY_TOKEN", nullMessageCause),
+      endpoint = dummyEndpoint,
+      request = dummyRequest
+    )
+    val errorDetail = ErrorInterceptor.detailOf(errorCtx)
+    assertEquals(errorDetail.field, Some("Authorization"))
+    assertEquals(errorDetail.restrictions, List("could not be decoded"))
+    assert(!errorDetail.restrictions.mkString.contains("SECRET_CANARY_TOKEN"))
+
+    val headerMismatch = ErrorInterceptor.detailOf(
+      DecodeFailureContext(
+        failingInput = header[String]("Authorization"),
+        failure = DecodeResult.Mismatch("Bearer ...", "Bearer SECRET_HEADER_CANARY"),
+        endpoint = dummyEndpoint,
+        request = dummyRequest
+      )
+    )
+    assertEquals(headerMismatch.restrictions, List("expected 'Bearer ...'"))
+    assert(!headerMismatch.restrictions.mkString.contains("SECRET_HEADER_CANARY"))
+
+    val cookieMismatch = ErrorInterceptor.detailOf(
+      DecodeFailureContext(
+        failingInput = cookie[String]("session"),
+        failure = DecodeResult.Mismatch("valid", "SECRET_COOKIE_CANARY"),
+        endpoint = dummyEndpoint,
+        request = dummyRequest
+      )
+    )
+    assertEquals(cookieMismatch.restrictions, List("expected 'valid'"))
+    assert(!cookieMismatch.restrictions.mkString.contains("SECRET_COOKIE_CANARY"))
+
+    val bodyMismatch = ErrorInterceptor.detailOf(
+      DecodeFailureContext(
+        failingInput = stringBody,
+        failure = DecodeResult.Mismatch("json", "SECRET_BODY_CANARY"),
+        endpoint = dummyEndpoint,
+        request = dummyRequest
+      )
+    )
+    assertEquals(bodyMismatch.restrictions, List("expected 'json'"))
+    assert(!bodyMismatch.restrictions.mkString.contains("SECRET_BODY_CANARY"))
+
+    val queryMismatch = ErrorInterceptor.detailOf(
+      DecodeFailureContext(
+        failingInput = query[String]("mode"),
+        failure = DecodeResult.Mismatch("fast", "slow"),
+        endpoint = dummyEndpoint,
+        request = dummyRequest
+      )
+    )
+    assertEquals(queryMismatch.restrictions, List("expected 'fast', got 'slow'"))
+  }
+
+  test("FixedPath decode failures fall through to subsequent endpoints and to 404") {
+    val alpha: ServerEndpoint[Fs2Streams[IO], IO] =
+      endpoint.get
+        .in("items" / path[String]("id") / "alpha")
+        .out(stringBody)
+        .errorOut(jsonBody[ErrorEnvelope])
+        .serverLogicSuccess[IO](id => IO.pure(s"alpha:$id"))
+
+    val beta: ServerEndpoint[Fs2Streams[IO], IO] =
+      endpoint.get
+        .in("items" / path[String]("id") / "beta")
+        .out(stringBody)
+        .errorOut(jsonBody[ErrorEnvelope])
+        .serverLogicSuccess[IO](id => IO.pure(s"beta:$id"))
+
+    TestServer.resource(List(alpha, beta)).use { server =>
+      for {
+        hitBeta <- server.get("/items/42/beta")
+        missGamma <- server.get("/items/42/gamma")
+      } yield {
+        assertEquals(hitBeta.code.code, 200)
+        assertEquals(hitBeta.body, "beta:42")
+        assertEquals(missGamma.code.code, 404)
+        assertEquals(envelopeOf(missGamma.body).code, "KUI-ROUTE-NOT-FOUND")
       }
     }
   }

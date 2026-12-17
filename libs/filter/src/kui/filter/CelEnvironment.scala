@@ -1,5 +1,8 @@
 package kui.filter
 
+import java.util.{ArrayList, Collections, HashMap}
+
+import scala.annotation.tailrec
 import scala.jdk.CollectionConverters.*
 
 import dev.cel.common.CelAbstractSyntaxTree
@@ -9,7 +12,7 @@ import dev.cel.common.types.{MapType, SimpleType}
 import dev.cel.compiler.{CelCompiler, CelCompilerFactory}
 import dev.cel.parser.CelStandardMacro
 import dev.cel.runtime.{CelRuntime, CelRuntimeFactory}
-import io.circe.{parser, Json}
+import io.circe.{parser, Json, JsonNumber, JsonObject}
 
 /** The variables a smart filter can talk about, and how one record becomes them.
   *
@@ -152,24 +155,22 @@ object CelEnvironment {
       maxJsonChars: Int = DefaultMaxJsonChars,
       neededDynamicFields: Set[String] = AllDynamicFields
   ): java.util.Map[String, Object] = {
-    val base = Map[String, Object](
-      "partition" -> java.lang.Long.valueOf(record.partition.toLong),
-      "offset" -> java.lang.Long.valueOf(record.offset),
-      "timestampMs" -> java.lang.Long.valueOf(record.timestampMs),
-      "keyAsText" -> record.keyAsText,
-      "valueAsText" -> record.valueAsText,
-      "headers" -> record.headers.asJava
-    )
-    val parsed = List(
-      Option.when(neededDynamicFields.contains("key"))(
-        "key" -> asDynamic(record.keyAsText, maxJsonNodes, maxJsonChars)
-      ),
-      Option.when(neededDynamicFields.contains("value"))(
-        "value" -> asDynamic(record.valueAsText, maxJsonNodes, maxJsonChars)
-      )
-    ).flatten.collect { case (name, Some(value)) => name -> value }
-
-    (base ++ parsed).asJava
+    val fields = new HashMap[String, Object](12)
+    val _ = fields.put("partition", java.lang.Long.valueOf(record.partition.toLong))
+    val _ = fields.put("offset", java.lang.Long.valueOf(record.offset))
+    val _ = fields.put("timestampMs", java.lang.Long.valueOf(record.timestampMs))
+    val _ = fields.put("keyAsText", record.keyAsText)
+    val _ = fields.put("valueAsText", record.valueAsText)
+    val _ = fields.put("headers", record.headers.asJava)
+    if neededDynamicFields.contains("key") then
+      asDynamic(record.keyAsText, maxJsonNodes, maxJsonChars).foreach { value =>
+        val _ = fields.put("key", value)
+      }
+    if neededDynamicFields.contains("value") then
+      asDynamic(record.valueAsText, maxJsonNodes, maxJsonChars).foreach { value =>
+        val _ = fields.put("value", value)
+      }
+    Collections.unmodifiableMap(fields)
   }
 
   /** `{"key", "value"}` — the subset of `record`'s fields that are ever worth skipping, since every other
@@ -269,52 +270,113 @@ object CelEnvironment {
       maxNodes: Int = DefaultMaxJsonNodes,
       maxChars: Int = DefaultMaxJsonChars
   ): Option[Object] =
-    Option.unless(text.length > maxChars)(text).flatMap { bounded =>
-      parser.parse(bounded).toOption.filter(json => json.isObject || json.isArray).flatMap { json =>
-        toJava(json, maxNodes, depth = 1).map(_._1)
+    if text.length > maxChars || maxNodes <= 0 then None
+    else
+      parser.parse(text) match {
+        case Right(json) if json.isObject || json.isArray =>
+          toJava(json, maxNodes)
+        case _ => None
+      }
+
+  private def toJava(json: Json, maxNodes: Int): Option[Object] =
+    new JavaConverter(maxNodes).convert(json)
+
+  // CEL's own representation of null. A Scala `null` would work by accident and would also be the one
+  // value in this file that `-Wunused`'s stricter sibling, the pure-module scalafix rule set, forbids.
+  private val SomeNullValue: Option[Object] = Some(com.google.protobuf.NullValue.NULL_VALUE)
+  private val SomeTrue: Option[Object] = Some(java.lang.Boolean.TRUE)
+  private val SomeFalse: Option[Object] = Some(java.lang.Boolean.FALSE)
+  private val SomeEmptyList: Option[Object] = Some(Collections.emptyList[Object]())
+  private val SomeEmptyMap: Option[Object] = Some(Collections.emptyMap[String, Object]())
+
+  /** Call-local Circe `Json.Folder` that converts a JSON tree into unmodifiable Java values CEL understands,
+    * tracking remaining node budget and recursion depth in a two-element unboxed `Array[Int]` without
+    * per-node closure allocations and short-circuiting immediately when either limit is exceeded.
+    */
+  final private class JavaConverter(maxNodes: Int) extends Json.Folder[Option[Object]] {
+    // state(0) = remaining node budget, state(1) = current recursion depth (root = 1)
+    private val state: Array[Int] = Array(maxNodes, 1)
+
+    def convert(json: Json): Option[Object] = {
+      val left = state(0)
+      if left <= 0 || state(1) > MaxJsonDepth then None
+      else {
+        state(0) = left - 1
+        json.foldWith(this)
       }
     }
 
-  /** Converts one node and returns the unspent node budget. `None` is the normal bounded-failure value: an
-    * untrusted payload cannot use an exception or shared mutable counter as control flow.
-    */
-  private def toJava(json: Json, nodesLeft: Int, depth: Int): Option[(Object, Int)] =
-    Option.when(nodesLeft > 0 && depth <= MaxJsonDepth)(nodesLeft - 1).flatMap { remaining =>
-      json.fold(
-        // CEL's own representation of null. A Scala `null` would work by accident and would also be the one
-        // value in this file that `-Wunused`'s stricter sibling, the pure-module scalafix rule set, forbids.
-        jsonNull = Some((com.google.protobuf.NullValue.NULL_VALUE, remaining)),
-        jsonBoolean = value => Some((java.lang.Boolean.valueOf(value), remaining)),
-        // CEL has `int`, `uint` and `double` and no arbitrary-precision number. A JSON number that is a
-        // whole number becomes an `int` so that `record.value.count == 3` works the way anyone would expect;
-        // everything else becomes a `double`.
-        jsonNumber = number =>
-          Some(
-            number.toLong
-              .fold[Object](java.lang.Double.valueOf(number.toDouble))(java.lang.Long.valueOf) -> remaining
-          ),
-        jsonString = value => Some((value, remaining)),
-        jsonArray = values =>
-          values
-            .foldLeft(Option((Vector.empty[Object], remaining))) { case (converted, value) =>
-              converted.flatMap { (items, available) =>
-                toJava(value, available, depth + 1).map { (item, after) =>
-                  (items :+ item, after)
-                }
-              }
-            }
-            .map((items, after) => (items.asJava, after)),
-        jsonObject = obj =>
-          obj.toIterable
-            .foldLeft(Option((Map.empty[String, Object], remaining))) { case (converted, entry) =>
-              val (key, value) = entry
-              converted.flatMap { (fields, available) =>
-                toJava(value, available, depth + 1).map { (field, after) =>
-                  (fields.updated(key, field), after)
-                }
-              }
-            }
-            .map((fields, after) => (fields.asJava, after))
+    def onNull: Option[Object] = SomeNullValue
+
+    def onBoolean(value: Boolean): Option[Object] =
+      if value then SomeTrue else SomeFalse
+
+    // CEL has `int`, `uint` and `double` and no arbitrary-precision number. A JSON number that is a
+    // whole number becomes an `int` so that `record.value.count == 3` works the way anyone would expect;
+    // everything else becomes a `double`.
+    def onNumber(number: JsonNumber): Option[Object] =
+      Some(
+        number.toLong
+          .fold[Object](java.lang.Double.valueOf(number.toDouble))(java.lang.Long.valueOf)
       )
+
+    def onString(value: String): Option[Object] = Some(value)
+
+    def onArray(values: Vector[Json]): Option[Object] = {
+      val size = values.size
+      if size == 0 then SomeEmptyList
+      else if size > state(0) || state(1) >= MaxJsonDepth then None
+      else {
+        val list = new ArrayList[Object](size)
+        val iter = values.iterator
+        val prevDepth = state(1)
+        state(1) = prevDepth + 1
+
+        @tailrec
+        def loop(): Option[Object] =
+          if !iter.hasNext then Some(Collections.unmodifiableList(list))
+          else
+            convert(iter.next()) match {
+              case Some(item) =>
+                val _ = list.add(item)
+                loop()
+              case None => None
+            }
+
+        val result = loop()
+        state(1) = prevDepth
+        result
+      }
     }
+
+    def onObject(obj: JsonObject): Option[Object] = {
+      val size = obj.size
+      if size == 0 then SomeEmptyMap
+      else if size > state(0) || state(1) >= MaxJsonDepth then None
+      else {
+        val capacity = Math.min(Int.MaxValue.toLong, (size.toLong * 4L) / 3L + 1L).toInt
+        val map = new HashMap[String, Object](capacity)
+        val iter = obj.toIterable.iterator
+        val prevDepth = state(1)
+        state(1) = prevDepth + 1
+
+        @tailrec
+        def loop(): Option[Object] =
+          if !iter.hasNext then Some(Collections.unmodifiableMap(map))
+          else {
+            val entry = iter.next()
+            convert(entry._2) match {
+              case Some(field) =>
+                val _ = map.put(entry._1, field)
+                loop()
+              case None => None
+            }
+          }
+
+        val result = loop()
+        state(1) = prevDepth
+        result
+      }
+    }
+  }
 }

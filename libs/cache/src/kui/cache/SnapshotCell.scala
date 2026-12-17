@@ -7,10 +7,9 @@ import scala.concurrent.duration.FiniteDuration
 import cats.effect.kernel.Outcome
 import cats.effect.std.{Mutex, Supervisor}
 import cats.effect.syntax.all.*
-import cats.effect.{Deferred, Ref, Resource, Temporal}
+import cats.effect.{Concurrent, Deferred, Ref, Resource, Temporal}
 import cats.syntax.all.*
-import fs2.Stream
-import fs2.concurrent.Topic
+import fs2.{Chunk, Stream}
 import org.typelevel.log4cats.Logger
 
 import kui.kernel.ClusterId
@@ -71,6 +70,11 @@ final case class SnapshotLoadFailure(error: KuiError)
 
 object SnapshotCell {
 
+  /** Maximum number of unread snapshots retained per `updates` subscriber before the oldest unread snapshot
+    * is dropped. Bounds heap retention for stalled subscribers while keeping `publish` non-blocking.
+    */
+  private[cache] val DefaultMaxQueued: Int = 64
+
   /** Creates a cell and starts its refresh loop under a `Supervisor`.
     *
     * The supervisor is what makes cancellation correct rather than hopeful: releasing the `Resource` cancels
@@ -99,17 +103,17 @@ object SnapshotCell {
       state <- Resource.eval(Ref.of[F, Snapshot[A]](Snapshot.initializing[A]))
       inFlight <- Resource.eval(Ref.of[F, Option[Deferred[F, Option[Snapshot[A]]]]](None))
       lock <- Resource.eval(Mutex[F])
-      // Acquire `topic` before `supervisor` so LIFO release cancels the refresh loop first and
-      // then closes `topic`, delivering EOF to every `updates` subscriber.
-      topic <- Resource.make(Topic[F, Snapshot[A]])(_.close.void)
+      // Acquire `hub` before `supervisor` so LIFO release cancels the refresh loop first and
+      // then closes `hub`, delivering clean EOF to every `updates` subscriber.
+      hub <- Resource.make(UpdateHub.create[F, A](DefaultMaxQueued))(_.close)
       supervisor <- Supervisor[F]
       cell = new Impl[F, A](
         name,
         cluster,
         state,
         inFlight,
-        topic,
-        CacheMetrics.bestEffort(metrics),
+        hub,
+        CacheMetrics.bind(metrics, name, cluster),
         log,
         load,
         lock
@@ -137,6 +141,141 @@ object SnapshotCell {
       def updates: Stream[F, Snapshot[A]] = Stream.emit(snapshot)
     }
 
+  /** Non-blocking bounded drop-oldest broadcast hub for `updates` subscribers.
+    *
+    * A slow or stalled subscriber must never back-pressure `runLoad`/`refresh`/`invalidate` and must never
+    * retain unbounded historical snapshot graphs on the heap. Each subscriber holds at most `maxQueued`
+    * snapshots; when full, `publish` drops the oldest unread snapshot and wakes any parked waiter. On
+    * `close`, buffered snapshots drain cleanly and every subscriber terminates with EOF.
+    */
+  final private class UpdateHub[F[_]: Concurrent, A] private (
+      maxQueued: Int,
+      state: Ref[F, UpdateHub.HubState[F, A]]
+  ) {
+
+    def publish(snapshot: Snapshot[A]): F[Unit] =
+      Concurrent[F].uncancelable { _ =>
+        state
+          .modify { current =>
+            if current.closed || current.subscribers.isEmpty then (current, Nil)
+            else {
+              val toWake = List.newBuilder[Deferred[F, Unit]]
+              val updatedSubs = current.subscribers.view.mapValues { sub =>
+                sub.waiter.foreach { gate =>
+                  val _ = toWake += gate
+                }
+                val nextBuffer =
+                  if sub.buffer.size >= maxQueued then sub.buffer.drop(1) :+ snapshot
+                  else sub.buffer :+ snapshot
+                UpdateHub.Subscriber[F, A](nextBuffer, None)
+              }.toMap
+              (current.copy(subscribers = updatedSubs), toWake.result())
+            }
+          }
+          .flatMap(_.traverse_(_.complete(()).void))
+      }
+
+    def close: F[Unit] =
+      Concurrent[F].uncancelable { _ =>
+        state
+          .modify { current =>
+            if current.closed then (current, Nil)
+            else {
+              val waiters = current.subscribers.values.flatMap(_.waiter).toList
+              val remaining = current.subscribers.collect {
+                case (id, sub) if sub.buffer.nonEmpty =>
+                  id -> sub.copy(waiter = none[Deferred[F, Unit]])
+              }
+              (current.copy(closed = true, subscribers = remaining), waiters)
+            }
+          }
+          .flatMap(_.traverse_(_.complete(()).void))
+      }
+
+    def subscribe: Stream[F, Snapshot[A]] =
+      Stream
+        .bracket(register)(unregister)
+        .flatMap {
+          case None => Stream.empty
+          case Some(id) => Stream.repeatEval(nextChunk(id)).unNoneTerminate.flatMap(Stream.chunk)
+        }
+
+    private def register: F[Option[Long]] =
+      state.modify { current =>
+        if current.closed then (current, None)
+        else {
+          val id = current.nextId
+          val next = current.copy(
+            nextId = id + 1L,
+            subscribers = current.subscribers.updated(id, UpdateHub.Subscriber(Vector.empty, None))
+          )
+          (next, Some(id))
+        }
+      }
+
+    private def unregister(id: Option[Long]): F[Unit] =
+      id.traverse_(subId => state.update(current => current.copy(subscribers = current.subscribers - subId)))
+
+    private def clearWaiter(id: Long, gate: Deferred[F, Unit]): F[Unit] =
+      state.update { current =>
+        current.subscribers.get(id) match {
+          case Some(sub) if sub.waiter.exists(_ eq gate) =>
+            current.copy(subscribers = current.subscribers.updated(id, sub.copy(waiter = None)))
+          case _ => current
+        }
+      }
+
+    private def nextChunk(id: Long): F[Option[Chunk[Snapshot[A]]]] =
+      Concurrent[F].uncancelable { poll =>
+        Deferred[F, Unit].flatMap { gate =>
+          state
+            .modify { current =>
+              current.subscribers.get(id) match {
+                case None => (current, Right(none[Chunk[Snapshot[A]]]))
+                case Some(sub) if sub.buffer.nonEmpty =>
+                  val chunk = Chunk.from(sub.buffer)
+                  val nextSubs =
+                    if current.closed then current.subscribers - id
+                    else current.subscribers.updated(id, UpdateHub.Subscriber(Vector.empty, None))
+                  (current.copy(subscribers = nextSubs), Right(Some(chunk)))
+                case Some(_) if current.closed =>
+                  (current.copy(subscribers = current.subscribers - id), Right(none[Chunk[Snapshot[A]]]))
+                case Some(sub) =>
+                  (
+                    current
+                      .copy(subscribers = current.subscribers.updated(id, sub.copy(waiter = Some(gate)))),
+                    Left(gate)
+                  )
+              }
+            }
+            .flatMap {
+              case Right(result) => Concurrent[F].pure(result)
+              case Left(waiting) =>
+                poll(waiting.get).onCancel(clearWaiter(id, waiting)) *> poll(nextChunk(id))
+            }
+        }
+      }
+  }
+
+  private object UpdateHub {
+
+    final private[UpdateHub] case class Subscriber[F[_], A](
+        buffer: Vector[Snapshot[A]],
+        waiter: Option[Deferred[F, Unit]]
+    )
+
+    final private[UpdateHub] case class HubState[F[_], A](
+        nextId: Long,
+        closed: Boolean,
+        subscribers: Map[Long, Subscriber[F, A]]
+    )
+
+    def create[F[_]: Concurrent, A](maxQueued: Int): F[UpdateHub[F, A]] = {
+      val bounded = math.max(1, maxQueued)
+      Ref.of[F, HubState[F, A]](HubState(0L, closed = false, Map.empty)).map(new UpdateHub(bounded, _))
+    }
+  }
+
   private enum LoadCommit[A] {
     case Succeeded(updated: Snapshot[A], recoveredAfterSeconds: Option[Long])
     case Failed(updated: Snapshot[A], error: KuiError, wasAlreadyOffline: Boolean)
@@ -147,8 +286,8 @@ object SnapshotCell {
       cluster: ClusterId,
       state: Ref[F, Snapshot[A]],
       inFlight: Ref[F, Option[Deferred[F, Option[Snapshot[A]]]]],
-      topic: Topic[F, Snapshot[A]],
-      metrics: CacheMetrics[F],
+      hub: UpdateHub[F, A],
+      metrics: CacheMetrics.Bound[F],
       log: Option[Logger[F]],
       load: F[A],
       lock: Mutex[F]
@@ -156,12 +295,12 @@ object SnapshotCell {
 
     def get: F[Snapshot[A]] =
       state.get.flatTap { snapshot =>
-        if snapshot.value.isEmpty then metrics.miss(name, cluster)
+        if snapshot.value.isEmpty then metrics.miss
         else if snapshot.isStale then
           // A stale read is a hit *and* a stale read: it did serve data, and whether the data was
           // old is a separate question an operator asks separately.
-          metrics.hit(name, cluster) >> metrics.staleRead(name, cluster)
-        else metrics.hit(name, cluster)
+          metrics.hit >> metrics.staleRead
+        else metrics.hit
       }
 
     /** One refresh at a time, and everybody waiting gets the result of the refresh that was running when they
@@ -219,13 +358,13 @@ object SnapshotCell {
         } >> poll(refresh)
       }
 
-    def updates: Stream[F, Snapshot[A]] = topic.subscribeUnbounded
+    def updates: Stream[F, Snapshot[A]] = hub.subscribe
 
     private def runLoad(generation: Deferred[F, Option[Snapshot[A]]]): F[Option[Snapshot[A]]] =
       Temporal[F].uncancelable { poll =>
         poll(load.attempt).flatMap { result =>
           // Hold `lock` only across the `inFlight` generation check and atomic `state` update.
-          // Logging, metrics and topic publication run outside `lock` so slow or failing hooks
+          // Logging, metrics and hub publication run outside `lock` so slow or failing hooks
           // never block concurrent `invalidate` or `refresh` callers, and stay inside the
           // uncancelable post-commit region so cancellation after a state commit cannot drop them.
           val commit: F[Option[LoadCommit[A]]] = lock.lock.surround {
@@ -249,9 +388,9 @@ object SnapshotCell {
                   )
                 ).attempt.void
               } >>
-                topic.publish1(updated).attempt.void.as(updated.some)
+                hub.publish(updated).attempt.void.as(updated.some)
             case Some(LoadCommit.Failed(updated, error, wasAlreadyOffline)) =>
-              metrics.refreshFailed(name, cluster) >>
+              metrics.refreshFailed >>
                 (if wasAlreadyOffline then Temporal[F].unit
                  else
                    logged(

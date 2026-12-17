@@ -1,6 +1,8 @@
 package kui.http.sse
 
-import fs2.{Pipe, Stream}
+import scala.annotation.tailrec
+
+import fs2.{Chunk, Pipe, Pull, Stream}
 import io.circe.Json
 import io.circe.parser.parse as parseJson
 
@@ -34,24 +36,97 @@ import io.circe.parser.parse as parseJson
 object SseWire {
 
   private val DefaultEventName: String = "message"
+  private val Utf8Bom: Char = '\uFEFF'
 
   /** Splits the byte stream into events on the blank line that terminates each one. */
   def parse[F[_]]: Pipe[F, Byte, SseEvent] =
     bytes =>
       bytes
         .through(fs2.text.utf8.decode)
-        .through(fs2.text.lines)
         .through(frames)
         .map(parseFrame)
         .unNone
 
-  /** Groups lines into frames: everything up to, but not including, a blank line. */
-  private def frames[F[_]]: Pipe[F, String, List[String]] =
-    lines =>
-      lines
-        .split(_.isEmpty)
-        .map(_.toList)
-        .filter(_.exists(_.nonEmpty))
+  final private case class FrameState(
+      isFirstChar: Boolean,
+      skipNextLf: Boolean,
+      pendingLine: String,
+      acc: List[String]
+  )
+
+  private val InitialFrameState: FrameState =
+    FrameState(isFirstChar = true, skipNextLf = false, pendingLine = "", acc = Nil)
+
+  /** Splits decoded text into frames terminated by an empty line (`\n`, `\r\n`, or `\r`), discarding any
+    * incomplete trailing line or frame at EOF and stripping a single optional leading UTF-8 BOM (WHATWG SSE
+    * §9.2.6).
+    */
+  private def frames[F[_]]: Pipe[F, String, List[String]] = {
+    @tailrec
+    def processString(
+        s: String,
+        idx: Int,
+        isFirstChar: Boolean,
+        skipNextLf: Boolean,
+        lineBuf: java.lang.StringBuilder,
+        acc: List[String],
+        emitted: List[List[String]]
+    ): (FrameState, List[List[String]]) =
+      if idx >= s.length then (FrameState(isFirstChar, skipNextLf, lineBuf.toString, acc), emitted)
+      else {
+        val c = s.charAt(idx)
+        if isFirstChar && c == Utf8Bom then
+          processString(s, idx + 1, isFirstChar = false, skipNextLf = false, lineBuf, acc, emitted)
+        else if skipNextLf && c == '\n' then
+          processString(s, idx + 1, isFirstChar = false, skipNextLf = false, lineBuf, acc, emitted)
+        else if c == '\n' || c == '\r' then {
+          val nextSkipLf = c == '\r'
+          if lineBuf.length == 0 then {
+            val nextEmitted = if acc.nonEmpty then acc.reverse :: emitted else emitted
+            processString(s, idx + 1, isFirstChar = false, nextSkipLf, lineBuf, Nil, nextEmitted)
+          } else {
+            val line = lineBuf.toString
+            lineBuf.setLength(0)
+            processString(s, idx + 1, isFirstChar = false, nextSkipLf, lineBuf, line :: acc, emitted)
+          }
+        } else {
+          val _ = lineBuf.append(c)
+          processString(s, idx + 1, isFirstChar = false, skipNextLf = false, lineBuf, acc, emitted)
+        }
+      }
+
+    @tailrec
+    def processChunk(
+        chunk: Chunk[String],
+        chunkIdx: Int,
+        state: FrameState,
+        emitted: List[List[String]]
+    ): (FrameState, List[List[String]]) =
+      if chunkIdx >= chunk.size then (state, emitted.reverse)
+      else {
+        val s = chunk(chunkIdx)
+        if s.isEmpty then processChunk(chunk, chunkIdx + 1, state, emitted)
+        else {
+          val lineBuf = new java.lang.StringBuilder(state.pendingLine)
+          val step =
+            processString(s, 0, state.isFirstChar, state.skipNextLf, lineBuf, state.acc, emitted)
+          processChunk(chunk, chunkIdx + 1, step._1, step._2)
+        }
+      }
+
+    def go(remaining: Stream[F, String], state: FrameState): Pull[F, List[String], Unit] =
+      remaining.pull.uncons.flatMap {
+        case None => Pull.done
+        case Some((chunk, rest)) =>
+          val result = processChunk(chunk, 0, state, Nil)
+          val nextState = result._1
+          val completed = result._2
+          if completed.isEmpty then go(rest, nextState)
+          else Pull.output(Chunk.from(completed)) >> go(rest, nextState)
+      }
+
+    text => go(text, InitialFrameState).stream
+  }
 
   /** One frame's field lines into an event, or `None` when the frame carries no `data:` at all. */
   def parseFrame(lines: List[String]): Option[SseEvent] = {
@@ -60,9 +135,9 @@ object SseWire {
 
     Option.when(data.nonEmpty) {
       SseEvent(
-        name = fields.collectFirst { case ("event", value) => value }.getOrElse(DefaultEventName),
+        name = fields.collect { case ("event", value) => value }.lastOption.getOrElse(DefaultEventName),
         data = payload(data.mkString("\n")),
-        id = fields.collectFirst { case ("id", value) => value }
+        id = fields.collect { case ("id", value) if !value.contains('\u0000') => value }.lastOption
       )
     }
   }

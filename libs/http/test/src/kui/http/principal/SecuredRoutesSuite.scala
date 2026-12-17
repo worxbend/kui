@@ -27,6 +27,7 @@ import sttp.tapir.server.stub4.TapirStreamStubInterpreter
 
 import kui.contracts.rbac.{EndpointAuthorization, ResourceRequirement}
 import kui.contracts.{ErrorEnvelope, KuiEndpoint}
+import kui.http.ErrorInterceptor
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.{ClusterId, RoleName, ServiceId, UserName}
 import kui.observability.{Correlation, MetricNames}
@@ -205,6 +206,15 @@ final class SecuredRoutesSuite extends CatsEffectSuite {
 
   private def messageOf(response: Response[String]): Option[String] =
     parse(response.body).toOption.flatMap(_.hcursor.get[String]("message").toOption)
+
+  private def correlationOf(body: String): Option[String] =
+    parse(body).toOption.flatMap(_.hcursor.get[String]("correlationId").toOption)
+
+  private def assertCorrelationHeaderMatchesBody(response: Response[String]): Unit = {
+    val bodyId = correlationOf(response.body)
+    assert(bodyId.exists(_.nonEmpty), s"expected non-empty correlationId in body: ${response.body}")
+    assertEquals(response.header(Correlation.HeaderName), bodyId)
+  }
 
   private def topicPolicy(pattern: Option[String], actions: Action*): RbacPolicy =
     RbacPolicy(
@@ -404,11 +414,14 @@ final class SecuredRoutesSuite extends CatsEffectSuite {
       } yield {
         assertEquals(resp401.code.code, 401)
         assertEquals(code(resp401), Some("KUI-UNAUTHENTICATED"))
+        assertCorrelationHeaderMatchesBody(resp401)
         assertEquals(resp403.code.code, 403)
         assertEquals(code(resp403), Some("KUI-FORBIDDEN"))
+        assertCorrelationHeaderMatchesBody(resp403)
         assertEquals(callsAfter403, 0, "handler logic must not run when RBAC denies")
         assertEquals(resp404.code.code, 404)
         assertEquals(code(resp404), Some(ErrorCode.TopicNotFound.wire))
+        assertCorrelationHeaderMatchesBody(resp404)
         assertEquals(rejections, Map("wrong_audience" -> 1L))
       }
     }
@@ -484,12 +497,20 @@ final class SecuredRoutesSuite extends CatsEffectSuite {
           ),
           Some("KUI-UNAUTHENTICATED")
         )
+        assertEquals(
+          resp401.header(Correlation.HeaderName),
+          resp401.body.left.toOption.flatMap(correlationOf)
+        )
         assertEquals(resp403.code.code, 403)
         assertEquals(
           resp403.body.left.toOption.flatMap(b =>
             parse(b).toOption.flatMap(_.hcursor.get[String]("code").toOption)
           ),
           Some("KUI-FORBIDDEN")
+        )
+        assertEquals(
+          resp403.header(Correlation.HeaderName),
+          resp403.body.left.toOption.flatMap(correlationOf)
         )
         assertEquals(callsBeforeAllow, 0, "stream logic must not run when RBAC denies")
         assertEquals(resp200.code.code, 200)
@@ -500,6 +521,10 @@ final class SecuredRoutesSuite extends CatsEffectSuite {
             parse(b).toOption.flatMap(_.hcursor.get[String]("code").toOption)
           ),
           Some(ErrorCode.TopicNotFound.wire)
+        )
+        assertEquals(
+          resp404.header(Correlation.HeaderName),
+          resp404.body.left.toOption.flatMap(correlationOf)
         )
         assertEquals(rejections, Map("request_mismatch" -> 1L))
       }
@@ -569,6 +594,7 @@ final class SecuredRoutesSuite extends CatsEffectSuite {
       } yield {
         assertEquals(resp403.code.code, 403)
         assertEquals(code(resp403), Some("KUI-FORBIDDEN"))
+        assertCorrelationHeaderMatchesBody(resp403)
         assertEquals(callsAfter403, 0, "handler logic must not run when body-resource RBAC denies")
         assertEquals(resp200.code.code, 200)
         assertEquals(
@@ -577,6 +603,7 @@ final class SecuredRoutesSuite extends CatsEffectSuite {
         )
         assertEquals(resp409.code.code, 409)
         assertEquals(code(resp409), Some(ErrorCode.InvalidState.wire))
+        assertCorrelationHeaderMatchesBody(resp409)
         assertEquals(rejections, Map.empty[String, Long])
       }
     }
@@ -786,8 +813,80 @@ final class SecuredRoutesSuite extends CatsEffectSuite {
       } yield {
         assertEquals(attackResp.code.code, 403)
         assertEquals(code(attackResp), Some("KUI-FORBIDDEN"))
+        assertCorrelationHeaderMatchesBody(attackResp)
         assertEquals(callsAfterAttack, 0)
         assertEquals(legitResp.code.code, 200)
+      }
+    }
+  }
+
+  test("401 from SecuredRoutes matches PrincipalInterceptor wire shape including X-Kui-Correlation-Id") {
+    withTestkit { (_, counter, logger) =>
+      val secured = new SecuredRoutes[IO](PrincipalCodec.unsigned[IO], Service, counter, logger)
+      val interceptors = PrincipalInterceptor.interceptor[IO](logger, counter) ::
+        ErrorInterceptor.interceptors[IO](logger)
+      val backend = TapirStreamStubInterpreter[IO, Fs2Streams[IO]](
+        interceptors,
+        StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]])
+      )
+        .whenServerEndpointsRunLogic(
+          List(
+            secured(topicsEndpoint)(_ => _ => "ok".asRight[KuiError].pure[IO]),
+            secured.withBody(echoEndpoint)(SecuredRoutes.bodyBytes[Echo])(_ =>
+              input => input.asRight[KuiError].pure[IO]
+            )
+          )
+        )
+        .backend()
+
+      for {
+        wrongAud <- token(
+          RequestDigest.ofRequestLine("GET", "/internal/v1/topics"),
+          audience = ServiceId.unsafe("topic")
+        )
+        wrongBodyToken <- token(bound(Echo("other")))
+        missingHeader <- basicRequest
+          .get(uri"http://message/internal/v1/topics")
+          .header(Correlation.HeaderName, "corr-oracle-1")
+          .response(asStringAlways)
+          .send(backend)
+        invalidToken <- basicRequest
+          .get(uri"http://message/internal/v1/topics")
+          .header(KuiEndpoint.PrincipalHeader, wrongAud.value)
+          .header(Correlation.HeaderName, "corr-oracle-1")
+          .response(asStringAlways)
+          .send(backend)
+        invalidBodyToken <- basicRequest
+          .post(Uri.unsafeParse(s"http://message$Path"))
+          .header(KuiEndpoint.PrincipalHeader, wrongBodyToken.value)
+          .header(Correlation.HeaderName, "corr-oracle-2")
+          .header("Content-Type", "application/json")
+          .body(SecuredRoutes.bodyBytes(Echo("orders")))
+          .response(asStringAlways)
+          .send(backend)
+      } yield {
+        val missingEnv =
+          parse(missingHeader.body).flatMap(_.as[ErrorEnvelope]).fold(f => fail(f.toString), identity)
+        val invalidEnv =
+          parse(invalidToken.body).flatMap(_.as[ErrorEnvelope]).fold(f => fail(f.toString), identity)
+        val invalidBodyEnv =
+          parse(invalidBodyToken.body).flatMap(_.as[ErrorEnvelope]).fold(f => fail(f.toString), identity)
+
+        assertEquals(missingHeader.code, invalidToken.code)
+        assertEquals(missingHeader.code.code, 401)
+        assertEquals(missingHeader.header(Correlation.HeaderName), Some("corr-oracle-1"))
+        assertEquals(invalidToken.header(Correlation.HeaderName), Some("corr-oracle-1"))
+        assertEquals(missingEnv.code, invalidEnv.code)
+        assertEquals(missingEnv.message, invalidEnv.message)
+        assertEquals(missingEnv.details, invalidEnv.details)
+        assertEquals(missingEnv.correlationId, invalidEnv.correlationId)
+        assertEquals(missingEnv.retryable, invalidEnv.retryable)
+
+        assertEquals(invalidBodyToken.code.code, 401)
+        assertEquals(invalidBodyToken.header(Correlation.HeaderName), Some("corr-oracle-2"))
+        assertEquals(invalidBodyEnv.code, "KUI-UNAUTHENTICATED")
+        assertEquals(invalidBodyEnv.message, "Unauthenticated")
+        assertEquals(invalidBodyEnv.correlationId, "corr-oracle-2")
       }
     }
   }

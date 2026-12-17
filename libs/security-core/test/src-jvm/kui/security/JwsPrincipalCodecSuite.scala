@@ -2,8 +2,10 @@ package kui.security
 
 import java.time.Instant
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
-import cats.data.NonEmptyList
+import cats.data.{EitherT, NonEmptyList}
+import cats.{Eval, MonadThrow}
 import com.nimbusds.jose.crypto.MACSigner
 import com.nimbusds.jose.{JWSAlgorithm, JWSHeader, JWSObject, Payload}
 import io.circe.syntax.*
@@ -206,11 +208,9 @@ final class JwsPrincipalCodecSuite extends ScalaCheckSuite {
   }
 
   test("the digest of a body normalizes its method independently of the default locale") {
-    val previousLocale = Locale.getDefault
-    try {
-      Locale.setDefault(Locale.forLanguageTag("tr-TR"))
+    LocaleGuard.withDefault(Locale.forLanguageTag("tr-TR")) {
       assertEquals(RequestDigests.of("options", "/x", Array.emptyByteArray).method, "OPTIONS")
-    } finally Locale.setDefault(previousLocale)
+    }
   }
 
   test("the hash of an empty body is the constant the shared half writes down") {
@@ -325,5 +325,83 @@ final class JwsPrincipalCodecSuite extends ScalaCheckSuite {
     val token = SignedPrincipal.unsafe(jws.serialize())
 
     assertEquals(codec.verify(token, service, digest, now), Right(Left(PrincipalError.BadSignature)))
+  }
+
+  test("sign and verify defer key lookup, JSON, and crypto work until forced on lazy effects") {
+    type LazyAttempt[A] = EitherT[Eval, Throwable, A]
+
+    val futureOnlyKey = key("k-future", 5, now.plusSeconds(3600))
+    val lazyCodec = JwsPrincipalCodec
+      .make[LazyAttempt](NonEmptyList.of(oldKey, newKey), "kui-gateway")
+      .fold(weak => fail(weak.message), identity)
+    val futureOnlyCodec = JwsPrincipalCodec
+      .make[LazyAttempt](NonEmptyList.of(futureOnlyKey), "kui-gateway")
+      .fold(weak => fail(weak.message), identity)
+
+    val signEffect = lazyCodec.sign(claims())
+    assert(!signEffect.value.isInstanceOf[cats.Now[?]], "sign must not run eagerly before forcing")
+    val token = signEffect.value.value.fold(error => fail(error.toString), identity)
+
+    val verifyEffect = lazyCodec.verify(token, service, digest, now)
+    assert(!verifyEffect.value.isInstanceOf[cats.Now[?]], "verify must not run eagerly before forcing")
+    assertEquals(verifyEffect.value.value, Right(Right(claims().principal)))
+
+    val futureSignEffect = futureOnlyCodec.sign(claims())
+    assert(
+      !futureSignEffect.value.isInstanceOf[cats.Now[?]],
+      "future-only key lookup must not fail eagerly before forcing"
+    )
+    futureSignEffect.value.value match {
+      case Left(_: IllegalStateException) => ()
+      case other => fail(s"expected IllegalStateException when forced, got $other")
+    }
+
+    val flatMapBodiesExecuted = new AtomicInteger(0)
+    val raiseErrorCalls = new AtomicInteger(0)
+    val base = MonadThrow[LazyAttempt]
+    val countingMonadThrow: MonadThrow[LazyAttempt] = new MonadThrow[LazyAttempt] {
+      def pure[A](x: A): LazyAttempt[A] = base.pure(x)
+      def flatMap[A, B](fa: LazyAttempt[A])(f: A => LazyAttempt[B]): LazyAttempt[B] =
+        base.flatMap(fa) { a =>
+          val _ = flatMapBodiesExecuted.incrementAndGet()
+          f(a)
+        }
+      def tailRecM[A, B](a: A)(f: A => LazyAttempt[Either[A, B]]): LazyAttempt[B] = base.tailRecM(a)(f)
+      def raiseError[A](e: Throwable): LazyAttempt[A] = {
+        val _ = raiseErrorCalls.incrementAndGet()
+        base.raiseError(e)
+      }
+      def handleErrorWith[A](fa: LazyAttempt[A])(f: Throwable => LazyAttempt[A]): LazyAttempt[A] =
+        base.handleErrorWith(fa)(f)
+    }
+
+    val countingCodec = JwsPrincipalCodec
+      .make[LazyAttempt](NonEmptyList.of(oldKey, newKey), "kui-gateway")(using countingMonadThrow)
+      .fold(weak => fail(weak.message), identity)
+    val countingFutureOnly = JwsPrincipalCodec
+      .make[LazyAttempt](NonEmptyList.of(futureOnlyKey), "kui-gateway")(using countingMonadThrow)
+      .fold(weak => fail(weak.message), identity)
+
+    val deferredSign = countingCodec.sign(claims())
+    assertEquals(flatMapBodiesExecuted.get(), 0)
+    assertEquals(raiseErrorCalls.get(), 0)
+    val signed = deferredSign.value.value.fold(error => fail(error.toString), identity)
+    assertEquals(flatMapBodiesExecuted.get(), 1)
+    assertEquals(raiseErrorCalls.get(), 0)
+
+    val deferredVerify = countingCodec.verify(signed, service, digest, now)
+    assertEquals(flatMapBodiesExecuted.get(), 1)
+    assertEquals(deferredVerify.value.value, Right(Right(claims().principal)))
+    assertEquals(flatMapBodiesExecuted.get(), 2)
+
+    val deferredFutureSign = countingFutureOnly.sign(claims())
+    assertEquals(flatMapBodiesExecuted.get(), 2)
+    assertEquals(raiseErrorCalls.get(), 0)
+    deferredFutureSign.value.value match {
+      case Left(_: IllegalStateException) => ()
+      case other => fail(s"expected IllegalStateException when forced, got $other")
+    }
+    assertEquals(flatMapBodiesExecuted.get(), 3)
+    assertEquals(raiseErrorCalls.get(), 1)
   }
 }

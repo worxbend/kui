@@ -209,4 +209,59 @@ final class SeriesWindowSuite extends KuiSuite {
       window.accepts(probe) == window.record(probe, marker).valueAt(probe).contains(marker)
     }
   }
+
+  test("evictReturnsThisWhenNoSampleExpires") {
+    val start = FakeClock.Epoch
+    val window = windowFrom(start.minusSeconds(3600L), age = 1.hour)
+      .record(start, 10)
+      .record(start.plusSeconds(60L), 20)
+
+    assertEquals(window.needsEviction(start.plusSeconds(60L)), false)
+    assert(window.evict(start.plusSeconds(60L)) eq window)
+    assertEquals(window.needsEviction(start.plusSeconds(3660L)), true)
+    assertEquals(window.evict(start.plusSeconds(3660L)).size, 1)
+  }
+
+  property("binarySearchAndTwoPointerQueriesMatchReferenceSemantics") {
+    val cases = for {
+      stepSeconds <- Gen.chooseNum(1, 300)
+      cap <- Gen.chooseNum(1, 25)
+      ageBuckets <- Gen.chooseNum(1, 40)
+      offsets <- Gen.listOfN(40, Gen.chooseNum(0L, stepSeconds.toLong * ageBuckets.toLong * 2L))
+      nowOffset <- Gen.chooseNum(0L, stepSeconds.toLong * ageBuckets.toLong * 3L)
+      periodMillis <- Gen.chooseNum(1L, stepSeconds.toLong * ageBuckets.toLong * 1000L)
+    } yield (stepSeconds, cap, ageBuckets, offsets, nowOffset, periodMillis)
+
+    Prop.forAll(cases) { case (stepSeconds, cap, ageBuckets, offsets, nowOffset, periodMillis) =>
+      val start = FakeClock.Epoch
+      val step = stepSeconds.seconds
+      val maxAge = (stepSeconds.toLong * ageBuckets.toLong).seconds
+      val window = offsets.zipWithIndex.foldLeft(
+        SeriesWindow.empty[Int](step, maxAge, cap, start)
+      ) { case (acc, (offset, idx)) => acc.record(start.plusSeconds(offset), idx) }
+
+      val now = start.plusSeconds(nowOffset)
+      val period = periodMillis.millis
+      val byStart = window.samples.iterator.map(s => s.at -> s.value).toMap
+      val stepMillis = step.toMillis
+
+      val expectedBuckets = Option.when(window.spans(period, now)) {
+        val last = window.bucketStart(now)
+        val count = Math.ceil(period.toMillis.toDouble / stepMillis.toDouble).toInt
+        Vector.tabulate(count) { i =>
+          val bucketAt = last.minusMillis((count - 1 - i).toLong * stepMillis)
+          SeriesBucket(bucketAt, byStart.get(bucketAt))
+        }
+      }
+      val expectedValues = expectedBuckets.map(_.flatMap(_.value))
+      val evicted = window.evict(now)
+      val expectedEvictedSamples = window.samples.dropWhile(_.at.isBefore(now.minusMillis(maxAge.toMillis)))
+
+      window.bucketsOver(period, now) == expectedBuckets &&
+      window.valuesOver(period, now) == expectedValues &&
+      evicted.samples == expectedEvictedSamples &&
+      window.samples.forall(s => window.valueAt(s.at) == Some(s.value)) &&
+      (if !window.needsEviction(now) then evicted eq window else evicted.size < window.size)
+    }
+  }
 }

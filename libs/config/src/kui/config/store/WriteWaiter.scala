@@ -1,5 +1,6 @@
 package kui.config.store
 
+import scala.collection.immutable.TreeMap
 import scala.concurrent.duration.FiniteDuration
 
 import cats.effect.syntax.all.*
@@ -30,23 +31,30 @@ final class WriteWaiter[F[_]: Async] private (state: Ref[F, WriteWaiter.State[F]
         state
           .modify { current =>
             current.failure match {
-              case Some(reason) => (current, Left(reason).some)
-              case None if current.applied >= offset => (current, Right(()).some)
-              case None => (current.copy(waiting = current.waiting :+ (offset -> gate)), none)
+              case Some(reason) => (current, Left(Left(reason)))
+              case None if current.applied >= offset => (current, Left(Right(())))
+              case None =>
+                val key = (offset, current.nextId)
+                (
+                  current.copy(
+                    nextId = current.nextId + 1L,
+                    waiting = current.waiting.updated(key, gate)
+                  ),
+                  Right(key)
+                )
             }
           }
           .flatMap {
-            case Some(immediate) => Async[F].pure(immediate)
-            case None =>
+            case Left(immediate) => Async[F].pure(immediate)
+            case Right(key) =>
+              // Normal completion via `advance` or `fail` has already removed `key`, so only timeout and
+              // cancellation clean up the map — eliminating redundant CAS churn on every normal write.
               poll(
                 gate.get.timeoutTo(
                   timeout,
-                  Async[F].pure(Left(StoreError.WriteTimeout(offset, timeout.toMillis)))
+                  state.update(_.remove(key)).as(Left(StoreError.WriteTimeout(offset, timeout.toMillis)))
                 )
-              )
-                // A waiter left in the map after its fiber is gone is a slow leak that only appears under
-                // load, which is the worst time to find one. Cancellation and timeout both clean up.
-                .guarantee(state.update(_.remove(gate)))
+              ).onCancel(state.update(_.remove(key)))
           }
       }
     }
@@ -61,10 +69,21 @@ final class WriteWaiter[F[_]: Async] private (state: Ref[F, WriteWaiter.State[F]
       state
         .modify { current =>
           val reached = math.max(current.applied, offset)
-          val (ready, still) = current.waiting.partition((wanted, _) => wanted <= reached)
-          (current.copy(applied = reached, waiting = still), ready.map(_._2))
+          if current.waiting.isEmpty || current.waiting.firstKey._1 > reached then
+            if reached == current.applied then (current, Nil)
+            else (current.copy(applied = reached), Nil)
+          else if reached == Long.MaxValue then
+            (current.copy(applied = reached, waiting = TreeMap.empty), current.waiting.values.toList)
+          else {
+            val ready = current.waiting.rangeTo((reached, Long.MaxValue))
+            val still = current.waiting.rangeFrom((reached + 1L, Long.MinValue))
+            (current.copy(applied = reached, waiting = still), ready.values.toList)
+          }
         }
-        .flatMap(_.traverse_(_.complete(Right(())).void))
+        .flatMap {
+          case Nil => Async[F].unit
+          case gates => gates.traverse_(_.complete(Right(())).void)
+        }
     }
 
   /** Called when the follower dies, so writers fail fast instead of waiting out their timeout.
@@ -75,8 +94,13 @@ final class WriteWaiter[F[_]: Async] private (state: Ref[F, WriteWaiter.State[F]
   def fail(reason: StoreError): F[Unit] =
     Async[F].uncancelable { _ =>
       state
-        .modify(current => (current.copy(failure = Some(reason), waiting = Nil), current.waiting.map(_._2)))
-        .flatMap(_.traverse_(_.complete(Left(reason)).void))
+        .modify { current =>
+          (current.copy(failure = Some(reason), waiting = TreeMap.empty), current.waiting.values.toList)
+        }
+        .flatMap {
+          case Nil => Async[F].unit
+          case gates => gates.traverse_(_.complete(Left(reason)).void)
+        }
     }
 
   /** Clears a sticky failure once the tail follower has reconnected to the broker. */
@@ -90,13 +114,14 @@ object WriteWaiter {
 
   final private[store] case class State[F[_]](
       applied: Long,
-      waiting: List[(Long, Deferred[F, Either[StoreError, Unit]])],
+      nextId: Long,
+      waiting: TreeMap[(Long, Long), Deferred[F, Either[StoreError, Unit]]],
       failure: Option[StoreError]
   ) {
-    def remove(gate: Deferred[F, Either[StoreError, Unit]]): State[F] =
-      copy(waiting = waiting.filterNot((_, pending) => pending eq gate))
+    def remove(key: (Long, Long)): State[F] =
+      if waiting.contains(key) then copy(waiting = waiting - key) else this
   }
 
   def create[F[_]: Async]: F[WriteWaiter[F]] =
-    Ref.of[F, State[F]](State(-1L, Nil, None)).map(new WriteWaiter(_))
+    Ref.of[F, State[F]](State(-1L, 0L, TreeMap.empty, None)).map(new WriteWaiter(_))
 }

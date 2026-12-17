@@ -97,8 +97,8 @@ object ErrorInterceptor {
       def apply(ctx: sttp.tapir.server.interceptor.reject.RejectContext)(using
           monad: sttp.monad.MonadError[F]
       ): F[Option[ValuedEndpointOutput[?]]] = {
-        val method = ctx.request.method.method
-        val path = ctx.request.uri.path.mkString("/", "/", "")
+        val method = sanitizeLogValue(ctx.request.method.method)
+        val path = sanitizeLogValue(ctx.request.uri.path.mkString("/", "/", ""))
         val message = s"No route for $method $path"
 
         respond[F](
@@ -171,7 +171,7 @@ object ErrorInterceptor {
     */
   private def shouldRespond(ctx: sttp.tapir.server.interceptor.DecodeFailureContext): Boolean =
     ctx.failingInput match {
-      case _: EndpointInput.FixedMethod[?] => false
+      case _: EndpointInput.FixedMethod[?] | _: EndpointInput.FixedPath[?] => false
       case _: EndpointInput.PathCapture[?] | _: EndpointInput.PathsCapture[?] =>
         ctx.failure match {
           case _: DecodeResult.Error | _: DecodeResult.InvalidValue => true
@@ -266,10 +266,15 @@ object ErrorInterceptor {
       case DecodeResult.Error(_, KernelDecodeFailure(error)) =>
         ErrorDetail(Some(error.fieldName), List(error.message))
 
-      case DecodeResult.Error(original, cause) =>
+      case DecodeResult.Error(_, cause) =>
         ErrorDetail(
           fieldOf(ctx.failingInput),
-          List(Option(cause.getMessage).getOrElse(s"'$original' could not be decoded"))
+          List(
+            Option(cause)
+              .flatMap(c => Option(c.getMessage))
+              .filter(_.nonEmpty)
+              .getOrElse("could not be decoded")
+          )
         )
 
       case DecodeResult.Missing =>
@@ -283,7 +288,10 @@ object ErrorInterceptor {
         )
 
       case DecodeResult.Mismatch(expected, actual) =>
-        ErrorDetail(fieldOf(ctx.failingInput), List(s"expected '$expected', got '$actual'"))
+        val message =
+          if isSensitiveInput(ctx.failingInput) then s"expected '$expected'"
+          else s"expected '$expected', got '$actual'"
+        ErrorDetail(fieldOf(ctx.failingInput), List(message))
 
       case DecodeResult.Multiple(values) =>
         ErrorDetail(fieldOf(ctx.failingInput), List(s"expected one value, got ${values.size}"))
@@ -304,6 +312,41 @@ object ErrorInterceptor {
       case _: EndpointIO.Body[?, ?] => Some("body")
       case _: EndpointIO.StreamBodyWrapper[?, ?] => Some("body")
       case _ => None
+    }
+
+  private val MaxRenderedPathLength: Int = 512
+
+  private def isForbiddenLogChar(c: Char): Boolean =
+    Character.isISOControl(c) || c == '\u2028' || c == '\u2029'
+
+  private def sanitizeLogValue(raw: String): String = {
+    val truncated = raw.length > MaxRenderedPathLength
+    val needsSanitize = truncated || raw.exists(isForbiddenLogChar)
+    if !needsSanitize then raw
+    else {
+      val rawLimit = if truncated then MaxRenderedPathLength - 3 else raw.length
+      val limit =
+        if truncated && rawLimit > 0 && Character.isHighSurrogate(raw.charAt(rawLimit - 1)) then rawLimit - 1
+        else rawLimit
+      val sb = new java.lang.StringBuilder(if truncated then MaxRenderedPathLength else raw.length)
+      0.until(limit).foreach { i =>
+        val c = raw.charAt(i)
+        val _ = sb.append(if isForbiddenLogChar(c) then '?' else c)
+      }
+      if truncated then {
+        val _ = sb.append("...")
+      }
+      sb.toString
+    }
+  }
+
+  private def isSensitiveInput(input: EndpointInput[?]): Boolean =
+    input match {
+      case _: EndpointIO.Header[?] | _: EndpointIO.FixedHeader[?] | _: EndpointIO.Headers[?] |
+          _: EndpointInput.Cookie[?] | _: EndpointIO.Body[?, ?] | _: EndpointIO.StreamBodyWrapper[?, ?] |
+          _: EndpointIO.OneOfBody[?, ?] =>
+        true
+      case _ => false
     }
 
   private def routeOf(endpoint: sttp.tapir.AnyEndpoint): String =

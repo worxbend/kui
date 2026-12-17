@@ -7,7 +7,7 @@ import org.scalacheck.Prop.forAll
 import org.scalacheck.{Gen, Prop}
 
 import kui.kernel.{ClusterId, RoleName, UserName}
-import kui.security.{Principal, PrincipalKind}
+import kui.security.{LocaleGuard, Principal, PrincipalKind}
 
 /** The six laws ADR-021 names, plus the read-only rule, as properties.
   *
@@ -60,14 +60,12 @@ final class RbacLawsSuite extends ScalaCheckSuite {
   }
 
   test("RBAC vocabulary parsing does not depend on the host locale") {
-    val previous = Locale.getDefault
-    try {
-      Locale.setDefault(Locale.forLanguageTag("tr-TR"))
+    LocaleGuard.withDefault(Locale.forLanguageTag("tr-TR")) {
       assertEquals(Resource.fromWire("audit"), Some(Resource.Audit))
       assertEquals(Action.fromWire(Resource.Topic, "view"), Some(Action.TopicView))
       assertEquals(Provider.fromWire("oauth_github"), Some(Provider.OauthGithub))
       assertEquals(SubjectKind.fromWire("ORGANIZATION"), Some(SubjectKind.Organization))
-    } finally Locale.setDefault(previous)
+    }
   }
 
   // -- Law 1: the implies closure is idempotent -----------------------------------------------------

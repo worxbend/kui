@@ -173,26 +173,28 @@ object CircuitBreaker {
     def protectClassified[A](call: F[A])(succeeded: A => Boolean)(
         countsAsFailure: Throwable => Boolean
     ): F[A] =
-      admit.flatMap {
-        case Left(openSince) => Temporal[F].raiseError[A](CircuitOpenException(upstream, openSince))
-        case Right(isProbe) =>
-          // `guaranteeCase` and not a plain `flatMap`: `attempt` sees a value or an error, but
-          // never a cancellation, and a cancelled probe that released nothing would leave the
-          // claim set with no path that could ever clear it. A call timeout cancels, and so does
-          // a client disconnect, so that is the *likeliest* fate of a probe at a hung upstream.
-          call.attempt
-            .guaranteeCase {
-              case Outcome.Canceled() => onCancelled(isProbe)
-              case _ => Temporal[F].unit
-            }
-            .flatMap {
-              case Right(value) if succeeded(value) => onSuccess() *> Temporal[F].pure(value)
-              case Right(value) =>
-                onFailure(isProbe, UnsuccessfulResponse) *> Temporal[F].pure(value)
-              case Left(error) if countsAsFailure(error) =>
-                onFailure(isProbe, error) *> Temporal[F].raiseError[A](error)
-              case Left(error) => onIgnoredFailure(isProbe) *> Temporal[F].raiseError[A](error)
-            }
+      Temporal[F].uncancelable { poll =>
+        admit.flatMap {
+          case Left(openSince) => Temporal[F].raiseError[A](CircuitOpenException(upstream, openSince))
+          case Right(isProbe) =>
+            // The entire claim -> publish -> poll(call) -> settlement lifecycle runs inside a single
+            // `uncancelable` region, with only `poll(call)` cancelable. Cancelling during `publish`,
+            // between admission and `call`, during `call`, or between `call` returning and settlement can
+            // therefore never leave `probeInFlight = true` stranded with no path to clear it.
+            poll(call).attempt
+              .guaranteeCase {
+                case Outcome.Canceled() => onCancelled(isProbe)
+                case _ => Temporal[F].unit
+              }
+              .flatMap {
+                case Right(value) if succeeded(value) => onSuccess() *> Temporal[F].pure(value)
+                case Right(value) =>
+                  onFailure(isProbe, UnsuccessfulResponse) *> Temporal[F].pure(value)
+                case Left(error) if countsAsFailure(error) =>
+                  onFailure(isProbe, error) *> Temporal[F].raiseError[A](error)
+                case Left(error) => onIgnoredFailure(isProbe) *> Temporal[F].raiseError[A](error)
+              }
+        }
       }
 
     /** Decides, atomically, whether this caller may proceed and whether it is the probe.
@@ -225,7 +227,10 @@ object CircuitBreaker {
               .flatMap { decision =>
                 // The transition into half-open is a transition like any other, and the registry needs it.
                 decision match {
-                  case Right(true) => publish(CircuitState.HalfOpen, now, None).as(decision)
+                  case Right(true) =>
+                    publish(CircuitState.HalfOpen, now, None)
+                      .onError(_ => onCancelled(isProbe = true).attempt.void)
+                      .as(decision)
                   case _ => Temporal[F].pure(decision)
                 }
               }

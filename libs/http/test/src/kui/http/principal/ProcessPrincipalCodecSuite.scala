@@ -1,5 +1,7 @@
 package kui.http.principal
 
+import java.io.{ByteArrayOutputStream, PrintStream}
+import java.nio.charset.StandardCharsets
 import java.time.Instant
 
 import scala.concurrent.duration.DurationInt
@@ -9,7 +11,8 @@ import cats.effect.testkit.TestControl
 import munit.CatsEffectSuite
 
 import kui.config.PrincipalKeyConfig
-import kui.kernel.Secret
+import kui.kernel.{Secret, ServiceId, UserName}
+import kui.security.{PrincipalClaims, PrincipalKind, RequestDigest}
 import kui.testkit.fakes.FakeStructuredLogger
 
 /** The three answers a starting service process can give about who it will believe, and the refusal.
@@ -69,6 +72,51 @@ final class ProcessPrincipalCodecSuite extends CatsEffectSuite {
                 assertEquals(warnings.size, 3, entries.toString)
               }
         }
+      }
+    }
+  }
+
+  test("building unsigned Resource emits no stderr or log output until acquired") {
+    val hatch = Map(ProcessPrincipalCodec.AllowUnsignedVariable -> "true")
+
+    FakeStructuredLogger[IO].flatMap { logger =>
+      val captured = new ByteArrayOutputStream()
+      val resource = Console.withErr(new PrintStream(captured, true, StandardCharsets.UTF_8)) {
+        ProcessPrincipalCodec.make[IO](Nil, hatch, logger)
+      }
+      val stderrOutput = captured.toString(StandardCharsets.UTF_8)
+
+      for {
+        entriesBeforeUse <- logger.entries
+        codecResource <- IO.fromEither(resource.left.map(new IllegalStateException(_)))
+        verified <- codecResource.use { codec =>
+          for {
+            now <- IO.realTimeInstant
+            service = ServiceId.unsafe("topic")
+            digest = RequestDigest.ofRequestLine("GET", "/internal/v1/topics")
+            claims = PrincipalClaims(
+              subject = UserName.unsafe("operator"),
+              roles = Set.empty,
+              kind = PrincipalKind.Session,
+              sessionRef = None,
+              issuedAt = now,
+              expiresAt = now.plusSeconds(60L),
+              audience = service,
+              requestDigest = digest
+            )
+            token <- codec.sign(claims)
+            out <- codec.verify(token, service, digest, now)
+          } yield out
+        }
+        entriesAfterUse <- logger.entries
+      } yield {
+        assertEquals(stderrOutput, "", "constructing unsigned Resource must not write to Console.err")
+        assertEquals(entriesBeforeUse, Nil, "constructing unsigned Resource must not log until acquired")
+        assert(verified.isRight, verified.toString)
+        assertEquals(
+          entriesAfterUse.count(e => e.level == "warn" && e.message == ProcessPrincipalCodec.UnsignedWarning),
+          1
+        )
       }
     }
   }

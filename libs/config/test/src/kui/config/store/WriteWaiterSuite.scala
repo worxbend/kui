@@ -225,4 +225,32 @@ final class WriteWaiterSuite extends KuiIOSuite {
 
     TestControl.executeEmbed(test).map(pending => assertEquals(pending, 0))
   }
+
+  test("duplicateOffsetsAndMaxValueAdvanceWakeEveryDueWaiter") {
+    val test = for {
+      waiter <- WriteWaiter.create[IO]
+      sameOffset <- List.fill(5)(waiter.await(10L, 1.hour).start).sequence
+      maxOffset <- waiter.await(Long.MaxValue, 1.hour).start
+      _ <- IO.sleep(1.second)
+      // Advancing below the earliest parked offset wakes nobody.
+      _ <- waiter.advance(9L)
+      stillSix <- waiter.pending
+      // Advancing to 10L wakes all 5 waiters parked on 10L while leaving Long.MaxValue parked.
+      _ <- waiter.advance(10L)
+      afterTen <- waiter.pending
+      tenResults <- sameOffset.traverse(_.joinWithNever)
+      // Advancing to Long.MaxValue wakes the max-offset waiter without overflow.
+      _ <- waiter.advance(Long.MaxValue)
+      maxResult <- maxOffset.joinWithNever
+      finalPending <- waiter.pending
+    } yield (stillSix, afterTen, tenResults, maxResult, finalPending)
+
+    TestControl.executeEmbed(test).map { (stillSix, afterTen, tenResults, maxResult, finalPending) =>
+      assertEquals(stillSix, 6)
+      assertEquals(afterTen, 1)
+      assertEquals(tenResults.distinct, List(Right(())))
+      assertEquals(maxResult, Right(()))
+      assertEquals(finalPending, 0)
+    }
+  }
 }

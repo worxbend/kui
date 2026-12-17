@@ -148,6 +148,37 @@ final class CelFilterEngineSuite extends KuiIOSuite {
     evaluate("has(record.value)", deeplyNested).assertEquals(Right(false))
   }
 
+  test("asDynamic enforces exact node budgets and short-circuits large over-budget arrays and objects") {
+    // Exact boundary: array of 3 ints has 1 (array) + 3 (items) = 4 nodes; object of 2 entries has 3 nodes.
+    assert(CelEnvironment.asDynamic("[1,2,3]", maxNodes = 4).isDefined)
+    assertEquals(CelEnvironment.asDynamic("[1,2,3]", maxNodes = 3), None)
+    assert(CelEnvironment.asDynamic("""{"a":1,"b":2}""", maxNodes = 3).isDefined)
+    assertEquals(CelEnvironment.asDynamic("""{"a":1,"b":2}""", maxNodes = 2), None)
+    assertEquals(CelEnvironment.asDynamic("[]", maxNodes = 0), None)
+    assert(CelEnvironment.asDynamic("[]", maxNodes = 1).isDefined)
+    assert(CelEnvironment.asDynamic("{}", maxNodes = 1).isDefined)
+
+    // Large arrays and objects far exceeding a tight budget fail fast and return None.
+    val hugeArray = (1 to 10000).mkString("[", ",", "]")
+    val hugeObject = (1 to 10000).map(i => s""""k$i":$i""").mkString("{", ",", "}")
+    val nestedOverBudget = """{"ok":[1,2],"big":[""" + (1 to 10000).mkString(",") + "]}"
+    assertEquals(CelEnvironment.asDynamic(hugeArray, maxNodes = 10), None)
+    assertEquals(CelEnvironment.asDynamic(hugeObject, maxNodes = 10), None)
+    assertEquals(CelEnvironment.asDynamic(nestedOverBudget, maxNodes = 10), None)
+
+    // Verify all JSON primitive and container types preserve exact CEL evaluation semantics.
+    val rich = record.copy(
+      valueAsText =
+        """{"flag":true,"off":false,"none":null,"intVal":42,"dblVal":3.5,"emptyArr":[],"emptyObj":{},"nested":{"arr":[1,"two",null]}}"""
+    )
+    evaluate(
+      "record.value.flag == true && record.value.off == false && record.value.none == null && " +
+        "record.value.intVal == 42 && record.value.dblVal == 3.5 && size(record.value.emptyArr) == 0 && " +
+        "size(record.value.emptyObj) == 0 && record.value.nested.arr[1] == 'two'",
+      rich
+    ).assertEquals(Right(true))
+  }
+
   test(
     "referencedDynamicFields finds record.key/record.value however a filter spells them, and nothing" +
       " when a filter never mentions either"

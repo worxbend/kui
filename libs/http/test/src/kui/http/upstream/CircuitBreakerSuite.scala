@@ -252,6 +252,89 @@ final class CircuitBreakerSuite extends CatsEffectSuite {
     }
   }
 
+  test("cancelling a half-open probe before call starts still releases the probe claim") {
+    val program = for {
+      armed <- Ref.of[IO, Boolean](false)
+      halfOpenReached <- Deferred[IO, Unit]
+      cancelDispatched <- Deferred[IO, Unit]
+      callExecuted <- Ref.of[IO, Boolean](false)
+      breakerRef <- Ref.of[IO, Option[CircuitBreaker[IO]]](None)
+      onFlatMap = armed.get.flatMap { active =>
+        if !active then IO.unit
+        else
+          breakerRef.get.flatMap {
+            case Some(cb) =>
+              cb.state.flatMap {
+                case CircuitState.HalfOpen =>
+                  armed.getAndSet(false).flatMap { won =>
+                    if won then halfOpenReached.complete(()).void *> cancelDispatched.get
+                    else IO.unit
+                  }
+                case _ => IO.unit
+              }
+            case None => IO.unit
+          }
+      }
+      given Temporal[IO] = flatMapHookTemporal(Temporal[IO], onFlatMap)
+      b <- CircuitBreaker.make[IO](upstream, threshold, reset)
+      _ <- breakerRef.set(Some(b))
+      _ <- fail(b).replicateA_(3)
+      _ <- IO.sleep(reset + 1.second)
+      _ <- armed.set(true)
+      probeFiber <- b.protect(callExecuted.set(true)).start
+      _ <- halfOpenReached.get
+      cancelFiber <- probeFiber.cancel.start
+      _ <- IO.sleep(1.millisecond)
+      _ <- cancelDispatched.complete(())
+      _ <- cancelFiber.joinWithNever
+      stateAfterCancel <- b.state
+      ran <- callExecuted.get
+      _ <- IO.sleep(reset + 1.second)
+      _ <- succeed(b)
+      recovered <- b.state
+    } yield (stateAfterCancel, ran, recovered)
+
+    TestControl.executeEmbed(program).map { case (stateAfterCancel, ran, recovered) =>
+      assertEquals(stateAfterCancel, CircuitState.Open)
+      assertEquals(ran, false, "cancelled probe should not execute call after cancellation was requested")
+      assertEquals(recovered, CircuitState.Closed)
+    }
+  }
+
+  test("cancelling a half-open probe right as call returns never wedges the circuit half-open") {
+    val program = for {
+      b <- breaker
+      _ <- fail(b).replicateA_(3)
+      _ <- IO.sleep(reset + 1.second)
+      callEntered <- Deferred[IO, Unit]
+      cancelDispatched <- Deferred[IO, Unit]
+      // Uncancelable call returns a value while a cancellation is already pending on the fiber,
+      // exercising the exact boundary between `call` completing and circuit settlement.
+      probeFiber <- b
+        .protect(IO.uncancelable(_ => callEntered.complete(()).void *> cancelDispatched.get.as(42)))
+        .start
+      _ <- callEntered.get
+      cancelFiber <- probeFiber.cancel.start
+      _ <- IO.sleep(1.millisecond)
+      _ <- cancelDispatched.complete(())
+      _ <- cancelFiber.joinWithNever
+      stateAfterCancel <- b.state
+      _ <- IO.sleep(reset + 1.second)
+      nextCall <- b.protect(IO.pure(99)).attempt
+      finalState <- b.state
+    } yield (stateAfterCancel, nextCall, finalState)
+
+    TestControl.executeEmbed(program).map { case (stateAfterCancel, nextCall, finalState) =>
+      assertNotEquals(
+        stateAfterCancel,
+        CircuitState.HalfOpen,
+        "a probe cancelled at the settlement boundary left the circuit wedged half-open"
+      )
+      assertEquals(nextCall, Right(99))
+      assertEquals(finalState, CircuitState.Closed)
+    }
+  }
+
   test("publishing a transition never waits for a subscriber that stopped reading") {
     // `subscribe(n)` would give each subscriber a bounded, backpressuring queue: once full, the
     // publisher blocks. The publisher here is the request fiber that was calling the upstream,
@@ -343,6 +426,41 @@ final class CircuitBreakerSuite extends CatsEffectSuite {
       def deferred[A]: IO[Deferred[IO, A]] = base.deferred
       def monotonic: IO[FiniteDuration] = base.monotonic
       def realTime: IO[FiniteDuration] = realTimeReads.update(_ + 1) *> base.realTime
+      def sleep(time: FiniteDuration): IO[Unit] = base.sleep(time)
+    }
+
+  private def flatMapHookTemporal(
+      base: Temporal[IO],
+      afterStep: IO[Unit]
+  ): Temporal[IO] =
+    new Temporal[IO] {
+      def pure[A](x: A): IO[A] = base.pure(x)
+      override def map[A, B](fa: IO[A])(f: A => B): IO[B] = base.map(fa)(f)
+      def flatMap[A, B](fa: IO[A])(f: A => IO[B]): IO[B] =
+        base.flatMap(fa)(a => base.flatMap(afterStep)(_ => f(a)))
+      def tailRecM[A, B](a: A)(f: A => IO[Either[A, B]]): IO[B] = base.tailRecM(a)(f)
+      def raiseError[A](e: Throwable): IO[A] = base.raiseError(e)
+      def handleErrorWith[A](fa: IO[A])(f: Throwable => IO[A]): IO[A] = base.handleErrorWith(fa)(f)
+      def forceR[A, B](fa: IO[A])(fb: IO[B]): IO[B] = base.forceR(fa)(fb)
+      def uncancelable[A](body: Poll[IO] => IO[A]): IO[A] = base.uncancelable(body)
+      def canceled: IO[Unit] = base.canceled
+      def onCancel[A](fa: IO[A], fin: IO[Unit]): IO[A] = base.onCancel(fa, fin)
+      def unique: IO[Unique.Token] = base.unique
+      def start[A](fa: IO[A]): IO[Fiber[IO, Throwable, A]] = base.start(fa)
+      def never[A]: IO[A] = base.never
+      def cede: IO[Unit] = base.cede
+      override def racePair[A, B](
+          fa: IO[A],
+          fb: IO[B]
+      ): IO[Either[
+        (Outcome[IO, Throwable, A], Fiber[IO, Throwable, B]),
+        (Fiber[IO, Throwable, A], Outcome[IO, Throwable, B])
+      ]] =
+        base.racePair(fa, fb)
+      def ref[A](a: A): IO[Ref[IO, A]] = base.ref(a)
+      def deferred[A]: IO[Deferred[IO, A]] = base.deferred
+      def monotonic: IO[FiniteDuration] = base.monotonic
+      def realTime: IO[FiniteDuration] = base.realTime
       def sleep(time: FiniteDuration): IO[Unit] = base.sleep(time)
     }
 }

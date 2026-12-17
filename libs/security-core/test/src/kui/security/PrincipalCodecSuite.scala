@@ -1,9 +1,13 @@
 package kui.security
 
+import java.io.{ByteArrayOutputStream, PrintStream}
+import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
-import cats.Id
+import cats.data.EitherT
+import cats.{Eval, Id, Monad}
 import munit.FunSuite
 
 import kui.kernel.{RoleName, ServiceId, UserName}
@@ -173,11 +177,9 @@ final class PrincipalCodecSuite extends FunSuite {
   }
 
   test("request-line normalisation does not depend on the host locale") {
-    val previous = Locale.getDefault
-    try {
-      Locale.setDefault(Locale.forLanguageTag("tr-TR"))
+    LocaleGuard.withDefault(Locale.forLanguageTag("tr-TR")) {
       assertEquals(RequestDigest.ofRequestLine("options", "/topics").method, "OPTIONS")
-    } finally Locale.setDefault(previous)
+    }
   }
 
   test("two different calls never share a digest") {
@@ -210,5 +212,69 @@ final class PrincipalCodecSuite extends FunSuite {
 
     assertEquals(reasons.distinct.size, reasons.size)
     reasons.foreach(reason => assertEquals(reason, reason.toLowerCase))
+  }
+
+  test("unsigned emits no stderr output and matches inProcess verification semantics") {
+    type LazyAttempt[A] = EitherT[Eval, Throwable, A]
+
+    val unsignedErr = new ByteArrayOutputStream()
+    val unsignedResult = Console.withErr(new PrintStream(unsignedErr, true, StandardCharsets.UTF_8)) {
+      val unsignedCodec = PrincipalCodec.unsigned[LazyAttempt]
+      val token = unsignedCodec.sign(claims()).value.value.fold(error => fail(error.toString), identity)
+      unsignedCodec.verify(token, service, digest, now).value.value
+    }
+
+    assertEquals(unsignedErr.toString(StandardCharsets.UTF_8), "")
+    assertEquals(unsignedResult, Right(Right(claims().principal)))
+
+    val inProcessErr = new ByteArrayOutputStream()
+    val _ = Console.withErr(new PrintStream(inProcessErr, true, StandardCharsets.UTF_8)) {
+      PrincipalCodec.inProcess[Id]
+    }
+    assert(inProcessErr.toString(StandardCharsets.UTF_8).contains(PrincipalCodec.InProcessWarning))
+  }
+
+  test("unsigned defers sign and verify JSON work until the lazy effect is forced") {
+    type LazyAttempt[A] = EitherT[Eval, Throwable, A]
+
+    val lazyCodec = PrincipalCodec.unsigned[LazyAttempt]
+    val signEffect = lazyCodec.sign(claims())
+    assert(!signEffect.value.isInstanceOf[cats.Now[?]], "sign must not run eagerly before forcing")
+    val token = signEffect.value.value.fold(error => fail(error.toString), identity)
+
+    val verifyEffect = lazyCodec.verify(token, service, digest, now)
+    assert(!verifyEffect.value.isInstanceOf[cats.Now[?]], "verify must not run eagerly before forcing")
+    assertEquals(verifyEffect.value.value, Right(Right(claims().principal)))
+
+    val executed = new AtomicInteger(0)
+    val base = Monad[LazyAttempt]
+    val countingMonad: Monad[LazyAttempt] = new Monad[LazyAttempt] {
+      def pure[A](x: A): LazyAttempt[A] = base.pure(x)
+      def flatMap[A, B](fa: LazyAttempt[A])(f: A => LazyAttempt[B]): LazyAttempt[B] =
+        base.flatMap(fa) { a =>
+          val _ = executed.incrementAndGet()
+          f(a)
+        }
+      def tailRecM[A, B](a: A)(f: A => LazyAttempt[Either[A, B]]): LazyAttempt[B] = base.tailRecM(a)(f)
+    }
+
+    val countingCodec = PrincipalCodec.unsigned[LazyAttempt](using countingMonad)
+    val deferredSign = countingCodec.sign(claims())
+    assertEquals(executed.get(), 0)
+    val signedToken = deferredSign.value.value.fold(error => fail(error.toString), identity)
+    assertEquals(executed.get(), 1)
+
+    val deferredVerify = countingCodec.verify(signedToken, service, digest, now)
+    assertEquals(executed.get(), 1)
+    assertEquals(deferredVerify.value.value, Right(Right(claims().principal)))
+    assertEquals(executed.get(), 2)
+
+    val deferredMalformed = countingCodec.verify(SignedPrincipal.unsafe("not json"), service, digest, now)
+    assertEquals(executed.get(), 2)
+    deferredMalformed.value.value match {
+      case Right(Left(PrincipalError.Malformed(_))) => ()
+      case other => fail(s"expected Malformed, got $other")
+    }
+    assertEquals(executed.get(), 3)
   }
 }

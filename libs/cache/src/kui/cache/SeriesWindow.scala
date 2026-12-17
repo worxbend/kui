@@ -2,6 +2,7 @@ package kui.cache
 
 import java.time.{Duration as JavaDuration, Instant}
 
+import scala.annotation.tailrec
 import scala.concurrent.duration.{FiniteDuration, MILLISECONDS}
 
 /** One reading and the bucket it was filed under. */
@@ -70,13 +71,14 @@ final case class SeriesWindow[A] private (
   /** The longest period the ring could ever answer, whatever the clock says.
     *
     * `maxAge` alone is not it: a window of sixty samples at one minute cannot answer a 24h question however
-    * long it has been running. Computed in `BigInt` because `step * maxSamples` overflows a `Long` for a
-    * configuration nobody would write but a fuzzer will.
+    * long it has been running. Uses overflow-safe `Long` division so `step * maxSamples` never overflows and
+    * never allocates `BigInt` on steady-state window construction.
     */
   private val capacityMillis: Long = {
-    val product = BigInt(stepMillis) * BigInt(maxSamples)
-    val ceiling = BigInt(maxAge.toMillis)
-    (if product < ceiling then product else ceiling).toLong
+    val ceiling = maxAge.toMillis
+    val samplesLong = maxSamples.toLong
+    if stepMillis > ceiling / samplesLong then ceiling
+    else stepMillis * samplesLong
   }
 
   def isEmpty: Boolean = samples.isEmpty
@@ -98,7 +100,9 @@ final case class SeriesWindow[A] private (
     */
   def valueAt(at: Instant): Option[A] = {
     val start = bucketStart(at)
-    samples.find(_.at == start).map(_.value)
+    val index = lowerBound(samples, start)
+    if index < samples.length && samples(index).at == start then Some(samples(index).value)
+    else None
   }
 
   /** Whether a sample at this instant would be kept rather than dropped as already too old.
@@ -132,12 +136,21 @@ final case class SeriesWindow[A] private (
     }
   }
 
+  /** Whether [[evict]] at `now` would drop at least one sample. Used by `SeriesWindowCell` to avoid no-op
+    * `Ref` CAS writes on steady-state reads.
+    */
+  private[cache] def needsEviction(now: Instant): Boolean =
+    samples.size > maxSamples ||
+      (samples.nonEmpty && samples(0).at.isBefore(now.minusMillis(maxAge.toMillis)))
+
   /** Drops everything older than `maxAge` relative to `now`.
     *
     * `record` already evicts, so this is for a window that has stopped being fed: an exporter that went away
     * an hour ago must not keep an hour-old sample readable as though it were current.
     */
-  def evict(now: Instant): SeriesWindow[A] = copy(samples = evicted(samples, now))
+  def evict(now: Instant): SeriesWindow[A] =
+    if !needsEviction(now) then this
+    else copy(samples = evicted(samples, now))
 
   /** The longest period this window can answer honestly at `now`.
     *
@@ -173,12 +186,26 @@ final case class SeriesWindow[A] private (
       val last = bucketStart(now)
       // Bounded by `maxSamples`, because `period` is bounded by `capacityMillis` above.
       val count = Math.ceil(period.toMillis.toDouble / stepMillis.toDouble).toInt
-      val byStart = samples.iterator.map(sample => sample.at -> sample.value).toMap
+      val firstStart = last.minusMillis((count - 1).toLong * stepMillis)
+      val len = samples.length
+      val builder = Vector.newBuilder[SeriesBucket[A]]
+      builder.sizeHint(count)
 
-      Vector.tabulate(count) { index =>
-        val start = last.minusMillis((count - 1 - index).toLong * stepMillis)
-        SeriesBucket(start, byStart.get(start))
-      }
+      @tailrec
+      def loop(index: Int, cursor: Int): Vector[SeriesBucket[A]] =
+        if index >= count then builder.result()
+        else {
+          val start = last.minusMillis((count - 1 - index).toLong * stepMillis)
+          if cursor < len && samples(cursor).at == start then {
+            val _ = builder += SeriesBucket(start, Some(samples(cursor).value))
+            loop(index + 1, cursor + 1)
+          } else {
+            val _ = builder += SeriesBucket(start, None)
+            loop(index + 1, cursor)
+          }
+        }
+
+      loop(0, lowerBound(samples, firstStart))
     }
 
   /** The readings over `period`, gaps dropped, oldest first.
@@ -188,11 +215,41 @@ final case class SeriesWindow[A] private (
     * printed as a day; it can only be computed over the minutes of that day that were actually sampled.
     */
   def valuesOver(period: FiniteDuration, now: Instant): Option[Vector[A]] =
-    bucketsOver(period, now).map(_.flatMap(_.value))
+    Option.when(spans(period, now)) {
+      val last = bucketStart(now)
+      val count = Math.ceil(period.toMillis.toDouble / stepMillis.toDouble).toInt
+      val firstStart = last.minusMillis((count - 1).toLong * stepMillis)
+      val len = samples.length
+      val builder = Vector.newBuilder[A]
+
+      @tailrec
+      def loop(cursor: Int): Vector[A] =
+        if cursor >= len || samples(cursor).at.isAfter(last) then builder.result()
+        else {
+          val _ = builder += samples(cursor).value
+          loop(cursor + 1)
+        }
+
+      loop(lowerBound(samples, firstStart))
+    }
 
   private def horizonFor(newest: Instant): Instant = {
     val known = latest.fold(newest)(sample => if sample.at.isAfter(newest) then sample.at else newest)
     known.minusMillis(maxAge.toMillis)
+  }
+
+  /** First index in sorted `from` whose sample instant is not before `target`, or `from.length`. */
+  private def lowerBound(from: Vector[SeriesSample[A]], target: Instant): Int = {
+    @tailrec
+    def loop(lo: Int, hi: Int): Int =
+      if lo >= hi then lo
+      else {
+        val mid = lo + ((hi - lo) >>> 1)
+        if from(mid).at.isBefore(target) then loop(mid + 1, hi)
+        else loop(lo, mid)
+      }
+
+    loop(0, from.length)
   }
 
   /** Appends, which is the only path a scrape ever takes, and inserts in order when a clock went backwards.
@@ -201,9 +258,9 @@ final case class SeriesWindow[A] private (
     into.lastOption match {
       case None => Vector(sample)
       case Some(last) if last.at.isBefore(sample.at) => into :+ sample
-      case Some(last) if last.at == sample.at => into.init :+ sample
+      case Some(last) if last.at == sample.at => into.updated(into.length - 1, sample)
       case Some(_) =>
-        val index = into.indexWhere(!_.at.isBefore(sample.at))
+        val index = lowerBound(into, sample.at)
         if into(index).at == sample.at then into.updated(index, sample)
         else into.patch(index, Vector(sample), 0)
     }
@@ -213,7 +270,8 @@ final case class SeriesWindow[A] private (
     */
   private def evicted(from: Vector[SeriesSample[A]], now: Instant): Vector[SeriesSample[A]] = {
     val horizon = now.minusMillis(maxAge.toMillis)
-    val fresh = from.dropWhile(_.at.isBefore(horizon))
+    val firstFresh = lowerBound(from, horizon)
+    val fresh = if firstFresh == 0 then from else from.drop(firstFresh)
 
     if fresh.size <= maxSamples then fresh else fresh.takeRight(maxSamples)
   }

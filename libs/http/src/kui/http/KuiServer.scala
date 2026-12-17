@@ -1,7 +1,7 @@
 package kui.http
 
 import java.net.BindException
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
+import java.util.concurrent.atomic.AtomicReference
 
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
@@ -21,8 +21,10 @@ import io.netty.handler.codec.http.{
   HttpResponse,
   HttpResponseStatus,
   HttpServerCodec,
+  HttpServerExpectContinueHandler,
   HttpUtil,
-  HttpVersion
+  HttpVersion,
+  LastHttpContent
 }
 import io.netty.util.ReferenceCountUtil
 import org.typelevel.log4cats.StructuredLogger
@@ -163,6 +165,11 @@ object KuiServer {
               "requestBodyLimitHandler",
               new RequestBodyLimitHandler(maxRequestBodyBytes)
             )
+            val _ = pipeline.addAfter(
+              "requestBodyLimitHandler",
+              "expectContinueHandler",
+              new HttpServerExpectContinueHandler()
+            )
             ()
           }
       )
@@ -180,75 +187,176 @@ object KuiServer {
 
   /** Enforces a hard inbound request body byte limit directly after `HttpServerCodec`, rejecting both
     * oversized `Content-Length` headers and chunked streams with `413 Payload Too Large` before downstream
-    * handlers buffer the request body.
+    * handlers buffer the request body while preserving HTTP/1.1 exchange boundaries across `1xx` interim
+    * responses, early final responses, and keep-alive pipelining.
     */
   final private class RequestBodyLimitHandler(maxRequestBodyBytes: Long) extends ChannelDuplexHandler {
-    private val bytesRead = new AtomicLong(0L)
-    private val rejecting = new AtomicBoolean(false)
-    private val responseStarted = new AtomicBoolean(false)
-    private val protocolVersion = new AtomicReference[HttpVersion](HttpVersion.HTTP_1_1)
+    private val state = new AtomicReference[ChannelState](ChannelState.Initial)
 
     override def channelRead(ctx: ChannelHandlerContext, msg: AnyRef): Unit =
-      if rejecting.get() then {
-        val _ = ReferenceCountUtil.release(msg)
-      } else
-        msg match {
-          case request: HttpRequest =>
-            bytesRead.set(0L)
-            responseStarted.set(false)
-            protocolVersion.set(request.protocolVersion())
-            val declaredLength = HttpUtil.getContentLength(request, -1L)
-            val inlineBytes = request match {
-              case full: FullHttpRequest => full.content().readableBytes().toLong
-              case _ => 0L
-            }
-            if declaredLength > maxRequestBodyBytes || inlineBytes > maxRequestBodyBytes then
-              reject(ctx, request.protocolVersion(), msg)
-            else {
-              if inlineBytes > 0L then bytesRead.set(inlineBytes)
+      state.get().rejection match {
+        case RejectionState.None =>
+          msg match {
+            case request: HttpRequest =>
+              val declaredLength = HttpUtil.getContentLength(request, -1L)
+              val inlineBytes = request match {
+                case full: FullHttpRequest => full.content().readableBytes().toLong
+                case _ => 0L
+              }
+              if declaredLength > maxRequestBodyBytes || inlineBytes > maxRequestBodyBytes then
+                rejectOnRequest(ctx, request.protocolVersion(), msg)
+              else {
+                val current = state.get()
+                state.set(
+                  current.copy(
+                    bytesRead = inlineBytes,
+                    protocolVersion = request.protocolVersion(),
+                    requestsForwarded = current.requestsForwarded + 1L
+                  )
+                )
+                val _ = ctx.fireChannelRead(msg)
+              }
+
+            case content: HttpContent =>
+              val current = state.get()
+              val chunkBytes = content.content().readableBytes().toLong
+              if chunkBytes > maxRequestBodyBytes - current.bytesRead then rejectOnContent(ctx, msg)
+              else {
+                state.set(current.copy(bytesRead = current.bytesRead + chunkBytes))
+                val _ = ctx.fireChannelRead(msg)
+              }
+
+            case _ =>
               val _ = ctx.fireChannelRead(msg)
-            }
+          }
 
-          case content: HttpContent =>
-            val chunkBytes = content.content().readableBytes().toLong
-            val previous = bytesRead.getAndAdd(chunkBytes)
-            if chunkBytes > maxRequestBodyBytes - previous then reject(ctx, protocolVersion.get(), msg)
-            else {
-              val _ = ctx.fireChannelRead(msg)
-            }
-
-          case _ =>
-            val _ = ctx.fireChannelRead(msg)
-        }
-
-    override def write(ctx: ChannelHandlerContext, msg: AnyRef, promise: ChannelPromise): Unit =
-      if rejecting.get() then {
-        val _ = ReferenceCountUtil.release(msg)
-        val _ = promise.trySuccess()
-      } else {
-        msg match {
-          case _: HttpResponse => responseStarted.set(true)
-          case _ => ()
-        }
-        val _ = ctx.write(msg, promise)
+        case _ =>
+          val _ = ReferenceCountUtil.release(msg)
       }
 
-    private def reject(ctx: ChannelHandlerContext, version: HttpVersion, msg: AnyRef): Unit = {
-      rejecting.set(true)
-      val _ = ReferenceCountUtil.release(msg)
-      if !responseStarted.getAndSet(true) then {
-        val response = new DefaultFullHttpResponse(
-          version,
-          HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE,
-          Unpooled.EMPTY_BUFFER
-        )
-        val _ = response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, 0)
-        val _ = response.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE)
-        val _ = ctx.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE)
-      } else {
-        val _ = ctx.close()
+    override def write(ctx: ChannelHandlerContext, msg: AnyRef, promise: ChannelPromise): Unit = {
+      val current = state.get()
+      current.rejection match {
+        case RejectionState.Done =>
+          val _ = ReferenceCountUtil.release(msg)
+          val _ = promise.trySuccess()
+
+        case _ =>
+          val updated = msg match {
+            case response: HttpResponse =>
+              if response.status().code() >= 200 then
+                response match {
+                  case _: LastHttpContent =>
+                    current.copy(
+                      finalResponseStarted = false,
+                      responsesCompleted = current.responsesCompleted + 1L
+                    )
+                  case _ =>
+                    current.copy(finalResponseStarted = true)
+                }
+              else current
+
+            case _: LastHttpContent =>
+              if current.finalResponseStarted then
+                current.copy(
+                  finalResponseStarted = false,
+                  responsesCompleted = current.responsesCompleted + 1L
+                )
+              else current
+
+            case _ => current
+          }
+
+          updated.rejection match {
+            case RejectionState.Pending413(afterCompletedCount, version)
+                if updated.responsesCompleted >= afterCompletedCount && !updated.finalResponseStarted =>
+              state.set(updated.copy(rejection = RejectionState.Done))
+              val _ = ctx.write(msg, promise)
+              write413AndClose(ctx, version)
+
+            case RejectionState.PendingClose(afterCompletedCount)
+                if updated.responsesCompleted >= afterCompletedCount && !updated.finalResponseStarted =>
+              state.set(updated.copy(rejection = RejectionState.Done))
+              val _ = ctx.write(msg, promise)
+              val _ = ctx.writeAndFlush(Unpooled.EMPTY_BUFFER).addListener(ChannelFutureListener.CLOSE)
+
+            case _ =>
+              state.set(updated)
+              val _ = ctx.write(msg, promise)
+          }
       }
     }
+
+    private def rejectOnRequest(ctx: ChannelHandlerContext, version: HttpVersion, msg: AnyRef): Unit = {
+      val _ = ReferenceCountUtil.release(msg)
+      val current = state.get()
+      if current.responsesCompleted >= current.requestsForwarded && !current.finalResponseStarted then {
+        state.set(current.copy(rejection = RejectionState.Done))
+        write413AndClose(ctx, version)
+      } else {
+        state.set(
+          current.copy(rejection = RejectionState.Pending413(current.requestsForwarded, version))
+        )
+      }
+    }
+
+    private def rejectOnContent(ctx: ChannelHandlerContext, msg: AnyRef): Unit = {
+      val _ = ReferenceCountUtil.release(msg)
+      val current = state.get()
+      val currentSeq = current.requestsForwarded
+      val priorCount = math.max(0L, currentSeq - 1L)
+      if current.responsesCompleted >= currentSeq then {
+        state.set(current.copy(rejection = RejectionState.Done))
+        val _ = ctx.writeAndFlush(Unpooled.EMPTY_BUFFER).addListener(ChannelFutureListener.CLOSE)
+      } else if current.responsesCompleted == priorCount && current.finalResponseStarted then {
+        state.set(current.copy(rejection = RejectionState.PendingClose(currentSeq)))
+      } else if current.responsesCompleted == priorCount then {
+        state.set(current.copy(rejection = RejectionState.Done))
+        write413AndClose(ctx, current.protocolVersion)
+      } else {
+        state.set(
+          current.copy(rejection = RejectionState.Pending413(priorCount, current.protocolVersion))
+        )
+      }
+    }
+
+    private def write413AndClose(ctx: ChannelHandlerContext, version: HttpVersion): Unit = {
+      val response = new DefaultFullHttpResponse(
+        version,
+        HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE,
+        Unpooled.EMPTY_BUFFER
+      )
+      val _ = response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, 0)
+      val _ = response.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE)
+      val _ = ctx.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE)
+    }
+  }
+
+  private enum RejectionState {
+    case None
+    case Pending413(afterCompletedCount: Long, version: HttpVersion)
+    case PendingClose(afterCompletedCount: Long)
+    case Done
+  }
+
+  final private case class ChannelState(
+      bytesRead: Long,
+      protocolVersion: HttpVersion,
+      requestsForwarded: Long,
+      responsesCompleted: Long,
+      finalResponseStarted: Boolean,
+      rejection: RejectionState
+  )
+
+  private object ChannelState {
+    val Initial: ChannelState = ChannelState(
+      bytesRead = 0L,
+      protocolVersion = HttpVersion.HTTP_1_1,
+      requestsForwarded = 0L,
+      responsesCompleted = 0L,
+      finalResponseStarted = false,
+      rejection = RejectionState.None
+    )
   }
 
   /** Starts, and turns "the port is in use" into a message that says which port.

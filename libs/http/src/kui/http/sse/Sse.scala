@@ -2,11 +2,12 @@ package kui.http.sse
 
 import java.nio.charset.StandardCharsets
 
+import scala.collection.immutable.Queue as ScalaQueue
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 import cats.Monad
-import cats.effect.kernel.{Clock, Resource, Sync, Temporal}
-import cats.effect.std.Queue
+import cats.effect.kernel.{Clock, Deferred, Ref, Resource, Sync, Temporal}
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import fs2.{Pull, Stream}
 import org.typelevel.log4cats.StructuredLogger
@@ -243,43 +244,122 @@ object Sse {
       config: SseConfig,
       instruments: Instruments[F]
   ): Stream[F, SseEvent] =
-    Stream.eval(Queue.bounded[F, Option[SseEvent]](math.max(1, config.bufferSize))).flatMap { queue =>
-      // The terminator has to go in without ever waiting *forever* for room. This runs as a stream
-      // finaliser, and fs2 runs finalisers uncancelably: when the client disconnects, `concurrently`
-      // interrupts the producer and then waits for exactly this. A plain blocking `offer` against a
-      // full queue that no longer has a reader never completes, so the request fiber, the queue and
-      // whatever the source held open — a registry subscription, a Kafka consumer — would leak, one
-      // per disconnect.
-      //
-      // Making room the way the overflow path does would be non-blocking, but it would also throw
-      // away the last event the reader has not taken yet — and on a stream whose final act is a
-      // `done` event sitting alone in the buffer, that discarded event *is* the terminal event
-      // ADR-035 promises. So: offer without waiting first, which is the ordinary case; failing
-      // that, wait a bounded moment for the reader to take one, which is all a live reader needs;
-      // and only once that moment has passed with nothing drained start dropping to force the
-      // terminator through. A reader that is gone costs one `TerminateGrace` and then finishes.
-      def terminate: F[Unit] =
-        queue.tryOffer(None).flatMap {
-          case true => Temporal[F].unit
-          case false =>
-            Temporal[F].timeoutTo(
-              queue.offer(None),
-              TerminateGrace,
-              queue.tryTake *> instruments.dropped *> terminate
-            )
-        }
+    Stream
+      .eval(
+        Ref
+          .of[F, BufferState[F]](BufferState(ScalaQueue.empty, size = 0, closed = false, waiter = None))
+          .map(new DropOldestBuffer[F](math.max(1, config.bufferSize), _))
+      )
+      .flatMap { buffer =>
+        val producer = source
+          .evalMap { event =>
+            buffer.offer(event).flatMap(dropped => Temporal[F].whenA(dropped)(instruments.dropped))
+          }
+          .onFinalize(buffer.close)
 
-      val producer = source
-        .evalMap { event =>
-          queue.tryOffer(Some(event)).flatMap {
-            case true => Temporal[F].unit
-            case false => queue.tryTake *> instruments.dropped *> queue.offer(Some(event))
+        Stream.repeatEval(buffer.take).unNoneTerminate.concurrently(producer)
+      }
+
+  private enum TakeStep {
+    case Emit(event: SseEvent)
+    case Closed
+    case Retry
+  }
+
+  final private case class BufferState[F[_]](
+      items: ScalaQueue[SseEvent],
+      size: Int,
+      closed: Boolean,
+      waiter: Option[Deferred[F, Unit]]
+  )
+
+  /** Lock-free single-consumer bounded drop-oldest buffer whose `close` marks EOF without sharing slots with
+    * events, so terminal `done`/`error` events are never evicted under slow readers and client disconnects
+    * complete immediately with exact drop accounting.
+    */
+  final private class DropOldestBuffer[F[_]: Temporal](
+      maxSize: Int,
+      state: Ref[F, BufferState[F]]
+  ) {
+
+    def offer(event: SseEvent): F[Boolean] =
+      state
+        .modify { current =>
+          if current.closed then (current, (false, None))
+          else {
+            val dropped = current.size >= maxSize
+            val trimmed = if dropped then current.items.tail else current.items
+            val nextSize = if dropped then current.size else current.size + 1
+            (
+              current.copy(items = trimmed.enqueue(event), size = nextSize, waiter = None),
+              (dropped, current.waiter)
+            )
           }
         }
-        .onFinalize(terminate)
+        .flatMap { case (dropped, waiter) =>
+          waiter.traverse_(_.complete(()).void).as(dropped)
+        }
 
-      Stream.fromQueueNoneTerminated(queue).concurrently(producer)
-    }
+    def close: F[Unit] =
+      state
+        .modify { current =>
+          if current.closed then (current, None)
+          else (current.copy(closed = true, waiter = None), current.waiter)
+        }
+        .flatMap(_.traverse_(_.complete(()).void))
+
+    def take: F[Option[SseEvent]] =
+      takeStep.flatMap {
+        case TakeStep.Emit(event) => Temporal[F].pure(Some(event))
+        case TakeStep.Closed => Temporal[F].pure(None)
+        case TakeStep.Retry => take
+      }
+
+    private def takeStep: F[TakeStep] =
+      state
+        .modify { current =>
+          current.items.dequeueOption match {
+            case Some((head, rest)) =>
+              (current.copy(items = rest, size = current.size - 1), TakeStep.Emit(head))
+            case None if current.closed =>
+              (current, TakeStep.Closed)
+            case None =>
+              (current, TakeStep.Retry)
+          }
+        }
+        .flatMap {
+          case TakeStep.Retry => awaitWake
+          case done => Temporal[F].pure(done)
+        }
+
+    private def awaitWake: F[TakeStep] =
+      Temporal[F].uncancelable { poll =>
+        Deferred[F, Unit].flatMap { signal =>
+          state
+            .modify { current =>
+              current.items.dequeueOption match {
+                case Some((head, rest)) =>
+                  (current.copy(items = rest, size = current.size - 1), TakeStep.Emit(head))
+                case None if current.closed =>
+                  (current, TakeStep.Closed)
+                case None =>
+                  (current.copy(waiter = Some(signal)), TakeStep.Retry)
+              }
+            }
+            .flatMap {
+              case TakeStep.Retry =>
+                poll(signal.get)
+                  .onCancel(
+                    state.update(current =>
+                      if current.waiter.exists(_ eq signal) then current.copy(waiter = None) else current
+                    )
+                  )
+                  .as(TakeStep.Retry)
+              case done => Temporal[F].pure(done)
+            }
+        }
+      }
+  }
 
   /** The two stream metrics of `ARCHITECTURE.md` §13, wired once so every stream in every milestone is
     * measured without extra code.
@@ -348,12 +428,4 @@ object Sse {
     SseEventName.Capabilities -> Attribute(MetricNames.Attr.Event, SseEventName.Capabilities),
     SseEventName.Row -> Attribute(MetricNames.Attr.Event, SseEventName.Row)
   )
-
-  /** How long the terminator waits for room in a full buffer before it starts making room itself.
-    *
-    * Short enough that a disconnected client cannot pin a request fiber for any length of time, and long
-    * enough that a reader which is merely between takes is never mistaken for one that has gone away. It is
-    * only ever reached when the buffer is full at the exact moment the stream ends.
-    */
-  private val TerminateGrace: FiniteDuration = 1.second
 }

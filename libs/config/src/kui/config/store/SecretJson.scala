@@ -1,6 +1,6 @@
 package kui.config.store
 
-import io.circe.{Decoder, Encoder, Json}
+import io.circe.{Decoder, Encoder, Json, JsonNumber, JsonObject}
 
 import kui.kernel.Secret
 
@@ -48,14 +48,33 @@ object SecretJson {
     * topic in the clear because somebody forgot to register it. The assertion is the whole reason the marker
     * convention was chosen over a registry of field paths.
     */
-  def isFullyEncrypted(payload: Json): Boolean = plaintextPaths(payload).isEmpty
+  def isFullyEncrypted(payload: Json): Boolean = !hasMarker(payload, PlaintextField)
 
   /** Whether `json` is exactly a marker object for `field` — one field, of that name, holding the expected
     * shape. A payload field that merely *contains* a `$secret` key among others is not a marker, because
     * replacing it wholesale on encryption would silently drop its siblings.
     */
   private[store] def isMarker(json: Json, field: String): Boolean =
-    json.asObject.exists(obj => obj.keys.toList == List(field))
+    json.asObject.exists(obj => obj.size == 1 && obj.contains(field))
+
+  /** Pure, short-circuiting check for whether any node in `json` is a `field` marker object. */
+  private[store] def hasMarker(json: Json, field: String): Boolean =
+    if field == PlaintextField then json.foldWith(hasPlaintextMarkerFolder)
+    else if field == CipherField then json.foldWith(hasCipherMarkerFolder)
+    else json.foldWith(markerFolder(field))
+
+  private def markerFolder(field: String): Json.Folder[Boolean] = new Json.Folder[Boolean] {
+    def onNull: Boolean = false
+    def onBoolean(value: Boolean): Boolean = false
+    def onNumber(value: JsonNumber): Boolean = false
+    def onString(value: String): Boolean = false
+    def onArray(value: Vector[Json]): Boolean = value.exists(_.foldWith(this))
+    def onObject(value: JsonObject): Boolean =
+      (value.size == 1 && value.contains(field)) || value.values.exists(_.foldWith(this))
+  }
+
+  private val hasPlaintextMarkerFolder: Json.Folder[Boolean] = markerFolder(PlaintextField)
+  private val hasCipherMarkerFolder: Json.Folder[Boolean] = markerFolder(CipherField)
 
   private def collect(json: Json, path: String, field: String): List[String] =
     if isMarker(json, field) then List(path)

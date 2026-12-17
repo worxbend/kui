@@ -11,7 +11,7 @@ import org.typelevel.otel4s.metrics.Counter
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.model.StatusCode
 import sttp.tapir.server.ServerEndpoint
-import sttp.tapir.{extractFromRequest, statusCode, Endpoint, EndpointInput}
+import sttp.tapir.{extractFromRequest, header, statusCode, Endpoint, EndpointInput}
 
 import kui.contracts.ErrorEnvelope
 import kui.kernel.error.KuiError
@@ -93,7 +93,7 @@ final class SecuredRoutes[F[_]: Async](
       logger: StructuredLogger[F]
   ) = this(principals, service, rejections, logger, RbacGuard.allowAll[F])
 
-  import SecuredRoutes.{Failure, RequestInfo}
+  import SecuredRoutes.{RequestInfo, WiredFailure}
 
   /** Binds an endpoint with no request body. Verification happens before anything is decoded. */
   def apply[I, O](endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, O, Any])(
@@ -102,9 +102,10 @@ final class SecuredRoutes[F[_]: Async](
     endpoint
       .securityIn(SecuredRoutes.requestInfo)
       .errorOut(statusCode)
+      .errorOut(header[String](Correlation.HeaderName))
       .serverSecurityLogic[(Principal, RequestInfo), F] { case (token, info) =>
         PrincipalVerification
-          .secured[F, Failure](principals, service, logger, rejections)(SecuredRoutes.failure[F])(
+          .secured[F, WiredFailure](principals, service, logger, rejections)(SecuredRoutes.renderFailure[F])(
             token,
             info.context
           )
@@ -115,8 +116,8 @@ final class SecuredRoutes[F[_]: Async](
           authorized(endpoint, principal, info) {
             logic(principal)(input)
           }.flatMap {
-            case Right(value) => value.asRight[Failure].pure[F]
-            case Left(error) => SecuredRoutes.failure[F](error, info.context).map(_.asLeft[O])
+            case Right(value) => value.asRight[WiredFailure].pure[F]
+            case Left(error) => SecuredRoutes.renderFailure[F](error, info.context).map(_.asLeft[O])
           }
       }
 
@@ -136,9 +137,10 @@ final class SecuredRoutes[F[_]: Async](
     endpoint
       .securityIn(SecuredRoutes.requestInfo)
       .errorOut(statusCode)
+      .errorOut(header[String](Correlation.HeaderName))
       .serverSecurityLogic[(Principal, RequestInfo), F] { case (token, info) =>
         PrincipalVerification
-          .secured[F, Failure](principals, service, logger, rejections)(SecuredRoutes.failure[F])(
+          .secured[F, WiredFailure](principals, service, logger, rejections)(SecuredRoutes.renderFailure[F])(
             token,
             info.context
           )
@@ -149,8 +151,8 @@ final class SecuredRoutes[F[_]: Async](
           authorized(endpoint, principal, info) {
             logic(principal)(info.context)(input)
           }.flatMap {
-            case Right(value) => value.asRight[Failure].pure[F]
-            case Left(error) => SecuredRoutes.failure[F](error, info.context).map(_.asLeft[O])
+            case Right(value) => value.asRight[WiredFailure].pure[F]
+            case Left(error) => SecuredRoutes.renderFailure[F](error, info.context).map(_.asLeft[O])
           }
       }
 
@@ -210,11 +212,12 @@ final class SecuredRoutes[F[_]: Async](
     endpoint
       .securityIn(SecuredRoutes.requestInfo)
       .errorOut(statusCode)
+      .errorOut(header[String](Correlation.HeaderName))
       // Carries the token through unverified. Nothing downstream can forget to check it: the only thing
       // that can be done with the pair below is to verify it, which either yields a `Principal` or
       // renders the refusal.
       .serverSecurityLogic[(SignedPrincipal, RequestInfo), F] { case (token, info) =>
-        (token, info).asRight[Failure].pure[F]
+        (token, info).asRight[WiredFailure].pure[F]
       }
       .serverLogic { case (token, info) =>
         input =>
@@ -224,7 +227,7 @@ final class SecuredRoutes[F[_]: Async](
           )
 
           PrincipalVerification.verify[F](principals, service, logger, rejections)(token, bound).flatMap {
-            case Left(error) => SecuredRoutes.failure[F](error, bound).map(_.asLeft[O])
+            case Left(error) => SecuredRoutes.renderFailure[F](error, bound).map(_.asLeft[O])
             case Right(principal) =>
               authorizeCall(principal, bound, info.pathSegments, input)
                 .flatMap {
@@ -232,8 +235,8 @@ final class SecuredRoutes[F[_]: Async](
                   case Left(refusal) => refusal.asLeft[O].pure[F]
                 }
                 .flatMap {
-                  case Right(value) => value.asRight[Failure].pure[F]
-                  case Left(error) => SecuredRoutes.failure[F](error, bound).map(_.asLeft[O])
+                  case Right(value) => value.asRight[WiredFailure].pure[F]
+                  case Left(error) => SecuredRoutes.renderFailure[F](error, bound).map(_.asLeft[O])
                 }
           }
       }
@@ -258,6 +261,13 @@ object SecuredRoutes {
 
   /** The two halves of an error response: the body the contract fixes and the status the code decides. */
   type Failure = (ErrorEnvelope, StatusCode)
+
+  private type WiredFailure = (ErrorEnvelope, StatusCode, String)
+
+  private def renderFailure[F[_]: Sync](error: KuiError, ctx: RequestContext): F[WiredFailure] =
+    failure[F](error, ctx).map { case (envelope, status) =>
+      (envelope, status, envelope.correlationId)
+    }
 
   /** Reads what verification and error reporting need off the request, once.
     *

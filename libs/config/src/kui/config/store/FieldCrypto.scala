@@ -158,66 +158,66 @@ object FieldCrypto {
       }
 
     def encryptPayload(key: StoreKey, payload: Json): F[Json] =
-      SecretJson.plaintextPaths(payload) match {
-        case Nil => Sync[F].pure(payload)
-        case _ =>
-          for {
-            encrypted <- rewrite(payload, "", SecretJson.PlaintextField) { (path, marker) =>
-              marker.hcursor.get[String](SecretJson.PlaintextField) match {
-                case Left(_) =>
-                  Sync[F].pure(
-                    Left(
-                      StoreError.MalformedRecord(key.render, s"the secret marker at '$path' is not a string")
-                    )
+      if !SecretJson.hasMarker(payload, SecretJson.PlaintextField) then Sync[F].pure(payload)
+      else
+        for {
+          encrypted <- rewrite(payload, "", SecretJson.PlaintextField) { (path, marker) =>
+            marker.hcursor.get[String](SecretJson.PlaintextField) match {
+              case Left(_) =>
+                Sync[F].pure(
+                  Left(
+                    StoreError.MalformedRecord(key.render, s"the secret marker at '$path' is not a string")
                   )
-                case Right(plaintext) =>
-                  encryptBytes(aad(key, path), plaintext.getBytes(StandardCharsets.UTF_8))
-                    .map(blob => Right(Json.obj(SecretJson.CipherField -> blob.asJson)))
-              }
+                )
+              case Right(plaintext) =>
+                encryptBytes(aad(key, path), plaintext.getBytes(StandardCharsets.UTF_8))
+                  .map(blob => Right(Json.obj(SecretJson.CipherField -> blob.asJson)))
             }
-            // Costs one tree walk on a write that happens a few times a day, and it is the whole
-            // difference between "KUI encrypts secrets" and "KUI encrypts the secrets it remembered".
-            checked <- Sync[F].raiseWhen(!SecretJson.isFullyEncrypted(encrypted))(
-              new StoreFailure(
-                StoreError.MalformedRecord(
-                  key.render,
-                  s"a plaintext secret survived encryption at ${SecretJson.plaintextPaths(encrypted).mkString(", ")}"
-                )
-              )
-            ) *> Sync[F].pure(encrypted)
-          } yield checked
-      }
-
-    def decryptPayload(key: StoreKey, payload: Json): F[Either[StoreError, Json]] =
-      rewrite(payload, "", SecretJson.CipherField) { (path, node) =>
-        node.hcursor.get[CipherBlob](SecretJson.CipherField) match {
-          case Left(failure) =>
-            Sync[F].pure(
-              Left(
-                StoreError.MalformedRecord(
-                  key.render,
-                  s"the '$path' cipher node is unreadable: ${failure.message}"
-                )
+          }
+          // Costs one tree walk on a write that happens a few times a day, and it is the whole
+          // difference between "KUI encrypts secrets" and "KUI encrypts the secrets it remembered".
+          checked <- Sync[F].raiseWhen(!SecretJson.isFullyEncrypted(encrypted))(
+            new StoreFailure(
+              StoreError.MalformedRecord(
+                key.render,
+                s"a plaintext secret survived encryption at ${SecretJson.plaintextPaths(encrypted).mkString(", ")}"
               )
             )
-          case Right(blob) =>
-            decryptBytes(aad(key, path), blob).map {
-              case Left(StoreError.DecryptionFailed(keyId, _)) =>
-                Left(StoreError.DecryptionFailed(keyId, path))
-              case Left(other) => Left(other)
-              case Right(bytes) =>
-                Right(
-                  Json.obj(
-                    SecretJson.PlaintextField -> Json.fromString(new String(bytes, StandardCharsets.UTF_8))
+          ) *> Sync[F].pure(encrypted)
+        } yield checked
+
+    def decryptPayload(key: StoreKey, payload: Json): F[Either[StoreError, Json]] =
+      if !SecretJson.hasMarker(payload, SecretJson.CipherField) then Sync[F].pure(Right(payload))
+      else
+        rewrite(payload, "", SecretJson.CipherField) { (path, node) =>
+          node.hcursor.get[CipherBlob](SecretJson.CipherField) match {
+            case Left(failure) =>
+              Sync[F].pure(
+                Left(
+                  StoreError.MalformedRecord(
+                    key.render,
+                    s"the '$path' cipher node is unreadable: ${failure.message}"
                   )
                 )
-            }
+              )
+            case Right(blob) =>
+              decryptBytes(aad(key, path), blob).map {
+                case Left(StoreError.DecryptionFailed(keyId, _)) =>
+                  Left(StoreError.DecryptionFailed(keyId, path))
+                case Left(other) => Left(other)
+                case Right(bytes) =>
+                  Right(
+                    Json.obj(
+                      SecretJson.PlaintextField -> Json.fromString(new String(bytes, StandardCharsets.UTF_8))
+                    )
+                  )
+              }
+          }
+        }.map(json => Right(json).withLeft[StoreError]).recoverWith { case failure: StoreFailure =>
+          // `rewrite` aborts the walk by raising, so that a caller never sees a half-decrypted payload.
+          // Anything else that failed is not a store error and keeps propagating.
+          Sync[F].pure(Left(failure.error))
         }
-      }.map(json => Right(json).withLeft[StoreError]).recoverWith { case failure: StoreFailure =>
-        // `rewrite` aborts the walk by raising, so that a caller never sees a half-decrypted payload.
-        // Anything else that failed is not a store error and keeps propagating.
-        Sync[F].pure(Left(failure.error))
-      }
 
     /** Walks the tree once, replacing every node that is exactly a `field` marker with what `f` returns.
       *

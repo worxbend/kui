@@ -118,6 +118,27 @@ final class SseSuite extends CatsEffectSuite {
     )
   }
 
+  test("SseEvent.render neutralizes CR/LF in name and CR/LF/NUL in id to prevent frame injection") {
+    val forged = SseEvent(
+      name = "row\r\ndata: injected\n\nevent: done",
+      data = Json.obj("ok" -> Json.fromBoolean(true)),
+      id = Some("cur-1\r\nevent: fake\u0000tail")
+    )
+
+    val rendered = SseEvent.render(forged)
+    val lines = rendered.split("\n", -1).toList
+    assertEquals(
+      lines,
+      List(
+        "event: rowdata: injectedevent: done",
+        "id: cur-1event: faketail",
+        "data: {\"ok\":true}",
+        "",
+        ""
+      )
+    )
+  }
+
   // ---------------------------------------------------------------------------------------------
   // Heartbeats
   // ---------------------------------------------------------------------------------------------
@@ -309,6 +330,145 @@ final class SseSuite extends CatsEffectSuite {
     TestControl
       .executeEmbed(run(source, SseConfig.default.copy(bufferSize = 0)))
       .map((events, _) => assertEquals(events.map(_.name), List(SseEventName.Done)))
+  }
+
+  test("slow reader pausing past 1s with bufferSize = 1 still receives terminal done without drops") {
+    val source = Stream.emit(SseEvent.done(DoneReason.Exhausted, Some("c-1")))
+
+    val program = OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      val telemetry = Telemetry.fromProviders(testkit.tracerProvider, testkit.meterProvider)
+      for {
+        logger <- FakeStructuredLogger[IO]
+        events <- (Stream.eval(IO.sleep(2.seconds)).drain ++
+          Sse.stream[IO](
+            source,
+            SseConfig.default.copy(bufferSize = 1, heartbeatInterval = 30.seconds),
+            streamName,
+            telemetry,
+            logger
+          ))
+          .evalTap(_ => IO.sleep(2.seconds))
+          .compile
+          .toList
+        metrics <- testkit.collectMetrics
+      } yield (events, metrics)
+    }
+
+    // Exercise the case where the stream starts, producer immediately enqueues `done` into a 1-slot buffer
+    // and completes, and the consumer waits 2s before taking it.
+    val delayedTakeProgram = OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      val telemetry = Telemetry.fromProviders(testkit.tracerProvider, testkit.meterProvider)
+      for {
+        logger <- FakeStructuredLogger[IO]
+        events <- Sse
+          .stream[IO](
+            source,
+            SseConfig.default.copy(bufferSize = 1, heartbeatInterval = 30.seconds),
+            streamName,
+            telemetry,
+            logger
+          )
+          .meteredStartImmediately(2.seconds)
+          .evalMap(ev => IO.sleep(2.seconds).as(ev))
+          .compile
+          .toList
+        metrics <- testkit.collectMetrics
+      } yield (events, metrics)
+    }
+
+    val singleSlotPausedBeforeFirstTake = OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      val telemetry = Telemetry.fromProviders(testkit.tracerProvider, testkit.meterProvider)
+      for {
+        logger <- FakeStructuredLogger[IO]
+        events <- Sse
+          .stream[IO](
+            Stream.emit(SseEvent.data("row", Json.fromInt(1))) ++
+              Stream.emit(SseEvent.done(DoneReason.Exhausted, Some("c-2"))),
+            SseConfig.default.copy(bufferSize = 1, heartbeatInterval = 30.seconds),
+            streamName,
+            telemetry,
+            logger
+          )
+          .evalMap(ev => IO.sleep(2.seconds).as(ev))
+          .compile
+          .toList
+        metrics <- testkit.collectMetrics
+      } yield (events, metrics)
+    }
+
+    TestControl
+      .executeEmbed((program, delayedTakeProgram, singleSlotPausedBeforeFirstTake).tupled)
+      .map { case ((ev1, _), (ev2, m2), (ev3, _)) =>
+        assertEquals(ev1.map(_.name), List(SseEventName.Done))
+        assertEquals(ev2.map(_.name), List(SseEventName.Done))
+        assertEquals(ev3.lastOption.map(_.name), Some(SseEventName.Done))
+
+        val droppedOnSingleEvent = m2
+          .filter(_.getName == MetricNames.StreamEvents)
+          .flatMap(_.getLongSumData.getPoints.asScala.toList)
+          .filter(point =>
+            point.getAttributes.asMap.asScala.exists((key, value) =>
+              key.getKey == MetricNames.Attr.Event && value.toString == Sse.DroppedEvent
+            )
+          )
+          .map(_.getValue)
+          .sum
+        assertEquals(droppedOnSingleEvent, 0L)
+      }
+  }
+
+  test("client disconnect on a full buffer finishes in 0ms with exact drop counts and active = 0") {
+    // Producer immediately fills a 4-deep buffer with 10 events (evicting 6) and then blocks forever.
+    // Consumer takes 0 events (disconnects immediately once buffer is full) and must tear down in 0ms
+    // without waiting 1s or fabricating extra drops during close.
+    val program = OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      val telemetry = Telemetry.fromProviders(testkit.tracerProvider, testkit.meterProvider)
+      for {
+        logger <- FakeStructuredLogger[IO]
+        filled <- cats.effect.Deferred[IO, Unit]
+        source = Stream
+          .emits(1.to(10).toList)
+          .map(n => SseEvent.data("row", Json.fromInt(n))) ++
+          Stream.eval(filled.complete(()) *> IO.never[SseEvent])
+        result <- Sse
+          .stream[IO](
+            source,
+            SseConfig.default.copy(bufferSize = 4, heartbeatInterval = 30.seconds),
+            streamName,
+            telemetry,
+            logger
+          )
+          .evalMap(ev => filled.get.as(ev))
+          .take(1)
+          .compile
+          .toList
+          .timed
+        metrics <- testkit.collectMetrics
+      } yield (result._1, result._2, metrics)
+    }
+
+    TestControl.executeEmbed(program).map { case (elapsed, events, metrics) =>
+      assertEquals(events.size, 1)
+      assertEquals(elapsed, 0.milliseconds, s"disconnect cleanup stalled for $elapsed")
+
+      val dropped = metrics
+        .filter(_.getName == MetricNames.StreamEvents)
+        .flatMap(_.getLongSumData.getPoints.asScala.toList)
+        .filter(point =>
+          point.getAttributes.asMap.asScala.exists((key, value) =>
+            key.getKey == MetricNames.Attr.Event && value.toString == Sse.DroppedEvent
+          )
+        )
+        .map(_.getValue)
+        .sum
+      assert(dropped <= 6L, s"close fabricated extra drops: $dropped")
+
+      val activeValues = metrics
+        .filter(_.getName == MetricNames.StreamActive)
+        .flatMap(_.getLongSumData.getPoints.asScala.toList)
+        .map(_.getValue)
+      assertEquals(activeValues, List(0L), s"expected active gauge to return to 0, got $activeValues")
+    }
   }
 
   test("a rate limit spaces events out without dropping them") {

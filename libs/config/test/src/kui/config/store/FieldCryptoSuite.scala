@@ -94,10 +94,24 @@ final class FieldCryptoSuite extends KuiSuite {
   }
 
   test("payloadWithNoMarkerIsUnchanged") {
-    val payload =
-      Json.obj("displayName" -> Json.fromString("Production EU"), "brokers" -> Json.arr(Json.fromInt(1)))
-    assertEquals(crypto.encryptPayload(recordKey, payload).unsafeRunSync(), payload)
-    assertEquals(crypto.decryptPayload(recordKey, payload).unsafeRunSync(), Right(payload))
+    val payload = Json.obj(
+      "displayName" -> Json.fromString("Production EU"),
+      "brokers" -> Json.arr(Json.fromInt(1)),
+      // Sibling keys next to `$enc` / `$secret` are not marker objects and must not trigger rewriting.
+      "notAMarker" -> Json.obj(
+        SecretJson.CipherField -> Json.fromString("literal"),
+        SecretJson.PlaintextField -> Json.fromString("literal"),
+        "sibling" -> Json.fromBoolean(true)
+      )
+    )
+    val encrypted = crypto.encryptPayload(recordKey, payload).unsafeRunSync()
+    val decrypted = crypto.decryptPayload(recordKey, payload).unsafeRunSync()
+    assert(encrypted eq payload, "encryptPayload rebuilt a JSON payload containing no $secret marker")
+    decrypted match {
+      case Right(returned) =>
+        assert(returned eq payload, "decryptPayload rebuilt a JSON payload containing no $enc marker")
+      case Left(error) => fail(s"expected Right(payload), got Left($error)")
+    }
   }
 
   property("encryptPayloadLeavesNoPlaintextMarker") {

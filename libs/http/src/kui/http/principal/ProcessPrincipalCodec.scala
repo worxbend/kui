@@ -97,7 +97,7 @@ object ProcessPrincipalCodec {
     Resource
       .eval(logger.warn(UnsignedWarning))
       .flatMap(_ => (Temporal[F].sleep(WarningInterval) *> logger.warn(UnsignedWarning)).foreverM.background)
-      .as(PrincipalCodec.inProcess[F])
+      .as(PrincipalCodec.unsigned[F])
 
   /** A configured key, in the form the JWS codec wants.
     *

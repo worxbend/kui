@@ -1,12 +1,12 @@
 package kui.http
 
-import java.io.{BufferedReader, InputStreamReader}
+import java.io.{BufferedReader, ByteArrayOutputStream, InputStreamReader}
 import java.net.Socket
 import java.nio.charset.StandardCharsets
 
 import scala.concurrent.duration.DurationInt
 
-import cats.effect.{IO, Ref, Resource}
+import cats.effect.{Deferred, IO, Ref, Resource}
 import munit.CatsEffectSuite
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.*
@@ -198,5 +198,191 @@ final class KuiServerHardeningSuite extends CatsEffectSuite {
       assertEquals(response.body, "len:4")
       assertEquals(response.header("Server"), None)
     }
+  }
+
+  private def readAllRaw(port: Int, payload: String): IO[String] =
+    Resource
+      .fromAutoCloseable(IO.blocking(new Socket("127.0.0.1", port)))
+      .use { socket =>
+        IO.blocking {
+          socket.setSoTimeout(5000)
+          val out = socket.getOutputStream
+          out.write(payload.getBytes(StandardCharsets.US_ASCII))
+          out.flush()
+
+          val in = socket.getInputStream
+          val buf = new Array[Byte](4096)
+          val collected = new ByteArrayOutputStream()
+          def drain(): Unit = {
+            val read = in.read(buf)
+            if read >= 0 then {
+              collected.write(buf, 0, read)
+              drain()
+            }
+          }
+          drain()
+          collected.toString(StandardCharsets.US_ASCII)
+        }
+      }
+
+  test("pipelined GET followed by oversized POST delivers the first 200 response before 413") {
+    val limit = 64L
+    for {
+      invocations <- Ref.of[IO, Int](0)
+      firstStarted <- Deferred[IO, Unit]
+      releaseFirst <- Deferred[IO, Unit]
+      slowGet: ServerEndpoint[Fs2Streams[IO], IO] = endpoint.get
+        .in("slow")
+        .out(stringBody)
+        .serverLogicSuccess[IO](_ => firstStarted.complete(()) *> releaseFirst.get.as("first-ok"))
+      result <- serverWithLimit(limit, List(slowGet, echoEndpoint(invocations))).use { case (binding, _) =>
+        val oversizedBody = "x" * 100
+        val pipelined =
+          "GET /slow HTTP/1.1\r\n" +
+            "Host: localhost\r\n" +
+            "\r\n" +
+            "POST /echo HTTP/1.1\r\n" +
+            "Host: localhost\r\n" +
+            s"Content-Length: ${oversizedBody.length}\r\n" +
+            "Content-Type: text/plain\r\n" +
+            "\r\n" +
+            oversizedBody
+
+        for {
+          rawFiber <- readAllRaw(binding.port, pipelined).start
+          _ <- firstStarted.get
+          // Give the server event loop time to read the pipelined second request before releasing the first.
+          _ <- IO.sleep(50.millis)
+          _ <- releaseFirst.complete(())
+          raw <- rawFiber.joinWithNever
+          calls <- invocations.get
+        } yield (raw, calls)
+      }
+    } yield {
+      val raw = result._1
+      val calls = result._2
+      val idx200 = raw.indexOf("HTTP/1.1 200")
+      val idxBody = raw.indexOf("first-ok")
+      val idx413 = raw.indexOf("HTTP/1.1 413")
+      assert(idx200 >= 0, s"missing 200 response for first pipelined request: $raw")
+      assert(idxBody > idx200, s"missing complete first response body before 413: $raw")
+      assert(idx413 > idxBody, s"expected 413 after complete first response, got: $raw")
+      assertEquals(calls, 0, "oversized pipelined POST must not invoke endpoint logic")
+    }
+  }
+
+  test("Expect: 100-continue followed by oversized chunked body still returns 413") {
+    val limit = 64L
+    val chunkA = "a" * 40
+    val chunkB = "b" * 40
+    val rawRequest =
+      "POST /echo HTTP/1.1\r\n" +
+        "Host: localhost\r\n" +
+        "Expect: 100-continue\r\n" +
+        "Transfer-Encoding: chunked\r\n" +
+        "Content-Type: text/plain\r\n" +
+        "\r\n" +
+        s"${Integer.toHexString(chunkA.length)}\r\n$chunkA\r\n" +
+        s"${Integer.toHexString(chunkB.length)}\r\n$chunkB\r\n" +
+        "0\r\n\r\n"
+
+    for {
+      invocations <- Ref.of[IO, Int](0)
+      result <- serverWithLimit(limit, List(echoEndpoint(invocations))).use { case (binding, _) =>
+        for {
+          raw <- readAllRaw(binding.port, rawRequest)
+          calls <- invocations.get
+        } yield (raw, calls)
+      }
+    } yield {
+      val raw = result._1
+      val calls = result._2
+      assert(raw.contains("HTTP/1.1 100 Continue"), s"expected 100 Continue before 413, got: $raw")
+      assert(raw.contains("HTTP/1.1 413"), s"expected 413 after Expect: 100-continue, got: $raw")
+      assertEquals(calls, 0, "oversized chunked body after 100-continue must not invoke endpoint logic")
+    }
+  }
+
+  test("early 404 response is delivered intact when oversized trailing chunks arrive") {
+    val limit = 64L
+    val chunkA = "a" * 30
+    val chunkB = "b" * 50
+
+    Ref
+      .of[IO, Int](0)
+      .flatMap(invocations =>
+        serverWithLimit(limit, List(echoEndpoint(invocations))).use { case (binding, _) =>
+          Resource
+            .fromAutoCloseable(IO.blocking(new Socket("127.0.0.1", binding.port)))
+            .use { socket =>
+              IO.blocking {
+                socket.setSoTimeout(5000)
+                val out = socket.getOutputStream
+                val headersAndFirstChunk =
+                  "POST /missing HTTP/1.1\r\n" +
+                    "Host: localhost\r\n" +
+                    "Transfer-Encoding: chunked\r\n" +
+                    "Content-Type: text/plain\r\n" +
+                    "\r\n" +
+                    s"${Integer.toHexString(chunkA.length)}\r\n$chunkA\r\n"
+                out.write(headersAndFirstChunk.getBytes(StandardCharsets.US_ASCII))
+                out.flush()
+
+                val in = socket.getInputStream
+                val buf = new Array[Byte](4096)
+                val collected = new ByteArrayOutputStream()
+
+                // Wait, deterministically, until the early 404 has been fully written before the
+                // oversized second chunk is sent.
+                def awaitEarlyResponse(): Unit = {
+                  val text = collected.toString(StandardCharsets.US_ASCII)
+                  val headerEnd = text.indexOf("\r\n\r\n")
+                  val complete = headerEnd >= 0 && {
+                    val declared = text
+                      .substring(0, headerEnd)
+                      .split("\r\n")
+                      .collectFirst {
+                        case line if line.toLowerCase.startsWith("content-length:") =>
+                          line.drop("content-length:".length).trim.toInt
+                      }
+                      .getOrElse(0)
+                    text.length - (headerEnd + 4) >= declared
+                  }
+                  if !complete then {
+                    val read = in.read(buf)
+                    if read >= 0 then {
+                      collected.write(buf, 0, read)
+                      awaitEarlyResponse()
+                    }
+                  }
+                }
+                awaitEarlyResponse()
+
+                val oversizedTail = s"${Integer.toHexString(chunkB.length)}\r\n$chunkB\r\n0\r\n\r\n"
+                try {
+                  out.write(oversizedTail.getBytes(StandardCharsets.US_ASCII))
+                  out.flush()
+                } catch {
+                  case _: java.io.IOException => ()
+                }
+
+                def drain(): Unit = {
+                  val read = in.read(buf)
+                  if read >= 0 then {
+                    collected.write(buf, 0, read)
+                    drain()
+                  }
+                }
+                drain()
+                collected.toString(StandardCharsets.US_ASCII)
+              }
+            }
+        }
+      )
+      .map { raw =>
+        assert(raw.contains("HTTP/1.1 404"), s"expected intact 404 response, got: $raw")
+        assert(raw.contains("KUI-ROUTE-NOT-FOUND"), s"expected complete JSON body in 404 response, got: $raw")
+        assert(!raw.contains("HTTP/1.1 413"), s"must not append bogus 413 after early 404: $raw")
+      }
   }
 }

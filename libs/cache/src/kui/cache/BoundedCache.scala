@@ -95,66 +95,88 @@ object BoundedCache {
   ): Resource[F, BoundedCache[F, K, V]] =
     Resource.make(
       for {
-        clock <- Clock[F].monotonic.flatMap(d => Sync[F].delay(new AtomicLong(d.toNanos)))
+        clock <- ttl.traverse(_ => Clock[F].monotonic.flatMap(d => Sync[F].delay(new AtomicLong(d.toNanos))))
         underlying <- Sync[F].delay(build[K, V](maxSize, ttl, clock))
         inFlight <- Ref.of[F, Map[K, Deferred[F, Option[Either[Throwable, V]]]]](Map.empty)
         lock <- Mutex[F]
       } yield new Impl[F, K, V](
-        name,
-        cluster,
         underlying,
         inFlight,
         clock,
-        CacheMetrics.bestEffort(metrics),
+        CacheMetrics.bind(metrics, name, cluster),
         lock
       ): BoundedCache[F, K, V]
     )(cache => cache.invalidateAll)
 
   /** Caffeine reads `System.nanoTime` unless it is given a ticker, and `System.nanoTime` is not the clock the
     * effect runs on. That difference is not academic: it is the difference between a time-to-live that can be
-    * tested in virtual time in a millisecond and one whose only honest test takes an hour. The ticker below
-    * reads an `AtomicLong` that every cache operation refreshes from `Clock[F]` first, so expiry is decided
-    * against the effect's own clock. Expiry is only ever observed on an access, so refreshing at each
-    * operation is exact rather than approximate.
+    * tested in virtual time in a millisecond and one whose only honest test takes an hour. When `ttl` is set,
+    * the ticker below reads an `AtomicLong` that cache operations advance monotonically from `Clock[F]`
+    * first, so expiry is decided against the effect's own clock. When `ttl` is absent, no ticker or clock
+    * write is wired so hot-path lookups avoid `Clock[F].monotonic` and volatile contention completely.
     */
   private def build[K <: AnyRef, V <: AnyRef](
       maxSize: Long,
       ttl: Option[FiniteDuration],
-      clock: AtomicLong
+      clock: Option[AtomicLong]
   ): CaffeineCache[K, V] = {
-    val ticker: Ticker = () => clock.get()
-    val builder = Caffeine.newBuilder().maximumSize(maxSize).ticker(ticker).recordStats()
-    ttl
-      .fold(builder)(d => builder.expireAfterWrite(d.toMillis, TimeUnit.MILLISECONDS))
-      .build[K, V]()
+    val builder = Caffeine.newBuilder().maximumSize(maxSize).recordStats()
+    val timed = (ttl, clock) match {
+      case (Some(d), Some(c)) =>
+        val ticker: Ticker = () => c.get()
+        builder.ticker(ticker).expireAfterWrite(d.toMillis, TimeUnit.MILLISECONDS)
+      case _ => builder
+    }
+    timed.build[K, V]()
   }
 
   final private class Impl[F[_]: Async, K <: AnyRef, V <: AnyRef](
-      name: String,
-      cluster: ClusterId,
       underlying: CaffeineCache[K, V],
       inFlight: Ref[F, Map[K, Deferred[F, Option[Either[Throwable, V]]]]],
-      clock: AtomicLong,
-      metrics: CacheMetrics[F],
+      clock: Option[AtomicLong],
+      metrics: CacheMetrics.Bound[F],
       lock: Mutex[F]
   ) extends BoundedCache[F, K, V] {
 
-    /** Hands the effect's current time to Caffeine's ticker before anything reads or writes. */
-    private def tick: F[Unit] =
-      Clock[F].monotonic.flatMap(d => Sync[F].delay(clock.set(d.toNanos)))
+    /** Monotonically advances Caffeine's ticker without moving backwards under concurrent fibers. */
+    private def advanceClock(c: AtomicLong, now: Long): Unit =
+      if now > c.get() then {
+        val _ = c.accumulateAndGet(now, Math.max)
+      }
 
     private def peek(key: K): F[Option[V]] =
-      tick >> Sync[F].delay(Option(underlying.getIfPresent(key)))
+      clock match {
+        case None => Sync[F].delay(Option(underlying.getIfPresent(key)))
+        case Some(c) =>
+          Clock[F].monotonic.flatMap { d =>
+            Sync[F].delay {
+              advanceClock(c, d.toNanos)
+              Option(underlying.getIfPresent(key))
+            }
+          }
+      }
+
+    private def writeEntry(key: K, value: V): F[Unit] =
+      clock match {
+        case None => Sync[F].delay(underlying.put(key, value))
+        case Some(c) =>
+          Clock[F].monotonic.flatMap { d =>
+            Sync[F].delay {
+              advanceClock(c, d.toNanos)
+              underlying.put(key, value)
+            }
+          }
+      }
 
     def get(key: K): F[Option[V]] =
       peek(key).flatTap {
-        case Some(_) => metrics.hit(name, cluster)
-        case None => metrics.miss(name, cluster)
+        case Some(_) => metrics.hit
+        case None => metrics.miss
       }
 
     def getOrLoad(key: K)(load: => F[V]): F[V] =
       peek(key).flatMap {
-        case Some(value) => metrics.hit(name, cluster).as(value)
+        case Some(value) => metrics.hit.as(value)
         case None => joinOrLoad(key)(load)
       }
 
@@ -180,9 +202,9 @@ object BoundedCache {
             .flatMap {
               case Left(running) =>
                 poll(running.get).flatMap {
-                  case Some(Right(value)) => metrics.hit(name, cluster).as(value)
+                  case Some(Right(value)) => metrics.hit.as(value)
                   case Some(Left(failure)) =>
-                    metrics.miss(name, cluster) >> Async[F].raiseError(failure)
+                    metrics.miss >> Async[F].raiseError(failure)
                   case None => poll(getOrLoad(key)(load))
                 }
 
@@ -194,7 +216,7 @@ object BoundedCache {
                     inFlight.get.flatMap { current =>
                       if current.get(key).contains(candidate) then
                         result.traverse_(
-                          _.toOption.traverse_(value => tick >> Sync[F].delay(underlying.put(key, value)))
+                          _.toOption.traverse_(value => writeEntry(key, value))
                         ) >>
                           inFlight.update(_ - key) >> candidate.complete(result).as(true)
                       else candidate.complete(None).as(false)
@@ -205,9 +227,9 @@ object BoundedCache {
                 // may have populated the cache before this caller won the empty slot.
                 val readThrough =
                   peek(key).flatMap {
-                    case Some(value) => metrics.hit(name, cluster).as(value)
+                    case Some(value) => metrics.hit.as(value)
                     case None =>
-                      metrics.miss(name, cluster) >> load
+                      metrics.miss >> load
                   }
 
                 poll(readThrough.attempt)
@@ -222,7 +244,7 @@ object BoundedCache {
         }
       }
 
-    def put(key: K, value: V): F[Unit] = tick >> Sync[F].delay(underlying.put(key, value))
+    def put(key: K, value: V): F[Unit] = writeEntry(key, value)
 
     def invalidate(key: K): F[Unit] = Async[F].uncancelable { _ =>
       lock.lock.surround {
@@ -240,19 +262,32 @@ object BoundedCache {
       }
     }
 
-    def stats: F[CacheStats] = tick >> Sync[F].delay {
-      // Caffeine's own counters are approximate under concurrency and are enough for this: the numbers
-      // exist to tell an operator whether the cache is helping, not to balance a ledger. `cleanUp` is
-      // called first so that an eviction that has been decided but not yet applied is counted, which is
-      // what makes `evictsAtTheBound` assertable rather than timing-dependent.
-      underlying.cleanUp()
-      val recorded = underlying.stats()
-      CacheStats(
-        hits = recorded.hitCount(),
-        misses = recorded.missCount(),
-        evictions = recorded.evictionCount(),
-        size = underlying.estimatedSize()
-      )
+    def stats: F[CacheStats] = {
+      def readStats: CacheStats = {
+        // Caffeine's own counters are approximate under concurrency and are enough for this: the numbers
+        // exist to tell an operator whether the cache is helping, not to balance a ledger. `cleanUp` is
+        // called first so that an eviction that has been decided but not yet applied is counted, which is
+        // what makes `evictsAtTheBound` assertable rather than timing-dependent.
+        underlying.cleanUp()
+        val recorded = underlying.stats()
+        CacheStats(
+          hits = recorded.hitCount(),
+          misses = recorded.missCount(),
+          evictions = recorded.evictionCount(),
+          size = underlying.estimatedSize()
+        )
+      }
+
+      clock match {
+        case None => Sync[F].delay(readStats)
+        case Some(c) =>
+          Clock[F].monotonic.flatMap { d =>
+            Sync[F].delay {
+              advanceClock(c, d.toNanos)
+              readStats
+            }
+          }
+      }
     }
   }
 }

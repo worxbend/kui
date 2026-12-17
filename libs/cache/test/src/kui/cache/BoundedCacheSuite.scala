@@ -305,4 +305,26 @@ final class BoundedCacheSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("otel4s metrics bind cleanly through BoundedCache and preserve expiry under concurrent TTL reads") {
+    TestControl.executeEmbed {
+      for {
+        otelMetrics <- CacheMetrics.otel4s[IO](org.typelevel.otel4s.metrics.Meter.noop[IO])
+        _ <- BoundedCache
+          .make[IO, String, String]("test.ttl", cluster, 64, Some(10.minutes), otelMetrics)
+          .use { cache =>
+            for {
+              _ <- cache.put("k", "v1")
+              _ <- IO.sleep(5.minutes)
+              before <- List.fill(20)(cache.get("k")).parSequence
+              _ <- IO.sleep(6.minutes)
+              after <- List.fill(20)(cache.get("k")).parSequence
+            } yield {
+              assertEquals(before.distinct, List(Some("v1")))
+              assertEquals(after.distinct, List(None))
+            }
+          }
+      } yield ()
+    }
+  }
 }

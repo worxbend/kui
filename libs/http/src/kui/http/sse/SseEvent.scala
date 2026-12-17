@@ -76,12 +76,14 @@ object SseEvent {
     * it.
     */
   def render(event: SseEvent): String = {
+    val name = sanitizeEventName(event.name)
+    val sanitizedId = event.id.map(sanitizeEventId)
     val payload = event.data.noSpaces
-    val idExtra = event.id.fold(0)(cursor => cursor.length + 5)
-    val sb = new java.lang.StringBuilder(event.name.length + idExtra + payload.length + 16)
+    val idExtra = sanitizedId.fold(0)(cursor => cursor.length + 5)
+    val sb = new java.lang.StringBuilder(name.length + idExtra + payload.length + 16)
 
-    val _ = sb.append("event: ").append(event.name).append('\n')
-    event.id.foreach { cursor =>
+    val _ = sb.append("event: ").append(name).append('\n')
+    sanitizedId.foreach { cursor =>
       val _ = sb.append("id: ").append(cursor).append('\n')
     }
 
@@ -101,6 +103,14 @@ object SseEvent {
 
     sb.toString
   }
+
+  private def sanitizeEventName(name: String): String =
+    if name.indexOf('\n') < 0 && name.indexOf('\r') < 0 then name
+    else name.filterNot(c => c == '\n' || c == '\r')
+
+  private def sanitizeEventId(id: String): String =
+    if id.indexOf('\n') < 0 && id.indexOf('\r') < 0 && id.indexOf('\u0000') < 0 then id
+    else id.filterNot(c => c == '\n' || c == '\r' || c == '\u0000')
 
   /** UTF-8, with no byte-order mark: the SSE specification fixes the encoding, and a BOM would be delivered
     * to the browser as part of the first field name.

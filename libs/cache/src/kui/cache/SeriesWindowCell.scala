@@ -80,13 +80,11 @@ object SeriesWindowCell {
   ): F[SeriesWindowCell[F, A]] =
     Ref
       .of[F, SeriesWindow[A]](SeriesWindow.empty[A](step, maxAge, maxSamples, startedAt))
-      .map(state => new Impl[F, A](name, cluster, state, CacheMetrics.bestEffort(metrics)))
+      .map(state => new Impl[F, A](state, CacheMetrics.bind(metrics, name, cluster)))
 
   final private class Impl[F[_]: Sync, A](
-      name: String,
-      cluster: ClusterId,
       state: Ref[F, SeriesWindow[A]],
-      metrics: CacheMetrics[F]
+      metrics: CacheMetrics.Bound[F]
   ) extends SeriesWindowCell[F, A] {
 
     def record(at: Instant, value: A): F[Unit] =
@@ -102,15 +100,22 @@ object SeriesWindowCell {
           // same immutable value inside one atomic `modify`, so neither can race the other.
           (updated, window.accepts(at))
         }
-        .flatMap(kept => if kept then Sync[F].unit else metrics.refreshFailed(name, cluster))
+        .flatMap(kept => if kept then Sync[F].unit else metrics.refreshFailed)
+
+    /** Reads the current window and only runs an atomic eviction CAS when at least one sample has expired. */
+    private def currentWindow(now: Instant): F[SeriesWindow[A]] =
+      state.get.flatMap { window =>
+        if window.needsEviction(now) then state.updateAndGet(_.evict(now))
+        else Sync[F].pure(window)
+      }
 
     def read(now: Instant): F[SeriesWindow[A]] =
-      // Eviction is a write, so the read performs it: a window nobody has recorded into for an hour must not
-      // hand out hour-old samples just because nothing has called `record` to prune them.
-      state.updateAndGet(_.evict(now)).flatTap(window => observe(window, now, answered = !window.isEmpty))
+      // Eviction is a write, so the read performs it when needed: a window nobody has recorded into for an
+      // hour must not hand out hour-old samples just because nothing has called `record` to prune them.
+      currentWindow(now).flatTap(window => observe(window, now, answered = !window.isEmpty))
 
     def bucketsOver(period: FiniteDuration, now: Instant): F[Option[Vector[SeriesBucket[A]]]] =
-      state.updateAndGet(_.evict(now)).flatMap { window =>
+      currentWindow(now).flatMap { window =>
         val answer = window.bucketsOver(period, now)
         // `bucketsOver` answers whenever the window has been *collecting* for the period, which is a fact
         // about `startedAt` and never about whether a sample survived: a window whose every sample has been
@@ -121,7 +126,7 @@ object SeriesWindowCell {
       }
 
     def latest(now: Instant): F[Option[SeriesSample[A]]] =
-      state.updateAndGet(_.evict(now)).flatMap { window =>
+      currentWindow(now).flatMap { window =>
         val answer = window.latest
         observe(window, now, answered = answer.isDefined).as(answer)
       }
@@ -132,8 +137,8 @@ object SeriesWindowCell {
     /** A refusal is a miss; an answer is a hit, and also a stale read when the series has stopped arriving.
       */
     private def observe(window: SeriesWindow[A], now: Instant, answered: Boolean): F[Unit] =
-      if !answered then metrics.miss(name, cluster)
-      else if window.isStaleAt(now) then metrics.hit(name, cluster) >> metrics.staleRead(name, cluster)
-      else metrics.hit(name, cluster)
+      if !answered then metrics.miss
+      else if window.isStaleAt(now) then metrics.hit >> metrics.staleRead
+      else metrics.hit
   }
 }

@@ -584,4 +584,51 @@ final class SnapshotCellSuite extends KuiIOSuite {
       assertEquals(invalidated.value, Some("fresh"))
     }
   }
+
+  test("aSlowUpdatesSubscriberNeverStallsRefreshAndDropsOldestBeyondBound") {
+    val totalPublishes = SnapshotCell.DefaultMaxQueued + 30
+    val program = for {
+      counter <- Ref.of[IO, Int](0)
+      firstSeen <- Deferred[IO, Unit]
+      unblockSlow <- Deferred[IO, Unit]
+      collected <- Ref.of[IO, List[String]](Nil)
+      allocated <- cellOf(counter.updateAndGet(_ + 1).map(n => s"v$n")).allocated
+      (cell, release) = allocated
+      // Let the initial background refresh complete so all numbered refreshes below are driven explicitly.
+      _ <- IO.sleep(1.second)
+      subscriber <- cell.updates
+        .evalTap { snapshot =>
+          val value = snapshot.value.getOrElse("")
+          collected.update(_ :+ value) >>
+            firstSeen.complete(()).void >>
+            unblockSlow.get
+        }
+        .compile
+        .drain
+        .start
+      // Give the subscriber a turn to register in the hub, then publish the first update so it enters
+      // `evalTap` and parks on `unblockSlow` without pulling further chunks.
+      _ <- IO.sleep(1.millisecond)
+      _ <- cell.refresh.timeout(2.seconds)
+      _ <- firstSeen.get
+      // Publish more than `DefaultMaxQueued` updates while the subscriber is stalled. Every refresh must
+      // complete without blocking on the subscriber.
+      _ <- (1 to totalPublishes).toList.traverse_(_ => cell.refresh.timeout(2.seconds))
+      // Release the subscriber and close the cell so the hub drains its bounded buffer and signals EOF.
+      _ <- unblockSlow.complete(())
+      _ <- release
+      _ <- subscriber.joinWithNever.timeout(5.seconds)
+      seen <- collected.get
+    } yield seen
+
+    TestControl.executeEmbed(program).map { seen =>
+      // 1 initial snapshot observed before stalling + at most `DefaultMaxQueued` buffered while stalled.
+      assertEquals(seen.size, 1 + SnapshotCell.DefaultMaxQueued)
+      // The retained tail holds the newest `DefaultMaxQueued` values (oldest dropped).
+      val lastExpected = 2 + totalPublishes // v1 = initial bg load, v2 = trigger, v3..v(2+totalPublishes)
+      val expectedTail =
+        ((lastExpected - SnapshotCell.DefaultMaxQueued + 1) to lastExpected).map(n => s"v$n").toList
+      assertEquals(seen.tail, expectedTail)
+    }
+  }
 }
