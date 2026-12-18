@@ -9,7 +9,7 @@ import kui.message.application.produce.{MutationGuard, ProduceRig}
 import kui.message.domain.ports.RecordDeleter
 import kui.message.domain.{PlannedPurge, PurgeResult}
 import kui.security.Principal
-import kui.security.audit.{MutationOutcome, MutationRecord}
+import kui.security.audit.{MutationAuditPolicy, MutationKind, MutationOutcome, MutationRecord}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -63,7 +63,7 @@ final class PurgeUseCaseSuite extends KuiIOSuite {
       records: Ref[IO, List[MutationRecord]]
   )
 
-  private def rig(watermarks: List[PlannedPurge], readOnly: Boolean = false): IO[Rig] =
+  private def rig(watermarks: List[PlannedPurge], readOnly: Boolean = false, known: Boolean = true): IO[Rig] =
     for {
       logger <- FakeStructuredLogger[IO]
       audit <- ProduceRig.RecordingAudit.make
@@ -71,7 +71,7 @@ final class PurgeUseCaseSuite extends KuiIOSuite {
       topicIdCalls <- Ref.of[IO, Int](0)
       identity <- Ref.of[IO, String]("original-topic-uuid")
       deleter = new FakeDeleter(asked, topicIdCalls, watermarks, identity)
-      profiles = new ProduceRig.Profiles(readOnly)
+      profiles = new ProduceRig.Profiles(readOnly, known)
       guard = MutationGuard.make[IO](profiles, audit, logger)
       tokens = PurgeToken.make[IO](Secret("a key long enough for HMAC-SHA256".getBytes("UTF-8")))
     } yield Rig(PurgeUseCase.make[IO](deleter, profiles, guard, tokens, logger), deleter, audit.entries)
@@ -138,7 +138,12 @@ final class PurgeUseCaseSuite extends KuiIOSuite {
     for {
       built <- rig(List(planned(0, 0L, 100L)), readOnly = true)
       offer <- built.purge.plan(ProduceRig.Cluster, ProduceRig.Topic)
-    } yield assertEquals(offer.left.map(_.code), Left(ErrorCode.ReadOnly))
+      records <- built.records.get
+    } yield {
+      assertEquals(offer.left.map(_.code), Left(ErrorCode.ReadOnly))
+      // A plan changes nothing, so there is no attempted mutation to record; the apply is what is audited.
+      assertEquals(records, Nil)
+    }
   }
 
   test("a token minted for one topic does not apply to another") {
@@ -164,6 +169,61 @@ final class PurgeUseCaseSuite extends KuiIOSuite {
       assertEquals(applied.left.map(_.code), Left(ErrorCode.ReadOnly))
       assertEquals(topicIdCalls, 0)
       assertEquals(asked, Nil)
+    }
+  }
+
+  test("a purge refused on a read-only cluster leaves exactly one refused record, as a produce does") {
+    // The early refusal used to answer on its own, ahead of the guard that is the only writer of audit
+    // records: the most destructive operation in the service was the one whose refusals went unrecorded.
+    val expected = MutationAuditPolicy.readOnlyRefusal("Quickstart (local)", MutationKind.Purge.operation)
+
+    for {
+      built <- rig(List(planned(0, 0L, 100L)), readOnly = true)
+      applied <- built.purge.apply(Caller, ProduceRig.Cluster, ProduceRig.Topic, "forged.token")
+      records <- built.records.get
+      topicIdCalls <- built.deleter.topicIdCalls.get
+      asked <- built.deleter.asked.get
+    } yield {
+      assertEquals(
+        applied.left.map(error => (error.code, error.message)),
+        Left((expected.code, expected.message))
+      )
+      assertEquals(records.map(_.outcome), List(MutationOutcome.Refused))
+      assertEquals(records.map(_.kind), List(MutationKind.Purge))
+      assertEquals(records.map(_.resource), List(ProduceRig.Topic.value))
+      assertEquals(records.flatMap(_.detail.get("reason")), List(expected.message))
+      assertEquals(topicIdCalls, 0)
+      assertEquals(asked, Nil)
+    }
+  }
+
+  test("a purge against a cluster this deployment does not have is a 404, recorded once as a failure") {
+    for {
+      built <- rig(List(planned(0, 0L, 100L)), known = false)
+      applied <- built.purge.apply(Caller, ProduceRig.Cluster, ProduceRig.Topic, "forged.token")
+      records <- built.records.get
+      topicIdCalls <- built.deleter.topicIdCalls.get
+      asked <- built.deleter.asked.get
+    } yield {
+      assertEquals(applied.left.map(_.code), Left(ErrorCode.ClusterNotFound))
+      assertEquals(applied.left.map(_.code.httpStatus), Left(404))
+      assertEquals(records.map(_.outcome), List(MutationOutcome.Failed))
+      assertEquals(records.map(_.kind), List(MutationKind.Purge))
+      assertEquals(topicIdCalls, 0)
+      assertEquals(asked, Nil)
+    }
+  }
+
+  test("a purge refused for its token on a writable cluster still leaves no record of its own") {
+    // Recording the early refusal must not start recording every refused apply: a forged token is
+    // turned away before there is an attempted mutation to speak of, exactly as before.
+    for {
+      built <- rig(List(planned(0, 0L, 100L)))
+      applied <- built.purge.apply(Caller, ProduceRig.Cluster, ProduceRig.Topic, "not.valid")
+      records <- built.records.get
+    } yield {
+      assertEquals(applied.left.map(_.code), Left(ErrorCode.Validation))
+      assertEquals(records, Nil)
     }
   }
 

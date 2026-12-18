@@ -8,6 +8,7 @@ import scala.jdk.CollectionConverters.*
 import cats.effect.testkit.TestControl
 import cats.effect.{IO, Ref}
 import cats.syntax.all.*
+import cats.~>
 import fs2.{Chunk, Stream}
 import io.circe.Json
 import munit.CatsEffectSuite
@@ -17,8 +18,10 @@ import org.typelevel.otel4s.trace.Tracer
 
 import kui.contracts.ErrorEnvelope
 import kui.contracts.sse.{DoneReason, SseEventName}
+import kui.http.upstream.UpstreamFailure
 import kui.kernel.CorrelationId
-import kui.observability.{MetricNames, Telemetry}
+import kui.kernel.error.InfrastructureError
+import kui.observability.{ContextKeys, MetricNames, Telemetry}
 import kui.testkit.fakes.FakeStructuredLogger
 
 /** That a stream behaves the same way whatever it is streaming.
@@ -239,6 +242,139 @@ final class SseSuite extends CatsEffectSuite {
     TestControl
       .executeEmbed(run(Sse.withErrorEvent[IO](failing, CorrelationId.unsafe("abc123"))))
       .map((events, _) => assertEquals(events.map(_.name), List(SseEventName.Error)))
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // withErrorEvent, with a logger: the cause reaches the log, never the wire
+  // ---------------------------------------------------------------------------------------------
+
+  private val secretCause = "a very secret stack trace"
+
+  private def failingAfterOneRow(cause: Throwable): Stream[IO, SseEvent] =
+    Stream.emit(SseEvent.data("row", Json.obj())) ++ Stream.raiseError[IO](cause)
+
+  private def envelopeOf(event: SseEvent): ErrorEnvelope =
+    event.data.as[ErrorEnvelope].fold(f => fail(f.toString), identity)
+
+  test("the logging overload writes exactly one error entry, under the correlation id the event carries") {
+    val correlationId = CorrelationId.unsafe("abc123")
+    val cause = new RuntimeException(secretCause)
+
+    val program = for {
+      errorLogger <- FakeStructuredLogger[IO]
+      ran <- run(Sse.withErrorEvent[IO](failingAfterOneRow(cause), correlationId, errorLogger, streamName))
+      entries <- errorLogger.entries
+    } yield (ran._1, entries)
+
+    TestControl.executeEmbed(program).map { (events, entries) =>
+      assertEquals(events.map(_.name), List("row", SseEventName.Error))
+
+      val envelope = envelopeOf(events.last)
+      assertEquals(envelope.code, "KUI-INTERNAL")
+      assertEquals(envelope.message, "Internal error")
+      assertEquals(envelope.correlationId, "abc123")
+      assertEquals(envelope.retryable, false)
+      val frame = SseEvent.render(events.last)
+      assert(!frame.contains(secretCause), frame)
+      assert(!frame.contains("RuntimeException"), frame)
+
+      // The other half of ADR-034, which the two-argument form never kept: the id on the wire leads to
+      // exactly one entry, and that entry has the cause.
+      assertEquals(entries.map(_.level), List("error"), entries.toString)
+      val entry = entries.head
+      assertEquals(entry.context.get(ContextKeys.CorrelationId), Some(envelope.correlationId))
+      assertEquals(entry.context.get(MetricNames.Attr.Stream), Some(streamName))
+      assertEquals(entry.context.get("error.code"), Some("KUI-INTERNAL"))
+      assertEquals(entry.throwable.map(_.getMessage), Some(secretCause))
+    }
+  }
+
+  test("an UpstreamFailure keeps its own code, message and retryability instead of KUI-INTERNAL") {
+    val correlationId = CorrelationId.unsafe("abc123")
+    val error = InfrastructureError.Unreachable("schema-registry", "connection refused")
+
+    val program = for {
+      errorLogger <- FakeStructuredLogger[IO]
+      ran <- run(
+        Sse.withErrorEvent[IO](
+          failingAfterOneRow(UpstreamFailure(error)),
+          correlationId,
+          errorLogger,
+          streamName
+        )
+      )
+      entries <- errorLogger.entries
+    } yield (ran._1, entries)
+
+    TestControl.executeEmbed(program).map { (events, entries) =>
+      val envelope = envelopeOf(events.last)
+      assertEquals(envelope.code, error.code.wire)
+      assertNotEquals(envelope.code, "KUI-INTERNAL")
+      assertEquals(envelope.message, error.message)
+      assertEquals(envelope.retryable, error.code.retryable)
+      assert(envelope.retryable, "an unreachable upstream is worth retrying")
+      assertEquals(envelope.correlationId, "abc123")
+
+      assertEquals(entries.size, 1, entries.toString)
+      assertEquals(entries.head.context.get("error.code"), Some(error.code.wire))
+      assertEquals(entries.head.context.get(ContextKeys.CorrelationId), Some("abc123"))
+    }
+  }
+
+  test("a stream that does not fail is not logged, and ends as its source ended") {
+    val program = for {
+      errorLogger <- FakeStructuredLogger[IO]
+      ran <- run(
+        Sse.withErrorEvent[IO](
+          Stream.emit(SseEvent.done(DoneReason.Exhausted, None)),
+          CorrelationId.unsafe("abc123"),
+          errorLogger,
+          streamName
+        )
+      )
+      entries <- errorLogger.entries
+    } yield (ran._1, entries)
+
+    TestControl.executeEmbed(program).map { (events, entries) =>
+      assertEquals(events.map(_.name), List(SseEventName.Done))
+      assertEquals(entries, Nil)
+    }
+  }
+
+  test("a logger that fails, or throws while the entry is built, cannot suppress the error event") {
+    val failingEffects = new (IO ~> IO) {
+      def apply[A](fa: IO[A]): IO[A] = IO.raiseError(new IllegalStateException("the log is down"))
+    }
+    val throwingEagerly = new (IO ~> IO) {
+      def apply[A](fa: IO[A]): IO[A] = throw new IllegalStateException("the log is down")
+    }
+
+    val program = for {
+      base <- FakeStructuredLogger[IO]
+      viaFailing <- run(
+        Sse.withErrorEvent[IO](
+          failingAfterOneRow(new RuntimeException(secretCause)),
+          CorrelationId.unsafe("abc123"),
+          base.mapK(failingEffects),
+          streamName
+        )
+      )
+      viaThrowing <- run(
+        Sse.withErrorEvent[IO](
+          failingAfterOneRow(new RuntimeException(secretCause)),
+          CorrelationId.unsafe("abc123"),
+          base.mapK(throwingEagerly),
+          streamName
+        )
+      )
+    } yield (viaFailing._1, viaThrowing._1)
+
+    TestControl.executeEmbed(program).map { (viaFailing, viaThrowing) =>
+      List(viaFailing, viaThrowing).foreach { events =>
+        assertEquals(events.map(_.name), List("row", SseEventName.Error))
+        assertEquals(envelopeOf(events.last).code, "KUI-INTERNAL")
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------------------------

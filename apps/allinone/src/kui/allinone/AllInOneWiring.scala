@@ -2,9 +2,9 @@ package kui.allinone
 
 import java.time.Instant
 
-import cats.Parallel
 import cats.effect.kernel.{Async, Resource}
 import cats.syntax.all.*
+import cats.{Functor, Parallel}
 import fs2.io.file.Files
 import org.typelevel.log4cats.StructuredLogger
 import sttp.capabilities.fs2.Fs2Streams
@@ -15,6 +15,7 @@ import kui.alerts.api.AlertsApi
 import kui.alerts.app.AlertsWiring
 import kui.cluster.api.ClusterApi
 import kui.cluster.app.{ClusterServiceConfig, ClusterWiring}
+import kui.cluster.client.ClusterProfiles
 import kui.config.{
   AlertsConfig,
   AuthConfig,
@@ -36,7 +37,7 @@ import kui.gateway.app.{GatewayServer, GatewayWiring}
 import kui.gateway.application.client.{ServiceClient, ServiceClients}
 import kui.identity.api.IdentityApi
 import kui.identity.app.IdentityWiring
-import kui.kernel.ServiceId
+import kui.kernel.{ClusterId, ServiceId}
 import kui.ksql.api.KsqlApi
 import kui.ksql.app.KsqlWiring
 import kui.message.api.MessageApi
@@ -186,7 +187,7 @@ object AllInOneWiring {
     * Resolves the outbound [[UrlPolicy]] once inside `F` (when not explicitly supplied) and threads it
     * consistently to every service that performs outbound HTTP requests. Dynamic profile consumers (consumer,
     * metrics, alerts) attach to the shared in-process `ClusterProfiles` subscription from the cluster
-    * service.
+    * service, and the topic service reads each cluster's `readOnly` from the same subscription.
     */
   def services[F[_]: {Async, Parallel, Files}](
       config: AllInOneConfig,
@@ -259,8 +260,11 @@ object AllInOneWiring {
         store = config.store,
         rbac = config.rbac
       )
+      // The topic service still scrapes the bootstrap list, but its read-only refusals follow the cluster
+      // service's live profiles: a cluster an operator marks read-only in the UI is refused topic writes
+      // at once, exactly as the consumer service beside it refuses offset resets.
       topicService <- TopicWiring
-        .make[F](
+        .makeWithLiveReadOnly[F](
           config.clusters,
           config.rbac,
           config.topics.refreshInterval,
@@ -269,6 +273,7 @@ object AllInOneWiring {
           telemetry,
           principals,
           logger,
+          readOnlyOf = liveReadOnly[F](collectorProfiles),
           scrapeTimeout = Some(config.topics.scrapeTimeout)
         )
       // Consumer, metrics and alerts attach to the cluster service's live resolved profiles so dynamic
@@ -343,6 +348,18 @@ object AllInOneWiring {
       )
     )
   }
+
+  /** Each cluster's `readOnly` as the cluster service currently resolves it, for the topic service.
+    *
+    * A plain lookup rather than the `ClusterProfiles` port itself, so `services/topic/app` gains no edge to
+    * `services/cluster/client`: the topic service needs one boolean per cluster, and this is the one place
+    * that holds both modules. `None` for a cluster the snapshot does not hold, which leaves the topic
+    * service's static flag in force — including before the first fetch has completed.
+    */
+  private[allinone] def liveReadOnly[F[_]: Functor](
+      profiles: ClusterProfiles[F]
+  ): F[ClusterId => Option[Boolean]] =
+    profiles.all.map(current => (cluster: ClusterId) => current.get(cluster).map(_.readOnly))
 
   /** The numbers the alert rules in this process will actually compare against.
     *

@@ -26,6 +26,11 @@ import kui.serde.{Serde, SerdeDescription, SerdeFactory, SerdeName, SerdeProfile
   * operator their registry URL has a typo in it and one that looks fine until the first record fails to
   * decode. The cost is one HTTP call per cluster per profile version, bounded by the upstream's own timeout.
   *
+  * A `Left` is not final. `ClusterSerdes` calls `create` again for a serde that failed to build, at most once
+  * per `ClusterSerdes.DefaultRetryAfter` and only while somebody is asking for serdes, so a registry that was
+  * down while KUI started is probed — and, once it answers, used — without a restart. Each call builds a
+  * fresh client and fresh caches, so a retry never inherits an open circuit from the attempt before it.
+  *
   * ==What the probe asks==
   *
   * The latest version of a subject that is not expected to exist. A registry that is up answers 404, which is

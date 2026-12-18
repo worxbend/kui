@@ -26,7 +26,8 @@ import kui.security.PrincipalCodec
   * offset, an empty partition subset — never opens a stream at all: it is a 400 with the field named, which
   * is what lets the browser underline the control the user got wrong. Everything after that is inside a
   * stream whose status line has already been sent, so it becomes the terminal `error` event carrying the same
-  * envelope (ADR-035).
+  * envelope (ADR-035). A failure the stream raises rather than reports is logged once, with its cause, under
+  * the correlation id that event names; the wire gets the fixed envelope and nothing of the cause.
   *
   * ==Cancellation==
   *
@@ -77,10 +78,14 @@ object MessageRoutes {
             ctx.correlationId
               .fold(Correlation.newRandom[F])(_.pure[F])
               .map { correlationId =>
+                // The logging form, so the correlation id the `error` event carries leads to one log entry
+                // with the cause in it. The cause still never reaches the wire (ADR-034).
+                val source = events(browse, request, budget, correlationId)
+
                 Sse
                   .encode(
                     Sse.stream(
-                      Sse.withErrorEvent(events(browse, request, budget, correlationId), correlationId),
+                      Sse.withErrorEvent(source, correlationId, logger, StreamName),
                       sse,
                       StreamName,
                       telemetry,

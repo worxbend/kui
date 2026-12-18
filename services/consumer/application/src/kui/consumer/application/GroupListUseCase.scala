@@ -1,5 +1,7 @@
 package kui.consumer.application
 
+import scala.annotation.unused
+
 import cats.effect.kernel.Temporal
 import cats.syntax.all.*
 
@@ -97,6 +99,28 @@ trait GroupListUseCase[F[_]] {
     * "this cluster is not answering" are different screens and only one of them is the operator's mistake.
     */
   def list(cluster: ClusterId, query: GroupQuery): F[Either[KuiError, GroupListView]]
+
+  /** The same page, cut from only the groups `visible` admits — the caller's RBAC visibility (ADR-021).
+    *
+    * A list filters rather than refusing, so a caller learns nothing about groups outside their role: not
+    * from the rows, and not from the numbers around them. That is why the predicate has to reach the use case
+    * rather than be applied to the page afterwards — `totalItems` and `stateCounts` are counted over the
+    * visible groups, so neither a page count nor a filter chip can reveal that a hidden group exists.
+    *
+    * The default delegates to the unfiltered [[list]], so an implementation that predates this method still
+    * compiles; such an implementation **shows everything**. [[GroupListUseCase.make]] overrides it, and the
+    * route additionally drops any row the predicate refuses, so a lossy implementation can over-count but can
+    * never return a hidden row.
+    *
+    * @param visible
+    *   whether the caller may see the group with this id
+    */
+  def list(
+      cluster: ClusterId,
+      query: GroupQuery,
+      @unused visible: String => Boolean
+  ): F[Either[KuiError, GroupListView]] =
+    list(cluster, query)
 }
 
 object GroupListUseCase {
@@ -107,6 +131,13 @@ object GroupListUseCase {
     new GroupListUseCase[F] {
 
       def list(cluster: ClusterId, query: GroupQuery): F[Either[KuiError, GroupListView]] =
+        list(cluster, query, _ => true)
+
+      override def list(
+          cluster: ClusterId,
+          query: GroupQuery,
+          visible: String => Boolean
+      ): F[Either[KuiError, GroupListView]] =
         snapshots.of(cluster).flatMap {
           case None =>
             ApplicationError
@@ -125,17 +156,27 @@ object GroupListUseCase {
               val held = snapshot.value.getOrElse(
                 GroupSnapshot.empty(snapshot.scrapedAt.getOrElse(java.time.Instant.EPOCH))
               )
+              // Visibility is the first filter, ahead of the state filter, the search and the page cut, so
+              // every number below is a number about groups the caller may see.
+              val rows = held.summaries.filter(row => visible(row.groupId.value))
+              val everyRowVisible = rows.sizeIs == held.summaries.size
 
               GroupListView(
-                page = applyQuery(held.summaries, normalised, held.index),
+                page = applyQuery(rows, normalised, held.index),
                 freshness = freshness,
                 incompleteCoordinators = held.incompleteCoordinators,
-                stateCounts = held.stateCounts,
+                // The snapshot's cached counts when nothing was hidden, which is every request on a
+                // deployment without roles; recounted over the visible rows otherwise.
+                stateCounts = if everyRowVisible then held.stateCounts else stateCountsOf(rows),
                 notes = notes
               ).asRight[KuiError]
             }
         }
     }
+
+  /** How many of `rows` are in each state, for the filter chips. Only states that occur are keys. */
+  private[application] def stateCountsOf(rows: Vector[GroupSummary]): Map[GroupState, Int] =
+    rows.groupMapReduce(_.state)(_ => 1)(_ + _)
 
   /** Filter, then search, then sort, then page — in that order, and pure so the order can be asserted
     * directly rather than through six effectful scenarios.

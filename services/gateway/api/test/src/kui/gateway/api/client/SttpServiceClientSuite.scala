@@ -17,9 +17,10 @@ import sttp.tapir.json.circe.jsonBody
 import kui.alerts.contract.AlertsStreamEndpoint
 import kui.cluster.contract.ClusterEndpoints
 import kui.config.{SafeUrl, UpstreamServiceConfig, UrlPolicy}
-import kui.contracts.KuiEndpoint
+import kui.contracts.{ErrorEnvelope, KuiEndpoint}
 import kui.gateway.api.client.ServiceClientFixture as Fixture
 import kui.http.health.HealthEndpoints
+import kui.http.principal.PrincipalVerification
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError}
 import kui.kernel.{BrokerId, ClusterId}
 import kui.observability.{Correlation, Telemetry}
@@ -263,6 +264,74 @@ final class SttpServiceClientSuite extends CatsEffectSuite {
       result.left.exists(_.isInstanceOf[ApplicationError]),
       s"a 403 must stay an application error, got $result"
     )
+  }
+
+  test("aServiceRefusingTheGatewaysOwnPrincipalIsAnUpstreamAuthFailureAndNotASignOut") {
+    // A service answers `401` through `PrincipalInterceptor` with `PrincipalVerification.Unauthenticated`,
+    // byte for byte, and only for reasons on the *gateway's* side: an unknown key id after a bad rotation, a
+    // clock that drifted, a digest mismatch. Relayed as the `401` it arrived as, every browser read it as "your
+    // session is over", signed out and wiped its private state — while the capability stayed green, because
+    // an `ApplicationError` never dims anything.
+    val refusal = PrincipalVerification.Unauthenticated
+
+    for {
+      stub <- Fixture.stub(ServiceBehaviour.Failure(401, envelope(refusal.code, refusal.message)))
+      result <- Fixture.client(Fixture.Cluster, stub).use(_.call(getCluster, cluster)(Fixture.context()))
+    } yield result match {
+      case Left(error @ InfrastructureError.AuthFailed(upstream)) =>
+        assertEquals(upstream, "cluster")
+        assertEquals(error.code, ErrorCode.UpstreamAuth)
+        // `502`, from the one code-to-status table: the gateway's fault, not the user's.
+        assertEquals(ErrorEnvelope.statusOf(error), 502)
+      case other => fail(s"expected the principal refusal to become AuthFailed, got $other")
+    }
+  }
+
+  test("aBusinessUnauthenticatedAnswerStillReachesTheBrowserAsItself") {
+    // The other direction: the identity service refusing a password is a `401 KUI-UNAUTHENTICATED` too, and
+    // it is exactly what the login form has to show. Only the byte-fixed principal refusal is re-classified.
+    val badPassword = "that username and password are not right"
+
+    for {
+      stub <- Fixture.stub(ServiceBehaviour.Failure(401, envelope(ErrorCode.Unauthenticated, badPassword)))
+      result <- Fixture.client(Fixture.Cluster, stub).use(_.call(getCluster, cluster)(Fixture.context()))
+    } yield result match {
+      case Left(error: ApplicationError.Remote) =>
+        assertEquals(error.code, ErrorCode.Unauthenticated)
+        assertEquals(error.message, badPassword)
+        assertEquals(ErrorEnvelope.statusOf(error), 401)
+      case other => fail(s"expected the identity refusal to stay an application error, got $other")
+    }
+  }
+
+  test("onlyTheWholeByteFixedPrincipalRefusalIsRecognised") {
+    // Status, code and message together, because each alone also describes an answer that is the caller's
+    // business. A `403` carrying the same text, or a `401` with any other code or wording, keeps its meaning.
+    val refusal = PrincipalVerification.Unauthenticated
+    def wire(code: ErrorCode, message: String): ErrorEnvelope =
+      ErrorEnvelope(code.wire, message, Nil, "upstreamcorrelid", java.time.Instant.EPOCH, code.retryable)
+
+    assert(SttpServiceClient.refusedThePrincipal(401, wire(refusal.code, refusal.message)))
+    assert(!SttpServiceClient.refusedThePrincipal(403, wire(refusal.code, refusal.message)))
+    assert(!SttpServiceClient.refusedThePrincipal(401, wire(ErrorCode.Forbidden, refusal.message)))
+    assert(!SttpServiceClient.refusedThePrincipal(401, wire(refusal.code, "unauthenticated")))
+    assert(!SttpServiceClient.refusedThePrincipal(401, wire(refusal.code, "sign in to access this resource")))
+  }
+
+  test("aStreamRefusedForTheGatewaysPrincipalIsRaisedAsAnUpstreamAuthRejection") {
+    val endpoint = AlertsStreamEndpoint.endpoint[IO]
+    val refusal = PrincipalVerification.Unauthenticated
+
+    for {
+      stub <- Fixture.stub(ServiceBehaviour.Failure(401, envelope(refusal.code, refusal.message)))
+      result <- Fixture
+        .client(Fixture.Cluster, stub)
+        .use(_.streamBytes(endpoint, cluster)(Fixture.context(Some(cluster))).compile.drain.attempt)
+    } yield result match {
+      case Left(SttpServiceClient.UpstreamRejection(InfrastructureError.AuthFailed(upstream))) =>
+        assertEquals(upstream, "cluster")
+      case other => fail(s"expected UpstreamRejection(InfrastructureError.AuthFailed), got $other")
+    }
   }
 
   test("mapsATransportFailureToInfrastructureError") {

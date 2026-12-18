@@ -125,10 +125,18 @@ object AlertsRoutes {
     requestCorrelationId
       .fold(Correlation.newRandom[F])(_.pure[F])
       .map { correlationId =>
+        // The logging form, under the same stream name as the stream's metrics, so the correlation id the
+        // `error` event carries leads to one log entry with the cause in it. The cause still never reaches
+        // the wire (ADR-034).
         Sse
           .encode(
             Sse.stream(
-              Sse.withErrorEvent(changes[F](store, cluster, principal, correlationId), correlationId),
+              Sse.withErrorEvent(
+                changes[F](store, cluster, principal, correlationId),
+                correlationId,
+                logger,
+                AlertsStreamEndpoint.EventName
+              ),
               config,
               AlertsStreamEndpoint.EventName,
               telemetry,

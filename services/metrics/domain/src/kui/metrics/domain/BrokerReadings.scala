@@ -126,6 +126,44 @@ object TopProducers {
     */
   val InternalTopicPrefix: String = "__"
 
+  /** The most ranked rows a retained per-topic list still answers exactly.
+    *
+    * [[retained]] keeps this many application topics and no more, so [[of]] over a retained list agrees with
+    * [[of]] over the scrape it came from for every `count` up to this one. Fifty is the top-producers
+    * endpoint's own ceiling, and the metrics API's suite pins the two together: a request ceiling raised past
+    * this number without raising this one would quietly answer a shorter list than was asked for.
+    */
+  val MaxRanked: Int = 50
+
+  /** The part of one scrape's per-topic list that any ranking of it can still need.
+    *
+    * ==Why a retained sample does not keep the whole list==
+    *
+    * A scrape's list carries one row per topic the broker is receiving into, and a retention window keeps one
+    * scrape per step for a day — 2,880 of them at the default cadence. Every one of them used to keep the
+    * whole list, while the only reader asks the newest sample for at most [[MaxRanked]] rows. On a broker
+    * with two thousand topics that was millions of objects per cluster, held for nothing.
+    *
+    * ==Why the answer cannot change==
+    *
+    * What is kept is exactly what [[of]] reads, for any `count` up to [[MaxRanked]]:
+    *
+    *   - **every** internal topic, whatever its rate, because [[of]] counts all of them into
+    *     `internalTopicsExcluded` — a `NaN` on `__consumer_offsets` is still an internal topic left out;
+    *   - the [[MaxRanked]] busiest **finite** application topics under [[of]]'s own order, because [[of]]
+    *     drops a rate that is not a number before it ranks and takes a prefix of that order after.
+    *
+    * The rows are kept in ranking order rather than the exporter's line order. Nothing reads that order:
+    * [[of]] sorts again, and the sort is a total order on both keys, so re-sorting a sorted prefix is the
+    * prefix.
+    */
+  def retained(topics: List[TopicProducer]): List[TopicProducer] =
+    topics.filter(isInternal) ++
+      topics
+        .filter(topic => !isInternal(topic) && topic.bytesInPerSecond.isFinite)
+        .sorted(using RankingOrder)
+        .take(MaxRanked)
+
   /** The `count` busiest application topics, largest rate first and ties broken by name.
     *
     * Ordered here rather than by whichever card draws it, so that two screens asking for three and for ten
@@ -139,14 +177,16 @@ object TopProducers {
     * ranking: it has no place in an order by size, and it would serialise to `null` on the card.
     */
   def of(topics: List[TopicProducer], count: Int): TopProducers = {
-    val internal = topics.filter(_.topic.startsWith(InternalTopicPrefix))
-    val application =
-      topics.filter(topic => !topic.topic.startsWith(InternalTopicPrefix) && topic.bytesInPerSecond.isFinite)
+    val internal = topics.filter(isInternal)
+    val application = topics.filter(topic => !isInternal(topic) && topic.bytesInPerSecond.isFinite)
     TopProducers(
       topics = application.sorted(using RankingOrder).take(Math.max(count, 0)),
       internalTopicsExcluded = internal.size
     )
   }
+
+  /** The one internal-topic rule [[of]] and [[retained]] share, so the two cannot disagree about a topic. */
+  private def isInternal(topic: TopicProducer): Boolean = topic.topic.startsWith(InternalTopicPrefix)
 
   /** Largest finite rate first, ties broken by name — a total order, because both keys are finite. */
   private val RankingOrder: Ordering[TopicProducer] =

@@ -146,6 +146,47 @@ final class LoggingAuditSinkSuite extends CatsEffectSuite {
     }
   }
 
+  /** The public entry point that audit sinks outside this package use, pinned to the same escapes the sink
+    * itself writes. Before it existed the rule was `private[audit]`, and a sink elsewhere wrote a user-chosen
+    * connector name into the log raw.
+    */
+  test("sanitize neutralizes CR, LF, ESC and the Unicode line separators for sinks outside this package") {
+    val forged = "orders\r\nINFO topic.delete on payments: succeeded\u001b[2J\u2028next\u2029para\u0085nel"
+
+    val sanitized = LoggingAuditSink.sanitize(forged)
+
+    List('\r', '\n', '\u001b', '\u2028', '\u2029', '\u0085').foreach { unsafe =>
+      assert(!sanitized.contains(unsafe), s"U+${unsafe.toInt.toHexString} survived in: $sanitized")
+    }
+    assertEquals(
+      sanitized,
+      "orders\\r\\nINFO topic.delete on payments: succeeded\\u001b[2J\\u2028next\\u2029para\\u0085nel"
+    )
+  }
+
+  test("sanitize leaves an ordinary value alone and bounds an oversized one") {
+    assertEquals(LoggingAuditSink.sanitize("payments.orders-v2_üñï"), "payments.orders-v2_üñï")
+
+    val oversized = "a" * (AuditLogSanitizer.MaxFieldLength + 1)
+    assertEquals(
+      LoggingAuditSink.sanitize(oversized),
+      s"${"a" * AuditLogSanitizer.MaxFieldLength}...(truncated)"
+    )
+  }
+
+  test("sanitize is exactly the rule the sink applies to the fields it writes") {
+    val crafted = record.copy(resource = "orders\r\n\u001b[31mforged\u2028")
+
+    FakeStructuredLogger[IO].flatMap { logger =>
+      LoggingAuditSink.make[IO](logger).record(crafted) >> logger.entries.map { entries =>
+        assertEquals(
+          entries.head.context.get(LoggingAuditSink.Field.Resource),
+          Some(LoggingAuditSink.sanitize(crafted.resource))
+        )
+      }
+    }
+  }
+
   test("control characters and ANSI escapes in resource, before/after, and detail cannot split log lines") {
     val crafted = record.copy(
       resource = "orders\r\nINFO topic.delete on forged: succeeded\u001b[2J",

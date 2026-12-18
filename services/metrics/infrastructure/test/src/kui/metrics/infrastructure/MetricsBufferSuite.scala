@@ -298,6 +298,61 @@ final class MetricsBufferSuite extends KuiIOSuite {
     }
   }
 
+  // -----------------------------------------------------------------------------------------------
+  // What a retained sample keeps of its per-topic list
+  // -----------------------------------------------------------------------------------------------
+
+  /** A broker with two thousand application topics and both internal topics, one of them not a number. */
+  private val busyBroker: List[TopicProducer] =
+    TopicProducer("__consumer_offsets", 156.97d) ::
+      TopicProducer("__transaction_state", Double.NaN) ::
+      (0 until 2000).toList.map(index => TopicProducer(f"topic-$index%04d", (index * 7919 % 2003).toDouble))
+
+  test("every ranking the endpoint can ask for answers as it would from the whole scrape") {
+    // The window keeps one sample per step for a day, and each used to keep the broker's whole per-topic
+    // list while only the newest is ranked. The cut must not be visible from the port the use case holds:
+    // the same topics, the same order and the same count of internal topics left out, at every count the
+    // top-producers endpoint admits.
+    buffer().flatMap { held =>
+      held.record(sample(noon.minusSeconds(60), 42.0).copy(topicBytesInPerSecond = Some(busyBroker))) *>
+        (1 to TopProducers.MaxRanked).toList.traverse_ { count =>
+          held.producers(count, noon).map {
+            case Right(producers) =>
+              assertEquals(producers.value, TopProducers.of(busyBroker, count), s"count $count")
+              assertEquals(producers.value.internalTopicsExcluded, 2)
+            case Left(failure) => fail(s"a served family is not a refusal; got $failure")
+          }
+        }
+    }
+  }
+
+  test("a retained sample keeps no more application topics than any ranking can show") {
+    // The bound itself, seen from the port: asking past the ceiling answers the ceiling, because the rows
+    // beyond it were not kept. The endpoint cannot ask this — `MetricsEndpoints.MaxTop` is pinned beneath
+    // `TopProducers.MaxRanked` by the API suite — which is what makes not keeping them safe.
+    buffer().flatMap { held =>
+      held.record(sample(noon.minusSeconds(60), 42.0).copy(topicBytesInPerSecond = Some(busyBroker))) *>
+        held.producers(TopProducers.MaxRanked * 10, noon).map {
+          case Right(producers) =>
+            assertEquals(producers.value.topics.size, TopProducers.MaxRanked)
+            assertEquals(producers.value.topics, TopProducers.of(busyBroker, TopProducers.MaxRanked).topics)
+          case Left(failure) => fail(s"a served family is not a refusal; got $failure")
+        }
+    }
+  }
+
+  test("an unserved per-topic family stays unserved after the cut, and is still refused by name") {
+    // `None` is "not whitelisted" and `Some(Nil)` is "served, nothing to rank"; compacting the list must
+    // map over the option rather than flatten it, or the first would become the second.
+    buffer().flatMap { held =>
+      held.record(sample(noon.minusSeconds(60), 42.0)) *>
+        held.producers(5, noon).map {
+          case Left(failure) => assert(failure.message.contains("per-topic bytes-in rate"), failure.message)
+          case Right(producers) => fail(s"an unserved family must be refused; got $producers")
+        }
+    }
+  }
+
   test("a reading older than the retention window is not handed out as current") {
     // A gauge is a claim about now. An exporter that went away an hour ago must not leave an hour-old
     // idle ratio on a card with nothing saying how old it is.

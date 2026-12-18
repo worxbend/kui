@@ -1,5 +1,8 @@
 package kui.serde
 
+import scala.concurrent.duration.*
+
+import cats.effect.testkit.TestControl
 import cats.effect.{IO, Ref, Resource}
 import cats.syntax.all.*
 
@@ -8,7 +11,9 @@ import kui.kernel.{ClusterId, TopicName}
 import kui.serde.SerdeResolution.{PatternRule, Rules}
 import kui.testkit.KuiIOSuite
 
-/** The picker's rows, the per-cluster lifetime, and what happens when a configured serde cannot work. */
+/** The picker's rows, the per-cluster lifetime, what happens when a configured serde cannot work, and what
+  * happens when it can again.
+  */
 final class ClusterSerdesSuite extends KuiIOSuite {
 
   private val cluster: ClusterId = ClusterId.unsafe("prod-eu")
@@ -205,5 +210,295 @@ final class ClusterSerdesSuite extends KuiIOSuite {
       recorded <- builds.get
       _ <- IO(assertEquals(recorded.map(_.version), List(7L)))
     } yield ()
+  }
+
+  // ------------------------------------------------------------------ recovery after a failed startup build
+
+  /** A factory whose every build is scripted by attempt number, and whose every allocation is logged.
+    *
+    * `acquire-n` is logged when attempt `n` allocates and `release-n` when that allocation is released, so a
+    * case can say exactly which builds are alive at any moment. The scripted outcome runs *after* the
+    * allocation, in a cancelable step, the way a real factory's registry probe runs after its HTTP client is
+    * open — which is what lets a case cancel a rebuild midway and watch what it had acquired come back.
+    */
+  final private case class Scripted(factory: SerdeFactory[IO], events: Ref[IO, Vector[String]])
+
+  private def scripted(script: Int => IO[Either[String, Unit]]): IO[Scripted] =
+    for {
+      attempts <- Ref.of[IO, Int](0)
+      events <- Ref.of[IO, Vector[String]](Vector.empty)
+    } yield Scripted(
+      new SerdeFactory[IO] {
+        val name: SerdeName = SerdeName.SchemaRegistry
+        val describe: SerdeDescription = SerdeDescription(name, "reads Avro through a Schema Registry", false)
+
+        def create(profile: SerdeProfile): Resource[IO, Either[String, Serde[IO]]] =
+          Resource.eval(attempts.updateAndGet(_ + 1)).flatMap { attempt =>
+            Resource
+              .make(events.update(_ :+ s"acquire-$attempt"))(_ => events.update(_ :+ s"release-$attempt"))
+              .evalMap(_ => script(attempt))
+              .map(_.map(_ => Registry))
+          }
+      },
+      events
+    )
+
+  /** Down at startup, up from the first rebuild on: a registry that was restarted alongside KUI. */
+  private val downThenUp: Int => IO[Either[String, Unit]] =
+    attempt => IO.pure(if attempt == 1 then Left("registry unreachable") else Right(()))
+
+  private val cooldown: FiniteDuration = ClusterSerdes.DefaultRetryAfter
+
+  private def askForRegistry(cs: ClusterSerdes[IO]): IO[Either[kui.kernel.error.KuiError, Serde[IO]]] =
+    cs.resolve(topic, Target.Value, Some(SerdeName.SchemaRegistry))
+
+  private def assertUnavailable(
+      answer: Either[kui.kernel.error.KuiError, Serde[IO]],
+      reason: String
+  ): Unit = {
+    assertEquals(answer.swap.toOption.map(_.code), Some(ErrorCode.SerdeUnavailable), answer.map(_.name))
+    assert(answer.swap.exists(_.message.contains(reason)), answer.swap.map(_.message))
+  }
+
+  test("a configured serde that was down at startup is used again once its cooldown has passed") {
+    // The defect: one failed startup probe disabled the registry serde for the life of the process, so a
+    // registry restarted alongside KUI left every Avro topic on the fallback until KUI was restarted too.
+    val program = for {
+      probe <- scripted(downThenUp)
+      _ <- serdes(List(probe.factory), rules).use { cs =>
+        for {
+          down <- askForRegistry(cs)
+          early <- IO.sleep(cooldown - 1.second) >> askForRegistry(cs)
+          eventsEarly <- probe.events.get
+          explicit <- IO.sleep(1.second) >> askForRegistry(cs)
+          implicitly <- cs.resolve(topic, Target.Value, None)
+          choice <- cs.unavailableChoiceF(topic, Target.Value)
+          candidates <- cs.allF
+          rows <- cs.suggest(topic, Target.Value, SerdeUse.Deserialize)
+          _ <- IO {
+            assertUnavailable(down, "registry unreachable")
+            assertUnavailable(early, "registry unreachable")
+            assertEquals(eventsEarly, Vector("acquire-1"), "a rebuild ran before its cooldown had passed")
+
+            assertEquals(explicit.map(_.name), Right(SerdeName.SchemaRegistry))
+            assertEquals(
+              implicitly.map(_.name),
+              Right(SerdeName.SchemaRegistry),
+              "the pattern is honoured again"
+            )
+            assertEquals(choice, None, "a recovered serde is still reported as unusable")
+            assertEquals(candidates.map(_.name).headOption, Some(SerdeName.SchemaRegistry))
+            val registryRows = rows.filter(_.name == SerdeName.SchemaRegistry)
+            assertEquals(registryRows.map(_.available), List(true), "the disabled row outlived the recovery")
+            assertEquals(registryRows.map(_.preferred), List(true))
+
+            // The pure members are the documented startup snapshot, and stay it.
+            assert(!cs.all.exists(_.name == SerdeName.SchemaRegistry))
+            assertEquals(
+              cs.unavailableChoice(topic, Target.Value),
+              Some((SerdeName.SchemaRegistry, "registry unreachable"))
+            )
+          }
+        } yield ()
+      }
+    } yield ()
+
+    TestControl.executeEmbed(program)
+  }
+
+  test("while one caller rebuilds, every other caller is answered at once and no second rebuild starts") {
+    // The rebuild is a registry probe bounded by the upstream's timeout. Making every record of every browse
+    // wait for it — or start its own — would turn one slow registry into a stalled message service.
+    val slowRebuild = 10.seconds
+    val program = for {
+      probe <- scripted(attempt =>
+        if attempt == 1 then IO.pure(Left("registry unreachable"))
+        else IO.sleep(slowRebuild).as(Right(()))
+      )
+      _ <- serdes(List(probe.factory), rules).use { cs =>
+        val ask = askForRegistry(cs).timed
+        for {
+          _ <- IO.sleep(cooldown)
+          rebuilding <- ask.start
+          _ <- IO.sleep(1.second)
+          others <- List.fill(5)(ask).sequence
+          rebuilt <- rebuilding.joinWithNever
+          events <- probe.events.get
+          _ <- IO {
+            others.foreach { (took, answer) =>
+              assertEquals(took, 0.seconds, "a caller waited on somebody else's rebuild")
+              assertUnavailable(answer, "registry unreachable")
+            }
+            assertEquals(rebuilt._1, slowRebuild)
+            assertEquals(rebuilt._2.map(_.name), Right(SerdeName.SchemaRegistry))
+            assertEquals(events, Vector("acquire-1", "acquire-2"), "more than one rebuild ran")
+          }
+        } yield ()
+      }
+    } yield ()
+
+    TestControl.executeEmbed(program)
+  }
+
+  test(
+    "a rebuild that fails again reports its own reason, releases what it built, and waits a full cooldown"
+  ) {
+    val program = for {
+      probe <- scripted {
+        case 1 => IO.pure(Left("first outage"))
+        case 2 => IO.pure(Left("second outage"))
+        case _ => IO.pure(Right(()))
+      }
+      _ <- serdes(List(probe.factory), rules).use { cs =>
+        for {
+          again <- IO.sleep(cooldown) >> askForRegistry(cs)
+          choice <- cs.unavailableChoiceF(topic, Target.Value)
+          afterFailure <- probe.events.get
+          soon <- IO.sleep(cooldown - 1.second) >> askForRegistry(cs)
+          eventsSoon <- probe.events.get
+          later <- IO.sleep(1.second) >> askForRegistry(cs)
+          _ <- IO {
+            assertUnavailable(again, "second outage")
+            assertEquals(choice, Some((SerdeName.SchemaRegistry, "second outage")))
+            // Released at once: an allocation that could not build a serde serves nobody.
+            assertEquals(afterFailure, Vector("acquire-1", "acquire-2", "release-2"))
+            assertUnavailable(soon, "second outage")
+            assertEquals(eventsSoon, afterFailure, "a failed rebuild was retried before its cooldown")
+            assertEquals(later.map(_.name), Right(SerdeName.SchemaRegistry))
+          }
+        } yield ()
+      }
+    } yield ()
+
+    TestControl.executeEmbed(program)
+  }
+
+  test("a serde swapped in by a rebuild is released when the cluster's serdes are, exactly once") {
+    // Nothing else holds the rebuilt allocation. Without the finalizer every recovered registry leaks an
+    // HTTP client and two caches each time a profile change replaces this ClusterSerdes.
+    val program = for {
+      probe <- scripted(downThenUp)
+      recovered <- serdes(List(probe.factory), rules).use(cs => IO.sleep(cooldown) >> cs.allF)
+      events <- probe.events.get
+    } yield {
+      assertEquals(recovered.map(_.name).headOption, Some(SerdeName.SchemaRegistry))
+      assertEquals(events, Vector("acquire-1", "acquire-2", "release-2", "release-1"))
+    }
+
+    TestControl.executeEmbed(program)
+  }
+
+  test(
+    "cancelling the caller that is rebuilding releases what it acquired and leaves the serde to the next"
+  ) {
+    // A browse that is closed mid-rebuild must not take the serde's recovery with it, and must not leave a
+    // half-built HTTP client behind.
+    val program = for {
+      probe <- scripted {
+        case 1 => IO.pure(Left("registry unreachable"))
+        case 2 => IO.never
+        case _ => IO.pure(Right(()))
+      }
+      _ <- serdes(List(probe.factory), rules).use { cs =>
+        for {
+          _ <- IO.sleep(cooldown)
+          stuck <- askForRegistry(cs).start
+          _ <- IO.sleep(1.second)
+          _ <- stuck.cancel
+          afterCancel <- probe.events.get
+          next <- askForRegistry(cs)
+          events <- probe.events.get
+          _ <- IO {
+            assertEquals(afterCancel, Vector("acquire-1", "acquire-2", "release-2"))
+            assertEquals(next.map(_.name), Right(SerdeName.SchemaRegistry), "the cancelled claim was kept")
+            assertEquals(events, afterCancel :+ "acquire-3")
+          }
+        } yield ()
+      }
+    } yield ()
+
+    TestControl.executeEmbed(program)
+  }
+
+  test("a factory that throws on a rebuild never fails the caller and keeps the reason it had") {
+    val program = for {
+      probe <- scripted {
+        case 1 => IO.pure(Left("registry unreachable"))
+        case 2 => IO.raiseError(new IllegalStateException("factory bug"))
+        case _ => IO.pure(Right(()))
+      }
+      _ <- serdes(List(probe.factory), rules).use { cs =>
+        for {
+          thrown <- IO.sleep(cooldown) >> askForRegistry(cs).attempt
+          implicitly <- cs.resolve(topic, Target.Value, None).attempt
+          soon <- askForRegistry(cs)
+          events <- probe.events.get
+          later <- IO.sleep(cooldown) >> askForRegistry(cs)
+          _ <- IO {
+            thrown match {
+              case Right(answer) => assertUnavailable(answer, "registry unreachable")
+              case Left(error) => fail(s"a throwing factory failed the caller: $error")
+            }
+            assertEquals(implicitly.map(_.map(_.name)), Right(Right(SerdeName.String)))
+            assertUnavailable(soon, "registry unreachable")
+            assertEquals(
+              events,
+              Vector("acquire-1", "acquire-2", "release-2"),
+              "a throw started a retry loop"
+            )
+            assertEquals(later.map(_.name), Right(SerdeName.SchemaRegistry))
+          }
+        } yield ()
+      }
+    } yield ()
+
+    TestControl.executeEmbed(program)
+  }
+
+  test("a rebuild that finishes after the serdes were released releases its own allocation") {
+    // The finalizer can only release what has been published, and a rebuild in flight has published
+    // nothing yet. Publishing into a closed state would hand an HTTP client to nobody.
+    val program = for {
+      probe <- scripted(attempt =>
+        if attempt == 1 then IO.pure(Left("registry unreachable")) else IO.sleep(10.seconds).as(Right(()))
+      )
+      outcome <- serdes(List(probe.factory), rules).allocated.flatMap { case (cs, close) =>
+        for {
+          _ <- IO.sleep(cooldown)
+          late <- askForRegistry(cs).start
+          _ <- IO.sleep(1.second)
+          _ <- close
+          atClose <- probe.events.get
+          _ <- late.joinWithNever
+          events <- probe.events.get
+        } yield (atClose, events)
+      }
+    } yield {
+      assertEquals(outcome._1, Vector("acquire-1", "acquire-2", "release-1"))
+      assertEquals(outcome._2, outcome._1 :+ "release-2", "a rebuild that outlived its owner leaked")
+    }
+
+    TestControl.executeEmbed(program)
+  }
+
+  test("an implementation that recovers nothing answers the effectful members with its snapshot") {
+    // The defaults that keep a hand-written `ClusterSerdes` compiling after the effectful members were added.
+    val fixed: ClusterSerdes[IO] = new ClusterSerdes[IO] {
+      val all: List[Serde[IO]] = List(Registry)
+      def resolve(t: TopicName, target: Target, explicit: Option[SerdeName]) =
+        IO.pure(Right(Registry))
+      def suggest(t: TopicName, target: Target, use: SerdeUse): IO[List[SerdeSuggestion]] = IO.pure(Nil)
+      def unavailableChoice(t: TopicName, target: Target): Option[(SerdeName, String)] =
+        Some((SerdeName.Json, "never built"))
+      val fallback: Serde[IO] = FallbackSerde[IO]
+    }
+
+    for {
+      all <- fixed.allF
+      choice <- fixed.unavailableChoiceF(topic, Target.Value)
+    } yield {
+      assertEquals(all.map(_.name), List(SerdeName.SchemaRegistry))
+      assertEquals(choice, Some((SerdeName.Json, "never built")))
+    }
   }
 }

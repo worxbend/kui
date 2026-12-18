@@ -71,6 +71,30 @@ final class TrackMatchingSuite extends FunSuite {
     assert(matches(MatchOperator.Regex, MatchSource.Header("correlation-id"), "abc-\\d+")(carries))
   }
 
+  test("a regex that overflows the matcher's stack is a miss, not a fatal error that stops the process") {
+    // `(a|b)*c` recurses once per repetition, and over 10,000 characters it throws `StackOverflowError`
+    // long before the 50 ms deadline fires. Uncaught, that error is fatal to cats-effect, which shuts down
+    // every runtime in the process: one track request would have taken the server with it.
+    val deep = carries.copy(value = decoded("ab" * 5000), valueSize = 10_000)
+
+    assert(!matches(MatchOperator.Regex, MatchSource.Value, "(a|b)*c")(deep))
+  }
+
+  test("a matcher that overflowed once still answers the next record") {
+    val prepared = PreparedMatch.of(TrackMatch(MatchSource.Value, MatchOperator.Regex, "(a|b)*c"))
+
+    assert(!prepared.matches(carries.copy(value = decoded("ab" * 5000), valueSize = 10_000)))
+    assert(prepared.matches(carries.copy(value = decoded("abac"), valueSize = 4)))
+  }
+
+  test("only the stack overflow is recovered among fatal errors; the rest still propagate") {
+    assert(PreparedMatch.recovered(new StackOverflowError("deep")))
+    assert(PreparedMatch.recovered(new IllegalStateException("ordinary")))
+    assert(!PreparedMatch.recovered(new OutOfMemoryError("heap")))
+    assert(!PreparedMatch.recovered(new InterruptedException("stop")))
+    assert(!PreparedMatch.recovered(new LinkageError("classpath")))
+  }
+
   test("key and value are always present, so a negative operator over them reads the text") {
     assert(matches(MatchOperator.NotContains, MatchSource.Value, "refund")(carries))
     assert(!matches(MatchOperator.NotContains, MatchSource.Key, "order")(carries))

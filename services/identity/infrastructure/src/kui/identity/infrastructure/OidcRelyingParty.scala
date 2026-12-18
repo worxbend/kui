@@ -4,7 +4,7 @@ import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.security.{MessageDigest, SecureRandom}
 import java.time.Instant
-import java.util.Base64
+import java.util.{Base64, Locale}
 
 import scala.annotation.tailrec
 import scala.jdk.CollectionConverters.*
@@ -43,7 +43,12 @@ import kui.kernel.{Secret, UserName}
   *     stops a valid token from another session being replayed into this one;
   *   - **ID token validation** — signature against the provider's published keys, issuer, audience, expiry,
   *     and the nonce. All five, because any four of them is a hole: a token that is correctly signed by the
-  *     right provider for somebody else's client is not a login here.
+  *     right provider for somebody else's client is not a login here;
+  *   - **`email_verified`** — when the operator chose `email` as the username, a token whose provider says
+  *     that address is *not* verified is refused (OpenID Connect Core 1.0 §5.7: an email is not a reliable
+  *     identifier unless the provider verified it). The username becomes a `User` role subject, so an
+  *     unverified address equal to an administrator's would otherwise sign in with the administrator's roles.
+  *     A token that does not carry the claim is accepted as before; see [[emailVerificationAllows]].
   *
   * ==What never leaves this file==
   *
@@ -113,11 +118,29 @@ object OidcRelyingParty {
   ): Resource[F, OidcProviderPort[F]] =
     Resource.eval(
       for {
+        _ <- warnIfUsernameIsEmail[F](config, logger)
         random <- Sync[F].delay(new SecureRandom())
         cache <- cats.effect.std.AtomicCell[F].of(none[Discovered])
         jwksCache <- cats.effect.std.AtomicCell[F].of(none[(JWKSet, Instant)])
       } yield new Impl[F](config, backend, random, cache, jwksCache, clock, logger)
     )
+
+  /** One line at start-up when the username is the `email` claim, because that is the one choice of claim
+    * whose value a person can often change at the provider.
+    *
+    * It is a warning and not a refusal: `email` is the documented choice for Google, which verifies every
+    * address it issues, and [[emailVerificationAllows]] refuses the tokens that say otherwise. What it
+    * records is that a role subject written as an email address is only as stable as the provider's rules for
+    * changing one, and that `sub` — or another claim the person cannot edit — is the safer subject.
+    */
+  private def warnIfUsernameIsEmail[F[_]: Sync](config: OidcConfig, logger: StructuredLogger[F]): F[Unit] =
+    logger
+      .warn(Map("oidc.usernameClaim" -> config.usernameClaim))(
+        "identity: the OIDC username is the 'email' claim; tokens whose provider reports email_verified " +
+          "as anything but true are refused, but an address a person can change at the provider is a weak " +
+          "RBAC subject. Prefer 'sub' or another immutable claim for role subjects"
+      )
+      .whenA(usernameIsEmail(config))
 
   final private class Impl[F[_]: Async](
       config: OidcConfig,
@@ -333,13 +356,13 @@ object OidcRelyingParty {
         case Left(error) => error.asLeft[Identity].pure[F]
         case Right((keySet, fromCache)) =>
           verifySignature(keySet, idToken) match {
-            case Right(claims) => checkClaims(claims, nonce, now).pure[F]
+            case Right(claims) => identityOf(claims, nonce, now).pure[F]
             case Left(_) if fromCache =>
               // Key rotation recovery: if verification failed against a cached JWKS, bypass the cache once
               // to fetch freshly published keys and retry verification a single time.
               keys(provider, now, forceRefresh = true).map(
                 _.flatMap((freshKeys, _) =>
-                  verifySignature(freshKeys, idToken).flatMap(claims => checkClaims(claims, nonce, now))
+                  verifySignature(freshKeys, idToken).flatMap(claims => identityOf(claims, nonce, now))
                 )
               )
             case Left(error) => error.asLeft[Identity].pure[F]
@@ -402,7 +425,30 @@ object OidcRelyingParty {
         }
         .leftMap(_ => OidcRelyingParty.Invalid)
 
-    /** Issuer, audience, expiry, not-before, nonce, username and groups — all checked against `now`. */
+    /** [[checkClaims]], with nothing allowed to escape as a raised error.
+      *
+      * Every claim is read from its raw value, so nothing below is expected to throw; this is the net under
+      * that expectation rather than a substitute for it. A nimbus getter that throws for a shape it did not
+      * expect would otherwise become a raised `F` error: no `Left`, so no refused-sign-in audit record, the
+      * single-use `state` already redeemed, and a 500 in the browser. A token this process cannot read is a
+      * token it could not verify, and it is answered exactly as one.
+      */
+    private def identityOf(
+        claims: JWTClaimsSet,
+        nonce: String,
+        now: Instant
+    ): Either[KuiError, Identity] =
+      Either.catchNonFatal(checkClaims(claims, nonce, now)).leftMap(_ => OidcRelyingParty.Invalid).flatten
+
+    /** Issuer, audience, expiry, not-before, nonce, `email_verified`, username and groups — all checked
+      * against `now`.
+      *
+      * The nonce and the username are read from the raw claim value rather than with `getStringClaim`, which
+      * throws `ParseException` for anything but a string: a numeric `preferred_username`, or the array a
+      * multi-valued mapper emits, would otherwise escape as an exception (see [[identityOf]]). A nonce that
+      * is not a string cannot equal the one this process sent, so it is [[OidcRelyingParty.Invalid]]; a
+      * username claim that is not a string is not a valid username, and is refused saying so.
+      */
     private def checkClaims(
         claims: JWTClaimsSet,
         nonce: String,
@@ -411,7 +457,7 @@ object OidcRelyingParty {
       val audiences = Option(claims.getAudience).map(_.toArray.toList.map(String.valueOf)).getOrElse(Nil)
       val expiry = Option(claims.getExpirationTime).map(_.toInstant)
       val notBefore = Option(claims.getNotBeforeTime).map(_.toInstant)
-      val presentedNonce = Option(claims.getStringClaim("nonce"))
+      val presentedNonce = OidcRelyingParty.stringClaim(claims, "nonce")
 
       // The configured issuer, not the discovered one: discovery is trusted only once it has agreed with it.
       if Option(claims.getIssuer).forall(_ != config.issuer) then OidcRelyingParty.Invalid.asLeft
@@ -419,25 +465,30 @@ object OidcRelyingParty {
       else if expiry.forall(_.isBefore(now)) then OidcRelyingParty.Invalid.asLeft
       else if notBefore.exists(_.isAfter(now)) then OidcRelyingParty.Invalid.asLeft
       else if !presentedNonce.contains(nonce) then OidcRelyingParty.Invalid.asLeft
-      else
-        Option(claims.getStringClaim(config.usernameClaim))
-          .map(_.trim)
-          .filter(_.nonEmpty)
-          .toRight(
-            ApplicationError.Unauthenticated(
-              s"the provider's token carries no '${config.usernameClaim}' claim to use as a username"
-            ): KuiError
-          )
-          .flatMap(raw =>
-            UserName
-              .from(raw)
-              .leftMap(_ =>
-                ApplicationError.Unauthenticated(
-                  s"the provider's '${config.usernameClaim}' claim is not a valid username"
-                ): KuiError
-              )
-          )
-          .flatMap(name => groupsOf(claims).map(groups => Identity(name, groups)))
+      else if !OidcRelyingParty.emailVerificationAllows(config, claims) then
+        OidcRelyingParty.UnverifiedEmail.asLeft
+      else usernameOf(claims).flatMap(name => groupsOf(claims).map(groups => Identity(name, groups)))
+    }
+
+    /** The configured username claim as a `UserName`, or the refusal that names the claim to fix. */
+    private def usernameOf(claims: JWTClaimsSet): Either[KuiError, UserName] = {
+      val claim = config.usernameClaim
+      val absent: KuiError =
+        ApplicationError.Unauthenticated(
+          s"the provider's token carries no '$claim' claim to use as a username"
+        )
+      val invalid: KuiError =
+        ApplicationError.Unauthenticated(s"the provider's '$claim' claim is not a valid username")
+
+      Option(claims.getClaim(claim)) match {
+        case None => absent.asLeft
+        case Some(raw: String) =>
+          Some(raw.trim)
+            .filter(_.nonEmpty)
+            .toRight(absent)
+            .flatMap(trimmed => UserName.from(trimmed).leftMap(_ => invalid))
+        case Some(_) => invalid.asLeft
+      }
     }
 
     /** The groups claim, decoded from the raw claim value rather than through nimbus's typed getters, which
@@ -525,6 +576,56 @@ object OidcRelyingParty {
     */
   val Invalid: KuiError =
     ApplicationError.Unauthenticated("that sign-in could not be verified; start again")
+
+  /** What a token whose provider has not verified the email address used as the username is refused with.
+    *
+    * Distinct from [[Invalid]] on purpose. Every check that answers `Invalid` has already passed by the time
+    * this one runs — the token is genuine, for this client, and for this sign-in — so naming the reason tells
+    * nobody which part of a forgery to fix, and it tells the person what to do: verify the address at the
+    * provider, or ask for a deployment whose username is a claim they cannot change.
+    */
+  val UnverifiedEmail: KuiError =
+    ApplicationError.Unauthenticated(
+      "the identity provider has not verified the email address this deployment uses as your username; " +
+        "verify it with the provider and sign in again"
+    )
+
+  /** The claim OpenID Connect Core §5.1 names for an email address, and the one whose verification is
+    * reported by [[EmailVerifiedClaim]].
+    */
+  val EmailClaim: String = "email"
+
+  /** OpenID Connect Core §5.1: `true` if the provider took affirmative steps to verify the address. */
+  val EmailVerifiedClaim: String = "email_verified"
+
+  /** Whether the operator chose the `email` claim as the username, compared without regard to case. */
+  private[infrastructure] def usernameIsEmail(config: OidcConfig): Boolean =
+    config.usernameClaim.trim.toLowerCase(Locale.ROOT) == EmailClaim
+
+  /** Whether `claims` may sign in as far as `email_verified` is concerned.
+    *
+    * Always, unless the username is the `email` claim. When it is, the token's own `email_verified` decides,
+    * read from the raw value rather than with a typed getter (which throws for the wrong shape):
+    *
+    *   - absent — accepted, as before this check existed. A provider that does not publish the claim cannot
+    *     be held to it, and refusing would lock out every deployment built on one;
+    *   - JSON `true`, or the string `"true"` some providers emit in its place — accepted;
+    *   - anything else — `false`, `"false"`, a number, an array — refused. Only an affirmative answer is a
+    *     verification; a value this process cannot read as one is not.
+    */
+  private[infrastructure] def emailVerificationAllows(config: OidcConfig, claims: JWTClaimsSet): Boolean =
+    !usernameIsEmail(config) || (Option(claims.getClaim(EmailVerifiedClaim)) match {
+      case None => true
+      case Some(flag: java.lang.Boolean) => flag.booleanValue
+      case Some(flag: String) => flag.trim.equalsIgnoreCase("true")
+      case Some(_) => false
+    })
+
+  /** A claim's value when it is a string, and `None` for an absent claim or one of any other shape. Never
+    * throws, unlike `JWTClaimsSet.getStringClaim`.
+    */
+  private[infrastructure] def stringClaim(claims: JWTClaimsSet, name: String): Option[String] =
+    Option(claims.getClaim(name)).collect { case value: String => value }
 
   /** The PKCE code challenge: base64url of the SHA-256 of the verifier, unpadded (RFC 7636 §4.2). */
   def codeChallenge(verifier: String): String =

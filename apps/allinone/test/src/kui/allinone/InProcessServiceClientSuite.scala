@@ -107,6 +107,11 @@ final class InProcessServiceClientSuite extends KuiIOSuite {
     // The second says the service is not simply waving everything through. Handed a codec that expects a
     // real signature, the very same unsigned token is refused — which is what proves the first half was an
     // acceptance rather than an absence of checking.
+    //
+    // The refusal reaches the caller as `KUI-UPSTREAM-AUTH`, not as the `KUI-UNAUTHENTICATED` the service
+    // answered: a service refusing the principal the *caller* minted is the caller's fault and not the
+    // browser's, and `SttpServiceClient.errorOf` — which the in-process transport shares — maps exactly that
+    // refusal so that a broken key is not read as "your session is over".
     val refusedWhenSigningIsExpected =
       FakeStructuredLogger[IO].flatMap { logger =>
         AllInOneFixture
@@ -118,7 +123,7 @@ final class InProcessServiceClientSuite extends KuiIOSuite {
               .map(result =>
                 assertEquals(
                   result.leftMap(_.code),
-                  Left(ErrorCode.Unauthenticated),
+                  Left(ErrorCode.UpstreamAuth),
                   "a service configured to expect signatures must refuse an unsigned claim set"
                 )
               )

@@ -57,6 +57,10 @@ final class GeneratorsSuite extends KuiSuite {
   }
 
   property("every generated bounded name is one the kernel accepts") {
+    forAll(Generators.validBoundedName)(raw => assert(Subject.from(raw).isRight, raw))
+  }
+
+  property("every generated bounded name is also a group id, whose bound is the wider protocol one") {
     forAll(Generators.validBoundedName)(raw => assert(GroupId.from(raw).isRight, raw))
   }
 
@@ -69,7 +73,9 @@ final class GeneratorsSuite extends KuiSuite {
   }
 
   property("every invalid bounded name is one the kernel refuses") {
-    forAll(Generators.invalidBoundedName)(raw => assert(GroupId.from(raw).isLeft, raw))
+    // `Subject` rather than `GroupId`: a group id is bounded by Kafka's protocol, not by 255 characters,
+    // so the 256-character name this generator produces is a perfectly good group id.
+    forAll(Generators.invalidBoundedName)(raw => assert(Subject.from(raw).isLeft, raw))
   }
 
   property("every invalid correlation id is one the kernel refuses") {

@@ -4,8 +4,11 @@ import java.time.Instant
 
 import cats.effect.IO
 import io.circe.parser.decode
+import io.circe.syntax.*
+import io.circe.{Codec as CirceCodec, HCursor, Json}
 import munit.CatsEffectSuite
 import sttp.capabilities.fs2.Fs2Streams
+import sttp.client4.{asStringAlways, basicRequest, Response}
 import sttp.model.{Method, Uri}
 import sttp.tapir.*
 import sttp.tapir.json.circe.jsonBody
@@ -15,6 +18,7 @@ import sttp.tapir.server.interceptor.DecodeFailureContext
 
 import kui.contracts.ErrorEnvelope
 import kui.contracts.ErrorEnvelope.given
+import kui.contracts.KernelCodecs.given
 import kui.contracts.KernelSchemas.given
 import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, FieldError, InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, CorrelationId}
@@ -354,6 +358,262 @@ final class ErrorInterceptorSuite extends CatsEffectSuite {
     assertEquals(queryMismatch.restrictions, List("expected 'fast', got 'slow'"))
   }
 
+  // ---------------------------------------------------------------------------------------------
+  // A body that will not decode: described from its structure, never quoted
+  // ---------------------------------------------------------------------------------------------
+
+  private val login: ServerEndpoint[Fs2Streams[IO], IO] =
+    endpoint.post
+      .in("login")
+      .in(jsonBody[ErrorInterceptorSuite.Login])
+      .out(stringBody)
+      .errorOut(jsonBody[ErrorEnvelope])
+      .serverLogicSuccess[IO](request => IO.pure(request.username))
+
+  private val target: ServerEndpoint[Fs2Streams[IO], IO] =
+    endpoint.post
+      .in("target")
+      .in(jsonBody[ErrorInterceptorSuite.Target])
+      .out(stringBody)
+      .errorOut(jsonBody[ErrorEnvelope])
+      .serverLogicSuccess[IO](request => IO.pure(request.cluster.value))
+
+  private val tags: ServerEndpoint[Fs2Streams[IO], IO] =
+    endpoint.post
+      .in("tags")
+      .in(jsonBody[List[String]])
+      .out(stringBody)
+      .errorOut(jsonBody[ErrorEnvelope])
+      .serverLogicSuccess[IO](values => IO.pure(values.size.toString))
+
+  private val shaped: ServerEndpoint[Fs2Streams[IO], IO] =
+    endpoint.post
+      .in("shaped")
+      .in(jsonBody[ErrorInterceptorSuite.Shaped])
+      .out(stringBody)
+      .errorOut(jsonBody[ErrorEnvelope])
+      .serverLogicSuccess[IO](request => IO.pure(request.name))
+
+  /** One server for every body case. Binding and draining a server costs seconds, and none of these cases
+    * reads what the server logged, so they share it rather than paying that cost each.
+    */
+  private val bodyServer =
+    ResourceSuiteLocalFixture("body decoding server", TestServer.resource(List(login, target, tags, shaped)))
+
+  override def munitFixtures = List(bodyServer)
+
+  private def withBodyServer[A](body: TestServer.Running => IO[A]): IO[A] =
+    IO(bodyServer()).flatMap(body)
+
+  private def postJson(server: TestServer.Running, path: String, json: String): IO[Response[String]] =
+    basicRequest
+      .post(server.at(path))
+      .contentType("application/json")
+      .body(json)
+      .response(asStringAlways)
+      .send(server.backend)
+
+  /** What no body failure may ever contain: the names a stack trace would have told an attacker. */
+  private val classNameCanaries: List[String] =
+    List(
+      "DecodingFailure",
+      "ParsingFailure",
+      "JsonDecodeException",
+      "io.circe",
+      "sttp.",
+      "Exception",
+      "Got value"
+    )
+
+  private def assertNothingQuoted(response: Response[String], canaries: String*): Unit =
+    (canaries.toList ++ classNameCanaries).foreach { canary =>
+      assert(!response.body.contains(canary), s"'$canary' reached the response: ${response.body}")
+    }
+
+  test("a password of the wrong type is never echoed, in the message or in the details") {
+    withBodyServer { server =>
+      for {
+        number <- postJson(server, "/login", """{"username":"a","password":31415926535}""")
+        array <- postJson(server, "/login", """{"username":"a","password":["SECRET_PASSWORD_CANARY"]}""")
+        obj <- postJson(server, "/login", """{"username":"a","password":{"pin":"SECRET_PIN_CANARY"}}""")
+      } yield {
+        List(number, array, obj).foreach { response =>
+          assertEquals(response.code.code, 400, response.body)
+          val envelope = envelopeOf(response.body)
+          assertEquals(envelope.code, "KUI-VALIDATION")
+          assertEquals(envelope.message, "password: expected string")
+          assertEquals(
+            envelope.details.map(d => (d.field, d.restrictions)),
+            List(Some("body") -> List("password: expected string"))
+          )
+        }
+        assertNothingQuoted(number, "31415926535")
+        assertNothingQuoted(array, "SECRET_PASSWORD_CANARY")
+        assertNothingQuoted(obj, "SECRET_PIN_CANARY", "pin")
+      }
+    }
+  }
+
+  test("a missing field is named as required") {
+    withBodyServer { server =>
+      postJson(server, "/login", """{"username":"a"}""").map { response =>
+        assertEquals(response.code.code, 400, response.body)
+        assertEquals(envelopeOf(response.body).details.flatMap(_.restrictions), List("password: is required"))
+      }
+    }
+  }
+
+  test("an array sent for an object says what was expected and quotes none of it") {
+    withBodyServer { server =>
+      postJson(server, "/login", """[{"username":"a","password":"SECRET_ARRAY_CANARY"}]""").map { response =>
+        assertEquals(response.code.code, 400, response.body)
+        val envelope = envelopeOf(response.body)
+        assertEquals(envelope.code, "KUI-VALIDATION")
+        assertEquals(envelope.details.flatMap(_.field), List("body"))
+        // What is reported depends on how the decoder reads: a cursor codec like the gateway login's asks
+        // for its first field and is told it is missing, while a derived one checks the shape first. Both
+        // say what the body should have been, and neither quotes what it was.
+        assert(
+          Set("username: is required", "expected object").contains(envelope.message),
+          envelope.message
+        )
+        assertEquals(envelope.details.flatMap(_.restrictions), List(envelope.message))
+        assertNothingQuoted(response, "SECRET_ARRAY_CANARY")
+      }
+    }
+  }
+
+  test("a JSON value that is not an object, decoded by a derived decoder, is 'expected object'") {
+    withBodyServer { server =>
+      for {
+        array <- postJson(server, "/shaped", """["SECRET_ROOT_ARRAY_CANARY"]""")
+        string <- postJson(server, "/shaped", """"SECRET_ROOT_STRING_CANARY"""")
+      } yield {
+        List(array, string).foreach { response =>
+          assertEquals(response.code.code, 400, response.body)
+          assertEquals(envelopeOf(response.body).details.flatMap(_.restrictions), List("expected object"))
+        }
+        assertNothingQuoted(array, "SECRET_ROOT_ARRAY_CANARY")
+        assertNothingQuoted(string, "SECRET_ROOT_STRING_CANARY")
+      }
+    }
+  }
+
+  test("malformed JSON is 'is not valid JSON', with no snippet of the text around the error") {
+    withBodyServer { server =>
+      for {
+        truncated <- postJson(server, "/login", """{"username":"a","password":"SECRET_TRUNCATED_CANARY""")
+        garbage <- postJson(server, "/login", """{"username":"a","password":SECRET_BARE_CANARY}""")
+      } yield {
+        List(truncated, garbage).foreach { response =>
+          assertEquals(response.code.code, 400, response.body)
+          val envelope = envelopeOf(response.body)
+          assertEquals(envelope.message, "is not valid JSON")
+          assertEquals(
+            envelope.details.map(d => (d.field, d.restrictions)),
+            List(Some("body") -> List("is not valid JSON"))
+          )
+        }
+        assertNothingQuoted(truncated, "SECRET_TRUNCATED_CANARY")
+        assertNothingQuoted(garbage, "SECRET_BARE_CANARY")
+      }
+    }
+  }
+
+  test("a kernel type's own refusal inside a body reaches the caller, at its JSON path") {
+    // The case `KernelCodecs` documents: a body field decoded through a smart constructor is refused
+    // with that constructor's message, which `libs/http` renders as `KUI-VALIDATION`. That message is
+    // KUI's, and names the rule the value broke.
+    val expected = ClusterId.from("NOT_A_CLUSTER").left.toOption.map(_.message).getOrElse(fail("accepted"))
+
+    withBodyServer { server =>
+      postJson(server, "/target", """{"cluster":"NOT_A_CLUSTER"}""").map { response =>
+        assertEquals(response.code.code, 400, response.body)
+        val envelope = envelopeOf(response.body)
+        assertEquals(envelope.details.flatMap(_.restrictions), List(s"cluster: $expected"))
+        assertEquals(envelope.message, s"cluster: $expected")
+      }
+    }
+  }
+
+  test("an accumulating failure lists at most twenty restrictions and counts the rest") {
+    val values = 1.to(25).map(n => s"$n").mkString("[", ",", "]")
+
+    withBodyServer { server =>
+      postJson(server, "/tags", values).map { response =>
+        assertEquals(response.code.code, 400, response.body)
+        val restrictions = envelopeOf(response.body).details.flatMap(_.restrictions)
+        assertEquals(restrictions.size, 21, restrictions.toString)
+        assert(restrictions.take(20).forall(_.endsWith("expected string")), restrictions.toString)
+        assertEquals(restrictions.last, "and 5 more")
+      }
+    }
+  }
+
+  test("a body that decodes is not affected") {
+    withBodyServer { server =>
+      postJson(server, "/login", """{"username":"alice","password":"hunter2"}""").map { response =>
+        assertEquals(response.code.code, 200, response.body)
+        assertEquals(response.body, "alice")
+      }
+    }
+  }
+
+  test("detailOf never uses a sensitive input's cause message, whatever produced the cause") {
+    val dummyEndpoint: AnyEndpoint = endpoint.post.in("test")
+    def contextFor(input: EndpointInput[?], cause: Throwable): DecodeFailureContext =
+      DecodeFailureContext(
+        failingInput = input,
+        failure = DecodeResult.Error("SECRET_RAW_CANARY", cause),
+        endpoint = dummyEndpoint,
+        request = dummyRequest
+      )
+
+    val cause = new IllegalArgumentException("Got value 'SECRET_MESSAGE_CANARY' with wrong type")
+
+    val body = ErrorInterceptor.detailOf(contextFor(stringBody, cause))
+    val headerDetail = ErrorInterceptor.detailOf(contextFor(header[String]("X-Api-Key"), cause))
+    val cookieDetail = ErrorInterceptor.detailOf(contextFor(cookie[String]("session"), cause))
+    // A JSON failure from something that is not circe: its errors' messages are not trusted either.
+    val foreignJson = ErrorInterceptor.detailOf(
+      contextFor(
+        stringBody,
+        DecodeResult.Error.JsonDecodeException(
+          List(DecodeResult.Error.JsonError("SECRET_JSON_ERROR_CANARY", Nil)),
+          cause
+        )
+      )
+    )
+
+    assertEquals(body.restrictions, List("could not be decoded"))
+    assertEquals(headerDetail.field, Some("X-Api-Key"))
+    assertEquals(headerDetail.restrictions, List("could not be decoded"))
+    assertEquals(cookieDetail.restrictions, List("could not be decoded"))
+    assertEquals(foreignJson.restrictions, List("could not be decoded"))
+    List(body, headerDetail, cookieDetail, foreignJson).foreach { detail =>
+      val rendered = detail.restrictions.mkString
+      assert(!rendered.contains("CANARY"), rendered)
+    }
+
+    // A query parameter keeps the decoder's message: it is in the URL, so already in every access log.
+    val query = ErrorInterceptor.detailOf(contextFor(sttp.tapir.query[String]("mode"), cause))
+    assertEquals(query.restrictions, List(cause.getMessage))
+  }
+
+  private lazy val dummyRequest: ServerRequest = new ServerRequest {
+    def protocol: String = "HTTP/1.1"
+    def connectionInfo: ConnectionInfo = ConnectionInfo(None, None, None)
+    def underlying: Any = ()
+    def pathSegments: List[String] = List("test")
+    def queryParameters: sttp.model.QueryParams = sttp.model.QueryParams.fromSeq(Nil)
+    def method: Method = Method.POST
+    def uri: Uri = Uri.unsafeParse("http://localhost/test")
+    def headers: scala.collection.immutable.Seq[sttp.model.Header] = Nil
+    def attribute[T](k: AttributeKey[T]): Option[T] = None
+    def attribute[T](k: AttributeKey[T], v: T): ServerRequest = this
+    def withUnderlying(underlying: Any): ServerRequest = this
+  }
+
   test("FixedPath decode failures fall through to subsequent endpoints and to 404") {
     val alpha: ServerEndpoint[Fs2Streams[IO], IO] =
       endpoint.get
@@ -380,5 +640,43 @@ final class ErrorInterceptorSuite extends CatsEffectSuite {
         assertEquals(envelopeOf(missGamma.body).code, "KUI-ROUTE-NOT-FOUND")
       }
     }
+  }
+}
+
+object ErrorInterceptorSuite {
+
+  /** The gateway login's shape and codec, so the canaries above are exercised against the real thing. */
+  final case class Login(username: String, password: String)
+
+  object Login {
+    given CirceCodec[Login] = CirceCodec.from(
+      (cursor: HCursor) =>
+        for {
+          username <- cursor.get[String]("username")
+          password <- cursor.get[String]("password")
+        } yield Login(username, password),
+      (dto: Login) => Json.obj("username" -> dto.username.asJson, "password" -> dto.password.asJson)
+    )
+
+    given Schema[Login] = Schema.derived[Login]
+  }
+
+  /** A body read by a derived decoder, which checks that it has an object before it reads any field. */
+  final case class Shaped(name: String) derives CirceCodec.AsObject
+
+  object Shaped {
+    given Schema[Shaped] = Schema.derived[Shaped]
+  }
+
+  /** A body field decoded through a kernel smart constructor. */
+  final case class Target(cluster: ClusterId)
+
+  object Target {
+    given CirceCodec[Target] = CirceCodec.from(
+      (cursor: HCursor) => cursor.get[ClusterId]("cluster").map(Target(_)),
+      (dto: Target) => Json.obj("cluster" -> dto.cluster.asJson)
+    )
+
+    given Schema[Target] = Schema.derived[Target]
   }
 }

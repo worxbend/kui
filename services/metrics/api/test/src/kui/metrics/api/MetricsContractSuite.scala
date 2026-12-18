@@ -5,6 +5,7 @@ import munit.FunSuite
 import kui.contracts.KuiEndpoint
 import kui.contracts.rbac.EndpointAuthorization
 import kui.metrics.contract.MetricsEndpoints
+import kui.metrics.domain.TopProducers
 import kui.security.rbac.{Action, Resource}
 
 /** What this service publishes about itself, checked here because nothing else can check it for one service.
@@ -46,6 +47,19 @@ final class MetricsContractSuite extends FunSuite {
     // No mutation marker anywhere: the metrics service reads, and the day it acquires a write — an
     // acknowledgement, a threshold — the marker and the CSRF header arrive with it rather than after it.
     assertEquals(MetricsEndpoints.all.filter(KuiEndpoint.isMutation).map(_.showShort), Nil)
+  }
+
+  test("the top-producers ceiling is one every retained sample can still answer") {
+    // `MetricsBuffer.record` keeps the `TopProducers.MaxRanked` busiest application topics of each scrape
+    // and drops the rest, which is exact only for a `top` up to that number. Raising `MaxTop` past it
+    // without raising `MaxRanked` would make a request for sixty quietly answer fifty — a cluster that looks
+    // as though it has fewer busy topics than it does. This is the one place both numbers are visible.
+    assert(
+      MetricsEndpoints.MaxTop <= TopProducers.MaxRanked,
+      s"MetricsEndpoints.MaxTop (${MetricsEndpoints.MaxTop}) exceeds what a retained sample keeps " +
+        s"(TopProducers.MaxRanked = ${TopProducers.MaxRanked})"
+    )
+    assert(MetricsEndpoints.DefaultTop <= MetricsEndpoints.MaxTop)
   }
 
   test("every endpoint carries a unique name and a non-blank summary") {

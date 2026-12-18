@@ -331,6 +331,204 @@ final class UpstreamCredentialsSuite extends KuiIOSuite {
     }
   }
 
+  // ---------------------------------------------------------------------------------------------
+  // A token that is due for refresh is still a token: a token-endpoint blip falls back to it
+  // ---------------------------------------------------------------------------------------------
+
+  /** An issuer whose first answer is `token-1` for 100s and whose every later answer is `later`. With a 20s
+    * margin that token is fresh until 80s and valid until 100s.
+    */
+  private def issuerThen(calls: Ref[IO, Int])(later: Int => IO[Response[StubBody]]): Backend[IO] =
+    BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ =>
+        calls
+          .updateAndGet(_ + 1)
+          .flatMap(n => if n == 1 then IO.pure(tokenResponse("token-1", 100L)) else later(n))
+      )
+
+  private val marginOf20s = UpstreamCredentials.Settings(refreshBefore = 20.seconds)
+
+  test("a transient refresh failure inside the margin falls back to the valid token; after expiry it shows") {
+    // Every refresh is refused with 503. That used to fail every upstream call from 80s, although
+    // upstream still honoured the token for twenty seconds more.
+    val program = for {
+      calls <- Ref.of[IO, Int](0)
+      issuer = issuerThen(calls)(_ =>
+        IO.pure(tokenResponse("""{"error":"down"}""", StatusCode.ServiceUnavailable))
+      )
+      observed <- UpstreamCredentials.withBackend[IO](oauthConfig, issuer, marginOf20s).use { credential =>
+        for {
+          _ <- credential.authenticate(request)
+          _ <- IO.sleep(81.seconds)
+          firstInMargin <- credential.authenticate(request)
+          countAfterFirst <- calls.get
+          _ <- IO.sleep(2.seconds)
+          duringBackoff <- credential.authenticate(request)
+          countDuringBackoff <- calls.get
+          _ <- IO.sleep(4.seconds)
+          afterBackoff <- credential.authenticate(request)
+          countAfterBackoff <- calls.get
+          _ <- IO.sleep(13500.millis)
+          expired <- credential.authenticate(request)
+        } yield (
+          List(firstInMargin, duringBackoff, afterBackoff),
+          List(countAfterFirst, countDuringBackoff, countAfterBackoff),
+          expired
+        )
+      }
+    } yield observed
+
+    TestControl.executeEmbed(program).map { case (insideMargin, counts, expired) =>
+      insideMargin
+        .foreach(result => assertEquals(result.map(authorizationHeaders), Right(List("Bearer token-1"))))
+      // 81s: a refresh, refused. 83s: inside the five-second hold-off, so served without asking — a token
+      // endpoint answering 503 at once is not asked by every upstream call. 87s: asked again.
+      assertEquals(counts, List(2, 2, 3))
+      // 100.5s: the token has expired, nothing valid is left to fall back to, and the typed failure of the
+      // refresh this caller waited for is the answer.
+      assertEquals(expired.left.toOption, Some(UpstreamCredentials.Failure.Rejected(503)))
+    }
+  }
+
+  test(
+    "inside the margin a healthy issuer's new token is what the caller gets, never the near-expired one"
+  ) {
+    val program = for {
+      calls <- Ref.of[IO, Int](0)
+      issuer = issuerThen(calls)(n => IO.pure(tokenResponse(s"token-$n", 100L)))
+      observed <- UpstreamCredentials.withBackend[IO](oauthConfig, issuer, marginOf20s).use { credential =>
+        for {
+          _ <- credential.authenticate(request)
+          _ <- IO.sleep(95.seconds)
+          renewed <- credential.authenticate(request)
+          count <- calls.get
+        } yield (renewed, count)
+      }
+    } yield observed
+
+    TestControl.executeEmbed(program).map { case (renewed, count) =>
+      assertEquals(renewed.map(authorizationHeaders), Right(List("Bearer token-2")))
+      assertEquals(count, 2)
+    }
+  }
+
+  test("a non-transient refresh failure is reported at once, even while the cached token is valid") {
+    // A refused client is a configuration problem that waiting will not fix: a revoked secret must show
+    // up as soon as KUI asks for a token, not when the last one runs out. And it is not held off.
+    val program = for {
+      calls <- Ref.of[IO, Int](0)
+      issuer = issuerThen(calls)(_ => IO.pure(tokenResponse("""{"error":"x"}""", StatusCode.Unauthorized)))
+      observed <- UpstreamCredentials.withBackend[IO](oauthConfig, issuer, marginOf20s).use { credential =>
+        for {
+          _ <- credential.authenticate(request)
+          _ <- IO.sleep(81.seconds)
+          first <- credential.authenticate(request)
+          _ <- IO.sleep(1.second)
+          second <- credential.authenticate(request)
+          count <- calls.get
+        } yield (first, second, count)
+      }
+    } yield observed
+
+    TestControl.executeEmbed(program).map { case (first, second, count) =>
+      assertEquals(first.left.toOption, Some(UpstreamCredentials.Failure.Rejected(401)))
+      assertEquals(second.left.toOption, Some(UpstreamCredentials.Failure.Rejected(401)))
+      assertEquals(count, 3)
+    }
+  }
+
+  test(
+    "a refresh that hangs inside the margin falls back at the request timeout, for every caller sharing it"
+  ) {
+    val program = for {
+      calls <- Ref.of[IO, Int](0)
+      issuer = issuerThen(calls)(_ => IO.never)
+      observed <- UpstreamCredentials.withBackend[IO](oauthConfig, issuer, marginOf20s).use { credential =>
+        for {
+          _ <- credential.authenticate(request)
+          _ <- IO.sleep(81.seconds)
+          timed <- List.fill(10)(credential.authenticate(request)).parSequence.timed
+          count <- calls.get
+        } yield (timed, count)
+      }
+    } yield observed
+
+    TestControl.executeEmbed(program).map { case ((elapsed, results), count) =>
+      assertEquals(elapsed, UpstreamCredentials.DefaultRequestTimeout)
+      assert(results.forall(_.map(authorizationHeaders) == Right(List("Bearer token-1"))), results)
+      assertEquals(count, 2, "one refresh, however many callers were waiting for it")
+    }
+  }
+
+  test("the fallback token must still be valid when the refresh gives up, not only when it began") {
+    // At 97s the token has three seconds left; the refresh hangs for the five-second request timeout,
+    // and by then the token it would fall back to has expired.
+    val program = for {
+      calls <- Ref.of[IO, Int](0)
+      issuer = issuerThen(calls)(_ => IO.never)
+      observed <- UpstreamCredentials.withBackend[IO](oauthConfig, issuer, marginOf20s).use { credential =>
+        credential.authenticate(request) >> IO.sleep(97.seconds) >> credential.authenticate(request)
+      }
+    } yield observed
+
+    TestControl.executeEmbed(program).map { result =>
+      assertEquals(
+        result.left.toOption,
+        Some(UpstreamCredentials.Failure.TimedOut(UpstreamCredentials.DefaultRequestTimeout))
+      )
+    }
+  }
+
+  test("after expiry, concurrent callers wait for one shared refresh and all get its typed failure") {
+    val settings = UpstreamCredentials.Settings(refreshBefore = 20.seconds)
+    val program = for {
+      calls <- Ref.of[IO, Int](0)
+      release <- Deferred[IO, Unit]
+      // Held until every caller has arrived: coalescing is a promise about a refresh that is *running*,
+      // and one that had already failed by the time a later caller was scheduled would rightly be retried.
+      issuer = issuerThen(calls)(_ => release.get.as(tokenResponse("{}", StatusCode.ServiceUnavailable)))
+      observed <- UpstreamCredentials.withBackend[IO](oauthConfig, issuer, settings).use { credential =>
+        for {
+          _ <- credential.authenticate(request)
+          _ <- IO.sleep(101.seconds)
+          callers <- List.fill(5)(credential.authenticate(request)).parSequence.start
+          _ <- IO.sleep(1.second)
+          _ <- release.complete(())
+          results <- callers.joinWithNever
+          count <- calls.get
+        } yield (results, count)
+      }
+    } yield observed
+
+    TestControl.executeEmbed(program).map { case (results, count) =>
+      assertEquals(
+        results.map(_.left.toOption),
+        List.fill(5)(Some(UpstreamCredentials.Failure.Rejected(503)))
+      )
+      assertEquals(count, 2)
+    }
+  }
+
+  test("a token request on credentials already released is a typed failure, never a wait") {
+    val program = for {
+      calls <- Ref.of[IO, Int](0)
+      issuer = issuerThen(calls)(n => IO.pure(tokenResponse(s"token-$n", 100L)))
+      allocated <- UpstreamCredentials.withBackend[IO](oauthConfig, issuer).allocated
+      (credential, release) = allocated
+      _ <- release
+      result <- credential
+        .authenticate(request)
+        .timeoutTo(
+          1.second,
+          IO.raiseError(new AssertionError("a caller waited for a refresh that could never run"))
+        )
+    } yield result
+
+    TestControl.executeEmbed(program).map { result =>
+      assertEquals(result.left.toOption, Some(UpstreamCredentials.Failure.Transport))
+    }
+  }
+
   test("transport failures retain only their safe type") {
     val issuer: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
       .thenThrow(new IOException("transport-secret-canary"))

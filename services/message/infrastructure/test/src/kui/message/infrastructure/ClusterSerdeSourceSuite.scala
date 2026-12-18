@@ -1,6 +1,7 @@
 package kui.message.infrastructure
 
 import cats.effect.kernel.Resource
+import cats.effect.testkit.TestControl
 import cats.effect.{IO, Ref}
 
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError}
@@ -8,6 +9,8 @@ import kui.kernel.serde.{SerdeName, Target}
 import kui.kernel.{ClusterId, TopicName}
 import kui.serde.{
   ClusterSerdes,
+  DeserializeFailure,
+  DeserializeResult,
   Deserializer,
   RawHeader,
   SchemaDescription,
@@ -20,7 +23,8 @@ import kui.serde.{
   SerdeResolution,
   SerializeFailure,
   SerializeFailureReason,
-  Serializer
+  Serializer,
+  SimpleSerde
 }
 import kui.testkit.KuiIOSuite
 
@@ -125,6 +129,70 @@ final class ClusterSerdeSourceSuite extends KuiIOSuite {
           assertEquals(marker, None)
           assertEquals(decoded.serde, SerdeName.Json)
         }
+    }
+  }
+
+  /** A stand-in for the registry serde once its registry answers: it claims payloads that start with the
+    * Confluent magic byte, which is what auto-detection asks it, and decodes them.
+    */
+  private object RecoveredRegistry extends SimpleSerde[IO] {
+    val name: SerdeName = registry
+    val summary: String = "A registry that is answering again"
+    def decode(headers: List[RawHeader], bytes: Array[Byte]): Either[DeserializeFailure, DeserializeResult] =
+      Right(DeserializeResult.json("""{"id":"o-1"}"""))
+    def encode(input: String, headers: List[RawHeader]): Either[SerializeFailure, Array[Byte]] =
+      encodeFailure("not under test")
+    def claims(sample: Array[Byte]): Boolean = sample.headOption.contains(0.toByte)
+  }
+
+  /** Down when the cluster is built, answering from the first rebuild on. A fresh one per call, so its build
+    * count belongs to one case.
+    */
+  private def recoveringFactory(): SerdeFactory[IO] = new SerdeFactory[IO] {
+    def name: SerdeName = registry
+    def describe: SerdeDescription =
+      SerdeDescription(registry, "A registry that comes back", coveredByIntegrationTest = false)
+    private val builds = new java.util.concurrent.atomic.AtomicInteger(0)
+    def create(profile: SerdeProfile): Resource[IO, Either[String, Serde[IO]]] =
+      Resource.eval(IO(builds.incrementAndGet())).map { build =>
+        if build == 1 then Left(Unreachable) else Right(RecoveredRegistry)
+      }
+  }
+
+  test("a registry that recovers decodes the topic again and the note about it goes away, with no restart") {
+    /*
+     * Both reads this class makes of the serdes have to see the recovery. Reading the startup snapshot for
+     * either one leaves a recovered registry out of auto-detection — so its records keep rendering through
+     * a built-in — or keeps telling the user the registry "could not be used" when it can. The plain JSON
+     * record is the second half: the registry does not claim it, so a built-in decodes it either way, and
+     * only the note says whether the registry is still believed to be down.
+     */
+    val framed: Array[Byte] = Array[Byte](0, 0, 0, 0, 11) ++ "o-1".getBytes("UTF-8")
+    val plain: Array[Byte] = """{"id":7}""".getBytes("UTF-8")
+
+    val program = ClusterSerdes.resource[IO](profile, List(recoveringFactory())).use { serdes =>
+      val source = new ClusterSerdeSource[IO](Map(cluster -> serdes))
+      for {
+        before <- source.decode(cluster, topic, Target.Value, requested = None, bytes = Some(framed))
+        _ <- IO.sleep(ClusterSerdes.DefaultRetryAfter)
+        after <- source.decode(cluster, topic, Target.Value, requested = None, bytes = Some(framed))
+        unclaimed <- source.decode(cluster, topic, Target.Value, requested = None, bytes = Some(plain))
+      } yield (before, after, unclaimed)
+    }
+
+    TestControl.executeEmbed(program).map { (before, after, unclaimed) =>
+      assertEquals(
+        before._2,
+        Some(s"the SchemaRegistry serde is configured for this topic and could not be used: $Unreachable")
+      )
+      assertNotEquals(before._1.serde, registry)
+
+      assertEquals(after._1.serde, registry, "the recovered registry was not auto-detected")
+      assertEquals(after._1.text, """{"id":"o-1"}""")
+      assertEquals(after._2, None, "the record still says the registry could not be used")
+
+      assertEquals(unclaimed._1.serde, SerdeName.Json)
+      assertEquals(unclaimed._2, None, "a recovered registry is still reported as down")
     }
   }
 

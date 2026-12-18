@@ -72,18 +72,36 @@ final class ClusterSerdeSource[F[_]](
       target: Target,
       requested: Option[SerdeName],
       bytes: Option[Array[Byte]]
-  ): F[(Decoded, Option[String])] = {
-    val skipped: Option[String] =
-      // Only when the caller did not name a serde. An explicit choice that cannot be honoured is already
-      // refused by `resolve` with its own message, and reporting both would say the same thing twice.
-      if requested.isDefined then None
-      else
-        serdes
-          .unavailableChoice(topic, target)
-          .map((name, reason) =>
-            s"the ${name.value} serde is configured for this topic and could not be used: ${reason}"
-          )
+  ): F[(Decoded, Option[String])] =
+    // Asked *before* a serde is chosen, and through the effectful member rather than the startup snapshot:
+    // this is the call that gives a configured serde which was down a chance to come back, so the choice
+    // below already sees a registry that has recovered and the note is not about one that has.
+    skippedChoice(serdes, topic, target, requested).flatMap { unusable =>
+      decodeChosen(serdes, topic, target, requested, bytes, unusable)
+    }
 
+  /** The configured serde this decode is about to go around, if any.
+    *
+    * Only when the caller did not name a serde. An explicit choice that cannot be honoured is already refused
+    * by `resolve` with its own message, and reporting both would say the same thing twice.
+    */
+  private def skippedChoice(
+      serdes: ClusterSerdes[F],
+      topic: TopicName,
+      target: Target,
+      requested: Option[SerdeName]
+  ): F[Option[(SerdeName, String)]] =
+    if requested.isDefined then Option.empty[(SerdeName, String)].pure[F]
+    else serdes.unavailableChoiceF(topic, target)
+
+  private def decodeChosen(
+      serdes: ClusterSerdes[F],
+      topic: TopicName,
+      target: Target,
+      requested: Option[SerdeName],
+      bytes: Option[Array[Byte]],
+      unusable: Option[(SerdeName, String)]
+  ): F[(Decoded, Option[String])] =
     chosen(serdes, topic, target, requested, bytes).flatMap {
       case Left(refusal) =>
         // The caller named a serde this cluster cannot use. The record is still shown — through the
@@ -93,6 +111,13 @@ final class ClusterSerdeSource[F[_]](
           fallbackOnly(serdes, topic, target, bytes).map((decoded, _) => (decoded, Some(refusal.message)))
 
       case Right(serde) =>
+        // Never a note about the serde that did the decoding. The two reads above are separate, so a
+        // registry that recovers between them can be both "could not be used" and the serde that was used;
+        // the second is the truth.
+        val skipped = unusable.collect {
+          case (name, reason) if name != serde.name =>
+            s"the ${name.value} serde is configured for this topic and could not be used: ${reason}"
+        }
         for {
           primary <- serde.deserializer(topic, target)
           fallback <- serdes.fallback.deserializer(topic, target)
@@ -118,7 +143,6 @@ final class ClusterSerdeSource[F[_]](
             )
         }
     }
-  }
 
   /** A metric increment, best-effort: a counter that cannot record must never cost the record itself — a
     * decode never fails a browse, and that includes the bookkeeping about it.
@@ -150,11 +174,15 @@ final class ClusterSerdeSource[F[_]](
     requested match {
       case Some(_) => serdes.resolve(topic, target, requested)
       case None =>
-        SerdeAutodetect.rank(serdes.all, topic, target, bytes).flatMap { ranked =>
-          ranked.headOption.flatMap(name => serdes.all.find(_.name == name)) match {
-            case Some(detected) =>
-              record(metrics.autodetected(detected.name)).as(detected.asRight[KuiError])
-            case None => serdes.resolve(topic, target, None)
+        // The serdes as they are now, not the startup snapshot: a registry serde that was down when the
+        // cluster was built and has since recovered is a candidate again.
+        serdes.allF.flatMap { candidates =>
+          SerdeAutodetect.rank(candidates, topic, target, bytes).flatMap { ranked =>
+            ranked.headOption.flatMap(name => candidates.find(_.name == name)) match {
+              case Some(detected) =>
+                record(metrics.autodetected(detected.name)).as(detected.asRight[KuiError])
+              case None => serdes.resolve(topic, target, None)
+            }
           }
         }
     }

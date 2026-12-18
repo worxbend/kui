@@ -60,9 +60,13 @@ final case class SchemaServer[F[_]](
   * learns to ignore. The cluster still appears in the capability report, as `not_configured`, which is the
   * fact the browser needs in order to hide the feature rather than break on it.
   *
-  * Each configured registry gets its **own** upstream client, named after the cluster. One shared breaker
-  * across every cluster's registry would mean one broken registry pausing KUI's calls to the healthy ones,
-  * which is precisely the coupling the breaker exists to prevent.
+  * Each configured registry gets its **own** upstream client, named after the cluster, over its **own**
+  * connection pool. One shared breaker across every cluster's registry would mean one broken registry pausing
+  * KUI's calls to the healthy ones, which is precisely the coupling the breaker exists to prevent — and one
+  * shared pool is the same coupling one layer down. The process-wide pool this replaced had ten connections
+  * for every registry together, fewer than one registry's own bulkhead admits, so a registry that stalled
+  * held all ten and a healthy registry's calls queued for a connection inside their own `callTimeout`, timed
+  * out, and opened their own breaker for a fault that was not theirs.
   */
 object SchemaWiring {
 
@@ -86,6 +90,27 @@ object SchemaWiring {
     * adds no version. So a retry can never apply something twice.
     */
   val MaxRetries: Int = 2
+
+  /** How many requests may wait for one of a registry's connections before the transport refuses.
+    *
+    * Small, because almost nothing waits: the bulkhead admits no more calls than the pool has connections
+    * (see [[TransportCapacity]]), so the queue only ever holds the occasional OAuth token refresh, which is
+    * single-flight.
+    */
+  val MaxQueuedPerRegistry: Int = 4
+
+  /** The capacity of the connection pool each configured registry gets.
+    *
+    * The finite pool is exactly [[MaxConcurrentPerRegistry]], so the bulkhead and the pool agree about how
+    * many calls one registry may have in flight. The streaming pool is a single connection because nothing
+    * this service sends a registry is read as a stream; `HttpTls` requires it to exist, not to be used.
+    */
+  val TransportCapacity: HttpTls.Capacity =
+    HttpTls.Capacity(
+      finite = MaxConcurrentPerRegistry.value,
+      streaming = 1,
+      queuedPerPool = MaxQueuedPerRegistry
+    )
 
   /** Builds everything except the listener.
     *
@@ -121,9 +146,8 @@ object SchemaWiring {
       rejections <- Resource.eval(PrincipalVerification.rejectionCounter[F](meter))
       interceptors <- Resource.eval(SchemaApi.interceptors[F](telemetry, rejections, logger))
 
-      // One connection pool for the process, and none at all when no cluster configures a registry.
-      backend <- httpBackend[F](clusters, policy)
-      ports <- portsFor[F](clusters, backend, policy, telemetry, logger)
+      // One connection pool per configured registry, and none at all when no cluster configures one.
+      ports <- portsFor[F](clusters, policy, telemetry, logger)
       _ <- Resource.eval(startupLog[F](clusters, logger))
 
       registries = new ConfiguredClusterRegistries[F](
@@ -175,43 +199,34 @@ object SchemaWiring {
       capabilities = SchemaApi.capabilityDocument[F](capabilities, logger)
     )
 
-  /** The process's one HTTP connection pool, or none at all. */
-  private def httpBackend[F[_]: Async](
-      clusters: List[ClusterConfig],
-      policy: UrlPolicy
-  ): Resource[F, Option[Backend[F]]] =
-    if clusters.exists(_.schemaRegistry.isDefined) then
-      HttpTls.resource[F](HttpTlsConfig.Default, policy).map(backend => Some(backend: Backend[F]))
-    else Resource.pure[F, Option[Backend[F]]](None)
-
-  /** One registry client per configured cluster, each with its own breaker, bulkhead and failover list. */
+  /** One registry client per configured cluster, each with its own pool, breaker, bulkhead and failover list.
+    *
+    * A cluster with no `schemaRegistry` block contributes nothing, so a deployment that configures no
+    * registry opens no pool at all.
+    */
   private def portsFor[F[_]: Async](
       clusters: List[ClusterConfig],
-      backend: Option[Backend[F]],
       policy: UrlPolicy,
       telemetry: Telemetry[F],
       logger: StructuredLogger[F]
   ): Resource[F, Map[ClusterId, SchemaRegistryPort[F]]] =
-    backend match {
-      case None => Resource.pure(Map.empty)
-      case Some(transport) =>
-        clusters
-          .flatMap(cluster => cluster.schemaRegistry.map(cluster.id -> _))
-          .traverse((cluster, settings) =>
-            registryFor[F](cluster, settings, transport, policy, telemetry, logger).map(cluster -> _)
-          )
-          .map(_.toMap)
-    }
+    clusters
+      .flatMap(cluster => cluster.schemaRegistry.map(cluster.id -> _))
+      .traverse((cluster, settings) =>
+        registryFor[F](cluster, settings, policy, telemetry, logger).map(cluster -> _)
+      )
+      .map(_.toMap)
 
   private def registryFor[F[_]: Async](
       cluster: ClusterId,
       settings: SchemaRegistrySettings,
-      transport: Backend[F],
       policy: UrlPolicy,
       telemetry: Telemetry[F],
       logger: StructuredLogger[F]
   ): Resource[F, SchemaRegistryPort[F]] =
     for {
+      // This registry's own pool, released with its client.
+      transport <- HttpTls.resource[F](HttpTlsConfig.Default, policy, TransportCapacity)
       upstream <- UpstreamClient.resource[F](
         upstreamConfig(cluster, settings, policy),
         transport,
@@ -251,6 +266,10 @@ object SchemaWiring {
     * That one fails over between the registry's own addresses; a token request routed to a registry replica
     * because the issuer was briefly slow would be a request carrying a client secret, sent to the wrong
     * system. It gets its own upstream client, with the same protections and its own name.
+    *
+    * Its connections come from *this registry's* pool. A token refresh is single-flight, so it borrows at
+    * most one of them at a time, and an issuer that stalls can only ever hold a connection belonging to the
+    * cluster whose token it is — never one another cluster's calls were waiting for.
     *
     * `None` for the two mechanisms that need no issuer, so a deployment using basic or no authentication
     * opens nothing.

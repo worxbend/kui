@@ -92,11 +92,12 @@ trait TopicAdminUseCase[F[_]] {
 
 object TopicAdminUseCase {
 
-  /** The detail a delete token signs when the record count could not be read.
+  /** What a delete token and its audit record carry when the record count could not be read.
     *
-    * A token has to sign *something* for the count, and the count is genuinely unknown. Signing the word
-    * rather than a zero is what stops "unknown" and "empty" from becoming the same token — and from the
-    * receipt claiming that an unreadable topic held no records.
+    * A token has to carry *something* for the count, and the count is genuinely unknown — a leaderless
+    * partition has no readable offsets. Writing the word rather than a zero is what stops "unknown" and
+    * "empty" from becoming the same statement, and the receipt from claiming that an unreadable topic held no
+    * records. An unknown count does not block a deletion: it is shown as unknown, never compared.
     */
   val UnknownRecords: String = "unknown"
 
@@ -285,9 +286,9 @@ object TopicAdminUseCase {
             now
           )
           expiresAt = now.plus(TopicPlanToken.Ttl)
-          preconditions <- EitherT.fromEither[F](deletePreconditions(detail, plan))
+          approval <- EitherT.fromEither[F](DeleteApproval.of(detail, plan))
           token <- EitherT.liftF(
-            tokens.mint(cluster, topic, TopicMutation.Delete, preconditions.tokenDetail, expiresAt)
+            tokens.mint(cluster, topic, TopicMutation.Delete, approval.render, expiresAt)
           )
           _ <- EitherT.liftF(
             logger
@@ -306,8 +307,14 @@ object TopicAdminUseCase {
         (for {
           now <- EitherT.liftF(Temporal[F].realTimeInstant)
           signed <- EitherT(tokens.verify(cluster, topic, TopicMutation.Delete, token, now))
+          // A token from before `delete-v3` verifies (same key, same subject) and then fails to parse
+          // here, which is the same answer as a changed precondition: preview again. Such tokens expire
+          // within `TopicPlanToken.Ttl` anyway.
+          approved <- EitherT.fromEither[F](DeleteApproval.parse(signed).toRight(preconditionsChanged))
           detail <- EitherT(admin.detail(cluster, topic)).leftMap(toKui)
           autoCreate <- EitherT.liftF(writer.autoCreateEnabled(cluster))
+          // Recomputed rather than replayed from the token, so the receipt and the audit record report
+          // what was actually deleted — a busy topic will have taken more records since the preview.
           plan = DeletionPlan.of(
             topic,
             detail.summary.partitionCount,
@@ -315,68 +322,118 @@ object TopicAdminUseCase {
             autoCreate,
             now
           )
-          preconditions <- EitherT.fromEither[F](deletePreconditions(detail, plan))
-          _ <- EitherT.cond[F](
-            preconditions.tokenDetail == signed,
-            (),
-            ApplicationError.InvalidState(
-              "topic deletion preconditions changed; preview the deletion again"
-            ): KuiError
-          )
+          current <- EitherT.fromEither[F](DeleteApproval.of(detail, plan))
+          _ <- EitherT.cond[F](current.sameBinding(approved), (), preconditionsChanged)
           _ <- EitherT(
             guard.guard(
               principal,
               cluster,
               TopicMutation.Delete,
               topic.value,
-              Map(
-                "partitions" -> plan.partitions.toString,
-                "records" -> plan.records.fold(UnknownRecords)(_.toString),
-                "autoCreateEnabled" -> plan.autoCreateEnabled.fold("unknown")(_.toString)
-              )
-            )(writer.deleteById(cluster, topic, preconditions.topicId))
+              deletionAudit(plan, approved)
+            )(writer.deleteById(cluster, topic, current.topicId))
           )
         } yield plan).value
     }
 
-  final private case class DeletePreconditions(topicId: String, tokenDetail: String)
-
-  /** Bind identity and every retained range, not merely a count that retention can leave unchanged. Old
-    * name-only tokens deliberately cannot match this versioned precondition string.
+  /** What the receipt and the audit record say about a deletion.
+    *
+    * `records` is what was deleted, recomputed at apply. When it differs from the count the operator was
+    * shown, the shown count is recorded beside it as `plannedRecords`, so an audit reader can see that the
+    * topic took traffic between preview and confirmation rather than wondering which number is wrong.
     */
-  private def deletePreconditions(
-      detail: TopicDetail,
-      plan: DeletionPlan
-  ): Either[KuiError, DeletePreconditions] =
-    for {
-      id <- detail.topicId
-        .filter(_.nonEmpty)
-        .toRight[KuiError](
-          ApplicationError.InvalidState("topic identity is unavailable; deletion cannot be safely confirmed")
-        )
-      ranges <- detail.partitions.sortBy(_.partition.value).traverse { partition =>
-        for {
-          begin <- partition.earliestOffset.toRight[KuiError](unknownBounds)
-          end <- partition.latestOffset.toRight[KuiError](unknownBounds)
-        } yield s"${partition.partition.value}:$begin:$end"
-      }
-      _ <- Either.cond(
-        detail.partitions.nonEmpty && detail.partitions.size == plan.partitions,
-        (),
-        unknownBounds
-      )
-    } yield DeletePreconditions(
-      topicId = id,
-      tokenDetail = List(
-        "delete-v2",
-        id,
-        plan.partitions.toString,
-        plan.records.fold(UnknownRecords)(_.toString),
-        plan.autoCreateEnabled.fold(UnknownRecords)(_.toString),
-        ranges.mkString(",")
-      ).mkString(";")
-    )
+  private def deletionAudit(plan: DeletionPlan, approved: DeleteApproval): Map[String, String] = {
+    val records = renderRecords(plan.records)
 
-  private val unknownBounds: KuiError =
-    ApplicationError.InvalidState("topic offset bounds are unavailable; preview the deletion again")
+    Map(
+      "partitions" -> plan.partitions.toString,
+      "records" -> records,
+      "autoCreateEnabled" -> plan.autoCreateEnabled.fold("unknown")(_.toString)
+    ) ++ Option.when(approved.plannedRecords != records)("plannedRecords" -> approved.plannedRecords)
+  }
+
+  private def renderRecords(records: Option[Long]): String = records.fold(UnknownRecords)(_.toString)
+
+  /** The detail a delete token signs: `delete-v3;<topicId>;<partitions>;<autoCreate>;<plannedRecords>`.
+    *
+    * ==What binds and what is only carried==
+    *
+    * The first three fields after the version are the **binding**, and a confirmation is refused unless the
+    * topic still matches them:
+    *
+    *   - `topicId` pins the incarnation the operator previewed. A topic deleted and recreated under the same
+    *     name has a new id, so a token for the old one cannot destroy the new one, and `deleteById` refuses
+    *     at the broker as well;
+    *   - `partitions` is the shape the preview showed;
+    *   - `autoCreate` is whether the preview warned that the name would come straight back.
+    *
+    * `plannedRecords` is **carried, never compared**. It exists so the audit record can say what the operator
+    * was shown. Binding it — or, as `delete-v2` did, every partition's exact offset range — made deletion
+    * impossible on any topic with producer traffic: every record produced between preview and confirmation
+    * moved the range, every retry was re-planned and refused again, and the ranges bought no safety that the
+    * topic id does not already give. Records written after the confirmation are lost under any scheme.
+    *
+    * A topic whose offsets cannot be read (a leaderless partition) is previewed with an unknown record count
+    * and the [[UnknownRecords]] marker, rather than refused: the identity and the partition count are still
+    * known, and they are all a deletion needs to be confirmed safely.
+    */
+  final private case class DeleteApproval(
+      topicId: String,
+      partitions: Int,
+      autoCreate: String,
+      plannedRecords: String
+  ) {
+
+    def render: String =
+      List(DeleteApproval.Version, topicId, partitions.toString, autoCreate, plannedRecords)
+        .mkString(DeleteApproval.Separator)
+
+    /** Whether `other` names the same topic incarnation, shape and auto-create state. */
+    def sameBinding(other: DeleteApproval): Boolean =
+      topicId == other.topicId && partitions == other.partitions && autoCreate == other.autoCreate
+  }
+
+  private object DeleteApproval {
+
+    val Version: String = "delete-v3"
+    val Separator: String = ";"
+
+    /** The approval for `plan` over `detail`, or a refusal when the topic cannot be safely identified. */
+    def of(detail: TopicDetail, plan: DeletionPlan): Either[KuiError, DeleteApproval] =
+      for {
+        id <- detail.topicId
+          .filter(_.nonEmpty)
+          .toRight[KuiError](
+            ApplicationError.InvalidState(
+              "topic identity is unavailable; deletion cannot be safely confirmed"
+            )
+          )
+        _ <- Either.cond(
+          detail.partitions.nonEmpty && detail.partitions.size == plan.partitions,
+          (),
+          unknownPartitions
+        )
+      } yield DeleteApproval(
+        topicId = id,
+        partitions = plan.partitions,
+        autoCreate = plan.autoCreateEnabled.fold(UnknownRecords)(_.toString),
+        plannedRecords = renderRecords(plan.records)
+      )
+
+    /** The signed detail back as an approval. `None` for anything that is not exactly a `delete-v3` line,
+      * including every token minted before it.
+      */
+    def parse(signed: String): Option[DeleteApproval] =
+      signed.split(Separator, -1).toList match {
+        case Version :: topicId :: partitions :: autoCreate :: plannedRecords :: Nil if topicId.nonEmpty =>
+          partitions.toIntOption.map(DeleteApproval(topicId, _, autoCreate, plannedRecords))
+        case _ => None
+      }
+  }
+
+  private val preconditionsChanged: KuiError =
+    ApplicationError.InvalidState("topic deletion preconditions changed; preview the deletion again")
+
+  private val unknownPartitions: KuiError =
+    ApplicationError.InvalidState("topic partitions are unavailable; preview the deletion again")
 }

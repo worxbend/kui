@@ -129,8 +129,8 @@ final class StreamProxySuite extends CatsEffectSuite {
   test("cancellingWithAFullQueueDoesNotWaitForAConsumerThatHasStopped") {
     // Hold the consumer after its first byte. That lets the producer fill the one-slot queue with the second
     // chunk and block while offering the third. Once the consumer is released, `take(1)` cancels the relay.
-    // Its producer finaliser must not try to enqueue a termination marker into that still-full queue: nobody
-    // is left to remove it, so such an offer makes cancellation itself hang.
+    // The producer must not then wait to enqueue a termination marker into that still-full queue: nobody is
+    // left to remove it, so such an offer — in an uncancelable finaliser, say — makes cancellation itself hang.
     for {
       releaseConsumer <- Deferred[IO, Unit]
       thirdChunkReached <- Deferred[IO, Unit]
@@ -151,6 +151,40 @@ final class StreamProxySuite extends CatsEffectSuite {
       _ <- releaseConsumer.complete(())
       _ <- relay.joinWithNever.timeout(5.seconds)
     } yield assert(true)
+  }
+
+  test("anUpstreamFailureIsRaisedOnlyAfterEveryChunkThatArrivedBeforeIt") {
+    // What arrived stands (ADR-032). The failure used to be raised out of the producer, and `concurrently`
+    // then interrupted the consumer at once: whatever was still queued was dropped, so the last records
+    // before an upstream died reached the browser or not depending on scheduling. Here the consumer is slower
+    // than the producer, so the failure is certainly known while three chunks are still queued.
+    val upstream =
+      Stream
+        .emits(List(1, 2, 3))
+        .map(offset => bytesOf(messageEvent(offset)))
+        .flatMap(Stream.chunk)
+        .covary[IO] ++
+        Stream.raiseError[IO](new RuntimeException("upstream died"))
+
+    val program =
+      StreamProxy
+        .relay(upstream, queueSize = 4)
+        .chunks
+        .evalMap(chunk => IO.sleep(1.second).as(chunk))
+        .flatMap(Stream.chunk)
+        .through(SseWire.parse)
+        .map(_.data.noSpaces)
+        .attempt
+        .compile
+        .toList
+
+    TestControl.executeEmbed(program).map { outcome =>
+      assertEquals(
+        outcome.collect { case Right(data) => data },
+        List(1, 2, 3).map(offset => s"""{"offset":$offset}""")
+      )
+      assertEquals(outcome.collect { case Left(error) => error.getMessage }, List("upstream died"))
+    }
   }
 
   test("backpressuresRatherThanDropping") {
@@ -482,6 +516,75 @@ final class StreamProxySuite extends CatsEffectSuite {
       assertEquals(countAfterDone, 0, "fallback effect must not run when upstream sent a terminal frame")
       assertEquals(countAfterIncomplete, 1)
       assertEquals(ts, start.plusSeconds(300))
+    }
+  }
+
+  test(
+    "withTerminalEventOnFailure hands the fallback the upstream's own failure, or None for a clean close"
+  ) {
+    // The reason the variant exists: a relay that cannot see *why* the upstream stopped can only ever say "it
+    // could not be reached", and that replaced every typed refusal a service gave before its first byte.
+    val cause = new IllegalStateException("refused before the first byte")
+
+    for {
+      seen <- Ref.of[IO, List[Option[Throwable]]](Nil)
+      fallback = (failure: Option[Throwable]) => seen.update(_ :+ failure).as(envelope)
+      failed <- textOf(
+        StreamProxy.withTerminalEventOnFailure(
+          render(List(messageEvent(1))) ++ Stream.raiseError[IO](cause),
+          fallback
+        )
+      )
+      closed <- textOf(StreamProxy.withTerminalEventOnFailure(render(List(messageEvent(2))), fallback))
+      recorded <- seen.get
+    } yield {
+      assertEquals(recorded.size, 2, recorded.toString)
+      assert(recorded.head.exists(_ eq cause), s"the fallback was not handed the failure: ${recorded.head}")
+      assertEquals(recorded(1), None)
+      // The bytes already sent stand, and the terminal frame follows them, in both cases.
+      assert(failed.contains("\"offset\":1") && failed.contains(envelope.code), failed)
+      assert(closed.contains("\"offset\":2") && closed.contains(envelope.code), closed)
+    }
+  }
+
+  test("withTerminalEventOnFailure does not consult the fallback for a stream that already ended properly") {
+    // Even when the upstream fails *after* its own terminal event: ADR-035's "exactly one" terminal frame is
+    // the upstream's, and a second one of the gateway's would contradict it.
+    val endedThenFailed =
+      render(List(messageEvent(1), SseEvent.done(DoneReason.Exhausted, None))) ++
+        Stream.raiseError[IO](new RuntimeException("connection reset after done"))
+
+    for {
+      consulted <- Ref.of[IO, Int](0)
+      events <- StreamProxy
+        .withTerminalEventOnFailure(endedThenFailed, _ => consulted.update(_ + 1).as(envelope))
+        .through(SseWire.parse)
+        .compile
+        .toList
+      count <- consulted.get
+    } yield {
+      assertEquals(events.map(_.name), List("message", SseEventName.Done))
+      assertEquals(count, 0)
+    }
+  }
+
+  test("a relay renders an upstream's typed pre-stream refusal as itself and anything else as unreachable") {
+    // `StreamRelay.terminalErrorOf` is the switch every relay (message, alerts, ksql) goes through.
+    val refusal = kui.kernel.error.ApplicationError.Invalid(
+      "only a push query can be streamed",
+      List(kui.kernel.error.FieldError.of("statement", "a push query (EMIT CHANGES)"))
+    )
+
+    assertEquals(
+      StreamRelay
+        .terminalErrorOf(Some(kui.gateway.api.client.SttpServiceClient.UpstreamRejection(refusal)), "ksql"),
+      refusal
+    )
+    List(Some(new java.io.IOException("connection reset")), None).foreach { other =>
+      StreamRelay.terminalErrorOf(other, "ksql") match {
+        case kui.kernel.error.InfrastructureError.Unreachable(upstream, _) => assertEquals(upstream, "ksql")
+        case unexpected => fail(s"expected the unreachable fallback for $other, got $unexpected")
+      }
     }
   }
 }

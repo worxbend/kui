@@ -62,6 +62,11 @@ final class PreparedMatch private (matcher: TrackMatch, compiled: Option[Pattern
     * `CharSequence` that checks the clock on every character access catches that blow-up almost immediately,
     * because a pathological match reads the same characters an astronomical number of times, while a
     * well-behaved pattern never notices the check.
+    *
+    * The deadline cannot catch the other way a pattern fails, which is depth rather than time.
+    * `java.util.regex` matches a repeated group by recursing once per repetition, so a pattern as ordinary as
+    * `(a|b)*c` over a few thousand characters of record value throws `StackOverflowError` in well under a
+    * millisecond. That error is why the handler below names one fatal error explicitly; see `recovered`.
     */
   private def find(pattern: Pattern, text: String): Boolean =
     try
@@ -70,7 +75,7 @@ final class PreparedMatch private (matcher: TrackMatch, compiled: Option[Pattern
           .matcher(new PreparedMatch.DeadlineGuardedInput(text, summon[boundary.Label[Boolean]]))
           .find()
       }
-    catch { case NonFatal(_) => false }
+    catch { case failure if PreparedMatch.recovered(failure) => false }
 }
 
 object PreparedMatch {
@@ -82,6 +87,27 @@ object PreparedMatch {
     * nobody would write on purpose.
     */
   private val MatchBudget: java.time.Duration = java.time.Duration.ofMillis(50)
+
+  /** What one record's match may throw and still be answered as a miss.
+    *
+    * Everything `NonFatal` admits, and `StackOverflowError`, which it does not. The pattern is the caller's,
+    * taken from the request body, and a match deep enough to exhaust the stack is something any principal
+    * allowed to read messages can ask for. Left to propagate it is worse than a failed track:
+    * `StackOverflowError` is a `VirtualMachineError`, cats-effect treats it as fatal, and a fatal error on
+    * any fiber shuts down every `IORuntime` in the process — this service, or every service in all-in-one.
+    *
+    * Recovering exactly this one is safe where recovering fatal errors in general is not. By the time the
+    * handler runs the stack has unwound back to the frame of `find`, and what overflowed was a `Matcher`
+    * created for this one record and reachable from nowhere else, so nothing it was in the middle of changing
+    * outlives it. An `OutOfMemoryError`, an interrupt or a linkage failure carries no such guarantee and
+    * still propagates.
+    */
+  private[domain] def recovered(failure: Throwable): Boolean =
+    failure match {
+      case NonFatal(_) => true
+      case _: StackOverflowError => true
+      case _ => false
+    }
 
   /** A `CharSequence` view of `text` that raises once `deadline` has passed.
     *

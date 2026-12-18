@@ -2,9 +2,9 @@ package kui.alerts.infrastructure
 
 import scala.jdk.CollectionConverters.*
 
-import cats.effect.kernel.Async
+import cats.effect.kernel.{Async, Resource}
 import cats.syntax.all.*
-import org.apache.kafka.clients.admin.ListTopicsOptions
+import org.apache.kafka.clients.admin.{DescribeTopicsResult, ListTopicsOptions}
 import org.apache.kafka.common.{Node, TopicCollection, TopicPartitionInfo}
 import org.typelevel.log4cats.StructuredLogger
 
@@ -117,29 +117,63 @@ final class KafkaClusterFacts[F[_]: Async](
         )
       }
 
+  /** One chunk, with `KafkaPartitionSweeper.describeChunk`'s rule for what a per-topic failure means.
+    *
+    * A topic whose own future failed with a **suppressible** error — no `DESCRIBE` on it, or deleted between
+    * the listing and the describe — is left out of the map, which `AdminBatch` records as that topic's skip:
+    * one unreadable topic costs its own count and marks the sweep incomplete.
+    *
+    * Anything else — a timeout, a disconnect, an authentication failure — is the connection and not the
+    * topic, and is raised. Swallowing it here is what used to hide a dead client: the failure never left
+    * `pool.run`, so the pool never invalidated the client generation and its metric recorded a success, and
+    * every pass after that asked the same dead client again. Raised, it invalidates the client, is recorded
+    * as a failure, and `AdminBatch.chunked` turns the chunk into skips, so the sweep is still read and marked
+    * incomplete rather than unreadable — the domain sees what it saw before.
+    *
+    * The futures still pending when the chunk fails or is cancelled are cancelled with it, so a raised
+    * timeout on the first topic does not leave the rest of the chunk waiting on the admin client's I/O thread
+    * for an answer nobody will read.
+    */
   private def describeChunk(chunk: List[TopicName]): F[Map[TopicName, PartitionCounts]] =
     pool.run(connection, DescribeTopics) { admin =>
-      val result = admin.describeTopics(TopicCollection.ofTopicNames(chunk.map(_.value).asJava))
-
-      result.topicNameValues.asScala.toList
-        .traverse { (raw, future) =>
-          KafkaFutures
-            .fromFuture(Async[F].delay(future))
-            .map(description =>
-              Option(
-                TopicName.unsafe(raw) ->
-                  PartitionCounts.of(description.partitions.asScala.toList)
-              )
-            )
-            .handleErrorWith(failure =>
-              logger
-                .debug(failure)(
-                  s"topic '$raw' could not be described; the partition rules will report an incomplete sweep"
-                )
-                .as(None)
-            )
+      Resource
+        .makeCase(
+          Async[F].delay(admin.describeTopics(TopicCollection.ofTopicNames(chunk.map(_.value).asJava)))
+        ) {
+          case (_, Resource.ExitCase.Succeeded) => Async[F].unit
+          case (result, Resource.ExitCase.Errored(_) | Resource.ExitCase.Canceled) => cancelPending(result)
         }
-        .map(_.flatten.toMap)
+        .use { result =>
+          result.topicNameValues.asScala.toList
+            .traverse { (raw, future) =>
+              KafkaFutures
+                .fromFuture(Async[F].delay(future))
+                .map(description =>
+                  Option(TopicName.unsafe(raw) -> PartitionCounts.of(description.partitions.asScala.toList))
+                )
+                .handleErrorWith { failure =>
+                  if KafkaErrorMapper.suppressible(failure).isDefined then
+                    // The class and not the message: a broker's refusal can name principals and ACLs.
+                    logger
+                      .debug(
+                        s"topic '$raw' could not be described (${failure.getClass.getName}); the partition " +
+                          "rules will report an incomplete sweep"
+                      )
+                      .as(None)
+                  else Async[F].raiseError(failure)
+                }
+            }
+            .map(_.flatten.toMap)
+        }
+    }
+
+  private def cancelPending(result: DescribeTopicsResult): F[Unit] =
+    Async[F].delay {
+      result.topicNameValues.values.asScala.foreach { future =>
+        if !future.isDone then {
+          val _ = future.cancel(true)
+        }
+      }
     }
 
   /** The groups the broker says are reassigning, right now.

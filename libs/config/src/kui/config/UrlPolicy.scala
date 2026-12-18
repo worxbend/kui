@@ -91,8 +91,23 @@ object SafeUrl {
 
   private val Field: String = "url"
 
-  /** Hosts that always mean "this machine", whatever the DNS says. */
-  private val LoopbackNames: Set[String] = Set("localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0")
+  /** Names that always mean "this machine", whatever the DNS says.
+    *
+    * IPv6 spellings (`::1`, `::`) are not listed: every bracketed host is parsed as an address literal, so
+    * those are recognised by value, in all of their spellings, instead of by text. Every name *under*
+    * `localhost` is loopback as well (see [[isLoopbackName]]).
+    */
+  private val LoopbackNames: Set[String] = Set("localhost", "127.0.0.1", "0.0.0.0")
+
+  /** The domain RFC 6761 §6.3 reserves for loopback. systemd-resolved and glibc's `nss-myhostname` answer
+    * `anything.localhost` with `127.0.0.1` and `::1` without asking DNS, so a name under it is this machine.
+    */
+  private val LoopbackDomainSuffix: String = ".localhost"
+
+  /** The most significant digits one `inet_aton` part can have: the longest 32-bit value in any of its three
+    * radixes is octal `37777777777`.
+    */
+  private val MaxSignificantDigits: Int = 11
 
   /** Checks `raw` against `policy`.
     *
@@ -158,45 +173,106 @@ object SafeUrl {
       raw: String,
       policy: UrlPolicy
   ): Either[ValidationError, Unit] =
-    if isLoopback(host) && !policy.allowLoopback then
-      Left(
-        ValidationError.Invariant(
-          Field,
-          s"'$raw' points at this machine; a loopback address is only allowed in development"
+    classify(host) match {
+      case HostClass.Loopback if !policy.allowLoopback =>
+        Left(
+          ValidationError.Invariant(
+            Field,
+            s"'$raw' points at this machine; a loopback address is only allowed in development"
+          )
         )
-      )
-    else if !isLoopback(host) && isNotPubliclyRoutable(host) && !policy.allowPrivate then
-      Left(
-        ValidationError.Invariant(
-          Field,
-          s"'$raw' is a private, link-local or cloud-metadata address; those are refused so that " +
-            "a mistyped or hostile URL cannot make KUI read a network's internal endpoints"
+      case HostClass.NotPubliclyRoutable if !policy.allowPrivate =>
+        Left(
+          ValidationError.Invariant(
+            Field,
+            s"'$raw' is a private, link-local or cloud-metadata address; those are refused so that " +
+              "a mistyped or hostile URL cannot make KUI read a network's internal endpoints"
+          )
         )
-      )
-    else Right(())
+      case _ => Right(())
+    }
 
-  private def isLoopback(host: String): Boolean =
-    LoopbackNames.contains(host) || host.startsWith("127.") ||
-      literalAddress(host).exists(address => address.isLoopbackAddress || address.isAnyLocalAddress)
+  /** Where a URL's host leads, decided without DNS and without consulting this machine's interfaces. */
+  private enum HostClass derives CanEqual {
+    case Loopback, NotPubliclyRoutable, Public
+  }
 
-  /** Private ranges, link-local ranges (which contain the cloud metadata addresses) and IPv6 unique-local
-    * addresses.
+  /** A URL host reduced to the part that decides where a connection goes.
     *
-    * Two layers, because neither alone is enough. The textual prefixes catch a host *name* that happens to be
-    * spelled like a private address, and they never depend on DNS, so a configuration file validates the same
-    * way on every machine. The numeric layer catches the spellings of the same address that no prefix match
-    * can see: `2130706433`, `0x7f000001`, `017700000001` and `[::ffff:169.254.169.254]` all reach exactly the
-    * same host as `127.0.0.1` and `169.254.169.254`, and the operating system's resolver accepts every one of
-    * them. Only address *literals* are parsed here — a name is never resolved.
+    * `URI.getHost` keeps an IPv6 literal's brackets and its zone id: `[fe80::1%25eth0]`. Neither one selects
+    * the address, and classifying the text as the URI spelled it let both through: no prefix check ever
+    * matched a string that starts with `[`, and the zone id made `InetAddress.getByName` look up a network
+    * interface, fail, and report "not a literal" -- so the check failed open, with an answer that depended on
+    * which interfaces the validating machine happened to have.
     */
-  private def isNotPubliclyRoutable(host: String): Boolean =
-    isLoopback(host) ||
-      host.startsWith("10.") ||
-      host.startsWith("192.168.") ||
-      host.startsWith("169.254.") ||
-      isPrivateIpv6(host) ||
-      isCarrierGradeOrPrivate172(host) ||
-      literalAddress(host).exists(addressIsNotPubliclyRoutable)
+  private enum NormalizedHost {
+
+    /** An IPv6 literal without its brackets or zone id; `zoned` records whether the URL carried one. */
+    case Ipv6(literal: String, zoned: Boolean)
+
+    /** A name or an IPv4 literal, without the trailing dot that makes a name fully qualified: `localhost.`
+      * and `2130706433.` are the same hosts as `localhost` and `2130706433` to every resolver that accepts
+      * them.
+      */
+    case Name(name: String)
+  }
+
+  /** Anything bracketed, or carrying a colon -- which no host name may contain -- is an IPv6 literal. The
+    * zone id is cut at its `%`, which covers both the RFC 6874 spelling (`%25eth0`) and the raw one
+    * (`%eth0`).
+    */
+  private def normalize(host: String): NormalizedHost =
+    if host.startsWith("[") || host.contains(':') then {
+      val literal = host.stripPrefix("[").stripSuffix("]")
+      literal.indexOf('%') match {
+        case -1 => NormalizedHost.Ipv6(literal, zoned = false)
+        case zoneAt => NormalizedHost.Ipv6(literal.take(zoneAt), zoned = true)
+      }
+    } else NormalizedHost.Name(host.stripSuffix("."))
+
+  /** Loopback first, then everything that is not routable on the public internet.
+    *
+    * Two layers for names, because neither alone is enough. The textual prefixes catch a host *name* that
+    * happens to be spelled like a private address, and they never depend on DNS, so a configuration file
+    * validates the same way on every machine. The numeric layer catches the spellings of the same address
+    * that no prefix match can see: `2130706433`, `0x7f000001`, `017700000001`, `0x00000000007f000001` and
+    * `[::ffff:169.254.169.254]` all reach exactly the same host as `127.0.0.1` and `169.254.169.254`, and the
+    * operating system's resolver accepts every one of them. Only address *literals* are parsed here -- a name
+    * is never resolved.
+    *
+    * An IPv6 host fails closed. One that does not parse as a literal is refused unless private addresses are
+    * allowed, and so is one that carries a zone id: a zone only has meaning for an address of non-global
+    * scope (RFC 4007 §6), so a zoned literal names something on a local link whatever its digits say.
+    */
+  private def classify(host: String): HostClass =
+    normalize(host) match {
+      case NormalizedHost.Ipv6(literal, zoned) =>
+        ipv6Literal(literal) match {
+          case Some(address) if isLoopbackAddress(address) => HostClass.Loopback
+          case Some(address) if !zoned && !addressIsNotPubliclyRoutable(address) => HostClass.Public
+          case _ => HostClass.NotPubliclyRoutable
+        }
+      case NormalizedHost.Name(name) =>
+        val literal = ipv4Address(name)
+        if isLoopbackName(name) || literal.exists(isLoopbackAddress) then HostClass.Loopback
+        else if isPrivatelySpelled(name) || literal.exists(addressIsNotPubliclyRoutable) then
+          HostClass.NotPubliclyRoutable
+        else HostClass.Public
+    }
+
+  private def isLoopbackAddress(address: InetAddress): Boolean =
+    address.isLoopbackAddress || address.isAnyLocalAddress
+
+  private def isLoopbackName(name: String): Boolean =
+    LoopbackNames.contains(name) || name.startsWith("127.") || name.endsWith(LoopbackDomainSuffix)
+
+  /** A name spelled like a private, link-local or carrier-grade NAT address, whether or not it is a literal.
+    */
+  private def isPrivatelySpelled(name: String): Boolean =
+    name.startsWith("10.") ||
+      name.startsWith("192.168.") ||
+      name.startsWith("169.254.") ||
+      isCarrierGradeOrPrivate172(name)
 
   private[config] def addressIsNotPubliclyRoutable(address: InetAddress): Boolean = {
     val bytes = address.getAddress
@@ -212,15 +288,6 @@ object SafeUrl {
     uniqueLocalIpv6
   }
 
-  /** IPv6 link-local (`fe80::/10`) and unique-local (`fc00::/7`) prefixes.
-    *
-    * The `contains(':')` guard matters: without it a perfectly ordinary host name such as `fdn.example.com`
-    * would be refused for starting with the letters of a private prefix.
-    */
-  private def isPrivateIpv6(host: String): Boolean =
-    host.contains(':') &&
-      (host.startsWith("fe80:") || host.startsWith("fd") || host.startsWith("fc"))
-
   private def isCarrierGradeOrPrivate172(host: String): Boolean =
     host.split('.').toList match {
       case first :: second :: _ :: _ :: Nil =>
@@ -232,17 +299,46 @@ object SafeUrl {
       case _ => false
     }
 
-  /** The address `host` denotes, if and only if `host` is an address literal.
+  /** The address `host` denotes, if and only if `host` is an address literal; `None` for a name, and for an
+    * IPv6 literal that does not parse.
     *
-    * A name is never passed to the resolver: `getByName` would perform a DNS lookup, which would make a
-    * configuration file valid on one machine and invalid on another, and would let whoever controls the name
-    * decide the answer. An IPv6 literal is recognised by the colon, which no host name may contain, so
-    * `getByName` is safe for it. An IPv4 literal is parsed here rather than handed to the JDK, because a
-    * string such as `cafe.dead` is made only of hexadecimal letters and dots and is nevertheless a name.
+    * `host` is spelled as `URI.getHost` returns it: brackets, an IPv6 zone id and a trailing dot are removed
+    * first (see [[normalize]]). A name is never passed to the resolver: `getByName` would perform a DNS
+    * lookup, which would make a configuration file valid on one machine and invalid on another, and would let
+    * whoever controls the name decide the answer. An IPv4 literal is parsed here rather than handed to the
+    * JDK, because a string such as `cafe.dead` is made only of hexadecimal letters and dots and is
+    * nevertheless a name.
     */
-  private def literalAddress(host: String): Option[InetAddress] =
-    if host.contains(':') then Try(InetAddress.getByName(host.stripPrefix("[").stripSuffix("]"))).toOption
-    else ipv4Literal(host).flatMap(bytes => Try(InetAddress.getByAddress(bytes)).toOption)
+  private[config] def literalAddress(host: String): Option[InetAddress] =
+    normalize(host) match {
+      case NormalizedHost.Ipv6(literal, _) => ipv6Literal(literal)
+      case NormalizedHost.Name(name) => ipv4Address(name)
+    }
+
+  /** An IPv6 literal, handed to the JDK only once it cannot be anything else.
+    *
+    * `getByName` performs a DNS lookup for a string it does not recognise as a literal, and looks up a
+    * network interface for one that carries a zone id. Both are excluded before it is called: the zone id has
+    * already been cut off, and the text must be made only of hexadecimal digits, colons and the dots of an
+    * embedded IPv4 address, starting with a digit or a colon -- a shape the JDK either parses as a literal or
+    * rejects outright, without a lookup of any kind.
+    */
+  private def ipv6Literal(literal: String): Option[InetAddress] = {
+    val shapedAsLiteral =
+      literal.contains(':') &&
+        literal.headOption.exists(c => c == ':' || isDigitIn(16)(c)) &&
+        literal.forall(c => c == ':' || c == '.' || isDigitIn(16)(c))
+    if shapedAsLiteral then Try(InetAddress.getByName(literal)).toOption else None
+  }
+
+  private def ipv4Address(name: String): Option[InetAddress] =
+    ipv4Literal(name).flatMap(bytes => Try(InetAddress.getByAddress(bytes)).toOption)
+
+  /** An ASCII digit of `radix`. `Character.digit` alone also accepts the digits of other scripts, which no
+    * resolver reads as numbers.
+    */
+  private def isDigitIn(radix: Int)(c: Char): Boolean =
+    c < 0x80 && Character.digit(c, radix) >= 0
 
   /** `inet_aton` semantics: one to four parts, each decimal, hexadecimal (`0x…`) or octal (`0…`), with the
     * last part supplying every byte the earlier parts did not. This is what the C library, and therefore
@@ -279,9 +375,20 @@ object SafeUrl {
     else if part.startsWith("0") && part.length > 1 then digits(part.drop(1), 8)
     else digits(part, 10)
 
-  private def digits(text: String, radix: Int): Option[Long] =
-    if text.isEmpty || text.length > 11 then None
-    else Try(java.lang.Long.parseLong(text, radix)).toOption.filter(_ >= 0L)
+  /** A part's digits in `radix`, or `None` when they are not a number `inet_aton` would accept.
+    *
+    * Leading zeros are padding, and `strtoul` skips any number of them, so they are dropped *before* the
+    * length bound: `0x00000000000007f000001` is `0x7f000001` and `000000000000000177` is octal `177`.
+    * Bounding the padded text instead made both of them "not a number", and therefore a name, and therefore
+    * public. Only ASCII digits of the radix count: a sign, which `parseLong` would accept, makes the part a
+    * name exactly as it does for the C library.
+    */
+  private def digits(text: String, radix: Int): Option[Long] = {
+    val significant = text.dropWhile(_ == '0')
+    if text.isEmpty || significant.length > MaxSignificantDigits || !text.forall(isDigitIn(radix)) then None
+    else if significant.isEmpty then Some(0L)
+    else Try(java.lang.Long.parseLong(significant, radix)).toOption
+  }
 
   /** Every part parsed, or nothing at all if any one of them is not a number. */
   private def allParts(parts: List[String]): Option[List[Long]] =

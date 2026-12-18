@@ -7,7 +7,6 @@ import org.apache.kafka.clients.admin.{GroupListing as KafkaGroupListing, ListGr
 import org.apache.kafka.common.errors.{CoordinatorNotAvailableException, UnsupportedVersionException}
 import org.apache.kafka.common.{GroupState as KafkaGroupState, GroupType, KafkaFuture}
 
-import kui.kernel.ClusterId
 import kui.kernel.cluster.{
   AdminTuning,
   BootstrapServers,
@@ -17,6 +16,7 @@ import kui.kernel.cluster.{
 }
 import kui.kernel.error.ErrorCode
 import kui.kernel.group.GroupState
+import kui.kernel.{ClusterId, GroupId}
 import kui.testkit.KuiIOSuite
 
 /** What `listGroups` does with what a cluster actually sends back.
@@ -70,6 +70,36 @@ final class ListGroupsSuite extends KuiIOSuite {
         assertEquals(listed.nonConsumerGroups, 1)
         assert(listed.isComplete)
       case Left(error) => fail(s"expected a listing, got $error")
+    }
+  }
+
+  test("every listed id is a valid GroupId, and the legacy empty id is dropped, not fatal") {
+    // `groupListing` used to wrap the broker's id with `GroupId.unsafe`. An id the kernel refuses then
+    // reached the wire, the gateway's decoder rejected the whole response, and the consumer capability
+    // went dark for every user because of one row.
+    val long = listing("team.orders." + "x" * 288, KafkaGroupState.STABLE, GroupType.CONSUMER)
+    val legacy = listing("", KafkaGroupState.EMPTY, GroupType.CLASSIC)
+
+    port(List(stable, legacy, long)).listGroups(connection, Set.empty).map {
+      case Right(listed) =>
+        assertEquals(listed.groups.map(_.groupId.value), List("orders", "team.orders." + "x" * 288))
+        listed.groups.foreach { group =>
+          assert(GroupId.from(group.groupId.value).isRight, s"an unvalidated id was listed: ${group.groupId}")
+        }
+        assertEquals(listed.nonConsumerGroups, 0, "the empty id is a consumer group, not a share group")
+        assert(listed.isComplete)
+      case Left(error) => fail(s"one unaddressable id failed the whole listing: $error")
+    }
+  }
+
+  test("a listing whose only group has the legacy empty id is an empty page, not a failure") {
+    val legacy = listing("", KafkaGroupState.EMPTY, GroupType.CLASSIC)
+
+    port(List(legacy)).listGroups(connection, Set.empty).map {
+      case Right(listed) =>
+        assertEquals(listed.groups, Nil)
+        assert(listed.isComplete)
+      case Left(error) => fail(s"expected an empty listing, got $error")
     }
   }
 

@@ -333,9 +333,10 @@ object MessageWiring {
     * breaker, its own failover list — so one registry being down cannot take another cluster's decoding with
     * it. What is shared is the connection pool, which is what a pool is for.
     *
-    * A registry that cannot be reached does not fail this step. The factory probes it once, and a failure
-    * becomes a disabled `SchemaRegistry` row in the picker carrying the reason (ADR-032), while the rest of
-    * the cluster's serdes work normally.
+    * A registry that cannot be reached does not fail this step. The factory probes it, and a failure becomes
+    * a disabled `SchemaRegistry` row in the picker carrying the reason (ADR-032), while the rest of the
+    * cluster's serdes work normally. The row is not permanent: `ClusterSerdes` probes again once per cooldown
+    * while serdes are being asked for, and swaps the serde in once the registry answers.
     */
   private def serdesFor[F[_]: Async](
       clusters: List[ClusterConfig],

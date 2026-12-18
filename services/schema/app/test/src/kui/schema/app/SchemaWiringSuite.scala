@@ -1,10 +1,18 @@
 package kui.schema.app
 
+import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
+
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 import cats.data.NonEmptyList
 import cats.effect.IO
+import cats.effect.kernel.Resource
+import cats.syntax.all.*
+import com.sun.net.httpserver.{HttpExchange, HttpServer}
 import io.circe.Printer
 import io.circe.parser.parse
 import io.circe.syntax.*
@@ -325,4 +333,162 @@ final class SchemaWiringSuite extends KuiIOSuite {
       }
     }
   }
+
+  // -----------------------------------------------------------------------------------------------
+  // One pool per registry
+  // -----------------------------------------------------------------------------------------------
+
+  test("the pool each registry gets has exactly as many connections as its bulkhead admits calls") {
+    // Written out rather than read back from the object, so a change to any of them has to change this.
+    assertEquals(SchemaWiring.TransportCapacity.finite, 16)
+    assertEquals(SchemaWiring.TransportCapacity.streaming, 1)
+    assertEquals(SchemaWiring.TransportCapacity.queuedPerPool, 4)
+    assertEquals(SchemaWiring.MaxQueuedPerRegistry, 4)
+    // The invariant: a call the bulkhead admitted never waits for a connection. The process-wide pool this
+    // replaced had ten, fewer than one registry's bulkhead of sixteen.
+    assertEquals(SchemaWiring.TransportCapacity.finite, SchemaWiring.MaxConcurrentPerRegistry.value)
+  }
+
+  test("a registry that stops answering holds only its own connections, so another registry still answers") {
+    // The defect: one process-wide pool of ten connections behind every cluster's registry. A registry
+    // that accepted calls and never answered held all ten, so a healthy registry's calls waited for a
+    // connection inside their own `callTimeout`, timed out, and counted towards opening its own breaker.
+    val stalledId = ClusterId.unsafe("stalled")
+    val healthyId = ClusterId.unsafe("healthy")
+    // What the one shared pool had: `HttpTls.Capacity`'s default, which is what it was built with.
+    val sharedPool = kui.http.upstream.HttpTls.Capacity().finite
+
+    (loopback(answer = None), loopback(answer = Some("""{"compatibilityLevel":"BACKWARD"}"""))).tupled.use {
+      (stalled, healthy) =>
+        val healthySettings = loopbackSettings(healthy, 3.seconds)
+        val clusters = List(
+          clusterConfig(stalledId.value, Some(loopbackSettings(stalled, 30.seconds))),
+          clusterConfig(healthyId.value, Some(healthySettings))
+        )
+        val healthyUpstream = SchemaWiring.upstreamConfig(healthyId, healthySettings, UrlPolicy.Dev).name
+
+        FakeStructuredLogger[IO].flatMap { logger =>
+          SchemaWiring
+            .make[IO](clusters, UrlPolicy.Dev, RbacPolicy.Disabled, Telemetry.noop[IO], loopbackCodec, logger)
+            .use { server =>
+              val backend = TapirStubInterpreter(server.interceptors, BackendStub[IO](summon))
+                .whenServerEndpointsRunLogic(server.routes)
+                .backend()
+
+              def compatibility(cluster: ClusterId): IO[Response[String]] = {
+                val at = s"/internal/v1/clusters/${cluster.value}/schemas/compatibility"
+                signedFor("GET", at).flatMap(principal =>
+                  basicRequest
+                    .get(Uri.unsafeParse(s"http://schema$at"))
+                    .header(KuiEndpoint.PrincipalHeader, principal.value)
+                    .response(asStringAlways)
+                    .send(backend)
+                )
+              }
+
+              for {
+                // More than the shared pool had and fewer than the bulkhead admits.
+                hung <- List.fill(sharedPool + 2)(compatibility(stalledId)).parSequence_.start
+                _ <- eventually(IO(stalled.arrived.get))(_ >= sharedPool)
+                concurrent <- List.fill(4)(compatibility(healthyId)).parSequence
+                // Sequentially, after the burst: a breaker opened by the burst would refuse these.
+                sequential <- List.fill(6)(compatibility(healthyId)).sequence
+                _ <- hung.cancel
+                entries <- logger.entries
+              } yield {
+                (concurrent ++ sequential)
+                  .foreach(response => assertEquals(response.code.code, 200, response.body))
+                assert(
+                  !entries.exists(_.message == s"circuit for $healthyUpstream is now open"),
+                  clue = entries.map(_.message)
+                )
+              }
+            }
+        }
+    }
+  }
+
+  /** A loopback registry. With an `answer` it replies with that body; without one it accepts every request
+    * and never replies until the resource is released, counting what arrived.
+    */
+  final private class Loopback(val url: SafeUrl, val arrived: AtomicInteger)
+
+  private def loopback(answer: Option[String]): Resource[IO, Loopback] =
+    for {
+      // The executor's threads are not daemons, so it is released (after the server stops) rather than
+      // leaked. A cached pool, because every stalled request holds a thread of its own.
+      pool <- Resource.make(IO.delay(Executors.newCachedThreadPool()))(pool =>
+        IO.blocking(pool.shutdownNow()).void
+      )
+      release <- Resource.eval(IO.delay(new CountDownLatch(1)))
+      arrived <- Resource.eval(IO.delay(new AtomicInteger(0)))
+      server <- Resource.make(
+        IO.blocking {
+          val server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+          server.setExecutor(pool)
+          server.createContext(
+            "/",
+            (exchange: HttpExchange) => {
+              val _ = exchange.getRequestBody.readAllBytes()
+              val _ = arrived.incrementAndGet()
+              answer match {
+                case None =>
+                  val _ = release.await(60L, TimeUnit.SECONDS)
+                  exchange.close()
+                case Some(body) =>
+                  val bytes = body.getBytes(StandardCharsets.UTF_8)
+                  exchange.getResponseHeaders.add("Content-Type", "application/vnd.schemaregistry.v1+json")
+                  exchange.sendResponseHeaders(200, bytes.length.toLong)
+                  exchange.getResponseBody.write(bytes)
+                  exchange.close()
+              }
+            }
+          )
+          server.start()
+          server
+        }
+      )(server => IO.blocking(server.stop(0)))
+      // Released before the server stops, so no handler is still waiting when it does.
+      _ <- Resource.onFinalize(IO.delay(release.countDown()))
+    } yield new Loopback(SafeUrl.unsafe(s"http://127.0.0.1:${server.getAddress.getPort}"), arrived)
+
+  private def loopbackSettings(at: Loopback, callTimeout: FiniteDuration): SchemaRegistrySettings =
+    SchemaRegistrySettings(
+      urls = NonEmptyList.one(at.url),
+      auth = RegistryAuthConfig.Anonymous,
+      callTimeout = callTimeout
+    )
+
+  private val loopbackCodec: PrincipalCodec[IO] =
+    JwsPrincipalCodec
+      .make[IO](
+        NonEmptyList.of(
+          SigningKey("test-1", Secret(Array.fill[Byte](32)(7)), Instant.parse("2020-01-01T00:00:00Z"))
+        ),
+        "kui-gateway"
+      )
+      .getOrElse(fail("test key too short"))
+
+  private def signedFor(method: String, path: String): IO[SignedPrincipal] =
+    IO.realTimeInstant.flatMap(now =>
+      loopbackCodec.sign(
+        PrincipalClaims(
+          subject = UserName.unsafe("alice"),
+          roles = Set.empty,
+          kind = PrincipalKind.Session,
+          sessionRef = None,
+          issuedAt = now,
+          expiresAt = now.plusSeconds(60L),
+          audience = SchemaApi.Id,
+          requestDigest = RequestDigest.ofRequestLine(method, path)
+        )
+      )
+    )
+
+  private def eventually[A](read: IO[A])(holds: A => Boolean): IO[A] =
+    read
+      .flatMap(value =>
+        if holds(value) then IO.pure(value) else IO.sleep(10.millis) >> eventually(read)(holds)
+      )
+      .timeout(10.seconds)
 }

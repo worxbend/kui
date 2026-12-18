@@ -174,6 +174,78 @@ final class JwsPrincipalCodecSuite extends ScalaCheckSuite {
     )
   }
 
+  test("duplicateKeyIds names every repeated kid once, in the order it first appears") {
+    assertEquals(JwsPrincipalCodec.duplicateKeyIds(NonEmptyList.of(oldKey, newKey)), Nil)
+    assertEquals(JwsPrincipalCodec.duplicateKeyIds(NonEmptyList.one(oldKey)), Nil)
+    assertEquals(
+      JwsPrincipalCodec.duplicateKeyIds(
+        NonEmptyList.of(
+          key("k2", 1, now),
+          key("k1", 2, now),
+          key("k3", 3, now),
+          key("k1", 4, now),
+          key("k2", 5, now),
+          key("k1", 6, now)
+        )
+      ),
+      List("k2", "k1")
+    )
+  }
+
+  /** Two secrets under one kid, the second becoming active at `now`. Signing picks a key by `notBefore`;
+    * verification finds keys by kid. Keeping only one key per kid made the two sides disagree on one side of
+    * the rotation instant -- every internal call `401` -- whichever order the operator listed them in.
+    */
+  private val rotatingA = SigningKey("k1", Secret(Array.fill[Byte](32)(0x0a)), Instant.EPOCH)
+  private val rotatingB = SigningKey("k1", Secret(Array.fill[Byte](32)(0x0b)), now)
+
+  private def claimsAt(at: Instant): PrincipalClaims =
+    claims(expiresAt = at.plusSeconds(60)).copy(issuedAt = at)
+
+  test("a duplicated kid verifies on both sides of the rotation instant, in either configuration order") {
+    val orders = List(codecOf(rotatingA, rotatingB), codecOf(rotatingB, rotatingA))
+    val instants = List(now.minusSeconds(1), now, now.plusSeconds(1))
+
+    for {
+      signer <- orders
+      verifier <- orders
+      at <- instants
+    } {
+      val token = sign(claimsAt(at), by = signer)
+      assertEquals(
+        verifier.verify(token, service, digest, at),
+        Right(Right(claimsAt(at).principal)),
+        s"a token signed at $at was refused"
+      )
+    }
+  }
+
+  test("with a duplicated kid, signing still uses the newest active key, and verification accepts it") {
+    val duplicated = codecOf(rotatingA, rotatingB)
+    val onlyA = codecOf(rotatingA)
+    val onlyB = codecOf(rotatingB)
+
+    val before = now.minusSeconds(1)
+    val beforeToken = sign(claimsAt(before), by = duplicated)
+    assert(onlyA.verify(beforeToken, service, digest, before).exists(_.isRight), "A must sign before B")
+    assertEquals(onlyB.verify(beforeToken, service, digest, before), Right(Left(PrincipalError.BadSignature)))
+
+    val after = now.plusSeconds(1)
+    val afterToken = sign(claimsAt(after), by = duplicated)
+    assert(onlyB.verify(afterToken, service, digest, after).exists(_.isRight), "B must sign once active")
+    assertEquals(onlyA.verify(afterToken, service, digest, after), Right(Left(PrincipalError.BadSignature)))
+  }
+
+  test("a duplicated kid accepts no secret outside the set: an impostor is still refused by signature") {
+    val impostor = codecOf(SigningKey("k1", Secret(Array.fill[Byte](32)(7)), Instant.EPOCH))
+    val token = sign(claims(), by = impostor)
+
+    assertEquals(
+      codecOf(rotatingA, rotatingB).verify(token, service, digest, now),
+      Right(Left(PrincipalError.BadSignature))
+    )
+  }
+
   test("a key that is too short for HS256 is refused at construction, as a value") {
     val weak = SigningKey("weak", Secret(Array.fill[Byte](16)(1)), now)
     assertEquals(

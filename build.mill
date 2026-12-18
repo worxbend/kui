@@ -599,7 +599,10 @@ object libs extends Module {
       def moduleDeps = super.moduleDeps ++ Seq(testkit.jvm)
 
       def mvnDeps = super.mvnDeps() ++ Seq(
-        mvn"org.typelevel::munit-cats-effect::${Versions.munitCatsEffect}"
+        mvn"org.typelevel::munit-cats-effect::${Versions.munitCatsEffect}",
+        // Virtual time: a serde that was down at startup is rebuilt after a thirty-second cooldown, and
+        // the suite that proves it should neither take thirty seconds per case nor read the wall clock.
+        mvn"org.typelevel::cats-effect-testkit::${Versions.catsEffect}"
       )
     }
   }
@@ -2513,7 +2516,7 @@ object services extends Module {
 
         def mvnDeps = super.mvnDeps() ++ Seq(
           mvn"org.typelevel::munit-cats-effect::${Versions.munitCatsEffect}",
-          // Virtual time: MutationGuardSuite proves an audit write blocked after the operation returned
+          // Virtual time: CompatibilityAuditSuite proves an audit write blocked after the operation returned
           // survives a cancellation requested mid-write, which only TestControl can order deterministically.
           mvn"org.typelevel::cats-effect-testkit::${Versions.catsEffect}"
         )

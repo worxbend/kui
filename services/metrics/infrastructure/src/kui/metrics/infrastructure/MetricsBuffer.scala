@@ -54,7 +54,12 @@ import kui.metrics.domain.*
   */
 trait MetricsBuffer[F[_]] extends MetricsSourcePort[F] {
 
-  /** Files one scrape. The sample carries its own instant, which is the one it is bucketed under. */
+  /** Files one scrape. The sample carries its own instant, which is the one it is bucketed under.
+    *
+    * Its per-topic list is kept only as far as [[producers]] can read it: every internal topic and the
+    * `TopProducers.MaxRanked` busiest application topics. A `count` above that ceiling therefore answers at
+    * most that many rows, which is why the endpoint's own ceiling is pinned beneath it.
+    */
   def record(sample: BrokerSample): F[Unit]
 }
 
@@ -120,7 +125,19 @@ object MetricsBuffer {
 
   final private class Impl[F[_]: Sync](cell: SeriesWindowCell[F, BrokerSample]) extends MetricsBuffer[F] {
 
-    def record(sample: BrokerSample): F[Unit] = cell.record(sample.at, sample)
+    /** Files the sample with its per-topic list cut to what a ranking can still read.
+      *
+      * The window keeps one sample per step for the whole retention, and every one of them used to carry the
+      * broker's entire per-topic list — thousands of rows on a busy cluster, times 2,880 samples a day at the
+      * default cadence — while only the newest is ever ranked, and never past `TopProducers.MaxRanked` rows.
+      * `TopProducers.retained` keeps exactly what `TopProducers.of` reads, so no answer changes; `None` and
+      * `Some(Nil)` stay as they were, so neither refusal changes either.
+      */
+    def record(sample: BrokerSample): F[Unit] =
+      cell.record(
+        sample.at,
+        sample.copy(topicBytesInPerSecond = sample.topicBytesInPerSecond.map(TopProducers.retained))
+      )
 
     def throughput(range: ThroughputRange, endingAt: Instant): F[Either[KuiError, ThroughputSeries]] =
       // `read` evicts against `endingAt` before answering, so a window nobody has fed for an hour cannot

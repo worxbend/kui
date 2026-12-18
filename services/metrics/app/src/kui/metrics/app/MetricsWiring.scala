@@ -2,15 +2,14 @@ package kui.metrics.app
 
 import java.time.Instant
 
+import cats.Parallel
 import cats.data.NonEmptyList
-import cats.effect.kernel.{Async, Resource}
+import cats.effect.kernel.{Async, Resource, Sync}
 import cats.syntax.all.*
-import cats.{Applicative, Parallel}
 import fs2.Stream
 import org.typelevel.log4cats.StructuredLogger
 import org.typelevel.otel4s.metrics.Meter
 import sttp.client4.Backend
-import sttp.tapir.AnyEndpoint
 import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.interceptor.Interceptor
 
@@ -21,7 +20,6 @@ import kui.contracts.capability.ServiceCapabilities
 import kui.http.health.ReadinessCheck
 import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.http.upstream.{HttpTls, UpstreamClient, UpstreamConfig, UpstreamCredentials}
-import kui.kernel.error.KuiError
 import kui.kernel.{ClusterId, PositiveInt}
 import kui.metrics.api.{MetricsApi, MetricsCapabilities}
 import kui.metrics.application.{ClusterSources, MetricsUseCases, SourceAccess, SourceProfile}
@@ -29,8 +27,8 @@ import kui.metrics.domain.MetricsSourcePort
 import kui.metrics.infrastructure.prometheus.{PrometheusQueryClient, PrometheusQueryMetrics}
 import kui.metrics.infrastructure.{ConfiguredClusterSources, MetricsBuffer, PrometheusBrokerScrape}
 import kui.observability.Telemetry
-import kui.security.rbac.{ClusterFlags, RbacPolicy, ResourceAccess}
-import kui.security.{Principal, PrincipalCodec}
+import kui.security.PrincipalCodec
+import kui.security.rbac.{ClusterFlags, RbacPolicy}
 
 /** Everything the metrics service needs in order to be served, with no listener started.
   *
@@ -229,39 +227,7 @@ object MetricsWiring {
       // The permission check this service runs for itself, over the same declaration on the same
       // endpoints the gateway read (ADR-021). Read-only flags track the live resolved cluster profiles
       // and fail closed to read-only for unknown clusters, matching `AlertsWiring`.
-      permissions = new RbacGuard[F] {
-        private def currentGuard: F[RbacGuard[F]] =
-          live.current.map(current =>
-            RbacGuard.fromPolicy[F](
-              rbac,
-              cluster => ClusterFlags(current.get(cluster).forall(_._1.readOnly)),
-              logger
-            )
-          )
-
-        def authorize(
-            principal: Principal,
-            endpoint: AnyEndpoint,
-            requestPath: String
-        ): F[Either[KuiError, Unit]] =
-          currentGuard.flatMap(_.authorize(principal, endpoint, requestPath))
-
-        override def authorizeWithBody(
-            principal: Principal,
-            endpoint: AnyEndpoint,
-            requestPath: String,
-            bodyResources: Map[String, List[String]]
-        ): F[Either[KuiError, Unit]] =
-          currentGuard.flatMap(_.authorizeWithBody(principal, endpoint, requestPath, bodyResources))
-
-        override def authorizeResources(
-            principal: Principal,
-            cluster: ClusterId,
-            operation: String,
-            resources: List[ResourceAccess]
-        )(using Applicative[F]): F[Either[KuiError, Unit]] =
-          currentGuard.flatMap(_.authorizeResources(principal, cluster, operation, resources))
-      }
+      permissions = permissionsOver[F, ConfiguredClusterSources[F]](rbac, live.current, logger)
 
       // Readiness is deliberately empty. "Can this service answer" is true as soon as it is wired: every
       // route answers a `Section` whatever the state of a source, so there is nothing an upstream could
@@ -274,6 +240,35 @@ object MetricsWiring {
       interceptors = interceptors,
       readiness = readiness,
       capabilities = MetricsApi.capabilityDocument[F](capabilities, logger)
+    )
+
+  /** This service's own permission check (ADR-021), over the cluster profiles as they are at each decision.
+    *
+    * `RbacGuard.live` rather than a decorator written here, because a decorator has to forward every method
+    * of the trait to be correct and the trait's defaults are lossy: `SecuredRoutes` asks the segment-aware
+    * methods, and a guard that forwarded only `authorize` would re-split the decoded, joined path, so a `%2F`
+    * inside a path parameter would move which segment is read as the cluster. The hand-written decorator this
+    * replaced forwarded three of the six.
+    *
+    * A cluster the current profiles do not name is read-only. The flag only ever refuses an altering action,
+    * and refusing a write on a cluster this process cannot name is the one answer that cannot be wrong; the
+    * use case still answers such a request `404` once a read has been let through.
+    *
+    * @param current
+    *   the live collectors' snapshot, read once per decision so a cluster made read-only a minute ago is
+    *   refused writes now rather than after a restart
+    */
+  private[app] def permissionsOver[F[_]: Sync, A](
+      rbac: RbacPolicy,
+      current: F[Map[ClusterId, (ClusterConfig, A)]],
+      logger: StructuredLogger[F]
+  ): RbacGuard[F] =
+    RbacGuard.live[F](
+      rbac,
+      current.map(profiles =>
+        (cluster: ClusterId) => ClusterFlags(profiles.get(cluster).forall(_._1.readOnly))
+      ),
+      logger
     )
 
   /** One collector per cluster that names a readable source, or nothing at all.

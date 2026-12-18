@@ -6,6 +6,7 @@ import java.time.Instant
 
 import scala.concurrent.duration.DurationInt
 
+import cats.data.NonEmptyList
 import cats.effect.IO
 import cats.effect.testkit.TestControl
 import munit.CatsEffectSuite
@@ -47,6 +48,71 @@ final class ProcessPrincipalCodecSuite extends CatsEffectSuite {
     FakeStructuredLogger[IO].map { logger =>
       val key = PrincipalKeyConfig("ok", Secret("x" * 32), Instant.EPOCH)
       assert(ProcessPrincipalCodec.make[IO](List(key), Map.empty, logger).isRight)
+    }
+  }
+
+  test("a key id configured twice is a startup failure, even when both keys are strong") {
+    // Two strong secrets under one id: signing picks by `notBefore` and verification can only pick by
+    // id, so the two sides disagree from 2027 onwards. Refused now, not discovered then.
+    FakeStructuredLogger[IO].map { logger =>
+      val keys = List(
+        PrincipalKeyConfig("k1", Secret("a" * 32), Instant.EPOCH),
+        PrincipalKeyConfig("k1", Secret("b" * 32), Instant.parse("2027-01-01T00:00:00Z"))
+      )
+      val built = ProcessPrincipalCodec.make[IO](keys, Map.empty, logger)
+
+      assertEquals(
+        built.left.toOption,
+        Some(ProcessPrincipalCodec.duplicateKeyIdsRefusal(NonEmptyList.one("k1")))
+      )
+      val problem = built.left.toOption.getOrElse(fail("a repeated key id was accepted"))
+      assert(problem.contains("principal key id 'k1' is configured more than once"), problem)
+      // The refusal names the key, never its secret.
+      assert(!problem.contains("a" * 32) && !problem.contains("b" * 32), problem)
+      // The gateway prefixes the setting itself, as it does for a weak key; a prefix here would repeat it.
+      assert(!problem.contains("kui.gateway.principalKeys"), problem)
+    }
+  }
+
+  test("every repeated key id is named once, in configuration order") {
+    FakeStructuredLogger[IO].map { logger =>
+      val keys = List("k2", "k1", "k3", "k1", "k2", "k2").zipWithIndex.map { (kid, i) =>
+        PrincipalKeyConfig(kid, Secret(s"$i" * 32), Instant.EPOCH.plusSeconds(i.toLong))
+      }
+      val built = ProcessPrincipalCodec.make[IO](keys, Map.empty, logger)
+
+      assertEquals(
+        built.left.toOption,
+        Some(ProcessPrincipalCodec.duplicateKeyIdsRefusal(NonEmptyList.of("k2", "k1")))
+      )
+      assert(
+        built.left.toOption
+          .exists(_.contains("principal key ids 'k2', 'k1' are each configured more than once")),
+        built.left.toOption.toString
+      )
+    }
+  }
+
+  test("a repeated key id is refused even when the unsigned escape hatch is set") {
+    // The hatch is for *no* keys. A deployment that configured keys asked for signatures, and a
+    // broken key set must not quietly become an unsigned one.
+    FakeStructuredLogger[IO].map { logger =>
+      val keys = List(
+        PrincipalKeyConfig("k1", Secret("a" * 32), Instant.EPOCH),
+        PrincipalKeyConfig("k1", Secret("b" * 32), Instant.EPOCH.plusSeconds(60L))
+      )
+      val hatch = Map(ProcessPrincipalCodec.AllowUnsignedVariable -> "true")
+      assert(ProcessPrincipalCodec.make[IO](keys, hatch, logger).isLeft)
+    }
+  }
+
+  test("distinct key ids across a rotation build a codec") {
+    FakeStructuredLogger[IO].map { logger =>
+      val keys = List(
+        PrincipalKeyConfig("k-2025", Secret("a" * 32), Instant.EPOCH),
+        PrincipalKeyConfig("k-2026", Secret("b" * 32), Instant.parse("2026-01-01T00:00:00Z"))
+      )
+      assert(ProcessPrincipalCodec.make[IO](keys, Map.empty, logger).isRight)
     }
   }
 

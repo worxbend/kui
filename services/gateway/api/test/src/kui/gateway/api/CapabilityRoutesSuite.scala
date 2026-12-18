@@ -162,7 +162,10 @@ final class CapabilityRoutesSuite extends CatsEffectSuite {
   }
 
   test("streamSendsAFullSnapshotAsTheFirstEvent") {
-    fixture().use { (server, _, _) =>
+    // A long heartbeat, for the reason the change cases give: with the 200 ms default, a fully loaded test run
+    // (sixteen forks sharing the CPU) was seen to deliver a heartbeat before the snapshot had been read, and
+    // the frame under test here is the snapshot.
+    fixture(heartbeat = 30.seconds).use { (server, _, _) =>
       frames(server, 1).map { received =>
         val first = received.head
         assertEquals(eventNameOf(first), CapabilityRoutes.EventName)
@@ -379,16 +382,37 @@ final class CapabilityRoutesSuite extends CatsEffectSuite {
         kui.http.sse.SseConfig(heartbeatInterval = 30.seconds)
       )
       server <- GatewayTestServer.resource(extraRoutes = routes)
-    } yield server
+    } yield (server, logger)
 
-    resource.use { server =>
-      frames(server, 2).map { received =>
+    resource.use { (server, logger) =>
+      for {
+        received <- frames(server, 2)
+        // Written before the event is sent, so it is already there once the frame has arrived.
+        errors <- logger.entries.map(_.filter(_.level == "error"))
+      } yield {
         assertEquals(eventNameOf(received.head), CapabilityRoutes.EventName)
         assertEquals(eventNameOf(received(1)), "error")
         val envelope = decode[ErrorEnvelope](dataOf(received(1)))
           .fold(error => fail(s"${dataOf(received(1))} ($error)"), identity)
         assertEquals(envelope.code, "KUI-INTERNAL")
         assert(envelope.correlationId.nonEmpty, envelope.toString)
+
+        // The route's own comment says the id has to identify *this* stream in the logs, and with the
+        // non-logging form it identified nothing: the cause was dropped and no entry carried the id. Exactly
+        // one ERROR entry, under the id the browser was given, with the cause and the stream's name.
+        assertEquals(errors.size, 1, errors.toString)
+        val entry = errors.head
+        assertEquals(
+          entry.context.get(kui.observability.ContextKeys.CorrelationId),
+          Some(envelope.correlationId)
+        )
+        assertEquals(
+          entry.context.get(kui.observability.MetricNames.Attr.Stream),
+          Some(CapabilityRoutes.EventName)
+        )
+        assertEquals(entry.throwable.map(_.getMessage), Some("boom"))
+        // ...and the cause still goes nowhere near the wire (ADR-034).
+        assert(!dataOf(received(1)).contains("boom"), dataOf(received(1)))
       }
     }
   }

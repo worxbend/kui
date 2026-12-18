@@ -1,6 +1,7 @@
 package kui.http.sse
 
 import java.nio.charset.StandardCharsets
+import java.time.Instant
 
 import scala.collection.immutable.Queue as ScalaQueue
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
@@ -18,9 +19,11 @@ import sttp.tapir.{streamTextBody, CodecFormat, StreamBodyIO}
 
 import kui.contracts.ErrorEnvelope
 import kui.contracts.sse.SseEventName
+import kui.http.ErrorInterceptor
+import kui.http.upstream.UpstreamFailure
 import kui.kernel.CorrelationId
 import kui.kernel.error.ErrorCode
-import kui.observability.{MetricNames, Telemetry}
+import kui.observability.{ContextKeys, MetricNames, Telemetry}
 
 /** How a stream behaves, everywhere.
   *
@@ -124,25 +127,77 @@ object Sse {
     * The message is the fixed `Internal error` and the cause goes nowhere near the wire, for the same reason
     * it does not in an ordinary error response (ADR-034): a stack trace tells a reader the framework
     * versions, the package layout and often the file paths.
+    *
+    * This form also sends the cause nowhere else: it is not logged, so the correlation id on the event leads
+    * to no log entry. Prefer the overload that takes a logger, which keeps ADR-034's other half too.
     */
   def withErrorEvent[F[_]: Sync](
       source: Stream[F, SseEvent],
       correlationId: CorrelationId
   ): Stream[F, SseEvent] =
     source.handleErrorWith { _ =>
-      Stream.eval(Clock[F].realTimeInstant).map { now =>
-        SseEvent.error(
-          ErrorEnvelope(
-            code = ErrorCode.Internal.wire,
-            message = "Internal error",
-            details = Nil,
-            correlationId = correlationId.value,
-            timestamp = now,
-            retryable = ErrorCode.Internal.retryable
+      Stream.eval(Clock[F].realTimeInstant).map(now => SseEvent.error(internalEnvelope(correlationId, now)))
+    }
+
+  /** [[withErrorEvent]], with the cause logged once under the correlation id the event carries.
+    *
+    * ADR-034 in full: the cause reaches the log, never the wire. The `error` event a browser receives names a
+    * correlation id, and this is what makes that id lead somewhere — one entry, carrying the throwable, the
+    * id and the stream's name, written before the event is sent.
+    *
+    * The event says what it can without the cause:
+    *
+    *   - an [[kui.http.upstream.UpstreamFailure]] is a typed `KuiError` that crossed an sttp backend inside
+    *     an exception, so it is rendered as that error, with its own code and retryability, exactly as an
+    *     ordinary response renders it. A schema registry that is down is `KUI-UPSTREAM-UNAVAILABLE` and worth
+    *     retrying, not an internal error that is not;
+    *   - anything else is the fixed `KUI-INTERNAL` envelope.
+    *
+    * The log entry is written best-effort. A logger that fails — or throws while the entry is built — cannot
+    * take the terminal event with it: a stream that ended without one is the failure this method exists to
+    * prevent.
+    *
+    * @param streamName
+    *   the stream's name, as given to [[stream]], so the log entry can be found by the same name as its
+    *   metrics
+    */
+  def withErrorEvent[F[_]: Sync](
+      source: Stream[F, SseEvent],
+      correlationId: CorrelationId,
+      logger: StructuredLogger[F],
+      streamName: String
+  ): Stream[F, SseEvent] =
+    source.handleErrorWith { cause =>
+      Stream.eval {
+        for {
+          now <- Clock[F].realTimeInstant
+          envelope = cause match {
+            case UpstreamFailure(error) => ErrorEnvelope.of(error, correlationId, now)
+            case _ => internalEnvelope(correlationId, now)
+          }
+          context = Map(
+            "error.code" -> envelope.code,
+            ContextKeys.CorrelationId -> correlationId.value,
+            MetricNames.Attr.Stream -> streamName
           )
-        )
+          message = s"the $streamName stream failed and was ended with an ${SseEventName.Error} event"
+          _ <- Sync[F].defer(logger.error(context, cause)(message)).handleError(_ => ())
+        } yield SseEvent.error(envelope)
       }
     }
+
+  /** The envelope a failure with no `KuiError` of its own is sent as: a fixed message, and nothing of the
+    * cause.
+    */
+  private def internalEnvelope(correlationId: CorrelationId, at: Instant): ErrorEnvelope =
+    ErrorEnvelope(
+      code = ErrorCode.Internal.wire,
+      message = ErrorInterceptor.InternalMessage,
+      details = Nil,
+      correlationId = correlationId.value,
+      timestamp = at,
+      retryable = ErrorCode.Internal.retryable
+    )
 
   /** The frames, as bytes, ready for a Tapir stream body. */
   def encode[F[_]](events: Stream[F, SseEvent]): Stream[F, Byte] =

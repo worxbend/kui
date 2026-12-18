@@ -14,11 +14,12 @@ import sttp.client4.*
 import sttp.tapir.{Endpoint, PublicEndpoint}
 
 import kui.contracts.ErrorEnvelope
+import kui.gateway.api.client.SttpServiceClient
 import kui.gateway.api.routing.{PolicyRbacPreCheck, RbacPreCheck}
 import kui.gateway.application.client.{CallContext, ServiceClient}
 import kui.http.sse.{Sse, SseEvent}
 import kui.http.upstream.CircuitEvent
-import kui.kernel.error.KuiError
+import kui.kernel.error.{ApplicationError, FieldError, KuiError}
 import kui.kernel.{ClusterId, ServiceId}
 import kui.ksql.contract.KsqlStreamEndpoint
 import kui.ksql.contract.dto.QueryRowDto
@@ -215,6 +216,89 @@ final class KsqlStreamRoutesSuite extends CatsEffectSuite {
       )
       assert(envelope.retryable, "an upstream that went away is worth reconnecting to")
     }
+  }
+
+  test("a stream the ksql service refuses before it starts reaches the browser as that refusal") {
+    // A statement that is not a push query is refused by the ksql service with an ordinary `400
+    // KUI-VALIDATION` response, before any stream exists; `SttpServiceClient.streamBytes` raises it as an
+    // `UpstreamRejection`. The relay used to discard the cause and send "ksql could not be reached" instead —
+    // telling the user to wait out an outage, when what they had to do was edit the statement.
+    val refusal = ApplicationError.Invalid(
+      "only a push query can be streamed; run this statement from the editor instead",
+      List(FieldError.of("statement", "a push query (EMIT CHANGES)"))
+    )
+    val source = Stream.raiseError[IO](SttpServiceClient.UpstreamRejection(refusal))
+
+    for {
+      built <- client(source)
+      (upstream, _) = built
+      answer <- GatewayTestServer
+        .resource(extraRoutes = KsqlStreamRoutes[IO](upstream, RbacPreCheck.allowAll[IO]))
+        .use(request)
+      (status, body) = answer
+    } yield {
+      // The status and the framing are unchanged: the browser already holds a `200` event stream, and the
+      // refusal is its one terminal frame.
+      assertEquals(status, 200)
+      assertEquals(SseFrames.parse(body).map(_.name), List("error"))
+
+      val envelope = SseFrames.terminalError(body)
+      assertEquals(envelope.code, "KUI-VALIDATION")
+      assertEquals(envelope.message, refusal.message)
+      assertEquals(envelope.details.flatMap(_.field), List("statement"))
+      assert(!envelope.retryable, "the same statement will be refused again")
+      assert(envelope.correlationId.nonEmpty, envelope.toString)
+    }
+  }
+
+  test("a ksql stream that dies mid-body is still reported as an upstream that went away") {
+    // The other half of the switch: a transport failure after the first row says nothing typed, so the
+    // gateway's own fallback is still the honest answer.
+    val source =
+      Stream.emit(row("5", "mocha")).covary[IO] ++
+        Stream.raiseError[IO](new java.io.IOException("connection reset by peer"))
+
+    for {
+      built <- client(source)
+      (upstream, _) = built
+      answer <- GatewayTestServer
+        .resource(extraRoutes = KsqlStreamRoutes[IO](upstream, RbacPreCheck.allowAll[IO]))
+        .use(request)
+      (status, body) = answer
+    } yield {
+      assertEquals(status, 200)
+      assertEquals(SseFrames.parse(body).map(_.name), List(KsqlStreamEndpoint.EventName, "error"))
+
+      val envelope = SseFrames.terminalError(body)
+      assertEquals(envelope.code, "KUI-UPSTREAM-UNAVAILABLE")
+      assert(envelope.message.contains(KsqlStreamRoutes.Upstream), envelope.message)
+      assert(
+        !envelope.message.contains("connection reset"),
+        s"the cause reached the wire: ${envelope.message}"
+      )
+    }
+  }
+
+  test("a relayed stream is never cacheable, like every other API response") {
+    for {
+      built <- client(Stream.emit(row("6", "ristretto")).covary[IO] ++ Stream.never[IO])
+      (upstream, _) = built
+      headers <- GatewayTestServer
+        .resource(extraRoutes = KsqlStreamRoutes[IO](upstream, RbacPreCheck.allowAll[IO]))
+        .use { server =>
+          basicRequest
+            .get(address(server))
+            .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+            .send(server.backend)
+            .flatMap(response =>
+              response.body
+                .take(1)
+                .compile
+                .drain
+                .as((response.header("Cache-Control"), response.header("X-Content-Type-Options")))
+            )
+        }
+    } yield assertEquals(headers, (Some("no-store"), Some("nosniff")))
   }
 
   test("cancelling the browser response cancels the upstream ksql query") {

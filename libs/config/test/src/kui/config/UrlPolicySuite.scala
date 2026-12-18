@@ -1,7 +1,9 @@
 package kui.config
 
+import java.net.InetAddress
+
 import org.scalacheck.Gen
-import org.scalacheck.Prop.forAll
+import org.scalacheck.Prop.forAllNoShrink
 
 import kui.testkit.KuiSuite
 
@@ -65,10 +67,67 @@ final class UrlPolicySuite extends KuiSuite {
     }
   }
 
+  /** Spellings that the strict policy accepted until the host was normalized before it was classified.
+    *
+    * The first two are `127.0.0.1` with zero padding, which `strtoul` skips but a length bound on the padded
+    * text did not: the part was "not a number", so the host was a name, so it was public. The rest are IPv6
+    * literals with a zone id, which `URI.getHost` returns inside the brackets; the zone made
+    * `InetAddress.getByName` look up a network interface that does not exist, the lookup failure read as "not
+    * a literal", and the check failed open. `fd00:ec2::254` is the AWS IPv6 instance-metadata address. The
+    * last three are the loopback domain spelled as a fully qualified name and a name under it (RFC 6761).
+    */
+  private val normalizationBypasses = List(
+    "http://0x00000000000007f000001/",
+    "http://000000000000000177.0.0.1/",
+    "http://0x0000000000000a9fea9fe/latest/meta-data/", // 169.254.169.254
+    "http://[fe80::1%25eth0]/",
+    "http://[fd00:ec2::254%25x]/latest/meta-data/",
+    "http://[::ffff:a9fe:a9fe%25eth0]/latest/meta-data/",
+    "http://[fe80::1%eth0]:8080/",
+    "http://[::1%25lo]/",
+    "http://localhost./",
+    "http://kui.localhost/",
+    "http://2130706433./"
+  )
+
+  normalizationBypasses.foreach { url =>
+    test(s"Strict refuses $url, and Dev still accepts it") {
+      assert(!accepted(url, UrlPolicy.Strict), s"$url was accepted under the strict policy")
+      assert(accepted(url, UrlPolicy.Dev), s"$url was refused under the dev policy")
+    }
+  }
+
+  test("a zone id is read without consulting this machine's network interfaces") {
+    // The address is the same whichever interface the zone names, and whether or not it exists here: a
+    // configuration file must validate identically on every machine.
+    val expected = SafeUrl.literalAddress("[fe80::1]")
+    assert(expected.exists(_.isLinkLocalAddress), s"fe80::1 did not parse: $expected")
+    List("[fe80::1%25eth0]", "[fe80::1%25no-such-interface-on-any-host]", "[fe80::1%eth0]", "[fe80::1%251]")
+      .foreach(host => assertEquals(SafeUrl.literalAddress(host), expected, host))
+  }
+
+  test("a bracketed host that is not an IPv6 literal is not parsed as one, and is never resolved") {
+    List("[1:2:3:4:5:6:7:8:9]", "[zz::1]", "[example.com]", "[]").foreach { host =>
+      assertEquals(SafeUrl.literalAddress(host), None, host)
+    }
+  }
+
+  test("a zone id makes even a global IPv6 address non-public") {
+    // RFC 4007 §6: a zone only has meaning for an address of non-global scope. A zoned literal is therefore
+    // something on a local link, whatever its digits say, and the strict policy fails closed on it.
+    val zoned = "https://[2606:2800:220:1:248:1893:25c8:1946%25eth0]/"
+    assert(!accepted(zoned, UrlPolicy.Strict), s"$zoned was accepted under the strict policy")
+    assert(accepted(zoned, UrlPolicy.Dev), s"$zoned was refused under the dev policy")
+  }
+
   test("a public address written in an unusual form is still accepted") {
     // The disguise check must not swallow ordinary public addresses, in any spelling.
     assert(accepted("https://93.184.216.34/", UrlPolicy.Strict))
     assert(accepted("https://[2606:2800:220:1:248:1893:25c8:1946]/", UrlPolicy.Strict))
+    // 93.184.216.34 again, padded: dropping the padding must not turn a public address into a refusal.
+    assert(accepted("https://0x000000000000005db8d822/", UrlPolicy.Strict))
+    assert(accepted("https://00000000000135556154042/", UrlPolicy.Strict))
+    assert(accepted("https://example.com./", UrlPolicy.Strict))
   }
 
   test("a host name that merely starts with a private prefix is not mistaken for one") {
@@ -142,7 +201,11 @@ final class UrlPolicySuite extends KuiSuite {
       "169.254.169.254",
       "2130706433",
       "0x7f000001",
-      "[::ffff:169.254.169.254]"
+      "[::ffff:169.254.169.254]",
+      "0x00000000000007f000001",
+      "000000000000000177.0.0.1",
+      "[fe80::1%25eth0]",
+      "[fd00:ec2::254%25x]"
     )
 
   private val userInfos: Gen[String] = Gen.oneOf("", "u@", "u:p@")
@@ -150,7 +213,7 @@ final class UrlPolicySuite extends KuiSuite {
   private val schemes: Gen[String] = Gen.oneOf("http", "https", "ftp", "file")
 
   property("no accepted URL carries credentials, under either policy") {
-    forAll(schemes, userInfos, hosts, Gen.oneOf(UrlPolicy.Strict, UrlPolicy.Dev)) {
+    forAllNoShrink(schemes, userInfos, hosts, Gen.oneOf(UrlPolicy.Strict, UrlPolicy.Dev)) {
       (scheme, userInfo, host, policy) =>
         val raw = s"$scheme://$userInfo$host/path"
         SafeUrl.from(raw, policy).isLeft || userInfo.isEmpty
@@ -158,10 +221,139 @@ final class UrlPolicySuite extends KuiSuite {
   }
 
   property("no accepted URL under the strict policy is a loopback or private address") {
-    forAll(schemes, hosts) { (scheme, host) =>
+    forAllNoShrink(schemes, hosts) { (scheme, host) =>
       val raw = s"$scheme://$host/path"
       val isPrivate = host != "example.com" && host != "registry.internal"
       SafeUrl.from(raw, UrlPolicy.Strict).isLeft || !isPrivate
+    }
+  }
+
+  // The properties below draw addresses from whole ranges and write each one the many ways a resolver reads
+  // it. The fixed list above could only ever find the spellings somebody had already thought of; the two
+  // normalization bypasses were exactly the ones nobody had.
+
+  private val octet: Gen[Int] = Gen.choose(0, 255)
+
+  /** One address from every IPv4 range the strict policy must refuse, as its four bytes. */
+  private val nonPublicIpv4: Gen[List[Int]] =
+    Gen.oneOf(
+      Gen.listOfN(3, octet).map(127 :: _), // loopback, 127.0.0.0/8
+      Gen.listOfN(3, octet).map(10 :: _), // RFC 1918, 10.0.0.0/8
+      Gen.zip(Gen.choose(16, 31), octet, octet).map((b, c, d) => List(172, b, c, d)), // RFC 1918, /12
+      Gen.listOfN(2, octet).map(192 :: 168 :: _), // RFC 1918, 192.168.0.0/16
+      Gen.listOfN(2, octet).map(169 :: 254 :: _), // link-local and cloud metadata, 169.254.0.0/16
+      Gen.zip(Gen.choose(64, 127), octet, octet).map((b, c, d) => List(100, b, c, d)) // CGNAT, 100.64/10
+    )
+
+  /** One address no range check covers: every first octet that is not loopback, private, link-local,
+    * carrier-grade NAT, multicast or reserved.
+    */
+  private val publicIpv4: Gen[List[Int]] =
+    Gen
+      .oneOf((1 to 223).filterNot(Set(10, 100, 127, 169, 172, 192)))
+      .flatMap(first => Gen.listOfN(3, octet).map(first :: _))
+
+  private def sequence[A](gens: List[Gen[A]]): Gen[List[A]] =
+    gens.foldRight(Gen.const(List.empty[A]))((gen, rest) => gen.flatMap(head => rest.map(head :: _)))
+
+  /** One `inet_aton` part: decimal, or hexadecimal or octal behind any amount of zero padding. */
+  private def inetAtonPart(value: Long): Gen[String] =
+    Gen.zip(Gen.choose(0, 24), Gen.oneOf("0x", "0X")).flatMap { (padding, hexPrefix) =>
+      val zeros = "0" * padding
+      Gen.oneOf(
+        value.toString,
+        s"$hexPrefix$zeros${java.lang.Long.toHexString(value)}",
+        s"0$zeros${java.lang.Long.toOctalString(value)}"
+      )
+    }
+
+  /** `bytes` as `inet_aton` reads them: one to four parts, the last one carrying every remaining byte. */
+  private def inetAton(bytes: List[Int]): Gen[String] =
+    Gen.choose(1, 4).flatMap { count =>
+      val leading = bytes.take(count - 1).map(_.toLong)
+      val trailing = bytes.drop(count - 1).foldLeft(0L)((packed, byte) => (packed << 8) | byte.toLong)
+      sequence((leading :+ trailing).map(inetAtonPart)).map(_.mkString("."))
+    }
+
+  private def ipv6Group(value: Int, padded: Boolean): String =
+    if padded then f"$value%04x" else Integer.toHexString(value)
+
+  /** An IPv6 zone id: none, the RFC 6874 spelling (`%25`) or the raw one, named or numeric. */
+  private val zones: Gen[String] = Gen.oneOf("", "%25eth0", "%25x", "%eth0", "%251")
+
+  /** `bytes` as an IPv4-mapped IPv6 literal, in dotted or hexadecimal form, with or without a zone id. */
+  private def mappedIpv6(bytes: List[Int]): Gen[String] =
+    for {
+      prefix <- Gen.oneOf("::ffff:", "0:0:0:0:0:ffff:", "0000:0000:0000:0000:0000:ffff:")
+      dotted <- Gen.oneOf(true, false)
+      padded <- Gen.oneOf(true, false)
+      zone <- zones
+    } yield {
+      val tail =
+        if dotted then bytes.mkString(".")
+        else
+          bytes
+            .grouped(2)
+            .map(pair => ipv6Group(pair.foldLeft(0)((acc, b) => (acc << 8) | b), padded))
+            .mkString(":")
+      s"[$prefix$tail$zone]"
+    }
+
+  private val nonPublicIpv4Hosts: Gen[String] =
+    nonPublicIpv4.flatMap(bytes => Gen.oneOf(inetAton(bytes), mappedIpv6(bytes)))
+
+  /** One address from each IPv6 range the strict policy must refuse, written in full or compressed, with or
+    * without a zone id: unique-local `fc00::/7` (which holds AWS's `fd00:ec2::254`), link-local `fe80::/10`
+    * and multicast `ff00::/8`.
+    */
+  private val nonPublicIpv6Hosts: Gen[String] =
+    for {
+      head <- Gen.oneOf(Gen.choose(0xfc00, 0xfdff), Gen.choose(0xfe80, 0xfebf), Gen.choose(0xff00, 0xffff))
+      rest <- Gen.listOfN(7, Gen.choose(0, 0xffff))
+      padded <- Gen.oneOf(true, false)
+      compressed <- Gen.oneOf(true, false)
+      zone <- zones
+    } yield {
+      val literal =
+        if compressed then s"${ipv6Group(head, padded)}::${ipv6Group(rest.last, padded)}"
+        else (head :: rest).map(ipv6Group(_, padded)).mkString(":")
+      s"[$literal$zone]"
+    }
+
+  property("the strict policy refuses every non-public IPv4 address, in every inet_aton spelling") {
+    forAllNoShrink(nonPublicIpv4Hosts, Gen.oneOf("http", "https")) { (host, scheme) =>
+      val raw = s"$scheme://$host/"
+      assert(!accepted(raw, UrlPolicy.Strict), s"$raw was accepted under the strict policy")
+    }
+  }
+
+  property("the strict policy refuses unique-local, link-local and multicast IPv6, zoned or not") {
+    forAllNoShrink(nonPublicIpv6Hosts) { host =>
+      val raw = s"http://$host/"
+      assert(!accepted(raw, UrlPolicy.Strict), s"$raw was accepted under the strict policy")
+      assert(accepted(raw, UrlPolicy.Dev), s"$raw was refused under the dev policy")
+    }
+  }
+
+  property("every inet_aton or IPv4-mapped spelling of an address is read as that address") {
+    // The refusal properties above cannot see the parser on its own: `java.net.URI` already turns most
+    // multi-part spellings into a URL with no host. This one holds the parser to `inet_aton` directly.
+    forAllNoShrink(Gen.oneOf(nonPublicIpv4, publicIpv4)) { bytes =>
+      val expected = Some(InetAddress.getByAddress(bytes.map(_.toByte).toArray))
+      forAllNoShrink(Gen.oneOf(inetAton(bytes), mappedIpv6(bytes))) { host =>
+        assertEquals(SafeUrl.literalAddress(host), expected, host)
+      }
+    }
+  }
+
+  property("a public IPv4 address stays accepted in every single-part spelling, however it is padded") {
+    // Single-part, because those are the spellings `java.net.URI` keeps as a host; dropping the padding
+    // before the length bound must not turn any of them into a refusal.
+    forAllNoShrink(publicIpv4.flatMap { bytes =>
+      inetAtonPart(bytes.foldLeft(0L)((packed, byte) => (packed << 8) | byte.toLong))
+    }) { host =>
+      val raw = s"https://$host/"
+      assert(accepted(raw, UrlPolicy.Strict), s"$raw was refused under the strict policy")
     }
   }
 }

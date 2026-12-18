@@ -48,13 +48,21 @@ final case class KsqlServer[F[_]](
   * down therefore delays no start-up and fails no start-up — the service starts, the capability report says
   * that cluster is degraded, and the screen says why.
   *
-  * ==Two backends per process, and it is not an oversight==
+  * ==One transport per ksqlDB, and two backends over it==
   *
-  * The pooled transport is built once. Around it, each configured ksqlDB gets an `UpstreamClient` for the
-  * calls that finish; the **push query uses the pooled transport directly**, because a `StreamRequest` needs
-  * a `StreamBackend` — which the resilient wrapper is not — and because a bulkhead permit held for the length
-  * of a push query is a permit held for minutes, which would let three open queries starve every other call
-  * to the same server. `KsqlHttp`'s header says what that trades away and ADR-055 §5 records it.
+  * Each configured ksqlDB gets its **own** connection pool, sized by [[TransportCapacity]], and around it an
+  * `UpstreamClient` for the calls that finish. The **push query uses that server's pool directly**, because a
+  * `StreamRequest` needs a `StreamBackend` — which the resilient wrapper is not — and because a bulkhead
+  * permit held for the length of a push query is a permit held for minutes, which would let three open
+  * queries starve every other call to the same server. `KsqlHttp`'s header says what that trades away and
+  * ADR-055 §5 records it.
+  *
+  * The pool is per server, not per process, for the reason the breaker and the bulkhead are: one process-wide
+  * pool of ten connections was shared by every cluster's ksqlDB. A server that stalled within its bulkhead
+  * held eight of them and left every other server two; two that stalled held all ten, and a *healthy*
+  * server's calls queued for a connection inside their own `callTimeout` — timing out and opening its own
+  * breaker for a fault that was not its own. Ten push queries open against one server likewise left none for
+  * any other.
   */
 object KsqlWiring {
 
@@ -69,7 +77,8 @@ object KsqlWiring {
     * Eight is more than a screen can generate — one object listing per poll, plus whatever an operator runs —
     * and few enough that KUI cannot be the reason a query falls behind.
     *
-    * Push queries are outside this bound entirely, which is the trade this object's header states.
+    * Push queries are outside this bound entirely, which is the trade this object's header states; they are
+    * bounded by [[MaxPushQueriesPerServer]] instead.
     */
   val MaxConcurrentPerServer: PositiveInt = PositiveInt.unsafe(8)
 
@@ -82,6 +91,37 @@ object KsqlWiring {
     * `DROP … DELETE TOPIC` is a second deletion of a topic somebody may have recreated in between.
     */
   val MaxRetries: Int = 2
+
+  /** How many push queries may hold a connection to one ksqlDB at once.
+    *
+    * Ten, which is what the process-wide pool allowed every ksqlDB *together* before each server had a pool
+    * of its own: a deployment with one ksqlDB keeps exactly the budget it had, and every further server gets
+    * its own ten instead of sharing them. A push query holds its connection until it ends or its
+    * `streamTimeout` interrupts it, so this is also the number of live result panes one server can show.
+    */
+  val MaxPushQueriesPerServer: PositiveInt = PositiveInt.unsafe(10)
+
+  /** How many requests may wait for one of a server's connections, per pool, before the transport refuses.
+    *
+    * Small on purpose. The calls that finish are already admitted by the bulkhead no faster than the pool can
+    * serve them, so that pool's queue only ever holds the occasional OAuth token refresh. The push-query
+    * pool's queue holds queries waiting for one of [[MaxPushQueriesPerServer]] connections, and a queued push
+    * query is a result pane that shows nothing until another query ends — so past a handful, refusing at once
+    * is the honest answer rather than a screen that never starts.
+    */
+  val MaxQueuedPerServer: Int = 8
+
+  /** The capacity of the connection pool each configured ksqlDB gets.
+    *
+    * The finite pool is exactly [[MaxConcurrentPerServer]], so the bulkhead and the pool agree about how many
+    * calls one server may have in flight; the streaming pool is [[MaxPushQueriesPerServer]].
+    */
+  val TransportCapacity: HttpTls.Capacity =
+    HttpTls.Capacity(
+      finite = MaxConcurrentPerServer.value,
+      streaming = MaxPushQueriesPerServer.value,
+      queuedPerPool = MaxQueuedPerServer
+    )
 
   /** Builds everything except the listener.
     *
@@ -110,9 +150,8 @@ object KsqlWiring {
       rejections <- Resource.eval(PrincipalVerification.rejectionCounter[F](meter))
       interceptors <- Resource.eval(KsqlApi.interceptors[F](telemetry, rejections, logger))
 
-      // One connection pool for the process, and none at all when no cluster configures ksqlDB.
-      transport <- httpBackend[F](clusters, policy)
-      clients <- clientsFor[F](clusters, transport, policy, telemetry, logger)
+      // One connection pool per configured ksqlDB, and none at all when no cluster configures one.
+      clients <- clientsFor[F](clusters, policy, telemetry, logger)
       _ <- Resource.eval(startupLog[F](clusters, logger))
 
       sources = new ConfiguredKsqlSource[F](clusters, clients)
@@ -158,49 +197,35 @@ object KsqlWiring {
       capabilities = KsqlApi.capabilityDocument[F](capabilities, logger)
     )
 
-  /** The process's one HTTP connection pool, or none at all.
+  /** One client per configured ksqlDB, each with its own pool, breaker, bulkhead and failover list.
     *
-    * Typed as a `StreamBackend` rather than widened to `Backend`, because the push query needs the stream
-    * capability and the widening `ConnectWiring` does would throw it away.
+    * A cluster with no `ksql` block contributes nothing, so a deployment that configures no ksqlDB opens no
+    * pool at all.
     */
-  private def httpBackend[F[_]: Async](
-      clusters: List[ClusterConfig],
-      policy: UrlPolicy
-  ): Resource[F, Option[StreamBackend[F, Fs2Streams[F]]]] =
-    if clusters.exists(_.ksql.isDefined) then
-      HttpTls
-        .resource[F](HttpTlsConfig.Default, policy)
-        .map(backend => Some(backend: StreamBackend[F, Fs2Streams[F]]))
-    else Resource.pure[F, Option[StreamBackend[F, Fs2Streams[F]]]](None)
-
-  /** One client per configured ksqlDB, each with its own breaker, bulkhead and failover list. */
   private def clientsFor[F[_]: Async](
       clusters: List[ClusterConfig],
-      transport: Option[StreamBackend[F, Fs2Streams[F]]],
       policy: UrlPolicy,
       telemetry: Telemetry[F],
       logger: StructuredLogger[F]
   ): Resource[F, Map[ClusterId, KsqlClient[F]]] =
-    transport match {
-      case None => Resource.pure(Map.empty)
-      case Some(pooled) =>
-        clusters
-          .flatMap(cluster => cluster.ksql.map(cluster.id -> _))
-          .traverse((cluster, settings) =>
-            clientFor[F](cluster, settings, pooled, policy, telemetry, logger).map(cluster -> _)
-          )
-          .map(_.toMap)
-    }
+    clusters
+      .flatMap(cluster => cluster.ksql.map(cluster.id -> _))
+      .traverse((cluster, settings) =>
+        clientFor[F](cluster, settings, policy, telemetry, logger).map(cluster -> _)
+      )
+      .map(_.toMap)
 
   private def clientFor[F[_]: Async](
       cluster: ClusterId,
       settings: KsqlSettings,
-      pooled: StreamBackend[F, Fs2Streams[F]],
       policy: UrlPolicy,
       telemetry: Telemetry[F],
       logger: StructuredLogger[F]
   ): Resource[F, KsqlClient[F]] =
     for {
+      // This server's own pool, released with the client. Typed as a `StreamBackend` rather than widened
+      // to `Backend`, because the push query needs the stream capability.
+      pooled <- HttpTls.resource[F](HttpTlsConfig.Default, policy, TransportCapacity)
       upstream <- UpstreamClient.resource[F](
         upstreamConfig(cluster, settings, policy),
         pooled,
@@ -253,6 +278,10 @@ object KsqlWiring {
     * That one fails over between the ksqlDB cluster's own addresses; a token request routed to a ksqlDB
     * because the issuer was briefly slow would be a request carrying a client secret, sent to the wrong
     * system. It gets its own upstream client, with the same protections and its own name.
+    *
+    * Its connections come from *this server's* pool. A token refresh is single-flight, so it borrows at most
+    * one of them at a time, and an issuer that stalls can only ever hold a connection belonging to the
+    * cluster whose token it is — never one another cluster's calls were waiting for.
     *
     * `None` for the two mechanisms that need no issuer, so a deployment using basic or no authentication
     * opens nothing.
@@ -325,7 +354,7 @@ object KsqlWiring {
           )
       case None =>
         Async[F]
-          .delay(Secret(randomKey()))
+          .blocking(Secret(randomKey()))
           .flatTap(_ =>
             logger.info(
               "no kui.streaming.cursorKey is configured; ksqlDB plan tokens are signed with a key " +
@@ -335,10 +364,15 @@ object KsqlWiring {
           )
     }
 
-  /** 256 bits from the platform's secure source. */
+  /** 256 bits from the platform's CSPRNG.
+    *
+    * `new SecureRandom()` and not `SecureRandom.getInstanceStrong`, for `TopicWiring`'s reason: on Linux the
+    * strong instance is `NativePRNGBlocking`, which can stall a freshly booted container's start-up for as
+    * long as the kernel takes to gather entropy. The call runs on the blocking pool either way.
+    */
   private def randomKey(): Array[Byte] = {
     val bytes = new Array[Byte](32)
-    SecureRandom.getInstanceStrong.nextBytes(bytes)
+    new SecureRandom().nextBytes(bytes)
     bytes
   }
 

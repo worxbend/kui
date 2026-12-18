@@ -58,11 +58,30 @@ object ProcessPrincipalCodec {
   /** The issuer stamped into, and checked on, every token of this deployment. */
   val Issuer: String = "kui-gateway"
 
+  /** The refusal for a key set that reuses a key id.
+    *
+    * Like the refusal for a weak key, it names the key and not the setting: the gateway, whose own setting
+    * this is, adds `kui.gateway.principalKeys:` in front of every refusal from [[make]].
+    */
+  def duplicateKeyIdsRefusal(kids: NonEmptyList[String]): String = {
+    val named = kids.toList.map(kid => s"'$kid'").mkString(", ")
+    val subject =
+      if kids.tail.isEmpty then s"principal key id $named is configured more than once"
+      else s"principal key ids $named are each configured more than once"
+
+    s"$subject. Every key needs an id of its own: a token names its key only by id, so two secrets under " +
+      "one id let the gateway sign with one while a service verifies with the other, and every internal " +
+      "call is refused from the instant the gateway switches between them."
+  }
+
   /** Builds the codec, or says in one sentence why the process must not start.
     *
     * The failure is a `Left` and not an exception because `Main` has to print it and exit non-zero without a
     * stack trace, exactly as it does for a configuration problem: an operator reading `docker logs` needs a
     * sentence, not a trace.
+    *
+    * A key set that reuses a key id is refused here, at startup, rather than tolerated: see
+    * [[JwsPrincipalCodec.duplicateKeyIds]] for the outage it otherwise schedules for a rotation instant.
     *
     * The result is a `Resource` because the unsigned codec owns a background fiber — the repeating warning —
     * that has to stop when the process does.
@@ -74,9 +93,17 @@ object ProcessPrincipalCodec {
   ): Either[String, Resource[F, PrincipalCodec[F]]] =
     NonEmptyList.fromList(keys) match {
       case Some(configured) =>
-        JwsPrincipalCodec
-          .make[F](configured.map(signingKey), Issuer)
-          .bimap(weak => weak.message, codec => Resource.pure[F, PrincipalCodec[F]](codec))
+        val signingKeys = configured.map(signingKey)
+
+        NonEmptyList
+          .fromList(JwsPrincipalCodec.duplicateKeyIds(signingKeys))
+          .map(duplicateKeyIdsRefusal)
+          .toLeft(signingKeys)
+          .flatMap(
+            JwsPrincipalCodec
+              .make[F](_, Issuer)
+              .bimap(weak => weak.message, codec => Resource.pure[F, PrincipalCodec[F]](codec))
+          )
 
       case None if allowsUnsigned(env) =>
         Right(unsigned[F](logger))

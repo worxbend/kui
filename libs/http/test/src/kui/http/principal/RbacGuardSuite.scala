@@ -1,6 +1,6 @@
 package kui.http.principal
 
-import cats.effect.IO
+import cats.effect.{IO, Ref}
 import munit.CatsEffectSuite
 import sttp.tapir.*
 
@@ -577,6 +577,254 @@ final class RbacGuardSuite extends CatsEffectSuite {
           undecidableEntry.context.toString
         )
       }
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // RbacGuard.live
+  // ---------------------------------------------------------------------------------------------
+
+  private val Prod: ClusterId = ClusterId.unsafe("prod")
+
+  private val deleteConsumerGroupEndpoint: AnyEndpoint =
+    endpoint.delete
+      .in(
+        "internal" / "v1" / "clusters" / path[String]("clusterId") / "consumer-groups" /
+          path[String]("groupId")
+      )
+      .attribute(
+        EndpointAuthorization.Key,
+        EndpointAuthorization.one(
+          "deleteConsumerGroup",
+          ResourceRequirement.named(Resource.ConsumerGroup, "groupId", Action.ConsumerGroupDelete)
+        )
+      )
+
+  /** `reader` may delete the `team/…` groups on `prod`, and nothing on any other cluster. */
+  private val teamGroupsOnProd: RbacPolicy =
+    RbacPolicy(
+      roles = List(
+        Role(
+          name = reader,
+          clusters = Set(Prod),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(
+              Resource.ConsumerGroup,
+              Some(ResourcePattern.compile("team/.*").getOrElse(fail("invalid regex"))),
+              Set(Action.ConsumerGroupDelete)
+            )
+          )
+        )
+      ),
+      defaultRole = None
+    )
+
+  /** The decorator shape `RbacGuard.live` replaces: correct-looking, and consulted through the trait's lossy
+    * defaults for everything but `authorize`.
+    */
+  private def authorizeOnlyDecorator(
+      policy: RbacPolicy,
+      currentFlags: IO[ClusterId => ClusterFlags],
+      logger: FakeStructuredLogger[IO]
+  ): RbacGuard[IO] =
+    new RbacGuard[IO] {
+      def authorize(
+          principal: Principal,
+          endpoint: AnyEndpoint,
+          requestPath: String
+      ): IO[Either[kui.kernel.error.KuiError, Unit]] =
+        currentFlags.flatMap(flags =>
+          RbacGuard.fromPolicy[IO](policy, flags, logger).authorize(principal, endpoint, requestPath)
+        )
+    }
+
+  /** Flags that remember which clusters they were asked about. `flagsFor` is a pure function, so what it was
+    * asked is recorded beside it rather than in `IO`, as in the read-only cases above.
+    */
+  private def recordingFlags(
+      asked: java.util.concurrent.atomic.AtomicReference[List[String]]
+  ): IO[ClusterId => ClusterFlags] =
+    IO.pure { (id: ClusterId) =>
+      val _ = asked.updateAndGet(seen => seen :+ id.value)
+      ClusterFlags.Writable
+    }
+
+  test("live passes decoded segments through, so a %2F in a group id is decided for prod and team/app") {
+    // The production shape: `DELETE /internal/v1/clusters/prod/consumer-groups/team%2Fapp`. The server
+    // decodes the last segment to `team/app` and hands the guard the segments as they arrived; the
+    // joined path has one `/` more than the endpoint has segments.
+    val segments = List("internal", "v1", "clusters", "prod", "consumer-groups", "team/app")
+    val joined = "/internal/v1/clusters/prod/consumer-groups/team/app"
+    val askedLive = new java.util.concurrent.atomic.AtomicReference[List[String]](Nil)
+    val askedNaive = new java.util.concurrent.atomic.AtomicReference[List[String]](Nil)
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      live = RbacGuard.live[IO](teamGroupsOnProd, recordingFlags(askedLive), logger)
+      naive = authorizeOnlyDecorator(teamGroupsOnProd, recordingFlags(askedNaive), logger)
+      liveDecision <- live.authorizeSegments(principal(reader), deleteConsumerGroupEndpoint, joined, segments)
+      naiveDecision <- naive.authorizeSegments(
+        principal(reader),
+        deleteConsumerGroupEndpoint,
+        joined,
+        segments
+      )
+      liveClusters <- IO(askedLive.get)
+      naiveClusters <- IO(askedNaive.get)
+    } yield {
+      assertEquals(liveDecision, Right(()))
+      assertEquals(liveClusters, List("prod"))
+
+      // The control: the same request through the decorator `live` replaces is decided for cluster
+      // `consumer-groups` and group `app`, and refused — the misalignment, not the policy.
+      assertEquals(naiveDecision.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+      assertEquals(naiveClusters, List("consumer-groups"))
+    }
+  }
+
+  test("live refuses a %2F-smuggled group outside the granted pattern on the cluster in the path") {
+    // The attack direction of the same alignment: the decoded group `other/team/app` does not match
+    // `team/.*`, and a guard that re-split the path would instead have checked group `app`.
+    val segments = List("internal", "v1", "clusters", "prod", "consumer-groups", "other/team/app")
+
+    FakeStructuredLogger[IO].flatMap { logger =>
+      RbacGuard
+        .live[IO](teamGroupsOnProd, IO.pure(_ => ClusterFlags.Writable), logger)
+        .authorizeSegments(
+          principal(reader),
+          deleteConsumerGroupEndpoint,
+          "/internal/v1/clusters/prod/consumer-groups/other/team/app",
+          segments
+        )
+        .map(decision => assertEquals(decision.left.map(_.code.wire), Left("KUI-FORBIDDEN")))
+    }
+  }
+
+  test("live reads the current flags for every decision, so a cluster made read-only is refused writes") {
+    val rbac = policy(Resource.Topic, Action.TopicCreate, Action.TopicView)
+    val requestPath = s"/internal/v1/clusters/${Cluster.value}/topics"
+    val segments = List("internal", "v1", "clusters", Cluster.value, "topics")
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      readOnly <- Ref.of[IO, Boolean](false)
+      reads <- Ref.of[IO, Int](0)
+      flags = reads.update(_ + 1) >> readOnly.get.map(ro => (_: ClusterId) => ClusterFlags(readOnly = ro))
+      guard = RbacGuard.live[IO](rbac, flags, logger)
+      whileWritable <- guard.authorizeSegments(principal(reader), altering, requestPath, segments)
+      _ <- readOnly.set(true)
+      onceReadOnly <- guard.authorizeSegments(principal(reader), altering, requestPath, segments)
+      readStillAllowed <- guard.authorize(principal(reader), declared, requestPath)
+      count <- reads.get
+    } yield {
+      assertEquals(whileWritable, Right(()))
+      assertEquals(onceReadOnly.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+      assertEquals(readStillAllowed, Right(()))
+      assertEquals(count, 3, "the flags must be read once per decision, not once per guard")
+    }
+  }
+
+  test("live forwards body-named resources and segments to the real body check") {
+    val rbac = patternPolicy("sandbox\\..*", Action.TopicCreate)
+    val reqPath = s"/internal/v1/clusters/${Cluster.value}/topics"
+    val segments = List("internal", "v1", "clusters", Cluster.value, "topics")
+
+    FakeStructuredLogger[IO].flatMap { logger =>
+      val guard = RbacGuard.live[IO](rbac, IO.pure(_ => ClusterFlags.Writable), logger)
+      for {
+        allowed <- guard.authorizeWithBodySegments(
+          principal(reader),
+          bodyNamedEndpoint,
+          reqPath,
+          segments,
+          Map("name" -> List("sandbox.orders"))
+        )
+        denied <- guard.authorizeWithBodySegments(
+          principal(reader),
+          bodyNamedEndpoint,
+          reqPath,
+          segments,
+          Map("name" -> List("production.orders"))
+        )
+        deniedJoined <- guard.authorizeWithBody(
+          principal(reader),
+          bodyNamedEndpoint,
+          reqPath,
+          Map("name" -> List("production.orders"))
+        )
+      } yield {
+        assertEquals(allowed, Right(()))
+        // The trait's default would have checked the path alone and allowed both.
+        assertEquals(denied.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+        assertEquals(deniedJoined.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+      }
+    }
+  }
+
+  test("live authorizeResources refuses an unauthorized access, where the trait default fails open") {
+    val rbac = patternPolicy("payments\\..*", Action.TopicMessagesRead, Action.TopicMessagesProduce)
+    val secrets = List(ResourceAccess.named(Resource.Topic, "secrets", Action.TopicMessagesRead))
+    val produce = List(ResourceAccess.named(Resource.Topic, "payments.orders", Action.TopicMessagesProduce))
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      readOnly <- Ref.of[IO, Boolean](false)
+      flags = readOnly.get.map(ro => (_: ClusterId) => ClusterFlags(readOnly = ro))
+      live = RbacGuard.live[IO](rbac, flags, logger)
+      naive = authorizeOnlyDecorator(rbac, flags, logger)
+      refused <- live.authorizeResources(principal(reader), Cluster, "track", secrets)
+      naiveAllowed <- naive.authorizeResources(principal(reader), Cluster, "track", secrets)
+      produceWhileWritable <- live.authorizeResources(principal(reader), Cluster, "resend", produce)
+      _ <- readOnly.set(true)
+      produceOnceReadOnly <- live.authorizeResources(principal(reader), Cluster, "resend", produce)
+    } yield {
+      assertEquals(refused.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+      assertEquals(naiveAllowed, Right(()), "the control: the trait default allows what live refuses")
+      assertEquals(produceWhileWritable, Right(()))
+      assertEquals(produceOnceReadOnly.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+    }
+  }
+
+  test("live visibilityFilter answers exactly what fromPolicy answers for VIEW, whatever the flags") {
+    val rbac = patternPolicy("payments\\..*", Action.TopicView)
+    val names = List("payments.orders", "payments.refunds", "secrets", "")
+    val principals = List(principal(reader), principal())
+    val clusters = List(Cluster, ClusterId.unsafe("other"))
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      reads <- Ref.of[IO, Int](0)
+      flags = reads.update(_ + 1).as((_: ClusterId) => ClusterFlags(readOnly = true))
+      live = RbacGuard.live[IO](rbac, flags, logger)
+      writable = RbacGuard.fromPolicy[IO](rbac, _ => ClusterFlags.Writable, logger)
+      readOnly = RbacGuard.fromPolicy[IO](rbac, _ => ClusterFlags(readOnly = true), logger)
+      disabled = RbacGuard.live[IO](RbacPolicy.Disabled, IO.pure(_ => ClusterFlags.Writable), logger)
+      count <- reads.get
+    } yield {
+      for {
+        who <- principals
+        cluster <- clusters
+        name <- names
+      } {
+        val expected = writable.visibilityFilter(who, cluster, Resource.Topic, Action.TopicView)(name)
+        assertEquals(
+          live.visibilityFilter(who, cluster, Resource.Topic, Action.TopicView)(name),
+          expected,
+          s"$who on ${cluster.value} seeing '$name'"
+        )
+        assertEquals(
+          readOnly.visibilityFilter(who, cluster, Resource.Topic, Action.TopicView)(name),
+          expected,
+          "read-only must not affect VIEW, or delegating to writable flags would be wrong"
+        )
+      }
+      assert(
+        live.visibilityFilter(principal(reader), Cluster, Resource.Topic, Action.TopicView)("payments.x")
+      )
+      assert(!live.visibilityFilter(principal(reader), Cluster, Resource.Topic, Action.TopicView)("secrets"))
+      assert(disabled.visibilityFilter(principal(), Cluster, Resource.Topic, Action.TopicView)("secrets"))
+      assertEquals(count, 0, "a synchronous filter cannot have evaluated the effectful flags")
     }
   }
 }

@@ -1,7 +1,10 @@
 package kui.serde.confluent
 
 import cats.data.NonEmptyList
-import cats.effect.IO
+import cats.effect.testkit.TestControl
+import cats.effect.{IO, Ref}
+import cats.syntax.all.*
+import io.circe.Json
 import sttp.client4.Backend
 import sttp.client4.impl.cats.implicits.*
 import sttp.client4.testing.{BackendStub, ResponseStub, StubBody}
@@ -11,7 +14,8 @@ import kui.cache.CacheMetrics
 import kui.config.{SafeUrl, UrlPolicy}
 import kui.kernel.{ClusterId, ServiceId, TopicName}
 import kui.observability.Telemetry
-import kui.serde.{ClusterSerdes, SerdeName, SerdeProfile, SerdeUse, Target}
+import kui.serde.SerdeResolution.{PatternRule, Rules}
+import kui.serde.{ClusterSerdes, Deserializers, SerdeName, SerdeProfile, SerdeUse, Target}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -109,6 +113,88 @@ final class SchemaRegistrySerdeFactorySuite extends KuiIOSuite {
           case Left(error) => assertEquals(error.code.wire, "KUI-SERDE-UNAVAILABLE")
           case Right(serde) => fail(s"expected a refusal, got ${serde.name}")
         }
+    }
+  }
+
+  // ------------------------------------------------------------------ a registry that comes back
+
+  private val avroDefinition: String =
+    """{"type":"record","name":"OrderPlaced","fields":[{"name":"id","type":"string"}]}"""
+
+  private val schemaId: Int = 11
+
+  /** A registry that refuses every connection until `up` is set, and from then on answers like a healthy one:
+    * the schema by id for the one schema it has, and 404 for everything else — the probe's subject included.
+    */
+  private def recovering(up: Ref[IO, Boolean]): Backend[IO] = {
+    val schema = Json
+      .obj("schema" -> Json.fromString(avroDefinition), "schemaType" -> Json.fromString("AVRO"))
+      .noSpaces
+    BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF { request =>
+        up.get.flatMap { answering =>
+          if !answering then
+            IO.raiseError[sttp.client4.Response[StubBody]](new java.net.ConnectException("refused"))
+          else if request.uri.path == List("schemas", "ids", schemaId.toString) then
+            IO.pure(ResponseStub.adjust(schema, StatusCode.Ok): sttp.client4.Response[StubBody])
+          else IO.pure(ResponseStub.adjust("", StatusCode.NotFound): sttp.client4.Response[StubBody])
+        }
+      }
+  }
+
+  private def framedAvro(id: String): Array[Byte] = {
+    val schema = AvroPayload.parse(avroDefinition).fold(why => fail(why), identity)
+    val body = AvroPayload.encode(schema, s"""{"id":"$id"}""").fold(why => fail(why), identity)
+    WireFormat.frame(schemaId, body)
+  }
+
+  test("a registry that was down at startup is decoding again once it answers, without restarting KUI") {
+    // The rolling-deploy case: KUI and its registry restart together, KUI's probe loses the race, and every
+    // Avro, Protobuf and JSON-Schema topic used to stay on the fallback until KUI was restarted a second
+    // time. The factory is the real one, so this is the probe, the caches and the decode end to end.
+    val routed = SerdeProfile(
+      cluster,
+      version = 1L,
+      Rules(List(PatternRule("orders.*".r, SerdeName.SchemaRegistry, Target.Value)), None, None),
+      Map.empty
+    )
+    val record = framedAvro("o-1")
+
+    val program = for {
+      up <- Ref.of[IO, Boolean](false)
+      built <- factory(recovering(up))
+      outcome <- ClusterSerdes.resource[IO](routed, List(built)).use { serdes =>
+        for {
+          down <- serdes.resolve(topic, Target.Value, Some(SerdeName.SchemaRegistry))
+          noteWhileDown <- serdes.unavailableChoiceF(topic, Target.Value)
+          _ <- up.set(true)
+          _ <- IO.sleep(ClusterSerdes.DefaultRetryAfter)
+          recovered <- serdes.resolve(topic, Target.Value, Some(SerdeName.SchemaRegistry))
+          noteAfter <- serdes.unavailableChoiceF(topic, Target.Value)
+          decoded <- recovered.traverse { serde =>
+            for {
+              primary <- serde.deserializer(topic, Target.Value)
+              fallback <- serdes.fallback.deserializer(topic, Target.Value)
+              result <- Deserializers.withFallback(primary, fallback, Nil, Some(record))
+            } yield result
+          }
+        } yield (down, noteWhileDown, recovered.map(_.name), noteAfter, decoded)
+      }
+    } yield outcome
+
+    TestControl.executeEmbed(program).map { (down, noteWhileDown, recovered, noteAfter, decoded) =>
+      assertEquals(down.swap.toOption.map(_.code.wire), Some("KUI-SERDE-UNAVAILABLE"))
+      assertEquals(noteWhileDown.map(_._1), Some(SerdeName.SchemaRegistry))
+
+      assertEquals(recovered, Right(SerdeName.SchemaRegistry))
+      assertEquals(noteAfter, None, "a recovered registry is still reported as unusable")
+      decoded match {
+        case Right((result, failure)) =>
+          assertEquals(failure.map(_.cause), None, "the record went through the fallback")
+          assertEquals(result.text, """{"id":"o-1"}""")
+          assertEquals(result.kind, kui.serde.PayloadKind.Json)
+        case Left(error) => fail(s"the recovered registry serde was refused: ${error.message}")
+      }
     }
   }
 }

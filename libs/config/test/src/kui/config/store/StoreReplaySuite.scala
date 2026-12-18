@@ -363,7 +363,12 @@ final class StoreReplaySuite extends KuiIOSuite {
       // Wait for initial failure to mark Degraded and fail WriteWaiter.
       _ <- IO.sleep(100.millis)
       degradedHealth <- health.get
-      rejectedWhileDegraded <- waiter.await(1L, 1.second)
+      // A writer arriving while the follower is down must be refused *immediately*, by the follower's
+      // sticky `waiter.fail`, not by waiting out its own timeout. The timeout is an hour of virtual time and
+      // the elapsed time is measured, so a `WriteTimeout` cannot pass for the fail-fast path.
+      rejectStartedAt <- IO.monotonic
+      rejectedWhileDegraded <- waiter.await(1L, 1.hour)
+      rejectElapsed <- IO.monotonic.map(_ - rejectStartedAt)
       // Allow retries to proceed through one failed resumeFrom and then a healthy resumeFrom.
       _ <- allowRecovery.complete(())
       _ <- recoveredGate.get
@@ -382,6 +387,7 @@ final class StoreReplaySuite extends KuiIOSuite {
     } yield (
       degradedHealth,
       rejectedWhileDegraded,
+      rejectElapsed,
       recoveredHealth,
       writerAfterRecovery,
       writerOnShutdown,
@@ -392,16 +398,28 @@ final class StoreReplaySuite extends KuiIOSuite {
       (
           degradedHealth,
           rejectedWhileDegraded,
+          rejectElapsed,
           recoveredHealth,
           writerAfterRecovery,
           writerOnShutdown,
           seeks
       ) =>
         assert(!degradedHealth.writable, s"expected Degraded, got $degradedHealth")
-        assert(rejectedWhileDegraded.isLeft, s"expected rejection while degraded, got $rejectedWhileDegraded")
+        // `DisconnectException` is classified as "connection refused"; the bootstrap servers are the ones
+        // passed to `followForever` above.
+        assertEquals(
+          rejectedWhileDegraded,
+          Left(StoreError.Unreachable("kafka:9092", "connection refused")),
+          "a writer arriving while the follower is down must be refused by the follower's own failure"
+        )
+        assertEquals(rejectElapsed, Duration.Zero, "the refusal waited instead of failing fast")
         assert(recoveredHealth.writable, s"expected Healthy after recovery, got $recoveredHealth")
         assertEquals(writerAfterRecovery, Right(()))
-        assert(writerOnShutdown.isLeft, s"expected fast failure on shutdown, got $writerOnShutdown")
+        assertEquals(
+          writerOnShutdown,
+          Left(StoreError.Unreachable("kafka:9092", "the store is closing")),
+          "cancelling the follower must fail a parked writer with the closing reason"
+        )
         assertEquals(seeks, List(1L, 1L))
     }
   }

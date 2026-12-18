@@ -9,7 +9,10 @@ import sttp.tapir.server.ServerEndpoint
 import kui.consumer.application.*
 import kui.consumer.contract.dto.*
 import kui.consumer.contract.{ConsumerEndpoints, GroupListParams}
-import kui.kernel.SortOrder
+import kui.http.principal.RbacGuard
+import kui.kernel.{ClusterId, SortOrder}
+import kui.security.Principal
+import kui.security.rbac.{Action, Resource}
 
 /** The four read endpoints, bound to use cases.
   *
@@ -30,25 +33,58 @@ import kui.kernel.SortOrder
   * The page arrives from `GroupListUseCase` already filtered, searched, sorted and cut; the lag totals arrive
   * from `LagMath`. Nothing here slices, sorts, counts or subtracts. `ConsumerMapping` renames fields and that
   * is all it does.
+  *
+  * ==Visibility (ADR-021)==
+  *
+  * The three routes that answer with many groups — the list, the lag poll and a topic's consumers — are
+  * declared cluster-scoped, so the permission check lets anyone who may reach the cluster in, and the rows
+  * the caller may not see are removed here, through `RbacGuard.visibilityFilter` over `CONSUMER_GROUP:VIEW`.
+  * A 403 would tell the caller that a group they may not see exists; so would a row, a lag update, a page
+  * total or a state count. The list's totals are recounted inside `GroupListUseCase` over the visible groups
+  * only; the poll and the topic tab carry no totals, so their rows are filtered here, where the response is
+  * already in hand. A deployment without roles takes the filter's fast path and is unaffected.
   */
 object ConsumerRoutes {
 
+  /** The routes with no visibility filtering: every group is visible to every caller.
+    *
+    * Kept so that callers built against it still compile. The per-request permission check still runs inside
+    * `secured`, but a list built this way returns groups the caller may not see. Serve the routes through the
+    * overload that takes the service's [[RbacGuard]], as [[ConsumerApi.routes]] does.
+    */
+  def apply[F[_]: Async](
+      list: GroupListUseCase[F],
+      detail: GroupDetailUseCase[F],
+      lag: LagPollUseCase[F],
+      forTopic: GroupsForTopicUseCase[F],
+      snapshots: GroupSnapshots[F],
+      secured: ConsumerApi.Securing[F]
+  ): List[ServerEndpoint[Any, F]] =
+    apply[F](list, detail, lag, forTopic, snapshots, secured, RbacGuard.allowAll[F])
+
+  /** The routes, with the rows of every multi-group answer filtered to what the caller may see.
+    *
+    * @param guard
+    *   the same guard `secured` was built with, so that the route-level permission check and the row-level
+    *   visibility filter are decided by one policy
+    */
   def apply[F[_]: Async](
       list: GroupListUseCase[F],
       detail: GroupDetailUseCase[F],
       lag: LagPollUseCase[F],
       forTopic: GroupsForTopicUseCase[F],
       @unused snapshots: GroupSnapshots[F],
-      secured: ConsumerApi.Securing[F]
+      secured: ConsumerApi.Securing[F],
+      guard: RbacGuard[F]
   ): List[ServerEndpoint[Any, F]] =
     // `lagPoll` before `groupDetail`, for the reason `ConsumerEndpoints.all` records at length: both match
     // `/consumer-groups/lag`, and the detail route answers it with a fabricated dead group rather than an
     // error, so getting this order wrong produces a well-formed 200 and a lag column that silently stops.
     List(
-      listGroups(list, secured),
-      lagPoll(lag, secured),
+      listGroups(list, secured, guard),
+      lagPoll(lag, secured, guard),
       groupDetail(detail, secured),
-      topicConsumers(forTopic, secured)
+      topicConsumers(forTopic, secured, guard)
     )
 
   /** One page of a cluster's consumer groups, cut out of the 30-second snapshot.
@@ -59,17 +95,25 @@ object ConsumerRoutes {
     */
   private def listGroups[F[_]: Async](
       list: GroupListUseCase[F],
-      secured: ConsumerApi.Securing[F]
+      secured: ConsumerApi.Securing[F],
+      guard: RbacGuard[F]
   ): ServerEndpoint[Any, F] =
-    secured(ConsumerEndpoints.list) { _ => (cluster, params) =>
+    secured(ConsumerEndpoints.list) { principal => (cluster, params) =>
+      val visible = visibleGroups(guard, principal, cluster)
+
       list
-        .list(cluster, queryOf(params))
+        .list(cluster, queryOf(params), visible)
         .map(_.map { view =>
+          // The use case has already cut the page from the visible groups and counted only those. The
+          // row filter here is the backstop for an implementation that ignores the predicate: it can
+          // over-count, but it cannot hand a hidden group to the caller.
+          val page = view.page.copy(items = view.page.items.filter(row => visible(row.groupId.value)))
+
           // The freshness travels with the rows rather than being dropped here. Before it did, a cluster
           // that had stopped answering was a bare 200 carrying the lag figures of the last successful
           // scrape, and the browser had no way to tell that from a caught-up cluster.
           GroupsResponse(
-            groups = ConsumerSections.of(view.freshness, ConsumerMapping.page(view.page)),
+            groups = ConsumerSections.of(view.freshness, ConsumerMapping.page(page)),
             incompleteCoordinators = view.incompleteCoordinators
           )
         })
@@ -93,16 +137,24 @@ object ConsumerRoutes {
     */
   private def lagPoll[F[_]: Async](
       lag: LagPollUseCase[F],
-      secured: ConsumerApi.Securing[F]
+      secured: ConsumerApi.Securing[F],
+      guard: RbacGuard[F]
   ): ServerEndpoint[Any, F] =
-    secured(ConsumerEndpoints.lag) { _ => (cluster, groups, since) =>
+    secured(ConsumerEndpoints.lag) { principal => (cluster, groups, since) =>
+      val visible = visibleGroups(guard, principal, cluster)
+
+      // Filtered after the poll rather than by narrowing `groups` before it: an empty set means "every
+      // group" to the use case, so a request naming only hidden groups would be widened to the whole
+      // cluster by an intersection. Filtering the answer covers both an explicit set and the empty one,
+      // and leaves the token and the polling hint — which name no group — untouched.
       lag
         .poll(cluster, groups, since)
         .map(
           _.map(view =>
             LagDeltaDto(
-              changed = view.changed.map(ConsumerMapping.lagUpdate),
-              gone = view.gone,
+              changed =
+                view.changed.filter(update => visible(update.groupId.value)).map(ConsumerMapping.lagUpdate),
+              gone = view.gone.filter(group => visible(group.value)),
               token = LagToken.value(view.token),
               nextPollMs = view.nextPollMs,
               full = view.full
@@ -121,11 +173,33 @@ object ConsumerRoutes {
     */
   private def topicConsumers[F[_]: Async](
       forTopic: GroupsForTopicUseCase[F],
-      secured: ConsumerApi.Securing[F]
+      secured: ConsumerApi.Securing[F],
+      guard: RbacGuard[F]
   ): ServerEndpoint[Any, F] =
-    secured(ConsumerEndpoints.forTopic) { _ => (cluster, topic) =>
-      forTopic.forTopic(cluster, topic).map(_.map(ConsumerMapping.topicConsumers))
+    secured(ConsumerEndpoints.forTopic) { principal => (cluster, topic) =>
+      val visible = visibleGroups(guard, principal, cluster)
+
+      // Seeing the topic is what lets the caller in; seeing each group that reads it is a separate
+      // permission, so the rows and their subscriptions are both narrowed to the groups the caller may see.
+      forTopic
+        .forTopic(cluster, topic)
+        .map(_.map { view =>
+          ConsumerMapping.topicConsumers(
+            view.copy(
+              groups = view.groups.filter(row => visible(row.groupId.value)),
+              subscriptions = view.subscriptions.filter((group, _) => visible(group.value))
+            )
+          )
+        })
     }
+
+  /** Whether the caller may see the consumer group with this id on `cluster`. */
+  private def visibleGroups[F[_]](
+      guard: RbacGuard[F],
+      principal: Principal,
+      cluster: ClusterId
+  ): String => Boolean =
+    guard.visibilityFilter(principal, cluster, Resource.ConsumerGroup, Action.ConsumerGroupView)
 
   /** The wire query as the use case's, which is where the two `GroupSortField` enums meet.
     *

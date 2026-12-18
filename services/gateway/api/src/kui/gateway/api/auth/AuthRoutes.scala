@@ -171,7 +171,7 @@ object AuthRoutes {
           limiter,
           req,
           List(
-            s"login:ip:${ClientAddress.of(req, trustedProxies)}" -> MaxLoginAttemptsPerIp,
+            s"login:ip:${ClientAddress.bucketOf(req, trustedProxies)}" -> MaxLoginAttemptsPerIp,
             s"login:user:${kui.security.AccountName.canonical(credentials.username)}" -> MaxLoginAttemptsPerUser
           )
         ) {
@@ -206,7 +206,9 @@ object AuthRoutes {
         withinRateLimit[F, Unit](
           limiter,
           req,
-          List(s"password:ip:${ClientAddress.of(req, trustedProxies)}" -> MaxPasswordChangeAttemptsPerIp)
+          List(
+            s"password:ip:${ClientAddress.bucketOf(req, trustedProxies)}" -> MaxPasswordChangeAttemptsPerIp
+          )
         ) {
           answering[F, Unit](req) {
             withIdentity(identity)(client => call(client, req)(IdentityEndpoints.changePassword, change))
@@ -234,7 +236,7 @@ object AuthRoutes {
         withinRateLimit[F, OidcStartResponse](
           limiter,
           req,
-          List(s"oidc:start:ip:${ClientAddress.of(req, trustedProxies)}" -> MaxOidcStartsPerIp)
+          List(s"oidc:start:ip:${ClientAddress.bucketOf(req, trustedProxies)}" -> MaxOidcStartsPerIp)
         ) {
           answering[F, OidcStartResponse](req) {
             withIdentity(identity) { client =>
@@ -274,7 +276,7 @@ object AuthRoutes {
         withinRateLimit[F, (StatusCode, String, CookieValueWithMeta)](
           limiter,
           req,
-          List(s"oidc:callback:ip:${ClientAddress.of(req, trustedProxies)}" -> MaxOidcCallbacksPerIp)
+          List(s"oidc:callback:ip:${ClientAddress.bucketOf(req, trustedProxies)}" -> MaxOidcCallbacksPerIp)
         ) {
           answering[F, (StatusCode, String, CookieValueWithMeta)](req) {
             withIdentity(identity) { client =>

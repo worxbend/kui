@@ -467,7 +467,10 @@ final class PrometheusQueryClientSuite extends CatsEffectSuite {
               observed <- client(configured, recorded).use { queries =>
                 for {
                   seeded <- queries.instant(query, at)
-                  _ <- IO.sleep(600.millis)
+                  // Past the one-second token's expiry, not just its refresh point: while a token is
+                  // still valid, a transient token-endpoint failure falls back to it
+                  // (`UpstreamCredentials`), so only an expired token lets the failure reach the client.
+                  _ <- IO.sleep(1100.millis)
                   refused <- queries.instant(query, at)
                   events <- recorded.events
                 } yield (seeded, refused, events)
@@ -516,7 +519,10 @@ final class PrometheusQueryClientSuite extends CatsEffectSuite {
           client(configured).use { queries =>
             for {
               seeded <- queries.instant(query, at)
-              _ <- IO.sleep(600.millis)
+              // Past the one-second token's expiry, not just its refresh point: while a token is
+              // still valid, a transient token-endpoint failure falls back to it
+              // (`UpstreamCredentials`), so only an expired token lets the failure reach the client.
+              _ <- IO.sleep(1100.millis)
               _ <- IO.blocking(tokenServer.server.stop(0))
               fallback <- queries.instant(query, at)
               queryCalls <- queryServer.calls

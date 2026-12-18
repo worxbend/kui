@@ -6,9 +6,9 @@ import java.time.Instant
 
 import scala.concurrent.duration.FiniteDuration
 
-import cats.Parallel
 import cats.effect.kernel.{Async, Clock, Resource}
 import cats.syntax.all.*
+import cats.{Functor, Monad, Parallel}
 import fs2.io.file.Files
 import org.typelevel.log4cats.StructuredLogger
 import sttp.tapir.server.ServerEndpoint
@@ -20,7 +20,7 @@ import kui.contracts.capability.ServiceCapabilities
 import kui.http.health.ReadinessCheck
 import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.kafka.{AdminClientPool, AdminMetrics}
-import kui.kernel.Secret
+import kui.kernel.{ClusterId, Secret}
 import kui.observability.Telemetry
 import kui.observability.audit.LoggingAuditSink
 import kui.security.PrincipalCodec
@@ -34,7 +34,7 @@ import kui.topic.application.{
   TopicDetailUseCase,
   TopicPlanToken
 }
-import kui.topic.domain.ClockPort
+import kui.topic.domain.{ClockPort, ClusterProfiles, ClusterRef}
 import kui.topic.infrastructure.{
   ConfiguredClusterProfiles,
   KafkaTopicAdmin,
@@ -98,18 +98,71 @@ object TopicWiring {
       logger: StructuredLogger[F],
       scrapeTimeout: Option[FiniteDuration] = None
   ): Resource[F, TopicServer[F]] =
+    makeWithLiveReadOnly[F](
+      clusters,
+      rbac,
+      scrapeInterval,
+      internalPrefix,
+      cursorKey,
+      telemetry,
+      principals,
+      logger,
+      readOnlyOf = Async[F].pure[ClusterId => Option[Boolean]](StaticOnly),
+      scrapeTimeout = scrapeTimeout
+    )
+
+  /** [[make]], with each cluster's `readOnly` read from a live source on every decision.
+    *
+    * ==Why this exists==
+    *
+    * The cluster registry can override a static profile's `readOnly` at run time, and in the all-in-one
+    * deployment the consumer, metrics and alerts services follow that feed. This one used to freeze the flag
+    * at start-up, in two places — the `MutationGuard`'s profile port and this service's own `RbacGuard` — so
+    * a cluster an operator had just marked read-only still accepted topic create, alter, increase-partitions
+    * and delete while the consumer service next to it was already refusing offset resets.
+    *
+    * Both now read one source: the domain's `ClusterProfiles` port, decorated so that a cluster's `readOnly`
+    * is `readOnlyOf`'s answer when it has one and the static `kui.clusters[]` entry's when it does not. The
+    * guard's flags are derived from that same decorated port, so the two checks cannot disagree about a
+    * cluster.
+    *
+    * ==What it does not change==
+    *
+    * Only `readOnly`. Which clusters this service scrapes, and how it connects to them, are still the static
+    * list's: a connection override or a cluster that exists only in the store is not followed here.
+    *
+    * @param readOnlyOf
+    *   the live answer, read once per decision. `None` for a cluster means "no opinion", which keeps the
+    *   static flag, so a live source that has not loaded yet changes nothing. [[make]] passes a lookup that
+    *   never has an opinion.
+    */
+  def makeWithLiveReadOnly[F[_]: {Async, Parallel, Files}](
+      clusters: List[ClusterConfig],
+      rbac: RbacPolicy,
+      scrapeInterval: FiniteDuration,
+      internalPrefix: String,
+      cursorKey: Option[Secret[String]],
+      telemetry: Telemetry[F],
+      principals: PrincipalCodec[F],
+      logger: StructuredLogger[F],
+      readOnlyOf: F[ClusterId => Option[Boolean]],
+      scrapeTimeout: Option[FiniteDuration] = None
+  ): Resource[F, TopicServer[F]] =
     for {
       meter <- Resource.eval(telemetry.meter(Instrumentation))
       rejections <- Resource.eval(PrincipalVerification.rejectionCounter[F](meter))
       interceptors <- Resource.eval(TopicApi.interceptors[F](telemetry, rejections, logger))
-      profiles <- Resource.eval(ConfiguredClusterProfiles.of[F](clusters))
+      configured <- Resource.eval(ConfiguredClusterProfiles.of[F](clusters))
+      // The port every use case and both guards read. Connection material and the scrape list stay on the
+      // configured instance, because only `readOnly` follows the live source.
+      profiles = liveReadOnlyProfiles[F](configured, readOnlyOf)
       adminMetrics <- Resource.eval(AdminMetrics.otel[F](telemetry))
       pool <- AdminClientPool.resource[F](adminMetrics, Some(logger))
-      admin = new KafkaTopicAdmin[F](pool, profiles.connectionFor, internalPrefix, logger)
-      writer = new KafkaTopicWriter[F](pool, profiles.connectionFor, logger)
+      admin = new KafkaTopicAdmin[F](pool, configured.connectionFor, internalPrefix, logger)
+      writer = new KafkaTopicWriter[F](pool, configured.connectionFor, logger)
       cacheMetrics <- Resource.eval(CacheMetrics.otel4s[F](meter))
       snapshots <- LiveTopicSnapshots.resource[F](
-        profiles.ids,
+        configured.ids,
         admin,
         scrapeInterval,
         cacheMetrics,
@@ -146,13 +199,10 @@ object TopicWiring {
       readiness = List.empty[ReadinessCheck[F]]
 
       // The permission check this service runs for itself, over the same declaration on the same
-      // endpoints the gateway read. Read-only comes from the very `kui.clusters[]` entries above, so a
-      // read-only cluster is refused here whether or not the request came through the gateway.
-      permissions = RbacGuard.fromPolicy[F](
-        rbac,
-        cluster => ClusterFlags(clusters.find(_.id == cluster).exists(_.readOnly)),
-        logger
-      )
+      // endpoints the gateway read. Read-only comes from the very port the `MutationGuard` reads, so a
+      // read-only cluster is refused here whether or not the request came through the gateway, and the
+      // moment the live source says so rather than after a restart.
+      permissions = RbacGuard.live[F](rbac, flagsOf[F](profiles), logger)
     } yield TopicServer(
       routes = TopicApi
         .routes[F](
@@ -170,6 +220,44 @@ object TopicWiring {
       interceptors = interceptors,
       readiness = readiness,
       capabilities = TopicApi.capabilityDocument[F](capabilities, logger)
+    )
+
+  /** The lookup [[make]] passes: no live opinion about any cluster, so every flag is the static one. */
+  private val StaticOnly: ClusterId => Option[Boolean] = _ => None
+
+  /** The topic domain's profile port, with each cluster's `readOnly` overlaid from `readOnlyOf`.
+    *
+    * `readOnlyOf` is read once per call and only overrides a cluster the underlying port already knows: it
+    * never adds a cluster, never removes one and never changes a name, so the set of clusters a screen shows
+    * and the order they are shown in stay the static list's. A `None` answer keeps the static flag.
+    *
+    * `private[app]` so that `TopicWiringSuite` can drive the `MutationGuard` over it without a broker.
+    */
+  private[app] def liveReadOnlyProfiles[F[_]: Monad](
+      underlying: ClusterProfiles[F],
+      readOnlyOf: F[ClusterId => Option[Boolean]]
+  ): ClusterProfiles[F] =
+    new ClusterProfiles[F] {
+      private def overlay(lookup: ClusterId => Option[Boolean])(ref: ClusterRef): ClusterRef =
+        lookup(ref.id).fold(ref)(readOnly => ref.copy(readOnly = readOnly))
+
+      def all: F[List[ClusterRef]] =
+        underlying.all.flatMap(refs => readOnlyOf.map(lookup => refs.map(overlay(lookup))))
+
+      def get(id: ClusterId): F[Option[ClusterRef]] =
+        underlying.get(id).flatMap(ref => readOnlyOf.map(lookup => ref.map(overlay(lookup))))
+
+      def onChange(handler: Set[ClusterId] => F[Unit]): F[F[Unit]] = underlying.onChange(handler)
+    }
+
+  /** The service guard's flags, from the same port the `MutationGuard` reads.
+    *
+    * A cluster the port does not hold is writable here, exactly as it was when this read the static list: the
+    * use case answers `KUI-CLUSTER-NOT-FOUND` for it, and refusing it here would turn that 404 into a 403.
+    */
+  private[app] def flagsOf[F[_]: Functor](profiles: ClusterProfiles[F]): F[ClusterId => ClusterFlags] =
+    profiles.all.map(refs =>
+      (cluster: ClusterId) => ClusterFlags(refs.find(_.id == cluster).exists(_.readOnly))
     )
 
   /** The key plan tokens are signed with: the configured one, or a fresh one for this process.

@@ -6,9 +6,9 @@ import cats.effect.IO
 import cats.effect.kernel.{Deferred, Ref}
 import cats.effect.testkit.TestControl
 
-import kui.kernel.error.{ErrorCode, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.security.Principal
-import kui.security.audit.{AuditSink, MutationKind, MutationOutcome, MutationRecord}
+import kui.security.audit.{AuditSink, MutationAuditPolicy, MutationKind, MutationOutcome, MutationRecord}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
@@ -260,6 +260,86 @@ final class MutationAuditSuite extends KuiIOSuite {
     } yield {
       assertEquals(result.left.map(_.code), Left(ErrorCode.ClusterNotFound))
       assertEquals(records.map(_.outcome), List(MutationOutcome.Failed))
+    }
+  }
+
+  test("a read-only refusal is recorded once and answered as KUI-READ-ONLY even when the logger fails") {
+    // The refusal arm logged first and wrote second, unguarded: a failing logger skipped the audit record
+    // and the request answered 500 instead of the refusal it had already decided on.
+    for {
+      audit <- ProduceRig.RecordingAudit.make
+      guard = MutationGuard.make[IO](
+        new ProduceRig.Profiles(readOnly = true),
+        audit,
+        new FailingStructuredLogger[IO](new IllegalStateException("log disk full"))
+      )
+      result <- guard
+        .guard(Caller, ProduceRig.Cluster, MutationKind.Produce, ProduceRig.Topic.value)(
+          IO.raiseError[Either[KuiError, Unit]](new AssertionError("the operation must not run"))
+        )
+        .attempt
+      records <- audit.entries.get
+    } yield {
+      assertEquals(result.map(_.left.map(_.code)), Right(Left(ErrorCode.ReadOnly)))
+      assertEquals(records.map(_.outcome), List(MutationOutcome.Refused))
+    }
+  }
+
+  test("the read-only refusal is the shared policy's, word for word, in the answer and in the record") {
+    val expected = MutationAuditPolicy.readOnlyRefusal("Quickstart (local)", MutationKind.Resend.operation)
+
+    for {
+      audit <- ProduceRig.RecordingAudit.make
+      logger <- FakeStructuredLogger[IO]
+      guard = MutationGuard.make[IO](new ProduceRig.Profiles(readOnly = true), audit, logger)
+      result <- guard.guard(Caller, ProduceRig.Cluster, MutationKind.Resend, ProduceRig.Topic.value)(
+        IO.raiseError[Either[KuiError, Unit]](new AssertionError("the operation must not run"))
+      )
+      records <- audit.entries.get
+    } yield {
+      assertEquals(
+        result.left.map(error => (error.code, error.message)),
+        Left((expected.code, expected.message))
+      )
+      assertEquals(records.flatMap(_.detail.get("reason")), List(expected.message))
+    }
+  }
+
+  test("a mutation that timed out is recorded as unknown, because it may well have been applied") {
+    // The shared policy's rule, which this guard's own copy of it did not have: a timeout is reported
+    // after the request reached the broker, and nothing says it was not applied.
+    for {
+      audit <- ProduceRig.RecordingAudit.make
+      logger <- FakeStructuredLogger[IO]
+      guard = MutationGuard.make[IO](new ProduceRig.Profiles(readOnly = false), audit, logger)
+      result <- guard.guard(Caller, ProduceRig.Cluster, MutationKind.Produce, ProduceRig.Topic.value)(
+        IO.pure(Left(InfrastructureError.Timeout("produce", 30_000L)): Either[KuiError, Unit])
+      )
+      records <- audit.entries.get
+    } yield {
+      assertEquals(result.left.map(_.code), Left(ErrorCode.Timeout))
+      assertEquals(records.map(_.outcome), List(MutationOutcome.Unknown))
+    }
+  }
+
+  test("a typed error is recorded as refused when it is a 4xx and as failed when it is a 5xx") {
+    def recorded(error: KuiError): IO[List[MutationOutcome]] =
+      for {
+        audit <- ProduceRig.RecordingAudit.make
+        logger <- FakeStructuredLogger[IO]
+        guard = MutationGuard.make[IO](new ProduceRig.Profiles(readOnly = false), audit, logger)
+        _ <- guard.guard(Caller, ProduceRig.Cluster, MutationKind.Produce, ProduceRig.Topic.value)(
+          IO.pure(Left(error): Either[KuiError, Unit])
+        )
+        records <- audit.entries.get
+      } yield records.map(_.outcome)
+
+    for {
+      refused <- recorded(ApplicationError.Refused(ErrorCode.InvalidState, "the topic is being deleted"))
+      failed <- recorded(InfrastructureError.Unreachable("kafka", "connection refused"))
+    } yield {
+      assertEquals(refused, List(MutationOutcome.Refused))
+      assertEquals(failed, List(MutationOutcome.Failed))
     }
   }
 }

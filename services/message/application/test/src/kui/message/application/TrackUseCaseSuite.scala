@@ -292,6 +292,21 @@ final class TrackUseCaseSuite extends KuiIOSuite {
     )
   }
 
+  test("a pattern that overflows the regex engine on one record costs that record, and the track finishes") {
+    // `(a|b)*c` over 10,000 characters throws `StackOverflowError`. Uncaught it would have escaped this
+    // stream as a fatal error and shut down every cats-effect runtime in the process.
+    val logs = Map(orders -> List(record(0L, "ab" * 5000), record(1L, "id=abac")))
+
+    run(logs, queryOver(List(orders), "(a|b)*c", operator = MatchOperator.Regex)).map { events =>
+      assertEquals(hits(events).map(_._2), List("id=abac"))
+      assertEquals((ending(events).read, ending(events).matched), (2L, 1L))
+      assert(!events.exists {
+        case TrackEvent.Failed(_) => true
+        case _ => false
+      })
+    }
+  }
+
   test("a cluster nobody configured fails the track rather than answering with no hits") {
     // "No hits" and "there is no such cluster" must not be the same screen: the first is an answer about
     // the data and the second is a mistake in the request.

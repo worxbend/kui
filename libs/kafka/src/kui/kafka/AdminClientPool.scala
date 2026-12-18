@@ -72,7 +72,9 @@ object AdminClientPool {
     * rather than twice. That is the difference between a reconnect and a reconnect storm.
     *
     * `release` closes the client *and* deletes the keystore files that were materialized for it, in that
-    * order, which is why it is stored rather than recomputed.
+    * order, which is why it is stored rather than recomputed. It is uncancelable, and so is every path that
+    * takes an entry out of the map and releases it. Once an entry has left the map, `closeAll` cannot find
+    * it, so whoever removed it has to finish releasing it.
     */
   final private case class Entry[F[_]](
       client: Admin,
@@ -169,14 +171,22 @@ object AdminClientPool {
     def run[A](connection: ClusterConnection, operation: String)(call: Admin => F[A]): F[A] =
       for {
         entry <- entryFor(connection)
+        // `defer`, because `call` is the caller's code and may throw before it returns an effect: a
+        // lambda that calls the `Admin` directly does exactly that on a closed client. Evaluated as a
+        // plain argument, that throw would escape `timed` and `onError` both, so the metric would
+        // miss the failure and a dead client would never be replaced.
         result <- metrics
-          .timed(connection.id, operation)(call(entry.client))
+          .timed(connection.id, operation)(Async[F].defer(call(entry.client)))
           .onError(failure =>
             if AdminInvalidation.isReconnectClass(failure) then
               // The failed call still fails, with its original error. Retrying here would double
               // every timeout and hide the failure from the metric; the caller's own policy —
               // `SnapshotCell` keeps serving the previous value — is where retrying belongs.
-              invalidateGeneration(connection.id, entry.generation, failure)
+              //
+              // Best-effort, because `onError` re-raises only if its handler succeeds. A failing
+              // log line here would otherwise replace the Kafka exception, and `KafkaErrorMapper`
+              // would classify the logger's failure instead of the broker's.
+              invalidateGeneration(connection.id, entry.generation, failure).attempt.void
             else Async[F].unit
           )
       } yield result
@@ -194,14 +204,19 @@ object AdminClientPool {
           gateFor(id)
             .flatMap(
               _.permit.use { _ =>
-                state
-                  .modify { inside =>
-                    if inside.closed then (inside, (true, None))
-                    else (inside.copy(entries = inside.entries - id), (false, inside.entries.get(id)))
-                  }
-                  .flatMap { (wasClosed, removed) =>
-                    removed.fold(Async[F].unit)(_.release).as(wasClosed)
-                  }
+                // Waiting for the gate stays cancellable; this part does not. Once the entry is out
+                // of the map, `closeAll` cannot find it, so a cancellation between the two steps
+                // would leak the client and its keystore files.
+                Async[F].uncancelable { _ =>
+                  state
+                    .modify { inside =>
+                      if inside.closed then (inside, (true, None))
+                      else (inside.copy(entries = inside.entries - id), (false, inside.entries.get(id)))
+                    }
+                    .flatMap { (wasClosed, removed) =>
+                      removed.fold(Async[F].unit)(_.release).as(wasClosed)
+                    }
+                }
               }
             )
             .flatMap { wasClosed =>
@@ -320,11 +335,17 @@ object AdminClientPool {
             ).allocated.onError(_ => releaseProperties)
             (client, releaseClient) = allocated
             // Order matters: the client has to stop using the keystore before the keystore is deleted.
+            //
+            // Masked, because `allocated` hands back bare finalizers that nothing protects any more.
+            // `remove` runs this on a caller's fiber, and callers do get cancelled: a `timeout` around
+            // `run`, a sibling chunk failing in `parTraverseN`. A cancellation that arrived while the
+            // client was closing would otherwise skip the keystore wipe, and the entry is already out
+            // of the map by then, so nothing else would ever run it.
             entry = Entry[F](
               client,
               clientId,
               generation,
-              releaseClient.attempt.void >> releaseProperties.attempt.void
+              Async[F].uncancelable(_ => releaseClient.attempt.void >> releaseProperties.attempt.void)
             )
             inserted <- state.modify { current =>
               if current.closed then (current, false)
@@ -332,12 +353,14 @@ object AdminClientPool {
             }
             result <-
               if inserted then
+                // Best-effort: the client is already cached, so a failing log line must not turn the
+                // caller's call into a failure that never reached Kafka.
                 logged(
                   _.info(
                     s"admin client ${clientId.value} created for cluster ${connection.id.value} " +
                       s"at ${connection.bootstrapServers.value}"
                   )
-                ).as(entry)
+                ).attempt.void.as(entry)
               else
                 (abandonPendingCalls(entry.client).attempt >> entry.release).attempt.void >>
                   closedError[Entry[F]]
@@ -367,21 +390,37 @@ object AdminClientPool {
           )
       }
 
+    /** Takes the entry out of the map and releases it, as one step that cannot be cancelled half-way.
+      *
+      * The entry leaves the map first, so `closeAll` cannot find it afterwards. A cancellation in the gap
+      * between the two steps would leave a client that nobody closes and keystore files that nobody deletes.
+      *
+      * The masked region is bounded. With the default factory, the release is the client's own close, capped
+      * at [[CloseTimeout]], followed by the deletion of a few files. That close is `blocking`, so it never
+      * responded to cancellation anyway. Masking adds no wait. It only stops a cancellation that arrives
+      * after the close from skipping the wipe.
+      *
+      * Pending calls are deliberately *not* abandoned here, unlike in `closeAll`. The client is shared, and
+      * an explicit `invalidate` (after a record deletion, for example) must not abort other callers' calls
+      * that are still within the close grace period.
+      */
     private def remove(id: ClusterId, generation: Long): F[Boolean] =
-      state
-        .modify { current =>
-          if current.closed then (current, None)
-          else
-            current.entries.get(id) match {
-              case Some(entry) if entry.generation == generation =>
-                (current.copy(entries = current.entries - id), Some(entry))
-              case _ => (current, None)
-            }
-        }
-        .flatMap {
-          case Some(entry) => entry.release.attempt.as(true)
-          case None => false.pure[F]
-        }
+      Async[F].uncancelable { _ =>
+        state
+          .modify { current =>
+            if current.closed then (current, None)
+            else
+              current.entries.get(id) match {
+                case Some(entry) if entry.generation == generation =>
+                  (current.copy(entries = current.entries - id), Some(entry))
+                case _ => (current, None)
+              }
+          }
+          .flatMap {
+            case Some(entry) => entry.release.attempt.as(true)
+            case None => false.pure[F]
+          }
+      }
 
     private def logged(write: Logger[F] => F[Unit]): F[Unit] =
       log.fold(Async[F].unit)(write)

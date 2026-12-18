@@ -17,6 +17,7 @@ import sttp.tapir.{DecodeResult, Endpoint, PublicEndpoint}
 import kui.config.{UpstreamServiceConfig, UrlPolicy}
 import kui.contracts.{ErrorEnvelope, KuiEndpoint}
 import kui.gateway.application.client.{CallContext, ServiceClient}
+import kui.http.principal.PrincipalVerification
 import kui.http.sse.{SseEvent, SseWire}
 import kui.http.upstream.{CircuitEvent, UpstreamClient, UpstreamConfig}
 import kui.kernel.ServiceId
@@ -190,9 +191,21 @@ object SttpServiceClient {
     * capability registry would dim the topic feature because a user typed a name that does not exist (ADR-039
     * §6). So the envelope's own code wins, and only a response that carries no recognisable envelope falls
     * back to a transport verdict.
+    *
+    * ==The one envelope that is not passed on==
+    *
+    * A service refusing the *gateway's own signed principal* ([[refusedThePrincipal]]) is not the browser's
+    * problem, and relaying it as the `401` it arrived as made it look like one: the browser reads any `401`
+    * as "your session is over", signs the user out and wipes its private state — every user at once, on a key
+    * rotation that went wrong or a clock that drifted between two KUI processes — while the capability for
+    * that service stayed green, because an `ApplicationError` never dims anything. It is mapped to
+    * `InfrastructureError.AuthFailed` instead: `502 KUI-UPSTREAM-AUTH` to the browser, `UPSTREAM_AUTH` on the
+    * capability, and the session left alone. A business `401` — the identity service refusing a password —
+    * carries a different message and is still passed on unchanged.
     */
   def errorOf(service: ServiceId, status: Int, envelope: ErrorEnvelope): KuiError =
     ErrorEnvelope.codeOf(envelope) match {
+      case Some(_) if refusedThePrincipal(status, envelope) => InfrastructureError.AuthFailed(service.value)
       case Some(code) =>
         KuiError.remote(
           code,
@@ -201,6 +214,20 @@ object SttpServiceClient {
         )
       case None => InfrastructureError.Upstream(service.value, status)
     }
+
+  /** Whether an upstream's error response is its refusal of the signed principal this gateway minted.
+    *
+    * Recognised by the whole of what `PrincipalVerification` makes byte-fixed — status, code *and* message —
+    * rather than by status or code alone. That refusal is deliberately uniform (a service that told an
+    * attacker *which* check failed would be an oracle), so the one value it is built from is the one value it
+    * is matched against, and any other `KUI-UNAUTHENTICATED` keeps its meaning.
+    */
+  private[api] def refusedThePrincipal(status: Int, envelope: ErrorEnvelope): Boolean = {
+    val refusal = PrincipalVerification.Unauthenticated
+    status == ErrorEnvelope.statusOf(refusal) &&
+    envelope.code == refusal.code.wire &&
+    envelope.message == refusal.message
+  }
 
   final private class Impl[F[_]: Async](
       val service: ServiceId,

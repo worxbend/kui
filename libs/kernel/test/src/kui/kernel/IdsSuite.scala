@@ -91,6 +91,26 @@ final class IdsSuite extends ScalaCheckSuite {
     assert(TopicName.from("x" * 250).isLeft)
   }
 
+  /** Kafka's protocol `STRING` bound: the longest group id a broker can hold, and so list. */
+  private val GroupIdProtocolBound: Int = 32767
+
+  test("a group id may be any length Kafka's protocol can carry") {
+    // A 255-character cap once refused ids that Kafka accepted and listed. The consumer service then
+    // encoded rows that the gateway's own decoder rejected, and one such row failed the whole page.
+    val legal = List("g", "team/orders consumer", "x" * 256, "x" * 300, "x" * GroupIdProtocolBound)
+    legal.foreach { raw =>
+      assertEquals(GroupId.from(raw).map(_.value), Right(raw), clue = raw.length)
+    }
+  }
+
+  test("the empty group id and one past the protocol bound are refused as format errors") {
+    val expected = s"1 to $GroupIdProtocolBound characters"
+    val tooLong = "x" * (GroupIdProtocolBound + 1)
+
+    assertEquals(GroupId.from(""), Left(ValidationError.Format("groupId", expected, "")))
+    assertEquals(GroupId.from(tooLong), Left(ValidationError.Format("groupId", expected, tooLong)))
+  }
+
   property("every hand-written invalid topic name is refused") {
     forAll(Generators.invalidTopicName) { raw =>
       assert(TopicName.from(raw).isLeft, s"'$raw' should not be a legal topic name")

@@ -14,13 +14,14 @@ import sttp.client4.testing.StreamBackendStub
 import sttp.tapir.server.stub4.TapirStreamStubInterpreter
 
 import kui.alerts.application.*
+import kui.alerts.contract.AlertsStreamEndpoint
 import kui.alerts.domain.*
 import kui.contracts.KuiEndpoint
 import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.http.sse.SseConfig
 import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, CorrelationId}
-import kui.observability.{Correlation, Telemetry}
+import kui.observability.{ContextKeys, Correlation, MetricNames, Telemetry}
 import kui.security.Principal
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -280,6 +281,60 @@ final class AlertsStreamSuite extends CatsEffectSuite {
       assert(clue(wire).contains(correlation), wire)
       assert(!wire.contains("boom"), "internal exception text must never leak onto the SSE wire")
       assert(!wire.contains("store feed failed"), "internal exception text must never leak")
+    }
+  }
+
+  test("a stream that fails mid-way logs its cause once, under the correlation id its error event names") {
+    // ADR-034 in full: the cause reaches the log and never the wire. The event a browser receives names a
+    // correlation id, and before this the id led nowhere — the two-argument `withErrorEvent` logged nothing,
+    // so the one entry an operator could search for did not exist.
+    val correlation = "corr-alerts-stream-log-1"
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      meter <- MeterProvider.noop[IO].get("kui.alerts")
+      rejections <- PrincipalVerification.rejectionCounter[IO](meter)
+      interceptors <- AlertsApi.interceptors[IO](Telemetry.noop[IO], rejections, logger)
+      subscriptions <- Ref.of[IO, Int](0)
+      store = failingStore(
+        Stream.raiseError[IO](new RuntimeException("canary-alerts-cause")),
+        failFeed = false,
+        subscriptions
+      )
+      profiles = new AlertsTestServer.Profiles
+      guard = MutationGuard.make[IO](profiles, AcknowledgementSink.noop[IO], logger)
+      useCases = AlertUseCases.make[IO](profiles, store, guard)
+      secured = AlertsApi.Securing[IO](AlertsTestServer.codec, rejections, logger, RbacGuard.allowAll[IO])
+      routes = AlertsRoutes
+        .stream[IO](useCases, store, secured, Telemetry.noop[IO], logger, SseConfig.default)
+      backend = TapirStreamStubInterpreter(interceptors, StreamBackendStub[IO, Fs2Streams[IO]](summon))
+        .whenServerEndpointsRunLogic(routes)
+        .backend()
+      path = streamPath(AlertsTestServer.cluster)
+      signed <- AlertsTestServer.token("GET", path)
+      response <- basicRequest
+        .get(AlertsTestServer.address(path))
+        .header(KuiEndpoint.PrincipalHeader, signed.value)
+        .header(Correlation.HeaderName, correlation)
+        .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+        .send(backend)
+      wire <- response.body.through(fs2.text.utf8.decode).compile.string
+      entries <- logger.entries
+    } yield {
+      val logged = entries.filter(entry =>
+        entry.level == "error" && entry.context.get(ContextKeys.CorrelationId).contains(correlation)
+      )
+
+      assertEquals(response.code.code, 200, wire)
+      assert(clue(wire).contains("event: error\n"), wire)
+      assertEquals(logged.size, 1, entries.mkString("\n"))
+      assertEquals(logged.flatMap(_.throwable).map(_.getMessage), List("canary-alerts-cause"))
+      assertEquals(logged.flatMap(_.context.get("error.code")), List(ErrorCode.Internal.wire))
+      assertEquals(
+        logged.flatMap(_.context.get(MetricNames.Attr.Stream)),
+        List(AlertsStreamEndpoint.EventName)
+      )
+      assert(!wire.contains("canary-alerts-cause"), "the cause must never reach the SSE wire")
     }
   }
 

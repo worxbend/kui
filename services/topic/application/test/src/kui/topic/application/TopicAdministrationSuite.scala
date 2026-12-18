@@ -310,8 +310,7 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
   }
 
   List(
-    "new records" -> List(topicOf(3, 8L)),
-    "new partitions" -> List(topicOf(4, 7L)),
+    "changed partition count" -> List(topicOf(4, 7L)),
     "missing topic" -> Nil
   ).foreach { (reason, changed) =>
     test(s"deletion rechecks signed state: $reason") {
@@ -322,67 +321,36 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
         answer <- current.admin.applyDelete(Caller, cluster, orders, planned.getOrElse(fail("plan")).token)
         calls <- current.writer.calls.get
       } yield {
-        assert(answer.isLeft)
+        assert(answer.isLeft, answer.toString)
         assertEquals(calls, Nil)
       }
     }
   }
 
-  test("deletion rechecks auto-create state") {
+  test("deletion of a topic with producer traffic succeeds and audits both record counts") {
+    // The livelock `delete-v2` had: the token signed every partition's exact offset range, so any record
+    // produced between preview and confirmation refused the confirmation, and every retry was re-planned
+    // and refused again. The identity is what makes a confirmation safe; the record count is shown, carried
+    // for the audit, and never compared.
     for {
-      original <- fixture(autoCreate = Some(false))
+      original <- fixture(topics = List(topicOf(3, 7L)))
       planned <- original.admin.planDelete(cluster, orders)
-      current <- fixture(autoCreate = Some(true))
+      current <- fixture(topics = List(topicOf(3, 8L)))
       answer <- current.admin.applyDelete(Caller, cluster, orders, planned.getOrElse(fail("plan")).token)
       calls <- current.writer.calls.get
+      records <- current.records.get
     } yield {
-      assert(answer.isLeft)
-      assertEquals(calls, Nil)
+      assertEquals(planned.map(_.plan.records), Right(Some(21L)))
+      // The receipt reports what was actually deleted, not what the preview showed.
+      assertEquals(answer.map(_.records), Right(Some(24L)))
+      assertEquals(calls, List("delete:orders.v1"))
+      assertEquals(records.map(_.outcome), List(MutationOutcome.Succeeded))
+      assertEquals(records.flatMap(_.detail.get("records")), List("24"))
+      assertEquals(records.flatMap(_.detail.get("plannedRecords")), List("21"))
     }
   }
 
-  test("deletion refuses a recreated topic with identical name and offsets") {
-    for {
-      original <- fixture()
-      planned <- original.admin.planDelete(cluster, orders)
-      current <- fixture(topics = List(topicOf(3, 5L).copy(topicId = Some("AAAAAAAAAAAAAAAAAAAAAg"))))
-      answer <- current.admin.applyDelete(Caller, cluster, orders, planned.getOrElse(fail("plan")).token)
-      calls <- current.writer.calls.get
-    } yield {
-      assert(answer.isLeft)
-      assertEquals(calls, Nil)
-    }
-  }
-
-  test("deletion refuses unknown identity or offset bounds") {
-    for {
-      unknownId <- fixture(topics = List(topicOf(3, 5L).copy(topicId = None)))
-      noIdentity <- unknownId.admin.planDelete(cluster, orders)
-      detail = topicOf(3, 5L)
-      degraded = detail.copy(partitions =
-        detail.partitions.map(p =>
-          PartitionView
-            .from(
-              p.partition,
-              p.leader,
-              List(kui.kernel.BrokerId.unsafe(1)),
-              List(kui.kernel.BrokerId.unsafe(1)),
-              None,
-              None,
-              None
-            )
-            .getOrElse(fail("partition"))
-        )
-      )
-      unknownOffsets <- fixture(topics = List(degraded))
-      noOffsets <- unknownOffsets.admin.planDelete(cluster, orders)
-    } yield {
-      assert(noIdentity.isLeft)
-      assert(noOffsets.isLeft)
-    }
-  }
-
-  test("deletion rejects retention movement even if record counts are unchanged") {
+  test("retention moving the offsets between preview and confirmation does not block a deletion") {
     val detail = topicOf(3, 5L)
     val moved = detail.copy(partitions =
       detail.partitions.map(p =>
@@ -405,21 +373,128 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
       current <- fixture(topics = List(moved))
       answer <- current.admin.applyDelete(Caller, cluster, orders, planned.getOrElse(fail("plan")).token)
       calls <- current.writer.calls.get
+      records <- current.records.get
     } yield {
-      assert(answer.isLeft)
+      assert(answer.isRight, answer.toString)
+      assertEquals(calls, List("delete:orders.v1"))
+      // Same count either side of the move, so there is nothing to reconcile in the audit record.
+      assertEquals(records.flatMap(_.detail.get("plannedRecords")), Nil)
+    }
+  }
+
+  test("deletion rechecks auto-create state") {
+    for {
+      original <- fixture(autoCreate = Some(false))
+      planned <- original.admin.planDelete(cluster, orders)
+      current <- fixture(autoCreate = Some(true))
+      answer <- current.admin.applyDelete(Caller, cluster, orders, planned.getOrElse(fail("plan")).token)
+      calls <- current.writer.calls.get
+    } yield {
+      assert(answer.isLeft, answer.toString)
       assertEquals(calls, Nil)
     }
   }
 
+  test("deletion refuses a topic recreated under the same name, whose identity differs") {
+    for {
+      original <- fixture()
+      planned <- original.admin.planDelete(cluster, orders)
+      current <- fixture(topics = List(topicOf(3, 5L).copy(topicId = Some("AAAAAAAAAAAAAAAAAAAAAg"))))
+      answer <- current.admin.applyDelete(Caller, cluster, orders, planned.getOrElse(fail("plan")).token)
+      calls <- current.writer.calls.get
+    } yield {
+      assertEquals(answer.left.map(_.code), Left(ErrorCode.InvalidState))
+      assertEquals(calls, Nil)
+    }
+  }
+
+  test("deletion refuses a topic whose identity is unavailable") {
+    for {
+      unknownId <- fixture(topics = List(topicOf(3, 5L).copy(topicId = None)))
+      noIdentity <- unknownId.admin.planDelete(cluster, orders)
+      calls <- unknownId.writer.calls.get
+    } yield {
+      assertEquals(noIdentity.left.map(_.code), Left(ErrorCode.InvalidState))
+      assertEquals(calls, Nil)
+    }
+  }
+
+  test("a topic with a leaderless partition is previewed with an unknown count and can be deleted") {
+    // A leaderless partition has no readable offsets, so the count is genuinely unknown. The identity and
+    // the partition count are still known, and they are all a safe confirmation needs; refusing the plan
+    // would make exactly the broken topic an operator most wants gone impossible to delete.
+    val detail = topicOf(3, 5L)
+    val leaderless = detail.copy(partitions =
+      detail.partitions.map(p =>
+        if p.partition.value == 1 then
+          PartitionView
+            .from(
+              p.partition,
+              leader = None,
+              replicas = List(kui.kernel.BrokerId.unsafe(1)),
+              inSync = Nil,
+              earliestOffset = None,
+              latestOffset = None,
+              sizeBytes = None
+            )
+            .getOrElse(fail("partition"))
+        else p
+      )
+    )
+    val degraded = TopicDetail.of(orders, isInternal = false, leaderless.partitions, topicId = detail.topicId)
+
+    for {
+      f <- fixture(topics = List(degraded))
+      planned <- f.admin.planDelete(cluster, orders)
+      plan = planned.getOrElse(fail(s"the plan was refused: $planned")).plan
+      answer <- f.admin.applyDelete(Caller, cluster, orders, planned.getOrElse(fail("plan")).token)
+      calls <- f.writer.calls.get
+      records <- f.records.get
+    } yield {
+      assertEquals(plan.partitions, 3)
+      assertEquals(plan.records, None)
+      assert(
+        !plan.warnings.map(_.code).contains(PlanWarning.RecordsLost),
+        "an unknown count must not be rendered as a number of lost records"
+      )
+      assertEquals(answer.map(_.records), Right(None))
+      assertEquals(calls, List("delete:orders.v1"))
+      assertEquals(records.flatMap(_.detail.get("records")), List(TopicAdminUseCase.UnknownRecords))
+      assertEquals(records.flatMap(_.detail.get("plannedRecords")), Nil)
+    }
+  }
+
+  test("a confirmation minted in the delete-v2 format is refused and nothing is deleted") {
+    // Tokens outstanding at upgrade carry the old detail. They verify — same key, same subject — and must
+    // then be refused as a changed precondition rather than misread as the new format.
+    val legacyDetail = "delete-v2;AAAAAAAAAAAAAAAAAAAAAQ;3;15;false;0:0:5,1:0:5,2:0:5"
+    val tokens = TopicPlanToken.make[IO](Secret("a key long enough for HMAC-SHA256".getBytes("UTF-8")))
+    // Far enough ahead that the refusal can only be the format, never the expiry.
+    val expiresAt = at.plus(java.time.Duration.ofDays(3650L))
+
+    for {
+      f <- fixture()
+      legacy <- tokens.mint(cluster, orders, TopicMutation.Delete, legacyDetail, expiresAt)
+      answer <- f.admin.applyDelete(Caller, cluster, orders, legacy)
+      calls <- f.writer.calls.get
+      records <- f.records.get
+    } yield {
+      assertEquals(answer.left.map(_.code), Left(ErrorCode.InvalidState))
+      assertEquals(calls, Nil)
+      assertEquals(records, Nil)
+    }
+  }
+
   test("aDeletionPlanCountsTheRecordsAndTheReceiptRepeatsThem") {
-    // The number the operator weighed the decision against is in the token, so the receipt cannot report a
-    // different one — and the topic is gone by then, so it cannot be re-read.
+    // With no traffic between preview and confirmation, the receipt reports the number the operator weighed
+    // the decision against — and the topic is gone by then, so it cannot be re-read.
     for {
       f <- fixture(topics = List(topicOf(3, 7L)), autoCreate = Some(true))
       planned <- f.admin.planDelete(cluster, orders)
       plan = planned.getOrElse(fail("plan")).plan
       answer <- f.admin.applyDelete(Caller, cluster, orders, planned.getOrElse(fail("plan")).token)
       calls <- f.writer.calls.get
+      records <- f.records.get
     } yield {
       assertEquals(plan.records, Some(21L))
       assertEquals(plan.autoCreateEnabled, Some(true))
@@ -429,6 +504,10 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
         "the receipt must repeat the warning that the topic can come straight back"
       )
       assertEquals(calls, List("delete:orders.v1"))
+      assertEquals(
+        records.map(_.detail),
+        List(Map("partitions" -> "3", "records" -> "21", "autoCreateEnabled" -> "true"))
+      )
     }
   }
 

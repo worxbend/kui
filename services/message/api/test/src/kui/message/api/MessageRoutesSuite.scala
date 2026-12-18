@@ -28,7 +28,7 @@ import kui.message.application.cursor.CursorCodec
 import kui.message.application.{BrowseEvent, BrowseUseCase, RawRecord, RecordMasking, RecordSource}
 import kui.message.domain.ports.{BrowseCluster, ClusterProfileSource, FilterSource, SerdeChoice, SerdeSource}
 import kui.message.domain.{BrowseLimits, BrowseRequest, Decoded, TimestampType}
-import kui.observability.Telemetry
+import kui.observability.{ContextKeys, Correlation, MetricNames, Telemetry}
 import kui.security.*
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
@@ -62,25 +62,32 @@ final class MessageRoutesSuite extends KuiIOSuite {
       IO.raiseError(new AssertionError("resume should not be invoked"))
   }
 
-  private def requestStream(query: String): IO[Response[String]] =
+  /** The browse route over `browse`, served by Tapir's stub interpreter with the service's own interceptors.
+    */
+  private def backendFor(
+      browse: BrowseUseCase[IO],
+      logger: FakeStructuredLogger[IO]
+  ): IO[StreamBackend[IO, Fs2Streams[IO]]] =
     for {
-      logger <- FakeStructuredLogger[IO]
       meter <- MeterProvider.noop[IO].get("kui.message")
       rejections <- PrincipalVerification.rejectionCounter[IO](meter)
       interceptors <- MessageApi.interceptors[IO](Telemetry.noop[IO], rejections, logger)
       routes = MessageRoutes[IO](
-        browse = unusedBrowse,
+        browse = browse,
         principals = codec,
         rejections = rejections,
         logger = logger,
         telemetry = Telemetry.noop[IO],
         guard = RbacGuard.allowAll[IO]
       )
-      backend = TapirStreamStubInterpreter(interceptors, StreamBackendStub[IO, Fs2Streams[IO]](summon))
-        .whenServerEndpointsRunLogic(routes)
-        .backend()
+    } yield TapirStreamStubInterpreter(interceptors, StreamBackendStub[IO, Fs2Streams[IO]](summon))
+      .whenServerEndpointsRunLogic(routes)
+      .backend()
+
+  /** A signed principal for one `GET` of `pathWithQuery`, as the gateway would attach it. */
+  private def principalFor(pathWithQuery: String): IO[String] =
+    for {
       now <- IO.realTimeInstant
-      pathWithQuery = if query.isEmpty then basePath else s"$basePath?$query"
       signed <- codec.sign(
         PrincipalClaims(
           subject = UserName.unsafe("alice"),
@@ -93,12 +100,70 @@ final class MessageRoutesSuite extends KuiIOSuite {
           requestDigest = RequestDigests.of("GET", pathWithQuery, Array.emptyByteArray)
         )
       )
+    } yield signed.value
+
+  private def requestStream(query: String): IO[Response[String]] =
+    for {
+      logger <- FakeStructuredLogger[IO]
+      backend <- backendFor(unusedBrowse, logger)
+      pathWithQuery = if query.isEmpty then basePath else s"$basePath?$query"
+      principal <- principalFor(pathWithQuery)
       response <- basicRequest
         .get(uri"${s"http://message$pathWithQuery"}")
-        .header(KuiEndpoint.PrincipalHeader, signed.value)
+        .header(KuiEndpoint.PrincipalHeader, principal)
         .response(asStringAlways)
         .send(backend)
     } yield response
+
+  test("a browse that fails mid-stream ends with one error event and one ERROR log entry under its id") {
+    // The event's correlation id is the only thing a user can hand to an operator, and it led nowhere: the
+    // non-logging `withErrorEvent` sent the fixed envelope and dropped the cause on the floor.
+    val correlation = "corr-message-browse-err-1"
+    val secret = "sasl.jaas.config=secret-123"
+    val failing: BrowseUseCase[IO] = new BrowseUseCase[IO] {
+      def browse(request: BrowseRequest, budget: PollBudget): Stream[IO, BrowseEvent] =
+        Stream.emit(BrowseEvent.Phase("seeking")) ++
+          Stream.raiseError[IO](new IllegalStateException(s"the consumer poll failed: $secret"))
+
+      def resume(
+          cluster: ClusterId,
+          topic: TopicName,
+          cursor: String,
+          stringFilter: Option[String],
+          limits: BrowseLimits,
+          filterSource: Option[String]
+      ): IO[Either[KuiError, BrowseRequest]] =
+        IO.raiseError(new AssertionError("resume should not be invoked"))
+    }
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      backend <- backendFor(failing, logger)
+      principal <- principalFor(basePath)
+      response <- basicRequest
+        .get(uri"${s"http://message$basePath"}")
+        .header(KuiEndpoint.PrincipalHeader, principal)
+        .header(Correlation.HeaderName, correlation)
+        .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+        .send(backend)
+      wire <- response.body.through(fs2.text.utf8.decode).compile.string
+      logged <- logger.entries
+    } yield {
+      assertEquals(response.code.code, 200, wire)
+      assert(clue(wire).contains("event: error\n"))
+      assert(wire.contains(ErrorCode.Internal.wire), wire)
+      assert(wire.contains(correlation), wire)
+      assert(!wire.contains(secret), s"the cause reached the wire: $wire")
+
+      val failures = logged.filter(entry =>
+        entry.level == "error" && entry.context.get(ContextKeys.CorrelationId).contains(correlation)
+      )
+      assertEquals(failures.size, 1, logged.mkString("\n"))
+      assertEquals(failures.head.context.get(MetricNames.Attr.Stream), Some(MessageRoutes.StreamName))
+      assertEquals(failures.head.context.get("error.code"), Some(ErrorCode.Internal.wire))
+      assert(failures.head.throwable.exists(_.getMessage.contains(secret)), "the cause must reach the log")
+    }
+  }
 
   test("blank optional seekTo returns 400 naming empty value rather than claiming seekTo is required") {
     requestStream("seekTo=").map { response =>

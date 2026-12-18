@@ -100,14 +100,22 @@ object TopicName {
   given CanEqual[TopicName, TopicName] = CanEqual.derived
 }
 
-/** A consumer group id. Kafka accepts almost any non-empty string here, so KUI only bounds the length rather
-  * than inventing a shape the broker would have allowed.
+/** A consumer group id. Kafka puts no shape on it, so KUI invents none either. The rule has two parts:
+  *
+  *   - not empty. Kafka still tolerates the empty id, a leftover from clients that committed offsets with no
+  *     group. KUI cannot address it, because an empty path segment is a different URL.
+  *   - at most 32767 characters. That is the bound of the protocol's `STRING` type, in bytes. A UTF-8 string
+  *     never has more UTF-16 characters than bytes, so every id a broker can report fits under it.
+  *
+  * The bound is the protocol's on purpose. Any tighter cap would refuse ids that Kafka accepts and lists. A
+  * service would then encode a listing whose ids its own decoder refuses, and the whole group list would fail
+  * to decode because of one row.
   */
 opaque type GroupId = String
 
 object GroupId {
   private val Field: String = "groupId"
-  private val MaxLength: Int = 255
+  private val MaxLength: Int = 32767
 
   def from(raw: String): Either[ValidationError, GroupId] = Checks.bounded(Field, MaxLength)(raw)
 

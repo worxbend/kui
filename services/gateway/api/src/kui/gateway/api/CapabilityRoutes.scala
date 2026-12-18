@@ -138,8 +138,15 @@ object CapabilityRoutes {
             // Without this, a failure raised after the response headers are already on the wire reaches
             // the browser as a truncated body: `EventSource` reconnects, re-runs the same failing
             // subscription and loops, with nothing on screen or in the client's hands to say why. ADR-035
-            // requires exactly one terminal `done` or `error` event, and this is the `error` half.
-            Sse.withErrorEvent(snapshotThenChanges(registry, visible(rbac, principal)), correlationId),
+            // requires exactly one terminal `done` or `error` event, and this is the `error` half. The
+            // logging form, under the stream's own name, so the correlation id the event carries leads to
+            // the one log entry holding the cause; the cause itself never reaches the wire (ADR-034).
+            Sse.withErrorEvent(
+              snapshotThenChanges(registry, visible(rbac, principal)),
+              correlationId,
+              logger,
+              EventName
+            ),
             config,
             EventName,
             telemetry,

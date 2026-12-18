@@ -4,6 +4,7 @@ import java.time.Instant
 
 import cats.effect.kernel.{Clock, Sync}
 import cats.syntax.all.*
+import io.circe.{CursorOp, DecodingFailure, Error as CirceError, Errors as CirceErrors, ParsingFailure}
 import org.typelevel.log4cats.StructuredLogger
 import sttp.model.StatusCode
 import sttp.tapir.json.circe.jsonBody
@@ -271,11 +272,32 @@ object ErrorInterceptor {
     * kernel type's own rejection — `ClusterId.from` failing, say — which arrives wrapped in
     * `KernelDecodeFailure` and already knows both the field name and the rule it broke, so it is passed
     * through unchanged rather than being re-described here.
+    *
+    * ==What a body, header or cookie failure may say==
+    *
+    * Never the decoder's own message. Those inputs carry passwords, tokens and session ids, and a decoder
+    * describes a failure by quoting what it was given: circe's wrong-type failure reads `Got value '12345678'
+    * with wrong type, expecting string`, and a JSON parse failure quotes the text around the error. A login
+    * that sent its password as a number would get the password back in the `400`, and in whatever logs or
+    * screenshots that response reaches. So a JSON body failure is re-described from its structure instead —
+    * one restriction per failure, from the JSON path and the kind of failure:
+    *
+    *   - a value of the wrong type is `<path>: expected <type>`;
+    *   - a missing field is `<path>: is required`;
+    *   - a decoder's own refusal is `<path>: <reason>`, because that reason is written by whoever wrote the
+    *     decoder — for KUI's types, the kernel's validation message;
+    *   - text that is not JSON at all is `is not valid JSON`.
+    *
+    * Any other failure of those inputs is `could not be decoded`. A query parameter or a path segment keeps
+    * the decoder's message: it is in the URL, so it is already in every access log it passed through.
     */
   def detailOf(ctx: sttp.tapir.server.interceptor.DecodeFailureContext): ErrorDetail =
     ctx.failure match {
       case DecodeResult.Error(_, KernelDecodeFailure(error)) =>
         ErrorDetail(Some(error.fieldName), List(error.message))
+
+      case DecodeResult.Error(_, cause) if isSensitiveInput(ctx.failingInput) =>
+        ErrorDetail(fieldOf(ctx.failingInput), redactedRestrictions(cause))
 
       case DecodeResult.Error(_, cause) =>
         ErrorDetail(
@@ -323,6 +345,56 @@ object ErrorInterceptor {
       case _: EndpointIO.Body[?, ?] => Some("body")
       case _: EndpointIO.StreamBodyWrapper[?, ?] => Some("body")
       case _ => None
+    }
+
+  private val CouldNotBeDecoded: String = "could not be decoded"
+
+  /** How many restrictions a body failure lists before it summarises the rest. An accumulating decoder
+    * reports every bad element of an array, and a ten-thousand-element array of the wrong type is not a
+    * reason to answer with ten thousand lines.
+    */
+  private val MaxBodyRestrictions: Int = 20
+
+  /** What a body, header or cookie decode failure may say. See [[detailOf]] for why the cause's own message
+    * is never part of it.
+    */
+  private def redactedRestrictions(cause: Throwable): List[String] =
+    cause match {
+      case DecodeResult.Error.JsonDecodeException(_, underlying) =>
+        val restrictions = underlying match {
+          case errors: CirceErrors => errors.toList.map(describeJsonFailure)
+          case single: CirceError => List(describeJsonFailure(single))
+          case _ => Nil
+        }
+        boundedRestrictions(restrictions.distinct)
+      case _ => List(CouldNotBeDecoded)
+    }
+
+  /** One circe failure, described from its structure: where it is, and what kind of failure it is. Neither of
+    * the two values that quote the input — a wrong-typed value and a parser's snippet — is ever read.
+    */
+  private def describeJsonFailure(failure: CirceError): String =
+    failure match {
+      case _: ParsingFailure => "is not valid JSON"
+      case decoding: DecodingFailure =>
+        val what = decoding.reason match {
+          case DecodingFailure.Reason.WrongTypeExpectation(expected, _) => s"expected $expected"
+          case DecodingFailure.Reason.MissingField => "is required"
+          case DecodingFailure.Reason.CustomReason(reason) => reason
+        }
+        val at = decoding.pathToRootString
+          .getOrElse(CursorOp.opsToPath(decoding.history))
+          .stripPrefix(".")
+        if at.isEmpty then what else s"$at: $what"
+    }
+
+  /** At most [[MaxBodyRestrictions]] restrictions, each one line of bounded length, and never none. */
+  private def boundedRestrictions(restrictions: List[String]): List[String] =
+    if restrictions.isEmpty then List(CouldNotBeDecoded)
+    else {
+      val shown = restrictions.take(MaxBodyRestrictions).map(sanitizeLogValue)
+      val hidden = restrictions.size - MaxBodyRestrictions
+      if hidden > 0 then shown :+ s"and $hidden more" else shown
     }
 
   private val MaxRenderedPathLength: Int = 512

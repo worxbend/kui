@@ -5,7 +5,7 @@ import java.util.Base64
 import cats.effect.{Async, Resource}
 import cats.syntax.all.*
 import fs2.Stream
-import fs2.io.file.{Files, Flags, Path, PosixPermissions}
+import fs2.io.file.{Files, Flag, Flags, Path, PosixPermissions}
 
 import kui.kafka.auth.ClientPropertyRenderer.StoreRole
 import kui.kernel.cluster.*
@@ -36,7 +36,7 @@ object KeyStoreMaterializer {
   private val FilePermissions: PosixPermissions =
     PosixPermissions.fromOctal("600").getOrElse(PosixPermissions())
 
-  /** How many times a file is overwritten before it is deleted. */
+  /** How many zero bytes the wipe writes per chunk. Every file is overwritten once, end to end. */
   private val ZeroFillChunk: Int = 8192
 
   /** Materializes whichever of the connection's stores need a path, and returns the paths that
@@ -186,24 +186,35 @@ object KeyStoreMaterializer {
       case Right(directory) =>
         val zeroThenDelete = Files[F]
           .list(directory)
-          .evalMap { file =>
-            Files[F]
-              .size(file)
-              .flatMap(size =>
-                Stream
-                  .constant[F, Byte](0, ZeroFillChunk)
-                  .take(size)
-                  .through(Files[F].writeAll(file, Flags.Write))
-                  .compile
-                  .drain
-              )
-              .attempt
-              .void
-          }
+          .evalMap(file => Files[F].size(file).flatMap(zeroFill(file, _)).attempt.void)
           .compile
           .drain
 
         (zeroThenDelete >> Files[F].deleteRecursively(directory)).attempt.void
+    }
+
+  /** The flags the wipe opens a store with: write, and nothing else.
+    *
+    * Not `Flags.Write`. That one is `Write`, `Create` and `Truncate`, and truncating first would undo the
+    * whole point of the wipe. The file would drop to zero bytes, its key blocks would go back to the
+    * filesystem with the key still in them, and the zeroes would land on freshly allocated blocks.
+    */
+  private val WipeFlags: Flags = Flags(Flag.Write)
+
+  /** Zeroes `size` bytes of `file` in place and flushes them to the device.
+    *
+    * The `force` matters as much as the flags. The directory is deleted right after this, and the kernel
+    * usually drops the dirty pages of an unlinked file without ever writing them back, so an unflushed
+    * overwrite would never reach the blocks it was meant to cover.
+    */
+  private def zeroFill[F[_]: {Async, Files}](file: Path, size: Long): F[Unit] =
+    Files[F].writeCursor(file, WipeFlags).use { cursor =>
+      cursor
+        .writeAll(Stream.constant[F, Byte](0, ZeroFillChunk).take(size))
+        .void
+        .stream
+        .compile
+        .drain >> cursor.file.force(true)
     }
 
   private def unreachable(

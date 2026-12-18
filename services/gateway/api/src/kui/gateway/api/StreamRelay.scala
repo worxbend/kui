@@ -9,19 +9,21 @@ import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.{extractFromRequest, statusCode, Endpoint}
 
 import kui.contracts.ErrorEnvelope
+import kui.gateway.api.client.SttpServiceClient
 import kui.gateway.api.routing.{ContractRouting, RbacPreCheck}
 import kui.gateway.application.client.{CallContext, ServiceClient}
 import kui.kernel.ClusterId
-import kui.kernel.error.InfrastructureError
+import kui.kernel.error.{InfrastructureError, KuiError}
 import kui.security.SignedPrincipal
 
 /** Shared scaffolding for hand-written SSE relay routes (`MessageStreamRoutes`, `AlertsStreamRoutes`,
   * `KsqlStreamRoutes`).
   *
   * Centralising prefix rewriting, edge RBAC authorization (`StreamAuthorization.authorize`), `CallContext`
-  * assembly, `Sse.encode`, and `StreamProxy.withTerminalEventF` keeps every relayed stream on the same
-  * security boundary and ensures the fallback error timestamp is sampled lazily when an upstream actually
-  * drops without a terminal frame.
+  * assembly, `Sse.encode`, and `StreamProxy.withTerminalEventOnFailure` keeps every relayed stream on the
+  * same security boundary and ensures the fallback error timestamp is sampled lazily when an upstream
+  * actually drops without a terminal frame — and that an upstream's typed refusal to open a stream reaches
+  * the browser as that refusal ([[terminalErrorOf]]).
   */
 private[api] object StreamRelay {
 
@@ -63,15 +65,29 @@ private[api] object StreamRelay {
     val context = CallContext(authorized.principal, authorized.correlationId, Some(cluster))
     val upstream = client.streamBytes(internal, input)(context)
 
-    StreamProxy.withTerminalEventF(
+    StreamProxy.withTerminalEventOnFailure(
       upstream,
-      Clock[F].realTimeInstant.map(now =>
-        ErrorEnvelope.of(
-          InfrastructureError.Unreachable(upstreamName, "the stream ended without saying why"),
-          authorized.correlationId,
-          now
+      failure =>
+        Clock[F].realTimeInstant.map(now =>
+          ErrorEnvelope.of(terminalErrorOf(failure, upstreamName), authorized.correlationId, now)
         )
-      )
     )
   }
+
+  /** What the browser is told when a relayed stream ended without a terminal event of its own.
+    *
+    * A service that refuses a stream before it starts — a ksql statement that is not a push query, a browse
+    * naming a topic that does not exist, a cursor combined with a seek — answers with a typed error response,
+    * which the client raises through the body as [[SttpServiceClient.UpstreamRejection]]. That error *is* the
+    * upstream's own answer, with its own code, message and retryability, so it is the one sent: rendering it
+    * as "the service could not be reached" told the user to wait for an outage that was not happening.
+    *
+    * Anything else — a connection that died mid-body, a clean close with nothing terminal — is the case the
+    * fallback was written for, and the gateway genuinely does not know more than that the stream stopped.
+    */
+  private[api] def terminalErrorOf(failure: Option[Throwable], upstreamName: String): KuiError =
+    failure match {
+      case Some(SttpServiceClient.UpstreamRejection(typed)) => typed
+      case _ => InfrastructureError.Unreachable(upstreamName, "the stream ended without saying why")
+    }
 }

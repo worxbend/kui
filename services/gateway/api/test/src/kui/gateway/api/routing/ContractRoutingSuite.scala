@@ -10,6 +10,7 @@ import cats.effect.testkit.TestControl
 import cats.syntax.all.*
 import fs2.Stream
 import io.circe.parser.decode
+import io.circe.syntax.*
 import munit.CatsEffectSuite
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.tapir.*
@@ -20,6 +21,7 @@ import kui.contracts.capability.{CapabilityKey, CapabilityState}
 import kui.contracts.cluster.{ClusterRowDto, ClusterSecurityDto, ClusterSummaryDto}
 import kui.contracts.{ErrorEnvelope, KuiEndpoint, Section}
 import kui.gateway.api.GatewayTestServer
+import kui.gateway.api.client.{ServiceBehaviour, ServiceClientFixture, SttpServiceClient}
 import kui.gateway.application.capability.{
   CapabilityRegistry,
   CapabilitySignals,
@@ -27,12 +29,13 @@ import kui.gateway.application.capability.{
   RegistryConfig
 }
 import kui.gateway.application.client.{CallContext, ServiceClient}
+import kui.http.principal.PrincipalVerification
 import kui.http.sse.SseEvent
 import kui.http.upstream.CircuitEvent
 import kui.kernel.ServiceId
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.observability.Correlation
-import kui.security.SignedPrincipal
+import kui.security.{PrincipalCodec, SignedPrincipal}
 import kui.testkit.fakes.FakeStructuredLogger
 
 /** That the gateway serves another service's API without containing a single path of its own.
@@ -183,6 +186,8 @@ final class ContractRoutingSuite extends CatsEffectSuite {
         } yield {
           assertEquals(response.code.code, 200)
           assertEquals(decode[ClustersResponse](response.body), Right(listed))
+          // A proxied answer is per-user state, so no shared cache in front of the gateway may keep it.
+          assertEquals(response.header("Cache-Control"), Some("no-store"))
           // The endpoint's declared input reached the upstream as itself, decoded by the service's own
           // codec, rather than as a string the gateway copied.
           assertEquals(seen, List(()))
@@ -247,6 +252,87 @@ final class ContractRoutingSuite extends CatsEffectSuite {
             )
           }
         }
+    }
+  }
+
+  /** The real `SttpServiceClient`, in its in-process shape, over a stub service answering one error.
+    *
+    * The real client rather than [[stubClient]], because the subject is the classification `errorOf` makes of
+    * the upstream's *wire* answer, and a stub that returned a ready-made `KuiError` would skip it.
+    */
+  private def answering(status: Int, error: ErrorEnvelope): IO[ServiceClient[IO]] =
+    ServiceClientFixture
+      .stub(ServiceBehaviour.Failure(status, error.asJson))
+      .map(stub =>
+        SttpServiceClient.over[IO](
+          cluster,
+          "http://cluster.in-process",
+          PrincipalCodec.inProcess[IO],
+          stub.backend,
+          callTimeout = 5.seconds
+        )
+      )
+
+  private def upstreamEnvelope(error: KuiError): ErrorEnvelope =
+    ErrorEnvelope.of(error, kui.kernel.CorrelationId.unsafe("upstreamcorrelid"), at)
+
+  test("aServiceRefusingTheGatewaysPrincipalIsA502ThatDimsItsCapabilityRatherThanASignOut") {
+    // The browser treats every `401` as "your session is over": it signs the user out and clears its private
+    // state. A service refusing the principal the *gateway* signed — a bad key rotation, a drifted clock —
+    // used to arrive as exactly that, for every user at once, while the sidebar stayed green.
+    signals.use { (signal, registry) =>
+      for {
+        client <- answering(401, upstreamEnvelope(PrincipalVerification.Unauthenticated))
+        _ <- signal.updateService(cluster)(_.copy(readiness = Some(ReadinessSignal.Ready)))
+        response <- GatewayTestServer
+          .resource(extraRoutes = derived(client, signal))
+          .use(_.get("/api/v1/clusters"))
+        envelope = decode[ErrorEnvelope](response.body).fold(e => fail(e.getMessage), identity)
+        state <- registry
+          .state(clusterKey)
+          .iterateUntil {
+            case CapabilityState.Unavailable(_, _, _) => true
+            case _ => false
+          }
+          .timeout(5.seconds)
+      } yield {
+        assertEquals(response.code.code, 502, response.body)
+        assertEquals(envelope.code, "KUI-UPSTREAM-AUTH")
+        assert(!envelope.retryable, "a credential the gateway holds will not start working on a retry")
+        state match {
+          case CapabilityState.Unavailable(reason, _, _) =>
+            assertEquals(reason, kui.contracts.capability.ReasonCode.UpstreamAuth)
+          case other => fail(s"the principal refusal did not dim the capability: $other")
+        }
+      }
+    }
+  }
+
+  test("aBusinessUnauthenticatedFromAServiceStaysA401AndDimsNothing") {
+    // The identity service refusing a password answers `401 KUI-UNAUTHENTICATED` too, and the login form has
+    // to show exactly that. It is a statement about the request, so it must not dim anything either.
+    val badPassword = ApplicationError.Unauthenticated("that username and password are not right")
+
+    signals.use { (signal, registry) =>
+      for {
+        client <- answering(401, upstreamEnvelope(badPassword))
+        response <- GatewayTestServer
+          .resource(extraRoutes = derived(client, signal))
+          .use(_.get("/api/v1/clusters"))
+        envelope = decode[ErrorEnvelope](response.body).fold(e => fail(e.getMessage), identity)
+        state <- registry.state(clusterKey)
+      } yield {
+        assertEquals(response.code.code, 401, response.body)
+        assertEquals(envelope.code, "KUI-UNAUTHENTICATED")
+        assertEquals(envelope.message, badPassword.message)
+        assert(
+          state match {
+            case CapabilityState.Unavailable(_, _, _) => false
+            case _ => true
+          },
+          s"a business 401 must not dim a capability, but the state is $state"
+        )
+      }
     }
   }
 

@@ -13,7 +13,7 @@ import kui.message.application.produce.MutationGuard
 import kui.message.domain.ports.{ClusterProfileSource, RecordDeleter}
 import kui.message.domain.{PurgePlan, PurgeResult}
 import kui.security.Principal
-import kui.security.audit.MutationKind
+import kui.security.audit.{MutationAuditPolicy, MutationKind}
 
 /** A plan, and the token that authorises applying exactly it (ADR-045).
   *
@@ -112,8 +112,9 @@ object PurgeUseCase {
           token: String
       ): F[Either[KuiError, (PurgePlan, PurgeResult)]] =
         (for {
-          // ADR-047: refuse read-only (and unknown) clusters before any Kafka AdminClient RPC.
-          _ <- EitherT(writable(cluster))
+          // ADR-047: refuse read-only (and unknown) clusters before any Kafka AdminClient RPC, and record
+          // the refusal as every other mutation's is.
+          _ <- EitherT(refusedUnlessWritable(principal, cluster, topic))
           now <- EitherT.liftF(Temporal[F].realTimeInstant)
           // Verify token length, HMAC signature, expiry, cluster, and topic before contacting Kafka.
           verified <- EitherT(tokens.verifyClaims(cluster, topic, token, now))
@@ -183,13 +184,33 @@ object PurgeUseCase {
         profiles.cluster(cluster).map {
           case Left(error) => error.asLeft[Unit]
           case Right(profile) if profile.readOnly =>
-            ApplicationError
-              .Refused(
-                ErrorCode.ReadOnly,
-                s"cluster ${profile.name} is configured read-only, so purge is not accepted"
-              )
-              .asLeft[Unit]
+            MutationAuditPolicy.readOnlyRefusal(profile.name, MutationKind.Purge.operation).asLeft[Unit]
           case Right(_) => ().asRight[KuiError]
+        }
+
+      /** `writable`, with a refusal recorded in the audit trail before it is returned.
+        *
+        * The early check exists so that a read-only or unknown cluster costs no Kafka RPC and no token
+        * verification. Answered on its own it was the one refusal of the most destructive operation in the
+        * service that left no record, while a produce or resend refused for the same reason left one. So a
+        * refusal is handed to the guard, which is the only writer of audit records: it resolves the profile
+        * again and records `Refused` for a read-only cluster or `Failed` for an unknown one, without running
+        * anything, exactly once. Its answer is the same error this check reached, worded by the same policy.
+        *
+        * Should the profile change between the two reads and the guard find the cluster writable, it runs the
+        * refusal as the operation and records that instead; either way the attempt has one record and nothing
+        * reaches Kafka. A writable cluster is not recorded here: its attempt is recorded once, by the guard
+        * around the delete, or not at all if the token is refused first.
+        */
+      private def refusedUnlessWritable(
+          principal: Principal,
+          cluster: ClusterId,
+          topic: TopicName
+      ): F[Either[KuiError, Unit]] =
+        writable(cluster).flatMap {
+          case Left(refusal) =>
+            guard.guard(principal, cluster, MutationKind.Purge, topic.value)(refusal.asLeft[Unit].pure[F])
+          case Right(()) => ().asRight[KuiError].pure[F]
         }
     }
 }

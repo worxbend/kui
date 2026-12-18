@@ -1,8 +1,8 @@
 package kui.connect.application
 
-import cats.Monad
 import cats.effect.kernel.Clock
 import cats.syntax.all.*
+import cats.{Functor, Monad}
 
 import kui.connect.domain.{ConnectorFacts, ConnectorOperation}
 import kui.kernel.error.{ApplicationError, KuiError}
@@ -31,6 +31,25 @@ object WorkerReport {
 enum ConnectListing {
   case NotConfigured
   case Workers(reports: List[WorkerReport])
+
+  /** This listing as a caller who may see only the Connect clusters `visible` admits would see it.
+    *
+    * A list filters rather than refusing (ADR-021), so a worker the caller may not see is not a row they are
+    * told is hidden: it is absent. When no worker is left the answer is `NotConfigured` rather than
+    * `Workers(Nil)`, for two reasons. `Workers(Nil)` cannot occur (see above), and the only other shape it
+    * could take — an empty `ok` section — would tell the caller that Connect clusters exist here which they
+    * may not see. `NotConfigured` is the answer they get for a cluster with no Kafka Connect at all, so the
+    * two cannot be told apart.
+    */
+  def restrictedTo(visible: ConnectName => Boolean): ConnectListing =
+    this match {
+      case NotConfigured => NotConfigured
+      case Workers(reports) =>
+        reports.filter(report => visible(report.connect)) match {
+          case Nil => NotConfigured
+          case shown => Workers(shown)
+        }
+    }
 }
 
 object ConnectListing {
@@ -56,6 +75,29 @@ object ConnectListing {
 trait ConnectUseCases[F[_]] {
 
   def connectors(principal: Principal, cluster: ClusterId): F[Either[KuiError, ConnectListing]]
+
+  /** The connector list, over only the Connect clusters the caller may see (ADR-021).
+    *
+    * The read is declared cluster-scoped, so the route's permission check admits anyone who may reach the
+    * cluster; what each caller may see is decided per Connect cluster by `visible`, which the route builds
+    * from `CONNECT:VIEW`. Without it, a grant on `analytics` would read every `payments` connector, with its
+    * worker ids and the worker's verbatim failure traces — which is exactly what the writes, scoped by
+    * Connect cluster name, already refuse.
+    *
+    * The default delegates to the unfiltered [[connectors]] and drops the rows afterwards, so an
+    * implementation that predates this method still compiles and still hides what it must; it does, however,
+    * ask every worker. [[ConnectUseCases.make]] overrides it to filter the configured Connect clusters
+    * *before* any worker is called, so an invisible worker receives no request at all.
+    *
+    * @param visible
+    *   whether the caller may see the Connect cluster with this name
+    */
+  def connectors(
+      principal: Principal,
+      cluster: ClusterId,
+      visible: ConnectName => Boolean
+  )(using Functor[F]): F[Either[KuiError, ConnectListing]] =
+    connectors(principal, cluster).map(_.map(_.restrictedTo(visible)))
 
   def operate(
       principal: Principal,
@@ -83,14 +125,38 @@ object ConnectUseCases {
         * rather than for ever.
         */
       def connectors(principal: Principal, cluster: ClusterId): F[Either[KuiError, ConnectListing]] =
+        listing(cluster, _ => true)
+
+      override def connectors(
+          principal: Principal,
+          cluster: ClusterId,
+          visible: ConnectName => Boolean
+      )(using Functor[F]): F[Either[KuiError, ConnectListing]] =
+        listing(cluster, visible)
+
+      /** Visibility is applied to the *configuration*, ahead of the first call, so a worker the caller may
+        * not see is never asked: its connectors, its worker ids and its traces are not read into this process
+        * on that caller's behalf, and a slow invisible worker cannot delay their screen.
+        *
+        * When nothing is visible the answer is `NotConfigured`, as [[ConnectListing.restrictedTo]] explains;
+        * a cluster with no Connect cluster configured is the same case with nothing to filter. A cluster KUI
+        * has never heard of is still a `Left`: the route's cluster-scoped check has already decided whether
+        * the caller may ask about this cluster at all.
+        */
+      private def listing(
+          cluster: ClusterId,
+          visible: ConnectName => Boolean
+      ): F[Either[KuiError, ConnectListing]] =
         profiles.profileOf(cluster).flatMap {
           case Left(error) => error.asLeft[ConnectListing].pure[F]
-          case Right(profile) if !profile.configured =>
-            ConnectListing.NotConfigured.asRight[KuiError].pure[F]
           case Right(profile) =>
-            profile.connects
-              .traverse(connect => reportOf(cluster, connect))
-              .map(reports => ConnectListing.Workers(reports).asRight[KuiError])
+            profile.connects.filter(visible) match {
+              case Nil => ConnectListing.NotConfigured.asRight[KuiError].pure[F]
+              case shown =>
+                shown
+                  .traverse(connect => reportOf(cluster, connect))
+                  .map(reports => ConnectListing.Workers(reports).asRight[KuiError])
+            }
         }
 
       /** One worker's row. A Connect cluster that is configured and has no client is a wiring failure rather

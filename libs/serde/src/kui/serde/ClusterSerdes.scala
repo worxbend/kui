@@ -1,6 +1,10 @@
 package kui.serde
 
-import cats.effect.{Resource, Sync}
+import scala.concurrent.duration.*
+
+import cats.Applicative
+import cats.effect.syntax.all.*
+import cats.effect.{Ref, Resource, Sync}
 import cats.syntax.all.*
 
 import kui.kernel.error.{ApplicationError, InfrastructureError, KuiError}
@@ -10,8 +14,23 @@ import kui.serde.builtin.BuiltinSerdes
 /** The serdes one cluster has, and the rules that pick between them. */
 trait ClusterSerdes[F[_]] {
 
-  /** Every serde configured for this cluster, in resolution order, whether or not it can work right now. */
+  /** The serdes this cluster could build when it was acquired, in resolution order: the configured serdes
+    * that built, then the built-ins.
+    *
+    * **A startup snapshot.** A configured serde whose backing service was down when the cluster was built,
+    * and has answered since, is not in it. It stays a plain value for source compatibility and for the one
+    * log line a registry build writes; anything that decodes a record should ask [[allF]], which is the list
+    * as it is now.
+    */
   def all: List[Serde[F]]
+
+  /** [[all]] as it is now, rather than as it was at startup.
+    *
+    * An effect because asking may first give a configured serde that failed to build another chance (see
+    * [[ClusterSerdes.resource]]). The default answers with the snapshot, which is right for an implementation
+    * that never recovers anything.
+    */
+  def allF(using Applicative[F]): F[List[Serde[F]]] = all.pure[F]
 
   /** Pattern, then the cluster default, then `String` — with an explicit choice overriding all three.
     *
@@ -23,7 +42,7 @@ trait ClusterSerdes[F[_]] {
   /** The picker's rows (MS-009), ordered, with exactly one marked preferred. */
   def suggest(topic: TopicName, target: Target, use: SerdeUse): F[List[SerdeSuggestion]]
 
-  /** The serde this cluster's configuration selects for a topic, when that serde cannot work right now.
+  /** The serde this cluster's configuration selects for a topic, when that serde could not work at startup.
     *
     * `Some((name, reason))` means: the operator configured `name` for this topic, `name` failed to build — a
     * schema registry that could not be reached, most often — and [[resolve]] has therefore quietly answered
@@ -34,8 +53,19 @@ trait ClusterSerdes[F[_]] {
     * record written against a registry that is now down renders through the fallback with the note "the
     * payload is not valid UTF-8" — a true statement about a decode nobody asked for, which sends the reader
     * to look at their data instead of at their registry.
+    *
+    * Like [[all]], this is the startup snapshot; [[unavailableChoiceF]] is the same question asked now.
     */
   def unavailableChoice(topic: TopicName, target: Target): Option[(SerdeName, String)]
+
+  /** [[unavailableChoice]] as it is now: `None` once a configured serde that was down has recovered.
+    *
+    * The default answers with the snapshot, for an implementation that never recovers anything.
+    */
+  def unavailableChoiceF(topic: TopicName, target: Target)(using
+      Applicative[F]
+  ): F[Option[(SerdeName, String)]] =
+    unavailableChoice(topic, target).pure[F]
 
   /** The terminal case. Always present, and the reason no browse can fail on a decode. */
   def fallback: Serde[F]
@@ -52,6 +82,10 @@ trait ClusterSerdes[F[_]] {
   * A `Left` is "configured, currently unusable, here is what to tell the user" — a state the type system
   * would otherwise force into either an exception or a silent absence, and the silent absence is the one
   * ADR-032 exists to prevent.
+  *
+  * `create` may be called more than once for one profile: [[ClusterSerdes]] calls it again, after a cooldown,
+  * for a serde whose first build was a `Left`. Each call must therefore build afresh rather than hand back
+  * state from an earlier attempt.
   */
 trait SerdeFactory[F[_]] {
   def name: SerdeName
@@ -90,87 +124,143 @@ object SerdeProfile {
 
 object ClusterSerdes {
 
-  /** The built-ins, plus whatever the factories could build, for one cluster.
+  /** How long a configured serde that failed to build is left alone before it is built again.
     *
-    * A factory that fails to build is not an error here. Its serde appears in `all` and in `suggest` marked
-    * unavailable with the reason it gave, `resolve` will not choose it implicitly, and asking for it by name
-    * returns `KUI-SERDE-UNAVAILABLE`. The alternative — omitting it — leaves a user who configured Avro
-    * staring at a picker with no Avro in it and no way to tell a typo from an outage.
+    * Thirty seconds, the Schema Registry's own subject-cache TTL: long enough that a registry which is down
+    * is asked about twice a minute per cluster rather than once per record, short enough that a registry
+    * which came back during a rolling deploy is decoding again before anybody has finished filing a ticket.
     */
+  val DefaultRetryAfter: FiniteDuration = 30.seconds
+
+  /** [[resource]] with the [[DefaultRetryAfter]] cooldown. */
   def resource[F[_]: Sync](
       profile: SerdeProfile,
       factories: List[SerdeFactory[F]]
   ): Resource[F, ClusterSerdes[F]] =
-    factories
-      .traverse(factory => factory.create(profile).map(built => Entry(factory, built)))
-      .map(entries => new Impl[F](profile, entries))
+    resource[F](profile, factories, DefaultRetryAfter)
 
-  /** One configured serde and whether it could be built. */
-  final private case class Entry[F[_]](factory: SerdeFactory[F], built: Either[String, Serde[F]])
+  /** The built-ins, plus whatever the factories could build, for one cluster.
+    *
+    * A factory that fails to build is not an error here. Its serde is left out of `all`, appears in `suggest`
+    * marked unavailable with the reason it gave, `resolve` will not choose it implicitly, and asking for it
+    * by name returns `KUI-SERDE-UNAVAILABLE`. The alternative — omitting it — leaves a user who configured
+    * Avro staring at a picker with no Avro in it and no way to tell a typo from an outage.
+    *
+    * ==Recovery==
+    *
+    * Disabled is a state, not a verdict. A registry that was down while KUI started — a rolling deploy of
+    * both is the ordinary way that happens — used to leave every Avro, Protobuf and JSON-Schema topic on the
+    * fallback until KUI itself was restarted, because the one probe was the only one. Now every effectful
+    * member first looks for a configured serde that has been down for at least `retryAfter`, and builds it
+    * again:
+    *
+    *   - **One caller rebuilds.** The first caller to find the cooldown elapsed marks the serde as being
+    *     rebuilt, atomically, and waits for its own attempt. Every other caller meanwhile is answered at once
+    *     from the current state — the serde is still disabled, with the last reason — and never waits on
+    *     somebody else's probe.
+    *   - **A rebuild that works is swapped in** and used by the next call. A rebuild that fails again
+    *     releases what it built straight away and records the new reason and the time, so the next attempt is
+    *     a full cooldown later. A factory that throws is treated the same way, keeping the last reason.
+    *   - **A cancelled rebuild never happened.** Its partial allocation is released and the serde goes back
+    *     to the state it was claimed from, so the next caller tries again.
+    *   - **What was swapped in is owned here.** Releasing this resource releases every rebuilt serde, and a
+    *     rebuild that completes after that releases its own allocation instead of publishing it.
+    *
+    * A serde that built at startup is never rebuilt: once a registry has answered, a later outage is a
+    * per-record decode failure with its own note, not a reason to tear the serde down.
+    *
+    * The common case — nothing disabled — costs every call one `Ref` read and nothing else, which matters
+    * because the message service asks once per decoded record.
+    *
+    * @param retryAfter
+    *   the cooldown between attempts at a serde that is down. Zero or negative retries on every call that
+    *   finds no rebuild already in flight.
+    */
+  def resource[F[_]: Sync](
+      profile: SerdeProfile,
+      factories: List[SerdeFactory[F]],
+      retryAfter: FiniteDuration
+  ): Resource[F, ClusterSerdes[F]] =
+    for {
+      startup <- factories.traverse(factory => factory.create(profile).tupleLeft(factory))
+      builtAt <- Resource.eval(Sync[F].monotonic)
+      entries = startup.map((factory, built) => Entry.startup(factory, built, builtAt)).toVector
+      initial = State[F](entries, BuiltinSerdes.all[F], closed = false)
+      state <- Resource.make(Ref.of[F, State[F]](initial))(releaseRebuilt[F])
+    } yield new Impl[F](profile, retryAfter, initial.view, state)
 
-  final private class Impl[F[_]: Sync](profile: SerdeProfile, extras: List[Entry[F]])
-      extends ClusterSerdes[F] {
+  /** What one configured serde is right now. */
+  sealed private trait Slot[F[_]]
 
-    private val builtIns: List[Serde[F]] = BuiltinSerdes.all[F]
+  private object Slot {
 
-    val fallback: Serde[F] = FallbackSerde[F]
-
-    /** Configured serdes first, then the built-ins.
+    /** Built and usable.
       *
-      * A serde an operator went to the trouble of configuring is more likely to be the one they want than a
-      * primitive that is always there, so it sorts first in the picker. `Fallback` is in neither list: it is
-      * where resolution ends, not something a user chooses.
+      * @param release
+      *   what releasing this `ClusterSerdes` runs for it. A no-op for a serde built at startup, whose
+      *   allocation belongs to the enclosing `Resource`; the allocation itself for a serde swapped in by a
+      *   rebuild, which nothing else owns.
       */
-    val all: List[Serde[F]] = extras.flatMap(_.built.toOption) ++ builtIns
+    final case class Ready[F[_]](serde: Serde[F], release: F[Unit]) extends Slot[F]
 
-    /** Names that `resolve` may pick, which is not the same as names that exist: a configured serde whose
-      * registry is down exists and cannot be picked.
+    /** Unusable for `reason`, since the attempt that ended at monotonic time `since`. */
+    final case class Down[F[_]](reason: String, since: FiniteDuration) extends Slot[F]
+
+    /** Unusable, and one caller is rebuilding it now. Everybody else is told `reason` and does not wait. */
+    final case class Retrying[F[_]](reason: String) extends Slot[F]
+  }
+
+  /** One configured serde and its current state. */
+  final private case class Entry[F[_]](factory: SerdeFactory[F], slot: Slot[F])
+
+  private object Entry {
+
+    /** The entry for a startup build. Its allocation belongs to the enclosing `Resource`, so a serde that
+      * built has nothing of its own to release, and one that did not is due its first rebuild a cooldown
+      * after `builtAt`.
       */
-    private val usable: Set[SerdeName] = all.map(_.name).toSet
-
-    private val unavailable: Map[SerdeName, String] =
-      extras.collect { case Entry(factory, Left(reason)) => factory.name -> reason }.toMap
-
-    def resolve(
-        topic: TopicName,
-        target: Target,
-        explicit: Option[SerdeName]
-    ): F[Either[KuiError, Serde[F]]] =
-      Sync[F].pure {
-        // An explicit choice of a serde that exists but cannot work now is its own answer, distinct from a
-        // name nobody configured. MSG-029 renders it as a 503 *before* the stream starts, which is the
-        // difference between "the schema registry is down" and a page of mojibake.
-        explicit.flatMap(name => unavailable.get(name).map(name -> _)) match {
-          case Some((name, reason)) =>
-            Left(InfrastructureError.SerdeUnavailable(name.value, reason))
-          case None =>
-            SerdeResolution.resolve(profile.rules, usable, topic, target, explicit).flatMap { name =>
-              all
-                .find(_.name == name)
-                .toRight(ApplicationError.Unsupported(s"the serde '${name.value}' is not available"))
-            }
-        }
-      }
-
-    def unavailableChoice(topic: TopicName, target: Target): Option[(SerdeName, String)] =
-      SerdeResolution
-        .configuredFor(profile.rules, topic, target)
-        .flatMap(name => unavailable.get(name).map(name -> _))
-
-    def suggest(topic: TopicName, target: Target, use: SerdeUse): F[List[SerdeSuggestion]] =
-      for {
-        // Only serdes that say they can do the thing being asked about. A Schema-Registry serde can read a
-        // topic whose subject exists and cannot write to one whose subject does not, and offering the wrong
-        // half of that is offering a choice that fails on submit.
-        capable <- all.filterA(serde =>
-          use match {
-            case SerdeUse.Deserialize => serde.canDeserialize(topic, target)
-            case SerdeUse.Serialize => serde.canSerialize(topic, target)
-          }
+    def startup[F[_]: Applicative](
+        factory: SerdeFactory[F],
+        built: Either[String, Serde[F]],
+        builtAt: FiniteDuration
+    ): Entry[F] =
+      Entry(
+        factory,
+        built.fold[Slot[F]](
+          reason => Slot.Down(reason, builtAt),
+          serde => Slot.Ready(serde, Applicative[F].unit)
         )
-        preferredName <- preferred(capable, topic, target)
-        rows <- capable.traverse(serde => row(serde, topic, target, preferredName.contains(serde.name)))
-        disabled = extras.collect { case Entry(factory, Left(reason)) =>
+      )
+  }
+
+  /** Everything the effectful members read, precomputed once per state change rather than once per call.
+    *
+    * State changes are rare — a rebuild every cooldown at most — and calls are per record, so the lists, set
+    * and map below are built when the state moves and only read afterwards.
+    */
+  final private case class View[F[_]](
+      all: List[Serde[F]],
+      usable: Set[SerdeName],
+      unavailable: Map[SerdeName, String],
+      disabled: List[SerdeSuggestion],
+      anyDown: Boolean
+  )
+
+  private object View {
+
+    def of[F[_]](entries: Vector[Entry[F]], builtIns: List[Serde[F]]): View[F] = {
+      // Configured serdes first, then the built-ins. A serde an operator went to the trouble of configuring is
+      // more likely to be the one they want than a primitive that is always there, so it sorts first in the
+      // picker. `Fallback` is in neither list: it is where resolution ends, not something a user chooses.
+      val all = entries.toList.collect { case Entry(_, Slot.Ready(serde, _)) => serde } ++ builtIns
+      val down = entries.toList.flatMap(entry => reasonOf(entry.slot).map(reason => entry.factory -> reason))
+      View(
+        all = all,
+        // Names that `resolve` may pick, which is not the same as names that exist: a configured serde
+        // whose registry is down exists and cannot be picked.
+        usable = all.map(_.name).toSet,
+        unavailable = down.map((factory, reason) => factory.name -> reason).toMap,
+        disabled = down.map((factory, reason) =>
           SerdeSuggestion(
             factory.name,
             factory.describe.description,
@@ -180,8 +270,181 @@ object ClusterSerdes {
             available = false,
             unavailableReason = Some(reason)
           )
+        ),
+        anyDown = entries.exists(entry =>
+          entry.slot match {
+            case Slot.Down(_, _) => true
+            case _ => false
+          }
+        )
+      )
+    }
+
+    private def reasonOf[F[_]](slot: Slot[F]): Option[String] =
+      slot match {
+        case Slot.Ready(_, _) => None
+        case Slot.Down(reason, _) => Some(reason)
+        case Slot.Retrying(reason) => Some(reason)
+      }
+  }
+
+  /** The whole mutable part of a `ClusterSerdes`, behind one `Ref` so that every transition is atomic.
+    *
+    * @param closed
+    *   set by the finalizer. A closed state starts no rebuild, and a rebuild that finishes after it releases
+    *   its own allocation rather than publishing one nobody will release.
+    */
+  final private case class State[F[_]](entries: Vector[Entry[F]], builtIns: List[Serde[F]], closed: Boolean) {
+
+    val view: View[F] = View.of(entries, builtIns)
+
+    def updated(index: Int, slot: Slot[F]): State[F] =
+      copy(entries = entries.updated(index, entries(index).copy(slot = slot)))
+  }
+
+  /** A configured serde one caller has claimed to rebuild. */
+  final private case class Claim[F[_]](index: Int, factory: SerdeFactory[F], previous: Slot.Down[F])
+
+  /** The finalizer: closes the state, then releases every serde a rebuild swapped in, newest first.
+    *
+    * Every release runs even when an earlier one fails, and the first failure is raised afterwards — a
+    * release that throws must not leak the ones after it, and must not be silently forgotten either.
+    */
+  private def releaseRebuilt[F[_]: Sync](state: Ref[F, State[F]]): F[Unit] =
+    state
+      .modify(current =>
+        (
+          current.copy(closed = true),
+          current.entries.reverse.collect { case Entry(_, Slot.Ready(_, release)) => release }
+        )
+      )
+      .flatMap(_.traverse(_.attempt))
+      .flatMap(outcomes =>
+        outcomes.collectFirst { case Left(error) => error }.traverse_(Sync[F].raiseError[Unit])
+      )
+
+  final private class Impl[F[_]](
+      profile: SerdeProfile,
+      retryAfter: FiniteDuration,
+      startup: View[F],
+      state: Ref[F, State[F]]
+  )(using F: Sync[F])
+      extends ClusterSerdes[F] {
+
+    val fallback: Serde[F] = FallbackSerde[F]
+
+    val all: List[Serde[F]] = startup.all
+
+    override def allF(using Applicative[F]): F[List[Serde[F]]] = F.map(current)(_.all)
+
+    def unavailableChoice(topic: TopicName, target: Target): Option[(SerdeName, String)] =
+      unavailableIn(startup, topic, target)
+
+    override def unavailableChoiceF(topic: TopicName, target: Target)(using
+        Applicative[F]
+    ): F[Option[(SerdeName, String)]] =
+      F.map(current)(unavailableIn(_, topic, target))
+
+    def resolve(
+        topic: TopicName,
+        target: Target,
+        explicit: Option[SerdeName]
+    ): F[Either[KuiError, Serde[F]]] =
+      F.map(current) { view =>
+        // An explicit choice of a serde that exists but cannot work now is its own answer, distinct from a
+        // name nobody configured. MSG-029 renders it as a 503 *before* the stream starts, which is the
+        // difference between "the schema registry is down" and a page of mojibake.
+        explicit.flatMap(name => view.unavailable.get(name).map(name -> _)) match {
+          case Some((name, reason)) =>
+            Left(InfrastructureError.SerdeUnavailable(name.value, reason))
+          case None =>
+            SerdeResolution.resolve(profile.rules, view.usable, topic, target, explicit).flatMap { name =>
+              view.all
+                .find(_.name == name)
+                .toRight(ApplicationError.Unsupported(s"the serde '${name.value}' is not available"))
+            }
         }
-      } yield disabled ++ rows
+      }
+
+    def suggest(topic: TopicName, target: Target, use: SerdeUse): F[List[SerdeSuggestion]] =
+      current.flatMap { view =>
+        for {
+          // Only serdes that say they can do the thing being asked about. A Schema-Registry serde can read a
+          // topic whose subject exists and cannot write to one whose subject does not, and offering the
+          // wrong half of that is offering a choice that fails on submit.
+          capable <- view.all.filterA(serde =>
+            use match {
+              case SerdeUse.Deserialize => serde.canDeserialize(topic, target)
+              case SerdeUse.Serialize => serde.canSerialize(topic, target)
+            }
+          )
+          preferredName = preferred(capable, topic, target)
+          rows <- capable.traverse(serde => row(serde, topic, target, preferredName.contains(serde.name)))
+        } yield view.disabled ++ rows
+      }
+
+    private def unavailableIn(view: View[F], topic: TopicName, target: Target): Option[(SerdeName, String)] =
+      SerdeResolution
+        .configuredFor(profile.rules, topic, target)
+        .flatMap(name => view.unavailable.get(name).map(name -> _))
+
+    /** The serdes as they are now, after rebuilding any configured serde whose cooldown has run out. */
+    private def current: F[View[F]] =
+      state.get.flatMap(now => if now.closed || !now.view.anyDown then F.pure(now.view) else recovered)
+
+    private def recovered: F[View[F]] =
+      for {
+        at <- F.monotonic
+        claims <- state.modify(claim(_, at))
+        _ <- claims.traverse_(rebuild)
+        latest <- state.get
+      } yield latest.view
+
+    /** Marks every configured serde whose cooldown has elapsed as being rebuilt, and hands those to the
+      * caller. A compare-and-set through `Ref.modify`, so two callers can never claim the same serde.
+      */
+    private def claim(current: State[F], at: FiniteDuration): (State[F], List[Claim[F]]) =
+      if current.closed then (current, Nil)
+      else {
+        val due = current.entries.toList.zipWithIndex.collect {
+          case (Entry(factory, down @ Slot.Down(_, since)), index) if at - since >= retryAfter =>
+            Claim(index, factory, down)
+        }
+        (
+          due.foldLeft(current)((acc, claimed) =>
+            acc.updated(claimed.index, Slot.Retrying(claimed.previous.reason))
+          ),
+          due
+        )
+      }
+
+    /** One attempt at building a claimed serde again.
+      *
+      * Only the acquire is cancelable. Once `allocated` has returned, the allocation is either published for
+      * the finalizer or released here, with no gap in which a cancellation could drop it on the floor.
+      */
+    private def rebuild(claimed: Claim[F]): F[Unit] =
+      F.uncancelable { poll =>
+        poll(claimed.factory.create(profile).allocated).attempt
+          .onCancel(state.update(_.updated(claimed.index, claimed.previous)))
+          .flatMap {
+            case Right((Right(serde), release)) => install(claimed.index, serde, release)
+            case Right((Left(reason), release)) => release.attempt.void >> markDown(claimed.index, reason)
+            // A factory is meant to answer `Left`, not throw. One that throws anyway has said nothing new
+            // about the service behind it, so the reason the user already has is the honest one to keep.
+            case Left(_) => markDown(claimed.index, claimed.previous.reason)
+          }
+      }
+
+    private def install(index: Int, serde: Serde[F], release: F[Unit]): F[Unit] =
+      state.modify { now =>
+        // Closed while this was building: nobody will ever release a published allocation, so this does.
+        if now.closed then (now, release.attempt.void)
+        else (now.updated(index, Slot.Ready(serde, release)), F.unit)
+      }.flatten
+
+    private def markDown(index: Int, reason: String): F[Unit] =
+      F.monotonic.flatMap(at => state.update(_.updated(index, Slot.Down(reason, at))))
 
     /** Exactly one row is marked preferred, or none is.
       *
@@ -190,17 +453,11 @@ object ClusterSerdes {
       * topic would be a recommendation KUI cannot justify. What resolution would pick is the honest answer,
       * so that is what is marked.
       */
-    private def preferred(
-        capable: List[Serde[F]],
-        topic: TopicName,
-        target: Target
-    ): F[Option[SerdeName]] =
-      Sync[F].pure(
-        SerdeResolution
-          .resolve(profile.rules, capable.map(_.name).toSet, topic, target, None)
-          .toOption
-          .filter(name => capable.exists(_.name == name))
-      )
+    private def preferred(capable: List[Serde[F]], topic: TopicName, target: Target): Option[SerdeName] =
+      SerdeResolution
+        .resolve(profile.rules, capable.map(_.name).toSet, topic, target, None)
+        .toOption
+        .filter(name => capable.exists(_.name == name))
 
     private def row(
         serde: Serde[F],

@@ -260,4 +260,188 @@ final class ConsumerWiringSuite extends CatsEffectSuite {
       remainingHandlers <- handlers.get.map(_.size)
     } yield assertEquals(remainingHandlers, 0)
   }
+
+  // -----------------------------------------------------------------------------------------------
+  // The all-in-one guard: every method the routes call, over the live snapshot
+  // -----------------------------------------------------------------------------------------------
+
+  private val prod: kui.kernel.ClusterId = kui.kernel.ClusterId.unsafe("prod")
+  private val operator: kui.kernel.RoleName = kui.kernel.RoleName.unsafe("operator")
+
+  /** `operator` may see and delete the `team/…` groups on `prod`, and nothing anywhere else. */
+  private val teamGroupsOnProd: kui.security.rbac.RbacPolicy = {
+    import kui.security.rbac.{Action, RbacPolicy, ResourcePattern, Role}
+    RbacPolicy(
+      roles = List(
+        Role(
+          name = operator,
+          clusters = Set(prod),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(
+              kui.security.rbac.Resource.ConsumerGroup,
+              Some(ResourcePattern.compile("team/.*").getOrElse(fail("invalid regex"))),
+              Set(Action.ConsumerGroupView, Action.ConsumerGroupDelete)
+            )
+          )
+        )
+      ),
+      defaultRole = None
+    )
+  }
+
+  private val asOperator: kui.security.Principal =
+    kui.security.Principal(
+      kui.kernel.UserName.unsafe("ada"),
+      Set(operator),
+      kui.security.PrincipalKind.Session
+    )
+
+  /** A live snapshot holding one cluster, whose `readOnly` a case can flip. */
+  private def liveProfiles(
+      readOnly: cats.effect.Ref[IO, Boolean]
+  ): kui.cluster.client.ClusterProfiles[IO] =
+    new kui.cluster.client.ClusterProfiles[IO] {
+      import kui.cluster.client.{ClusterProfile, ProfileChange, ProfileClientHealth}
+      import kui.kernel.ClusterId
+      import kui.kernel.cluster.{
+        AdminTuning,
+        BootstrapServers,
+        ClientProperties,
+        ClusterConnection,
+        ClusterSecurity
+      }
+
+      def all: IO[Map[ClusterId, ClusterProfile]] =
+        readOnly.get.map(flag =>
+          Map(
+            prod -> ClusterProfile(
+              id = prod,
+              name = "Production",
+              readOnly = flag,
+              connection = ClusterConnection(
+                id = prod,
+                bootstrapServers = BootstrapServers.unsafe("broker.invalid:9092"),
+                security = ClusterSecurity.Plaintext,
+                overrides = ClientProperties.empty,
+                admin = AdminTuning.default
+              ),
+              version = 1L
+            )
+          )
+        )
+      def get(id: ClusterId): IO[Option[ClusterProfile]] = all.map(_.get(id))
+      def onChange(handler: ProfileChange => IO[Unit]): IO[IO[Unit]] = IO.pure(IO.unit)
+      def health: IO[ProfileClientHealth] = IO.pure(ProfileClientHealth.initial)
+    }
+
+  test("theLiveGuardDecidesAPercentEncodedGroupForTheClusterInThePathAndTheWholeGroupId") {
+    // `DELETE /internal/v1/clusters/prod/consumer-groups/team%2Fapp`: the server decodes the last segment
+    // to `team/app` and hands `SecuredRoutes` the segments as they arrived. The decorator this guard
+    // replaced forwarded `authorize` only, so this call fell through to the trait's default, which
+    // re-split the joined path and decided it for cluster `consumer-groups` and group `app` — refusing
+    // a group the operator is granted, and checking a group nobody named.
+    import kui.consumer.contract.ConsumerMutationEndpoints
+
+    def segments(group: String): List[String] =
+      List("internal", "v1", "clusters", prod.value, "consumer-groups", group)
+
+    def joined(group: String): String = s"/internal/v1/clusters/${prod.value}/consumer-groups/$group"
+
+    for {
+      readOnly <- cats.effect.Ref.of[IO, Boolean](false)
+      logger <- FakeStructuredLogger[IO]
+      guard = ConsumerWiring.liveRbacGuard[IO](teamGroupsOnProd, liveProfiles(readOnly), logger)
+      granted <- guard.authorizeSegments(
+        asOperator,
+        ConsumerMutationEndpoints.deleteGroup,
+        joined("team/app"),
+        segments("team/app")
+      )
+      // The attack direction of the same misalignment: `other/team/app` is outside `team/.*`, and a
+      // guard that re-split the path would have been asked about group `app` on cluster `team` instead.
+      smuggled <- guard.authorizeSegments(
+        asOperator,
+        ConsumerMutationEndpoints.deleteGroup,
+        joined("other/team/app"),
+        segments("other/team/app")
+      )
+      // And the read-only flag is still read per decision on the segment-aware path.
+      _ <- readOnly.set(true)
+      onceReadOnly <- guard.authorizeSegments(
+        asOperator,
+        ConsumerMutationEndpoints.deleteGroup,
+        joined("team/app"),
+        segments("team/app")
+      )
+    } yield {
+      assertEquals(granted, Right(()))
+      assertEquals(smuggled.left.map(_.code), Left(kui.kernel.error.ErrorCode.Forbidden))
+      assertEquals(onceReadOnly.left.map(_.code), Left(kui.kernel.error.ErrorCode.Forbidden))
+    }
+  }
+
+  test("theLiveGuardHidesTheGroupsAGrantDoesNotCoverFromEveryListEndpoint") {
+    // The list, the lag poll and a topic's Consumers tab filter through `visibilityFilter` rather than
+    // refusing. The trait's default answers `_ => true`, which is what the all-in-one deployment
+    // inherited: every group shown to everyone, whatever their role said.
+    import kui.security.rbac.{Action, Resource}
+
+    for {
+      readOnly <- cats.effect.Ref.of[IO, Boolean](false)
+      logger <- FakeStructuredLogger[IO]
+      guard = ConsumerWiring.liveRbacGuard[IO](teamGroupsOnProd, liveProfiles(readOnly), logger)
+      visible = guard.visibilityFilter(asOperator, prod, Resource.ConsumerGroup, Action.ConsumerGroupView)
+      // A view is not an alteration, so a read-only cluster hides nothing more.
+      _ <- readOnly.set(true)
+      visibleOnceReadOnly = guard.visibilityFilter(
+        asOperator,
+        prod,
+        Resource.ConsumerGroup,
+        Action.ConsumerGroupView
+      )
+    } yield {
+      assert(visible("team/app"))
+      assert(!visible("payroll-nightly"), "a group outside the grant was shown")
+      assert(!visible("other/team/app"), "a group outside the grant was shown")
+      assert(visibleOnceReadOnly("team/app"))
+      assert(!visibleOnceReadOnly("payroll-nightly"))
+    }
+  }
+
+  test("theLiveGuardLeavesAnUnknownClusterToTheUseCaseRatherThanRefusingIt") {
+    // A cluster the snapshot does not hold is not read-only, so an altering call on it is not refused
+    // here: the use case answers `KUI-CLUSTER-NOT-FOUND`, which a 403 from this guard would hide.
+    import kui.consumer.contract.ConsumerMutationEndpoints
+
+    val ghost = "ghost"
+    val segments = List("internal", "v1", "clusters", ghost, "consumer-groups", "orders")
+
+    for {
+      readOnly <- cats.effect.Ref.of[IO, Boolean](true)
+      logger <- FakeStructuredLogger[IO]
+      decision <- ConsumerWiring
+        .liveRbacGuard[IO](kui.security.rbac.RbacPolicy.Disabled, liveProfiles(readOnly), logger)
+        .authorizeSegments(
+          kui.security.Principal.Anonymous,
+          ConsumerMutationEndpoints.deleteGroup,
+          s"/internal/v1/clusters/$ghost/consumer-groups/orders",
+          segments
+        )
+    } yield assertEquals(decision, Right(()))
+  }
+
+  test("theFallbackSigningKeyIsThirtyTwoFreshBytesEveryTime") {
+    // Generated on the blocking pool from the default CSPRNG; a constant, or a short key, would sign
+    // every replica's tokens alike.
+    for {
+      logger <- FakeStructuredLogger[IO]
+      first <- ConsumerWiring.signingKey[IO](None, logger)
+      second <- ConsumerWiring.signingKey[IO](None, logger)
+    } yield {
+      assertEquals(first.value.length, 32)
+      assertEquals(second.value.length, 32)
+      assert(!java.util.Arrays.equals(first.value, second.value), "two generated keys were identical")
+    }
+  }
 }

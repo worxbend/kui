@@ -29,8 +29,9 @@ import kui.security.PrincipalCodec
   *
   *   - it binds the endpoints `services/connect/contract` publishes to the use cases in
   *     `services/connect/application`, with no path written out here (ADR-003);
-  *   - it verifies the gateway's signed principal before any use case runs (ADR-020), and checks the
-  *     permission the endpoint declares before the use case is even called (ADR-021);
+  *   - it verifies the gateway's signed principal before any use case runs (ADR-020), checks the permission
+  *     the endpoint declares before the use case is even called, and narrows the connector list to the
+  *     Connect clusters the caller may see (ADR-021);
   *   - it maps a `KuiError` to the one error envelope and the one status (ADR-034);
   *   - it maps application types to contract types ([[ConnectMapping]], ADR-033);
   *   - it starts nothing. `services/connect/app` is the only module in this service allowed to.
@@ -71,7 +72,7 @@ object ConnectApi {
     val secured = Securing[F](principals, rejections, logger, guard)
 
     HealthEndpoints.make[F](readiness, capabilityDocument[F](capabilities, logger)) ++
-      ConnectRoutes[F](connect, secured)
+      ConnectRoutes[F](connect, secured, guard)
   }
 
   /** The cross-cutting chain, outermost first, in the order `libs/http`'s server wants it: principal, then

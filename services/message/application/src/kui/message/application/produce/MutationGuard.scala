@@ -6,10 +6,10 @@ import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
 
 import kui.kernel.ClusterId
-import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
+import kui.kernel.error.KuiError
 import kui.message.domain.ports.ClusterProfileSource
 import kui.security.Principal
-import kui.security.audit.{AuditSink, MutationKind, MutationOutcome, MutationRecord}
+import kui.security.audit.{AuditSink, MutationAuditPolicy, MutationKind, MutationOutcome, MutationRecord}
 
 /** The only way this service changes a cluster (ADR-047).
   *
@@ -25,7 +25,9 @@ import kui.security.audit.{AuditSink, MutationKind, MutationOutcome, MutationRec
   * The consumer service has the same guard over the same port, and the two are deliberately separate objects
   * rather than one shared one: rule A11 forbids either service seeing the other's application layer, and the
   * thing that must not drift — the record, the outcome vocabulary and the port — is declared once in
-  * `libs/security-core`, which is where both of them read it from.
+  * `libs/security-core`, which is where both of them read it from. So are the three rules this guard applies
+  * to them: the read-only refusal's wording, which outcome a typed error is recorded as, and how a throwable
+  * is named without its message. All three are `MutationAuditPolicy`'s, never a copy here.
   *
   * ==Why the audit sink can never fail a mutation==
   *
@@ -129,13 +131,17 @@ object MutationGuard {
               .as(error.asLeft[A])
 
           case Right(profile) if profile.readOnly =>
-            val refusal: KuiError = ApplicationError.Refused(
-              ErrorCode.ReadOnly,
-              s"cluster ${profile.name} is configured read-only, so ${kind.operation} is not accepted"
-            )
+            val refusal = MutationAuditPolicy.readOnlyRefusal(profile.name, kind.operation)
 
-            logger.info(context)("refused: the cluster is read-only") >>
-              write(MutationOutcome.Refused, Map("reason" -> refusal.message)).as(refusal.asLeft[A])
+            // One step, as the outcome arms are: a cancellation between the log line and the record
+            // cannot leave a refusal unrecorded, and a failing logger is best-effort here as it is in
+            // `write`. Unguarded, it short-circuited the record and turned `KUI-READ-ONLY` into a 500.
+            Temporal[F]
+              .uncancelable { _ =>
+                logger.info(context)("refused: the cluster is read-only").handleError(_ => ()) >>
+                  write(MutationOutcome.Refused, Map("reason" -> refusal.message))
+              }
+              .as(refusal.asLeft[A])
 
           case Right(_) =>
             Temporal[F].uncancelable { poll =>
@@ -166,11 +172,12 @@ object MutationGuard {
                     write(MutationOutcome.Succeeded, Map.empty).as(value.asRight[KuiError])
 
                   case Right(Left(error)) =>
-                    val outcome =
-                      if error.code.httpStatus < 500 then MutationOutcome.Refused else MutationOutcome.Failed
-
-                    write(outcome, Map("reason" -> s"${error.code.wire}: ${error.message}"))
-                      .as(error.asLeft[A])
+                    // `KUI-TIMEOUT` is `Unknown`, like a cancellation: the request reached the broker and
+                    // nothing says it was not applied. Any other 4xx is `Refused`, any other 5xx `Failed`.
+                    write(
+                      MutationAuditPolicy.outcomeFor(error),
+                      Map("reason" -> s"${error.code.wire}: ${error.message}")
+                    ).as(error.asLeft[A])
                 }
             }
         }
@@ -181,8 +188,9 @@ object MutationGuard {
     *
     * Kafka and infrastructure exceptions routinely carry bootstrap strings, SASL principals, or rejected
     * configuration secrets in `getMessage`; writing raw exception messages into the audit trail or error logs
-    * violates ADR-023 and this guard's own contract.
+    * violates ADR-023 and this guard's own contract. The rule is `MutationAuditPolicy.describeThrowable`'s;
+    * this is the name the guard's call sites read it by.
     */
   private[produce] def describeFailure(failure: Throwable): String =
-    Option(failure.getClass.getSimpleName).filter(_.nonEmpty).getOrElse(failure.getClass.getName)
+    MutationAuditPolicy.describeThrowable(failure)
 }

@@ -10,7 +10,10 @@ import kui.connect.contract.ConnectEndpoints
 import kui.connect.contract.dto.*
 import kui.connect.domain.ConnectorOperation
 import kui.contracts.ErrorEnvelope
-import kui.security.SignedPrincipal
+import kui.http.principal.RbacGuard
+import kui.kernel.{ClusterId, ConnectName}
+import kui.security.rbac.{Action, Resource}
+import kui.security.{Principal, SignedPrincipal}
 
 /** The four routes, bound to use cases.
   *
@@ -30,31 +33,80 @@ import kui.security.SignedPrincipal
   * The permission is `SecuredRoutes`', the read-only refusal and the audit record are `MutationGuard`'s, the
   * classification of a rebalance is `ConnectHttp`'s, and the choice of section per worker is
   * `ConnectMapping`'s. This module validates two path parameters and turns one instant into a `fetchedAt`.
+  *
+  * ==Visibility (ADR-021)==
+  *
+  * The read is declared cluster-scoped, because a list filters rather than refuses, so the permission check
+  * admits anyone who may reach the cluster. Which Connect clusters each caller then sees is decided here,
+  * through `RbacGuard.visibilityFilter` over `CONNECT:VIEW` — the same name the writes are authorized
+  * against, so a grant on `analytics` neither restarts nor reads `payments`. A caller who may see none of a
+  * cluster's Connect clusters is answered `not_configured`, which is also what a cluster without Kafka
+  * Connect answers: a 403, or an empty list, would tell them that something they may not see exists. A
+  * deployment without roles takes the filter's fast path and is unaffected.
   */
 object ConnectRoutes {
 
+  /** The routes with no visibility filtering: every Connect cluster is visible to every caller.
+    *
+    * Kept so that callers built against it still compile. The per-request permission check still runs inside
+    * `secured`, but a list built this way returns the connectors, worker ids and failure traces of Connect
+    * clusters the caller may not see. Serve the routes through the overload that takes the service's
+    * [[RbacGuard]], as [[ConnectApi.routes]] does.
+    */
   def apply[F[_]: Async](
       connect: ConnectUseCases[F],
       secured: ConnectApi.Securing[F]
   ): List[ServerEndpoint[Any, F]] =
+    apply[F](connect, secured, RbacGuard.allowAll[F])
+
+  /** The routes, with the connector list narrowed to the Connect clusters the caller may see.
+    *
+    * @param guard
+    *   the same guard `secured` was built with, so that the route-level permission check and the row-level
+    *   visibility filter are decided by one policy
+    */
+  def apply[F[_]: Async](
+      connect: ConnectUseCases[F],
+      secured: ConnectApi.Securing[F],
+      guard: RbacGuard[F]
+  ): List[ServerEndpoint[Any, F]] =
     List(
-      connectorsRoute(connect, secured),
+      connectorsRoute(connect, secured, guard),
       operationRoute(ConnectEndpoints.pause, ConnectorOperation.Pause, connect, secured),
       operationRoute(ConnectEndpoints.resume, ConnectorOperation.Resume, connect, secured),
       operationRoute(ConnectEndpoints.restart, ConnectorOperation.Restart, connect, secured)
     )
 
-  /** `GET /internal/v1/clusters/{clusterId}/connect/connectors`. */
+  /** `GET /internal/v1/clusters/{clusterId}/connect/connectors`.
+    *
+    * The predicate reaches the use case, which leaves an invisible worker uncalled; the listing is narrowed
+    * again here as the backstop for an implementation that ignores it. That second pass is idempotent over an
+    * answer that was already filtered, and it means a lossy implementation can cost a worker call but can
+    * never hand a hidden worker's connectors to the caller.
+    */
   private def connectorsRoute[F[_]: Async](
       connect: ConnectUseCases[F],
-      secured: ConnectApi.Securing[F]
+      secured: ConnectApi.Securing[F],
+      guard: RbacGuard[F]
   ): ServerEndpoint[Any, F] =
     secured(ConnectEndpoints.connectors) { principal => cluster =>
+      val visible = visibleConnects(guard, principal, cluster)
+
       for {
         now <- Clock[F].realTimeInstant
-        answer <- connect.connectors(principal, cluster)
-      } yield answer.map(ConnectMapping.response(_, now))
+        answer <- connect.connectors(principal, cluster, visible)
+      } yield answer.map(listing => ConnectMapping.response(listing.restrictedTo(visible), now))
     }
+
+  /** Whether the caller may see the Connect cluster with this name on `cluster`. */
+  private def visibleConnects[F[_]](
+      guard: RbacGuard[F],
+      principal: Principal,
+      cluster: ClusterId
+  ): ConnectName => Boolean = {
+    val byName = guard.visibilityFilter(principal, cluster, Resource.Connect, Action.ConnectView)
+    connect => byName(connect.value)
+  }
 
   /** `POST /internal/v1/clusters/{clusterId}/connect/{connectName}/connectors/{connectorName}/{operation}`.
     *

@@ -61,13 +61,36 @@ object JwsPrincipalCodec {
       }
       .toLeft(new JwsCodec[F](keys, issuer))
 
+  /** The key ids that occur more than once in `keys`, each named once, in the order they first appear; empty
+    * for a well-formed key set.
+    *
+    * A key set must not reuse a `kid`. Signing picks a key by `notBefore` and stamps its `kid` on the token,
+    * while verification can only find a key by that `kid` -- so two secrets under one id let the two sides
+    * pick different secrets. With `[k1/A/1970, k1/B/2027]` the gateway signs with A until 2027 and then with
+    * B, and a verifier that remembered only one of them answers `401` for every internal call on one side of
+    * that instant: an outage that waits, silently, for a date. A composition root calls this at startup and
+    * refuses to start with a non-empty answer; [[make]] does not, so that its signature stays what callers
+    * already depend on, and its verifier tolerates the duplicate instead (see `JwsCodec`).
+    */
+  def duplicateKeyIds(keys: NonEmptyList[SigningKey]): List[String] = {
+    val kids = keys.toList.map(_.kid)
+    kids.distinct.filter(kid => kids.count(_ == kid) > 1)
+  }
+
   final private class JwsCodec[F[_]: MonadThrow](rawKeys: NonEmptyList[SigningKey], issuer: String)
       extends PrincipalCodec[F] {
 
     private val keys: NonEmptyList[SigningKey] =
       rawKeys.map(key => key.copy(key = Secret(key.key.value.clone())))
 
-    private val byKid: Map[String, SigningKey] = keys.toList.map(key => key.kid -> key).toMap
+    /** Every key under each id, in configuration order.
+      *
+      * A list rather than one key, as defence in depth behind [[duplicateKeyIds]]: keeping only the last key
+      * for a repeated id made verification look up a different secret from the one signing had chosen. A
+      * token is accepted when any key under its id verifies it, so the MAC checks per token are bounded by
+      * how many times the id is repeated -- once, for a well-formed key set.
+      */
+    private val byKid: Map[String, NonEmptyList[SigningKey]] = keys.groupBy(_.kid)
 
     def sign(claims: PrincipalClaims): F[SignedPrincipal] =
       MonadThrow[F].unit.flatMap { _ =>
@@ -119,6 +142,17 @@ object JwsPrincipalCodec {
         case failure: JOSEException => Left(PrincipalError.Malformed(failureText(failure)))
       }
 
+    /** Accepted when any of `candidates` verifies the signature, trying them in order and stopping at the
+      * first that does; otherwise the last candidate's refusal, which for a single key is exactly its own.
+      */
+    private def verifySignatureWithAny(
+        jws: JWSObject,
+        candidates: NonEmptyList[SigningKey]
+    ): Either[PrincipalError, Unit] =
+      candidates.tail.foldLeft(verifySignature(jws, candidates.head)) { (verified, key) =>
+        verified.orElse(verifySignature(jws, key))
+      }
+
     private def verifyParsed(
         jws: JWSObject,
         expected: ServiceId,
@@ -133,10 +167,10 @@ object JwsPrincipalCodec {
           (),
           PrincipalError.Malformed("unsupported JWS algorithm")
         )
-        key <- kid
+        candidates <- kid
           .flatMap(byKid.get)
           .toRight(PrincipalError.UnknownKeyId(kid.getOrElse("")))
-        _ <- verifySignature(jws, key)
+        _ <- verifySignatureWithAny(jws, candidates)
         _ <- Either.cond(
           Option(jws.getHeader.getCustomParam("iss")).map(_.toString).contains(issuer),
           (),

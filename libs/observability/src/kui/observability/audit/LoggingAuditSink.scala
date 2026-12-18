@@ -60,6 +60,25 @@ object LoggingAuditSink {
     */
   val DetailPrefix: String = "audit.detail."
 
+  /** `raw` made safe to write into an audit log message or field, by the same rule this sink applies to every
+    * resource, principal, before/after and detail value it writes.
+    *
+    * An audit sink that lives outside this package -- a service's own operation log, a Kafka sink -- writes
+    * strings a user chose: a topic, a connector name, a login subject. In the text log layout a CR or LF
+    * inside one of them ends the line and lets the rest forge an audit entry of its own, and an ANSI escape
+    * can rewrite what a terminal shows. This is the one public entry point to that rule, so that every audit
+    * trail neutralizes the same characters in the same way:
+    *
+    *   - C0 and C1 control characters, `DEL`, and the Unicode line and paragraph separators (U+2028, U+2029)
+    *     are escaped as visible text (`\r`, `\n`, `\t`, `\u001b`, ...) rather than dropped, so a reader can
+    *     still see that they were there;
+    *   - a value longer than 512 characters is cut and marked `...(truncated)`;
+    *   - anything else -- an ordinary single-line string within the bound -- is returned unchanged.
+    *
+    * Pure and total: it never fails, so calling it cannot make a sink refuse the operation it records.
+    */
+  def sanitize(raw: String): String = AuditLogSanitizer.sanitize(raw)
+
   def make[F[_]: Sync](logger: StructuredLogger[F]): AuditSink[F] = new AuditSink[F] {
 
     def record(entry: MutationRecord): F[Unit] = {

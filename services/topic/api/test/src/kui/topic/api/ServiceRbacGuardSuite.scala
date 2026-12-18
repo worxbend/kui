@@ -191,6 +191,62 @@ final class ServiceRbacGuardSuite extends CatsEffectSuite {
       }
   }
 
+  /** A snapshot whose totals differ by role: two payments topics, one large topic outside the role, and one
+    * undescribed topic outside the role that would withhold every sum if it were counted.
+    */
+  private def statisticsSnapshot: Snapshot[TopicSnapshot] =
+    TopicTestServer.online(
+      TopicSnapshot.of(
+        Vector(
+          summaryOf("payments.orders").copy(partitionCount = 3, sizeBytes = Some(30L)),
+          summaryOf("payments.refunds").copy(partitionCount = 2, sizeBytes = Some(20L)),
+          summaryOf("secrets").copy(partitionCount = 12, sizeBytes = Some(1_000L))
+        ),
+        Instant.parse("2026-09-04T09:00:00Z"),
+        incomplete = Map(TopicName.unsafe("secrets.incomplete") -> "unreadable")
+      )
+    )
+
+  test("the statistics count only the topics the caller may see") {
+    // The list and the names index already filter; a total that did not would tell a restricted caller
+    // how many topics they cannot see, how many partitions they hold and how much disk they use.
+    TopicTestServer
+      .resource(statisticsSnapshot, rbac = policy("payments\\..*", Action.TopicView))
+      .use { server =>
+        for {
+          statisticsResponse <- get(server, path("/topics/statistics"), Set(reader))
+          namesResponse <- get(server, path("/topics/names"), Set(reader))
+        } yield {
+          assertEquals(statisticsResponse.code.code, 200, statisticsResponse.body.fold(identity, identity))
+          val statistics = body(statisticsResponse)
+          val names = field(body(namesResponse), "names", "data").flatMap(_.asArray).map(_.size)
+
+          assertEquals(field(statistics, "statistics", "status"), Some(Json.fromString("ok")))
+          assertEquals(field(statistics, "statistics", "data", "topicCount"), Some(Json.fromInt(2)))
+          // The count the statistics region prints is the count of names the caller's tree shows.
+          assertEquals(names, Some(2))
+          assertEquals(field(statistics, "statistics", "data", "partitionCount"), Some(Json.fromLong(5L)))
+          assertEquals(field(statistics, "statistics", "data", "sizeBytes"), Some(Json.fromLong(50L)))
+          // `secrets.incomplete` is invisible, so it neither counts nor takes the sums away.
+          assertEquals(field(statistics, "statistics", "data", "incompleteTopics"), Some(Json.fromInt(0)))
+        }
+      }
+  }
+
+  test("the statistics of a deployment with no roles configured are the whole cluster's") {
+    TopicTestServer.resource(statisticsSnapshot).use { server =>
+      get(server, path("/topics/statistics"), Set.empty).map { response =>
+        assertEquals(response.code.code, 200, response.body.fold(identity, identity))
+        val statistics = body(response)
+
+        assertEquals(field(statistics, "statistics", "data", "topicCount"), Some(Json.fromInt(4)))
+        assertEquals(field(statistics, "statistics", "data", "partitionCount"), Some(Json.Null))
+        assertEquals(field(statistics, "statistics", "data", "sizeBytes"), Some(Json.Null))
+        assertEquals(field(statistics, "statistics", "data", "incompleteTopics"), Some(Json.fromInt(1)))
+      }
+    }
+  }
+
   test("a deployment with no roles configured is unaffected") {
     TopicTestServer
       .resource(

@@ -1,5 +1,7 @@
 package kui.topic.domain
 
+import kui.kernel.TopicName
+
 /** The cluster-wide totals the topics list draws above its table.
   *
   * `SCREENS-V4.md` §4.6 makes the load-bearing point about this document explicitly: the statistics are
@@ -17,6 +19,14 @@ package kui.topic.domain
   * wrong in the direction that reassures" this milestone exists to keep off a screen. The size total refuses
   * for that reason *and* for its own, because `describeLogDirs` can fail on a cluster whose describe worked —
   * so a cluster can honestly show a partition total beside an em dash for storage.
+  *
+  * ==Cluster-wide means everything the caller may see==
+  *
+  * The totals ignore the list's *search* filter, never its *permission* filter. A caller whose role covers
+  * `payments\..*` reads the totals of the payments topics: a count or a byte total that included topics they
+  * cannot list would tell them those topics exist, which is exactly what the list filtering instead of
+  * refusing is there to prevent (ADR-021). `TopicStatistics.of(snapshot, visible)` is that fold; a deployment
+  * without roles passes a predicate that admits everything and gets the whole cluster.
   *
   * @param topicCount
   *   every topic the scrape learned of, the ones it could not describe included. Not an `Option`: it comes
@@ -42,15 +52,25 @@ object TopicStatistics {
     * showing a size sit under a total showing an em dash, or the reverse, and neither screen would look wrong
     * on its own.
     */
-  def of(snapshot: TopicSnapshot): TopicStatistics = {
-    val described = snapshot.incomplete.isEmpty
+  def of(snapshot: TopicSnapshot): TopicStatistics = of(snapshot, _ => true)
+
+  /** The totals of one scrape, over only the topics `visible` admits.
+    *
+    * Every figure is restricted by the same predicate, the undescribed topics included: an incomplete topic
+    * the caller may not see neither counts towards `topicCount` nor withholds the sums, because a sum that
+    * vanished whenever an invisible topic failed to describe would itself say that the topic exists. The
+    * refusal rules are otherwise exactly the single-argument `of`'s, applied to the visible subset.
+    */
+  def of(snapshot: TopicSnapshot, visible: TopicName => Boolean): TopicStatistics = {
+    val topics = snapshot.topics.filter(row => visible(row.name))
+    val incomplete = snapshot.incomplete.keys.count(visible)
+    val described = incomplete == 0
 
     TopicStatistics(
-      topicCount = snapshot.names.size,
-      partitionCount = Option.when(described)(snapshot.topics.map(_.partitionCount.toLong).sum),
-      sizeBytes =
-        if described then Aggregate.sumOrRefuse(snapshot.topics.map(_.sizeBytes)) else None,
-      incompleteTopics = snapshot.incompleteCount
+      topicCount = snapshot.names.count(visible),
+      partitionCount = Option.when(described)(topics.map(_.partitionCount.toLong).sum),
+      sizeBytes = if described then Aggregate.sumOrRefuse(topics.map(_.sizeBytes)) else None,
+      incompleteTopics = incomplete
     )
   }
 

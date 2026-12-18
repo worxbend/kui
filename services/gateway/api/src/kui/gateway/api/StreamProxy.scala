@@ -1,6 +1,6 @@
 package kui.gateway.api
 
-import cats.effect.kernel.{Async, Ref, Resource}
+import cats.effect.kernel.{Async, Ref}
 import cats.effect.std.Queue
 import cats.syntax.all.*
 import fs2.{Chunk, Stream}
@@ -53,7 +53,8 @@ object StreamProxy {
     * criterion, and this is its middle link.
     *
     * An upstream failure is raised here rather than swallowed, so that the caller can decide what the client
-    * is told. [[withTerminalEvent]] is that decision for an SSE body.
+    * is told. [[withTerminalEvent]] is that decision for an SSE body. It is raised *after* every chunk the
+    * upstream delivered before failing, never instead of them: what arrived stands (ADR-032).
     *
     * @param queueSize
     *   values below one are treated as one. A queue of zero would be a stream that never moves, and failing
@@ -62,23 +63,35 @@ object StreamProxy {
     */
   def relay[F[_]: Async](upstream: Stream[F, Byte], queueSize: Int = DefaultQueueSize): Stream[F, Byte] =
     Stream
-      .eval(Queue.bounded[F, Option[Chunk[Byte]]](math.max(1, queueSize)))
-      .flatMap { queue =>
+      .eval(
+        (
+          Queue.bounded[F, Option[Chunk[Byte]]](math.max(1, queueSize)),
+          Ref.of[F, Option[Throwable]](None)
+        ).tupled
+      )
+      .flatMap { (queue, failure) =>
+        // The failure is recorded rather than raised out of the producer, and the end marker follows it into
+        // the queue, so the consumer drains every chunk that arrived before the failure and only then raises
+        // it. Raised from the producer, `concurrently` interrupted the consumer at once and whatever was still
+        // queued was lost — a race, so the last records before an upstream died sometimes never arrived.
+        //
+        // The marker is an ordinary step rather than a finaliser, because a finaliser cannot be cancelled: a
+        // producer offering into a full queue while the consumer is being cancelled must stop, not wait for a
+        // reader that has already gone.
         val producer =
           upstream.chunks
             .evalMap(chunk => queue.offer(Some(chunk)))
-            .onFinalizeCase {
-              // A normal upstream completion still has a live consumer, so waiting for room preserves every
-              // queued chunk before the termination marker. If the producer is being cancelled, the consumer
-              // has already stopped: a blocking offer into a full queue would make that cancellation hang.
-              case Resource.ExitCase.Succeeded => queue.offer(None)
-              case Resource.ExitCase.Canceled | Resource.ExitCase.Errored(_) => Async[F].unit
-            }
+            .handleErrorWith(cause => Stream.exec(failure.set(Some(cause)))) ++
+            Stream.exec(queue.offer(None))
+
+        val drained =
+          Stream.fromQueueNoneTerminatedChunk(queue) ++
+            Stream.eval(failure.get).flatMap(_.fold(Stream.empty.covaryAll[F, Byte])(Stream.raiseError[F]))
 
         // `concurrently` is what gives all three rules at once: the producer is cancelled when the consumer
-        // finishes or is cancelled, and a producer failure is raised into the consumer rather than leaving
-        // it waiting on a queue nobody will fill again.
-        Stream.fromQueueNoneTerminatedChunk(queue).concurrently(producer)
+        // finishes or is cancelled, and the consumer is never left waiting on a queue nobody will fill again,
+        // because the producer always ends by offering the marker.
+        drained.concurrently(producer)
       }
 
   /** Relays a body and guarantees it ends with one of ADR-035's terminal events.
@@ -110,18 +123,39 @@ object StreamProxy {
       onMissingTerminal: F[ErrorEnvelope],
       queueSize: Int = DefaultQueueSize
   ): Stream[F, Byte] =
-    Stream.eval(TerminalWatch[F]).flatMap { watch =>
+    withTerminalEventOnFailure(upstream, _ => onMissingTerminal, queueSize)
+
+  /** [[withTerminalEventF]], told *why* the upstream ended without a terminal event.
+    *
+    * The fallback receives the failure the upstream raised, or `None` when it closed cleanly having said
+    * nothing terminal. That distinction is what lets a relay keep the promise at the top of
+    * [[withTerminalEvent]] — the gateway does not replace the upstream's error with one of its own — for the
+    * one error an upstream can only report *before* its first byte: a service that refuses a stream answers
+    * with an ordinary error response rather than a stream, the client raises that typed refusal through the
+    * body, and without the cause every such refusal reached the browser as "the service could not be
+    * reached".
+    *
+    * The bytes and the framing are exactly those of [[withTerminalEventF]], which delegates here: an upstream
+    * terminal event still suppresses the fallback, and the fallback is still evaluated only if it is needed.
+    */
+  def withTerminalEventOnFailure[F[_]: Async](
+      upstream: Stream[F, Byte],
+      onMissingTerminal: Option[Throwable] => F[ErrorEnvelope],
+      queueSize: Int = DefaultQueueSize
+  ): Stream[F, Byte] =
+    Stream.eval((TerminalWatch[F], Ref.of[F, Option[Throwable]](None)).tupled).flatMap { (watch, failure) =>
       val body = relay(upstream, queueSize).chunks.evalTap(watch.observe).flatMap(Stream.chunk)
 
-      // `handleErrorWith` catches the upstream failure that `relay` raised, and the append after it covers
-      // the quieter case: an upstream that closed the connection cleanly having said nothing terminal.
-      body.handleErrorWith(_ => Stream.empty) ++ Stream
+      // `handleErrorWith` catches the upstream failure that `relay` raised and keeps it for the fallback; the
+      // append after it covers the quieter case: an upstream that closed the connection cleanly having said
+      // nothing terminal.
+      body.handleErrorWith(cause => Stream.exec(failure.set(Some(cause)))) ++ Stream
         .eval(watch.sawTerminal)
         .flatMap {
           case true => Stream.empty
           case false =>
             Stream
-              .eval(onMissingTerminal)
+              .eval(failure.get.flatMap(onMissingTerminal))
               .flatMap(envelope => Stream.emits(SseEvent.bytes(SseEvent.error(envelope))))
         }
     }

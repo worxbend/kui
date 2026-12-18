@@ -7,7 +7,7 @@ import cats.syntax.all.*
 
 import kui.cache.{BoundedCache, CacheMetrics}
 import kui.kernel.ClusterId
-import kui.kernel.error.{ErrorCode, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.testkit.KuiIOSuite
 
 /** What a user is allowed to write, what happens when they write something wrong, and the two properties that
@@ -52,6 +52,32 @@ final class CelFilterEngineSuite extends KuiIOSuite {
         result <- predicate.test(against)
       } yield result
     }
+
+  /** Every call the engine makes on its metrics, in order, as `(instrument, attribute)`.
+    *
+    * `FilterMetrics`' own scaladoc says the error count is *asserted* to be the number the stream reports.
+    * Until this fake existed nothing asserted it: the only counting fake answered `errored` with `IO.unit`,
+    * so deleting the engine's `flatTap` that counts runtime errors and timeouts left `libs.filter.test`
+    * green.
+    */
+  final private case class Counting(metrics: FilterMetrics[IO], calls: Ref[IO, List[(String, String)]])
+
+  private val counting: IO[Counting] =
+    Ref.of[IO, List[(String, String)]](Nil).map { calls =>
+      Counting(
+        new FilterMetrics[IO] {
+          def compiled(outcome: String): IO[Unit] = calls.update(_ :+ ("compiled" -> outcome))
+          def errored(kind: String): IO[Unit] = calls.update(_ :+ ("errored" -> kind))
+        },
+        calls
+      )
+    }
+
+  private def countedEngine(
+      metrics: FilterMetrics[IO],
+      limits: FilterLimits = generous
+  ): Resource[IO, MessageFilterPort[IO]] =
+    CelFilterEngine.resource[IO](cluster, limits, metrics, CacheMetrics.noop[IO])
 
   // ------------------------------------------------------------------ the environment
 
@@ -337,8 +363,8 @@ final class CelFilterEngineSuite extends KuiIOSuite {
     val instant = FilterLimits.default.copy(evaluationDeadline = 1.nanosecond)
     val attempts = 50
 
-    def runAll(limits: FilterLimits): IO[List[Either[FilterError, Boolean]]] =
-      engine(limits).use { port =>
+    def runAll(limits: FilterLimits, metrics: FilterMetrics[IO]): IO[List[Either[FilterError, Boolean]]] =
+      countedEngine(metrics, limits).use { port =>
         for {
           id <- orFail(port.register("record.partition == 3"))
           predicate <- orFail(port.predicate(id, None))
@@ -347,8 +373,12 @@ final class CelFilterEngineSuite extends KuiIOSuite {
       }
 
     for {
-      impatient <- runAll(instant)
-      patient <- runAll(generous)
+      impatientCount <- counting
+      impatient <- runAll(instant, impatientCount.metrics)
+      impatientCalls <- impatientCount.calls.get
+      patientCount <- counting
+      patient <- runAll(generous, patientCount.metrics)
+      patientCalls <- patientCount.calls.get
     } yield {
       val timedOut = impatient.collect { case Left(FilterError.Timeout(afterMs)) => afterMs }
       assert(
@@ -358,8 +388,15 @@ final class CelFilterEngineSuite extends KuiIOSuite {
       // The reported figure is the deadline itself, in milliseconds, because that is what reaches the
       // browse's `done` event and the user's screen.
       assert(timedOut.forall(_ == 0L), timedOut.toString)
+      // Every timeout the browse sees is one the dashboard sees, and nothing else is counted as an error.
+      assertEquals(
+        impatientCalls.filter(_._1 == "errored"),
+        List.fill(timedOut.size)("errored" -> "timeout"),
+        "the timeout counter disagrees with the timeouts the browse observed"
+      )
       // Nothing escapes as an exception, and nothing times out when there is time.
       assertEquals(patient, List.fill(attempts)(Right(true)), "a generous deadline still refused a record")
+      assertEquals(patientCalls, List("compiled" -> "success"), "a successful evaluation was counted")
     }
   }
 
@@ -468,7 +505,17 @@ final class CelFilterEngineSuite extends KuiIOSuite {
   }
 
   test("an unknown id with no source is refused rather than silently matching everything") {
-    engine().use(_.predicate(FilterId.of("never registered"), None)).map(result => assert(result.isLeft))
+    // Pinned to the exact refusal: `isLeft` alone also accepted a mismatch error, a compile error or an
+    // infrastructure failure, none of which tells the browser "send the source with it".
+    val id = FilterId.of("never registered")
+    engine()
+      .use(_.predicate(id, None))
+      .map(result =>
+        assertEquals(
+          result.swap.toOption,
+          Some(ApplicationError.NotFound("filter", id.value, ErrorCode.Validation))
+        )
+      )
   }
 
   test("a source that does not hash to the id it was sent with is refused") {
@@ -502,8 +549,23 @@ final class CelFilterEngineSuite extends KuiIOSuite {
 
   test("the test endpoint reports a runtime error rather than swallowing it") {
     // During a browse a runtime error is counted and the record excluded. On the test endpoint the error
-    // *is* the answer the user came for.
-    engine().use(_.test("record.value.nosuchfield == 'x'", record)).map(result => assert(result.isLeft))
+    // *is* the answer the user came for — so it is pinned to exactly the sentence a browse of the same
+    // record reports, as a validation error with no field details, rather than to "some Left".
+    val source = "record.value.nosuchfield == 'x'"
+    engine().use { port =>
+      for {
+        id <- orFail(port.register(source))
+        predicate <- orFail(port.predicate(id, None))
+        browsed <- predicate.test(record)
+        tested <- port.test(source, record)
+      } yield browsed match {
+        case Left(failure @ FilterError.Runtime(message)) =>
+          assert(message.nonEmpty, "a runtime error with no message tells the user nothing")
+          assertEquals(tested, Left(ApplicationError.Invalid(failure.describe, Nil)))
+          assertEquals(tested.swap.toOption.map(_.code), Some(ErrorCode.Validation))
+        case other => fail(s"expected the browse to see a runtime error, got $other")
+      }
+    }
   }
 
   test("the test endpoint reports a compile error with its code") {
@@ -521,14 +583,9 @@ final class CelFilterEngineSuite extends KuiIOSuite {
 
   test("warm cache hits reuse prepared programs without recompiling") {
     for {
-      compiles <- Ref.of[IO, List[String]](Nil)
-      metrics = new FilterMetrics[IO] {
-        def compiled(outcome: String): IO[Unit] = compiles.update(_ :+ outcome)
-        def errored(kind: String): IO[Unit] = IO.unit
-      }
+      count <- counting
       source = "record.value.status == 'FAILED'"
-      results <- CelFilterEngine
-        .resource[IO](cluster, generous, metrics, CacheMetrics.noop[IO])
+      results <- countedEngine(count.metrics)
         .use { port =>
           for {
             id <- orFail(port.register(source))
@@ -539,10 +596,43 @@ final class CelFilterEngineSuite extends KuiIOSuite {
             r3 <- port.test(source, record)
           } yield (r1, r2, r3)
         }
-      recorded <- compiles.get
+      recorded <- count.calls.get
     } yield {
       assertEquals(results, (Right(true), Right(true), Right(true)))
-      assertEquals(recorded, List("success"))
+      // One compile, and no error counted for three evaluations that all decided.
+      assertEquals(recorded, List("compiled" -> "success"))
+    }
+  }
+
+  test("a compile failure is counted exactly once, as a failed compilation and not as a record error") {
+    for {
+      count <- counting
+      result <- countedEngine(count.metrics).use(_.register("record.partition =="))
+      recorded <- count.calls.get
+    } yield {
+      assertEquals(result.swap.toOption.map(_.code), Some(ErrorCode.FilterCompile))
+      assertEquals(recorded, List("compiled" -> "failure"))
+    }
+  }
+
+  test("every runtime error during a browse is counted once, as errored(runtime)") {
+    // The number on the operator's dashboard and the `filterErrors` on the user's screen are the same
+    // number, record for record — so three undecidable records are three increments, not one and not none.
+    val source = "record.value.nosuchfield == 'x'"
+    val records = 3
+    for {
+      count <- counting
+      results <- countedEngine(count.metrics).use { port =>
+        for {
+          id <- orFail(port.register(source))
+          predicate <- orFail(port.predicate(id, None))
+          results <- List.fill(records)(record).traverse(predicate.test)
+        } yield results
+      }
+      recorded <- count.calls.get
+    } yield {
+      assert(results.forall(_.left.exists(_.kind == "runtime")), results.toString)
+      assertEquals(recorded, ("compiled" -> "success") :: List.fill(records)("errored" -> "runtime"))
     }
   }
 

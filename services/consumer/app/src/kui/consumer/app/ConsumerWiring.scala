@@ -5,12 +5,11 @@ import java.security.SecureRandom
 
 import scala.concurrent.duration.*
 
+import cats.Parallel
 import cats.effect.kernel.{Async, Resource}
 import cats.syntax.all.*
-import cats.{Applicative, Parallel}
 import fs2.io.file.Files
 import org.typelevel.log4cats.StructuredLogger
-import sttp.tapir.AnyEndpoint
 import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.interceptor.Interceptor
 
@@ -31,8 +30,8 @@ import kui.kernel.group.GroupState
 import kui.kernel.{ClusterId, GroupId, Offset, Secret, TopicPartition}
 import kui.observability.Telemetry
 import kui.observability.audit.LoggingAuditSink
-import kui.security.rbac.{ClusterFlags, RbacPolicy, ResourceAccess}
-import kui.security.{Principal, PrincipalCodec}
+import kui.security.PrincipalCodec
+import kui.security.rbac.{ClusterFlags, RbacPolicy}
 
 /** Everything the consumer service needs in order to be served, with no listener started.
   *
@@ -291,45 +290,31 @@ object ConsumerWiring {
           withPort(_.deleteGroup(id))
       }
 
-  /** Evaluates RBAC and per-cluster `readOnly` flags against the live `ClusterProfiles` snapshot. */
+  /** This service's permission check, over the read-only flags of the live `ClusterProfiles` snapshot.
+    *
+    * `RbacGuard.live` and not a hand-written decorator. The decorator this replaced forwarded `authorize`,
+    * `authorizeWithBody` and `authorizeResources` and nothing else, so the methods `SecuredRoutes` actually
+    * calls fell through to the trait's lossy defaults: `authorizeSegments` re-split the decoded path, and
+    * `DELETE .../clusters/prod/consumer-groups/dev%2Fx%2Fy` was decided for cluster `dev` and group `y`;
+    * `visibilityFilter` answered `_ => true`, so the list, the lag poll and a topic's Consumers tab showed
+    * every group to everyone in the all-in-one deployment. `live` overrides every method and reads the flags
+    * once per decision.
+    *
+    * A cluster the snapshot does not hold is writable here, on purpose: the use case is what answers
+    * `KUI-CLUSTER-NOT-FOUND` for it, and refusing it here would turn that 404 into a 403.
+    */
   private[app] def liveRbacGuard[F[_]: Async](
       rbac: RbacPolicy,
       profiles: ClusterProfiles[F],
       logger: StructuredLogger[F]
   ): RbacGuard[F] =
-    new RbacGuard[F] {
-      private def currentGuard: F[RbacGuard[F]] =
-        profiles.all.map { current =>
-          RbacGuard.fromPolicy[F](
-            rbac,
-            cluster => ClusterFlags(current.get(cluster).exists(_.readOnly)),
-            logger
-          )
-        }
-
-      def authorize(
-          principal: Principal,
-          endpoint: AnyEndpoint,
-          requestPath: String
-      ): F[Either[KuiError, Unit]] =
-        currentGuard.flatMap(_.authorize(principal, endpoint, requestPath))
-
-      override def authorizeWithBody(
-          principal: Principal,
-          endpoint: AnyEndpoint,
-          requestPath: String,
-          bodyResources: Map[String, List[String]]
-      ): F[Either[KuiError, Unit]] =
-        currentGuard.flatMap(_.authorizeWithBody(principal, endpoint, requestPath, bodyResources))
-
-      override def authorizeResources(
-          principal: Principal,
-          cluster: ClusterId,
-          operation: String,
-          resources: List[ResourceAccess]
-      )(using Applicative[F]): F[Either[KuiError, Unit]] =
-        currentGuard.flatMap(_.authorizeResources(principal, cluster, operation, resources))
-    }
+    RbacGuard.live[F](
+      rbac,
+      profiles.all.map(current =>
+        (cluster: ClusterId) => ClusterFlags(current.get(cluster).exists(_.readOnly))
+      ),
+      logger
+    )
 
   /** The port for a cluster KUI has never been told about. Every method is the same 404. */
   private def notConfigured[F[_]: Async](cluster: ClusterId): GroupAdminPort[F] = {
@@ -359,8 +344,11 @@ object ConsumerWiring {
     * The log line is not noise. "Your reset wizard stopped working after a deploy" and "your reset wizard
     * stops working every time it lands on the other replica" are both this line's absence, and an operator
     * reading a startup log is the only person positioned to notice before a user does.
+    *
+    * `private[app]` so that `ConsumerWiringSuite` can assert the generated key's size and freshness without a
+    * broker.
     */
-  private def signingKey[F[_]: Async](
+  private[app] def signingKey[F[_]: Async](
       configured: Option[Secret[String]],
       logger: StructuredLogger[F]
   ): F[Secret[Array[Byte]]] =
@@ -371,7 +359,7 @@ object ConsumerWiring {
           .flatTap(_ => logger.info("plan tokens are signed with the configured kui.streaming.cursorKey"))
       case None =>
         Async[F]
-          .delay(Secret(randomKey()))
+          .blocking(Secret(randomKey()))
           .flatTap(_ =>
             logger.info(
               "no kui.streaming.cursorKey is configured; plan tokens are signed with a key generated for " +
@@ -381,10 +369,17 @@ object ConsumerWiring {
           )
     }
 
-  /** 256 bits from the platform's secure source. */
+  /** 256 bits from the platform's CSPRNG.
+    *
+    * `new SecureRandom()` and not `SecureRandom.getInstanceStrong`: on Linux the strong instance is
+    * `NativePRNGBlocking`, which reads `/dev/random` and can stall a freshly booted container for as long as
+    * the kernel takes to gather entropy. The default instance is a CSPRNG seeded from the same source, and is
+    * what `TopicWiring` already uses for the same key. The call still runs on the blocking pool, so a slow
+    * seed never holds a compute thread.
+    */
   private def randomKey(): Array[Byte] = {
     val bytes = new Array[Byte](32)
-    SecureRandom.getInstanceStrong.nextBytes(bytes)
+    new SecureRandom().nextBytes(bytes)
     bytes
   }
 }

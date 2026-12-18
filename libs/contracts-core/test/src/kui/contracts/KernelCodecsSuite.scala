@@ -89,6 +89,79 @@ final class KernelCodecsSuite extends ScalaCheckSuite {
     roundTrips(TopicPartition(TopicName.unsafe("orders"), PartitionId.unsafe(2)))
   }
 
+  /** Kafka's protocol `STRING` bound, the longest group id a broker can report. Declared before the
+    * generators that use it, because a class initialises its fields in order.
+    */
+  private val GroupIdProtocolBound: Int = 32767
+
+  /** Any character a UTF-8 wire can carry, with the URL- and JSON-significant ones made likely.
+    *
+    * Lone surrogates are left out. Kafka decodes ids as UTF-8, and a decoder replaces a malformed sequence
+    * rather than producing half a pair, so no broker-reported id contains one.
+    */
+  private val wireChar: Gen[Char] = Gen.frequency(
+    4 -> Gen.asciiPrintableChar,
+    2 -> Gen.oneOf('/', '%', '?', '#', ' ', '"', '\\', '.', '\n', '\u0000'),
+    2 -> Gen.choose('\u0080', '\uD7FF'),
+    1 -> Gen.choose('\uE000', '\uFFFD')
+  )
+
+  /** Strings of every length the old 255-character cap refused or allowed, with the protocol bound itself and
+    * the empty id thrown in.
+    */
+  private val groupIdCandidate: Gen[String] = Gen.frequency(
+    6 -> Gen.chooseNum(1, 600).flatMap(n => Gen.stringOfN(n, wireChar)),
+    1 -> Gen.const(""),
+    1 -> Gen.const("g" * GroupIdProtocolBound),
+    1 -> Gen.const("g" * (GroupIdProtocolBound + 1))
+  )
+
+  private val groupIdPath: sttp.tapir.Codec[String, GroupId, sttp.tapir.CodecFormat.TextPlain] =
+    summon[sttp.tapir.Codec[String, GroupId, sttp.tapir.CodecFormat.TextPlain]]
+
+  property("every group id the kernel accepts survives both the JSON and the path codec unchanged") {
+    // The consumer service encodes the ids Kafka listed with `_.value`, and the gateway decodes them with
+    // `GroupId.from`. If the two disagree, a single listed group fails the whole decode, and the gateway
+    // reports the consumer service as unreachable.
+    forAll(groupIdCandidate) { raw =>
+      GroupId.from(raw) match {
+        case Right(id) =>
+          roundTrips(id)
+          assertEquals(id.asJson, Json.fromString(raw))
+          assertEquals(groupIdPath.decode(groupIdPath.encode(id)).map(_.value), DecodeResult.Value(raw))
+        case Left(_) =>
+          assert(
+            decode[GroupId](Json.fromString(raw).noSpaces).isLeft,
+            s"a refused id decoded: ${raw.length}"
+          )
+      }
+    }
+  }
+
+  test("a group id longer than 255 characters decodes, because Kafka accepts and lists one") {
+    val raw = "team.orders." + "x" * 288
+    assertEquals(raw.length, 300)
+    assertEquals(decode[GroupId](Json.fromString(raw).noSpaces).map(_.value), Right(raw))
+    assertEquals(groupIdPath.decode(raw).map(_.value), DecodeResult.Value(raw))
+  }
+
+  test("a group id decodes up to the protocol's bound and is refused one character past it") {
+    val atBound = "g" * GroupIdProtocolBound
+    assertEquals(
+      decode[GroupId](Json.fromString(atBound).noSpaces).map(_.value.length),
+      Right(atBound.length)
+    )
+    assert(decode[GroupId](Json.fromString(atBound + "g").noSpaces).isLeft)
+  }
+
+  test("the empty group id is refused by both codecs, since no path segment can carry it") {
+    assert(decode[GroupId](Json.fromString("").noSpaces).isLeft)
+    groupIdPath.decode("") match {
+      case DecodeResult.Error(_, KernelDecodeFailure(error)) => assertEquals(error.fieldName, "groupId")
+      case other => fail(s"expected a decode error carrying a ValidationError, got $other")
+    }
+  }
+
   test("a value the kernel would refuse does not decode, and says why") {
     val failure = decode[ClusterId](""""Not A Slug"""")
     assert(failure.isLeft)

@@ -1,12 +1,18 @@
 package kui.ksql.app
 
+import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
 
-import scala.concurrent.duration.DurationInt
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 import cats.data.NonEmptyList
 import cats.effect.IO
+import cats.effect.kernel.Resource
+import cats.syntax.all.*
+import com.sun.net.httpserver.{HttpExchange, HttpServer}
 import io.circe.Printer
 import io.circe.parser.parse
 import io.circe.syntax.*
@@ -294,4 +300,182 @@ final class KsqlWiringSuite extends CatsEffectSuite {
         }
     }
   }
+
+  // -----------------------------------------------------------------------------------------------
+  // One pool per server
+  // -----------------------------------------------------------------------------------------------
+
+  test("the pool each ksqlDB gets is sized by the bulkhead and the push-query cap, with a short queue") {
+    // Written out rather than read back from the object, so a change to any of them has to change this.
+    assertEquals(KsqlWiring.MaxPushQueriesPerServer.value, 10)
+    assertEquals(KsqlWiring.MaxQueuedPerServer, 8)
+    assertEquals(KsqlWiring.TransportCapacity.finite, 8)
+    assertEquals(KsqlWiring.TransportCapacity.streaming, 10)
+    assertEquals(KsqlWiring.TransportCapacity.queuedPerPool, 8)
+    // The invariant that matters: the pool never has fewer connections than the bulkhead admits calls,
+    // so a call the bulkhead let in never waits for a connection another of this server's calls holds.
+    assertEquals(KsqlWiring.TransportCapacity.finite, KsqlWiring.MaxConcurrentPerServer.value)
+  }
+
+  test("ksqlDB servers that stop answering hold only their own connections, so a healthy one still answers") {
+    // The defect: one process-wide pool of ten connections behind every cluster's ksqlDB. Two servers that
+    // accepted calls and never answered — each only up to its own bulkhead of eight — held all ten between
+    // them, so a healthy server's calls waited for a connection inside their own `callTimeout`, timed out,
+    // and counted towards opening its own breaker for a fault that was not its own.
+    val stalledIds = List(ClusterId.unsafe("stalled-a"), ClusterId.unsafe("stalled-b"))
+    val healthyId = ClusterId.unsafe("healthy")
+    val fill = KsqlWiring.MaxConcurrentPerServer.value
+    // What the one shared pool had: `HttpTls.Capacity`'s default, which is what it was built with.
+    val sharedPool = kui.http.upstream.HttpTls.Capacity().finite
+
+    (loopback(answer = None), loopback(answer = None), loopback(answer = Some("[]"))).tupled.use {
+      (stalledA, stalledB, healthy) =>
+        val healthySettings = loopbackSettings(healthy, 3.seconds)
+        val clusters =
+          stalledIds
+            .zip(List(stalledA, stalledB))
+            .map((id, at) => loopbackCluster(id, loopbackSettings(at, 30.seconds))) :+
+            loopbackCluster(healthyId, healthySettings)
+        val healthyUpstream = KsqlWiring.upstreamConfig(healthyId, healthySettings, UrlPolicy.Dev).name
+        val arrived = IO((stalledA.arrived.get, stalledB.arrived.get))
+
+        FakeStructuredLogger[IO].flatMap { logger =>
+          KsqlWiring
+            .make[IO](
+              clusters = clusters,
+              policy = UrlPolicy.Dev,
+              rbac = RbacPolicy.Disabled,
+              cursorKey = Some(Secret("test-cursor-key")),
+              telemetry = Telemetry.noop[IO],
+              principals = loopbackCodec,
+              logger = logger
+            )
+            .use { server =>
+              val backend = TapirStreamStubInterpreter(
+                server.interceptors,
+                StreamBackendStub[IO, Fs2Streams[IO]](summon)
+              )
+                .whenServerEndpointsRunLogic(server.routes)
+                .backend()
+
+              def objects(cluster: ClusterId): IO[Response[String]] = {
+                val at = s"/internal/v1/clusters/${cluster.value}/ksql/objects"
+                signedFor("GET", at).flatMap(principal =>
+                  basicRequest
+                    .get(Uri.unsafeParse(s"http://ksql$at"))
+                    .header(KuiEndpoint.PrincipalHeader, principal.value)
+                    .response(asStringAlways)
+                    .send(backend)
+                )
+              }
+
+              for {
+                hung <- stalledIds.flatMap(id => List.fill(fill)(objects(id))).parSequence_.start
+                // The stalled servers now hold at least as many connections as the shared pool ever had.
+                _ <- eventually(arrived)((a, b) => a + b >= sharedPool)
+                concurrent <- List.fill(6)(objects(healthyId)).parSequence
+                // Sequentially, after the burst: a breaker opened by the burst would refuse these.
+                sequential <- List.fill(6)(objects(healthyId)).sequence
+                _ <- hung.cancel
+                entries <- logger.entries
+              } yield {
+                (concurrent ++ sequential)
+                  .foreach(response => assertEquals(response.code.code, 200, response.body))
+                assert(
+                  !entries.exists(_.message == s"circuit for $healthyUpstream is now open"),
+                  clue = entries.map(_.message)
+                )
+              }
+            }
+        }
+    }
+  }
+
+  /** A loopback ksqlDB. With an `answer` it replies with that body; without one it accepts every request and
+    * never replies until the resource is released, counting what arrived.
+    */
+  final private class Loopback(val url: SafeUrl, val arrived: AtomicInteger)
+
+  private def loopback(answer: Option[String]): Resource[IO, Loopback] =
+    for {
+      // The executor's threads are not daemons, so it is released (after the server stops) rather than
+      // leaked. A cached pool, because every stalled request holds a thread of its own.
+      pool <- Resource.make(IO.delay(Executors.newCachedThreadPool()))(pool =>
+        IO.blocking(pool.shutdownNow()).void
+      )
+      release <- Resource.eval(IO.delay(new CountDownLatch(1)))
+      arrived <- Resource.eval(IO.delay(new AtomicInteger(0)))
+      server <- Resource.make(
+        IO.blocking {
+          val server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+          server.setExecutor(pool)
+          server.createContext(
+            "/",
+            (exchange: HttpExchange) => {
+              val _ = exchange.getRequestBody.readAllBytes()
+              val _ = arrived.incrementAndGet()
+              answer match {
+                case None =>
+                  val _ = release.await(60L, TimeUnit.SECONDS)
+                  exchange.close()
+                case Some(body) =>
+                  val bytes = body.getBytes(StandardCharsets.UTF_8)
+                  exchange.getResponseHeaders.add("Content-Type", "application/json")
+                  exchange.sendResponseHeaders(200, bytes.length.toLong)
+                  exchange.getResponseBody.write(bytes)
+                  exchange.close()
+              }
+            }
+          )
+          server.start()
+          server
+        }
+      )(server => IO.blocking(server.stop(0)))
+      // Released before the server stops, so no handler is still waiting when it does.
+      _ <- Resource.onFinalize(IO.delay(release.countDown()))
+    } yield new Loopback(SafeUrl.unsafe(s"http://127.0.0.1:${server.getAddress.getPort}"), arrived)
+
+  private def loopbackSettings(at: Loopback, callTimeout: FiniteDuration): KsqlSettings =
+    KsqlSettings(
+      urls = NonEmptyList.one(at.url),
+      auth = UpstreamAuthConfig.Anonymous,
+      callTimeout = callTimeout,
+      streamTimeout = 1.minute
+    )
+
+  private def loopbackCluster(id: ClusterId, ksql: KsqlSettings): ClusterConfig =
+    configOf(Some(ksql)).copy(id = id, name = id.value)
+
+  private val loopbackCodec: PrincipalCodec[IO] =
+    JwsPrincipalCodec
+      .make[IO](
+        NonEmptyList.of(
+          SigningKey("test-1", Secret(Array.fill[Byte](32)(7)), Instant.parse("2020-01-01T00:00:00Z"))
+        ),
+        "kui-gateway"
+      )
+      .getOrElse(fail("test key too short"))
+
+  private def signedFor(method: String, path: String): IO[SignedPrincipal] =
+    IO.realTimeInstant.flatMap(now =>
+      loopbackCodec.sign(
+        PrincipalClaims(
+          subject = UserName.unsafe("alice"),
+          roles = Set.empty,
+          kind = PrincipalKind.Session,
+          sessionRef = None,
+          issuedAt = now,
+          expiresAt = now.plusSeconds(60L),
+          audience = KsqlApi.Id,
+          requestDigest = RequestDigest.ofRequestLine(method, path)
+        )
+      )
+    )
+
+  private def eventually[A](read: IO[A])(holds: A => Boolean): IO[A] =
+    read
+      .flatMap(value =>
+        if holds(value) then IO.pure(value) else IO.sleep(10.millis) >> eventually(read)(holds)
+      )
+      .timeout(10.seconds)
 }

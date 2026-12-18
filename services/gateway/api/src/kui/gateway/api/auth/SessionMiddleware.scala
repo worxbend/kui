@@ -69,7 +69,8 @@ import kui.security.{Principal, PrincipalKind}
   *   1. **Stamp `Set-Cookie`** ([[RequestInterceptor.transformResultEffect]]), reading the same attribute
   *      back off the request once a response exists, only when attachment minted a new session. Existing
   *      sessions are never restamped: a delayed response must not overwrite a later sign-in's rotation.
-  *      Sign-in routes explicitly output their rotated cookie.
+  *      Sign-in routes explicitly output their rotated cookie. The same step marks every API response, and
+  *      every response carrying a session cookie, `Cache-Control: no-store` ([[withCachePolicy]]).
   *
   * Installed as a block, after `EdgeHeaders` and before `KuiInterceptors`, in `GatewayWiring`'s chain:
   * `Cookie` is not an `X-Kui-*` header so the edge strip does not touch it, and this decision belongs beside
@@ -315,7 +316,7 @@ object SessionMiddleware {
           now,
           Some(
             // A sender already blocked by its own budget must not spend everybody else's allowance.
-            creation.tryAcquire(ClientAddress.of(request, trustedProxies), 30, 1.minute).flatMap {
+            creation.tryAcquire(ClientAddress.bucketOf(request, trustedProxies), 30, 1.minute).flatMap {
               case false => false.pure[F]
               case true => creation.tryAcquire("all", 600, 1.minute)
             }
@@ -487,7 +488,8 @@ object SessionMiddleware {
   }
 
   // -----------------------------------------------------------------------------------------------
-  // 3. Stamp Set-Cookie on whatever response came back, for every endpoint at once.
+  // 3. Stamp Set-Cookie, and the API's cache policy, on whatever response came back, for every endpoint
+  //    at once.
   // -----------------------------------------------------------------------------------------------
 
   private def stampCookieInterceptor[F[_]: Sync](
@@ -497,20 +499,79 @@ object SessionMiddleware {
     RequestInterceptor.transformResultEffect[F](
       new RequestInterceptor.RequestResultEffectTransform[F] {
         def apply[B](request: ServerRequest, result: F[RequestResult[B]]): F[RequestResult[B]] =
-          result.map { requestResult =>
-            request.attribute(Attribute) match {
-              case None => requestResult
-              case Some(session) if !cookieValue(request).contains(session.id.value) =>
-                requestResult match {
-                  case RequestResult.Response(response, source) =>
-                    RequestResult.Response(stampCookie(response, session, basePath, secureCookies), source)
-                  case failure => failure
-                }
-              case Some(_) => requestResult
-            }
+          result.map {
+            case RequestResult.Response(response, source) =>
+              RequestResult.Response(stamped(request, response, basePath, secureCookies), source)
+            case failure => failure
           }
       }
     )
+
+  /** The response as it leaves the session boundary: the cookie of a session minted for this request, if
+    * there was one, and then the API's cache policy ([[withCachePolicy]]).
+    */
+  private def stamped[B](
+      request: ServerRequest,
+      response: ServerResponse[B],
+      basePath: String,
+      secure: Boolean
+  ): ServerResponse[B] = {
+    val withCookie = request.attribute(Attribute) match {
+      case Some(session) if !cookieValue(request).contains(session.id.value) =>
+        stampCookie(response, session, basePath, secure)
+      case _ => response
+    }
+    withCachePolicy(withCookie, isApi(RequestSegments.of(request), basePath))
+  }
+
+  /** Whether a path is the gateway's own API (`/api/v1/...`, under the base path), health probes included.
+    */
+  private[auth] def isApi(pathSegments: List[String], basePath: String): Boolean =
+    underBasePath(pathSegments, basePath).exists(_.startsWith(ApiSegments))
+
+  /** `Cache-Control: no-store` on every API response, and on any response that carries a session cookie.
+    *
+    * The API answers per-user state — `/auth/me` carries the session's CSRF secret beside the principal and
+    * its permissions — and the first response of a session carries the session cookie itself. Neither may be
+    * kept by a shared cache or a CDN in front of the gateway (a deployment behind a reverse proxy is what
+    * `server.basePath` exists for), and a response with no cache directive at all is one such a cache is
+    * allowed to store heuristically. That is the session-fixation hazard [[ensureSession]] describes, closed
+    * from the other side.
+    *
+    * Two different strengths, on purpose:
+    *
+    *   - **A response that carries a session cookie is always `no-store`**, replacing whatever the route
+    *     said: the route chose its policy without knowing a credential would be attached to its answer, and a
+    *     cacheable credential is never right.
+    *   - **Any other API response gets `no-store` only if it declares no policy of its own.** A route that
+    *     knows its answer is safe to cache can still say so.
+    *
+    * `X-Content-Type-Options: nosniff` rides along on API responses, so an error body that echoes a path the
+    * caller typed can never be content-sniffed into something a browser would render. The static assets under
+    * `/ui/` are touched by neither: they keep their own `no-cache` and `ETag` revalidation policy.
+    *
+    * `private[auth]` so the table can be asserted directly, including the route-declared case no route
+    * exercises today.
+    */
+  private[auth] def withCachePolicy[B](response: ServerResponse[B], api: Boolean): ServerResponse[B] = {
+    val cached =
+      if alreadyCarriesSessionCookie(response) then
+        response.copy(headers =
+          response.headers.filterNot(_.is(CacheControl)) :+ Header(CacheControl, NoStore)
+        )
+      else if api && !response.headers.exists(_.is(CacheControl)) then
+        response.copy(headers = response.headers :+ Header(CacheControl, NoStore))
+      else response
+
+    if api && !cached.headers.exists(_.is(ContentTypeOptions)) then
+      cached.copy(headers = cached.headers :+ Header(ContentTypeOptions, NoSniff))
+    else cached
+  }
+
+  private val CacheControl: String = "Cache-Control"
+  private[auth] val NoStore: String = "no-store"
+  private val ContentTypeOptions: String = "X-Content-Type-Options"
+  private val NoSniff: String = "nosniff"
 
   /** Appends the session cookie, unless the route already set one of its own.
     *

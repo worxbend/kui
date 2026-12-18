@@ -134,11 +134,13 @@ object ConsumerTestServer {
       IO.pure(notThisCluster[TopicConsumersView](cluster).getOrElse(Right(view)))
   }
 
-  /** One empty snapshot for [[Cluster]], which is all the mutation routes read it for. */
-  final class StubSnapshots extends GroupSnapshots[IO] {
+  /** One snapshot for [[Cluster]] — empty unless a suite supplies one, which is all the mutation routes read
+    * it for. A suite that drives the real `GroupListUseCase` passes the groups it wants listed.
+    */
+  final class StubSnapshots(held: GroupSnapshot = GroupSnapshot.empty(At)) extends GroupSnapshots[IO] {
 
     private val cell: SnapshotCell[IO, GroupSnapshot] = new SnapshotCell[IO, GroupSnapshot] {
-      private val snapshot = Snapshot(Some(GroupSnapshot.empty(At)), SnapshotStatus.Online, Some(At))
+      private val snapshot = Snapshot(Some(held), SnapshotStatus.Online, Some(At))
       def get: IO[Snapshot[GroupSnapshot]] = IO.pure(snapshot)
       def refresh: IO[Snapshot[GroupSnapshot]] = IO.pure(snapshot)
       def invalidate: IO[Snapshot[GroupSnapshot]] = IO.pure(snapshot)
@@ -268,10 +270,10 @@ object ConsumerTestServer {
       computedAt = At
     )
 
-  def lagView(changed: List[LagUpdate]): LagPollView =
+  def lagView(changed: List[LagUpdate], gone: List[GroupId] = Nil): LagPollView =
     LagPollView(
       changed = changed,
-      gone = Nil,
+      gone = gone,
       token = LagToken.of(Cluster, 7L),
       nextPollMs = 30_000L,
       full = true
@@ -292,6 +294,7 @@ object ConsumerTestServer {
   def resource(
       groups: List[GroupSummary] = Nil,
       lag: List[LagUpdate] = Nil,
+      gone: List[GroupId] = Nil,
       forTopic: TopicConsumersView = TopicConsumersView(Topic, Nil, Fresh, At),
       freshness: SnapshotFreshness = Fresh,
       // What this service allows on its own account, independently of whatever the gateway decided. It
@@ -299,7 +302,12 @@ object ConsumerTestServer {
       // the suite that is about the guard passes a real policy.
       rbac: RbacPolicy = RbacPolicy.Disabled,
       clusterFlags: Map[ClusterId, ClusterFlags] = Map.empty,
-      snapshots: GroupSnapshots[IO] = new StubSnapshots
+      snapshots: GroupSnapshots[IO] = new StubSnapshots,
+      // The list use case, when a suite needs the real one rather than a fixed page — the visibility
+      // suite does, because the totals it asserts are computed there and nowhere else.
+      list: Option[GroupListUseCase[IO]] = None,
+      // Likewise the lag poll, for a suite that needs the real "empty means every group" rule.
+      lagPoll: Option[LagPollUseCase[IO]] = None
   ): Resource[IO, (ConsumerTestServer, Stubs)] =
     OtelJavaTestkit.inMemory[IO]().evalMap { testkit =>
       for {
@@ -317,9 +325,9 @@ object ConsumerTestServer {
         val reset = new StubReset(planned, plannedScopes, applied)
 
         val routes = ConsumerApi.routes[IO](
-          new StubList(listView(groups).copy(freshness = freshness)),
+          list.getOrElse(new StubList(listView(groups).copy(freshness = freshness))),
           detail,
-          new StubLag(lagView(lag)),
+          lagPoll.getOrElse(new StubLag(lagView(lag, gone))),
           new StubForTopic(forTopic),
           snapshots,
           reset,

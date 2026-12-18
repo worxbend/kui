@@ -61,7 +61,7 @@ object TopicRoutes {
     // the same order for the gateway's proxy routes, which are derived from that list in order.
     List(
       listTopics(snapshots, secured, guard),
-      topicStatistics(snapshots, secured),
+      topicStatistics(snapshots, secured, guard),
       topicNames(snapshots, secured, guard),
       getTopic(detail, secured),
       topicConfig(config, secured),
@@ -107,18 +107,29 @@ object TopicRoutes {
     * that the load-bearing fact of the screen: `TOTAL TOPICS` reads 128 while the filtered table shows three,
     * and a total computed from the rows would track the search box instead.
     *
+    * "Whole" means every topic the caller may see, through the same `visibilityFilter` the list and the names
+    * index apply. The totals ignore the search box but never the caller's role: a count, a partition total or
+    * a byte total that included topics a restricted caller cannot list would tell them those topics exist,
+    * which is what the list filtering instead of refusing is there to prevent (ADR-021). A deployment with no
+    * roles takes the filter's fast path and sees the whole cluster, as before.
+    *
     * It reuses the list's snapshot, so the statistics region costs no admin call and cannot disagree with the
     * table under it about how many topics there are.
     */
   private def topicStatistics[F[_]: Async](
       snapshots: TopicSnapshots[F],
-      secured: TopicApi.Securing[F]
+      secured: TopicApi.Securing[F],
+      guard: RbacGuard[F]
   ): ServerEndpoint[Any, F] =
-    secured(TopicEndpoints.topicStatistics) { _ => cluster =>
+    secured(TopicEndpoints.topicStatistics) { principal => cluster =>
       withSnapshot(snapshots, cluster) { snapshot =>
         Clock[F].realTimeInstant.map { now =>
+          val isVisible = guard.visibilityFilter(principal, cluster, Resource.Topic, Action.TopicView)
+          val visible: TopicName => Boolean = name => isVisible(name.value)
           TopicStatisticsResponse(
-            TopicSections.of(snapshot, now)(topics => TopicMapping.statistics(TopicStatistics.of(topics)))
+            TopicSections.of(snapshot, now)(topics =>
+              TopicMapping.statistics(TopicStatistics.of(topics, visible))
+            )
           )
         }
       }

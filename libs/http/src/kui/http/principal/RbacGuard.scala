@@ -46,6 +46,23 @@ import kui.security.rbac.{
   * only in the request body, which the gateway does not decode. `SecuredRoutes.withBody` has the decoded
   * input in hand and is where that check belongs; it is not implemented here yet, and the endpoints in that
   * position are enumerated by the gateway's `EndpointAuthorizationSuite` rather than left to be discovered.
+  *
+  * ==Implementing it==
+  *
+  * Do not, if it can be helped. Only [[authorize]] is abstract, and every other method has a default that
+  * exists so that the trait could grow without breaking the implementations that predate it — which makes
+  * every default **lossy**, and one of them **fail-open**:
+  *
+  *   - [[authorizeSegments]] and [[authorizeWithBodySegments]] drop the decoded segments and re-split the
+  *     joined path, so a `%2F` inside a path parameter shifts which segment is read as the cluster;
+  *   - [[authorizeWithBody]] drops the body-named resources and checks the path alone;
+  *   - [[authorizeResources]] answers `Right(())` without checking anything;
+  *   - [[visibilityFilter]] shows everything.
+  *
+  * [[SecuredRoutes]] only ever calls the segment-aware methods, so a guard that overrides [[authorize]] alone
+  * is consulted through the lossy defaults on every request. Build a guard with [[RbacGuard.fromPolicy]] when
+  * the cluster flags are fixed, or with [[RbacGuard.live]] when they come from a snapshot that changes at
+  * runtime; both override every method.
   */
 trait RbacGuard[F[_]] {
 
@@ -63,8 +80,10 @@ trait RbacGuard[F[_]] {
     * Passing decoded path segments directly prevents `%2F`-encoded `/` characters inside a path parameter
     * from shifting segment alignment when [[EndpointAuthorization.pathValue]] aligns segments from the right.
     *
-    * Defaults to [[authorize]] for compatibility with custom implementations; [[RbacGuard.fromPolicy]]
-    * overrides this to pass `requestSegments` directly without re-splitting `requestPath` on `/`.
+    * Defaults to [[authorize]] for compatibility with custom implementations. The default is **lossy**: it
+    * ignores `requestSegments` and lets the implementation re-split the decoded `requestPath`, which is the
+    * misalignment this method exists to prevent. [[RbacGuard.fromPolicy]] and [[RbacGuard.live]] override it
+    * to pass `requestSegments` through unchanged.
     */
   def authorizeSegments(
       principal: Principal,
@@ -77,8 +96,10 @@ trait RbacGuard[F[_]] {
   /** Authorizes an endpoint carrying [[kui.contracts.rbac.NameSource.RequestBody]] requirements against the
     * concrete resource names decoded from its request body.
     *
-    * Defaults to [[authorize]] for compatibility with custom implementations; [[RbacGuard.fromPolicy]]
-    * overrides this to enforce exact pattern matching via [[EndpointDecision.decideWithBody]].
+    * Defaults to [[authorize]] for compatibility with custom implementations. The default is **lossy**: it
+    * ignores `bodyResources`, so the names in the body are never checked. [[RbacGuard.fromPolicy]] and
+    * [[RbacGuard.live]] override it to enforce exact pattern matching via
+    * [[EndpointDecision.decideWithBody]].
     */
   def authorizeWithBody(
       principal: Principal,
@@ -90,9 +111,9 @@ trait RbacGuard[F[_]] {
 
   /** Segment-aware counterpart to [[authorizeWithBody]].
     *
-    * Defaults to [[authorizeWithBody]] for compatibility with custom implementations;
-    * [[RbacGuard.fromPolicy]] overrides this to pass `requestSegments` directly without re-splitting
-    * `requestPath` on `/`.
+    * Defaults to [[authorizeWithBody]] for compatibility with custom implementations. The default is
+    * **lossy** twice over: it ignores `requestSegments`, and [[authorizeWithBody]]'s own default then ignores
+    * `bodyResources`. [[RbacGuard.fromPolicy]] and [[RbacGuard.live]] override it to pass both through.
     */
   def authorizeWithBodySegments(
       principal: Principal,
@@ -106,8 +127,10 @@ trait RbacGuard[F[_]] {
   /** Authorizes an explicit list of resource accesses on `cluster`, used by endpoints whose target resources
     * are carried inside a decoded request body rather than path parameters (for example multi-topic track).
     *
-    * Defaults to `Right(())` for compatibility with custom implementations; [[RbacGuard.fromPolicy]]
-    * overrides this to evaluate `Rbac.decide` and refuse unauthorized accesses uniformly with 403.
+    * Defaults to `Right(())` for compatibility with custom implementations. The default **fails open**: a
+    * guard that does not override it allows every access it is asked about. [[RbacGuard.fromPolicy]] and
+    * [[RbacGuard.live]] override it to evaluate `Rbac.decide` and refuse unauthorized accesses uniformly with
+    * 403.
     */
   def authorizeResources(
       @unused principal: Principal,
@@ -120,8 +143,9 @@ trait RbacGuard[F[_]] {
   /** Returns a per-resource visibility predicate for list/index endpoints on `cluster`.
     *
     * List endpoints filter rather than refusing with 403 (ADR-021): a denial would leak the existence of
-    * unauthorized resources. Defaults to `_ => true` for compatibility with custom implementations;
-    * [[RbacGuard.fromPolicy]] overrides this to evaluate `Rbac.decide` against each named resource.
+    * unauthorized resources. Defaults to `_ => true` for compatibility with custom implementations, which
+    * **shows everything**; [[RbacGuard.fromPolicy]] and [[RbacGuard.live]] override it to evaluate
+    * `Rbac.decide` against each named resource.
     */
   def visibilityFilter(
       @unused principal: Principal,
@@ -327,5 +351,90 @@ object RbacGuard {
               )
               .as(refusal.asLeft[Unit])
         }
+    }
+
+  /** [[fromPolicy]], over cluster flags that are read again for every decision.
+    *
+    * For a composition root whose clusters change while it runs — profiles resolved from the config store,
+    * say — so a cluster made read-only a minute ago is refused writes now, not after a restart. Every
+    * effectful method reads `currentFlags` once and forwards to [[fromPolicy]] over that snapshot with its
+    * own arguments unchanged: the decoded segments, the body-named resources and the `Applicative` all reach
+    * the real check. This is the point of the combinator. A hand-written decorator that forwards only
+    * [[RbacGuard.authorize]] leaves every other method on the trait's lossy defaults, and since
+    * [[SecuredRoutes]] calls the segment-aware methods, that guard re-splits a joined, decoded path — so a
+    * request for `consumer-groups/team%2Fapp` on `prod` is decided for cluster `consumer-groups` and group
+    * `app`.
+    *
+    * [[RbacGuard.visibilityFilter]] is synchronous, so it cannot read `currentFlags`; it decides as though
+    * every cluster were writable. That is exact for the `VIEW` actions list endpoints filter by, which the
+    * read-only gate never refuses. For an altering action it can show an item on a read-only cluster, but
+    * only as a hint: the mutation itself still goes through the effectful checks above, which read the
+    * current flags and refuse it.
+    *
+    * @param currentFlags
+    *   the flags of every cluster as they are now, evaluated once per decision
+    */
+  def live[F[_]: Sync](
+      policy: RbacPolicy,
+      currentFlags: F[ClusterId => ClusterFlags],
+      logger: StructuredLogger[F]
+  ): RbacGuard[F] =
+    new RbacGuard[F] {
+
+      private val current: F[RbacGuard[F]] =
+        currentFlags.map(flagsFor => fromPolicy[F](policy, flagsFor, logger))
+
+      private val flagIndependent: RbacGuard[F] =
+        fromPolicy[F](policy, _ => ClusterFlags.Writable, logger)
+
+      def authorize(
+          principal: Principal,
+          endpoint: AnyEndpoint,
+          requestPath: String
+      ): F[Either[KuiError, Unit]] =
+        current.flatMap(_.authorize(principal, endpoint, requestPath))
+
+      override def authorizeSegments(
+          principal: Principal,
+          endpoint: AnyEndpoint,
+          requestPath: String,
+          requestSegments: List[String]
+      ): F[Either[KuiError, Unit]] =
+        current.flatMap(_.authorizeSegments(principal, endpoint, requestPath, requestSegments))
+
+      override def authorizeWithBody(
+          principal: Principal,
+          endpoint: AnyEndpoint,
+          requestPath: String,
+          bodyResources: Map[String, List[String]]
+      ): F[Either[KuiError, Unit]] =
+        current.flatMap(_.authorizeWithBody(principal, endpoint, requestPath, bodyResources))
+
+      override def authorizeWithBodySegments(
+          principal: Principal,
+          endpoint: AnyEndpoint,
+          requestPath: String,
+          requestSegments: List[String],
+          bodyResources: Map[String, List[String]]
+      ): F[Either[KuiError, Unit]] =
+        current.flatMap(
+          _.authorizeWithBodySegments(principal, endpoint, requestPath, requestSegments, bodyResources)
+        )
+
+      override def authorizeResources(
+          principal: Principal,
+          cluster: ClusterId,
+          operation: String,
+          resources: List[ResourceAccess]
+      )(using F: Applicative[F]): F[Either[KuiError, Unit]] =
+        current.flatMap(_.authorizeResources(principal, cluster, operation, resources)(using F))
+
+      override def visibilityFilter(
+          principal: Principal,
+          cluster: ClusterId,
+          resource: Resource,
+          action: Action
+      ): String => Boolean =
+        flagIndependent.visibilityFilter(principal, cluster, resource, action)
     }
 }

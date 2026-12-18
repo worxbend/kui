@@ -1,7 +1,7 @@
 package kui.alerts.app
 
 import cats.Parallel
-import cats.effect.kernel.{Async, Resource}
+import cats.effect.kernel.{Async, Resource, Sync}
 import cats.syntax.all.*
 import fs2.Stream
 import fs2.io.file.Files
@@ -30,6 +30,7 @@ import kui.http.health.ReadinessCheck
 import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.kafka.admin.{KafkaClusterAdmin, KafkaGroupAdmin}
 import kui.kafka.{AdminClientPool, AdminMetrics}
+import kui.kernel.ClusterId
 import kui.observability.Telemetry
 import kui.security.PrincipalCodec
 import kui.security.rbac.{ClusterFlags, RbacPolicy}
@@ -166,22 +167,7 @@ object AlertsWiring {
       // The permission check this service runs for itself, over the same declaration on the same
       // endpoints the gateway read (ADR-021). Read-only comes from the current resolved profiles,
       // so an acknowledgement on a read-only cluster is refused here whether or not the gateway was asked.
-      permissions = new RbacGuard[F] {
-        def authorize(
-            principal: kui.security.Principal,
-            endpoint: sttp.tapir.AnyEndpoint,
-            requestPath: String
-        ): F[Either[kui.kernel.error.KuiError, Unit]] =
-          currentClusters.flatMap(current =>
-            RbacGuard
-              .fromPolicy[F](
-                rbac,
-                cluster => ClusterFlags(current.find(_.id == cluster).forall(_.readOnly)),
-                logger
-              )
-              .authorize(principal, endpoint, requestPath)
-          )
-      }
+      permissions = permissionsOver[F](rbac, currentClusters, logger)
     } yield AlertsServer(
       routes = AlertsApi.routes[F](
         useCases,
@@ -199,6 +185,34 @@ object AlertsWiring {
       capabilities = AlertsApi.capabilityDocument[F](capabilities, logger)
     )
   }
+
+  /** This service's own permission check (ADR-021), over the cluster profiles as they are at each decision.
+    *
+    * `RbacGuard.live` rather than a decorator written here. The decorator this replaced forwarded `authorize`
+    * alone, and every other method of the trait has a lossy default: `SecuredRoutes` asks the segment-aware
+    * methods, so the acknowledgement route — whose event id is a free-form path parameter — was decided on a
+    * re-split of the decoded path, and an event id carrying `%2F` moved the cluster check onto the `alerts`
+    * segment. `authorizeResources` fell through to the trait's allow-everything default.
+    *
+    * A cluster the current profiles do not name is read-only, so an acknowledgement aimed at one is refused
+    * by this check before the use case is asked about it — the fail-closed answer the decorator gave too.
+    *
+    * @param currentClusters
+    *   the live collectors' profiles, read once per decision so a cluster made read-only a minute ago is
+    *   refused acknowledgements now rather than after a restart
+    */
+  private[app] def permissionsOver[F[_]: Sync](
+      rbac: RbacPolicy,
+      currentClusters: F[List[ClusterConfig]],
+      logger: StructuredLogger[F]
+  ): RbacGuard[F] =
+    RbacGuard.live[F](
+      rbac,
+      currentClusters.map(current =>
+        (cluster: ClusterId) => ClusterFlags(current.find(_.id == cluster).forall(_.readOnly))
+      ),
+      logger
+    )
 
   /** Durable when a Kafka metadata store exists; explicit in-memory compatibility otherwise.
     *

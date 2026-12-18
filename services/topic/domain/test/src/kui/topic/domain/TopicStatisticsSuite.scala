@@ -2,6 +2,9 @@ package kui.topic.domain
 
 import java.time.Instant
 
+import org.scalacheck.Gen
+import org.scalacheck.Prop.forAll
+
 import kui.kernel.{BrokerId, PartitionId, TopicName}
 import kui.testkit.KuiSuite
 
@@ -98,6 +101,90 @@ final class TopicStatisticsSuite extends KuiSuite {
 
     assertEquals(TopicStatistics.of(snapshot).topicCount, 2)
     assertEquals(snapshot.names.size, snapshot.names.distinct.size)
+  }
+
+  // ---------------------------------------------------------------------------------- visibility (ADR-021)
+
+  private val payments: TopicName => Boolean = _.value.startsWith("payments.")
+
+  test("aVisibilityPredicateRestrictsEveryFigureToTheTopicsTheCallerMaySee") {
+    // A restricted caller must not learn from a total that topics outside their role exist.
+    val snapshot = TopicSnapshot.of(
+      Vector(
+        row("payments.orders", 4, Some(10L)),
+        row("payments.refunds", 2, Some(5L)),
+        row("secrets", 12, Some(1_000L))
+      ),
+      at
+    )
+
+    assertEquals(
+      TopicStatistics.of(snapshot, payments),
+      TopicStatistics(topicCount = 2, partitionCount = Some(6L), sizeBytes = Some(50L), incompleteTopics = 0)
+    )
+  }
+
+  test("anIncompleteTopicTheCallerMayNotSeeNeitherCountsNorWithholdsTheSums") {
+    // If an invisible topic's failed describe still took the sums away, the em dash would itself say that
+    // the caller is missing something.
+    val snapshot = TopicSnapshot.of(
+      Vector(row("payments.orders", 4, Some(10L))),
+      at,
+      Map(TopicName.unsafe("secrets.audit") -> "unreadable")
+    )
+
+    assertEquals(
+      TopicStatistics.of(snapshot, payments),
+      TopicStatistics(topicCount = 1, partitionCount = Some(4L), sizeBytes = Some(40L), incompleteTopics = 0)
+    )
+  }
+
+  test("anIncompleteTopicTheCallerMaySeeIsCountedAndWithholdsTheSums") {
+    val snapshot = TopicSnapshot.of(
+      Vector(row("payments.orders", 4, Some(10L)), row("secrets", 1, Some(1L))),
+      at,
+      Map(TopicName.unsafe("payments.audit") -> "unreadable", TopicName.unsafe("secrets.audit") -> "x")
+    )
+
+    assertEquals(
+      TopicStatistics.of(snapshot, payments),
+      TopicStatistics(topicCount = 2, partitionCount = None, sizeBytes = None, incompleteTopics = 1)
+    )
+  }
+
+  test("aCallerWhoMaySeeNothingGetsZeroesAndNotTheClusterTotals") {
+    val snapshot = TopicSnapshot.of(Vector(row("secrets", 3, Some(7L))), at)
+
+    assertEquals(
+      TopicStatistics.of(snapshot, _ => false),
+      TopicStatistics(topicCount = 0, partitionCount = Some(0L), sizeBytes = Some(0L), incompleteTopics = 0)
+    )
+  }
+
+  property("aRestrictedFoldNeverReportsMoreThanTheCallerCouldListThemselves") {
+    // Whatever the predicate, the count is exactly the visible names and the partition total is exactly the
+    // visible rows' — the same numbers the caller could add up from `/topics/names` and `/topics`.
+    forAll(TopicGenerators.snapshot, Gen.choose(1, 4)) { (snapshot, modulus) =>
+      val visible: TopicName => Boolean = name => math.floorMod(name.value.hashCode, modulus) == 0
+      val statistics = TopicStatistics.of(snapshot, visible)
+
+      assertEquals(statistics.topicCount, snapshot.names.count(visible))
+      assertEquals(
+        statistics.partitionCount,
+        Some(snapshot.topics.filter(row => visible(row.name)).map(_.partitionCount.toLong).sum)
+      )
+      assert(statistics.topicCount <= TopicStatistics.of(snapshot).topicCount)
+    }
+  }
+
+  test("aPredicateAdmittingEverythingIsTheUnrestrictedFold") {
+    val snapshot = TopicSnapshot.of(
+      Vector(row("orders", 12, Some(1024L)), row("payments", 3, None)),
+      at,
+      Map(TopicName.unsafe("audit") -> "unreadable")
+    )
+
+    assertEquals(TopicStatistics.of(snapshot, _ => true), TopicStatistics.of(snapshot))
   }
 
   private def partition(id: Int, size: Option[Long]): PartitionView =

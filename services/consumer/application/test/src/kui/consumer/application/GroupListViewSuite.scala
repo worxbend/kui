@@ -46,7 +46,10 @@ final class GroupListViewSuite extends KuiIOSuite {
     * the read waits on the cell's own `refresh`, which joins the pass already in flight (or runs one) and
     * returns only once a pass has landed; the timeout fails a snapshot that never arrives instead of hanging.
     */
-  private def viewOf(query: GroupQuery): IO[GroupListView] =
+  private def viewOf(query: GroupQuery): IO[GroupListView] = viewOf(query, None)
+
+  /** The same, through the visibility overload when `visible` is given. */
+  private def viewOf(query: GroupQuery, visible: Option[String => Boolean]): IO[GroupListView] =
     for {
       profiles <- ConsumerRig.profiles()
       port <- ConsumerRig.port(
@@ -54,16 +57,23 @@ final class GroupListViewSuite extends KuiIOSuite {
       )
       view <- ConsumerRig
         .snapshots(port, profiles)
-        .use(snapshots => loaded(snapshots, query).timeout(5.seconds))
+        .use(snapshots => loaded(snapshots, query, visible).timeout(5.seconds))
     } yield view
 
-  private def loaded(snapshots: GroupSnapshots[IO], query: GroupQuery): IO[GroupListView] =
+  private def loaded(
+      snapshots: GroupSnapshots[IO],
+      query: GroupQuery,
+      visible: Option[String => Boolean]
+  ): IO[GroupListView] =
     for {
       cell <- snapshots
         .of(ConsumerRig.Cluster)
         .flatMap(IO.fromOption(_)(new AssertionError("the cluster has no snapshot cell")))
       _ <- cell.refresh
-      result <- GroupListUseCase.make[IO](snapshots).list(ConsumerRig.Cluster, query)
+      useCase = GroupListUseCase.make[IO](snapshots)
+      result <- visible.fold(useCase.list(ConsumerRig.Cluster, query))(
+        useCase.list(ConsumerRig.Cluster, query, _)
+      )
       view <- result match {
         case Right(fresh) if fresh.freshness.isFresh => IO.pure(fresh)
         case Right(stale) => IO.raiseError(new AssertionError(s"the list is not fresh: ${stale.freshness}"))
@@ -108,6 +118,88 @@ final class GroupListViewSuite extends KuiIOSuite {
 
   test("aRequestThatWasNotClampedCarriesNoNotes") {
     viewOf(GroupQuery.Default).map(view => assertEquals(view.notes, Nil))
+  }
+
+  // ------------------------------------------------------------------------------ visibility (ADR-021)
+
+  /** A caller whose role covers every group but `shipping`, the cluster's only `DEAD` one. */
+  private val notShipping: String => Boolean = _ != "shipping"
+
+  test("aHiddenGroupIsNeitherListedNorCountedNorReflectedInTheStateCounts") {
+    // Each of the three would tell the caller that a group outside their role exists: the row by name, the
+    // total by being one higher than the rows add up to, and the chip by offering a state none of their
+    // groups is in.
+    viewOf(GroupQuery.Default, Some(notShipping)).map { view =>
+      assertEquals(view.page.items.map(_.groupId.value), List("audit", "billing", "orders"))
+      assertEquals(view.page.totalItems, Some(3L))
+      assertEquals(view.stateCounts, Map(GroupState.Stable -> 2, GroupState.Empty -> 1))
+    }
+  }
+
+  test("theVisibleStateCountsAreStillCountedBeforeTheStateFilter") {
+    // Visibility comes first and the state filter after it, so the chips keep their "before the filter"
+    // meaning — over the groups the caller may see.
+    viewOf(GroupQuery.Default.copy(states = Set(GroupState.Empty)), Some(notShipping)).map { view =>
+      assertEquals(view.page.items.map(_.groupId.value), List("audit"))
+      assertEquals(view.page.totalItems, Some(1L))
+      assertEquals(view.stateCounts, Map(GroupState.Stable -> 2, GroupState.Empty -> 1))
+    }
+  }
+
+  test("searchingForAHiddenGroupByNameFindsNothing") {
+    viewOf(GroupQuery.Default.copy(search = Some("ship")), Some(notShipping)).map { view =>
+      assertEquals(view.page.items, Nil)
+      assertEquals(view.page.totalItems, Some(0L))
+    }
+  }
+
+  test("aCallerWhoMaySeeNoGroupGetsAnEmptyPageAndNoStates") {
+    viewOf(GroupQuery.Default, Some(_ => false)).map { view =>
+      assertEquals(view.page.items, Nil)
+      assertEquals(view.page.totalItems, Some(0L))
+      assertEquals(view.stateCounts, Map.empty[GroupState, Int])
+    }
+  }
+
+  test("aPredicateAdmittingEveryGroupIsTheUnfilteredList") {
+    for {
+      unfiltered <- viewOf(GroupQuery.Default)
+      everything <- viewOf(GroupQuery.Default, Some(_ => true))
+    } yield {
+      assertEquals(everything.page, unfiltered.page)
+      assertEquals(everything.stateCounts, unfiltered.stateCounts)
+      assertEquals(everything.notes, unfiltered.notes)
+    }
+  }
+
+  test("anImplementationThatPredatesTheOverloadDelegatesToItsUnfilteredList") {
+    // Source compatibility: an implementation written before the overload still compiles and answers
+    // through its own `list`. It shows everything, which is why the route also filters the rows.
+    val fixed = GroupListView(
+      page = GroupListUseCase.applyQuery(rows, GroupQuery.Default, index),
+      freshness = SnapshotFreshness.Fresh(ConsumerRig.At),
+      incompleteCoordinators = 0,
+      stateCounts = Map.empty,
+      notes = Nil
+    )
+    val legacy = new GroupListUseCase[IO] {
+      def list(
+          cluster: kui.kernel.ClusterId,
+          query: GroupQuery
+      ): IO[Either[kui.kernel.error.KuiError, GroupListView]] = IO.pure(Right(fixed))
+    }
+
+    legacy
+      .list(ConsumerRig.Cluster, GroupQuery.Default, notShipping)
+      .map(answer => assertEquals(answer, Right(fixed)))
+  }
+
+  test("stateCountsOfCountsOnlyTheStatesPresent") {
+    assertEquals(
+      GroupListUseCase.stateCountsOf(rows),
+      Map(GroupState.Stable -> 2, GroupState.Empty -> 1, GroupState.Dead -> 1)
+    )
+    assertEquals(GroupListUseCase.stateCountsOf(Vector.empty), Map.empty[GroupState, Int])
   }
 
   test("aDescendingSortByIdReversesTheList") {

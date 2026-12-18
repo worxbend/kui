@@ -11,9 +11,9 @@ import java.util.Base64
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
-import cats.effect.{Async, IO, Ref}
+import cats.effect.{Async, IO, Ref, Resource}
 import cats.syntax.all.*
-import fs2.io.file.{Files, Path}
+import fs2.io.file.{FileHandle, Files, Flag, Flags, Path, WriteCursor}
 
 import kui.kafka.auth.ClientPropertyRenderer.StoreRole
 import kui.kernel.cluster.*
@@ -252,6 +252,93 @@ final class KeyStoreMaterializerSuite extends KuiIOSuite {
         survived.forall(_ == 0.toByte),
         "the keystore's bytes survived the release under a second reference to the same inode"
       )
+    }
+  }
+
+  /** What the wipe did to the filesystem, in the order it did it. */
+  private enum WipeStep {
+    case Opened(file: String, flags: Flags)
+    case Forced
+    case Deleted(directory: String)
+  }
+
+  /** A `Files` that records the wipe's three observable steps and otherwise delegates.
+    *
+    * `writeCursor` is the only way into a file that `cleanUp` uses, so it records the flags. `writeStore`
+    * goes through `writeAll`, which opens its cursor inside the real `Files` and is never seen here. The
+    * cursor's handle is wrapped in its turn, so that `force` is recorded when it completes.
+    */
+  private def recordingFiles(steps: Ref[IO, List[WipeStep]]): Files[IO] = {
+    val delegate = Files[IO]
+    def record(step: WipeStep): IO[Unit] = steps.update(_ :+ step)
+
+    def recordingHandle(handle: FileHandle[IO]): FileHandle[IO] = {
+      val onHandle: InvocationHandler = (_: Any, method: Method, args: Array[Object] | Null) => {
+        val result = if args == null then method.invoke(handle) else method.invoke(handle, args*)
+        if method.getName == "force" then result.asInstanceOf[IO[Unit]].flatTap(_ => record(WipeStep.Forced))
+        else result
+      }
+      Proxy
+        .newProxyInstance(classOf[FileHandle[IO]].getClassLoader, Array(classOf[FileHandle[IO]]), onHandle)
+        .asInstanceOf[FileHandle[IO]]
+    }
+
+    val onFiles: InvocationHandler = (_: Any, method: Method, args: Array[Object] | Null) =>
+      (method.getName, args) match {
+        case ("writeCursor", arguments: Array[Object]) =>
+          method
+            .invoke(delegate, arguments*)
+            .asInstanceOf[Resource[IO, WriteCursor[IO]]]
+            .evalTap(_ => record(WipeStep.Opened(arguments(0).toString, arguments(1).asInstanceOf[Flags])))
+            .map(cursor => WriteCursor(recordingHandle(cursor.file), cursor.offset))
+        case ("deleteRecursively", arguments: Array[Object]) =>
+          record(WipeStep.Deleted(arguments(0).toString)) >>
+            method.invoke(delegate, arguments*).asInstanceOf[IO[Unit]]
+        case (_, arguments: Array[Object]) => method.invoke(delegate, arguments*)
+        case (_, null) => method.invoke(delegate)
+      }
+
+    Proxy
+      .newProxyInstance(classOf[Files[IO]].getClassLoader, Array(classOf[Files[IO]]), onFiles)
+      .asInstanceOf[Files[IO]]
+  }
+
+  test("the wipe overwrites a store in place and flushes it before the directory is deleted") {
+    /*
+     * `Flags.Write` is Write + Create + Truncate. Opened with it, the wipe first truncated the store to
+     * zero bytes, which handed the key's blocks back to the filesystem with the key still in them, and the
+     * zeroes then landed on newly allocated blocks. Nothing forced them out either, and the kernel rarely
+     * writes back the dirty pages of a file that is about to be unlinked. The hard-link witness above
+     * cannot see this: an inode truncated and rewritten reads back as the same number of zeroes. So this
+     * case watches the calls.
+     */
+    val security = inlineTruststore(StoreType.Pkcs12, storeBase64("PKCS12"))
+
+    for {
+      steps <- Ref.of[IO, List[WipeStep]](Nil)
+      path <- KeyStoreMaterializer
+        .resource[IO](connection(security))(using Async[IO], recordingFiles(steps))
+        .use {
+          case Left(error) => IO(fail(error.message))
+          case Right(paths) => IO.pure(paths.getOrElse(StoreRole.TrustStore, fail("no path")))
+        }
+      recorded <- steps.get
+    } yield {
+      val file = JPath.of(path)
+      recorded match {
+        case List(WipeStep.Opened(opened, flags), WipeStep.Forced, WipeStep.Deleted(directory)) =>
+          assertEquals(opened, path)
+          assertEquals(directory, file.getParent.toString)
+          assert(flags.contains(Flag.Write), s"the wipe did not open the store for writing: $flags")
+          assert(
+            !flags.contains(Flag.Truncate),
+            s"the wipe truncated the store before overwriting it: $flags"
+          )
+          assert(!flags.contains(Flag.Append), s"the wipe appended zeroes after the key: $flags")
+        case other => fail(s"expected open, force, then delete, got $other")
+      }
+      assert(!JFiles.exists(file), s"$file survived the resource")
+      assert(!JFiles.exists(file.getParent), s"${file.getParent} survived the resource")
     }
   }
 

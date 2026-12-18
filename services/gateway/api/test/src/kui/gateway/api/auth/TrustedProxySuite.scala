@@ -34,6 +34,65 @@ final class TrustedProxySuite extends KuiIOSuite {
     )
   }
 
+  test("an IPv6 client is budgeted by the /64 it controls and an IPv4 client by its address") {
+    // One IPv6 host picks its own interface identifier inside a /64 it was delegated, so a budget per full
+    // address is a budget per request to anyone who rotates the low 64 bits.
+    assertEquals(ClientAddress.bucket("2001:db8:1:2:aaaa::1"), "2001:db8:1:2:0:0:0:0/64")
+    assertEquals(
+      ClientAddress.bucket("2001:db8:1:2:aaaa::1"),
+      ClientAddress.bucket("2001:db8:1:2:ffff:ffff:ffff:fffe"),
+      "two addresses in one /64 must share a bucket"
+    )
+    assertNotEquals(
+      ClientAddress.bucket("2001:db8:1:2::1"),
+      ClientAddress.bucket("2001:db8:1:3::1"),
+      "two different /64s must not share a bucket"
+    )
+    // Uncompressed and compressed spellings of one network are one bucket.
+    assertEquals(ClientAddress.bucket("2001:0db8:0001:0002:0:0:0:9"), ClientAddress.bucket("2001:db8:1:2::9"))
+
+    assertEquals(ClientAddress.bucket("198.51.100.7"), "198.51.100.7")
+    assertNotEquals(ClientAddress.bucket("198.51.100.7"), ClientAddress.bucket("198.51.100.8"))
+    // An IPv4-mapped address is the IPv4 client it maps, not a second, wider bucket for it.
+    assertEquals(ClientAddress.bucket("::ffff:198.51.100.7"), "198.51.100.7")
+    assertEquals(
+      ClientAddress.bucket(ClientAddress.resolve("::ffff:198.51.100.7", Nil, Set.empty)),
+      "198.51.100.7"
+    )
+    // Nothing that is not an IP literal is parsed (and so nothing can cause a lookup); it is its own key.
+    assertEquals(ClientAddress.bucket("unknown"), "unknown")
+    assertEquals(ClientAddress.bucket("example.com"), "example.com")
+  }
+
+  test("rotating the low 64 bits of an IPv6 address does not buy a fresh password budget") {
+    // End to end over the real limiter, through a trusted proxy, against the same budget the case below
+    // spends: ten from one address in a /64, the eleventh from another address in that /64, and one from a
+    // different /64 that still has its own allowance.
+    val auth = AuthConfig.Default.copy(trustedProxies = Set("127.0.0.1", "::1"))
+    GatewayTestServer.resource(auth = auth).use { server =>
+      for {
+        me <- server.get("/api/v1/auth/me")
+        headers = Map(
+          "Cookie" -> me.header("Set-Cookie").get.takeWhile(_ != ';'),
+          SessionMiddleware.CsrfHeaderName -> decode[AuthMeResponse](me.body).toOption.get.csrfToken
+        )
+        attempt = (address: String) =>
+          server.postJson(
+            "/api/v1/auth/password",
+            """{"challenge":"x","newPassword":"long-password"}""",
+            headers + ("X-Forwarded-For" -> address)
+          )
+        spent <- (1 to 10).toList.traverse(index => attempt(s"2001:db8:7:7::$index"))
+        rotated <- attempt("2001:db8:7:7:dead:beef:0:1")
+        elsewhere <- attempt("2001:db8:7:8::1")
+      } yield {
+        assert(spent.forall(_.code.code == 501), spent.map(_.code.code).toString)
+        assertEquals(rotated.code.code, 429, rotated.body)
+        assertEquals(elsewhere.code.code, 501, elsewhere.body)
+      }
+    }
+  }
+
   List(false, true).foreach { trusted =>
     test(
       s"forwarded clients have separate password budgets only through an explicit trusted proxy: $trusted"

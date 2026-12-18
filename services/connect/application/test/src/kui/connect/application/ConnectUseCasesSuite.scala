@@ -193,4 +193,97 @@ final class ConnectUseCasesSuite extends KuiIOSuite {
       assertEquals(count, 1)
     }
   }
+
+  // -----------------------------------------------------------------------------------------------
+  // Visibility: the read filters by Connect cluster before any worker is asked (ADR-021)
+  // -----------------------------------------------------------------------------------------------
+
+  test("a Connect cluster the caller may not see is never asked, and its row is absent") {
+    // `NeverWorker` fails the case if it is reached, so this proves the call was not made rather than that
+    // its answer was dropped afterwards: a hidden worker's traces are never read on this caller's behalf.
+    for {
+      analyticsWorker <- FakeWorker.create(
+        answer = Right(ConnectorFacts.complete(List(connector("clicks", connect = analytics))))
+      )
+      cases <- useCases(Map((cluster, payments) -> new NeverWorker, (cluster, analytics) -> analyticsWorker))
+      answer <- cases.connectors(caller, cluster, _ == analytics)
+      reads <- analyticsWorker.reads.get
+    } yield {
+      answer match {
+        case Right(ConnectListing.Workers(reports)) =>
+          assertEquals(reports.map(_.connect), List(analytics))
+          assertEquals(
+            reports.flatMap(_.facts.toOption.toList.flatMap(_.connectors.map(_.name.value))),
+            List("clicks")
+          )
+        case other => fail(s"expected the analytics row alone, got $other")
+      }
+      assertEquals(reads, 1)
+    }
+  }
+
+  test("a caller who may see none of the Connect clusters is answered NotConfigured, and nobody is asked") {
+    // Not `Workers(Nil)`, which cannot occur, and not an empty `ok` list, which would say that Connect
+    // clusters exist here that this caller may not see.
+    useCases(Map((cluster, payments) -> new NeverWorker, (cluster, analytics) -> new NeverWorker))
+      .flatMap(_.connectors(caller, cluster, _ => false))
+      .assertEquals(Right(ConnectListing.NotConfigured))
+  }
+
+  test("a cluster KUI has never heard of is still a failure, whatever the caller may see") {
+    useCases(Map.empty).flatMap(_.connectors(caller, ClusterId.unsafe("nowhere"), _ => false)).map {
+      case Left(error) => assertEquals(error.code, ErrorCode.ClusterNotFound)
+      case Right(found) => fail(s"expected a failure, got $found")
+    }
+  }
+
+  test("the two-argument read is the filtered read with everything visible, in configuration order") {
+    for {
+      worker <- FakeWorker.create()
+      other <- FakeWorker.create()
+      cases <- useCases(Map((cluster, payments) -> worker, (cluster, analytics) -> other))
+      unfiltered <- cases.connectors(caller, cluster)
+      everything <- cases.connectors(caller, cluster, _ => true)
+    } yield {
+      assertEquals(unfiltered, everything)
+      assertEquals(
+        unfiltered.map {
+          case ConnectListing.Workers(reports) => reports.map(_.connect)
+          case ConnectListing.NotConfigured => Nil
+        },
+        Right(List(payments, analytics))
+      )
+    }
+  }
+
+  test("an implementation that predates the predicate still hides what the caller may not see") {
+    // The trait's default for the three-argument read: it cannot keep a worker from being asked, because
+    // only the two-argument read exists to call, but it must never return the hidden row.
+    for {
+      worker <- FakeWorker.create()
+      other <- FakeWorker.create()
+      made <- useCases(Map((cluster, payments) -> worker, (cluster, analytics) -> other))
+      legacy = new ConnectUseCases[IO] {
+        def connectors(principal: kui.security.Principal, id: ClusterId) = made.connectors(principal, id)
+        def operate(
+            principal: kui.security.Principal,
+            id: ClusterId,
+            connect: kui.kernel.ConnectName,
+            connector: ConnectorName,
+            operation: ConnectorOperation
+        ) = made.operate(principal, id, connect, connector, operation)
+      }
+      onlyPayments <- legacy.connectors(caller, cluster, _ == payments)
+      nothing <- legacy.connectors(caller, cluster, _ => false)
+    } yield {
+      assertEquals(
+        onlyPayments.map {
+          case ConnectListing.Workers(reports) => reports.map(_.connect)
+          case ConnectListing.NotConfigured => Nil
+        },
+        Right(List(payments))
+      )
+      assertEquals(nothing, Right(ConnectListing.NotConfigured))
+    }
+  }
 }

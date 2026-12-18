@@ -6,7 +6,9 @@ import scala.concurrent.duration.DurationInt
 
 import cats.effect.IO
 import io.circe.parser.decode
+import sttp.model.{Header, StatusCode}
 import sttp.tapir.*
+import sttp.tapir.server.model.ServerResponse
 
 import kui.gateway.api.{GatewayApi, GatewayTestServer}
 import kui.gateway.application.session.{InMemorySessionStore, SessionConfig, SessionId, SessionRef}
@@ -426,6 +428,101 @@ final class SessionMiddlewareSuite extends KuiIOSuite {
         )
       }
     }
+  }
+
+  test("everyApiResponseIsNoStoreIncludingTheOneThatCarriesTheCsrfSecretAndTheFirstCookie") {
+    // `/auth/me` answers the session's CSRF secret beside the principal and its permissions, and the first
+    // API response of a session carries the session cookie itself. With no cache directive at all, a shared
+    // cache or CDN in front of the gateway — a deployment behind a reverse proxy is what `server.basePath`
+    // exists for — is allowed to store either heuristically and hand it to the next visitor.
+    GatewayTestServer.resource().use { server =>
+      for {
+        first <- server.get(meUri)
+        again <- server.get(meUri, Map("Cookie" -> cookieOf(first)))
+        health <- server.get(s"${GatewayEndpoints.ApiPrefix}/health/live")
+        refused <- server.post(logoutUri, Map("Cookie" -> cookieOf(first)))
+      } yield {
+        assert(first.header("Set-Cookie").isDefined, "the first API response stopped issuing a session")
+        List("first /auth/me" -> first, "/auth/me" -> again, "health" -> health, "a 403" -> refused).foreach {
+          (name, response) =>
+            assertEquals(response.header("Cache-Control"), Some("no-store"), name)
+            assertEquals(response.header("X-Content-Type-Options"), Some("nosniff"), name)
+            assertEquals(response.headers("Cache-Control").size, 1, s"$name: ${response.headers}")
+        }
+      }
+    }
+  }
+
+  test("theStaticShellKeepsItsOwnRevalidationPolicy") {
+    // `no-store` is for the API. The shell and the assets are served `no-cache` with a strong `ETag`, which
+    // is what lets a browser revalidate them with a `304` instead of downloading them again.
+    GatewayTestServer.resource().use { server =>
+      server.get("/ui/").map { index =>
+        assertEquals(index.header("Cache-Control"), Some("no-cache"), index.headers.toString)
+        assert(index.header("ETag").isDefined, s"the shell lost its ETag: ${index.headers}")
+        assertEquals(index.header("X-Content-Type-Options"), None)
+      }
+    }
+  }
+
+  test("anApiRouteThatDeclaresItsOwnCachePolicyKeepsItUnlessTheResponseCarriesANewSession") {
+    val cached = endpoint.get
+      .in("api" / "v1" / "cacheable")
+      .out(header[String]("Cache-Control"))
+      .out(stringBody)
+      .serverLogicSuccess[IO](_ => IO.pure(("private, max-age=60", "the same for everyone")))
+
+    GatewayTestServer.resource(extraRoutes = List(cached)).use { server =>
+      for {
+        first <- server.get(meUri)
+        // With a session already in hand: nothing is stamped, so the route's own word stands.
+        declared <- server.get(s"${GatewayEndpoints.ApiPrefix}/cacheable", Map("Cookie" -> cookieOf(first)))
+        // Without one, this very response is where a new session's cookie is attached, and a response
+        // carrying a credential is never cacheable, whatever the route that built it intended.
+        minted <- server.get(s"${GatewayEndpoints.ApiPrefix}/cacheable")
+      } yield {
+        assertEquals(declared.header("Set-Cookie"), None)
+        assertEquals(declared.header("Cache-Control"), Some("private, max-age=60"))
+
+        assert(minted.header("Set-Cookie").isDefined, "the case needs a response that mints a session")
+        assertEquals(minted.headers("Cache-Control"), List("no-store"), minted.headers.toString)
+      }
+    }
+  }
+
+  test("theCachePolicyTableAsATable") {
+    def response(headers: Header*): ServerResponse[String] =
+      ServerResponse(StatusCode.Ok, headers.toList, Option.empty[String], None)
+    def cacheControl(response: ServerResponse[String]): List[String] =
+      response.headers.filter(_.is("Cache-Control")).map(_.value).toList
+
+    val cookie = Header("Set-Cookie", s"${SessionMiddleware.CookieName}=abc; Path=/; HttpOnly")
+    val public = Header("Cache-Control", "public, max-age=31536000, immutable")
+
+    // An API answer with no policy of its own gets `no-store`, and one that declared a policy keeps it.
+    assertEquals(cacheControl(SessionMiddleware.withCachePolicy(response(), api = true)), List("no-store"))
+    assertEquals(
+      cacheControl(SessionMiddleware.withCachePolicy(response(public), api = true)),
+      List(public.value)
+    )
+    // A session cookie forces `no-store` over anything the route said, on or off the API.
+    assertEquals(
+      cacheControl(SessionMiddleware.withCachePolicy(response(public, cookie), api = false)),
+      List("no-store")
+    )
+    // Off the API, with no credential, nothing is touched: the static routes own their policy.
+    val static = response(Header("Cache-Control", "no-cache"), Header("ETag", "\"abc\""))
+    assertEquals(SessionMiddleware.withCachePolicy(static, api = false), static)
+    // `nosniff` rides along on the API only, and is never duplicated.
+    val sniffed =
+      SessionMiddleware.withCachePolicy(response(Header("X-Content-Type-Options", "nosniff")), api = true)
+    assertEquals(sniffed.headers.count(_.is("X-Content-Type-Options")), 1)
+
+    assert(SessionMiddleware.isApi(List("api", "v1", "clusters"), ""))
+    assert(SessionMiddleware.isApi(List("kui", "api", "v1", "health", "live"), "/kui"))
+    assert(!SessionMiddleware.isApi(List("ui", "main.js"), ""))
+    assert(!SessionMiddleware.isApi(List("api", "docs"), ""))
+    assert(!SessionMiddleware.isApi(List("elsewhere", "api", "v1", "clusters"), "/kui"))
   }
 
   private def cookieOf(response: sttp.client4.Response[String]): String =

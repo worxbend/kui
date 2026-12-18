@@ -3,6 +3,7 @@ package kui.metrics.infrastructure
 import java.time.Instant
 import java.util.Locale
 
+import scala.annotation.tailrec
 import scala.util.matching.Regex
 
 import kui.metrics.domain.{BrokerSample, PurgatoryQueue, TopicProducer}
@@ -137,8 +138,6 @@ object PrometheusExposition {
     * against.
     */
   private val Line: Regex = """^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(.*)\})?\s+([^\s]+)(?:\s+[^\s]+)?\s*$""".r
-
-  private val Label: Regex = """([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\.)*)"""".r
 
   /** Every sample the body carried, in the order it carried them. Unreadable lines are dropped rather than
     * failing the body: a single malformed line in a three-hundred-family exposition is one metric lost, and
@@ -312,11 +311,93 @@ object PrometheusExposition {
       case _ => None
     }
 
-  private def labelsOf(raw: String): Map[String, String] =
-    Label
-      .findAllMatchIn(raw)
-      .map(matched => matched.group(1) -> unescape(matched.group(2)))
-      .toMap
+  /** The label set between a sample's braces: `a="1",b="2",` read left to right in one pass.
+    *
+    * ==Why a scanner and not a regular expression==
+    *
+    * The obvious pattern, `name="((?:[^"\\]|\\.)*)"`, is a starred alternation, and `java.util.regex` matches
+    * one of those by recursing once per character. Label values come from an exporter KUI does not control,
+    * in a body capped at 4 MiB by default, and a value of a few thousand characters overflows the matcher's
+    * stack. `StackOverflowError` is a `VirtualMachineError`: no `NonFatal` guard on the scrape path catches
+    * it, and cats-effect answers a fatal error on any fiber by shutting down every `IORuntime` in the
+    * process. One long label value took down the metrics service, or every service in all-in-one.
+    *
+    * This reads each character at most once and holds no stack of its own, so its cost is the length of the
+    * line and nothing else.
+    *
+    * ==What it reads==
+    *
+    * A label name (`[a-zA-Z_][a-zA-Z0-9_]*`), then `="`, then a value in which `\x` is one escaped character
+    * and the first unescaped `"` ends it, then any run of `,` and whitespace before the next label. The
+    * trailing comma the JMX exporter prints is one such run. A later label with the same name replaces an
+    * earlier one, as `toMap` did. A malformed tail ends the scan and keeps the labels already read: one bad
+    * label costs the labels after it, never the line's value.
+    */
+  private def labelsOf(raw: String): Map[String, String] = {
+    @tailrec
+    def labelsFrom(at: Int, read: Map[String, String]): Map[String, String] =
+      labelAt(raw, skipSeparators(raw, at)) match {
+        case Some(ScannedLabel(name, value, next)) => labelsFrom(next, read + (name -> unescape(value)))
+        case None => read
+      }
+
+    labelsFrom(0, Map.empty)
+  }
+
+  /** One label read from `raw`: its name, its still-escaped value, and the index past its closing quote. */
+  final private case class ScannedLabel(name: String, value: String, next: Int)
+
+  /** What separates a label's name from its value. */
+  private val ValueOpening: String = "=\""
+
+  /** The label starting exactly at `start`, or `None` when the text there is not a well-formed label. */
+  private def labelAt(raw: String, start: Int): Option[ScannedLabel] =
+    if start >= raw.length || !isLabelNameStart(raw.charAt(start)) then None
+    else {
+      val end = nameEnd(raw, start + 1)
+      val valueStart = end + ValueOpening.length
+
+      if !raw.startsWith(ValueOpening, end) then None
+      else
+        closingQuote(raw, valueStart).map(close =>
+          ScannedLabel(raw.substring(start, end), raw.substring(valueStart, close), close + 1)
+        )
+    }
+
+  /** The index just past the last character of a label name that has already begun before `at`. */
+  @tailrec
+  private def nameEnd(raw: String, at: Int): Int =
+    if at < raw.length && isLabelNamePart(raw.charAt(at)) then nameEnd(raw, at + 1) else at
+
+  /** The index of the unescaped `"` that ends a value beginning at `at`, or `None` if the value never ends.
+    *
+    * A backslash consumes the character after it whatever that character is, so `\"` and `\\` are each one
+    * step and neither can end the value. A backslash with nothing after it is an unterminated value.
+    */
+  @tailrec
+  private def closingQuote(raw: String, at: Int): Option[Int] =
+    if at >= raw.length then None
+    else
+      raw.charAt(at) match {
+        case '"' => Some(at)
+        case '\\' => if at + 1 < raw.length then closingQuote(raw, at + 2) else None
+        case _ => closingQuote(raw, at + 1)
+      }
+
+  /** The index of the first character at or after `at` that is neither a comma nor whitespace. */
+  @tailrec
+  private def skipSeparators(raw: String, at: Int): Int =
+    if at < raw.length && (raw.charAt(at) == ',' || raw.charAt(at).isWhitespace) then
+      skipSeparators(raw, at + 1)
+    else at
+
+  /** `[a-zA-Z_]`, spelled out because `Char.isLetter` would admit every alphabet Unicode has. */
+  private def isLabelNameStart(c: Char): Boolean =
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+
+  /** `[a-zA-Z0-9_]`. */
+  private def isLabelNamePart(c: Char): Boolean =
+    isLabelNameStart(c) || (c >= '0' && c <= '9')
 
   /** The three escapes the format defines inside a label value, and nothing else. */
   private def unescape(value: String): String =

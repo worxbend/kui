@@ -10,7 +10,7 @@ import org.apache.kafka.common.{GroupState as KafkaGroupState, GroupType, Node, 
 
 import kui.kafka.{KafkaErrorMapper, SkipReason}
 import kui.kernel.group.{GroupProtocol, GroupState}
-import kui.kernel.{BrokerId, GroupId, KafkaClusterId, Offset, PartitionId, TopicName}
+import kui.kernel.{BrokerId, GroupId, KafkaClusterId, Offset, PartitionId, TopicName, ValidationError}
 
 /** Kafka's objects, turned into KUI's.
   *
@@ -221,13 +221,25 @@ object AdminConversions {
     case _ => false
   }
 
-  private[kafka] def groupListing(raw: jadmin.GroupListing): GroupListing =
-    GroupListing(
-      groupId = GroupId.unsafe(raw.groupId),
-      isSimple = raw.isSimpleConsumerGroup,
-      state = toGroupState(raw.groupState.toScala),
-      protocol = toGroupProtocol(raw.`type`.toScala)
-    )
+  /** One listing, or the reason its id cannot be a `GroupId`.
+    *
+    * The id goes through the smart constructor, not `unsafe`. A listing is encoded to JSON and decoded again
+    * by every service above this one, and decoding runs `GroupId.from`. An id that skipped the check here
+    * would therefore fail that decode, and it would take the whole page down with it. `GroupId` accepts every
+    * id the protocol can carry except the empty one, the legacy id of clients that commit with no group. KUI
+    * cannot address that one, so the caller drops it, the same way it drops share and Streams groups.
+    */
+  private[kafka] def groupListing(raw: jadmin.GroupListing): Either[ValidationError, GroupListing] =
+    GroupId
+      .from(Option(raw.groupId).getOrElse(""))
+      .map(id =>
+        GroupListing(
+          groupId = id,
+          isSimple = raw.isSimpleConsumerGroup,
+          state = toGroupState(raw.groupState.toScala),
+          protocol = toGroupProtocol(raw.`type`.toScala)
+        )
+      )
 
   private[kafka] def groupDescription(
       id: GroupId,

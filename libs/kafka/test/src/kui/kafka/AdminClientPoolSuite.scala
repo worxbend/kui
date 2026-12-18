@@ -9,10 +9,12 @@ import java.util.Base64
 import scala.concurrent.duration.*
 
 import cats.effect.std.CountDownLatch
+import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
 import org.apache.kafka.clients.admin.{Admin, AdminClientConfig}
 import org.apache.kafka.common.errors.{TimeoutException, TopicAuthorizationException}
+import org.typelevel.log4cats.Logger
 
 import kui.kernel.cluster.*
 import kui.kernel.{ClusterId, Secret}
@@ -467,6 +469,173 @@ final class AdminClientPoolSuite extends KuiIOSuite {
         .flatMap(_.get("ssl.truststore.location"))
         .getOrElse(fail("no truststore was materialized"))
       assert(!JFiles.exists(JPath.of(path)), s"$path leaked after closeAll raced with creation")
+    }
+  }
+
+  // ------------------------------------------------------------ cancellation during release
+
+  /** A factory whose close announces itself on `closing` and then waits for `gate`. A test can then cancel
+    * whoever runs the release while the release is half-way through.
+    */
+  private def gatedFactory(
+      t: Tracker,
+      closing: Deferred[IO, Unit],
+      gate: Deferred[IO, Unit]
+  ): AdminClientPool.Factory[IO] =
+    (_, _, rendered) =>
+      Resource.make(
+        t.properties.update(_ :+ rendered.unsafeValues) >> t.created.update(_ + 1) >> IO(fakeAdmin())
+      )(_ => closing.complete(()).void >> gate.get >> t.closed.update(_ + 1))
+
+  private def truststoreOf(t: Tracker): IO[JPath] =
+    t.properties.get.map(seen =>
+      JPath.of(
+        seen.headOption
+          .flatMap(_.get("ssl.truststore.location"))
+          .getOrElse(fail("no truststore was materialized"))
+      )
+    )
+
+  /** Runs `release` on its own fiber and cancels that fiber while the client's close is parked on the gate.
+    * Then it opens the gate and reports how many clients were closed.
+    *
+    * It runs under `TestControl`. Virtual time advances only when every fiber is idle, so the `sleep` makes
+    * sure the cancellation has been delivered before the gate opens, without a real delay. Before the fix,
+    * the cancellation has also been acted on by then. Returns the closed count and the truststore the client
+    * was given.
+    *
+    * The releasing fiber's own outcome is not asserted. Whether it ends `Canceled` or `Succeeded` depends on
+    * whether another step follows the masked region, and both are correct. What must hold is that the close
+    * and the wipe both ran.
+    */
+  private def cancelledMidRelease(
+      release: AdminClientPool[IO] => IO[Unit],
+      prepare: AdminClientPool[IO] => IO[Unit]
+  ): IO[(Int, JPath)] =
+    TestControl.executeEmbed(
+      for {
+        t <- tracker
+        closing <- Deferred[IO, Unit]
+        gate <- Deferred[IO, Unit]
+        observed <- AdminClientPool
+          .resourceWith[IO](AdminMetrics.noop[IO], gatedFactory(t, closing, gate))
+          .use { pool =>
+            for {
+              _ <- prepare(pool)
+              releasing <- release(pool).start
+              _ <- closing.get
+              canceller <- releasing.cancel.start
+              _ <- IO.sleep(1.second)
+              _ <- gate.complete(())
+              _ <- canceller.joinWithNever
+              closed <- t.closed.get
+              _ <- releasing.join
+            } yield closed
+          }
+        truststore <- truststoreOf(t)
+      } yield (observed, truststore)
+    )
+
+  private def assertClosedAndWiped(observed: (Int, JPath)): Unit = {
+    val closed = observed._1
+    val truststore = observed._2
+    assertEquals(closed, 1, "the cancellation skipped the client's close")
+    assert(!JFiles.exists(truststore), s"$truststore outlived the client that used it")
+    assert(!JFiles.exists(truststore.getParent), s"${truststore.getParent} outlived the client")
+  }
+
+  test("a caller cancelled mid-invalidation still closes the client and wipes its keystore") {
+    // The release used to be two bare finalizers joined by `>>`. A cancellation that arrived during the
+    // close skipped the keystore wipe. The entry was already out of the map, so `closeAll` could not find
+    // it either, and the client stayed open with a private key left on disk. Callers do get cancelled
+    // here: `timeout` around a probe, or a sibling chunk failing inside `parTraverseN`.
+    val dead: Admin => IO[Unit] = _ => IO.raiseError(new TimeoutException("the broker went away"))
+
+    cancelledMidRelease(
+      prepare = _ => IO.unit,
+      release = pool => pool.run(withKeystore, "describeCluster")(dead)
+    ).map(assertClosedAndWiped)
+  }
+
+  test("a cancelled eviction still closes the client and wipes its keystore") {
+    cancelledMidRelease(
+      prepare = _.run(withKeystore, "describeCluster")(succeed).void,
+      release = _.evict(id)
+    ).map(assertClosedAndWiped)
+  }
+
+  test("a cancelled invalidation still closes the client and wipes its keystore") {
+    cancelledMidRelease(
+      prepare = _.run(withKeystore, "describeCluster")(succeed).void,
+      release = _.invalidate(id)
+    ).map(assertClosedAndWiped)
+  }
+
+  // ------------------------------------------------------------ what `run` does with a failing call
+
+  test("a call that throws instead of returning an effect is measured and replaces the client") {
+    // `call(entry.client)` used to be evaluated as a plain argument to `timed`. A lambda that throws
+    // before it builds an effect, as a direct `Admin` call on a closed client does, escaped the metric
+    // and the invalidation both, so the dead client was handed to the next caller too.
+    val boom = new TimeoutException("thrown, not raised")
+
+    for {
+      t <- tracker
+      metrics <- FakeAdminMetrics.create[IO]
+      outcome <- poolOf(t, metrics).use { pool =>
+        pool.run[String](plaintext, "describeCluster")(_ => throw boom).attempt <*
+          pool.run(plaintext, "describeCluster")(succeed)
+      }
+      entries <- metrics.entries
+      created <- t.created.get
+      closed <- t.closed.get
+    } yield {
+      assert(outcome.left.exists(_ eq boom), s"expected the thrown exception itself, got $outcome")
+      assertEquals(
+        entries,
+        List(
+          FakeAdminMetrics.Entry(id, "describeCluster", succeeded = false),
+          FakeAdminMetrics.Entry(id, "describeCluster", succeeded = true)
+        )
+      )
+      assertEquals(created, 2, "the client that failed was handed to the next caller")
+      assertEquals(closed, 2)
+    }
+  }
+
+  /** A logger whose `info` fails, the way an appender on a full disk does. */
+  private val failingInfo: Logger[IO] = new Logger[IO] {
+    private def refuse: IO[Unit] = IO.raiseError(new IllegalStateException("the appender is full"))
+
+    def error(message: => String): IO[Unit] = IO.unit
+    def warn(message: => String): IO[Unit] = IO.unit
+    def info(message: => String): IO[Unit] = refuse
+    def debug(message: => String): IO[Unit] = IO.unit
+    def trace(message: => String): IO[Unit] = IO.unit
+    def error(t: Throwable)(message: => String): IO[Unit] = IO.unit
+    def warn(t: Throwable)(message: => String): IO[Unit] = IO.unit
+    def info(t: Throwable)(message: => String): IO[Unit] = refuse
+    def debug(t: Throwable)(message: => String): IO[Unit] = IO.unit
+    def trace(t: Throwable)(message: => String): IO[Unit] = IO.unit
+  }
+
+  test("a failing log line neither replaces the Kafka error nor stops the client being replaced") {
+    // `onError` re-raises only when its handler succeeds. The invalidation logs at INFO, so a failing
+    // appender used to replace the broker's TimeoutException with its own exception, and
+    // `KafkaErrorMapper` then classified the logger instead of the broker.
+    val boom = new TimeoutException("the broker went away")
+
+    for {
+      t <- tracker
+      outcome <- AdminClientPool.resourceWith[IO](AdminMetrics.noop[IO], factoryOf(t), Some(failingInfo)).use {
+        pool =>
+          pool.run(plaintext, "describeCluster")(_ => IO.raiseError[String](boom)).attempt <*
+            pool.run(plaintext, "describeCluster")(succeed)
+      }
+      created <- t.created.get
+    } yield {
+      assert(outcome.left.exists(_ eq boom), s"expected the broker's exception, got $outcome")
+      assertEquals(created, 2, "a failing log line stopped the dead client from being replaced")
     }
   }
 

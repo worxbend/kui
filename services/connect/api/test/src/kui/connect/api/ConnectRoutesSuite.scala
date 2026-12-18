@@ -2,10 +2,14 @@ package kui.connect.api
 
 import cats.effect.IO
 import munit.CatsEffectSuite
+import org.typelevel.otel4s.metrics.MeterProvider
 
+import kui.connect.application.{ConnectUseCases, ConnectorOperationSink, MutationGuard}
 import kui.connect.contract.ConnectEndpoints
 import kui.connect.domain.{ConnectorFacts, ConnectorOperation}
+import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.security.rbac.*
+import kui.testkit.fakes.FakeStructuredLogger
 
 /** The four routes, answered end to end: the interceptor chain, the principal check, the permission guard,
   * the use case, the worker and the mapping onto the wire.
@@ -37,6 +41,17 @@ final class ConnectRoutesSuite extends CatsEffectSuite {
       ),
       defaultRole = None
     )
+
+  /** The `connect` of every worker row in a connector list response, in the order the body lists them. */
+  private def listedConnects(response: sttp.client4.Response[String]): List[String] =
+    body(response).hcursor
+      .downField("connectors")
+      .downField("data")
+      .downField("workers")
+      .values
+      .toList
+      .flatten
+      .flatMap(_.hcursor.get[String]("connect").toOption)
 
   test("the connector list answers 200 with one section per configured Connect cluster") {
     resource().use(get(_, connectorsPath(cluster))).map { response =>
@@ -282,6 +297,130 @@ final class ConnectRoutesSuite extends CatsEffectSuite {
           worker.downField("data").downField("items").as[List[io.circe.Json]].map(_.size),
           Right(0)
         )
+    }
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Visibility: the list filters by CONNECT:VIEW rather than refusing (ADR-021)
+  // -----------------------------------------------------------------------------------------------
+
+  test("a CONNECT:VIEW grant on analytics lists analytics alone, and the payments worker is never asked") {
+    // The defect: the list ignored the principal and read every worker, so a grant written over
+    // `analytics` handed the caller every `payments` connector, its worker ids and the worker's verbatim
+    // failure traces — while the writes, scoped by the same name, refused that caller `payments`.
+    resource(rbac = policy("analytics", Action.ConnectView), withAnalytics = true).use { rig =>
+      for {
+        response <- get(rig, connectorsPath(cluster), Set(operator))
+        paymentsReads <- rig.worker.reads.get
+        analyticsReads <- rig.analyticsWorker.reads.get
+      } yield {
+        assertEquals(response.code.code, 200, response.body)
+        assertEquals(listedConnects(response), List("analytics"), response.body)
+        assert(response.body.contains("clickstream-source"), response.body)
+
+        // Nothing of the hidden worker's answer: not its connector, its trace or its worker ids.
+        List("\"payments\"", "elastic-sink", "es-01:9200", "10.0.0.1:8083", "10.0.0.2:8083").foreach {
+          leaked => assert(!response.body.contains(leaked), clue = s"$leaked leaked: ${response.body}")
+        }
+        assertEquals(
+          paymentsReads,
+          0,
+          clue = "the payments worker was asked on behalf of a caller who may not see it"
+        )
+        assertEquals(analyticsReads, 1)
+      }
+    }
+  }
+
+  test("a CONNECT:VIEW grant on payments does not list analytics") {
+    resource(rbac = policy("payments", Action.ConnectView), withAnalytics = true).use { rig =>
+      for {
+        response <- get(rig, connectorsPath(cluster), Set(operator))
+        paymentsReads <- rig.worker.reads.get
+        analyticsReads <- rig.analyticsWorker.reads.get
+      } yield {
+        assertEquals(response.code.code, 200, response.body)
+        assertEquals(listedConnects(response), List("payments"), response.body)
+        assert(!response.body.contains("clickstream-source"), response.body)
+        assert(!response.body.contains("warehouse-01"), response.body)
+        assertEquals(paymentsReads, 1)
+        assertEquals(analyticsReads, 0)
+      }
+    }
+  }
+
+  test("a caller who may see none of a cluster's Connect clusters is answered not_configured") {
+    // Neither a 403 nor an empty `ok` list: both would tell the caller that something they may not see
+    // exists. `not_configured` is what a cluster with no Kafka Connect answers, so the two read the same.
+    resource(rbac = policy("analytics", Action.ConnectView)).use { rig =>
+      for {
+        response <- get(rig, connectorsPath(cluster), Set(operator))
+        reads <- rig.worker.reads.get
+      } yield {
+        assertEquals(response.code.code, 200, response.body)
+        assertEquals(
+          body(response).hcursor.downField("connectors").get[String]("status"),
+          Right("not_configured"),
+          response.body
+        )
+        assert(!response.body.contains("\"workers\""), response.body)
+        assert(!response.body.contains("elastic-sink"), response.body)
+        assertEquals(reads, 0, clue = "a worker the caller may not see was asked")
+      }
+    }
+  }
+
+  test("a role that only operates payments still sees it, because OPERATE implies VIEW") {
+    resource(rbac = policy("payments", Action.ConnectOperate), withAnalytics = true).use { rig =>
+      get(rig, connectorsPath(cluster), Set(operator)).map { response =>
+        assertEquals(response.code.code, 200, response.body)
+        assertEquals(listedConnects(response), List("payments"), response.body)
+      }
+    }
+  }
+
+  test("a pattern grant covering both Connect clusters lists both, in configuration order") {
+    resource(rbac = policy("*", Action.ConnectView), withAnalytics = true).use { rig =>
+      get(rig, connectorsPath(cluster), Set(operator)).map { response =>
+        assertEquals(response.code.code, 200, response.body)
+        assertEquals(listedConnects(response), List("payments", "analytics"), response.body)
+      }
+    }
+  }
+
+  test("a deployment without roles lists every configured Connect cluster, as it always did") {
+    resource(withAnalytics = true).use { rig =>
+      for {
+        response <- get(rig, connectorsPath(cluster))
+        paymentsReads <- rig.worker.reads.get
+        analyticsReads <- rig.analyticsWorker.reads.get
+      } yield {
+        assertEquals(response.code.code, 200, response.body)
+        assertEquals(listedConnects(response), List("payments", "analytics"), response.body)
+        assertEquals((paymentsReads, analyticsReads), (1, 1))
+      }
+    }
+  }
+
+  test("the guard-less overload is kept and still serves the same four routes") {
+    // Source compatibility: a caller built against `ConnectRoutes(connect, secured)` still compiles, and
+    // gets every route the guard-aware overload serves.
+    for {
+      logger <- FakeStructuredLogger[IO]
+      meter <- MeterProvider.noop[IO].get("kui.connect")
+      rejections <- PrincipalVerification.rejectionCounter[IO](meter)
+    } yield {
+      val sources = new Source(Map.empty)
+      val useCases = ConnectUseCases.make[IO](
+        sources,
+        MutationGuard.make[IO](sources, ConnectorOperationSink.noop[IO], logger)
+      )
+      val secured = ConnectApi.Securing[IO](codec, rejections, logger, RbacGuard.allowAll[IO])
+
+      assertEquals(
+        ConnectRoutes[IO](useCases, secured).map(_.showPathTemplate()),
+        ConnectRoutes[IO](useCases, secured, RbacGuard.allowAll[IO]).map(_.showPathTemplate())
+      )
     }
   }
 }

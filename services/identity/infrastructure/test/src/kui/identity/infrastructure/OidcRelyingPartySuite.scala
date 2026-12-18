@@ -78,7 +78,8 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
       nonce: String = "the-nonce",
       expiresAt: Instant = Instant.now().plusSeconds(300),
       subject: String = "ada@example.com",
-      groups: Option[AnyRef] = Some(java.util.List.of("platform", "oncall"))
+      groups: Option[AnyRef] = Some(java.util.List.of("platform", "oncall")),
+      extraClaims: Map[String, AnyRef] = Map.empty
   ): String = {
     val builder = new JWTClaimsSet.Builder()
       .issuer(tokenIssuer)
@@ -87,7 +88,11 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
       .claim("email", subject)
       .claim("nonce", nonce)
       .expirationTime(Date.from(expiresAt))
-    val claims = groups.fold(builder)(builder.claim("groups", _)).build()
+    // Applied last, so a case can replace `email` or `nonce` with a value of another shape.
+    val withExtras = extraClaims.foldLeft(groups.fold(builder)(builder.claim("groups", _))) { (claims, entry) =>
+      claims.claim(entry._1, entry._2)
+    }
+    val claims = withExtras.build()
 
     val jwt =
       new SignedJWT(new JWSHeader.Builder(JWSAlgorithm.RS256).keyID(signingKey.getKeyID).build(), claims)
@@ -677,6 +682,170 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
         assert(message.contains("limit"), s"$label: $message")
       case (other, label) =>
         fail(s"expected size-limit Unreachable failure for $label, got $other")
+    }
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Claims of the wrong shape are typed refusals, never raised errors
+  // -----------------------------------------------------------------------------------------------
+
+  /** Signs in with a token carrying `extras`, and keeps a raised error apart from a typed refusal. */
+  private def signInWith(
+      extras: Map[String, AnyRef],
+      configured: OidcConfig = config
+  ): IO[Either[Throwable, Either[kui.kernel.error.KuiError, kui.identity.domain.Identity]]] =
+    party(provider(idToken(extraClaims = extras)), configured).use(_.complete("the-code", pending)).attempt
+
+  /** Shapes a provider's mapper can emit where a string was expected. */
+  private val nonStrings: List[AnyRef] = List(
+    Integer.valueOf(42),
+    java.lang.Boolean.TRUE,
+    java.util.List.of("ada", "bob"),
+    java.util.Map.of("name", "ada")
+  )
+
+  test("a username claim that is not a string is refused as not a valid username, never raised") {
+    // `getStringClaim` throws `ParseException` for these. It ran outside every `catchNonFatal`, so the
+    // exception became a raised error: no refused-sign-in audit record, the state already spent, and a
+    // 500 in the browser. Both the default `email` claim and an operator-chosen one are covered.
+    val preferred = config.copy(usernameClaim = "preferred_username")
+
+    val cases = nonStrings.flatMap(shape =>
+      List(
+        (s"email = $shape", Map[String, AnyRef]("email" -> shape), config),
+        (s"preferred_username = $shape", Map[String, AnyRef]("preferred_username" -> shape), preferred)
+      )
+    )
+
+    cases
+      .traverse((label, extras, configured) => signInWith(extras, configured).map(label -> _))
+      .map(_.foreach {
+        case (label, Left(thrown)) => fail(s"$label escaped as an exception: $thrown")
+        case (label, Right(result)) =>
+          assertEquals(result.left.toOption.map(_.code), Some(ErrorCode.Unauthenticated), s"$label: $result")
+          assert(result.left.toOption.exists(_.message.contains("not a valid username")), s"$label: $result")
+      })
+  }
+
+  test("a nonce that is not a string is the uniform refusal, never raised") {
+    // A nonce of another shape cannot be the one this process sent, including an array holding it.
+    (nonStrings :+ java.util.List.of("the-nonce"))
+      .traverse(shape => signInWith(Map("nonce" -> shape)).map(shape -> _))
+      .map(_.foreach {
+        case (shape, Left(thrown)) => fail(s"nonce $shape escaped as an exception: $thrown")
+        case (shape, Right(result)) => assertEquals(result, Left(OidcRelyingParty.Invalid), s"nonce $shape")
+      })
+  }
+
+  test("a token whose username claim is a well-formed string still signs in after the raw read") {
+    signInWith(Map("email" -> "  grace@example.com ")).map(result =>
+      assertEquals(result.map(_.map(_.name.value)), Right(Right("grace@example.com")))
+    )
+  }
+
+  test("stringClaim answers the string and nothing else, and never throws") {
+    val claims = new JWTClaimsSet.Builder()
+      .claim("text", "value")
+      .claim("number", Integer.valueOf(7))
+      .claim("list", java.util.List.of("value"))
+      .build()
+
+    assertEquals(OidcRelyingParty.stringClaim(claims, "text"), Some("value"))
+    assertEquals(OidcRelyingParty.stringClaim(claims, "number"), None)
+    assertEquals(OidcRelyingParty.stringClaim(claims, "list"), None)
+    assertEquals(OidcRelyingParty.stringClaim(claims, "absent"), None)
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // email_verified binds an email username to an address the provider verified
+  // -----------------------------------------------------------------------------------------------
+
+  test("an email username the provider says is unverified is refused, however the claim is spelled") {
+    // OpenID Connect Core §5.7. The username is a `User` role subject: an unverified address equal to an
+    // administrator's would otherwise sign in holding the administrator's roles.
+    val refused: List[AnyRef] = List(
+      java.lang.Boolean.FALSE,
+      "false",
+      "FALSE",
+      "",
+      "yes",
+      Integer.valueOf(1),
+      java.util.List.of(java.lang.Boolean.TRUE),
+      java.util.Map.of("verified", java.lang.Boolean.TRUE)
+    )
+
+    refused
+      .traverse(flag => signInWith(Map("email_verified" -> flag)).map(flag -> _))
+      .map(_.foreach {
+        case (flag, Left(thrown)) => fail(s"email_verified $flag escaped as an exception: $thrown")
+        case (flag, Right(result)) =>
+          assertEquals(result, Left(OidcRelyingParty.UnverifiedEmail), s"email_verified = $flag")
+      })
+  }
+
+  test("an email username the provider verified, or did not report on, signs in as before") {
+    val accepted: List[Option[AnyRef]] =
+      List(Some(java.lang.Boolean.TRUE), Some("true"), Some(" True "), None)
+
+    accepted
+      .traverse(flag =>
+        signInWith(flag.fold(Map.empty[String, AnyRef])(v => Map("email_verified" -> v))).map(flag -> _)
+      )
+      .map(_.foreach { (flag, outcome) =>
+        assertEquals(
+          outcome.map(_.map(_.name.value)),
+          Right(Right("ada@example.com")),
+          s"email_verified = $flag"
+        )
+      })
+  }
+
+  test("a username claim other than email ignores email_verified entirely") {
+    val preferred = config.copy(usernameClaim = "preferred_username")
+
+    signInWith(Map("preferred_username" -> "ada", "email_verified" -> java.lang.Boolean.FALSE), preferred)
+      .map(result => assertEquals(result.map(_.map(_.name.value)), Right(Right("ada"))))
+  }
+
+  test("the email username is recognised whatever its case and surrounding space") {
+    List("email", "Email", " EMAIL ").foreach(claim =>
+      assert(OidcRelyingParty.usernameIsEmail(config.copy(usernameClaim = claim)), claim)
+    )
+    List("preferred_username", "sub", "emails", "upn").foreach(claim =>
+      assert(!OidcRelyingParty.usernameIsEmail(config.copy(usernameClaim = claim)), claim)
+    )
+  }
+
+  test("emailVerificationAllows decides from the raw value, so a wrong shape cannot throw") {
+    def claims(flag: Option[AnyRef]): JWTClaimsSet =
+      flag.fold(new JWTClaimsSet.Builder())(new JWTClaimsSet.Builder().claim("email_verified", _)).build()
+
+    assert(OidcRelyingParty.emailVerificationAllows(config, claims(None)))
+    assert(OidcRelyingParty.emailVerificationAllows(config, claims(Some(java.lang.Boolean.TRUE))))
+    assert(!OidcRelyingParty.emailVerificationAllows(config, claims(Some(java.lang.Boolean.FALSE))))
+    assert(!OidcRelyingParty.emailVerificationAllows(config, claims(Some(java.lang.Long.valueOf(1L)))))
+    assert(
+      OidcRelyingParty.emailVerificationAllows(
+        config.copy(usernameClaim = "sub"),
+        claims(Some(java.lang.Boolean.FALSE))
+      )
+    )
+  }
+
+  test("start-up warns once when the username is the email claim, and not otherwise") {
+    def warningsFor(configured: OidcConfig): IO[List[String]] =
+      for {
+        logger <- FakeStructuredLogger[IO]
+        _ <- OidcRelyingParty.resource[IO](configured, provider(idToken()), logger).use_
+        entries <- logger.entries
+      } yield entries.filter(_.level == "warn").flatMap(_.context.get("oidc.usernameClaim"))
+
+    for {
+      email <- warningsFor(config)
+      preferred <- warningsFor(config.copy(usernameClaim = "preferred_username"))
+    } yield {
+      assertEquals(email, List("email"))
+      assertEquals(preferred, Nil)
     }
   }
 }

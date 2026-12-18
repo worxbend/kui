@@ -93,8 +93,12 @@ object KafkaGroupAdmin {
           seen = listings.asScala.toList
           consumerGroups = seen.filter(raw => AdminConversions.isConsumerGroup(raw.`type`.toScala))
           reasons = failures.asScala.toList.map(coordinatorFailure)
-          groups = consumerGroups
-            .map(AdminConversions.groupListing)
+          converted = consumerGroups.map(AdminConversions.groupListing)
+          // Today only the legacy empty id lands here. It is dropped rather than raised: one row KUI
+          // cannot address must not cost the operator every other row on the page.
+          unaddressable = converted.count(_.isLeft)
+          groups = converted
+            .collect { case Right(listing) => listing }
             // The in-memory half of the filter. It runs on both paths: on the broker-filtered one it
             // removes nothing, and running it unconditionally is what keeps the two paths' answers
             // identical rather than merely intended to be.
@@ -114,6 +118,7 @@ object KafkaGroupAdmin {
             _.debug(
               s"cluster ${conn.id.value} listed ${groups.size} consumer group(s); " +
                 s"${seen.size - consumerGroups.size} non-consumer group(s) dropped; " +
+                s"$unaddressable group(s) with an id KUI cannot address dropped; " +
                 s"${reasons.size} coordinator(s) did not answer"
             )
           )

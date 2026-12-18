@@ -29,6 +29,17 @@ import kui.security.audit.AuditPrincipal
   *
   * Every failure inside it is caught and dropped, for `LoggingAuditSink`'s stated reason: a sink that could
   * refuse would one day stop an operator restarting a dead sink connector because a log disk was full.
+  *
+  * ==Nothing a caller typed reaches the log unescaped==
+  *
+  * The connector's name comes off the URL, and `ConnectorName.from` bounds its length and nothing else, so it
+  * can carry a CR, an LF, an ANSI escape or U+2028. In the text layout a line break inside the resource ends
+  * this audit line and lets the rest of the name forge one of its own — and records are written on refusals
+  * and failures too, so a caller need not be allowed to do anything to write one. The resource, the rendered
+  * principal and every detail key and value therefore go through `LoggingAuditSink.sanitize`, the rule the
+  * shared sink applies to the same fields, and the message is built from the *sanitized* resource. The
+  * operation, the cluster id and the outcome are not: each is either an enum's own spelling or an id
+  * validated against a slug pattern, so none of them can hold a control character.
   */
 object LoggingConnectorOperationSink {
 
@@ -36,21 +47,24 @@ object LoggingConnectorOperationSink {
     new ConnectorOperationSink[F] {
 
       def record(entry: ConnectorOperationRecord): F[Unit] = {
+        val resource = LoggingAuditSink.sanitize(entry.resource)
+        val principal = LoggingAuditSink.sanitize(AuditPrincipal.render(entry.principal))
         val fields =
           Map(
             LoggingAuditSink.Field.Operation -> entry.operation.operation,
             LoggingAuditSink.Field.Cluster -> entry.cluster.value,
-            LoggingAuditSink.Field.Resource -> entry.resource,
-            LoggingAuditSink.Field.Principal -> AuditPrincipal.render(entry.principal),
+            LoggingAuditSink.Field.Resource -> resource,
+            LoggingAuditSink.Field.Principal -> principal,
             LoggingAuditSink.Field.PrincipalKind -> AuditPrincipal.kindOf(entry.principal),
             LoggingAuditSink.Field.Outcome -> entry.outcome.label
           ) ++
-            entry.detail.map((key, value) => s"${LoggingAuditSink.DetailPrefix}$key" -> value)
+            entry.detail.map((key, value) =>
+              s"${LoggingAuditSink.DetailPrefix}${LoggingAuditSink.sanitize(key)}" ->
+                LoggingAuditSink.sanitize(value)
+            )
 
         logger
-          .info(fields)(
-            s"${entry.operation.operation} on ${entry.resource}: ${entry.outcome.label}"
-          )
+          .info(fields)(s"${entry.operation.operation} on $resource: ${entry.outcome.label}")
           .handleError(_ => ())
       }
     }

@@ -2,14 +2,27 @@ package kui.topic.app
 
 import java.nio.charset.StandardCharsets
 
-import cats.effect.IO
+import scala.concurrent.duration.DurationInt
 
+import cats.effect.{IO, Ref}
+import cats.syntax.all.*
+
+import kui.config.ClusterConfig
 import kui.contracts.capability.ReasonCode
-import kui.kernel.Secret
+import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, ClusterSecurity}
+import kui.kernel.error.ErrorCode
+import kui.kernel.{ClusterId, Secret}
+import kui.observability.Telemetry
+import kui.security.audit.{AuditSink, MutationOutcome, MutationRecord}
+import kui.security.rbac.{ClusterFlags, RbacPolicy}
+import kui.security.{Principal, PrincipalCodec}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
-import kui.topic.domain.TopicError
-import kui.topic.infrastructure.LiveTopicSnapshots
+import kui.topic.api.TopicErrors
+import kui.topic.application.{MutationGuard, TopicSnapshots}
+import kui.topic.contract.TopicAdminEndpoints
+import kui.topic.domain.{TopicError, TopicMutation}
+import kui.topic.infrastructure.{ConfiguredClusterProfiles, LiveTopicSnapshots}
 
 /** The plan-signing key, and the line an operator needs when it was not configured.
   *
@@ -90,5 +103,181 @@ final class TopicWiringSuite extends KuiIOSuite {
       ReasonCode.of(LiveTopicSnapshots.asKuiError(TopicError.Forbidden("TopicAuthorization"))),
       ReasonCode.Forbidden
     )
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Read-only, from a live source
+  // -----------------------------------------------------------------------------------------------
+
+  private val prod: ClusterId = ClusterId.unsafe("prod")
+  private val staging: ClusterId = ClusterId.unsafe("staging")
+  private val ghost: ClusterId = ClusterId.unsafe("ghost")
+
+  private def clusterConfig(id: ClusterId, readOnly: Boolean): ClusterConfig =
+    ClusterConfig(
+      id = id,
+      name = id.value,
+      bootstrapServers = BootstrapServers.unsafe("127.0.0.1:1"),
+      security = ClusterSecurity.Plaintext,
+      properties = ClientProperties.empty,
+      readOnly = readOnly,
+      admin = AdminTuning.default.copy(requestTimeout = 50.millis, apiTimeout = 100.millis)
+    )
+
+  /** `prod` is writable and `staging` read-only in `kui.clusters[]`; a live source can say otherwise. */
+  private val statics: List[ClusterConfig] =
+    List(clusterConfig(prod, readOnly = false), clusterConfig(staging, readOnly = true))
+
+  /** A live source a case can change: a map of the clusters it has an opinion about. */
+  private def liveSource: IO[(Ref[IO, Map[ClusterId, Boolean]], IO[ClusterId => Option[Boolean]])] =
+    Ref.of[IO, Map[ClusterId, Boolean]](Map.empty).map(ref => (ref, ref.get.map(current => current.get)))
+
+  /** No snapshot for any cluster: the guard only asks for a refresh after a success. */
+  private val noSnapshots: TopicSnapshots[IO] =
+    new TopicSnapshots[IO] {
+      def of(cluster: ClusterId) = IO.pure(None)
+      def requestRefresh(cluster: ClusterId): IO[Boolean] = IO.pure(false)
+    }
+
+  private def recording(records: Ref[IO, List[MutationRecord]]): AuditSink[IO] =
+    new AuditSink[IO] {
+      def record(entry: MutationRecord): IO[Unit] = records.update(_ :+ entry)
+    }
+
+  test("a live answer overrides the static read-only flag either way, and silence keeps the static one") {
+    for {
+      configured <- ConfiguredClusterProfiles.of[IO](statics)
+      (live, readOnlyOf) <- liveSource
+      profiles = TopicWiring.liveReadOnlyProfiles[IO](configured, readOnlyOf)
+      before <- profiles.all
+      _ <- live.set(Map(prod -> true, staging -> false, ghost -> true))
+      after <- profiles.all
+      prodNow <- profiles.get(prod)
+      ghostNow <- profiles.get(ghost)
+    } yield {
+      assertEquals(before.map(ref => ref.id -> ref.readOnly), List(prod -> false, staging -> true))
+      assertEquals(after.map(ref => ref.id -> ref.readOnly), List(prod -> true, staging -> false))
+      assertEquals(prodNow.map(_.readOnly), Some(true))
+      // Only `readOnly` follows the live source: a cluster the static list does not hold is not added,
+      // because nothing here could connect to it.
+      assertEquals(ghostNow, None)
+      assertEquals(after.map(_.name), before.map(_.name))
+    }
+  }
+
+  test("a cluster made read-only at runtime is refused a delete with KUI-READ-ONLY and one Refused record") {
+    // The `MutationGuard` reads the decorated port, which is what was frozen at start-up before: the
+    // cluster registry's override reached the consumer service and never reached this one.
+    for {
+      configured <- ConfiguredClusterProfiles.of[IO](statics)
+      (live, readOnlyOf) <- liveSource
+      records <- Ref.of[IO, List[MutationRecord]](Nil)
+      ran <- Ref.of[IO, Int](0)
+      logger <- FakeStructuredLogger[IO]
+      guard = MutationGuard.make[IO](
+        TopicWiring.liveReadOnlyProfiles[IO](configured, readOnlyOf),
+        noSnapshots,
+        recording(records),
+        logger,
+        TopicErrors.toKui
+      )
+      delete = guard.guard(Principal.Anonymous, prod, TopicMutation.Delete, "orders")(
+        ran.update(_ + 1).as(().asRight[TopicError])
+      )
+      whileWritable <- delete
+      _ <- live.set(Map(prod -> true))
+      onceReadOnly <- delete
+      runs <- ran.get
+      written <- records.get
+    } yield {
+      assertEquals(whileWritable, Right(()))
+      assertEquals(onceReadOnly.left.map(_.code), Left(ErrorCode.ReadOnly))
+      assertEquals(runs, 1, "the delete ran on a cluster the live source had made read-only")
+      assertEquals(written.map(_.outcome), List(MutationOutcome.Succeeded, MutationOutcome.Refused))
+      assertEquals(written.map(_.cluster), List(prod, prod))
+    }
+  }
+
+  test("the service guard reads its flags from the same decorated port the MutationGuard reads") {
+    // One source for both checks, so they cannot disagree about a cluster: once the live source says
+    // `prod` is read-only, the guard refuses the delete before the use case is reached.
+    val segments = List("internal", "v1", "clusters", prod.value, "topics", "orders")
+    val requestPath = segments.mkString("/", "/", "")
+
+    for {
+      configured <- ConfiguredClusterProfiles.of[IO](statics)
+      (live, readOnlyOf) <- liveSource
+      logger <- FakeStructuredLogger[IO]
+      profiles = TopicWiring.liveReadOnlyProfiles[IO](configured, readOnlyOf)
+      guard = kui.http.principal.RbacGuard
+        .live[IO](RbacPolicy.Disabled, TopicWiring.flagsOf[IO](profiles), logger)
+      staticFlags <- TopicWiring.flagsOf[IO](profiles)
+      allowed <- guard.authorizeSegments(
+        Principal.Anonymous,
+        TopicAdminEndpoints.deleteTopic,
+        requestPath,
+        segments
+      )
+      _ <- live.set(Map(prod -> true))
+      liveFlags <- TopicWiring.flagsOf[IO](profiles)
+      refused <- guard.authorizeSegments(
+        Principal.Anonymous,
+        TopicAdminEndpoints.deleteTopic,
+        requestPath,
+        segments
+      )
+    } yield {
+      assertEquals(staticFlags(prod), ClusterFlags.Writable)
+      assertEquals(staticFlags(staging), ClusterFlags(readOnly = true))
+      // Unknown to the port, so writable here: the use case answers KUI-CLUSTER-NOT-FOUND for it.
+      assertEquals(staticFlags(ghost), ClusterFlags.Writable)
+      assertEquals(liveFlags(prod), ClusterFlags(readOnly = true))
+      assertEquals(allowed, Right(()))
+      assertEquals(refused.left.map(_.code), Left(ErrorCode.Forbidden))
+    }
+  }
+
+  test("make is makeWithLiveReadOnly with no live opinion, and both serve the same routes") {
+    // `make` delegates rather than keeping a second composition, so a static-only deployment is wired
+    // exactly as before: the same routes, and every flag the static list's.
+    def routesOf(
+        build: FakeStructuredLogger[IO] => cats.effect.Resource[IO, TopicServer[IO]]
+    ): IO[List[String]] =
+      FakeStructuredLogger[IO].flatMap(logger =>
+        build(logger).use(server =>
+          IO.pure(server.routes.map(_.endpoint.showPathTemplate(showQueryParam = None)).sorted)
+        )
+      )
+
+    for {
+      viaMake <- routesOf(logger =>
+        TopicWiring.make[IO](
+          Nil,
+          RbacPolicy.Disabled,
+          1.minute,
+          "_",
+          Some(Secret("0123456789abcdef0123456789abcdef")),
+          Telemetry.noop[IO],
+          PrincipalCodec.inProcess[IO],
+          logger
+        )
+      )
+      viaLive <- routesOf(logger =>
+        TopicWiring.makeWithLiveReadOnly[IO](
+          Nil,
+          RbacPolicy.Disabled,
+          1.minute,
+          "_",
+          Some(Secret("0123456789abcdef0123456789abcdef")),
+          Telemetry.noop[IO],
+          PrincipalCodec.inProcess[IO],
+          logger,
+          readOnlyOf = IO.pure(_ => Some(true))
+        )
+      )
+    } yield {
+      assert(viaMake.nonEmpty)
+      assertEquals(viaLive, viaMake)
+    }
   }
 }

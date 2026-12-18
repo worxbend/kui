@@ -1,5 +1,7 @@
 package kui.filter
 
+import java.util.Locale
+
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import org.scalacheck.Prop.forAll
@@ -38,10 +40,37 @@ final class StringContainsFilterSuite extends KuiSuite {
     assert(!matches("missing", record(key = "order-1", value = "ok", headers = Map("h" -> "v"))))
   }
 
+  private val Turkish: Locale = Locale.forLanguageTag("tr-TR")
+
+  /** Both directions of the case-insensitivity property, with the case folded the way production folds it.
+    *
+    * `Locale.ROOT`, never the default locale. Folding with the default made this property fail almost surely
+    * on a Turkish or Azerbaijani host: there `"i".toUpperCase` is `"İ"` and `"I".toLowerCase` is `"ı"`, and
+    * `Gen.alphaStr` produces both letters within a hundred samples. That was a statement about the host the
+    * suite ran on, not about the filter.
+    */
+  private def foldsBothWays(text: String): Boolean =
+    matches(text.toUpperCase(Locale.ROOT), record(value = text.toLowerCase(Locale.ROOT))) &&
+      matches(text.toLowerCase(Locale.ROOT), record(value = text.toUpperCase(Locale.ROOT)))
+
   property("it is case-insensitive in both directions") {
+    forAll(Gen.alphaStr.suchThat(_.nonEmpty))(foldsBothWays)
+  }
+
+  property("case-insensitivity does not depend on the JVM's default locale") {
+    // Pins production's `Locale.ROOT` contract rather than the suite's: under `tr-TR`, a filter that
+    // lower-cased with the default locale would turn the needle `I` into a dotless `ı` that no ROOT-folded
+    // haystack contains. Inside the guard per sample, because a `Prop` is evaluated after the body returns.
     forAll(Gen.alphaStr.suchThat(_.nonEmpty)) { text =>
-      matches(text.toUpperCase, record(value = text.toLowerCase)) &&
-      matches(text.toLowerCase, record(value = text.toUpperCase))
+      StringContainsFilterSuite.withDefaultLocale(Turkish)(foldsBothWays(text))
+    }
+  }
+
+  test("the dotted and dotless i fold the same way under a Turkish default locale") {
+    StringContainsFilterSuite.withDefaultLocale(Turkish) {
+      assert(matches("TITLE", record(value = "title")), "an upper-case I did not find a lower-case i")
+      assert(matches("title", record(value = "TITLE")), "a lower-case i did not find an upper-case I")
+      assert(matches("FILTER", record(key = "filter-1")))
     }
   }
 
@@ -75,4 +104,22 @@ final class StringContainsFilterSuite extends KuiSuite {
   test("the always predicate is the no-filter case, and it is a predicate like any other") {
     assertEquals(MessagePredicate.always[IO].test(record()).unsafeRunSync(), Right(true))
   }
+}
+
+object StringContainsFilterSuite {
+
+  /** Runs `body` with the JVM default locale set to `locale`, then restores it.
+    *
+    * Serialised on one monitor, the way `kui.security.LocaleGuard` is: suites run concurrently in one forked
+    * JVM, and two overlapping overrides can each capture the other's locale as the one to restore, leaving
+    * the JVM mutated for every suite after them.
+    */
+  def withDefaultLocale[A](locale: Locale)(body: => A): A =
+    synchronized {
+      val previous = Locale.getDefault
+      try {
+        Locale.setDefault(locale)
+        body
+      } finally Locale.setDefault(previous)
+    }
 }

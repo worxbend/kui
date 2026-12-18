@@ -76,11 +76,16 @@ object ConnectTestServer {
       asked.update(_ :+ (connector, operation)).as(().asRight[KuiError])
   }
 
-  final class Source(workers: Map[(ClusterId, ConnectName), ConnectWorkerPort[IO]])
-      extends ClusterConnectSource[IO] {
+  /** @param connects
+    *   the Connect clusters configured for [[cluster]], in configuration order
+    */
+  final class Source(
+      workers: Map[(ClusterId, ConnectName), ConnectWorkerPort[IO]],
+      connects: List[ConnectName] = List(payments)
+  ) extends ClusterConnectSource[IO] {
 
     private val views = List(
-      ConnectProfileView(cluster, "Production EU", readOnly = false, connects = List(payments)),
+      ConnectProfileView(cluster, "Production EU", readOnly = false, connects = connects),
       ConnectProfileView(readOnly, "Production US", readOnly = true, connects = List(payments)),
       ConnectProfileView(bare, "Staging", readOnly = false, connects = Nil)
     )
@@ -112,13 +117,46 @@ object ConnectTestServer {
     *   rather than only what a request happened to reach. Handed out beside the backend because the stub
     *   interpreter keeps no readable record of what it was given.
     */
-  final case class Rig(backend: Backend[IO], worker: CountingWorker, routes: List[ServerEndpoint[Any, IO]])
+  final case class Rig(
+      backend: Backend[IO],
+      worker: CountingWorker,
+      routes: List[ServerEndpoint[Any, IO]],
+      analyticsWorker: CountingWorker
+  )
 
-  /** The service, with the deployment's policy and whatever the worker is going to say. */
+  /** The connector the `analytics` worker reports, with a worker id and a trace of its own so that a case can
+    * tell from the body alone whose answer reached the caller.
+    */
+  val analyticsConnector: Connector =
+    Connector(
+      connect = analytics,
+      name = ConnectorName.unsafe("clickstream-source"),
+      kind = ConnectorKind.Source,
+      state = ConnectorState("FAILED"),
+      workerId = Some("10.9.9.9:8083"),
+      trace = None,
+      tasks = List(
+        ConnectorTask(
+          TaskId.unsafe(0),
+          ConnectorState("FAILED"),
+          Some("10.9.9.9:8083"),
+          Some("java.sql.SQLException: jdbc:postgresql://warehouse-01:5432/clicks refused\n\tat y")
+        )
+      )
+    )
+
+  /** The service, with the deployment's policy and whatever the worker is going to say.
+    *
+    * @param withAnalytics
+    *   whether [[cluster]] also configures a second Connect cluster, `analytics`, after `payments`. Its
+    *   worker is [[Rig.analyticsWorker]], which counts its own calls, so a case can prove that a worker the
+    *   caller may not see was never asked.
+    */
   def resource(
       rbac: RbacPolicy = RbacPolicy.Disabled,
       answer: Either[KuiError, ConnectorFacts] = Right(ConnectorFacts.complete(List(connector()))),
-      onEveryCluster: Boolean = true
+      onEveryCluster: Boolean = true,
+      withAnalytics: Boolean = false
   ): Resource[IO, Rig] =
     Resource.eval(
       for {
@@ -129,10 +167,20 @@ object ConnectTestServer {
         asked <- Ref.of[IO, List[(ConnectorName, ConnectorOperation)]](Nil)
         reads <- Ref.of[IO, Int](0)
         worker = new CountingWorker(answer, asked, reads)
-        workers =
+        analyticsAsked <- Ref.of[IO, List[(ConnectorName, ConnectorOperation)]](Nil)
+        analyticsReads <- Ref.of[IO, Int](0)
+        analyticsWorker = new CountingWorker(
+          Right(ConnectorFacts.complete(List(analyticsConnector))),
+          analyticsAsked,
+          analyticsReads
+        )
+        primary =
           if onEveryCluster then Map((cluster, payments) -> worker, (readOnly, payments) -> worker)
           else Map((cluster, payments) -> (worker: ConnectWorkerPort[IO]))
-        sources = new Source(workers)
+        workers =
+          if withAnalytics then primary + ((cluster, analytics) -> analyticsWorker)
+          else primary
+        sources = new Source(workers, if withAnalytics then List(payments, analytics) else List(payments))
         guard = MutationGuard.make[IO](sources, ConnectorOperationSink.noop[IO], logger)
         useCases = ConnectUseCases.make[IO](sources, guard)
         permissions = RbacGuard.fromPolicy[IO](rbac, id => ClusterFlags(id == readOnly), logger)
@@ -155,7 +203,8 @@ object ConnectTestServer {
           .whenServerEndpointsRunLogic(routes)
           .backend(),
         worker,
-        routes
+        routes,
+        analyticsWorker
       )
     )
 
