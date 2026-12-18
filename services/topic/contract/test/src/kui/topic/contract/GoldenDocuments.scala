@@ -186,7 +186,7 @@ object GoldenDocuments {
       |          "name" : "cleanup.policy",
       |          "value" : "delete",
       |          "defaultValue" : "delete",
-      |          "source" : "default_config",
+      |          "source" : "default",
       |          "sensitive" : false,
       |          "readOnly" : false,
       |          "documentation" : null
@@ -195,7 +195,7 @@ object GoldenDocuments {
       |          "name" : "retention.ms",
       |          "value" : "604800000",
       |          "defaultValue" : "-1",
-      |          "source" : "dynamic_topic_config",
+      |          "source" : "dynamic-topic",
       |          "sensitive" : false,
       |          "readOnly" : false,
       |          "documentation" : "How long a log segment is kept before being discarded"

@@ -134,14 +134,26 @@ object TopProducers {
     *
     * The internal topics are removed **before** the `take`, which is the only order that works: removed after
     * it, a five-row card on an idle cluster would show one application topic and four blanks.
+    *
+    * A rate that is not a finite number (`NaN`, `±Infinity`) is not a measurement and is left out of the
+    * ranking: it has no place in an order by size, and it would serialise to `null` on the card.
     */
   def of(topics: List[TopicProducer], count: Int): TopProducers = {
-    val (internal, application) = topics.partition(_.topic.startsWith(InternalTopicPrefix))
+    val internal = topics.filter(_.topic.startsWith(InternalTopicPrefix))
+    val application =
+      topics.filter(topic => !topic.topic.startsWith(InternalTopicPrefix) && topic.bytesInPerSecond.isFinite)
     TopProducers(
-      topics = application.sortBy(topic => (-topic.bytesInPerSecond, topic.topic)).take(Math.max(count, 0)),
+      topics = application.sorted(using RankingOrder).take(Math.max(count, 0)),
       internalTopicsExcluded = internal.size
     )
   }
+
+  /** Largest finite rate first, ties broken by name — a total order, because both keys are finite. */
+  private val RankingOrder: Ordering[TopicProducer] =
+    Ordering
+      .by[TopicProducer, Double](_.bytesInPerSecond)(using Ordering.Double.TotalOrdering)
+      .reverse
+      .orElseBy(_.topic)
 
   given CanEqual[TopProducers, TopProducers] = CanEqual.derived
 }
@@ -185,8 +197,10 @@ object RecordSizeReading {
       meanBytes = for {
         bytes <- bytesInPerSecond
         records <- recordsPerSecond
-        if records > 0.0d
-      } yield bytes / records,
+        if bytes.isFinite && records.isFinite && records > 0.0d
+        ratio = bytes / records
+        if ratio.isFinite
+      } yield ratio,
       bytesInPerSecond = bytesInPerSecond,
       recordsPerSecond = recordsPerSecond
     )

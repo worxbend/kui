@@ -66,18 +66,24 @@ object ProfileChangeListener {
     *   what to do with a new full list — in the running service, the registry's reload. It is a function
     *   rather than the registry itself because the registry lives in the application layer, which an adapter
     *   must not see; the composition root supplies it.
+    * @param initial
+    *   the versions already applied before this listener started — in the running service, the stored
+    *   clusters the registry resolved at startup. Unseeded, the first change after startup would announce
+    *   every one of them as `Added`, and the deletion of the only stored cluster would diff an empty map
+    *   against an empty list, find nothing, and leave the deleted cluster live until the next restart.
     */
   def resource[F[_]: Async](
       store: ClusterConfigStore[F],
       reconcile: List[ClusterProfile] => F[Unit],
-      logger: StructuredLogger[F]
+      logger: StructuredLogger[F],
+      initial: Map[ClusterId, ProfileVersion] = Map.empty
   ): Resource[F, ProfileChangeListener[F]] =
     for {
       // Closing the topic runs last (LIFO), after the worker has stopped publishing, waking every
       // subscriber with an end of stream rather than leaving it parked on a topic nobody will publish
       // to again.
       topic <- Resource.make(Topic[F, ProfileChanged])(_.close.void)
-      versions <- Resource.eval(Ref.of[F, Map[ClusterId, ProfileVersion]](Map.empty))
+      versions <- Resource.eval(Ref.of[F, Map[ClusterId, ProfileVersion]](initial))
       degraded <- Resource.eval(Ref.of[F, Boolean](false))
       pending <- Resource.eval(Ref.of[F, Pending[F]](Pending.empty[F]))
       random <- Resource.eval(Random.scalaUtilRandom[F])

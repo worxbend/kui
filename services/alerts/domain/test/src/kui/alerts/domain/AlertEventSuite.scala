@@ -93,6 +93,42 @@ final class AlertEventSuite extends FunSuite {
     assertEquals(cleared.resolution.flatMap(_.by), None)
   }
 
+  test("the cleared and acknowledged constructors produce coherent resolutions by construction") {
+    val event = AlertEvent.open(key, AlertSeverity.Warning, now, "full", "detail")
+
+    val cleared = event.cleared(now)
+    val acknowledged = event.acknowledged(now, "ada")
+
+    assertEquals(cleared.resolution, Some(AlertResolution(now, AlertResolutionKind.Cleared, None)))
+    assertEquals(
+      acknowledged.resolution,
+      Some(AlertResolution(now, AlertResolutionKind.Acknowledged, Some("ada")))
+    )
+    assert(cleared.resolution.exists(_.isCoherent))
+    assert(acknowledged.resolution.exists(_.isCoherent))
+    assertEquals(cleared, event.resolvedBy(now, AlertResolutionKind.Cleared, None))
+    assertEquals(acknowledged, event.resolvedBy(now, AlertResolutionKind.Acknowledged, Some("ada")))
+  }
+
+  test("a resolution whose actor disagrees with its kind is incoherent and refused by from") {
+    assert(!AlertResolution(now, AlertResolutionKind.Cleared, Some("actor")).isCoherent)
+    assert(!AlertResolution(now, AlertResolutionKind.Acknowledged, None).isCoherent)
+    assert(!AlertResolution(now, AlertResolutionKind.Acknowledged, Some("   ")).isCoherent)
+
+    assert(AlertResolution.from(now, AlertResolutionKind.Cleared, Some("actor")).isLeft)
+    assert(AlertResolution.from(now, AlertResolutionKind.Acknowledged, None).isLeft)
+    assert(AlertResolution.from(now, AlertResolutionKind.Acknowledged, Some("")).isLeft)
+    assert(AlertResolution.from(now, AlertResolutionKind.Acknowledged, Some(" \t ")).isLeft)
+    assertEquals(
+      AlertResolution.from(now, AlertResolutionKind.Cleared, None),
+      Right(AlertResolution.cleared(now))
+    )
+    assertEquals(
+      AlertResolution.from(now, AlertResolutionKind.Acknowledged, Some("ada")),
+      Right(AlertResolution.acknowledged(now, "ada"))
+    )
+  }
+
   test("the feed's order is newest first and is stable for two events opened in one millisecond") {
     val older =
       AlertEvent.open(AlertKey.cluster(AlertRule.OfflinePartitions), AlertSeverity.Critical, now, "a", "")

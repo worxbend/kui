@@ -362,7 +362,9 @@ object BrowseUseCase {
                   elapsed,
                   budget
                 )
-              ) ++ Stream.eval(cursorFor(request, finalState, reason)).map(BrowseEvent.Finished(reason, _))
+              ) ++ Stream
+                .eval(cursorFor(request, finalState, reason, deadlinePassed(finalState, elapsed, budget)))
+                .map(BrowseEvent.Finished(reason, _))
           }
         }
 
@@ -376,7 +378,8 @@ object BrowseUseCase {
       private def cursorFor(
           request: BrowseRequest,
           state: State,
-          reason: BrowseEnd
+          reason: BrowseEnd,
+          deadlinePassed: Boolean
       ): F[Option[String]] =
         if (reason != BrowseEnd.Limit && reason != BrowseEnd.Budget) || state.read == 0L then
           Option.empty[String].pure[F]
@@ -386,7 +389,7 @@ object BrowseUseCase {
               case Direction.Forward => BrowseCursor.afterForward(request, state.last, now, CursorTtl)
               case Direction.Backward => BrowseCursor.beforeBackward(request, state.last, now, CursorTtl)
             }
-            withUnseenPartitions(request, base.perPartitionNext)
+            withUnseenPartitions(request, base.perPartitionNext, deadlinePassed)
               .flatMap(next => cursors.encode(base.copy(perPartitionNext = next)))
               .map(_.toOption)
           }
@@ -400,9 +403,10 @@ object BrowseUseCase {
         */
       private def withUnseenPartitions(
           request: BrowseRequest,
-          seen: Map[PartitionId, Offset]
+          seen: Map[PartitionId, Offset],
+          deadlinePassed: Boolean
       ): F[Map[PartitionId, Offset]] =
-        resolvedStarts(request).map {
+        resolvedStarts(request, deadlinePassed).map {
           case None => seen
           case Some(starts) =>
             starts.foldLeft(seen) { case (acc, (partition, start)) =>
@@ -419,10 +423,19 @@ object BrowseUseCase {
         * back to [[RecordSource.assignedStarts]], the same resolution `browse` itself would seek to. A
         * failure there is treated the same as "unknown": the page already shown is correct, and the honest
         * consequence of not being able to ask is a starved partition staying omitted, not a guessed offset.
+        *
+        * Once the browse's deadline has passed the broker is **not** asked. That call opens a fresh consumer
+        * outside the scan's own deadline, and a broker that stalled the scan would stall it too — holding the
+        * terminal `done` frame back for up to another full `default.api.timeout.ms`. What is resolvable
+        * locally still is; otherwise the cursor carries the partitions actually seen.
         */
-      private def resolvedStarts(request: BrowseRequest): F[Option[Map[PartitionId, Offset]]] =
+      private def resolvedStarts(
+          request: BrowseRequest,
+          deadlinePassed: Boolean
+      ): F[Option[Map[PartitionId, Offset]]] =
         request.partitions.flatMap(startOffsets(request.seek, _)) match {
           case resolved @ Some(_) => resolved.pure[F]
+          case None if deadlinePassed => Option.empty[Map[PartitionId, Offset]].pure[F]
           case None => source.assignedStarts(request).map(_.toOption)
         }
 
@@ -510,6 +523,15 @@ object BrowseUseCase {
     */
   def render(header: RawHeader): RenderedHeader =
     RenderedHeader(header.key, header.value.fold("")(new String(_, StandardCharsets.UTF_8)))
+
+  /** True when the browse's time budget is spent: the scan said so, or the clock does. */
+  private def deadlinePassed(state: State, elapsed: FiniteDuration, budget: PollBudget): Boolean =
+    elapsed >= budget.deadline || state.completion.exists {
+      case ScanCompletion.Deadline => true
+      case ScanCompletion.End | ScanCompletion.RecordBudget | ScanCompletion.ByteBudget |
+          ScanCompletion.Unknown =>
+        false
+    }
 
   val ResolvingCluster: String = "resolving the cluster"
   val ReadingRecords: String = "reading records from Kafka"

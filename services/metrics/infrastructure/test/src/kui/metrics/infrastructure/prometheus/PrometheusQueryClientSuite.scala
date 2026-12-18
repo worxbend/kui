@@ -12,6 +12,7 @@ import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO}
 import cats.syntax.all.*
 import munit.CatsEffectSuite
+import sttp.capabilities.StreamMaxLengthExceededException
 import sttp.client4.Backend
 import sttp.client4.httpclient.fs2.HttpClientFs2Backend
 import sttp.client4.impl.cats.implicits.*
@@ -736,6 +737,110 @@ final class PrometheusQueryClientSuite extends CatsEffectSuite {
       assert(result.isLeft)
       assert(afterRelease.isLeft)
     }
+  }
+
+  test("a raw body-ceiling exception from the physical transport is a non-stale contract failure") {
+    val backend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ => IO.raiseError(new StreamMaxLengthExceededException(64L)))
+    val configured = settingsFor("http://prometheus.example/base", 2.seconds).copy(maxResponseBytes = 64)
+    val credentials = UpstreamCredentials.static[IO](configured.auth).get
+
+    for {
+      recorded <- RecordingMetrics.create
+      physical = PrometheusQueryClient.physical[IO](
+        backend,
+        configured,
+        credentials,
+        ClusterId.unsafe("prod"),
+        recorded
+      )
+      result <- physical.instant(query, at)
+      events <- recorded.events
+    } yield {
+      assertEquals(result.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+      assert(!result.left.exists(_.isInstanceOf[InfrastructureError.Unreachable]), clue(result))
+      assert(result.left.exists(_.isInstanceOf[InfrastructureError.Remote]), clue(result))
+      assertEquals(
+        events.collect { case RecordedMetric.Limit(value) => value },
+        Vector(QueryLimit.ResponseBytes)
+      )
+    }
+  }
+
+  test("a wrapped body-ceiling cause is still classified as a response limit") {
+    val wrapped = new RuntimeException("transport", new StreamMaxLengthExceededException(64L))
+    val backend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ => IO.raiseError(wrapped))
+    val configured = settingsFor("http://prometheus.example/base", 2.seconds).copy(maxResponseBytes = 64)
+    val credentials = UpstreamCredentials.static[IO](configured.auth).get
+
+    for {
+      recorded <- RecordingMetrics.create
+      physical = PrometheusQueryClient.physical[IO](
+        backend,
+        configured,
+        credentials,
+        ClusterId.unsafe("prod"),
+        recorded
+      )
+      result <- physical.instant(query, at)
+      events <- recorded.events
+    } yield {
+      assert(result.left.exists(_.isInstanceOf[InfrastructureError.Remote]), clue(result))
+      assertEquals(
+        events.collect { case RecordedMetric.Limit(value) => value },
+        Vector(QueryLimit.ResponseBytes)
+      )
+    }
+  }
+
+  test("an oversized body from a non-streaming backend is refused before decode") {
+    val canary = "non-streaming-secret-canary"
+    val body = paddedVector(256).replace("xxxxxxxx", canary)
+    val backend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondAdjust(body)
+    val configured = settingsFor("http://prometheus.example/base", 2.seconds).copy(maxResponseBytes = 128)
+    val credentials = UpstreamCredentials.static[IO](configured.auth).get
+
+    for {
+      recorded <- RecordingMetrics.create
+      physical = PrometheusQueryClient.physical[IO](
+        backend,
+        configured,
+        credentials,
+        ClusterId.unsafe("prod"),
+        recorded
+      )
+      result <- physical.instant(query, at)
+      events <- recorded.events
+    } yield {
+      assertEquals(result.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+      assertSafe(result, canary, query.expression)
+      assertEquals(
+        events.collect { case RecordedMetric.Limit(value) => value },
+        Vector(QueryLimit.ResponseBytes)
+      )
+      assertEquals(events.count(_.isInstanceOf[RecordedMetric.Response]), 0)
+    }
+  }
+
+  test("a non-streaming body exactly at the byte limit is still accepted") {
+    val limit = 512
+    val backend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondAdjust(paddedVector(limit))
+    val configured = settingsFor("http://prometheus.example/base", 2.seconds).copy(maxResponseBytes = limit)
+    val credentials = UpstreamCredentials.static[IO](configured.auth).get
+
+    PrometheusQueryClient
+      .physical[IO](
+        backend,
+        configured,
+        credentials,
+        ClusterId.unsafe("prod"),
+        PrometheusQueryMetrics.noop[IO]
+      )
+      .instant(query, at)
+      .map(result => assert(result.isRight, clue(result)))
   }
 
   private def client(

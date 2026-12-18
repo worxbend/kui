@@ -590,8 +590,11 @@ object HttpClusterProfiles {
             subject = identity,
             roles = Set.empty,
             // A machine, not a person: this is one KUI process calling another, and an audit line that
-            // named a human for it would be a lie.
-            kind = PrincipalKind.Bearer,
+            // named a human for it would be a lie. `System` and not `Bearer`, because it is KUI itself and
+            // the cluster service admits exactly this kind on its profile-distribution routes: with
+            // enterprise RBAC and no default role, a role-less `Bearer` was refused every cluster, and
+            // every consuming service silently saw none. The gateway never forwards a `System` principal.
+            kind = PrincipalKind.System,
             sessionRef = None,
             issuedAt = now,
             expiresAt = now.plusSeconds(TokenLifetimeSeconds),

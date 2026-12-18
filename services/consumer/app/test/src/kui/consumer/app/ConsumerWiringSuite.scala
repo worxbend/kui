@@ -154,6 +154,7 @@ final class ConsumerWiringSuite extends CatsEffectSuite {
       ClusterConnection,
       ClusterSecurity
     }
+    import kui.kernel.error.{ApplicationError, ErrorCode}
     import kui.security.Principal
     import kui.security.rbac.RbacPolicy
 
@@ -240,8 +241,19 @@ final class ConsumerWiringSuite extends CatsEffectSuite {
             capsAfterRemove <- server.capabilities
           } yield {
             assertEquals(allowedWhileWritable, Right(()))
-            assert(refusedWhileReadOnly.isLeft, "readOnly=true cluster must be refused by live RBAC guard")
-            assert(withBodyRefused.isLeft, "planReset on readOnly=true cluster must be refused")
+            // The RBAC read-only gate answers with the generic, non-oracular refusal: `Forbidden`, not
+            // `ReadOnly` -- the use case's own read-only check is the one that names the remedy.
+            assertEquals(
+              refusedWhileReadOnly,
+              Left(ApplicationError.Forbidden("You do not have permission to do that")),
+              "readOnly=true cluster must be refused by live RBAC guard"
+            )
+            assertEquals(
+              withBodyRefused,
+              Left(ApplicationError.Forbidden("You do not have permission to do that")),
+              "planReset on readOnly=true cluster must be refused"
+            )
+            assertEquals(withBodyRefused.left.map(_.code), Left(ErrorCode.Forbidden))
             assertEquals(capsAfterRemove.clusters.keySet, Set.empty[ClusterId])
           }
         }

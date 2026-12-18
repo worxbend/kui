@@ -6,8 +6,11 @@ import org.typelevel.log4cats.StructuredLogger
 import sttp.tapir.AnyEndpoint
 
 import kui.contracts.rbac.{EndpointAuthorization, EndpointDecision}
+import kui.gateway.api.LogSafe
+import kui.http.principal.PrincipalVerification
 import kui.kernel.ClusterId
 import kui.kernel.error.{ApplicationError, KuiError}
+import kui.observability.ContextKeys
 import kui.security.Principal
 import kui.security.rbac.{ClusterFlags, Decision, RbacPolicy}
 
@@ -30,6 +33,15 @@ import kui.security.rbac.{ClusterFlags, Decision, RbacPolicy}
   * failing the build for an endpoint with no declaration, so this path should never run in a shipped
   * deployment — and it is logged at error level for the day it does.
   *
+  * ==What the log line may carry==
+  *
+  * The caller is named by `user.id`, the same one-way hash `PrincipalVerification` and every service's
+  * `RbacGuard` log under, and never by login name: a username or an OIDC email in a WARN line is personal
+  * data in the store that is read by the most people and kept the longest, and the hash still answers the
+  * operator's real question — "is this the same person as before?". The denial reason embeds names decoded
+  * from the request path, so it is passed through `LogSafe` before it is written: a topic name carrying a
+  * CR/LF must not be able to forge a second log entry under the real one.
+  *
   * @param flagsFor
   *   what is true of a cluster, as the gateway knows it. Read-only is a property of the deployment's
   *   connection to that cluster and is enforced here as well as in the owning service, because a call refused
@@ -49,31 +61,38 @@ final class PolicyRbacPreCheck[F[_]: Sync](
       endpoint: AnyEndpoint,
       cluster: Option[ClusterId],
       requestSegments: List[String]
-  ): F[Either[KuiError, Unit]] =
+  ): F[Either[KuiError, Unit]] = {
+    // The router ignores the empty segments of a `//` or a trailing `/`, so the check must too: a resource
+    // name is read off the *end* of the path, and one stray empty segment would shift it onto its
+    // neighbour. `ContractRouting` already hands over the router's own segments; this keeps any other
+    // caller from reopening the gap.
+    val routed = RequestSegments.normalize(requestSegments)
+
     cluster.fold(ClusterFlags.Writable.pure[F])(flagsFor).flatMap { flags =>
-      EndpointDecision.decide(policy, principal, flags, endpoint, cluster, requestSegments) match {
+      EndpointDecision.decide(policy, principal, flags, endpoint, cluster, routed) match {
         case Right(Decision.Allowed) => ().asRight[KuiError].pure[F]
 
         case Right(Decision.Denied(reason)) =>
           logger
             .warn(
               Map(
-                "principal" -> principal.name.value,
-                "operation" -> operationOf(endpoint),
+                ContextKeys.UserId -> PrincipalVerification.hashedUserId(principal),
+                "operation" -> LogSafe(operationOf(endpoint)),
                 "cluster" -> cluster.fold("-")(_.value),
-                "reason" -> reason.describe
+                "reason" -> LogSafe(reason.describe)
               )
             )("a request was refused by the gateway's permission check")
             .as(refusal.asLeft[Unit])
 
         case Left(problem) =>
           logger
-            .error(Map("endpoint" -> operationOf(endpoint)))(
-              s"$problem; the request was refused because it could not be authorized"
+            .error(Map("endpoint" -> LogSafe(operationOf(endpoint))))(
+              s"${LogSafe(problem)}; the request was refused because it could not be authorized"
             )
             .as(refusal.asLeft[Unit])
       }
     }
+  }
 
   private def operationOf(endpoint: AnyEndpoint): String =
     EndpointAuthorization

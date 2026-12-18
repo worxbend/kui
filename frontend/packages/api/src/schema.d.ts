@@ -1744,7 +1744,7 @@ export interface components {
          * @description A topic to create. An absent partitions or replicationFactor means the broker's own default
          */
         readonly CreateTopicRequest: {
-            readonly config: components["schemas"]["Map_String"];
+            readonly config?: components["schemas"]["Map_String"];
             /** @description a Kafka topic name: 1-249 characters from [a-zA-Z0-9._-], not '.' or '..' */
             readonly name: string;
             /** Format: int32 */
@@ -2244,6 +2244,11 @@ export interface components {
          * @description What raising this topic's partition count would do, and the token that confirms it
          */
         readonly PartitionPlanDto: {
+            /**
+             * Format: int32
+             * @description How many partitions the change adds: target minus current
+             */
+            readonly added: number;
             /** @description RFC 3339 timestamp in UTC */
             readonly computedAt: string;
             /** Format: int32 */
@@ -3066,7 +3071,7 @@ export interface components {
          */
         readonly UpdateTopicConfigRequest: {
             readonly remove?: readonly string[];
-            readonly set: components["schemas"]["Map_String"];
+            readonly set?: components["schemas"]["Map_String"];
         };
     };
     responses: never;

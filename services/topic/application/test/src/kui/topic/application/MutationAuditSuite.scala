@@ -15,7 +15,7 @@ import kui.kernel.{ClusterId, TopicName}
 import kui.security.Principal
 import kui.security.audit.{AuditSink, MutationOutcome, MutationRecord}
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 import kui.topic.domain.{ClusterProfiles, ClusterRef, TopicError, TopicMutation, TopicSnapshot}
 
 /** What the audit trail is allowed to claim about a topic delete nobody waited for.
@@ -160,9 +160,38 @@ final class MutationAuditSuite extends KuiIOSuite {
       assertEquals(result, Right(()))
       val errors = entries.filter(_.level == "error")
       assertEquals(errors.size, 1)
-      assertEquals(errors.head.message, "the audit record could not be written")
-      assertEquals(errors.head.throwable, Some(sinkFailure))
+      assertEquals(
+        errors.head.message,
+        "the audit record could not be written (IllegalStateException)"
+      )
+      // The raw throwable is not handed to the logger: its message can carry paths and credentials.
+      assertEquals(errors.head.throwable, None)
       assert(!errors.head.message.contains("secret-audit-path"), errors.head.message)
+    }
+  }
+
+  test("a failing sink and a failing fallback logger cannot replace the mutation's own result") {
+    val failingSink = new AuditSink[IO] {
+      def record(entry: MutationRecord): IO[Unit] = IO.raiseError(new IllegalStateException("disk full"))
+    }
+    val logger = new FailingStructuredLogger[IO](new IllegalStateException("log disk full"))
+    val opFailure = new RuntimeException("the admin client raised")
+
+    for {
+      refreshes <- Ref.of[IO, List[ClusterId]](Nil)
+      guard = MutationGuard
+        .make[IO](profiles(readOnly = false), snapshots(refreshes), failingSink, logger, toKui)
+      succeeded <- guard.guard(Caller, cluster, TopicMutation.Create, orders.value)(
+        IO.pure(Right(42): Either[TopicError, Int])
+      )
+      raised <- guard
+        .guard(Caller, cluster, TopicMutation.Delete, orders.value)(
+          IO.raiseError[Either[TopicError, Int]](opFailure)
+        )
+        .attempt
+    } yield {
+      assertEquals(succeeded, Right(42))
+      assert(raised.left.exists(_ eq opFailure), s"the original throwable was replaced: $raised")
     }
   }
 
@@ -280,6 +309,35 @@ final class MutationAuditSuite extends KuiIOSuite {
       assertEquals(warns.size, 1)
       assertEquals(warns.head.message, "post-mutation topic snapshot refresh could not be scheduled")
       assertEquals(warns.head.throwable, Some(refreshFailure))
+    }
+  }
+
+  test("a failing snapshot refresh with a failing logger still returns the committed mutation's result") {
+    val failingSnapshots = new TopicSnapshots[IO] {
+      def of(id: ClusterId): IO[Option[SnapshotCell[IO, TopicSnapshot]]] = IO.pure(None)
+      def requestRefresh(id: ClusterId): IO[Boolean] =
+        IO.raiseError(new IllegalStateException("supervisor already finalized"))
+    }
+
+    for {
+      records <- Ref.of[IO, List[MutationRecord]](Nil)
+      sink = new AuditSink[IO] {
+        def record(entry: MutationRecord): IO[Unit] = records.update(_ :+ entry)
+      }
+      guard = MutationGuard.make[IO](
+        profiles(readOnly = false),
+        failingSnapshots,
+        sink,
+        new FailingStructuredLogger[IO](new IllegalStateException("log disk full")),
+        toKui
+      )
+      result <- guard.guard(Caller, cluster, TopicMutation.Create, orders.value)(
+        IO.pure(Right(7): Either[TopicError, Int])
+      )
+      written <- records.get
+    } yield {
+      assertEquals(result, Right(7))
+      assertEquals(written.map(_.outcome), List(MutationOutcome.Succeeded))
     }
   }
 }

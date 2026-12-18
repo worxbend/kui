@@ -3,8 +3,8 @@ package kui.connect.app
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.time.Instant
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.{ExecutorService, Executors}
 
 import scala.concurrent.duration.DurationInt
 
@@ -217,12 +217,18 @@ final class ConnectWiringSuite extends KuiIOSuite {
   }
 
   private def worker(name: String): Resource[IO, Worker] =
+    // The executor's threads are not daemons, so it is released (after the server stops) rather than leaked.
+    Resource
+      .make(IO.delay(Executors.newCachedThreadPool()))(pool => IO.blocking(pool.shutdownNow()).void)
+      .flatMap(pool => serverOn(pool, name))
+
+  private def serverOn(pool: ExecutorService, name: String): Resource[IO, Worker] =
     Resource
       .make(
         IO.blocking {
           val seen = new AtomicReference[String]("")
           val server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
-          server.setExecutor(Executors.newCachedThreadPool())
+          server.setExecutor(pool)
           server.createContext(
             "/",
             (exchange: HttpExchange) => {

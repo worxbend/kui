@@ -134,9 +134,13 @@ object KeyStoreMaterializer {
               writeStore(path, bytes).as(role -> path.toString)
             }
             .attempt
-            .map {
-              case Right(paths) => Right(paths.toMap)
-              case Left(failure) => unreachable(Some(directory), failure)
+            .flatMap {
+              case Right(paths) => Async[F].pure(Right(paths.toMap))
+              // A store that failed half-way may already have left key material on disk. It is zeroed
+              // and unlinked now rather than when the caller's scope closes; the release that runs later
+              // finds no directory and does nothing, because `cleanUp` swallows its own failures.
+              case Left(failure) =>
+                cleanUp(Right(directory)).as(unreachable(Some(directory), failure))
             }
       }
 
@@ -160,20 +164,6 @@ object KeyStoreMaterializer {
         .setPosixPermissions(directory, DirectoryPermissions)
         .onError(_ => Files[F].deleteRecursively(directory).attempt.void)
     } yield directory
-
-  /** Creates the directory and leaves it at `rwx------`, whether or not it was this call that created it.
-    *
-    * The second call is not redundant and was ungated until wave 12. `createDirectories` hands its
-    * permissions to `mkdir(2)`, which applies the process umask, so a leaf whose parent already exists with
-    * other permissions can land wider than asked for; and on a path that **already exists**
-    * `createDirectories` is a no-op that applies no permissions at all, which is the case a test can drive
-    * and the case an operator meets when a base directory is reused. Named rather than inlined so that the
-    * second call is a rule something can assert, rather than a line whose deletion changes nothing anybody
-    * measures.
-    */
-  private[auth] def secureDirectory[F[_]: {Async, Files}](directory: Path): F[Unit] =
-    Files[F].createDirectories(directory, Some(DirectoryPermissions)) >>
-      Files[F].setPosixPermissions(directory, DirectoryPermissions)
 
   private def writeStore[F[_]: {Async, Files}](path: Path, bytes: Array[Byte]): F[Unit] =
     Files[F].createFile(path, Some(FilePermissions)) >>

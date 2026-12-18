@@ -53,7 +53,14 @@ final class LoginUseCaseSuite extends KuiIOSuite {
     for {
       (login, _, _, _, _) <- rig(List(account()))
       result <- login(Credentials("ADA", Secret("correct horse battery staple")))
-    } yield assert(result.isRight, result.toString)
+    } yield result match {
+      // The account's own spelling, not the one typed: a principal named `ADA` would be a second identity
+      // with its own audit trail for the same person.
+      case Right(LoginResult.SignedIn(principal)) =>
+        assertEquals(principal.name, Ada)
+        assertEquals(principal.kind, PrincipalKind.Session)
+      case other => fail(s"expected a signed-in principal, got $other")
+    }
   }
 
   test("roles are resolved once, at login, from the deployment's policy") {

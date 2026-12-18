@@ -51,15 +51,21 @@ object ClusterScope {
     * The id is the segment immediately after the *first* `clusters` segment, and only when the path starts
     * with the public prefix — so `/api/v1/topics/clusters/x`, where `clusters` is a topic name, is not
     * cluster-scoped.
+    *
+    * Empty segments are dropped before anything is looked at, because the router drops them too: a request to
+    * `/api/v1//clusters/prod` is *routed* to `prod`, and a scope that read the `""` as "not a cluster path"
+    * would check it as a request about no cluster at all — skipping the cluster gate and the read-only flag
+    * for a call that acts on `prod`.
     */
-  def of(segments: List[String]): Scope =
+  def of(segments: List[String]): Scope = {
+    val routed = RequestSegments.normalize(segments)
     // `indexOfSlice` rather than `startsWith`, because a deployment served under a base path - `/kui` in the
     // Compose stack - carries that base path in the request's own segments while the endpoint definitions
     // know nothing about it. Looking for the public prefix wherever it is keeps one rule for both shapes.
-    segments.indexOfSlice(PublicPrefix) match {
+    routed.indexOfSlice(PublicPrefix) match {
       case -1 => Scope.None
       case at =>
-        segments.drop(at + PublicPrefix.size) match {
+        routed.drop(at + PublicPrefix.size) match {
           case Segment :: raw :: _ =>
             ClusterId.from(raw) match {
               case Right(id) => Scope.Cluster(id)
@@ -68,6 +74,7 @@ object ClusterScope {
           case _ => Scope.None
         }
     }
+  }
 
   /** The cluster to label a metric, a span and a log line with. `None` for everything else. */
   def clusterOf(scope: Scope): Option[ClusterId] = scope match {

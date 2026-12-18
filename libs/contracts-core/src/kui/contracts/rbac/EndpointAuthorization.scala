@@ -95,8 +95,18 @@ object ResourceRequirement {
   * @param requirements
   *   every resource the call touches. All of them must be permitted: an operation that reads one topic and
   *   writes another is refused unless both are allowed, and it is refused before either happens
+  * @param global
+  *   the call is about KUI itself rather than about the Kafka cluster its path may happen to name — the
+  *   cluster administration screen's writes are the case. A global declaration is decided with no cluster: no
+  *   cluster gate (a role need not list a cluster id that does not exist yet), no read-only gate (an operator
+  *   must be able to edit, or un-set `readOnly` on, a read-only cluster's *registration*), and the
+  *   permissions of every role the principal holds. See [[EndpointAuthorization.global]]
   */
-final case class EndpointAuthorization(operation: String, requirements: List[ResourceRequirement])
+final case class EndpointAuthorization(
+    operation: String,
+    requirements: List[ResourceRequirement],
+    global: Boolean = false
+)
 
 object EndpointAuthorization {
 
@@ -116,6 +126,20 @@ object EndpointAuthorization {
   /** A declaration over one resource, which is what almost every endpoint needs. */
   def one(operation: String, requirement: ResourceRequirement): EndpointAuthorization =
     EndpointAuthorization(operation, List(requirement))
+
+  /** A declaration about KUI's own configuration, decided without a cluster even when the path names one.
+    *
+    * `PUT /clusters/{clusterId}` names a cluster in its path, but what it changes is KUI's list of clusters —
+    * `ApplicationConfig`. Deciding it *on* that cluster would refuse a global administrator the creation of
+    * any cluster their role did not already list by id, and would refuse every edit of a read-only cluster's
+    * registration, including the one that makes it writable again.
+    */
+  def global(operation: String, requirements: ResourceRequirement*): EndpointAuthorization =
+    EndpointAuthorization(operation, requirements.toList, global = true)
+
+  /** The cluster a decision about this declaration is taken on: none at all for a global one. */
+  def effectiveCluster(declared: EndpointAuthorization, cluster: Option[ClusterId]): Option[ClusterId] =
+    if declared.global then None else cluster
 
   /** What this endpoint declared, if anything. */
   def of(endpoint: AnyEndpoint): Option[EndpointAuthorization] = endpoint.attribute(Key)
@@ -197,7 +221,11 @@ object EndpointAuthorization {
           .map(resources =>
             ResolvedAuthorization(
               declared,
-              AccessRequest(cluster, resources.flatten, OperationName(declared.operation))
+              AccessRequest(
+                effectiveCluster(declared, cluster),
+                resources.flatten,
+                OperationName(declared.operation)
+              )
             )
           )
     }

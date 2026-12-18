@@ -1,0 +1,127 @@
+package kui.topic.contract
+
+import java.time.Instant
+
+import io.circe.parser.parse
+import io.circe.syntax.*
+import io.circe.{Decoder, Encoder, Json}
+import munit.FunSuite
+import sttp.tapir.{Schema as TapirSchema, SchemaType}
+
+import kui.kernel.{ClusterId, TopicName}
+import kui.topic.contract.dto.*
+
+/** The topic administration DTOs: that each codec round-trips, that the defaulted request fields really are
+  * defaulted, and that the published Tapir schema describes exactly the fields the codec reads and writes.
+  *
+  * The schema half is the one that drifts silently. A field the encoder writes and the schema omits never
+  * reaches the generated client's types; a field the decoder defaults and the schema marks required makes a
+  * generated client refuse a body this server accepts.
+  */
+final class TopicAdminDtosSuite extends FunSuite {
+
+  private val at = Instant.parse("2026-09-03T10:11:12Z")
+  private val orders = TopicName.unsafe("orders")
+
+  private def roundTrips[A: {Encoder, Decoder}](value: A): Unit =
+    assertEquals(value.asJson.as[A], Right(value))
+
+  private val partitionPlan = PartitionPlanDto(
+    topic = orders,
+    current = 3,
+    target = 6,
+    warnings = List(PlanWarningDto("key_routing_changes", "Keyed records will land on different partitions")),
+    token = Some("signed-token"),
+    expiresAt = Some(at.plusSeconds(300L)),
+    computedAt = at
+  )
+
+  // ------------------------------------------------------------------------------------------ round trips
+
+  test("every admin DTO round-trips through its codec") {
+    roundTrips(CreateTopicRequest(orders, Some(6), None, Map("retention.ms" -> "1000")))
+    roundTrips(CreatedTopicDto(ClusterId.unsafe("local"), orders, Some(6), Some(3)))
+    roundTrips(UpdateTopicConfigRequest(Map("retention.ms" -> "1000"), List("cleanup.policy")))
+    roundTrips(PartitionIncreaseRequest(12))
+    roundTrips(PlanWarningDto("code", "message"))
+    roundTrips(partitionPlan)
+    roundTrips(partitionPlan.copy(token = None, expiresAt = None, warnings = Nil))
+    roundTrips(
+      DeletionPlanDto(orders, 6, Some(42L), None, Nil, Some("signed-token"), Some(at), at)
+    )
+    roundTrips(ConfirmRequest("signed-token"))
+  }
+
+  test("an absent config, set or remove decodes as empty") {
+    assertEquals(
+      parse("""{"name":"orders","partitions":null,"replicationFactor":null}""")
+        .flatMap(_.as[CreateTopicRequest]),
+      Right(CreateTopicRequest(orders, None, None, Map.empty))
+    )
+    assertEquals(
+      parse("{}").flatMap(_.as[UpdateTopicConfigRequest]),
+      Right(UpdateTopicConfigRequest(Map.empty, Nil))
+    )
+  }
+
+  test("a partition plan writes the partitions it adds, derived from the two counts") {
+    val json = partitionPlan.asJson
+
+    assertEquals(json.hcursor.get[Int]("added"), Right(3))
+    // And it is not read back: `added` is derived, so a document whose `added` disagrees still decodes to
+    // the plan its two counts describe.
+    val tampered = json.deepMerge(Json.obj("added" -> Json.fromInt(99)))
+    assertEquals(tampered.as[PartitionPlanDto].map(_.added), Right(3))
+  }
+
+  // ------------------------------------------------------------------------------------- schema alignment
+
+  test("the partition plan schema publishes added, and requires it") {
+    assertEquals(fieldIsOptional[PartitionPlanDto]("added"), false)
+    assertEquals(fieldValue[PartitionPlanDto]("added", partitionPlan), Some(3))
+  }
+
+  test("the request fields the codec defaults are optional in the schema") {
+    assertEquals(fieldIsOptional[CreateTopicRequest]("config"), true)
+    assertEquals(fieldIsOptional[UpdateTopicConfigRequest]("set"), true)
+    assertEquals(fieldIsOptional[UpdateTopicConfigRequest]("remove"), true)
+    // And the field the codec does not default stays required, so "optional" is a decision per field.
+    assertEquals(fieldIsOptional[CreateTopicRequest]("name"), false)
+  }
+
+  test("every field each DTO writes is a field its schema describes") {
+    assertFieldsAlign(CreateTopicRequest(orders, Some(6), None, Map.empty))
+    assertFieldsAlign(CreatedTopicDto(ClusterId.unsafe("local"), orders, Some(6), Some(3)))
+    assertFieldsAlign(UpdateTopicConfigRequest(Map.empty, Nil))
+    assertFieldsAlign(PartitionIncreaseRequest(12))
+    assertFieldsAlign(PlanWarningDto("code", "message"))
+    assertFieldsAlign(partitionPlan)
+    assertFieldsAlign(DeletionPlanDto(orders, 6, Some(42L), None, Nil, None, None, at))
+    assertFieldsAlign(ConfirmRequest("signed-token"))
+  }
+
+  private def assertFieldsAlign[A: Encoder](value: A)(using schema: TapirSchema[A]): Unit = {
+    val written = value.asJson.asObject.map(_.keys.toSet).getOrElse(fail("expected a JSON object"))
+    assertEquals(schemaFields[A].toSet, written)
+  }
+
+  private def productOf[A](using schema: TapirSchema[A]): SchemaType.SProduct[A] =
+    schema.schemaType match {
+      case product: SchemaType.SProduct[A] @unchecked => product
+      case other => fail(s"expected a product schema, got $other")
+    }
+
+  private def schemaFields[A: TapirSchema]: List[String] = productOf[A].fields.map(_.name.name)
+
+  /** Whether the derived document marks this field optional — the property `required` is rendered from. */
+  private def fieldIsOptional[A: TapirSchema](name: String): Boolean =
+    productOf[A].fields
+      .find(_.name.name == name)
+      .map(_.schema.isOptional)
+      .getOrElse(fail(s"$name is not a field of this schema"))
+
+  private def fieldValue[A: TapirSchema](name: String, value: A): Option[Any] =
+    productOf[A].fields
+      .find(_.name.name == name)
+      .flatMap(_.get(value))
+}

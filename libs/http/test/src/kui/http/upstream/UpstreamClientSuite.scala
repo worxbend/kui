@@ -66,6 +66,38 @@ final class UpstreamClientSuite extends CatsEffectSuite {
   // Retry
   // ---------------------------------------------------------------------------------------------
 
+  test("exceedsUtf8ByteLimit agrees with the encoded length on both sides of each fast path") {
+    val euro = "\u20ac" // 3 bytes
+    val face = "\ud83d\ude00" // a surrogate pair: 2 units, 4 bytes
+    val cases = List(
+      "" -> 0L,
+      "abc" -> 2L,
+      "abc" -> 3L,
+      "abc" -> 9L,
+      euro * 3 -> 8L,
+      euro * 3 -> 9L,
+      euro * 3 -> 10L,
+      face * 2 -> 7L,
+      face * 2 -> 8L,
+      face * 2 -> 12L,
+      "\ud800" -> 1L // an unpaired surrogate encodes to one replacement byte
+    )
+
+    cases.foreach { (body, limit) =>
+      assertEquals(
+        UpstreamClient.exceedsUtf8ByteLimit(body, limit),
+        body.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong > limit,
+        s"body of ${body.length} unit(s) against $limit byte(s)"
+      )
+    }
+  }
+
+  test("isResponseLimitCause recognises both size refusals anywhere in the cause chain, and nothing else") {
+    assert(UpstreamClient.isResponseLimitCause(new StreamMaxLengthExceededException(1L)))
+    assert(UpstreamClient.isResponseLimitCause(new RuntimeException("x", BoundedResponse.LimitExceeded(1L))))
+    assert(!UpstreamClient.isResponseLimitCause(new RuntimeException("x", new RuntimeException("y"))))
+  }
+
   test("retriesGetButNotPost") {
     // A GET that failed may or may not have reached the upstream, and repeating it changes nothing
     // either way. A POST may have created something, and repeating it may create a second one.

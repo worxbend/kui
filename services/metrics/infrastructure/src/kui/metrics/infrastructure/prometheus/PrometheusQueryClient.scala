@@ -248,7 +248,13 @@ object PrometheusQueryClient {
           case Left(failure) => credentialFailure(failure).asLeft[A].pure[F]
           case Right(authenticated) =>
             authenticated.send(backend).flatMap { response =>
-              if response.code.isSuccess then
+              if response.code.isSuccess &&
+                UpstreamClient.exceedsUtf8ByteLimit(response.body, settings.maxResponseBytes.toLong)
+              then
+                // Defence in depth: a backend that does not stream (a stub, or one that ignores
+                // `maxResponseBodyLength`) must still never hand an oversized body to the decoder.
+                recordResponseLimit(context).as(Left(upstreamContractFailure))
+              else if response.code.isSuccess then
                 Clock[F].realTimeInstant.flatMap { retrievedAt =>
                   decode(response.body, retrievedAt) match {
                     case Left(problem) =>
@@ -270,15 +276,22 @@ object PrometheusQueryClient {
         .handleErrorWith {
           case failure: Exception =>
             val error = thrown(failure)
-            val record = failure match {
-              case failure: UpstreamFailure if UpstreamClient.isResponseLimitFailure(failure) =>
-                context.fold(Async[F].unit)(metrics.limitRejected(_, QueryLimit.ResponseBytes))
-              case _ => Async[F].unit
-            }
+            val record =
+              if isResponseLimit(failure) then recordResponseLimit(context)
+              else Async[F].unit
             record.as(Left(error))
           case fatal => Async[F].raiseError(fatal)
         }
     }
+
+    private def recordResponseLimit(context: Option[PrometheusQueryContext]): F[Unit] =
+      context.fold(Async[F].unit)(metrics.limitRejected(_, QueryLimit.ResponseBytes))
+
+    /** Both the resilient client's marked [[UpstreamFailure]] and a raw sttp body-ceiling exception (from a
+      * backend used without the resilient wrapper) are the same fact: the response was too large.
+      */
+    private def isResponseLimit(failure: Throwable): Boolean =
+      UpstreamClient.isResponseLimitFailure(failure) || UpstreamClient.isResponseLimitCause(failure)
 
     private def recordAccepted(
         context: Option[PrometheusQueryContext],
@@ -305,16 +318,25 @@ object PrometheusQueryClient {
 
     private def limitOf(problem: PrometheusDecodeProblem): Option[QueryLimit] =
       problem match {
-        case PrometheusDecodeProblem.LimitExceeded(PrometheusDecodeLimit.Series) => Some(QueryLimit.Series)
-        case PrometheusDecodeProblem.LimitExceeded(PrometheusDecodeLimit.PointsPerSeries) =>
-          Some(QueryLimit.Points)
-        case PrometheusDecodeProblem.LimitExceeded(PrometheusDecodeLimit.TotalSamples) =>
-          Some(QueryLimit.Samples)
-        case PrometheusDecodeProblem.LimitExceeded(PrometheusDecodeLimit.LabelsPerSeries) =>
-          Some(QueryLimit.Labels)
-        case PrometheusDecodeProblem.LimitExceeded(PrometheusDecodeLimit.LabelBytesPerSeries) =>
-          Some(QueryLimit.LabelBytes)
-        case _ => None
+        case PrometheusDecodeProblem.LimitExceeded(limit) => Some(queryLimitOf(limit))
+        case PrometheusDecodeProblem.InvalidLimits | PrometheusDecodeProblem.InvalidJson |
+            PrometheusDecodeProblem.InvalidEnvelope | PrometheusDecodeProblem.DuplicateObjectKey |
+            PrometheusDecodeProblem.UpstreamError | PrometheusDecodeProblem.UnsupportedResultType |
+            PrometheusDecodeProblem.MismatchedResultType |
+            PrometheusDecodeProblem.NativeHistogramUnsupported | PrometheusDecodeProblem.InvalidDiagnostics |
+            PrometheusDecodeProblem.InvalidSeries | PrometheusDecodeProblem.InvalidSample |
+            PrometheusDecodeProblem.DuplicateSeries | PrometheusDecodeProblem.NonMonotonicSamples |
+            PrometheusDecodeProblem.SampleOutsideRange =>
+          None
+      }
+
+    private def queryLimitOf(limit: PrometheusDecodeLimit): QueryLimit =
+      limit match {
+        case PrometheusDecodeLimit.Series => QueryLimit.Series
+        case PrometheusDecodeLimit.PointsPerSeries => QueryLimit.Points
+        case PrometheusDecodeLimit.TotalSamples => QueryLimit.Samples
+        case PrometheusDecodeLimit.LabelsPerSeries => QueryLimit.Labels
+        case PrometheusDecodeLimit.LabelBytesPerSeries => QueryLimit.LabelBytes
       }
 
     private def context(query: CompiledPromQuery, operation: QueryOperation): PrometheusQueryContext =
@@ -331,7 +353,13 @@ object PrometheusQueryClient {
         case PrometheusDecodeProblem.UnsupportedResultType | PrometheusDecodeProblem.MismatchedResultType |
             PrometheusDecodeProblem.NativeHistogramUnsupported =>
           ApplicationError.Unsupported("the Prometheus query result")
-        case _ => upstreamContractFailure
+        case PrometheusDecodeProblem.InvalidLimits | PrometheusDecodeProblem.InvalidJson |
+            PrometheusDecodeProblem.InvalidEnvelope | PrometheusDecodeProblem.DuplicateObjectKey |
+            PrometheusDecodeProblem.InvalidDiagnostics | PrometheusDecodeProblem.InvalidSeries |
+            PrometheusDecodeProblem.InvalidSample | PrometheusDecodeProblem.LimitExceeded(_) |
+            PrometheusDecodeProblem.DuplicateSeries | PrometheusDecodeProblem.NonMonotonicSamples |
+            PrometheusDecodeProblem.SampleOutsideRange =>
+          upstreamContractFailure
       }
 
     private def statusFailure(status: StatusCode): KuiError =
@@ -373,6 +401,10 @@ object PrometheusQueryClient {
     private def thrown(failure: Throwable): KuiError =
       failure match {
         case UpstreamFailure(error) => sanitize(error)
+        case other if UpstreamClient.isResponseLimitCause(other) =>
+          // A body ceiling is a contract failure of this response, not a transient transport fault:
+          // it must not be served stale or retried as if the upstream were merely unreachable.
+          upstreamContractFailure
         case _: TimeoutException | _: java.net.http.HttpTimeoutException =>
           InfrastructureError.Timeout("Prometheus query", settings.callTimeout.toMillis)
         case other => InfrastructureError.Unreachable(UpstreamName, other.getClass.getSimpleName)
@@ -507,6 +539,9 @@ object PrometheusQueryClient {
       case PrometheusProtocolProblem.UnalignedRange(_) => "the range must be aligned to its step"
       case PrometheusProtocolProblem.TooManyPoints(_, maximum) =>
         s"it may contain at most $maximum points"
-      case _ => "its parameters are invalid"
+      case PrometheusProtocolProblem.InvalidQueryId | PrometheusProtocolProblem.EmptyExpression |
+          PrometheusProtocolProblem.ExpressionTooLarge(_) | PrometheusProtocolProblem.TimestampPrecision |
+          PrometheusProtocolProblem.TimestampOutOfRange | PrometheusProtocolProblem.InvalidSampleValue =>
+        "its parameters are invalid"
     }
 }

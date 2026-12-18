@@ -18,8 +18,8 @@ import kui.alerts.domain.*
 import kui.contracts.KuiEndpoint
 import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.http.sse.SseConfig
-import kui.kernel.ClusterId
-import kui.kernel.error.KuiError
+import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
+import kui.kernel.{ClusterId, CorrelationId}
 import kui.observability.{Correlation, Telemetry}
 import kui.security.Principal
 import kui.testkit.fakes.FakeStructuredLogger
@@ -280,6 +280,101 @@ final class AlertsStreamSuite extends CatsEffectSuite {
       assert(clue(wire).contains(correlation), wire)
       assert(!wire.contains("boom"), "internal exception text must never leak onto the SSE wire")
       assert(!wire.contains("store feed failed"), "internal exception text must never leak")
+    }
+  }
+
+  /** A store whose feed read fails with a named error, the way a durable store's malformed record does. */
+  private def typedFailingStore(changesStream: Stream[IO, ClusterId]): AlertStore[IO] =
+    new AlertStore[IO] {
+      def feed(id: ClusterId, principal: Principal, limit: Int, markRead: Option[Instant]): IO[AlertFeed] =
+        IO.raiseError(new IllegalStateException("the typed channel must be used"))
+
+      override def feedResult(id: ClusterId, principal: Principal, limit: Int, markRead: Option[Instant])(
+          using functor: cats.Functor[IO]
+      ): IO[Either[KuiError, AlertFeed]] =
+        IO.pure(Left(InfrastructureError.Remote(ErrorCode.StoreEnvelope, "alert payload: malformed", Nil)))
+
+      def acknowledge(
+          id: ClusterId,
+          event: AlertEventId,
+          when: Instant,
+          by: String
+      ): IO[Either[KuiError, AlertEvent]] = IO.raiseError(new IllegalStateException("not under test"))
+
+      def record(id: ClusterId, evaluation: Evaluation, when: Instant): IO[Unit] = IO.unit
+
+      def ruleState(id: ClusterId): IO[AlertRuleState] = IO.pure(AlertRuleState.empty)
+
+      def changes: Stream[IO, ClusterId] = changesStream
+    }
+
+  test("a typed store failure becomes one terminal error frame carrying its own code") {
+    val correlationId = CorrelationId.unsafe("corr-alerts-typed-1")
+
+    AlertsRoutes
+      .changes[IO](
+        typedFailingStore(Stream.emits(List(watched, watched))),
+        watched,
+        Principal.Anonymous,
+        correlationId
+      )
+      .compile
+      .toList
+      .map { frames =>
+        assertEquals(frames.size, 1, clue = frames.map(_.data.noSpaces))
+        assertEquals(frames.head.name, "error")
+        assert(frames.head.isTerminal)
+        assertEquals(frames.head.data.hcursor.get[String]("code"), Right(ErrorCode.StoreEnvelope.wire))
+        assertEquals(frames.head.data.hcursor.get[String]("correlationId"), Right(correlationId.value))
+      }
+  }
+
+  test("the correlated changes overload answers the same frames as before while the store succeeds") {
+    val store = new Publishing(List(neighbour, watched, watched), Map(watched -> 5))
+
+    AlertsRoutes
+      .changes[IO](store, watched, Principal.Anonymous, CorrelationId.unsafe("corr-alerts-ok"))
+      .compile
+      .toList
+      .map { frames =>
+        assertEquals(frames.map(_.name), List("alerts", "alerts"))
+        assertEquals(frames.map(_.data.hcursor.get[Int]("openCount")), List(Right(5), Right(5)))
+      }
+  }
+
+  test("AlertsRoutes.stream sends a typed store failure as its own error code, not KUI-INTERNAL") {
+    val correlation = "corr-alerts-stream-typed-1"
+    val store = typedFailingStore(Stream.emit(AlertsTestServer.cluster))
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      meter <- MeterProvider.noop[IO].get("kui.alerts")
+      rejections <- PrincipalVerification.rejectionCounter[IO](meter)
+      interceptors <- AlertsApi.interceptors[IO](Telemetry.noop[IO], rejections, logger)
+      profiles = new AlertsTestServer.Profiles
+      guard = MutationGuard.make[IO](profiles, AcknowledgementSink.noop[IO], logger)
+      useCases = AlertUseCases.make[IO](profiles, store, guard)
+      secured = AlertsApi.Securing[IO](AlertsTestServer.codec, rejections, logger, RbacGuard.allowAll[IO])
+      routes = AlertsRoutes
+        .stream[IO](useCases, store, secured, Telemetry.noop[IO], logger, SseConfig.default)
+      backend = TapirStreamStubInterpreter(interceptors, StreamBackendStub[IO, Fs2Streams[IO]](summon))
+        .whenServerEndpointsRunLogic(routes)
+        .backend()
+      path = streamPath(AlertsTestServer.cluster)
+      signed <- AlertsTestServer.token("GET", path)
+      response <- basicRequest
+        .get(AlertsTestServer.address(path))
+        .header(KuiEndpoint.PrincipalHeader, signed.value)
+        .header(Correlation.HeaderName, correlation)
+        .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+        .send(backend)
+      wire <- response.body.through(fs2.text.utf8.decode).compile.string
+    } yield {
+      assertEquals(response.code.code, 200, wire)
+      assert(clue(wire).contains("event: error\n"), wire)
+      assert(clue(wire).contains("KUI-STORE-ENVELOPE"), wire)
+      assert(!wire.contains("KUI-INTERNAL"), wire)
+      assert(clue(wire).contains(correlation), wire)
     }
   }
 }

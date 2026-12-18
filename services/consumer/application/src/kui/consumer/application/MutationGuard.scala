@@ -132,33 +132,40 @@ object MutationGuard {
             before: Map[String, Long],
             after: Map[String, Long]
         ): F[Unit] =
-          for {
-            at <- Temporal[F].realTimeInstant
-            _ <- audit
-              .record(
-                MutationRecord(
-                  at = at,
-                  principal = principal,
-                  cluster = cluster,
-                  kind = kind,
-                  resource = resource,
-                  // The one operation in KUI with a real scalar before and after: the offsets a group
-                  // was committed at, and the offsets it is committed at now.
-                  before = AuditOffsets.render(before),
-                  after = AuditOffsets.render(after),
-                  outcome = outcome,
-                  detail = reason.map("reason" -> _).toMap
+          // Uncancelable as a whole: a refusal or outcome that has been decided is recorded exactly once,
+          // whatever happens to the request fiber while the sink is writing.
+          Temporal[F].uncancelable { _ =>
+            Temporal[F].realTimeInstant
+              .flatMap { at =>
+                audit.record(
+                  MutationRecord(
+                    at = at,
+                    principal = principal,
+                    cluster = cluster,
+                    kind = kind,
+                    resource = resource,
+                    // The one operation in KUI with a real scalar before and after: the offsets a group
+                    // was committed at, and the offsets it is committed at now.
+                    before = AuditOffsets.render(before),
+                    after = AuditOffsets.render(after),
+                    outcome = outcome,
+                    detail = reason.map("reason" -> _).toMap
+                  )
                 )
-              )
+              }
               // The sink never fails the operation it is recording. A sink that could would one day
               // refuse an offset reset because a log disk was full, and the operator's cluster
-              // matters more than KUI's bookkeeping.
+              // matters more than KUI's bookkeeping. The clock read is inside the guard too, and the
+              // fallback log line is itself guarded: a failing logger must not replace the mutation's
+              // own result or its original error.
               .handleErrorWith(failure =>
-                logger.error(context)(
-                  s"the audit record could not be written (${MutationAuditPolicy.describeThrowable(failure)})"
-                )
+                logger
+                  .error(context)(
+                    s"the audit record could not be written (${MutationAuditPolicy.describeThrowable(failure)})"
+                  )
+                  .handleError(_ => ())
               )
-          } yield ()
+          }
 
         profiles.profileOf(cluster).flatMap {
           case Left(error) =>
@@ -181,40 +188,56 @@ object MutationGuard {
               ).as(refusal.asLeft[A])
 
           case Right(_) =>
-            op.guaranteeCase {
-              // `guaranteeCase`, so a cancelled or errored mutation is recorded too. Kafka gives no
-              // guarantee that a cancelled write was *not* applied, and a record that claimed either
-              // would be a lie; `Unknown` tells an operator to go and look.
-              case cats.effect.kernel.Outcome.Succeeded(_) => Temporal[F].unit
-              case cats.effect.kernel.Outcome.Errored(failure) =>
-                write(
-                  MutationOutcome.Failed,
-                  Some(s"${ErrorCode.Internal.wire}: ${MutationAuditPolicy.describeThrowable(failure)}"),
-                  defaultBefore,
-                  defaultAfter
+            Temporal[F].uncancelable { poll =>
+              // Only `poll(op)` is cancelable. Once Kafka may have applied the mutation — whether `op`
+              // returned a value, returned a typed error, or raised — the audit write and the snapshot
+              // invalidation run uncancelably and exactly once, so cancellation cannot drop the audit
+              // trail of an applied change or leave the next read serving the pre-mutation state.
+              // Kafka gives no guarantee that a cancelled write was *not* applied, and a record that
+              // claimed either would be a lie; `Unknown` tells an operator to go and look.
+              poll(op)
+                .onCancel(
+                  write(
+                    MutationOutcome.Unknown,
+                    Some("the operation was cancelled after the request was sent"),
+                    defaultBefore,
+                    defaultAfter
+                  )
                 )
-              case cats.effect.kernel.Outcome.Canceled() =>
-                write(
-                  MutationOutcome.Unknown,
-                  Some("the operation was cancelled after the request was sent"),
-                  defaultBefore,
-                  defaultAfter
-                )
-            }.flatMap {
-              case Right(audited) =>
-                write(MutationOutcome.Succeeded, None, audited.before, audited.after) >>
-                  snapshots
-                    .invalidate(cluster, s"${kind.operation} on $resource")
-                    .as(audited.value.asRight[KuiError])
-              case Left(error) =>
-                val outcome = MutationAuditPolicy.outcomeFor(error)
+                .attempt
+                .flatMap {
+                  case Left(failure) =>
+                    write(
+                      MutationOutcome.Failed,
+                      Some(s"${ErrorCode.Internal.wire}: ${MutationAuditPolicy.describeThrowable(failure)}"),
+                      defaultBefore,
+                      defaultAfter
+                    ) >> Temporal[F].raiseError[Either[KuiError, A]](failure)
 
-                write(
-                  outcome,
-                  Some(s"${error.code.wire}: ${error.message}"),
-                  defaultBefore,
-                  defaultAfter
-                ).as(error.asLeft[A])
+                  case Right(Right(audited)) =>
+                    write(MutationOutcome.Succeeded, None, audited.before, audited.after) >>
+                      snapshots
+                        .invalidate(cluster, s"${kind.operation} on $resource")
+                        .handleErrorWith(failure =>
+                          logger
+                            .warn(context)(
+                              "post-mutation consumer-group snapshot invalidation failed " +
+                                s"(${MutationAuditPolicy.describeThrowable(failure)})"
+                            )
+                            .handleError(_ => ())
+                        )
+                        .as(audited.value.asRight[KuiError])
+
+                  case Right(Left(error)) =>
+                    val outcome = MutationAuditPolicy.outcomeFor(error)
+
+                    write(
+                      outcome,
+                      Some(s"${error.code.wire}: ${error.message}"),
+                      defaultBefore,
+                      defaultAfter
+                    ).as(error.asLeft[A])
+                }
             }
         }
       }

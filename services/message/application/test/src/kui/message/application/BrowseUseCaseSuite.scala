@@ -564,6 +564,96 @@ final class BrowseUseCaseSuite extends KuiIOSuite {
     }
   }
 
+  test("after a scan deadline the cursor is minted without asking the broker for assigned starts") {
+    // The terminal `done` frame is emitted outside the scan's own deadline. Asking `assignedStarts` there
+    // opens a brand-new consumer against the broker that just stalled the scan, and holds `done` back
+    // for up to another full `default.api.timeout.ms`.
+    val seen = PartitionId.unsafe(0)
+    for {
+      calls <- Ref.of[IO, Int](0)
+      stalledSource = new RecordSource[IO] {
+        override def scan(
+            request: BrowseRequest,
+            budget: PollBudget,
+            upperOffsets: Map[PartitionId, Offset]
+        ): Stream[IO, ScanEvent] =
+          Stream.emits(List(raw(0, "skip-0"), raw(1, "skip-1")).map(ScanEvent.Record.apply)) ++
+            Stream.emit(ScanEvent.Completed(ScanCompletion.Deadline))
+
+        def browse(request: BrowseRequest, budget: PollBudget): Stream[IO, Either[KuiError, RawRecord]] =
+          Stream.raiseError[IO](new AssertionError("BrowseUseCase must consume scan, not browse"))
+
+        def assignedStarts(request: BrowseRequest): IO[Either[KuiError, Map[PartitionId, Offset]]] =
+          calls
+            .update(_ + 1)
+            .as(Right(Map(seen -> Offset.unsafe(0L), PartitionId.unsafe(1) -> Offset.unsafe(0L))))
+      }
+      browse = BrowseUseCase.make[IO](
+        clusters,
+        serdes("<nothing fails>"),
+        stalledSource,
+        CursorCodec.hmacSha256[IO](key),
+        FilterSource.unsupported[IO],
+        RecordMasking.none[IO]
+      )
+      produced <- browse.browse(request(limit = 1, filter = Some("match")), budget).compile.toList
+      asked <- calls.get
+      token = produced.lastOption match {
+        case Some(BrowseEvent.Finished(BrowseEnd.Budget, Some(cursor))) => cursor
+        case other => fail(s"expected Finished(Budget, Some(cursor)), got $other")
+      }
+      decoded <- CursorCodec.hmacSha256[IO](key).decode(token, (cluster, topic), Instant.EPOCH)
+    } yield {
+      assertEquals(asked, 0, clue = "assignedStarts must not be called once the deadline has expired")
+      assertEquals(decoded.map(_.perPartitionNext), Right(Map(seen -> Offset.unsafe(2L))))
+    }
+  }
+
+  test("a budget ending before the deadline still fills starved partitions from assigned starts") {
+    val starved = PartitionId.unsafe(1)
+    for {
+      calls <- Ref.of[IO, Int](0)
+      budgetSource = new RecordSource[IO] {
+        override def scan(
+            request: BrowseRequest,
+            budget: PollBudget,
+            upperOffsets: Map[PartitionId, Offset]
+        ): Stream[IO, ScanEvent] =
+          Stream.emit(ScanEvent.Record(raw(0, "skip"))) ++
+            Stream.emit(ScanEvent.Completed(ScanCompletion.RecordBudget))
+
+        def browse(request: BrowseRequest, budget: PollBudget): Stream[IO, Either[KuiError, RawRecord]] =
+          Stream.raiseError[IO](new AssertionError("BrowseUseCase must consume scan, not browse"))
+
+        def assignedStarts(request: BrowseRequest): IO[Either[KuiError, Map[PartitionId, Offset]]] =
+          calls
+            .update(_ + 1)
+            .as(Right(Map(PartitionId.unsafe(0) -> Offset.unsafe(0L), starved -> Offset.unsafe(7L))))
+      }
+      browse = BrowseUseCase.make[IO](
+        clusters,
+        serdes("<nothing fails>"),
+        budgetSource,
+        CursorCodec.hmacSha256[IO](key),
+        FilterSource.unsupported[IO],
+        RecordMasking.none[IO]
+      )
+      produced <- browse.browse(request(limit = 1, filter = Some("match")), budget).compile.toList
+      asked <- calls.get
+      token = produced.lastOption match {
+        case Some(BrowseEvent.Finished(BrowseEnd.Budget, Some(cursor))) => cursor
+        case other => fail(s"expected Finished(Budget, Some(cursor)), got $other")
+      }
+      decoded <- CursorCodec.hmacSha256[IO](key).decode(token, (cluster, topic), Instant.EPOCH)
+    } yield {
+      assertEquals(asked, 1)
+      assertEquals(
+        decoded.map(_.perPartitionNext),
+        Right(Map(PartitionId.unsafe(0) -> Offset.unsafe(1L), starved -> Offset.unsafe(7L)))
+      )
+    }
+  }
+
   test("scan completion reasons distinguish budget exhaustion from reaching the captured end") {
     val partition = PartitionId.unsafe(0)
     def sourceEndingWith(completion: ScanCompletion): RecordSource[IO] = new RecordSource[IO] {

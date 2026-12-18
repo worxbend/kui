@@ -1,9 +1,11 @@
 package kui.cluster.app
 
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicReference
 
 import cats.Parallel
 import cats.effect.kernel.{Async, Clock, Resource}
+import cats.effect.syntax.all.*
 import fs2.io.file.Files
 import org.typelevel.log4cats.{LoggerFactory, StructuredLogger}
 import sttp.capabilities.fs2.Fs2Streams
@@ -11,12 +13,13 @@ import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.interceptor.Interceptor
 
 import kui.cluster.api.ClusterApi
-import kui.cluster.application.UiSettingsUseCase
+import kui.cluster.application.{ClusterRegistry, RegistrySnapshot, UiSettingsUseCase}
 import kui.cluster.domain.ClockPort
 import kui.contracts.capability.ServiceCapabilities
 import kui.http.ProcessLoggerFactory
 import kui.http.health.ReadinessCheck
 import kui.http.principal.{PrincipalVerification, RbacGuard}
+import kui.kernel.ClusterId
 import kui.observability.Telemetry
 import kui.security.PrincipalCodec
 import kui.security.rbac.ClusterFlags
@@ -103,11 +106,13 @@ object ClusterWiring {
       )
 
       // The permission check this service runs for itself, over the same declaration on the same
-      // endpoints the gateway read (ADR-021). Read-only comes from this process's own `kui.clusters[]`,
-      // so a cluster marked read-only is refused a write here whether or not the gateway was asked.
+      // endpoints the gateway read (ADR-021). Read-only comes from the live registry rather than from
+      // this process's startup `kui.clusters[]`, so a cluster registered read-only at runtime — or a
+      // static one whose stored override changed `readOnly` — is enforced the moment it resolves.
+      readOnly <- liveReadOnly[F](bootstrapped.registry)
       permissions = RbacGuard.fromPolicy[F](
         config.rbac,
-        cluster => ClusterFlags(config.clusters.find(_.id == cluster).exists(_.readOnly)),
+        cluster => ClusterFlags(readOnly.get.getOrElse(cluster, false)),
         logger
       )
     } yield ClusterServer(
@@ -131,6 +136,30 @@ object ClusterWiring {
       readiness = readiness,
       capabilities = ClusterApi.capabilityDocument[F](bootstrapped.capabilities, logger)
     )
+  }
+
+  /** Which clusters are read-only, as the live registry resolves them, readable without an effect.
+    *
+    * `RbacGuard.fromPolicy` asks for flags through a plain function — its list filter is synchronous — so the
+    * answer is kept in an `AtomicReference`: seeded from the registry's current snapshot before the resource
+    * is handed out, then replaced on every change by a fiber this resource owns and cancels on release. A
+    * cluster the registry does not know is writable, as it always was; it is refused earlier as not found.
+    */
+  private[app] def liveReadOnly[F[_]: Async](
+      registry: ClusterRegistry[F]
+  ): Resource[F, AtomicReference[Map[ClusterId, Boolean]]] = {
+    def flagsOf(snapshot: RegistrySnapshot): Map[ClusterId, Boolean] =
+      snapshot.profiles.view.mapValues(_.readOnly).toMap
+
+    for {
+      initial <- Resource.eval(registry.snapshot)
+      current <- Resource.eval(Async[F].delay(new AtomicReference(flagsOf(initial))))
+      _ <- registry.changes
+        .evalMap(snapshot => Async[F].delay(current.set(flagsOf(snapshot))))
+        .compile
+        .drain
+        .background
+    } yield current
   }
 
   /** Which metadata store this deployment has: `kafka`, `file`, or none at all. */

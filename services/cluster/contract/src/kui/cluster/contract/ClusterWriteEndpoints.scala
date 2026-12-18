@@ -51,9 +51,14 @@ object ClusterWriteEndpoints {
     * whichever Kafka cluster it happens to name. The distinction matters for a real role: an operator who may
     * tune brokers is not thereby an operator who may add a production cluster to the tool with credentials of
     * their choosing.
+    *
+    * Global, too: the path's `{clusterId}` names the registration being changed, not a Kafka cluster being
+    * operated on. Decided on that cluster, a global administrator could not create a cluster their role did
+    * not already list by id, and nobody could edit — or un-set `readOnly` on — a read-only cluster's
+    * registration. See `EndpointAuthorization.global`.
     */
   private def editsApplicationConfig(operation: String): EndpointAuthorization =
-    EndpointAuthorization.one(
+    EndpointAuthorization.global(
       operation,
       ResourceRequirement.unnamed(Resource.ApplicationConfig, Action.ApplicationConfigEdit)
     )

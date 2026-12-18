@@ -3,7 +3,6 @@ package kui.consumer.api
 import java.time.Instant
 
 import cats.effect.IO
-import munit.FunSuite
 
 import kui.cache.SnapshotStatus
 import kui.consumer.application.{ClusterProfileSource, GroupSnapshots, SnapshotFreshness}
@@ -12,6 +11,7 @@ import kui.contracts.Section
 import kui.contracts.capability.{CapabilityState, DegradedReason, ReasonCode}
 import kui.kernel.ClusterId
 import kui.kernel.error.{ApplicationError, InfrastructureError, KuiError}
+import kui.testkit.KuiIOSuite
 
 /** What the consumer service is allowed to say about itself, and how a stale list is marked.
   *
@@ -28,7 +28,7 @@ import kui.kernel.error.{ApplicationError, InfrastructureError, KuiError}
   *
   * And `ConsumerSections`' stale arm, which mapped to `Section.Ok` with 185/185 still green.
   */
-final class ConsumerCapabilitySuite extends FunSuite {
+final class ConsumerCapabilitySuite extends KuiIOSuite {
 
   private val At: Instant = Instant.parse("2026-09-06T10:00:00Z")
 
@@ -77,16 +77,14 @@ final class ConsumerCapabilitySuite extends FunSuite {
       }
     )
 
-    capabilities.report
-      .map { reported =>
-        val entry = reported.get(Configured).getOrElse(fail("the configured cluster must be in the map"))
+    capabilities.report.map { reported =>
+      val entry = reported.get(Configured).getOrElse(fail("the configured cluster must be in the map"))
 
-        assertEquals(reported.keySet, Set(Configured))
-        assert(entry.configured, "a cluster the profile source named is configured")
-        assertEquals(entry.status, Degraded)
-        assertEquals(entry.reason, Some(ConsumerCapabilities.StartingMessage))
-      }
-      .unsafeRunSync()(using cats.effect.unsafe.implicits.global)
+      assertEquals(reported.keySet, Set(Configured))
+      assert(entry.configured, "a cluster the profile source named is configured")
+      assertEquals(entry.status, Degraded)
+      assertEquals(entry.reason, Some(ConsumerCapabilities.StartingMessage))
+    }
   }
 
   test("a cluster whose scrape is failing is degraded and never available") {

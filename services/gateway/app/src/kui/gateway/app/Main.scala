@@ -2,11 +2,13 @@ package kui.gateway.app
 
 import cats.effect.kernel.{Clock, Resource}
 import cats.effect.{ExitCode, IO, IOApp}
+import org.typelevel.log4cats.StructuredLogger
 
 import kui.config.{ConfigErrors, KuiConfig, KuiConfigSource, UrlPolicy}
 import kui.gateway.api.GatewayApi
 import kui.http.KuiServer
 import kui.observability.{KuiLogger, LogbackSelection, Telemetry}
+import kui.security.PrincipalCodec
 
 /** The gateway process.
   *
@@ -21,6 +23,10 @@ import kui.observability.{KuiLogger, LogbackSelection, Telemetry}
   *      ends up listening on the wrong port for a week (CFG-001).
   *   1. **Choose the log format.** Before any logger exists, because Logback configures itself on first use
   *      (`LogbackSelection`).
+  *   1. **Decide the principal codec.** A gateway that routes to services and has no signing keys stops, with
+  *      one sentence and a non-zero exit, unless `KUI_ALLOW_UNSIGNED=true` asks for unsigned tokens on
+  *      purpose (`GatewayWiring.processPrincipals`). Every service process already refuses the same thing;
+  *      the gateway is the process that would otherwise mint the forgeable tokens they refuse.
   *   1. **Start telemetry.** This one never stops the process: an unreachable collector is a monitoring
   *      outage, and turning it into a KUI outage would mean a Friday-evening collector restart takes the
   *      product down (`Telemetry.resource`).
@@ -32,9 +38,11 @@ import kui.observability.{KuiLogger, LogbackSelection, Telemetry}
 object Main extends IOApp {
 
   def run(args: List[String]): IO[ExitCode] =
-    IO.delay(sys.env).flatMap(serviceConfig(args, _)).flatMap {
-      case Left(errors) => reportConfigProblems(errors)
-      case Right(config) => serve(config)
+    IO.delay(sys.env).flatMap { env =>
+      serviceConfig(args, env).flatMap {
+        case Left(errors) => reportConfigProblems(errors)
+        case Right(config) => serve(config, env)
+      }
     }
 
   /** The configuration, with the URL policy chosen from the environment.
@@ -75,20 +83,33 @@ object Main extends IOApp {
 
   /** Runs until the process is asked to stop. `IO.never` is what holds it open: the server is a `Resource`,
     * so the shutdown hook that cancels this fiber is also what closes the listener gracefully.
+    *
+    * The principal codec is decided before anything is started, so a gateway that must not run says so in one
+    * sentence and exits rather than failing half-way through acquiring a listener.
     */
-  private def serve(config: GatewayServiceConfig): IO[ExitCode] =
-    server(config).useForever.as(ExitCode.Success)
-
-  private def server(config: GatewayServiceConfig): Resource[IO, KuiServer.ServerBinding] =
+  private def serve(config: GatewayServiceConfig, env: Map[String, String]): IO[ExitCode] =
     for {
       // Before any logger exists, because Logback configures itself on first use and cannot be moved
       // afterwards. Nothing between this line and `KuiLogger.make` may log.
-      _ <- Resource.eval(LogbackSelection[IO](config.telemetry.logFormat))
-      logger <- Resource.eval(KuiLogger.make[IO](GatewayApi.ServiceName))
+      _ <- LogbackSelection[IO](config.telemetry.logFormat)
+      logger <- KuiLogger.make[IO](GatewayApi.ServiceName)
+      exit <- GatewayWiring.processPrincipals[IO](config, env, logger) match {
+        case Left(problem) => refuseToStart(s"${GatewayApi.ServiceName} cannot start; $problem")
+        case Right(principals) => server(config, logger, principals).useForever.as(ExitCode.Success)
+      }
+    } yield exit
+
+  private def server(
+      config: GatewayServiceConfig,
+      logger: StructuredLogger[IO],
+      principals: Resource[IO, PrincipalCodec[IO]]
+  ): Resource[IO, KuiServer.ServerBinding] =
+    for {
       startedAt <- Resource.eval(Clock[IO].realTimeInstant)
       _ <- Resource.eval(GatewayWiring.startupLog[IO](logger, config, startedAt))
+      codec <- principals
       telemetry <- Telemetry.resource[IO](GatewayApi.ServiceName, config.telemetry)
-      gateway <- GatewayWiring.make[IO](config, telemetry, logger)
+      gateway <- GatewayWiring.make[IO](config, telemetry, logger, codec)
       binding <- KuiServer.resource[IO](config.server, gateway.routes, gateway.interceptors, logger)
     } yield binding
 
@@ -100,7 +121,8 @@ object Main extends IOApp {
     * format was going to be.
     */
   private def reportConfigProblems(errors: ConfigErrors): IO[ExitCode] =
-    IO.consoleForIO
-      .errorln(s"kui-gateway cannot start; the configuration has problems:\n${errors.render}")
-      .as(ExitCode.Error)
+    refuseToStart(s"kui-gateway cannot start; the configuration has problems:\n${errors.render}")
+
+  private def refuseToStart(message: String): IO[ExitCode] =
+    IO.consoleForIO.errorln(message).as(ExitCode.Error)
 }

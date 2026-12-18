@@ -280,4 +280,65 @@ final class ClusterAdminAdapterSuite extends ClusterAdminContract {
       }
     }
   }
+
+  // ------------------------------------------------------------------ description and quorum together
+
+  test("describeClusterAndQuorumAsksForTheQuorumExactlyOnceAndDerivesBothAnswersFromIt") {
+    // `describeCluster` already sends `describeMetadataQuorum` for the controller mode; composing it with
+    // `describeQuorum` sent it twice on every refresh of a KRaft cluster.
+    for {
+      stub <- StubKafkaClusterAdmin(quorum = Right(Some(KafkaFixtures.quorum)))
+      answer <- adapterFor(stub).use(_.describeClusterAndQuorum(profile, includeQuorum = true))
+      calls <- stub.calls.get
+    } yield {
+      assertEquals(calls.count(_ == "describeQuorum"), 1, calls.toString)
+      assertEquals(calls.count(_ == "describeCluster"), 1, calls.toString)
+      answer match {
+        case Left(error) => fail(s"a reachable KRaft cluster must describe: ${error.code.wire}")
+        case Right((description, quorum)) =>
+          assertEquals(description.controllerMode, ControllerMode.KRaft)
+          assert(quorum.exists(_.isDefined), quorum.toString)
+      }
+    }
+  }
+
+  test("describeClusterAndQuorumSendsNoQuorumCallWhenTheFeatureGateSaysNo") {
+    // A ZooKeeper cluster, or one that refuses the call: the probed feature set says there is no quorum, so
+    // `describeMetadataQuorum` is not sent at all, and the mode is what such a cluster always derived.
+    for {
+      stub <- StubKafkaClusterAdmin(quorum = Right(Some(KafkaFixtures.quorum)))
+      answer <- adapterFor(stub).use(_.describeClusterAndQuorum(profile, includeQuorum = false))
+      calls <- stub.calls.get
+    } yield {
+      assertEquals(calls.count(_ == "describeQuorum"), 0, calls.toString)
+      answer match {
+        case Left(error) => fail(s"the description must not depend on the quorum: ${error.code.wire}")
+        case Right((description, quorum)) =>
+          assertEquals(description.controllerMode, ControllerMode.Unknown)
+          assertEquals(quorum, Right(None))
+      }
+    }
+  }
+
+  test("aFailedQuorumCostsTheQuorumAndTheModeButNeverTheDescription") {
+    val refused = ApplicationError.Forbidden("describeMetadataQuorum is not allowed")
+
+    for {
+      stub <- StubKafkaClusterAdmin(quorum = Left(refused))
+      answer <- adapterFor(stub).use(_.describeClusterAndQuorum(profile, includeQuorum = true))
+    } yield answer match {
+      case Left(error) => fail(s"the description must survive a refused quorum: ${error.code.wire}")
+      case Right((description, quorum)) =>
+        assertEquals(description.controllerMode, ControllerMode.Unknown)
+        assertEquals(quorum.left.map(_.code), Left(ErrorCode.Forbidden))
+    }
+  }
+
+  test("anUnreachableClusterFailsTheCombinedDescribeAsALeft") {
+    val down = InfrastructureError.Unreachable("kafka:local", "connection refused")
+
+    StubKafkaClusterAdmin(describeCluster = Left(down))
+      .flatMap(stub => adapterFor(stub).use(_.describeClusterAndQuorum(profile, includeQuorum = true)))
+      .map(answer => assertEquals(answer.left.map(_.code), Left(down.code)))
+  }
 }

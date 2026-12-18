@@ -42,13 +42,17 @@ object EndpointDecision {
   ): Either[String, Decision] =
     EndpointAuthorization.resolveForDecision(endpoint, cluster, requestSegments).map { resolved =>
       val declared = resolved.declared.requirements
+      // A global declaration is about KUI itself: no cluster, and so no cluster or read-only gate, whatever
+      // the path happens to name. `resolveForDecision` has already dropped the cluster from the request.
+      val scope = resolved.request.cluster
+      val scopeFlags = effectiveFlags(resolved.declared, flags)
 
-      if !policy.enabled then readOnlyGate(flags, cluster, declared).getOrElse(Decision.Allowed)
+      if !policy.enabled then readOnlyGate(scopeFlags, scope, declared).getOrElse(Decision.Allowed)
       else
-        clusterGate(policy, principal, cluster)
-          .orElse(readOnlyGate(flags, cluster, declared))
+        clusterGate(policy, principal, scope)
+          .orElse(readOnlyGate(scopeFlags, scope, declared))
           .getOrElse {
-            val granted = Rbac.effectivePermissions(policy, principal, cluster)
+            val granted = Rbac.effectivePermissions(policy, principal, scope)
             resourceGate(granted, resolved.request.resources)
               .orElse(bodyNamedGate(granted, declared))
               .getOrElse(Decision.Allowed)
@@ -73,7 +77,15 @@ object EndpointDecision {
   ): Either[String, Decision] =
     EndpointAuthorization
       .accessRequestWithBody(endpoint, cluster, requestSegments, bodyResources)
-      .map(request => Rbac.decide(policy, principal, flags, request))
+      .map { request =>
+        val scopeFlags =
+          EndpointAuthorization.of(endpoint).fold(flags)(declared => effectiveFlags(declared, flags))
+        Rbac.decide(policy, principal, scopeFlags, request)
+      }
+
+  /** What is true of the cluster a decision is taken on: nothing at all for a global declaration. */
+  private def effectiveFlags(declared: EndpointAuthorization, flags: ClusterFlags): ClusterFlags =
+    if declared.global then ClusterFlags.Writable else flags
 
   private def clusterGate(
       policy: RbacPolicy,

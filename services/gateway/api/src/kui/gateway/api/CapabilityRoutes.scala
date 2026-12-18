@@ -8,7 +8,9 @@ import fs2.Stream
 import io.circe.syntax.*
 import org.typelevel.log4cats.StructuredLogger
 import sttp.capabilities.fs2.Fs2Streams
+import sttp.model.StatusCode
 import sttp.tapir.*
+import sttp.tapir.model.ServerRequest
 import sttp.tapir.server.ServerEndpoint
 
 import kui.contracts.ErrorEnvelope
@@ -17,8 +19,9 @@ import kui.contracts.sse.SseEventName
 import kui.gateway.api.auth.SessionMiddleware
 import kui.gateway.application.capability.{CapabilityRegistry, Trigger}
 import kui.gateway.contract.{CapabilityEndpoints, GatewayEndpoints}
+import kui.http.ErrorInterceptor
 import kui.http.sse.{Sse, SseConfig, SseEvent}
-import kui.kernel.error.ApplicationError
+import kui.kernel.error.{ApplicationError, ErrorCode}
 import kui.kernel.{CorrelationId, ServiceId}
 import kui.observability.{Correlation, Telemetry}
 import kui.security.Principal
@@ -70,7 +73,7 @@ object CapabilityRoutes {
     List(
       snapshotRoute[F](registry, rbac),
       streamRoute[F](registry, telemetry, logger, sse, rbac),
-      probeRoute[F](registry, trigger)
+      probeRoute[F](registry, trigger, rbac)
     )
 
   /** Everything known right now, including services that have not been checked yet. */
@@ -146,11 +149,54 @@ object CapabilityRoutes {
       }
     }
 
+  /** `POST /capabilities/{service}/probe`: the "Retry now" button.
+    *
+    * It makes the gateway call another service synchronously, on the caller's behalf, and tells them what it
+    * found, so it is held to the same rule as every other route that reaches an upstream: a principal the
+    * deployment's roles do not admit at all is refused before anything is called. The status of each answer
+    * comes from the one code-to-status table (`ErrorCode.httpStatus`), which the contract's own error output
+    * cannot carry; the documented endpoint is unchanged, and an unknown service is still `400`.
+    */
   private def probeRoute[F[_]: Async](
       registry: CapabilityRegistry[F],
-      trigger: Trigger[F]
+      trigger: Trigger[F],
+      rbac: RbacPolicy
   ): ServerEndpoint[Any, F] =
-    CapabilityEndpoints.probe.serverLogic[F](raw => probeOne(registry, trigger, raw))
+    CapabilityEndpoints.probe
+      .in(extractFromRequest[ServerRequest](identity))
+      .errorOut(statusCode)
+      .serverLogic[F] { (raw, request) =>
+        if mayProbe(rbac, principalOf(request)) then
+          probeOne(registry, trigger, raw).map(_.leftMap(envelope => (envelope, statusOf(envelope))))
+        else forbidden[F](request)
+      }
+
+  /** Whether a principal may make the gateway re-check a service on its behalf.
+    *
+    * With RBAC off everybody may, as with every other route. With it on, the caller has to be somebody the
+    * deployment's roles admit — a role it holds, or a default role that admits everybody — because the probe
+    * is an outbound call and a description of an upstream's state, and a principal who may do nothing else in
+    * this deployment has no business causing either. Which *clusters* the caller sees in the answer is the
+    * snapshot's question ([[visible]]); the probe answers for the service, which has no cluster.
+    */
+  private[api] def mayProbe(policy: RbacPolicy, principal: Principal): Boolean =
+    !policy.enabled || policy.defaultRole.isDefined || policy.held(principal.roles).nonEmpty
+
+  private def principalOf(request: ServerRequest): Principal =
+    request.attribute(SessionMiddleware.Attribute).map(_.principal).getOrElse(Principal.Anonymous)
+
+  private def statusOf(envelope: ErrorEnvelope): StatusCode =
+    StatusCode(ErrorCode.fromWire(envelope.code).getOrElse(ErrorCode.Validation).httpStatus)
+
+  /** The same one sentence every other refusal in the gateway gives, naming neither the role nor the service.
+    */
+  private def forbidden[F[_]: Async](
+      request: ServerRequest
+  ): F[Either[(ErrorEnvelope, StatusCode), CapabilityEntry]] =
+    (ErrorInterceptor.correlationIdOf[F](request), Clock[F].realTimeInstant).mapN { (correlationId, now) =>
+      val refusal = ApplicationError.Forbidden("You do not have permission to do that")
+      Left((ErrorEnvelope.of(refusal, correlationId, now), StatusCode(ErrorEnvelope.statusOf(refusal))))
+    }
 
   /** Re-checks one service and answers with its recomputed state.
     *

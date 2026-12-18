@@ -1,16 +1,13 @@
 package kui.serde.confluent
 
-import java.nio.charset.StandardCharsets
 import java.util.Locale
 
-import scala.annotation.tailrec
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 import cats.data.NonEmptyList
 import cats.effect.Async
 import cats.syntax.all.*
 import io.circe.parser
-import sttp.capabilities.StreamMaxLengthExceededException
 import sttp.client4.*
 import sttp.model.{StatusCode, Uri}
 
@@ -316,8 +313,7 @@ object SchemaRegistry {
         .map { response =>
           // BackendStub does not enforce request options, and non-JVM backends may only expose a
           // materialized body, so enforce the UTF-8 byte ceiling defensively here as well.
-          if response.body.getBytes(StandardCharsets.UTF_8).length.toLong > maxResponseBytes then
-            Left(responseTooLarge)
+          if UpstreamClient.exceedsUtf8ByteLimit(response.body, maxResponseBytes) then Left(responseTooLarge)
           else if response.code == StatusCode.NotFound then Right(None)
           else if response.code.isSuccess then Right(Some(response.body))
           else if response.code == StatusCode.Unauthorized || response.code == StatusCode.Forbidden then
@@ -329,7 +325,7 @@ object SchemaRegistry {
           // a message. Anything else really is unexpected and is reported as an unreachable upstream, which
           // is the honest description of "the call did not produce a response".
           case UpstreamFailure(error) => Left(error)
-          case failure if isResponseLimitCause(failure) => Left(responseTooLarge)
+          case failure if UpstreamClient.isResponseLimitCause(failure) => Left(responseTooLarge)
           case failure: Exception =>
             Left(InfrastructureError.Unreachable(UpstreamName, UpstreamClient.safeFailureCause(failure)))
         }
@@ -380,20 +376,6 @@ object SchemaRegistry {
         s"$UpstreamName response exceeded its configured size limit",
         Nil
       )
-
-    private def isResponseLimitCause(error: Throwable): Boolean = {
-      @tailrec
-      def loop(current: Throwable, remaining: Int): Boolean =
-        if current.isInstanceOf[StreamMaxLengthExceededException] then true
-        else if remaining <= 0 then false
-        else
-          Option(current.getCause) match {
-            case Some(cause) if cause ne current => loop(cause, remaining - 1)
-            case _ => false
-          }
-
-      loop(error, 16)
-    }
 
     /** The registry answered, and the answer was not one KUI can use.
       *

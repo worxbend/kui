@@ -1,5 +1,6 @@
 package kui.kafka
 
+import cats.MonadThrow
 import cats.effect.Concurrent
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
@@ -64,14 +65,10 @@ object AdminBatch {
     if perKeyEffects.isEmpty then BatchResult.empty[K, A].pure[F]
     else
       perKeyEffects.toList
-        .parTraverseN(bounded(parallelism)) { entry =>
-          val (key, effect) = entry
-          effect.attempt.map {
-            case Right(value) => BatchResult[K, A](Map(key -> value), Map.empty)
-            case Left(failure) => skipAll(List(key), failure, operation)
-          }
+        .parTraverseN(bounded(parallelism)) { (key, effect) =>
+          effect.attempt.map(outcome => key -> outcome.leftMap(skipReason(_, operation)))
         }
-        .map(_.foldLeft(BatchResult.empty[K, A])((acc, part) => acc.combine(part)))
+        .map(BatchResult.fromOutcomes)
 
   /** A bounded fan-out: one independent call per key, merged the same way.
     *
@@ -89,12 +86,9 @@ object AdminBatch {
     else
       keys
         .parTraverseN(bounded(parallelism)) { key =>
-          run(key).attempt.map {
-            case Right(value) => BatchResult[K, A](Map(key -> value), Map.empty)
-            case Left(failure) => skipAll(List(key), failure, operation)
-          }
+          run(key).attempt.map(outcome => key -> outcome.leftMap(skipReason(_, operation)))
         }
-        .map(_.foldLeft(BatchResult.empty[K, A])((acc, part) => acc.combine(part)))
+        .map(BatchResult.fromOutcomes)
 
   /** The chunks `chunked` would produce. Exposed so a test can assert the partition and a log line can report
     * the count.
@@ -120,6 +114,17 @@ object AdminBatch {
       )
   }
 
+  /** A per-key failure that `reason` can explain becomes that key's skip; anything else escapes, so the admin
+    * pool sees the real outcome (a dead client generation is invalidated, metrics record a failure).
+    */
+  private[kafka] def skipOrRaise[F[_]: MonadThrow, A](
+      failure: Throwable,
+      reason: Option[SkipReason]
+  ): F[Either[SkipReason, A]] =
+    reason.fold(MonadThrow[F].raiseError[Either[SkipReason, A]](failure))(skip =>
+      MonadThrow[F].pure(Left(skip))
+    )
+
   // ------------------------------------------------------------------ internals
 
   /** `parTraverseN` refuses a non-positive bound, and a configuration that produced one would fail at
@@ -137,10 +142,11 @@ object AdminBatch {
       values: Map[K, A],
       operation: String
   ): BatchResult[K, A] = {
+    val asked = chunk.toSet
     val missing = chunk.filterNot(values.contains)
 
     BatchResult(
-      values.view.filterKeys(chunk.contains).toMap,
+      values.view.filterKeys(asked.contains).toMap,
       missing.map(_ -> SkipReason.NotFound(s"$operation returned no entry for it")).toMap
     )
   }
@@ -149,14 +155,14 @@ object AdminBatch {
       chunk: List[K],
       failure: Throwable,
       operation: String
-  ): BatchResult[K, A] = {
-    val reason = KafkaErrorMapper
+  ): BatchResult[K, A] =
+    BatchResult.allSkipped[K, A](chunk.toSet, skipReason(failure, operation))
+
+  private def skipReason(failure: Throwable, operation: String): SkipReason =
+    KafkaErrorMapper
       .suppressible(failure)
       .getOrElse {
         val mapped = KafkaErrorMapper.map(operation, failure)
         SkipReason.Failed(mapped.code, mapped.message)
       }
-
-    BatchResult.allSkipped[K, A](chunk.toSet, reason)
-  }
 }

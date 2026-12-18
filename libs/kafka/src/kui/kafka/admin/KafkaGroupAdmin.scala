@@ -7,18 +7,21 @@ import cats.effect.Async
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import org.apache.kafka.clients.admin.{
+  ConsumerGroupDescription,
+  DeleteConsumerGroupsResult,
   DescribeConsumerGroupsOptions,
   ListConsumerGroupOffsetsOptions,
+  ListConsumerGroupOffsetsResult,
   ListConsumerGroupOffsetsSpec,
   ListGroupsOptions
 }
 import org.apache.kafka.clients.consumer.OffsetAndMetadata
-import org.apache.kafka.common.GroupState as KafkaGroupState
 import org.apache.kafka.common.errors.{
   GroupIdNotFoundException,
   InvalidRequestException,
   UnsupportedVersionException
 }
+import org.apache.kafka.common.{GroupState as KafkaGroupState, KafkaFuture}
 import org.typelevel.log4cats.Logger
 
 import kui.kafka.{AdminBatch, AdminClientPool, BatchResult, KafkaErrorMapper, KafkaFutures, SkipReason}
@@ -158,22 +161,10 @@ object KafkaGroupAdmin {
         ids: List[GroupId],
         includeAuthorizedOperations: Boolean
     ): F[Either[KuiError, BatchResult[GroupId, GroupDescription]]] =
-      if ids.isEmpty then Async[F].pure(Right(BatchResult.empty[GroupId, GroupDescription]))
-      else
-        AdminBatch
-          .chunks(ids.distinct, conn.admin.groupChunkSize)
-          .parTraverseN(bounded(conn.admin.parallelism))(chunk =>
-            describeChunk(conn, chunk, includeAuthorizedOperations)
-          )
-          // Merged in the order the chunks were cut, not the order they finished: a result that
-          // depends on scheduling cannot be reproduced from a bug report.
-          .map(_.foldLeft(BatchResult.empty[GroupId, GroupDescription])((acc, part) => acc.combine(part)))
-          .attempt
-          .map {
-            case Right(result) => Right(result)
-            case Left(failure) =>
-              Left(KafkaErrorMapper.map(GroupAdmin.Operation.Describe, failure, apiTimeout(conn)))
-          }
+      runChunked(conn, ids)(
+        chunk => describeChunk(conn, chunk, includeAuthorizedOperations),
+        KafkaErrorMapper.map(GroupAdmin.Operation.Describe, _, apiTimeout(conn))
+      )
 
     /** One `describeConsumerGroups` request, awaited per group id rather than through `all()`.
       *
@@ -181,9 +172,6 @@ object KafkaGroupAdmin {
       * row because of one ACL. Awaiting each id's own future keeps suppressible per-group failures on their
       * own key while letting reconnect-class and other non-suppressible failures escape `pool.run` so the
       * pool invalidates a dead client generation and metrics record the real outcome.
-      *
-      * This is also where the fabricated dead group is produced: a `GroupIdNotFoundException` for one id
-      * becomes a `Dead` description with no members, before `KafkaErrorMapper` — or any caller — sees it.
       */
     private def describeChunk(
         conn: ClusterConnection,
@@ -196,40 +184,38 @@ object KafkaGroupAdmin {
 
         Async[F]
           .delay(admin.describeConsumerGroups(chunk.map(_.value).asJava, options).describedGroups())
-          .flatMap { described =>
-            chunk
-              .parTraverseN(bounded(conn.admin.parallelism)) { id =>
-                val describeOne = Option(described.get(id.value)) match {
-                  case None => Async[F].pure(GroupDescription.dead(id))
-                  case Some(future) =>
-                    KafkaFutures
-                      .fromFuture(Async[F].delay(future))
-                      .map(raw => AdminConversions.groupDescription(id, raw))
-                      .recoverWith {
-                        case failure if isGroupNotFound(failure) =>
-                          logged(
-                            _.debug(
-                              s"cluster ${conn.id.value} does not know group ${id.value}; " +
-                                "describing it as a dead group with no members"
-                            )
-                          ).as(GroupDescription.dead(id))
-                      }
-                }
+          .flatMap(described => collectChunk(conn, chunk)(id => describeOne(conn, described, id)))
+      }
 
-                describeOne.attempt.flatMap {
-                  case Right(description) =>
-                    Async[F].pure(BatchResult[GroupId, GroupDescription](Map(id -> description), Map.empty))
-                  case Left(failure) =>
-                    KafkaErrorMapper.suppressible(failure) match {
-                      case Some(reason) =>
-                        Async[F].pure(BatchResult[GroupId, GroupDescription](Map.empty, Map(id -> reason)))
-                      case None =>
-                        Async[F].raiseError[BatchResult[GroupId, GroupDescription]](failure)
-                    }
-                }
-              }
-              .map(_.foldLeft(BatchResult.empty[GroupId, GroupDescription])((acc, part) => acc.combine(part)))
-          }
+    /** One group's description, or the reason there is none.
+      *
+      * This is also where the fabricated dead group is produced: a `GroupIdNotFoundException` for one id
+      * becomes a `Dead` description with no members, before `KafkaErrorMapper` — or any caller — sees it.
+      */
+    private def describeOne(
+        conn: ClusterConnection,
+        described: java.util.Map[String, KafkaFuture[ConsumerGroupDescription]],
+        id: GroupId
+    ): F[Either[SkipReason, GroupDescription]] =
+      Option(described.get(id.value)) match {
+        case None => Async[F].pure(Right(GroupDescription.dead(id)))
+        case Some(future) =>
+          KafkaFutures
+            .fromFuture(Async[F].delay(future))
+            .map(raw => AdminConversions.groupDescription(id, raw))
+            .recoverWith {
+              case failure if isGroupNotFound(failure) =>
+                logged(
+                  _.debug(
+                    s"cluster ${conn.id.value} does not know group ${id.value}; " +
+                      "describing it as a dead group with no members"
+                  )
+                ).as(GroupDescription.dead(id))
+            }
+            .map(_.asRight[SkipReason])
+            .handleErrorWith(failure =>
+              AdminBatch.skipOrRaise(failure, KafkaErrorMapper.suppressible(failure))
+            )
       }
 
     private def isGroupNotFound(failure: Throwable): Boolean =
@@ -240,6 +226,33 @@ object KafkaGroupAdmin {
 
     private def bounded(parallelism: Int): Int = math.max(1, parallelism)
 
+    /** The scaffolding the three group batches share: distinct ids, cut into chunks of `groupChunkSize`, at
+      * most `parallelism` chunks in flight, merged in the order the chunks were cut rather than the order
+      * they finished — a result that depends on scheduling cannot be reproduced from a bug report — and one
+      * translation of whatever escaped into a `KuiError`.
+      */
+    private def runChunked[A](conn: ClusterConnection, ids: List[GroupId])(
+        chunk: List[GroupId] => F[BatchResult[GroupId, A]],
+        mapError: Throwable => KuiError
+    ): F[Either[KuiError, BatchResult[GroupId, A]]] =
+      if ids.isEmpty then Async[F].pure(Right(BatchResult.empty[GroupId, A]))
+      else
+        AdminBatch
+          .chunks(ids.distinct, conn.admin.groupChunkSize)
+          .parTraverseN(bounded(conn.admin.parallelism))(chunk)
+          .map(_.foldLeft(BatchResult.empty[GroupId, A])((acc, part) => acc.combine(part)))
+          .attempt
+          .map(_.leftMap(mapError))
+
+    /** Awaits one outcome per id of a chunk, at most `parallelism` at once, and assembles them in one pass.
+      */
+    private def collectChunk[A](conn: ClusterConnection, chunk: List[GroupId])(
+        outcome: GroupId => F[Either[SkipReason, A]]
+    ): F[BatchResult[GroupId, A]] =
+      chunk
+        .parTraverseN(bounded(conn.admin.parallelism))(id => outcome(id).map(id -> _))
+        .map(BatchResult.fromOutcomes)
+
     // ---------------------------------------------------------------- committedOffsets
 
     def committedOffsets(
@@ -248,22 +261,10 @@ object KafkaGroupAdmin {
         partitions: Option[Set[TopicPartition]],
         requireStable: Boolean
     ): F[Either[KuiError, BatchResult[GroupId, List[CommittedOffset]]]] =
-      if groups.isEmpty then Async[F].pure(Right(BatchResult.empty[GroupId, List[CommittedOffset]]))
-      else
-        AdminBatch
-          .chunks(groups.distinct, conn.admin.groupChunkSize)
-          .parTraverseN(bounded(conn.admin.parallelism))(chunk =>
-            offsetsChunk(conn, chunk, partitions, requireStable)
-          )
-          .map(
-            _.foldLeft(BatchResult.empty[GroupId, List[CommittedOffset]])((acc, part) => acc.combine(part))
-          )
-          .attempt
-          .map {
-            case Right(result) => Right(result)
-            case Left(failure) =>
-              Left(KafkaErrorMapper.map(GroupAdmin.Operation.Offsets, failure, apiTimeout(conn)))
-          }
+      runChunked(conn, groups)(
+        chunk => offsetsChunk(conn, chunk, partitions, requireStable),
+        KafkaErrorMapper.map(GroupAdmin.Operation.Offsets, _, apiTimeout(conn))
+      )
 
     /** One multi-group `listConsumerGroupOffsets` (KIP-709, Kafka 3.3), downgraded to one call per group when
       * the broker will not take the multi-group form.
@@ -281,44 +282,16 @@ object KafkaGroupAdmin {
       pool
         .run(conn, GroupAdmin.Operation.Offsets) { admin =>
           val spec = new ListConsumerGroupOffsetsSpec()
-          partitions.foreach(wanted => spec.topicPartitions(wanted.toList.map(kafkaPartition).asJava): Unit)
+          partitions.foreach(wanted =>
+            spec.topicPartitions(wanted.toList.map(AdminConversions.kafkaPartition).asJava): Unit
+          )
 
           val request = chunk.map(id => id.value -> spec).toMap.asJava
           val options = new ListConsumerGroupOffsetsOptions().requireStable(requireStable)
 
           Async[F]
             .delay(admin.listConsumerGroupOffsets(request, options))
-            .flatMap { result =>
-              chunk
-                .parTraverseN(bounded(conn.admin.parallelism)) { id =>
-                  KafkaFutures
-                    .fromFuture(Async[F].delay(result.partitionsToOffsetAndMetadata(id.value)))
-                    .map(AdminConversions.committedOffsets)
-                    .attempt
-                    .flatMap {
-                      case Right(offsets) =>
-                        Async[F].pure(
-                          BatchResult[GroupId, List[CommittedOffset]](Map(id -> offsets), Map.empty)
-                        )
-                      case Left(failure) if requireStable && isFilterUnsupported(failure) =>
-                        Async[F].raiseError[BatchResult[GroupId, List[CommittedOffset]]](failure)
-                      case Left(failure) =>
-                        KafkaErrorMapper.suppressible(failure) match {
-                          case Some(reason) =>
-                            Async[F].pure(
-                              BatchResult[GroupId, List[CommittedOffset]](Map.empty, Map(id -> reason))
-                            )
-                          case None =>
-                            Async[F].raiseError[BatchResult[GroupId, List[CommittedOffset]]](failure)
-                        }
-                    }
-                }
-                .map(
-                  _.foldLeft(BatchResult.empty[GroupId, List[CommittedOffset]])((acc, part) =>
-                    acc.combine(part)
-                  )
-                )
-            }
+            .flatMap(result => collectChunk(conn, chunk)(id => offsetsForOne(result, id, requireStable)))
         }
         .recoverWith {
           case failure if requireStable && isFilterUnsupported(failure) =>
@@ -330,8 +303,24 @@ object KafkaGroupAdmin {
             ) >> offsetsChunk(conn, chunk, partitions, requireStable = false)
         }
 
-    private def kafkaPartition(partition: TopicPartition): org.apache.kafka.common.TopicPartition =
-      new org.apache.kafka.common.TopicPartition(partition.topic.value, partition.partition.value)
+    /** One group's committed offsets. A refused `requireStable` always escapes, whatever `suppressible` would
+      * say, so that `offsetsChunk` can retry the whole chunk without it.
+      */
+    private def offsetsForOne(
+        result: ListConsumerGroupOffsetsResult,
+        id: GroupId,
+        requireStable: Boolean
+    ): F[Either[SkipReason, List[CommittedOffset]]] =
+      KafkaFutures
+        .fromFuture(Async[F].delay(result.partitionsToOffsetAndMetadata(id.value)))
+        .map(offsets => AdminConversions.committedOffsets(offsets).asRight[SkipReason])
+        .handleErrorWith { failure =>
+          val reason =
+            if requireStable && isFilterUnsupported(failure) then None
+            else KafkaErrorMapper.suppressible(failure)
+
+          AdminBatch.skipOrRaise(failure, reason)
+        }
 
     // ---------------------------------------------------------------- mutations
 
@@ -347,7 +336,7 @@ object KafkaGroupAdmin {
         announced(conn, group, GroupAdmin.Operation.AlterOffsets, offsets.size) {
           pool.run(conn, GroupAdmin.Operation.AlterOffsets) { admin =>
             val request = offsets.map { (partition, offset) =>
-              kafkaPartition(partition) -> new OffsetAndMetadata(offset.value)
+              AdminConversions.kafkaPartition(partition) -> new OffsetAndMetadata(offset.value)
             }.asJava
 
             KafkaFutures
@@ -369,7 +358,10 @@ object KafkaGroupAdmin {
               .fromFuture(
                 Async[F].delay(
                   admin
-                    .deleteConsumerGroupOffsets(group.value, partitions.map(kafkaPartition).asJava)
+                    .deleteConsumerGroupOffsets(
+                      group.value,
+                      partitions.map(AdminConversions.kafkaPartition).asJava
+                    )
                     .all()
                 )
               )
@@ -387,46 +379,28 @@ object KafkaGroupAdmin {
         conn: ClusterConnection,
         ids: List[GroupId]
     ): F[Either[KuiError, BatchResult[GroupId, Unit]]] =
-      if ids.isEmpty then Async[F].pure(Right(BatchResult.empty[GroupId, Unit]))
-      else
-        AdminBatch
-          .chunks(ids.distinct, conn.admin.groupChunkSize)
-          .parTraverseN(bounded(conn.admin.parallelism))(chunk => deleteChunk(conn, chunk))
-          .map(_.foldLeft(BatchResult.empty[GroupId, Unit])((acc, part) => acc.combine(part)))
-          .attempt
-          .map {
-            case Right(result) => Right(result)
-            case Left(failure) => Left(mutationError(GroupAdmin.Operation.Delete, failure, conn))
-          }
+      runChunked(conn, ids)(
+        chunk => deleteChunk(conn, chunk),
+        mutationError(GroupAdmin.Operation.Delete, _, conn)
+      )
 
     private def deleteChunk(
         conn: ClusterConnection,
         chunk: List[GroupId]
     ): F[BatchResult[GroupId, Unit]] =
       pool.run(conn, GroupAdmin.Operation.Delete) { admin =>
-        Async[F].delay(admin.deleteConsumerGroups(chunk.map(_.value).asJava)).flatMap { result =>
-          chunk
-            .parTraverseN(bounded(conn.admin.parallelism)) { id =>
-              Option(result.deletedGroups.get(id.value))
-                .fold(Async[F].raiseError[Unit](new IllegalStateException(s"no result for ${id.value}")))(
-                  future => KafkaFutures.fromFuture(Async[F].delay(future)).void
-                )
-                .attempt
-                .flatMap {
-                  case Right(()) =>
-                    Async[F].pure(BatchResult[GroupId, Unit](Map(id -> ()), Map.empty))
-                  case Left(failure) =>
-                    deleteSkipReason(id, failure) match {
-                      case Some(reason) =>
-                        Async[F].pure(BatchResult[GroupId, Unit](Map.empty, Map(id -> reason)))
-                      case None =>
-                        Async[F].raiseError[BatchResult[GroupId, Unit]](failure)
-                    }
-                }
-            }
-            .map(_.foldLeft(BatchResult.empty[GroupId, Unit])((acc, part) => acc.combine(part)))
-        }
+        Async[F]
+          .delay(admin.deleteConsumerGroups(chunk.map(_.value).asJava))
+          .flatMap(result => collectChunk(conn, chunk)(id => deleteOne(result, id)))
       }
+
+    private def deleteOne(result: DeleteConsumerGroupsResult, id: GroupId): F[Either[SkipReason, Unit]] =
+      Option(result.deletedGroups.get(id.value))
+        .fold(Async[F].raiseError[Unit](new IllegalStateException(s"no result for ${id.value}")))(future =>
+          KafkaFutures.fromFuture(Async[F].delay(future)).void
+        )
+        .map(_.asRight[SkipReason])
+        .handleErrorWith(failure => AdminBatch.skipOrRaise(failure, deleteSkipReason(id, failure)))
 
     private def deleteSkipReason(
         id: GroupId,

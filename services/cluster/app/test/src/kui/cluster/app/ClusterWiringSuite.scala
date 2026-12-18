@@ -1,5 +1,7 @@
 package kui.cluster.app
 
+import scala.concurrent.duration.*
+
 import cats.effect.IO
 import munit.CatsEffectSuite
 
@@ -122,5 +124,121 @@ final class ClusterWiringSuite extends CatsEffectSuite {
     assert(reference.contains(s"logFormat: ${defaults.telemetry.logFormat.wire}"), reference)
     assert(reference.contains(s"hashUserIds: ${defaults.telemetry.hashUserIds}"), reference)
     assertEquals(defaults.principalKeys, Nil)
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Read-only, from the live registry
+  // -----------------------------------------------------------------------------------------------
+
+  private def clusterConfig(id: String, readOnly: Boolean): kui.config.ClusterConfig =
+    kui.config.ClusterConfig(
+      id = kui.kernel.ClusterId.unsafe(id),
+      name = id,
+      bootstrapServers = kui.kernel.cluster.BootstrapServers.unsafe("localhost:9092"),
+      security = kui.kernel.cluster.ClusterSecurity.Plaintext,
+      properties = kui.kernel.cluster.ClientProperties.empty,
+      readOnly = readOnly,
+      admin = kui.kernel.cluster.AdminTuning.default
+    )
+
+  private def snapshotOf(
+      profiles: List[kui.cluster.domain.ClusterProfile],
+      version: kui.cluster.application.RegistryVersion
+  ): kui.cluster.application.RegistrySnapshot =
+    kui.cluster.application.RegistrySnapshot(
+      profiles.map(profile => profile.id -> profile).toMap,
+      version,
+      kui.cluster.domain.StoreHealth.NotConfigured,
+      java.time.Instant.EPOCH
+    )
+
+  /** A registry whose snapshots a test publishes by hand. */
+  final private class PublishedRegistry(
+      signal: fs2.concurrent.SignallingRef[IO, kui.cluster.application.RegistrySnapshot]
+  ) extends kui.cluster.application.ClusterRegistry[IO] {
+    def snapshot: IO[kui.cluster.application.RegistrySnapshot] = signal.get
+    def list: IO[List[kui.cluster.domain.ClusterProfile]] = signal.get.map(_.profiles.values.toList)
+    def resolve(id: kui.kernel.ClusterId) =
+      signal.get.map(
+        _.get(id).toRight(
+          kui.kernel.error.ApplicationError
+            .NotFound(
+              "cluster",
+              id.value,
+              kui.kernel.error.ErrorCode.ClusterNotFound
+            ): kui.kernel.error.KuiError
+        )
+      )
+    def refs: IO[List[kui.cluster.domain.ClusterRef]] = signal.get.map(_.refs)
+    def registryVersion: IO[kui.cluster.application.RegistryVersion] = signal.get.map(_.version)
+    def reload: IO[kui.cluster.application.RegistrySnapshot] = signal.get
+    def changes: fs2.Stream[IO, kui.cluster.application.RegistrySnapshot] = signal.discrete
+  }
+
+  private def eventually[A](read: IO[A])(holds: A => Boolean): IO[A] =
+    read
+      .flatMap(value =>
+        if holds(value) then IO.pure(value) else IO.sleep(10.millis) >> eventually(read)(holds)
+      )
+      .timeout(5.seconds)
+
+  test("theReadOnlyFlagsTheServicesGuardReadsFollowTheLiveRegistryAndNotStartupConfiguration") {
+    // A cluster registered read-only at runtime, and a static cluster whose stored override turns
+    // read-only on, are both refused writes the moment the registry resolves them - not after a restart.
+    import kui.cluster.application.RegistryVersion
+    import kui.cluster.domain.{ProfileOrigin, ProfileVersion}
+
+    for {
+      statics <- ClusterBootstrap.profilesOf[IO](List(clusterConfig("prod", readOnly = false)))
+      overridden <- ClusterBootstrap.profilesOf[IO](List(clusterConfig("prod", readOnly = true)))
+      added <- ClusterBootstrap.profilesOf[IO](List(clusterConfig("added", readOnly = true)))
+      signal <- fs2.concurrent.SignallingRef[IO].of(snapshotOf(statics, RegistryVersion.Initial))
+      registry = new PublishedRegistry(signal)
+      observed <- ClusterWiring.liveReadOnly[IO](registry).use { readOnly =>
+        val updated = snapshotOf(
+          overridden.map(_.at(ProfileVersion.unsafe(2L), ProfileOrigin.StaticThenStored)) ++
+            added.map(_.at(ProfileVersion.unsafe(1L), ProfileOrigin.Stored)),
+          RegistryVersion.Initial.next
+        )
+
+        for {
+          before <- IO(readOnly.get)
+          _ <- signal.set(updated)
+          after <- eventually(IO(readOnly.get))(_.size == 2)
+        } yield (before, after)
+      }
+    } yield {
+      assertEquals(observed._1, Map(kui.kernel.ClusterId.unsafe("prod") -> false))
+      assertEquals(
+        observed._2,
+        Map(kui.kernel.ClusterId.unsafe("prod") -> true, kui.kernel.ClusterId.unsafe("added") -> true)
+      )
+    }
+  }
+
+  test("theStoreContributionAListenerStartsFromIsEveryNonStaticProfileAtItsStoredVersion") {
+    import kui.cluster.application.RegistryVersion
+    import kui.cluster.domain.{ProfileOrigin, ProfileVersion}
+
+    for {
+      statics <- ClusterBootstrap.profilesOf[IO](
+        List(clusterConfig("static", readOnly = false), clusterConfig("both", readOnly = false))
+      )
+      stored <- ClusterBootstrap.profilesOf[IO](List(clusterConfig("stored", readOnly = false)))
+    } yield {
+      val snapshot = snapshotOf(
+        statics.map(profile =>
+          if profile.id.value == "both" then
+            profile.at(ProfileVersion.unsafe(4L), ProfileOrigin.StaticThenStored)
+          else profile
+        ) ++ stored.map(_.at(ProfileVersion.unsafe(2L), ProfileOrigin.Stored)),
+        RegistryVersion.Initial
+      )
+
+      assertEquals(
+        ClusterBootstrap.storedVersions(snapshot).map((id, version) => id.value -> version.value),
+        Map("both" -> 4L, "stored" -> 2L)
+      )
+    }
   }
 }

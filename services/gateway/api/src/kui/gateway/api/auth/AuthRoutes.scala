@@ -86,8 +86,16 @@ object AuthRoutes {
       settings[F](auth, policy),
       login[F](store, identity, basePath, secureCookies, resolvedLimiter, auth.trustedProxies),
       changePassword[F](identity, resolvedLimiter, auth.trustedProxies),
-      oidcStart[F](identity, resolvedOidc),
-      oidcCallback[F](store, identity, basePath, secureCookies, resolvedOidc),
+      oidcStart[F](identity, resolvedOidc, resolvedLimiter, auth.trustedProxies),
+      oidcCallback[F](
+        store,
+        identity,
+        basePath,
+        secureCookies,
+        resolvedOidc,
+        resolvedLimiter,
+        auth.trustedProxies
+      ),
       logout[F](store)
     )
   }
@@ -206,61 +214,92 @@ object AuthRoutes {
         }
       }
 
+  /** Begins a provider sign-in: asks the identity service for the authorization URL and binds its `state` to
+    * this browser's session.
+    *
+    * Throttled per client address before anything else runs. Each call mints a pending `state` in the
+    * identity service's bounded single-use store, which evicts its oldest entries when it is full; one client
+    * allowed to call this without limit could therefore push every other user's half-finished sign-in out of
+    * that store and turn single sign-on off for the whole deployment from one anonymous cookie.
+    */
   private def oidcStart[F[_]: Sync](
       identity: Option[ServiceClient[F]],
-      states: BrowserOidcState[F]
+      states: BrowserOidcState[F],
+      limiter: EdgeRateLimiter[F],
+      trustedProxies: Set[String]
   ): ServerEndpoint[Any, F] =
     AuthEndpoints.oidcStart
       .in(request)
       .serverLogic[F] { req =>
-        answering[F, OidcStartResponse](req) {
-          withIdentity(identity) { client =>
-            call(client, req)(IdentityEndpoints.oidcStart, ()).flatMap {
-              case Left(error) => error.asLeft[OidcStartResponse].pure[F]
-              case Right(started) =>
-                sessionOf[F](req).flatMap(session => states.bind(session.id, started.state)).map {
-                  case true => Right(started)
-                  case false =>
-                    Left(ApplicationError.Unauthenticated("too many pending sign-ins; try again later"))
-                }
+        withinRateLimit[F, OidcStartResponse](
+          limiter,
+          req,
+          List(s"oidc:start:ip:${ClientAddress.of(req, trustedProxies)}" -> MaxOidcStartsPerIp)
+        ) {
+          answering[F, OidcStartResponse](req) {
+            withIdentity(identity) { client =>
+              call(client, req)(IdentityEndpoints.oidcStart, ()).flatMap {
+                case Left(error) => error.asLeft[OidcStartResponse].pure[F]
+                case Right(started) =>
+                  sessionOf[F](req).flatMap(session => states.bind(session.id, started.state)).map {
+                    case true => Right(started)
+                    case false =>
+                      Left(ApplicationError.Unauthenticated("too many pending sign-ins; try again later"))
+                  }
+              }
             }
           }
         }
       }
 
-  /** The provider sent the browser back. Exchange the code, and — only if that worked — issue a session. */
+  /** The provider sent the browser back. Exchange the code, and — only if that worked — issue a session.
+    *
+    * Throttled per client address, ahead of the state check, for the same reason the start is: every call
+    * that gets past the state check is a token-endpoint round trip to the provider on this deployment's
+    * credentials, and a public route that lets one client drive those without limit is a way to have the
+    * provider throttle — or flag — the deployment itself.
+    */
   private def oidcCallback[F[_]: Sync](
       store: SessionStore[F],
       identity: Option[ServiceClient[F]],
       basePath: String,
       secureCookies: Boolean,
-      states: BrowserOidcState[F]
+      states: BrowserOidcState[F],
+      limiter: EdgeRateLimiter[F],
+      trustedProxies: Set[String]
   ): ServerEndpoint[Any, F] =
     AuthEndpoints.oidcCallback
       .in(request)
       .serverLogic[F] { (code, state, req) =>
-        answering[F, (StatusCode, String, CookieValueWithMeta)](req) {
-          withIdentity(identity) { client =>
-            sessionOf[F](req).flatMap(session => states.consume(session.id, state)).flatMap {
-              case false =>
-                ApplicationError
-                  .Unauthenticated("invalid or expired browser sign-in state")
-                  .asLeft[(StatusCode, String, CookieValueWithMeta)]
-                  .pure[F]
-              case true =>
-                call(client, req)(IdentityEndpoints.oidcCallback, OidcCallbackRequest(code, state)).flatMap {
-                  case Left(error) => error.asLeft[(StatusCode, String, CookieValueWithMeta)].pure[F]
-                  case Right(LoginResponse.SignedIn(who)) =>
-                    signIn[F](store, req, principalOf(who), basePath, secureCookies)
-                      .map(cookie => (StatusCode.Found, landingPage(basePath), cookie).asRight[KuiError])
-                  case Right(LoginResponse.PasswordChangeRequired(_)) =>
-                    // A provider sign-in cannot produce this: there is no KUI password behind it to change.
-                    // Answering with the same refusal as an unusable callback keeps the failure honest rather
-                    // than redirecting a browser into a flow that has no next step.
-                    NoPasswordChangeForProvider
-                      .asLeft[(StatusCode, String, CookieValueWithMeta)]
-                      .pure[F]
-                }
+        withinRateLimit[F, (StatusCode, String, CookieValueWithMeta)](
+          limiter,
+          req,
+          List(s"oidc:callback:ip:${ClientAddress.of(req, trustedProxies)}" -> MaxOidcCallbacksPerIp)
+        ) {
+          answering[F, (StatusCode, String, CookieValueWithMeta)](req) {
+            withIdentity(identity) { client =>
+              sessionOf[F](req).flatMap(session => states.consume(session.id, state)).flatMap {
+                case false =>
+                  ApplicationError
+                    .Unauthenticated("invalid or expired browser sign-in state")
+                    .asLeft[(StatusCode, String, CookieValueWithMeta)]
+                    .pure[F]
+                case true =>
+                  call(client, req)(IdentityEndpoints.oidcCallback, OidcCallbackRequest(code, state))
+                    .flatMap {
+                      case Left(error) => error.asLeft[(StatusCode, String, CookieValueWithMeta)].pure[F]
+                      case Right(LoginResponse.SignedIn(who)) =>
+                        signIn[F](store, req, principalOf(who), basePath, secureCookies)
+                          .map(cookie => (StatusCode.Found, landingPage(basePath), cookie).asRight[KuiError])
+                      case Right(LoginResponse.PasswordChangeRequired(_)) =>
+                        // A provider sign-in cannot produce this: there is no KUI password behind it to
+                        // change. Answering with the same refusal as an unusable callback keeps the failure
+                        // honest rather than redirecting a browser into a flow that has no next step.
+                        NoPasswordChangeForProvider
+                          .asLeft[(StatusCode, String, CookieValueWithMeta)]
+                          .pure[F]
+                    }
+              }
             }
           }
         }
@@ -302,6 +341,16 @@ object AuthRoutes {
   private val MaxLoginAttemptsPerIp: Int = 20
   private val MaxLoginAttemptsPerUser: Int = 5
   private val MaxPasswordChangeAttemptsPerIp: Int = 10
+
+  /** Provider sign-ins started, and provider callbacks completed, per client address per window.
+    *
+    * A person signing in starts one flow and completes one callback; even a shared egress address — an office
+    * behind one NAT at nine in the morning — stays far inside twenty a minute. A single client is then held
+    * to about two hundred pending states over the identity service's ten-minute state lifetime, which is two
+    * orders of magnitude below that store's capacity and so cannot evict anybody else's.
+    */
+  private[auth] val MaxOidcStartsPerIp: Int = 20
+  private[auth] val MaxOidcCallbacksPerIp: Int = 20
 
   /** Runs `action` only while every key in `limits` is still under its own budget for this window, and
     * answers `429 KUI-AUTH-RATE-LIMITED` the moment one of them is not. Each key is charged in order and the

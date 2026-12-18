@@ -1,6 +1,6 @@
 package kui.message.application.produce
 
-import cats.effect.kernel.{Outcome, Temporal}
+import cats.effect.kernel.Temporal
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
@@ -91,31 +91,37 @@ object MutationGuard {
           "resource" -> resource
         )
 
+        // Uncancelable as a whole, so a decided refusal or outcome is recorded exactly once whatever
+        // happens to the request fiber while the sink is writing. The clock read sits inside the error
+        // guard and the fallback log line is guarded itself: neither may replace the mutation's result.
         def write(outcome: MutationOutcome, extra: Map[String, String]): F[Unit] =
-          for {
-            at <- Temporal[F].realTimeInstant
-            _ <- audit
-              .record(
-                MutationRecord(
-                  at = at,
-                  principal = principal,
-                  cluster = cluster,
-                  kind = kind,
-                  resource = resource,
-                  // A produce has no "before": there was no record there to overwrite. Saying `None` is
-                  // the honest answer, and it is different from saying the before value was empty.
-                  before = None,
-                  after = None,
-                  outcome = outcome,
-                  detail = detail ++ extra
+          Temporal[F].uncancelable { _ =>
+            Temporal[F].realTimeInstant
+              .flatMap { at =>
+                audit.record(
+                  MutationRecord(
+                    at = at,
+                    principal = principal,
+                    cluster = cluster,
+                    kind = kind,
+                    resource = resource,
+                    // A produce has no "before": there was no record there to overwrite. Saying `None`
+                    // is the honest answer, and it is different from saying the before value was empty.
+                    before = None,
+                    after = None,
+                    outcome = outcome,
+                    detail = detail ++ extra
+                  )
                 )
-              )
+              }
               .handleErrorWith(failure =>
-                logger.error(context)(
-                  s"the audit record could not be written (${MutationGuard.describeFailure(failure)})"
-                )
+                logger
+                  .error(context)(
+                    s"the audit record could not be written (${MutationGuard.describeFailure(failure)})"
+                  )
+                  .handleError(_ => ())
               )
-          } yield ()
+          }
 
         profiles.cluster(cluster).flatMap {
           case Left(error) =>
@@ -132,33 +138,40 @@ object MutationGuard {
               write(MutationOutcome.Refused, Map("reason" -> refusal.message)).as(refusal.asLeft[A])
 
           case Right(_) =>
-            op.guaranteeCase {
-              // `guaranteeCase`, so a cancelled or errored mutation is recorded too. Kafka gives no
-              // guarantee that a cancelled write was *not* applied, and a record claiming either way
-              // would be a lie; `Unknown` tells an operator to go and look, which is the only honest
-              // thing this arm can offer. `Errored` is a different fact and stays `Failed`: the
-              // producer raised, so KUI knows the send did not complete.
-              case Outcome.Succeeded(_) => Temporal[F].unit
-              case Outcome.Errored(failure) =>
-                write(MutationOutcome.Failed, Map("reason" -> MutationGuard.describeFailure(failure)))
-              case Outcome.Canceled() =>
-                write(
-                  MutationOutcome.Unknown,
-                  Map("reason" -> "the operation was cancelled after the request was sent")
+            Temporal[F].uncancelable { poll =>
+              // Only `poll(op)` is cancelable. Once the producer may have sent the record, the audit
+              // write runs uncancelably and exactly once per outcome. Kafka gives no guarantee that a
+              // cancelled write was *not* applied, and a record claiming either way would be a lie;
+              // `Unknown` tells an operator to go and look, which is the only honest thing this arm can
+              // offer. A raised error is a different fact and stays `Failed`: the producer raised, so KUI
+              // knows the send did not complete.
+              poll(op)
+                .onCancel(
+                  write(
+                    MutationOutcome.Unknown,
+                    Map("reason" -> "the operation was cancelled after the request was sent")
+                  )
                 )
-            }.flatMap {
-              case Right(value) =>
-                // No log line of its own here. The audit sink writes exactly one, with the same sentence
-                // and the structured fields an operator greps on; a second one from the guard put every
-                // successful produce in the log twice, which was visible the first time this ran against
-                // a real broker.
-                write(MutationOutcome.Succeeded, Map.empty).as(value.asRight[KuiError])
+                .attempt
+                .flatMap {
+                  case Left(failure) =>
+                    write(MutationOutcome.Failed, Map("reason" -> MutationGuard.describeFailure(failure))) >>
+                      Temporal[F].raiseError[Either[KuiError, A]](failure)
 
-              case Left(error) =>
-                val outcome =
-                  if error.code.httpStatus < 500 then MutationOutcome.Refused else MutationOutcome.Failed
+                  case Right(Right(value)) =>
+                    // No log line of its own here. The audit sink writes exactly one, with the same
+                    // sentence and the structured fields an operator greps on; a second one from the
+                    // guard put every successful produce in the log twice, which was visible the first
+                    // time this ran against a real broker.
+                    write(MutationOutcome.Succeeded, Map.empty).as(value.asRight[KuiError])
 
-                write(outcome, Map("reason" -> s"${error.code.wire}: ${error.message}")).as(error.asLeft[A])
+                  case Right(Left(error)) =>
+                    val outcome =
+                      if error.code.httpStatus < 500 then MutationOutcome.Refused else MutationOutcome.Failed
+
+                    write(outcome, Map("reason" -> s"${error.code.wire}: ${error.message}"))
+                      .as(error.asLeft[A])
+                }
             }
         }
       }

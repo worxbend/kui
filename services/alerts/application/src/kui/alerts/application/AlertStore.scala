@@ -2,6 +2,7 @@ package kui.alerts.application
 
 import java.time.Instant
 
+import cats.Functor
 import fs2.Stream
 
 import kui.alerts.domain.*
@@ -79,6 +80,21 @@ trait AlertStore[F[_]] {
       limit: Int,
       markRead: Option[Instant]
   ): F[AlertFeed]
+
+  /** [[feed]], with the store's own failures kept in the typed error channel.
+    *
+    * An adapter whose reads can fail with a named [[KuiError]] (a durable store's malformed record, a version
+    * conflict while moving the read marker, an unavailable backing topic) overrides this so the failure
+    * reaches the caller as that error rather than as an exception erased into `KUI-INTERNAL`. The default
+    * suits adapters whose reads cannot fail that way.
+    */
+  def feedResult(
+      cluster: ClusterId,
+      principal: Principal,
+      limit: Int,
+      markRead: Option[Instant]
+  )(using functor: Functor[F]): F[Either[KuiError, AlertFeed]] =
+    functor.map(feed(cluster, principal, limit, markRead))(Right(_))
 
   /** Closes one event as acknowledged, or says why it cannot be.
     *

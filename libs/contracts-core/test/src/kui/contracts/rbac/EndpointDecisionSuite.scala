@@ -515,4 +515,111 @@ final class EndpointDecisionSuite extends FunSuite {
       KuiEndpoint.destructiveNote("topic.delete")
     )
   }
+
+  // -- global declarations: about KUI itself, whatever cluster the path names ------------------------
+
+  private val editRegistration: Endpoint[?, ?, ErrorEnvelope, ?, Any] =
+    KuiEndpoint.internal.put
+      .in("internal" / "v1" / "clusters" / path[String]("clusterId"))
+      .name("cluster.put")
+      .attribute(
+        EndpointAuthorization.Key,
+        EndpointAuthorization.global(
+          "cluster.put",
+          ResourceRequirement.unnamed(Resource.ApplicationConfig, Action.ApplicationConfigEdit)
+        )
+      )
+
+  private val brandNew = ClusterId.unsafe("brand-new")
+  private val brandNewSegments = List("api", "v1", "clusters", "brand-new")
+
+  /** A global administrator whose role lists one cluster, not the one being registered. */
+  private val globalAdmins: RbacPolicy =
+    RbacPolicy(
+      roles = List(
+        Role(
+          name = RoleName.unsafe("admins"),
+          clusters = Set(cluster),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(Resource.ApplicationConfig, None, Set(Action.ApplicationConfigEdit))
+          )
+        )
+      ),
+      defaultRole = None
+    )
+
+  test("the global factory marks the declaration global and keeps every requirement") {
+    val declared = EndpointAuthorization.of(editRegistration).getOrElse(fail("declared"))
+
+    assert(declared.global)
+    assertEquals(declared.requirements.size, 1)
+    assert(!EndpointAuthorization.one("x", declared.requirements.head).global)
+    assertEquals(EndpointAuthorization.effectiveCluster(declared, Some(brandNew)), None)
+  }
+
+  test("a global declaration is decided with no cluster, so no role need list a cluster that is new") {
+    assertEquals(
+      EndpointDecision.decide(
+        globalAdmins,
+        principal("admins"),
+        ClusterFlags.Writable,
+        editRegistration,
+        Some(brandNew),
+        brandNewSegments
+      ),
+      Right(Decision.Allowed)
+    )
+    assertEquals(
+      EndpointAuthorization.accessRequest(editRegistration, Some(brandNew), brandNewSegments).map(_.cluster),
+      Right(None)
+    )
+  }
+
+  test("a global declaration ignores the read-only flag of the cluster its path names") {
+    List(globalAdmins -> principal("admins"), RbacPolicy.Disabled -> Principal.Anonymous).foreach {
+      (policy, caller) =>
+        assertEquals(
+          EndpointDecision.decide(
+            policy,
+            caller,
+            ClusterFlags(readOnly = true),
+            editRegistration,
+            Some(cluster),
+            List("api", "v1", "clusters", "local")
+          ),
+          Right(Decision.Allowed)
+        )
+        assertEquals(
+          EndpointDecision.decideWithBody(
+            policy,
+            caller,
+            ClusterFlags(readOnly = true),
+            editRegistration,
+            Some(cluster),
+            List("api", "v1", "clusters", "local"),
+            Map.empty
+          ),
+          Right(Decision.Allowed)
+        )
+    }
+  }
+
+  test("a global declaration still refuses a caller who lacks the permission") {
+    assertEquals(
+      EndpointDecision.decide(
+        globalAdmins,
+        principal("someone-else"),
+        ClusterFlags.Writable,
+        editRegistration,
+        Some(brandNew),
+        brandNewSegments
+      ),
+      Right(
+        Decision.Denied(
+          DenialReason.MissingActions(Resource.ApplicationConfig, None, Set(Action.ApplicationConfigEdit))
+        )
+      )
+    )
+  }
 }

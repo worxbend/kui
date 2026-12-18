@@ -17,7 +17,7 @@ import kui.contracts.cluster.{ClusterRowDto, LogDirDto}
 import kui.http.principal.RbacGuard
 import kui.kernel.ClusterId
 import kui.kernel.error.{ErrorCode, KuiError}
-import kui.security.PrincipalCodec
+import kui.security.{PrincipalCodec, PrincipalKind}
 
 /** The six read endpoints, bound to use cases.
   *
@@ -73,11 +73,16 @@ object ClusterRoutes {
     secured(ClusterEndpoints.listClusters) { ctx => _ =>
       for {
         configured <- registry.list
-        profiles <- configured.filterA(profile =>
-          guard
-            .authorize(ctx, ClusterEndpoints.getCluster, s"/internal/v1/clusters/${profile.id.value}")
-            .map(_.isRight)
-        )
+        // KUI's own profile distribution reads the whole list: `HttpClusterProfiles` calls as a `System`
+        // principal with no roles, and filtering it like a person would blind every consuming service.
+        profiles <-
+          if ctx.kind == PrincipalKind.System then configured.pure[F]
+          else
+            configured.filterA(profile =>
+              guard
+                .authorize(ctx, ClusterEndpoints.getCluster, s"/internal/v1/clusters/${profile.id.value}")
+                .map(_.isRight)
+            )
         views <- topology.viewAll
         now <- Clock[F].realTimeInstant
       } yield {
@@ -125,7 +130,14 @@ object ClusterRoutes {
         now <- Clock[F].realTimeInstant
       } yield result.map { list =>
         BrokersResponse(
-          SectionMapping.of(Some(list.brokers), list.freshness, now)(_.map(ClusterMapping.broker)),
+          // An empty list is data only when the snapshot is current. A cluster that is starting or has never
+          // been reached has no rows *because* it has no snapshot, and must read `unavailable` — with the
+          // error and the sticky `since` — rather than a `stale` empty table.
+          SectionMapping.of(
+            Option.when(list.brokers.nonEmpty || list.freshness.isCurrent)(list.brokers),
+            list.freshness,
+            now
+          )(_.map(ClusterMapping.broker)),
           // Beside the section rather than inside it: a cluster with no metadata quorum is not a cluster
           // whose broker list failed, and folding the two together would make a ZooKeeper cluster's
           // brokers table render as unavailable.

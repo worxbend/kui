@@ -13,7 +13,7 @@ import sttp.tapir.server.ServerEndpoint
 import kui.alerts.application.{AlertStore, AlertUseCases}
 import kui.alerts.contract.dto.*
 import kui.alerts.contract.{AlertsEndpoints, AlertsStreamEndpoint}
-import kui.contracts.Section
+import kui.contracts.{ErrorEnvelope, Section}
 import kui.http.sse.{Sse, SseConfig, SseEvent}
 import kui.kernel.error.KuiError
 import kui.kernel.{ClusterId, CorrelationId}
@@ -128,7 +128,7 @@ object AlertsRoutes {
         Sse
           .encode(
             Sse.stream(
-              Sse.withErrorEvent(changes[F](store, cluster, principal), correlationId),
+              Sse.withErrorEvent(changes[F](store, cluster, principal, correlationId), correlationId),
               config,
               AlertsStreamEndpoint.EventName,
               telemetry,
@@ -161,6 +161,31 @@ object AlertsRoutes {
           feed <- store.feed(changed, principal, 0, None)
         } yield frame(changed, feed.openCount, now)
       )
+
+  /** [[changes]], with a typed store failure rendered as the error frame it is.
+    *
+    * A durable store that cannot read its record answers a named [[KuiError]] (`KUI-STORE-ENVELOPE`,
+    * `KUI-UPSTREAM-UNAVAILABLE`, ...). That error is sent as one terminal `error` frame carrying its own
+    * code, rather than being raised and flattened into `KUI-INTERNAL` by the stream's last-resort handler.
+    */
+  def changes[F[_]: Async](
+      store: AlertStore[F],
+      cluster: ClusterId,
+      principal: Principal,
+      correlationId: CorrelationId
+  ): Stream[F, SseEvent] =
+    store.changes
+      .filter(_ == cluster)
+      .evalMap(changed =>
+        for {
+          now <- Clock[F].realTimeInstant
+          feed <- store.feedResult(changed, principal, 0, None)
+        } yield feed.fold(
+          error => SseEvent.error(ErrorEnvelope.of(error, correlationId, now)),
+          answer => frame(changed, answer.openCount, now)
+        )
+      )
+      .takeThrough(!_.isTerminal)
 
   private def frame(cluster: ClusterId, openCount: Int, at: Instant): SseEvent =
     SseEvent.data(AlertsStreamEndpoint.EventName, AlertChangeDto(cluster.value, openCount, at).asJson)

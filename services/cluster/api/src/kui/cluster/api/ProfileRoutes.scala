@@ -37,11 +37,16 @@ object ProfileRoutes {
       logger: StructuredLogger[F],
       guard: RbacGuard[F],
       sse: SseConfig = SseConfig.default
-  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+  ): List[ServerEndpoint[Fs2Streams[F], F]] = {
+    // KUI's own profile distribution (`HttpClusterProfiles`, as a `System` principal) reads both routes
+    // whatever the deployment's roles say; every human caller still meets `guard` in full.
+    val admitting = SystemProfileAccess.admitting[F](guard)
+
     List(
-      profileRoute[F](registry, principals, rejections, logger, guard),
-      streamRoute[F](registry, principals, rejections, telemetry, logger, guard, sse)
+      profileRoute[F](registry, principals, rejections, logger, admitting),
+      streamRoute[F](registry, principals, rejections, telemetry, logger, admitting, sse)
     )
+  }
 
   /** `GET /internal/v1/clusters/{clusterId}/profile`.
     *

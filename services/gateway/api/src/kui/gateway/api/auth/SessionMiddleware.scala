@@ -24,14 +24,17 @@ import sttp.tapir.server.interceptor.{
   SecurityFailureContext
 }
 import sttp.tapir.server.interpreter.BodyListener
-import sttp.tapir.server.model.ValuedEndpointOutput
+import sttp.tapir.server.model.{ServerResponse, ValuedEndpointOutput}
 import sttp.tapir.{statusCode, AttributeKey, EndpointOutput}
 
 import kui.contracts.ErrorEnvelope.given
 import kui.contracts.{ErrorEnvelope, HttpHeaders}
+import kui.gateway.api.LogSafe
+import kui.gateway.api.openapi.DocsRoutes
+import kui.gateway.api.routing.RequestSegments
 import kui.gateway.application.session.{Session, SessionId, SessionRef, SessionStore}
 import kui.gateway.contract.GatewayEndpoints
-import kui.http.BasePath
+import kui.http.{BasePath, ErrorInterceptor}
 import kui.kernel.error.ErrorCode
 import kui.observability.Correlation
 import kui.security.{Principal, PrincipalKind}
@@ -56,7 +59,13 @@ import kui.security.{Principal, PrincipalKind}
   *      hand to answer with something other than the endpoint's own logic). [[CsrfCheck.verdict]] is applied
   *      once an endpoint has matched; a `Denied` verdict answers `403 KUI-FORBIDDEN` immediately, without
   *      that endpoint's logic ever running, and is logged at `WARN` — a CSRF rejection is a signal worth
-  *      alerting on, not a client error to note and move past.
+  *      alerting on, not a client error to note and move past. The same boundary is applied on *every* exit a
+  *      matched endpoint has, not only on a successful decode: a route's own security logic refusing
+  *      (`onSecurityFailure`) and a malformed input on a matched endpoint (`onDecodeFailure`) both answer the
+  *      boundary's `401`/`429`/`403` first. Otherwise an unauthenticated caller could read an endpoint's
+  *      schema out of its `400 KUI-VALIDATION` detail, or be told `403` by a relay's RBAC check where every
+  *      other route says `401`. A decode failure that only means "not this endpoint" is left to the router,
+  *      so an unmatched path or method still answers `404`.
   *   1. **Stamp `Set-Cookie`** ([[RequestInterceptor.transformResultEffect]]), reading the same attribute
   *      back off the request once a response exists, only when attachment minted a new session. Existing
   *      sessions are never restamped: a delayed response must not overwrite a later sign-in's rotation.
@@ -194,7 +203,7 @@ object SessionMiddleware {
     * prefix: they are called by an orchestrator on a timer, forever, and have no user behind them.
     */
   def needsSession(request: ServerRequest, basePath: String): Boolean =
-    needsSession(request.uri.path.toList.filter(_.nonEmpty), basePath)
+    needsSession(RequestSegments.of(request), basePath)
 
   /** The same decision over a path that has already been split into segments.
     *
@@ -206,28 +215,56 @@ object SessionMiddleware {
     * conjured out of an endpoint's path template.
     */
   def needsSession(pathSegments: List[String], basePath: String): Boolean =
-    pathSegments.drop(BasePath.segments(basePath).size) match {
-      case api if api.startsWith(ApiSegments) => !api.drop(ApiSegments.size).startsWith(List("health"))
-      case _ => false
-    }
+    underBasePath(pathSegments, basePath).exists(api =>
+      api.startsWith(ApiSegments) && !api.drop(ApiSegments.size).startsWith(List("health"))
+    )
 
   private val ApiSegments: List[String] = BasePath.segments(GatewayEndpoints.ApiPrefix)
 
-  private def needsAuthentication(request: ServerRequest, basePath: String): Boolean = {
-    val path = request.uri.path.toList.filter(_.nonEmpty).drop(BasePath.segments(basePath).size)
-    val publicPaths = Set(
-      List("info"),
-      List("health", "live"),
-      List("health", "ready"),
-      List("auth", "me"),
-      List("auth", "settings"),
-      List("auth", "login"),
-      List("auth", "password"),
-      List("auth", "logout"),
-      List("auth", "oidc", "start"),
-      List("auth", "oidc", "callback")
+  /** Swagger UI and the document it renders (`/api/docs`, `/api/docs/docs.yaml`).
+    *
+    * Outside `/api/v1`, and still the whole API's description: every path, every parameter and every schema
+    * the gateway proxies. A deployment that requires sign-in requires it here too, or the one page that lists
+    * everything a caller could try is the one page an anonymous caller can read.
+    */
+  private val DocsSegments: List[String] = BasePath.segments(DocsRoutes.DocsPath)
+
+  /** The paths under `/api/v1` that answer without a signed-in session, because signing in needs them. */
+  private val PublicApiPaths: Set[List[String]] = Set(
+    List("info"),
+    List("health", "live"),
+    List("health", "ready"),
+    List("auth", "me"),
+    List("auth", "settings"),
+    List("auth", "login"),
+    List("auth", "password"),
+    List("auth", "logout"),
+    List("auth", "oidc", "start"),
+    List("auth", "oidc", "callback")
+  )
+
+  /** Whether a deployment that requires sign-in requires it for this path: the API outside the few routes
+    * signing in itself needs, and the API's documentation.
+    *
+    * `private[auth]` so the table can be asserted as a table, path by path, without a server.
+    */
+  private[auth] def needsAuthentication(pathSegments: List[String], basePath: String): Boolean =
+    underBasePath(pathSegments, basePath).exists(path =>
+      (path.startsWith(ApiSegments) && !PublicApiPaths.contains(path.drop(ApiSegments.size))) ||
+        path.startsWith(DocsSegments)
     )
-    path.startsWith(ApiSegments) && !publicPaths.contains(path.drop(ApiSegments.size))
+
+  /** The path below the deployment's base path, or `None` when the request is not under it at all.
+    *
+    * Checked rather than assumed: dropping the base path's *length* without checking its *value* would read
+    * `/elsewhere/api/v1/...` under a `/kui` deployment as though it were `/kui/api/v1/...`. Every route is
+    * served under the base path (`KuiServer` prefixes them all), so a request outside it reaches none of them
+    * and needs neither a session nor a sign-in.
+    */
+  private def underBasePath(pathSegments: List[String], basePath: String): Option[List[String]] = {
+    val routed = RequestSegments.normalize(pathSegments)
+    val base = BasePath.segments(basePath)
+    Option.when(routed.startsWith(base))(routed.drop(base.size))
   }
 
   /** The `kui_session` cookie's value from the request's `Cookie` header, if present and well-formed.
@@ -302,72 +339,101 @@ object SessionMiddleware {
       authenticationRequired: Boolean
   ) extends EndpointInterceptor[F] {
 
+    /** The boundary's own answer for a request that matched an endpoint, or `None` to let it through.
+      *
+      * One decision, taken the same way whichever exit the endpoint is about to leave by — its logic, its
+      * security logic refusing, or its inputs failing to decode — so that no exit is a way around it. The
+      * order is the order of the questions: a retired session is told to retry with its replacement; a
+      * request the creation budget left with no session is throttled; a protected path with nobody signed in
+      * is `401`; and only then is the CSRF verdict asked.
+      */
+    private def refusal[B](
+        responder: Responder[F, B],
+        request: ServerRequest
+    ): Option[F[ServerResponse[B]]] = {
+      val segments = RequestSegments.of(request)
+      val session = request.attribute(Attribute)
+      val apiSession = needsSession(segments, basePath)
+      val signInRequired = authenticationRequired && needsAuthentication(segments, basePath)
+
+      if request.attribute(RetiredAttribute).contains(true) && (apiSession || signInRequired) then
+        Some(
+          CsrfInterceptor.respond[F, B](
+            responder,
+            request,
+            StatusCode.Unauthorized,
+            "KUI-UNAUTHENTICATED",
+            "this session was replaced; retry with the current session"
+          )
+        )
+      else if session.isEmpty && apiSession then
+        Some(
+          CsrfInterceptor.respond[F, B](
+            responder,
+            request,
+            StatusCode.TooManyRequests,
+            "KUI-AUTH-RATE-LIMITED",
+            "too many new sessions; try again later"
+          )
+        )
+      else if signInRequired && session.forall(_.principal.kind == PrincipalKind.Anonymous) then
+        Some(
+          CsrfInterceptor.respond[F, B](
+            responder,
+            request,
+            StatusCode.Unauthorized,
+            "KUI-UNAUTHENTICATED",
+            "sign in to access this resource"
+          )
+        )
+      else
+        // A request can legitimately arrive with no session at all: static assets and health probes are
+        // never given one. `CsrfCheck` already has the right answer for that -- a safe method is allowed,
+        // and a mutation with no session to check the token against is denied. Passing the absence through
+        // rather than special-casing it keeps every CSRF decision in the one function whose table is the
+        // specification, and keeps the fail-closed direction for a mutation.
+        CsrfCheck.verdict(
+          method = request.method.method,
+          authKind = session.fold(PrincipalKind.Anonymous)(_.principal.kind),
+          headerToken = request.header(CsrfHeaderName),
+          sessionSecret = session.map(_.csrfSecret.value),
+          secFetchSite = request.header("Sec-Fetch-Site")
+        ) match {
+          case CsrfCheck.Verdict.Allowed => None
+          case CsrfCheck.Verdict.Denied(reason) =>
+            Some(CsrfInterceptor.forbidden[F, B](responder, logger, request, session, reason))
+        }
+    }
+
     def apply[B](responder: Responder[F, B], delegate: EndpointHandler[F, B]): EndpointHandler[F, B] =
       new EndpointHandler[F, B] {
 
         def onDecodeSuccess[A, U, I](ctx: DecodeSuccessContext[F, A, U, I])(using
             monad: MonadError[F],
             bodyListener: BodyListener[F, B]
-        ): F[sttp.tapir.server.model.ServerResponse[B]] = {
-          // A request can legitimately arrive with no session at all: static assets and health probes
-          // are never given one. `CsrfCheck` already has the right answer for that -- a safe method is
-          // allowed, and a mutation with no session to check the token against is denied. Passing the
-          // absence through rather than special-casing it keeps every CSRF decision in the one function
-          // whose table is the specification, and keeps the fail-closed direction for a mutation.
-          val session = ctx.request.attribute(Attribute)
-          val verdict = CsrfCheck.verdict(
-            method = ctx.request.method.method,
-            authKind = session.fold(PrincipalKind.Anonymous)(_.principal.kind),
-            headerToken = ctx.request.header(CsrfHeaderName),
-            sessionSecret = session.map(_.csrfSecret.value),
-            secFetchSite = ctx.request.header("Sec-Fetch-Site")
-          )
-          if ctx.request.attribute(RetiredAttribute).contains(true) && needsSession(ctx.request, basePath)
-          then
-            CsrfInterceptor.respond[F, B](
-              responder,
-              ctx.request,
-              StatusCode.Unauthorized,
-              "KUI-UNAUTHENTICATED",
-              "this session was replaced; retry with the current session"
-            )
-          else if session.isEmpty && needsSession(ctx.request, basePath) then
-            CsrfInterceptor.respond[F, B](
-              responder,
-              ctx.request,
-              StatusCode.TooManyRequests,
-              "KUI-AUTH-RATE-LIMITED",
-              "too many new sessions; try again later"
-            )
-          else if authenticationRequired && needsAuthentication(ctx.request, basePath) &&
-            session.forall(_.principal.kind == PrincipalKind.Anonymous)
-          then
-            CsrfInterceptor.respond[F, B](
-              responder,
-              ctx.request,
-              StatusCode.Unauthorized,
-              "KUI-UNAUTHENTICATED",
-              "sign in to access this resource"
-            )
-          else
-            verdict match {
-              case CsrfCheck.Verdict.Allowed => delegate.onDecodeSuccess(ctx)
-              case CsrfCheck.Verdict.Denied(reason) =>
-                CsrfInterceptor.forbidden[F, B](responder, logger, ctx.request, session, reason)
-            }
-        }
+        ): F[ServerResponse[B]] =
+          refusal(responder, ctx.request).getOrElse(delegate.onDecodeSuccess(ctx))
 
+        // A route's own security logic refusing is still a matched endpoint: the stream relays run their
+        // RBAC check there, and an unauthenticated caller must be told `401` by them exactly as by every
+        // other protected route, not `403` because the anonymous principal happens to hold no role.
         def onSecurityFailure[A](ctx: SecurityFailureContext[F, A])(using
             monad: MonadError[F],
             bodyListener: BodyListener[F, B]
-        ): F[sttp.tapir.server.model.ServerResponse[B]] =
-          delegate.onSecurityFailure(ctx)
+        ): F[ServerResponse[B]] =
+          refusal(responder, ctx.request).getOrElse(delegate.onSecurityFailure(ctx))
 
+        // Only the decode failures KUI would *answer* — a matched endpoint with a malformed input. A
+        // failure that means "not this endpoint" is the router's, and answering it here would stop every
+        // later endpoint from being tried, turning an unmatched path or method into a 401 rather than the
+        // 404 `ErrorInterceptor` gives it.
         def onDecodeFailure(ctx: DecodeFailureContext)(using
             monad: MonadError[F],
             bodyListener: BodyListener[F, B]
-        ): F[Option[sttp.tapir.server.model.ServerResponse[B]]] =
-          delegate.onDecodeFailure(ctx)
+        ): F[Option[ServerResponse[B]]] =
+          if ErrorInterceptor.answersDecodeFailure(ctx) then
+            refusal(responder, ctx.request).fold(delegate.onDecodeFailure(ctx))(_.map(_.some))
+          else delegate.onDecodeFailure(ctx)
       }
   }
 
@@ -376,18 +442,29 @@ object SessionMiddleware {
     private val forbiddenOutput: EndpointOutput[(StatusCode, ErrorEnvelope)] =
       statusCode.and(jsonBody[ErrorEnvelope])
 
+    /** How much of a `Sec-Fetch-Site` header is worth logging. The four values a browser sends are at most
+      * eleven characters; anything longer was written by something that is not a browser, and the log only
+      * needs to show that it was.
+      */
+    private val MaxSecFetchSiteLength: Int = 64
+
     def forbidden[F[_]: Sync, B](
         responder: Responder[F, B],
         logger: StructuredLogger[F],
         request: ServerRequest,
         session: Option[Session],
         reason: String
-    ): F[sttp.tapir.server.model.ServerResponse[B]] =
+    ): F[ServerResponse[B]] =
       for {
+        // Both values are the caller's own text — a URL-decoded path and a raw header — so both are made
+        // log-safe: a CR/LF in either would otherwise split this WARN line and let the caller write the
+        // next one.
         _ <- logger.warn(
           Map(
-            "path" -> request.uri.path.mkString("/", "/", ""),
-            "secFetchSite" -> request.header("Sec-Fetch-Site").getOrElse("absent"),
+            "path" -> LogSafe(request.uri.path.mkString("/", "/", "")),
+            "secFetchSite" -> request
+              .header("Sec-Fetch-Site")
+              .fold("absent")(LogSafe(_, MaxSecFetchSiteLength)),
             "session.ref" -> session.fold("-")(active => SessionRef.of(active.id).value)
           )
         )(s"CSRF rejected: $reason")
@@ -400,7 +477,7 @@ object SessionMiddleware {
         status: StatusCode,
         code: String,
         message: String
-    ): F[sttp.tapir.server.model.ServerResponse[B]] =
+    ): F[ServerResponse[B]] =
       for {
         correlationId <- request.header(Correlation.HeaderName).getOrElse("").pure[F]
         at <- Clock[F].realTimeInstant
@@ -444,11 +521,11 @@ object SessionMiddleware {
     * headers for one name is a browser-dependent coin toss over which session the operator ends up in.
     */
   private def stampCookie[B](
-      response: sttp.tapir.server.model.ServerResponse[B],
+      response: ServerResponse[B],
       session: Session,
       basePath: String,
       secure: Boolean
-  ): sttp.tapir.server.model.ServerResponse[B] =
+  ): ServerResponse[B] =
     if alreadyCarriesSessionCookie(response) then response
     else
       response.copy(headers =
@@ -462,7 +539,7 @@ object SessionMiddleware {
     * that needs an identity service to reach, so a case going through a server could not exercise it.
     */
   private[auth] def alreadyCarriesSessionCookie[B](
-      response: sttp.tapir.server.model.ServerResponse[B]
+      response: ServerResponse[B]
   ): Boolean =
     response.headers.exists(header =>
       header.name.equalsIgnoreCase("Set-Cookie") && header.value.startsWith(s"$CookieName=")

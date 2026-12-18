@@ -41,10 +41,15 @@ final case class BatchResult[K, A](values: Map[K, A], skipped: Map[K, SkipReason
     * side's value silently and `combineChecked` is the version that says so.
     */
   def combine(that: BatchResult[K, A]): BatchResult[K, A] = {
-    val mergedValues = that.values ++ values
+    val mergedValues = BatchResult.mergeLeftBiased(values, that.values)
     // A key that succeeded anywhere is not skipped: a chunk that failed and a retry that worked
-    // must not leave the key in both halves and break the disjointness invariant.
-    val mergedSkipped = (that.skipped ++ skipped) -- mergedValues.keySet
+    // must not leave the key in both halves and break the disjointness invariant. Only the skipped
+    // entries are walked, never the (usually far larger) value map, and an all-success merge — the
+    // common case — does no subtraction at all.
+    val mergedSkipped =
+      if skipped.isEmpty && that.skipped.isEmpty then skipped
+      else
+        BatchResult.mergeLeftBiased(skipped, that.skipped).filterNot((key, _) => mergedValues.contains(key))
 
     BatchResult(mergedValues, mergedSkipped)
   }
@@ -64,6 +69,38 @@ final case class BatchResult[K, A](values: Map[K, A], skipped: Map[K, SkipReason
 object BatchResult {
 
   def empty[K, A]: BatchResult[K, A] = BatchResult(Map.empty, Map.empty)
+
+  /** Assembles one result from per-key outcomes in a single pass, rather than folding one single-entry
+    * `BatchResult` per key through `combine`.
+    *
+    * The answer is exactly what that fold would give: the first value seen for a key wins, the first reason
+    * seen for a key wins, and a key that has a value anywhere is not skipped.
+    */
+  private[kafka] def fromOutcomes[K, A](outcomes: Iterable[(K, Either[SkipReason, A])]): BatchResult[K, A] = {
+    val values = outcomes.foldLeft(Map.empty[K, A]) {
+      case (acc, (key, Right(value))) if !acc.contains(key) => acc.updated(key, value)
+      case (acc, _) => acc
+    }
+    val skipped = outcomes.foldLeft(Map.empty[K, SkipReason]) {
+      case (acc, (key, Left(reason))) if !acc.contains(key) && !values.contains(key) =>
+        acc.updated(key, reason)
+      case (acc, _) => acc
+    }
+
+    BatchResult(values, skipped)
+  }
+
+  /** `right ++ left` — every key of `left` keeps its own value — in time proportional to the smaller side, so
+    * folding many small results into one growing accumulator stays linear rather than quadratic.
+    */
+  private def mergeLeftBiased[K, V](left: Map[K, V], right: Map[K, V]): Map[K, V] =
+    if right.isEmpty then left
+    else if left.isEmpty then right
+    else if right.size <= left.size then
+      right.foldLeft(left) { (acc, entry) =>
+        if acc.contains(entry._1) then acc else acc.updated(entry._1, entry._2)
+      }
+    else right ++ left
 
   def complete[K, A](values: Map[K, A]): BatchResult[K, A] = BatchResult(values, Map.empty)
 

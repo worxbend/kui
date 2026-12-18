@@ -1,13 +1,16 @@
 package kui.message.application.produce
 
+import scala.concurrent.duration.DurationInt
+
 import cats.effect.IO
-import cats.effect.kernel.Deferred
+import cats.effect.kernel.{Deferred, Ref}
+import cats.effect.testkit.TestControl
 
 import kui.kernel.error.{ErrorCode, KuiError}
 import kui.security.Principal
-import kui.security.audit.{MutationKind, MutationOutcome}
+import kui.security.audit.{AuditSink, MutationKind, MutationOutcome, MutationRecord}
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** What the audit trail is allowed to claim about a produce nobody waited for.
   *
@@ -21,6 +24,115 @@ import kui.testkit.fakes.FakeStructuredLogger
 final class MutationAuditSuite extends KuiIOSuite {
 
   private val Caller: Principal = Principal.Anonymous
+
+  /** A sink that signals when a write begins and holds it open until released. */
+  final private class BlockingAudit(
+      val started: Deferred[IO, Unit],
+      val release: Deferred[IO, Unit],
+      val entries: Ref[IO, List[MutationRecord]]
+  ) extends AuditSink[IO] {
+    def record(entry: MutationRecord): IO[Unit] =
+      started.complete(()) >> release.get >> entries.update(_ :+ entry)
+  }
+
+  private def blockingAudit: IO[BlockingAudit] =
+    for {
+      started <- Deferred[IO, Unit]
+      release <- Deferred[IO, Unit]
+      entries <- Ref.of[IO, List[MutationRecord]](Nil)
+    } yield new BlockingAudit(started, release, entries)
+
+  /** Runs `attempt` on a fiber, requests its cancellation while the sink is mid-write, then lets the write
+    * finish. Under `TestControl` the virtual sleep orders the cancellation request before the release.
+    */
+  private def cancelMidWrite(
+      audit: BlockingAudit,
+      attempt: IO[Either[KuiError, Unit]]
+  ): IO[List[MutationRecord]] =
+    for {
+      running <- attempt.start
+      _ <- audit.started.get
+      cancelling <- running.cancel.start
+      _ <- IO.sleep(1.milli)
+      _ <- audit.release.complete(())
+      _ <- cancelling.joinWithNever
+      written <- audit.entries.get
+    } yield written
+
+  test("a cancellation requested while the success record is written still records Succeeded once") {
+    TestControl.executeEmbed {
+      for {
+        audit <- blockingAudit
+        logger <- FakeStructuredLogger[IO]
+        guard = MutationGuard.make[IO](new ProduceRig.Profiles(readOnly = false), audit, logger)
+        written <- cancelMidWrite(
+          audit,
+          guard.guard(Caller, ProduceRig.Cluster, MutationKind.Produce, ProduceRig.Topic.value)(
+            IO.pure(Right(()): Either[KuiError, Unit])
+          )
+        )
+      } yield assertEquals(written.map(_.outcome), List(MutationOutcome.Succeeded))
+    }
+  }
+
+  test("a cancellation requested while a read-only refusal is written still records the refusal") {
+    TestControl.executeEmbed {
+      for {
+        audit <- blockingAudit
+        logger <- FakeStructuredLogger[IO]
+        guard = MutationGuard.make[IO](new ProduceRig.Profiles(readOnly = true), audit, logger)
+        written <- cancelMidWrite(
+          audit,
+          guard.guard(Caller, ProduceRig.Cluster, MutationKind.Produce, ProduceRig.Topic.value)(
+            IO.raiseError[Either[KuiError, Unit]](new AssertionError("the operation must not run"))
+          )
+        )
+      } yield assertEquals(written.map(_.outcome), List(MutationOutcome.Refused))
+    }
+  }
+
+  test("a cancellation requested while an unknown-cluster failure is written still records it") {
+    TestControl.executeEmbed {
+      for {
+        audit <- blockingAudit
+        logger <- FakeStructuredLogger[IO]
+        guard = MutationGuard
+          .make[IO](new ProduceRig.Profiles(readOnly = false, known = false), audit, logger)
+        written <- cancelMidWrite(
+          audit,
+          guard.guard(Caller, ProduceRig.Cluster, MutationKind.Produce, ProduceRig.Topic.value)(
+            IO.raiseError[Either[KuiError, Unit]](new AssertionError("the operation must not run"))
+          )
+        )
+      } yield assertEquals(written.map(_.outcome), List(MutationOutcome.Failed))
+    }
+  }
+
+  test("a failing sink and a failing fallback logger cannot replace the mutation's own result") {
+    val broken = new AuditSink[IO] {
+      def record(entry: MutationRecord): IO[Unit] = IO.raiseError(new IllegalStateException("disk full"))
+    }
+    val guard = MutationGuard.make[IO](
+      new ProduceRig.Profiles(readOnly = false),
+      broken,
+      new FailingStructuredLogger[IO](new IllegalStateException("log disk full"))
+    )
+    val failure = new RuntimeException("the producer threw")
+
+    for {
+      succeeded <- guard.guard(Caller, ProduceRig.Cluster, MutationKind.Produce, ProduceRig.Topic.value)(
+        IO.pure(Right(3): Either[KuiError, Int])
+      )
+      raised <- guard
+        .guard(Caller, ProduceRig.Cluster, MutationKind.Produce, ProduceRig.Topic.value)(
+          IO.raiseError[Either[KuiError, Int]](failure)
+        )
+        .attempt
+    } yield {
+      assertEquals(succeeded, Right(3))
+      assert(raised.left.exists(_ eq failure), s"the original throwable was replaced: $raised")
+    }
+  }
 
   test("a cancelled mutation is recorded as unknown, and never as a success or a failure") {
     for {

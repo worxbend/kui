@@ -1,8 +1,11 @@
 package kui.identity.domain
 
-import java.util.Locale
+import java.util.{Base64, Locale}
 
-import kui.kernel.Secret
+import org.scalacheck.Gen
+import org.scalacheck.Prop.forAll
+
+import kui.kernel.{Secret, UserName, ValidationError}
 import kui.testkit.KuiSuite
 
 /** That an encoded password hash survives the round trip, and that everything which is not one is refused
@@ -15,6 +18,61 @@ import kui.testkit.KuiSuite
 final class PasswordHashSuite extends KuiSuite {
 
   private val encoded: String = "pbkdf2-sha256$210000$c2FsdHktc2FsdA$ZGVyaXZlZC1rZXk"
+
+  /** Unpadded base64url of `size` random bytes: the exact form a salt or derived key is stored in. */
+  private def segment(minBytes: Int, maxBytes: Int): Gen[String] =
+    Gen
+      .chooseNum(minBytes, maxBytes)
+      .flatMap(size => Gen.listOfN(size, Gen.choose(Byte.MinValue, Byte.MaxValue)))
+      .map(bytes => Base64.getUrlEncoder.withoutPadding.encodeToString(bytes.toArray))
+
+  private val hashes: Gen[PasswordHash] =
+    for {
+      algorithm <- Gen.oneOf(PasswordAlgorithm.values.toList)
+      iterations <- Gen.chooseNum(1, Int.MaxValue)
+      salt <- segment(1, 64)
+      key <- segment(1, 64)
+    } yield PasswordHash(algorithm, iterations, salt, key)
+
+  property("any well-formed hash encodes and parses back to itself") {
+    forAll(hashes) { hash =>
+      assertEquals(PasswordHash.parse(Secret(hash.encoded)), Right(hash))
+    }
+  }
+
+  property("toString never carries the salt or the derived key, alone or inside a UserRecord") {
+    // Sixteen bytes and up, so a segment is at least 22 characters and cannot coincide with the fixed
+    // text of the rendering (`pbkdf2-sha256`, `iterations=`) by chance.
+    val wide = for {
+      hash <- hashes
+      salt <- segment(16, 64)
+      key <- segment(16, 64)
+    } yield hash.copy(saltBase64 = salt, hashBase64 = key)
+
+    forAll(wide) { hash =>
+      val rendered = hash.toString
+      val user = UserRecord(UserName.unsafe("alice"), hash, Set("ops"), mustChangePassword = false).toString
+
+      assertEquals(rendered, s"PasswordHash(${hash.algorithm.wire},iterations=${hash.iterations},***)")
+      List(rendered, user).foreach { text =>
+        assert(!text.contains(hash.saltBase64), text)
+        assert(!text.contains(hash.hashBase64), text)
+        assert(!text.contains(hash.encoded), text)
+      }
+    }
+  }
+
+  property("a refused hash never echoes the secret it was given") {
+    // Anything that is not one of the separators' four-way split is refused with a shape, not a value.
+    val junk = Gen.alphaNumStr.suchThat(_.length >= 8).map(text => s"x$text")
+
+    forAll(junk) { raw =>
+      PasswordHash.parse(Secret(raw)) match {
+        case Left(problem) => assert(!problem.message.contains(raw), problem.message)
+        case Right(parsed) => fail(s"accepted a value with no separators: $parsed")
+      }
+    }
+  }
 
   test("an encoded hash parses into its four parts and encodes back to the same string") {
     val parsed = PasswordHash.parse(Secret(encoded)).fold(problem => fail(problem.message), identity)
@@ -142,6 +200,34 @@ final class PasswordHashSuite extends KuiSuite {
 
 /** That the password rules are the ones NIST still recommends, and that they are enforced as values. */
 final class PasswordRulesSuite extends KuiSuite {
+
+  private def refusal(length: Int): ValidationError =
+    ValidationError.Range(
+      "newPassword",
+      Some(s"${PasswordRules.MinimumLength} characters"),
+      Some(s"${PasswordRules.MaximumLength} characters"),
+      s"$length characters"
+    )
+
+  property("every length inside the bounds is accepted, and the password comes back unchanged") {
+    forAll(Gen.chooseNum(PasswordRules.MinimumLength, PasswordRules.MaximumLength), Gen.alphaNumChar) {
+      (length, char) =>
+        val password = char.toString * length
+        assertEquals(PasswordRules.check(Secret(password)).map(_.value), Right(password))
+    }
+  }
+
+  property("every length below the minimum is refused with both bounds and the length found") {
+    forAll(Gen.chooseNum(0, PasswordRules.MinimumLength - 1)) { length =>
+      assertEquals(PasswordRules.check(Secret("p" * length)).map(_.value), Left(refusal(length)))
+    }
+  }
+
+  property("every length above the maximum is refused with both bounds and the length found") {
+    forAll(Gen.chooseNum(PasswordRules.MaximumLength + 1, PasswordRules.MaximumLength * 4)) { length =>
+      assertEquals(PasswordRules.check(Secret("p" * length)).map(_.value), Left(refusal(length)))
+    }
+  }
 
   test("a password shorter than the minimum is refused, and says both bounds") {
     val problem = PasswordRules

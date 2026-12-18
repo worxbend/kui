@@ -25,6 +25,7 @@ import kui.kernel.serde.Target
 import kui.kernel.{ClusterId, TopicName}
 import kui.observability.MetricNames
 import kui.security.masking.{KeepEnds, MaskingKind, MaskingRule}
+import kui.security.rbac.ClusterFlags
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -230,6 +231,39 @@ final class MessageWiringSuite extends KuiIOSuite {
       _ <- MessageWiring.describeMasking[IO](List(masked(Nil), masked(twoRules)), logger)
       entries <- logger.entries
     } yield assertEquals(entries.size, 1, clue = entries.map(_.message).mkString("\n"))
+  }
+
+  // ------------------------------------------------------------------- the service's own permission flags
+
+  test("the permission check fails closed on a cluster this process does not configure") {
+    val writable = masked(Nil)
+    val readOnly = masked(Nil).copy(id = ClusterId.unsafe("archive"), readOnly = true)
+    val flags = MessageWiring.clusterFlagsFor(List(writable, readOnly))
+
+    assertEquals(flags(ClusterId.unsafe("prod")), ClusterFlags(readOnly = false))
+    assertEquals(flags(ClusterId.unsafe("archive")), ClusterFlags(readOnly = true))
+    assertEquals(
+      flags(ClusterId.unsafe("nowhere")),
+      ClusterFlags(readOnly = true),
+      clue = "an unknown cluster was treated as writable, so an altering request against it fails open"
+    )
+    assertEquals(MessageWiring.clusterFlagsFor(Nil)(ClusterId.unsafe("prod")), ClusterFlags(readOnly = true))
+  }
+
+  test("the serde source this process decodes through records to a real serde metrics adapter") {
+    // `ClusterSerdeSource`'s one-argument constructor wires `SerdeMetrics.noop`, under which
+    // `kui.serde.deserialize.failures` and `kui.serde.autodetected` are never written in production.
+    val wiring = wiringSource
+    assert(wiring.contains("SerdeMetrics.otel4s[F](meter)"), "MessageWiring no longer builds SerdeMetrics")
+    assert(
+      wiring.contains("new ClusterSerdeSource[F](serdes, serdeMetrics)"),
+      "MessageWiring builds ClusterSerdeSource without the real serde metrics"
+    )
+    assert(!wiring.contains("SerdeMetrics.noop"), "MessageWiring wires SerdeMetrics.noop")
+  }
+
+  test("the permission check is wired through the fail-closed flags") {
+    assert(wiringSource.contains("clusterFlagsFor(clusters)"), "RbacGuard is not wired via clusterFlagsFor")
   }
 
   /** An otel4s meter over an SDK that keeps its points in memory, for `reader` to hand back.

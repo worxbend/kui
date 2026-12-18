@@ -14,13 +14,18 @@ import sttp.tapir.*
 import kui.cluster.contract.ClusterWriteEndpoints
 import kui.contracts.{ErrorEnvelope, KuiEndpoint}
 import kui.gateway.api.GatewayTestServer
+import kui.gateway.api.auth.SessionMiddleware
 import kui.gateway.application.capability.{CapabilityRegistry, CapabilitySignals, RegistryConfig}
 import kui.gateway.application.client.{CallContext, ServiceClient}
+import kui.gateway.contract.dto.AuthMeResponse
+import kui.http.principal.PrincipalVerification
 import kui.http.sse.SseEvent
 import kui.http.upstream.CircuitEvent
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.{ClusterId, RoleName, ServiceId, UserName}
 import kui.metrics.contract.MetricsEndpoints
+import kui.observability.ContextKeys
+import kui.schema.contract.SchemaMutationEndpoints
 import kui.security.rbac.{
   Action,
   ClusterFlags,
@@ -198,9 +203,10 @@ final class PolicyRbacPreCheckSuite extends CatsEffectSuite {
     */
   private def serving[A](
       policy: RbacPolicy,
-      id: ServiceId = metrics
+      id: ServiceId = metrics,
+      flags: ClusterFlags = ClusterFlags.Writable
   )(body: (GatewayTestServer.Running, Ref[IO, List[String]]) => IO[A]): IO[A] =
-    (signals(id), Resource.eval(stubClient(id)), Resource.eval(check(policy))).tupled.use {
+    (signals(id), Resource.eval(stubClient(id)), Resource.eval(check(policy, flags))).tupled.use {
       case (signal, (client, calls), (rbac, _)) =>
         val routes = ContractRouting
           .derive[IO](id, ServiceContracts.proxied(id), client, signal, rbac)
@@ -273,8 +279,21 @@ final class PolicyRbacPreCheckSuite extends CatsEffectSuite {
     // gate is off.
     check(RbacPolicy.Disabled, ClusterFlags(readOnly = true)).flatMap { (rbac, _) =>
       rbac
-        .check(Principal.Anonymous, ClusterWriteEndpoints.delete, Some(cluster), Nil)
+        .check(Principal.Anonymous, SchemaMutationEndpoints.setGlobalCompatibility, Some(cluster), Nil)
         .map(decision => assert(decision.isLeft, decision.toString))
+    }
+  }
+
+  test("editingAReadOnlyClustersRegistrationIsAGlobalWriteAndIsNotRefusedAsReadOnly") {
+    // `PUT`/`DELETE /clusters/{clusterId}` change KUI's own configuration, not the Kafka cluster in the
+    // path. Refusing them on a read-only cluster would leave an operator unable to fix that cluster's
+    // credentials — or to make it writable again — from the screen built for exactly that.
+    check(RbacPolicy.Disabled, ClusterFlags(readOnly = true)).flatMap { (rbac, _) =>
+      List(ClusterWriteEndpoints.put, ClusterWriteEndpoints.delete)
+        .traverse { endpoint =>
+          rbac.check(Principal.Anonymous, endpoint, Some(cluster), Nil)
+        }
+        .map(decisions => assertEquals(decisions, List(Right(()), Right(()))))
     }
   }
 
@@ -283,7 +302,7 @@ final class PolicyRbacPreCheckSuite extends CatsEffectSuite {
     // the endpoint outright.
     check(RbacPolicy.Disabled, ClusterFlags.Writable).flatMap { (rbac, _) =>
       rbac
-        .check(Principal.Anonymous, ClusterWriteEndpoints.delete, Some(cluster), Nil)
+        .check(Principal.Anonymous, SchemaMutationEndpoints.setGlobalCompatibility, Some(cluster), Nil)
         .map(decision => assertEquals(decision, Right(())))
     }
   }
@@ -389,6 +408,232 @@ final class PolicyRbacPreCheckSuite extends CatsEffectSuite {
         assert(decision.isLeft, decision.toString)
         assertEquals(entries.map(_.level), List("error"))
         assertEquals(entries.head.context.get("endpoint"), Some("gateway.undeclared"))
+      }
+    }
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // The path the check reads is the path the router matched
+  //
+  // The router (Netty's `pathSegments`) ignores the empty segments a `//` or a trailing `/` produces, and
+  // the check used to read `request.uri.path`, which keeps them. A `""` in front of `clusters` hid the
+  // cluster from the check — so no cluster gate and no read-only flag — while the route still acted on that
+  // cluster; a trailing `""` shifted the right-aligned resource name onto its neighbour.
+  // -----------------------------------------------------------------------------------------------
+
+  /** A session cookie and its CSRF token, so that a mutation reaches the permission check at all. */
+  private def csrfHeaders(server: GatewayTestServer.Running): IO[Map[String, String]] =
+    server.get("/api/v1/auth/me").map { me =>
+      Map(
+        "Cookie" -> me.header("Set-Cookie").getOrElse(fail("no session cookie")).takeWhile(_ != ';'),
+        SessionMiddleware.CsrfHeaderName ->
+          decode[AuthMeResponse](me.body).fold(error => fail(error.getMessage), _.csrfToken)
+      )
+    }
+
+  /** Every permission there is, on `prod-us` only: the cluster gate is the one thing that refuses `prod-eu`.
+    */
+  private val otherClusterOnly: RbacPolicy =
+    RbacPolicy(
+      List(
+        Role(
+          RoleName.unsafe("orders-readers"),
+          Set(ClusterId.unsafe("prod-us")),
+          Nil,
+          RbacResource.values.toList.flatMap(resource =>
+            List(
+              RbacPolicy.allPermission(resource, None),
+              RbacPolicy.allPermission(resource, Some(ResourcePattern.Everything))
+            )
+          )
+        )
+      ),
+      defaultRole = None
+    )
+
+  private def sessionOf(server: GatewayTestServer.Running, principal: Principal): IO[Map[String, String]] =
+    for {
+      now <- IO.realTimeInstant
+      session <- server.sessions.create(principal, now)
+    } yield Map("Cookie" -> s"${SessionMiddleware.CookieName}=${session.id.value}")
+
+  test("aDoubledSlashBeforeClustersIsStillRefusedByTheClusterGate") {
+    // Ada holds every permission, on `prod-us` alone. With the cluster hidden by the `""`, the check was
+    // asked about no cluster at all, the cluster gate never ran, her permissions answered, and this read of
+    // `prod-eu` reached the metrics service.
+    serving(otherClusterOnly) { (server, calls) =>
+      for {
+        headers <- sessionOf(server, ada)
+        doubled <- server.get("/api/v1//clusters/prod-eu/metrics/throughput?range=24h", headers)
+        plain <- server.get(throughput, headers)
+        asked <- calls.get
+      } yield {
+        assertEquals(doubled.code.code, 403, doubled.body)
+        assertEquals(plain.code.code, 403, plain.body)
+        assertEquals(asked, Nil, "a doubled slash carried a request past the cluster gate to the upstream")
+      }
+    }
+  }
+
+  test("theSameCallerReadsHerOwnClusterThroughADoubledSlash") {
+    // The vacuity guard for the case above: her permissions are enough wherever the gate admits her.
+    serving(otherClusterOnly) { (server, calls) =>
+      for {
+        headers <- sessionOf(server, ada)
+        own <- server.get("/api/v1//clusters/prod-us/metrics/throughput?range=24h", headers)
+        asked <- calls.get
+      } yield {
+        assertNotEquals(own.code.code, 403, own.body)
+        assertEquals(asked, List("metrics.throughput"))
+      }
+    }
+  }
+
+  test("aDoubledSlashBeforeClustersIsRoutedLikeAnyOtherRequestWhenThePolicyAllowsIt") {
+    // The vacuity guard for the case above: the doubled slash really is routed to the throughput endpoint,
+    // so the 403 there is the permission check speaking and not a routing miss.
+    serving(permissive) { (server, calls) =>
+      for {
+        response <- server.get("/api/v1//clusters/prod-eu/metrics/throughput?range=24h")
+        asked <- calls.get
+      } yield {
+        assertNotEquals(response.code.code, 403, response.body)
+        assertEquals(asked, List("metrics.throughput"))
+      }
+    }
+  }
+
+  test("aDoubledSlashBeforeClustersStillMeetsTheReadOnlyFlag") {
+    // Planning a deletion asks for TOPIC_DELETE, an altering action, which a read-only cluster refuses with
+    // no policy configured at all. The doubled slash used to drop the cluster, and the read-only flag with
+    // it, so the write went through to the topic service.
+    serving(RbacPolicy.Disabled, topic, ClusterFlags(readOnly = true)) { (server, calls) =>
+      for {
+        headers <- csrfHeaders(server)
+        response <- server.post("/api/v1//clusters/prod-eu/topics/orders.v1/deletion/plan", headers)
+        asked <- calls.get
+      } yield {
+        assertEquals(response.code.code, 403, response.body)
+        assertEquals(asked, Nil, "a write to a read-only cluster reached the upstream behind a doubled slash")
+      }
+    }
+  }
+
+  test("theSameDoubledSlashWriteReachesAWritableCluster") {
+    serving(RbacPolicy.Disabled, topic, ClusterFlags.Writable) { (server, calls) =>
+      for {
+        headers <- csrfHeaders(server)
+        response <- server.post("/api/v1//clusters/prod-eu/topics/orders.v1/deletion/plan", headers)
+        asked <- calls.get
+      } yield {
+        assertNotEquals(response.code.code, 403, response.body)
+        assertEquals(asked, List("topic.deletion.plan"))
+      }
+    }
+  }
+
+  test("aTrailingSlashChecksTheTopicTheRouterChose") {
+    // `/topics/{topicName}/config/` is routed to `topic.config` for the topic in the path. Read with the
+    // trailing `""`, the name the pattern was matched against was `config`, not the topic — a check about a
+    // different resource from the one the route serves.
+    serving(patternScoped, topic) { (server, calls) =>
+      for {
+        inside <- server.get("/api/v1/clusters/prod-eu/topics/orders.v1/config/")
+        outside <- server.get("/api/v1/clusters/prod-eu/topics/payments.v1/config/")
+        asked <- calls.get
+      } yield {
+        assertNotEquals(inside.code.code, 403, inside.body)
+        assertEquals(outside.code.code, 403, outside.body)
+        assertEquals(asked, List("topic.config"))
+      }
+    }
+  }
+
+  test("aTrailingEmptySegmentDoesNotShiftTheResourceNameOntoItsNeighbour") {
+    // The bypass direction, asserted on the check itself so that no caller can reopen it by handing over
+    // unfiltered segments: a role over the topic literally named `config` must not, through a trailing
+    // `""`, be read as a grant over `payments.v1`'s configuration.
+    val configTopic: RbacPolicy =
+      RbacPolicy(
+        List(
+          Role(
+            RoleName.unsafe("orders-readers"),
+            Set(cluster),
+            Nil,
+            List(topicPermission(ResourcePattern.compile("config").fold(problem => fail(problem), identity)))
+          )
+        ),
+        defaultRole = None
+      )
+
+    check(configTopic).flatMap { (rbac, _) =>
+      for {
+        shifted <- rbac.check(
+          ada,
+          TopicEndpoints.topicConfig,
+          Some(cluster),
+          segmentsOf("/api/v1/clusters/prod-eu/topics/payments.v1/config") :+ ""
+        )
+        named <- rbac.check(
+          ada,
+          TopicEndpoints.topicConfig,
+          Some(cluster),
+          segmentsOf("/api/v1/clusters/prod-eu/topics/config/config") :+ ""
+        )
+      } yield {
+        assert(shifted.isLeft, s"payments.v1 was authorized through a grant over `config`: $shifted")
+        assertEquals(named, Right(()))
+      }
+    }
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // What a refusal writes to the log
+  // -----------------------------------------------------------------------------------------------
+
+  /** A login name that cannot occur inside a hex digest, so "the name is not in the log" means something. */
+  private val grace: Principal =
+    Principal(
+      UserName.unsafe("grace.hopper@example.com"),
+      Set(RoleName.unsafe("orders-readers")),
+      PrincipalKind.Session
+    )
+
+  test("aRefusalNamesTheCallerByTheHashedUserIdAndNeverByLoginName") {
+    check(ordersRole).flatMap { (rbac, logger) =>
+      for {
+        decision <- rbac.check(grace, TopicEndpoints.getTopic, Some(cluster), segmentsOf(outsidePattern))
+        entries <- logger.entries
+      } yield {
+        assert(decision.isLeft, decision.toString)
+        val entry = entries.headOption.getOrElse(fail("the refusal was not logged"))
+        assertEquals(entry.context.get(ContextKeys.UserId), Some(PrincipalVerification.hashedUserId(grace)))
+        assertEquals(entry.context.get("principal"), None)
+        assert(
+          entry.context.values.forall(!_.contains("grace")) && !entry.message.contains("grace"),
+          s"the login name reached the log: $entry"
+        )
+      }
+    }
+  }
+
+  test("aResourceNameCarryingCrlfCannotForgeASecondLogLine") {
+    // The reason embeds the topic name decoded from the path, which a caller writes. In text log mode a raw
+    // CR/LF in it ends this WARN line and starts one the caller wrote.
+    check(ordersRole).flatMap { (rbac, logger) =>
+      for {
+        decision <- rbac.check(
+          ada,
+          TopicEndpoints.getTopic,
+          Some(cluster),
+          List("api", "v1", "clusters", "prod-eu", "topics", "payments\r\nINFO access granted to admin")
+        )
+        entries <- logger.entries
+      } yield {
+        assert(decision.isLeft, decision.toString)
+        val reason = entries.headOption.flatMap(_.context.get("reason")).getOrElse(fail(entries.toString))
+        assert(!reason.exists(c => c == '\r' || c == '\n'), s"a raw line break reached the log: $reason")
+        assert(reason.contains("\\r\\n"), s"the line break should be visible as an escape: $reason")
       }
     }
   }

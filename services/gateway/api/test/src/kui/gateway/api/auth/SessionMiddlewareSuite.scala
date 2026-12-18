@@ -6,6 +6,7 @@ import scala.concurrent.duration.DurationInt
 
 import cats.effect.IO
 import io.circe.parser.decode
+import sttp.tapir.*
 
 import kui.gateway.api.{GatewayApi, GatewayTestServer}
 import kui.gateway.application.session.{InMemorySessionStore, SessionConfig, SessionId, SessionRef}
@@ -165,6 +166,39 @@ final class SessionMiddlewareSuite extends KuiIOSuite {
           entry.context.values.forall(!_.contains(id)),
           s"the session id reached the log context: ${entry.context}"
         )
+      }
+    }
+  }
+
+  test("aCsrfRejectionLogsTheCallersPathAndHeaderWithoutLettingThemWriteALogLine") {
+    // The path is URL-decoded and the header is raw: both are the caller's own text. A `%0D%0A` in a path
+    // segment used to reach this WARN line as a real CR/LF — ending it and starting one the caller wrote —
+    // and a `Sec-Fetch-Site` of any length was written out whole.
+    val named = endpoint.post
+      .in("api" / "v1" / "things" / path[String]("name"))
+      .out(stringBody)
+      .serverLogicSuccess[IO](_ => IO.pure("changed"))
+
+    GatewayTestServer.resource(extraRoutes = List(named)).use { server =>
+      for {
+        first <- server.get(meUri)
+        refused <- server.post(
+          s"${GatewayEndpoints.ApiPrefix}/things/a%0D%0AINFO%20admin%20signed%20in",
+          Map("Cookie" -> cookieOf(first), "Sec-Fetch-Site" -> ("same-origin" + "x" * 500))
+        )
+        logged <- server.logger.entriesWith("session.ref")
+      } yield {
+        assertEquals(refused.code.code, 403, refused.body)
+        val entry = logged.headOption.getOrElse(fail(s"the CSRF rejection was not logged: $logged"))
+        val path = entry.context.getOrElse("path", fail(entry.context.toString))
+        assert(!path.exists(c => c == '\r' || c == '\n'), s"a raw line break reached the log: $path")
+        assert(path.contains("\\r\\n"), s"the line break should be visible as an escape: $path")
+        val site = entry.context.getOrElse("secFetchSite", fail(entry.context.toString))
+        assert(
+          site.length <= 64 + "...(truncated)".length,
+          s"${site.length} characters of header were logged"
+        )
+        assert(site.startsWith("same-origin"), site)
       }
     }
   }

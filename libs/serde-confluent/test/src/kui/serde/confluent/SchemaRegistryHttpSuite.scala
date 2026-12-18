@@ -232,6 +232,39 @@ final class SchemaRegistryHttpSuite extends KuiIOSuite {
       }
   }
 
+  test("BoundedResponse.LimitExceeded from the HTTP stack is a size-limit failure too, not an unreachable") {
+    // The registry used to keep its own copy of the cause walker, which had drifted and missed this refusal.
+    val backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ =>
+        IO.raiseError[sttp.client4.Response[StubBody]](
+          new RuntimeException("stream failed", kui.http.upstream.BoundedResponse.LimitExceeded(64L))
+        )
+      )
+
+    SchemaRegistry
+      .http[IO](backend, base, SchemaRegistryAuth.Anonymous, 64L)
+      .schemaById(1)
+      .map {
+        case Left(InfrastructureError.Remote(code, message, Nil)) =>
+          assertEquals(code, ErrorCode.UpstreamUnavailable)
+          assert(message.contains("exceeded its configured size limit"), message)
+        case other => fail(s"expected size-limit Remote failure, got $other")
+      }
+  }
+
+  test("a multi-byte body exactly at the byte ceiling is accepted") {
+    // `{"schema":"` + 9 x 3-byte euro + `"}` = 11 + 27 + 2 = 40 bytes, at a 40-byte limit: neither fast path
+    // decides it, so this pins the exact comparison.
+    val body = s"""{"schema":"${"\u20ac" * 9}"}"""
+    val backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ => IO.pure(ResponseStub.adjust(body, StatusCode.Ok)))
+
+    SchemaRegistry
+      .http[IO](backend, base, SchemaRegistryAuth.Anonymous, 40L)
+      .schemaById(1)
+      .map(result => assertEquals(result.map(_.definition), Right("\u20ac" * 9)))
+  }
+
   test("latestForSubject rejects invalid or dot-segment subjects before issuing any HTTP request") {
     val invalidSubjects = List(
       "",

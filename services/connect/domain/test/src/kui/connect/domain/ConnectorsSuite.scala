@@ -1,6 +1,8 @@
 package kui.connect.domain
 
-import munit.FunSuite
+import munit.ScalaCheckSuite
+import org.scalacheck.Prop.forAll
+import org.scalacheck.{Arbitrary, Gen}
 
 import kui.kernel.{ConnectName, ConnectorName, TaskId}
 
@@ -9,7 +11,7 @@ import kui.kernel.{ConnectName, ConnectorName, TaskId}
   * Every rule here is one a screen draws directly: the pill's word, the `3/3 tasks` figure, the drawer's
   * failed count, and the sentence under a failed card.
   */
-final class ConnectorsSuite extends FunSuite {
+final class ConnectorsSuite extends ScalaCheckSuite {
 
   private val payments = ConnectName.unsafe("payments")
 
@@ -172,5 +174,84 @@ final class ConnectorsSuite extends FunSuite {
     // `fromWire` any more: the routes bind one operation per endpoint statically, so nothing in the product
     // ever parsed one out of a string and the parser had only this line reading it.
     assertEquals(ConnectorOperation.values.map(_.wire).toList, List("pause", "resume", "restart"))
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Properties: the rules above, over connectors nobody wrote by hand
+  // -----------------------------------------------------------------------------------------------
+
+  /** The documented words in every capitalisation a worker has been seen to use, plus words KUI never heard.
+    */
+  private val stateGen: Gen[ConnectorState] =
+    Gen
+      .oneOf(
+        Gen.oneOf("RUNNING", "Running", "running", "FAILED", "Failed", "failed"),
+        Gen.oneOf("PAUSED", "RESTARTING", "UNASSIGNED", "STOPPED", "DESTROYED", ""),
+        Arbitrary.arbitrary[String]
+      )
+      .map(ConnectorState(_))
+
+  /** Traces with leading blank lines and indentation, because the reason is the first *non-blank* line. */
+  private val traceGen: Gen[Option[String]] =
+    Gen.option(
+      Gen
+        .listOf(Gen.oneOf(Gen.const(""), Gen.const("  "), Gen.alphaNumStr, Gen.asciiPrintableStr))
+        .map(_.mkString("\n"))
+    )
+
+  private def taskGen(id: Int): Gen[ConnectorTask] =
+    for {
+      state <- stateGen
+      workerId <- Gen.option(Gen.alphaNumStr)
+      trace <- traceGen
+    } yield ConnectorTask(TaskId.unsafe(id), state, workerId, trace)
+
+  /** Task ids are distinct, as a worker's status document makes them: ordering by id is only total then. */
+  private val tasksGen: Gen[List[ConnectorTask]] =
+    Gen
+      .listOf(Gen.choose(0, 32))
+      .map(_.distinct)
+      .flatMap(ids => Gen.sequence[List[ConnectorTask], ConnectorTask](ids.map(taskGen)))
+
+  private val connectorGen: Gen[Connector] =
+    for {
+      state <- stateGen
+      trace <- traceGen
+      tasks <- tasksGen
+    } yield Connector(
+      connect = payments,
+      name = ConnectorName.unsafe("orders-sink"),
+      kind = ConnectorKind.Sink,
+      state = state,
+      workerId = Some("10.0.0.1:8083"),
+      trace = trace,
+      tasks = tasks
+    )
+
+  property("the running figure is never negative and never more than the tasks there are") {
+    forAll(connectorGen) { connector =>
+      assertEquals(connector.taskCount, connector.tasks.size)
+      assert(clue(connector.runningTasks) >= 0)
+      assert(clue(connector.runningTasks) <= clue(connector.taskCount))
+    }
+  }
+
+  property("a connector is failed exactly when it or one of its tasks says FAILED, in any capitalisation") {
+    forAll(connectorGen) { connector =>
+      val said = connector.state.wire.equalsIgnoreCase("FAILED") ||
+        connector.tasks.exists(_.state.wire.equalsIgnoreCase("FAILED"))
+
+      assertEquals(connector.isFailed, said)
+    }
+  }
+
+  property("the order the worker listed the tasks in changes neither the reason nor the figures") {
+    forAll(connectorGen, Arbitrary.arbitrary[Long]) { (connector, seed) =>
+      val shuffled = connector.copy(tasks = new scala.util.Random(seed).shuffle(connector.tasks))
+
+      assertEquals(shuffled.reason, connector.reason)
+      assertEquals(shuffled.isFailed, connector.isFailed)
+      assertEquals(shuffled.runningTasks, connector.runningTasks)
+    }
   }
 }

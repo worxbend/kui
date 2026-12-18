@@ -52,8 +52,17 @@ private[domain] object Bucketing {
   /** `None` for a figure nothing in the bucket measured — which is the one arithmetic mistake this file
     * exists to prevent, since `0.0 / 0` is `NaN` and a `NaN` serialises to `null` by a route nobody chose.
     */
-  def mean(values: List[Double]): Option[Double] =
-    Option.when(values.nonEmpty)(values.sum / values.size)
+  def mean(values: List[Double]): Option[Double] = {
+    val measured = values.filter(_.isFinite)
+    Option
+      .when(measured.nonEmpty) {
+        val count = measured.size.toDouble
+        val direct = measured.sum / count
+        // Two readings near `Double.MaxValue` overflow the plain sum; dividing first keeps the mean finite.
+        if direct.isFinite then direct else measured.map(_ / count).sum
+      }
+      .filter(_.isFinite)
+  }
 
   /** The largest of the readings, or `None` when there were none.
     *
@@ -61,9 +70,14 @@ private[domain] object Bucketing {
     * anything. Taking the worst one keeps the number a reader can act on — "in this five minutes, one in a
     * hundred produce requests took at least this long" is true of the maximum and true of nothing the mean
     * describes.
+    *
+    * Readings that are not finite numbers are not readings: a `NaN` or `Infinity` from an exporter would
+    * otherwise win the fold and serialise to `null`.
     */
-  def worst(values: List[Double]): Option[Double] =
-    Option.when(values.nonEmpty)(values.max)
+  def worst(values: List[Double]): Option[Double] = {
+    val measured = values.filter(_.isFinite)
+    Option.when(measured.nonEmpty)(measured.max)
+  }
 
   /** The start of the step `at` falls in, measured from the epoch rather than from the request. */
   def floorTo(at: Instant, stepSeconds: Long): Instant =

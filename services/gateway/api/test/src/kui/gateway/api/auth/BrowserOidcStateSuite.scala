@@ -74,4 +74,29 @@ final class BrowserOidcStateSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("a state matches only itself, byte for byte") {
+    assert(BrowserOidcState.sameState("the-state", "the-state"))
+    assert(BrowserOidcState.sameState("état-\uD83D\uDE00", "état-\uD83D\uDE00"))
+    assert(!BrowserOidcState.sameState("the-state", "the-statf"))
+    assert(!BrowserOidcState.sameState("the-state", "the-stat"))
+    assert(!BrowserOidcState.sameState("the-state", "the-state "))
+    assert(!BrowserOidcState.sameState("the-state", ""))
+    assert(!BrowserOidcState.sameState("", "the-state"))
+  }
+
+  test("a callback carrying a state that differs only in its last character consumes nothing") {
+    TestControl.executeEmbed {
+      val states = new BrowserOidcState[IO]
+      val session = SessionId.unsafe("session")
+      for {
+        _ <- states.bind(session, "abcdef")
+        near <- states.consume(session, "abcdeg")
+        exact <- states.consume(session, "abcdef")
+      } yield {
+        assertEquals(near, false)
+        assertEquals(exact, true)
+      }
+    }
+  }
 }

@@ -3,7 +3,7 @@ package kui.connect.application
 import scala.annotation.unused
 
 import cats.Monad
-import cats.effect.kernel.{Outcome, Temporal}
+import cats.effect.kernel.Temporal
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
@@ -124,29 +124,35 @@ object MutationGuard {
           "resource" -> resource
         )
 
+        // Uncancelable as a whole, so a decided refusal or outcome is recorded exactly once whatever
+        // happens to the request fiber while the sink is writing. The clock read sits inside the error
+        // guard and the fallback log line is guarded itself: neither may replace the mutation's result.
         def write(outcome: MutationOutcome, reason: Option[String]): F[Unit] =
-          for {
-            at <- Temporal[F].realTimeInstant
-            _ <- audit
-              .record(
-                ConnectorOperationRecord(
-                  at = at,
-                  principal = principal,
-                  cluster = cluster,
-                  connect = connect,
-                  connector = connector,
-                  operation = operation,
-                  outcome = outcome,
-                  detail = reason.map("reason" -> _).toMap
+          Temporal[F].uncancelable { _ =>
+            Temporal[F].realTimeInstant
+              .flatMap { at =>
+                audit.record(
+                  ConnectorOperationRecord(
+                    at = at,
+                    principal = principal,
+                    cluster = cluster,
+                    connect = connect,
+                    connector = connector,
+                    operation = operation,
+                    outcome = outcome,
+                    detail = reason.map("reason" -> _).toMap
+                  )
                 )
-              )
+              }
               // The sink never fails the operation it is recording, for `LoggingAuditSink`'s reason.
               .handleErrorWith(failure =>
-                logger.error(context)(
-                  s"the audit record could not be written (${MutationAuditPolicy.describeThrowable(failure)})"
-                )
+                logger
+                  .error(context)(
+                    s"the audit record could not be written (${MutationAuditPolicy.describeThrowable(failure)})"
+                  )
+                  .handleError(_ => ())
               )
-          } yield ()
+          }
 
         profiles.profileOf(cluster).flatMap {
           case Left(error) =>
@@ -160,27 +166,32 @@ object MutationGuard {
                 .as(refusal.asLeft[A])
 
           case Right(profile) =>
-            op(profile)
-              .guaranteeCase {
-                case Outcome.Succeeded(_) => Temporal[F].unit
-                case Outcome.Errored(failure) =>
-                  write(
-                    MutationOutcome.Failed,
-                    Some(s"${ErrorCode.Internal.wire}: ${MutationAuditPolicy.describeThrowable(failure)}")
-                  )
-                case Outcome.Canceled() =>
+            Temporal[F].uncancelable { poll =>
+              // Only `poll(op)` is cancelable; once the worker may have accepted the request, the audit
+              // write runs uncancelably and exactly once per outcome. `op(profile)` is built inside the
+              // effect, so an `op` that throws while being built is audited as `Failed` like any other.
+              poll(Temporal[F].unit.flatMap(_ => op(profile)))
+                .onCancel(
                   write(
                     MutationOutcome.Unknown,
                     Some("the operation was cancelled after the Connect cluster was asked to apply it")
                   )
-              }
-              .flatMap {
-                case Right(value) => write(MutationOutcome.Succeeded, None).as(value.asRight[KuiError])
-                case Left(error) =>
-                  val outcome = MutationAuditPolicy.outcomeFor(error)
+                )
+                .attempt
+                .flatMap {
+                  case Left(failure) =>
+                    write(
+                      MutationOutcome.Failed,
+                      Some(s"${ErrorCode.Internal.wire}: ${MutationAuditPolicy.describeThrowable(failure)}")
+                    ) >> Temporal[F].raiseError[Either[KuiError, A]](failure)
+                  case Right(Right(value)) =>
+                    write(MutationOutcome.Succeeded, None).as(value.asRight[KuiError])
+                  case Right(Left(error)) =>
+                    val outcome = MutationAuditPolicy.outcomeFor(error)
 
-                  write(outcome, Some(s"${error.code.wire}: ${error.message}")).as(error.asLeft[A])
-              }
+                    write(outcome, Some(s"${error.code.wire}: ${error.message}")).as(error.asLeft[A])
+                }
+            }
         }
       }
     }

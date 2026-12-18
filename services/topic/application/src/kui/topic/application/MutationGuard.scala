@@ -138,33 +138,42 @@ object MutationGuard {
         )
 
         def write(outcome: MutationOutcome, extra: Map[String, String]): F[Unit] =
-          for {
-            at <- Temporal[F].realTimeInstant
-            _ <- audit
-              .record(
-                MutationRecord(
-                  at = at,
-                  principal = principal,
-                  cluster = cluster,
-                  kind = kindOf(kind),
-                  resource = resource,
-                  // These four operations have no scalar "before" and "after": what a create replaces is
-                  // nothing, and what a configuration change replaced is a set of keys, which goes in
-                  // `detail` where it can be read. Saying `None` is the honest answer and is different
-                  // from saying the value was empty.
-                  before = None,
-                  after = None,
-                  outcome = outcome,
-                  detail = detail ++ extra
+          // Uncancelable as a whole: a refusal or outcome that has been decided is recorded exactly once,
+          // whatever happens to the request fiber while the sink is writing.
+          Temporal[F].uncancelable { _ =>
+            Temporal[F].realTimeInstant
+              .flatMap { at =>
+                audit.record(
+                  MutationRecord(
+                    at = at,
+                    principal = principal,
+                    cluster = cluster,
+                    kind = kindOf(kind),
+                    resource = resource,
+                    // These four operations have no scalar "before" and "after": what a create replaces
+                    // is nothing, and what a configuration change replaced is a set of keys, which goes
+                    // in `detail` where it can be read. Saying `None` is the honest answer and is
+                    // different from saying the value was empty.
+                    before = None,
+                    after = None,
+                    outcome = outcome,
+                    detail = detail ++ extra
+                  )
                 )
-              )
+              }
               // The sink never fails the operation it is recording. A sink that could would one day
               // refuse a topic delete because a log disk was full, and the operator's cluster matters
-              // more than KUI's bookkeeping.
+              // more than KUI's bookkeeping. The clock read is inside the guard too, the failure is
+              // described rather than dumped (a raw throwable can carry credentials), and the fallback
+              // log line is itself guarded so a failing logger cannot replace the mutation's result.
               .handleErrorWith(failure =>
-                logger.error(context, failure)("the audit record could not be written")
+                logger
+                  .error(context)(
+                    s"the audit record could not be written (${MutationAuditPolicy.describeThrowable(failure)})"
+                  )
+                  .handleError(_ => ())
               )
-          } yield ()
+          }
 
         checkWritable(profiles, cluster, kind).flatMap {
           case Left(refusal) if refusal.code == ErrorCode.ReadOnly =>
@@ -205,11 +214,14 @@ object MutationGuard {
                     write(MutationOutcome.Succeeded, Map.empty) >>
                       snapshots
                         .requestRefresh(cluster)
+                        // A refresh that cannot be scheduled, or a logger that cannot say so, must not
+                        // turn a mutation Kafka has applied into an error.
                         .handleErrorWith(failure =>
                           logger
                             .warn(context, failure)(
                               "post-mutation topic snapshot refresh could not be scheduled"
                             )
+                            .handleError(_ => ())
                             .as(false)
                         )
                         .as(value.asRight[KuiError])

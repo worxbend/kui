@@ -1,6 +1,8 @@
 package kui.cluster.domain
 
+import cats.Monad
 import cats.data.NonEmptyList
+import cats.syntax.all.*
 
 import kui.kernel.BrokerId
 import kui.kernel.error.KuiError
@@ -36,6 +38,31 @@ trait ClusterAdmin[F[_]] {
     * are "there is no quorum information here", which is what the caller needs to know.
     */
   def describeQuorum(profile: ClusterProfile): F[Either[KuiError, Option[QuorumInfo]]]
+
+  /** [[describeCluster]], together with [[describeQuorum]] when `includeQuorum` says the caller wants it.
+    *
+    * The outer `Left` is `describeCluster` failing, which is the only failure that makes the cluster
+    * unreachable. The quorum's own outcome rides alongside, because its failure costs the quorum panel and
+    * never the description. When `includeQuorum` is false the quorum is not asked for at all and comes back
+    * `Right(None)` — which is what lets a caller gate the call on the probed `KRaftQuorum` feature instead of
+    * sending `describeMetadataQuorum` to a ZooKeeper cluster every thirty seconds.
+    *
+    * The default composes the two methods above, sequentially. An adapter whose `describeCluster` already
+    * asks for the quorum (to derive the controller mode) should override it so that the quorum is asked for
+    * at most once.
+    */
+  def describeClusterAndQuorum(profile: ClusterProfile, includeQuorum: Boolean)(using
+      Monad[F]
+  ): F[Either[KuiError, (ClusterDescription, Either[KuiError, Option[QuorumInfo]])]] =
+    describeCluster(profile).flatMap {
+      case Left(error) =>
+        error.asLeft[(ClusterDescription, Either[KuiError, Option[QuorumInfo]])].pure[F]
+      case Right(description) =>
+        val quorum =
+          if includeQuorum then describeQuorum(profile)
+          else Option.empty[QuorumInfo].asRight[KuiError].pure[F]
+        quorum.map(answer => (description, answer).asRight[KuiError])
+    }
 
   /** One broker's configuration, sorted by name.
     *

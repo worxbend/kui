@@ -132,6 +132,32 @@ final class TopicMappingSuite extends FunSuite {
     assertEquals(dto.value, Some("604800000"))
   }
 
+  test("every config source reaches the wire as the golden vocabulary the browser parses") {
+    // The contract's golden documents and `feature-topics/src/config.ts` both read these exact spellings;
+    // Kafka's own `DEFAULT_CONFIG`-style names must never leak through instead.
+    val expected = Map(
+      ConfigSource.DynamicTopic -> "dynamic-topic",
+      ConfigSource.DynamicDefaultBroker -> "dynamic-default-broker",
+      ConfigSource.StaticBroker -> "static-broker",
+      ConfigSource.Default -> "default",
+      ConfigSource.Unknown -> "unknown"
+    )
+
+    assertEquals(expected.keySet, ConfigSource.values.toSet)
+    ConfigSource.values.foreach { source =>
+      val entry = TopicConfigEntry(
+        name = "cleanup.policy",
+        value = Some("delete"),
+        source = source,
+        isSensitive = false,
+        isReadOnly = false,
+        documentation = None,
+        synonyms = Nil
+      )
+      assertEquals(TopicMapping.configEntry(entry).source, expected(source), source.toString)
+    }
+  }
+
   test("a sensitive entry has no value and no default, on both sides") {
     val entry = TopicConfigEntry(
       name = "ssl.key.password",

@@ -623,6 +623,110 @@ final class DurableAlertStoreSuite extends KuiIOSuite {
     assertFailsClosed(oversizedActor, "by exceeds 512 characters") *>
       assertFailsClosed(badGroup, "rebalancingSince contains an invalid group id")
   }
+
+  private def resolutionJson(kind: AlertResolutionKind, by: Json): Json =
+    projectionJson(
+      events = Json.arr(
+        eventJson(
+          resolution = Json.obj(
+            "at" -> at.plusSeconds(10).asJson,
+            "kind" -> Json.fromString(kind.wire),
+            "by" -> by
+          )
+        )
+      )
+    )
+
+  test("codec fails closed on a cleared resolution naming an actor") {
+    assertFailsClosed(
+      resolutionJson(AlertResolutionKind.Cleared, Json.fromString("mallory")),
+      "a cleared resolution must not name an actor"
+    )
+  }
+
+  test("codec fails closed on an acknowledged resolution with a missing or blank actor") {
+    val expected = "an acknowledged resolution must name a non-blank actor"
+    assertFailsClosed(resolutionJson(AlertResolutionKind.Acknowledged, Json.Null), expected) *>
+      assertFailsClosed(resolutionJson(AlertResolutionKind.Acknowledged, Json.fromString("")), expected) *>
+      assertFailsClosed(resolutionJson(AlertResolutionKind.Acknowledged, Json.fromString("   ")), expected)
+  }
+
+  test("codec still accepts coherent cleared and acknowledged resolutions") {
+    val key = StoreKey(StoreSection.Alerts, cluster.value)
+    val payloads = List(
+      resolutionJson(AlertResolutionKind.Cleared, Json.Null) -> None,
+      resolutionJson(AlertResolutionKind.Acknowledged, Json.fromString("ada")) -> Some("ada")
+    )
+
+    payloads.foldLeft(IO.unit) { case (tested, (payload, expectedBy)) =>
+      tested *> (for {
+        metadata <- TestConfigStore.create
+        _ <- metadata.put(key, payload, None, "test")
+        logger <- FakeStructuredLogger[IO]
+        store = DurableAlertStore[IO](metadata, 7.days, logger)
+        feed <- store.feedResult(cluster, reader, 10, None)
+      } yield {
+        val resolution = feed.toOption.flatMap(_.events.headOption).flatMap(_.resolution)
+        assert(resolution.exists(_.isCoherent), feed)
+        assertEquals(resolution.flatMap(_.by), expectedBy)
+      })
+    }
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Typed error channel on feed reads
+  // -----------------------------------------------------------------------------------------------
+
+  test("feedResult returns a malformed durable record as KUI-STORE-ENVELOPE instead of raising") {
+    val key = StoreKey(StoreSection.Alerts, cluster.value)
+    for {
+      metadata <- TestConfigStore.create
+      _ <- metadata.put(key, Json.obj("formatVersion" -> Json.fromInt(999)), None, "test")
+      logger <- FakeStructuredLogger[IO]
+      store = DurableAlertStore[IO](metadata, 7.days, logger)
+      result <- store.feedResult(cluster, reader, 10, None).attempt
+    } yield {
+      assert(result.isRight, s"feedResult must not raise: $result")
+      val error = result.toOption.flatMap(_.swap.toOption)
+      assertEquals(error.map(_.code), Some(ErrorCode.StoreEnvelope))
+      assert(error.exists(_.message.contains("unsupported alert formatVersion")), error)
+    }
+  }
+
+  test("feedResult surfaces a backing-store read failure as its own typed error") {
+    val unavailable: KuiError = InfrastructureError.Remote(ErrorCode.UpstreamUnavailable, "topic down", Nil)
+    for {
+      metadata <- TestConfigStore.create
+      logger <- FakeStructuredLogger[IO]
+      failing = new ConfigStore[IO] {
+        def get(key: StoreKey) = metadata.get(key)
+        def list(section: StoreSection) = metadata.list(section)
+        def health = metadata.health
+        def changes = metadata.changes
+        def delete(key: StoreKey, version: Long, by: String) = metadata.delete(key, version, by)
+        def put(key: StoreKey, payload: Json, baseVersion: Option[Long], updatedBy: String) =
+          if key.section == StoreSection.Alerts then metadata.put(key, payload, baseVersion, updatedBy)
+          else IO.pure(Left(unavailable))
+      }
+      store = DurableAlertStore[IO](failing, 7.days, logger)
+      _ <- store.record(cluster, opening(event), at)
+      marked <- store.feedResult(cluster, reader, 10, Some(at.plusSeconds(5))).attempt
+    } yield {
+      assert(marked.isRight, s"feedResult must not raise: $marked")
+      assertEquals(marked.toOption.flatMap(_.swap.toOption).map(_.code), Some(ErrorCode.UpstreamUnavailable))
+    }
+  }
+
+  test("feed keeps raising for callers of the original port, and feedResult agrees on success") {
+    for {
+      metadata <- TestConfigStore.create
+      logger <- FakeStructuredLogger[IO]
+      store = DurableAlertStore[IO](metadata, 7.days, logger)
+      _ <- store.record(cluster, opening(event), at)
+      viaFeed <- store.feed(cluster, reader, 10, None)
+      viaResult <- store.feedResult(cluster, reader, 10, None)
+    } yield assertEquals(viaResult, Right(viaFeed))
+  }
 }
 
 final private class TestConfigStore private (

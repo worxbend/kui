@@ -59,7 +59,8 @@ final class ClusterRoutesSuite extends CatsEffectSuite {
       registry: ClusterRegistry[IO] = new ClusterFixtures.StubRegistry(List(profile)),
       topology: ClusterTopologyUseCase[IO] = new ClusterFixtures.StubTopology(List(fresh)),
       brokers: BrokerDetailUseCase[IO] = new ClusterFixtures.StubBrokers(),
-      codec: PrincipalCodec[IO] = ClusterTestServer.codec
+      codec: PrincipalCodec[IO] = ClusterTestServer.codec,
+      guard: FakeStructuredLogger[IO] => RbacGuard[IO] = _ => RbacGuard.allowAll[IO]
   ): Resource[IO, ClusterTestServer] =
     OtelJavaTestkit.inMemory[IO]().evalMap { testkit =>
       val telemetry = Telemetry.fromProviders(testkit.tracerProvider, testkit.meterProvider)
@@ -76,7 +77,7 @@ final class ClusterRoutesSuite extends CatsEffectSuite {
           codec,
           rejections,
           logger,
-          RbacGuard.allowAll[IO]
+          guard(logger)
         )
 
         ClusterTestServer(
@@ -100,13 +101,18 @@ final class ClusterRoutesSuite extends CatsEffectSuite {
     * The digest covers the method and the *path*: a query string is deliberately outside it (ADR-020), so the
     * token for `/log-dirs?brokerId=1` is minted over `/log-dirs`.
     */
-  private def token(server: ClusterTestServer, method: String, path: String): IO[SignedPrincipal] =
+  private def token(
+      server: ClusterTestServer,
+      method: String,
+      path: String,
+      kind: PrincipalKind = PrincipalKind.Session
+  ): IO[SignedPrincipal] =
     IO.realTimeInstant.flatMap(now =>
       server.principals.sign(
         PrincipalClaims(
           subject = UserName.unsafe("alice"),
           roles = Set.empty,
-          kind = PrincipalKind.Session,
+          kind = kind,
           sessionRef = None,
           issuedAt = now,
           expiresAt = now.plusSeconds(60L),
@@ -116,8 +122,12 @@ final class ClusterRoutesSuite extends CatsEffectSuite {
       )
     )
 
-  private def get(server: ClusterTestServer, path: String): IO[Response[String]] =
-    token(server, "GET", path)
+  private def get(
+      server: ClusterTestServer,
+      path: String,
+      kind: PrincipalKind = PrincipalKind.Session
+  ): IO[Response[String]] =
+    token(server, "GET", path, kind)
       .flatMap(token =>
         basicRequest
           .get(address(path))
@@ -233,6 +243,100 @@ final class ClusterRoutesSuite extends CatsEffectSuite {
         assertEquals(broker.get[Option[Int]]("leaderCount"), Right(Some(2)))
         assertEquals(broker.get[Option[Double]]("leaderSkewPercent"), Right(Some(-33.3d)))
       }
+  }
+
+  /** One broker row, for the freshness cases below that need data to be present. */
+  private val oneRow = BrokerListRow(
+    broker = ClusterFixtures.broker(1),
+    isController = true,
+    partitions = None,
+    leaders = None,
+    replicas = None,
+    skewPercent = None,
+    leaderSkewPercent = None,
+    totalBytes = None,
+    usableBytes = None,
+    usedByKafkaBytes = None,
+    offlineDirCount = 0
+  )
+
+  private def brokersSection(list: BrokerList): IO[io.circe.ACursor] =
+    server(brokers = new ClusterFixtures.StubBrokers(brokerList = Right(list)))
+      .use(get(_, "/internal/v1/clusters/prod-eu/brokers"))
+      .map { response =>
+        assertEquals(response.code.code, 200, response.body)
+        body(response).hcursor.downField("brokers")
+      }
+
+  test("aClusterThatWasNeverReachedHasAnUnavailableBrokerSectionCarryingTheErrorAndItsSince") {
+    // No rows *because* there is no snapshot: that is `unavailable`, with the failure and the sticky `since`,
+    // and not a `stale` empty table that reads as a cluster with no brokers.
+    val error = InfrastructureError.Unreachable("kafka", "connection refused")
+    val since = ClusterFixtures.At.minusSeconds(90L)
+
+    brokersSection(BrokerList(profile.ref, Nil, SnapshotFreshness.Unavailable(error, since))).map { section =>
+      assertEquals(section.get[String]("status"), Right("unavailable"))
+      assertEquals(section.get[String]("reason"), Right("UPSTREAM_UNAVAILABLE"))
+      assertEquals(section.get[String]("message"), Right(error.message))
+      assertEquals(section.get[java.time.Instant]("since"), Right(since))
+    }
+  }
+
+  test("aStartingClusterHasAnUnavailableStartingBrokerSectionAndNotAStaleEmptyOne") {
+    brokersSection(BrokerList(profile.ref, Nil, SnapshotFreshness.Loading)).map { section =>
+      assertEquals(section.get[String]("status"), Right("unavailable"))
+      assertEquals(section.get[String]("reason"), Right("STARTING"))
+      assertEquals(section.get[String]("message"), Right(SectionMapping.StartingMessage))
+    }
+  }
+
+  test("aCachedBrokerListDuringAnOutageIsStillAStaleSectionWithItsRows") {
+    val error = InfrastructureError.Unreachable("kafka", "connection refused")
+    val stale = SnapshotFreshness.Stale(ClusterFixtures.At, error, ClusterFixtures.At.plusSeconds(30L))
+
+    brokersSection(BrokerList(profile.ref, List(oneRow), stale)).map { section =>
+      assertEquals(section.get[String]("status"), Right("stale"))
+      assertEquals(section.downField("data").downN(0).get[Int]("id"), Right(1))
+    }
+  }
+
+  test("aFreshEmptyBrokerListIsStillAnOkSection") {
+    // A current snapshot is a fact even when it is empty, so the guard on `Unavailable` must not swallow it.
+    brokersSection(BrokerList(profile.ref, Nil, SnapshotFreshness.Fresh(ClusterFixtures.At))).map { section =>
+      assertEquals(section.get[String]("status"), Right("ok"))
+      assertEquals(section.downField("data").focus.flatMap(_.asArray).map(_.size), Some(0))
+    }
+  }
+
+  test("theClusterListIsWholeForKuisOwnSystemPrincipalAndFilteredForAPersonUnderStrictRbac") {
+    // Enterprise RBAC with no default role: a role-less person sees no clusters, and KUI's own profile
+    // distribution (`HttpClusterProfiles`, a `System` principal) sees every one of them — otherwise every
+    // consuming service would silently run with none.
+    val strict = kui.security.rbac.RbacPolicy(
+      List(
+        kui.security.rbac.Role(
+          kui.kernel.RoleName.unsafe("operators"),
+          Set(ClusterId.unsafe("elsewhere")),
+          Nil,
+          Nil
+        )
+      ),
+      defaultRole = None
+    )
+
+    server(guard =
+      logger => RbacGuard.fromPolicy[IO](strict, _ => kui.security.rbac.ClusterFlags.Writable, logger)
+    ).use { service =>
+      for {
+        person <- get(service, "/internal/v1/clusters")
+        system <- get(service, "/internal/v1/clusters", PrincipalKind.System)
+      } yield {
+        assertEquals(person.code.code, 200, person.body)
+        assertEquals(body(person).hcursor.downField("items").focus.flatMap(_.asArray).map(_.size), Some(0))
+        assertEquals(system.code.code, 200, system.body)
+        assertEquals(body(system).hcursor.downField("items").downN(0).get[String]("id"), Right("prod-eu"))
+      }
+    }
   }
 
   test("aClusterThatRefusesDescribeConfigsIsAnUnavailableSectionAndNotAnEmptyList") {

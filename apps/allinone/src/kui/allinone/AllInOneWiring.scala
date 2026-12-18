@@ -61,7 +61,7 @@ import kui.topic.app.TopicWiring
   * ==The wiring order, because it is easy to get wrong==
   *
   * {{{
-  * telemetry ──▶ logger ──▶ config ──▶ PrincipalCodec.inProcess
+  * telemetry ──▶ logger ──▶ config ──▶ PrincipalCodec.unsigned
   *                                          │
   *                                          ├──▶ ClusterWiring.make ──▶ InProcessServiceClient ──┐
   *                                          │                                                    │
@@ -130,7 +130,7 @@ object AllInOneWiring {
   ): Resource[F, GatewayServer[F]] =
     for {
       _ <- Resource.eval(warnAboutIgnoredKeys[F](logger, config))
-      principals = PrincipalCodec.inProcess[F]
+      principals <- Resource.eval(inProcessPrincipals[F](logger))
       // The cluster service's own configuration, taken from the same loaded file this process read.
       // Until this line existed the all-in-one handed the service `ClusterServiceConfig.Default`, so
       // `kui.clusters[]` and `kui.store.*` were silently dropped: the quickstart's configuration named a
@@ -143,6 +143,17 @@ object AllInOneWiring {
         Resource.pure[F, ServiceClients[F]](clients)
       )
     } yield gateway
+
+  /** The one codec every in-process service and the gateway share, announced as it is acquired.
+    *
+    * Unsigned, because in this shape a token never leaves the JVM: the "network" between the gateway and a
+    * service is a function call. It is still announced, through the process's own structured logger rather
+    * than a bare write to standard error as the codec is built — so the line is in the configured format,
+    * reaches the configured sink, and is written when the process actually starts rather than whenever the
+    * wiring happens to be described.
+    */
+  private[allinone] def inProcessPrincipals[F[_]: Async](logger: StructuredLogger[F]): F[PrincipalCodec[F]] =
+    logger.warn(PrincipalCodec.InProcessWarning).as(PrincipalCodec.unsigned[F])
 
   /** The services this build contains, in the order `ServiceClients` keeps them — by id, alphabetically.
     *

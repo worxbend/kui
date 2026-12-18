@@ -8,16 +8,32 @@ import scala.annotation.tailrec
 private[domain] object StatementLexer {
   final case class Token(text: String, keyword: Boolean, identifier: Boolean)
   final case class Statement(text: String, tokens: List[Token]) {
-    def dropTarget: Option[String] = {
+
+    /** The object a `DROP STREAM|TABLE [IF EXISTS] name` names, with its kind, or `None`.
+      *
+      * One value for both halves so that a statement can never name a kind without a target or a target
+      * without a kind. `DELETE TOPIC` in the name position is the clause, not a name: `DROP STREAM IF EXISTS
+      * DELETE TOPIC;` names nothing.
+      */
+    def dropSubject: Option[(KsqlObjectKind, String)] = {
       val words = tokens.map(t => if t.keyword then t.text.toUpperCase(Locale.ROOT) else "?")
-      if words.headOption.contains("DROP") && words.lift(1).exists(w => w == "STREAM" || w == "TABLE") then {
+      val kind = words.lift(1).flatMap {
+        case "STREAM" => Some(KsqlObjectKind.Stream)
+        case "TABLE" => Some(KsqlObjectKind.Table)
+        case _ => None
+      }
+      kind.filter(_ => words.headOption.contains("DROP")).flatMap { objectKind =>
         val index = if words.slice(2, 4) == List("IF", "EXISTS") then 4 else 2
+        val deleteTopicClause = words.slice(index, index + 2) == List("DELETE", "TOPIC")
         tokens
           .lift(index)
-          .filter(_.identifier)
+          .filter(token => token.identifier && !deleteTopicClause)
           .map(t => if t.keyword then t.text.toUpperCase(Locale.ROOT) else t.text)
-      } else None
+          .map(objectKind -> _)
+      }
     }
+
+    def dropTarget: Option[String] = dropSubject.map((_, name) => name)
   }
 
   def scan(raw: String): Either[StatementProblem, List[Statement]] = {

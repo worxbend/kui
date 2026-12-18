@@ -43,6 +43,7 @@ import kui.gateway.application.search.{SearchSource, SearchUseCase}
 import kui.gateway.application.session.{InMemorySessionStore, SessionConfig, SessionSweep}
 import kui.gateway.application.topic.{ConsumerGroupsSource, TopicOverviewUseCase}
 import kui.http.health.ReadinessCheck
+import kui.http.principal.ProcessPrincipalCodec
 import kui.http.upstream.HttpTls
 import kui.http.{BasePath, Cors, ErrorInterceptor}
 import kui.kernel.ServiceId
@@ -127,6 +128,26 @@ object GatewayWiring {
       logger: StructuredLogger[F]
   ): Resource[F, GatewayServer[F]] =
     over[F](config, telemetry, logger, httpUpstreams[F](config, telemetry, logger))
+
+  /** The distributed gateway process, over the principal codec [[processPrincipals]] decided on.
+    *
+    * This is what `Main` runs. The three-argument [[make]] keeps its permissive fallback — an unsigned codec,
+    * announced in the log — for the callers that predate the process rule; a process that may actually reach
+    * a service over the network decides its codec once, up front, the way every service's `ServiceMain` does,
+    * and refuses to start when it has no keys and no deliberate escape hatch.
+    *
+    * @param principals
+    *   the codec the gateway signs every upstream call with. It is a value rather than a `Resource` because
+    *   the caller owns its lifetime: the unsigned codec's repeating warning has to outlive this resource and
+    *   the listener built over it, not just the wiring.
+    */
+  def make[F[_]: {Async, Parallel}](
+      config: GatewayServiceConfig,
+      telemetry: Telemetry[F],
+      logger: StructuredLogger[F],
+      principals: PrincipalCodec[F]
+  ): Resource[F, GatewayServer[F]] =
+    over[F](config, telemetry, logger, httpUpstreams[F](config, telemetry, logger, principals))
 
   /** The same gateway, over whichever set of service clients the composition root hands it.
     *
@@ -346,6 +367,17 @@ object GatewayWiring {
       .resource[F](HttpTlsConfig.Default, config.urlPolicy)
       .flatMap(backend => upstreams[F](config, telemetry, logger, backend))
 
+  /** The same pool and clients, signing with a codec the caller has already decided on. */
+  def httpUpstreams[F[_]: Async](
+      config: GatewayServiceConfig,
+      telemetry: Telemetry[F],
+      logger: StructuredLogger[F],
+      principals: PrincipalCodec[F]
+  ): Resource[F, ServiceClients[F]] =
+    HttpTls
+      .resource[F](HttpTlsConfig.Default, config.urlPolicy)
+      .flatMap(backend => upstreams[F](config, telemetry, logger, backend, principals))
+
   /** One client per configured service, each with its own bulkhead and circuit breaker (PLAN §16.4).
     *
     * `config.urlPolicy` is passed through rather than left at `UpstreamConfig`'s strict default: the address
@@ -359,32 +391,93 @@ object GatewayWiring {
       backend: StreamBackend[F, Fs2Streams[F]]
   ): Resource[F, ServiceClients[F]] =
     Resource
-      .eval(Async[F].fromEither(principals[F](config).leftMap(Misconfigured.apply)))
-      .flatMap(codec =>
-        config.gateway.services.toList
-          .sortBy(_._1.value)
-          .traverse((service, upstream) =>
-            SttpServiceClient
-              .resource[F](service, upstream, codec, telemetry, logger, backend, config.urlPolicy)
-          )
-          .map(ServiceClients.of[F])
+      .eval(announcedPrincipals[F](config, logger))
+      .flatMap(codec => upstreams[F](config, telemetry, logger, backend, codec))
+
+  /** One client per configured service, all signing with `principals`. */
+  def upstreams[F[_]: Async](
+      config: GatewayServiceConfig,
+      telemetry: Telemetry[F],
+      logger: StructuredLogger[F],
+      backend: StreamBackend[F, Fs2Streams[F]],
+      principals: PrincipalCodec[F]
+  ): Resource[F, ServiceClients[F]] =
+    config.gateway.services.toList
+      .sortBy(_._1.value)
+      .traverse((service, upstream) =>
+        SttpServiceClient
+          .resource[F](service, upstream, principals, telemetry, logger, backend, config.urlPolicy)
       )
+      .map(ServiceClients.of[F])
+
+  /** [[principals]], decided when the resource is acquired rather than when it is described, with a missing
+    * key set announced through the structured logger instead of a bare write to standard error.
+    *
+    * `Async[F].defer` is what keeps the decision — and the announcement — inside `F`: describing the wiring
+    * twice, or never running it, must not print anything, and the line has to reach the same sink, in the
+    * same format, as every other line this process writes.
+    */
+  private def announcedPrincipals[F[_]: Async](
+      config: GatewayServiceConfig,
+      logger: StructuredLogger[F]
+  ): F[PrincipalCodec[F]] =
+    Async[F].defer(
+      Async[F]
+        .fromEither(principals[F](config).leftMap(Misconfigured.apply))
+        .flatTap(_ =>
+          if config.gateway.principalKeys.isEmpty then logger.warn(PrincipalCodec.InProcessWarning)
+          else Async[F].unit
+        )
+    )
 
   /** How the gateway signs the principal it hands to a service (ADR-020).
     *
-    * With no keys configured it falls back to the in-process codec, which does not sign at all and says so
-    * loudly on stderr. That is right for the all-in-one deployment, where the "network" between the gateway
-    * and a service is a function call, and wrong for anything else -- which is why it announces itself rather
-    * than being quietly convenient.
+    * With no keys configured it falls back to the unsigned codec, which does not sign at all. That is right
+    * for the all-in-one deployment, where the "network" between the gateway and a service is a function call,
+    * and wrong for anything else — which is why every caller that may reach a real network announces it
+    * ([[upstreams]]) or refuses it outright ([[processPrincipals]]) rather than leaving it quietly
+    * convenient. Constructing the codec performs no effect of its own: the announcement belongs to the
+    * caller's `F`.
     */
   def principals[F[_]: Async](config: GatewayServiceConfig): Either[String, PrincipalCodec[F]] =
     NonEmptyList.fromList(config.gateway.principalKeys.map(signingKey)) match {
-      case None => Right(PrincipalCodec.inProcess[F])
+      case None => Right(PrincipalCodec.unsigned[F])
       case Some(keys) =>
         JwsPrincipalCodec
           .make[F](keys, GatewayApi.ServiceName)
           .leftMap(weak => s"kui.gateway.principalKeys: ${weak.message}")
     }
+
+  /** The codec the distributed gateway process signs with, or the one sentence that says why it must not
+    * start.
+    *
+    * The same decision every KUI service process makes ([[ProcessPrincipalCodec.make]]), applied to the
+    * process that *mints* the tokens those services verify:
+    *
+    *   - **Keys are configured**: a JWS codec over them, or a refusal naming the key that is too weak.
+    *   - **No keys, and the gateway routes to services over the network**: a refusal, unless
+    *     `KUI_ALLOW_UNSIGNED=true` asks for the unsigned codec deliberately — in which case it says so in the
+    *     log every minute for as long as it runs. A gateway that started anyway would forward forgeable
+    *     identities to every service, and a service started with the same escape hatch would believe them.
+    *   - **No keys, and no service to route to**: nothing will ever be signed, so there is nothing to refuse
+    *     and nothing worth announcing.
+    *
+    * A `Left` rather than an exception, so that `Main` can print it and exit non-zero without a stack trace,
+    * exactly as it does for a configuration problem.
+    */
+  def processPrincipals[F[_]: Async](
+      config: GatewayServiceConfig,
+      env: Map[String, String],
+      logger: StructuredLogger[F]
+  ): Either[String, Resource[F, PrincipalCodec[F]]] =
+    if config.gateway.principalKeys.isEmpty && config.gateway.services.isEmpty then
+      Right(Resource.pure[F, PrincipalCodec[F]](PrincipalCodec.unsigned[F]))
+    else
+      ProcessPrincipalCodec
+        .make[F](config.gateway.principalKeys, env, logger)
+        .leftMap(problem =>
+          if config.gateway.principalKeys.isEmpty then problem else s"kui.gateway.principalKeys: $problem"
+        )
 
   private def signingKey(key: PrincipalKeyConfig): SigningKey =
     SigningKey(key.kid, key.key.map(_.getBytes(java.nio.charset.StandardCharsets.UTF_8)), key.notBefore)

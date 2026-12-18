@@ -2,6 +2,8 @@ package kui.cluster.application
 
 import java.time.Instant
 
+import scala.annotation.unused
+
 import cats.effect.kernel.{Concurrent, Ref, Resource}
 import cats.effect.std.Semaphore
 import cats.syntax.all.*
@@ -90,6 +92,17 @@ trait ClusterRegistry[F[_]] {
     * most one version bump. Returns the snapshot it settled on, so a caller need not read it back.
     */
   def reload: F[RegistrySnapshot]
+
+  /** Recomputes the overlay from a stored list the caller has already read and decoded.
+    *
+    * The store's change feed hands its subscribers the complete, decoded list of stored clusters; reloading
+    * from it with [[reload]] would list and decode every `cluster/<id>` record a second time for an answer
+    * already in hand. Same guarantees as [[reload]] — serialised, idempotent, at most one version bump — and
+    * the store's health is still read, so a recovery is reflected.
+    *
+    * The default ignores the list and calls [[reload]], which is always correct and merely slower.
+    */
+  def applyStored(@unused stored: List[ClusterProfile]): F[RegistrySnapshot] = reload
 
   /** Emits the current snapshot immediately, then one element per *actual* change. A reload that resolves to
     * the same profiles emits nothing.
@@ -218,9 +231,14 @@ object ClusterRegistry {
       // resolved sets would be silently discarded.
       gate.permit.use(_ => resolveOnce)
 
+    override def applyStored(stored: List[ClusterProfile]): F[RegistrySnapshot] =
+      gate.permit.use(_ => resolveWith(stored.asRight[KuiError]))
+
     private def resolveOnce: F[RegistrySnapshot] =
+      store.list.flatMap(resolveWith)
+
+    private def resolveWith(stored: Either[KuiError, List[ClusterProfile]]): F[RegistrySnapshot] =
       for {
-        stored <- store.list
         health <- storeHealth(stored)
         now <- clock.now
         change <- state.modify { previous =>

@@ -59,6 +59,30 @@ final class ClusterAdminAdapter[F[_]: Async](
       }
     }
 
+  /** The description and, when asked for, the quorum — from **one** `describeMetadataQuorum` at most.
+    *
+    * [[describeCluster]] already asks for the quorum to derive the controller mode, so composing it with
+    * [[describeQuorum]] (the port's default) would send the same RPC twice on every refresh of a KRaft
+    * cluster. Here the one answer yields both the mode and the `QuorumInfo`. When `includeQuorum` is false —
+    * the probed feature set says the cluster has no quorum to describe — the RPC is not sent at all, and the
+    * mode is `Unknown`, which is exactly what a ZooKeeper cluster or a refused call derived it as anyway.
+    */
+  override def describeClusterAndQuorum(profile: ClusterProfile, includeQuorum: Boolean)(using
+      cats.Monad[F]
+  ): F[Either[KuiError, (dom.ClusterDescription, Either[KuiError, Option[dom.QuorumInfo]])]] =
+    traced(profile, Operations.DescribeCluster) { connection =>
+      val quorum: F[Either[KuiError, Option[adm.QuorumInfo]]] =
+        if includeQuorum then admin.describeQuorum(connection)
+        else Option.empty[adm.QuorumInfo].asRight[KuiError].pure[F]
+
+      Async[F].both(admin.describeCluster(connection), quorum).map { case (described, raw) =>
+        for {
+          found <- described
+          description <- KafkaToDomain.description(found, KafkaToDomain.controllerMode(raw))
+        } yield (description, raw.flatMap(_.traverse(KafkaToDomain.quorum)))
+      }
+    }
+
   def detectVersion(profile: ClusterProfile): F[Either[KuiError, Option[dom.KafkaVersion]]] =
     traced(profile, Operations.DetectVersion) { connection =>
       admin.version(connection).map(_.map(KafkaToDomain.version))

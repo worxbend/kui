@@ -605,22 +605,43 @@ object KafkaTopicAdmin {
       sizes: ReplicaSizes = ReplicaSizes.unavailable
   ): Either[ValidationError, dom.PartitionView] = {
     val key = new TopicPartition(topic.value, info.partition)
-    val leader = leaderOf(info).map(node => BrokerId.unsafe(node.id))
-    val replicas = info.replicas.asScala.toList.map(node => BrokerId.unsafe(node.id))
-
-    dom.PartitionView.from(
-      partition = PartitionId.unsafe(info.partition),
-      leader = leader,
-      replicas = replicas,
-      inSync = info.isr.asScala.toList.map(node => BrokerId.unsafe(node.id)),
-      // Offsets only where there is a leader. A leaderless partition cannot answer a `listOffsets`,
-      // and the invariant rejects one that carries offsets anyway — which is how a number nobody
-      // could have measured is kept off a screen.
-      earliestOffset = leader.flatMap(_ => offsets.earliest.get(key)),
-      latestOffset = leader.flatMap(_ => offsets.latest.get(key)),
-      sizeBytes = sizes.sizeOf(key, replicas)
-    )
+    for {
+      // The ids are validated, never `unsafe`-wrapped: they are untrusted broker metadata, and a negative
+      // partition id or a `Node.noNode()` (id -1) in the replica set would otherwise reach the wire as a
+      // value `Decoder[PartitionId]` / `Decoder[BrokerId]` refuse downstream.
+      partition <- PartitionId.from(info.partition)
+      leader <- leaderOf(info).traverse(node => BrokerId.from(node.id))
+      replicas <- brokerIds("replicas", info.replicas)
+      inSync <- brokerIds("isr", info.isr)
+      view <- dom.PartitionView.from(
+        partition = partition,
+        leader = leader,
+        replicas = replicas,
+        inSync = inSync,
+        // Offsets only where there is a leader. A leaderless partition cannot answer a `listOffsets`,
+        // and the invariant rejects one that carries offsets anyway — which is how a number nobody
+        // could have measured is kept off a screen.
+        earliestOffset = leader.flatMap(_ => offsets.earliest.get(key)),
+        latestOffset = leader.flatMap(_ => offsets.latest.get(key)),
+        sizeBytes = sizes.sizeOf(key, replicas)
+      )
+    } yield view
   }
+
+  /** A replica list as validated broker ids. A missing list, a missing node or a negative id refuses. */
+  private def brokerIds(
+      field: String,
+      nodes: java.util.List[Node]
+  ): Either[ValidationError, List[BrokerId]] =
+    Option(nodes)
+      .toRight(ValidationError.Invariant(field, "the broker reported no list"))
+      .flatMap(
+        _.asScala.toList.traverse(node =>
+          Option(node)
+            .toRight(ValidationError.Invariant(field, "the broker reported an absent node"))
+            .flatMap(present => BrokerId.from(present.id))
+        )
+      )
 
   private[infrastructure] def partitionView(
       topic: TopicName,

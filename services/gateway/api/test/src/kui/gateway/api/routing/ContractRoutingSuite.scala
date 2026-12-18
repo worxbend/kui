@@ -269,6 +269,43 @@ final class ContractRoutingSuite extends CatsEffectSuite {
     }
   }
 
+  test("thePermissionCheckIsAskedAboutThePathTheRouterMatchedNotTheRawOne") {
+    // Netty routes on `pathSegments`, which drops the empty segments of a `//` or a trailing `/`. The check
+    // used to be handed `request.uri.path`, which keeps them: `/api/v1//clusters/prod-eu` was *served* as
+    // `prod-eu` and *checked* as a request about no cluster at all. A check that records what it is asked
+    // and refuses everything shows both halves without reaching the upstream.
+    Ref.of[IO, List[(Option[kui.kernel.ClusterId], List[String])]](Nil).flatMap { asked =>
+      val recording = new RbacPreCheck[IO] {
+        def check(
+            principal: kui.security.Principal,
+            endpoint: AnyEndpoint,
+            cluster: Option[kui.kernel.ClusterId],
+            requestSegments: List[String]
+        ): IO[Either[KuiError, Unit]] =
+          asked
+            .update(_ :+ (cluster -> requestSegments))
+            .as(Left(ApplicationError.Forbidden("recorded")))
+      }
+
+      (signals, Resource.eval(stubClient())).tupled.use { case ((signal, _), (client, calls)) =>
+        GatewayTestServer.resource(extraRoutes = derived(client, signal, recording)).use { server =>
+          for {
+            doubled <- server.get("/api/v1//clusters/prod-eu")
+            trailing <- server.get("/api/v1/clusters/prod-eu/")
+            seen <- asked.get
+            upstream <- calls.get
+          } yield {
+            assertEquals(doubled.code.code, 403, doubled.body)
+            assertEquals(trailing.code.code, 403, trailing.body)
+            val routed = List("api", "v1", "clusters", "prod-eu")
+            assertEquals(seen, List.fill(2)(Some(kui.kernel.ClusterId.unsafe("prod-eu")) -> routed))
+            assertEquals(upstream, Nil)
+          }
+        }
+      }
+    }
+  }
+
   test("proxiedErrorsCarryTheCorrelationIdTheRequestWasLoggedUnder") {
     // The edge mints one id per request, stamps it on the response header, and logs and traces under it.
     // A proxied error that minted a second id would put a string in the user's error body that appears in

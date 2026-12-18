@@ -5,7 +5,14 @@ import scala.jdk.CollectionConverters.*
 import cats.effect.Async
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
-import org.apache.kafka.clients.admin.{Admin, ListOffsetsOptions, OffsetSpec}
+import org.apache.kafka.clients.admin.{
+  Admin,
+  ListOffsetsOptions,
+  ListOffsetsResult,
+  OffsetSpec,
+  TopicDescription
+}
+import org.apache.kafka.common.KafkaFuture
 import org.typelevel.log4cats.Logger
 
 import kui.kafka.{AdminBatch, AdminClientPool, BatchResult, KafkaErrorMapper, KafkaFutures, SkipReason}
@@ -156,7 +163,7 @@ object OffsetLookup {
               else
                 AdminBatch
                   .chunks(askable.toList, conn.admin.partitionChunkSize)
-                  .parTraverseN(math.max(1, conn.admin.parallelism))(chunk => listChunk(admin, conn, chunk))
+                  .parTraverseN(bounded(conn))(chunk => listChunk(admin, conn, chunk))
                   .map(
                     _.foldLeft(BatchResult.empty[TopicPartition, Option[Offset]])((acc, part) =>
                       acc.combine(part)
@@ -173,55 +180,39 @@ object OffsetLookup {
         conn: ClusterConnection,
         chunk: List[(TopicPartition, OffsetSpec)]
     ): F[BatchResult[TopicPartition, Option[Offset]]] = {
-      val request = chunk.map((partition, spec) => kafkaPartition(partition) -> spec).toMap.asJava
-      val parallelism = math.max(1, conn.admin.parallelism)
+      val request = chunk.map((partition, spec) => AdminConversions.kafkaPartition(partition) -> spec).toMap
 
-      Async[F].delay(admin.listOffsets(request, new ListOffsetsOptions())).flatMap { result =>
+      Async[F].delay(admin.listOffsets(request.asJava, new ListOffsetsOptions())).flatMap { result =>
         chunk
-          .parTraverseN(parallelism) { (partition, _) =>
-            val kafkaTp = kafkaPartition(partition)
-            Async[F]
-              .delay(result.partitionResult(kafkaTp))
-              .attempt
-              .flatMap {
-                case Left(_: IllegalArgumentException) =>
-                  // The broker (or a partial result) returned no entry for this partition at all.
-                  // Returning `None` preserves `required`'s contract: end/beginning lookups report a
-                  // stated skip rather than substituting zero.
-                  Async[F].pure(
-                    BatchResult[TopicPartition, Option[Offset]](Map(partition -> None), Map.empty)
-                  )
-                case Left(failure) =>
-                  Async[F].raiseError[BatchResult[TopicPartition, Option[Offset]]](failure)
-                case Right(future) =>
-                  KafkaFutures
-                    .fromFuture(Async[F].delay(future))
-                    .attempt
-                    .flatMap {
-                      case Right(info) =>
-                        // `-1` is Kafka's "no record matches this timestamp"; every other spec answers a real
-                        // offset. `None` rather than a substituted end offset: KIP-122's rule is the planner's.
-                        val offset = Option(info).map(_.offset).filter(_ >= 0L).map(Offset.unsafe)
-                        Async[F].pure(
-                          BatchResult[TopicPartition, Option[Offset]](Map(partition -> offset), Map.empty)
-                        )
-                      case Left(failure) =>
-                        KafkaErrorMapper.suppressible(failure) match {
-                          case Some(reason) =>
-                            Async[F].pure(
-                              BatchResult[TopicPartition, Option[Offset]](Map.empty, Map(partition -> reason))
-                            )
-                          case None =>
-                            Async[F].raiseError[BatchResult[TopicPartition, Option[Offset]]](failure)
-                        }
-                    }
-              }
-          }
-          .map(
-            _.foldLeft(BatchResult.empty[TopicPartition, Option[Offset]])((acc, part) => acc.combine(part))
+          .parTraverseN(bounded(conn))((partition, _) =>
+            awaitPartitionOffset(result, partition).map(partition -> _)
           )
+          .map(BatchResult.fromOutcomes)
       }
     }
+
+    /** One partition's answer from a `listOffsets` call.
+      *
+      * A partition the result has no entry for at all is `None` rather than a skip, which preserves
+      * `required`'s contract: end/beginning lookups report a stated skip rather than substituting zero. `-1`
+      * is Kafka's "no record matches this timestamp"; every other spec answers a real offset — and `None`
+      * rather than a substituted end offset, because KIP-122's rule is the planner's.
+      */
+    private def awaitPartitionOffset(
+        result: ListOffsetsResult,
+        partition: TopicPartition
+    ): F[Either[SkipReason, Option[Offset]]] =
+      Async[F].delay(result.partitionResult(AdminConversions.kafkaPartition(partition))).attempt.flatMap {
+        case Left(_: IllegalArgumentException) => Async[F].pure(Right(None))
+        case Left(failure) => Async[F].raiseError(failure)
+        case Right(future) =>
+          KafkaFutures
+            .fromFuture(Async[F].delay(future))
+            .map(info => Option(info).map(_.offset).filter(_ >= 0L).map(Offset.unsafe).asRight[SkipReason])
+            .handleErrorWith(failure =>
+              AdminBatch.skipOrRaise(failure, KafkaErrorMapper.suppressible(failure))
+            )
+      }
 
     /** Which of these partitions cannot be asked in `listOffsets` right now, from topic metadata.
       *
@@ -236,55 +227,64 @@ object OffsetLookup {
         partitions: Set[TopicPartition]
     ): F[Map[TopicPartition, SkipReason]] = {
       val byTopic: Map[String, Set[TopicPartition]] = partitions.groupBy(_.topic.value)
-      val topics: List[String] = byTopic.keys.toList.sorted
-      val parallelism: Int = math.max(1, conn.admin.parallelism)
 
       AdminBatch
-        .chunks(topics, conn.admin.topicChunkSize)
-        .parTraverseN(parallelism) { chunk =>
-          Async[F]
-            .delay(admin.describeTopics(chunk.asJava).topicNameValues())
-            .flatMap { futures =>
-              chunk
-                .parTraverseN(parallelism) { topicName =>
-                  val topicPartitions = byTopic.getOrElse(topicName, Set.empty)
-                  Option(futures.get(topicName)) match {
-                    case None =>
-                      // A topic that is not there at all has no leader for this partition either; the caller
-                      // sees `NoLeader` rather than a timeout, which is the same true statement.
-                      Async[F].pure(topicPartitions.map(_ -> SkipReason.NoLeader).toMap)
-                    case Some(future) =>
-                      KafkaFutures
-                        .fromFuture(Async[F].delay(future))
-                        .attempt
-                        .flatMap {
-                          case Right(description) =>
-                            val byPartition =
-                              description.partitions.asScala.map(info => info.partition -> info).toMap
-                            val offline = topicPartitions.filter { partition =>
-                              byPartition
-                                .get(partition.partition.value)
-                                .forall(info => Option(info.leader).isEmpty || info.leader.id < 0)
-                            }
-                            Async[F].pure(offline.map(_ -> SkipReason.NoLeader).toMap)
-                          case Left(failure) =>
-                            KafkaErrorMapper.suppressible(failure) match {
-                              case Some(reason) =>
-                                Async[F].pure(topicPartitions.map(_ -> reason).toMap)
-                              case None =>
-                                Async[F].raiseError[Map[TopicPartition, SkipReason]](failure)
-                            }
-                        }
-                  }
-                }
-                .map(_.foldLeft(Map.empty[TopicPartition, SkipReason])(_ ++ _))
-            }
-        }
-        .map(_.foldLeft(Map.empty[TopicPartition, SkipReason])(_ ++ _))
+        .chunks(byTopic.keys.toList.sorted, conn.admin.topicChunkSize)
+        .parTraverseN(bounded(conn))(chunk => describeTopicChunk(admin, conn, chunk, byTopic))
+        .map(_.flatten.toMap)
     }
 
-    private def kafkaPartition(partition: TopicPartition): org.apache.kafka.common.TopicPartition =
-      new org.apache.kafka.common.TopicPartition(partition.topic.value, partition.partition.value)
+    private def describeTopicChunk(
+        admin: Admin,
+        conn: ClusterConnection,
+        chunk: List[String],
+        byTopic: Map[String, Set[TopicPartition]]
+    ): F[List[(TopicPartition, SkipReason)]] =
+      Async[F].delay(admin.describeTopics(chunk.asJava).topicNameValues()).flatMap { futures =>
+        chunk
+          .parTraverseN(bounded(conn)) { topicName =>
+            offlinePartitionsForTopic(Option(futures.get(topicName)), byTopic.getOrElse(topicName, Set.empty))
+          }
+          .map(_.flatten)
+      }
+
+    /** The partitions of one topic that cannot be asked, each with the reason.
+      *
+      * A topic that is not there at all has no leader for these partitions either; the caller sees `NoLeader`
+      * rather than a timeout, which is the same true statement.
+      */
+    private def offlinePartitionsForTopic(
+        description: Option[KafkaFuture[TopicDescription]],
+        wanted: Set[TopicPartition]
+    ): F[List[(TopicPartition, SkipReason)]] =
+      description match {
+        case None => Async[F].pure(wanted.toList.map(_ -> SkipReason.NoLeader))
+        case Some(future) =>
+          KafkaFutures
+            .fromFuture(Async[F].delay(future))
+            .attempt
+            .flatMap {
+              case Right(topic) => Async[F].pure(withoutLeader(topic, wanted).map(_ -> SkipReason.NoLeader))
+              case Left(failure) =>
+                KafkaErrorMapper.suppressible(failure) match {
+                  case Some(reason) => Async[F].pure(wanted.toList.map(_ -> reason))
+                  case None => Async[F].raiseError(failure)
+                }
+            }
+      }
+
+    /** A partition the metadata does not list, or lists with no live leader, cannot be asked. */
+    private def withoutLeader(topic: TopicDescription, wanted: Set[TopicPartition]): List[TopicPartition] = {
+      val byPartition = topic.partitions.asScala.map(info => info.partition -> info).toMap
+
+      wanted.toList.filter { partition =>
+        byPartition
+          .get(partition.partition.value)
+          .forall(info => Option(info.leader).isEmpty || info.leader.id < 0)
+      }
+    }
+
+    private def bounded(conn: ClusterConnection): Int = math.max(1, conn.admin.parallelism)
 
     private def logged(write: Logger[F] => F[Unit]): F[Unit] = log.fold(Async[F].unit)(write)
   }

@@ -299,7 +299,7 @@ object UpstreamCredentials {
           // materialized body. Keep a defensive byte check here while production's JVM backend rejects the
           // stream before allocation.
           case Right(response)
-              if response.body.getBytes(StandardCharsets.UTF_8).length.toLong > settings.maxResponseBytes =>
+              if UpstreamClient.exceedsUtf8ByteLimit(response.body, settings.maxResponseBytes) =>
             Failure.ResponseTooLarge(settings.maxResponseBytes).asLeft[CachedToken].pure[F]
           case Right(response) if !response.code.isSuccess =>
             Failure.Rejected(response.code.code).asLeft[CachedToken].pure[F]

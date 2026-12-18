@@ -111,6 +111,53 @@ final class BrokerReadingsSuite extends FunSuite {
     assertEquals(TopProducers.of(tied, 2).topics.map(_.topic), List("alpha", "zeta"))
   }
 
+  test("a mean record size that would overflow is absent rather than infinite") {
+    // A Yammer one-minute rate on an idle topic decays to subnormal values like 5.95e-20.
+    assertEquals(RecordSizeReading.from(Some(1e308), Some(1e-20)).meanBytes, None)
+    assertEquals(RecordSizeReading.from(Some(1e308), Some(1e-20)).bytesInPerSecond, Some(1e308))
+    assertEquals(RecordSizeReading.from(Some(Double.MaxValue), Some(Double.MinPositiveValue)).meanBytes, None)
+  }
+
+  test("a non-finite rate has no mean record size") {
+    assertEquals(RecordSizeReading.from(Some(Double.NaN), Some(2.0)).meanBytes, None)
+    assertEquals(RecordSizeReading.from(Some(2.0), Some(Double.NaN)).meanBytes, None)
+    assertEquals(RecordSizeReading.from(Some(Double.PositiveInfinity), Some(2.0)).meanBytes, None)
+    assertEquals(RecordSizeReading.from(Some(2.0), Some(Double.PositiveInfinity)).meanBytes, None)
+    assertEquals(RecordSizeReading.from(Some(2.0), Some(Double.NegativeInfinity)).meanBytes, None)
+    assertEquals(RecordSizeReading.from(Some(2.0), Some(-1.0)).meanBytes, None)
+  }
+
+  test("a topic whose rate is not a finite number is left out of the producer ranking") {
+    val topics = List(
+      TopicProducer("nan", Double.NaN),
+      TopicProducer("orders.v1", 10.0),
+      TopicProducer("inf", Double.PositiveInfinity),
+      TopicProducer("payments.v1", 20.0),
+      TopicProducer("neg-inf", Double.NegativeInfinity),
+      TopicProducer("__consumer_offsets", Double.NaN)
+    )
+
+    val ranked = TopProducers.of(topics, 10)
+    assertEquals(ranked.topics.map(_.topic), List("payments.v1", "orders.v1"))
+    assertEquals(ranked.internalTopicsExcluded, 1)
+  }
+
+  test("ranking many topics with non-finite rates mixed in stays ordered and does not throw") {
+    // Enough rows for TimSort's merge path, where an intransitive comparator would throw.
+    val topics = (0 until 200).toList.map { index =>
+      val rate = index % 7 match {
+        case 0 => Double.NaN
+        case 1 => Double.PositiveInfinity
+        case _ => (index * 37 % 101).toDouble
+      }
+      TopicProducer(f"t$index%03d", rate)
+    }
+
+    val ranked = TopProducers.of(topics, 500).topics
+    assert(ranked.forall(_.bytesInPerSecond.isFinite))
+    assertEquals(ranked, ranked.sortBy(topic => (-topic.bytesInPerSecond, topic.topic)))
+  }
+
   test("a purgatory queue is a count of parked requests and carries no denominator") {
     // ADR-052's first refusal, in the type system: there is nothing on this value to divide by, so no
     // caller can turn it into the percentage SCREENS-V4.md §3.4 draws.

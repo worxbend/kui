@@ -41,7 +41,7 @@ import kui.observability.Telemetry
 import kui.observability.audit.LoggingAuditSink
 import kui.security.PrincipalCodec
 import kui.security.rbac.{ClusterFlags, RbacPolicy}
-import kui.serde.{ClusterSerdes, SerdeFactory, SerdeProfile}
+import kui.serde.{ClusterSerdes, SerdeFactory, SerdeMetrics, SerdeProfile}
 
 /** Everything the message service needs in order to be served, with no listener started.
   *
@@ -121,7 +121,8 @@ object MessageWiring {
         KafkaBrowseConsumer.resource[F](profiles.connectionFor, logger),
         tuning
       )
-      serdeSource = new ClusterSerdeSource[F](serdes)
+      serdeMetrics <- Resource.eval(SerdeMetrics.otel4s[F](meter))
+      serdeSource = new ClusterSerdeSource[F](serdes, serdeMetrics)
       // DM-001, ADR-023. The masking engine's first production caller: rules come from this process's
       // own `kui.clusters[].masking[]`, and the mask is applied inside the read, at the decode, so that
       // every consumer of a decoded record — the record event, both filters, the DTO — sees the same
@@ -186,7 +187,7 @@ object MessageWiring {
       // so a produce against a read-only cluster is refused here whether or not the gateway was asked.
       permissions = RbacGuard.fromPolicy[F](
         rbac,
-        cluster => ClusterFlags(clusters.find(_.id == cluster).exists(_.readOnly)),
+        clusterFlagsFor(clusters),
         logger
       )
     } yield MessageServer(
@@ -209,6 +210,15 @@ object MessageWiring {
       readiness = readiness,
       capabilities = MessageApi.capabilityDocument[F](profiles.ids)
     )
+
+  /** The read-only flag this service's own permission check applies to a cluster.
+    *
+    * Fails closed: a cluster this process does not configure is treated as read-only, so an altering request
+    * naming it is refused with `KUI-FORBIDDEN` rather than waved through as writable — the same rule the
+    * ksql, alerts and metrics services apply. Reads are unaffected and still answer `KUI-CLUSTER-NOT-FOUND`.
+    */
+  private[app] def clusterFlagsFor(clusters: List[ClusterConfig]): ClusterId => ClusterFlags =
+    cluster => ClusterFlags(clusters.find(_.id == cluster).forall(_.readOnly))
 
   /** The record mask this process browses and tracks through, over a metrics adapter that really records.
     *

@@ -2,6 +2,8 @@ package kui.topic.domain
 
 import java.time.Instant
 
+import scala.compiletime.asMatchable
+
 import kui.kernel.TopicName
 import kui.kernel.search.NameIndex
 
@@ -20,9 +22,9 @@ import kui.kernel.search.NameIndex
   *   topics the scrape listed and could not describe, with the reason, so the list can say "9 998 of 10 000
   *   topics; 2 could not be read" instead of quietly showing fewer. It is disjoint from `topics`: the adapter
   *   keys it by `listings.keySet.diff(described.keySet)`, so a topic here has no row at all, which is exactly
-  *   why it needs naming. [[TopicSnapshot.names]] and `TopicStatistics.topicCount` both rest on that
-  *   disjointness — they concatenate the two halves rather than merging them, and a topic counted twice would
-  *   inflate the cluster total the topics screen prints above its table.
+  *   why it needs naming. [[TopicSnapshot.names]] and `TopicStatistics.topicCount` do not trust that
+  *   disjointness blindly — they merge the two halves, because a topic counted twice would inflate the
+  *   cluster total the topics screen prints above its table.
   */
 final case class TopicSnapshot private (
     topics: Vector[TopicSummary],
@@ -47,13 +49,36 @@ final case class TopicSnapshot private (
     *
     * The names index is deliberately *more* complete than the list: a topic KUI may see and may not describe
     * has no row, but it exists, and a drawer tree built from names that quietly omitted it would tell an
-    * operator the topic is gone. `incomplete` is keyed by names that were listed and not described, so the
-    * two halves are disjoint by construction and this is a concatenation rather than a merge.
+    * operator the topic is gone. The adapter keys `incomplete` by names that were listed and not described,
+    * so the two halves are normally disjoint — but the constructor does not enforce that, so this merges
+    * rather than concatenates: an incomplete name that also has a row is dropped, and the result is
+    * de-duplicated, so every topic is named (and counted by `TopicStatistics.topicCount`) exactly once.
     */
-  lazy val names: Vector[TopicName] = (topics.map(_.name) ++ incomplete.keys).sortBy(_.value)
+  lazy val names: Vector[TopicName] =
+    (topics.map(_.name) ++ incomplete.keys.filterNot(byName.contains)).distinct.sortBy(_.value)
+
+  /** Value equality over the snapshot's canonical state.
+    *
+    * `index` is derived from `topics` by [[TopicSnapshot.of]] and is a [[NameIndex]], which has reference
+    * equality; letting the case-class `equals` compare it would make two snapshots built from the same input
+    * unequal. Comparing the state the index is derived from restores the case-class equality laws.
+    */
+  override def equals(other: Any): Boolean =
+    other.asMatchable match {
+      case that: TopicSnapshot =>
+        (this eq that) || (
+          topics == that.topics && scrapedAt == that.scrapedAt && incomplete == that.incomplete
+        )
+      case _ => false
+    }
+
+  /** Consistent with [[equals]]: hashes exactly the fields it compares. */
+  override def hashCode(): Int = (topics, scrapedAt, incomplete).##
 }
 
 object TopicSnapshot {
+
+  given CanEqual[TopicSnapshot, TopicSnapshot] = CanEqual.derived
 
   /** Builds a snapshot, and the index over exactly the names it holds.
     *

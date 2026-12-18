@@ -3,11 +3,12 @@ package kui.consumer.application
 import scala.concurrent.duration.*
 
 import cats.effect.IO
+import cats.effect.testkit.TestControl
 
 import kui.consumer.domain.GroupListingPage
 import kui.consumer.domain.fixtures.GroupFixtures
 import kui.kernel.GroupId
-import kui.kernel.error.InfrastructureError
+import kui.kernel.error.{ErrorCode, InfrastructureError}
 import kui.kernel.group.GroupState
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
@@ -49,7 +50,7 @@ final class GroupSnapshotsSuite extends KuiIOSuite {
         ConsumerRig.PortState.Empty.copy(listing = Left(InfrastructureError.Unreachable("kafka", "down")))
       )
       result <- GroupSnapshots.refreshOne[IO](port, None, logger, ConsumerRig.Cluster)
-    } yield assert(result.isLeft)
+    } yield assertEquals(result.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
   }
 
   test("a describe KUI is not allowed to make leaves the rows on screen, marked incomplete") {
@@ -88,42 +89,50 @@ final class GroupSnapshotsSuite extends KuiIOSuite {
   test("pace is None on the first pass and a rate on the second") {
     val moved = ConsumerRig.group("orders", committed = 190L, end = 200L)
 
-    for {
-      logger <- FakeStructuredLogger[IO]
-      port <- ConsumerRig.port(
-        ConsumerRig.PortState.Empty.copy(
-          listing = Right(ConsumerRig.listingOf(List(orders))),
-          described = Right(Map(orders.groupId -> orders))
+    // Virtual time: pace is a rate over the clock, and a real second of sleep is a second of suite time.
+    TestControl.executeEmbed {
+      for {
+        logger <- FakeStructuredLogger[IO]
+        port <- ConsumerRig.port(
+          ConsumerRig.PortState.Empty.copy(
+            listing = Right(ConsumerRig.listingOf(List(orders))),
+            described = Right(Map(orders.groupId -> orders))
+          )
         )
-      )
-      first <- GroupSnapshots.refreshOne[IO](port, None, logger, ConsumerRig.Cluster)
-      _ <- IO.sleep(1.second)
-      _ <- port.state.update(_.copy(described = Right(Map(moved.groupId -> moved))))
-      second <- GroupSnapshots.refreshOne[IO](port, first.toOption, logger, ConsumerRig.Cluster)
-    } yield {
-      assertEquals(first.map(_.summaries.head.pace), Right(None))
-      assert(second.exists(_.summaries.head.pace.exists(_ > 0.0)), "a second pass reported no pace")
-      assertEquals(second.map(_.version), Right(2L))
+        first <- GroupSnapshots.refreshOne[IO](port, None, logger, ConsumerRig.Cluster)
+        _ <- IO.sleep(1.second)
+        _ <- port.state.update(_.copy(described = Right(Map(moved.groupId -> moved))))
+        second <- GroupSnapshots.refreshOne[IO](port, first.toOption, logger, ConsumerRig.Cluster)
+      } yield {
+        assertEquals(first.map(_.summaries.head.pace), Right(None))
+        assert(second.exists(_.summaries.head.pace.exists(_ > 0.0)), "a second pass reported no pace")
+        assertEquals(second.map(_.version), Right(2L))
+      }
     }
   }
 
   test("the cells are released with the resource, so no refresh fiber outlives it") {
-    for {
-      profiles <- ConsumerRig.profiles()
-      port <- ConsumerRig.port(
-        ConsumerRig.PortState.Empty.copy(listing = Right(ConsumerRig.listingOf(List(orders))))
-      )
-      held <- ConsumerRig.snapshots(port, profiles, 50.millis).use { snapshots =>
-        snapshots.of(ConsumerRig.Cluster).map(_.isDefined)
+    TestControl.executeEmbed {
+      for {
+        profiles <- ConsumerRig.profiles()
+        port <- ConsumerRig.port(
+          ConsumerRig.PortState.Empty.copy(listing = Right(ConsumerRig.listingOf(List(orders))))
+        )
+        // Held for a few intervals first, so the loop is provably running before it is released.
+        held <- ConsumerRig.snapshots(port, profiles, 50.millis).use { snapshots =>
+          snapshots.of(ConsumerRig.Cluster).map(_.isDefined) <* IO.sleep(120.millis)
+        }
+        // Nothing to assert about the fiber directly; what matters is that `use` returned, which it
+        // cannot do while a supervised refresh loop is still being awaited.
+        describesAfter <- port.state.get.map(_.describes)
+        // Four refresh intervals of virtual time: a surviving loop would have described again.
+        _ <- IO.sleep(200.millis)
+        describesLater <- port.state.get.map(_.describes)
+      } yield {
+        assert(held)
+        assert(describesAfter >= 2, s"the refresh loop never ran while held: $describesAfter describe(s)")
+        assertEquals(describesLater, describesAfter, clue = "a refresh fiber outlived the resource")
       }
-      // Nothing to assert about the fiber directly; what matters is that `use` returned, which it
-      // cannot do while a supervised refresh loop is still being awaited.
-      describesAfter <- port.state.get.map(_.describes)
-      _ <- IO.sleep(200.millis)
-      describesLater <- port.state.get.map(_.describes)
-    } yield {
-      assert(held)
-      assertEquals(describesLater, describesAfter, clue = "a refresh fiber outlived the resource")
     }
   }
 

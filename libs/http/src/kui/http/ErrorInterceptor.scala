@@ -170,6 +170,17 @@ object ErrorInterceptor {
     * answers `404`, and a path served for both reaches the endpoint that serves it.
     */
   private def shouldRespond(ctx: sttp.tapir.server.interceptor.DecodeFailureContext): Boolean =
+    answersDecodeFailure(ctx)
+
+  /** Whether this decode failure means "this endpoint matched and the request is malformed" — which KUI
+    * answers — rather than "this endpoint is not the one", which lets the router try the next.
+    *
+    * Published so that an interceptor sitting *outside* this one can tell the two apart without a second copy
+    * of the rule: the gateway's authentication and CSRF boundary has to answer a malformed request to a
+    * protected endpoint with `401`/`403` rather than with a `400` that describes the endpoint's schema, while
+    * still leaving every routing miss to fall through to `404` exactly as it does here.
+    */
+  def answersDecodeFailure(ctx: sttp.tapir.server.interceptor.DecodeFailureContext): Boolean =
     ctx.failingInput match {
       case _: EndpointInput.FixedMethod[?] | _: EndpointInput.FixedPath[?] => false
       case _: EndpointInput.PathCapture[?] | _: EndpointInput.PathsCapture[?] =>

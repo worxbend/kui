@@ -2512,7 +2512,10 @@ object services extends Module {
         def moduleDeps = super.moduleDeps ++ Seq(libs.testkit.jvm, domain.test)
 
         def mvnDeps = super.mvnDeps() ++ Seq(
-          mvn"org.typelevel::munit-cats-effect::${Versions.munitCatsEffect}"
+          mvn"org.typelevel::munit-cats-effect::${Versions.munitCatsEffect}",
+          // Virtual time: MutationGuardSuite proves an audit write blocked after the operation returned
+          // survives a cancellation requested mid-write, which only TestControl can order deterministically.
+          mvn"org.typelevel::cats-effect-testkit::${Versions.catsEffect}"
         )
       }
     }
@@ -2921,7 +2924,10 @@ object services extends Module {
         def moduleDeps = super.moduleDeps ++ Seq(libs.testkit.jvm, domain.test)
 
         def mvnDeps = super.mvnDeps() ++ Seq(
-          mvn"org.typelevel::munit-cats-effect::${Versions.munitCatsEffect}"
+          mvn"org.typelevel::munit-cats-effect::${Versions.munitCatsEffect}",
+          // Virtual time: MutationGuardSuite proves an audit write blocked after the operation returned
+          // survives a cancellation requested mid-write, which only TestControl can order deterministically.
+          mvn"org.typelevel::cats-effect-testkit::${Versions.catsEffect}"
         )
       }
     }
@@ -3134,7 +3140,10 @@ object services extends Module {
         def moduleDeps = super.moduleDeps ++ Seq(libs.testkit.jvm, domain.test)
 
         def mvnDeps = super.mvnDeps() ++ Seq(
-          mvn"org.typelevel::munit-cats-effect::${Versions.munitCatsEffect}"
+          mvn"org.typelevel::munit-cats-effect::${Versions.munitCatsEffect}",
+          // Virtual time: MutationGuardSuite proves an audit write blocked after the operation returned
+          // survives a cancellation requested mid-write, which only TestControl can order deterministically.
+          mvn"org.typelevel::cats-effect-testkit::${Versions.catsEffect}"
         )
       }
     }
@@ -3342,7 +3351,10 @@ object services extends Module {
         def moduleDeps = super.moduleDeps ++ Seq(libs.testkit.jvm, domain.test)
 
         def mvnDeps = super.mvnDeps() ++ Seq(
-          mvn"org.typelevel::munit-cats-effect::${Versions.munitCatsEffect}"
+          mvn"org.typelevel::munit-cats-effect::${Versions.munitCatsEffect}",
+          // Virtual time: MutationGuardSuite proves an audit write blocked after the operation returned
+          // survives a cancellation requested mid-write, which only TestControl can order deterministically.
+          mvn"org.typelevel::cats-effect-testkit::${Versions.catsEffect}"
         )
       }
     }

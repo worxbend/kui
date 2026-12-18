@@ -108,7 +108,7 @@ final class InMemoryAlertStore[F[_]: Async] private (
           case index if !held.events(index).isOpen =>
             (clusters, alreadyClosed(event).asLeft[AlertEvent])
           case index =>
-            val closed = held.events(index).resolvedBy(at, AlertResolutionKind.Acknowledged, Some(by))
+            val closed = held.events(index).acknowledged(at, by)
 
             (
               clusters.updated(cluster, held.copy(events = held.events.updated(index, closed))),
@@ -128,7 +128,7 @@ final class InMemoryAlertStore[F[_]: Async] private (
 
         val updated = held.events.map { event =>
           if !event.isOpen then event
-          else if resolved.contains(event.id) then event.resolvedBy(at, AlertResolutionKind.Cleared, None)
+          else if resolved.contains(event.id) then event.cleared(at)
           else
             refreshed
               .get(event.id)

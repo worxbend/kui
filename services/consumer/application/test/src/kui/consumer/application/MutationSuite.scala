@@ -104,8 +104,10 @@ final class MutationSuite extends KuiIOSuite {
       refusedApply <- reset.apply(Caller, ConsumerRig.Cluster, group, token)
       state <- port.state.get
     } yield {
-      assert(refusedPlan.isLeft)
-      assert(refusedApply.isLeft)
+      val undescribed: Either[KuiError, Nothing] =
+        Left(ApplicationError.InvalidState(s"consumer group ${group.value} could not be described"))
+      assertEquals(refusedPlan, undescribed)
+      assertEquals(refusedApply, undescribed)
       assertEquals(state.applied, Nil)
     }
   }
@@ -121,21 +123,36 @@ final class MutationSuite extends KuiIOSuite {
       deletedGroup <- groups.delete(Caller, ConsumerRig.Cluster, group)
       state <- port.state.get
     } yield {
-      assert(deletedOffsets.isLeft)
-      assert(deletedGroup.isLeft)
+      val unknown: Either[KuiError, Nothing] = Left(
+        ApplicationError.InvalidState(
+          s"consumer group ${group.value} members or committed offsets are unknown"
+        )
+      )
+      assertEquals(deletedOffsets, unknown)
+      assertEquals(deletedGroup, unknown)
       assertEquals(state.deletedOffsets, Nil)
       assertEquals(state.deletedGroups, Nil)
     }
   }
 
-  List(
-    "retention moved the beginning" -> Right(
-      window.copy(begin = Map(GroupFixtures.partition(0) -> Offset.unsafe(1L)))
+  private val notRetained: KuiError = ApplicationError.InvalidState(
+    "reset targets are no longer within known retained offsets; preview the reset again"
+  )
+
+  List[(String, Either[KuiError, OffsetWindow], KuiError)](
+    (
+      "retention moved the beginning",
+      Right(window.copy(begin = Map(GroupFixtures.partition(0) -> Offset.unsafe(1L)))),
+      notRetained
     ),
-    "the partition disappeared" -> Right(window.copy(begin = Map.empty)),
-    "the partition lost its leader" -> Right(window.copy(leaderless = scope.partitions)),
-    "the lookup failed" -> Left(ApplicationError.InvalidState("offset lookup failed"))
-  ).foreach { (reason, fresh) =>
+    ("the partition disappeared", Right(window.copy(begin = Map.empty)), notRetained),
+    ("the partition lost its leader", Right(window.copy(leaderless = scope.partitions)), notRetained),
+    (
+      "the lookup failed",
+      Left(ApplicationError.InvalidState("offset lookup failed")),
+      ApplicationError.InvalidState("offset lookup failed")
+    )
+  ).foreach { (reason, fresh, expected) =>
     test(s"reset apply refuses when $reason") {
       for {
         rigged <- rig(emptyGroup)
@@ -147,7 +164,7 @@ final class MutationSuite extends KuiIOSuite {
         result <- reset.apply(Caller, ConsumerRig.Cluster, group, token)
         state <- port.state.get
       } yield {
-        assert(result.isLeft)
+        assertEquals(result, Left(expected))
         assertEquals(state.applied, Nil)
       }
     }
@@ -165,7 +182,7 @@ final class MutationSuite extends KuiIOSuite {
       result <- reset.apply(Caller, ConsumerRig.Cluster, group, planned.getOrElse(fail("plan")).token)
       state <- port.state.get
     } yield {
-      assert(result.isLeft)
+      assertEquals(result, Left(notRetained))
       assertEquals(state.applied, Nil)
     }
   }
@@ -228,7 +245,11 @@ final class MutationSuite extends KuiIOSuite {
       records <- audit.written.get
       invalidated <- invalidations.get
     } yield {
-      assert(applied.isRight, s"apply failed: $applied")
+      assertEquals(
+        applied.map(_.partitions.map(_.proposed.value)),
+        Right(List(0L)),
+        s"apply failed: $applied"
+      )
       assertEquals(
         state.applied.map((id, offsets) => id -> offsets.values.map(_.value).toList),
         List(group -> List(0L))
@@ -357,7 +378,12 @@ final class MutationSuite extends KuiIOSuite {
         Left(ErrorCode.Validation),
         s"a token minted for ${ConsumerRig.Cluster.value} applied on ${neighbour.value}"
       )
-      assert(mine.isRight, "the cluster the token was minted for was refused its own token")
+      assertEquals(
+        mine.map(_.offsets),
+        Right(plan.offsets),
+        "the cluster the token was minted for was refused its own token"
+      )
+      assertEquals(mine.map(_.group), Right(group))
     }
   }
 
@@ -375,7 +401,7 @@ final class MutationSuite extends KuiIOSuite {
       token <- tokens.mint(ConsumerRig.Cluster, plan, ConsumerRig.At.plusSeconds(300))
       forged = token.take(4) + "X" + token.drop(5)
       verified <- tokens.verify(ConsumerRig.Cluster, group, forged, ConsumerRig.At)
-    } yield assert(verified.isLeft)
+    } yield assertEquals(verified.left.map(_.code), Left(ErrorCode.Validation))
   }
 
   test("a refused mutation is audited too, and the Kafka client is never touched") {
@@ -405,7 +431,7 @@ final class MutationSuite extends KuiIOSuite {
       state <- port.state.get
       records <- audit.written.get
     } yield {
-      assert(result.isRight)
+      assertEquals(result, Right(()))
       assertEquals(state.deletedGroups, List(group))
       assertEquals(records.head.before, Some("orders-0=40"))
       assertEquals(records.head.after, None)
@@ -539,7 +565,9 @@ final class MutationSuite extends KuiIOSuite {
         .attempt
       records <- audit.written.get
     } yield {
-      assert(result.isLeft)
+      // The guard audits the failure and then re-raises the exception it was handed, unchanged.
+      assertEquals(result.left.map(_.getClass.getSimpleName), Left("IllegalStateException"))
+      assertEquals(result.left.map(_.getMessage), Left(s"broker auth failed: $secret"))
       assertEquals(records.map(_.outcome), List(MutationOutcome.Failed))
       assertEquals(
         records.head.detail.get("reason"),

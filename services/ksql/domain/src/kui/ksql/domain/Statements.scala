@@ -128,10 +128,13 @@ object KsqlStatement {
     */
   val MaxLength: Int = 16384
 
-  /** The keyword that makes a `SELECT` unbounded. Two words, matched with any run of whitespace between them,
+  /** The clause that makes a `SELECT` unbounded. Two words, matched with any run of whitespace between them,
     * because `EMIT\n  CHANGES` is what a formatted statement looks like.
+    *
+    * `EMIT FINAL` is the same promise with suppression: a windowed aggregate that emits each window once it
+    * closes, for as long as windows keep closing. It never ends either, so it is a push query too.
     */
-  private val EmitChanges = """(?is)\bEMIT\s+CHANGES\b""".r
+  private val PushEmit = """(?is)\bEMIT\s+(?:CHANGES|FINAL)\b""".r
 
   /** The clause that makes a `DROP` destroy data outside ksqlDB.
     *
@@ -163,10 +166,11 @@ object KsqlStatement {
   private def classifyTokens(statement: StatementLexer.Statement): KsqlStatement = {
     val body = statement.text.trim
     val quoteless = statement.tokens.map(token => if token.keyword then token.text else "?").mkString(" ")
+    val subject = statement.dropSubject
 
     val shape =
       if !SelectLeading.matches(quoteless) then StatementShape.Statement
-      else if EmitChanges.findFirstIn(quoteless).isDefined then StatementShape.PushQuery
+      else if PushEmit.findFirstIn(quoteless).isDefined then StatementShape.PushQuery
       else StatementShape.PullQuery
 
     KsqlStatement(
@@ -177,12 +181,9 @@ object KsqlStatement {
       // statement ask for a confirmation nobody can give it — and, far more importantly, so that neither
       // can hide a real one. `StatementsSuite` runs both directions.
       destructive = DropLeading.matches(quoteless) && DeleteTopic.findFirstIn(quoteless).isDefined,
-      target = statement.dropTarget,
-      targetKind = statement.tokens.lift(1).filter(_.keyword).flatMap { token =>
-        if token.text.equalsIgnoreCase("STREAM") then Some(KsqlObjectKind.Stream)
-        else if token.text.equalsIgnoreCase("TABLE") then Some(KsqlObjectKind.Table)
-        else None
-      }
+      // Both from one value, so `target.isDefined == targetKind.isDefined` holds by construction.
+      target = subject.map((_, name) => name),
+      targetKind = subject.map((kind, _) => kind)
     )
   }
 

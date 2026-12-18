@@ -4,6 +4,7 @@ import java.time.Instant
 import java.util.Date
 
 import cats.effect.IO
+import cats.effect.kernel.Resource
 import cats.syntax.all.*
 import com.nimbusds.jose.crypto.RSASSASigner
 import com.nimbusds.jose.jwk.gen.RSAKeyGenerator
@@ -17,7 +18,7 @@ import sttp.client4.testing.{BackendStub, ResponseStub, StubBody}
 import sttp.model.StatusCode
 
 import kui.config.OidcConfig
-import kui.identity.application.PendingLogin
+import kui.identity.application.{OidcProviderPort, PendingLogin}
 import kui.kernel.Secret
 import kui.kernel.error.{ErrorCode, InfrastructureError}
 import kui.testkit.KuiIOSuite
@@ -104,17 +105,21 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
       .whenRequestMatches(_.uri.toString.contains("jwks"))
       .thenRespondAdjust(jwks)
 
-  private def party(backend: Backend[IO], configured: OidcConfig = config) =
-    FakeStructuredLogger[IO].flatMap(logger =>
-      OidcRelyingParty.resource[IO](configured, backend, logger).allocated.map(_._1)
-    )
+  /** The relying party as the composition root holds it: a resource, released when the case is done. */
+  private def party(
+      backend: Backend[IO],
+      configured: OidcConfig = config
+  ): Resource[IO, OidcProviderPort[IO]] =
+    Resource
+      .eval(FakeStructuredLogger[IO])
+      .flatMap(logger => OidcRelyingParty.resource[IO](configured, backend, logger))
 
   private val pending: PendingLogin = PendingLogin("the-nonce", Secret("the-verifier"))
 
   // -----------------------------------------------------------------------------------------------
 
   test("the authorization URL carries everything the provider needs, and the PKCE challenge is a hash") {
-    party(provider(idToken())).flatMap(_.start("the-state")).map {
+    party(provider(idToken())).use(_.start("the-state")).map {
       case Left(error) => fail(error.message)
       case Right((url, waiting)) =>
         assert(url.startsWith(s"$issuer/authorize?"), url)
@@ -136,7 +141,7 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
   }
 
   test("a good token becomes an identity, with the username claim and the groups claim the operator named") {
-    party(provider(idToken())).flatMap(_.complete("the-code", pending)).map {
+    party(provider(idToken())).use(_.complete("the-code", pending)).map {
       case Left(error) => fail(error.message)
       case Right(identity) =>
         assertEquals(identity.name.value, "ada@example.com")
@@ -145,40 +150,40 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
   }
 
   test("a token signed by a key the provider does not publish is refused") {
-    party(provider(idToken(signingKey = otherKey))).flatMap(_.complete("the-code", pending)).map { result =>
+    party(provider(idToken(signingKey = otherKey))).use(_.complete("the-code", pending)).map { result =>
       assertEquals(result.left.toOption.map(_.code), Some(ErrorCode.Unauthenticated))
     }
   }
 
   test("a token for another client is refused, however correctly it is signed") {
-    party(provider(idToken(audience = "somebody-else"))).flatMap(_.complete("the-code", pending)).map {
-      result => assertEquals(result.left.toOption.map(_.code), Some(ErrorCode.Unauthenticated))
+    party(provider(idToken(audience = "somebody-else"))).use(_.complete("the-code", pending)).map { result =>
+      assertEquals(result.left.toOption.map(_.code), Some(ErrorCode.Unauthenticated))
     }
   }
 
   test("a token from another issuer is refused") {
     party(provider(idToken(tokenIssuer = "https://evil.example.com")))
-      .flatMap(_.complete("the-code", pending))
+      .use(_.complete("the-code", pending))
       .map(result => assertEquals(result.left.toOption.map(_.code), Some(ErrorCode.Unauthenticated)))
   }
 
   test("an expired token is refused") {
     party(provider(idToken(expiresAt = Instant.now().minusSeconds(60))))
-      .flatMap(_.complete("the-code", pending))
+      .use(_.complete("the-code", pending))
       .map(result => assertEquals(result.left.toOption.map(_.code), Some(ErrorCode.Unauthenticated)))
   }
 
   test("a token carrying somebody else's nonce is refused, which is what stops a replay") {
     party(provider(idToken(nonce = "another-sign-in")))
-      .flatMap(_.complete("the-code", pending))
+      .use(_.complete("the-code", pending))
       .map(result => assertEquals(result.left.toOption.map(_.code), Some(ErrorCode.Unauthenticated)))
   }
 
   test("every refusal says the same thing, so nothing tells an attacker which check failed") {
     for {
-      badKey <- party(provider(idToken(signingKey = otherKey))).flatMap(_.complete("c", pending))
-      badAudience <- party(provider(idToken(audience = "somebody-else"))).flatMap(_.complete("c", pending))
-      badNonce <- party(provider(idToken(nonce = "another"))).flatMap(_.complete("c", pending))
+      badKey <- party(provider(idToken(signingKey = otherKey))).use(_.complete("c", pending))
+      badAudience <- party(provider(idToken(audience = "somebody-else"))).use(_.complete("c", pending))
+      badNonce <- party(provider(idToken(nonce = "another"))).use(_.complete("c", pending))
     } yield {
       val messages = List(badKey, badAudience, badNonce).map(_.left.toOption.map(_.message))
       assertEquals(messages.distinct.size, 1, messages.toString)
@@ -188,7 +193,7 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
   test("a token with no username claim is refused with a message naming the claim to configure") {
     val nameless = party(provider(idToken(subject = "")))
 
-    nameless.flatMap(_.complete("the-code", pending)).map { result =>
+    nameless.use(_.complete("the-code", pending)).map { result =>
       assert(result.left.toOption.exists(_.message.contains("email")), result.toString)
     }
   }
@@ -196,7 +201,7 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
   test("a provider that is down is an upstream failure, not a refused login") {
     val down = BackendStub[IO](summon).whenAnyRequest.thenRespondServerError()
 
-    party(down).flatMap(_.complete("the-code", pending)).map { result =>
+    party(down).use(_.complete("the-code", pending)).map { result =>
       // `KUI-UPSTREAM-*` rather than `KUI-UNAUTHENTICATED`: the person's credentials were never the
       // problem, and telling them to try their password again would be wrong advice.
       assert(
@@ -216,7 +221,7 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
         StatusCode.BadRequest
       )
 
-    party(refusing).flatMap(_.complete("the-code", pending)).map { result =>
+    party(refusing).use(_.complete("the-code", pending)).map { result =>
       val message = result.left.toOption.map(_.message).getOrElse("")
       assert(!message.contains("s3cret"), message)
       assert(!message.contains("invalid_client"), message)
@@ -250,7 +255,7 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
     // disabled, because the JWT processor rejects a *past* `exp` itself. What only this file's own check
     // refuses is a token that carries **no** `exp` — a token that never stops being a login. Measured:
     // `expiry.forall(_.isBefore(now)) && false` left all twelve cases here green.
-    party(provider(tokenWithoutExpiry)).flatMap(_.complete("the-code", pending)).map { result =>
+    party(provider(tokenWithoutExpiry)).use(_.complete("the-code", pending)).map { result =>
       assertEquals(result.left.toOption.map(_.code), Some(ErrorCode.Unauthenticated), result.toString)
     }
   }
@@ -286,11 +291,15 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
         .thenRespondAdjust(s"""{"access_token":"opaque","id_token":"${idToken()}"}""")
         .whenRequestMatches(_.uri.toString.contains("jwks"))
         .thenRespondAdjust(jwks)
-      relyingParty <- party(backend)
-      first <- relyingParty.complete("the-code", pending)
-      second <- relyingParty.complete("the-code", pending)
+      attempts <- party(backend).use(relyingParty =>
+        (relyingParty.complete("the-code", pending), relyingParty.complete("the-code", pending)).tupled
+      )
     } yield {
-      assert(first.isLeft, "the first attempt should have failed at discovery")
+      val first = attempts._1
+      val second = attempts._2
+
+      // The provider's own status, not a refused login: the person's credentials were never consulted.
+      assertEquals(first, Left(InfrastructureError.Upstream(config.label, StatusCode.GatewayTimeout.code)))
       assertEquals(
         second.toOption.map(_.name.value),
         Some("ada@example.com"),
@@ -303,22 +312,35 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
   // Q02: the discovery document is bound to the configured issuer
   // -----------------------------------------------------------------------------------------------
 
+  /** What a discovery document naming any issuer but the configured one is refused with: the provider is
+    * treated as unreachable, never as a refused login, and the message names no URL from the document.
+    */
+  private val foreignIssuer: InfrastructureError.Unreachable =
+    InfrastructureError.Unreachable(
+      config.label,
+      "the discovery document names a different issuer than the one configured"
+    )
+
   /** Signs in against a provider whose discovery document names `discovered` and whose token says `iss`. */
   private def signInWhereDiscoveryNames(discovered: String, iss: String, configured: OidcConfig = config) =
     party(provider(idToken(tokenIssuer = iss), discoveryNaming(discovered)), configured)
-      .flatMap(_.complete("the-code", pending))
+      .use(_.complete("the-code", pending))
 
   test("a discovery document naming another issuer is refused, even with a token that issuer signed") {
     // Q02: the token's `iss` used to be compared with whatever discovery returned, so a substituted
     // document for `evil` plus a token from `evil` signed by the keys that document published was a login.
     signInWhereDiscoveryNames("https://evil.example.com", "https://evil.example.com").map { result =>
-      assert(result.isLeft, s"a foreign issuer's discovery document was trusted: $result")
+      assertEquals(result, Left(foreignIssuer), s"a foreign issuer's discovery document was trusted: $result")
     }
   }
 
   test("a discovery document naming another issuer refuses the authorization request too") {
-    party(provider(idToken(), discoveryNaming("https://evil.example.com"))).flatMap(_.start("s")).map {
-      result => assert(result.isLeft, s"an authorization URL was built from a foreign document: $result")
+    party(provider(idToken(), discoveryNaming("https://evil.example.com"))).use(_.start("s")).map { result =>
+      assertEquals(
+        result,
+        Left(foreignIssuer),
+        s"an authorization URL was built from a foreign document: $result"
+      )
     }
   }
 
@@ -328,8 +350,16 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
       slashDiscovered <- signInWhereDiscoveryNames(s"$issuer/", s"$issuer/")
       slashConfigured <- signInWhereDiscoveryNames(issuer, issuer, config.copy(issuer = s"$issuer/"))
     } yield {
-      assert(slashDiscovered.isLeft, s"'$issuer/' was accepted for configured '$issuer': $slashDiscovered")
-      assert(slashConfigured.isLeft, s"'$issuer' was accepted for configured '$issuer/': $slashConfigured")
+      assertEquals(
+        slashDiscovered,
+        Left(foreignIssuer),
+        s"'$issuer/' was accepted for configured '$issuer': $slashDiscovered"
+      )
+      assertEquals(
+        slashConfigured,
+        Left(foreignIssuer),
+        s"'$issuer' was accepted for configured '$issuer/': $slashConfigured"
+      )
     }
   }
 
@@ -344,7 +374,7 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
   // -----------------------------------------------------------------------------------------------
 
   private def groupsFrom(groups: Option[AnyRef]) =
-    party(provider(idToken(groups = groups))).flatMap(_.complete("the-code", pending))
+    party(provider(idToken(groups = groups))).use(_.complete("the-code", pending))
 
   test("a groups claim that is a single string is one group") {
     groupsFrom(Some("platform")).map(result =>
@@ -422,8 +452,8 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
     val overlong = "a" * 256
     for {
       trimmed <- party(provider(idToken(subject = "  ada@example.com  ")))
-        .flatMap(_.complete("the-code", pending))
-      tooLong <- party(provider(idToken(subject = overlong))).flatMap(_.complete("the-code", pending))
+        .use(_.complete("the-code", pending))
+      tooLong <- party(provider(idToken(subject = overlong))).use(_.complete("the-code", pending))
     } yield {
       assertEquals(trimmed.map(_.name.value), Right("ada@example.com"))
       assertEquals(tooLong.left.toOption.map(_.code), Some(ErrorCode.Unauthenticated))
@@ -518,8 +548,7 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
           .update(_ :+ (uri -> request.options.maxResponseBodyLength))
           .as(ResponseStub.adjust(body): sttp.client4.Response[StubBody])
       }
-      relyingParty <- party(backend)
-      outcome <- relyingParty.complete("the-code", pending)
+      outcome <- party(backend).use(_.complete("the-code", pending))
       recorded <- seen.get
     } yield {
       assertEquals(outcome.map(_.name.value), Right("ada@example.com"))
@@ -554,11 +583,18 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
         .thenRespondAdjust(s"""{"access_token":"opaque","id_token":"${idToken()}"}""")
         .whenRequestMatches(_.uri.toString.contains("jwks"))
         .thenRespondAdjust(jwks)
-      relyingParty <- party(backend)
-      first <- relyingParty.start("s1")
-      second <- relyingParty.start("s2")
-      third <- relyingParty.complete("the-code", pending)
+      attempts <- party(backend).use(relyingParty =>
+        (
+          relyingParty.start("s1"),
+          relyingParty.start("s2"),
+          relyingParty.complete("the-code", pending)
+        ).tupled
+      )
     } yield {
+      val first = attempts._1
+      val second = attempts._2
+      val third = attempts._3
+
       List(first, second).foreach {
         case Left(InfrastructureError.Unreachable(_, message)) =>
           assert(message.contains("discovery document"), message)
@@ -589,8 +625,8 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
       .thenRespondAdjust(oversizedJwks)
 
     for {
-      tokenResult <- party(badTokenBackend).flatMap(_.complete("the-code", pending))
-      jwksResult <- party(badJwksBackend).flatMap(_.complete("the-code", pending))
+      tokenResult <- party(badTokenBackend).use(_.complete("the-code", pending))
+      jwksResult <- party(badJwksBackend).use(_.complete("the-code", pending))
     } yield {
       tokenResult match {
         case Left(InfrastructureError.Unreachable(_, message)) =>
@@ -632,9 +668,9 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
       .thenRespondF(_ => IO.raiseError[sttp.client4.Response[StubBody]](streamLimitError))
 
     for {
-      discRes <- party(failingDiscovery).flatMap(_.start("s"))
-      tokRes <- party(failingToken).flatMap(_.complete("c", pending))
-      jwksRes <- party(failingJwks).flatMap(_.complete("c", pending))
+      discRes <- party(failingDiscovery).use(_.start("s"))
+      tokRes <- party(failingToken).use(_.complete("c", pending))
+      jwksRes <- party(failingJwks).use(_.complete("c", pending))
     } yield List(discRes -> "discovery document", tokRes -> "token response", jwksRes -> "key set").foreach {
       case (Left(InfrastructureError.Unreachable(_, message)), label) =>
         assert(message.contains(label), s"$label: $message")

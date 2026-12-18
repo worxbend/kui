@@ -75,6 +75,53 @@ final class SignInRoutesSuite extends KuiIOSuite {
 
   private val api = GatewayEndpoints.ApiPrefix
 
+  test("one client cannot start provider sign-ins without limit") {
+    // Every start mints a pending state in the identity service's bounded single-use store, which evicts
+    // its oldest entries when full. Unthrottled, one anonymous cookie could push every other user's
+    // half-finished sign-in out of it. The `withOidcFlow` start counts as the first of the window.
+    withOidcFlow(oidcStarted) { (server, headers) =>
+      (2 to AuthRoutes.MaxOidcStartsPerIp + 1).toList
+        .traverse(_ => server.post(s"$api/auth/oidc/start", headers))
+        .map { responses =>
+          assert(responses.init.forall(_.code.code == 200), responses.map(_.code.code).toString)
+          assertEquals(responses.last.code.code, 429, responses.last.body)
+          assertEquals(decode[ErrorEnvelope](responses.last.body).map(_.code), Right("KUI-AUTH-RATE-LIMITED"))
+        }
+    }
+  }
+
+  test("one client cannot drive provider callbacks without limit, even with states that are refused") {
+    // The limit runs ahead of the state check: every callback that gets past it is a token-endpoint round
+    // trip on this deployment's credentials, and a refused state is no reason to stop counting.
+    withOidcFlow(signedIn) { (server, headers) =>
+      (1 to AuthRoutes.MaxOidcCallbacksPerIp + 1).toList
+        .traverse(_ => server.getWithoutFollowing(s"$api/auth/oidc/callback?code=c&state=guessed", headers))
+        .map { responses =>
+          assert(responses.init.forall(_.code.code == 401), responses.map(_.code.code).toString)
+          assertEquals(responses.last.code.code, 429, responses.last.body)
+        }
+    }
+  }
+
+  test("the start and callback budgets are separate, so exhausting one does not lock out the other") {
+    withOidcFlow(oidcStarted) { (server, headers) =>
+      for {
+        callbacks <- (1 to AuthRoutes.MaxOidcCallbacksPerIp + 1).toList.traverse(_ =>
+          server.getWithoutFollowing(s"$api/auth/oidc/callback?code=c&state=guessed", headers)
+        )
+        start <- server.post(s"$api/auth/oidc/start", headers)
+      } yield {
+        assertEquals(callbacks.last.code.code, 429, callbacks.last.body)
+        assertEquals(start.code.code, 200, start.body)
+      }
+    }
+  }
+
+  private def oidcStarted: ServiceBehaviour =
+    ServiceBehaviour.Ok(
+      kui.identity.contract.dto.OidcStartResponse("https://issuer.example/authorize", "the-state").asJson
+    )
+
   test("login budgets canonicalize padded and mixed-case account names") {
     identityAnswering(changeRequired).use { identity =>
       GatewayTestServer.resource(identity = Some(identity)).use { server =>

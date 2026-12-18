@@ -2,12 +2,14 @@ package kui.ksql.application
 
 import scala.concurrent.duration.DurationInt
 
-import cats.effect.IO
+import cats.effect.testkit.TestControl
+import cats.effect.{Deferred, IO, Ref}
 import munit.CatsEffectSuite
 
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.ksql.domain.KsqlStatement
 import kui.security.audit.MutationOutcome
+import kui.testkit.fakes.FailingStructuredLogger
 
 /** The only way a statement runs in this service (ADR-047), driven directly.
   *
@@ -63,12 +65,13 @@ final class MutationGuardSuite extends CatsEffectSuite {
     // message services wrote `Failed` here and W6-A1 repaired both; this is not a third.
     recording.flatMap { (guard, sink) =>
       for {
+        started <- Deferred[IO, Unit]
         fiber <- guard
           .guard(alice, cluster, statement, "ksql.statement")(
-            IO.sleep(1.minute).as(Right(()): Either[KuiError, Unit])
+            started.complete(()) >> IO.never[Either[KuiError, Unit]]
           )
           .start
-        _ <- IO.sleep(50.millis)
+        _ <- started.get
         _ <- fiber.cancel
         entries <- sink.entries.get
       } yield {
@@ -104,7 +107,7 @@ final class MutationGuardSuite extends CatsEffectSuite {
           .attempt
         entries <- sink.entries.get
       } yield {
-        assert(thrown.isLeft, clue = thrown)
+        assertEquals(thrown.left.map(_.getMessage), Left("boom"))
         assertEquals(entries.map(_.outcome), List(MutationOutcome.Failed))
       }
     }
@@ -183,6 +186,51 @@ final class MutationGuardSuite extends CatsEffectSuite {
       val renderedLogs = logs.map(_.message).mkString("\n")
       assert(renderedLogs.contains("IllegalStateException"), renderedLogs)
       assert(!renderedLogs.contains(sinkCanary), renderedLogs)
+    }
+  }
+
+  test("a cancellation requested while the success record is written still records it exactly once") {
+    TestControl.executeEmbed {
+      for {
+        auditStarted <- Deferred[IO, Unit]
+        releaseAudit <- Deferred[IO, Unit]
+        entries <- Ref.of[IO, List[KsqlStatementRecord]](Nil)
+        blocking = new KsqlStatementSink[IO] {
+          def record(entry: KsqlStatementRecord): IO[Unit] =
+            auditStarted.complete(()) >> releaseAudit.get >> entries.update(_ :+ entry)
+        }
+        guard <- guardWith(blocking)
+        running <- guard
+          .guard(alice, cluster, statement, "ksql.statement")(IO.pure(Right(()): Either[KuiError, Unit]))
+          .start
+        _ <- auditStarted.get
+        cancelling <- running.cancel.start
+        _ <- IO.sleep(1.milli)
+        _ <- releaseAudit.complete(())
+        _ <- cancelling.joinWithNever
+        written <- entries.get
+      } yield assertEquals(written.map(_.outcome), List(MutationOutcome.Succeeded))
+    }
+  }
+
+  test("a failing sink and a failing fallback logger cannot replace the statement's own result") {
+    val guard = MutationGuard.make[IO](
+      new Source(Map.empty),
+      failingSink,
+      new FailingStructuredLogger[IO](new IllegalStateException("log disk full"))
+    )
+    val failure = new RuntimeException("the client raised")
+
+    for {
+      succeeded <- guard.guard(alice, cluster, statement, "ksql.statement")(
+        IO.pure(Right(9): Either[KuiError, Int])
+      )
+      raised <- guard
+        .guard(alice, cluster, statement, "ksql.statement")(IO.raiseError[Either[KuiError, Int]](failure))
+        .attempt
+    } yield {
+      assertEquals(succeeded, Right(9))
+      assert(raised.left.exists(_ eq failure), s"the original throwable was replaced: $raised")
     }
   }
 }

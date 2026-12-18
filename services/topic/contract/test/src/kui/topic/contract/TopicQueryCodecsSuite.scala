@@ -68,6 +68,14 @@ final class TopicQueryCodecsSuite extends ScalaCheckSuite {
     assertEquals(refusedField(sortCodec.decode("")), Some("sort"))
   }
 
+  test("aSortWithAnythingButExactlyOneSeparatorIsADecodeFailure") {
+    // `String.split` drops trailing empty segments, which would read every one of these trailing-colon
+    // spellings as `name:asc` and accept a parameter `encode` could never have written.
+    List("name:asc:", "name:asc:::", ":asc", "name:", ":", "::", "name:asc:extra", "name::asc").foreach { raw =>
+      assertEquals(refusedField(sortCodec.decode(raw)), Some("sort"), raw)
+    }
+  }
+
   test("anUnknownModeIsADecodeFailure") {
     assertEquals(modeCodec.decode("plain"), DecodeResult.Value(SearchMode.Plain))
     assertEquals(modeCodec.decode("fts"), DecodeResult.Value(SearchMode.Fts))

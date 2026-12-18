@@ -1,6 +1,6 @@
 package kui.gateway.application.capability
 
-import scala.concurrent.duration.DurationInt
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 import cats.effect.IO
 import cats.effect.kernel.{Ref, Resource}
@@ -286,6 +286,88 @@ final class ReadinessPollerSuite extends CatsEffectSuite {
     TestControl.executeEmbed(program).map { (before, after, state) =>
       assert(after > before, "probe did not poll")
       assertEquals(state, CapabilityState.Available)
+    }
+  }
+
+  test("concurrentProbesShareOnePollRatherThanQueueingOneEach") {
+    // Each press used to queue a poll of its own behind the last, so fifty concurrent presses — or one
+    // script — meant fifty sequential round trips to the upstream. Callers who arrive together now share one
+    // queued probe: at most the poll a scheduled tick may already have in flight, the probe that waited for
+    // it, and one more for callers who arrived after that probe had started.
+    val program = stub(cluster, ServiceHealth.Slow(1.second)).flatMap { slow =>
+      Concurrency.wrap[IO](slow).flatMap { watched =>
+        fixture(List(watched)).use { (_, _, trigger) =>
+          for {
+            before <- watched.polls
+            _ <- List.fill(50)(trigger.probe(cluster)).parSequence_
+            after <- watched.polls
+            peak <- watched.peak
+          } yield (after - before, peak)
+        }
+      }
+    }
+
+    TestControl.executeEmbed(program).map { (polls, peak) =>
+      assert(polls >= 1, "the probes returned without polling at all")
+      assert(polls <= 3, s"fifty concurrent probes made $polls polls; they were not coalesced")
+      assertEquals(peak, 1, "a shared probe overlapped another poll")
+    }
+  }
+
+  test("aProbeIsAnsweredByAPollThatStartedAfterItAskedAndLaterArrivalsShareIt") {
+    // Coalescing must not cost freshness: a caller is never handed a poll that began before it pressed the
+    // button. Each poll here takes exactly two virtual seconds (two calls of one second each), so a probe
+    // that returns sooner than that after it asked was answered by a poll already under way.
+    val pollTakes = 2.seconds
+
+    def timed(trigger: Trigger[IO], after: FiniteDuration): IO[(FiniteDuration, FiniteDuration)] =
+      IO.sleep(after) *> IO.monotonic.flatMap(asked =>
+        trigger.probe(cluster) *> IO.monotonic.map(done => (asked, done))
+      )
+
+    val program = stub(cluster, ServiceHealth.Slow(1.second)).flatMap { slow =>
+      fixture(List(slow)).use { (_, _, trigger) =>
+        (timed(trigger, 0.seconds), timed(trigger, 500.millis), timed(trigger, 700.millis)).parTupled
+      }
+    }
+
+    TestControl.executeEmbed(program).map { case (first, second, third) =>
+      List(first, second, third).foreach { (asked, done) =>
+        assert(
+          done - asked >= pollTakes,
+          s"asked at $asked and answered at $done, by a poll older than the ask"
+        )
+      }
+      // The third caller arrived while the second was still queued behind the first, so they share one poll.
+      assertEquals(third._2, second._2)
+    }
+  }
+
+  test("aProbeWhoseCallerGoesAwayDoesNotStrandTheCallersWhoJoinedIt") {
+    // A queued probe is led by whichever caller arrived first. If that caller is cancelled while it waits —
+    // the browser tab closed — the callers who joined it must still get a poll, rather than waiting for ever
+    // on a result nobody is going to produce.
+    val program = stub(cluster, ServiceHealth.Slow(1.second)).flatMap { slow =>
+      fixture(List(slow)).use { (_, _, trigger) =>
+        for {
+          inFlight <- trigger.probe(cluster).start
+          _ <- IO.sleep(100.millis)
+          abandoned <- trigger.probe(cluster).start
+          _ <- IO.sleep(100.millis)
+          asked <- IO.monotonic
+          joined <- trigger.probe(cluster).start
+          _ <- IO.sleep(300.millis)
+          _ <- abandoned.cancel
+          outcome <- joined.join.timeout(1.minute)
+          done <- IO.monotonic
+          _ <- inFlight.joinWithNever
+        } yield (outcome.isSuccess, done - asked)
+      }
+    }
+
+    TestControl.executeEmbed(program).map { (succeeded, waited) =>
+      assert(succeeded, "the caller who joined a cancelled probe did not get an answer")
+      assert(waited >= 2.seconds, s"answered after $waited, by a poll that began before it asked")
     }
   }
 

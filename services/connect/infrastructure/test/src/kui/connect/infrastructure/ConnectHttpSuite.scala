@@ -475,8 +475,9 @@ final class ConnectHttpSuite extends KuiIOSuite {
           .operate(elastic, ConnectorOperation.Restart)
         methods <- asked.get
       } yield {
-        assert(answer.isLeft, clue = answer)
-        assert(!methods.contains("POST"))
+        assertEquals(answer.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+        assert(clue(answer.left.map(_.message).swap.getOrElse("")).contains("task identities"))
+        assertEquals(methods, List("GET", "GET"))
       }
     }
   }

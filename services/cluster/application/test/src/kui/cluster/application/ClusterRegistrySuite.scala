@@ -134,6 +134,27 @@ final class ClusterRegistrySuite extends munit.CatsEffectSuite {
     } yield assertEquals(resolved.storeHealth, StoreHealth.NotConfigured)
   }
 
+  test("applyStoredResolvesAnAlreadyDecodedListWithoutListingTheStoreAgain") {
+    // The change feed hands the registry the full decoded list; reloading from it would decode every
+    // `cluster/<id>` record a second time for an answer already in hand.
+    for {
+      store <- FakeClusterConfigStore.make[IO](List(prod))
+      built <- registry(List(staging), store)
+      registryUnderTest = built._1
+      before <- registryUnderTest.snapshot
+      listedBefore <- store.calls.map(_.count(_ == "list"))
+      removed <- registryUnderTest.applyStored(Nil)
+      unchanged <- registryUnderTest.applyStored(Nil)
+      listedAfter <- store.calls.map(_.count(_ == "list"))
+    } yield {
+      assertEquals(before.profiles.keySet, Set(prod.id, staging.id))
+      assertEquals(removed.profiles.keySet, Set(staging.id))
+      assertEquals(removed.version.value, before.version.value + 1L)
+      assertEquals(unchanged.version, removed.version, "an identical list must not move the ETag")
+      assertEquals(listedAfter, listedBefore, "the store must not be listed again")
+    }
+  }
+
   test("versionBumpsOnlyOnARealChange") {
     for {
       store <- FakeClusterConfigStore.make[IO](List(prod))

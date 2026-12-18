@@ -131,15 +131,28 @@ object TopicQueryCodecs {
     */
   given sortCodec: TapirCodec[String, Sort[TopicSortField], TextPlain] =
     TapirCodec.string.mapDecode { raw =>
-      raw.split(SortSeparator).toList match {
-        case field :: direction :: Nil =>
+      splitOnce(raw) match {
+        case Some((field, direction)) =>
           (TopicSortField.fromWire(field), SortOrder.fromWire(direction)) match {
             case (Some(sortField), Some(order)) => DecodeResult.Value(Sort(sortField, order))
             case _ => refuse(raw, ValidationError.Format(SortParam, sortExpected, raw))
           }
-        case _ => refuse(raw, ValidationError.Format(SortParam, sortExpected, raw))
+        case None => refuse(raw, ValidationError.Format(SortParam, sortExpected, raw))
       }
     }(sort => s"${sort.field.wire}$SortSeparator${sort.order.wire}")
+
+  /** Splits `raw` at its one and only separator.
+    *
+    * Exact rather than `String.split`, whose default drops trailing empty segments and so would read
+    * `name:asc:` or `name:asc:::` as `name:asc` — accepting a malformed parameter and breaking the rule that
+    * every accepted value is one `encode` could have written. Anything but exactly one separator is refused.
+    */
+  private def splitOnce(raw: String): Option[(String, String)] = {
+    val at = raw.indexOf(SortSeparator.toInt)
+    Option.when(at >= 0 && raw.indexOf(SortSeparator.toInt, at + 1) < 0) {
+      (raw.substring(0, at), raw.substring(at + 1))
+    }
+  }
 
   /** `page` and `pageSize` are decoded as plain integers and validated here rather than through
     * `KernelSchemas`' codec for `PositiveInt`, for one reason: the field name in the 400.

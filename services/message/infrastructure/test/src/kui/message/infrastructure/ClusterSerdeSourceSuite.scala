@@ -171,6 +171,72 @@ final class ClusterSerdeSourceSuite extends KuiIOSuite {
       recorded.update(_ :+ (serde, topic, reason))
   }
 
+  /** Deserialize-side metrics that remember what they were told, and can be made to fail. */
+  private def decodeMetrics(
+      failed: Ref[IO, List[(SerdeName, Target, TopicName)]],
+      detected: Ref[IO, List[SerdeName]],
+      broken: Boolean = false
+  ): SerdeMetrics[IO] = new SerdeMetrics[IO] {
+    private def orFail(write: IO[Unit]): IO[Unit] =
+      if broken then IO.raiseError(new IllegalStateException("metrics backend down")) else write
+    def deserializeFailed(serde: SerdeName, target: Target, topic: TopicName): IO[Unit] =
+      orFail(failed.update(_ :+ (serde, target, topic)))
+    def autodetected(serde: SerdeName): IO[Unit] = orFail(detected.update(_ :+ serde))
+    def serializeFailed(serde: SerdeName, topic: TopicName, reason: SerializeFailureReason): IO[Unit] =
+      orFail(IO.unit)
+  }
+
+  test("a decode that fell back to the fallback counts a deserialize failure against the intended serde") {
+    for {
+      failed <- Ref.of[IO, List[(SerdeName, Target, TopicName)]](Nil)
+      detected <- Ref.of[IO, List[SerdeName]](Nil)
+      _ <- ClusterSerdes.resource[IO](profile, List(brokenFactory)).use { serdes =>
+        new ClusterSerdeSource[IO](Map(cluster -> serdes), decodeMetrics(failed, detected))
+          .decode(cluster, topic, Target.Value, requested = None, bytes = Some(NotUtf8))
+          .void
+      }
+      failures <- failed.get
+      detections <- detected.get
+    } yield {
+      assertEquals(failures, List((SerdeName.Json, Target.Value, topic)))
+      assertEquals(detections, Nil, clue = "no serde claimed these bytes")
+    }
+  }
+
+  test("a payload claimed by auto-detection counts as autodetected and not as a failure") {
+    for {
+      failed <- Ref.of[IO, List[(SerdeName, Target, TopicName)]](Nil)
+      detected <- Ref.of[IO, List[SerdeName]](Nil)
+      decoded <- ClusterSerdes.resource[IO](profile, List(brokenFactory)).use { serdes =>
+        new ClusterSerdeSource[IO](Map(cluster -> serdes), decodeMetrics(failed, detected))
+          .decode(
+            cluster,
+            topic,
+            Target.Value,
+            requested = None,
+            bytes = Some("""{"id":7}""".getBytes("UTF-8"))
+          )
+      }
+      failures <- failed.get
+      detections <- detected.get
+    } yield {
+      assertEquals(failures, Nil)
+      assertEquals(detections, List(decoded._1.serde))
+    }
+  }
+
+  test("a metrics backend that fails never fails the decode") {
+    for {
+      failed <- Ref.of[IO, List[(SerdeName, Target, TopicName)]](Nil)
+      detected <- Ref.of[IO, List[SerdeName]](Nil)
+      outcome <- ClusterSerdes.resource[IO](profile, List(brokenFactory)).use { serdes =>
+        new ClusterSerdeSource[IO](Map(cluster -> serdes), decodeMetrics(failed, detected, broken = true))
+          .decode(cluster, topic, Target.Value, requested = None, bytes = Some(NotUtf8))
+          .attempt
+      }
+    } yield assert(outcome.isRight, s"a broken counter failed the decode: $outcome")
+  }
+
   test("decode distinguishes absent null payloads from present zero-byte empty payloads") {
     sourceOver { source =>
       for {

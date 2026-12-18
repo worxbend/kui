@@ -280,6 +280,10 @@ object AdminConversions {
   private[kafka] def partition(raw: TopicPartition): kui.kernel.TopicPartition =
     kui.kernel.TopicPartition(TopicName.unsafe(raw.topic), PartitionId.unsafe(raw.partition))
 
+  /** The inverse of `partition`: KUI's partition, as the `Admin` client names it. */
+  private[kafka] def kafkaPartition(partition: kui.kernel.TopicPartition): TopicPartition =
+    new TopicPartition(partition.topic.value, partition.partition.value)
+
   private[kafka] def groupOperation(raw: AclOperation): GroupOperation = raw match {
     case AclOperation.DESCRIBE => GroupOperation.Describe
     case AclOperation.READ => GroupOperation.Read

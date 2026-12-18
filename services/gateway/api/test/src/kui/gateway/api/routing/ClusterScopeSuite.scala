@@ -73,6 +73,27 @@ final class ClusterScopeSuite extends FunSuite {
     )
   }
 
+  test("a doubled slash before clusters still scopes the request to the cluster the router chose") {
+    // The router (Netty's `pathSegments`) drops empty segments, so `/api/v1//clusters/prod-eu/...` is served
+    // by the `prod-eu` route. Reading the `""` as "not a cluster path" used to check that request as one about
+    // no cluster at all — no cluster gate, no read-only flag — while the route acted on `prod-eu`.
+    val raw = List("api", "v1", "", "clusters", "prod-eu", "topics", "payments")
+    assertEquals(ClusterScope.of(raw), cluster("prod-eu"))
+    assertEquals(ClusterScope.of(List("", "api", "", "v1", "clusters", "", "prod-eu")), cluster("prod-eu"))
+  }
+
+  test("a trailing slash after a cluster path keeps its cluster") {
+    assertEquals(ClusterScope.of(List("api", "v1", "clusters", "prod-eu", "brokers", "")), cluster("prod-eu"))
+    assertEquals(ClusterScope.of(List("api", "v1", "clusters", "")), ClusterScope.Scope.None)
+  }
+
+  test("empty segments never turn a malformed id into a well-formed one, or the reverse") {
+    ClusterScope.of(List("api", "v1", "", "clusters", "NOT A SLUG", "")) match {
+      case ClusterScope.Scope.Malformed(raw, _) => assertEquals(raw, "NOT A SLUG")
+      case other => fail(s"a malformed id behind a doubled slash must stay malformed: $other")
+    }
+  }
+
   test("the segment is read off the contract rather than typed again") {
     assertEquals(ClusterScope.Segment, kui.cluster.contract.ClusterEndpoints.ClustersSegment)
   }

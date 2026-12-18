@@ -89,6 +89,17 @@ final class TopicStatisticsSuite extends KuiSuite {
     assertEquals(snapshot.names.map(_.value), Vector("audit", "orders", "payments"))
   }
 
+  test("aTopicInBothHalvesOfAnOverlappingSnapshotIsCountedOnce") {
+    val snapshot = TopicSnapshot.of(
+      Vector(row("orders", 1, Some(1L)), row("payments", 1, Some(1L))),
+      at,
+      Map(TopicName.unsafe("payments") -> "unreadable")
+    )
+
+    assertEquals(TopicStatistics.of(snapshot).topicCount, 2)
+    assertEquals(snapshot.names.size, snapshot.names.distinct.size)
+  }
+
   private def partition(id: Int, size: Option[Long]): PartitionView =
     PartitionView
       .from(

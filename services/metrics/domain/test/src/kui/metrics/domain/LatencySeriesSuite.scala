@@ -18,6 +18,30 @@ final class LatencySeriesSuite extends FunSuite {
   private def sample(at: Instant, produce: Double, fetch: Double): LatencySample =
     LatencySample(at, Some(produce), Some(fetch))
 
+  test("a non-finite percentile never wins the worst-of fold") {
+    val at = noon.minusSeconds(600)
+    val series = LatencySeries.over(
+      range,
+      noon,
+      List(
+        sample(at, Double.NaN, Double.PositiveInfinity),
+        sample(at.plusSeconds(30), 7.0, 2.0),
+        sample(at.plusSeconds(60), Double.PositiveInfinity, Double.NaN)
+      )
+    )
+
+    val measured = series.buckets.filter(!_.isAbsent)
+    assertEquals(measured.size, 1)
+    assertEquals(measured.head.produceP99Millis, Some(7.0))
+    assertEquals(measured.head.fetchP99Millis, Some(2.0))
+  }
+
+  test("worst of nothing but non-finite readings is absent") {
+    assertEquals(Bucketing.worst(List(Double.NaN, Double.NegativeInfinity, Double.PositiveInfinity)), None)
+    assertEquals(Bucketing.worst(List(Double.NaN, 1.0, -3.0)), Some(1.0))
+    assertEquals(Bucketing.worst(Nil), None)
+  }
+
   test("several samples in one step fold to the worst percentile, not to their mean") {
     // Three scrapes inside one five-minute bucket. A mean would draw 20 ms and hide the 50 ms spike
     // inside a quiet five minutes, which is exactly the reading the card is drawn for. There is also no

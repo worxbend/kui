@@ -4,7 +4,7 @@ import java.time.Instant
 
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
-import cats.effect.kernel.{Async, Clock, Ref, Resource}
+import cats.effect.kernel.{Async, Clock, Deferred, Outcome, Ref, Resource}
 import cats.effect.std.{Random, Semaphore, Supervisor}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
@@ -105,7 +105,13 @@ object ReadinessPoller {
       window <- Ref.of[F, LatencyWindow](LatencyWindow.empty())
       lastWarn <- Ref.of[F, Option[Instant]](None)
       inFlight <- Semaphore[F](1)
-    } yield new ServicePoller[F](client, signals, interval, logger, window, lastWarn, inFlight)
+      queued <- Ref.of[F, Option[Deferred[F, ProbeResult]]](None)
+    } yield new ServicePoller[F](client, signals, interval, logger, window, lastWarn, inFlight, queued)
+
+  /** What a probe that others joined ended with: the poll's outcome, or `None` when the probe that would have
+    * run it was cancelled first and the callers who joined it have to ask again.
+    */
+  private type ProbeResult = Option[Either[Throwable, Unit]]
 
   /** Turns a failed poll into the reason code the user will read.
     *
@@ -132,7 +138,8 @@ object ReadinessPoller {
       logger: StructuredLogger[F],
       window: Ref[F, LatencyWindow],
       lastWarn: Ref[F, Option[Instant]],
-      inFlight: Semaphore[F]
+      inFlight: Semaphore[F],
+      queued: Ref[F, Option[Deferred[F, ProbeResult]]]
   ) {
 
     val service: ServiceId = client.service
@@ -146,8 +153,58 @@ object ReadinessPoller {
 
     /** Waits for any poll in flight, then polls. Used by `probeNow`, whose caller is a person who just
       * pressed a button and is entitled to a fresh answer rather than a skipped tick.
+      *
+      * ==Callers who arrive together share one poll==
+      *
+      * "A fresh answer" means a poll that *started after the caller asked*, and that is all it means. So
+      * every caller who arrives while a poll is in flight joins one queued probe, which runs as soon as the
+      * permit is free and answers all of them; it stops admitting callers the moment it starts, so a caller
+      * arriving after that queues the next one and is never handed a poll that began before it asked.
+      *
+      * Without this, each press queued a poll of its own behind the last, so a hundred concurrent presses —
+      * or one script — meant a hundred sequential round trips to the upstream, each holding every later
+      * caller's request open. With it, any number of concurrent presses cost at most the poll in flight plus
+      * one more.
       */
-    def pollNow: F[Unit] = inFlight.permit.use(_ => poll)
+    def pollNow: F[Unit] =
+      Deferred[F, ProbeResult].flatMap { mine =>
+        queued.modify {
+          case Some(waiting) => (Some(waiting), join(waiting))
+          case None => (Some(mine), lead(mine))
+        }.flatten
+      }
+
+    /** Waits for the queued probe and answers as it does. A probe abandoned before it polled — its caller
+      * went away while it waited for the permit — answered nobody, so its followers ask again.
+      */
+    private def join(waiting: Deferred[F, ProbeResult]): F[Unit] =
+      waiting.get.flatMap {
+        case Some(result) => Async[F].fromEither(result)
+        case None => pollNow
+      }
+
+    /** Runs the queued probe: waits for the poll in flight, closes the queue, polls, and hands every caller
+      * who joined the same outcome. The queue is closed again on every exit, so a cancelled or failed probe
+      * can never leave later callers waiting on a result that is not coming.
+      */
+    private def lead(mine: Deferred[F, ProbeResult]): F[Unit] =
+      inFlight.permit
+        .use(_ => close(mine) *> poll)
+        .guaranteeCase { outcome =>
+          val result: ProbeResult = outcome match {
+            case Outcome.Succeeded(_) => Some(Right(()))
+            case Outcome.Errored(error) => Some(Left(error))
+            case Outcome.Canceled() => None
+          }
+          close(mine) *> mine.complete(result).void
+        }
+
+    /** Stops `probe` admitting callers, if it is still the one that is admitting them. */
+    private def close(probe: Deferred[F, ProbeResult]): F[Unit] =
+      queued.update {
+        case Some(current) if current eq probe => None
+        case other => other
+      }
 
     private def pollIfFree: F[Unit] =
       inFlight.tryAcquire.flatMap {

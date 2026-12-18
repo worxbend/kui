@@ -47,7 +47,8 @@ import kui.message.domain.ProducedAt
   * that fails halfway says which half — see [[RecordProducer.send]].
   */
 final class KafkaRecordProducer[F[_]: Async] private (
-    producer: KafkaProducer[F, Array[Byte], Array[Byte]]
+    producer: KafkaProducer[F, Array[Byte], Array[Byte]],
+    apiTimeoutMs: Long
 ) extends RecordProducer[F] {
 
   def partitionCount(topic: TopicName): F[Either[KuiError, Int]] =
@@ -56,7 +57,7 @@ final class KafkaRecordProducer[F[_]: Async] private (
       .map(_.size)
       .attempt
       .map {
-        case Left(failure) => KafkaErrorMapper.map("partitionsFor", failure).asLeft[Int]
+        case Left(failure) => KafkaErrorMapper.map("partitionsFor", failure, apiTimeoutMs).asLeft[Int]
         // An empty partition list means the broker has no such topic, which is a 404 rather than a
         // produce that silently goes nowhere.
         //
@@ -75,9 +76,11 @@ final class KafkaRecordProducer[F[_]: Async] private (
       records: List[RawProducerRecord]
   ): F[Either[KuiError, List[Either[KuiError, ProducedAt]]]] =
     KafkaRecordProducer
-      .dispatch(records)(record => producer.produce(Chunk.singleton(kafkaRecordOf(record))))
+      .dispatch(records, KafkaRecordProducer.stopsDispatch)(record =>
+        producer.produce(Chunk.singleton(kafkaRecordOf(record)))
+      )
       .map(_.map {
-        case Left(failure) => KafkaErrorMapper.map("produce", failure).asLeft[ProducedAt]
+        case Left(failure) => KafkaErrorMapper.map("produce", failure, apiTimeoutMs).asLeft[ProducedAt]
         case Right(acknowledged) => producedAt(acknowledged)
       }.asRight[KuiError])
 
@@ -134,18 +137,45 @@ final class KafkaRecordProducer[F[_]: Async] private (
 
 object KafkaRecordProducer {
 
-  /** Dispatch errors belong to that record, not to the entire already-dispatched batch. */
-  private[infrastructure] def dispatch[F[_]: Async, A, B](records: List[A])(
+  /** Dispatch errors belong to that record, not to the entire already-dispatched batch.
+    *
+    * Unless `stopDispatchOn` says the failure is about the connection rather than the record. Each dispatch
+    * can block for up to `max.block.ms` waiting for metadata, so carrying on after "the broker is
+    * unreachable" multiplies that wait by every remaining record — thirty seconds times a thousand records is
+    * a request that never answers. Records not yet dispatched then fail fast with that same error, while
+    * every record already dispatched is still awaited, so each outcome stays attributed to its own record.
+    */
+  private[infrastructure] def dispatch[F[_]: Async, A, B](
+      records: List[A],
+      stopDispatchOn: Throwable => Boolean = (_: Throwable) => false
+  )(
       send: A => F[F[B]]
-  ): F[List[Either[Throwable, B]]] =
-    records
-      .traverse(record => Async[F].defer(send(record)).attempt)
-      .flatMap(
-        _.traverse {
-          case Left(error) => error.asLeft[B].pure[F]
-          case Right(pending) => pending.attempt
-        }
-      )
+  ): F[List[Either[Throwable, B]]] = {
+    def dispatchAll(
+        rest: List[A],
+        dispatched: Vector[Either[Throwable, F[B]]]
+    ): F[Vector[Either[Throwable, F[B]]]] =
+      rest match {
+        case Nil => dispatched.pure[F]
+        case record :: tail =>
+          Async[F].defer(send(record)).attempt.flatMap {
+            case Left(error) if stopDispatchOn(error) =>
+              (dispatched ++ Vector.fill(rest.size)(error.asLeft[F[B]])).pure[F]
+            case outcome => dispatchAll(tail, dispatched :+ outcome)
+          }
+      }
+
+    dispatchAll(records, Vector.empty).flatMap(
+      _.toList.traverse {
+        case Left(error) => error.asLeft[B].pure[F]
+        case Right(pending) => pending.attempt
+      }
+    )
+  }
+
+  /** A dispatch failure that says the connection is gone, so the rest of the batch cannot fare better. */
+  private[infrastructure] def stopsDispatch(failure: Throwable): Boolean =
+    KafkaErrorMapper.classify(failure) == KafkaErrorMapper.FailureClass.Reconnect
 
   /** A producer per cluster, opened for one request and closed when it ends or is cancelled.
     *
@@ -184,8 +214,8 @@ object KafkaRecordProducer {
                   .attempt
                   .map(
                     _.bimap(
-                      KafkaErrorMapper.map("openProducer", _),
-                      producer => new KafkaRecordProducer[F](producer)
+                      KafkaErrorMapper.map("openProducer", _, connection.admin.apiTimeout.toMillis),
+                      producer => new KafkaRecordProducer[F](producer, connection.admin.apiTimeout.toMillis)
                     )
                   )
             }

@@ -143,6 +143,29 @@ final class HttpClusterProfilesSuite extends CatsEffectSuite {
     )
   }
 
+  test("everyRequestIsSignedAsKuiItselfAndNotAsARoleLessBearer") {
+    // The cluster service admits exactly a `System` principal on its profile-distribution routes whatever the
+    // deployment's roles say. Signed as a role-less `Bearer`, every request was refused - or silently
+    // filtered to nothing - under enterprise RBAC with no default role, and every consuming service ran with
+    // no clusters while reporting itself healthy.
+    TestControl.executeEmbed(
+      for {
+        fake <- fake(Behaviour.of(profile(Prod, 1L)))
+        _ <- client(fake, fastConfig).use((_, _) => IO.unit)
+        tokens <- fake.tokens
+      } yield {
+        val claims = tokens.map(token =>
+          io.circe.parser
+            .decode[kui.security.PrincipalClaims](token)
+            .fold(error => fail(s"not a principal: ${error.getMessage}"), identity)
+        )
+        assert(claims.nonEmpty, tokens.toString)
+        assertEquals(claims.map(_.kind).distinct, List(kui.security.PrincipalKind.System))
+        assertEquals(claims.map(_.roles).distinct, List(Set.empty[kui.kernel.RoleName]))
+      }
+    )
+  }
+
   // ---------------------------------------------------------------------------------------------
   // Change notification
   // ---------------------------------------------------------------------------------------------

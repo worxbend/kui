@@ -15,7 +15,7 @@ import kui.kernel.cluster.{
   ClusterConnection,
   ClusterSecurity
 }
-import kui.kernel.error.{InfrastructureError, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.group.{GroupProtocol, GroupState, LagAnomaly}
 import kui.kernel.{ClusterId, GroupId, Offset, PartitionId, TopicName, TopicPartition}
 import kui.testkit.KuiIOSuite
@@ -145,6 +145,15 @@ final class KafkaGroupAdminPortSuite extends KuiIOSuite {
         )
       ),
       endsSkipped: Map[TopicPartition, SkipReason] = Map.empty,
+      /** Distinct from `ends` by default, so a test can tell which lookup a bound came from: wiring the log
+        * start to `endOffsets` (or the reverse) is otherwise invisible, because both default to one map.
+        */
+      begins: Either[KuiError, BatchResult[TopicPartition, Offset]] = Right(
+        BatchResult.complete(
+          Map(TopicPartition(TopicName.unsafe("orders"), PartitionId.unsafe(0)) -> Offset.unsafe(10L))
+        )
+      ),
+      beginsSkipped: Map[TopicPartition, SkipReason] = Map.empty,
       offline: Set[TopicPartition] = Set.empty,
       times: Option[BatchResult[TopicPartition, Option[Offset]]] = None,
       metadataFailure: Option[KuiError] = None
@@ -165,7 +174,7 @@ final class KafkaGroupAdminPortSuite extends KuiIOSuite {
       admin = new FakeAdmin(listing, describedRef, committedRef, altered, deleteSkips, stability)
       lookup = new FakeOffsets(
         ends.map(batch => BatchResult(batch.values, endsSkipped)),
-        ends,
+        begins.map(batch => BatchResult(batch.values, beginsSkipped)),
         offline,
         times,
         metadataFailure
@@ -210,7 +219,12 @@ final class KafkaGroupAdminPortSuite extends KuiIOSuite {
     } yield {
       assertEquals(refused.left.toOption.map(_.message), Some("timestamp denied"))
       assertEquals(accepted.map(_.atTimestamp), Right(Map(partition(0) -> None)))
-      assert(incomplete.isLeft)
+      // A partition the lookup did not answer for is a failed lookup, named as such.
+      assertEquals(incomplete.left.map(_.code), Left(ErrorCode.GroupNotFound))
+      assert(
+        incomplete.left.exists(_.message.contains("was not part of this request")),
+        s"the missing timestamp was not named: $incomplete"
+      )
     }
   }
 
@@ -223,8 +237,16 @@ final class KafkaGroupAdminPortSuite extends KuiIOSuite {
       noCommit <- rig(committed = Right(BatchResult.complete(Map(orders -> Nil))))
       absent <- noCommit._1.offsetWindow(orders, ResetScope(topic, Set(partition(0))), None)
     } yield {
-      assert(bounds.isLeft)
-      assert(commit.isLeft)
+      assertEquals(bounds.left.map(_.code), Left(ErrorCode.GroupNotFound))
+      assert(
+        bounds.left.exists(_.message.contains("was not part of this request")),
+        s"the missing log end was not named: $bounds"
+      )
+      assertEquals(commit.left.map(_.code), Left(ErrorCode.GroupNotFound))
+      assert(
+        commit.left.exists(_.message.contains("was not part of this request")),
+        s"the missing commit was not named: $commit"
+      )
       assertEquals(absent.map(_.committed), Right(Map.empty[TopicPartition, Offset]))
     }
   }
@@ -256,6 +278,14 @@ final class KafkaGroupAdminPortSuite extends KuiIOSuite {
         assertEquals(group.subscriptions.map(_.topic), List(topic))
         assertEquals(group.lagTotal.value, Some(10L))
         assert(group.completeness.isComplete)
+        val held = group.partitions.find(_.partition.value == 0).getOrElse(fail("partition 0 is missing"))
+        assertEquals(
+          held.begin.map(_.value),
+          Some(10L),
+          clue = "the log start did not come from beginningOffsets"
+        )
+        assertEquals(held.end.map(_.value), Some(100L), clue = "the log end did not come from endOffsets")
+        assertEquals(held.lag.anomalies, Set.empty[LagAnomaly])
       case Left(error) => fail(s"describe failed: $error")
     }
   }
@@ -349,7 +379,11 @@ final class KafkaGroupAdminPortSuite extends KuiIOSuite {
     } yield window match {
       case Right(OffsetWindow(begin, end, committed, _, leaderless)) =>
         assertEquals(end.get(partition(0)).map(_.value), Some(100L))
-        assertEquals(begin.get(partition(0)).map(_.value), Some(100L))
+        assertEquals(
+          begin.get(partition(0)).map(_.value),
+          Some(10L),
+          clue = "begin was read from the log end"
+        )
         assertEquals(committed.get(partition(0)).map(_.value), Some(90L))
         assertEquals(leaderless, Set(partition(1)))
       case Left(error) => fail(s"the window failed: $error")
@@ -575,5 +609,67 @@ final class KafkaGroupAdminPortSuite extends KuiIOSuite {
       )
       assertEquals(group.lagTotal.value, Some(35L))
     }
+  }
+
+  test("a commit behind the log start is CommittedBeforeStart, and the lag is still measured to the end") {
+    for {
+      rigged <- rig(begins = Right(BatchResult.complete(Map(partition(0) -> Offset.unsafe(95L)))))
+      (port, _) = rigged
+      described <- port.describe(List(orders))
+    } yield {
+      val group = described.getOrElse(fail(s"describe failed: $described"))(orders)
+      val behind = group.partitions.find(_.partition.value == 0).getOrElse(fail("partition 0 is missing"))
+      assertEquals(behind.begin.map(_.value), Some(95L))
+      assertEquals(behind.lag.anomalies, Set(LagAnomaly.CommittedBeforeStart))
+      assertEquals(behind.lag.value, Some(10L))
+    }
+  }
+
+  test("log starts KUI cannot read leave begin unknown on reads, without failing the page or the lag") {
+    for {
+      rigged <- rig(begins = Left(InfrastructureError.Unreachable("kafka", "log start unavailable")))
+      (port, _) = rigged
+      described <- port.describe(List(orders))
+    } yield {
+      val group = described.getOrElse(fail(s"describe failed: $described"))(orders)
+      val held = group.partitions.find(_.partition.value == 0).getOrElse(fail("partition 0 is missing"))
+      assertEquals(held.begin, None)
+      assertEquals(held.end.map(_.value), Some(100L))
+      assertEquals(held.lag.anomalies, Set.empty[LagAnomaly])
+      assertEquals(group.lagTotal.value, Some(10L))
+      assert(group.completeness.endOffsetsKnown)
+    }
+  }
+
+  test("a skipped log start leaves that begin unknown on reads and does not exclude the partition") {
+    for {
+      rigged <- rig(
+        begins = Right(BatchResult.empty),
+        beginsSkipped = Map(partition(0) -> SkipReason.NotAuthorized("begin denied"))
+      )
+      (port, _) = rigged
+      described <- port.describe(List(orders))
+    } yield {
+      val group = described.getOrElse(fail(s"describe failed: $described"))(orders)
+      val held = group.partitions.find(_.partition.value == 0).getOrElse(fail("partition 0 is missing"))
+      assertEquals(held.begin, None)
+      assertEquals(held.lag.value, Some(10L))
+      assertEquals(group.completeness.excludedPartitions, Map.empty[TopicPartition, String])
+    }
+  }
+
+  test("a failed log start lookup refuses a reset window with that error") {
+    val error = InfrastructureError.Unreachable("kafka", "log start unavailable")
+    for {
+      rigged <- rig(begins = Left(error))
+      result <- rigged._1.offsetWindow(orders, ResetScope(topic, Set(partition(0))), None)
+    } yield assertEquals(result, Left(error))
+  }
+
+  test("a skipped log start refuses a reset window even though the log end answered") {
+    for {
+      rigged <- rig(beginsSkipped = Map(partition(0) -> SkipReason.NotAuthorized("begin denied")))
+      result <- rigged._1.offsetWindow(orders, ResetScope(topic, Set(partition(0))), None)
+    } yield assertEquals(result, Left(ApplicationError.Forbidden("begin denied")))
   }
 }

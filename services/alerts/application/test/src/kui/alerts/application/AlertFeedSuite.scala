@@ -1,11 +1,16 @@
 package kui.alerts.application
 
+import java.time.Instant
+
+import cats.Functor
 import cats.effect.IO
+import fs2.Stream
 import munit.CatsEffectSuite
 
-import kui.alerts.domain.{AlertResolutionKind, AlertRule}
+import kui.alerts.domain.{AlertEventId, AlertResolutionKind, AlertRule, Evaluation}
 import kui.kernel.ClusterId
-import kui.kernel.error.ErrorCode
+import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
+import kui.security.Principal
 import kui.security.audit.MutationOutcome
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -116,5 +121,61 @@ final class AlertFeedSuite extends CatsEffectSuite {
       _ <- alerts.feed(caller, cluster, 50, markRead = true)
       records <- audit.written.get
     } yield assertEquals(records.map(_.outcome), List.empty[MutationOutcome])
+  }
+
+  /** A store whose reads fail with a named error, the way a durable store's malformed record does. */
+  final private class FailingReads(underlying: FakeStore, error: KuiError) extends AlertStore[IO] {
+    def feed(id: ClusterId, principal: Principal, limit: Int, markRead: Option[Instant]): IO[AlertFeed] =
+      IO.raiseError(new IllegalStateException("the typed channel must be used"))
+    override def feedResult(id: ClusterId, principal: Principal, limit: Int, markRead: Option[Instant])(using
+        functor: Functor[IO]
+    ): IO[Either[KuiError, AlertFeed]] = IO.pure(Left(error))
+    def acknowledge(id: ClusterId, event: AlertEventId, at: Instant, by: String) =
+      underlying.acknowledge(id, event, at, by)
+    def record(id: ClusterId, evaluation: Evaluation, at: Instant) = underlying.record(id, evaluation, at)
+    def ruleState(id: ClusterId) = underlying.ruleState(id)
+    def changes: Stream[IO, ClusterId] = underlying.changes
+  }
+
+  private val envelopeError: KuiError =
+    InfrastructureError.Remote(ErrorCode.StoreEnvelope, "alert payload: malformed", Nil)
+
+  private def failingRig: IO[(FakeStore, AlertUseCases[IO])] =
+    for {
+      store <- FakeStore.create
+      audit <- RecordingSink.create
+      logger <- FakeStructuredLogger[IO]
+      guard = MutationGuard.make[IO](new Profiles, audit, logger)
+    } yield (store, AlertUseCases.make[IO](new Profiles, new FailingReads(store, envelopeError), guard))
+
+  test("a typed store failure on the feed read reaches the caller as that error, not as an exception") {
+    for {
+      (_, alerts) <- failingRig
+      feed <- alerts.feed(caller, cluster, 50, markRead = true).attempt
+    } yield {
+      assert(feed.isRight, s"the read must not raise: $feed")
+      assertEquals(feed.toOption.flatMap(_.left.toOption).map(_.code), Some(ErrorCode.StoreEnvelope))
+    }
+  }
+
+  test("a typed store failure on the acknowledgement read-back reaches the caller as that error") {
+    val open = event(AlertRule.OfflinePartitions, "")
+    for {
+      (store, alerts) <- failingRig
+      _ <- store.seed(cluster, List(open))
+      answer <- alerts.acknowledge(caller, cluster, open.id).attempt
+    } yield {
+      assert(answer.isRight, s"the acknowledgement must not raise: $answer")
+      assertEquals(answer.toOption.flatMap(_.left.toOption).map(_.code), Some(ErrorCode.StoreEnvelope))
+    }
+  }
+
+  test("the default feedResult wraps an infallible store's feed in Right") {
+    for {
+      store <- FakeStore.create
+      _ <- store.seed(cluster, List(event(AlertRule.OfflinePartitions, "")))
+      plain <- store.feed(cluster, caller, 10, None)
+      typed <- store.feedResult(cluster, caller, 10, None)
+    } yield assertEquals(typed, Right(plain))
   }
 }

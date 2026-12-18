@@ -138,7 +138,7 @@ final class TopicResponsesSuite extends FunSuite {
             name = "cleanup.policy",
             value = Some("delete"),
             defaultValue = Some("delete"),
-            source = "default_config",
+            source = "default",
             sensitive = false,
             readOnly = false,
             documentation = None
@@ -147,7 +147,7 @@ final class TopicResponsesSuite extends FunSuite {
             name = "retention.ms",
             value = Some("604800000"),
             defaultValue = Some("-1"),
-            source = "dynamic_topic_config",
+            source = "dynamic-topic",
             sensitive = false,
             readOnly = false,
             documentation = Some("How long a log segment is kept before being discarded")
@@ -305,7 +305,7 @@ final class TopicResponsesSuite extends FunSuite {
               name = "ssl.key.password",
               value = Some("SENTINEL-c0ffee"),
               defaultValue = None,
-              source = "dynamic_topic_config",
+              source = "dynamic-topic",
               sensitive = true,
               readOnly = true,
               documentation = None

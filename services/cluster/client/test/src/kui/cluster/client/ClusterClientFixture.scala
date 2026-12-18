@@ -79,13 +79,20 @@ object ClusterClientFixture {
   /** One request the client made, as its method and path. */
   final case class Call(method: String, path: String, ifNoneMatch: Option[String])
 
-  final class Fake(behaviour: Ref[IO, Behaviour], calls: Ref[IO, Vector[Call]]) {
+  final class Fake(
+      behaviour: Ref[IO, Behaviour],
+      calls: Ref[IO, Vector[Call]],
+      principals: Ref[IO, Vector[String]]
+  ) {
 
     def set(next: Behaviour): IO[Unit] = behaviour.set(next)
 
     def update(f: Behaviour => Behaviour): IO[Unit] = behaviour.update(f)
 
     def recorded: IO[List[Call]] = calls.get.map(_.toList)
+
+    /** The signed-principal header of every request, in the order they arrived. */
+    def tokens: IO[List[String]] = principals.get.map(_.toList)
 
     def reset: IO[Unit] = calls.set(Vector.empty)
 
@@ -97,8 +104,12 @@ object ClusterClientFixture {
         .thenRespondF { request =>
           val path = request.uri.path.mkString("/", "/", "")
           val ifNoneMatch = request.headers.find(_.name.equalsIgnoreCase("If-None-Match")).map(_.value)
+          val principal = request.headers
+            .find(_.name.equalsIgnoreCase(kui.contracts.KuiEndpoint.PrincipalHeader))
+            .map(_.value)
 
-          calls.update(_ :+ Call(request.method.method, path, ifNoneMatch)) >>
+          principals.update(_ ++ principal.toVector) >>
+            calls.update(_ :+ Call(request.method.method, path, ifNoneMatch)) >>
             behaviour.get.flatMap(current =>
               (if path.endsWith("/profile") then current.beforeProfileAnswer else IO.unit) >>
                 answer(path, ifNoneMatch, current)
@@ -167,7 +178,8 @@ object ClusterClientFixture {
     for {
       behaviour <- Ref.of[IO, Behaviour](initial)
       calls <- Ref.of[IO, Vector[Call]](Vector.empty)
-    } yield new Fake(behaviour, calls)
+      principals <- Ref.of[IO, Vector[String]](Vector.empty)
+    } yield new Fake(behaviour, calls, principals)
 
   /** The rendered bytes of a change event, as the cluster service writes them. */
   def changeBytes(id: ClusterId, version: Long, kind: String = ClusterChangeDto.Updated): String =

@@ -1,11 +1,16 @@
 package kui.connect.contract
 
+import java.time.Instant
+
 import scala.io.Source
 import scala.util.Using
 
+import io.circe.Json
 import io.circe.parser.parse
 import io.circe.syntax.*
-import munit.FunSuite
+import munit.ScalaCheckSuite
+import org.scalacheck.Prop.forAll
+import org.scalacheck.{Arbitrary, Gen}
 
 import kui.connect.contract.dto.*
 import kui.contracts.Section
@@ -27,7 +32,7 @@ import kui.contracts.capability.ReasonCode
   * so a field rename is a diff in a file rather than an expectation quietly edited in passing. A file that is
   * missing **fails loudly** rather than being skipped, which is the difference between a gate and a habit.
   */
-final class ConnectResponsesSuite extends FunSuite {
+final class ConnectResponsesSuite extends ScalaCheckSuite {
 
   import ConnectDocuments.*
 
@@ -135,5 +140,131 @@ final class ConnectResponsesSuite extends FunSuite {
 
   test("a status the browser does not know is a decode failure and not a silent ok") {
     assert(parse("""{"connectors":{"status":"maybe"}}""").flatMap(_.as[ConnectorListResponse]).isLeft)
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Properties: the codecs over documents nobody wrote by hand
+  // -----------------------------------------------------------------------------------------------
+
+  /** Worker text is arbitrary — traces carry tabs, quotes and non-ASCII — so the strings here are too. */
+  private val textGen: Gen[String] =
+    Gen.oneOf(Gen.alphaNumStr, Gen.asciiPrintableStr, Arbitrary.arbitrary[String])
+
+  private val taskDtoGen: Gen[ConnectorTaskDto] =
+    for {
+      id <- Gen.choose(0, Int.MaxValue)
+      state <- textGen
+      workerId <- Gen.option(textGen)
+      reason <- Gen.option(textGen)
+      trace <- Gen.option(textGen)
+    } yield ConnectorTaskDto(id, state, workerId, reason, trace)
+
+  private val connectorDtoGen: Gen[ConnectorDto] =
+    for {
+      connect <- textGen
+      name <- textGen
+      kind <- textGen
+      state <- textGen
+      workerId <- Gen.option(textGen)
+      reason <- Gen.option(textGen)
+      failed <- Arbitrary.arbitrary[Boolean]
+      runningTasks <- Arbitrary.arbitrary[Int]
+      taskCount <- Arbitrary.arbitrary[Int]
+      tasks <- Gen.choose(0, 3).flatMap(Gen.listOfN(_, taskDtoGen))
+    } yield ConnectorDto(connect, name, kind, state, workerId, reason, failed, runningTasks, taskCount, tasks)
+
+  private val connectorsDtoGen: Gen[ConnectorsDto] =
+    for {
+      items <- Gen.choose(0, 3).flatMap(Gen.listOfN(_, connectorDtoGen))
+      unreadable <- Gen.listOf(textGen)
+    } yield ConnectorsDto(items, unreadable)
+
+  /** Any instant in years 0000 to 9999, to the nanosecond, on either side of the epoch. */
+  private val instantGen: Gen[Instant] =
+    for {
+      seconds <- Gen.choose(
+        Instant.parse("0000-01-01T00:00:00Z").getEpochSecond,
+        Instant.parse("9999-12-31T23:59:59Z").getEpochSecond
+      )
+      nanos <- Gen.choose(0, 999999999)
+    } yield Instant.ofEpochSecond(seconds, nanos.toLong)
+
+  private val operationDtoGen: Gen[ConnectorOperationDto] =
+    for {
+      connect <- textGen
+      connector <- textGen
+      operation <- Gen.oneOf("pause", "resume", "restart")
+      acceptedAt <- instantGen
+    } yield ConnectorOperationDto(connect, connector, operation, acceptedAt)
+
+  /** Through the printed text and back, which is what crosses the wire — not just the `Json` tree. */
+  private def reread[A: io.circe.Codec](value: A): Either[io.circe.Error, A] =
+    parse(value.asJson.noSpaces).flatMap(_.as[A])
+
+  private def without(json: Json, keys: String*): Json =
+    json.mapObject(document => keys.foldLeft(document)(_.remove(_)))
+
+  private def nulled(json: Json, keys: String*): Json =
+    json.mapObject(document => keys.foldLeft(document)(_.add(_, Json.Null)))
+
+  property("a task decodes back into the value it was encoded from") {
+    forAll(taskDtoGen)(task => assertEquals(reread(task), Right(task)))
+  }
+
+  property("a connector decodes back into the value it was encoded from") {
+    forAll(connectorDtoGen)(connector => assertEquals(reread(connector), Right(connector)))
+  }
+
+  property("one worker's connectors decode back into the value they were encoded from") {
+    forAll(connectorsDtoGen)(connectors => assertEquals(reread(connectors), Right(connectors)))
+  }
+
+  property("an accepted operation decodes back into the value it was encoded from, to the nanosecond") {
+    forAll(operationDtoGen)(accepted => assertEquals(reread(accepted), Right(accepted)))
+  }
+
+  property("a task's omitted or null optional fields decode to absent, and nothing else changes") {
+    forAll(taskDtoGen) { task =>
+      val bare = task.copy(workerId = None, reason = None, trace = None)
+      val optional = List("workerId", "reason", "trace")
+
+      assertEquals(without(task.asJson, optional*).as[ConnectorTaskDto], Right(bare))
+      assertEquals(nulled(task.asJson, optional*).as[ConnectorTaskDto], Right(bare))
+    }
+  }
+
+  property("a connector's omitted optional fields decode to absent and its omitted tasks to none") {
+    forAll(connectorDtoGen) { connector =>
+      val bare = connector.copy(workerId = None, reason = None, tasks = Nil)
+
+      assertEquals(without(connector.asJson, "workerId", "reason", "tasks").as[ConnectorDto], Right(bare))
+      assertEquals(
+        nulled(connector.asJson, "workerId", "reason").as[ConnectorDto],
+        Right(connector.copy(workerId = None, reason = None))
+      )
+    }
+  }
+
+  property("a connector without one of its required fields is a decode failure, not a default") {
+    forAll(
+      connectorDtoGen,
+      Gen.oneOf("connect", "name", "kind", "state", "failed", "runningTasks", "taskCount")
+    ) { (connector, required) =>
+      assert(without(connector.asJson, required).as[ConnectorDto].isLeft, required)
+    }
+  }
+
+  property("a worker's omitted lists decode to empty ones") {
+    forAll(connectorsDtoGen) { connectors =>
+      assertEquals(
+        without(connectors.asJson, "unreadable").as[ConnectorsDto],
+        Right(connectors.copy(unreadable = Nil))
+      )
+      assertEquals(without(connectors.asJson, "items").as[ConnectorsDto], Right(connectors.copy(items = Nil)))
+      assertEquals(
+        without(connectors.asJson, "items", "unreadable").as[ConnectorsDto],
+        Right(ConnectorsDto(Nil, Nil))
+      )
+    }
   }
 }

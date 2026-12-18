@@ -25,12 +25,20 @@ import kui.gateway.application.client.{CallContext, ServiceClient, ServiceClient
 import kui.gateway.contract.dto.{AppInfo, TopicOverviewDto}
 import kui.http.KuiServer
 import kui.http.health.HealthEndpoints
+import kui.http.principal.ProcessPrincipalCodec
 import kui.http.sse.SseEvent
 import kui.http.upstream.CircuitEvent
 import kui.kernel.error.{InfrastructureError, KuiError}
 import kui.kernel.{CorrelationId, Host, Port, PositiveInt, Secret, ServiceId, UserName}
 import kui.observability.{MetricNames, Telemetry}
-import kui.security.{Principal, PrincipalClaims, PrincipalKind, RequestDigests, SignedPrincipal}
+import kui.security.{
+  Principal,
+  PrincipalClaims,
+  PrincipalCodec,
+  PrincipalKind,
+  RequestDigests,
+  SignedPrincipal
+}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.{FakeStructuredLogger, LogEntry}
 
@@ -576,6 +584,138 @@ final class GatewayWiringSuite extends KuiIOSuite {
           fail("a principal key shorter than HS256 minimum must be rejected")
       }
     }
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // The principal codec a standalone gateway starts with
+  //
+  // A standalone gateway with services configured and no signing keys used to start, print one line to
+  // stderr outside the structured log, and send every upstream an unsigned principal that any network peer
+  // could forge. Every other process in the deployment refuses that configuration unless the operator sets
+  // KUI_ALLOW_UNSIGNED=true; the gateway now asks the same question the same way.
+  // -----------------------------------------------------------------------------------------------
+
+  private def withKeys(config: GatewayServiceConfig, keys: PrincipalKeyConfig*): GatewayServiceConfig =
+    config.copy(gateway = config.gateway.copy(principalKeys = keys.toList))
+
+  private val strongKey = PrincipalKeyConfig("k1", Secret("a" * 32), Instant.EPOCH)
+
+  private def claimsFor(audience: ServiceId): PrincipalClaims = {
+    val now = Instant.parse("2026-09-03T10:11:12Z")
+    PrincipalClaims(
+      subject = UserName.unsafe("ada"),
+      roles = Set.empty,
+      kind = PrincipalKind.Session,
+      sessionRef = None,
+      issuedAt = now,
+      expiresAt = now.plusSeconds(30L),
+      audience = audience,
+      requestDigest = RequestDigests.of("GET", "/internal/v1/clusters", Array.emptyByteArray)
+    )
+  }
+
+  test("a standalone gateway with services and no signing keys refuses to start") {
+    FakeStructuredLogger[IO].flatMap { logger =>
+      GatewayWiring.processPrincipals[IO](unreachableUpstreams, Map.empty, logger) match {
+        case Left(problem) =>
+          logger.entries.map { entries =>
+            assertEquals(problem, ProcessPrincipalCodec.MissingKeys)
+            assert(problem.contains(ProcessPrincipalCodec.AllowUnsignedVariable), problem)
+            assertEquals(entries, Nil)
+          }
+        case Right(_) => IO(fail("unsigned principals were accepted without the operator asking for them"))
+      }
+    }
+  }
+
+  test("the operator can opt in to unsigned principals, and is reminded of it in the structured log") {
+    FakeStructuredLogger[IO].flatMap { logger =>
+      val env = Map(ProcessPrincipalCodec.AllowUnsignedVariable -> "true")
+      GatewayWiring.processPrincipals[IO](unreachableUpstreams, env, logger) match {
+        case Left(problem) => IO(fail(problem))
+        case Right(principals) =>
+          principals.use(codec => codec.sign(claimsFor(GatewayWiring.ClusterServiceId))).flatMap { token =>
+            logger.entries.map { entries =>
+              assert(!token.value.startsWith("eyJ"), s"expected an unsigned token, got ${token.value}")
+              assert(
+                entries.exists(entry =>
+                  entry.level == "warn" && entry.message == ProcessPrincipalCodec.UnsignedWarning
+                ),
+                entries.toString
+              )
+            }
+          }
+      }
+    }
+  }
+
+  test("a standalone gateway with a signing key signs every principal it forwards") {
+    FakeStructuredLogger[IO].flatMap { logger =>
+      GatewayWiring
+        .processPrincipals[IO](withKeys(unreachableUpstreams, strongKey), Map.empty, logger) match {
+        case Left(problem) => IO(fail(problem))
+        case Right(principals) =>
+          principals.use(_.sign(claimsFor(GatewayWiring.ClusterServiceId))).flatMap { token =>
+            logger.entries.map { entries =>
+              assertEquals(token.value.count(_ == '.'), 2, s"expected compact JWS token, got ${token.value}")
+              assert(!entries.exists(_.level == "warn"), entries.toString)
+            }
+          }
+      }
+    }
+  }
+
+  test("a weak signing key is refused, and the refusal names the setting to fix") {
+    FakeStructuredLogger[IO].flatMap { logger =>
+      val weak = PrincipalKeyConfig("k-weak", Secret("too-short"), Instant.EPOCH)
+      val env = Map(ProcessPrincipalCodec.AllowUnsignedVariable -> "true")
+      IO {
+        GatewayWiring.processPrincipals[IO](withKeys(unreachableUpstreams, weak), env, logger) match {
+          case Left(problem) => assert(problem.contains("kui.gateway.principalKeys"), problem)
+          case Right(_) => fail("a principal key shorter than the HS256 minimum must be rejected")
+        }
+      }
+    }
+  }
+
+  test("a gateway that forwards to nobody needs no signing keys and says nothing about them") {
+    FakeStructuredLogger[IO].flatMap { logger =>
+      GatewayWiring.processPrincipals[IO](GatewayServiceConfig.Default, Map.empty, logger) match {
+        case Left(problem) => IO(fail(problem))
+        case Right(principals) => principals.use_ *> logger.entries.map(entries => assertEquals(entries, Nil))
+      }
+    }
+  }
+
+  test("building the gateway without keys announces unsigned principals once, in the structured log") {
+    // The permissive three-argument `make` stays for callers that have decided for themselves (tests, the
+    // all-in-one process). It must still say so through the logger the deployment ships, not stderr.
+    FakeStructuredLogger[IO].flatMap { logger =>
+      GatewayWiring.make[IO](idleUpstreams, Telemetry.noop[IO], logger).use_ *> logger.entries.map {
+        entries =>
+          val warnings = entries.filter(_.message == PrincipalCodec.InProcessWarning)
+          assertEquals(warnings.map(_.level), List("warn"), entries.toString)
+      }
+    }
+  }
+
+  test("building the gateway with keys says nothing about unsigned principals") {
+    FakeStructuredLogger[IO].flatMap { logger =>
+      GatewayWiring
+        .make[IO](withKeys(idleUpstreams, strongKey), Telemetry.noop[IO], logger)
+        .use_ *> logger.entries.map { entries =>
+        assert(!entries.exists(_.message == PrincipalCodec.InProcessWarning), entries.toString)
+      }
+    }
+  }
+
+  test("asking which codec a configuration needs writes nothing to stderr") {
+    val captured = new java.io.ByteArrayOutputStream()
+    val result = Console.withErr(new java.io.PrintStream(captured, true, "UTF-8")) {
+      GatewayWiring.principals[IO](GatewayServiceConfig.Default)
+    }
+    assert(result.isRight, result.toString)
+    assertEquals(captured.toString("UTF-8"), "")
   }
 
   test("warnIfInsecureCookies emits a warning only when devInsecureCookies is enabled") {

@@ -87,6 +87,36 @@ final class KafkaTopicAdminSuite extends KuiSuite {
     assertEquals(KafkaTopicAdmin.partitionView(topic, impossible, KafkaTopicAdmin.OffsetBounds.empty), None)
   }
 
+  test("a negative partition id from the broker is refused, never wrapped unchecked") {
+    val result = KafkaTopicAdmin.partitionViewEither(
+      topic,
+      info(-1, broker1, List(broker1), List(broker1)),
+      KafkaTopicAdmin.OffsetBounds.empty
+    )
+
+    assert(result.isLeft, s"a partition id of -1 must not reach the wire: $result")
+  }
+
+  test("Node.noNode in the replicas or the ISR is refused rather than rendered as broker -1") {
+    val inReplicas = info(0, broker1, List(broker1, Node.noNode), List(broker1))
+    val inIsr = info(0, broker1, List(broker1), List(broker1, Node.noNode))
+
+    assert(KafkaTopicAdmin.partitionViewEither(topic, inReplicas, KafkaTopicAdmin.OffsetBounds.empty).isLeft)
+    assert(KafkaTopicAdmin.partitionViewEither(topic, inIsr, KafkaTopicAdmin.OffsetBounds.empty).isLeft)
+    assertEquals(KafkaTopicAdmin.partitionView(topic, inReplicas, KafkaTopicAdmin.OffsetBounds.empty), None)
+  }
+
+  test("a well-formed partition still validates to the same view") {
+    val view = KafkaTopicAdmin.partitionViewEither(
+      topic,
+      info(2, broker2, List(broker1, broker2), List(broker2)),
+      KafkaTopicAdmin.OffsetBounds.empty
+    )
+
+    assertEquals(view.map(_.partition), Right(PartitionId.unsafe(2)))
+    assertEquals(view.map(_.replicas.map(_.broker)), Right(List(BrokerId.unsafe(1), BrokerId.unsafe(2))))
+  }
+
   test("only the partitions that have a leader are asked for their offsets") {
     val description = new org.apache.kafka.clients.admin.TopicDescription(
       topic.value,

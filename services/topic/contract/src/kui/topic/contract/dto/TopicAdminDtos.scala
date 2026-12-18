@@ -4,7 +4,7 @@ import java.time.Instant
 
 import io.circe.syntax.*
 import io.circe.{Codec, HCursor, Json}
-import sttp.tapir.Schema
+import sttp.tapir.{FieldName, Schema, SchemaType}
 
 import kui.contracts.ErrorEnvelope.given
 import kui.contracts.KernelCodecs.given
@@ -60,8 +60,12 @@ object CreateTopicRequest {
       )
   )
 
+  /** `config` is marked optional: the codec above defaults an absent one to no overrides, and a schema that
+    * listed it as required would make a generated client refuse a body this server accepts.
+    */
   given Schema[CreateTopicRequest] = Schema
     .derived[CreateTopicRequest]
+    .modify(_.config)(_.copy(isOptional = true))
     .description(
       "A topic to create. An absent partitions or replicationFactor means the broker's own default"
     )
@@ -131,8 +135,12 @@ object UpdateTopicConfigRequest {
       Json.obj("set" -> request.set.asJson, "remove" -> request.remove.asJson)
   )
 
+  /** Both fields are optional on the wire: the codec above defaults each to empty. `remove` is a `List`,
+    * which Tapir already publishes as optional; `set` is a `Map`, which it does not, so it is marked here.
+    */
   given Schema[UpdateTopicConfigRequest] = Schema
     .derived[UpdateTopicConfigRequest]
+    .modify(_.set)(_.copy(isOptional = true))
     .description("Keys to set, and keys to reset to the broker default. Anything else is left alone")
 
   given CanEqual[UpdateTopicConfigRequest, UpdateTopicConfigRequest] = CanEqual.derived
@@ -232,9 +240,17 @@ object PartitionPlanDto {
       )
   )
 
-  given Schema[PartitionPlanDto] = Schema
-    .derived[PartitionPlanDto]
-    .description("What raising this topic's partition count would do, and the token that confirms it")
+  /** `added` is written by the codec above but is a method, not a constructor field, so `Schema.derived`
+    * cannot see it. It is appended as a required field so the published document describes every field the
+    * server emits.
+    */
+  given Schema[PartitionPlanDto] = withComputedField(
+    Schema
+      .derived[PartitionPlanDto]
+      .description("What raising this topic's partition count would do, and the token that confirms it"),
+    FieldName("added"),
+    Schema.schemaForInt.description("How many partitions the change adds: target minus current")
+  )(dto => Some(dto.added))
 
   given CanEqual[PartitionPlanDto, PartitionPlanDto] = CanEqual.derived
 }
@@ -325,3 +341,19 @@ object ConfirmRequest {
 
   given CanEqual[ConfirmRequest, ConfirmRequest] = CanEqual.derived
 }
+
+/** Appends a field to a product schema whose value is derived rather than stored. */
+private def withComputedField[T, F](
+    schema: Schema[T],
+    name: FieldName,
+    fieldSchema: Schema[F]
+)(get: T => Option[F]): Schema[T] =
+  schema.schemaType match {
+    case product: SchemaType.SProduct[T] =>
+      schema.copy(
+        schemaType = product.copy(
+          fields = product.fields :+ SchemaType.SProductField[T, F](name, fieldSchema, get)
+        )
+      )
+    case _ => schema
+  }

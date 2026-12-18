@@ -497,6 +497,73 @@ final class RegistryHttpSuite extends KuiIOSuite {
       }
   }
 
+  test("an empty or oversized subject in the subject list fails closed instead of crossing the boundary") {
+    val tooLong = "s" * 256
+    List(s"""["orders-value",""]""", s"""["orders-value","$tooLong"]""").traverse_ { body =>
+      registry { case "/subjects" => (StatusCode.Ok, body) }.subjects.map {
+        case Left(error) =>
+          assertEquals(error.code, ErrorCode.UpstreamUnavailable)
+          assert(!error.message.contains(tooLong), "an upstream value must never be echoed")
+        case Right(found) => fail(s"expected a failure, got $found")
+      }
+    }
+  }
+
+  test("a subject of exactly 255 characters is still a subject") {
+    val longest = "s" * 255
+    registry { case "/subjects" => (StatusCode.Ok, s"""["$longest"]""") }.subjects
+      .map(_.map(_.map(_.value)))
+      .assertEquals(Right(List(longest)))
+  }
+
+  test("an invalid subject in a schema document fails closed rather than overwriting the requested one") {
+    val tooLong = "s" * 256
+    List(
+      """{"subject":"","version":1,"id":9,"schema":"\"string\""}""",
+      s"""{"subject":"$tooLong","version":1,"id":9,"schema":"\\"string\\""}""",
+      """{"subject":42,"version":1,"id":9,"schema":"\"string\""}"""
+    ).traverse_ { body =>
+      registry { case "/subjects/orders-value/versions/1" => (StatusCode.Ok, body) }
+        .schema(orders, VersionSelector.Numbered(SchemaVersion.unsafe(1)))
+        .map {
+          case Left(error) =>
+            assertEquals(error.code, ErrorCode.UpstreamUnavailable, clue = body)
+            assert(!error.message.contains(tooLong), "an upstream value must never be echoed")
+          case Right(found) => fail(s"expected a failure for $body, got $found")
+        }
+    }
+  }
+
+  test("a schema document without a subject, or with a null one, keeps the requested subject") {
+    List(
+      """{"version":1,"id":9,"schema":"\"string\""}""",
+      """{"subject":null,"version":1,"id":9,"schema":"\"string\""}"""
+    ).traverse_ { body =>
+      registry { case "/subjects/orders-value/versions/1" => (StatusCode.Ok, body) }
+        .schema(orders, VersionSelector.Numbered(SchemaVersion.unsafe(1)))
+        .map(_.map(_.map(_.subject.value)))
+        .assertEquals(Right(Some("orders-value")))
+    }
+  }
+
+  test("a reference with an empty or oversized subject, or a blank name, is dropped") {
+    val body =
+      s"""{"subject":"orders-value","version":2,"id":11,"schema":"{}",
+         |"references":[{"name":"Address","subject":"address-value","version":1},
+         |{"name":"Empty","subject":"","version":1},
+         |{"name":"Long","subject":"${"s" * 256}","version":1},
+         |{"name":"  ","subject":"blank-name-value","version":1}]}""".stripMargin
+
+    registry { case "/subjects/orders-value/versions/2" => (StatusCode.Ok, body) }
+      .schema(orders, VersionSelector.Numbered(SchemaVersion.unsafe(2)))
+      .map {
+        case Right(Some(schema)) =>
+          assertEquals(schema.references.map(_.name), List("Address"))
+          assertEquals(schema.references.map(_.subject.value), List("address-value"))
+        case other => fail(s"expected a schema, got $other")
+      }
+  }
+
   test("KUI sends the vendor content type and accepts plain JSON as well") {
     // Two differences between the registries that speak this API, and both are handled rather than
     // assumed away: several implementations only ever *send* `application/json`, so a strict `Accept`

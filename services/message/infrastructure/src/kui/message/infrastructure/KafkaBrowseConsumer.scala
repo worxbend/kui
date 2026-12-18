@@ -3,13 +3,13 @@ package kui.message.infrastructure
 import java.time.Instant
 import java.{lang as jl, util as ju}
 
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import scala.jdk.CollectionConverters.*
 
 import cats.effect.kernel.{Async, Resource}
 import cats.syntax.all.*
 import fs2.io.file.Files
-import org.apache.kafka.clients.consumer.{ConsumerRecord, KafkaConsumer}
+import org.apache.kafka.clients.consumer.{CloseOptions, ConsumerRecord, KafkaConsumer}
 import org.apache.kafka.common.TopicPartition
 import org.apache.kafka.common.serialization.ByteArrayDeserializer
 import org.apache.kafka.common.utils.Utils
@@ -48,7 +48,8 @@ import kui.message.domain.TimestampType
   * releases the broker connection when a browser tab goes away.
   */
 final class KafkaBrowseConsumer[F[_]: Async] private (
-    consumer: KafkaConsumer[Array[Byte], Array[Byte]]
+    consumer: KafkaConsumer[Array[Byte], Array[Byte]],
+    apiTimeoutMs: Long
 ) extends BrowseConsumer[F] {
 
   import KafkaBrowseConsumer.*
@@ -129,11 +130,18 @@ final class KafkaBrowseConsumer[F[_]: Async] private (
         .toMap
     }
 
+  /** One blocking consumer call, woken rather than abandoned when its fiber is cancelled.
+    *
+    * `Async.blocking` alone cannot interrupt a `KafkaConsumer` call: a browse whose deadline expired or whose
+    * SSE client went away would leave a blocking-pool thread pinned inside `poll` or `endOffsets` for up to
+    * `default.api.timeout.ms`, and the `Resource` finaliser would then race `close` against a call still
+    * using the (not thread-safe) consumer. `wakeup()` is the one method Kafka documents as safe from another
+    * thread, and it makes the blocked call throw `WakeupException` promptly.
+    */
   private def attempt[A](operation: String)(thunk: => A): F[Either[KuiError, A]] =
-    Async[F]
-      .blocking(thunk)
+    wakingOnCancel(Async[F].delay(consumer.wakeup()))(Async[F].blocking(thunk))
       .map(_.asRight[KuiError])
-      .handleError(t => KafkaErrorMapper.map(operation, t).asLeft[A])
+      .handleError(t => KafkaErrorMapper.map(operation, t, apiTimeoutMs).asLeft[A])
 }
 
 object KafkaBrowseConsumer {
@@ -147,6 +155,32 @@ object KafkaBrowseConsumer {
     * @param connections
     *   the configured clusters. `None` is `KUI-CLUSTER-NOT-FOUND`, which is a 404 at the edge.
     */
+  /** How long closing a browse consumer may take before the finaliser stops waiting for the broker.
+    *
+    * The no-argument `close()` waits up to thirty seconds, and on a broker that has gone away it does: the
+    * finaliser of a cancelled browse would hold the request open long after its deadline.
+    */
+  val CloseTimeout: FiniteDuration = 5.seconds
+
+  /** Runs `blocking` so that cancelling the caller invokes `wakeup` and then waits for `blocking` to exit.
+    *
+    * The wait is the point: the consumer is released only after nothing is using it any more, so the
+    * finaliser's `close` never overlaps a call still in flight on another thread.
+    */
+  private[infrastructure] def wakingOnCancel[F[_]: Async, A](wakeup: F[Unit])(blocking: F[A]): F[A] =
+    Async[F].uncancelable { poll =>
+      Async[F].start(blocking).flatMap { fiber =>
+        Async[F].onCancel(poll(fiber.joinWithNever), wakeup.attempt.void >> fiber.join.void)
+      }
+    }
+
+  /** The adapter over an already-constructed consumer, for suites that drive it without a broker. */
+  private[infrastructure] def over[F[_]: Async](
+      consumer: KafkaConsumer[Array[Byte], Array[Byte]],
+      apiTimeoutMs: Long
+  ): BrowseConsumer[F] =
+    new KafkaBrowseConsumer[F](consumer, apiTimeoutMs)
+
   def resource[F[_]: {Async, Files}](
       connections: ClusterId => Option[ClusterConnection],
       logger: StructuredLogger[F]
@@ -172,8 +206,8 @@ object KafkaBrowseConsumer {
               .make(create[F](settings.properties, isolation).attempt)(closeQuietly[F](_, logger))
               .map(
                 _.bimap(
-                  KafkaErrorMapper.map("openBrowseConsumer", _),
-                  consumer => new KafkaBrowseConsumer[F](consumer)
+                  KafkaErrorMapper.map("openBrowseConsumer", _, connection.admin.apiTimeout.toMillis),
+                  consumer => new KafkaBrowseConsumer[F](consumer, connection.admin.apiTimeout.toMillis)
                 )
               )
         }
@@ -222,7 +256,7 @@ object KafkaBrowseConsumer {
       _ => Async[F].unit,
       open =>
         Async[F]
-          .blocking(open.close())
+          .blocking(open.close(CloseOptions.timeout(java.time.Duration.ofMillis(CloseTimeout.toMillis))))
           .handleErrorWith(t =>
             logger.warn(t)("closing the browse consumer failed; the browse itself finished")
           )

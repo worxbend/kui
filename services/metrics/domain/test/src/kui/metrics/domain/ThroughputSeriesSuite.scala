@@ -27,6 +27,31 @@ final class ThroughputSeriesSuite extends FunSuite {
   private def bytesOnly(at: Instant, bytesIn: Double): ThroughputSample =
     ThroughputSample(at, Some(bytesIn), Some(bytesIn * 2), None)
 
+  test("a non-finite rate is not averaged into its bucket") {
+    val endingAt = at(step * 100)
+    val bucketStart = at(step * 99)
+    val series = ThroughputSeries.over(
+      ThroughputRange.Last24Hours,
+      endingAt,
+      List(
+        ThroughputSample(bucketStart, Some(Double.NaN), Some(Double.PositiveInfinity), None),
+        ThroughputSample(bucketStart.plusSeconds(10), Some(4.0), Some(Double.NaN), None),
+        ThroughputSample(bucketStart.plusSeconds(20), Some(8.0), Some(Double.NegativeInfinity), None)
+      )
+    )
+
+    val bucket = series.buckets.find(_.startingAt == bucketStart)
+    assertEquals(bucket.flatMap(_.bytesInPerSecond), Some(6.0))
+    assertEquals(bucket.flatMap(_.bytesOutPerSecond), None)
+  }
+
+  test("a mean of readings near Double.MaxValue does not overflow to Infinity") {
+    assertEquals(Bucketing.mean(List(1e308, 1e308)), Some(1e308))
+    assertEquals(Bucketing.mean(List(Double.NaN, Double.PositiveInfinity)), None)
+    assertEquals(Bucketing.mean(List(Double.NaN, 2.0, 4.0)), Some(3.0))
+    assertEquals(Bucketing.mean(Nil), None)
+  }
+
   test("a bucket nothing was sampled in is absent, not zero") {
     val endingAt = at(step * 100)
     val series = ThroughputSeries.over(ThroughputRange.Last24Hours, endingAt, Nil)

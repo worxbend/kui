@@ -2,6 +2,8 @@ package kui.cluster.api
 
 import java.time.Instant
 
+import scala.annotation.unused
+
 import cats.Parallel
 import cats.effect.kernel.{Async, Sync}
 import cats.syntax.all.*
@@ -99,17 +101,17 @@ object ClusterApi {
       rejections: Counter[F, Long],
       telemetry: Telemetry[F],
       logger: StructuredLogger[F],
-      // The deployment's RBAC policy, so that this service can re-run the decision the gateway already took
-      // (ADR-021) instead of inventing a rule of its own. Defaulted to `Disabled` -- RBAC switched off, every
-      // decision allowed -- because that is what a deployment with no roles configured means everywhere else
-      // in KUI, and a different default here would be a second, quieter rule.
       // This service's own permission check, run on every route it serves — the same decision the gateway
       // already took, over the same declaration, so the two cannot disagree (ADR-021). It is built by the
       // wiring rather than here because deciding it needs to know which clusters are read-only, which is
       // configuration this module does not hold, and it has no default so that a composition root cannot
       // leave the gateway as the only enforcement point by saying nothing.
       guard: RbacGuard[F],
-      rbac: RbacPolicy = RbacPolicy.Disabled
+      // Retained for source compatibility only. `guard` is the one authoritative permission check for every
+      // route here, including the cluster writes: a second check over this policy used to run inside
+      // `ClusterWriteRoutes` after `guard` had already decided, asked a different question (no cluster,
+      // never read-only) and so could only ever disagree with it.
+      @unused rbac: RbacPolicy = RbacPolicy.Disabled
   ): List[ServerEndpoint[Fs2Streams[F], F]] =
     // The health endpoints come first because nothing else can match their paths and a probe should
     // travel the shortest route through the router. They are `ServerEndpoint[Any, F]` — "needs no
@@ -119,15 +121,7 @@ object ClusterApi {
       // The literal /clusters/stream must win over /clusters/{clusterId}: "stream" is a valid id.
       ProfileRoutes[F](registry, principals, rejections, telemetry, logger, guard) ++
       ClusterRoutes[F](registry, topology, brokers, principals, rejections, logger, guard) ++
-      ClusterWriteRoutes[F](
-        write,
-        probe,
-        principals,
-        rejections,
-        logger,
-        guard,
-        ClusterWriteRoutes.permissionFrom(rbac)
-      ) ++
+      ClusterWriteRoutes[F](write, probe, principals, rejections, logger, guard) ++
       UiSettingsRoutes[F](uiSettings, principals, rejections, logger, guard)
 
   /** The cross-cutting chain, outermost first, exactly as `libs/http`'s server wants it.

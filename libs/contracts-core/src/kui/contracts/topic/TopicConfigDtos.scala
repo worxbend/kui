@@ -13,10 +13,11 @@ import sttp.tapir.Schema
   * @param defaultValue
   *   what the key would be without this topic's override, when the broker reports it
   * @param source
-  *   where the value came from — `"dynamic_topic_config"`, `"default_config"`, `"static_broker_config"` and
-  *   so on. A `String`, deliberately, and not an enum: a broker can name a source KUI's enum does not have,
-  *   and a decode failure on an unknown config source would fail a whole settings page over a cosmetic field.
-  *   The service maps its own enum to a stable lowercase spelling
+  *   where the value came from — `"dynamic-topic"`, `"dynamic-default-broker"`, `"static-broker"`,
+  *   `"default"` and `"unknown"`, the topic service's `ConfigSource.token` spellings. A `String`,
+  *   deliberately, and not an enum: a broker can name a source KUI's enum does not have, and a decode failure
+  *   on an unknown config source would fail a whole settings page over a cosmetic field. The service maps its
+  *   own enum to a stable lowercase spelling
   * @param readOnly
   *   whether the broker says this key cannot be changed. It drives whether M5 offers an edit control; in M2
   *   nothing can be edited at all, so it is displayed and no more

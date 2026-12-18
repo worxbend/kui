@@ -42,8 +42,9 @@ final class GroupListViewSuite extends KuiIOSuite {
 
   /** The use case over a snapshots component that has completed one pass over [[rows]].
     *
-    * The pass runs in the background, so the first read can land before it; the poll below is bounded so a
-    * snapshot that never arrives fails the case rather than hanging it.
+    * The pass runs in the background, so the first read can land before it. Rather than polling until it has,
+    * the read waits on the cell's own `refresh`, which joins the pass already in flight (or runs one) and
+    * returns only once a pass has landed; the timeout fails a snapshot that never arrives instead of hanging.
     */
   private def viewOf(query: GroupQuery): IO[GroupListView] =
     for {
@@ -53,15 +54,22 @@ final class GroupListViewSuite extends KuiIOSuite {
       )
       view <- ConsumerRig
         .snapshots(port, profiles)
-        .use(snapshots => loaded(GroupListUseCase.make[IO](snapshots), query).timeout(5.seconds))
+        .use(snapshots => loaded(snapshots, query).timeout(5.seconds))
     } yield view
 
-  private def loaded(useCase: GroupListUseCase[IO], query: GroupQuery): IO[GroupListView] =
-    useCase.list(ConsumerRig.Cluster, query).flatMap {
-      case Right(view) if view.freshness.isFresh => IO.pure(view)
-      case Right(_) => IO.sleep(10.millis) *> loaded(useCase, query)
-      case Left(error) => IO.raiseError(new AssertionError(s"the list failed: $error"))
-    }
+  private def loaded(snapshots: GroupSnapshots[IO], query: GroupQuery): IO[GroupListView] =
+    for {
+      cell <- snapshots
+        .of(ConsumerRig.Cluster)
+        .flatMap(IO.fromOption(_)(new AssertionError("the cluster has no snapshot cell")))
+      _ <- cell.refresh
+      result <- GroupListUseCase.make[IO](snapshots).list(ConsumerRig.Cluster, query)
+      view <- result match {
+        case Right(fresh) if fresh.freshness.isFresh => IO.pure(fresh)
+        case Right(stale) => IO.raiseError(new AssertionError(s"the list is not fresh: ${stale.freshness}"))
+        case Left(error) => IO.raiseError(new AssertionError(s"the list failed: $error"))
+      }
+    } yield view
 
   test("theStateCountsAreOfTheWholeClusterAndNotOfTheFilteredPage") {
     // The chip says "Empty (1)" while the page shows only the stable groups. Counting after the filter

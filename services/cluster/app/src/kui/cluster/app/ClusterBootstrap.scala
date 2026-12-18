@@ -34,6 +34,7 @@ import kui.contracts.health.CheckResult
 import kui.http.health.ReadinessCheck
 import kui.kafka.admin.KafkaClusterAdmin
 import kui.kafka.{AdminClientPool, AdminMetrics}
+import kui.kernel.ClusterId
 import kui.observability.Telemetry
 
 /** The ordered startup of ADR-042, as one `Resource`.
@@ -173,9 +174,18 @@ object ClusterBootstrap {
         ),
         logger
       )
-      // A profile edited in the store reaches this replica here: the listener reloads the registry, which
-      // republishes, which is what makes an edit take effect without a restart.
-      _ <- ProfileChangeListener.resource[F](clusterStore, _ => registry.reload.void, logger)
+      // A profile edited in the store reaches this replica here: the listener applies the list the store
+      // already decoded to the registry, which republishes, which is what makes an edit take effect without
+      // a restart. It starts knowing the stored clusters the registry resolved above — otherwise deleting
+      // the only one of them would look like no change at all — and it hands its list straight to the
+      // registry rather than asking it to list and decode the whole store a second time.
+      resolved <- Resource.eval(registry.snapshot)
+      _ <- ProfileChangeListener.resource[F](
+        clusterStore,
+        profiles => registry.applyStored(profiles).void,
+        logger,
+        initial = storedVersions(resolved)
+      )
       topology = ClusterTopologyUseCase.make[F](registry, snapshots, logger)
       brokers = BrokerDetailUseCase.make[F](registry, snapshots, admin, logger)
       capabilities = CapabilityReportUseCase.make[F](registry, snapshots)
@@ -280,6 +290,14 @@ object ClusterBootstrap {
         origin = ProfileOrigin.Static
       )
       .leftMap(error => s"  - ${cluster.id.value}: ${error.message}")
+
+  /** The store's contribution to a resolved snapshot: every cluster that did not come from configuration
+    * alone, at its stored version. This is what a change listener must already know when it starts.
+    */
+  private[app] def storedVersions(snapshot: RegistrySnapshot): Map[ClusterId, ProfileVersion] =
+    snapshot.profiles.collect {
+      case (id, profile) if profile.origin != ProfileOrigin.Static => id -> profile.version
+    }
 
   private def logResolved[F[_]: Async](
       registry: ClusterRegistry[F],

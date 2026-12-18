@@ -1,5 +1,6 @@
 package kui.http.upstream
 
+import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.concurrent.TimeoutException
 
@@ -226,7 +227,11 @@ object UpstreamClient {
   private[kui] def safeFailureCause(error: Throwable): String =
     Option(error.getClass.getSimpleName).filter(_.nonEmpty).getOrElse("transport failure")
 
-  private[upstream] def isResponseLimitCause(error: Throwable): Boolean = {
+  /** Whether `error`, or anything in its first sixteen causes, is a response-size refusal — sttp's stream
+    * ceiling or `BoundedResponse`'s own. Shared with every client that bounds a response body itself, so a
+    * new kind of refusal is recognised everywhere at once rather than in whichever copy remembered it.
+    */
+  private[kui] def isResponseLimitCause(error: Throwable): Boolean = {
     @annotation.tailrec
     def loop(current: Throwable, remaining: Int): Boolean =
       if current.isInstanceOf[StreamMaxLengthExceededException] ||
@@ -240,6 +245,21 @@ object UpstreamClient {
         }
 
     loop(error, 16)
+  }
+
+  /** Whether `body` encodes to more than `maxBytes` bytes of UTF-8, without encoding it when that is already
+    * decided.
+    *
+    * A UTF-16 code unit encodes to at least one byte and — counting a surrogate pair's four bytes against its
+    * two units — at most three, so a body longer than the ceiling is certainly over it and one at most a
+    * third of it is certainly under. Only a body between the two pays for the byte-array copy.
+    */
+  private[kui] def exceedsUtf8ByteLimit(body: String, maxBytes: Long): Boolean = {
+    val units = body.length.toLong
+
+    if units > maxBytes then true
+    else if units * 3L <= maxBytes then false
+    else body.getBytes(StandardCharsets.UTF_8).length.toLong > maxBytes
   }
 
   /** Policy refusals — either from the per-call URL check (`UpstreamFailure`) or from the transport's

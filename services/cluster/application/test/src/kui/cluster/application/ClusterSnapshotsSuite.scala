@@ -81,6 +81,38 @@ final class ClusterSnapshotsSuite extends munit.CatsEffectSuite {
     } yield assert(!calls.exists(_._2 == "describeQuorum"), s"nothing should have asked: $calls")
   }
 
+  test("aClusterWithTheKRaftQuorumFeatureIsAskedForItsQuorumExactlyOncePerRefresh") {
+    // Through the port's combined call, so that an adapter that already asks for the quorum to derive the
+    // controller mode does not send `describeMetadataQuorum` a second time for the quorum panel.
+    for {
+      logger <- FakeStructuredLogger[IO]
+      admin <- FakeClusterAdmin.make[IO](TopologyFixtures.defaultDescription)
+      _ <- admin.set(_.copy(quorum = Right(Some(TopologyFixtures.quorum(1, List(1, 2, 3))))))
+      result <- refreshOne(admin, TopologyFixtures.allFeatures, logger)
+      calls <- admin.calls
+    } yield {
+      assertEquals(calls.count(_._2 == "describeQuorum"), 1, calls.toString)
+      assertEquals(calls.count(_._2 == "describeCluster"), 1, calls.toString)
+      assert(result.exists(_.quorum.isDefined), result.toString)
+    }
+  }
+
+  test("aClusterWhoseQuorumIsKnownAbsentIsNeverAskedForIt") {
+    for {
+      logger <- FakeStructuredLogger[IO]
+      admin <- FakeClusterAdmin.make[IO](TopologyFixtures.defaultDescription)
+      features = TopologyFixtures.features(
+        ClusterFeature.All - ClusterFeature.KRaftQuorum,
+        Set(ClusterFeature.KRaftQuorum)
+      )
+      result <- refreshOne(admin, features, logger)
+      calls <- admin.calls
+    } yield {
+      assert(!calls.exists(_._2 == "describeQuorum"), calls.toString)
+      assertEquals(result.map(_.quorum), Right(None))
+    }
+  }
+
   test("logDirsAreNotCalledWithoutTheLogDirsFeature") {
     for {
       logger <- FakeStructuredLogger[IO]

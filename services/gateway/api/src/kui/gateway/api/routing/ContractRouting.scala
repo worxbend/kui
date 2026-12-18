@@ -228,6 +228,10 @@ object ContractRouting {
     *
     * The id always comes from the path. An inbound `X-Kui-Cluster-Id` header is stripped at the edge by
     * prefix (ADR-040) and is never read, so a caller cannot label another cluster's metrics as its own.
+    *
+    * The path is the one the router matched ([[RequestSegments.of]]), never `request.uri.path`: the latter
+    * keeps the empty segments of a `//` or a trailing `/`, which the router ignores, and a cluster or a
+    * resource name read off it would describe a different path from the one the route acts on.
     */
   private[api] def callerOf[F[_]: Async](
       request: ServerRequest
@@ -238,7 +242,7 @@ object ContractRouting {
         .map(_.principal)
         .getOrElse(Principal.Anonymous)
 
-      val segments = request.uri.path.toList
+      val segments = RequestSegments.of(request)
 
       ClusterScope.of(segments) match {
         case ClusterScope.Scope.Malformed(raw, error) =>

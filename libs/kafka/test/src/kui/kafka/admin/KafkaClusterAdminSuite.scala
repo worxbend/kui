@@ -369,4 +369,64 @@ final class KafkaClusterAdminSuite extends KuiIOSuite {
       assertEquals(made.count(_ == "describeCluster"), 1)
     }
   }
+
+  // ---------------------------------------------------------------- describeQuorum
+
+  test("describeQuorumYieldsNoneRatherThanFailingWhenTheQuorumFutureCompletesWithNull") {
+    val admin = adminWith { case ("describeMetadataQuorum", _) =>
+      KuiTestAdminResults.describeMetadataQuorumCompleted(null)
+    }
+
+    KafkaClusterAdmin[IO](StubAdmin.pool(admin))
+      .describeQuorum(connection())
+      .map(result => assertEquals(result, Right(None)))
+  }
+
+  test("describeQuorumConvertsAReportedQuorumAndDropsNeverFetchedSentinels") {
+    val quorum = KuiTestAdminResults.quorumInfo(
+      leaderId = 1,
+      leaderEpoch = 7L,
+      highWatermark = 100L,
+      voters = JList.of(
+        KuiTestAdminResults.replicaState(1, 100L, 1_000L, 1_000L),
+        KuiTestAdminResults.replicaState(2, 90L, -1L, -1L)
+      ),
+      observers = JList.of()
+    )
+    val admin = adminWith { case ("describeMetadataQuorum", _) =>
+      KuiTestAdminResults.describeMetadataQuorumCompleted(quorum)
+    }
+
+    KafkaClusterAdmin[IO](StubAdmin.pool(admin))
+      .describeQuorum(connection())
+      .map(result =>
+        assertEquals(
+          result,
+          Right(
+            Some(
+              QuorumInfo(
+                leaderId = broker1,
+                leaderEpoch = 7L,
+                highWatermark = 100L,
+                voters = List(
+                  QuorumVoter(broker1, 100L, Some(1_000L), Some(1_000L)),
+                  QuorumVoter(broker2, 90L, None, None)
+                ),
+                observers = Nil
+              )
+            )
+          )
+        )
+      )
+  }
+
+  test("describeQuorumTreatsAnUnsupportedBrokerAsAbsentQuorum") {
+    val admin = adminWith { case ("describeMetadataQuorum", _) =>
+      KuiTestAdminResults.describeMetadataQuorum(new UnsupportedVersionException("zk cluster"))
+    }
+
+    KafkaClusterAdmin[IO](StubAdmin.pool(admin))
+      .describeQuorum(connection())
+      .map(result => assertEquals(result, Right(None)))
+  }
 }

@@ -1,5 +1,7 @@
 package kui.serde.confluent
 
+import scala.util.control.NoStackTrace
+
 import cats.effect.Async
 import cats.syntax.all.*
 import com.networknt.schema.Schema as JsonSchemaDocument
@@ -58,6 +60,13 @@ object SchemaRegistrySerde {
       "then the body - by fetching that exact schema from the registry and using it. Avro, JSON Schema " +
       "and Protobuf all decode. Schemas are cached by id, which is safe because a registry never " +
       "reissues an id."
+
+  /** A schema that could not be parsed, carried through `BoundedCache.getOrLoad` as a failure so that it is
+    * shared with concurrent waiters but never stored.
+    */
+  final private class ParseError(val why: String)
+      extends RuntimeException("schema could not be parsed")
+      with NoStackTrace
 
   def apply[F[_]: Async](
       registry: SchemaRegistry[F],
@@ -145,25 +154,26 @@ object SchemaRegistrySerde {
       registry.schemaById(framed.schemaId).flatMap {
         case Left(error) => fail(error.message).pure[F]
         case Right(found) =>
-          parseAndCache(found).map {
-            case Left(why) => fail(why)
-            case Right(ParsedSchema.Avro(schema)) =>
-              AvroPayload
-                .decode(schema, framed.body)
-                .map(text => enrich(DeserializeResult.json(text), found, topic, target))
-                .leftFlatMap(fail)
-            case Right(ParsedSchema.Json(_)) =>
-              JsonSchemaPayload
-                .decode(framed.body)
-                .map(text => enrich(DeserializeResult.json(text), found, topic, target))
-                .leftFlatMap(fail)
-            case Right(ParsedSchema.Protobuf(schema)) =>
-              ProtobufPayload
-                .decode(schema, framed.body)
-                .map(text => enrich(DeserializeResult.json(text), found, topic, target))
-                .leftFlatMap(fail)
-          }
+          decodeBody(found, framed.body).map(
+            _.map(text => enrich(DeserializeResult.json(text), found, topic, target)).leftFlatMap(fail)
+          )
       }
+
+    /** The record body as JSON text, or why it could not be read.
+      *
+      * A JSON Schema record never needs its schema compiled to be read: reading does not validate
+      * (`JsonSchemaPayload`), so compiling it would only spend CPU and a cache slot — and would refuse to
+      * show a record whose schema uses a dialect or `$ref` the validator cannot resolve, which is exactly the
+      * kind of record an operator opens the viewer to look at.
+      */
+    private def decodeBody(found: RegistrySchema, body: Array[Byte]): F[Either[String, String]] =
+      if found.schemaType == SchemaType.Json then JsonSchemaPayload.decode(body).pure[F]
+      else
+        parseAndCache(found).map(_.flatMap {
+          case ParsedSchema.Avro(schema) => AvroPayload.decode(schema, body)
+          case ParsedSchema.Json(_) => JsonSchemaPayload.decode(body)
+          case ParsedSchema.Protobuf(schema) => ProtobufPayload.decode(schema, body)
+        })
 
     /** What the browser needs in order to link a record to its schema (ADR-035).
       *
@@ -230,23 +240,27 @@ object SchemaRegistrySerde {
     /** Parses a schema, or returns the one already parsed. Only successes are cached: a schema KUI could not
       * parse is a schema whose failure text has to be re-derived if the registry is ever fixed, and caching
       * the failure would keep showing the old message after a corrected version was registered.
+      *
+      * Read through `getOrLoad`, so a page of five hundred records naming one unseen schema id parses it once
+      * rather than once per concurrent record. A parse failure travels through the cache as a `ParseError` —
+      * which `BoundedCache` never stores — and comes back out as the `Left` it started as.
       */
-    private def parseAndCache(found: RegistrySchema): F[Either[String, ParsedSchema]] = {
-      val key = java.lang.Integer.valueOf(found.id)
-      parsed.get(key).flatMap {
-        case Some(hit) => hit.asRight[String].pure[F]
-        case None =>
-          val attempt = found.schemaType match {
-            case SchemaType.Avro => AvroPayload.parse(found.definition).map(ParsedSchema.Avro(_))
-            case SchemaType.Json => JsonSchemaPayload.parse(found.definition).map(ParsedSchema.Json(_))
-            case SchemaType.Protobuf => ProtobufPayload.parse(found.definition).map(ParsedSchema.Protobuf(_))
-          }
-          attempt match {
-            case Right(value) => parsed.put(key, value).as(attempt)
-            case Left(_) => attempt.pure[F]
-          }
+    private def parseAndCache(found: RegistrySchema): F[Either[String, ParsedSchema]] =
+      parsed
+        .getOrLoad(java.lang.Integer.valueOf(found.id))(
+          Async[F]
+            .delay(parseSchema(found))
+            .flatMap(_.fold(why => Async[F].raiseError[ParsedSchema](new ParseError(why)), _.pure[F]))
+        )
+        .map(_.asRight[String])
+        .recover { case failure: ParseError => Left(failure.why) }
+
+    private def parseSchema(found: RegistrySchema): Either[String, ParsedSchema] =
+      found.schemaType match {
+        case SchemaType.Avro => AvroPayload.parse(found.definition).map(ParsedSchema.Avro(_))
+        case SchemaType.Json => JsonSchemaPayload.parse(found.definition).map(ParsedSchema.Json(_))
+        case SchemaType.Protobuf => ProtobufPayload.parse(found.definition).map(ParsedSchema.Protobuf(_))
       }
-    }
 
     /** The half of Protobuf support this module does not have, said plainly.
       *

@@ -71,7 +71,11 @@ final class KafkaRecordDeleter[F[_]: Async](
               }
           }
           .attempt
-          .map(_.leftMap(failure => KafkaErrorMapper.map("describeTopics", failure, ApiTimeoutMs)).flatten)
+          .map(
+            _.leftMap(failure =>
+              KafkaErrorMapper.map("describeTopics", failure, connection.admin.apiTimeout.toMillis)
+            ).flatten
+          )
     }
 
   def watermarks(cluster: ClusterId, topic: TopicName): F[Either[KuiError, List[PlannedPurge]]] =
@@ -123,7 +127,11 @@ final class KafkaRecordDeleter[F[_]: Async](
             }
           }
           .attempt
-          .map(_.leftMap(failure => KafkaErrorMapper.map("listOffsets", failure, ApiTimeoutMs)).flatten)
+          .map(
+            _.leftMap(failure =>
+              KafkaErrorMapper.map("listOffsets", failure, connection.admin.apiTimeout.toMillis)
+            ).flatten
+          )
     }
 
   def cleanupPolicy(cluster: ClusterId, topic: TopicName): F[Option[String]] =
@@ -183,27 +191,40 @@ final class KafkaRecordDeleter[F[_]: Async](
                   val topicPartition = new TopicPartition(topic.value, partition.value)
                   lowWatermarks.flatMap(map => Option(map.get(topicPartition))) match {
                     case None =>
-                      (PartitionDeleteOutcome.Skipped(
-                        partition,
-                        "the broker did not report a result for this partition"
-                      ): PartitionDeleteOutcome).pure[F]
+                      (
+                        PartitionDeleteOutcome.Skipped(
+                          partition,
+                          "the broker did not report a result for this partition"
+                        ): PartitionDeleteOutcome,
+                        Option.empty[Throwable]
+                      ).pure[F]
                     case Some(future) =>
                       KafkaFutures
                         .fromFuture(Async[F].delay(future))
                         .map(deleted =>
-                          Option(deleted)
-                            .flatMap(value => Offset.from(value.lowWatermark).toOption)
-                            .fold[PartitionDeleteOutcome](
-                              PartitionDeleteOutcome.Skipped(
-                                partition,
-                                "the broker reported an impossible low watermark"
-                              )
-                            )(PartitionDeleteOutcome.Purged(partition, _))
+                          (
+                            Option(deleted)
+                              .flatMap(value => Offset.from(value.lowWatermark).toOption)
+                              .fold[PartitionDeleteOutcome](
+                                PartitionDeleteOutcome.Skipped(
+                                  partition,
+                                  "the broker reported an impossible low watermark"
+                                )
+                              )(PartitionDeleteOutcome.Purged(partition, _)),
+                            Option.empty[Throwable]
+                          )
                         )
-                        .handleError(failure => PartitionDeleteOutcome.Skipped(partition, describe(failure)))
+                        .handleError(failure =>
+                          (
+                            PartitionDeleteOutcome.Skipped(partition, describe(failure)),
+                            Option.when(
+                              KafkaErrorMapper.classify(failure) == KafkaErrorMapper.FailureClass.Reconnect
+                            )(failure)
+                          )
+                        )
                   }
                 }
-                .map(collect)
+                .map(answers => (collect(answers.map(_._1)), answers.flatMap(_._2).headOption))
             } {
               case (_, Outcome.Succeeded(_)) => Async[F].unit
               case (result, _) =>
@@ -219,7 +240,27 @@ final class KafkaRecordDeleter[F[_]: Async](
             }
           }
           .attempt
-          .map(_.leftMap(failure => KafkaErrorMapper.map("deleteRecords", failure, ApiTimeoutMs)))
+          .flatMap {
+            case Left(failure) =>
+              KafkaErrorMapper
+                .map("deleteRecords", failure, connection.admin.apiTimeout.toMillis)
+                .asLeft[PurgeResult]
+                .pure[F]
+            case Right((result, None)) => result.asRight[KuiError].pure[F]
+            // Every per-partition failure is absorbed above, so the pool never sees one and would keep a
+            // dead client cached. A connection-class failure is therefore reported to it here, and a purge
+            // that emptied nothing because the connection is gone is that outage — not a 200 whose receipt
+            // lists every partition as skipped. A partial purge stays a receipt: records are already gone.
+            case Right((result, Some(reconnect))) =>
+              val invalidate = pool.invalidate(connection.id).attempt.void
+              if result.newLowWatermarks.nonEmpty then invalidate.as(result.asRight[KuiError])
+              else
+                invalidate.as(
+                  KafkaErrorMapper
+                    .map("deleteRecords", reconnect, connection.admin.apiTimeout.toMillis)
+                    .asLeft[PurgeResult]
+                )
+          }
     }
 
   private def bound(
@@ -241,11 +282,6 @@ final class KafkaRecordDeleter[F[_]: Async](
 object KafkaRecordDeleter {
 
   private val CleanupPolicy: String = "cleanup.policy"
-
-  /** What the error mapper reports as the call's budget when a call times out. The pool owns the real
-    * timeout; this is the number that reaches the message an operator reads.
-    */
-  private val ApiTimeoutMs: Long = 30_000L
 
   private[infrastructure] enum PartitionDeleteOutcome {
     case Purged(partition: PartitionId, lowWatermark: Offset)

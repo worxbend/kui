@@ -88,8 +88,10 @@ final class RegistryHttp[F[_]: Async](
       // a Schema Registry at all — most often a proxy or an ingress pointed at the wrong service.
       case None => Left(notARegistry("GET /subjects answered 404"))
       case Some(body) =>
+        // Every name crosses the refinement boundary: a registry (or whatever answers at its address) is
+        // not trusted to keep subjects non-empty and within the bound KUI's own types promise.
         decode[List[String]](body, "a JSON array of subject names")
-          .map(_.map(Subject.unsafe))
+          .flatMap(_.traverse(validSubject))
     })
 
   /** Three requests, which is the fewest the Confluent API allows for one list row.
@@ -375,8 +377,15 @@ final class RegistryHttp[F[_]: Async](
         // text is what the panel is for, and refusing to show it because a dependency list was odd would
         // be a worse answer than showing it with an empty list.
         references = cursor.get[List[ReferenceJson]]("references").toOption.getOrElse(Nil)
+        // The registry's own `subject` wins when present, but only once validated: an invalid one fails the
+        // document closed rather than silently overwriting the subject KUI asked for.
+        answered <- cursor.get[Option[String]]("subject") match {
+          case Right(Some(raw)) => validSubject(raw)
+          case Right(None) => Right(subject)
+          case Left(_) => Left(malformed("its 'subject' field is not a string"))
+        }
       } yield RegisteredSchema(
-        subject = cursor.get[String]("subject").toOption.map(Subject.unsafe).getOrElse(subject),
+        subject = answered,
         version = version,
         id = id,
         format = SchemaFormat.fromRegistry(cursor.get[String]("schemaType").toOption),
@@ -503,6 +512,15 @@ final class RegistryHttp[F[_]: Async](
       }
   }
 
+  /** The validation error's own message quotes the rejected value, so a fixed sentence is used instead: an
+    * upstream body must never be echoed (ADR-034).
+    */
+  private def validSubject(raw: String): Either[KuiError, Subject] =
+    Subject
+      .from(raw)
+      .left
+      .map(_ => malformed("it names a subject that is empty or longer than 255 characters"))
+
   private def malformed(why: String): KuiError =
     InfrastructureError.Remote(
       ErrorCode.UpstreamUnavailable,
@@ -614,10 +632,11 @@ object RegistryHttp {
 
     /** `None` for an entry KUI cannot make sense of, which is dropped rather than failing the schema. */
     def toDomain: Option[SchemaReference] =
-      SchemaVersion
-        .from(version)
-        .toOption
-        .map(valid => SchemaReference(name, Subject.unsafe(subject), valid))
+      for {
+        validName <- Option.when(name.trim.nonEmpty)(name)
+        validSubject <- Subject.from(subject).toOption
+        validVersion <- SchemaVersion.from(version).toOption
+      } yield SchemaReference(validName, validSubject, validVersion)
   }
 
   private[infrastructure] object ReferenceJson {

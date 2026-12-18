@@ -105,7 +105,8 @@ final class ClusterWriteRoutesSuite extends CatsEffectSuite {
   private def server(
       writes: ClusterWriteUseCaseStub,
       permitted: Principal => Boolean = _ => true,
-      probe: kui.cluster.application.ClusterProbeUseCase[IO] = new ClusterFixtures.StubProbe()
+      probe: kui.cluster.application.ClusterProbeUseCase[IO] = new ClusterFixtures.StubProbe(),
+      guard: FakeStructuredLogger[IO] => RbacGuard[IO] = _ => RbacGuard.allowAll[IO]
   ): Resource[IO, ClusterTestServer] =
     OtelJavaTestkit.inMemory[IO]().evalMap { testkit =>
       val telemetry = Telemetry.fromProviders(testkit.tracerProvider, testkit.meterProvider)
@@ -124,7 +125,7 @@ final class ClusterWriteRoutesSuite extends CatsEffectSuite {
               codec,
               rejections,
               logger,
-              RbacGuard.allowAll[IO],
+              guard(logger),
               permitted
             )
           )
@@ -463,7 +464,8 @@ final class ClusterWriteRoutesSuite extends CatsEffectSuite {
   private def remove(
       service: ClusterTestServer,
       ifMatch: Option[String] = Some("\"3\""),
-      principal: Principal = editor
+      principal: Principal = editor,
+      at: String = path
   ): IO[Response[String]] =
     IO.realTimeInstant.flatMap { now =>
       service.principals
@@ -478,12 +480,12 @@ final class ClusterWriteRoutesSuite extends CatsEffectSuite {
             audience = kui.cluster.application.ClusterService.Id,
             // No body, so the request line is the whole digest — which is what `SecuredRoutes.apply`
             // checks against for a body-less endpoint.
-            requestDigest = RequestDigest.ofRequestLine("DELETE", path)
+            requestDigest = RequestDigest.ofRequestLine("DELETE", at)
           )
         )
         .flatMap { token =>
           val base = basicRequest
-            .delete(Uri.unsafeParse(s"http://cluster$path"))
+            .delete(Uri.unsafeParse(s"http://cluster$at"))
             .header(KuiEndpoint.PrincipalHeader, token.value)
             .header(kui.contracts.HttpHeaders.Csrf, "a-csrf-token")
             .response(asStringAlways)
@@ -689,5 +691,71 @@ final class ClusterWriteRoutesSuite extends CatsEffectSuite {
         Principal(UserName.unsafe("viewer"), Set(RoleName.unsafe("reader")), PrincipalKind.Session)
       )
     )
+  }
+
+  // ----------------------------------------------------------------------------------------------
+  // Behind the service's real guard
+  // ----------------------------------------------------------------------------------------------
+
+  /** The guard `ClusterWiring` builds, over the policy above, with `prod-eu` read-only. */
+  private def realGuard(logger: FakeStructuredLogger[IO]): RbacGuard[IO] =
+    RbacGuard.fromPolicy[IO](
+      policy,
+      cluster => rbac.ClusterFlags(readOnly = cluster == ClusterId.unsafe("prod-eu")),
+      logger
+    )
+
+  test("aGlobalApplicationConfigEditorRegistersAClusterIdNoRoleListsYet") {
+    // The editor's role names no cluster at all: `ApplicationConfig.Edit` is about KUI, not about a Kafka
+    // cluster. Decided on the id in the path, a brand-new cluster could never be created by anybody whose
+    // role did not already list an id that did not exist yet.
+    val brandNew = request.copy(name = "brand new")
+
+    server(new ClusterWriteUseCaseStub(), guard = realGuard)
+      .use(put(_, body = brandNew.asJson, at = "/internal/v1/clusters/brand-new"))
+      .map { response =>
+        assertEquals(response.code.code, 200, response.body)
+        assertEquals(parse(response.body).flatMap(_.hcursor.get[String]("id")), Right("brand-new"))
+      }
+  }
+
+  test("aReadOnlyClustersRegistrationCanStillBeEditedAndRemovedByAnEditor") {
+    // Read-only is a property of KUI's connection to a Kafka cluster; it must not lock the operator out of
+    // fixing that connection's credentials, or out of making it writable again.
+    val writable = request.copy(readOnly = false)
+
+    server(new ClusterWriteUseCaseStub(), guard = realGuard).use { service =>
+      for {
+        edited <- put(service, body = writable.asJson, ifMatch = Some("\"3\""))
+        removed <- remove(service)
+      } yield {
+        assertEquals(edited.code.code, 200, edited.body)
+        assertEquals(removed.code.code, 200, removed.body)
+      }
+    }
+  }
+
+  test("theRealGuardRefusesEveryClusterWriteToACallerWithoutTheEdit") {
+    Ref.of[IO, List[(ClusterId, ProfileVersion)]](Nil).flatMap { removals =>
+      server(new ClusterWriteUseCaseStub(removals = Some(removals)), guard = realGuard).use { service =>
+        for {
+          written <- put(service, principal = Principal.Anonymous)
+          deleted <- remove(service, principal = Principal.Anonymous)
+          probed <- test_connection(service, principal = Principal.Anonymous)
+          seen <- removals.get
+        } yield {
+          assertEquals(written.code.code, 403, written.body)
+          assertEquals(deleted.code.code, 403, deleted.body)
+          assertEquals(probed.code.code, 403, probed.body)
+          assertEquals(seen, Nil)
+        }
+      }
+    }
+  }
+
+  test("theEditorMayTestAConnectionBehindTheRealGuard") {
+    server(new ClusterWriteUseCaseStub(), guard = realGuard)
+      .use(test_connection(_))
+      .map(response => assertEquals(response.code.code, 200, response.body))
   }
 }

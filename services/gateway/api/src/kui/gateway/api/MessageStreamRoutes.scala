@@ -8,7 +8,7 @@ import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.{AnyEndpoint, Endpoint}
 
 import kui.contracts.ErrorEnvelope
-import kui.gateway.api.routing.{ClusterScope, RbacPreCheck}
+import kui.gateway.api.routing.{ClusterScope, RbacPreCheck, RequestSegments}
 import kui.gateway.application.client.ServiceClient
 import kui.message.contract.{BrowseStreamParams, MessageEndpoints}
 
@@ -69,8 +69,8 @@ object MessageStreamRoutes {
 
   /** The cluster a request is about, for anything that keys on it. It comes from the path, never from an
     * inbound header, which the edge strips (ADR-040) so that a caller cannot label another cluster's metrics
-    * as its own.
+    * as its own — and from the path the router matched, so a stray `//` cannot hide the cluster from it.
     */
   def clusterOf(request: ServerRequest): Option[kui.kernel.ClusterId] =
-    ClusterScope.clusterOf(ClusterScope.of(request.uri.path.toList))
+    ClusterScope.clusterOf(ClusterScope.of(RequestSegments.of(request)))
 }

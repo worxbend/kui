@@ -105,19 +105,32 @@ object KafkaClusterAdmin {
         case Left(failure) if isReconnect(failure) =>
           Async[F].pure(Left(KafkaErrorMapper.map("describeFeatures", failure, apiTimeout(connection))))
         case Left(_) => fromBrokerConfig(connection)
-        // A level newer than KUI's table still yields a version — the highest release the table knows,
-        // as a lower bound. The WARN says so, and the fallback below is not taken: since Kafka 4.0
-        // removed `inter.broker.protocol.version` it would answer nothing on exactly the clusters that
-        // reach this branch.
-        case Right(detected) if detected.source == VersionSource.FeaturesAtLeast =>
-          announceNewerMetadataLevel(connection, detected).map(Right(_))
-
-        case Right(detected) if detected.version.isDefined => announce(connection, detected).map(Right(_))
-
-        // No finalized `metadata.version` at all: a pre-3.0 cluster, where the broker config is the
-        // only source there has ever been.
-        case Right(_) => fromBrokerConfig(connection)
+        case Right(detected) =>
+          announceDetected(connection, detected).fold(fromBrokerConfig(connection))(_.map(Right(_)))
       }
+
+    /** Announces a version that `describeFeatures` settled, or `None` when the broker config has to be asked.
+      *
+      * A level newer than KUI's table still yields a version — the highest release the table knows, as a
+      * lower bound. The WARN says so, and the broker-config fallback is not taken: since Kafka 4.0 removed
+      * `inter.broker.protocol.version` it would answer nothing on exactly the clusters that reach this case.
+      * No finalized `metadata.version` at all is a pre-3.0 cluster, where the broker config is the only
+      * source there has ever been. Shared by `version` and `capabilities` so the two cannot drift.
+      */
+    private def announceDetected(
+        connection: ClusterConnection,
+        detected: BrokerVersion
+    ): Option[F[BrokerVersion]] =
+      if detected.source == VersionSource.FeaturesAtLeast then
+        Some(announceNewerMetadataLevel(connection, detected))
+      else if detected.version.isDefined then Some(announce(connection, detected))
+      else None
+
+    /** The broker whose configuration speaks for the cluster: the controller, or the lowest-numbered node
+      * when the cluster has no controller right now.
+      */
+    private def primaryNode(description: ClusterDescription): Option[KafkaNode] =
+      description.controller.orElse(description.nodes.minByOption(_.id.value))
 
     private def fromFeatures(connection: ClusterConnection): F[Either[Throwable, BrokerVersion]] =
       pool
@@ -154,7 +167,7 @@ object KafkaClusterAdmin {
       describeCluster(connection).flatMap {
         case Left(error) => Async[F].pure(Left(error))
         case Right(description) =>
-          description.controller.orElse(description.nodes.minByOption(_.id.value)) match {
+          primaryNode(description) match {
             case None => Async[F].pure(Right(BrokerVersion(None, None, VersionSource.Unknown)))
             case Some(node) =>
               brokerConfigs(connection, node.id, includeDocs = false).flatMap {
@@ -285,14 +298,12 @@ object KafkaClusterAdmin {
               failure
             }
 
-            if values.isEmpty then
-              firstNonSuppressible match {
-                case Some(failure) =>
-                  Left(KafkaErrorMapper.map("describeLogDirs", failure, apiTimeout(connection)))
-                case None =>
-                  Right(BatchResult(values, skippedLogDirs(connection, outcomes)))
-              }
-            else Right(BatchResult(values, skippedLogDirs(connection, outcomes)))
+            firstNonSuppressible match {
+              // Only when no broker answered does a real failure become the whole call's failure.
+              case Some(failure) if values.isEmpty =>
+                Left(KafkaErrorMapper.map("describeLogDirs", failure, apiTimeout(connection)))
+              case _ => Right(BatchResult(values, skippedLogDirs(connection, outcomes)))
+            }
           }
 
     private def skippedLogDirs(
@@ -329,19 +340,19 @@ object KafkaClusterAdmin {
     def describeQuorum(connection: ClusterConnection): F[Either[KuiError, Option[QuorumInfo]]] =
       pool
         .run(connection, "describeMetadataQuorum") { admin =>
+          // A future that completes with `null` means "no quorum to describe", which is `None` — not a
+          // `NullPointerException` on the first field read.
           KafkaFutures
-            .fromFuture(Async[F].delay(admin.describeMetadataQuorum().quorumInfo()))
-            .map(quorum =>
-              Option(
-                QuorumInfo(
-                  leaderId = BrokerId.unsafe(quorum.leaderId),
-                  leaderEpoch = quorum.leaderEpoch,
-                  highWatermark = quorum.highWatermark,
-                  voters = quorum.voters.asScala.toList.map(voter),
-                  observers = quorum.observers.asScala.toList.map(voter)
-                )
+            .fromNullableFuture(Async[F].delay(admin.describeMetadataQuorum().quorumInfo()))
+            .map(_.map { quorum =>
+              QuorumInfo(
+                leaderId = BrokerId.unsafe(quorum.leaderId),
+                leaderEpoch = quorum.leaderEpoch,
+                highWatermark = quorum.highWatermark,
+                voters = quorum.voters.asScala.toList.map(voter),
+                observers = quorum.observers.asScala.toList.map(voter)
               )
-            )
+            })
         }
         .attempt
         .flatMap {
@@ -420,7 +431,7 @@ object KafkaClusterAdmin {
         description: Option[ClusterDescription],
         budget: FiniteDuration
     ): F[Option[List[ConfigEntry]]] =
-      description.flatMap(d => d.controller.orElse(d.nodes.minByOption(_.id.value))) match {
+      description.flatMap(primaryNode) match {
         case None => Async[F].pure(None)
         case Some(node) =>
           brokerConfigs(connection, node.id, includeDocs = false)
@@ -442,12 +453,8 @@ object KafkaClusterAdmin {
           Async[F].pure(BrokerVersion(None, None, VersionSource.Unknown))
         case Left(_) =>
           versionFromBrokerConfigs(connection, configs)
-        case Right(detected) if detected.source == VersionSource.FeaturesAtLeast =>
-          announceNewerMetadataLevel(connection, detected)
-        case Right(detected) if detected.version.isDefined =>
-          announce(connection, detected)
-        case Right(_) =>
-          versionFromBrokerConfigs(connection, configs)
+        case Right(detected) =>
+          announceDetected(connection, detected).getOrElse(versionFromBrokerConfigs(connection, configs))
       }
 
     private def versionFromBrokerConfigs(

@@ -5418,8 +5418,7 @@
         "description" : "A topic to create. An absent partitions or replicationFactor means the broker's own default",
         "type" : "object",
         "required" : [
-          "name",
-          "config"
+          "name"
         ],
         "properties" : {
           "name" : {
@@ -6559,7 +6558,8 @@
           "topic",
           "current",
           "target",
-          "computedAt"
+          "computedAt",
+          "added"
         ],
         "properties" : {
           "topic" : {
@@ -6590,6 +6590,11 @@
           "computedAt" : {
             "description" : "RFC 3339 timestamp in UTC",
             "type" : "string"
+          },
+          "added" : {
+            "description" : "How many partitions the change adds: target minus current",
+            "type" : "integer",
+            "format" : "int32"
           }
         }
       },
@@ -8361,9 +8366,6 @@
         "title" : "UpdateTopicConfigRequest",
         "description" : "Keys to set, and keys to reset to the broker default. Anything else is left alone",
         "type" : "object",
-        "required" : [
-          "set"
-        ],
         "properties" : {
           "set" : {
             "$ref" : "#/components/schemas/Map_String"

@@ -2,13 +2,14 @@ package kui.connect.application
 
 import scala.concurrent.duration.DurationInt
 
-import cats.effect.IO
+import cats.effect.testkit.TestControl
+import cats.effect.{Deferred, IO, Ref}
 import cats.syntax.all.*
 
 import kui.connect.domain.ConnectorOperation
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** What the audit trail says about an operation, including the ones that did not finish.
   *
@@ -30,12 +31,13 @@ final class MutationGuardSuite extends KuiIOSuite {
     for {
       sink <- RecordingSink.create
       mutations <- guard(sink)
+      started <- Deferred[IO, Unit]
       fibre <- mutations
         .guard(caller, cluster, payments, elastic, ConnectorOperation.Restart)(
-          IO.never[Either[KuiError, Unit]]
+          started.complete(()) *> IO.never[Either[KuiError, Unit]]
         )
         .start
-      _ <- IO.sleep(50.millis)
+      _ <- started.get
       _ <- fibre.cancel
       written <- sink.written.get
     } yield {
@@ -77,18 +79,74 @@ final class MutationGuardSuite extends KuiIOSuite {
   }
 
   test("an operation that threw is audited as Failed and the failure still reaches the caller") {
+    val failure = new RuntimeException("the pool is closed")
     for {
       sink <- RecordingSink.create
       mutations <- guard(sink)
       attempt <- mutations
         .guard(caller, cluster, payments, elastic, ConnectorOperation.Resume)(
-          IO.raiseError[Either[KuiError, Unit]](new RuntimeException("the pool is closed"))
+          IO.raiseError[Either[KuiError, Unit]](failure)
         )
         .attempt
       written <- sink.written.get
     } yield {
-      assert(attempt.isLeft)
+      assert(attempt.left.exists(_ eq failure), s"the original throwable was replaced: $attempt")
       assertEquals(written.map(_.outcome.label), List("failed"))
+    }
+  }
+
+  test("a cancellation requested while the success record is being written still leaves exactly one record") {
+    // Once the worker answered, the operation happened. A cancellation that lands while the sink is still
+    // writing must neither drop the `Succeeded` record nor add an `Unknown` one beside it.
+    TestControl.executeEmbed {
+      for {
+        auditStarted <- Deferred[IO, Unit]
+        releaseAudit <- Deferred[IO, Unit]
+        records <- Ref.of[IO, List[ConnectorOperationRecord]](Nil)
+        blocking = new ConnectorOperationSink[IO] {
+          def record(entry: ConnectorOperationRecord): IO[Unit] =
+            auditStarted.complete(()) >> releaseAudit.get >> records.update(_ :+ entry)
+        }
+        mutations <- guard(blocking)
+        fibre <- mutations
+          .guard(caller, cluster, payments, elastic, ConnectorOperation.Restart)(
+            IO.pure(().asRight[KuiError])
+          )
+          .start
+        _ <- auditStarted.get
+        cancelling <- fibre.cancel.start
+        _ <- IO.sleep(1.milli)
+        _ <- releaseAudit.complete(())
+        _ <- cancelling.joinWithNever
+        written <- records.get
+      } yield assertEquals(written.map(_.outcome.label), List("succeeded"))
+    }
+  }
+
+  test("a failing sink and a failing fallback logger cannot replace the operation's own result") {
+    val broken = new ConnectorOperationSink[IO] {
+      def record(entry: ConnectorOperationRecord): IO[Unit] =
+        IO.raiseError(new RuntimeException("the log disk is full"))
+    }
+    val mutations = MutationGuard.make[IO](
+      new Source(Map.empty),
+      broken,
+      new FailingStructuredLogger[IO](new RuntimeException("the logger's disk is full too"))
+    )
+    val failure = new RuntimeException("the pool is closed")
+
+    for {
+      succeeded <- mutations.guard(caller, cluster, payments, elastic, ConnectorOperation.Pause)(
+        IO.pure(7.asRight[KuiError])
+      )
+      raised <- mutations
+        .guard(caller, cluster, payments, elastic, ConnectorOperation.Pause)(
+          IO.raiseError[Either[KuiError, Int]](failure)
+        )
+        .attempt
+    } yield {
+      assertEquals(succeeded, Right(7))
+      assert(raised.left.exists(_ eq failure), s"the original throwable was replaced: $raised")
     }
   }
 

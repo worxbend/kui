@@ -141,9 +141,46 @@ object AlertResolutionKind {
   *   resolution, because nobody did it — and a `system` placeholder there would make "who cleared this" a
   *   question with a misleading answer rather than no answer.
   */
-final case class AlertResolution(at: Instant, kind: AlertResolutionKind, by: Option[String])
+final case class AlertResolution(at: Instant, kind: AlertResolutionKind, by: Option[String]) {
+
+  /** True when `by` agrees with `kind`: absent for `Cleared`, a non-blank principal for `Acknowledged`.
+    *
+    * The case class stays constructible for source compatibility; [[AlertResolution.cleared]],
+    * [[AlertResolution.acknowledged]] and [[AlertResolution.from]] are the constructors that keep this true.
+    */
+  def isCoherent: Boolean =
+    kind match {
+      case AlertResolutionKind.Cleared => by.isEmpty
+      case AlertResolutionKind.Acknowledged => by.exists(_.trim.nonEmpty)
+    }
+}
 
 object AlertResolution {
+
+  /** The cluster closed it: the rule stopped firing, and nobody did anything. */
+  def cleared(at: Instant): AlertResolution = AlertResolution(at, AlertResolutionKind.Cleared, None)
+
+  /** A person closed it.
+    *
+    * @param by
+    *   the principal, rendered the way an audit record renders one. Callers pass the rendered principal of an
+    *   authenticated request, which is never blank; [[from]] is the validating constructor for untrusted
+    *   input.
+    */
+  def acknowledged(at: Instant, by: String): AlertResolution =
+    AlertResolution(at, AlertResolutionKind.Acknowledged, Some(by))
+
+  /** Validates an untrusted triple — a decoded record, say — into a coherent resolution. */
+  def from(at: Instant, kind: AlertResolutionKind, by: Option[String]): Either[String, AlertResolution] =
+    kind match {
+      case AlertResolutionKind.Cleared =>
+        Either.cond(by.isEmpty, cleared(at), "a cleared resolution must not name an actor")
+      case AlertResolutionKind.Acknowledged =>
+        by.filter(_.trim.nonEmpty)
+          .map(acknowledged(at, _))
+          .toRight("an acknowledged resolution must name a non-blank actor")
+    }
+
   given CanEqual[AlertResolution, AlertResolution] = CanEqual.derived
 }
 
@@ -187,6 +224,13 @@ final case class AlertEvent(
 
   def resolvedBy(at: Instant, kind: AlertResolutionKind, by: Option[String]): AlertEvent =
     copy(resolution = Some(AlertResolution(at, kind, by)))
+
+  /** Closed by the cluster: the rule stopped firing. No actor, by construction. */
+  def cleared(at: Instant): AlertEvent = copy(resolution = Some(AlertResolution.cleared(at)))
+
+  /** Closed by a person, who is named, by construction. */
+  def acknowledged(at: Instant, by: String): AlertEvent =
+    copy(resolution = Some(AlertResolution.acknowledged(at, by)))
 
   def seenAt(at: Instant): AlertEvent = copy(lastSeenAt = at)
 }

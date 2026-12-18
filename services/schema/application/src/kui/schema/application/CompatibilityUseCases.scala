@@ -179,30 +179,36 @@ object SetCompatibilityUseCase {
             before: Option[String],
             reason: Option[String]
         ): F[Unit] =
-          for {
-            at <- Temporal[F].realTimeInstant
-            _ <- audit
-              .record(
-                MutationRecord(
-                  at = at,
-                  principal = principal,
-                  cluster = cluster,
-                  kind = kind,
-                  resource = resource,
-                  before = before,
-                  after = Some(level.wire),
-                  outcome = outcome,
-                  detail = reason.map("reason" -> _).toMap
+          // Uncancelable as a whole, so a decided refusal or outcome is recorded exactly once whatever
+          // happens to the request fiber while the sink is writing. The clock read sits inside the error
+          // guard and the fallback log line is guarded itself: neither may replace the mutation's result.
+          Temporal[F].uncancelable { _ =>
+            Temporal[F].realTimeInstant
+              .flatMap { at =>
+                audit.record(
+                  MutationRecord(
+                    at = at,
+                    principal = principal,
+                    cluster = cluster,
+                    kind = kind,
+                    resource = resource,
+                    before = before,
+                    after = Some(level.wire),
+                    outcome = outcome,
+                    detail = reason.map("reason" -> _).toMap
+                  )
                 )
-              )
+              }
               // The sink never fails the operation it is recording, for the reason every other guard in
               // KUI gives: an operator's registry matters more than KUI's bookkeeping.
               .handleErrorWith(failure =>
-                logger.error(context)(
-                  s"the audit record could not be written (${MutationAuditPolicy.describeThrowable(failure)})"
-                )
+                logger
+                  .error(context)(
+                    s"the audit record could not be written (${MutationAuditPolicy.describeThrowable(failure)})"
+                  )
+                  .handleError(_ => ())
               )
-          } yield ()
+          }
 
         registries.profile(cluster).flatMap {
           case None =>
@@ -227,35 +233,41 @@ object SetCompatibilityUseCase {
                   .as(error.asLeft[A])
 
               case Some(port) =>
-                run(port)
-                  .flatMap {
-                    case (before, Right(value)) =>
-                      write(MutationOutcome.Succeeded, before.orElse(Some(UnknownBefore)), None)
-                        .as(value.asRight[KuiError])
-                    case (before, Left(error)) =>
-                      write(
-                        MutationOutcome.Failed,
-                        before.orElse(Some(UnknownBefore)),
-                        Some(s"${error.code.wire}: ${error.message}")
-                      ).as(error.asLeft[A])
-                  }
-                  .guaranteeCase {
-                    // A cancelled or errored write is recorded too: an HTTP request that was cut off may
-                    // still have been applied, and a record claiming either way would be a lie.
-                    case cats.effect.kernel.Outcome.Succeeded(_) => Temporal[F].unit
-                    case cats.effect.kernel.Outcome.Errored(failure) =>
-                      write(
-                        MutationOutcome.Failed,
-                        None,
-                        Some(s"${ErrorCode.Internal.wire}: ${MutationAuditPolicy.describeThrowable(failure)}")
-                      )
-                    case cats.effect.kernel.Outcome.Canceled() =>
+                Temporal[F].uncancelable { poll =>
+                  // Only `poll(run(port))` is cancelable. A cancelled write is recorded as `Unknown`: an
+                  // HTTP request that was cut off may still have been applied, and a record claiming
+                  // either way would be a lie. Once the registry has answered, the outcome's single audit
+                  // write runs uncancelably, so cancellation can neither drop it nor add a second record.
+                  // `run(port)` is built inside the effect, so a throw while building it is audited too.
+                  poll(Temporal[F].unit.flatMap(_ => run(port)))
+                    .onCancel(
                       write(
                         MutationOutcome.Unknown,
                         None,
                         Some("the operation was cancelled after the request was sent")
                       )
-                  }
+                    )
+                    .attempt
+                    .flatMap {
+                      case Left(failure) =>
+                        write(
+                          MutationOutcome.Failed,
+                          None,
+                          Some(
+                            s"${ErrorCode.Internal.wire}: ${MutationAuditPolicy.describeThrowable(failure)}"
+                          )
+                        ) >> Temporal[F].raiseError[Either[KuiError, A]](failure)
+                      case Right((before, Right(value))) =>
+                        write(MutationOutcome.Succeeded, before.orElse(Some(UnknownBefore)), None)
+                          .as(value.asRight[KuiError])
+                      case Right((before, Left(error))) =>
+                        write(
+                          MutationOutcome.Failed,
+                          before.orElse(Some(UnknownBefore)),
+                          Some(s"${error.code.wire}: ${error.message}")
+                        ).as(error.asLeft[A])
+                    }
+                }
             }
         }
       }

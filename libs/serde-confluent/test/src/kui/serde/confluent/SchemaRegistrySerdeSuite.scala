@@ -158,6 +158,116 @@ final class SchemaRegistrySerdeSuite extends KuiIOSuite {
     } yield assertEquals(result.map(_.text), Right("""{"unexpected":true}"""))
   }
 
+  /** A parsed-schema cache that counts the loads it actually runs, and refuses `get`/`put` outright: the
+    * serde must read through `getOrLoad`, which is the only path that coalesces concurrent misses.
+    */
+  private def countingCache(
+      underlying: BoundedCache[IO, java.lang.Integer, ParsedSchema],
+      loads: Ref[IO, Int]
+  ): BoundedCache[IO, java.lang.Integer, ParsedSchema] =
+    new BoundedCache[IO, java.lang.Integer, ParsedSchema] {
+      def get(key: java.lang.Integer): IO[Option[ParsedSchema]] =
+        IO.raiseError(new AssertionError("the serde used get instead of getOrLoad"))
+      def getOrLoad(key: java.lang.Integer)(load: => IO[ParsedSchema]): IO[ParsedSchema] =
+        underlying.getOrLoad(key)(loads.update(_ + 1) *> load)
+      def put(key: java.lang.Integer, value: ParsedSchema): IO[Unit] =
+        IO.raiseError(new AssertionError("the serde used put instead of getOrLoad"))
+      def invalidate(key: java.lang.Integer): IO[Unit] = underlying.invalidate(key)
+      def invalidateAll: IO[Unit] = underlying.invalidateAll
+      def stats: IO[kui.cache.CacheStats] = underlying.stats
+    }
+
+  private def parsedCache: Resource[IO, BoundedCache[IO, java.lang.Integer, ParsedSchema]] =
+    BoundedCache.make[IO, java.lang.Integer, ParsedSchema](
+      "test.parsed",
+      cluster,
+      64L,
+      None,
+      CacheMetrics.noop[IO]
+    )
+
+  test("concurrent records naming one unseen schema id parse it once, not once per record") {
+    for {
+      calls <- Ref.of[IO, Int](0)
+      loads <- Ref.of[IO, Int](0)
+      results <- parsedCache.use { underlying =>
+        val serde = SchemaRegistrySerde[IO](
+          fake(Map(11 -> avroSchema), Map.empty, calls),
+          countingCache(underlying, loads)
+        )
+        serde.deserializer(topic, Target.Value).flatMap { decoder =>
+          (1 to 20).toList.parTraverse(i => decoder.deserialize(Nil, avroRecord(s"o-$i")))
+        }
+      }
+      parsedTimes <- loads.get
+    } yield {
+      assert(results.forall(_.isRight), results.toString)
+      assertEquals(parsedTimes, 1)
+    }
+  }
+
+  test("a schema that cannot be parsed fails the record with the parser's reason and is not cached") {
+    val broken =
+      RegistrySchema(21, SchemaType.Avro, """{"type":"record","name":"Broken","fields":[{"name":1}]}""")
+    val record = WireFormat.frame(21, Array[Byte](2, 'x'.toByte))
+
+    for {
+      calls <- Ref.of[IO, Int](0)
+      loads <- Ref.of[IO, Int](0)
+      outcome <- parsedCache.use { underlying =>
+        val serde =
+          SchemaRegistrySerde[IO](fake(Map(21 -> broken), Map.empty, calls), countingCache(underlying, loads))
+        serde.deserializer(topic, Target.Value).flatMap { decoder =>
+          (decoder.deserialize(Nil, record), decoder.deserialize(Nil, record)).tupled
+            .product(underlying.stats)
+        }
+      }
+      parsedTimes <- loads.get
+    } yield {
+      val first = outcome._1._1
+      val second = outcome._1._2
+      val stats = outcome._2
+      val expected = AvroPayload.parse(broken.definition).left.toOption
+      assert(expected.isDefined, "the fixture schema parsed, so the case proves nothing")
+      assertEquals(first.left.map(_.cause), Left(expected.getOrElse("")))
+      assertEquals(second.left.map(_.cause), Left(expected.getOrElse("")))
+      assertEquals(parsedTimes, 2, "a parse failure was cached, so a corrected schema would never be seen")
+      assertEquals(stats.size, 0L)
+    }
+  }
+
+  test("a JSON Schema record is read without compiling its schema, even one the validator cannot compile") {
+    // Reading never validates, so the schema text is irrelevant to a read. A schema the validator cannot
+    // compile must therefore not cost the operator the record — nor occupy a cache slot.
+    val uncompilable = RegistrySchema(22, SchemaType.Json, "this is not a JSON Schema {")
+    val record = WireFormat.frame(22, """{"id":"o-1"}""".getBytes("UTF-8"))
+
+    for {
+      calls <- Ref.of[IO, Int](0)
+      loads <- Ref.of[IO, Int](0)
+      outcome <- parsedCache.use { underlying =>
+        val serde =
+          SchemaRegistrySerde[IO](
+            fake(Map(22 -> uncompilable), Map.empty, calls),
+            countingCache(underlying, loads)
+          )
+        serde.deserializer(topic, Target.Value).flatMap(_.deserialize(Nil, record)).product(underlying.stats)
+      }
+      parsedTimes <- loads.get
+    } yield {
+      assert(JsonSchemaPayload.parse(uncompilable.definition).isLeft, "the fixture schema compiled")
+      outcome._1 match {
+        case Right(decoded) =>
+          assertEquals(decoded.text, """{"id":"o-1"}""")
+          assertEquals(decoded.properties.get("type").flatMap(_.asString), Some("JSON"))
+          assertEquals(decoded.properties.get("id").flatMap(_.asNumber).flatMap(_.toInt), Some(22))
+        case Left(failure) => fail(s"expected a decoded record, got ${failure.cause}")
+      }
+      assertEquals(parsedTimes, 0, "the read path compiled a JSON Schema it does not use")
+      assertEquals(outcome._2.size, 0L)
+    }
+  }
+
   test("a Protobuf record decodes against the .proto text the registry returned") {
     // The body is Confluent's Protobuf framing: `00` for "the first message of the schema", then
     // `0a 03 6f 2d 31` — field 1, length-delimited, three bytes, "o-1".

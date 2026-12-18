@@ -31,7 +31,8 @@ final class ProfileRoutesSuite extends CatsEffectSuite {
   private val path = "/internal/v1/clusters/prod-eu/profile"
 
   private def server(
-      registry: ClusterRegistry[IO] = new ClusterFixtures.StubRegistry(List(profile))
+      registry: ClusterRegistry[IO] = new ClusterFixtures.StubRegistry(List(profile)),
+      guard: FakeStructuredLogger[IO] => RbacGuard[IO] = _ => RbacGuard.allowAll[IO]
   ): Resource[IO, ClusterTestServer] =
     OtelJavaTestkit.inMemory[IO]().evalMap { testkit =>
       val telemetry = Telemetry.fromProviders(testkit.tracerProvider, testkit.meterProvider)
@@ -44,7 +45,7 @@ final class ProfileRoutesSuite extends CatsEffectSuite {
       } yield ClusterTestServer(
         TapirStreamStubInterpreter(interceptors, StreamBackendStub[IO, Fs2Streams[IO]](summon))
           .whenServerEndpointsRunLogic(
-            ProfileRoutes[IO](registry, codec, rejections, telemetry, logger, RbacGuard.allowAll[IO])
+            ProfileRoutes[IO](registry, codec, rejections, telemetry, logger, guard(logger))
           )
           .backend(),
         logger,
@@ -56,7 +57,8 @@ final class ProfileRoutesSuite extends CatsEffectSuite {
   private def get(
       service: ClusterTestServer,
       at: String,
-      ifNoneMatch: Option[String] = None
+      ifNoneMatch: Option[String] = None,
+      kind: PrincipalKind = PrincipalKind.Session
   ): IO[Response[String]] =
     IO.realTimeInstant.flatMap { now =>
       service.principals
@@ -64,7 +66,7 @@ final class ProfileRoutesSuite extends CatsEffectSuite {
           PrincipalClaims(
             subject = kui.kernel.UserName.unsafe("kui-topic"),
             roles = Set.empty,
-            kind = PrincipalKind.Session,
+            kind = kind,
             sessionRef = None,
             issuedAt = now,
             expiresAt = now.plusSeconds(60L),
@@ -283,5 +285,84 @@ final class ProfileRoutesSuite extends CatsEffectSuite {
 
   test("theStreamPathIsTheOneTheEndpointDeclares") {
     assertEquals(ClusterStreamEndpoint.StreamPath, "/internal/v1/clusters/stream")
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // KUI's own profile distribution under strict enterprise RBAC
+  // -----------------------------------------------------------------------------------------------
+
+  /** RBAC on, no default role, and no role naming `prod-eu`: a role-less caller is refused everything. */
+  private val strict: kui.security.rbac.RbacPolicy =
+    kui.security.rbac.RbacPolicy(
+      List(
+        kui.security.rbac.Role(
+          kui.kernel.RoleName.unsafe("operators"),
+          Set(kui.kernel.ClusterId.unsafe("elsewhere")),
+          Nil,
+          Nil
+        )
+      ),
+      defaultRole = None
+    )
+
+  private def strictGuard(logger: FakeStructuredLogger[IO]): RbacGuard[IO] =
+    RbacGuard.fromPolicy[IO](strict, _ => kui.security.rbac.ClusterFlags.Writable, logger)
+
+  test("kuisOwnSystemPrincipalReadsAProfileUnderStrictRbacWhileAPersonIsRefused") {
+    server(guard = strictGuard).use { service =>
+      for {
+        system <- get(service, path, kind = PrincipalKind.System)
+        person <- get(service, path, kind = PrincipalKind.Session)
+        bearer <- get(service, path, kind = PrincipalKind.Bearer)
+      } yield {
+        assertEquals(system.code.code, 200, system.body)
+        assertEquals(system.header("ETag"), Some("\"7\""))
+        assertEquals(person.code.code, 403, person.body)
+        assertEquals(bearer.code.code, 403, bearer.body)
+      }
+    }
+  }
+
+  test("kuisOwnSystemPrincipalHearsEveryChangeUnderStrictRbacWhileAPersonHearsNone") {
+    val other = ClusterFixtures.profile(id = kui.kernel.ClusterId.unsafe("prod-us"))
+    val registry = new ClusterFixtures.StubRegistry(
+      List(profile, other),
+      published = Some(Stream.emits(List(snapshotOf(Nil, 1), snapshotOf(List(profile, other), 2))))
+    )
+    val system = Principal(kui.kernel.UserName.unsafe("kui-consumer"), Set.empty, PrincipalKind.System)
+    val person = Principal(kui.kernel.UserName.unsafe("alice"), Set.empty, PrincipalKind.Session)
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      guard = SystemProfileAccess.admitting[IO](strictGuard(logger))
+      heard <- ProfileRoutes.visibleChanges(registry, system, guard).compile.toList
+      silent <- ProfileRoutes.visibleChanges(registry, person, guard).compile.toList
+    } yield {
+      assertEquals(
+        heard.map(_.data.hcursor.get[String]("id")),
+        List(Right("prod-eu"), Right("prod-us"))
+      )
+      assertEquals(silent, Nil)
+    }
+  }
+
+  test("theSystemAdmissionCoversOnlyTheProfileDistributionEndpoints") {
+    // Never a mutation, an administrative route or a browser-facing read: those still meet the guard.
+    val system = Principal(kui.kernel.UserName.unsafe("kui-consumer"), Set.empty, PrincipalKind.System)
+    val person = Principal(kui.kernel.UserName.unsafe("alice"), Set.empty, PrincipalKind.Session)
+
+    assert(SystemProfileAccess.admits(system, ProfileEndpoints.profile))
+    assert(SystemProfileAccess.admits(system, ClusterStreamEndpoint.endpoint[IO]))
+    assert(!SystemProfileAccess.admits(person, ProfileEndpoints.profile))
+    assert(!SystemProfileAccess.admits(system, kui.cluster.contract.ClusterEndpoints.getCluster))
+    assert(!SystemProfileAccess.admits(system, kui.cluster.contract.ClusterWriteEndpoints.put))
+    assert(!SystemProfileAccess.admits(system, kui.cluster.contract.ClusterWriteEndpoints.delete))
+
+    FakeStructuredLogger[IO].flatMap { logger =>
+      SystemProfileAccess
+        .admitting[IO](strictGuard(logger))
+        .authorize(system, kui.cluster.contract.ClusterEndpoints.getCluster, "/internal/v1/clusters/prod-eu")
+        .map(decision => assert(decision.isLeft, decision.toString))
+    }
   }
 }

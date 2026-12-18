@@ -3,10 +3,13 @@ package kui.gateway.app
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 
+import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 
 import kui.config.UrlPolicy
+import kui.http.principal.ProcessPrincipalCodec
 import kui.testkit.KuiSuite
+import kui.testkit.fakes.FakeStructuredLogger
 
 /** That the gateway process can be told, deliberately, to accept a private-network upstream.
   *
@@ -91,5 +94,21 @@ final class MainConfigSuite extends KuiSuite {
 
     assertEquals(strict.urlPolicy, UrlPolicy.Strict)
     assertEquals(GatewayServiceConfig.Default.urlPolicy, UrlPolicy.Strict)
+  }
+
+  test("a deployment file that names services and no signing keys does not produce a running gateway") {
+    // The same decision Main makes before it binds a port: the configuration an operator ships, loaded by
+    // the loader Main uses, and asked the question Main asks. Unsigned principals need the explicit opt-in.
+    val env = Map(UrlPolicy.AllowPrivateUpstreams -> "true")
+    val config = configure("http://localhost:8081", env).fold(errors => fail(errors.render), identity)
+    val logger = FakeStructuredLogger[IO].unsafeRunSync()
+
+    GatewayWiring.processPrincipals[IO](config, env, logger) match {
+      case Left(problem) => assertEquals(problem, ProcessPrincipalCodec.MissingKeys)
+      case Right(_) => fail("a gateway with services and no keys was allowed to start without the opt-in")
+    }
+
+    val optedIn = env + (ProcessPrincipalCodec.AllowUnsignedVariable -> "true")
+    assert(GatewayWiring.processPrincipals[IO](config, optedIn, logger).isRight)
   }
 }

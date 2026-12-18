@@ -35,6 +35,15 @@ import kui.security.{Principal, PrincipalCodec}
   * "ApplicationConfig.Edit", a name no role vocabulary produces, so every deployment refused every cluster
   * write and the administration screen was three buttons and a 403.
   *
+  * ==One check, not two==
+  *
+  * `guard` is the authoritative check, and `SecuredRoutes` runs it on all three routes before any handler
+  * does. The three endpoints declare `EndpointAuthorization.global`, so it decides them without a cluster: a
+  * global `ApplicationConfig.Edit` role may register a cluster id no role lists yet, and a read-only
+  * cluster's registration can still be edited — including to make it writable. `permitted` is kept for source
+  * compatibility as an optional extra narrowing; it defaults to allowing, and `ClusterApi.routes` no longer
+  * passes a second policy check that could only ever disagree with `guard`.
+  *
   * ==What comes back from a write==
   *
   * The redacted profile, never an echo of the request. Echoing would put every secret the caller just sent

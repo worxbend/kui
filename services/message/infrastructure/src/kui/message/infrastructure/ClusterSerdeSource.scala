@@ -89,13 +89,18 @@ final class ClusterSerdeSource[F[_]](
         // The caller named a serde this cluster cannot use. The record is still shown — through the
         // fallback — and the refusal is what the row's marker says, so the user learns their choice was
         // not honoured instead of reading a screen of mojibake and blaming the data.
-        fallbackOnly(serdes, topic, target, bytes).map((decoded, _) => (decoded, Some(refusal.message)))
+        record(requested.traverse_(metrics.deserializeFailed(_, target, topic))) >>
+          fallbackOnly(serdes, topic, target, bytes).map((decoded, _) => (decoded, Some(refusal.message)))
 
       case Right(serde) =>
         for {
           primary <- serde.deserializer(topic, target)
           fallback <- serdes.fallback.deserializer(topic, target)
           outcome <- Deserializers.withFallback(primary, fallback, Nil, bytes.map(identity))
+          _ <- outcome match {
+            case (_, Some(_)) => record(metrics.deserializeFailed(serde.name, target, topic))
+            case (_, None) => sync.unit
+          }
         } yield outcome match {
           case (result, None) => (rendered(result, serde.name, absent = bytes.isEmpty), skipped)
           // The text on the record is the fallback's, so the serde named on it is the fallback's too:
@@ -114,6 +119,11 @@ final class ClusterSerdeSource[F[_]](
         }
     }
   }
+
+  /** A metric increment, best-effort: a counter that cannot record must never cost the record itself — a
+    * decode never fails a browse, and that includes the bookkeeping about it.
+    */
+  private def record(increment: F[Unit]): F[Unit] = increment.handleError(_ => ())
 
   private def fallbackOnly(
       serdes: ClusterSerdes[F],
@@ -142,7 +152,8 @@ final class ClusterSerdeSource[F[_]](
       case None =>
         SerdeAutodetect.rank(serdes.all, topic, target, bytes).flatMap { ranked =>
           ranked.headOption.flatMap(name => serdes.all.find(_.name == name)) match {
-            case Some(detected) => detected.asRight[KuiError].pure[F]
+            case Some(detected) =>
+              record(metrics.autodetected(detected.name)).as(detected.asRight[KuiError])
             case None => serdes.resolve(topic, target, None)
           }
         }
@@ -196,8 +207,7 @@ final class ClusterSerdeSource[F[_]](
                     // Terminal, unlike a decode failure: bytes KUI could not encode would put a record
                     // in a topic that outlives the mistake.
                     case Left(failure) =>
-                      metrics
-                        .serializeFailed(failure.serde, topic, failure.reason)
+                      record(metrics.serializeFailed(failure.serde, topic, failure.reason))
                         .as(failure.toKuiError.asLeft[Option[Array[Byte]]])
                   }
             }

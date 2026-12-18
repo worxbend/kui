@@ -3,9 +3,10 @@ package kui.message.infrastructure
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicReference
 
+import scala.concurrent.duration.DurationInt
 import scala.jdk.CollectionConverters.*
 
-import cats.effect.IO
+import cats.effect.{IO, Ref}
 import org.apache.kafka.clients.admin.{
   Admin,
   Config,
@@ -18,10 +19,11 @@ import org.apache.kafka.clients.admin.{
   TopicDescription
 }
 import org.apache.kafka.common.config.ConfigResource
-import org.apache.kafka.common.errors.PolicyViolationException
+import org.apache.kafka.common.errors.{PolicyViolationException, TimeoutException}
 import org.apache.kafka.common.internals.KafkaFutureImpl
 import org.apache.kafka.common.{KafkaFuture, Node, TopicCollection, TopicPartition, TopicPartitionInfo, Uuid}
 
+import kui.kafka.AdminClientPool
 import kui.kernel.cluster.{
   AdminTuning,
   BootstrapServers,
@@ -29,7 +31,9 @@ import kui.kernel.cluster.{
   ClusterConnection,
   ClusterSecurity
 }
+import kui.kernel.error.{InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, Offset, PartitionId, TopicName}
+import kui.message.domain.PurgeResult
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -386,6 +390,105 @@ final class KafkaRecordDeleterSuite extends KuiIOSuite {
     } yield {
       assert(pending0.isCancelled, "expected partition 0 future to be cancelled")
       assert(pending1.isCancelled, "expected partition 1 future to be cancelled")
+    }
+  }
+
+  // ------------------------------------------------------------------- reconnect-class partition failures
+
+  /** A direct pool that remembers which clusters it was asked to invalidate. */
+  final private class InvalidationCountingPool(client: Admin, invalidated: Ref[IO, List[ClusterId]])
+      extends AdminClientPool[IO] {
+    def run[A](connection: ClusterConnection, operation: String)(call: Admin => IO[A]): IO[A] =
+      IO.defer(call(client))
+    def invalidate(id: ClusterId): IO[Unit] = invalidated.update(_ :+ id)
+    def evict(id: ClusterId): IO[Unit] = IO.unit
+  }
+
+  private def deleteRecordsAnswering(answer: Int => KafkaFuture[DeletedRecords]): Admin =
+    StubAdmin { case ("deleteRecords", (request: java.util.Map[?, ?]) :: _) =>
+      new DeleteRecordsResult(
+        request.keySet.asScala.toList
+          .collect { case p: TopicPartition => p }
+          .map(p => p -> answer(p.partition))
+          .toMap
+          .asJava
+      )
+    }
+
+  private def purgeThrough(admin: Admin): IO[(Either[KuiError, PurgeResult], List[ClusterId])] =
+    for {
+      invalidated <- Ref.of[IO, List[ClusterId]](Nil)
+      logger <- FakeStructuredLogger[IO]
+      deleter = new KafkaRecordDeleter[IO](
+        new InvalidationCountingPool(admin, invalidated),
+        id => Option.when(id == cluster)(connection),
+        logger
+      )
+      result <- deleter.deleteBefore(
+        cluster,
+        orders,
+        Map(PartitionId.unsafe(0) -> Offset.unsafe(100L), PartitionId.unsafe(1) -> Offset.unsafe(50L))
+      )
+      asked <- invalidated.get
+    } yield (result, asked)
+
+  test(
+    "a purge that emptied nothing because the connection is gone is an outage and invalidates the client"
+  ) {
+    val outage = new TimeoutException("timed out waiting for broker-1.example:9092")
+    purgeThrough(deleteRecordsAnswering(_ => KuiMessageAdminResults.failed[DeletedRecords](outage))).map {
+      outcome =>
+        assertEquals(
+          outcome._1,
+          Left(InfrastructureError.Timeout("deleteRecords", connection.admin.apiTimeout.toMillis))
+        )
+        assertEquals(outcome._2, List(cluster))
+    }
+  }
+
+  test("a partial purge with a connection-class failure stays a receipt but still invalidates the client") {
+    val outage = new TimeoutException("timed out")
+    purgeThrough(
+      deleteRecordsAnswering(partition =>
+        if partition == 1 then KuiMessageAdminResults.failed[DeletedRecords](outage)
+        else KafkaFuture.completedFuture(new DeletedRecords(100L))
+      )
+    ).map { outcome =>
+      outcome._1 match {
+        case Left(error) => fail(s"a partial purge must still be a receipt: $error")
+        case Right(purged) =>
+          assertEquals(purged.newLowWatermarks, Map(PartitionId.unsafe(0) -> Offset.unsafe(100L)))
+          assertEquals(purged.skipped, Map(PartitionId.unsafe(1) -> "Timeout"))
+      }
+      assertEquals(outcome._2, List(cluster))
+    }
+  }
+
+  test("request-class partition refusals never invalidate the client, even when nothing was purged") {
+    val refusal = new PolicyViolationException("refused")
+    purgeThrough(deleteRecordsAnswering(_ => KuiMessageAdminResults.failed[DeletedRecords](refusal))).map {
+      outcome =>
+        outcome._1 match {
+          case Left(error) => fail(s"policy refusals are a receipt, not an outage: $error")
+          case Right(purged) =>
+            assertEquals(purged.newLowWatermarks, Map.empty[PartitionId, Offset])
+            assertEquals(purged.skipped.keySet, Set(PartitionId.unsafe(0), PartitionId.unsafe(1)))
+        }
+        assertEquals(outcome._2, Nil)
+    }
+  }
+
+  test("a whole-call timeout reports the configured admin api timeout rather than a constant") {
+    val tuned = connection.copy(admin = AdminTuning.default.copy(apiTimeout = 7.seconds))
+    val admin = StubAdmin { case ("describeTopics", _) => throw new TimeoutException("timed out") }
+    for {
+      logger <- FakeStructuredLogger[IO]
+      deleter = new KafkaRecordDeleter[IO](new DirectAdminPool(admin), _ => Some(tuned), logger)
+      identity <- deleter.topicId(cluster, orders)
+      plan <- deleter.watermarks(cluster, orders)
+    } yield {
+      assertEquals(identity, Left(InfrastructureError.Timeout("describeTopics", 7000L)))
+      assertEquals(plan, Left(InfrastructureError.Timeout("listOffsets", 7000L)))
     }
   }
 }

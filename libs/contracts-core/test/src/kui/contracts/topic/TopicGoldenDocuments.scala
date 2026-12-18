@@ -101,7 +101,7 @@ object TopicGoldenDocuments {
       |  "name" : "retention.ms",
       |  "value" : "604800000",
       |  "defaultValue" : "604800000",
-      |  "source" : "default_config",
+      |  "source" : "default",
       |  "sensitive" : false,
       |  "readOnly" : false,
       |  "documentation" : "How long a log segment is kept before it is discarded"

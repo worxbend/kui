@@ -98,6 +98,51 @@ final class TopicSnapshotSuite extends KuiSuite {
     assertEquals(snap.size, 1)
   }
 
+  property("twoSnapshotsBuiltFromTheSameInputAreEqualAndHashAlike") {
+    forAll(snapshot) { snap =>
+      val rebuilt = TopicSnapshot.of(snap.topics, snap.scrapedAt, snap.incomplete)
+
+      assertEquals(rebuilt, snap)
+      assertEquals(snap, rebuilt)
+      assertEquals(rebuilt.hashCode(), snap.hashCode())
+      assertEquals(snap, snap)
+    }
+  }
+
+  property("theNamesIndexNeverNamesATopicTwice") {
+    forAll(snapshot) { snap =>
+      assertEquals(snap.names, snap.names.distinct)
+    }
+  }
+
+  test("snapshotsThatDifferInAnyCanonicalFieldAreUnequal") {
+    val rows = Vector(TopicSummary.of(TopicName.unsafe("orders"), isInternal = false, Nil))
+    val base = TopicSnapshot.of(rows, at)
+
+    assertNotEquals(TopicSnapshot.of(Vector.empty, at), base)
+    assertNotEquals(TopicSnapshot.of(rows, at.plusSeconds(1L)), base)
+    assertNotEquals(TopicSnapshot.of(rows, at, Map(TopicName.unsafe("audit") -> "unreadable")), base)
+    assert(!base.equals("not a snapshot"))
+  }
+
+  test("anIncompleteTopicThatAlsoHasARowIsNamedOnce") {
+    // The adapter keeps the two halves disjoint, but the value does not rely on it: a name in both must not
+    // appear twice in the drawer tree or be counted twice in the cluster total.
+    val rows = Vector(
+      TopicSummary.of(TopicName.unsafe("orders"), isInternal = false, Nil),
+      TopicSummary.of(TopicName.unsafe("payments"), isInternal = false, Nil)
+    )
+    val snap = TopicSnapshot.of(
+      rows,
+      at,
+      Map(TopicName.unsafe("payments") -> "unreadable", TopicName.unsafe("audit") -> "unreadable")
+    )
+
+    assertEquals(snap.names.map(_.value), Vector("audit", "orders", "payments"))
+    assertEquals(snap.size, 2)
+    assertEquals(snap.incompleteCount, 2)
+  }
+
   test("anEmptySnapshotIsAValueNotAnAbsence") {
     assertEquals(TopicSnapshot.empty(at).size, 0)
     assertEquals(TopicSnapshot.empty(at).scrapedAt, at)

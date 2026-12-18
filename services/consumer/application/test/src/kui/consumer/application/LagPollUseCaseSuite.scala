@@ -1,9 +1,14 @@
 package kui.consumer.application
 
-import munit.FunSuite
+import scala.concurrent.duration.*
 
+import cats.effect.IO
+
+import kui.cache.SnapshotCell
+import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.group.GroupState
 import kui.kernel.{ClusterId, GroupId}
+import kui.testkit.KuiIOSuite
 
 /** The delta, and the token that makes it safe.
   *
@@ -11,7 +16,7 @@ import kui.kernel.{ClusterId, GroupId}
   * is not a version: skew in one direction drops updates and in the other replays them, and neither failure
   * is visible to anyone. Here the token is server-issued and carries the snapshot version it was cut from.
   */
-final class LagPollUseCaseSuite extends FunSuite {
+final class LagPollUseCaseSuite extends KuiIOSuite {
 
   private def snapshot(version: Long, groups: List[(String, Long)]): GroupSnapshot =
     GroupSnapshot(
@@ -145,5 +150,118 @@ final class LagPollUseCaseSuite extends FunSuite {
     assertEquals(changed.map(_.groupId.value), List("a"))
     assertEquals(changed.map(_.memberCount), List(4))
     assertEquals(gone.map(_.value), List("m", "z"))
+  }
+
+  // `LagPollUseCase.make`: the token rules above, driven through the use case rather than through `diff`.
+
+  private val Interval: FiniteDuration = 30.seconds
+
+  private val previousPass: GroupSnapshot = snapshot(1L, List("a" -> 90L, "b" -> 80L))
+  private val currentPass: GroupSnapshot = snapshot(2L, List("a" -> 95L))
+
+  /** A snapshots component serving one cluster, whose current pass is `current` and previous is `previous`.
+    */
+  private def snapshotsOf(current: GroupSnapshot, previous: Option[GroupSnapshot]): GroupSnapshots[IO] =
+    new GroupSnapshots[IO] {
+      private val cell = SnapshotCell.constant[IO, GroupSnapshot](current, current.takenAt)
+
+      def of(cluster: ClusterId): IO[Option[SnapshotCell[IO, GroupSnapshot]]] =
+        IO.pure(Option.when(cluster == ConsumerRig.Cluster)(cell))
+      def all: IO[List[(ClusterId, SnapshotCell[IO, GroupSnapshot])]] =
+        IO.pure(List(ConsumerRig.Cluster -> cell))
+      def previousOf(cluster: ClusterId): IO[Option[GroupSnapshot]] =
+        IO.pure(previous.filter(_ => cluster == ConsumerRig.Cluster))
+      def requestRefresh(cluster: ClusterId): IO[Boolean] = IO.pure(false)
+      def invalidate(cluster: ClusterId, reason: String): IO[Unit] = IO.unit
+    }
+
+  private def poll(
+      since: Option[String],
+      groups: Set[GroupId] = Set.empty,
+      cluster: ClusterId = ConsumerRig.Cluster,
+      degradedHint: Option[Long] = None
+  ): IO[Either[KuiError, LagPollView]] =
+    LagPollUseCase
+      .make[IO](snapshotsOf(currentPass, Some(previousPass)), Interval, IO.pure(degradedHint))
+      .poll(cluster, groups, since)
+
+  private def viewOf(result: Either[KuiError, LagPollView]): LagPollView =
+    result.getOrElse(fail(s"the poll failed: $result"))
+
+  private val currentToken: LagToken = LagToken.of(ConsumerRig.Cluster, currentPass.version)
+
+  test("make: a cluster this service is not serving is KUI-CLUSTER-NOT-FOUND") {
+    poll(since = None, cluster = ClusterId.unsafe("staging")).map { result =>
+      assertEquals(
+        result,
+        Left(ApplicationError.NotFound("cluster", "staging", ErrorCode.ClusterNotFound)): Either[
+          KuiError,
+          LagPollView
+        ]
+      )
+      assertEquals(result.left.map(_.code), Left(ErrorCode.ClusterNotFound))
+    }
+  }
+
+  test("make: a token for the current version is caught up and gets nothing, not a full payload") {
+    poll(since = Some(currentToken.value)).map { result =>
+      val view = viewOf(result)
+      assertEquals(view.changed, Nil)
+      assertEquals(view.gone, Nil)
+      assertEquals(view.full, false)
+      assertEquals(view.token, currentToken)
+    }
+  }
+
+  test("make: a token one version old is answered with the delta against the previous pass") {
+    poll(since = Some(LagToken.of(ConsumerRig.Cluster, previousPass.version).value)).map { result =>
+      val view = viewOf(result)
+      assertEquals(view.changed.map(_.groupId.value), List("a"))
+      assertEquals(view.changed.map(_.totalLag), List(Some(5L)))
+      assertEquals(view.gone.map(_.value), List("b"))
+      assertEquals(view.full, false)
+      assertEquals(view.token, currentToken)
+    }
+  }
+
+  test("make: a one-version-old delta still honours the group filter") {
+    poll(
+      since = Some(LagToken.of(ConsumerRig.Cluster, previousPass.version).value),
+      groups = Set(GroupId.unsafe("b"))
+    ).map { result =>
+      val view = viewOf(result)
+      assertEquals(view.changed, Nil)
+      assertEquals(view.gone.map(_.value), List("b"))
+      assertEquals(view.full, false)
+    }
+  }
+
+  List(
+    "no token" -> None,
+    "a token more than one pass old" -> Some(LagToken.of(ConsumerRig.Cluster, 0L).value),
+    "a token from the future" -> Some(LagToken.of(ConsumerRig.Cluster, 9L).value),
+    "a token from another cluster" -> Some(LagToken.of(ClusterId.unsafe("staging"), 1L).value),
+    "a malformed token" -> Some("not-a-token"),
+    "a token that is not base64" -> Some("%%%")
+  ).foreach { (reason, since) =>
+    test(s"make: $reason is answered with a full resync and a fresh token") {
+      poll(since = since).map { result =>
+        val view = viewOf(result)
+        assertEquals(view.full, true)
+        assertEquals(view.changed.map(_.groupId.value), List("a"))
+        assertEquals(view.gone, Nil, clue = "a full payload named groups as gone it cannot know about")
+        assertEquals(view.token, currentToken)
+      }
+    }
+  }
+
+  test("make: nextPollMs is the refresh interval when healthy") {
+    poll(since = None).map(result => assertEquals(viewOf(result).nextPollMs, Interval.toMillis))
+  }
+
+  test("make: nextPollMs is the degraded hint when there is one") {
+    poll(since = None, degradedHint = Some(5000L)).map(result =>
+      assertEquals(viewOf(result).nextPollMs, 5000L)
+    )
   }
 }

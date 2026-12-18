@@ -37,6 +37,7 @@ import kui.kernel.{ClusterId, Host, Port, PositiveInt, Secret, ServiceId, Subjec
 import kui.observability.Telemetry
 import kui.schema.api.SchemaApi
 import kui.schema.contract.SchemaEndpoints
+import kui.security.PrincipalCodec
 import kui.security.rbac.{DefaultRole, RbacPolicy}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
@@ -269,6 +270,30 @@ final class AllInOneWiringSuite extends KuiIOSuite {
           !warnings.exists(_.contains("is ignored in all-in-one mode")),
           s"nothing was configured, so nothing should be reported as ignored; got $warnings"
         )
+      }
+    }
+  }
+
+  test("statesItsUnsignedPrincipalsOnceInTheStructuredLogRatherThanOnStderr") {
+    // In-process calls carry an unsigned principal, which is correct in one process and must be said once
+    // in the log the deployment ships. It used to be a bare stderr line outside that log, which a JSON log
+    // collector either dropped or could not parse.
+    FakeStructuredLogger[IO].flatMap { logger =>
+      for {
+        _ <- AllInOneWiring.inProcessPrincipals[IO](logger)
+        entries <- logger.entries
+      } yield assertEquals(
+        entries.filter(_.message == PrincipalCodec.InProcessWarning).map(_.level),
+        List("warn"),
+        entries.toString
+      )
+    }
+  }
+
+  test("theWiredProcessStatesItsUnsignedPrincipalsExactlyOnce") {
+    wire().use { (_, logger) =>
+      logger.entries.map { entries =>
+        assertEquals(entries.count(_.message == PrincipalCodec.InProcessWarning), 1, entries.toString)
       }
     }
   }

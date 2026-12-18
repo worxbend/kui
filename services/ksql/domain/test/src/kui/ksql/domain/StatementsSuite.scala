@@ -327,4 +327,105 @@ final class StatementsSuite extends ScalaCheckSuite {
       dropReal.exists(s => s.destructive && s.target.contains(payload))
     }
   }
+
+  test("a SELECT with EMIT FINAL is a push query too, because it never ends either") {
+    val windowed = "SELECT ID, COUNT(*) FROM ORDERS WINDOW TUMBLING (SIZE 1 HOUR) GROUP BY ID EMIT FINAL;"
+    assertEquals(parsed(windowed).shape, StatementShape.PushQuery)
+    assert(parsed(windowed).push)
+    assert(parsed("select * from orders emit\n   final;").push)
+    // The clause has to be the clause, not text that happens to contain it.
+    assert(!parsed("SELECT 'EMIT FINAL' FROM ORDERS;").push)
+    assert(!parsed("SELECT `EMIT FINAL` FROM ORDERS;").push)
+    assert(!parsed("SELECT * FROM ORDERS -- EMIT FINAL\n;").push)
+    assert(!parsed("SELECT EMIT_FINAL FROM ORDERS;").push)
+    assert(!parsed("SELECT * FROM FINALS;").push)
+  }
+
+  test("a statement that is not a DROP names no target kind, so target and kind agree") {
+    List(
+      "CREATE STREAM ORDERS (ID INT) WITH (KAFKA_TOPIC='o', VALUE_FORMAT='JSON');",
+      "CREATE TABLE USERS AS SELECT * FROM U;",
+      "DESCRIBE STREAM ORDERS;",
+      "SHOW STREAMS;",
+      "TERMINATE ALL;"
+    ).foreach { raw =>
+      val statement = parsed(raw)
+      assertEquals(statement.target, None, clue = raw)
+      assertEquals(statement.targetKind, None, clue = raw)
+    }
+  }
+
+  test("a DROP whose name position holds the DELETE TOPIC clause names nothing and is still destructive") {
+    List("DROP STREAM IF EXISTS DELETE TOPIC;", "DROP TABLE DELETE TOPIC;").foreach { raw =>
+      val statement = parsed(raw)
+      assertEquals(statement.target, None, clue = raw)
+      assertEquals(statement.targetKind, None, clue = raw)
+      assert(statement.destructive, clue = raw)
+    }
+    // A source genuinely called DELETE is still a name when the clause follows it.
+    val named = parsed("DROP STREAM DELETE DELETE TOPIC;")
+    assertEquals(named.target, Some("DELETE"))
+    assertEquals(named.targetKind, Some(KsqlObjectKind.Stream))
+    assertEquals(parsed("DROP STREAM `DELETE` DELETE TOPIC;").target, Some("DELETE"))
+    assertEquals(parsed("DROP TABLE IF EXISTS DELETE;").target, Some("DELETE"))
+  }
+
+  test("a bare DROP with no name has neither target nor kind") {
+    List("DROP STREAM;", "DROP TABLE IF EXISTS;", "DROP STREAM 'literal';").foreach { raw =>
+      val statement = parsed(raw)
+      assertEquals(statement.target, None, clue = raw)
+      assertEquals(statement.targetKind, None, clue = raw)
+    }
+  }
+
+  private val anyStatementGen: Gen[String] = {
+    val words = Gen.oneOf(
+      "DROP",
+      "STREAM",
+      "TABLE",
+      "IF",
+      "EXISTS",
+      "DELETE",
+      "TOPIC",
+      "CREATE",
+      "DESCRIBE",
+      "SELECT",
+      "EMIT",
+      "FINAL",
+      "CHANGES",
+      "orders",
+      "`quoted`",
+      "'lit'"
+    )
+    Gen.choose(1, 7).flatMap(Gen.listOfN(_, words)).map(_.mkString("", " ", ";"))
+  }
+
+  property("target and targetKind are defined together for every statement") {
+    forAll(anyStatementGen) { raw =>
+      KsqlStatement.parse(raw).forall(s => s.target.isDefined == s.targetKind.isDefined)
+    }
+  }
+
+  property("a named DROP always recovers its kind and name, with or without IF EXISTS and DELETE TOPIC") {
+    forAll(
+      safeIdentifierGen,
+      Gen.oneOf("STREAM" -> KsqlObjectKind.Stream, "TABLE" -> KsqlObjectKind.Table),
+      Gen.oneOf("", " IF EXISTS"),
+      Gen.oneOf("", " DELETE TOPIC")
+    ) { (name, kind, ifExists, deleteTopic) =>
+      val statement = KsqlStatement.parse(s"DROP ${kind._1}$ifExists $name$deleteTopic;")
+      statement.exists(s =>
+        s.target.contains(name.toUpperCase(Locale.ROOT)) &&
+          s.targetKind.contains(kind._2) &&
+          s.destructive == deleteTopic.nonEmpty
+      )
+    }
+  }
+
+  property("a SELECT is a push query exactly when it ends with EMIT CHANGES or EMIT FINAL") {
+    forAll(safeIdentifierGen, Gen.oneOf("", " EMIT CHANGES", " EMIT FINAL", " emit\n\tfinal")) {
+      (table, emit) =>
+        KsqlStatement.parse(s"SELECT * FROM $table$emit;").exists(_.push == emit.nonEmpty)
+    }
+  }
 }

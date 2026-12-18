@@ -1,8 +1,9 @@
 package kui.identity.infrastructure
 
 import cats.effect.IO
+import cats.syntax.all.*
 
-import kui.identity.domain.{PasswordAlgorithm, PasswordHash}
+import kui.identity.domain.{PasswordAlgorithm, PasswordHash, PasswordRules}
 import kui.kernel.Secret
 import kui.testkit.KuiIOSuite
 
@@ -16,6 +17,36 @@ import kui.testkit.KuiIOSuite
 final class Pbkdf2PasswordHasherSuite extends KuiIOSuite {
 
   private val password: Secret[String] = Secret("correct horse battery staple")
+
+  test("hash then verify round-trips for every shape of password, and the encoding survives a re-parse") {
+    // A handful rather than a ScalaCheck property: each hash is 210,000 PBKDF2 iterations, so a hundred
+    // samples would be seconds of CPU for no extra confidence. The shapes are the ones a codec or a
+    // `toCharArray` gets wrong — non-ASCII, a surrogate pair, a separator character, the length bounds.
+    val shapes = List(
+      "correct horse battery staple",
+      "pässwörd-mit-ümlauten",
+      "emoji \uD83D\uDD10 passphrase",
+      "dollar$signs$are$separators",
+      "a" * PasswordRules.MinimumLength,
+      "z" * PasswordRules.MaximumLength
+    ).map(Secret(_))
+
+    Pbkdf2PasswordHasher.make[IO].flatMap { hasher =>
+      shapes.traverse_ { candidate =>
+        for {
+          hashed <- hasher.hash(candidate)
+          reparsed = PasswordHash.parse(Secret(hashed.encoded))
+          matched <- hasher.verify(candidate, hashed)
+          other <- hasher.verify(Secret(candidate.value + "x"), hashed)
+        } yield {
+          assertEquals(reparsed, Right(hashed))
+          assert(matched, s"a ${candidate.value.length}-character password did not verify against its hash")
+          assert(!other, "a different password verified")
+          assert(!hashed.toString.contains(hashed.hashBase64), hashed.toString)
+        }
+      }
+    }
+  }
 
   test("a password verifies against its own hash") {
     for {

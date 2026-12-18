@@ -78,10 +78,8 @@ object AlertUseCases {
         profiles.profileOf(cluster).flatMap {
           case Left(error) => error.asLeft[AlertFeed].pure[F]
           case Right(_) =>
-            for {
-              now <- Clock[F].realTimeInstant
-              answer <- store.feed(cluster, principal, limit, Option.when(markRead)(now))
-            } yield answer.asRight[KuiError]
+            Clock[F].realTimeInstant
+              .flatMap(now => store.feedResult(cluster, principal, limit, Option.when(markRead)(now)))
         }
 
       /** The write, and every part of it that is not the store's is the guard's.
@@ -101,13 +99,13 @@ object AlertUseCases {
           for {
             now <- Clock[F].realTimeInstant
             closed <- store.acknowledge(cluster, event, now, AuditPrincipal.render(principal))
-            answer <- closed.traverse(acknowledged =>
+            answer <- closed.flatTraverse(acknowledged =>
               // Read back rather than decremented. The count this returns is the store's own answer after
               // the write, so two acknowledgements racing on one event cannot both report the count they
               // each expected to produce.
               store
-                .feed(cluster, principal, 0, None)
-                .map(feed => AcknowledgedAlert(acknowledged, feed.openCount))
+                .feedResult(cluster, principal, 0, None)
+                .map(_.map(feed => AcknowledgedAlert(acknowledged, feed.openCount)))
             )
           } yield answer
         }

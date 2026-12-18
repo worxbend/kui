@@ -3,6 +3,8 @@ package kui.identity.contract
 import io.circe.parser
 import io.circe.syntax.*
 import munit.ScalaCheckSuite
+import org.scalacheck.Prop.forAll
+import org.scalacheck.{Arbitrary, Gen}
 
 import kui.contracts.rbac.EndpointAuthorization
 import kui.identity.contract.dto.*
@@ -69,6 +71,98 @@ final class IdentityContractSuite extends ScalaCheckSuite {
     assertEquals(roundTrip(named), named)
     assertEquals(roundTrip(unnamed), unnamed)
     assertEquals(roundTrip(PermissionsResponse(List(named, unnamed))).permissions.size, 2)
+  }
+
+  // Strings are drawn from the whole of Unicode, not just identifiers: a password or a challenge is opaque
+  // text, and a codec that mangled an escape, a quote or a non-ASCII character would refuse a real user.
+  private val text: Gen[String] =
+    Gen.oneOf(Gen.alphaNumStr, Gen.asciiPrintableStr, Gen.stringOf(Arbitrary.arbitrary[Char]))
+
+  private val texts: Gen[List[String]] = Gen.listOf(text)
+
+  private val principals: Gen[IdentityPrincipalDto] =
+    for {
+      name <- text
+      roles <- texts
+      kind <- text
+    } yield IdentityPrincipalDto(name, roles, kind)
+
+  private val grants: Gen[GrantDto] =
+    for {
+      clusters <- texts
+      resource <- text
+      value <- Gen.option(text)
+      actions <- texts
+      defaultRole <- Gen.oneOf(true, false)
+    } yield GrantDto(clusters, resource, value, actions, defaultRole)
+
+  private val loginResponses: Gen[LoginResponse] =
+    Gen.oneOf(
+      principals.map(LoginResponse.SignedIn.apply),
+      text.map(LoginResponse.PasswordChangeRequired.apply)
+    )
+
+  property("any settings document round-trips") {
+    forAll(text, Gen.option(text), Gen.oneOf(true, false)) { (authType, label, rbac) =>
+      val dto = AuthSettingsDto(authType, label, rbac)
+      assertEquals(roundTrip(dto), dto)
+    }
+  }
+
+  property("any login request round-trips") {
+    forAll(text, text) { (username, password) =>
+      val dto = LoginRequest(username, password)
+      assertEquals(roundTrip(dto), dto)
+    }
+  }
+
+  property("any principal round-trips, keeping the order of its roles") {
+    forAll(principals)(dto => assertEquals(roundTrip(dto), dto))
+  }
+
+  property("any login response round-trips through whichever shape it has") {
+    forAll(loginResponses)(dto => assertEquals(roundTrip(dto), dto))
+  }
+
+  property("any change-password request round-trips") {
+    forAll(text, text) { (challenge, newPassword) =>
+      val dto = ChangePasswordRequest(challenge, newPassword)
+      assertEquals(roundTrip(dto), dto)
+    }
+  }
+
+  property("any grant round-trips, the default-role flag included") {
+    forAll(grants)(dto => assertEquals(roundTrip(dto), dto))
+  }
+
+  property("any permissions response round-trips") {
+    forAll(Gen.listOf(grants)) { list =>
+      val dto = PermissionsResponse(list)
+      assertEquals(roundTrip(dto), dto)
+    }
+  }
+
+  property("any OIDC start response round-trips") {
+    forAll(text, text) { (url, state) =>
+      val dto = OidcStartResponse(url, state)
+      assertEquals(roundTrip(dto), dto)
+    }
+  }
+
+  property("any OIDC callback request round-trips") {
+    forAll(text, text) { (code, state) =>
+      val dto = OidcCallbackRequest(code, state)
+      assertEquals(roundTrip(dto), dto)
+    }
+  }
+
+  property("a grant from a producer that predates defaultRole decodes as not a default-role grant") {
+    forAll(grants) { grant =>
+      val legacy = grant.asJson.mapObject(_.remove("defaultRole")).noSpaces
+
+      assert(!legacy.contains("defaultRole"), legacy)
+      assertEquals(parser.decode[GrantDto](legacy), Right(grant.copy(defaultRole = false)))
+    }
   }
 
   test("every published endpoint declares what it needs permission for") {

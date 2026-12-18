@@ -192,14 +192,20 @@ object ClusterSnapshots {
             .as(fallback)
       }
 
-    admin.describeCluster(profile).flatMap {
+    // The quorum is asked for alongside the description, and only when the probed feature set says the
+    // cluster can answer it: never on a ZooKeeper cluster, one that refuses the call, or one whose probe has
+    // not answered yet — which is what stops `describeMetadataQuorum` being sent to them every thirty
+    // seconds. The adapter derives the controller mode from that same single answer, so a KRaft cluster's
+    // mode reads `Unknown` only until its first probe completes.
+    val askQuorum = features.has(ClusterFeature.KRaftQuorum)
+
+    admin.describeClusterAndQuorum(profile, askQuorum).flatMap {
       case Left(error) => error.asLeft[ClusterTopology].pure[F]
-      case Right(description) =>
+      case Right((description, quorumAnswer)) =>
         val version = optional("version detection", admin.detectVersion(profile), None)
 
         val quorum =
-          if features.has(ClusterFeature.KRaftQuorum) then
-            optional("the metadata quorum", admin.describeQuorum(profile), None)
+          if askQuorum then optional("the metadata quorum", quorumAnswer.pure[F], None)
           else Option.empty[QuorumInfo].pure[F]
 
         val load =

@@ -126,4 +126,60 @@ final class BatchResultSuite extends KuiSuite {
     assert(!result.isComplete)
     assert(!result.isEmpty)
   }
+
+  /** Any result at all, including ones that break the disjointness invariant and overlap with each other —
+    * `combine` must normalise those exactly as the original `that ++ this` formula did.
+    */
+  private def genArbitrary(tag: String): Gen[BatchResult[Int, String]] = for {
+    valueKeys <- Gen.listOf(Gen.chooseNum(0, 30))
+    skippedKeys <- Gen.listOf(Gen.chooseNum(0, 30))
+    reason <- genReason
+  } yield BatchResult(valueKeys.map(k => k -> s"$tag-$k").toMap, skippedKeys.map(_ -> reason).toMap)
+
+  /** The specification `combine` was written against: left-biased values, and no key both a value and a skip.
+    */
+  private def referenceCombine(
+      left: BatchResult[Int, String],
+      right: BatchResult[Int, String]
+  ): BatchResult[Int, String] = {
+    val values = right.values ++ left.values
+    BatchResult(values, (right.skipped ++ left.skipped) -- values.keySet)
+  }
+
+  property("combineMatchesTheReferenceFormulaIncludingOverlapsAndLeftBias") {
+    forAll(genArbitrary("left"), genArbitrary("right")) { (left, right) =>
+      assertEquals(left.combine(right), referenceCombine(left, right))
+      Prop.passed
+    }
+  }
+
+  test("combineFoldsAThousandSingleEntriesIntoAGrowingAccumulatorWithoutLosingOne") {
+    val folded = (0 until 1000).foldLeft(BatchResult.empty[Int, String]) { (acc, key) =>
+      val part =
+        if key % 10 == 0 then BatchResult[Int, String](Map.empty, Map(key -> SkipReason.NoLeader))
+        else BatchResult.complete(Map(key -> s"v$key"))
+      acc.combine(part)
+    }
+
+    assertEquals(folded.values.size, 900)
+    assertEquals(folded.skipped.keySet, (0 until 1000 by 10).toSet)
+    assertEquals(folded.requested, (0 until 1000).toSet)
+  }
+
+  property("fromOutcomesEqualsFoldingOneSingleEntryResultPerOutcome") {
+    val genOutcome: Gen[(Int, Either[SkipReason, String])] = for {
+      key <- Gen.chooseNum(0, 20)
+      outcome <- Gen.either(genReason, Gen.alphaNumStr)
+    } yield key -> outcome
+
+    forAll(Gen.listOf(genOutcome)) { outcomes =>
+      val folded = outcomes.foldLeft(BatchResult.empty[Int, String]) {
+        case (acc, (key, Right(value))) => acc.combine(BatchResult(Map(key -> value), Map.empty))
+        case (acc, (key, Left(reason))) => acc.combine(BatchResult(Map.empty, Map(key -> reason)))
+      }
+
+      assertEquals(BatchResult.fromOutcomes(outcomes), folded)
+      Prop.passed
+    }
+  }
 }

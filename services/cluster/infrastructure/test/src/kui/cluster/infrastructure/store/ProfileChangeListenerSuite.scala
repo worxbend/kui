@@ -89,14 +89,15 @@ final class ProfileChangeListenerSuite extends KuiIOSuite {
   // ------------------------------------------------------------------ the wired part
 
   private def listening[A](
-      reconcile: List[ClusterProfile] => IO[Unit]
+      reconcile: List[ClusterProfile] => IO[Unit],
+      initial: Map[ClusterId, ProfileVersion] = Map.empty
   )(use: (ProfileChangeListener[IO], StubConfigStore, ClusterConfigStoreAdapter.type) => IO[A]): IO[A] =
     for {
       store <- StubConfigStore()
       logger <- FakeStructuredLogger[IO]
       result <- ClusterConfigStoreAdapter
         .resource[IO](store, logger)
-        .flatMap(adapter => ProfileChangeListener.resource[IO](adapter, reconcile, logger))
+        .flatMap(adapter => ProfileChangeListener.resource[IO](adapter, reconcile, logger, initial))
         .use(listener => use(listener, store, ClusterConfigStoreAdapter))
     } yield result
 
@@ -130,6 +131,72 @@ final class ProfileChangeListenerSuite extends KuiIOSuite {
     } yield {
       assertEquals(seen.get(ClusterId.unsafe("prod")).map(_.value), Some(1L))
       assertEquals(count, 1)
+    }
+  }
+
+  test("deletingTheOnlyStoredClusterKnownAtStartupReconcilesImmediately") {
+    // Seeded with what the registry resolved at startup. Unseeded, this diffed an empty map against an
+    // empty list, found nothing, skipped the reconcile, and left the deleted cluster live until a restart.
+    val prod = profile("prod", 1L)
+
+    for {
+      reconciled <- Ref.of[IO, List[List[ClusterProfile]]](Nil)
+      known <- listening(
+        profiles => reconciled.update(_ :+ profiles),
+        initial = Map(prod.id -> prod.version)
+      ) { (listener, store, adapter) =>
+        for {
+          _ <- store.push(StoreChange.Deleted(adapter.keyFor(prod.id).toOption.get, 2L, StubConfigStore.At))
+          _ <- eventually(reconciled.get)(_.nonEmpty)
+          // The versions are committed only after the reconcile succeeded, so wait for the commit too.
+          result <- eventually(listener.known)(_.isEmpty)
+        } yield result
+      }
+      calls <- reconciled.get
+    } yield {
+      assertEquals(calls, List(Nil))
+      assertEquals(known, Map.empty[ClusterId, ProfileVersion])
+      // The pure half names it: a removal, not silence.
+      assertEquals(
+        ProfileChangeListener
+          .diff(Map(prod.id -> prod.version), Nil, at)
+          ._2
+          .map(e => (e.clusterId.value, e.kind)),
+        List(("prod", ProfileChanged.Kind.Removed))
+      )
+    }
+  }
+
+  test("aSeededListenerDoesNotAnnounceStartupClustersAsAdded") {
+    // Every stored cluster resolved at startup used to be logged and published as `Added` on the first
+    // unrelated change after it.
+    val prod = profile("prod", 1L)
+    val staging = profile("staging", 1L)
+
+    for {
+      reconciled <- Ref.of[IO, List[List[ClusterProfile]]](Nil)
+      known <- listening(
+        profiles => reconciled.update(_ :+ profiles),
+        initial = Map(prod.id -> prod.version)
+      ) { (listener, store, _) =>
+        for {
+          _ <- store.hold(recordFor(prod, 1L))
+          _ <- store.hold(recordFor(staging, 1L))
+          _ <- store.push(StoreChange.Upserted(recordFor(staging, 1L)))
+          result <- eventually(listener.known)(_.contains(staging.id))
+        } yield result
+      }
+      calls <- reconciled.get
+    } yield {
+      assertEquals(calls.size, 1)
+      assertEquals(known.keySet.map(_.value), Set("prod", "staging"))
+      assertEquals(
+        ProfileChangeListener
+          .diff(Map(prod.id -> prod.version), List(prod, staging), at)
+          ._2
+          .map(e => (e.clusterId.value, e.kind)),
+        List(("staging", ProfileChanged.Kind.Added))
+      )
     }
   }
 

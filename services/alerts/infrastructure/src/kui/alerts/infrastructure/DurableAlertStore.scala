@@ -4,6 +4,8 @@ import java.time.Instant
 
 import scala.concurrent.duration.FiniteDuration
 
+import cats.Functor
+import cats.data.EitherT
 import cats.effect.Async
 import cats.syntax.all.*
 import fs2.Stream
@@ -45,25 +47,50 @@ final class DurableAlertStore[F[_]: Async] private (
       limit: Int,
       markRead: Option[Instant]
   ): F[AlertFeed] =
-    for {
-      held <- read(cluster).flatMap(lift)
-      user <- users.get(cluster, principal).flatMap(lift)
+    readFeed(cluster, principal, limit, markRead).flatMap(lift)
+
+  /** The feed with every durable failure \u2014 a malformed record, a read-marker version conflict, an
+    * unavailable metadata topic \u2014 left as the named [[KuiError]] it is, rather than raised.
+    */
+  override def feedResult(
+      cluster: ClusterId,
+      principal: Principal,
+      limit: Int,
+      markRead: Option[Instant]
+  )(using functor: Functor[F]): F[Either[KuiError, AlertFeed]] =
+    readFeed(cluster, principal, limit, markRead).flatTap {
+      case Left(error) =>
+        logger.error(s"${error.code.wire}: durable alert feed read failed: ${error.message}")
+      case Right(_) => Async[F].unit
+    }
+
+  private def readFeed(
+      cluster: ClusterId,
+      principal: Principal,
+      limit: Int,
+      markRead: Option[Instant]
+  ): F[Either[KuiError, AlertFeed]] =
+    (for {
+      held <- EitherT(read(cluster))
+      user <- EitherT(users.get(cluster, principal))
       effectiveMarker <- markRead match {
-        case None => user.alertsReadAt.pure[F]
-        case Some(at) => users.markAlertsRead(cluster, principal, at).flatMap(lift).map(Some(_))
+        case None => EitherT.rightT[F, KuiError](user.alertsReadAt)
+        case Some(at) => EitherT(users.markAlertsRead(cluster, principal, at)).map(Option(_))
       }
-      ordered = held.events.sorted
-      unread = ordered.count(event => effectiveMarker.forall(event.openedAt.isAfter))
-    } yield AlertFeed(
-      events = ordered.take(limit.max(0)).toList,
-      total = ordered.size,
-      openCount = ordered.count(_.isOpen),
-      openByRule = ordered.filter(_.isOpen).groupBy(_.key.rule).view.mapValues(_.size).toMap,
-      unreadCount = unread,
-      lastReadAt = effectiveMarker,
-      evaluatedAt = held.evaluatedAt,
-      reports = held.reports
-    )
+    } yield {
+      val ordered = held.events.sorted
+      val unread = ordered.count(event => effectiveMarker.forall(event.openedAt.isAfter))
+      AlertFeed(
+        events = ordered.take(limit.max(0)).toList,
+        total = ordered.size,
+        openCount = ordered.count(_.isOpen),
+        openByRule = ordered.filter(_.isOpen).groupBy(_.key.rule).view.mapValues(_.size).toMap,
+        unreadCount = unread,
+        lastReadAt = effectiveMarker,
+        evaluatedAt = held.evaluatedAt,
+        reports = held.reports
+      )
+    }).value
 
   def acknowledge(
       cluster: ClusterId,
@@ -82,11 +109,7 @@ final class DurableAlertStore[F[_]: Async] private (
             case index =>
               val closed = held
                 .events(index)
-                .resolvedBy(
-                  at,
-                  AlertResolutionKind.Acknowledged,
-                  Some(by.take(MaxActorLength))
-                )
+                .acknowledged(at, by.take(MaxActorLength))
               val next = held.copy(events = held.events.updated(index, closed))
 
               put(cluster, next, version).flatMap {
@@ -114,7 +137,7 @@ final class DurableAlertStore[F[_]: Async] private (
           val refreshed = evaluation.refreshed.map(event => event.id -> event).toMap
           val updated = held.events.map { event =>
             if !event.isOpen then event
-            else if resolved.contains(event.id) then event.resolvedBy(at, AlertResolutionKind.Cleared, None)
+            else if resolved.contains(event.id) then event.cleared(at)
             else
               refreshed
                 .get(event.id)
@@ -318,7 +341,10 @@ object DurableAlertStore {
         kind <- enumValue(cursor, "kind", AlertResolutionKind.fromWire, "resolution kind")
         by <- cursor.get[Option[String]]("by")
         _ <- ensure(by.forall(_.length <= MaxActorLength), cursor, s"by exceeds $MaxActorLength characters")
-      } yield AlertResolution(at, kind, by)
+        // A cleared row naming an actor, or an acknowledged one naming nobody, is a record no writer of
+        // this format produces; it fails closed like every other incoherent field.
+        resolution <- AlertResolution.from(at, kind, by).left.map(DecodingFailure(_, cursor.history))
+      } yield resolution
     },
     Encoder.instance(resolution =>
       Json.obj(

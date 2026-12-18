@@ -1,5 +1,7 @@
 package kui.gateway.api.auth
 
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.time.Instant
 
 import scala.collection.immutable.TreeMap
@@ -51,7 +53,7 @@ final class BrowserOidcState[F[_]: Sync] private (
       pending.modify { current =>
         val live = current.prune(now)
         live.entries.get(session) match {
-          case Some(entry) if entry.state == state =>
+          case Some(entry) if BrowserOidcState.sameState(entry.state, state) =>
             val next = live.copy(
               entries = live.entries - session,
               byExpiry = live.byExpiry - ((entry.expiresAt, entry.seq))
@@ -67,6 +69,19 @@ object BrowserOidcState {
 
   val DefaultMaxEntries: Int = 10_000
   private val TtlSeconds: Long = 600L
+
+  /** Whether the `state` a callback carries is the one bound to this browser, compared in constant time.
+    *
+    * `String.==` stops at the first differing character, so how long it takes says how much of a guess was
+    * right. The value is a single-use secret that is all that stands between a forged callback and a session,
+    * so its comparison must not answer that question: `MessageDigest.isEqual` takes as long for a guess that
+    * is wrong in its last byte as for one wrong in its first.
+    */
+  private[auth] def sameState(expected: String, presented: String): Boolean =
+    MessageDigest.isEqual(
+      expected.getBytes(StandardCharsets.UTF_8),
+      presented.getBytes(StandardCharsets.UTF_8)
+    )
 
   private given Ordering[Instant] = (a: Instant, b: Instant) => a.compareTo(b)
 
