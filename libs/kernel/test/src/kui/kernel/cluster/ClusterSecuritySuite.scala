@@ -64,12 +64,47 @@ final class ClusterSecuritySuite extends KuiSuite {
     )
   }
 
-  test("saslOverTlsWithNoTlsBlockStillHasTlsDefaults") {
-    val security =
-      ClusterSecurity.Sasl(SaslProtocol.SaslSsl, SaslMechanism.Plain("u", password), None)
+  test("StoreType.wireName covers every store format") {
+    def expectedStoreWire(storeType: StoreType): String = storeType match {
+      case StoreType.Jks => "JKS"
+      case StoreType.Pkcs12 => "PKCS12"
+      case StoreType.Pem => "PEM"
+    }
 
-    assertEquals(security.tlsConfig, Some(TlsConfig.default))
-    assertEquals(ClusterSecurity.Plaintext.tlsConfig, None)
+    StoreType.values.foreach { storeType =>
+      assertEquals(storeType.wireName, expectedStoreWire(storeType))
+    }
+    assertEquals(StoreType.values.map(_.wireName).toList, List("JKS", "PKCS12", "PEM"))
+  }
+
+  test("ClusterSecurity.tlsConfig and saslMechanism cover every protocol and TLS branch") {
+    val customTls = TlsConfig(
+      truststore = Some(TrustStoreRef(StoreSource.FromPath("/etc/certs/ca.jks"), None, StoreType.Jks)),
+      keystore = None,
+      verifyHostname = false,
+      enabledProtocols = Some(List("TLSv1.3")),
+      cipherSuites = None
+    )
+    val mech = SaslMechanism.Plain("u", password)
+
+    val plaintext = ClusterSecurity.Plaintext
+    val ssl = ClusterSecurity.Ssl(customTls)
+    val saslSslDefault = ClusterSecurity.Sasl(SaslProtocol.SaslSsl, mech, None)
+    val saslSslCustom = ClusterSecurity.Sasl(SaslProtocol.SaslSsl, mech, Some(customTls))
+    val saslPlainNoTls = ClusterSecurity.Sasl(SaslProtocol.SaslPlaintext, mech, None)
+    val saslPlainWithTls = ClusterSecurity.Sasl(SaslProtocol.SaslPlaintext, mech, Some(customTls))
+
+    assertEquals(plaintext.tlsConfig, None)
+    assertEquals(ssl.tlsConfig, Some(customTls))
+    assertEquals(saslSslDefault.tlsConfig, Some(TlsConfig.default))
+    assertEquals(saslSslCustom.tlsConfig, Some(customTls))
+    assertEquals(saslPlainNoTls.tlsConfig, None)
+    assertEquals(saslPlainWithTls.tlsConfig, None)
+
+    assertEquals(plaintext.saslMechanism, None)
+    assertEquals(ssl.saslMechanism, None)
+    assertEquals(saslSslDefault.saslMechanism, Some(mech))
+    assertEquals(saslPlainNoTls.saslMechanism, Some(mech))
   }
 
   property("usesTlsAgreesWithSecurityProtocol") {

@@ -2,8 +2,6 @@ package kui.metrics.infrastructure
 
 import java.time.Instant
 
-import scala.util.matching.Regex
-
 import munit.ScalaCheckSuite
 import org.scalacheck.Gen
 import org.scalacheck.Prop.forAllNoShrink
@@ -15,22 +13,33 @@ import org.scalacheck.Prop.forAllNoShrink
   * `StackOverflowError` on JDK 25. That error is fatal to cats-effect: no `NonFatal` guard on the scrape path
   * caught it, and the runtime shut the whole process down. The regressions below are sized well past the
   * point the regex failed at (5,000 characters failed cold, 8,000 always did), and the properties pin the
-  * scanner that replaced it to the regex's own answers wherever the regex had one.
+  * scanner and single-pass unescaper to the Prometheus text exposition format's round-trip law.
   */
 final class PrometheusExpositionLabelsSuite extends ScalaCheckSuite {
 
   private val at = Instant.parse("2026-09-06T12:00:00Z")
 
-  /** The pattern and unescape the parser used before the scanner, kept here as the reference it must agree
-    * with. The regex is safe at the sizes the properties generate, and only at those.
+  /** Encodes an arbitrary label value according to the Prometheus text exposition format: `\` -> `\\`, `"` ->
+    * `\"`, and newline -> `\n`.
     */
-  private val LegacyLabel: Regex = """([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\.)*)"""".r
-
-  private def legacyUnescape(value: String): String =
-    value.replace("\\\\", "\\").replace("\\\"", "\"").replace("\\n", "\n")
-
-  private def legacyLabelsOf(raw: String): Map[String, String] =
-    LegacyLabel.findAllMatchIn(raw).map(matched => matched.group(1) -> legacyUnescape(matched.group(2))).toMap
+  private def prometheusEscape(plain: String): String = {
+    val out = new StringBuilder(plain.length)
+    var i = 0
+    while i < plain.length do {
+      plain.charAt(i) match {
+        case '\\' =>
+          val _ = out.append("\\\\")
+        case '"' =>
+          val _ = out.append("\\\"")
+        case '\n' =>
+          val _ = out.append("\\n")
+        case c =>
+          val _ = out.append(c)
+      }
+      i += 1
+    }
+    out.result()
+  }
 
   /** The labels the parser read off one sample line carrying `labels` between its braces. */
   private def labelsRead(labels: String): Map[String, String] =
@@ -102,8 +111,21 @@ final class PrometheusExpositionLabelsSuite extends ScalaCheckSuite {
     assertEquals(labelsRead(""), Map.empty[String, String])
   }
 
+  test("single-pass unescape preserves escaped backslashes before n and quotes verbatim") {
+    // Wire: path="C:\\new" represents C:\new (not C:<LF>ew).
+    assertEquals(labelsRead("""path="C:\\new""""), Map("path" -> """C:\new"""))
+    // Wire: quoted="a\\\"b" represents a\"b.
+    assertEquals(labelsRead("""quoted="a\\\"b""""), Map("quoted" -> """a\"b"""))
+    // Wire: slashes="a\\\\n" represents a\\n (not a\<LF>).
+    assertEquals(labelsRead("""slashes="a\\\\n""""), Map("slashes" -> """a\\n"""))
+    // Wire: trailing="end\\" represents end\ and still closes the quote properly.
+    assertEquals(labelsRead("""trailing="end\\",next="ok""""), Map("trailing" -> """end\""", "next" -> "ok"))
+    // Unrecognised escapes such as \t are preserved verbatim.
+    assertEquals(labelsRead("""tab="a\tb""""), Map("tab" -> """a\tb"""))
+  }
+
   // -----------------------------------------------------------------------------------------------
-  // Properties: the scanner answers what the regex answered
+  // Properties: single-pass unescape(escape(s)) == s round-trip law
   // -----------------------------------------------------------------------------------------------
 
   private val nameStart: Gen[Char] = Gen.oneOf(('a' to 'z') ++ ('A' to 'Z') :+ '_')
@@ -115,53 +137,58 @@ final class PrometheusExpositionLabelsSuite extends ScalaCheckSuite {
       rest <- Gen.choose(0, 11).flatMap(Gen.listOfN(_, namePart))
     } yield (first :: rest).mkString
 
-  /** One unit of a well-formed, still-escaped value: a plain character, or one of the format's escapes. */
-  private val valuePiece: Gen[String] =
+  /** Plain (unescaped) label value fragments heavily weighted toward escape-sensitive characters and combos.
+    */
+  private val plainPiece: Gen[String] =
     Gen.frequency(
-      8 -> Gen.oneOf(('a' to 'z') ++ ('0' to '9') ++ " ,={}.-:/_".toSeq).map(_.toString),
-      1 -> Gen.const("\\\\"),
-      1 -> Gen.const("\\\""),
-      1 -> Gen.const("\\n")
+      6 -> Gen.oneOf(('a' to 'z') ++ ('0' to '9') ++ " ,={}.-:/_".toSeq).map(_.toString),
+      3 -> Gen.const("\\"),
+      3 -> Gen.const("\""),
+      3 -> Gen.const("\n"),
+      2 -> Gen.const("\\n"),
+      2 -> Gen.const("\\\""),
+      2 -> Gen.const("\\\\n"),
+      2 -> Gen.const("\\\\\""),
+      1 -> Gen.const("n")
     )
 
-  private val rawValue: Gen[String] = Gen.choose(0, 20).flatMap(Gen.listOfN(_, valuePiece)).map(_.mkString)
+  private val plainValue: Gen[String] =
+    Gen.choose(0, 24).flatMap(Gen.listOfN(_, plainPiece)).map(_.mkString)
 
   private val separator: Gen[String] = Gen.oneOf(",", ", ", " ,", ",\t")
 
-  /** A well-formed label set as its pairs, still escaped, and as the text between the braces. */
+  /** A well-formed label set as its unescaped pairs and its Prometheus-escaped wire text. */
   private val labelSet: Gen[(List[(String, String)], String)] =
     for {
       count <- Gen.choose(0, 6)
-      pairs <- Gen.listOfN(count, Gen.zip(labelName, rawValue))
+      pairs <- Gen.listOfN(count, Gen.zip(labelName, plainValue))
       separators <- Gen.listOfN(math.max(0, count - 1), separator)
       trailing <- Gen.oneOf("", ",")
     } yield {
-      val rendered = pairs.map((name, value) => s"""$name="$value"""")
+      val rendered = pairs.map((name, value) => s"""$name="${prometheusEscape(value)}"""")
       val joined = rendered.zip("" :: separators).map((label, before) => before + label).mkString
       (pairs, if pairs.isEmpty then "" else joined + trailing)
     }
 
-  private def unescaped(pairs: List[(String, String)]): Map[String, String] =
-    pairs.map((name, value) => name -> legacyUnescape(value)).toMap
-
   // Without shrinking: the generator's two halves describe one label set, and shrinking them apart would
   // report a counterexample the generator never produced.
 
-  property("a well-formed label set reads exactly as the regex read it") {
-    forAllNoShrink(labelSet) { (_, text) =>
-      assertEquals(labelsRead(text), legacyLabelsOf(text), text)
+  property("unescape(escape(s)) == s round-trips arbitrary strings with backslashes, quotes, and newlines") {
+    forAllNoShrink(plainValue) { value =>
+      val wire = s"""v="${prometheusEscape(value)}""""
+      assertEquals(labelsRead(wire), Map("v" -> value), clue = wire)
     }
   }
 
-  property("a well-formed label set reads as its pairs, unescaped, with a repeated name's last value") {
+  property("a well-formed label set reads as its unescaped pairs, with a repeated name's last value") {
     forAllNoShrink(labelSet) { (pairs, text) =>
-      assertEquals(labelsRead(text), unescaped(pairs), text)
+      assertEquals(labelsRead(text), pairs.toMap, text)
     }
   }
 
   property("garbage after a well-formed label set costs nothing that came before it") {
     forAllNoShrink(labelSet, Gen.asciiPrintableStr.map(";" + _)) { (generated, tail) =>
-      assertEquals(labelsRead(generated._2 + tail), unescaped(generated._1), generated._2 + tail)
+      assertEquals(labelsRead(generated._2 + tail), generated._1.toMap, generated._2 + tail)
     }
   }
 }

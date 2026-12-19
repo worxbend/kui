@@ -128,4 +128,47 @@ final class Pbkdf2PasswordHasherSuite extends KuiIOSuite {
       matched <- hasher.verify(password, corrupt)
     } yield assert(!matched)
   }
+
+  test("verify immediately rejects passwords exceeding PasswordRules.MaximumLength without running PBKDF2") {
+    // Int.MaxValue iterations would stall for hours if PBKDF2 were ever entered; returning false
+    // immediately proves the length guard short-circuits before key derivation.
+    val prohibitive = PasswordHash(
+      PasswordAlgorithm.Current,
+      Int.MaxValue,
+      "a2V5c3RyZXRjaGluZw",
+      "bm9ib2R5J3NwYXNzd29yZA"
+    )
+    val overlong = Secret("x" * (PasswordRules.MaximumLength + 1))
+    val huge = Secret("y" * (256 * 1024))
+
+    for {
+      unbounded <- Pbkdf2PasswordHasher.make[IO]
+      bounded <- Pbkdf2PasswordHasher.bounded[IO](maxConcurrent = 1)
+      res1 <- unbounded.verify(overlong, prohibitive)
+      res2 <- unbounded.verify(huge, prohibitive)
+      res3 <- bounded.verify(overlong, prohibitive)
+      res4 <- bounded.verify(huge, prohibitive)
+    } yield {
+      assert(!res1)
+      assert(!res2)
+      assert(!res3)
+      assert(!res4)
+    }
+  }
+
+  test("bounded hasher round-trips concurrent hash/verify calls and respects positive DefaultMaxConcurrent") {
+    assert(Pbkdf2PasswordHasher.DefaultMaxConcurrent > 0)
+
+    for {
+      hasher <- Pbkdf2PasswordHasher.bounded[IO](maxConcurrent = 2)
+      hashed <- hasher.hash(password)
+      results <- List
+        .fill(4)(password)
+        .parTraverse(candidate => hasher.verify(candidate, hashed))
+      wrong <- hasher.verify(Secret("wrong password here"), hashed)
+    } yield {
+      assertEquals(results, List(true, true, true, true))
+      assert(!wrong)
+    }
+  }
 }

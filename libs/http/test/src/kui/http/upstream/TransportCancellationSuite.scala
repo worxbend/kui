@@ -5,7 +5,9 @@ import java.nio.charset.StandardCharsets
 
 import scala.concurrent.duration.DurationInt
 
-import cats.effect.{Deferred, IO, Resource}
+import cats.effect.std.Supervisor
+import cats.effect.{Deferred, IO, Ref, Resource}
+import cats.syntax.all.*
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.{asStreamAlwaysUnsafe, basicRequest}
 import sttp.model.Uri
@@ -75,6 +77,65 @@ final class TransportCancellationSuite extends KuiIOSuite {
           }
         }
       } yield ()
+    }
+  }
+
+  test("supervisedAsync tracks and cancels all started fibers, not only the first") {
+    Supervisor[IO](await = false).use { supervisor =>
+      for {
+        closed <- Deferred[IO, Unit]
+        running <- Ref.of[IO, List[IO[Unit]]](Nil)
+        owners <- Ref.of[IO, Int](0)
+        adapterAsync = HttpTls.supervisedAsync[IO](supervisor, closed, running, owners)
+        started1 <- Deferred[IO, Unit]
+        started2 <- Deferred[IO, Unit]
+        canceled1 <- Deferred[IO, Unit]
+        canceled2 <- Deferred[IO, Unit]
+        _ <- adapterAsync.start(
+          started1.complete(()) *> IO.never[Unit].onCancel(canceled1.complete(()).void)
+        )
+        _ <- adapterAsync.start(
+          started2.complete(()) *> IO.never[Unit].onCancel(canceled2.complete(()).void)
+        )
+        _ <- started1.get.timeout(2.seconds)
+        _ <- started2.get.timeout(2.seconds)
+        tracked <- running.get
+        liveOwners <- owners.get
+        _ <- tracked.traverse_(_.attempt.void)
+        _ <- canceled1.get.timeout(2.seconds)
+        _ <- canceled2.get.timeout(2.seconds)
+        ownersAfter <- owners.get
+      } yield {
+        assertEquals(tracked.size, 2)
+        assertEquals(liveOwners, 2)
+        assertEquals(ownersAfter, 0)
+      }
+    }
+  }
+
+  test("supervisedAsync translates closed state and racing supervisor shutdown into TransportClosed") {
+    for {
+      closedResult <- Supervisor[IO](await = false).use { supervisor =>
+        for {
+          closed <- Deferred[IO, Unit]
+          running <- Ref.of[IO, List[IO[Unit]]](Nil)
+          owners <- Ref.of[IO, Int](0)
+          _ <- closed.complete(())
+          adapterAsync = HttpTls.supervisedAsync[IO](supervisor, closed, running, owners)
+          outcome <- adapterAsync.start(IO.unit).attempt
+        } yield outcome
+      }
+      allocated <- Supervisor[IO](await = false).allocated
+      (supervisor, releaseSupervisor) = allocated
+      _ <- releaseSupervisor
+      openDeferred <- Deferred[IO, Unit]
+      running <- Ref.of[IO, List[IO[Unit]]](Nil)
+      owners <- Ref.of[IO, Int](0)
+      racingAdapter = HttpTls.supervisedAsync[IO](supervisor, openDeferred, running, owners)
+      racingResult <- racingAdapter.start(IO.unit).attempt
+    } yield {
+      assertEquals(closedResult.left.toOption, Some(HttpTls.TransportClosed()))
+      assertEquals(racingResult.left.toOption, Some(HttpTls.TransportClosed()))
     }
   }
 

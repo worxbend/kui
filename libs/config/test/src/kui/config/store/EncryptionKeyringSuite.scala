@@ -52,6 +52,36 @@ final class EncryptionKeyringSuite extends KuiSuite {
     assert(message.contains("kui.store.encryptionKey"), message)
   }
 
+  test("rejectsDuplicateKeyIdsWithoutLeakingMaterial") {
+    val otherBase64 = "Hx4dHBsaGRgXFhUUExIREA8ODQwLCgkIBwYFBAMCAQA="
+    val k1a = EncryptionKey.fromBase64("k1", validBase64).fold(e => fail(e.message), identity)
+    val k1b = EncryptionKey.fromBase64("k1", otherBase64).fold(e => fail(e.message), identity)
+    val k2a = EncryptionKey.fromBase64("k2", validBase64).fold(e => fail(e.message), identity)
+    val k2b = EncryptionKey.fromBase64("k2", otherBase64).fold(e => fail(e.message), identity)
+
+    EncryptionKeyring.of(List(k1a, k1b), "k1") match {
+      case Left(err @ StoreError.InvalidKeyMaterial(keyId, _)) =>
+        assertEquals(keyId, "k1")
+        assert(err.message.contains("k1"), err.message)
+        assert(!err.message.contains(validBase64), err.message)
+        assert(!err.message.contains(otherBase64), err.message)
+      case other => fail(s"expected InvalidKeyMaterial for duplicate active id, got $other")
+    }
+
+    EncryptionKeyring.of(List(k1a, k2a, k2b), "k1") match {
+      case Left(err @ StoreError.InvalidKeyMaterial(keyId, _)) =>
+        assertEquals(keyId, "k2")
+        assert(err.message.contains("k2"), err.message)
+      case other => fail(s"expected InvalidKeyMaterial for duplicate non-active id, got $other")
+    }
+
+    val multiMessage = why(EncryptionKeyring.of(List(k2a, k1a, k2b, k1b), "k1"))
+    assert(multiMessage.contains("k1"), multiMessage)
+    assert(multiMessage.contains("k2"), multiMessage)
+    assert(!multiMessage.contains(validBase64), multiMessage)
+    assert(!multiMessage.contains(otherBase64), multiMessage)
+  }
+
   test("nothingLeaksThroughToString") {
     val k1 = EncryptionKey.fromBase64("k1", validBase64).fold(e => fail(e.message), identity)
     val keyring = EncryptionKeyring.of(List(k1), "k1").fold(e => fail(e.message), identity)

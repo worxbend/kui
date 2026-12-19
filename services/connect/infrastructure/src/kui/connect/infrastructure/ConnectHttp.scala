@@ -4,7 +4,7 @@ import java.nio.charset.StandardCharsets
 
 import scala.annotation.tailrec
 
-import cats.effect.kernel.Async
+import cats.effect.kernel.{Async, Ref}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import io.circe.{parser, Json}
@@ -201,9 +201,10 @@ final class ConnectHttp[F[_]: Async](
 
   /** The fallback: one status request per name, for a worker that cannot expand.
     *
-    * A status request that fails takes its connector to `unreadable` and does **not** fail the call. That is
-    * the difference this list exists to carry: one worker of a Connect cluster being wedged loses the status
-    * of the connectors it owns, and the other rows are real answers that a screen should draw.
+    * An isolated per-connector failure (such as a 404, malformed JSON, invalid name, or an individual
+    * connector error) takes its connector to `unreadable` and does **not** fail the call. Worker-wide
+    * failures (`ConnectRebalancing`, `AuthFailed`, `CircuitOpen`) abort remaining queued requests and return
+    * `Left(error)` so they are not misreported as `Section.Ok` and do not fan out futile calls.
     *
     * Bounded, not sequential: `MaxConcurrentPerConnector` requests in flight at once, not one after another.
     * A legacy or partially-unhealthy worker with many connectors would otherwise turn one connector-list
@@ -211,28 +212,49 @@ final class ConnectHttp[F[_]: Async](
     * could render anything at all.
     */
   private def perConnector(names: List[String]): F[Either[KuiError, ConnectorFacts]] =
-    names.sorted
-      .parTraverseN(MaxConcurrentPerConnector) { name =>
-        validateConnectorName(name) match {
-          case Left(_) => name.asLeft[Connector].pure[F]
-          case Right(valid) =>
-            get(root.addPath(ConnectorsPath, valid, "status")).map {
-              case Left(_) => name.asLeft[Connector]
-              case Right(body) =>
-                parser
-                  .parse(body)
-                  .toOption
-                  .flatMap(json => connectorFrom(name, Some(json), None))
-                  .toRight(name)
-            }
+    Ref.of[F, Option[KuiError]](None).flatMap { abort =>
+      for {
+        read <- names.sorted.parTraverseN(MaxConcurrentPerConnector) { name =>
+          abort.get.flatMap {
+            case Some(_) => name.asLeft[Connector].pure[F]
+            case None =>
+              validateConnectorName(name) match {
+                case Left(_) => name.asLeft[Connector].pure[F]
+                case Right(valid) =>
+                  get(root.addPath(ConnectorsPath, valid, "status")).flatMap {
+                    case Left(error) if isWorkerWideFailure(error) =>
+                      abort
+                        .update(existing => existing.orElse(Some(error)))
+                        .as(name.asLeft[Connector])
+                    case Left(_) => name.asLeft[Connector].pure[F]
+                    case Right(body) =>
+                      parser
+                        .parse(body)
+                        .toOption
+                        .flatMap(json => connectorFrom(name, Some(json), None))
+                        .toRight(name)
+                        .pure[F]
+                  }
+              }
+          }
         }
+        workerError <- abort.get
+      } yield workerError match {
+        case Some(error) => error.asLeft[ConnectorFacts]
+        case None =>
+          ConnectorFacts(
+            connectors = read.collect { case Right(connector) => connector },
+            unreadable = read.collect { case Left(name) => name }
+          ).asRight[KuiError]
       }
-      .map(read =>
-        ConnectorFacts(
-          connectors = read.collect { case Right(connector) => connector },
-          unreadable = read.collect { case Left(name) => name }
-        ).asRight[KuiError]
-      )
+    }
+
+  private def isWorkerWideFailure(error: KuiError): Boolean =
+    error match {
+      case _: InfrastructureError.AuthFailed => true
+      case _: InfrastructureError.CircuitOpen => true
+      case _ => error.code == ErrorCode.ConnectRebalancing
+    }
 
   /** One connector, from whichever of the two documents the worker sent.
     *

@@ -1,19 +1,47 @@
 package kui.allinone
 
+import java.time.Instant
+
 import scala.concurrent.duration.DurationInt
 
 import cats.effect.{IO, Ref}
 import cats.syntax.all.*
+import fs2.concurrent.SignallingRef
+import sttp.client4.*
+import sttp.client4.httpclient.fs2.HttpClientFs2Backend
+import sttp.model.Uri
 
-import kui.cluster.app.ClusterServiceConfig
+import kui.cluster.api.ClusterApi
+import kui.cluster.app.{ClusterServer, ClusterServiceConfig}
+import kui.cluster.application.{CapabilityReportUseCase, ClusterRegistry, RegistrySnapshot, RegistryVersion}
 import kui.cluster.client.{ClusterProfile, ClusterProfiles, ProfileChange, ProfileClientHealth}
+import kui.cluster.domain.{
+  ClusterProfile as DomainClusterProfile,
+  ClusterRef as DomainClusterRef,
+  ProfileOrigin,
+  ProfileVersion,
+  StoreHealth
+}
 import kui.config.*
+import kui.connect.api.ConnectApi
+import kui.connect.contract.ConnectEndpoints
+import kui.gateway.app.GatewayWiring
 import kui.gateway.application.client.{ServiceClient, ServiceClients}
+import kui.http.KuiServer
 import kui.http.health.HealthEndpoints
+import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, ClusterSecurity}
-import kui.kernel.error.{ErrorCode, KuiError}
-import kui.kernel.{ClusterId, ServiceId, TopicName}
+import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
+import kui.kernel.{ClusterId, Host, Port, ServiceId, TopicName}
+import kui.ksql.api.KsqlApi
+import kui.ksql.contract.KsqlEndpoints
+import kui.ksql.contract.dto.StatementRequestDto
+import kui.message.api.MessageApi
+import kui.message.contract.{MessageMutationEndpoints, PurgeConfirmRequest}
 import kui.observability.Telemetry
+import kui.schema.api.SchemaApi
+import kui.schema.contract.SchemaMutationEndpoints
+import kui.schema.contract.dto.SetCompatibilityRequest
 import kui.security.PrincipalCodec
 import kui.security.rbac.RbacPolicy
 import kui.testkit.KuiIOSuite
@@ -150,5 +178,243 @@ final class ProfileCompositionSuite extends KuiIOSuite {
       assertEquals(readOnly(other), None)
       assertEquals(writable(known), Some(false))
     }
+  }
+
+  private def purgeMessages(clients: ServiceClients[IO]): IO[Either[KuiError, ?]] =
+    client(clients, MessageApi.Id)
+      .call(
+        MessageMutationEndpoints.purge,
+        ("csrf", cluster.id, TopicName.unsafe("orders"), PurgeConfirmRequest("not-a-plan-token"))
+      )(AllInOneFixture.context)
+
+  private def setGlobalCompatibility(clients: ServiceClients[IO]): IO[Either[KuiError, ?]] =
+    client(clients, SchemaApi.Id)
+      .call(
+        SchemaMutationEndpoints.setGlobalCompatibility,
+        ("csrf", cluster.id, SetCompatibilityRequest("NONE"))
+      )(AllInOneFixture.context)
+
+  private def pauseConnector(clients: ServiceClients[IO]): IO[Either[KuiError, ?]] =
+    client(clients, ConnectApi.Id)
+      .call(
+        ConnectEndpoints.pause,
+        ("csrf", cluster.id, "payments", "orders-sink")
+      )(AllInOneFixture.context)
+
+  private def planKsql(clients: ServiceClients[IO]): IO[Either[KuiError, ?]] =
+    client(clients, KsqlApi.Id)
+      .call(
+        KsqlEndpoints.plan,
+        ("csrf", cluster.id, StatementRequestDto("CREATE STREAM X (ID STRING);", None))
+      )(AllInOneFixture.context)
+
+  test("all-in-one message, schema, connect, and ksql writes follow live readOnly in both directions") {
+    for {
+      logger <- FakeStructuredLogger[IO]
+      // Startup says writable; cluster service resolves readOnly=true -> every service blocks mutations with 403.
+      refused <- services(List(cluster.copy(readOnly = true)), List(cluster), logger).use { clients =>
+        for {
+          msg <- eventually(purgeMessages(clients))(_.left.exists(_.code == ErrorCode.Forbidden))
+          schema <- eventually(setGlobalCompatibility(clients))(_.left.exists(_.code == ErrorCode.Forbidden))
+          connect <- eventually(pauseConnector(clients))(_.left.exists(_.code == ErrorCode.Forbidden))
+          ksql <- eventually(planKsql(clients))(_.left.exists(_.code == ErrorCode.Forbidden))
+        } yield (msg, schema, connect, ksql)
+      }
+      // Startup says readOnly=true; cluster service resolves writable -> none is blocked as readOnly.
+      unlocked <- services(List(cluster.copy(readOnly = false)), List(cluster.copy(readOnly = true)), logger)
+        .use { clients =>
+          for {
+            msg <- eventually(purgeMessages(clients))(_.left.exists(_.code != ErrorCode.Forbidden))
+            schema <- eventually(setGlobalCompatibility(clients))(
+              _.left.exists(_.code != ErrorCode.Forbidden)
+            )
+            connect <- eventually(pauseConnector(clients))(_.left.exists(_.code != ErrorCode.Forbidden))
+            ksql <- eventually(planKsql(clients))(_.left.exists(_.code != ErrorCode.Forbidden))
+          } yield (msg, schema, connect, ksql)
+        }
+    } yield {
+      refused match {
+        case (msg, schema, connect, ksql) =>
+          assertEquals(msg.left.map(_.code), Left(ErrorCode.Forbidden))
+          assertEquals(schema.left.map(_.code), Left(ErrorCode.Forbidden))
+          assertEquals(connect.left.map(_.code), Left(ErrorCode.Forbidden))
+          assertEquals(ksql.left.map(_.code), Left(ErrorCode.Forbidden))
+      }
+      unlocked match {
+        case (msg, schema, connect, ksql) =>
+          assertEquals(msg.left.map(_.code), Left(ErrorCode.Validation))
+          assertEquals(schema.left.map(_.code), Left(ErrorCode.Unsupported))
+          assertEquals(connect.left.map(_.code), Left(ErrorCode.Unsupported))
+          assertEquals(ksql.left.map(_.code), Left(ErrorCode.Unsupported))
+      }
+    }
+  }
+
+  test("runtime readOnly flips propagate end-to-end through GatewayWiring and all-in-one services") {
+    val telemetry = Telemetry.noop[IO]
+    val principals = PrincipalCodec.inProcess[IO]
+
+    def domainProfile(readOnly: Boolean, version: Long): DomainClusterProfile =
+      DomainClusterProfile
+        .from(
+          cluster.id,
+          cluster.name,
+          cluster.bootstrapServers,
+          cluster.security,
+          cluster.properties,
+          cluster.admin,
+          readOnly,
+          None,
+          ProfileVersion.unsafe(version),
+          ProfileOrigin.Stored
+        )
+        .getOrElse(fail("invalid test cluster profile"))
+
+    val startupReadOnly = cluster.copy(readOnly = true)
+    val allInOneConfig = AllInOneConfig.Default.copy(
+      server = ServerConfig(Host.unsafe("127.0.0.1"), Port.unsafe(0), "/"),
+      gateway = GatewayConfig.Default.copy(readinessInterval = 1.hour),
+      clusters = List(startupReadOnly)
+    )
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      state <- SignallingRef[IO, RegistrySnapshot](
+        RegistrySnapshot(
+          Map(cluster.id -> domainProfile(readOnly = false, version = 1L)),
+          RegistryVersion.Initial.next,
+          StoreHealth.Online,
+          Instant.EPOCH
+        )
+      )
+      registry = new ClusterRegistry[IO] {
+        def snapshot = state.get
+        def list: IO[List[DomainClusterProfile]] = state.get.map(_.profiles.values.toList)
+        def refs: IO[List[DomainClusterRef]] = state.get.map(_.refs)
+        def registryVersion = state.get.map(_.version)
+        def reload = state.get
+        def resolve(id: ClusterId): IO[Either[KuiError, DomainClusterProfile]] =
+          state.get.map(
+            _.get(id).toRight(ApplicationError.NotFound("cluster", id.value, ErrorCode.ClusterNotFound))
+          )
+        def changes = state.discrete
+      }
+      meter <- telemetry.meter("allinone-live-readonly-test")
+      rejections <- PrincipalVerification.rejectionCounter[IO](meter)
+      clusterInterceptors <- ClusterApi.interceptors[IO](telemetry, rejections, logger)
+      clusterRoutes = ClusterApi.routes[IO](
+        registry,
+        EmptyClusterUseCases.topology,
+        EmptyClusterUseCases.brokers,
+        EmptyClusterUseCases.writes,
+        EmptyClusterUseCases.probe,
+        EmptyClusterUseCases.uiSettings,
+        CapabilityReportUseCase.constant[IO](Set.empty),
+        Nil,
+        principals,
+        rejections,
+        telemetry,
+        logger,
+        RbacGuard.allowAll[IO]
+      )
+      clusterServer = ClusterServer[IO](
+        clusterRoutes,
+        clusterInterceptors,
+        Nil,
+        IO.raiseError(new IllegalStateException("capabilities unused"))
+      )
+      _ <- (for {
+        profiles <- InProcessClusterProfiles.resource(clusterServer, telemetry, principals, logger)
+        liveLookup = AllInOneWiring.liveReadOnly[IO](profiles)
+        schemaService <- kui.schema.app.SchemaWiring.makeWithLiveReadOnly[IO](
+          List(startupReadOnly),
+          UrlPolicy.Strict,
+          RbacPolicy.Disabled,
+          telemetry,
+          principals,
+          logger,
+          liveLookup
+        )
+        clients = ServiceClients.of[IO](
+          List(
+            InProcessServiceClient
+              .make[IO](SchemaApi.Id, schemaService.routes, schemaService.interceptors, principals)
+          )
+        )
+        gateway <- GatewayWiring.over[IO](
+          allInOneConfig.gatewayView,
+          telemetry,
+          logger,
+          cats.effect.kernel.Resource.pure(clients),
+          clusterFlagsFor = Some(AllInOneWiring.liveClusterFlags[IO](allInOneConfig.clusters, profiles))
+        )
+        binding <- KuiServer.resource[IO](
+          allInOneConfig.server,
+          gateway.routes,
+          gateway.interceptors,
+          logger,
+          gracefulShutdown = 10.millis
+        )
+        backend <- HttpClientFs2Backend.resource[IO]()
+      } yield (binding, backend, profiles)).use { case (binding, backend, profiles) =>
+        val baseUrl = s"http://127.0.0.1:${binding.port}"
+        val putUrl = Uri.unsafeParse(s"$baseUrl/api/v1/clusters/${cluster.id.value}/schemas/compatibility")
+
+        def putCompatibility(cookie: String, csrf: String): IO[Response[String]] =
+          basicRequest
+            .put(putUrl)
+            .header("Cookie", cookie)
+            .header(kui.contracts.HttpHeaders.Csrf, csrf)
+            .contentType("application/json")
+            .body("""{"level":"NONE"}""")
+            .response(asStringAlways)
+            .send(backend)
+
+        for {
+          // Wait for initial live profile (readOnly=false, overriding startup readOnly=true).
+          _ <- eventually(profiles.get(cluster.id))(_.exists(!_.readOnly))
+          seed <- basicRequest
+            .get(Uri.unsafeParse(s"$baseUrl/api/v1/auth/me"))
+            .response(asStringAlways)
+            .send(backend)
+          cookieHeader = seed
+            .headers("Set-Cookie")
+            .map(_.takeWhile(_ != ';'))
+            .find(_.startsWith("kui_session="))
+            .getOrElse(fail(s"missing session cookie: ${seed.headers("Set-Cookie")}"))
+          csrf = io.circe.parser
+            .parse(seed.body)
+            .flatMap(_.hcursor.get[String]("csrfToken"))
+            .fold(err => fail(s"missing csrfToken in ${seed.body}: $err"), identity)
+          // Live readOnly=false overrides static readOnly=true -> passes gateway & service guard (400/501 KUI-UNSUPPORTED, NOT 403).
+          whenWritable <- putCompatibility(cookieHeader, csrf)
+          // Flip readOnly=true at runtime -> gateway edge immediately blocks with 403.
+          _ <- state.update(prev =>
+            prev.copy(
+              profiles = Map(cluster.id -> domainProfile(readOnly = true, version = 2L)),
+              version = prev.version.next
+            )
+          )
+          _ <- eventually(profiles.get(cluster.id))(_.exists(_.readOnly))
+          whenReadOnly <- putCompatibility(cookieHeader, csrf)
+          // Flip readOnly=false back at runtime -> gateway edge lifts block immediately without restart.
+          _ <- state.update(prev =>
+            prev.copy(
+              profiles = Map(cluster.id -> domainProfile(readOnly = false, version = 3L)),
+              version = prev.version.next
+            )
+          )
+          _ <- eventually(profiles.get(cluster.id))(_.exists(!_.readOnly))
+          afterReopen <- putCompatibility(cookieHeader, csrf)
+        } yield {
+          assertNotEquals(whenWritable.code.code, 403, whenWritable.body)
+          assert(whenWritable.body.contains("KUI-UNSUPPORTED"), whenWritable.body)
+          assertEquals(whenReadOnly.code.code, 403, whenReadOnly.body)
+          assert(whenReadOnly.body.contains("KUI-FORBIDDEN"), whenReadOnly.body)
+          assertNotEquals(afterReopen.code.code, 403, afterReopen.body)
+          assert(afterReopen.body.contains("KUI-UNSUPPORTED"), afterReopen.body)
+        }
+      }
+    } yield ()
   }
 }

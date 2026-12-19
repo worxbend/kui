@@ -101,15 +101,14 @@ object TopicMapping {
 
   /** One configuration key.
     *
-    * `defaultValue` and `sensitive` are the domain's answers, not this layer's. In particular the DTO's own
-    * encoder drops a sensitive value on the way out, so the field is copied rather than blanked here: two
-    * places defending the same secret is two places to get it wrong, and the encoder is the one that cannot
-    * be bypassed by a caller building the document another way.
+    * `defaultValue` and `sensitive` are the domain's answers, not this layer's. Sensitive values are dropped
+    * here as well as enforced by the DTO's own encoder, so an in-memory DTO mapped from a sensitive entry
+    * never retains a secret value even before serialization.
     */
   def configEntry(entry: TopicConfigEntry): TopicConfigEntryDto =
     TopicConfigEntryDto(
       name = entry.name,
-      value = entry.value,
+      value = if entry.isSensitive then None else entry.value,
       defaultValue = entry.defaultValue,
       source = entry.source.token,
       sensitive = entry.isSensitive,

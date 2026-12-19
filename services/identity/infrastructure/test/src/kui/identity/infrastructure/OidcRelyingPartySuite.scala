@@ -3,8 +3,11 @@ package kui.identity.infrastructure
 import java.time.Instant
 import java.util.Date
 
-import cats.effect.IO
+import scala.concurrent.duration.*
+
 import cats.effect.kernel.Resource
+import cats.effect.testkit.TestControl
+import cats.effect.{Deferred, IO}
 import cats.syntax.all.*
 import com.nimbusds.jose.crypto.RSASSASigner
 import com.nimbusds.jose.jwk.gen.RSAKeyGenerator
@@ -998,6 +1001,216 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
         assert(url.startsWith(s"$issuer/authorize?tenant=acme&"), url)
         assert(url.contains("response_type=code"), url)
         assert(url.contains("state=the-state"), url)
+    }
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Single-flight discovery/JWKS, non-blocking warm reads, cooldown, and explicit call timeouts
+  // -----------------------------------------------------------------------------------------------
+
+  test("concurrent discovery callers coalesce onto one single-flight HTTP fetch") {
+    TestControl.executeEmbed {
+      for {
+        fetches <- IO.ref(0)
+        started <- Deferred[IO, Unit]
+        release <- Deferred[IO, Unit]
+        backend = BackendStub[IO](summon)
+          .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+          .thenRespondF(
+            fetches.update(_ + 1) *>
+              started.complete(()).void *>
+              release.get.as(ResponseStub.adjust(discovery))
+          )
+        results <- party(backend).use { relyingParty =>
+          for {
+            fibers <- (1 to 5).toList.traverse(n => relyingParty.start(s"state-$n").start)
+            _ <- started.get
+            _ <- IO.sleep(50.millis)
+            _ <- release.complete(())
+            outcomes <- fibers.traverse(_.joinWithNever)
+          } yield outcomes
+        }
+        totalFetches <- fetches.get
+      } yield {
+        assertEquals(totalFetches, 1)
+        assert(results.forall(_.isRight), results.toString)
+      }
+    }
+  }
+
+  test("warm JWKS reads never block on an in-flight slow forceRefresh and concurrent refreshes coalesce") {
+    TestControl.executeEmbed {
+      for {
+        now <- IO.realTimeInstant
+        validToken = idToken(signingKey = key, expiresAt = now.plusSeconds(3600))
+        badToken = idToken(signingKey = otherKey, expiresAt = now.plusSeconds(3600))
+        jwksFetches <- IO.ref(0)
+        refreshStarted <- Deferred[IO, Unit]
+        releaseRefresh <- Deferred[IO, Unit]
+        backend = BackendStub[IO](summon)
+          .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+          .thenRespondAdjust(discovery)
+          .whenRequestMatches(_.uri.toString.endsWith("/token"))
+          .thenRespondF { request =>
+            val isBad = request.body.toString.contains("bad-code")
+            val tok = if isBad then badToken else validToken
+            IO.pure(
+              ResponseStub.adjust(s"""{"access_token":"opaque","id_token":"$tok"}"""): sttp.client4.Response[
+                StubBody
+              ]
+            )
+          }
+          .whenRequestMatches(_.uri.toString.contains("jwks"))
+          .thenRespondF(
+            jwksFetches.getAndUpdate(_ + 1).flatMap {
+              case 0 => IO.pure(ResponseStub.adjust(jwks))
+              case _ =>
+                refreshStarted.complete(()).void *>
+                  releaseRefresh.get.as(ResponseStub.adjust(jwks))
+            }
+          )
+        outcome <- party(backend).use { relyingParty =>
+          for {
+            // Warm the cache with a valid login.
+            warm <- relyingParty.complete("good-code", pending)
+            // Start two invalid-signature logins that trigger forceRefresh while jwks_uri is stalled.
+            bad1 <- relyingParty.complete("bad-code-1", pending).start
+            _ <- refreshStarted.get
+            bad2 <- relyingParty.complete("bad-code-2", pending).start
+            _ <- IO.sleep(50.millis)
+            // A valid login against the warm cache must succeed immediately without waiting for releaseRefresh.
+            concurrentGood <- relyingParty.complete("good-code-2", pending)
+            fetchesDuringStall <- jwksFetches.get
+            _ <- releaseRefresh.complete(())
+            badRes1 <- bad1.joinWithNever
+            badRes2 <- bad2.joinWithNever
+            totalFetches <- jwksFetches.get
+          } yield (warm, concurrentGood, fetchesDuringStall, badRes1, badRes2, totalFetches)
+        }
+      } yield {
+        assertEquals(outcome._1.map(_.name.value), Right("ada@example.com"))
+        assertEquals(outcome._2.map(_.name.value), Right("ada@example.com"))
+        assertEquals(outcome._3, 2)
+        assertEquals(outcome._4, Left(OidcRelyingParty.Invalid))
+        assertEquals(outcome._5, Left(OidcRelyingParty.Invalid))
+        assertEquals(outcome._6, 2)
+      }
+    }
+  }
+
+  test("repeated invalid signatures against a warm cache are gated by JwksForceRefreshCooldown") {
+    val t0 = Instant.parse("2026-09-10T10:00:00Z")
+    val rotatedKey = new RSAKeyGenerator(2048).keyID("rotated-cooldown-key").generate()
+    val rotatedJwks = new JWKSet(rotatedKey.toPublicJWK).toString
+
+    for {
+      clockRef <- IO.ref(t0)
+      jwksFetches <- IO.ref(0)
+      currentJwks <- IO.ref(jwks)
+      currentToken <- IO.ref(idToken(signingKey = key, expiresAt = t0.plusSeconds(3600)))
+      backend = BackendStub[IO](summon)
+        .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+        .thenRespondAdjust(discovery)
+        .whenRequestMatches(_.uri.toString.endsWith("/token"))
+        .thenRespondF(
+          currentToken.get.map(tok => ResponseStub.adjust(s"""{"access_token":"opaque","id_token":"$tok"}"""))
+        )
+        .whenRequestMatches(_.uri.toString.contains("jwks"))
+        .thenRespondF(
+          jwksFetches.update(_ + 1) *> currentJwks.get.map(body => ResponseStub.adjust(body))
+        )
+      logger <- FakeStructuredLogger[IO]
+      result <- OidcRelyingParty
+        .resourceWithClock[IO](config, backend, fakeClock(clockRef), logger)
+        .use { relyingParty =>
+          for {
+            // Warm cache at t0.
+            _ <- relyingParty.complete("warm", pending)
+            afterWarm <- jwksFetches.get
+
+            // First invalid signature at t0 + 1s triggers one forceRefresh.
+            _ <- clockRef.set(t0.plusSeconds(1))
+            _ <- currentToken.set(idToken(signingKey = otherKey, expiresAt = t0.plusSeconds(3600)))
+            bad1 <- relyingParty.complete("bad-1", pending)
+            afterFirstBad <- jwksFetches.get
+
+            // Repeated invalid signatures within the 30s cooldown must NOT hit jwks_uri.
+            _ <- clockRef.set(t0.plusSeconds(10))
+            bad2 <- relyingParty.complete("bad-2", pending)
+            _ <- clockRef.set(t0.plusSeconds(30))
+            bad3 <- relyingParty.complete("bad-3", pending)
+            afterCooldownBurst <- jwksFetches.get
+
+            // Once 30s have elapsed since t0 + 1s (at t0 + 31s), a genuine key rotation refreshes once.
+            _ <- clockRef.set(t0.plusSeconds(31))
+            _ <- currentJwks.set(rotatedJwks)
+            _ <- currentToken.set(idToken(signingKey = rotatedKey, expiresAt = t0.plusSeconds(3600)))
+            rotated <- relyingParty.complete("rotated", pending)
+            afterRotation <- jwksFetches.get
+          } yield (
+            afterWarm,
+            bad1,
+            afterFirstBad,
+            bad2,
+            bad3,
+            afterCooldownBurst,
+            rotated,
+            afterRotation
+          )
+        }
+    } yield {
+      assertEquals(result._1, 1)
+      assertEquals(result._2, Left(OidcRelyingParty.Invalid))
+      assertEquals(result._3, 2)
+      assertEquals(result._4, Left(OidcRelyingParty.Invalid))
+      assertEquals(result._5, Left(OidcRelyingParty.Invalid))
+      assertEquals(result._6, 2)
+      assertEquals(result._7.map(_.name.value), Right("ada@example.com"))
+      assertEquals(result._8, 3)
+    }
+  }
+
+  test("hung discovery, token exchange, and JWKS calls fail after CallTimeout without convoying") {
+    TestControl.executeEmbed {
+      val hungDiscovery = BackendStub[IO](summon)
+        .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+        .thenRespondF(_ => IO.never[sttp.client4.Response[StubBody]])
+
+      val hungToken = BackendStub[IO](summon)
+        .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+        .thenRespondAdjust(discovery)
+        .whenRequestMatches(_.uri.toString.endsWith("/token"))
+        .thenRespondF(_ => IO.never[sttp.client4.Response[StubBody]])
+
+      val hungJwks = BackendStub[IO](summon)
+        .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+        .thenRespondAdjust(discovery)
+        .whenRequestMatches(_.uri.toString.endsWith("/token"))
+        .thenRespondAdjust(s"""{"access_token":"opaque","id_token":"${idToken()}"}""")
+        .whenRequestMatches(_.uri.toString.contains("jwks"))
+        .thenRespondF(_ => IO.never[sttp.client4.Response[StubBody]])
+
+      for {
+        // 4 concurrent callers against a hung discovery all fail in a single CallTimeout (10s), not 40s.
+        startDisc <- IO.monotonic
+        discResults <- party(hungDiscovery).use(rp => (1 to 4).toList.parTraverse(n => rp.start(s"s-$n")))
+        discElapsed <- IO.monotonic.map(_ - startDisc)
+
+        startTok <- IO.monotonic
+        tokResult <- party(hungToken).use(_.complete("code", pending))
+        tokElapsed <- IO.monotonic.map(_ - startTok)
+
+        startJwks <- IO.monotonic
+        jwksResult <- party(hungJwks).use(_.complete("code", pending))
+        jwksElapsed <- IO.monotonic.map(_ - startJwks)
+      } yield {
+        assertEquals(discElapsed, OidcRelyingParty.CallTimeout)
+        assert(discResults.forall(_.left.exists(_.isInstanceOf[InfrastructureError.Unreachable])))
+        assertEquals(tokElapsed, OidcRelyingParty.CallTimeout)
+        assert(tokResult.left.exists(_.isInstanceOf[InfrastructureError.Unreachable]))
+        assertEquals(jwksElapsed, OidcRelyingParty.CallTimeout)
+        assert(jwksResult.left.exists(_.isInstanceOf[InfrastructureError.Unreachable]))
+      }
     }
   }
 }

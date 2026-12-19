@@ -72,9 +72,29 @@ object KafkaGroupAdminPort {
       * Never by describing: `GroupAdmin.describeGroups` normalises an unknown group into a fabricated dead
       * one, so a describe cannot tell "not there" from "there and finished". This is the check every offset
       * operation makes first.
+      *
+      * Absence is only authoritative when every coordinator answered; if the group was not found and one or
+      * more coordinators failed, return a retryable failure instead of falsely claiming `GroupNotFound`.
       */
     def exists(id: GroupId): F[Either[KuiError, Boolean]] =
-      admin.listGroups(connection, Set.empty).map(_.map(_.groups.exists(_.groupId == id)))
+      admin
+        .listGroups(connection, Set.empty)
+        .map(_.flatMap { listed =>
+          if listed.groups.exists(_.groupId == id) then true.asRight[KuiError]
+          else
+            listed.coordinatorFailures match {
+              case Nil => false.asRight[KuiError]
+              case single :: Nil => skipToError(single, MissingResource.Group).asLeft[Boolean]
+              case failures =>
+                InfrastructureError
+                  .Unreachable(
+                    "kafka",
+                    s"${failures.size} group coordinators did not answer while checking whether " +
+                      s"consumer group '${id.value}' exists"
+                  )
+                  .asLeft[Boolean]
+            }
+        })
 
     /** Describe, then commits, then log ends — one pass, in that order, because each needs the one before it.
       *

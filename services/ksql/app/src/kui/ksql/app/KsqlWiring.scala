@@ -3,10 +3,10 @@ package kui.ksql.app
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
 
-import cats.Parallel
 import cats.data.NonEmptyList
 import cats.effect.kernel.{Async, Resource}
 import cats.syntax.all.*
+import cats.{Functor, Monad, Parallel}
 import org.typelevel.log4cats.StructuredLogger
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.{Backend, StreamBackend}
@@ -19,6 +19,7 @@ import kui.http.health.ReadinessCheck
 import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.http.sse.{Sse, SseConfig}
 import kui.http.upstream.{HttpTls, UpstreamClient, UpstreamConfig}
+import kui.kernel.error.KuiError
 import kui.kernel.{ClusterId, PositiveInt, Secret}
 import kui.ksql.api.{KsqlApi, KsqlCapabilities}
 import kui.ksql.application.*
@@ -145,6 +146,36 @@ object KsqlWiring {
       logger: StructuredLogger[F],
       sse: SseConfig = SseConfig.default
   ): Resource[F, KsqlServer[F]] =
+    makeWithLiveReadOnly[F](
+      clusters,
+      policy,
+      rbac,
+      cursorKey,
+      telemetry,
+      principals,
+      logger,
+      readOnlyOf = Async[F].pure[ClusterId => Option[Boolean]](StaticOnly),
+      sse = sse
+    )
+
+  /** [[make]], with each cluster's `readOnly` read from a live source on every decision (mirroring
+    * `TopicWiring.makeWithLiveReadOnly`).
+    *
+    * Both `MutationGuard` (via the decorated [[ClusterKsqlSource]]) and this service's [[RbacGuard.live]]
+    * consult `readOnlyOf` on every request so runtime `readOnly` toggles take effect immediately without
+    * restarting the service. Unknown clusters continue to fail closed to read-only at the RBAC guard.
+    */
+  def makeWithLiveReadOnly[F[_]: {Async, Parallel}](
+      clusters: List[ClusterConfig],
+      policy: UrlPolicy,
+      rbac: RbacPolicy,
+      cursorKey: Option[Secret[String]],
+      telemetry: Telemetry[F],
+      principals: PrincipalCodec[F],
+      logger: StructuredLogger[F],
+      readOnlyOf: F[ClusterId => Option[Boolean]],
+      sse: SseConfig = SseConfig.default
+  ): Resource[F, KsqlServer[F]] =
     for {
       meter <- Resource.eval(telemetry.meter(Instrumentation))
       rejections <- Resource.eval(PrincipalVerification.rejectionCounter[F](meter))
@@ -155,7 +186,8 @@ object KsqlWiring {
       clients <- clientsFor[F](clusters, policy, telemetry, logger)
       _ <- Resource.eval(startupLog[F](clusters, logger))
 
-      sources = new ConfiguredKsqlSource[F](clusters, clients)
+      configured = new ConfiguredKsqlSource[F](clusters, clients)
+      sources = liveReadOnlySource[F](configured, readOnlyOf)
 
       key <- Resource.eval(signingKey[F](cursorKey, logger))
       tokens = KsqlPlanToken.make[F](key)
@@ -174,11 +206,11 @@ object KsqlWiring {
       readiness = List.empty[ReadinessCheck[F]]
 
       // The permission check this service runs for itself, over the same declaration on the same endpoints
-      // the gateway read (ADR-021). Read-only comes from this process's own `kui.clusters[]`, failing
-      // closed for unknown cluster IDs so altering requests are refused before SQL parsing or auditing.
-      permissions = RbacGuard.fromPolicy[F](
+      // the gateway read (ADR-021). Read-only follows `readOnlyOf`, failing closed for unknown cluster IDs
+      // so altering requests are refused before SQL parsing or auditing.
+      permissions = RbacGuard.live[F](
         rbac,
-        cluster => ClusterFlags(clusters.find(_.id == cluster).forall(_.readOnly)),
+        liveClusterFlags[F](clusters, readOnlyOf),
         logger
       )
     } yield KsqlServer(
@@ -197,6 +229,44 @@ object KsqlWiring {
       readiness = readiness,
       capabilities = KsqlApi.capabilityDocument[F](capabilities, logger)
     )
+
+  private val StaticOnly: ClusterId => Option[Boolean] = _ => None
+
+  /** The ksql application's cluster source, with each cluster's `readOnly` overlaid from `readOnlyOf`. */
+  private[app] def liveReadOnlySource[F[_]: Monad](
+      underlying: ClusterKsqlSource[F],
+      readOnlyOf: F[ClusterId => Option[Boolean]]
+  ): ClusterKsqlSource[F] =
+    new ClusterKsqlSource[F] {
+      private def overlay(lookup: ClusterId => Option[Boolean])(view: KsqlProfileView): KsqlProfileView =
+        lookup(view.cluster).fold(view)(readOnly => view.copy(readOnly = readOnly))
+
+      def profileOf(cluster: ClusterId): F[Either[KuiError, KsqlProfileView]] =
+        underlying.profileOf(cluster).flatMap {
+          case left @ Left(_) => left.pure[F]
+          case Right(view) => readOnlyOf.map(lookup => Right(overlay(lookup)(view)))
+        }
+
+      def all: F[List[KsqlProfileView]] =
+        underlying.all.flatMap(views => readOnlyOf.map(lookup => views.map(overlay(lookup))))
+
+      def client(cluster: ClusterId): F[Option[KsqlClient[F]]] =
+        underlying.client(cluster)
+    }
+
+  /** Live RBAC cluster flags, preserving fail-closed read-only behavior for unknown cluster ids. */
+  private[app] def liveClusterFlags[F[_]: Functor](
+      clusters: List[ClusterConfig],
+      readOnlyOf: F[ClusterId => Option[Boolean]]
+  ): F[ClusterId => ClusterFlags] = {
+    val staticById = clusters.map(cluster => cluster.id -> cluster.readOnly).toMap
+    readOnlyOf.map { lookup => (cluster: ClusterId) =>
+      staticById.get(cluster) match {
+        case None => ClusterFlags(readOnly = true)
+        case Some(staticReadOnly) => ClusterFlags(lookup(cluster).getOrElse(staticReadOnly))
+      }
+    }
+  }
 
   /** One client per configured ksqlDB, each with its own pool, breaker, bulkhead and failover list.
     *

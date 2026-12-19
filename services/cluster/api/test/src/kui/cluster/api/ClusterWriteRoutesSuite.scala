@@ -886,4 +886,86 @@ final class ClusterWriteRoutesSuite extends CatsEffectSuite {
       assert(!renderedLogs.contains(ClusterFixtures.Canary), s"secret canary leaked into logs: $renderedLogs")
     }
   }
+
+  test("whitespacePaddedSensitivePropertyKeysAreTrimmedClassifiedAndRedactedOnWrite") {
+    val withPaddedKey = request.copy(
+      security = request.security.copy(username = Some("kui-service")),
+      properties = Map("ssl.truststore.password " -> ClusterFixtures.Canary)
+    )
+
+    server(new ClusterWriteUseCaseStub()).use { service =>
+      for {
+        response <- put(service, body = withPaddedKey.asJson)
+        logs <- service.logger.entries
+      } yield {
+        assertEquals(response.code.code, 200, response.body)
+        assert(!response.body.contains(ClusterFixtures.Canary), response.body)
+        assert(!logs.mkString("\n").contains(ClusterFixtures.Canary), logs.toString)
+
+        val props =
+          parse(response.body).fold(failure => fail(failure.message), _.hcursor.downField("properties"))
+        assertEquals(props.downField("ssl.truststore.password").get[Boolean]("sensitive"), Right(true))
+        assertEquals(props.downField("ssl.truststore.password").get[String]("value"), Right("***"))
+      }
+    }
+  }
+
+  test("postTrimDuplicatePropertyKeysAreRejectedWith400WithoutEchoingValues") {
+    val colliding = request.copy(
+      properties = Map(
+        "ssl.truststore.password" -> ClusterFixtures.Canary,
+        "ssl.truststore.password " -> "second-secret-value"
+      )
+    )
+
+    server(new ClusterWriteUseCaseStub()).use(put(_, body = colliding.asJson)).map { response =>
+      assertEquals(response.code.code, 400, response.body)
+      assertEquals(code(response), Some(ErrorCode.Validation.wire))
+      assert(!response.body.contains(ClusterFixtures.Canary), response.body)
+      assert(!response.body.contains("second-secret-value"), response.body)
+    }
+  }
+
+  test("securityProvidersAndPrefixedReservedKeysAreRejectedOnWriteAndProbeWithoutEchoingValues") {
+    val forbidden = List(
+      "security.providers" -> "evil.SecurityProviderCreator",
+      "producer.override.security.providers" -> "evil.SecurityProviderCreator",
+      "admin.override.sasl.jaas.config" -> "super-secret-jaas-value",
+      "producer.override.bootstrap.servers" -> "evil.broker:9092",
+      "consumer.override.security.protocol" -> "PLAINTEXT",
+      "admin.override.sasl.mechanism" -> "PLAIN",
+      "producer.override.client.id" -> "spoofed-id"
+    )
+
+    forbidden.traverse_ { case (key, value) =>
+      val payload = request.copy(properties = Map(key -> value))
+      for {
+        seenWrites <- Ref.of[IO, List[(ClusterProfile, ProfileVersion)]](Nil)
+        seenProbes <- Ref.of[IO, List[ClusterProfile]](Nil)
+        recordingProbe = new kui.cluster.application.ClusterProbeUseCase[IO] {
+          def probe(profile: ClusterProfile): IO[Either[KuiError, Connectivity]] =
+            seenProbes.update(_ :+ profile).as(Right(Connectivity.Reachable))
+        }
+        outcome <- server(new ClusterWriteUseCaseStub(seen = Some(seenWrites)), probe = recordingProbe).use {
+          service =>
+            for {
+              putResp <- put(service, body = payload.asJson)
+              probeResp <- test_connection(service, body = payload.asJson)
+              writes <- seenWrites.get
+              probes <- seenProbes.get
+            } yield (putResp, probeResp, writes, probes)
+        }
+      } yield {
+        val (putResp, probeResp, writes, probes) = outcome
+        assertEquals(putResp.code.code, 400, s"$key PUT: ${putResp.body}")
+        assertEquals(code(putResp), Some(ErrorCode.Validation.wire))
+        assert(!putResp.body.contains(value), s"$key PUT echoed value: ${putResp.body}")
+        assertEquals(probeResp.code.code, 400, s"$key PROBE: ${probeResp.body}")
+        assertEquals(code(probeResp), Some(ErrorCode.Validation.wire))
+        assert(!probeResp.body.contains(value), s"$key PROBE echoed value: ${probeResp.body}")
+        assertEquals(writes, Nil)
+        assertEquals(probes, Nil)
+      }
+    }
+  }
 }

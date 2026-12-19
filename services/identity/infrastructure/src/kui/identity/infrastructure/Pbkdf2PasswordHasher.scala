@@ -5,10 +5,11 @@ import java.util.Base64
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
 
-import cats.effect.kernel.Sync
+import cats.effect.kernel.{Async, Sync}
+import cats.effect.std.Semaphore
 import cats.syntax.all.*
 
-import kui.identity.domain.{PasswordAlgorithm, PasswordHash, PasswordHasher}
+import kui.identity.domain.{PasswordAlgorithm, PasswordHash, PasswordHasher, PasswordRules}
 import kui.kernel.Secret
 
 /** Hashing and checking a password with PBKDF2-HMAC-SHA-256 from the JDK (ADR-015 Amendment 1).
@@ -41,6 +42,9 @@ import kui.kernel.Secret
   */
 object Pbkdf2PasswordHasher {
 
+  /** Default maximum concurrent PBKDF2 derivations permitted by [[bounded]]. */
+  val DefaultMaxConcurrent: Int = 8
+
   private val Algorithm: String = "PBKDF2WithHmacSHA256"
 
   private val SaltBytes: Int = 16
@@ -70,20 +74,37 @@ object Pbkdf2PasswordHasher {
             }
 
           def verify(password: Secret[String], against: PasswordHash): F[Boolean] =
-            Sync[F]
-              .blocking {
-                val salt = decoder.decode(against.saltBase64)
-                val expected = decoder.decode(against.hashBase64)
-                val derived = derive(password.value, salt, against.iterations, expected.length * 8)
-                constantTimeEquals(derived, expected)
-              }
-              // A hash whose base64 will not decode is a corrupt configuration entry, not a wrong password,
-              // and it must not crash a login attempt: the honest answer for "does this password match a
-              // hash that is not a hash" is no. The load-time parse in `PasswordHash.parse` is what is
-              // supposed to catch it, and this is the belt to that pair of braces.
-              .handleError(_ => false)
+            if password.value.length > PasswordRules.MaximumLength then false.pure[F]
+            else
+              Sync[F]
+                .blocking {
+                  val salt = decoder.decode(against.saltBase64)
+                  val expected = decoder.decode(against.hashBase64)
+                  val derived = derive(password.value, salt, against.iterations, expected.length * 8)
+                  constantTimeEquals(derived, expected)
+                }
+                // A hash whose base64 will not decode is a corrupt configuration entry, not a wrong password,
+                // and it must not crash a login attempt: the honest answer for "does this password match a
+                // hash that is not a hash" is no. The load-time parse in `PasswordHash.parse` is what is
+                // supposed to catch it, and this is the belt to that pair of braces.
+                .handleError(_ => false)
         }
       )
+
+  /** A bulkhead-bounded PBKDF2 hasher that limits concurrent blocking-pool key derivations. */
+  def bounded[F[_]: Async](maxConcurrent: Int = DefaultMaxConcurrent): F[PasswordHasher[F]] =
+    for {
+      underlying <- make[F]
+      semaphore <- Semaphore[F](math.max(1, maxConcurrent).toLong)
+    } yield new PasswordHasher[F] {
+
+      def hash(password: Secret[String]): F[PasswordHash] =
+        semaphore.permit.use(_ => underlying.hash(password))
+
+      def verify(password: Secret[String], against: PasswordHash): F[Boolean] =
+        if password.value.length > PasswordRules.MaximumLength then false.pure[F]
+        else semaphore.permit.use(_ => underlying.verify(password, against))
+    }
 
   private def derive(
       password: String,

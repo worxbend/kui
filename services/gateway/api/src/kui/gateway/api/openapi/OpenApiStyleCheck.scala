@@ -1,6 +1,20 @@
 package kui.gateway.api.openapi
 
-import sttp.apispec.openapi.{OpenAPI, Operation}
+import java.util.Locale
+
+import scala.annotation.tailrec
+import scala.collection.immutable.ListMap
+
+import sttp.apispec.openapi.{
+  OpenAPI,
+  Operation,
+  PathItem,
+  Reference,
+  Response,
+  ResponsesCodeKey,
+  ResponsesDefaultKey
+}
+import sttp.apispec.{Schema, SchemaLike}
 
 /** One way the merged document falls short of what KUI promises an integrator. */
 enum StyleViolation {
@@ -42,6 +56,9 @@ object OpenApiStyleCheck {
 
   val EnvelopeSchema: String = "ErrorEnvelope"
 
+  private val EnvelopeSchemaRef: String = s"#/components/schemas/$EnvelopeSchema"
+  private val ResponseRefPrefix: String = "#/components/responses/"
+
   /** Path segments may be lowercase letters, digits and dashes; `{parameters}` are exempt, since their names
     * are Scala identifiers and are camelCase by convention throughout Tapir.
     */
@@ -50,6 +67,8 @@ object OpenApiStyleCheck {
   def check(doc: OpenAPI): List[StyleViolation] = {
     val operations: List[(String, String, Operation)] =
       doc.paths.pathItems.toList.flatMap((path, item) => methodsOf(path, item))
+    val componentResponses: ListMap[String, Either[Reference, Response]] =
+      doc.components.map(_.responses).getOrElse(ListMap.empty)
 
     val ids: List[String] = operations.flatMap(_._3.operationId)
     val duplicates: List[String] =
@@ -57,29 +76,32 @@ object OpenApiStyleCheck {
 
     val perPath = doc.paths.pathItems.keys.toList.filterNot(isKebab).map(StyleViolation.NonKebabPath.apply)
 
-    val perOperation = operations.flatMap(entry => violations(entry._1, entry._2, entry._3))
+    val perOperation =
+      operations.flatMap(entry => violations(entry._1, entry._2, entry._3, componentResponses))
 
     (perPath ++ perOperation ++ duplicates.map(StyleViolation.DuplicateOperationId.apply)).distinct
   }
 
-  /** `PathItem` exposes one `Option[Operation]` per HTTP method rather than a map, so the methods KUI uses
-    * are listed here. A method missing from this list would silently skip the style check, which is why it
-    * names all of them rather than only the two M0 needs.
+  /** `PathItem` exposes one `Option[Operation]` per HTTP method rather than a map, so every standard verb is
+    * enumerated once here and shared across the OpenAPI checkers and projections.
     */
+  private[openapi] def operationsOf(item: PathItem): List[(String, Operation)] =
+    List(
+      "get" -> item.get,
+      "put" -> item.put,
+      "post" -> item.post,
+      "delete" -> item.delete,
+      "options" -> item.options,
+      "head" -> item.head,
+      "patch" -> item.patch,
+      "trace" -> item.trace
+    ).collect { case (method, Some(operation)) => (method, operation) }
+
   private def methodsOf(
       path: String,
-      item: sttp.apispec.openapi.PathItem
+      item: PathItem
   ): List[(String, String, Operation)] =
-    List(
-      ("GET", item.get),
-      ("PUT", item.put),
-      ("POST", item.post),
-      ("DELETE", item.delete),
-      ("OPTIONS", item.options),
-      ("HEAD", item.head),
-      ("PATCH", item.patch),
-      ("TRACE", item.trace)
-    ).collect { case (method, Some(operation)) => (path, method, operation) }
+    operationsOf(item).map { case (method, operation) => (path, method.toUpperCase(Locale.ROOT), operation) }
 
   /** What a KUI operation id looks like: the service, a dot, then the operation.
     *
@@ -91,30 +113,40 @@ object OpenApiStyleCheck {
     */
   private val OperationId = "^[a-z][a-zA-Z0-9]*(\\.[a-z][a-zA-Z0-9]*)+$".r
 
-  private def violations(path: String, method: String, operation: Operation): List[StyleViolation] =
+  private def violations(
+      path: String,
+      method: String,
+      operation: Operation,
+      componentResponses: ListMap[String, Either[Reference, Response]]
+  ): List[StyleViolation] =
     operation.operationId.filter(OperationId.matches) match {
       case None => List(StyleViolation.MissingOperationId(path, method))
       case Some(id) =>
         List(
           Option.when(operation.summary.forall(_.isBlank))(StyleViolation.MissingSummary(id)),
           Option.when(operation.tags.isEmpty)(StyleViolation.MissingTag(id))
-        ).flatten ++ errorShape(id, operation)
+        ).flatten ++ errorShape(id, operation, componentResponses)
     }
 
   /** Every 4xx and 5xx must answer with the one envelope (ADR-034).
     *
     * The check is on the *reference* rather than on the schema's contents: an inline copy of the same fields
     * would pass a structural comparison and would still give a generated client a second, separate error type
-    * to handle.
+    * to handle. Inspecting the typed `Response` AST rather than `toString` also rejects prose mentions of
+    * `ErrorEnvelope` in descriptions and substring collisions with unrelated schema names.
     */
-  private def errorShape(id: String, operation: Operation): List[StyleViolation] = {
+  private def errorShape(
+      id: String,
+      operation: Operation,
+      componentResponses: ListMap[String, Either[Reference, Response]]
+  ): List[StyleViolation] = {
     val explicit = operation.responses.responses.toList.collect {
-      case (sttp.apispec.openapi.ResponsesCodeKey(code), response) if code >= 400 =>
-        (code, mentionsEnvelope(response.toString))
+      case (ResponsesCodeKey(code), response) if code >= 400 =>
+        (code, usesEnvelope(response, componentResponses))
     }
 
-    val default = operation.responses.responses.toList.collectFirst {
-      case (sttp.apispec.openapi.ResponsesDefaultKey, response) => mentionsEnvelope(response.toString)
+    val default = operation.responses.responses.toList.collectFirst { case (ResponsesDefaultKey, response) =>
+      usesEnvelope(response, componentResponses)
     }
 
     val wrongExplicit =
@@ -136,7 +168,39 @@ object OpenApiStyleCheck {
     */
   val DefaultResponse: Int = 0
 
-  private def mentionsEnvelope(rendered: String): Boolean = rendered.contains(EnvelopeSchema)
+  private def usesEnvelope(
+      response: Either[Reference, Response],
+      componentResponses: ListMap[String, Either[Reference, Response]]
+  ): Boolean =
+    resolveResponse(response, componentResponses, Set.empty).exists(resolved =>
+      resolved.content.nonEmpty &&
+        resolved.content.values.forall(media => media.schema.exists(isEnvelopeReference))
+    )
+
+  @tailrec
+  private def resolveResponse(
+      response: Either[Reference, Response],
+      componentResponses: ListMap[String, Either[Reference, Response]],
+      visited: Set[String]
+  ): Option[Response] =
+    response match {
+      case Right(resolved) => Some(resolved)
+      case Left(Reference(ref, _, _)) if ref.startsWith(ResponseRefPrefix) =>
+        val name = ref.stripPrefix(ResponseRefPrefix)
+        if name.isEmpty || visited.contains(name) then None
+        else
+          componentResponses.get(name) match {
+            case Some(target) => resolveResponse(target, componentResponses, visited + name)
+            case None => None
+          }
+      case Left(_) => None
+    }
+
+  private def isEnvelopeReference(schema: SchemaLike): Boolean =
+    schema match {
+      case declared: Schema => declared.$ref.contains(EnvelopeSchemaRef)
+      case _ => false
+    }
 
   private def isKebab(path: String): Boolean =
     path

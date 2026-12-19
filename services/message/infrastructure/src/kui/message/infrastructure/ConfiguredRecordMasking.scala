@@ -36,20 +36,21 @@ final class ConfiguredRecordMasking[F[_]: Monad] private (
 
   def forTopic(cluster: ClusterId, topic: TopicName): F[RecordMask] = {
     val rules = rulesFor(cluster)
+    val topicMask = MaskingEngine.forTopic(rules, topic)
 
     // `applies` per target, and both answers kept, because the two halves of a record are scoped
     // separately: `topicKeysPattern` selects keys and `topicValuesPattern` selects values, and a rule
-    // that reaches one must not be allowed to reach the other. This is the fast path too — a cluster with
-    // no rules, which is nearly every cluster, gets `false` twice from a `List.exists` over `Nil` and the
-    // identity mask, so not one record is re-walked or re-parsed.
-    val keys = MaskingEngine.applies(rules, topic, Target.Key)
-    val values = MaskingEngine.applies(rules, topic, Target.Value)
+    // that reaches one must not be allowed to reach the other. Pre-filtering once via `TopicMask` also
+    // keeps the fast path O(rules) once per read rather than re-running topic regexes on every record and
+    // header.
+    val keys = topicMask.applies(Target.Key)
+    val values = topicMask.applies(Target.Value)
 
     if !keys && !values then RecordMask.identity.pure[F]
     else
       metrics.applied(cluster, topic, Target.Key).whenA(keys) *>
         metrics.applied(cluster, topic, Target.Value).whenA(values) *>
-        ConfiguredRecordMasking.maskWith(rules, topic, keys, values).pure[F]
+        ConfiguredRecordMasking.maskWithTopicMask(topicMask, keys, values).pure[F]
   }
 }
 
@@ -78,6 +79,13 @@ object ConfiguredRecordMasking {
       topic: TopicName,
       keys: Boolean,
       values: Boolean
+  ): RecordMask =
+    maskWithTopicMask(MaskingEngine.forTopic(rules, topic), keys, values)
+
+  private[infrastructure] def maskWithTopicMask(
+      topicMask: MaskingEngine.TopicMask,
+      keys: Boolean,
+      values: Boolean
   ): RecordMask = {
     // Hoisted out of the per-record function for the same reason `keys` and `values` are parameters: it is
     // a property of the topic and the rule list, and both are fixed for the whole read.
@@ -85,13 +93,13 @@ object ConfiguredRecordMasking {
 
     record =>
       record.copy(
-        key = if keys then maskPayload(rules, topic, Target.Key, record.key) else record.key,
-        value = if values then maskPayload(rules, topic, Target.Value, record.value) else record.value,
-        // HEADERS FOLLOW THE VALUE SCOPE AND NEVER THE KEY SCOPE. `MaskingEngine.maskHeaders` filters its
-        // rules under `Target.Value` and argues for it: a header belongs to the record, not to its key or
-        // its value, so only value-scoped and unscoped rules reach one. Asking for headers here when only
+        key = if keys then maskPayload(topicMask, Target.Key, record.key) else record.key,
+        value = if values then maskPayload(topicMask, Target.Value, record.value) else record.value,
+        // HEADERS FOLLOW THE VALUE SCOPE AND NEVER THE KEY SCOPE. `TopicMask.maskHeaders` uses the
+        // pre-filtered `Target.Value` rule subset: a header belongs to the record, not to its key or its
+        // value, so only value-scoped and unscoped rules reach one. Asking for headers here when only
         // `keys` is true would re-decide that in a second place and get the opposite answer.
-        headers = if values then maskHeaders(rules, topic, record.headers) else record.headers,
+        headers = if values then maskHeaders(topicMask, record.headers) else record.headers,
         decodeErrors = record.decodeErrors.map(withheld)
       )
   }
@@ -156,13 +164,12 @@ object ConfiguredRecordMasking {
     * has data.
     */
   private def maskPayload(
-      rules: List[MaskingRule],
-      topic: TopicName,
+      topicMask: MaskingEngine.TopicMask,
       target: Target,
       decoded: Decoded
   ): Decoded =
     if decoded.text.isEmpty then decoded
-    else decoded.copy(text = MaskingEngine.maskPayload(rules, topic, target, decoded.kind, decoded.text))
+    else decoded.copy(text = topicMask.maskPayload(target, decoded.kind, decoded.text))
 
   /** The record's headers, masked by name against the same field rules.
     *
@@ -176,13 +183,12 @@ object ConfiguredRecordMasking {
     * each is converted on its own.
     */
   private def maskHeaders(
-      rules: List[MaskingRule],
-      topic: TopicName,
+      topicMask: MaskingEngine.TopicMask,
       headers: List[RenderedHeader]
   ): List[RenderedHeader] =
     headers.flatMap { header =>
-      MaskingEngine
-        .maskHeaders(rules, topic, Map(header.key -> header.value))
+      topicMask
+        .maskHeaders(Map(header.key -> header.value))
         .get(header.key)
         .map(masked => RenderedHeader(header.key, masked))
     }

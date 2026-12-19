@@ -171,4 +171,14 @@ final class SecretLeakSuite extends CatsEffectSuite {
         }
       }
   }
+
+  test("sensitive domain entries and mapped DTOs never expose the sentinel via fields or toString") {
+    config.entries.foreach { entry =>
+      assert(!entry.toString.contains(Sentinel), s"TopicConfigEntry.toString leaked sentinel: $entry")
+      val dto = TopicMapping.configEntry(entry)
+      assertEquals(dto.value, None)
+      assertEquals(dto.defaultValue, None)
+      assert(!dto.toString.contains(Sentinel), s"TopicConfigEntryDto.toString leaked sentinel: $dto")
+    }
+  }
 }

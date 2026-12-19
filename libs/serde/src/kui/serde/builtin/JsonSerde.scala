@@ -2,6 +2,8 @@ package kui.serde.builtin
 
 import java.nio.charset.StandardCharsets
 
+import scala.annotation.tailrec
+
 import cats.Applicative
 import io.circe.parser
 
@@ -28,23 +30,50 @@ object JsonSerde {
 
   def apply[F[_]: Applicative]: Serde[F] = new Impl[F]
 
-  /** Whether these bytes parse as a JSON object or array. Shared with `claims` so the two cannot disagree. */
+  private val SpaceByte: Byte = ' '.toByte
+  private val TabByte: Byte = '\t'.toByte
+  private val CrByte: Byte = '\r'.toByte
+  private val LfByte: Byte = '\n'.toByte
+  private val OpenBraceByte: Byte = '{'.toByte
+  private val OpenBracketByte: Byte = '['.toByte
+
+  /** Fast O(leading whitespace) pre-check used by `claims`: every valid JSON object or array starts with `{`
+    * or `[` after optional RFC 8259 whitespace. `SerdeAutodetect` follows up with an authoritative `decode`,
+    * so malformed payloads like `{broken` are still rejected without parsing every valid document twice.
+    */
+  private def looksLikeJsonDocument(sample: Array[Byte]): Boolean = {
+    @tailrec
+    def loop(index: Int): Boolean =
+      if index >= sample.length then false
+      else
+        sample(index) match {
+          case SpaceByte | TabByte | CrByte | LfByte => loop(index + 1)
+          case OpenBraceByte | OpenBracketByte => true
+          case _ => false
+        }
+
+    loop(0)
+  }
+
+  /** Whether these bytes parse as a JSON object or array. */
   private def parseDocument(bytes: Array[Byte]): Either[String, io.circe.Json] =
     Payloads.asUtf8(bytes) match {
       case None => Left("the payload is not valid UTF-8, so it cannot be JSON")
-      case Some(text) =>
-        parser.parse(text) match {
-          case Left(failure) => Left(explain(text, failure))
-          case Right(json) =>
-            if json.isObject || json.isArray then Right(json)
-            else
-              Left(
-                "this is valid JSON but not a JSON document: it is a single value, and this serde accepts " +
-                  "only an object (starting with `{`) or an array (starting with `[`). To send a bare " +
-                  "number or a bare piece of text, choose a different serde - String, or one of the number " +
-                  "formats"
-              )
-        }
+      case Some(text) => parseDocumentText(text)
+    }
+
+  private def parseDocumentText(text: String): Either[String, io.circe.Json] =
+    parser.parse(text) match {
+      case Left(failure) => Left(explain(text, failure))
+      case Right(json) =>
+        if json.isObject || json.isArray then Right(json)
+        else
+          Left(
+            "this is valid JSON but not a JSON document: it is a single value, and this serde accepts " +
+              "only an object (starting with `{`) or an array (starting with `[`). To send a bare " +
+              "number or a bare piece of text, choose a different serde - String, or one of the number " +
+              "formats"
+          )
     }
 
   /** What to tell a person when their text is not JSON.
@@ -118,11 +147,11 @@ object JsonSerde {
       // Encoding is held to the same rule as decoding on purpose. A produce that accepted a bare `123`
       // would put a record in the topic that this serde then refuses to read back, and the user would see
       // their own message rendered through the fallback a second after sending it.
-      parseDocument(input.getBytes(StandardCharsets.UTF_8)) match {
+      parseDocumentText(input) match {
         case Left(reason) => encodeFailure(reason)
         case Right(json) => Right(json.noSpaces.getBytes(StandardCharsets.UTF_8))
       }
 
-    def claims(sample: Array[Byte]): Boolean = parseDocument(sample).isRight
+    def claims(sample: Array[Byte]): Boolean = looksLikeJsonDocument(sample)
   }
 }

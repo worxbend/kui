@@ -39,11 +39,25 @@ final class SeekModeSuite extends ScalaCheckSuite {
   }
 
   test("an unknown direction is a validation error naming the field") {
-    Direction.from("REVERSE") match {
-      case Left(ValidationError.Format(field, _, got)) =>
-        assertEquals(field, "direction")
-        assertEquals(got, "REVERSE")
-      case other => fail(s"expected a Format error naming the field, got $other")
+    List("REVERSE", "forward", "", " FORWARD ").foreach { raw =>
+      Direction.from(raw) match {
+        case Left(ValidationError.Format(field, _, got)) =>
+          assertEquals(field, "direction")
+          assertEquals(got, raw)
+        case other => fail(s"expected a Format error naming 'direction' for '$raw', got $other")
+      }
+    }
+  }
+
+  test("an unknown isolation level is a validation error naming the field and Default is ReadUncommitted") {
+    assertEquals(IsolationLevel.Default, IsolationLevel.ReadUncommitted)
+    List("READ_ALL", "read_committed", "", " READ_UNCOMMITTED ").foreach { raw =>
+      IsolationLevel.from(raw) match {
+        case Left(ValidationError.Format(field, _, got)) =>
+          assertEquals(field, "isolation")
+          assertEquals(got, raw)
+        case other => fail(s"expected a Format error naming 'isolation' for '$raw', got $other")
+      }
     }
   }
 
@@ -52,6 +66,7 @@ final class SeekModeSuite extends ScalaCheckSuite {
       SeekMode.Beginning -> Direction.Forward,
       SeekMode.Latest -> Direction.Backward,
       SeekMode.AtOffset(o(42)) -> Direction.Forward,
+      SeekMode.AtOffsets(Map.empty) -> Direction.Forward,
       SeekMode.AtOffsets(Map(p(0) -> o(1))) -> Direction.Forward,
       SeekMode.AtTimestamp(1700000000000L) -> Direction.Forward
     )
@@ -61,20 +76,13 @@ final class SeekModeSuite extends ScalaCheckSuite {
     }
   }
 
-  property("atOffsetsKeepsEveryPartition") {
-    forAll(BrowseGenerators.seekMode) {
-      case SeekMode.AtOffsets(perPartition) =>
-        // A mode that silently dropped a partition would silently drop that partition's records, and the
-        // user would see a short page with nothing to explain it.
-        assertEquals(SeekMode.AtOffsets(perPartition), SeekMode.AtOffsets(perPartition))
-        assertEquals(
-          SeekMode.AtOffsets(perPartition) match {
-            case SeekMode.AtOffsets(m) => m.size
-            case _ => -1
-          },
-          perPartition.size
-        )
-      case _ => ()
+  property("defaultDirection is Backward if and only if the mode is Latest") {
+    forAll(BrowseGenerators.seekMode) { mode =>
+      val expected = mode match {
+        case SeekMode.Latest => Direction.Backward
+        case _ => Direction.Forward
+      }
+      assertEquals(SeekMode.defaultDirection(mode), expected)
     }
   }
 

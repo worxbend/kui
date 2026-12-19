@@ -218,8 +218,9 @@ object MutationGuard {
                         // turn a mutation Kafka has applied into an error.
                         .handleErrorWith(failure =>
                           logger
-                            .warn(context, failure)(
-                              "post-mutation topic snapshot refresh could not be scheduled"
+                            .warn(context)(
+                              "post-mutation topic snapshot refresh could not be scheduled " +
+                                s"(${MutationAuditPolicy.describeThrowable(failure)})"
                             )
                             .handleError(_ => ())
                             .as(false)

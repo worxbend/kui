@@ -3,8 +3,8 @@ package kui.serde
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 
-import cats.effect.IO
 import cats.effect.unsafe.implicits.global
+import cats.effect.{IO, Ref}
 import org.scalacheck.Prop.forAll
 import org.scalacheck.{Arbitrary, Gen}
 
@@ -165,5 +165,102 @@ final class SerdeAutodetectSuite extends KuiSuite {
     forAll(Arbitrary.arbitrary[Array[Byte]], Gen.const(())) { (bytes, _) =>
       SerdeAutodetect.rank(candidates, topic, Target.Value, Some(bytes)).attempt.unsafeRunSync().isRight
     }
+  }
+
+  property("detectFirst always matches rank.headOption and returns the verified DeserializeResult") {
+    forAll { (bytes: Array[Byte]) =>
+      val ranked = rank(bytes)
+      val first = SerdeAutodetect.detectFirst(candidates, topic, Target.Value, Some(bytes)).unsafeRunSync()
+      first match {
+        case None => ranked.isEmpty
+        case Some((serde, decoded)) =>
+          val expectedDecode =
+            serde
+              .deserializer(topic, Target.Value)
+              .flatMap(_.deserialize(Nil, bytes))
+              .unsafeRunSync()
+              .toOption
+          ranked.headOption.contains(serde.name) && decoded == expectedDecode && decoded.isDefined
+      }
+    }
+  }
+
+  test("detectFirst short-circuits trailing candidates once a match is found") {
+    val result = (for {
+      trailingProbed <- Ref.of[IO, Int](0)
+      trailing = new Serde[IO] with SampleDetector {
+        val name: SerdeName = SerdeName.unsafe("Trailing")
+        val describe: SerdeDescription = SerdeDescription(name, "must not be probed", false)
+        def canDeserialize(t: TopicName, target: Target): IO[Boolean] =
+          trailingProbed.update(_ + 1).as(true)
+        def canSerialize(t: TopicName, target: Target): IO[Boolean] = IO.pure(false)
+        def preferable(t: TopicName, target: Target): IO[Boolean] = IO.pure(true)
+        def schema(t: TopicName, target: Target): IO[Option[SchemaDescription]] = IO.pure(None)
+        def parameters(t: TopicName, target: Target): IO[List[SerdeParameter]] = IO.pure(Nil)
+        def claims(sample: Array[Byte]): Boolean = true
+        def deserializer(t: TopicName, target: Target): IO[Deserializer[IO]] =
+          IO.raiseError(new AssertionError("trailing candidate deserializer should not be invoked"))
+        def serializer(t: TopicName, target: Target, p: Map[String, String]): IO[Serializer[IO]] =
+          IO.raiseError(new UnsupportedOperationException)
+      }
+      matched <- SerdeAutodetect.detectFirst(
+        candidates :+ trailing,
+        topic,
+        Target.Value,
+        Some(utf8("""  {"a": 1}"""))
+      )
+      probed <- trailingProbed.get
+    } yield (matched, probed)).unsafeRunSync()
+
+    assertEquals(result._2, 0, "trailing candidate was probed despite an earlier match")
+    assertEquals(result._1.map(_._1.name), Some(SerdeName.Json))
+    assertEquals(result._1.flatMap(_._2).map(_.text), Some("""{"a":1}"""))
+    assertEquals(result._1.flatMap(_._2).map(_.kind), Some(PayloadKind.Json))
+  }
+
+  test("detectFirst and rank accept whitespace-prefixed JSON and reject malformed brace payloads") {
+    val withWhitespace = utf8(" \t\r\n[1, 2]")
+    assertEquals(detected(withWhitespace), Some(SerdeName.Json))
+    val wsFirst =
+      SerdeAutodetect.detectFirst(candidates, topic, Target.Value, Some(withWhitespace)).unsafeRunSync()
+    assertEquals(wsFirst.map(_._1.name), Some(SerdeName.Json))
+    assertEquals(wsFirst.flatMap(_._2).map(_.text), Some("[1,2]"))
+
+    // Malformed `{...` is claimed cheaply by JsonSerde, rejected by decode, and falls through to String.
+    val brokenUtf8Json = utf8("{not valid json")
+    assertEquals(rank(brokenUtf8Json), List(SerdeName.String))
+    val brokenFirst =
+      SerdeAutodetect.detectFirst(candidates, topic, Target.Value, Some(brokenUtf8Json)).unsafeRunSync()
+    assertEquals(brokenFirst.map(_._1.name), Some(SerdeName.String))
+    assertEquals(brokenFirst.flatMap(_._2).map(_.text), Some("{not valid json"))
+
+    // Malformed `{` followed by invalid UTF-8 is rejected by both Json and String.
+    val brokenBinaryJson = Array[Byte]('{'.toByte, 0xc3.toByte, 0x28.toByte)
+    assertEquals(rank(brokenBinaryJson), Nil)
+    assertEquals(
+      SerdeAutodetect.detectFirst(candidates, topic, Target.Value, Some(brokenBinaryJson)).unsafeRunSync(),
+      None
+    )
+  }
+
+  test("detectFirst without a sample returns None for DeserializeResult when a candidate is preferable") {
+    val preferred = new Serde[IO] {
+      val name: SerdeName = SerdeName.unsafe("Preferred")
+      val describe: SerdeDescription = SerdeDescription(name, "preferred without sample", false)
+      def canDeserialize(t: TopicName, target: Target): IO[Boolean] = IO.pure(true)
+      def canSerialize(t: TopicName, target: Target): IO[Boolean] = IO.pure(false)
+      def preferable(t: TopicName, target: Target): IO[Boolean] = IO.pure(true)
+      def schema(t: TopicName, target: Target): IO[Option[SchemaDescription]] = IO.pure(None)
+      def parameters(t: TopicName, target: Target): IO[List[SerdeParameter]] = IO.pure(Nil)
+      def deserializer(t: TopicName, target: Target): IO[Deserializer[IO]] =
+        IO.raiseError(new AssertionError("deserializer should not be called without a sample"))
+      def serializer(t: TopicName, target: Target, p: Map[String, String]): IO[Serializer[IO]] =
+        IO.raiseError(new UnsupportedOperationException)
+    }
+
+    val matched =
+      SerdeAutodetect.detectFirst(candidates :+ preferred, topic, Target.Value, None).unsafeRunSync()
+    assertEquals(matched.map(_._1.name), Some(preferred.name))
+    assertEquals(matched.flatMap(_._2), None)
   }
 }

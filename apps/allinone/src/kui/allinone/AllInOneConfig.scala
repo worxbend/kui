@@ -13,7 +13,8 @@ import kui.config.{
   StoreConfig,
   StreamingConfig,
   TelemetryConfig,
-  TopicsConfig
+  TopicsConfig,
+  UrlPolicy
 }
 import kui.gateway.app.GatewayServiceConfig
 import kui.security.rbac.{ClusterFlags, RbacPolicy}
@@ -118,7 +119,11 @@ final case class AllInOneConfig(
     * service a key set it will never verify against would make the ignored-keys warning above a lie.
     */
   def clusterView: ClusterServiceConfig =
-    ClusterServiceConfig(server, telemetry, principalKeys = Nil, clusters, store, rbac)
+    clusterView(UrlPolicy.Strict)
+
+  /** [[clusterView]] carrying the deployment's resolved outbound [[UrlPolicy]]. */
+  def clusterView(urlPolicy: UrlPolicy): ClusterServiceConfig =
+    ClusterServiceConfig(server, telemetry, principalKeys = Nil, clusters, store, rbac, urlPolicy)
 
   /** Whether this configuration describes upstreams that this shape will not dial. */
   def hasIgnoredServiceUrls: Boolean = gateway.services.nonEmpty

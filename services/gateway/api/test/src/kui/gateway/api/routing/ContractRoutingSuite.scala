@@ -158,6 +158,27 @@ final class ContractRoutingSuite extends CatsEffectSuite {
     )
   }
 
+  test("rewritesMultiSegmentPrefixInLockstepWithoutTouchingLaterMatchingSegments") {
+    val repeated: AnyEndpoint =
+      KuiEndpoint.internal.get.in("internal" / "v1" / "connect" / "internal" / "v1" / "status").name("x")
+    val mismatched: AnyEndpoint =
+      KuiEndpoint.internal.get.in("internal" / "v2" / "connect" / "internal" / "v1").name("y")
+
+    val rewritten =
+      ContractRouting.rewritePrefixSegments(repeated.input, List("internal", "v1"), List("api", "v2"))
+    val untouched =
+      ContractRouting.rewritePrefixSegments(mismatched.input, List("internal", "v1"), List("api", "v2"))
+
+    assertEquals(
+      ContractRouting.pathSegments(rewritten),
+      List("api", "v2", "connect", "internal", "v1", "status")
+    )
+    assertEquals(
+      ContractRouting.pathSegments(untouched),
+      List("internal", "v2", "connect", "internal", "v1")
+    )
+  }
+
   test("rejectsAContractWhosePathIsNotUnderInternalV1") {
     val wrong: AnyEndpoint = KuiEndpoint.internal.get.in("public" / "v1" / "ping").name("cluster.wrong")
 

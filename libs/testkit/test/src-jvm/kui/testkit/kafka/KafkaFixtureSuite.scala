@@ -1,13 +1,13 @@
 package kui.testkit.kafka
 
-import scala.concurrent.duration.DurationInt
+import scala.concurrent.duration.{Duration, DurationInt}
 import scala.jdk.CollectionConverters.*
 
-import cats.effect.unsafe.implicits.global
 import cats.effect.{IO, Resource}
-import munit.FunSuite
 import org.apache.kafka.clients.admin.Admin
 import org.apache.kafka.common.errors.{SaslAuthenticationException, SslAuthenticationException}
+
+import kui.testkit.KuiIOSuite
 
 /** That the fixture actually starts a broker in each of the three modes, and that the two secured modes
   * really do refuse a client that presents nothing.
@@ -17,23 +17,23 @@ import org.apache.kafka.common.errors.{SaslAuthenticationException, SslAuthentic
   * negative case therefore asserts the *specific* exception — a test that accepts any failure also passes
   * when the broker is simply down, which is the failure it is least able to notice.
   */
-final class KafkaFixtureSuite extends FunSuite {
+final class KafkaFixtureSuite extends KuiIOSuite {
 
-  override val munitTimeout: scala.concurrent.duration.Duration = 5.minutes
+  override val munitIOTimeout: Duration = 5.minutes
 
   /** Skips loudly, naming the mode. A security mode that could not be checked must never be reported as a
     * pass: CI marks the criterion unverified rather than green.
     */
-  private def requireDocker(topology: KafkaTopology): Unit =
-    assume(
-      KafkaFixture.dockerAvailable,
-      s"Docker is not available, so the ${topology.label} broker was not started and this mode is UNVERIFIED"
+  private def requireDocker(topology: KafkaTopology): IO[Unit] =
+    IO(
+      assume(
+        KafkaFixture.dockerAvailable,
+        s"Docker is not available, so the ${topology.label} broker was not started and this mode is UNVERIFIED"
+      )
     )
 
-  private def withBroker[A](topology: KafkaTopology)(use: RunningBroker => IO[A]): A = {
-    requireDocker(topology)
-    KafkaFixture[IO](topology).use(use).unsafeRunSync()
-  }
+  private def withBroker[A](topology: KafkaTopology)(use: RunningBroker => IO[A]): IO[A] =
+    requireDocker(topology) *> KafkaFixture[IO](topology).use(use)
 
   /** An admin client over the given properties, closed whatever happens. */
   private def admin(properties: Map[String, String]): Resource[IO, Admin] =
@@ -52,13 +52,15 @@ final class KafkaFixtureSuite extends FunSuite {
     admin(properties).use(client => IO.blocking(client.describeCluster().nodes().get().size()))
 
   test("a PLAINTEXT broker starts and describeCluster returns one node") {
-    val nodes = withBroker(KafkaTopology.Plaintext)(broker => nodeCount(broker.clientProperties))
-    assertEquals(nodes, 1)
+    withBroker(KafkaTopology.Plaintext)(broker => nodeCount(broker.clientProperties)).map { nodes =>
+      assertEquals(nodes, 1)
+    }
   }
 
   test("a SASL_PLAINTEXT/SCRAM-SHA-512 broker starts and the provisioned user can describeCluster") {
-    val nodes = withBroker(KafkaTopology.SaslScram)(broker => nodeCount(broker.clientProperties))
-    assertEquals(nodes, 1)
+    withBroker(KafkaTopology.SaslScram)(broker => nodeCount(broker.clientProperties)).map { nodes =>
+      assertEquals(nodes, 1)
+    }
   }
 
   test("a SASL broker refuses a client that presents no credentials") {
@@ -67,82 +69,79 @@ final class KafkaFixtureSuite extends FunSuite {
     // and the connection goes nowhere until the client's own timeout fires. That timeout *is* the refusal,
     // and asserting it specifically is what keeps this from being a test that also passes against a broker
     // which is merely down.
-    val outcome = withBroker(KafkaTopology.SaslScram) { broker =>
+    withBroker(KafkaTopology.SaslScram) { broker =>
       nodeCount(Map("bootstrap.servers" -> broker.bootstrapServers)).attempt
+    }.map { outcome =>
+      assertFailsWith[org.apache.kafka.common.errors.TimeoutException](outcome, "an anonymous client")
     }
-
-    assertFailsWith[org.apache.kafka.common.errors.TimeoutException](outcome, "an anonymous client")
   }
 
   test("a SASL broker refuses a client whose password is wrong") {
     // The other half, and the one that produces a real authentication failure: the client speaks SCRAM and
     // the broker rejects the credentials. Together the two cases say that the listener authenticates, and
     // that it does so against the user the fixture provisioned rather than against anybody at all.
-    val outcome = withBroker(KafkaTopology.SaslScram) { broker =>
+    withBroker(KafkaTopology.SaslScram) { broker =>
       val wrong = broker.clientProperties.updated(
         "sasl.jaas.config",
         "org.apache.kafka.common.security.scram.ScramLoginModule required " +
           """username="kui" password="not-the-password";"""
       )
       nodeCount(wrong).attempt
+    }.map { outcome =>
+      assertFailsWith[SaslAuthenticationException](outcome, "a client with the wrong password")
     }
-
-    assertFailsWith[SaslAuthenticationException](outcome, "a client with the wrong password")
   }
 
   test("an SSL broker starts and a client with the generated keystore can describeCluster") {
-    val nodes = withBroker(KafkaTopology.MutualTls)(broker => nodeCount(broker.clientProperties))
-    assertEquals(nodes, 1)
+    withBroker(KafkaTopology.MutualTls)(broker => nodeCount(broker.clientProperties)).map { nodes =>
+      assertEquals(nodes, 1)
+    }
   }
 
   test("an SSL broker refuses a client that presents no certificate") {
-    val outcome = withBroker(KafkaTopology.MutualTls) { broker =>
+    withBroker(KafkaTopology.MutualTls) { broker =>
       val trustOnly = broker.clientProperties.filterNot((key, _) => key.startsWith("ssl.keystore")) -
         "ssl.key.password"
       nodeCount(trustOnly).attempt
+    }.map { outcome =>
+      assertFailsWith[SslAuthenticationException](outcome, "a client with no certificate")
     }
-
-    assertFailsWith[SslAuthenticationException](outcome, "a client with no certificate")
   }
 
   test("an SSL client that trusts the CA but dials 127.0.0.1 by IP still verifies the hostname") {
     // The broker certificate names both `localhost` and `127.0.0.1`, so this connects. The assertion is
     // that it connects *with verification on* — the setting most often turned off, and the one the fixture
     // would silently stop testing if anybody disabled it to make a failure go away.
-    val nodes = withBroker(KafkaTopology.MutualTls) { broker =>
+    withBroker(KafkaTopology.MutualTls) { broker =>
       val byIp = broker.clientProperties.updated(
         "bootstrap.servers",
         broker.bootstrapServers.replace("localhost", "127.0.0.1")
       )
       assertEquals(byIp.get("ssl.endpoint.identification.algorithm"), None)
       nodeCount(byIp)
+    }.map { nodes =>
+      assertEquals(nodes, 1)
     }
-
-    assertEquals(nodes, 1)
   }
 
   test("ClusterConfigs.forBroker describes each broker in ADR-022's typed model") {
-    requireDocker(KafkaTopology.SaslScram)
+    withBroker(KafkaTopology.SaslScram) { broker =>
+      IO {
+        val configured = ClusterConfigs.forBroker(broker, kui.kernel.ClusterId.unsafe("fixture"))
 
-    KafkaFixture[IO](KafkaTopology.SaslScram)
-      .use { broker =>
-        IO {
-          val configured = ClusterConfigs.forBroker(broker, kui.kernel.ClusterId.unsafe("fixture"))
-
-          assertEquals(configured.bootstrapServers.value, broker.bootstrapServers)
-          assertEquals(configured.security.securityProtocol, "SASL_PLAINTEXT")
-          assertEquals(configured.security.saslMechanism.map(_.wireName), Some("SCRAM-SHA-512"))
-          // The YAML form has to name the same broker, so that a suite driving the loader from a file and a
-          // suite building the value get the same cluster.
-          assert(
-            ClusterConfigs
-              .yamlFor(broker, kui.kernel.ClusterId.unsafe("fixture"))
-              .contains(broker.bootstrapServers),
-            "the YAML form did not name the broker"
-          )
-        }
+        assertEquals(configured.bootstrapServers.value, broker.bootstrapServers)
+        assertEquals(configured.security.securityProtocol, "SASL_PLAINTEXT")
+        assertEquals(configured.security.saslMechanism.map(_.wireName), Some("SCRAM-SHA-512"))
+        // The YAML form has to name the same broker, so that a suite driving the loader from a file and a
+        // suite building the value get the same cluster.
+        assert(
+          ClusterConfigs
+            .yamlFor(broker, kui.kernel.ClusterId.unsafe("fixture"))
+            .contains(broker.bootstrapServers),
+          "the YAML form did not name the broker"
+        )
       }
-      .unsafeRunSync()
+    }
   }
 
   /** Asserts the specific exception somewhere in the failure's cause chain, and says which client it was.

@@ -100,7 +100,7 @@ object IdentityWiring {
       config = configOf(auth, rbac)
       _ <- Resource.eval(announce[F](config, logger))
       audit = LoggingAuthAuditSink.make[F](logger)
-      hasher <- Resource.eval(Pbkdf2PasswordHasher.make[F])
+      hasher <- Resource.eval(Pbkdf2PasswordHasher.bounded[F]())
       configured <- Resource.eval(ConfiguredUserDirectory.make[F](auth.users, logger))
       users <- auth.authType match {
         case AuthType.Form =>

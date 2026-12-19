@@ -169,12 +169,16 @@ object UpstreamClient {
     transitions
       .evalMap { event =>
         val state = event.state.toString.toLowerCase(Locale.ROOT)
-        logger.info(
-          Map(
-            MetricNames.Attr.Upstream -> upstream,
-            MetricNames.Attr.State -> state
-          ) ++ event.lastError.map("error.last" -> _)
-        )(s"circuit for $upstream is now $state")
+        Async[F]
+          .defer(
+            logger.info(
+              Map(
+                MetricNames.Attr.Upstream -> upstream,
+                MetricNames.Attr.State -> state
+              ) ++ event.lastError.map("error.last" -> _)
+            )(s"circuit for $upstream is now $state")
+          )
+          .handleError(_ => ())
       }
       .compile
       .drain

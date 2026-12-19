@@ -280,6 +280,44 @@ final class KafkaTopicAdminSuite extends KuiSuite {
     assert(!entry.isOverridden, "a value KUI cannot see cannot be compared with a default")
   }
 
+  test("a sensitive setting strips both its own value and every synonym value at ingestion") {
+    val raw = new ConfigEntry(
+      "ssl.key.password",
+      "broker-leaked-secret",
+      ConfigEntry.ConfigSource.DYNAMIC_TOPIC_CONFIG,
+      true,
+      true,
+      List(
+        KuiTopicTestSynonyms.synonym(
+          "ssl.key.password",
+          "synonym-topic-secret",
+          ConfigEntry.ConfigSource.DYNAMIC_TOPIC_CONFIG
+        ),
+        KuiTopicTestSynonyms.synonym(
+          "ssl.key.password",
+          "synonym-default-secret",
+          ConfigEntry.ConfigSource.DEFAULT_CONFIG
+        )
+      ).asJava,
+      ConfigEntry.ConfigType.PASSWORD,
+      null
+    )
+
+    val entry = KafkaTopicAdmin.configEntry(raw)
+
+    assertEquals(entry.isSensitive, true)
+    assertEquals(entry.value, None)
+    assertEquals(entry.defaultValue, None)
+    assertEquals(entry.synonyms.map(_.value), List(None, None))
+    assertEquals(
+      entry.synonyms.map(_.source),
+      List(ConfigSource.DynamicTopic, ConfigSource.Default)
+    )
+    assert(!entry.toString.contains("broker-leaked-secret"), entry.toString)
+    assert(!entry.toString.contains("synonym-topic-secret"), entry.toString)
+    assert(!entry.toString.contains("synonym-default-secret"), entry.toString)
+  }
+
   // ---------------------------------------------------------------------------- error classification
 
   test("permanent auth and configuration failures are non-retryable and never leak raw messages") {

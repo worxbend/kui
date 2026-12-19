@@ -99,24 +99,30 @@ final class LoginUseCase[F[_]: Sync](
   // -----------------------------------------------------------------------------------------------
 
   private def attempt(credentials: Credentials, now: Instant): F[LoginOutcome] =
-    users.find(credentials.username).flatMap {
-      case None =>
-        // The decoy verification is not optional and must not be optimised away: see the class comment.
-        hasher
-          .verify(credentials.password, DecoyHash)
-          .flatMap(_ => rejected(credentials.username, RejectionReason.NoSuchUser))
+    if credentials.password.value.length > PasswordRules.MaximumLength then
+      // Refuse passwords past the KDF length bound before looking up the user or running PBKDF2
+      // (including the decoy hash), preventing CPU exhaustion without introducing an account-existence
+      // timing leak.
+      rejected(credentials.username, RejectionReason.WrongPassword)
+    else
+      users.find(credentials.username).flatMap {
+        case None =>
+          // The decoy verification is not optional and must not be optimised away: see the class comment.
+          hasher
+            .verify(credentials.password, DecoyHash)
+            .flatMap(_ => rejected(credentials.username, RejectionReason.NoSuchUser))
 
-      case Some(account) =>
-        hasher.verify(credentials.password, account.hash).flatMap {
-          case false => rejected(credentials.username, RejectionReason.WrongPassword)
-          case true if account.mustChangePassword =>
-            challenges
-              .issue(account.name, now)
-              .map(LoginOutcome.PasswordChangeRequired(account.name, _))
-          case true =>
-            Sync[F].pure(LoginOutcome.Authenticated(Identity(account.name, account.groups)))
-        }
-    }
+        case Some(account) =>
+          hasher.verify(credentials.password, account.hash).flatMap {
+            case false => rejected(credentials.username, RejectionReason.WrongPassword)
+            case true if account.mustChangePassword =>
+              challenges
+                .issue(account.name, now)
+                .map(LoginOutcome.PasswordChangeRequired(account.name, _))
+            case true =>
+              Sync[F].pure(LoginOutcome.Authenticated(Identity(account.name, account.groups)))
+          }
+      }
 
   private def rejected(username: String, reason: RejectionReason): F[LoginOutcome] =
     logger

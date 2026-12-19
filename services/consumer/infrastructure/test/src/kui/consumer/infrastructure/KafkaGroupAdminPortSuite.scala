@@ -356,6 +356,65 @@ final class KafkaGroupAdminPortSuite extends KuiIOSuite {
     }
   }
 
+  test("exists returns an error rather than false when absent and one or more coordinators failed") {
+    for {
+      rigged <- rig()
+      (port, admin) = rigged
+      _ <- admin.listing.set(
+        Right(
+          GroupListingResult(
+            groups = Nil,
+            coordinatorFailures = List(SkipReason.Failed(ErrorCode.UpstreamUnavailable, "broker 2 down")),
+            nonConsumerGroups = 0
+          )
+        )
+      )
+      singleFailure <- port.exists(orders)
+      _ <- admin.listing.set(
+        Right(
+          GroupListingResult(
+            groups = Nil,
+            coordinatorFailures = List(
+              SkipReason.Failed(ErrorCode.UpstreamUnavailable, "broker 2 down"),
+              SkipReason.Failed(ErrorCode.Timeout, "broker 3 timed out")
+            ),
+            nonConsumerGroups = 0
+          )
+        )
+      )
+      multiFailure <- port.exists(orders)
+    } yield {
+      assertEquals(
+        singleFailure,
+        Left(InfrastructureError.Remote(ErrorCode.UpstreamUnavailable, "broker 2 down", Nil))
+      )
+      multiFailure match {
+        case Left(InfrastructureError.Unreachable(upstream, detail)) =>
+          assertEquals(upstream, "kafka")
+          assert(detail.contains("2 group coordinators"), detail)
+        case other =>
+          fail(s"expected InfrastructureError.Unreachable for multi-coordinator failure, got $other")
+      }
+    }
+  }
+
+  test("exists still returns true when the group is listed despite another coordinator failing") {
+    for {
+      rigged <- rig()
+      (port, admin) = rigged
+      _ <- admin.listing.set(
+        Right(
+          GroupListingResult(
+            groups = List(GroupListing(orders, isSimple = false, GroupState.Stable, GroupProtocol.Classic)),
+            coordinatorFailures = List(SkipReason.Failed(ErrorCode.UpstreamUnavailable, "broker 2 down")),
+            nonConsumerGroups = 0
+          )
+        )
+      )
+      present <- port.exists(orders)
+    } yield assertEquals(present, Right(true))
+  }
+
   test("a fabricated dead group still exists as a describe, and still does not exist as a listing") {
     for {
       rigged <- rig(described = Right(BatchResult.complete(Map(orders -> GroupDescription.dead(orders)))))

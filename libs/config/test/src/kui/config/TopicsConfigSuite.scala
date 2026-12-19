@@ -265,6 +265,63 @@ final class TopicsConfigSuite extends KuiSuite {
     )
   }
 
+  test("unparseableOrOutOfBoundsTopicFieldsDoNotEmitPhantomCrossFieldProblems") {
+    val bogusInterval = problems(
+      load(
+        """|kui:
+           |  topics:
+           |    refreshInterval: bogus
+           |    scrapeTimeout: 90s
+           |""".stripMargin
+      )
+    )
+    assertEquals(bogusInterval.map(_.key), List("kui.topics.refreshInterval"))
+
+    val belowMinInterval = problems(
+      load(
+        """|kui:
+           |  topics:
+           |    refreshInterval: 1s
+           |""".stripMargin
+      )
+    )
+    assertEquals(belowMinInterval.map(_.key), List("kui.topics.refreshInterval"))
+
+    val zeroMaxPage = problems(
+      load(
+        """|kui:
+           |  topics:
+           |    maxPageSize: 0
+           |""".stripMargin
+      )
+    )
+    assertEquals(zeroMaxPage.map(_.key), List("kui.topics.maxPageSize"))
+
+    val bogusDefaultPage = problems(
+      load(
+        """|kui:
+           |  topics:
+           |    defaultPageSize: bogus
+           |    maxPageSize: 10
+           |""".stripMargin
+      )
+    )
+    assertEquals(bogusDefaultPage.map(_.key), List("kui.topics.defaultPageSize"))
+  }
+
+  test("profileBackoffRuleDoesNotRunWhenClusterProfilesUrlIsAbsent") {
+    val loaded = topics(
+      load(
+        """|kui:
+           |  clusterProfiles:
+           |    reconnectBackoff: 30s
+           |    maxReconnectBackoff: 5s
+           |""".stripMargin
+      )
+    )
+    assertEquals(loaded.clusterProfiles, None)
+  }
+
   // -----------------------------------------------------------------------------------------------
   // The documented edges, as a property
   // -----------------------------------------------------------------------------------------------

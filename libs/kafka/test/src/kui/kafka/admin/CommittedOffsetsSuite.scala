@@ -171,6 +171,54 @@ final class CommittedOffsetsSuite extends KuiIOSuite {
       .map(result => assertEquals(result.map(_.values(orders).map(_.offset.value)), Right(List(5L))))
   }
 
+  test("multi-chunk committedOffsets reuses the shared partition spec across every chunk") {
+    val g1 = GroupId.unsafe("g1")
+    val g2 = GroupId.unsafe("g2")
+    val g3 = GroupId.unsafe("g3")
+    val p0 = partition(0)
+    val p1 = partition(1)
+    val seenSpecs =
+      new CopyOnWriteArrayList[org.apache.kafka.clients.admin.ListConsumerGroupOffsetsSpec]()
+    val offsets = new java.util.HashMap[KafkaTopicPartition, OffsetAndMetadata]()
+    offsets.put(kafkaPartition(0), new OffsetAndMetadata(11L))
+
+    val admin = Proxy
+      .newProxyInstance(
+        getClass.getClassLoader,
+        Array(classOf[Admin]),
+        new InvocationHandler {
+          def invoke(proxy: Any, method: Method, args: Array[AnyRef] | Null): AnyRef =
+            if method.getName == "listConsumerGroupOffsets" then {
+              val map = args.head.asInstanceOf[java.util.Map[
+                String,
+                org.apache.kafka.clients.admin.ListConsumerGroupOffsetsSpec
+              ]]
+              val group = GroupId.unsafe(map.keySet().asScala.head)
+              val _ = seenSpecs.add(map.values().asScala.head)
+              offsetsResult(group, offsets)
+            } else throw new AssertionError(s"unexpected Admin method ${method.getName}")
+        }
+      )
+      .asInstanceOf[Admin]
+
+    val onePerChunk = connection.copy(admin = connection.admin.copy(groupChunkSize = 1, parallelism = 1))
+
+    KafkaGroupAdmin[IO](StubAdmin.pool(admin))
+      .committedOffsets(onePerChunk, List(g1, g2, g3), partitions = Some(Set(p0, p1)), requireStable = false)
+      .map {
+        case Right(result) =>
+          assertEquals(result.values.keySet, Set(g1, g2, g3))
+          val specs = seenSpecs.asScala.toList
+          assertEquals(specs.size, 3)
+          assert(specs.forall(_ eq specs.head), "expected the same spec instance reused across chunks")
+          assertEquals(
+            specs.head.topicPartitions().asScala.toSet,
+            Set(kafkaPartition(0), kafkaPartition(1))
+          )
+        case Left(error) => fail(s"expected chunked committed offsets, got $error")
+      }
+  }
+
   private def assertPerGroupRequireStableDowngrade(failure: Throwable): IO[Unit] = {
     val offsets = new java.util.HashMap[KafkaTopicPartition, OffsetAndMetadata]()
     offsets.put(kafkaPartition(0), new OffsetAndMetadata(15L))

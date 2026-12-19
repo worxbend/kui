@@ -2,6 +2,7 @@ package kui.connect.infrastructure
 
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
+import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
 
 import cats.data.NonEmptyList
@@ -16,7 +17,7 @@ import sttp.model.{Method, StatusCode}
 
 import kui.config.{HttpTlsConfig, SafeUrl, UrlPolicy}
 import kui.connect.domain.*
-import kui.http.upstream.{CircuitState, HttpTls, UpstreamClient, UpstreamConfig}
+import kui.http.upstream.{CircuitState, HttpTls, UpstreamClient, UpstreamConfig, UpstreamFailure}
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError}
 import kui.kernel.{ConnectName, ConnectorName, ServiceId}
 import kui.observability.Telemetry
@@ -863,6 +864,77 @@ final class ConnectHttpSuite extends KuiIOSuite {
         assertEquals(requests.get(), 2)
         assertEquals(breakerState, CircuitState.Closed)
       }
+    }
+  }
+
+  test(
+    "perConnector aborts remaining calls and returns Left on 409 rebalancing, 401/403 auth, and CircuitOpen"
+  ) {
+    val names = (1 to 16).toList.map(n => f"connector-$n%02d")
+    val listBody = io.circe.Json.arr(names.map(io.circe.Json.fromString)*).noSpaces
+
+    val circuitOpen = InfrastructureError.CircuitOpen(ConnectHttp.upstreamName(payments), Instant.EPOCH)
+    val cases: List[(String, IO[sttp.client4.Response[StubBody]], kui.kernel.error.KuiError => Boolean)] =
+      List(
+        (
+          "409 rebalancing",
+          IO.pure(ResponseStub.adjust(rebalanceBody, StatusCode.Conflict): sttp.client4.Response[StubBody]),
+          _.code == ErrorCode.ConnectRebalancing
+        ),
+        (
+          "401 unauthorized",
+          IO.pure(ResponseStub.adjust("", StatusCode.Unauthorized): sttp.client4.Response[StubBody]),
+          _.isInstanceOf[InfrastructureError.AuthFailed]
+        ),
+        (
+          "403 forbidden",
+          IO.pure(ResponseStub.adjust("", StatusCode.Forbidden): sttp.client4.Response[StubBody]),
+          _.isInstanceOf[InfrastructureError.AuthFailed]
+        ),
+        (
+          "circuit open",
+          IO.raiseError[sttp.client4.Response[StubBody]](UpstreamFailure(circuitOpen)),
+          _ == circuitOpen
+        )
+      )
+
+    cases.traverse_ { (label, failStatus, matchesError) =>
+      for {
+        statusCalls <- Ref.of[IO, Int](0)
+        backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+          .thenRespondF { request =>
+            val path = "/" + request.uri.path.mkString("/")
+            if path == "/connectors" then
+              IO.pure(ResponseStub.adjust(listBody, StatusCode.Ok): sttp.client4.Response[StubBody])
+            else statusCalls.update(_ + 1) *> failStatus
+          }
+        result <- new ConnectHttp[IO](backend, base, payments, ConnectCredentials.anonymous[IO]).connectors
+        called <- statusCalls.get
+      } yield {
+        assert(result.left.exists(matchesError), clue = s"$label -> $result")
+        // With MaxConcurrentPerConnector = 4, aborting on the first worker-wide failure skips the
+        // remaining queued connectors instead of fanning out all 16 futile calls.
+        assert(called < names.size, clue = s"$label fanned out $called/${names.size} status calls")
+      }
+    }
+  }
+
+  test("perConnector still degrades isolated 404, 500, malformed JSON, and invalid names to unreadable") {
+    val listBody =
+      """["healthy-sink","missing-sink","broken-sink","garbled-sink","bad/name"]"""
+
+    worker {
+      case "/connectors" => (StatusCode.Ok, listBody)
+      case "/connectors/healthy-sink/status" =>
+        (StatusCode.Ok, """{"name":"healthy-sink","connector":{"state":"RUNNING"},"tasks":[]}""")
+      case "/connectors/missing-sink/status" => (StatusCode.NotFound, """{"message":"not found"}""")
+      case "/connectors/broken-sink/status" => (StatusCode.InternalServerError, """{"message":"boom"}""")
+      case "/connectors/garbled-sink/status" => (StatusCode.Ok, "not-json")
+    }.connectors.map {
+      case Right(facts) =>
+        assertEquals(facts.connectors.map(_.name.value), List("healthy-sink"))
+        assertEquals(facts.unreadable, List("bad/name", "broken-sink", "garbled-sink", "missing-sink"))
+      case Left(error) => fail(s"isolated connector failures should degrade to unreadable, got $error")
     }
   }
 }

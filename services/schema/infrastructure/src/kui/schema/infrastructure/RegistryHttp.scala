@@ -380,11 +380,15 @@ final class RegistryHttp[F[_]: Async](
           case Right(None) => Right(subject)
           case Left(_) => Left(malformed("its 'subject' field is not a string"))
         }
+        schemaType <- cursor
+          .get[Option[String]]("schemaType")
+          .left
+          .map(_ => malformed("its 'schemaType' field is not a string"))
       } yield RegisteredSchema(
         subject = answered,
         version = version,
         id = id,
-        format = SchemaFormat.fromRegistry(cursor.get[String]("schemaType").toOption),
+        format = SchemaFormat.fromRegistry(schemaType),
         definition = definition,
         references = references.flatMap(_.toDomain)
       )
@@ -393,26 +397,30 @@ final class RegistryHttp[F[_]: Async](
   /** `{"compatibilityLevel": "BACKWARD"}`, with the two spellings registries actually send.
     *
     * `None` when the object is there and names no level, which some registries do for a subject whose
-    * override has been deleted.
+    * override has been deleted. Non-object JSON or non-string level values fail closed.
     */
   private def parseLevel(body: String): Either[KuiError, Option[CompatibilityLevel]] =
     parser.parse(body).left.map(_ => malformed("it is not JSON")).flatMap { json =>
-      val cursor = json.hcursor
-      cursor
-        .get[String]("compatibilityLevel")
-        .orElse(cursor.get[String]("compatibility"))
-        .toOption match {
-        case None => Right(None)
-        case Some(raw) =>
-          CompatibilityLevel
-            .fromWire(raw)
-            .toRight(
-              malformed(
-                s"it names the compatibility level '$raw', which is not one of " +
-                  CompatibilityLevel.values.map(_.wire).mkString(", ")
+      json.asObject.toRight(malformed("it is not a JSON object")).flatMap { obj =>
+        val field = obj("compatibilityLevel").filterNot(_.isNull).orElse(obj("compatibility"))
+        field match {
+          case None => Right(None)
+          case Some(value) if value.isNull => Right(None)
+          case Some(value) =>
+            value.asString
+              .toRight(malformed("its compatibility level field is not a string"))
+              .flatMap(raw =>
+                CompatibilityLevel
+                  .fromWire(raw)
+                  .toRight(
+                    malformed(
+                      s"it names the compatibility level '$raw', which is not one of " +
+                        CompatibilityLevel.values.map(_.wire).mkString(", ")
+                    )
+                  )
+                  .map(Some(_))
               )
-            )
-            .map(Some(_))
+        }
       }
     }
 

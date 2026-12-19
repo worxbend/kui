@@ -1,14 +1,26 @@
 package kui.allinone
 
+import java.net.{InetAddress, InetSocketAddress, ServerSocket}
+import java.nio.charset.StandardCharsets
 import java.time.Instant
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.duration.DurationInt
 
+import cats.data.NonEmptyList
 import cats.effect.IO
 import cats.effect.kernel.Resource
 import cats.syntax.all.*
+import com.sun.net.httpserver.{HttpExchange, HttpServer}
+import sttp.client4.*
+import sttp.client4.httpclient.fs2.HttpClientFs2Backend
+import sttp.model.Uri
 
+import kui.cluster.api.ClusterApi
 import kui.cluster.app.ClusterServiceConfig
+import kui.cluster.contract.ClusterWriteEndpoints
+import kui.cluster.contract.dto.{AdminTuningWrite, ClusterSecurityWrite, ClusterWriteRequest}
 import kui.config.{
   AlertThresholds,
   AlertsConfig,
@@ -20,7 +32,9 @@ import kui.config.{
   MetricsConfig,
   MetricsSourceSettings,
   PrincipalKeyConfig,
+  RegistryAuthConfig,
   SafeUrl,
+  SchemaRegistrySettings,
   ServerConfig,
   StoreConfig,
   StreamingConfig,
@@ -33,12 +47,15 @@ import kui.gateway.app.GatewayServer
 import kui.http.KuiServer
 import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, ClusterSecurity}
 import kui.kernel.error.ErrorCode
-import kui.kernel.{ClusterId, Host, Port, PositiveInt, Secret, ServiceId, Subject}
+import kui.kernel.{ClusterId, Host, Port, PositiveInt, Secret, ServiceId, Subject, TopicName}
+import kui.message.api.MessageApi
+import kui.message.contract.{MessageMutationEndpoints, ProduceRequestDto}
 import kui.observability.Telemetry
 import kui.schema.api.SchemaApi
 import kui.schema.contract.SchemaEndpoints
 import kui.security.PrincipalCodec
 import kui.security.rbac.{DefaultRole, RbacPolicy}
+import kui.serde.SerdeName
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -582,4 +599,214 @@ final class AllInOneWiringSuite extends KuiIOSuite {
         )
       )
     )
+
+  private def loopbackRegistryServer: Resource[IO, (Int, AtomicInteger)] =
+    for {
+      pool <- Resource.make(IO.delay(Executors.newCachedThreadPool()))(exec =>
+        IO.blocking(exec.shutdownNow()).void
+      )
+      arrived <- Resource.eval(IO.delay(new AtomicInteger(0)))
+      server <- Resource.make(
+        IO.blocking {
+          val running = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+          running.setExecutor(pool)
+          running.createContext(
+            "/",
+            (exchange: HttpExchange) => {
+              val _ = exchange.getRequestBody.readAllBytes()
+              val _ = arrived.incrementAndGet()
+              val body = """{"error_code":40401,"message":"Subject not found"}""".getBytes(
+                StandardCharsets.UTF_8
+              )
+              exchange.getResponseHeaders.add("Content-Type", "application/vnd.schemaregistry.v1+json")
+              exchange.sendResponseHeaders(404, body.length.toLong)
+              exchange.getResponseBody.write(body)
+              exchange.close()
+            }
+          )
+          running.start()
+          running
+        }
+      )(running => IO.blocking(running.stop(0)))
+    } yield (server.getAddress.getPort, arrived)
+
+  private def loopbackTcpListener: Resource[IO, (Int, AtomicInteger)] =
+    Resource
+      .make(
+        IO.blocking {
+          val server = new ServerSocket(0, 16, InetAddress.getLoopbackAddress)
+          val accepted = new AtomicInteger(0)
+          val thread = new Thread(
+            () =>
+              try
+                while !server.isClosed do {
+                  val client = server.accept()
+                  val _ = accepted.incrementAndGet()
+                  client.close()
+                }
+              catch { case _: Throwable => () },
+            "allinone-urlpolicy-probe-acceptor"
+          )
+          thread.setDaemon(true)
+          thread.start()
+          (server, accepted)
+        }
+      ) { case (server, _) => IO.blocking(server.close()) }
+      .map { case (server, accepted) =>
+        (server.getLocalPort, accepted)
+      }
+
+  test("explicit UrlPolicy is honored by both ClusterWiring probe and MessageWiring in AllInOneWiring") {
+    val produceReq = ProduceRequestDto(
+      partition = None,
+      key = None,
+      value = Some("""{"id":1}"""),
+      headers = Nil,
+      keySerde = None,
+      valueSerde = Some(SerdeName.SchemaRegistry.value),
+      count = 1
+    )
+
+    def probeRequest(port: Int): ClusterWriteRequest =
+      ClusterWriteRequest(
+        name = "Loopback Probe",
+        readOnly = false,
+        bootstrapServers = s"127.0.0.1:$port",
+        security = ClusterSecurityWrite("PLAINTEXT", None, None, None, None, None, verifyHostname = true),
+        properties = Map.empty,
+        admin = AdminTuningWrite(timeoutMs = 300L, batchSize = 50, parallelism = 2)
+      )
+
+    (loopbackRegistryServer, loopbackTcpListener).tupled.use {
+      case ((registryPort, registryHits), (tcpPort, tcpHits)) =>
+        val clusterWithLoopbackRegistry = unmeasuredCluster.copy(
+          bootstrapServers = BootstrapServers.unsafe("127.0.0.1:1"),
+          admin = AdminTuning.default.copy(requestTimeout = 100.millis, apiTimeout = 200.millis),
+          schemaRegistry = Some(
+            SchemaRegistrySettings(
+              urls = NonEmptyList.one(SafeUrl.unsafe(s"http://127.0.0.1:$registryPort")),
+              auth = RegistryAuthConfig.Anonymous,
+              callTimeout = 1.second
+            )
+          )
+        )
+        val config = AllInOneConfig.Default.copy(
+          server = ephemeral,
+          gateway = GatewayConfig.Default.copy(readinessInterval = 1.hour),
+          clusters = List(clusterWithLoopbackRegistry)
+        )
+
+        def runUnder(policy: UrlPolicy): IO[(Boolean, Int, Int)] =
+          FakeStructuredLogger[IO].flatMap { logger =>
+            val hitsBeforeRegistry = registryHits.get()
+            val hitsBeforeTcp = tcpHits.get()
+            AllInOneWiring
+              .services[IO](
+                config,
+                Telemetry.noop[IO],
+                AllInOneFixture.principals,
+                logger,
+                urlPolicy = Some(policy)
+              )
+              .use { clients =>
+                val clusterClient = clients.get(ClusterApi.Id).getOrElse(fail("missing cluster client"))
+                val messageClient = clients.get(MessageApi.Id).getOrElse(fail("missing message client"))
+                for {
+                  _ <- clusterClient.call(ClusterWriteEndpoints.probe, ("csrf", probeRequest(tcpPort)))(
+                    AllInOneFixture.context
+                  )
+                  _ <- messageClient.call(
+                    MessageMutationEndpoints.produce,
+                    ("csrf", clusterWithLoopbackRegistry.id, TopicName.unsafe("orders"), produceReq)
+                  )(AllInOneFixture.context)
+                  entries <- logger.entries
+                } yield (
+                  entries.exists(_.message == "connectivity probe refused by URL policy"),
+                  tcpHits.get() - hitsBeforeTcp,
+                  registryHits.get() - hitsBeforeRegistry
+                )
+              }
+          }
+
+        for {
+          strictOutcome <- runUnder(UrlPolicy.Strict)
+          devOutcome <- runUnder(UrlPolicy.Dev)
+          // Also verify AllInOneWiring.resource threads explicit UrlPolicy.Strict into the HTTP gateway.
+          resourcePolicyRefused <- FakeStructuredLogger[IO].flatMap { logger =>
+            val tcpBefore = tcpHits.get()
+            (for {
+              gateway <- AllInOneWiring
+                .resource[IO](config, Telemetry.noop[IO], logger, urlPolicy = Some(UrlPolicy.Strict))
+              binding <- KuiServer.resource[IO](
+                ephemeral,
+                gateway.routes,
+                gateway.interceptors,
+                logger,
+                gracefulShutdown = 10.millis
+              )
+              backend <- HttpClientFs2Backend.resource[IO]()
+            } yield (binding, backend)).use { case (binding, backend) =>
+              val baseUrl = s"http://localhost:${binding.port}"
+              for {
+                seed <- basicRequest
+                  .get(Uri.unsafeParse(s"$baseUrl/api/v1/auth/me"))
+                  .response(asStringAlways)
+                  .send(backend)
+                cookieHeader = seed
+                  .headers("Set-Cookie")
+                  .map(_.takeWhile(_ != ';'))
+                  .find(_.startsWith("kui_session="))
+                  .getOrElse(fail(s"missing session cookie: ${seed.headers("Set-Cookie")}"))
+                csrf = io.circe.parser
+                  .parse(seed.body)
+                  .flatMap(_.hcursor.get[String]("csrfToken"))
+                  .fold(err => fail(s"missing csrfToken in ${seed.body}: $err"), identity)
+                body = io.circe.Printer.noSpaces
+                  .print(io.circe.syntax.EncoderOps(probeRequest(tcpPort)).asJson)
+                _ <- basicRequest
+                  .post(Uri.unsafeParse(s"$baseUrl/api/v1/clusters/connection-test"))
+                  .header("Cookie", cookieHeader)
+                  .header(kui.contracts.HttpHeaders.Csrf, csrf)
+                  .contentType("application/json")
+                  .body(body)
+                  .response(asStringAlways)
+                  .send(backend)
+                entries <- logger.entries
+              } yield (
+                entries.exists(_.message == "connectivity probe refused by URL policy"),
+                tcpHits.get() - tcpBefore
+              )
+            }
+          }
+        } yield {
+          strictOutcome match {
+            case (probeRefused, strictTcpHits, strictRegistryHits) =>
+              assert(probeRefused, "expected ClusterWiring probe to refuse loopback under UrlPolicy.Strict")
+              assertEquals(strictTcpHits, 0, "probe must not dial loopback socket under UrlPolicy.Strict")
+              assertEquals(
+                strictRegistryHits,
+                0,
+                "MessageWiring must not dial loopback Schema Registry under UrlPolicy.Strict"
+              )
+          }
+          devOutcome match {
+            case (probeRefused, devTcpHits, devRegistryHits) =>
+              assert(!probeRefused, "ClusterWiring probe must allow loopback under UrlPolicy.Dev")
+              assert(devTcpHits > 0, "expected ClusterWiring probe to dial loopback under UrlPolicy.Dev")
+              assert(
+                devRegistryHits > 0,
+                "expected MessageWiring to dial loopback Schema Registry under UrlPolicy.Dev"
+              )
+          }
+          resourcePolicyRefused match {
+            case (probeRefused, strictTcpHits) =>
+              assert(
+                probeRefused,
+                "expected AllInOneWiring.resource(..., Some(UrlPolicy.Strict)) to refuse loopback probe"
+              )
+              assertEquals(strictTcpHits, 0)
+          }
+        }
+    }
+  }
 }

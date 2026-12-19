@@ -297,6 +297,36 @@ final class TopicAdministrationSuite extends KuiSuite {
 
   // ------------------------------------------------------------------------------------ markers
 
+  test("newTopicSpecAndTopicConfigChangeRedactConfigValuesInToString") {
+    val spec = NewTopicSpec
+      .of(
+        orders,
+        Some(3),
+        Some(2),
+        Map("retention.ms" -> "604800000", "ssl.keystore.password" -> "super-secret-create")
+      )
+      .getOrElse(fail("valid spec"))
+    val change = TopicConfigChange
+      .of(
+        Map("cleanup.policy" -> "compact", "ssl.key.password" -> "super-secret-alter"),
+        Set("segment.bytes")
+      )
+      .getOrElse(fail("valid change"))
+
+    val specStr = spec.toString
+    assert(specStr.contains("retention.ms=***"), specStr)
+    assert(specStr.contains("ssl.keystore.password=***"), specStr)
+    assert(!specStr.contains("604800000"), specStr)
+    assert(!specStr.contains("super-secret-create"), specStr)
+
+    val changeStr = change.toString
+    assert(changeStr.contains("cleanup.policy=***"), changeStr)
+    assert(changeStr.contains("ssl.key.password=***"), changeStr)
+    assert(changeStr.contains("segment.bytes"), changeStr)
+    assert(!changeStr.contains("compact"), changeStr)
+    assert(!changeStr.contains("super-secret-alter"), changeStr)
+  }
+
   test("everyMutationIsClassifiedAndOnlyTheIrreversibleOnesAreDestructive") {
     // The classification M5's read-only policy and M6's RBAC both key on (ADR-047). Create and configure
     // change a cluster and can be undone by doing the opposite; growing and deleting cannot.

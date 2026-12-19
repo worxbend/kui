@@ -898,6 +898,271 @@ final class HttpClusterProfilesSuite extends CatsEffectSuite {
       }
     )
   }
+
+  // ---------------------------------------------------------------------------------------------
+  // SSE stream-open timeout, status/content-type validation, bounded error drain, and 404 eviction
+  // ---------------------------------------------------------------------------------------------
+
+  test("streamRequestSetsReadTimeoutAndTimesOutStalledHeaderOpenWithPromptCancellation") {
+    TestControl.executeEmbed(
+      for {
+        fake <- fake(
+          Behaviour
+            .of(profile(Prod, 1L))
+            .copy(streamOverride = Some(IO.never))
+        )
+        outcome <- client(fake, fastConfig).use { (profiles, logger) =>
+          for {
+            // Wait long enough for the first stream-open to time out at 5s and enter backoff.
+            _ <- IO.sleep(10.seconds)
+            healthDuringHang <- profiles.health
+            warnings <- logger.entries.map(_.filter(_.level == "warn"))
+            callsBeforeRelease <- fake.recorded
+            beforeRelease <- IO.monotonic
+          } yield (healthDuringHang, warnings, callsBeforeRelease, beforeRelease)
+        }
+        afterRelease <- IO.monotonic
+      } yield {
+        val (healthDuringHang, warnings, callsBeforeRelease, beforeRelease) = outcome
+        val streamCalls = callsBeforeRelease.filter(_.path.endsWith("/stream"))
+        assert(streamCalls.nonEmpty, callsBeforeRelease.toString)
+        assert(
+          streamCalls.forall(_.readTimeout == fastConfig.requestTimeout),
+          s"stream open must set readTimeout=${fastConfig.requestTimeout}: $streamCalls"
+        )
+        assertEquals(healthDuringHang.subscribed, false)
+        assertEquals(warnings.size, 1, warnings.map(_.message).mkString("\n"))
+        assertEquals(afterRelease - beforeRelease, Duration.Zero, "release must not block on hanging open")
+      }
+    )
+  }
+
+  test("stalledAndOversizedErrorBodiesBoundDrainTimeoutAllowPromptShutdownAndPreserveBackoff") {
+    TestControl.executeEmbed(
+      for {
+        stalledFinalized <- Ref.of[IO, Int](0)
+        stalledBody =
+          Stream.bracket(IO.unit)(_ => stalledFinalized.update(_ + 1)).flatMap(_ => Stream.never[IO])
+        fake <- fake(
+          Behaviour
+            .of(profile(Prod, 1L))
+            .copy(events = Some(stalledBody), streamStatus = StatusCode.ServiceUnavailable)
+        )
+        // Release while draining a stalled 503 body: must complete immediately and run body finalizer.
+        beforeRelease <- client(fake, fastConfig).use { (profiles, _) =>
+          IO.sleep(1.second) *> profiles.health.flatMap { health =>
+            assertEquals(health.subscribed, false)
+            IO.monotonic
+          }
+        }
+        afterRelease <- IO.monotonic
+        finalizedOnRelease <- stalledFinalized.get
+        // Also verify a stalled 503 body times out after requestTimeout and reconnects when 200 resumes.
+        _ <- fake.reset
+        recovered <- client(fake, fastConfig).use { (profiles, _) =>
+          for {
+            _ <- IO.sleep(10.seconds)
+            _ <- fake.update(_.copy(events = silent, streamStatus = StatusCode.Ok))
+            _ <- IO.sleep(10.seconds)
+            health <- profiles.health
+          } yield health
+        }
+        // Oversized 503 body is capped at MaxResponseBytes and does not spin forever.
+        oversizedBytesRead <- Ref.of[IO, Long](0L)
+        oversizedBody = Stream
+          .constant(0.toByte)
+          .covary[IO]
+          .chunks
+          .evalTap(chunk => oversizedBytesRead.update(_ + chunk.size.toLong))
+          .unchunks
+        fakeHuge <- ClusterClientFixture.fake(
+          Behaviour
+            .of(profile(Prod, 1L))
+            .copy(events = Some(oversizedBody), streamStatus = StatusCode.BadGateway)
+        )
+        hugeHealth <- client(fakeHuge, fastConfig).use { (profiles, _) =>
+          IO.sleep(500.millis) *> profiles.health
+        }
+        bytesRead <- oversizedBytesRead.get
+      } yield {
+        assertEquals(afterRelease - beforeRelease, Duration.Zero, "release must cancel stalled 503 drain")
+        assert(finalizedOnRelease >= 1, s"expected stalled body finalizer to run, got $finalizedOnRelease")
+        assertEquals(recovered.subscribed, true)
+        assertEquals(hugeHealth.subscribed, false)
+        assert(
+          bytesRead <= HttpClusterProfiles.MaxResponseBytes + 65536L,
+          s"error body drain exceeded byte cap: $bytesRead"
+        )
+      }
+    )
+  }
+
+  List(
+    "HTTP 204 No Content" -> (StatusCode.NoContent, Nil),
+    "HTTP 200 text/html" -> (
+      StatusCode.Ok,
+      List(sttp.model.Header("Content-Type", "text/html; charset=utf-8"))
+    )
+  ).foreach { case (label, (status, headers)) =>
+    test(s"nonEventStreamSuccessResponseIsRejectedAndPreservesBackoff-$label") {
+      TestControl.executeEmbed(
+        for {
+          fake <- fake(
+            Behaviour
+              .of(profile(Prod, 1L))
+              .copy(events = Some(Stream.empty), streamStatus = status, streamHeaders = headers)
+          )
+          outcome <- client(fake, fastConfig).use { (profiles, logger) =>
+            for {
+              _ <- IO.sleep(10.minutes)
+              healthDuringBad <- profiles.health
+              warnings <- logger.entries.map(_.filter(_.level == "warn"))
+              callsDuringBad <- fake.recorded
+              _ <- fake.update(
+                _.copy(
+                  events = silent,
+                  streamStatus = StatusCode.Ok,
+                  streamHeaders = List(sttp.model.Header("Content-Type", "text/event-stream; charset=utf-8"))
+                )
+              )
+              _ <- IO.sleep(1.minute)
+              healthAfterGood <- profiles.health
+            } yield (healthDuringBad, warnings, callsDuringBad, healthAfterGood)
+          }
+        } yield {
+          val (healthDuringBad, warnings, callsDuringBad, healthAfterGood) = outcome
+          val streamCalls = callsDuringBad.count(_.path.endsWith("/stream"))
+          assertEquals(healthDuringBad.subscribed, false, s"$label must not mark subscribed=true")
+          assertEquals(warnings.size, 1, warnings.map(_.message).mkString("\n"))
+          assert(streamCalls < 40, s"$label reset backoff: $streamCalls attempts in 10 minutes")
+          assertEquals(healthAfterGood.subscribed, true)
+        }
+      )
+    }
+  }
+
+  test("authoritative404ClusterNotFoundOnRefreshEvictsProfileWithoutDegradingHealth") {
+    val program = OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      val telemetry = Telemetry.fromProviders(testkit.tracerProvider, testkit.meterProvider)
+
+      for {
+        send <- cats.effect.Deferred[IO, Unit]
+        processed <- cats.effect.Deferred[IO, Unit]
+        bytes = changeBytes(Staging, 5L, ClusterChangeDto.Updated).getBytes("UTF-8").toList
+        stream = Stream.eval(send.get).drain ++ Stream.emits(bytes).covary[IO] ++
+          Stream.eval(processed.complete(())).drain ++ Stream.never[IO]
+        fake <- fake(
+          Behaviour
+            .of(profile(Prod, 1L), profile(Staging, 4L))
+            .copy(events = Some(stream))
+        )
+        changes <- Ref.of[IO, List[ProfileChange]](Nil)
+        outcome <- client(fake, fastConfig, telemetry).use { (profiles, _) =>
+          for {
+            _ <- profiles.onChange(change => changes.update(_ :+ change))
+            // Staging is deleted on the server right before the client refetches it on an Updated frame.
+            _ <- fake.update(current => current.copy(profiles = current.profiles.removed(Staging)))
+            _ <- send.complete(())
+            _ <- processed.get
+            // Let evalMap(handle) finish processing the event.
+            _ <- IO.sleep(100.millis)
+            all <- profiles.all
+            health <- profiles.health
+            seen <- changes.get
+          } yield (all, health, seen)
+        }
+        metrics <- testkit.collectMetrics
+      } yield {
+        val (all, health, seen) = outcome
+        assertEquals(all.keySet, Set(Prod), "authoritative 404 must evict the deleted cluster")
+        assertEquals(seen, List(ProfileChange.Removed(Staging)))
+        assertEquals(health.lastError, None, s"authoritative 404 must not degrade health: $health")
+        assertEquals(health.failingSince, None, s"authoritative 404 must not set failingSince: $health")
+
+        val notFoundCount = metrics
+          .filter(_.getName == MetricNames.ClusterProfileFetch)
+          .flatMap(_.getLongSumData.getPoints.asScala.toList)
+          .filter(point =>
+            Option(
+              point.getAttributes
+                .get(io.opentelemetry.api.common.AttributeKey.stringKey(MetricNames.Attr.Outcome))
+            ).contains("not_found")
+          )
+          .map(_.getValue)
+          .sum
+        assertEquals(notFoundCount, 1L)
+      }
+    }
+
+    TestControl.executeEmbed(program)
+  }
+
+  test("nonEnvelopeProxy404OnRefreshPreservesCachedProfileAndRecordsFailure") {
+    TestControl.executeEmbed(
+      for {
+        send <- cats.effect.Deferred[IO, Unit]
+        processed <- cats.effect.Deferred[IO, Unit]
+        bytes = changeBytes(Staging, 5L, ClusterChangeDto.Updated).getBytes("UTF-8").toList
+        stream = Stream.eval(send.get).drain ++ Stream.emits(bytes).covary[IO] ++
+          Stream.eval(processed.complete(())).drain ++ Stream.never[IO]
+        fake <- fake(
+          Behaviour
+            .of(profile(Prod, 1L), profile(Staging, 4L))
+            .copy(events = Some(stream))
+        )
+        changes <- Ref.of[IO, List[ProfileChange]](Nil)
+        outcome <- client(fake, fastConfig).use { (profiles, _) =>
+          for {
+            _ <- profiles.onChange(change => changes.update(_ :+ change))
+            _ <- fake.update(
+              _.copy(profileOverride =
+                Some(
+                  IO.pure(
+                    sttp.client4.testing.ResponseStub.adjust(
+                      "<html>404 Not Found</html>",
+                      StatusCode.NotFound
+                    )
+                  )
+                )
+              )
+            )
+            _ <- send.complete(())
+            _ <- processed.get
+            _ <- IO.sleep(100.millis)
+            all <- profiles.all
+            health <- profiles.health
+            seen <- changes.get
+          } yield (all, health, seen)
+        }
+      } yield {
+        val (all, health, seen) = outcome
+        assertEquals(all.keySet, Set(Prod, Staging), "proxy 404 must preserve cached profiles")
+        assertEquals(seen, Nil)
+        assert(health.lastError.isDefined, health.toString)
+        assert(health.failingSince.isDefined, health.toString)
+      }
+    )
+  }
+
+  test("releaseUnenteredBodySynchronizesEntryAndRunsFinalizersOnInfiniteAndEagerStreams") {
+    TestControl.executeEmbed(
+      for {
+        neverFinalized <- Ref.of[IO, Boolean](false)
+        neverBody = Stream.bracket(IO.unit)(_ => neverFinalized.set(true)).flatMap(_ => Stream.never[IO])
+        _ <- HttpClusterProfiles.releaseUnenteredBody[IO](neverBody)
+        neverDone <- neverFinalized.get
+
+        eagerFinalized <- Ref.of[IO, Boolean](false)
+        eagerBody =
+          Stream.bracket(IO.unit)(_ => eagerFinalized.set(true)).flatMap(_ => Stream.constant(0.toByte))
+        _ <- HttpClusterProfiles.releaseUnenteredBody[IO](eagerBody)
+        eagerDone <- eagerFinalized.get
+      } yield {
+        assertEquals(neverDone, true, "unentered infinite SSE stream finalizer must run")
+        assertEquals(eagerDone, true, "unentered eager stream finalizer must run")
+      }
+    )
+  }
 }
 
 /** The backoff curve, on its own.

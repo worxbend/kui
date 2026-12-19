@@ -47,9 +47,19 @@ object MessageMutationRoutes {
       secured: MessageApi.Securing[F],
       maxCount: Int = ProduceRequest.DefaultMaxCount
   ): List[ServerEndpoint[Any, F]] =
+    apply[F](produce, resend, purge, secured, maxCount, ResendLimits.Default)
+
+  def apply[F[_]: Async](
+      produce: ProduceUseCase[F],
+      resend: ResendUseCase[F],
+      purge: PurgeUseCase[F],
+      secured: MessageApi.Securing[F],
+      maxCount: Int,
+      resendLimits: ResendLimits
+  ): List[ServerEndpoint[Any, F]] =
     List(
       produceRoute(produce, secured, maxCount),
-      resendRoute(resend, secured),
+      resendRoute(resend, secured, resendLimits),
       planPurgeRoute(purge, secured),
       purgeRoute(purge, secured)
     )
@@ -144,13 +154,14 @@ object MessageMutationRoutes {
     */
   private def resendRoute[F[_]: Async](
       resend: ResendUseCase[F],
-      secured: MessageApi.Securing[F]
+      secured: MessageApi.Securing[F],
+      limits: ResendLimits
   ): ServerEndpoint[Any, F] =
     secured.withBodyAuthorized(MessageMutationEndpoints.resend)((_, _, _, request) =>
       SecuredRoutes.bodyBytes(request)
     )((_, _, _, request) => Map("toTopic" -> List(request.toTopic.value))) {
       principal => (_, cluster, topic, request) =>
-        resendRequests(cluster, topic, request) match {
+        resendRequests(cluster, topic, request, limits) match {
           case Left(error) => error.asLeft[ResendResultDto].pure[F]
           case Right(requests) =>
             requests
@@ -344,21 +355,4 @@ object MessageMutationRoutes {
 
   private def produced(at: ProducedAt): ProducedRecordDto =
     ProducedRecordDto(partition = at.partition, offset = at.offset, timestamp = at.timestamp)
-
-  /** The failure of a resend that had already copied something.
-    *
-    * The tally is in the message because there is nowhere else for it to go: an error response carries an
-    * envelope, not a result, and an operator who retries a request that copied four thousand records without
-    * knowing it will have eight thousand in their destination topic.
-    */
-  private[api] def partialResend(error: KuiError, sofar: ResendResult): KuiError =
-    if sofar.produced == 0L then error
-    else
-      KuiError.remote(
-        error.code,
-        s"${error.message} — ${sofar.produced} of ${sofar.read} records had already been copied before " +
-          "this failed, and they are still there; resume from where it stopped rather than repeating the " +
-          "whole request",
-        Nil
-      )
 }

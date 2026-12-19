@@ -9,7 +9,9 @@ import java.util.{Base64, Locale}
 import scala.annotation.tailrec
 import scala.jdk.CollectionConverters.*
 
-import cats.effect.kernel.{Async, Clock, Resource, Sync}
+import cats.effect.kernel.{Async, Clock, Deferred, Outcome, Ref, Resource, Sync}
+import cats.effect.std.Supervisor
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.jwk.JWKSet
@@ -83,6 +85,14 @@ object OidcRelyingParty {
   val JwksCacheTtl: scala.concurrent.duration.FiniteDuration =
     scala.concurrent.duration.FiniteDuration(15, java.util.concurrent.TimeUnit.MINUTES)
 
+  /** Minimum interval between cache-bypassing JWKS refreshes triggered by signature verification failures.
+    *
+    * Allows immediate recovery on a genuine key rotation while preventing repeated invalid tokens from
+    * hammering `jwks_uri` or stalling valid sign-ins.
+    */
+  val JwksForceRefreshCooldown: scala.concurrent.duration.FiniteDuration =
+    scala.concurrent.duration.FiniteDuration(30, java.util.concurrent.TimeUnit.SECONDS)
+
   /** The well-known path RFC 8414 fixes. */
   val DiscoveryPath: String = "/.well-known/openid-configuration"
 
@@ -110,20 +120,62 @@ object OidcRelyingParty {
   ): Resource[F, OidcProviderPort[F]] =
     resourceWithClock[F](config, backend, Clock[F], logger)
 
+  final private case class DiscoveryState[F[_]](
+      cached: Option[Discovered],
+      inFlight: Option[Deferred[F, Either[KuiError, Discovered]]],
+      closed: Boolean = false
+  )
+
+  sealed private trait DiscoveryStep[F[_]]
+
+  private object DiscoveryStep {
+    final case class Closed[F[_]]() extends DiscoveryStep[F]
+    final case class Serve[F[_]](cached: Discovered) extends DiscoveryStep[F]
+    final case class Await[F[_]](running: Deferred[F, Either[KuiError, Discovered]]) extends DiscoveryStep[F]
+    final case class Fetch[F[_]](gate: Deferred[F, Either[KuiError, Discovered]]) extends DiscoveryStep[F]
+  }
+
+  final private case class CachedJwks(keySet: JWKSet, fetchedAt: Instant)
+
+  final private case class JwksState[F[_]](
+      cached: Option[CachedJwks],
+      inFlight: Option[Deferred[F, Either[KuiError, JWKSet]]],
+      lastForceRefreshAt: Option[Instant],
+      closed: Boolean = false
+  )
+
+  sealed private trait JwksStep[F[_]]
+
+  private object JwksStep {
+    final case class Closed[F[_]]() extends JwksStep[F]
+    final case class Serve[F[_]](keySet: JWKSet) extends JwksStep[F]
+    final case class Await[F[_]](running: Deferred[F, Either[KuiError, JWKSet]]) extends JwksStep[F]
+    final case class Fetch[F[_]](gate: Deferred[F, Either[KuiError, JWKSet]]) extends JwksStep[F]
+  }
+
   private[infrastructure] def resourceWithClock[F[_]: Async](
       config: OidcConfig,
       backend: Backend[F],
       clock: Clock[F],
       logger: StructuredLogger[F]
   ): Resource[F, OidcProviderPort[F]] =
-    Resource.eval(
-      for {
-        _ <- warnIfUsernameIsEmail[F](config, logger)
-        random <- Sync[F].delay(new SecureRandom())
-        cache <- cats.effect.std.AtomicCell[F].of(none[Discovered])
-        jwksCache <- cats.effect.std.AtomicCell[F].of(none[(JWKSet, Instant)])
-      } yield new Impl[F](config, backend, random, cache, jwksCache, clock, logger)
-    )
+    for {
+      _ <- Resource.eval(warnIfUsernameIsEmail[F](config, logger))
+      random <- Resource.eval(Sync[F].delay(new SecureRandom()))
+      discovery <- Resource.eval(Ref.of[F, DiscoveryState[F]](DiscoveryState(None, None)))
+      jwks <- Resource.eval(Ref.of[F, JwksState[F]](JwksState(None, None, None)))
+      supervisor <- Supervisor[F]
+      _ <- Resource.onFinalize {
+        val closedError =
+          InfrastructureError.Unreachable(config.label, "the provider could not be reached")
+        discovery
+          .modify(current => (current.copy(inFlight = None, closed = true), current.inFlight))
+          .flatMap(_.traverse_(_.complete(Left(closedError)).void)) >>
+          jwks
+            .modify(current => (current.copy(inFlight = None, closed = true), current.inFlight))
+            .flatMap(_.traverse_(_.complete(Left(closedError)).void))
+      }
+    } yield new Impl[F](config, backend, random, discovery, jwks, supervisor, clock, logger)
 
   /** One line at start-up when the username is the `email` claim, because that is the one choice of claim
     * whose value a person can often change at the provider.
@@ -146,8 +198,9 @@ object OidcRelyingParty {
       config: OidcConfig,
       backend: Backend[F],
       random: SecureRandom,
-      discovery: cats.effect.std.AtomicCell[F, Option[Discovered]],
-      jwksCache: cats.effect.std.AtomicCell[F, Option[(JWKSet, Instant)]],
+      discovery: Ref[F, DiscoveryState[F]],
+      jwks: Ref[F, JwksState[F]],
+      supervisor: Supervisor[F],
       clock: Clock[F],
       logger: StructuredLogger[F]
   ) extends OidcProviderPort[F] {
@@ -184,18 +237,67 @@ object OidcRelyingParty {
 
     /** The discovery document, fetched at most once per process while it keeps succeeding.
       *
+      * Concurrent callers coalesce onto one single-flight fetch rather than holding a mutex across HTTP I/O.
       * A failure is *not* cached: a provider that was unreachable during the first sign-in of the morning
       * must not be unreachable for the rest of the day because this process remembered a `None`.
       */
     private def discovered: F[Either[KuiError, Discovered]] =
-      discovery.evalModify {
-        case Some(cached) => (cached.some, cached.asRight[KuiError]).pure[F]
-        case None =>
-          fetchDiscovery.map {
-            case Right(value) => (value.some, value.asRight[KuiError])
-            case Left(error) => (none[Discovered], error.asLeft[Discovered])
-          }
+      Async[F].uncancelable { poll =>
+        Deferred[F, Either[KuiError, Discovered]].flatMap { candidate =>
+          discovery
+            .modify[DiscoveryStep[F]] { current =>
+              if current.closed then (current, DiscoveryStep.Closed[F]())
+              else
+                current.cached match {
+                  case Some(cached) => (current, DiscoveryStep.Serve[F](cached))
+                  case None =>
+                    current.inFlight match {
+                      case Some(running) => (current, DiscoveryStep.Await[F](running))
+                      case None =>
+                        (current.copy(inFlight = Some(candidate)), DiscoveryStep.Fetch[F](candidate))
+                    }
+                }
+            }
+            .flatMap {
+              case DiscoveryStep.Closed() => unreachable.asLeft[Discovered].pure[F]
+              case DiscoveryStep.Serve(cached) => cached.asRight[KuiError].pure[F]
+              case DiscoveryStep.Await(running) => poll(running.get)
+              case DiscoveryStep.Fetch(mine) =>
+                startDiscovery(mine) >> poll(mine.get)
+            }
+        }
       }
+
+    private def startDiscovery(gate: Deferred[F, Either[KuiError, Discovered]]): F[Unit] =
+      discovery.get.flatMap { current =>
+        if current.closed || !current.inFlight.exists(_ eq gate) then gate.complete(unreachable.asLeft).void
+        else
+          supervisor
+            .supervise(runDiscovery(gate))
+            .void
+            .handleErrorWith(_ => completeDiscovery(gate, unreachable.asLeft))
+      }
+
+    private def runDiscovery(gate: Deferred[F, Either[KuiError, Discovered]]): F[Unit] =
+      fetchDiscovery.guaranteeCase {
+        case Outcome.Succeeded(result) => result.flatMap(completeDiscovery(gate, _))
+        case Outcome.Errored(_) | Outcome.Canceled() => completeDiscovery(gate, unreachable.asLeft)
+      }.void
+
+    private def completeDiscovery(
+        gate: Deferred[F, Either[KuiError, Discovered]],
+        result: Either[KuiError, Discovered]
+    ): F[Unit] =
+      discovery
+        .update { current =>
+          if current.closed || !current.inFlight.exists(_ eq gate) then current
+          else
+            result match {
+              case Right(value) => current.copy(cached = Some(value), inFlight = None)
+              case Left(_) => current.copy(inFlight = None)
+            }
+        }
+        .guarantee(gate.complete(result).void)
 
     /** Reads the discovery document and refuses one that names a different issuer than the one configured.
       *
@@ -368,6 +470,14 @@ object OidcRelyingParty {
                   .error(error)("identity: the OIDC token exchange failed")
                   .as(unreachable.asLeft[String])
             }
+            .timeoutTo(
+              CallTimeout,
+              logger
+                .warn(Map("timeout" -> CallTimeout.toString))(
+                  "identity: the OIDC token exchange timed out"
+                )
+                .as(unreachable.asLeft[String])
+            )
       }
     }
 
@@ -386,14 +496,15 @@ object OidcRelyingParty {
         case Right((keySet, fromCache)) =>
           verifySignature(keySet, idToken) match {
             case Right(claims) => identityOf(claims, nonce, now).pure[F]
-            case Left(_) if fromCache =>
+            case Left(error) if fromCache =>
               // Key rotation recovery: if verification failed against a cached JWKS, bypass the cache once
-              // to fetch freshly published keys and retry verification a single time.
-              keys(provider, now, forceRefresh = true).map(
-                _.flatMap((freshKeys, _) =>
+              // (subject to cooldown) to fetch freshly published keys and retry verification a single time.
+              keys(provider, now, forceRefresh = true).map {
+                case Left(refreshError) => refreshError.asLeft[Identity]
+                case Right((freshKeys, true)) if freshKeys eq keySet => error.asLeft[Identity]
+                case Right((freshKeys, _)) =>
                   verifySignature(freshKeys, idToken).flatMap(claims => identityOf(claims, nonce, now))
-                )
-              )
+              }
             case Left(error) => error.asLeft[Identity].pure[F]
           }
       }
@@ -403,20 +514,107 @@ object OidcRelyingParty {
         now: Instant,
         forceRefresh: Boolean
     ): F[Either[KuiError, (JWKSet, Boolean)]] =
-      jwksCache.evalModify {
-        case Some(cached @ (keySet, fetchedAt)) if !forceRefresh && !isExpired(fetchedAt, now) =>
-          (cached.some, (keySet, true).asRight[KuiError]).pure[F]
-        case previous =>
-          fetchKeys(provider).map {
-            case Right(fresh) => ((fresh, now).some, (fresh, false).asRight[KuiError])
-            case Left(error) =>
-              val retained = previous.filter((_, fetchedAt) => !isExpired(fetchedAt, now))
-              (retained, error.asLeft[(JWKSet, Boolean)])
+      Async[F].uncancelable { poll =>
+        Deferred[F, Either[KuiError, JWKSet]].flatMap { candidate =>
+          jwks
+            .modify[JwksStep[F]] { current =>
+              if current.closed then (current, JwksStep.Closed[F]())
+              else {
+                val warm = current.cached.filter(cached => !isExpired(cached.fetchedAt, now))
+                warm match {
+                  case Some(cached) if !forceRefresh =>
+                    // Warm reads never block on an in-flight refresh.
+                    (current, JwksStep.Serve[F](cached.keySet))
+                  case Some(cached) =>
+                    current.inFlight match {
+                      case Some(running) => (current, JwksStep.Await[F](running))
+                      case None if isForceRefreshCoolingDown(current.lastForceRefreshAt, now) =>
+                        (current, JwksStep.Serve[F](cached.keySet))
+                      case None =>
+                        (
+                          current.copy(inFlight = Some(candidate), lastForceRefreshAt = Some(now)),
+                          JwksStep.Fetch[F](candidate)
+                        )
+                    }
+                  case None =>
+                    current.inFlight match {
+                      case Some(running) => (current, JwksStep.Await[F](running))
+                      case None =>
+                        (current.copy(inFlight = Some(candidate)), JwksStep.Fetch[F](candidate))
+                    }
+                }
+              }
+            }
+            .flatMap {
+              case JwksStep.Closed() => unreachable.asLeft[(JWKSet, Boolean)].pure[F]
+              case JwksStep.Serve(keySet) => (keySet, true).asRight[KuiError].pure[F]
+              case JwksStep.Await(running) => poll(running.get).map(_.map(ks => (ks, false)))
+              case JwksStep.Fetch(mine) =>
+                startJwksFetch(provider, mine) >> poll(mine.get).map(_.map(ks => (ks, false)))
+            }
+        }
+      }
+
+    private def startJwksFetch(
+        provider: Discovered,
+        gate: Deferred[F, Either[KuiError, JWKSet]]
+    ): F[Unit] =
+      jwks.get.flatMap { current =>
+        if current.closed || !current.inFlight.exists(_ eq gate) then gate.complete(unreachable.asLeft).void
+        else
+          supervisor
+            .supervise(runJwksFetch(provider, gate))
+            .void
+            .handleErrorWith(_ => completeJwks(gate, unreachable.asLeft))
+      }
+
+    private def runJwksFetch(
+        provider: Discovered,
+        gate: Deferred[F, Either[KuiError, JWKSet]]
+    ): F[Unit] =
+      fetchKeys(provider).guaranteeCase {
+        case Outcome.Succeeded(result) => result.flatMap(completeJwks(gate, _))
+        case Outcome.Errored(_) | Outcome.Canceled() => completeJwks(gate, unreachable.asLeft)
+      }.void
+
+    private def completeJwks(
+        gate: Deferred[F, Either[KuiError, JWKSet]],
+        result: Either[KuiError, JWKSet]
+    ): F[Unit] = {
+      val updateState = result match {
+        case Right(fresh) =>
+          clock.realTimeInstant.flatMap { fetchedAt =>
+            jwks.update { current =>
+              if current.closed || !current.inFlight.exists(_ eq gate) then current
+              else current.copy(cached = Some(CachedJwks(fresh, fetchedAt)), inFlight = None)
+            }
+          }
+        case Left(_) =>
+          clock.realTimeInstant.attempt.flatMap { nowOpt =>
+            jwks.update { current =>
+              if current.closed || !current.inFlight.exists(_ eq gate) then current
+              else {
+                val retained = nowOpt.toOption.fold(current.cached)(now =>
+                  current.cached.filter(cached => !isExpired(cached.fetchedAt, now))
+                )
+                current.copy(cached = retained, inFlight = None)
+              }
+            }
           }
       }
 
+      updateState.guarantee(gate.complete(result).void)
+    }
+
     private def isExpired(fetchedAt: Instant, now: Instant): Boolean =
       !now.isBefore(fetchedAt.plusMillis(OidcRelyingParty.JwksCacheTtl.toMillis))
+
+    private def isForceRefreshCoolingDown(lastForceRefreshAt: Option[Instant], now: Instant): Boolean =
+      lastForceRefreshAt.exists(last =>
+        !now.isBefore(last) && now.isBefore(
+          last.plusMillis(OidcRelyingParty.JwksForceRefreshCooldown.toMillis)
+        )
+      )
 
     private def fetchKeys(provider: Discovered): F[Either[KuiError, JWKSet]] =
       get(provider.jwksUri, OidcRelyingParty.MaxJwksResponseBytes, "key set").map(_.flatMap { body =>
@@ -581,6 +779,14 @@ object OidcRelyingParty {
                   .error(error)(s"identity: $url could not be read")
                   .as(unreachable.asLeft[String])
             }
+            .timeoutTo(
+              CallTimeout,
+              logger
+                .warn(Map("timeout" -> CallTimeout.toString))(
+                  s"identity: reading the OIDC $what timed out"
+                )
+                .as(unreachable.asLeft[String])
+            )
       }
 
     private def randomValue: F[String] =

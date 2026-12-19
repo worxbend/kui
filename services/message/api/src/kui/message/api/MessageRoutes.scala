@@ -45,12 +45,7 @@ object MessageRoutes {
     * match a little. The record ceiling is `BrowseLimits.Default.max`, so the budget can never be the thing
     * that stops a browse the caller's own `limit` would have ended.
     */
-  val DefaultBudget: PollBudget =
-    PollBudget.unsafe(
-      maxRecords = BrowseLimits.Default.max * 100,
-      maxBytes = 64L * 1024L * 1024L,
-      deadline = scala.concurrent.duration.FiniteDuration(60, "seconds")
-    )
+  val DefaultBudget: PollBudget = BrowseUseCase.DefaultBudget
 
   /** The stream's name in `kui.stream.active` and `kui.stream.events`. */
   val StreamName: String = "message.browse"

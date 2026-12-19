@@ -12,13 +12,14 @@ import sttp.capabilities.fs2.Fs2Streams
 import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.interceptor.Interceptor
 
-import kui.cluster.api.ClusterApi
+import kui.cluster.api.{ClusterApi, ClusterStreamEndpoint}
 import kui.cluster.application.{ClusterRegistry, RegistrySnapshot, UiSettingsUseCase}
 import kui.cluster.domain.ClockPort
 import kui.contracts.capability.ServiceCapabilities
 import kui.http.ProcessLoggerFactory
 import kui.http.health.ReadinessCheck
 import kui.http.principal.{PrincipalVerification, RbacGuard}
+import kui.http.sse.Sse
 import kui.kernel.ClusterId
 import kui.observability.Telemetry
 import kui.security.PrincipalCodec
@@ -97,6 +98,7 @@ object ClusterWiring {
     for {
       meter <- Resource.eval(telemetry.meter(Instrumentation))
       rejections <- Resource.eval(PrincipalVerification.rejectionCounter[F](meter))
+      streamInstruments <- Resource.eval(Sse.instruments[F](telemetry, ClusterStreamEndpoint.EventName))
       interceptors <- Resource.eval(ClusterApi.interceptors[F](telemetry, rejections, logger))
       bootstrapped <- ClusterBootstrap.resource[F](
         config.clusters,
@@ -133,10 +135,9 @@ object ClusterWiring {
         readiness,
         principals,
         rejections,
-        telemetry,
+        streamInstruments,
         logger,
-        permissions,
-        config.rbac
+        permissions
       ),
       interceptors = interceptors,
       readiness = readiness,

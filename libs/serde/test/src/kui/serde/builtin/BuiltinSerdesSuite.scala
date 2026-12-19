@@ -1,7 +1,7 @@
 package kui.serde.builtin
 
 import java.nio.ByteBuffer
-import java.nio.charset.StandardCharsets
+import java.nio.charset.{CharacterCodingException, CodingErrorAction, StandardCharsets}
 import java.util.UUID
 
 import cats.effect.IO
@@ -319,5 +319,63 @@ final class BuiltinSerdesSuite extends KuiSuite {
 
   test("the fallback is not one of the built-ins: it is where resolution ends, not a candidate in it") {
     assert(!BuiltinSerdes.names.contains(SerdeName.Fallback))
+  }
+
+  test("SimpleSerde caches stateless Deserializer and Serializer instances across calls") {
+    val serde = StringSerde[IO]
+    val d1 = serde.deserializer(topic, Target.Value).unsafeRunSync()
+    val d2 = serde.deserializer(TopicName.unsafe("other"), Target.Key).unsafeRunSync()
+    val s1 = serde.serializer(topic, Target.Value, Map.empty).unsafeRunSync()
+    val s2 = serde.serializer(TopicName.unsafe("other"), Target.Key, Map("k" -> "v")).unsafeRunSync()
+    assert(d1 eq d2, "expected cached Deserializer instance")
+    assert(s1 eq s2, "expected cached Serializer instance")
+  }
+
+  private def referenceAsUtf8(bytes: Array[Byte]): Option[String] = {
+    val decoder = StandardCharsets.UTF_8
+      .newDecoder()
+      .onMalformedInput(CodingErrorAction.REPORT)
+      .onUnmappableCharacter(CodingErrorAction.REPORT)
+    try Some(decoder.decode(ByteBuffer.wrap(bytes)).toString)
+    catch { case _: CharacterCodingException => None }
+  }
+
+  private def referenceAsPrintableText(bytes: Array[Byte]): Option[String] =
+    referenceAsUtf8(bytes).filter(_.forall(c => !c.isControl || c == '\t' || c == '\n' || c == '\r'))
+
+  private val payloadSamplesGen: Gen[Array[Byte]] = Gen.oneOf(
+    Arbitrary.arbitrary[Array[Byte]],
+    Arbitrary.arbitrary[String].map(_.getBytes(StandardCharsets.UTF_8)),
+    Gen.listOf(Gen.choose(0, 127).map(_.toByte)).map(_.toArray),
+    // Valid multi-byte UTF-8 including C1 control characters U+0080..U+009F and mixed ASCII controls.
+    Gen
+      .listOf(
+        Gen.oneOf(
+          Gen.choose(0x00, 0x1f).map(_.toChar),
+          Gen.choose(0x20, 0x7f).map(_.toChar),
+          Gen.choose(0x80, 0x9f).map(_.toChar),
+          Gen.oneOf('ł', 'ą', '€', '中', '\t', '\n', '\r')
+        )
+      )
+      .map(chars => new String(chars.toArray).getBytes(StandardCharsets.UTF_8)),
+    // Invalid UTF-8 sequences mixed with printable ASCII and control bytes.
+    Gen.oneOf(
+      Gen.const(Array[Byte](0xc3.toByte, 0x28.toByte)),
+      Gen.const(Array[Byte]('a'.toByte, 0x80.toByte, 'b'.toByte)),
+      Gen.const(Array[Byte](0xc2.toByte, 0x85.toByte)),
+      Gen.const(Array[Byte](0xc2.toByte, 0x85.toByte, 0x00.toByte)),
+      Gen.const(Array[Byte]('o'.toByte, 'k'.toByte, 0x7f.toByte)),
+      Gen.const(Array.emptyByteArray)
+    )
+  )
+
+  property("Payloads.asUtf8, looksLikeText, and asPrintableText match CharsetDecoder on all byte arrays") {
+    forAll(payloadSamplesGen) { bytes =>
+      val expectedUtf8 = referenceAsUtf8(bytes)
+      val expectedPrintable = referenceAsPrintableText(bytes)
+      Payloads.asUtf8(bytes) == expectedUtf8 &&
+      Payloads.asPrintableText(bytes) == expectedPrintable &&
+      Payloads.looksLikeText(bytes) == expectedPrintable.isDefined
+    }
   }
 }

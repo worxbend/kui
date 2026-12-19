@@ -796,21 +796,31 @@ object KafkaTopicAdmin {
     * The synonyms are the point. `TopicConfigEntry.defaultValue` derives the default from the synonym whose
     * source is `DEFAULT_CONFIG` rather than storing it, so "is this setting overridden" is answered from what
     * the broker reported instead of from a table KUI would have to keep in step with every Kafka release.
+    *
+    * Sensitive entries have both their own value and every synonym value stripped at ingestion so a broker
+    * that echoes sensitive values or synonyms can never smuggle credentials into the domain layer.
     */
   private[infrastructure] def configEntry(
       raw: org.apache.kafka.clients.admin.ConfigEntry
-  ): dom.TopicConfigEntry =
+  ): dom.TopicConfigEntry = {
+    val sensitive = raw.isSensitive
+
     dom.TopicConfigEntry(
       name = raw.name,
-      value = Option(raw.value),
+      value = if sensitive then None else Option(raw.value),
       source = configSource(raw.source),
-      isSensitive = raw.isSensitive,
+      isSensitive = sensitive,
       isReadOnly = raw.isReadOnly,
       documentation = Option(raw.documentation),
       synonyms = Option(raw.synonyms).toList.flatMap(_.asScala.toList).map { synonym =>
-        dom.ConfigSynonym(synonym.name, Option(synonym.value), configSource(synonym.source))
+        dom.ConfigSynonym(
+          synonym.name,
+          if sensitive then None else Option(synonym.value),
+          configSource(synonym.source)
+        )
       }
     )
+  }
 
   private[infrastructure] def configSource(
       raw: org.apache.kafka.clients.admin.ConfigEntry.ConfigSource

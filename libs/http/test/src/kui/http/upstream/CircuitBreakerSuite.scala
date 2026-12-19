@@ -285,6 +285,60 @@ final class CircuitBreakerSuite extends CatsEffectSuite {
     }
   }
 
+  test("a throwing succeeded predicate on a half-open probe reopens instead of wedging HalfOpen") {
+    val program = for {
+      b <- breaker
+      _ <- fail(b).replicateA_(3)
+      _ <- IO.sleep(reset + 1.second)
+      outcome <- b
+        .protect(IO.pure("ok"))(_ => throw new IllegalStateException("succeeded boom"))
+        .attempt
+      afterThrow <- b.state
+      immediate <- b.protect(IO.unit).attempt
+      _ <- IO.sleep(reset + 1.second)
+      _ <- succeed(b)
+      recovered <- b.state
+    } yield (outcome, afterThrow, immediate, recovered)
+
+    TestControl.executeEmbed(program).map { case (outcome, afterThrow, immediate, recovered) =>
+      assertEquals(
+        outcome.left.toOption.map(e => (e.getClass.getSimpleName, e.getMessage)),
+        Some(("IllegalStateException", "succeeded boom"))
+      )
+      assertEquals(afterThrow, CircuitState.Open)
+      assert(immediate.left.toOption.exists(_.isInstanceOf[CircuitOpenException]))
+      assertEquals(recovered, CircuitState.Closed)
+    }
+  }
+
+  test("a throwing countsAsFailure predicate on a half-open probe reopens instead of wedging HalfOpen") {
+    val program = for {
+      b <- breaker
+      _ <- fail(b).replicateA_(3)
+      _ <- IO.sleep(reset + 1.second)
+      outcome <- b
+        .protectClassified(IO.raiseError[Unit](boom))(_ => true)(_ =>
+          throw new IllegalStateException("classifier boom")
+        )
+        .attempt
+      afterThrow <- b.state
+      immediate <- b.protect(IO.unit).attempt
+      _ <- IO.sleep(reset + 1.second)
+      _ <- succeed(b)
+      recovered <- b.state
+    } yield (outcome, afterThrow, immediate, recovered)
+
+    TestControl.executeEmbed(program).map { case (outcome, afterThrow, immediate, recovered) =>
+      assertEquals(
+        outcome.left.toOption.map(e => (e.getClass.getSimpleName, e.getMessage)),
+        Some(("IllegalStateException", "classifier boom"))
+      )
+      assertEquals(afterThrow, CircuitState.Open)
+      assert(immediate.left.toOption.exists(_.isInstanceOf[CircuitOpenException]))
+      assertEquals(recovered, CircuitState.Closed)
+    }
+  }
+
   test("cancelling a half-open probe before call starts still releases the probe claim") {
     val program = for {
       armed <- Ref.of[IO, Boolean](false)

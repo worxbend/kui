@@ -1,5 +1,7 @@
 package kui.cluster.api
 
+import scala.jdk.CollectionConverters.*
+
 import cats.effect.IO
 import cats.effect.kernel.Resource
 import fs2.Stream
@@ -18,7 +20,8 @@ import kui.cluster.contract.ProfileEndpoints
 import kui.cluster.domain.{ClusterProfile, StoreHealth}
 import kui.contracts.KuiEndpoint
 import kui.http.principal.RbacGuard
-import kui.observability.Telemetry
+import kui.http.sse.{Sse, SseWire}
+import kui.observability.{Correlation, MetricNames, Telemetry}
 import kui.security.*
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -423,6 +426,131 @@ final class ProfileRoutesSuite extends CatsEffectSuite {
             assert(!warns.mkString("\n").contains("alice-secret-name"), warns.toString)
           })
         }
+      }
+    }
+  }
+
+  private def openStream(
+      service: ClusterTestServer,
+      correlationId: Option[String] = None
+  ): IO[Response[Stream[IO, Byte]]] =
+    IO.realTimeInstant.flatMap { now =>
+      service.principals
+        .sign(
+          PrincipalClaims(
+            subject = kui.kernel.UserName.unsafe("kui-topic"),
+            roles = Set.empty,
+            kind = PrincipalKind.System,
+            sessionRef = None,
+            issuedAt = now,
+            expiresAt = now.plusSeconds(60L),
+            audience = kui.cluster.application.ClusterService.Id,
+            requestDigest = RequestDigest.ofRequestLine("GET", ClusterStreamEndpoint.StreamPath)
+          )
+        )
+        .flatMap { token =>
+          val base = basicRequest
+            .get(Uri.unsafeParse(s"http://cluster${ClusterStreamEndpoint.StreamPath}"))
+            .header(KuiEndpoint.PrincipalHeader, token.value)
+            .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+
+          correlationId
+            .fold(base)(id => base.header(Correlation.HeaderName, id))
+            .send(service.backend)
+        }
+    }
+
+  test("streamRouteFramesMidStreamFailureAsErrorEventWithCorrelationIdAndLogsCauseOnce") {
+    val edited = ClusterFixtures.profile(version = 8L)
+    val secretFailure = new RuntimeException("internal-registry-boom-secret-detail")
+    val failingRegistry = new ClusterFixtures.StubRegistry(
+      List(profile),
+      published = Some(
+        Stream.emits(List(snapshotOf(List(profile), 1), snapshotOf(List(edited), 2))) ++
+          Stream.raiseError[IO](secretFailure)
+      )
+    )
+    val suppliedCorrelationId = "0123456789abcdef0123456789abcdef"
+
+    server(registry = failingRegistry).use { service =>
+      for {
+        response <- openStream(service, correlationId = Some(suppliedCorrelationId))
+        events <- response.body.through(SseWire.parseBounded()).compile.toList
+        logs <- service.logger.entries
+      } yield {
+        assertEquals(response.code.code, 200)
+        assertEquals(events.map(_.name), List(ClusterStreamEndpoint.EventName, "error"))
+
+        val errorData = events.last.data.hcursor
+        assertEquals(errorData.get[String]("code"), Right("KUI-INTERNAL"))
+        assertEquals(errorData.get[String]("correlationId"), Right(suppliedCorrelationId))
+        assert(
+          !events.last.data.noSpaces.contains("internal-registry-boom-secret-detail"),
+          events.last.data.noSpaces
+        )
+
+        val errorLogs = logs.filter(_.level == "error")
+        assertEquals(errorLogs.size, 1, logs.toString)
+        assertEquals(errorLogs.head.context.get("correlation.id"), Some(suppliedCorrelationId))
+        assertEquals(
+          errorLogs.head.context.get(MetricNames.Attr.Stream),
+          Some(ClusterStreamEndpoint.EventName)
+        )
+        assertEquals(errorLogs.head.throwable.map(_.getMessage), Some("internal-registry-boom-secret-detail"))
+      }
+    }
+  }
+
+  test("streamRouteGeneratesCorrelationIdWhenAbsentAndReusesPreAllocatedSseInstruments") {
+    val edited = ClusterFixtures.profile(version = 8L)
+    val registry = new ClusterFixtures.StubRegistry(
+      List(profile),
+      published = Some(
+        Stream.emits(List(snapshotOf(List(profile), 1), snapshotOf(List(edited), 2))) ++
+          Stream.raiseError[IO](new RuntimeException("boom"))
+      )
+    )
+
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      val telemetry = Telemetry.fromProviders(testkit.tracerProvider, testkit.meterProvider)
+      val codec = PrincipalCodec.inProcess[IO]
+
+      for {
+        logger <- FakeStructuredLogger[IO]
+        rejections <- ClusterTestServer.rejectionCounter(testkit)
+        instruments <- Sse.instruments[IO](telemetry, ClusterStreamEndpoint.EventName)
+        interceptors <- ClusterApi.interceptors[IO](telemetry, rejections, logger)
+        service = ClusterTestServer(
+          TapirStreamStubInterpreter(interceptors, StreamBackendStub[IO, Fs2Streams[IO]](summon))
+            .whenServerEndpointsRunLogic(
+              ProfileRoutes[IO](registry, codec, rejections, instruments, logger, RbacGuard.allowAll[IO])
+            )
+            .backend(),
+          logger,
+          codec,
+          testkit
+        )
+        firstResp <- openStream(service)
+        firstEvents <- firstResp.body.through(SseWire.parseBounded()).compile.toList
+        secondResp <- openStream(service)
+        secondEvents <- secondResp.body.through(SseWire.parseBounded()).compile.toList
+        metrics <- testkit.collectMetrics
+      } yield {
+        assertEquals(firstEvents.map(_.name), List(ClusterStreamEndpoint.EventName, "error"))
+        assertEquals(secondEvents.map(_.name), List(ClusterStreamEndpoint.EventName, "error"))
+        assert(firstEvents.last.data.hcursor.get[String]("correlationId").exists(_.nonEmpty))
+
+        val activePoints = metrics
+          .filter(_.getName == MetricNames.StreamActive)
+          .flatMap(_.getLongSumData.getPoints.asScala.toList)
+        assertEquals(activePoints.map(_.getValue).sum, 0L)
+
+        val emittedEvents = metrics
+          .filter(_.getName == MetricNames.StreamEvents)
+          .flatMap(_.getLongSumData.getPoints.asScala.toList)
+          .map(_.getValue)
+          .sum
+        assertEquals(emittedEvents, 4L)
       }
     }
   }

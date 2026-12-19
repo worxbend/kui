@@ -53,7 +53,7 @@ object AdminConversions {
     * cluster where the user may in fact do everything.
     */
   def authorizedOperations(raw: java.util.Set[AclOperation] | Null): Option[Set[ClusterOperation]] =
-    Option(raw).map(_.asScala.toSet.map(operation))
+    Option(raw).map(_.asScala.iterator.map(operation).toSet)
 
   def operation(raw: AclOperation): ClusterOperation = raw match {
     case AclOperation.DESCRIBE => ClusterOperation.Describe
@@ -83,7 +83,7 @@ object AdminConversions {
   ): ClusterDescription = ClusterDescription(
     kafkaClusterId = clusterId(rawClusterId),
     controller = controller(rawController),
-    nodes = rawNodes.asScala.toList.map(node).sortBy(_.id.value),
+    nodes = rawNodes.asScala.iterator.map(node).toList.sortBy(_.id.value),
     authorizedOperations = authorizedOperations(rawOperations)
   )
 
@@ -120,14 +120,14 @@ object AdminConversions {
     isReadOnly = raw.isReadOnly,
     isDefault = raw.isDefault,
     documentation = Option(raw.documentation).filter(_.nonEmpty),
-    synonyms = Option(raw.synonyms).fold(List.empty[ConfigSynonym])(_.asScala.toList.map(synonym))
+    synonyms = Option(raw.synonyms).fold(List.empty[ConfigSynonym])(_.asScala.iterator.map(synonym).toList)
   )
 
   /** A whole broker configuration, sorted by name. A table that reorders between refreshes is unusable, and
     * Kafka does not promise an order.
     */
   def config(raw: jadmin.Config): List[ConfigEntry] =
-    raw.entries.asScala.toList.map(configEntry).sortBy(_.name)
+    raw.entries.asScala.iterator.map(configEntry).toList.sortBy(_.name)
 
   // ------------------------------------------------------------------ log directories
 
@@ -162,13 +162,14 @@ object AdminConversions {
     },
     totalBytes = reportedSize(raw.totalBytes),
     usableBytes = reportedSize(raw.usableBytes),
-    replicas = raw.replicaInfos.asScala.toList
+    replicas = raw.replicaInfos.asScala.iterator
       .map((partition, info) => replicaInfo(partition, info))
+      .toList
       .sortBy(replica => (replica.topic.value, replica.partition.value))
   )
 
   def logDirs(raw: java.util.Map[String, jadmin.LogDirDescription]): List[LogDir] =
-    raw.asScala.toList.map((path, description) => logDir(path, description)).sortBy(_.path)
+    raw.asScala.iterator.map((path, description) => logDir(path, description)).toList.sortBy(_.path)
   // ------------------------------------------------------------------ consumer groups
 
   /** The only place in KUI that reads a Kafka group-state value.
@@ -256,12 +257,13 @@ object AdminConversions {
       state = toGroupState(Option(raw.groupState)),
       protocol = protocol,
       partitionAssignor = Option(raw.partitionAssignor).getOrElse(""),
-      members = raw.members.asScala.toList.map(member => groupMember(member, protocol)).sorted,
+      members = raw.members.asScala.iterator.map(member => groupMember(member, protocol)).toList.sorted,
       coordinator = Option(raw.coordinator)
         .filter(_.id != NoNodeId)
         .map(node => GroupCoordinator(BrokerId.unsafe(node.id), node.host, node.port)),
       // `null` means the cluster has no authorizer: ACLs are off, which is not an empty permission set.
-      authorizedOperations = Option(raw.authorizedOperations).map(_.asScala.toSet.map(groupOperation))
+      authorizedOperations =
+        Option(raw.authorizedOperations).map(_.asScala.iterator.map(groupOperation).toSet)
     )
   }
 
@@ -288,8 +290,8 @@ object AdminConversions {
     )
 
   private def memberAssignment(raw: jadmin.MemberAssignment | Null): Set[kui.kernel.TopicPartition] =
-    Option(raw).toSet.flatMap((assignment: jadmin.MemberAssignment) =>
-      assignment.topicPartitions.asScala.toSet.map(partition)
+    Option(raw).fold(Set.empty[kui.kernel.TopicPartition])(assignment =>
+      assignment.topicPartitions.asScala.iterator.map(partition).toSet
     )
 
   private[kafka] def partition(raw: TopicPartition): kui.kernel.TopicPartition =
@@ -321,7 +323,7 @@ object AdminConversions {
   private[kafka] def committedOffsets(
       raw: java.util.Map[TopicPartition, OffsetAndMetadata]
   ): List[CommittedOffset] =
-    raw.asScala.toList
+    raw.asScala.iterator
       .flatMap { (tp, committed) =>
         Option(committed).map { value =>
           CommittedOffset(
@@ -332,5 +334,6 @@ object AdminConversions {
           )
         }
       }
+      .toList
       .sortBy(_.partition)
 }

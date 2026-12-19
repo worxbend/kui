@@ -9,8 +9,8 @@ import java.util.concurrent.{CountDownLatch, ExecutorService, Executors, TimeUni
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 import cats.data.NonEmptyList
-import cats.effect.IO
 import cats.effect.kernel.Resource
+import cats.effect.{IO, Ref}
 import cats.syntax.all.*
 import com.sun.net.httpserver.{HttpExchange, HttpServer}
 import io.circe.Json
@@ -427,7 +427,114 @@ final class ConnectWiringSuite extends KuiIOSuite {
     assertEquals(ConnectWiring.TransportCapacity.queuedPerPool, 4)
     assertEquals(ConnectWiring.MaxQueuedPerWorker, 4)
     assertEquals(ConnectWiring.TransportCapacity.finite, ConnectWiring.MaxConcurrentPerWorker.value)
+    assertEquals(ConnectWiring.TokenTransportCapacity.finite, 2)
+    assertEquals(ConnectWiring.TokenTransportCapacity.streaming, 1)
+    assertEquals(ConnectWiring.TokenTransportCapacity.queuedPerPool, 2)
+    assertEquals(
+      ConnectWiring
+        .tokenUpstreamConfig(
+          cluster,
+          settings(),
+          SafeUrl.unsafe("https://issuer.example/token"),
+          UrlPolicy.Strict
+        )
+        .maxConcurrent
+        .value,
+      ConnectWiring.TokenTransportCapacity.finite
+    )
   }
+
+  test("OAuth token refreshes use a dedicated pool and are not starved when all worker slots are stalled") {
+    (stalledWorker(), oauthIssuer(expiresInSeconds = 1)).tupled.use { (stalled, issuer) =>
+      val oauthSettings = ConnectClusterSettings(
+        name = payments,
+        urls = NonEmptyList.one(stalled.url),
+        auth = UpstreamAuthConfig.OAuth(issuer.url, "kui", Secret("s3cret"), None),
+        callTimeout = 30.seconds
+      )
+
+      FakeStructuredLogger[IO].flatMap { logger =>
+        wiring(List(clusterConfig(List(oauthSettings))), logger).use { server =>
+          for {
+            // Saturate all 8 finite slots of the Connect worker's HttpTls pool.
+            stalledCalls <- List
+              .fill(ConnectWiring.TransportCapacity.finite)(ask(server, "GET", connectorsPath(cluster)))
+              .traverse(_.start)
+            _ <- eventually(IO(stalled.arrived.get()))(_ >= ConnectWiring.TransportCapacity.finite)
+            _ = assertEquals(issuer.requests.get(), 1)
+            // Wait past the 1s token's refresh margin (500ms) so the next request triggers an OAuth refresh.
+            _ <- IO.sleep(700.millis)
+            refreshingCall <- ask(server, "GET", connectorsPath(cluster)).start
+            tokenCount <- eventually(IO(issuer.requests.get()))(_ >= 2)
+            _ <- refreshingCall.cancel
+            _ <- stalledCalls.traverse_(_.cancel)
+          } yield assert(tokenCount >= 2, s"expected OAuth refresh on dedicated pool, got $tokenCount")
+        }
+      }
+    }
+  }
+
+  test("ConnectWiring propagates settings.callTimeout to OAuth token requests instead of truncating to 5s") {
+    (worker("payments"), stalledWorker()).tupled.use { (serving, stalledIssuer) =>
+      val shortTimeout = 400.millis
+      val oauthSettings = ConnectClusterSettings(
+        name = payments,
+        urls = NonEmptyList.one(serving.url),
+        auth = UpstreamAuthConfig.OAuth(stalledIssuer.url, "kui", Secret("s3cret"), None),
+        callTimeout = shortTimeout
+      )
+
+      FakeStructuredLogger[IO].flatMap { logger =>
+        wiring(List(clusterConfig(List(oauthSettings))), logger).use { server =>
+          for {
+            started <- IO.monotonic
+            response <- ask(server, "GET", connectorsPath(cluster)).timeout(3.seconds)
+            elapsed <- IO.monotonic.map(_ - started)
+          } yield {
+            assertEquals(response.code.code, 200, response.body)
+            // Must fail promptly on the 400ms callTimeout (including at most 1 retry) rather than waiting
+            // for the old hardcoded 5s DefaultRequestTimeout.
+            assert(elapsed < 2.seconds, s"OAuth call took $elapsed instead of honoring $shortTimeout")
+            assert(stalledIssuer.arrived.get() >= 1)
+          }
+        }
+      }
+    }
+  }
+
+  final private class OAuthIssuer(val url: SafeUrl, val requests: AtomicInteger)
+
+  private def oauthIssuer(expiresInSeconds: Int): Resource[IO, OAuthIssuer] =
+    for {
+      pool <- Resource.make(IO.delay(Executors.newCachedThreadPool()))(pool =>
+        IO.blocking(pool.shutdownNow()).void
+      )
+      requests <- Resource.eval(IO.delay(new AtomicInteger(0)))
+      server <- Resource.make(
+        IO.blocking {
+          val running = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+          running.setExecutor(pool)
+          running.createContext(
+            "/oauth/token",
+            (exchange: HttpExchange) => {
+              val _ = exchange.getRequestBody.readAllBytes()
+              val n = requests.incrementAndGet()
+              val body = s"""{"access_token":"tok-$n","expires_in":$expiresInSeconds}"""
+                .getBytes(StandardCharsets.UTF_8)
+              exchange.getResponseHeaders.add("Content-Type", "application/json")
+              exchange.sendResponseHeaders(200, body.length.toLong)
+              exchange.getResponseBody.write(body)
+              exchange.close()
+            }
+          )
+          running.start()
+          running
+        }
+      )(running => IO.blocking(running.stop(0)))
+    } yield new OAuthIssuer(
+      SafeUrl.unsafe(s"http://127.0.0.1:${server.getAddress.getPort}/oauth/token"),
+      requests
+    )
 
   test("stalled Connect workers hold only their own pools, so a healthy worker still answers") {
     val stalledClusterA = ClusterId.unsafe("stalled-a")
@@ -529,4 +636,40 @@ final class ConnectWiringSuite extends KuiIOSuite {
         if holds(value) then IO.pure(value) else IO.sleep(interval) >> eventually(read, interval)(holds)
       )
       .timeout(10.seconds)
+
+  test("makeWithLiveReadOnly toggles readOnly dynamically while preserving unknown-cluster 404 semantics") {
+    val ghost = ClusterId.unsafe("ghost")
+    worker("payments").use { serving =>
+      for {
+        live <- Ref.of[IO, Map[ClusterId, Boolean]](Map.empty)
+        logger <- FakeStructuredLogger[IO]
+        result <- ConnectWiring
+          .makeWithLiveReadOnly[IO](
+            clusters = List(clusterConfig(List(connectSettings(payments, serving)), readOnly = true)),
+            policy = UrlPolicy.Dev,
+            rbac = RbacPolicy.Disabled,
+            telemetry = Telemetry.noop[IO],
+            principals = codec,
+            logger = logger,
+            readOnlyOf = live.get.map(m => m.get)
+          )
+          .use { server =>
+            for {
+              initialStaticReadOnly <- ask(server, "POST", pausePath(cluster, "payments", "orders-sink"))
+              _ <- live.set(Map(cluster -> false))
+              afterUnlock <- ask(server, "POST", pausePath(cluster, "payments", "orders-sink"))
+              _ <- live.set(Map(cluster -> true))
+              afterRelock <- ask(server, "POST", pausePath(cluster, "payments", "orders-sink"))
+              unknownCluster <- ask(server, "POST", pausePath(ghost, "payments", "orders-sink"))
+            } yield (initialStaticReadOnly, afterUnlock, afterRelock, unknownCluster)
+          }
+      } yield result match {
+        case (initialStaticReadOnly, afterUnlock, afterRelock, unknownCluster) =>
+          assertEquals(initialStaticReadOnly.code.code, 403, initialStaticReadOnly.body)
+          assertEquals(afterUnlock.code.code, 200, afterUnlock.body)
+          assertEquals(afterRelock.code.code, 403, afterRelock.body)
+          assertEquals(unknownCluster.code.code, 404, unknownCluster.body)
+      }
+    }
+  }
 }

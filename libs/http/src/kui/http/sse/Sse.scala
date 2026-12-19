@@ -5,6 +5,7 @@ import java.time.Instant
 
 import scala.collection.immutable.Queue as ScalaQueue
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.util.Try
 
 import cats.Monad
 import cats.effect.kernel.{Clock, Deferred, Ref, Resource, Sync, Temporal}
@@ -259,15 +260,19 @@ object Sse {
               Pull.output(chunk.take(at + 1)) >> Pull
                 .eval(
                   Temporal[F].whenA(discarded > 0)(
-                    logger.warn(
-                      Map(
-                        MetricNames.Attr.Stream -> streamName,
-                        "dropped" -> discarded.toString
-                      )
-                    )(
-                      s"the $streamName stream produced $discarded event(s) after its terminal " +
-                        "event; they were dropped, because ADR-035 promises exactly one"
-                    )
+                    Temporal[F].unit.flatMap { _ =>
+                      Try(
+                        logger.warn(
+                          Map(
+                            MetricNames.Attr.Stream -> streamName,
+                            "dropped" -> discarded.toString
+                          )
+                        )(
+                          s"the $streamName stream produced $discarded event(s) after its terminal " +
+                            "event; they were dropped, because ADR-035 promises exactly one"
+                        )
+                      ).fold(_ => Temporal[F].unit, _.handleError(_ => ()))
+                    }
                   )
                 )
                 .void
@@ -338,30 +343,34 @@ object Sse {
   ) {
 
     def offer(event: SseEvent): F[Boolean] =
-      state
-        .modify { current =>
-          if current.closed then (current, (false, None))
-          else {
-            val dropped = current.size >= maxSize
-            val trimmed = if dropped then current.items.tail else current.items
-            val nextSize = if dropped then current.size else current.size + 1
-            (
-              current.copy(items = trimmed.enqueue(event), size = nextSize, waiter = None),
-              (dropped, current.waiter)
-            )
+      Temporal[F].uncancelable { _ =>
+        state
+          .modify { current =>
+            if current.closed then (current, (false, None))
+            else {
+              val dropped = current.size >= maxSize
+              val trimmed = if dropped then current.items.tail else current.items
+              val nextSize = if dropped then current.size else current.size + 1
+              (
+                current.copy(items = trimmed.enqueue(event), size = nextSize, waiter = None),
+                (dropped, current.waiter)
+              )
+            }
           }
-        }
-        .flatMap { case (dropped, waiter) =>
-          waiter.traverse_(_.complete(()).void).as(dropped)
-        }
+          .flatMap { case (dropped, waiter) =>
+            waiter.traverse_(_.complete(()).void).as(dropped)
+          }
+      }
 
     def close: F[Unit] =
-      state
-        .modify { current =>
-          if current.closed then (current, None)
-          else (current.copy(closed = true, waiter = None), current.waiter)
-        }
-        .flatMap(_.traverse_(_.complete(()).void))
+      Temporal[F].uncancelable { _ =>
+        state
+          .modify { current =>
+            if current.closed then (current, None)
+            else (current.copy(closed = true, waiter = None), current.waiter)
+          }
+          .flatMap(_.traverse_(_.complete(()).void))
+      }
 
     def take: F[Option[SseEvent]] =
       takeStep.flatMap {

@@ -40,12 +40,12 @@ object WireFormat {
   def looksLikeRegistryPayload(bytes: Array[Byte]): Boolean =
     bytes.length > HeaderSize && bytes(0) == MagicByte
 
-  /** Splits a framed payload into its schema id and its body.
+  /** Validates the five-byte Confluent header and returns the schema id without copying the body.
     *
-    * `Left` carries display text, not an exception, because every caller of this is on the record-decoding
-    * path where a failure belongs on the record rather than on the stream (ADR-035).
+    * Callers on the hot decode path read directly from `bytes` starting at [[HeaderSize]] rather than
+    * allocating an intermediate body array.
     */
-  def read(bytes: Array[Byte]): Either[String, Framed] =
+  private[confluent] def readHeader(bytes: Array[Byte]): Either[String, Int] =
     if bytes.length < HeaderSize then
       Left(
         s"the payload is ${bytes.length} bytes, and a Schema Registry payload is at least $HeaderSize: " +
@@ -59,11 +59,11 @@ object WireFormat {
           "Json, or one of the number formats"
       )
     else {
-      val buffer = ByteBuffer.wrap(bytes)
-      val _ = buffer.get()
-      val id = buffer.getInt()
-      val body = new Array[Byte](bytes.length - HeaderSize)
-      val _ = buffer.get(body)
+      val id =
+        ((bytes(1) & 0xff) << 24) |
+          ((bytes(2) & 0xff) << 16) |
+          ((bytes(3) & 0xff) << 8) |
+          (bytes(4) & 0xff)
       // A negative id cannot come from a registry, which allocates ids from one upwards. It can come from
       // four bytes of something else that happened to follow a zero byte, and saying so here is better than
       // asking the registry about schema -1091581184 and reporting its 404.
@@ -72,8 +72,16 @@ object WireFormat {
           s"the four bytes after the magic byte read as schema id $id, and a Schema Registry never issues " +
             "an id below 1. These bytes are not a Schema Registry payload"
         )
-      else Right(Framed(id, body))
+      else Right(id)
     }
+
+  /** Splits a framed payload into its schema id and its body.
+    *
+    * `Left` carries display text, not an exception, because every caller of this is on the record-decoding
+    * path where a failure belongs on the record rather than on the stream (ADR-035).
+    */
+  def read(bytes: Array[Byte]): Either[String, Framed] =
+    readHeader(bytes).map(id => Framed(id, Arrays.copyOfRange(bytes, HeaderSize, bytes.length)))
 
   /** Puts the header back on. The inverse of [[read]], used by the serializer. */
   def frame(schemaId: Int, body: Array[Byte]): Array[Byte] = {

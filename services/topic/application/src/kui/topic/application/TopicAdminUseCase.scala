@@ -124,6 +124,26 @@ object TopicAdminUseCase {
           "topic" -> topic.value
         )
 
+      private def ensureWritable(
+          principal: Principal,
+          cluster: ClusterId,
+          kind: TopicMutation,
+          topic: TopicName,
+          detail: Map[String, String]
+      ): EitherT[F, KuiError, Unit] =
+        EitherT(
+          MutationGuard.checkWritable(profiles, cluster, kind).flatMap {
+            case Right(()) => ().asRight[KuiError].pure[F]
+            case Left(refusal) =>
+              // Delegate through the guard so read-only and unknown-cluster refusals emit the single
+              // ADR-047 audit record before any Kafka client call runs. The fallback op refuses even if the
+              // cluster profile flips between the two profile lookups.
+              guard.guard[Unit](principal, cluster, kind, topic.value, detail)(
+                TopicError.Rejected(refusal.message).asLeft[Unit].pure[F]
+              )
+          }
+        )
+
       // ------------------------------------------------------------------------------------- create
 
       def create(
@@ -251,6 +271,13 @@ object TopicAdminUseCase {
               ApplicationError.Invalid("this confirmation does not name a partition count", Nil)
             )
           )
+          _ <- ensureWritable(
+            principal,
+            cluster,
+            TopicMutation.IncreasePartitions,
+            topic,
+            Map("to" -> target.toString)
+          )
           // Re-planned against the cluster as it is *now*, not as it was when the plan was rendered.
           // The count can have moved in the five minutes the token is valid for, and a token that named
           // twelve must not be applied to a topic that has since been grown to sixteen: the re-plan
@@ -311,6 +338,17 @@ object TopicAdminUseCase {
           // here, which is the same answer as a changed precondition: preview again. Such tokens expire
           // within `TopicPlanToken.Ttl` anyway.
           approved <- EitherT.fromEither[F](DeleteApproval.parse(signed).toRight(preconditionsChanged))
+          _ <- ensureWritable(
+            principal,
+            cluster,
+            TopicMutation.Delete,
+            topic,
+            Map(
+              "partitions" -> approved.partitions.toString,
+              "records" -> approved.plannedRecords,
+              "autoCreateEnabled" -> approved.autoCreate
+            )
+          )
           detail <- EitherT(admin.detail(cluster, topic)).leftMap(toKui)
           autoCreate <- EitherT.liftF(writer.autoCreateEnabled(cluster))
           // Recomputed rather than replayed from the token, so the receipt and the audit record report

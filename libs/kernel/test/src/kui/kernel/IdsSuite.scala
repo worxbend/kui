@@ -147,6 +147,99 @@ final class IdsSuite extends ScalaCheckSuite {
     assertEquals(ids.sorted.map(_.value), List("dev", "prod-eu", "prod-us"))
   }
 
+  test("bounded 1..255 string identifiers validate boundaries, field names, and ordering") {
+    def assertBounded[A](
+        field: String,
+        from: String => Either[ValidationError, A],
+        unwrap: A => String
+    )(using Ordering[A]): Unit = {
+      val max = "x" * 255
+      val tooLong = "x" * 256
+      val expected = "1 to 255 characters"
+
+      assertEquals(from("a").map(unwrap), Right("a"), clue = field)
+      assertEquals(from(max).map(unwrap), Right(max), clue = field)
+      assertEquals(from(""), Left(ValidationError.Format(field, expected, "")), clue = field)
+      assertEquals(from(tooLong), Left(ValidationError.Format(field, expected, tooLong)), clue = field)
+
+      val unsorted = List("z-item", "a-item", "m-item").map(raw => from(raw).toOption.get)
+      assertEquals(unsorted.sorted.map(unwrap), List("a-item", "m-item", "z-item"), clue = field)
+    }
+
+    assertBounded("kafkaClusterId", KafkaClusterId.from, _.value)
+    assertBounded("subject", Subject.from, _.value)
+    assertBounded("connectName", ConnectName.from, _.value)
+    assertBounded("connectorName", ConnectorName.from, _.value)
+    assertBounded("userName", UserName.from, _.value)
+    assertBounded("roleName", RoleName.from, _.value)
+  }
+
+  test("ServiceId enforces the lowercase slug contract, names 'serviceId', and orders lexicographically") {
+    List("a", "topic", "schema-registry", "a" * 64).foreach { raw =>
+      assertEquals(ServiceId.from(raw).map(_.value), Right(raw), clue = raw)
+    }
+
+    List("", "-lead", "trail-", "Topic", "a_b", "a" * 65).foreach { raw =>
+      ServiceId.from(raw) match {
+        case Left(ValidationError.Format(field, _, got)) =>
+          assertEquals(field, "serviceId")
+          assertEquals(got, raw)
+        case other => fail(s"expected Format error for ServiceId '$raw', got $other")
+      }
+    }
+
+    val services = List(ServiceId.unsafe("topic"), ServiceId.unsafe("cluster"), ServiceId.unsafe("message"))
+    assertEquals(services.sorted.map(_.value), List("cluster", "message", "topic"))
+  }
+
+  test("CorrelationId refuses empty, over-long, and illegal characters, naming 'correlationId'") {
+    assertEquals(CorrelationId.from("a").map(_.value), Right("a"))
+    assertEquals(CorrelationId.from("A" * 64).map(_.value), Right("A" * 64))
+    List("", "has space", "has_underscore", "a/b", "a" * 65).foreach { raw =>
+      CorrelationId.from(raw) match {
+        case Left(ValidationError.Format(field, _, got)) =>
+          assertEquals(field, "correlationId")
+          assertEquals(got, raw)
+        case other => fail(s"expected Format error for CorrelationId '$raw', got $other")
+      }
+    }
+  }
+
+  test("non-negative numeric identifiers accept zero, reject negatives with exact fieldName, and sort") {
+    def assertNonNegativeInt[A](
+        field: String,
+        from: Int => Either[ValidationError, A],
+        unwrap: A => Int
+    )(using Ordering[A]): Unit = {
+      assertEquals(from(0).map(unwrap), Right(0), clue = field)
+      assertEquals(from(Int.MaxValue).map(unwrap), Right(Int.MaxValue), clue = field)
+      assertEquals(from(-1), Left(ValidationError.Range(field, Some("0"), None, "-1")), clue = field)
+      assertEquals(
+        from(Int.MinValue),
+        Left(ValidationError.Range(field, Some("0"), None, Int.MinValue.toString)),
+        clue = field
+      )
+      val unsorted = List(10, 0, 3).map(raw => from(raw).toOption.get)
+      assertEquals(unsorted.sorted.map(unwrap), List(0, 3, 10), clue = field)
+    }
+
+    assertNonNegativeInt("partitionId", PartitionId.from, _.value)
+    assertNonNegativeInt("brokerId", BrokerId.from, _.value)
+    assertNonNegativeInt("schemaId", SchemaId.from, _.value)
+    assertNonNegativeInt("taskId", TaskId.from, _.value)
+
+    assertEquals(Offset.from(0L).map(_.value), Right(0L))
+    assertEquals(Offset.from(-1L), Left(ValidationError.Range("offset", Some("0"), None, "-1")))
+    assertEquals(
+      Offset.from(Long.MinValue),
+      Left(ValidationError.Range("offset", Some("0"), None, Long.MinValue.toString))
+    )
+    assertEquals(
+      List(Offset.unsafe(20L), Offset.unsafe(0L), Offset.unsafe(5L)).sorted.map(_.value),
+      List(0L, 5L, 20L)
+    )
+  }
+
   test("SerdeName.from validates with a structured ValidationError and fromString delegates to it") {
     List("String", "Int64", "SchemaRegistry", "my_custom.serde-1", "A" + "x" * 63).foreach { raw =>
       assertEquals(SerdeName.from(raw).map(_.value), Right(raw), clue = raw)

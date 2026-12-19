@@ -24,6 +24,11 @@ enum ParsedSchema {
   case Avro(schema: org.apache.avro.Schema)
   case Json(schema: JsonSchemaDocument)
   case Protobuf(schema: ProtoFile)
+
+  private[confluent] lazy val avroCompiled: Option[AvroPayload.Compiled] = this match {
+    case ParsedSchema.Avro(schema) => Some(AvroPayload.compile(schema))
+    case _ => None
+  }
 }
 
 /** The Schema-Registry serde: `SerdeName.SchemaRegistry`, as `libs/serde` has always named it.
@@ -140,21 +145,22 @@ object SchemaRegistrySerde {
             headers: List[RawHeader],
             bytes: Array[Byte]
         ): F[Either[DeserializeFailure, DeserializeResult]] =
-          WireFormat.read(bytes) match {
+          WireFormat.readHeader(bytes) match {
             case Left(why) => fail(why).pure[F]
-            case Right(framed) => decodeFramed(framed, topic, target)
+            case Right(schemaId) => decodeFramed(schemaId, bytes, topic, target)
           }
       }: Deserializer[F]).pure[F]
 
     private def decodeFramed(
-        framed: Framed,
+        schemaId: Int,
+        bytes: Array[Byte],
         topic: TopicName,
         target: Target
     ): F[Either[DeserializeFailure, DeserializeResult]] =
-      registry.schemaById(framed.schemaId).flatMap {
+      registry.schemaById(schemaId).flatMap {
         case Left(error) => fail(error.message).pure[F]
         case Right(found) =>
-          decodeBody(found, framed.body).map(
+          decodeBody(found, bytes, WireFormat.HeaderSize, bytes.length - WireFormat.HeaderSize).map(
             _.map(text => enrich(DeserializeResult.json(text), found, topic, target)).leftFlatMap(fail)
           )
       }
@@ -166,13 +172,20 @@ object SchemaRegistrySerde {
       * show a record whose schema uses a dialect or `$ref` the validator cannot resolve, which is exactly the
       * kind of record an operator opens the viewer to look at.
       */
-    private def decodeBody(found: RegistrySchema, body: Array[Byte]): F[Either[String, String]] =
-      if found.schemaType == SchemaType.Json then JsonSchemaPayload.decode(body).pure[F]
+    private def decodeBody(
+        found: RegistrySchema,
+        bytes: Array[Byte],
+        offset: Int,
+        length: Int
+    ): F[Either[String, String]] =
+      if found.schemaType == SchemaType.Json then JsonSchemaPayload.decodeSlice(bytes, offset, length).pure[F]
       else
         parseAndCache(found).map(_.flatMap {
-          case ParsedSchema.Avro(schema) => AvroPayload.decode(schema, body)
-          case ParsedSchema.Json(_) => JsonSchemaPayload.decode(body)
-          case ParsedSchema.Protobuf(schema) => ProtobufPayload.decode(schema, body)
+          case avro @ ParsedSchema.Avro(schema) =>
+            avro.avroCompiled.getOrElse(AvroPayload.compile(schema)).decode(bytes, offset, length)
+          case ParsedSchema.Json(_) => JsonSchemaPayload.decodeSlice(bytes, offset, length)
+          case ParsedSchema.Protobuf(schema) =>
+            ProtobufPayload.decodeSlice(schema, bytes, offset, offset + length)
         })
 
     /** What the browser needs in order to link a record to its schema (ADR-035).

@@ -211,7 +211,31 @@ final class RangeQuery private (
     val step: FiniteDuration,
     val expectedPoints: Int,
     val stepSeconds: String
-)
+) {
+
+  @nowarn("msg=pattern selector")
+  override def equals(other: Any): Boolean = other match {
+    case that: RangeQuery =>
+      query == that.query &&
+      from == that.from &&
+      to == that.to &&
+      step == that.step &&
+      expectedPoints == that.expectedPoints &&
+      stepSeconds == that.stepSeconds
+    case _ => false
+  }
+
+  override def hashCode(): Int = {
+    val h1 = 31 * query.hashCode + from.hashCode
+    val h2 = 31 * h1 + to.hashCode
+    val h3 = 31 * h2 + step.hashCode
+    val h4 = 31 * h3 + expectedPoints
+    31 * h4 + stepSeconds.hashCode
+  }
+
+  override def toString: String =
+    s"RangeQuery(id=${query.id.value}, from=${from.wireValue}, to=${to.wireValue}, step=$stepSeconds)"
+}
 
 object RangeQuery {
 
@@ -255,6 +279,8 @@ object RangeQuery {
 
   private def decimalSeconds(nanoseconds: BigInt): String =
     (BigDecimal(nanoseconds) / BigDecimal(1000000000)).bigDecimal.stripTrailingZeros.toPlainString
+
+  given CanEqual[RangeQuery, RangeQuery] = CanEqual.derived
 }
 
 /** Labels are kept internal and typed so response decoding cannot confuse them with query parameters. */

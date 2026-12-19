@@ -639,22 +639,20 @@ final class RbacLawsSuite extends ScalaCheckSuite {
       val items = resourceNames
       val shown = Rbac.visible(policy, principal, flags, cluster, target, action)(items)(identity)
       val expected =
-        if !policy.enabled then items
-        else
-          items.filter(item =>
-            Rbac
-              .decide(
-                policy,
-                principal,
-                flags,
-                AccessRequest(
-                  cluster,
-                  List(ResourceAccess(target, Some(item), Set(action), None)),
-                  OperationName(s"list:${target.wire}")
-                )
+        items.filter(item =>
+          Rbac
+            .decide(
+              policy,
+              principal,
+              flags,
+              AccessRequest(
+                cluster,
+                List(ResourceAccess(target, Some(item), Set(action), None)),
+                OperationName(s"list:${target.wire}")
               )
-              .isAllowed
-          )
+            )
+            .isAllowed
+        )
 
       shown == expected
     }
@@ -692,6 +690,53 @@ final class RbacLawsSuite extends ScalaCheckSuite {
     )
   }
 
+  test("visible and visibilityPredicate deny altering actions on read-only clusters even when RBAC is off") {
+    val items = List("orders", "payments")
+
+    assertEquals(
+      Rbac.visible(
+        RbacPolicy.Disabled,
+        user(),
+        ReadOnly,
+        Some(Cluster),
+        Resource.Topic,
+        Action.TopicDelete
+      )(items)(_ => fail("nameOf must not be called when read-only denies with RBAC disabled")),
+      Nil
+    )
+
+    val alteringPredicate = Rbac.visibilityPredicate(
+      RbacPolicy.Disabled,
+      user(),
+      ReadOnly,
+      Some(Cluster),
+      Resource.Topic,
+      Action.TopicEdit
+    )
+    assertEquals(items.filter(alteringPredicate), Nil)
+
+    val readPredicate = Rbac.visibilityPredicate(
+      RbacPolicy.Disabled,
+      user(),
+      ReadOnly,
+      Some(Cluster),
+      Resource.Topic,
+      Action.TopicView
+    )
+    assertEquals(items.filter(readPredicate), items)
+    assertEquals(
+      Rbac.visible(
+        RbacPolicy.Disabled,
+        user(),
+        ReadOnly,
+        Some(Cluster),
+        Resource.Topic,
+        Action.TopicAnalysisRun
+      )(items)(identity),
+      items
+    )
+  }
+
   property("visibilityPredicateMatchesVisibleAndDecideAcrossFlagsClustersResourcesAndActions") {
     val setup = for {
       policy <- Gen.oneOf(Gen.const(RbacPolicy.Disabled), enabledPolicy)
@@ -707,7 +752,21 @@ final class RbacLawsSuite extends ScalaCheckSuite {
       val viaPredicate = resourceNames.filter(predicate)
       val viaVisible =
         Rbac.visible(policy, principal, flags, cluster, target, action)(resourceNames)(identity)
-      viaPredicate == viaVisible
+      val viaDecide = resourceNames.filter(item =>
+        Rbac
+          .decide(
+            policy,
+            principal,
+            flags,
+            AccessRequest(
+              cluster,
+              List(ResourceAccess(target, Some(item), Set(action), None)),
+              OperationName(s"predicate:${target.wire}")
+            )
+          )
+          .isAllowed
+      )
+      viaPredicate == viaVisible && viaPredicate == viaDecide
     }
   }
 

@@ -392,12 +392,12 @@ object Rbac {
       resource: Resource,
       action: Action
   ): VisibilityScope =
-    if !policy.enabled then VisibilityScope.AllowAll
+    if cluster.isDefined && flags.readOnly && action.isAlter then VisibilityScope.DenyAll
+    else if !policy.enabled then VisibilityScope.AllowAll
     else {
       val heldRoles = policy.held(principal.roles)
 
       if clusterGateFor(policy, heldRoles, cluster).isDefined then VisibilityScope.DenyAll
-      else if cluster.isDefined && flags.readOnly && action.isAlter then VisibilityScope.DenyAll
       else {
         val patterns = effectivePermissionsFor(policy, heldRoles, cluster).collect {
           case Permission(r, Some(pattern), actions) if r == resource && actions.contains(action) => pattern

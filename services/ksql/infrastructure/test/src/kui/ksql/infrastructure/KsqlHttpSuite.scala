@@ -638,6 +638,29 @@ final class KsqlHttpSuite extends KuiIOSuite {
     assertEquals(KsqlHttp.columnsOf("`A,B` STRING, `C` INT"), List("A,B", "C"))
   }
 
+  test("unquoted STRUCT columns, doubled-backtick escapes, and unmatched closers parse cleanly") {
+    assertEquals(
+      KsqlHttp.columnsOf("V STRUCT<`A` INT, `B` INT>"),
+      List("V")
+    )
+    assertEquals(
+      KsqlHttp.columnsOf("`K` STRING KEY, V STRUCT<`A` INT, `B` INT>, W ARRAY<STRUCT<`X` STRING>>"),
+      List("K", "V", "W")
+    )
+    assertEquals(
+      KsqlHttp.columnsOf("V<`A` INT>, W(10)"),
+      List("V", "W")
+    )
+    assertEquals(
+      KsqlHttp.columnsOf("`A``B` STRING, `C````D` INT, `E``F,G` DOUBLE"),
+      List("A`B", "C``D", "E`F,G")
+    )
+    assertEquals(
+      KsqlHttp.columnsOf("A INT>, B STRING, C DOUBLE), D BIGINT"),
+      List("A", "B", "C", "D")
+    )
+  }
+
   test("a refusal whose message is blank is reported as a refusal with no reason, not as a blank one") {
     // W10-A1: the `.filter(_.nonEmpty)` on the parsed detail had no case, and removing it left the module
     // green. A ksqlDB — or a proxy in front of one — that answers 400 with a `message` of whitespace would

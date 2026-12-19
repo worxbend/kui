@@ -1,18 +1,25 @@
 package kui.topic.api
 
+import java.nio.charset.StandardCharsets
 import java.time.Instant
 
+import scala.concurrent.duration.DurationInt
+
 import cats.effect.IO
-import io.circe.Json
 import io.circe.parser.parse
+import io.circe.{Encoder, Json}
 import munit.CatsEffectSuite
 import sttp.client4.*
 
 import kui.cache.Snapshot
-import kui.kernel.{ClusterId, RoleName, TopicName}
+import kui.contracts.{HttpHeaders, KuiEndpoint}
+import kui.http.principal.SecuredRoutes
+import kui.kernel.{ClusterId, RoleName, TopicName, UserName}
 import kui.security.rbac.*
+import kui.security.{PrincipalClaims, PrincipalKind, RequestDigests}
 import kui.topic.application.Fresh
-import kui.topic.domain.{TopicDetail, TopicSnapshot, TopicSummary}
+import kui.topic.contract.dto.CreateTopicRequest
+import kui.topic.domain.{CreatedTopic, TopicDetail, TopicSnapshot, TopicSummary}
 
 /** The service refusing on its own account.
   *
@@ -98,6 +105,36 @@ final class ServiceRbacGuardSuite extends CatsEffectSuite {
           .header(kui.contracts.KuiEndpoint.PrincipalHeader, token.value)
           .send(server.backend)
       )
+
+  private def postJson[A: Encoder](
+      server: TopicTestServer,
+      at: String,
+      payload: A,
+      roles: Set[RoleName]
+  ): IO[Response[Either[String, String]]] =
+    for {
+      now <- IO.realTimeInstant
+      bytes = SecuredRoutes.bodyBytes(payload)
+      token <- TopicTestServer.codec.sign(
+        PrincipalClaims(
+          subject = UserName.unsafe("alice"),
+          roles = roles,
+          kind = PrincipalKind.Session,
+          sessionRef = None,
+          issuedAt = now,
+          expiresAt = now.plusSeconds(60.seconds.toSeconds),
+          audience = TopicApi.Id,
+          requestDigest = RequestDigests.of("POST", at.takeWhile(_ != '?'), bytes)
+        )
+      )
+      response <- basicRequest
+        .post(uri"${uri(at)}")
+        .header(KuiEndpoint.PrincipalHeader, token.value)
+        .header(HttpHeaders.Csrf, "csrf-token")
+        .contentType("application/json")
+        .body(new String(bytes, StandardCharsets.UTF_8))
+        .send(server.backend)
+    } yield response
 
   test("a topic the caller's pattern does not match is refused by the service itself") {
     TopicTestServer
@@ -270,6 +307,41 @@ final class ServiceRbacGuardSuite extends CatsEffectSuite {
             field(body(namesResponse), "names", "data").flatMap(_.asArray).map(_.size),
             Some(4)
           )
+        }
+      }
+  }
+
+  test("POST /topics enforces pattern-scoped TopicCreate on the request body topic name") {
+    val sandboxTopic = TopicName.unsafe("sandbox.events")
+    val prodTopic = TopicName.unsafe("prod.payments")
+    val createPath = path("/topics")
+
+    TopicTestServer
+      .resource(
+        snapshot,
+        created = Right(CreatedTopic(cluster, sandboxTopic, Some(3), Some(1))),
+        rbac = policy("sandbox\\..*", Action.TopicCreate)
+      )
+      .use { server =>
+        for {
+          allowed <- postJson(
+            server,
+            createPath,
+            CreateTopicRequest(sandboxTopic, Some(3), Some(1), Map.empty),
+            Set(reader)
+          )
+          denied <- postJson(
+            server,
+            createPath,
+            CreateTopicRequest(prodTopic, Some(3), Some(1), Map.empty),
+            Set(reader)
+          )
+        } yield {
+          assertEquals(allowed.code.code, 200, allowed.body.fold(identity, identity))
+          assertEquals(denied.code.code, 403, denied.body.fold(identity, identity))
+          val raw = denied.body.fold(identity, identity)
+          assert(raw.contains("KUI-FORBIDDEN"), raw)
+          assert(!raw.contains("sandbox"), s"the refusal leaked the pattern: $raw")
         }
       }
   }

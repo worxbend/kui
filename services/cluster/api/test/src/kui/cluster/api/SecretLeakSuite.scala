@@ -378,4 +378,59 @@ final class SecretLeakSuite extends CatsEffectSuite {
       assert(rows.exists(_.contains("SASL_SSL")), rows.toString)
     }
   }
+
+  test("whitespacePaddedSensitiveKeysNeverLeakAcrossWriteOrProbeResponsesLogsOrSpans") {
+    val paddedWriteBody = ClusterWriteRequest(
+      name = "prod eu",
+      readOnly = false,
+      bootstrapServers = "broker-1.example.com:9093",
+      security = ClusterSecurityWrite(
+        protocol = "PLAINTEXT",
+        mechanism = None,
+        username = None,
+        password = None,
+        truststore = None,
+        keystore = None,
+        verifyHostname = true
+      ),
+      properties = Map(" ssl.truststore.password " -> canary),
+      admin = AdminTuningWrite(timeoutMs = 15000L, batchSize = 200, parallelism = 4)
+    ).asJson.noSpaces
+
+    server.use { service =>
+      for {
+        putResp <- call(
+          service,
+          "PUT",
+          "/internal/v1/clusters/prod-eu",
+          Some(paddedWriteBody),
+          Map(ClusterWriteEndpoints.IfMatchHeader -> "\"7\""),
+          PrincipalKind.Session
+        )
+        probeResp <- call(
+          service,
+          "POST",
+          "/internal/v1/clusters/connection-test",
+          Some(paddedWriteBody),
+          Map.empty,
+          PrincipalKind.Session
+        )
+        entries <- service.logger.entries
+        spans <- service.telemetry.finishedSpans
+      } yield {
+        assertEquals(putResp.code.code, 200, putResp.body)
+        assertEquals(probeResp.code.code, 200, probeResp.body)
+        assert(!putResp.body.contains(canary), putResp.body)
+        assert(!probeResp.body.contains(canary), probeResp.body)
+
+        val logged = entries.map(entry => entry.message + entry.context.mkString(" ")).mkString("\n")
+        assert(!logged.contains(canary), logged)
+
+        val attributes = spans
+          .flatMap(span => span.getAttributes.asMap().values().toArray.toList.map(_.toString))
+          .mkString("\n")
+        assert(!attributes.contains(canary), attributes)
+      }
+    }
+  }
 }

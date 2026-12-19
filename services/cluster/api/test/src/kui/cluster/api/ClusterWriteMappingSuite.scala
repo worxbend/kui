@@ -420,6 +420,9 @@ final class ClusterWriteMappingSuite extends ScalaCheckSuite {
       "interceptor.classes" -> "evil.Interceptor",
       "metric.reporters" -> "evil.Reporter",
       "producer.override.metric.reporters" -> "evil.Reporter",
+      "security.providers" -> "evil.SecurityProviderCreator",
+      "producer.override.security.providers" -> "evil.SecurityProviderCreator",
+      " SSL.SECURITY.PROVIDERS " -> "evil.SecurityProviderCreator",
       "ssl.provider" -> "evil.Provider",
       "ssl.keymanager.algorithm" -> "evil.Alg",
       "ssl.trustmanager.algorithm" -> "evil.Alg",
@@ -429,7 +432,17 @@ final class ClusterWriteMappingSuite extends ScalaCheckSuite {
       "ssl.keystore.location" -> "/etc/shadow",
       " ssl.truststore.location " -> "/etc/passwd",
       "request.timeout.ms" -> "999999",
-      "default.api.timeout.ms" -> "999999"
+      "default.api.timeout.ms" -> "999999",
+      "sasl.jaas.config" -> "secret-jaas-override",
+      "admin.override.sasl.jaas.config" -> "secret-jaas-override",
+      "bootstrap.servers" -> "evil:9092",
+      "producer.override.bootstrap.servers" -> "evil:9092",
+      "security.protocol" -> "PLAINTEXT",
+      "consumer.override.security.protocol" -> "PLAINTEXT",
+      "sasl.mechanism" -> "PLAIN",
+      "admin.override.sasl.mechanism" -> "PLAIN",
+      "client.id" -> "spoofed-client",
+      "producer.override.client.id" -> "spoofed-client"
     )
 
     dangerous.foreach { case (key, value) =>
@@ -442,6 +455,52 @@ final class ClusterWriteMappingSuite extends ScalaCheckSuite {
       )
       assertEquals(fields.flatMap(_.field), List("properties"), s"expected '$key' to be rejected")
       assert(fields.forall(_.restrictions.forall(!_.contains(value))), s"value must not be echoed: $fields")
+    }
+  }
+
+  test("propertiesOf trims padded keys before sensitive classification and rejects post-trim collisions") {
+    val canary = "padded-secret-canary-9876"
+    val padded = ClusterWriteMapping
+      .profileOf(
+        ProdId,
+        ProfileVersion.Static,
+        validRequest(
+          properties = Map(
+            " ssl.truststore.password " -> canary,
+            " metadata.max.age.ms " -> "60000"
+          )
+        )
+      )
+      .fold(error => fail(s"expected valid profile with trimmed keys, got $error"), identity)
+
+    assertEquals(padded.properties.keys, Set("ssl.truststore.password", "metadata.max.age.ms"))
+    assertEquals(
+      padded.properties.get("ssl.truststore.password"),
+      Some(PropertyValue.Sensitive(Secret(canary)))
+    )
+    assertEquals(padded.properties.redactedValues("ssl.truststore.password"), PropertyValue.RedactedMarker)
+    assert(!padded.properties.render.contains(canary), padded.properties.render)
+
+    val colliding = List(
+      Map("ssl.truststore.password" -> "first-secret", "ssl.truststore.password " -> "second-secret"),
+      Map("metadata.max.age.ms" -> "1000", " metadata.max.age.ms " -> "2000")
+    )
+
+    colliding.foreach { props =>
+      val fields = invalidFields(
+        ClusterWriteMapping.profileOf(
+          ProdId,
+          ProfileVersion.Static,
+          validRequest(properties = props)
+        )
+      )
+      assertEquals(fields.flatMap(_.field), List("properties"), s"expected collision rejection for $props")
+      props.values.foreach { v =>
+        assert(
+          fields.forall(_.restrictions.forall(!_.contains(v))),
+          s"value '$v' must not be echoed: $fields"
+        )
+      }
     }
   }
 

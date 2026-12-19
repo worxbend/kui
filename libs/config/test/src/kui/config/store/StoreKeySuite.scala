@@ -1,5 +1,7 @@
 package kui.config.store
 
+import java.util.Locale
+
 import org.scalacheck.{Gen, Prop}
 
 import kui.testkit.KuiSuite
@@ -22,7 +24,7 @@ final class StoreKeySuite extends KuiSuite {
         StoreSection.Masking,
         StoreSection.File
       ),
-      Gen.identifier.map(raw => StoreSection.Other(raw.toLowerCase))
+      Gen.identifier.map(raw => StoreSection.Other(raw.toLowerCase(Locale.ROOT).take(64)))
     )
 
   private val ids: Gen[String] = {
@@ -58,10 +60,43 @@ final class StoreKeySuite extends KuiSuite {
     }
   }
 
+  test("rejectsInvalidSectionSegments") {
+    val bad = List(
+      "../prod",
+      "a|b/prod",
+      "Cluster/prod",
+      "1section/prod",
+      "-section/prod",
+      "_section/prod",
+      "sec space/prod",
+      "sec.dot/prod",
+      "a" * 65 + "/prod"
+    )
+    bad.foreach { raw =>
+      StoreKey.parse(raw) match {
+        case Left(StoreError.InvalidKey(reported, _)) => assertEquals(reported, raw)
+        case other => fail(s"expected an InvalidKey naming '$raw', got $other")
+      }
+    }
+  }
+
   test("unknownSectionParsesToOther") {
     // Forward compatibility, not laxity: a newer KUI writing a section this one does not model must not
     // stop this one's replay. See the comment on `StoreSection`.
     assertEquals(StoreKey.parse("connect/foo"), Right(StoreKey(StoreSection.Other("connect"), "foo")))
+    assertEquals(
+      StoreKey.parse("connect_v2/foo"),
+      Right(StoreKey(StoreSection.Other("connect_v2"), "foo"))
+    )
+    assertEquals(
+      StoreKey.parse("schema-registry/bar"),
+      Right(StoreKey(StoreSection.Other("schema-registry"), "bar"))
+    )
+    val maxSection = "a" * 64
+    assertEquals(
+      StoreKey.parse(s"$maxSection/foo"),
+      Right(StoreKey(StoreSection.Other(maxSection), "foo"))
+    )
   }
 
   test("theWellKnownKeysRenderAsDocumented") {

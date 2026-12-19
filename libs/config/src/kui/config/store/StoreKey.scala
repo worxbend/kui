@@ -49,6 +49,12 @@ final case class StoreKey(section: StoreSection, id: String) {
 
 object StoreKey {
 
+  /** What a section segment may look like: a lowercase slug, 1 to 64 characters, starting with a lowercase
+    * letter. Covers all built-in [[StoreSection]] cases and forward-compatible [[StoreSection.Other]] names
+    * while rejecting path traversal (`..`), uppercase, whitespace, and AAD delimiter characters (`|`).
+    */
+  val SectionPattern: String = "^[a-z][a-z0-9_-]{0,63}$"
+
   /** What an id segment may look like: a lowercase slug, 1 to 128 characters, never starting or ending with
     * punctuation. It matches `ClusterId`'s slug rule so that a cluster's configured id is its store id
     * without a second normalisation step.
@@ -60,6 +66,7 @@ object StoreKey {
     */
   val MaxLength: Int = 255
 
+  private val sectionRegex = SectionPattern.r
   private val idRegex = IdPattern.r
 
   def parse(raw: String): Either[StoreError, StoreKey] =
@@ -71,6 +78,10 @@ object StoreKey {
       raw.split("/", -1).toList match {
         case section :: id :: Nil =>
           if section.isEmpty then Left(StoreError.InvalidKey(raw, "the section segment is empty"))
+          else if !sectionRegex.matches(section) then
+            Left(
+              StoreError.InvalidKey(raw, s"the section segment '$section' does not match $SectionPattern")
+            )
           else if idRegex.matches(id) then Right(StoreKey(StoreSection.fromName(section), id))
           else Left(StoreError.InvalidKey(raw, s"the id segment '$id' does not match $IdPattern"))
         case segments =>

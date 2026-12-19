@@ -125,7 +125,8 @@ final class ClusterMappingSuite extends ScalaCheckSuite {
           Map(
             "ssl.endpoint.identification.algorithm" -> PropertyValue.Plain("https"),
             "ssl.truststore.password" -> PropertyValue.Sensitive(Secret(ClusterFixtures.Canary)),
-            "custom.token" -> PropertyValue.Plain(ClusterFixtures.Canary)
+            "custom.token" -> PropertyValue.Plain(ClusterFixtures.Canary),
+            " ssl.key.password " -> PropertyValue.Plain(ClusterFixtures.Canary)
           )
         ),
         admin = AdminTuning.default,
@@ -147,6 +148,7 @@ final class ClusterMappingSuite extends ScalaCheckSuite {
     assertEquals(dto.properties.unsafeValues("ssl.endpoint.identification.algorithm"), "https")
     assertEquals(dto.properties.unsafeValues("ssl.truststore.password"), PropertyValue.RedactedMarker)
     assertEquals(dto.properties.unsafeValues("custom.token"), PropertyValue.RedactedMarker)
+    assertEquals(dto.properties.unsafeValues(" ssl.key.password "), PropertyValue.RedactedMarker)
     dto.security match {
       case ClusterSecurity.Sasl(
             SaslProtocol.SaslSsl,

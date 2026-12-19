@@ -449,7 +449,7 @@ object ClusterConnectionCodecs {
     Decoder[Map[String, PropertyValue]].map { entries =>
       ClientProperties.fromMap(entries.map { (key, value) =>
         val promoted = value match {
-          case PropertyValue.Plain(raw) if ClientProperties.isSensitiveKey(key) =>
+          case PropertyValue.Plain(raw) if ClientProperties.isSensitiveKey(key.trim) =>
             PropertyValue.Sensitive(Secret(raw))
           case other => other
         }

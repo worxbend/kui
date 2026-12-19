@@ -68,6 +68,13 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
     def onChange(handler: Set[ClusterId] => IO[Unit]): IO[IO[Unit]] = IO.pure(IO.unit)
   }
 
+  private def dynamicProfiles(refs: Ref[IO, List[ClusterRef]]): ClusterProfiles[IO] =
+    new ClusterProfiles[IO] {
+      def all: IO[List[ClusterRef]] = refs.get
+      def get(id: ClusterId): IO[Option[ClusterRef]] = refs.get.map(_.find(_.id == id))
+      def onChange(handler: Set[ClusterId] => IO[Unit]): IO[IO[Unit]] = IO.pure(IO.unit)
+    }
+
   private def snapshots(refreshes: Ref[IO, List[ClusterId]]): TopicSnapshots[IO] = new TopicSnapshots[IO] {
     def of(id: ClusterId): IO[Option[SnapshotCell[IO, TopicSnapshot]]] =
       IO.pure(Some(new SnapshotCell[IO, TopicSnapshot] {
@@ -550,6 +557,91 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
       assert(warns.exists(_.message.contains("post-create detail read-back failed")), warns.toString)
       assert(warns.exists(_.message.contains("post-alter config read-back failed")), warns.toString)
       assert(warns.forall(_.message.contains("Unreachable")), warns.toString)
+    }
+  }
+
+  test("applyPartitions and applyDelete refuse and audit before touching Kafka if cluster turns read-only") {
+    for {
+      planning <- fixture(topics = List(topicOf(3, 5L)), autoCreate = Some(false))
+      partPlan <- planning.admin.planPartitions(cluster, orders, 6)
+      delPlan <- planning.admin.planDelete(cluster, orders)
+      partToken = partPlan.getOrElse(fail("partition plan")).token
+      delToken = delPlan.getOrElse(fail("delete plan")).token
+
+      kafkaCalls <- Ref.of[IO, List[String]](Nil)
+      records <- Ref.of[IO, List[MutationRecord]](Nil)
+      refreshes <- Ref.of[IO, List[ClusterId]](Nil)
+      logger <- FakeStructuredLogger[IO]
+      refs <- Ref.of[IO, List[ClusterRef]](List(ClusterRef(cluster, "Local", readOnly = true)))
+      profileSource = dynamicProfiles(refs)
+
+      spyAdmin = new TopicAdmin[IO] {
+        def scrape(id: ClusterId): IO[Either[TopicError, ScrapeResult]] =
+          kafkaCalls.update(_ :+ "admin.scrape").as(Left(TopicError.NotFound(orders)))
+        def detail(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicDetail]] =
+          kafkaCalls.update(_ :+ "admin.detail").as(Left(TopicError.NotFound(orders)))
+        def config(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicConfigView]] =
+          kafkaCalls.update(_ :+ "admin.config").as(Left(TopicError.NotFound(orders)))
+      }
+      spyWriter = new TopicWriter[IO] {
+        def create(id: ClusterId, spec: NewTopicSpec): IO[Either[TopicError, Unit]] =
+          kafkaCalls.update(_ :+ "writer.create").as(Right(()))
+        def alterConfig(
+            id: ClusterId,
+            topic: TopicName,
+            change: TopicConfigChange
+        ): IO[Either[TopicError, Unit]] =
+          kafkaCalls.update(_ :+ "writer.alterConfig").as(Right(()))
+        def increasePartitions(id: ClusterId, topic: TopicName, target: Int): IO[Either[TopicError, Unit]] =
+          kafkaCalls.update(_ :+ "writer.increasePartitions").as(Right(()))
+        def delete(id: ClusterId, topic: TopicName): IO[Either[TopicError, Unit]] =
+          kafkaCalls.update(_ :+ "writer.delete").as(Right(()))
+        def deleteById(id: ClusterId, topic: TopicName, topicId: String): IO[Either[TopicError, Unit]] =
+          kafkaCalls.update(_ :+ "writer.deleteById").as(Right(()))
+        def autoCreateEnabled(id: ClusterId): IO[Option[Boolean]] =
+          kafkaCalls.update(_ :+ "writer.autoCreateEnabled").as(Some(false))
+      }
+
+      guard = MutationGuard.make[IO](profileSource, snapshots(refreshes), sink(records), logger, toKui)
+      tokens = TopicPlanToken.make[IO](Secret("a key long enough for HMAC-SHA256".getBytes("UTF-8")))
+      useCase = TopicAdminUseCase.make[IO](spyAdmin, spyWriter, profileSource, guard, tokens, logger, toKui)
+
+      partRefused <- useCase.applyPartitions(Caller, cluster, orders, partToken)
+      delRefused <- useCase.applyDelete(Caller, cluster, orders, delToken)
+      callsAfterReadOnly <- kafkaCalls.get
+      recordsAfterReadOnly <- records.get
+
+      // Also verify unknown/removed cluster refuses and audits Failed without touching Kafka.
+      _ <- refs.set(Nil)
+      partMissing <- useCase.applyPartitions(Caller, cluster, orders, partToken)
+      delMissing <- useCase.applyDelete(Caller, cluster, orders, delToken)
+      callsAfterMissing <- kafkaCalls.get
+      allRecords <- records.get
+    } yield {
+      assertEquals(partRefused.left.map(_.code), Left(ErrorCode.ReadOnly))
+      assertEquals(delRefused.left.map(_.code), Left(ErrorCode.ReadOnly))
+      assertEquals(callsAfterReadOnly, Nil, "read-only apply must never touch TopicAdmin or TopicWriter")
+      assertEquals(
+        recordsAfterReadOnly.map(_.outcome),
+        List(MutationOutcome.Refused, MutationOutcome.Refused)
+      )
+      assertEquals(
+        recordsAfterReadOnly.map(_.kind),
+        List(MutationKind.IncreasePartitions, MutationKind.DeleteTopic)
+      )
+
+      assertEquals(partMissing.left.map(_.code), Left(ErrorCode.ClusterNotFound))
+      assertEquals(delMissing.left.map(_.code), Left(ErrorCode.ClusterNotFound))
+      assertEquals(callsAfterMissing, Nil, "unknown-cluster apply must never touch TopicAdmin or TopicWriter")
+      assertEquals(
+        allRecords.map(_.outcome),
+        List(
+          MutationOutcome.Refused,
+          MutationOutcome.Refused,
+          MutationOutcome.Failed,
+          MutationOutcome.Failed
+        )
+      )
     }
   }
 }

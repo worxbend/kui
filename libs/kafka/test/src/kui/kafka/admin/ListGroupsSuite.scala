@@ -277,4 +277,22 @@ final class ListGroupsSuite extends KuiIOSuite {
       case Left(error) => fail(s"expected downgraded listing, got $error")
     }
   }
+
+  test("single-pass listing handles mixed consumer, non-consumer, legacy empty, and state-filtered groups") {
+    val zeta = listing("zeta", KafkaGroupState.STABLE, GroupType.CONSUMER)
+    val alpha = listing("alpha", KafkaGroupState.STABLE, GroupType.CLASSIC)
+    val legacy = listing("", KafkaGroupState.STABLE, GroupType.CLASSIC)
+    val share1 = listing("share-a", KafkaGroupState.STABLE, GroupType.SHARE)
+    val share2 = listing("share-b", KafkaGroupState.EMPTY, GroupType.SHARE)
+
+    port(List(zeta, share1, legacy, empty, alpha, share2))
+      .listGroups(connection, Set(GroupState.Stable))
+      .map {
+        case Right(listed) =>
+          assertEquals(listed.groups.map(_.groupId.value), List("alpha", "zeta"))
+          assertEquals(listed.nonConsumerGroups, 2)
+          assert(listed.isComplete)
+        case Left(error) => fail(s"expected a listing, got $error")
+      }
+  }
 }

@@ -35,19 +35,20 @@ import kui.gateway.application.capability.{
   CapabilitySignals,
   CircuitFeed,
   ReadinessPoller,
-  RegistryConfig
+  RegistryConfig,
+  Trigger
 }
 import kui.gateway.application.client.{ServiceClient, ServiceClients}
 import kui.gateway.application.cluster.ClusterOverviewUseCase
 import kui.gateway.application.search.{SearchSource, SearchUseCase}
-import kui.gateway.application.session.{InMemorySessionStore, SessionConfig, SessionSweep}
+import kui.gateway.application.session.{InMemorySessionStore, SessionConfig, SessionStore, SessionSweep}
 import kui.gateway.application.topic.{ConsumerGroupsSource, TopicOverviewUseCase}
 import kui.http.health.ReadinessCheck
 import kui.http.principal.ProcessPrincipalCodec
 import kui.http.sse.{Sse, SseConfig}
 import kui.http.upstream.HttpTls
 import kui.http.{BasePath, Cors, ErrorInterceptor}
-import kui.kernel.ServiceId
+import kui.kernel.{ClusterId, ServiceId}
 import kui.observability.{KuiInterceptors, Telemetry}
 import kui.security.rbac.ClusterFlags
 import kui.security.{JwsPrincipalCodec, PrincipalCodec, SigningKey}
@@ -67,8 +68,7 @@ import kui.security.{JwsPrincipalCodec, PrincipalCodec, SigningKey}
   * @param readiness
   *   the checks behind `/api/v1/health/ready`, exposed so that a composition root that adds upstreams can add
   *   their checks too
-  */
-/** @param fillableTopicSections
+  * @param fillableTopicSections
   *   which sections of the topic-page aggregation this assembled gateway can actually fill, read from the
   *   sources that were wired rather than from a list somebody maintains. It is reported because the
   *   alternative is unobservable: a section whose source was never registered answers `not_configured`, which
@@ -168,9 +168,70 @@ object GatewayWiring {
       telemetry: Telemetry[F],
       logger: StructuredLogger[F],
       clients: Resource[F, ServiceClients[F]]
-  ): Resource[F, GatewayServer[F]] = {
-    val readiness = readinessChecks[F]
+  ): Resource[F, GatewayServer[F]] =
+    over[F](config, telemetry, logger, clients, clusterFlagsFor = None)
 
+  /** [[over]] with an optional live `clusterFlagsFor` lookup for edge RBAC read-only enforcement.
+    *
+    * When `None`, falls back to the static `config.clusterFlags` snapshot derived at startup. Composition
+    * roots with a live cluster registry (such as all-in-one mode) pass a lookup backed by the live resolved
+    * profiles so runtime `readOnly` toggles take effect immediately at the gateway edge.
+    */
+  def over[F[_]: {Async, Parallel}](
+      config: GatewayServiceConfig,
+      telemetry: Telemetry[F],
+      logger: StructuredLogger[F],
+      clients: Resource[F, ServiceClients[F]],
+      clusterFlagsFor: Option[ClusterId => F[ClusterFlags]]
+  ): Resource[F, GatewayServer[F]] = {
+    val flagsLookup: ClusterId => F[ClusterFlags] =
+      clusterFlagsFor.getOrElse(cluster =>
+        Async[F].pure(config.clusterFlags.getOrElse(cluster, ClusterFlags.Writable))
+      )
+    val rbac = new PolicyRbacPreCheck[F](config.rbac, flagsLookup, logger)
+
+    for {
+      edgeAuth <- wireEdgeAuth[F](config, logger)
+      resolvedClients <- clients
+      capabilities <- wireCapabilities[F](config, resolvedClients, telemetry, logger)
+      aggregations <- wireAggregations[F](config, resolvedClients, capabilities, rbac, telemetry, logger)
+      server <- assembleServer[F](
+        config,
+        resolvedClients,
+        edgeAuth,
+        capabilities,
+        aggregations,
+        rbac,
+        telemetry,
+        logger
+      )
+    } yield server
+  }
+
+  final private case class EdgeAuth[F[_]](
+      sessions: SessionStore[F],
+      loginLimiter: EdgeRateLimiter[F],
+      sessionCreationLimiter: EdgeRateLimiter[F],
+      oidcStates: BrowserOidcState[F]
+  )
+
+  final private case class Capabilities[F[_]](
+      registry: CapabilityRegistry[F],
+      signals: CapabilitySignals[F],
+      trigger: Trigger[F],
+      routed: List[ServiceId]
+  )
+
+  final private case class Aggregations[F[_]](
+      routes: List[ServerEndpoint[Fs2Streams[F], F]],
+      identity: Option[ServiceClient[F]],
+      fillableTopicSections: Set[String]
+  )
+
+  private def wireEdgeAuth[F[_]: Async](
+      config: GatewayServiceConfig,
+      logger: StructuredLogger[F]
+  ): Resource[F, EdgeAuth[F]] =
     for {
       _ <- Resource.eval(warnIfInsecureCookies[F](logger, config))
       sessions <- InMemorySessionStore.resource[F](SessionConfig.Default)
@@ -178,16 +239,22 @@ object GatewayWiring {
       loginLimiter <- Resource.eval(EdgeRateLimiter.make[F]())
       sessionCreationLimiter <- Resource.eval(EdgeRateLimiter.make[F]())
       oidcStates <- Resource.eval(BrowserOidcState.make[F]())
+    } yield EdgeAuth(sessions, loginLimiter, sessionCreationLimiter, oidcStates)
+
+  private def wireCapabilities[F[_]: Async](
+      config: GatewayServiceConfig,
+      clients: ServiceClients[F],
+      telemetry: Telemetry[F],
+      logger: StructuredLogger[F]
+  ): Resource[F, Capabilities[F]] = {
+    // The service list comes from the clients rather than from `config.gateway.services`, because those
+    // two are the same list only in the distributed shape. All-in-one configures no upstream URLs at all
+    // and still reaches every service, so reading the configuration here would report a deployment that
+    // works perfectly as one that knows about nothing.
+    val routed = clients.all.map(_.service)
+    for {
       registry <- CapabilityRegistry.resource[F](RegistryConfig.Default, telemetry, logger)
-      clients <- clients
-      // The service list comes from the clients rather than from `config.gateway.services`, because those
-      // two are the same list only in the distributed shape. All-in-one configures no upstream URLs at all
-      // and still reaches every service, so reading the configuration here would report a deployment that
-      // works perfectly as one that knows about nothing.
-      routed = clients.all.map(_.service)
-      signals <- Resource.eval(
-        CapabilitySignals.make[F](RegistryConfig.Default, registry, routed)
-      )
+      signals <- Resource.eval(CapabilitySignals.make[F](RegistryConfig.Default, registry, routed))
       // Start the circuit feed before the readiness poller so initial circuit transitions cannot be missed.
       _ <- CircuitFeed.resource[F](clients, signals, logger)
       trigger <- ReadinessPoller.resource[F](
@@ -197,83 +264,80 @@ object GatewayWiring {
         logger
       )
       _ <- Resource.eval(registry.attachProbe(trigger.probe))
+    } yield Capabilities(registry, signals, trigger, routed)
+  }
+
+  private def wireAggregations[F[_]: {Async, Parallel}](
+      config: GatewayServiceConfig,
+      clients: ServiceClients[F],
+      capabilities: Capabilities[F],
+      rbac: RbacPreCheck[F],
+      telemetry: Telemetry[F],
+      logger: StructuredLogger[F]
+  ): Resource[F, Aggregations[F]] = {
+    val clusterClient = clients.get(ClusterServiceId)
+    val topicClient = clients.get(TopicServiceId)
+    val consumerClient = clients.get(ConsumerServiceId)
+    val overviewSources = ConsumerGroupsSource.sources[F](consumerClient)
+    val searchSources = SearchUseCase.Services.flatMap(clients.get).flatMap(searchSourceOf[F])
+    val search = clusterClient.map(SearchUseCase.of[F](_, searchSources))
+    val messages = clients.get(MessageServiceId)
+    val alerts = clients.get(AlertsServiceId)
+    val ksql = clients.get(KsqlServiceId)
+    val identity = clients.get(IdentityServiceId)
+
+    for {
+      overview <- clusterClient.traverse(
+        ClusterOverviewUseCase.resource[F](
+          _,
+          capabilities.registry,
+          capabilities.signals,
+          logger,
+          topics = topicClient,
+          groups = consumerClient,
+          rbac = config.rbac
+        )
+      )
+      topicOverview <- topicClient.traverse(
+        TopicOverviewUseCase.resource[F](_, capabilities.signals, telemetry, overviewSources)
+      )
+    } yield Aggregations(
+      routes = overview.toList.flatMap(ClusterOverviewRoutes[F](_)) ++
+        topicOverview.toList.flatMap(TopicOverviewRoutes[F](_)) ++
+        search.toList.flatMap(SearchRoutes[F](_)) ++
+        messages.toList.flatMap(MessageStreamRoutes[F](_, rbac)) ++
+        alerts.toList.flatMap(AlertsStreamRoutes[F](_, rbac)) ++
+        ksql.toList.flatMap(KsqlStreamRoutes[F](_, rbac)),
+      identity = identity,
+      fillableTopicSections =
+        TopicOverviewUseCase.fillable[F](overviewSources, hasTopicClient = topicClient.isDefined)
+    )
+  }
+
+  private def assembleServer[F[_]: {Async, Parallel}](
+      config: GatewayServiceConfig,
+      clients: ServiceClients[F],
+      edgeAuth: EdgeAuth[F],
+      capabilities: Capabilities[F],
+      aggregations: Aggregations[F],
+      rbac: RbacPreCheck[F],
+      telemetry: Telemetry[F],
+      logger: StructuredLogger[F]
+  ): Resource[F, GatewayServer[F]] = {
+    val readiness = readinessChecks[F]
+    val normalizedBasePath = BasePath.normalize(config.server.basePath)
+
+    for {
       docs <- Resource.eval(
         Async[F].fromEither(
           DocsRoutes
-            .document[F](routed, List(publicBaseUrl(config)))
+            .document[F](capabilities.routed, List(publicBaseUrl(config)))
             .leftMap(BadContract.apply)
         )
       )
-      // The edge's permission check, built from the deployment's roles and its per-cluster read-only
-      // flags. Every proxied call goes through it before it leaves the gateway; a refusal costs the
-      // service behind it nothing at all.
-      rbac = new PolicyRbacPreCheck[F](
-        config.rbac,
-        cluster => Async[F].pure(config.clusterFlags.getOrElse(cluster, ClusterFlags.Writable)),
-        logger
-      )
       proxied <- Resource.eval(
-        Async[F].fromEither(proxyRoutes[F](clients, signals, rbac).leftMap(BadContract.apply))
+        Async[F].fromEither(proxyRoutes[F](clients, capabilities.signals, rbac).leftMap(BadContract.apply))
       )
-      // The dashboard, which the gateway answers itself over the cluster service's client. A deployment
-      // with no cluster service configured has no such client and therefore no route: the path 404s,
-      // rather than answering an empty list that would read as "no clusters are configured".
-      //
-      // The topic and consumer clients are *optional* extras to it, and each one's absence is a section
-      // the document reports as `NotConfigured` rather than a route that disappears. That asymmetry is
-      // deliberate: without a cluster service there is no dashboard to draw, while without a consumer
-      // service there is a dashboard with one panel that says this deployment has no such thing.
-      topicClient = clients.all.find(_.service == TopicServiceId)
-      consumerClient = clients.all.find(_.service == ConsumerServiceId)
-      overview <- clients.all
-        .find(_.service == ClusterServiceId)
-        .traverse(
-          ClusterOverviewUseCase
-            .resource[F](
-              _,
-              registry,
-              signals,
-              logger,
-              topics = topicClient,
-              groups = consumerClient,
-              rbac = config.rbac
-            )
-        )
-      // The topic page's aggregation, on the same terms: a deployment with no topic service configured has
-      // no client and therefore no route, so `/overview` 404s rather than answering a document whose topic
-      // section is permanently unavailable for a service nobody deployed.
-      // The Consumers tab is a map entry, which is what `TopicOverviewUseCase`'s extension point was built
-      // for — and it was missing until now. A section with no source is reported `NotConfigured`, so a
-      // deployment with a perfectly healthy consumer service was telling every operator that it did not
-      // track consumer groups.
-      overviewSources = ConsumerGroupsSource.sources[F](consumerClient)
-      topicOverview <- topicClient.traverse(
-        TopicOverviewUseCase.resource[F](_, signals, telemetry, overviewSources)
-      )
-      // Cross-entity search (ADR-049), on the same terms as the dashboard: it needs the cluster list to
-      // know what to search, so a deployment with no cluster service has no route rather than an
-      // endpoint that answers an empty document to every query. The three services it folds over are
-      // each optional, and one that is missing is named in `partial` rather than silently dropped —
-      // which is the whole reason the fold walks `SearchUseCase.Services` instead of whatever happens
-      // to be configured.
-      searchSources = SearchUseCase.Services.flatMap(clients.get).flatMap(searchSourceOf[F])
-      search = clients.all.find(_.service == ClusterServiceId).map(SearchUseCase.of[F](_, searchSources))
-      // The message browse stream, relayed rather than proxied. A deployment with no message service
-      // configured has no client and therefore no route, so the address 404s instead of opening a
-      // stream that could only ever end in an error.
-      messages = clients.all.find(_.service == MessageServiceId)
-      // The alerts change stream follows the same relay path. Its feed and acknowledgement are ordinary
-      // derived proxy routes; only the event stream needs this client to be mounted separately.
-      alerts = clients.all.find(_.service == AlertsServiceId)
-      // The ksqlDB push query, relayed for the same reason and on the same terms: a deployment with no
-      // ksql service configured has no client and therefore no stream route, so the address 404s rather
-      // than opening a subscription that could only ever end in an error. Its object listing, plan and
-      // apply are ordinary derived proxy routes and are unaffected by this line.
-      ksql = clients.all.find(_.service == KsqlServiceId)
-      // The identity service, which the sign-in routes call one hop inward. It is the one service whose
-      // contract the gateway does *not* proxy: a login is the moment a browser is given a session, and
-      // sessions live here, so `AuthRoutes` serves `/api/v1/auth/*` itself and calls this client.
-      identity = clients.all.find(_.service == IdentityServiceId)
       capabilityInstruments <- Resource.eval(Sse.instruments[F](telemetry, CapabilityRoutes.EventName))
       instrumentation <- Resource.eval(
         KuiInterceptors.serverInterceptors[F](telemetry, GatewayApi.ServiceName)
@@ -282,44 +346,38 @@ object GatewayWiring {
       routes = GatewayApi.routes[F](
         config.view,
         readiness,
-        sessions,
+        edgeAuth.sessions,
         CapabilityRoutes[F](
-          registry,
-          trigger,
+          capabilities.registry,
+          capabilities.trigger,
           capabilityInstruments,
           logger,
           SseConfig.default,
           config.rbac
         ) ++
-          overview.toList.flatMap(ClusterOverviewRoutes[F](_)) ++
-          topicOverview.toList.flatMap(TopicOverviewRoutes[F](_)) ++
-          search.toList.flatMap(SearchRoutes[F](_)) ++
-          messages.toList.flatMap(MessageStreamRoutes[F](_, rbac)) ++
-          alerts.toList.flatMap(AlertsStreamRoutes[F](_, rbac)) ++
-          ksql.toList.flatMap(KsqlStreamRoutes[F](_, rbac)) ++
+          aggregations.routes ++
           proxied ++
-          DocsRoutes[F](docs, BasePath.normalize(config.server.basePath)),
-        identity,
-        routedServices = Some(routed),
-        loginLimiter = Some(loginLimiter),
-        oidcStates = Some(oidcStates)
+          DocsRoutes[F](docs, normalizedBasePath),
+        aggregations.identity,
+        routedServices = Some(capabilities.routed),
+        loginLimiter = Some(edgeAuth.loginLimiter),
+        oidcStates = Some(edgeAuth.oidcStates)
       ),
       interceptors = Cors.interceptor[F](config.gateway.cors).toList ++
         EdgeHeaders.interceptors[F] ++
         SessionMiddleware.interceptors[F](
-          sessions,
+          edgeAuth.sessions,
           logger,
-          BasePath.normalize(config.server.basePath),
+          normalizedBasePath,
           secureCookies = !config.gateway.devInsecureCookies,
           authenticationRequired = config.auth.authType != kui.config.AuthType.Disabled,
           trustedProxies = config.auth.trustedProxies,
-          creationLimiter = Some(sessionCreationLimiter)
+          creationLimiter = Some(edgeAuth.sessionCreationLimiter)
         ) ++
         instrumentation ++
         ErrorInterceptor.interceptors[F](logger),
       readiness = readiness,
-      fillableTopicSections =
-        TopicOverviewUseCase.fillable[F](overviewSources, hasTopicClient = topicClient.isDefined)
+      fillableTopicSections = aggregations.fillableTopicSections
     )
   }
 
@@ -350,16 +408,16 @@ object GatewayWiring {
   def readinessChecks[F[_]: cats.Applicative]: List[ReadinessCheck[F]] =
     List(ReadinessCheck.always[F]("process"))
 
-  /** A contract that cannot be routed. Raised at startup, never at request time: a gateway that would serve a
-    * broken route must refuse to start instead, where an operator sees it once rather than in every user's
-    * browser.
-    */
   /** A configuration the gateway will not start with. Refusing at startup is the point: a signing key too
     * short for HS256 weakens every principal the gateway mints, and a deployment must find that out from its
     * own logs rather than from an audit.
     */
   final case class Misconfigured(problem: String) extends Exception(problem)
 
+  /** A contract that cannot be routed. Raised at startup, never at request time: a gateway that would serve a
+    * broken route must refuse to start instead, where an operator sees it once rather than in every user's
+    * browser.
+    */
   final case class BadContract(problem: String)
       extends Exception(s"the gateway cannot derive routes from a service contract: $problem")
 

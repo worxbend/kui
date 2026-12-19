@@ -255,4 +255,67 @@ final class StoreConfigSuite extends KuiSuite {
     assertEquals(found.head.source, ConfigSourceName.File(yaml.toString))
     assert(found.head.problem.contains("MISSING_ROTATION_KEY"), found.head.problem)
   }
+
+  test("duplicateEncryptionKeyIdsAreRejectedWithoutLeakingMaterial") {
+    val otherMaterial = "Hx4dHBsaGRgXFhUUExIREA8ODQwLCgkIBwYFBAMCAQA="
+    val yaml = ConfigFixtures.yaml(
+      s"""|kui:
+          |  store:
+          |    encryptionKeys: " k1 : $keyMaterial, k1:$otherMaterial"
+          |    encryptionKeyId: "k1"
+          |""".stripMargin
+    )
+    val found = problems(load(List(yaml)))
+    assertEquals(found.map(_.key), List("kui.store.encryptionKeys"))
+    assertEquals(found.head.source, ConfigSourceName.File(yaml.toString))
+    assert(found.head.problem.contains("k1"), found.head.problem)
+    assert(!found.head.problem.contains(keyMaterial), found.head.problem)
+    assert(!found.head.problem.contains(otherMaterial), found.head.problem)
+  }
+
+  test("encryptionKeysTrimsWhitespaceAroundIds") {
+    val otherMaterial = "Hx4dHBsaGRgXFhUUExIREA8ODQwLCgkIBwYFBAMCAQA="
+    val yaml = ConfigFixtures.yaml(
+      s"""|kui:
+          |  store:
+          |    encryptionKeys: " k1 : $keyMaterial , k2 : $otherMaterial "
+          |    encryptionKeyId: "k2"
+          |""".stripMargin
+    )
+    val encryption = loaded(load(List(yaml))).store.encryption.getOrElse(fail("expected encryption config"))
+    assertEquals(encryption.activeKeyId, "k2")
+    assertEquals(encryption.keys.keySet, Set("k1", "k2"))
+    assertEquals(encryption.keys("k1").value, keyMaterial)
+    assertEquals(encryption.keys("k2").value, otherMaterial)
+  }
+
+  test("invalidReplicationFactorDoesNotEmitPhantomMinIsrProblem") {
+    val unparseable = ConfigFixtures.yaml(
+      """|kui:
+         |  store:
+         |    replicationFactor: bogus
+         |    minInSyncReplicas: 5
+         |""".stripMargin
+    )
+    assertEquals(problems(load(List(unparseable))).map(_.key), List("kui.store.replicationFactor"))
+
+    val outOfBounds = ConfigFixtures.yaml(
+      """|kui:
+         |  store:
+         |    replicationFactor: 0
+         |    minInSyncReplicas: 1
+         |""".stripMargin
+    )
+    assertEquals(problems(load(List(outOfBounds))).map(_.key), List("kui.store.replicationFactor"))
+  }
+
+  test("replicationFactorOneWithDefaultMinIsrIsRejected") {
+    val yaml = ConfigFixtures.yaml(
+      """|kui:
+         |  store:
+         |    replicationFactor: 1
+         |""".stripMargin
+    )
+    assertEquals(problems(load(List(yaml))).map(_.key), List("kui.store.minInSyncReplicas"))
+  }
 }

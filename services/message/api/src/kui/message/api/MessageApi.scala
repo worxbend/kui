@@ -13,11 +13,13 @@ import kui.contracts.capability.{CapabilityState, ClusterCapability, ServiceCapa
 import kui.http.ErrorInterceptor
 import kui.http.health.{HealthEndpoints, ReadinessCheck}
 import kui.http.principal.{PrincipalInterceptor, RbacGuard, RequestContext, SecuredRoutes}
-import kui.http.sse.Sse
+import kui.http.sse.{Sse, SseConfig}
+import kui.kernel.browse.PollBudget
 import kui.kernel.{ClusterId, ServiceId}
-import kui.message.application.produce.{ProduceUseCase, ResendUseCase}
+import kui.message.application.produce.{ProduceUseCase, ResendLimits, ResendUseCase}
 import kui.message.application.purge.PurgeUseCase
 import kui.message.application.{BrowseUseCase, FilterUseCase, TrackUseCase}
+import kui.message.domain.{BrowseLimits, ProduceRequest}
 import kui.observability.{KuiInterceptors, Telemetry}
 import kui.security.PrincipalCodec
 
@@ -45,6 +47,21 @@ object MessageApi {
     * equal the id the gateway is configured with, or every call from the gateway is refused with a 401.
     */
   val Id: ServiceId = ServiceId.unsafe("message")
+
+  /** Route-level limits and budgets shared across browse, mutation, and track endpoints. */
+  final case class RouteLimits(
+      browse: BrowseLimits = BrowseLimits.Default,
+      browseBudget: PollBudget = BrowseUseCase.DefaultBudget,
+      trackBudget: PollBudget = BrowseUseCase.DefaultBudget,
+      produceMaxCount: Int = ProduceRequest.DefaultMaxCount,
+      resend: ResendLimits = ResendLimits.Default,
+      sse: SseConfig = SseConfig.default
+  )
+
+  object RouteLimits {
+    val Default: RouteLimits = RouteLimits()
+    given CanEqual[RouteLimits, RouteLimits] = CanEqual.derived
+  }
 
   /** The routes, in the order the router tries them. */
   def routes[F[_]: {Async, Parallel}](
@@ -74,7 +91,8 @@ object MessageApi {
       principals = principals,
       rejections = rejections,
       logger = logger,
-      guard = guard
+      guard = guard,
+      limits = RouteLimits.Default
     )
 
   /** The routes, reusing pre-allocated SSE [[Sse.Instruments]] for browse streams across connections. */
@@ -93,8 +111,8 @@ object MessageApi {
       browseInstruments: Sse.Instruments[F],
       guard: RbacGuard[F]
   ): List[ServerEndpoint[Fs2Streams[F], F]] =
-    assembleRoutes[F](
-      browseRoutes = MessageRoutes[F](browse, principals, rejections, logger, browseInstruments, guard),
+    routes[F](
+      browse = browse,
       filters = filters,
       track = track,
       produce = produce,
@@ -105,7 +123,52 @@ object MessageApi {
       principals = principals,
       rejections = rejections,
       logger = logger,
-      guard = guard
+      browseInstruments = browseInstruments,
+      guard = guard,
+      limits = RouteLimits.Default
+    )
+
+  /** The routes, reusing pre-allocated SSE [[Sse.Instruments]] and enforcing explicit [[RouteLimits]]. */
+  def routes[F[_]: {Async, Parallel}](
+      browse: BrowseUseCase[F],
+      filters: FilterUseCase[F],
+      track: TrackUseCase[F],
+      produce: ProduceUseCase[F],
+      resend: ResendUseCase[F],
+      purge: PurgeUseCase[F],
+      clusters: List[ClusterId],
+      readiness: List[ReadinessCheck[F]],
+      principals: PrincipalCodec[F],
+      rejections: Counter[F, Long],
+      logger: StructuredLogger[F],
+      browseInstruments: Sse.Instruments[F],
+      guard: RbacGuard[F],
+      limits: RouteLimits
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    assembleRoutes[F](
+      browseRoutes = MessageRoutes[F](
+        browse,
+        principals,
+        rejections,
+        logger,
+        browseInstruments,
+        guard,
+        limits.browse,
+        limits.browseBudget,
+        limits.sse
+      ),
+      filters = filters,
+      track = track,
+      produce = produce,
+      resend = resend,
+      purge = purge,
+      clusters = clusters,
+      readiness = readiness,
+      principals = principals,
+      rejections = rejections,
+      logger = logger,
+      guard = guard,
+      limits = limits
     )
 
   private def assembleRoutes[F[_]: {Async, Parallel}](
@@ -120,7 +183,8 @@ object MessageApi {
       principals: PrincipalCodec[F],
       rejections: Counter[F, Long],
       logger: StructuredLogger[F],
-      guard: RbacGuard[F]
+      guard: RbacGuard[F],
+      limits: RouteLimits
   ): List[ServerEndpoint[Fs2Streams[F], F]] = {
     val secured = Securing[F](principals, rejections, logger, guard)
 
@@ -130,14 +194,14 @@ object MessageApi {
       // `ServerEndpoint[Any, F]` — no stream capability — and widen into this list because Tapir's
       // capability parameter is contravariant: a route that needs nothing of the interpreter runs on
       // one that offers streaming.
-      MessageMutationRoutes[F](produce, resend, purge, secured) ++
+      MessageMutationRoutes[F](produce, resend, purge, secured, limits.produceMaxCount, limits.resend) ++
       // Registering and testing a filter. They are neither browse nor mutation: they change nothing on
       // the cluster and open no Kafka client, which is why they are a third list rather than an addition
       // to either of the other two.
       FilterRoutes[F](filters, secured) ++
       // Following one business event across several topics. It reads Kafka, like a browse, and answers all
       // at once, like a mutation — which is why it is neither of the two lists above.
-      TrackRoutes[F](track, secured)
+      TrackRoutes[F](track, secured, limits.trackBudget)
   }
 
   /** The cross-cutting chain, outermost first, in the order the cluster service fixed and every service

@@ -10,9 +10,9 @@ final class SecretSuite extends ScalaCheckSuite {
   property("toString never contains the value it wraps") {
     forAll { (raw: String) =>
       val rendered = Secret(raw).toString
-      assertEquals(rendered, "Secret(***)")
+      assertEquals(rendered, Secret.Redacted)
       assert(
-        raw.isEmpty || !rendered.contains(raw),
+        Secret.Redacted.contains(raw) || !rendered.contains(raw),
         s"the rendering '$rendered' leaked the secret"
       )
     }

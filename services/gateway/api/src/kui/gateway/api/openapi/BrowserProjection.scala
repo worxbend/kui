@@ -103,17 +103,7 @@ object BrowserProjection {
     */
   def headerParameters(document: OpenAPI): ListMap[String, List[String]] =
     ListMap.from(document.paths.pathItems.toList.flatMap { case (path, item) =>
-      val operations = List(
-        "get" -> item.get,
-        "put" -> item.put,
-        "post" -> item.post,
-        "delete" -> item.delete,
-        "options" -> item.options,
-        "head" -> item.head,
-        "patch" -> item.patch,
-        "trace" -> item.trace
-      )
-      operations.collect { case (method, Some(operation)) =>
+      OpenApiStyleCheck.operationsOf(item).map { case (method, operation) =>
         s"$method $path" -> (operation.parameters ++ item.parameters).collect {
           case Right(parameter) if parameter.in == ParameterIn.Header => parameter.name
         }

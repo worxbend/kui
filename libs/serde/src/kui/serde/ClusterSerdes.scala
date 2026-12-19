@@ -185,7 +185,7 @@ object ClusterSerdes {
       startup <- factories.traverse(factory => safeStartup(factory, profile).tupleLeft(factory))
       builtAt <- Resource.eval(Sync[F].monotonic)
       entries = startup.map((factory, built) => Entry.startup(factory, built, builtAt)).toVector
-      initial = State[F](entries, BuiltinSerdes.all[F], closed = false)
+      initial = State[F](entries, BuiltinSerdes.all[F], retryAfter, closed = false)
       state <- Resource.make(Ref.of[F, State[F]](initial))(releaseRebuilt[F])
     } yield new Impl[F](profile, retryAfter, initial.view, state)
 
@@ -270,17 +270,26 @@ object ClusterSerdes {
       usable: Set[SerdeName],
       unavailable: Map[SerdeName, String],
       disabled: List[SerdeSuggestion],
-      anyDown: Boolean
+      nextRetryAt: Option[FiniteDuration]
   )
 
   private object View {
 
-    def of[F[_]](entries: Vector[Entry[F]], builtIns: List[Serde[F]]): View[F] = {
+    def of[F[_]](
+        entries: Vector[Entry[F]],
+        builtIns: List[Serde[F]],
+        retryAfter: FiniteDuration
+    ): View[F] = {
       // Configured serdes first, then the built-ins. A serde an operator went to the trouble of configuring is
       // more likely to be the one they want than a primitive that is always there, so it sorts first in the
       // picker. `Fallback` is in neither list: it is where resolution ends, not something a user chooses.
       val all = entries.toList.collect { case Entry(_, Slot.Ready(serde, _)) => serde } ++ builtIns
       val down = entries.toList.flatMap(entry => reasonOf(entry.slot).map(reason => entry.factory -> reason))
+      val nextRetryAt =
+        entries
+          .collect { case Entry(_, Slot.Down(_, since)) => since }
+          .minOption
+          .map(earliest => if retryAfter <= Duration.Zero then earliest else earliest + retryAfter)
       View(
         all = all,
         // Names that `resolve` may pick, which is not the same as names that exist: a configured serde
@@ -298,12 +307,7 @@ object ClusterSerdes {
             unavailableReason = Some(reason)
           )
         ),
-        anyDown = entries.exists(entry =>
-          entry.slot match {
-            case Slot.Down(_, _) => true
-            case _ => false
-          }
-        )
+        nextRetryAt = nextRetryAt
       )
     }
 
@@ -321,9 +325,14 @@ object ClusterSerdes {
     *   set by the finalizer. A closed state starts no rebuild, and a rebuild that finishes after it releases
     *   its own allocation rather than publishing one nobody will release.
     */
-  final private case class State[F[_]](entries: Vector[Entry[F]], builtIns: List[Serde[F]], closed: Boolean) {
+  final private case class State[F[_]](
+      entries: Vector[Entry[F]],
+      builtIns: List[Serde[F]],
+      retryAfter: FiniteDuration,
+      closed: Boolean
+  ) {
 
-    val view: View[F] = View.of(entries, builtIns)
+    val view: View[F] = View.of(entries, builtIns, retryAfter)
 
     def updated(index: Int, slot: Slot[F]): State[F] =
       copy(entries = entries.updated(index, entries(index).copy(slot = slot)))
@@ -417,32 +426,42 @@ object ClusterSerdes {
 
     /** The serdes as they are now, after rebuilding any configured serde whose cooldown has run out. */
     private def current: F[View[F]] =
-      state.get.flatMap(now => if now.closed || !now.view.anyDown then F.pure(now.view) else recovered)
+      state.get.flatMap { now =>
+        if now.closed then F.pure(now.view)
+        else
+          now.view.nextRetryAt match {
+            case None => F.pure(now.view)
+            case Some(retryAt) =>
+              F.monotonic.flatMap { at =>
+                if retryAfter > Duration.Zero && at < retryAt then F.pure(now.view)
+                else recovered(at)
+              }
+          }
+      }
 
-    private def recovered: F[View[F]] =
-      for {
-        at <- F.monotonic
-        claims <- state.modify(claim(_, at))
-        _ <- claims.traverse_(rebuild)
-        latest <- state.get
-      } yield latest.view
+    private def recovered(at: FiniteDuration): F[View[F]] =
+      state.modify(claim(_, at)).flatMap { (view, claims) =>
+        if claims.isEmpty then F.pure(view)
+        else claims.traverse_(rebuild) >> state.get.map(_.view)
+      }
 
     /** Marks every configured serde whose cooldown has elapsed as being rebuilt, and hands those to the
       * caller. A compare-and-set through `Ref.modify`, so two callers can never claim the same serde.
       */
-    private def claim(current: State[F], at: FiniteDuration): (State[F], List[Claim[F]]) =
-      if current.closed then (current, Nil)
+    private def claim(current: State[F], at: FiniteDuration): (State[F], (View[F], List[Claim[F]])) =
+      if current.closed then (current, (current.view, Nil))
       else {
         val due = current.entries.toList.zipWithIndex.collect {
           case (Entry(factory, down @ Slot.Down(_, since)), index) if at - since >= retryAfter =>
             Claim(index, factory, down)
         }
-        (
-          due.foldLeft(current)((acc, claimed) =>
+        if due.isEmpty then (current, (current.view, Nil))
+        else {
+          val next = due.foldLeft(current)((acc, claimed) =>
             acc.updated(claimed.index, Slot.Retrying(claimed.previous.reason))
-          ),
-          due
-        )
+          )
+          (next, (next.view, due))
+        }
       }
 
     /** One attempt at building a claimed serde again.

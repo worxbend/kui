@@ -1,13 +1,23 @@
 package kui.message.app
 
 import cats.data.NonEmptyList
-import cats.effect.kernel.Async
+import cats.effect.kernel.{Async, Resource}
 import org.typelevel.log4cats.StructuredLogger
 import sttp.client4.Backend
+import sttp.model.Uri
 
 import kui.cache.CacheMetrics
-import kui.config.{ClusterConfig, RegistryAuthConfig, SafeUrl, SchemaRegistrySettings, UrlPolicy}
-import kui.kernel.ServiceId
+import kui.config.{
+  ClusterConfig,
+  HttpTlsConfig,
+  RegistryAuthConfig,
+  SafeUrl,
+  SchemaRegistrySettings,
+  UpstreamAuthConfig,
+  UrlPolicy
+}
+import kui.http.upstream.{HttpTls, UpstreamClient, UpstreamConfig, UpstreamCredentials}
+import kui.kernel.{ClusterId, PositiveInt, ServiceId}
 import kui.observability.Telemetry
 import kui.serde.confluent.{SchemaRegistryAuth, SchemaRegistryConfig, SchemaRegistrySerdeFactory}
 import kui.serde.{SerdeFactory, SerdeResolution}
@@ -35,6 +45,125 @@ object ClusterSerdeFactories {
 
   /** The service name this process's registry calls are attributed to in metrics and traces. */
   val Attribution: ServiceId = ServiceId.unsafe("message")
+
+  /** The upstream name a cluster's OAuth token endpoint is known by in metrics, traces, and errors. */
+  val TokenUpstreamName: String = "schema-registry-oauth"
+
+  /** Pool capacity for a cluster's isolated OAuth token-endpoint client.
+    *
+    * Token refresh is single-flight (`UpstreamCredentials`), so a small dedicated pool keeps a stalled issuer
+    * isolated from the registry's own connection pool without over-allocating connections.
+    */
+  val TokenTransportCapacity: HttpTls.Capacity =
+    HttpTls.Capacity(finite = 4, streaming = 1, queuedPerPool = 4)
+
+  /** The serde factories one cluster has, allocating any OAuth token client and credentials as a managed
+    * `Resource`.
+    *
+    * A cluster with no `schemaRegistry` block yields `Nil` and opens no token pool. For `Anonymous` and
+    * `Basic` authentication this builds the static [[SchemaRegistrySerdeFactory.apply]]. For `OAuth`, it
+    * allocates a dedicated token-endpoint `UpstreamClient.resource` over an isolated `HttpTls` pool targeting
+    * `NonEmptyList.one(endpoint)` (so a slow token issuer cannot starve the registry's pool and a client
+    * secret can never fail over onto a Schema Registry replica), wraps it in
+    * [[UpstreamCredentials.withBackend]], and passes it to [[SchemaRegistrySerdeFactory.withCredentials]].
+    */
+  def resourceForCluster[F[_]: Async](
+      cluster: ClusterConfig,
+      backend: Backend[F],
+      telemetry: Telemetry[F],
+      logger: StructuredLogger[F],
+      metrics: CacheMetrics[F],
+      policy: UrlPolicy
+  ): Resource[F, List[SerdeFactory[F]]] =
+    cluster.schemaRegistry match {
+      case None => Resource.pure[F, List[SerdeFactory[F]]](Nil)
+      case Some(settings) =>
+        val config = registryConfig(settings, cluster, policy)
+        settings.auth match {
+          case oauth @ RegistryAuthConfig.OAuth(endpoint, _, _, _) =>
+            for {
+              tokenTransport <- HttpTls.resource[F](HttpTlsConfig.Default, policy, TokenTransportCapacity)
+              tokenUpstream <- UpstreamClient.resource[F](
+                tokenUpstreamConfig(cluster.id, settings, endpoint, policy),
+                tokenTransport,
+                telemetry,
+                Attribution,
+                logger
+              )
+              credentials <- UpstreamCredentials.withBackend[F](
+                oauthConfigFor(oauth, policy),
+                tokenUpstream.backend,
+                UpstreamCredentials.Settings(requestTimeout = settings.callTimeout)
+              )
+            } yield List(
+              SchemaRegistrySerdeFactory.withCredentials[F](
+                config,
+                credentials,
+                backend,
+                telemetry,
+                Attribution,
+                logger,
+                metrics
+              )
+            )
+          case RegistryAuthConfig.Anonymous | RegistryAuthConfig.Basic(_, _) =>
+            Resource.pure[F, List[SerdeFactory[F]]](
+              List(
+                SchemaRegistrySerdeFactory[F](
+                  config,
+                  backend,
+                  telemetry,
+                  Attribution,
+                  logger,
+                  metrics
+                )
+              )
+            )
+        }
+    }
+
+  /** The token endpoint's own upstream config, targeting only `endpoint` so a client secret can never fail
+    * over onto a Schema Registry replica.
+    */
+  private[app] def tokenUpstreamConfig(
+      cluster: ClusterId,
+      settings: SchemaRegistrySettings,
+      endpoint: SafeUrl,
+      policy: UrlPolicy
+  ): UpstreamConfig =
+    UpstreamConfig(
+      name = s"$TokenUpstreamName.${cluster.value}",
+      urls = NonEmptyList.one(endpoint),
+      callTimeout = settings.callTimeout,
+      maxConcurrent = PositiveInt.unsafe(TokenTransportCapacity.finite),
+      maxRetries = 1,
+      urlPolicy = policy
+    )
+
+  /** Adapts [[RegistryAuthConfig.OAuth]] for [[UpstreamCredentials.withBackend]] behind an
+    * [[UpstreamClient]].
+    *
+    * `UpstreamClient` rebases every request onto `tokenUpstreamConfig.urls.head` (`oauth.tokenEndpoint`),
+    * prepending that URL's path. Stripping the path on the request target ensures `Failover.rebase` applies
+    * the token endpoint's path exactly once rather than duplicating it.
+    */
+  private[app] def oauthConfigFor(
+      oauth: RegistryAuthConfig.OAuth,
+      policy: UrlPolicy
+  ): UpstreamAuthConfig.OAuth = {
+    val requestTarget = Uri
+      .parse(oauth.tokenEndpoint.value)
+      .toOption
+      .flatMap(uri => SafeUrl.from(uri.withPath(Nil).toString, policy).toOption)
+      .getOrElse(oauth.tokenEndpoint)
+
+    UpstreamAuthConfig.OAuth(
+      tokenEndpoint = requestTarget,
+      clientId = oauth.clientId,
+      clientSecret = oauth.clientSecret,
+      scope = oauth.scope
+    )
+  }
 
   /** The serde factories one cluster has: the registry serde when a registry is configured, nothing when it
     * is not.
@@ -108,15 +237,16 @@ object ClusterSerdeFactories {
       case RegistryAuthConfig.OAuth(_, _, _, _) => SchemaRegistryAuth.Anonymous
     }
 
-  /** Whether a cluster's registry credentials are of a kind this decoder can actually send.
+  /** Whether a cluster's registry credentials are of a kind this decoder can send.
     *
-    * Separate from [[auth]] so that the composition root can log the downgrade once at startup instead of
-    * leaving an operator to infer it from a 401.
+    * All three `RegistryAuthConfig` modes (`Anonymous`, `Basic`, `OAuth`) are honoured when factories are
+    * allocated via [[resourceForCluster]].
     */
   def canAuthenticate(configured: RegistryAuthConfig): Boolean =
     configured match {
-      case RegistryAuthConfig.OAuth(_, _, _, _) => false
-      case _ => true
+      case RegistryAuthConfig.Anonymous => true
+      case RegistryAuthConfig.Basic(_, _) => true
+      case RegistryAuthConfig.OAuth(_, _, _, _) => true
     }
 
   /** The operator's `serde` section as the resolution table's `Rules`.

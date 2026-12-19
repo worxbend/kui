@@ -12,7 +12,7 @@ import io.circe.syntax.*
 import kui.alerts.domain.*
 import kui.config.store.*
 import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
-import kui.kernel.{ClusterId, GroupId, UserName}
+import kui.kernel.{BrokerId, ClusterId, GroupId, UserName}
 import kui.security.{Principal, PrincipalKind}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
@@ -357,6 +357,118 @@ final class DurableAlertStoreSuite extends KuiIOSuite {
       feed <- restored.feed(cluster, reader, 10, None)
       storedActor = feed.events.headOption.flatMap(_.resolution).flatMap(_.by)
     } yield assertEquals(storedActor, Some("a" * 512))
+  }
+
+  test("acknowledge rejects blank actors without mutating stored alert state") {
+    val blankActors = List("", "   ", "\t\n ", (" " * (AlertProjection.MaxActorLength + 10)) + "ada")
+
+    for {
+      metadata <- TestConfigStore.create
+      logger <- FakeStructuredLogger[IO]
+      store = DurableAlertStore[IO](metadata, 7.days, logger)
+      _ <- store.record(cluster, opening(event), at)
+      results <- blankActors.foldLeft(IO.pure(List.empty[Either[KuiError, AlertEvent]])) { (acc, actor) =>
+        acc.flatMap(seen => store.acknowledge(cluster, event.id, at.plusSeconds(15), actor).map(seen :+ _))
+      }
+      restored = DurableAlertStore[IO](metadata, 7.days, logger)
+      feed <- restored.feedResult(cluster, reader, 10, None)
+    } yield {
+      results.foreach { result =>
+        assertEquals(result.left.map(_.code), Left(ErrorCode.Validation), clue = result)
+      }
+      val stored = feed.fold(err => fail(s"unexpected read failure: $err"), identity)
+      assertEquals(stored.openCount, 1)
+      assertEquals(stored.events.map(_.id), List(event.id))
+      assert(stored.events.forall(_.isOpen))
+    }
+  }
+
+  test(
+    "long log-directory disk alerts (1500+ and 4096 chars) round-trip cleanly without KUI-STORE-ENVELOPE"
+  ) {
+    val limits = AlertLimits(1, 1, 5.minutes, 80, 90)
+    val path1600 = "/" + ("segment/" * 200)
+    val path4096 = "/" + ("d" * 4095)
+    val facts = ClusterFacts(
+      FactReading.Read(PartitionFacts(0, 0, complete = true)),
+      FactReading.Read(Set.empty),
+      FactReading.Read(
+        List(
+          LogDirectoryFact(BrokerId.unsafe(1), path1600, Some(85)),
+          LogDirectoryFact(BrokerId.unsafe(2), path4096, Some(95))
+        )
+      )
+    )
+    val evaluation = AlertRules.evaluate(at, limits, facts, Nil, AlertRuleState.empty)
+
+    for {
+      metadata <- TestConfigStore.create
+      logger <- FakeStructuredLogger[IO]
+      first = DurableAlertStore[IO](metadata, 7.days, logger)
+      _ <- first.record(cluster, evaluation, at)
+      second = DurableAlertStore[IO](metadata, 7.days, logger)
+      result <- second.feedResult(cluster, reader, 10, None)
+    } yield {
+      val feed = result.fold(err => fail(s"expected round-trip success, got $err"), identity)
+      assertEquals(feed.events.size, 2)
+      assertEquals(
+        feed.events.map(_.key.subject).toSet,
+        Set(s"broker-1:$path1600", s"broker-2:$path4096")
+      )
+      feed.events.foreach { restoredEvent =>
+        assertEquals(restoredEvent.id, AlertEventId.of(restoredEvent.key, restoredEvent.openedAt))
+        assert(restoredEvent.title.nonEmpty && restoredEvent.title.length <= AlertProjection.MaxTitleLength)
+        assert(restoredEvent.detail.length <= AlertProjection.MaxDetailLength)
+      }
+    }
+  }
+
+  test(
+    "an event with an empty title and a NotEvaluated report with an empty error message round-trip cleanly"
+  ) {
+    val emptyTitleEvent = AlertEvent.open(
+      AlertKey(AlertRule.OfflinePartitions, ""),
+      AlertSeverity.Critical,
+      at,
+      "",
+      "x" * (AlertProjection.MaxDetailLength + 500)
+    )
+    val emptyErrorReport = RuleReport(
+      AlertRule.DiskUsage,
+      RuleOutcome.NotEvaluated(InfrastructureError.Remote(ErrorCode.UpstreamUnavailable, "", Nil))
+    )
+
+    for {
+      metadata <- TestConfigStore.create
+      logger <- FakeStructuredLogger[IO]
+      first = DurableAlertStore[IO](metadata, 7.days, logger)
+      _ <- first.record(
+        cluster,
+        Evaluation(List(emptyTitleEvent), Nil, Nil, AlertRuleState.empty, List(emptyErrorReport)),
+        at
+      )
+      restored = DurableAlertStore[IO](metadata, 7.days, logger)
+      result <- restored.feedResult(cluster, reader, 10, None)
+    } yield {
+      val feed = result.fold(err => fail(s"expected round-trip success, got $err"), identity)
+      assertEquals(feed.events.map(_.title), List(AlertRule.OfflinePartitions.wire))
+      assertEquals(feed.events.map(_.detail.length), List(AlertProjection.MaxDetailLength))
+      assertEquals(
+        feed.reports,
+        List(
+          RuleReport(
+            AlertRule.DiskUsage,
+            RuleOutcome.NotEvaluated(
+              InfrastructureError.Remote(
+                ErrorCode.UpstreamUnavailable,
+                ErrorCode.UpstreamUnavailable.wire,
+                Nil
+              )
+            )
+          )
+        )
+      )
+    }
   }
 
   // -----------------------------------------------------------------------------------------------

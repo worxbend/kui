@@ -297,7 +297,8 @@ final class ClusterRecordCodecSuite extends KuiSuite {
       .deepMerge(
         Json.obj(
           "properties" -> Json.obj(
-            "ssl.truststore.password" -> Json.obj("value" -> Json.fromString("stored-in-plain"))
+            "ssl.truststore.password" -> Json.obj("value" -> Json.fromString("stored-in-plain")),
+            " ssl.key.password " -> Json.obj("value" -> Json.fromString("padded-in-plain"))
           )
         )
       )
@@ -313,7 +314,36 @@ final class ClusterRecordCodecSuite extends KuiSuite {
           decoded.properties.redactedValues("ssl.truststore.password"),
           PropertyValue.RedactedMarker
         )
+        assertEquals(
+          decoded.properties.get(" ssl.key.password "),
+          Some(PropertyValue.Sensitive(Secret("padded-in-plain")))
+        )
+        assertEquals(
+          decoded.properties.redactedValues(" ssl.key.password "),
+          PropertyValue.RedactedMarker
+        )
     }
+  }
+
+  test("clientPropertiesEncoderMarksPaddedSensitivePlainEntriesAsSecretMarkers") {
+    val profileWithPaddedPlain = ClusterProfile
+      .from(
+        ClusterId.unsafe("local"),
+        "Local",
+        BootstrapServers.unsafe("localhost:9092"),
+        ClusterSecurity.Plaintext,
+        ClientProperties.fromMap(Map(" ssl.truststore.password " -> PropertyValue.Plain("kUiS3cr3t-padded"))),
+        AdminTuning.default,
+        readOnly = false,
+        colour = None,
+        version = ProfileVersion.Static,
+        origin = ProfileOrigin.Stored
+      )
+      .fold(error => fail(error.message), identity)
+
+    val payload = ClusterRecordCodec.encode(profileWithPaddedPlain)
+    assertEquals(SecretJson.plaintextPaths(payload).size, 1)
+    assert(payload.noSpaces.contains(s"""{"${SecretJson.PlaintextField}":"kUiS3cr3t-padded"}"""))
   }
 
   test("hostnameVerificationHasNoDefaultOnTheWayIn") {

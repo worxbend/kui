@@ -1,11 +1,14 @@
 package kui.alerts.domain
 
+import java.time.Instant
 import java.util.Locale
 
-import munit.FunSuite
+import munit.ScalaCheckSuite
+import org.scalacheck.Gen
+import org.scalacheck.Prop.forAll
 
 /** The event's identity, its tone and the order a feed draws it in. */
-final class AlertEventSuite extends FunSuite {
+final class AlertEventSuite extends ScalaCheckSuite {
 
   import AlertFixtures.*
 
@@ -143,6 +146,70 @@ final class AlertEventSuite extends FunSuite {
 
     assertEquals(List(older, newer, twin).sorted.head, newer)
     assertEquals(List(older, twin).sorted, List(twin, older).sorted)
+  }
+
+  test(
+    "event ordering is total at Instant.MIN, Instant.MAX, Long.MinValue millis, and sub-millisecond nanos"
+  ) {
+    val ord = summon[Ordering[AlertEvent]]
+    val baseId = AlertEventId.of(key, now)
+
+    def eventAt(instant: Instant, id: AlertEventId = baseId): AlertEvent =
+      AlertEvent(id, key, AlertSeverity.Warning, instant, instant, "title", "detail", None)
+
+    val atMin = eventAt(Instant.MIN)
+    val atMax = eventAt(Instant.MAX)
+    val atLongMinMilli = eventAt(Instant.ofEpochMilli(Long.MinValue))
+    val atNow = eventAt(now)
+    val atNowPlusNanos = eventAt(
+      now.plusNanos(500),
+      AlertEventId.of(AlertKey(AlertRule.StuckRebalance, "zzz-later-id"), now)
+    )
+    val atNowEarlierId = eventAt(
+      now,
+      AlertEventId.of(AlertKey(AlertRule.DiskUsage, "aaa-earlier-id"), now)
+    )
+
+    assert(ord.compare(atMax, atMin) < 0)
+    assert(ord.compare(atMin, atMax) > 0)
+    assert(ord.compare(atNow, atLongMinMilli) < 0)
+    assert(ord.compare(atNowPlusNanos, atNowEarlierId) < 0)
+    assertEquals(
+      List(atMin, atNow, atLongMinMilli, atMax, atNowPlusNanos).sorted,
+      List(atMax, atNowPlusNanos, atNow, atLongMinMilli, atMin)
+    )
+  }
+
+  private val orderingInstantGen: Gen[Instant] =
+    Gen.oneOf(
+      Gen.const(Instant.MIN),
+      Gen.const(Instant.MAX),
+      Gen.const(Instant.ofEpochMilli(Long.MinValue)),
+      Gen.const(Instant.EPOCH),
+      for {
+        seconds <- Gen.choose(-10_000_000L, 10_000_000L)
+        nanos <- Gen.choose(0, 999_999_999)
+      } yield Instant.ofEpochSecond(seconds, nanos.toLong)
+    )
+
+  private val orderingEventGen: Gen[AlertEvent] =
+    for {
+      openedAt <- orderingInstantGen
+      rule <- Gen.oneOf(AlertRule.All)
+      subject <- Gen.alphaNumStr.map(_.take(20))
+      eventKey = AlertKey(rule, subject)
+      id = AlertEventId.of(eventKey, now)
+    } yield AlertEvent(id, eventKey, AlertSeverity.Warning, openedAt, openedAt, "t", "d", None)
+
+  property("AlertEvent Ordering satisfies reflexivity, antisymmetry, and transitivity") {
+    val ord = summon[Ordering[AlertEvent]]
+    forAll(orderingEventGen, orderingEventGen, orderingEventGen) { (a, b, c) =>
+      assertEquals(ord.compare(a, a), 0)
+      assertEquals(math.signum(ord.compare(a, b)), -math.signum(ord.compare(b, a)))
+      if ord.lteq(a, b) && ord.lteq(b, c) then assert(ord.lteq(a, c))
+      if ord.lteq(b, a) && ord.lteq(a, c) then assert(ord.lteq(b, c))
+      if ord.lteq(a, c) && ord.lteq(c, b) then assert(ord.lteq(a, b))
+    }
   }
 
   test("every severity maps to a design tone and every category to a glyph, with no two the same") {

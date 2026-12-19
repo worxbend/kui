@@ -2,6 +2,7 @@ package kui.message.app
 
 import cats.effect.{ExitCode, IO, IOApp}
 
+import kui.config.UrlPolicy
 import kui.http.ServiceMain
 import kui.message.api.MessageApi
 
@@ -26,8 +27,20 @@ object Main extends IOApp {
       MessageApi.ServiceName,
       args,
       (config, telemetry, principals, logger) =>
-        MessageWiring
-          .make[IO](config.clusters, config.rbac, config.streaming.cursorKey, telemetry, principals, logger)
+        IO.delay(sys.env)
+          .toResource
+          .flatMap(environment =>
+            MessageWiring
+              .make[IO](
+                config.clusters,
+                UrlPolicy.fromEnv(environment),
+                config.rbac,
+                config.streaming.cursorKey,
+                telemetry,
+                principals,
+                logger
+              )
+          )
           .map(service => ServiceMain.Serving(service.routes, service.interceptors))
     )
 }

@@ -1,7 +1,8 @@
 package kui.serde.confluent
 
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
-import java.util.Base64
+import java.util.{Arrays, Base64}
 
 import scala.annotation.tailrec
 
@@ -63,18 +64,22 @@ object ProtobufPayload {
     * is not enough for this format.
     */
   def readIndexes(body: Array[Byte]): Either[String, (List[Int], Array[Byte])] =
-    if body.isEmpty then Left("the record has a Schema Registry header and no body")
+    readIndexOffset(body, 0, body.length).map((path, offset) =>
+      (path, Arrays.copyOfRange(body, offset, body.length))
+    )
+
+  private def readIndexOffset(bytes: Array[Byte], from: Int, until: Int): Either[String, (List[Int], Int)] =
+    if from >= until then Left("the record has a Schema Registry header and no body")
     else
-      readVarint(body, 0).flatMap { (rawCount, afterCount) =>
+      readVarint(bytes, from, until).flatMap { (rawCount, afterCount) =>
         val count = zigZag(rawCount)
-        if count == 0L then Right((Nil, body.drop(afterCount)))
+        if count == 0L then Right((Nil, afterCount))
         else if count < 0L || count > MaxIndexDepth then
           Left(
             s"the record says its message-index path is $count levels deep, which no Protobuf schema is. " +
               "These bytes were probably not written by a Schema-Registry-aware Protobuf producer"
           )
-        else
-          readIndexPath(body, afterCount, count.toInt, Nil).map((path, offset) => (path, body.drop(offset)))
+        else readIndexPath(bytes, afterCount, until, count.toInt, Nil)
       }
 
   /** Nobody nests messages a hundred deep; a larger count means the bytes are not what they claim. */
@@ -92,18 +97,19 @@ object ProtobufPayload {
   private def readIndexPath(
       bytes: Array[Byte],
       offset: Int,
+      until: Int,
       remaining: Int,
       collected: List[Int]
   ): Either[String, (List[Int], Int)] =
     if remaining == 0 then Right((collected.reverse, offset))
     else
-      readVarint(bytes, offset) match {
+      readVarint(bytes, offset, until) match {
         case Left(problem) => Left(problem)
         case Right((rawValue, next)) =>
           val value = zigZag(rawValue)
           if value < 0L || value > Int.MaxValue then
             Left(s"the record's message-index path contains $value, which is not a message number")
-          else readIndexPath(bytes, next, remaining - 1, value.toInt :: collected)
+          else readIndexPath(bytes, next, until, remaining - 1, value.toInt :: collected)
       }
 
   /** One Protobuf message as JSON text.
@@ -112,11 +118,20 @@ object ProtobufPayload {
     * where a failure belongs on the record rather than on the stream (ADR-035).
     */
   def decode(file: ProtoFile, body: Array[Byte]): Either[String, String] =
-    readIndexes(body).flatMap { (path, message) =>
+    decodeSlice(file, body, 0, body.length)
+
+  /** Decodes a Confluent-framed Protobuf body slice `[from, until)` without copying the payload array. */
+  private[confluent] def decodeSlice(
+      file: ProtoFile,
+      bytes: Array[Byte],
+      from: Int,
+      until: Int
+  ): Either[String, String] =
+    readIndexOffset(bytes, from, until).flatMap { (path, offset) =>
       val resolved = file.resolved
       resolved
         .messageAt(path)
-        .flatMap(declared => decodeMessage(resolved, declared, message, 0, message.length))
+        .flatMap(declared => decodeMessage(resolved, declared, bytes, offset, until))
         .map(_.spaces2)
     }
 
@@ -164,21 +179,24 @@ object ProtobufPayload {
 
   /** Wire entries as one JSON object, grouped by field and ordered by the schema. */
   private def assemble(file: ProtoFile, message: ProtoMessage, entries: List[(Int, Json)]): Json = {
-    val grouped: Map[Int, List[Json]] =
-      entries.groupBy((number, _) => number).map((number, pairs) => number -> pairs.map(_._2))
+    val grouped: Map[Int, List[Json]] = entries.groupMap(_._1)(_._2)
 
     val declared = message.fields.flatMap { field =>
       grouped.get(field.number).map(values => field.name -> render(file, field, values))
     }
 
-    val unknown = grouped.toList
-      .filterNot((number, _) => message.byNumber.contains(number))
-      .sortBy((number, _) => number)
-      .map((number, values) =>
-        s"unknown_$number" -> (if values.sizeIs == 1 then values.head else Json.arr(values*))
-      )
+    if !grouped.keysIterator.exists(number => !message.byNumber.contains(number)) then Json.obj(declared*)
+    else {
+      val unknown = grouped.iterator
+        .filterNot((number, _) => message.byNumber.contains(number))
+        .toList
+        .sortBy((number, _) => number)
+        .map((number, values) =>
+          s"unknown_$number" -> (if values.sizeIs == 1 then values.head else Json.arr(values*))
+        )
 
-    Json.obj((declared ++ unknown)*)
+      Json.obj((declared ++ unknown)*)
+    }
   }
 
   /** How a field's occurrences become one JSON value.
@@ -265,10 +283,10 @@ object ProtobufPayload {
         readVarint(bytes, offset, until).map((raw, next) => (varintAs(file, declared, raw), next))
 
       case Fixed64Wire =>
-        readFixed(bytes, offset, 8, until).map((raw, next) => (fixed64As(declared, raw), next))
+        readFixed64(bytes, offset, until).map((raw, next) => (fixed64As(declared, raw), next))
 
       case Fixed32Wire =>
-        readFixed(bytes, offset, 4, until).map((raw, next) => (fixed32As(declared, raw.toInt), next))
+        readFixed32(bytes, offset, until).map((raw, next) => (fixed32As(declared, raw), next))
 
       case LengthDelimitedWire =>
         readVarint(bytes, offset, until).flatMap { (length, afterLength) =>
@@ -351,16 +369,20 @@ object ProtobufPayload {
       from: Int,
       until: Int
   ): Either[String, Json] = {
+    val builder = Vector.newBuilder[Json]
+
     @tailrec
-    def loop(offset: Int, collected: List[Json]): Either[String, List[Json]] =
-      if offset >= until then Right(collected.reverse)
+    def loop(offset: Int): Either[String, Json] =
+      if offset >= until then Right(Json.fromValues(builder.result()))
       else
         packedOne(file, field, bytes, offset, until) match {
           case Left(problem) => Left(problem)
-          case Right((value, next)) => loop(next, value :: collected)
+          case Right((value, next)) =>
+            val _ = builder += value
+            loop(next)
         }
 
-    loop(from, Nil).map(values => Json.arr(values*))
+    loop(from)
   }
 
   private def packedOne(
@@ -372,9 +394,9 @@ object ProtobufPayload {
   ): Either[String, (Json, Int)] =
     field.fieldType match {
       case ProtoType.Fixed32 | ProtoType.SFixed32 | ProtoType.Float =>
-        readFixed(bytes, offset, 4, until).map((raw, next) => (fixed32As(Some(field), raw.toInt), next))
+        readFixed32(bytes, offset, until).map((raw, next) => (fixed32As(Some(field), raw), next))
       case ProtoType.Fixed64 | ProtoType.SFixed64 | ProtoType.Double =>
-        readFixed(bytes, offset, 8, until).map((raw, next) => (fixed64As(Some(field), raw), next))
+        readFixed64(bytes, offset, until).map((raw, next) => (fixed64As(Some(field), raw), next))
       case _ =>
         readVarint(bytes, offset, until).map((raw, next) => (varintAs(file, Some(field), raw), next))
     }
@@ -460,9 +482,6 @@ object ProtobufPayload {
     * Ten bytes is the maximum: a 64-bit value in seven-bit groups. An eleventh continuation bit means the
     * bytes are not a varint, and saying so is better than looping until the array ends.
     */
-  private def readVarint(bytes: Array[Byte], offset: Int): Either[String, (Long, Int)] =
-    readVarint(bytes, offset, bytes.length)
-
   private def readVarint(bytes: Array[Byte], offset: Int, until: Int): Either[String, (Long, Int)] = {
     @tailrec
     def loop(index: Int, shift: Int, acc: Long): Either[String, (Long, Int)] =
@@ -480,26 +499,56 @@ object ProtobufPayload {
     loop(offset, 0, 0L)
   }
 
-  /** A fixed-width little-endian value, and the offset after it. */
-  private def readFixed(
-      bytes: Array[Byte],
-      offset: Int,
-      width: Int,
-      until: Int
-  ): Either[String, (Long, Int)] =
-    if width > until - offset then
-      Left(s"the record ends in the middle of a $width-byte value; it is truncated or is not Protobuf")
+  /** A 32-bit little-endian fixed-width value, and the offset after it. */
+  private def readFixed32(bytes: Array[Byte], offset: Int, until: Int): Either[String, (Int, Int)] =
+    if 4 > until - offset then
+      Left("the record ends in the middle of a 4-byte value; it is truncated or is not Protobuf")
     else {
       val value =
-        (0 until width).foldLeft(0L)((acc, index) => acc | ((bytes(offset + index) & 0xffL) << (8 * index)))
-      Right((value, offset + width))
+        (bytes(offset) & 0xff) |
+          ((bytes(offset + 1) & 0xff) << 8) |
+          ((bytes(offset + 2) & 0xff) << 16) |
+          ((bytes(offset + 3) & 0xff) << 24)
+      Right((value, offset + 4))
+    }
+
+  /** A 64-bit little-endian fixed-width value, and the offset after it. */
+  private def readFixed64(bytes: Array[Byte], offset: Int, until: Int): Either[String, (Long, Int)] =
+    if 8 > until - offset then
+      Left("the record ends in the middle of a 8-byte value; it is truncated or is not Protobuf")
+    else {
+      val value =
+        (bytes(offset) & 0xffL) |
+          ((bytes(offset + 1) & 0xffL) << 8) |
+          ((bytes(offset + 2) & 0xffL) << 16) |
+          ((bytes(offset + 3) & 0xffL) << 24) |
+          ((bytes(offset + 4) & 0xffL) << 32) |
+          ((bytes(offset + 5) & 0xffL) << 40) |
+          ((bytes(offset + 6) & 0xffL) << 48) |
+          ((bytes(offset + 7) & 0xffL) << 56)
+      Right((value, offset + 8))
     }
 
   private def text(bytes: Array[Byte], from: Int, until: Int): String =
     new String(bytes, from, until - from, StandardCharsets.UTF_8)
 
   private def base64(bytes: Array[Byte], from: Int, until: Int): String =
-    Base64.getEncoder.encodeToString(bytes.slice(from, until))
+    if from >= until then ""
+    else {
+      val encoded = Base64.getEncoder.encode(ByteBuffer.wrap(bytes, from, until - from))
+      if encoded.hasArray then
+        new String(
+          encoded.array(),
+          encoded.arrayOffset() + encoded.position(),
+          encoded.remaining(),
+          StandardCharsets.ISO_8859_1
+        )
+      else {
+        val out = new Array[Byte](encoded.remaining())
+        val _ = encoded.get(out)
+        new String(out, StandardCharsets.ISO_8859_1)
+      }
+    }
 
   /** The bytes as text, when they are text: valid UTF-8 with no control characters in it.
     *

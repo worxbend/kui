@@ -129,6 +129,47 @@ final class PrometheusProtocolSuite extends FunSuite {
     assertEquals(input.map(_.to.instant), Right(to))
   }
 
+  test("RangeQuery provides structural equality, consistent hashCode, CanEqual, and redacted toString") {
+    val from = Instant.parse("2026-09-20T12:00:00Z")
+    val to = Instant.parse("2026-09-20T12:05:00Z")
+    val otherQuery = CompiledPromQuery
+      .compile(queryId, "max(kafka_consumergroup_group_lag)")
+      .fold(problem => fail(problem.toString), identity)
+
+    val a = RangeQuery.create(query, from, to, 1.minute, maxPoints = 10).fold(p => fail(p.toString), identity)
+    val b =
+      RangeQuery.create(query, from, to, 60.seconds, maxPoints = 100).fold(p => fail(p.toString), identity)
+    val c = RangeQuery.create(query, from, to, 1.minute, maxPoints = 6).fold(p => fail(p.toString), identity)
+    val differentQuery =
+      RangeQuery.create(otherQuery, from, to, 1.minute, maxPoints = 10).fold(p => fail(p.toString), identity)
+    val differentRange =
+      RangeQuery
+        .create(query, from, to.plusSeconds(60), 1.minute, maxPoints = 10)
+        .fold(p => fail(p.toString), identity)
+    val differentStep =
+      RangeQuery.create(query, from, to, 30.seconds, maxPoints = 20).fold(p => fail(p.toString), identity)
+
+    val _ = summon[CanEqual[RangeQuery, RangeQuery]]
+    assertEquals(a, a)
+    assertEquals(a, b)
+    assertEquals(b, a)
+    assertEquals(b, c)
+    assertEquals(a, c)
+    assertEquals(a.hashCode, b.hashCode)
+    assertEquals(a.hashCode, c.hashCode)
+    assertNotEquals(a, differentQuery)
+    assertNotEquals(a, differentRange)
+    assertNotEquals(a, differentStep)
+    assert(!a.equals("not-a-range-query"))
+
+    val rendered = a.toString
+    assertEquals(
+      rendered,
+      s"RangeQuery(id=${query.id.value}, from=${a.from.wireValue}, to=${a.to.wireValue}, step=60)"
+    )
+    assert(!rendered.contains("kafka_consumergroup"), rendered)
+  }
+
   test("a one-instant range is one point") {
     val at = Instant.parse("2026-09-20T12:00:00Z")
 

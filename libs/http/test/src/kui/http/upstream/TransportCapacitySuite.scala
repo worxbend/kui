@@ -232,6 +232,35 @@ final class TransportCapacitySuite extends KuiIOSuite {
     }
   }
 
+  test("concurrent send calls racing transport release never leak IllegalStateException") {
+    fixture.use { server =>
+      List.fill(5)(()).traverse_ { _ =>
+        for {
+          allocated <- managed(HttpTls.Capacity(finite = 4, streaming = 4, queuedPerPool = 16)).allocated
+          ((backend, diagnostics), release) = allocated
+          close <- release.memoize
+          senders <- List
+            .fill(16)(
+              basicRequest
+                .get(server.uri)
+                .header("X-Finite", "true")
+                .send(backend)
+                .attempt
+                .start
+            )
+            .sequence
+          _ <- close.timeout(3.seconds)
+          results <- senders.parTraverse(_.joinWithNever).timeout(3.seconds)
+          ownersAfter <- diagnostics.ownedRequests
+        } yield {
+          val leaked = results.collect { case Left(err: IllegalStateException) => err }
+          assertEquals(leaked, Nil, s"leaked raw IllegalStateException on shutdown: $leaked")
+          assertEquals(ownersAfter, 0)
+        }
+      }
+    }
+  }
+
   test("response classification follows both branches and ignores request body capabilities") {
     val stream = asStreamAlwaysUnsafe(Fs2Streams[IO]).delegate
     assert(HttpTls.streamsResponse(sttp.client4.ResponseAsBoth(stream, asStringAlways.delegate)))

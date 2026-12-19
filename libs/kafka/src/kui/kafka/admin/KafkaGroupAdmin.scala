@@ -43,6 +43,13 @@ object KafkaGroupAdmin {
       log: Option[Logger[F]] = None
   ): GroupAdmin[F] = new Impl[F](pool, log)
 
+  final private case class ListingAcc(
+      matched: List[GroupListing],
+      totalSeen: Int,
+      nonConsumer: Int,
+      unaddressable: Int
+  )
+
   /** Every method of the port has a body here; `GroupTypesSuite` asserts reflectively that none is missing,
     * so a signature added to the trait cannot arrive without one.
     */
@@ -98,24 +105,36 @@ object KafkaGroupAdmin {
           for {
             listings <- KafkaFutures.fromFuture(Async[F].delay(result.valid()))
             failures <- KafkaFutures.fromFuture(Async[F].delay(result.errors()))
-            seen = listings.asScala.toList
-            consumerGroups = seen.filter(raw => AdminConversions.isConsumerGroup(raw.`type`.toScala))
-            reasons = failures.asScala.toList.map(coordinatorFailure)
-            converted = consumerGroups.map(AdminConversions.groupListing)
-            // Today only the legacy empty id lands here. It is dropped rather than raised: one row KUI
-            // cannot address must not cost the operator every other row on the page.
-            unaddressable = converted.count(_.isLeft)
-            groups = converted
-              .collect { case Right(listing) => listing }
-              // The in-memory half of the filter. It runs on both paths: on the broker-filtered one it
-              // removes nothing, and running it unconditionally is what keeps the two paths' answers
-              // identical rather than merely intended to be.
-              .filter(listing => matches(states, listing))
-              .sortBy(_.groupId.value)
+            acc = listings.asScala.foldLeft(ListingAcc(Nil, 0, 0, 0)) { (current, raw) =>
+              if !AdminConversions.isConsumerGroup(raw.`type`.toScala) then
+                current.copy(
+                  totalSeen = current.totalSeen + 1,
+                  nonConsumer = current.nonConsumer + 1
+                )
+              else
+                // Today only the legacy empty id lands in Left. It is dropped rather than raised: one row
+                // KUI cannot address must not cost the operator every other row on the page.
+                AdminConversions.groupListing(raw) match {
+                  case Left(_) =>
+                    current.copy(
+                      totalSeen = current.totalSeen + 1,
+                      unaddressable = current.unaddressable + 1
+                    )
+                  case Right(listing) =>
+                    // The in-memory half of the filter. It runs on both paths: on the broker-filtered one it
+                    // removes nothing, and running it unconditionally is what keeps the two paths' answers
+                    // identical rather than merely intended to be.
+                    val nextMatched =
+                      if matches(states, listing) then listing :: current.matched else current.matched
+                    current.copy(matched = nextMatched, totalSeen = current.totalSeen + 1)
+                }
+            }
+            groups = acc.matched.sortBy(_.groupId.value)
+            reasons = failures.asScala.iterator.map(coordinatorFailure).toList
             // Nothing answered, and something failed. "There are no groups" and "no coordinator would
             // tell me" are different screens, so this is a failure rather than an empty list.
             _ <-
-              if groups.isEmpty && seen.isEmpty && reasons.nonEmpty then
+              if groups.isEmpty && acc.totalSeen == 0 && reasons.nonEmpty then
                 Async[F].raiseError[Unit](
                   failures.asScala.headOption.getOrElse(
                     new IllegalStateException("every coordinator failed to list groups")
@@ -125,12 +144,12 @@ object KafkaGroupAdmin {
             _ <- logged(
               _.debug(
                 s"cluster ${conn.id.value} listed ${groups.size} consumer group(s); " +
-                  s"${seen.size - consumerGroups.size} non-consumer group(s) dropped; " +
-                  s"$unaddressable group(s) with an id KUI cannot address dropped; " +
+                  s"${acc.nonConsumer} non-consumer group(s) dropped; " +
+                  s"${acc.unaddressable} group(s) with an id KUI cannot address dropped; " +
                   s"${reasons.size} coordinator(s) did not answer"
               )
             )
-          } yield GroupListingResult(groups, reasons, seen.size - consumerGroups.size)
+          } yield GroupListingResult(groups, reasons, acc.nonConsumer)
         }
       }
 
@@ -267,10 +286,17 @@ object KafkaGroupAdmin {
         partitions: Option[Set[TopicPartition]],
         requireStable: Boolean
     ): F[Either[KuiError, BatchResult[GroupId, List[CommittedOffset]]]] =
-      runChunked(conn, groups)(
-        chunk => offsetsChunk(conn, chunk, partitions, requireStable),
-        KafkaErrorMapper.map(GroupAdmin.Operation.Offsets, _, apiTimeout(conn))
-      )
+      if groups.isEmpty then Async[F].pure(Right(BatchResult.empty[GroupId, List[CommittedOffset]]))
+      else {
+        val spec = new ListConsumerGroupOffsetsSpec()
+        partitions.foreach(wanted =>
+          spec.topicPartitions(wanted.iterator.map(AdminConversions.kafkaPartition).toList.asJava): Unit
+        )
+        runChunked(conn, groups)(
+          chunk => offsetsChunk(conn, chunk, spec, requireStable),
+          KafkaErrorMapper.map(GroupAdmin.Operation.Offsets, _, apiTimeout(conn))
+        )
+      }
 
     /** One multi-group `listConsumerGroupOffsets` (KIP-709, Kafka 3.3), downgraded to one call per group when
       * the broker will not take the multi-group form.
@@ -282,17 +308,12 @@ object KafkaGroupAdmin {
     private def offsetsChunk(
         conn: ClusterConnection,
         chunk: List[GroupId],
-        partitions: Option[Set[TopicPartition]],
+        spec: ListConsumerGroupOffsetsSpec,
         requireStable: Boolean
     ): F[BatchResult[GroupId, List[CommittedOffset]]] =
       pool
         .run(conn, GroupAdmin.Operation.Offsets) { admin =>
-          val spec = new ListConsumerGroupOffsetsSpec()
-          partitions.foreach(wanted =>
-            spec.topicPartitions(wanted.toList.map(AdminConversions.kafkaPartition).asJava): Unit
-          )
-
-          val request = chunk.map(id => id.value -> spec).toMap.asJava
+          val request = chunk.iterator.map(id => id.value -> spec).toMap.asJava
           val options = new ListConsumerGroupOffsetsOptions().requireStable(requireStable)
 
           KafkaFutures.withPending(
@@ -312,7 +333,7 @@ object KafkaGroupAdmin {
                 s"cluster ${conn.id.value} does not support requireStable committed offsets; " +
                   "asking without it"
               )
-            ) >> offsetsChunk(conn, chunk, partitions, requireStable = false)
+            ) >> offsetsChunk(conn, chunk, spec, requireStable = false)
         }
 
     /** One group's committed offsets. A refused `requireStable` always escapes, whatever `suppressible` would

@@ -639,6 +639,49 @@ final class SseSuite extends CatsEffectSuite {
     assert(!SseEvent.data("row", Json.obj()).isTerminal)
   }
 
+  test("a failing or throwing logger in atMostOneTerminal still delivers the terminal event cleanly") {
+    val failingEffects = new (IO ~> IO) {
+      def apply[A](fa: IO[A]): IO[A] = IO.raiseError(new IllegalStateException("warn failed"))
+    }
+    val throwingEagerly = new (IO ~> IO) {
+      def apply[A](fa: IO[A]): IO[A] = throw new IllegalStateException("warn threw")
+    }
+    val chunk = Chunk(
+      SseEvent.data("row", Json.fromInt(1)),
+      SseEvent.done(DoneReason.Limit, None),
+      SseEvent.data("row", Json.fromInt(2))
+    )
+
+    val program = for {
+      base <- FakeStructuredLogger[IO]
+      viaFailing <- Sse
+        .stream[IO](
+          Stream.chunk(chunk),
+          SseConfig.default,
+          streamName,
+          Telemetry.noop[IO],
+          base.mapK(failingEffects)
+        )
+        .compile
+        .toList
+      viaThrowing <- Sse
+        .stream[IO](
+          Stream.chunk(chunk),
+          SseConfig.default,
+          streamName,
+          Telemetry.noop[IO],
+          base.mapK(throwingEagerly)
+        )
+        .compile
+        .toList
+    } yield (viaFailing, viaThrowing)
+
+    TestControl.executeEmbed(program).map { case (viaFailing, viaThrowing) =>
+      assertEquals(viaFailing.map(_.name), List("row", SseEventName.Done))
+      assertEquals(viaThrowing.map(_.name), List("row", SseEventName.Done))
+    }
+  }
+
   test("atMostOneTerminal truncates multi-element chunks in place and logs dropped count") {
     val chunk = Chunk(
       SseEvent.data("row", Json.fromInt(1)),

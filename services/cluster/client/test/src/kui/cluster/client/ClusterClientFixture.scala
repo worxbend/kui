@@ -68,6 +68,8 @@ object ClusterClientFixture {
       /** `None` means the change stream cannot be opened at all. */
       events: Option[Stream[IO, Byte]] = Some(Stream.never[IO]),
       streamStatus: StatusCode = StatusCode.Ok,
+      streamHeaders: List[Header] = Nil,
+      streamOverride: Option[IO[sttp.client4.Response[StubBody]]] = None,
       beforeProfileAnswer: IO[Unit] = IO.unit,
       listOverride: Option[IO[sttp.client4.Response[StubBody]]] = None,
       profileOverride: Option[IO[sttp.client4.Response[StubBody]]] = None
@@ -84,7 +86,8 @@ object ClusterClientFixture {
       path: String,
       ifNoneMatch: Option[String],
       followRedirects: Boolean = false,
-      maxResponseBodyLength: Option[Long] = None
+      maxResponseBodyLength: Option[Long] = None,
+      readTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.Duration.Undefined
   )
 
   final class Fake(
@@ -123,7 +126,8 @@ object ClusterClientFixture {
                 path,
                 ifNoneMatch,
                 request.options.followRedirects,
-                request.options.maxResponseBodyLength
+                request.options.maxResponseBodyLength,
+                request.options.readTimeout
               )
             ) >>
             behaviour.get.flatMap(current =>
@@ -138,9 +142,11 @@ object ClusterClientFixture {
         current: Behaviour
     ): IO[sttp.client4.Response[StubBody]] =
       if path.endsWith("/stream") then
-        current.events match {
-          case None => IO.raiseError(new RuntimeException("connection refused"))
-          case Some(body) => IO.pure(ResponseStub.adjust(body, current.streamStatus))
+        current.streamOverride.getOrElse {
+          current.events match {
+            case None => IO.raiseError(new RuntimeException("connection refused"))
+            case Some(body) => IO.pure(ResponseStub.adjust(body, current.streamStatus, current.streamHeaders))
+          }
         }
       else if path.endsWith("/profile") then
         current.profileOverride.getOrElse {

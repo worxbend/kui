@@ -569,4 +569,105 @@ final class ClusterSerdesSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("cooldown gate skips rebuilds until earliest nextRetryAt and honors non-positive retryAfter") {
+    val zeroRetryProgram = for {
+      probe <- scripted {
+        case 1 => IO.pure(Left("down-1"))
+        case 2 => IO.pure(Left("down-2"))
+        case _ => IO.pure(Right(()))
+      }
+      _ <- ClusterSerdes
+        .resource[IO](SerdeProfile(cluster, 1L, rules, Map.empty), List(probe.factory), Duration.Zero)
+        .use { cs =>
+          for {
+            first <- askForRegistry(cs)
+            second <- askForRegistry(cs)
+            events <- probe.events.get
+            _ <- IO {
+              assertUnavailable(first, "down-2")
+              assertEquals(second.map(_.name), Right(SerdeName.SchemaRegistry))
+              assertEquals(events, Vector("acquire-1", "acquire-2", "release-2", "acquire-3"))
+            }
+          } yield ()
+        }
+    } yield ()
+
+    val staggeredProgram = for {
+      attemptsA <- Ref.of[IO, Int](0)
+      attemptsB <- Ref.of[IO, Int](0)
+      serdeA = new SimpleSerde[IO] {
+        val name: SerdeName = SerdeName.unsafe("CustomA")
+        val summary: String = "custom A"
+        def decode(h: List[RawHeader], b: Array[Byte]): Either[DeserializeFailure, DeserializeResult] =
+          Right(DeserializeResult.text("a"))
+        def encode(i: String, h: List[RawHeader]): Either[SerializeFailure, Array[Byte]] =
+          Right(Array.emptyByteArray)
+        def claims(sample: Array[Byte]): Boolean = false
+      }
+      serdeB = new SimpleSerde[IO] {
+        val name: SerdeName = SerdeName.unsafe("CustomB")
+        val summary: String = "custom B"
+        def decode(h: List[RawHeader], b: Array[Byte]): Either[DeserializeFailure, DeserializeResult] =
+          Right(DeserializeResult.text("b"))
+        def encode(i: String, h: List[RawHeader]): Either[SerializeFailure, Array[Byte]] =
+          Right(Array.emptyByteArray)
+        def claims(sample: Array[Byte]): Boolean = false
+      }
+      factoryA = new SerdeFactory[IO] {
+        val name: SerdeName = serdeA.name
+        val describe: SerdeDescription = SerdeDescription(name, "custom A", false)
+        def create(profile: SerdeProfile): Resource[IO, Either[String, Serde[IO]]] =
+          Resource.eval(attemptsA.updateAndGet(_ + 1)).map { n =>
+            if n == 1 then Left("a-down") else Right(serdeA)
+          }
+      }
+      factoryB = new SerdeFactory[IO] {
+        val name: SerdeName = serdeB.name
+        val describe: SerdeDescription = SerdeDescription(name, "custom B", false)
+        def create(profile: SerdeProfile): Resource[IO, Either[String, Serde[IO]]] =
+          Resource.eval(attemptsB.updateAndGet(_ + 1)).evalMap {
+            case 1 => IO.pure(Left("b-down-1"))
+            case 2 => IO.sleep(10.seconds).as(Left("b-down-2"))
+            case _ => IO.pure(Right(serdeB))
+          }
+      }
+      _ <- ClusterSerdes
+        .resource[IO](SerdeProfile(cluster, 1L, Rules.empty, Map.empty), List(factoryA, factoryB), cooldown)
+        .use { cs =>
+          for {
+            // Multiple calls during cooldown do not trigger rebuilds.
+            _ <- List.fill(10)(cs.allF).sequence
+            beforeCooldownA <- attemptsA.get
+            beforeCooldownB <- attemptsB.get
+            // At t = 30s: both due; A recovers immediately, B takes 10s and fails at t = 40s.
+            _ <- IO.sleep(cooldown)
+            afterFirst <- cs.allF
+            midCooldownB <- attemptsB.get
+            // At t = 65s (25s after B failed at t = 40s): still inside B's cooldown.
+            _ <- IO.sleep(cooldown - 5.seconds)
+            _ <- List.fill(5)(cs.allF).sequence
+            stillWaitingB <- attemptsB.get
+            // At t = 70s (30s after B failed at t = 40s): B recovers.
+            _ <- IO.sleep(5.seconds)
+            afterSecond <- cs.allF
+            finalA <- attemptsA.get
+            finalB <- attemptsB.get
+            _ <- IO {
+              assertEquals(beforeCooldownA, 1)
+              assertEquals(beforeCooldownB, 1)
+              assert(afterFirst.exists(_.name == serdeA.name))
+              assert(!afterFirst.exists(_.name == serdeB.name))
+              assertEquals(midCooldownB, 2)
+              assertEquals(stillWaitingB, 2)
+              assert(afterSecond.exists(_.name == serdeB.name))
+              assertEquals(finalA, 2)
+              assertEquals(finalB, 3)
+            }
+          } yield ()
+        }
+    } yield ()
+
+    TestControl.executeEmbed(zeroRetryProgram) *> TestControl.executeEmbed(staggeredProgram)
+  }
 }

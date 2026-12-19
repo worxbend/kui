@@ -446,4 +446,73 @@ final class ClusterSerdeSourceSuite extends KuiIOSuite {
       }
     }
   }
+
+  test(
+    "autodetection via detectFirst decodes a claimed payload once and preserves metrics and skipped notes"
+  ) {
+    val countingName = SerdeName.unsafe("CountingProto")
+    val magic: Byte = 0x7f.toByte
+    val payload: Array[Byte] = Array(magic, 1.toByte, 2.toByte)
+
+    for {
+      decodeCalls <- Ref.of[IO, Int](0)
+      failed <- Ref.of[IO, List[(SerdeName, Target, TopicName)]](Nil)
+      detected <- Ref.of[IO, List[SerdeName]](Nil)
+      countingFactory = new SerdeFactory[IO] {
+        def name: SerdeName = countingName
+        def describe: SerdeDescription =
+          SerdeDescription(countingName, "Counting autodetect serde", coveredByIntegrationTest = false)
+        def create(profile: SerdeProfile): Resource[IO, Either[String, Serde[IO]]] =
+          Resource.pure(
+            Right(new Serde[IO] with kui.serde.SampleDetector {
+              def name: SerdeName = countingName
+              def describe: SerdeDescription =
+                SerdeDescription(countingName, "Counting autodetect serde", coveredByIntegrationTest = false)
+              def canDeserialize(topic: TopicName, target: Target): IO[Boolean] = IO.pure(true)
+              def canSerialize(topic: TopicName, target: Target): IO[Boolean] = IO.pure(false)
+              def preferable(topic: TopicName, target: Target): IO[Boolean] = IO.pure(false)
+              def schema(topic: TopicName, target: Target): IO[Option[SchemaDescription]] = IO.pure(None)
+              def parameters(topic: TopicName, target: Target): IO[List[SerdeParameter]] = IO.pure(Nil)
+              def claims(sample: Array[Byte]): Boolean = sample.headOption.contains(magic)
+              def deserializer(topic: TopicName, target: Target): IO[Deserializer[IO]] =
+                IO.pure(new Deserializer[IO] {
+                  def serde: SerdeName = countingName
+                  def deserialize(
+                      headers: List[RawHeader],
+                      bytes: Array[Byte]
+                  ): IO[Either[DeserializeFailure, DeserializeResult]] =
+                    decodeCalls.update(_ + 1).as(Right(DeserializeResult.json("""{"decoded":true}""")))
+                })
+              def serializer(
+                  topic: TopicName,
+                  target: Target,
+                  params: Map[String, String]
+              ): IO[Serializer[IO]] =
+                IO.raiseError(new AssertionError("unexpected serializer call"))
+            })
+          )
+      }
+      result <- ClusterSerdes
+        .resource[IO](profile, List(brokenFactory, countingFactory))
+        .use { serdes =>
+          new ClusterSerdeSource[IO](Map(cluster -> serdes), decodeMetrics(failed, detected))
+            .decodeWithError(cluster, topic, Target.Value, requested = None, bytes = Some(payload))
+        }
+      calls <- decodeCalls.get
+      failures <- failed.get
+      detections <- detected.get
+    } yield {
+      assertEquals(calls, 1, "autodetected payload must be decoded once, not re-decoded via withFallback")
+      assertEquals(result._1.serde, countingName)
+      assertEquals(result._1.text, """{"decoded":true}""")
+      assertEquals(result._1.absent, false)
+      assertEquals(
+        result._2.map(e => (e.target, e.serde)),
+        Some((Target.Value, registry)),
+        "skipped unavailable configured serde note must still be attached"
+      )
+      assertEquals(failures, Nil)
+      assertEquals(detections, List(countingName))
+    }
+  }
 }

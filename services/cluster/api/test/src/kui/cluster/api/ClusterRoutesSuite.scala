@@ -21,7 +21,7 @@ import kui.cluster.application.*
 import kui.cluster.domain.LogDirError
 import kui.contracts.KuiEndpoint
 import kui.http.principal.RbacGuard
-import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError}
+import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, InfrastructureError}
 import kui.kernel.{BrokerId, ClusterId, UserName}
 import kui.observability.Telemetry
 import kui.security.{PrincipalClaims, PrincipalCodec, PrincipalKind, RequestDigest, SignedPrincipal}
@@ -502,6 +502,30 @@ final class ClusterRoutesSuite extends CatsEffectSuite {
         ) *> post(service, "/internal/v1/clusters/prod-eu/refresh").map(response =>
           assert(!response.body.contains(ClusterFixtures.Canary), response.body)
         )
+    }
+  }
+
+  test("anUnknownBrokerIdIsFourHundredWithFieldErrorOnBrokerConfigsAndLogDirs") {
+    val unknownBroker = ApplicationError.Invalid(
+      "broker '99' does not exist on cluster 'Production EU'",
+      List(FieldError.of("brokerId", "must be the id of a broker in this cluster"))
+    )
+
+    val brokers = new ClusterFixtures.StubBrokers(
+      dirs = Left(unknownBroker),
+      configView = Left(unknownBroker)
+    )
+
+    server(brokers = brokers).use { service =>
+      for {
+        configsResp <- get(service, "/internal/v1/clusters/prod-eu/brokers/99/configs")
+        logDirsResp <- get(service, "/internal/v1/clusters/prod-eu/log-dirs?brokerId=99")
+      } yield List(configsResp, logDirsResp).foreach { response =>
+        assertEquals(response.code.code, 400, response.body)
+        val cursor = body(response).hcursor
+        assertEquals(cursor.get[String]("code"), Right(ErrorCode.Validation.wire))
+        assertEquals(cursor.downField("details").downN(0).get[String]("field"), Right("brokerId"))
+      }
     }
   }
 

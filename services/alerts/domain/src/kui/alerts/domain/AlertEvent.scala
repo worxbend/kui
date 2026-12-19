@@ -261,12 +261,14 @@ object AlertEvent {
       resolution = None
     )
 
-  /** Newest first, and ties broken by id so that two events opened in the same millisecond order the same way
-    * on every request. A feed whose rows swap places between two polls of the same unchanged data is one
-    * nobody can read.
+  /** Newest first, and ties broken by id so that two events opened at the same instant order the same way on
+    * every request. A feed whose rows swap places between two polls of the same unchanged data is one nobody
+    * can read.
     */
   given Ordering[AlertEvent] =
-    Ordering.by[AlertEvent, (Long, String)](event => (-event.openedAt.toEpochMilli, event.id.value))
+    Ordering.by[AlertEvent, (Instant, String)](event => (event.openedAt, event.id.value))(using
+      Ordering.Tuple2(using Ordering[Instant].reverse, Ordering.String)
+    )
 
   given CanEqual[AlertEvent, AlertEvent] = CanEqual.derived
 }

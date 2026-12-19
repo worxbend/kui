@@ -36,47 +36,73 @@ object SerdeAutodetect {
       sample: Option[Array[Byte]]
   ): F[List[SerdeName]] =
     candidates
-      .traverse(serde => wanted(serde, topic, target, sample).map(yes => Option.when(yes)(serde.name)))
+      .traverse(serde =>
+        probe(serde, topic, target, sample).map(res => Option.when(res.isDefined)(serde.name))
+      )
       .map(_.flatten)
 
-  private def wanted[F[_]: Sync](
+  /** Short-circuiting variant of [[rank]] for callers that only need the winning serde.
+    *
+    * Stops at the first candidate that accepts the topic and (when `sample` is present) decodes the sample,
+    * returning both the winning serde and its already-verified [[DeserializeResult]] so callers do not have
+    * to decode the sample a second time. When `sample` is `None`, the returned `Option[DeserializeResult]` is
+    * `None`.
+    */
+  def detectFirst[F[_]: Sync](
+      candidates: List[Serde[F]],
+      topic: TopicName,
+      target: Target,
+      sample: Option[Array[Byte]]
+  ): F[Option[(Serde[F], Option[DeserializeResult])]] =
+    Sync[F].tailRecM(candidates) {
+      case Nil => Right(none[(Serde[F], Option[DeserializeResult])]).pure[F]
+      case serde :: tail =>
+        probe(serde, topic, target, sample).map {
+          case Some(decoded) => Right(Some((serde, decoded)))
+          case None => Left(tail)
+        }
+    }
+
+  private def probe[F[_]: Sync](
       serde: Serde[F],
       topic: TopicName,
       target: Target,
       sample: Option[Array[Byte]]
-  ): F[Boolean] =
+  ): F[Option[Option[DeserializeResult]]] =
     serde.canDeserialize(topic, target).flatMap {
-      case false => false.pure[F]
+      case false => none[Option[DeserializeResult]].pure[F]
       case true =>
         sample match {
-          case None => serde.preferable(topic, target)
+          case None =>
+            serde.preferable(topic, target).map(yes => Option.when(yes)(none[DeserializeResult]))
           case Some(bytes) =>
             serde match {
-              case detector: SampleDetector if detector.claims(bytes) => decodes(serde, topic, target, bytes)
+              case detector: SampleDetector if detector.claims(bytes) =>
+                decodeSample(serde, topic, target, bytes).map(_.map(Some(_)))
               // A serde that cannot look at bytes is never auto-detected. `Base64` and `Hex` are the
               // reason: they render any payload, so a rule that ranked whatever decodes successfully would
               // rank them for everything and rank them first for nothing anyone wanted.
-              case _ => false.pure[F]
+              case _ => none[Option[DeserializeResult]].pure[F]
             }
         }
     }
 
   /** The claim, verified. `claims` is a cheap look at the bytes; this is the decode itself, and the two can
-    * disagree — a JSON payload that parses but exceeds a nesting limit, say. Where they disagree the decode
-    * wins, because it is the thing that will actually run.
+    * disagree — a JSON payload that starts with `{` but fails to parse or exceeds a nesting limit, say. Where
+    * they disagree the decode wins, because it is the thing that will actually run.
     *
     * It goes through `Deserializers.attempt` like every other decode in KUI, which is why this function needs
     * `Sync` rather than the `Monad` the task spec named: a third-party serde that throws while being probed
     * would otherwise take down the picker, and a picker is exactly where an unfamiliar serde is first met.
     */
-  private def decodes[F[_]: Sync](
+  private def decodeSample[F[_]: Sync](
       serde: Serde[F],
       topic: TopicName,
       target: Target,
       bytes: Array[Byte]
-  ): F[Boolean] =
+  ): F[Option[DeserializeResult]] =
     serde
       .deserializer(topic, target)
       .flatMap(d => Deserializers.attempt(d, Nil, Some(bytes)))
-      .map(_.isRight)
+      .map(_.toOption)
 }

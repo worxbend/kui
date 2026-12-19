@@ -113,6 +113,11 @@ object StoreRecord {
       rawKey <- field[String]("key")
       key <- StoreKey.parse(rawKey)
       version <- field[Long]("version")
+      _ <- Either.cond(
+        version >= 1L,
+        (),
+        StoreError.MalformedRecord(rawKey, s"field 'version' must be >= 1, got $version")
+      )
       updatedAtRaw <- field[String]("updatedAt")
       updatedAt <- parseInstant(rawKey, updatedAtRaw)
       updatedBy <- field[String]("updatedBy")

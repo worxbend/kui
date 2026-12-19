@@ -40,6 +40,7 @@ object ClusterWriteMapping {
 
   private val ForbiddenPropertyNames: Set[String] = Set(
     "metric.reporters",
+    "security.providers",
     "ssl.provider",
     "ssl.keymanager.algorithm",
     "ssl.trustmanager.algorithm",
@@ -95,9 +96,12 @@ object ClusterWriteMapping {
   /** Validates caller-supplied Kafka client property overrides at the HTTP write/probe boundary.
     *
     * Because `ClientPropertyRenderer` applies overrides last, unrestricted keys would allow class loading
-    * (`*.class`, `*.classes`, `metric.reporters`, `ssl.provider`), OS command execution (`*.cmd`), OAuth
-    * SSRF/file URI loading (`*.endpoint.url`), local filesystem probing (`*.location`), admin timeout
-    * overrides, or silently clearing `ssl.endpoint.identification.algorithm` when `verifyHostname` is true.
+    * (`*.class`, `*.classes`, `metric.reporters`, `security.providers`, `ssl.provider`), OS command execution
+    * (`*.cmd`), OAuth SSRF/file URI loading (`*.endpoint.url`), local filesystem probing (`*.location`),
+    * admin timeout overrides, prefixed overrides of KUI-managed reserved keys (`*.sasl.jaas.config`, etc.),
+    * or silently clearing `ssl.endpoint.identification.algorithm` when `verifyHostname` is true. Keys are
+    * trimmed after checking for post-trim collisions so whitespace-padded sensitive keys cannot bypass
+    * classification, redaction, or store encryption.
     */
   private[api] def propertiesOf(
       raw: Map[String, String],
@@ -125,15 +129,32 @@ object ClusterWriteMapping {
       else Nil
     }
 
-    NonEmptyList.fromList(errors) match {
-      case None => Validated.validNel(ClientProperties.fromRaw(raw))
+    val duplicateErrors = raw.keys.toList
+      .groupBy(_.trim)
+      .toList
+      .collect {
+        case (trimmed, keys) if trimmed.nonEmpty && keys.size > 1 => trimmed
+      }
+      .sorted
+      .map(trimmed =>
+        FieldError.of(
+          "properties",
+          s"'$trimmed' is specified more than once after trimming whitespace"
+        )
+      )
+
+    NonEmptyList.fromList(errors ++ duplicateErrors) match {
+      case None =>
+        val trimmed = raw.map((key, value) => key.trim -> value)
+        Validated.validNel(ClientProperties.fromRaw(trimmed))
       case Some(failures) => Validated.invalid(failures)
     }
   }
 
   private def isForbiddenPropertyKey(normalized: String): Boolean =
     ForbiddenPropertySuffixes.exists(normalized.endsWith) ||
-      ForbiddenPropertyNames.exists(matchesNamedKey(normalized, _))
+      ForbiddenPropertyNames.exists(matchesNamedKey(normalized, _)) ||
+      ClusterProfile.ReservedPropertyKeys.exists(matchesNamedKey(normalized, _))
 
   private def matchesNamedKey(normalized: String, target: String): Boolean =
     normalized == target || normalized.endsWith(s".$target")

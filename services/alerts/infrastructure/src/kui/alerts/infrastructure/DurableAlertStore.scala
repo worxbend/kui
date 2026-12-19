@@ -182,9 +182,9 @@ object DurableAlertStore {
   val MaxWriteAttempts: Int = 4
   val MaxRebalancingGroups: Int = AlertProjection.MaxRebalancingGroups
 
-  private val MaxSubjectLength = 2048
-  private val MaxTitleLength = 1024
-  private val MaxDetailLength = 4096
+  private val MaxSubjectLength = 4200
+  private val MaxTitleLength = AlertProjection.MaxTitleLength
+  private val MaxDetailLength = AlertProjection.MaxDetailLength
   private val MaxActorLength = AlertProjection.MaxActorLength
   private val MaxErrorMessageLength = 2048
 
@@ -228,8 +228,8 @@ object DurableAlertStore {
         "severity" -> Json.fromString(event.severity.wire),
         "openedAt" -> event.openedAt.asJson,
         "lastSeenAt" -> event.lastSeenAt.asJson,
-        "title" -> Json.fromString(event.title),
-        "detail" -> Json.fromString(event.detail),
+        "title" -> Json.fromString(AlertProjection.boundTitle(event.title, event.key.rule)),
+        "detail" -> Json.fromString(AlertProjection.boundDetail(event.detail)),
         "resolution" -> Encoder.encodeOption(using alertResolutionCodec).apply(event.resolution)
       )
     }
@@ -323,10 +323,12 @@ object DurableAlertStore {
           "unmeasuredSubjects" -> Json.fromInt(count)
         )
       case RuleOutcome.NotEvaluated(error) =>
+        val message =
+          (if error.message.isEmpty then error.code.wire else error.message).take(MaxErrorMessageLength)
         Json.obj(
           "kind" -> Json.fromString("not-evaluated"),
           "code" -> Json.fromString(error.code.wire),
-          "message" -> Json.fromString(error.message.take(MaxErrorMessageLength))
+          "message" -> Json.fromString(message)
         )
     }
   )

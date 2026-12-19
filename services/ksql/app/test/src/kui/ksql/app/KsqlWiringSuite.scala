@@ -551,4 +551,92 @@ final class KsqlWiringSuite extends CatsEffectSuite {
         if holds(value) then IO.pure(value) else IO.sleep(10.millis) >> eventually(read)(holds)
       )
       .timeout(10.seconds)
+
+  test("makeWithLiveReadOnly toggles readOnly dynamically and keeps unknown clusters fail-closed") {
+    val ghost = ClusterId.unsafe("ghost")
+    val payload = StatementRequestDto("CREATE STREAM X (ID STRING);", None)
+    val payloadBytes = Printer.noSpaces.print(payload.asJson).getBytes(StandardCharsets.UTF_8)
+    val planPath = s"/internal/v1/clusters/${cluster.value}/ksql/statements/plan"
+    val ghostPlanPath = s"/internal/v1/clusters/${ghost.value}/ksql/statements/plan"
+
+    def signPost(path: String): IO[SignedPrincipal] =
+      IO.realTimeInstant.flatMap(now =>
+        loopbackCodec.sign(
+          PrincipalClaims(
+            subject = UserName.unsafe("alice"),
+            roles = Set.empty,
+            kind = PrincipalKind.Session,
+            sessionRef = None,
+            issuedAt = now,
+            expiresAt = now.plusSeconds(60L),
+            audience = KsqlApi.Id,
+            requestDigest = RequestDigests.of("POST", path, payloadBytes)
+          )
+        )
+      )
+
+    for {
+      live <- Ref.of[IO, Map[ClusterId, Boolean]](Map.empty)
+      logger <- FakeStructuredLogger[IO]
+      result <- KsqlWiring
+        .makeWithLiveReadOnly[IO](
+          clusters = List(configOf(None).copy(readOnly = true)),
+          policy = UrlPolicy.Dev,
+          rbac = RbacPolicy.Disabled,
+          cursorKey = Some(Secret("test-cursor-key")),
+          telemetry = Telemetry.noop[IO],
+          principals = loopbackCodec,
+          logger = logger,
+          readOnlyOf = live.get.map(m => m.get)
+        )
+        .use { server =>
+          val backend = TapirStreamStubInterpreter(
+            server.interceptors,
+            StreamBackendStub[IO, Fs2Streams[IO]](summon)
+          )
+            .whenServerEndpointsRunLogic(server.routes)
+            .backend()
+
+          def postPlan(path: String): IO[Response[String]] =
+            signPost(path).flatMap(token =>
+              basicRequest
+                .post(Uri.unsafeParse(s"http://ksql$path"))
+                .header(KuiEndpoint.PrincipalHeader, token.value)
+                .header(HttpHeaders.Csrf, "csrf")
+                .contentType("application/json")
+                .body(new String(payloadBytes, StandardCharsets.UTF_8))
+                .response(asStringAlways)
+                .send(backend)
+            )
+
+          for {
+            initialStaticReadOnly <- postPlan(planPath)
+            _ <- live.set(Map(cluster -> false, ghost -> false))
+            afterUnlock <- postPlan(planPath)
+            ghostStillRefused <- postPlan(ghostPlanPath)
+            _ <- live.set(Map(cluster -> true))
+            afterRelock <- postPlan(planPath)
+          } yield (initialStaticReadOnly, afterUnlock, ghostStillRefused, afterRelock)
+        }
+    } yield result match {
+      case (initialStaticReadOnly, afterUnlock, ghostStillRefused, afterRelock) =>
+        def codeOf(res: Response[String]): Either[io.circe.Error, String] =
+          parse(res.body).flatMap(_.hcursor.get[String]("code"))
+
+        assertEquals(initialStaticReadOnly.code.code, 403, initialStaticReadOnly.body)
+        assertEquals(codeOf(initialStaticReadOnly), Right("KUI-FORBIDDEN"))
+
+        // Live readOnly=false lifts the block so the use case runs (KUI-UNSUPPORTED because no ksqlDB is configured).
+        assertNotEquals(afterUnlock.code.code, 403, afterUnlock.body)
+        assertEquals(codeOf(afterUnlock), Right("KUI-UNSUPPORTED"))
+
+        // Unknown cluster stays fail-closed even when live lookup claims readOnly=false.
+        assertEquals(ghostStillRefused.code.code, 403, ghostStillRefused.body)
+        assertEquals(codeOf(ghostStillRefused), Right("KUI-FORBIDDEN"))
+
+        // Flipping back to readOnly=true blocks mutations immediately.
+        assertEquals(afterRelock.code.code, 403, afterRelock.body)
+        assertEquals(codeOf(afterRelock), Right("KUI-FORBIDDEN"))
+    }
+  }
 }

@@ -1,9 +1,9 @@
 package kui.schema.app
 
-import cats.Parallel
 import cats.data.NonEmptyList
 import cats.effect.kernel.{Async, Resource}
 import cats.syntax.all.*
+import cats.{Functor, Monad, Parallel}
 import org.typelevel.log4cats.StructuredLogger
 import sttp.client4.Backend
 import sttp.tapir.server.ServerEndpoint
@@ -141,6 +141,33 @@ object SchemaWiring {
       principals: PrincipalCodec[F],
       logger: StructuredLogger[F]
   ): Resource[F, SchemaServer[F]] =
+    makeWithLiveReadOnly[F](
+      clusters,
+      policy,
+      rbac,
+      telemetry,
+      principals,
+      logger,
+      readOnlyOf = Async[F].pure[ClusterId => Option[Boolean]](StaticOnly)
+    )
+
+  /** [[make]], with each cluster's `readOnly` read from a live source on every decision (mirroring
+    * `TopicWiring.makeWithLiveReadOnly`).
+    *
+    * Both the `ClusterRegistries` port consulted by schema registration/compatibility use cases and this
+    * service's [[RbacGuard.live]] consult `readOnlyOf` on every request so runtime `readOnly` toggles take
+    * effect immediately without restarting the service. Unknown clusters continue to fail closed to read-only
+    * at the RBAC guard.
+    */
+  def makeWithLiveReadOnly[F[_]: {Async, Parallel}](
+      clusters: List[ClusterConfig],
+      policy: UrlPolicy,
+      rbac: RbacPolicy,
+      telemetry: Telemetry[F],
+      principals: PrincipalCodec[F],
+      logger: StructuredLogger[F],
+      readOnlyOf: F[ClusterId => Option[Boolean]]
+  ): Resource[F, SchemaServer[F]] =
     for {
       meter <- Resource.eval(telemetry.meter(Instrumentation))
       rejections <- Resource.eval(PrincipalVerification.rejectionCounter[F](meter))
@@ -150,10 +177,11 @@ object SchemaWiring {
       ports <- portsFor[F](clusters, policy, telemetry, logger)
       _ <- Resource.eval(startupLog[F](clusters, logger))
 
-      registries = new ConfiguredClusterRegistries[F](
+      configured = new ConfiguredClusterRegistries[F](
         ConfiguredClusterRegistries.profilesOf(clusters),
         ports
       )
+      registries = liveReadOnlyRegistries[F](configured, readOnlyOf)
 
       audit = LoggingAuditSink.make[F](logger)
 
@@ -167,9 +195,9 @@ object SchemaWiring {
       capabilities = SchemaCapabilities.make[F](registries, logger)
 
       // Fail closed to read-only for unknown clusters so mutations are never admitted on unconfigured ids.
-      guard = RbacGuard.fromPolicy[F](
+      guard = RbacGuard.live[F](
         rbac,
-        cluster => ClusterFlags(clusters.find(_.id == cluster).forall(_.readOnly)),
+        liveClusterFlags[F](clusters, readOnlyOf),
         logger
       )
 
@@ -198,6 +226,41 @@ object SchemaWiring {
       readiness = readiness,
       capabilities = SchemaApi.capabilityDocument[F](capabilities, logger)
     )
+
+  private val StaticOnly: ClusterId => Option[Boolean] = _ => None
+
+  /** The schema application's registry source, with each cluster's `readOnly` overlaid from `readOnlyOf`. */
+  private[app] def liveReadOnlyRegistries[F[_]: Monad](
+      underlying: ClusterRegistries[F],
+      readOnlyOf: F[ClusterId => Option[Boolean]]
+  ): ClusterRegistries[F] =
+    new ClusterRegistries[F] {
+      private def overlay(lookup: ClusterId => Option[Boolean])(profile: RegistryProfile): RegistryProfile =
+        lookup(profile.cluster).fold(profile)(readOnly => profile.copy(readOnly = readOnly))
+
+      def all: F[List[RegistryProfile]] =
+        underlying.all.flatMap(profiles => readOnlyOf.map(lookup => profiles.map(overlay(lookup))))
+
+      def profile(cluster: ClusterId): F[Option[RegistryProfile]] =
+        underlying.profile(cluster).flatMap(found => readOnlyOf.map(lookup => found.map(overlay(lookup))))
+
+      def registry(cluster: ClusterId): F[Option[SchemaRegistryPort[F]]] =
+        underlying.registry(cluster)
+    }
+
+  /** Live RBAC cluster flags, preserving fail-closed read-only behavior for unknown cluster ids. */
+  private[app] def liveClusterFlags[F[_]: Functor](
+      clusters: List[ClusterConfig],
+      readOnlyOf: F[ClusterId => Option[Boolean]]
+  ): F[ClusterId => ClusterFlags] = {
+    val staticById = clusters.map(cluster => cluster.id -> cluster.readOnly).toMap
+    readOnlyOf.map { lookup => (cluster: ClusterId) =>
+      staticById.get(cluster) match {
+        case None => ClusterFlags(readOnly = true)
+        case Some(staticReadOnly) => ClusterFlags(lookup(cluster).getOrElse(staticReadOnly))
+      }
+    }
+  }
 
   /** One registry client per configured cluster, each with its own pool, breaker, bulkhead and failover list.
     *

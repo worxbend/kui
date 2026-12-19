@@ -116,12 +116,33 @@ final class RegistryHttpSuite extends KuiIOSuite {
       }
   }
 
-  test("a schema with no schemaType is Avro, because that is what omitting it means") {
-    registry { case "/subjects/orders-value/versions/latest" =>
-      (StatusCode.Ok, """{"version":1,"id":1,"schema":"\"string\""}""")
-    }.schema(orders, VersionSelector.Latest)
-      .map(_.map(_.map(_.format)))
-      .assertEquals(Right(Some(SchemaFormat.Avro)))
+  test("a schema with no schemaType or null schemaType is Avro, while mistyped schemaType fails closed") {
+    val validBodies = List(
+      """{"version":1,"id":1,"schema":"\"string\""}""",
+      """{"version":1,"id":1,"schemaType":null,"schema":"\"string\""}"""
+    )
+    val invalidBodies = List(
+      """{"version":1,"id":1,"schemaType":123,"schema":"\"string\""}""",
+      """{"version":1,"id":1,"schemaType":true,"schema":"\"string\""}""",
+      """{"version":1,"id":1,"schemaType":[],"schema":"\"string\""}""",
+      """{"version":1,"id":1,"schemaType":{},"schema":"\"string\""}"""
+    )
+
+    validBodies.traverse_ { body =>
+      registry { case "/subjects/orders-value/versions/latest" => (StatusCode.Ok, body) }
+        .schema(orders, VersionSelector.Latest)
+        .map(_.map(_.map(_.format)))
+        .assertEquals(Right(Some(SchemaFormat.Avro)))
+    } *> invalidBodies.traverse_ { body =>
+      registry { case "/subjects/orders-value/versions/latest" => (StatusCode.Ok, body) }
+        .schema(orders, VersionSelector.Latest)
+        .map {
+          case Left(error) =>
+            assertEquals(error.code, ErrorCode.UpstreamUnavailable, clue = body)
+            assert(clue(error.message).contains("schemaType"))
+          case Right(found) => fail(s"expected failure for $body, got $found")
+        }
+    }
   }
 
   test("an answer that is not JSON says so, and quotes nothing the registry sent") {
@@ -146,7 +167,49 @@ final class RegistryHttpSuite extends KuiIOSuite {
     }.globalCompatibility
       .assertEquals(Right(CompatibilityLevel.FullTransitive)) *>
       registry { case "/config" => (StatusCode.Ok, """{"compatibility":"NONE"}""") }.globalCompatibility
-        .assertEquals(Right(CompatibilityLevel.None))
+        .assertEquals(Right(CompatibilityLevel.None)) *>
+      registry { case "/config" =>
+        (StatusCode.Ok, """{"compatibilityLevel":null,"compatibility":"FULL"}""")
+      }.globalCompatibility
+        .assertEquals(Right(CompatibilityLevel.Full)) *>
+      registry { case "/config" => (StatusCode.Ok, """{}""") }.globalCompatibility
+        .assertEquals(Right(CompatibilityLevel.Backward)) *>
+      registry { case "/config" => (StatusCode.Ok, """{"compatibilityLevel":null}""") }.globalCompatibility
+        .assertEquals(Right(CompatibilityLevel.Backward)) *>
+      registry { case "/config/orders-value" =>
+        (StatusCode.Ok, """{"compatibilityLevel":null}""")
+      }.subjectCompatibility(orders)
+        .assertEquals(Right(None))
+  }
+
+  test("non-object JSON and mistyped compatibility fields fail closed instead of defaulting to BACKWARD") {
+    val malformedBodies = List(
+      "[]",
+      "null",
+      "42",
+      "\"BACKWARD\"",
+      "true",
+      """{"compatibilityLevel":123}""",
+      """{"compatibility":[]}""",
+      """{"compatibilityLevel":true}""",
+      """{"compatibilityLevel":null,"compatibility":123}"""
+    )
+
+    malformedBodies.traverse_ { body =>
+      registry { case "/config" => (StatusCode.Ok, body) }.globalCompatibility.map {
+        case Left(error) =>
+          assertEquals(error.code, ErrorCode.UpstreamUnavailable, clue = body)
+        case Right(found) =>
+          fail(s"expected globalCompatibility to fail closed for $body, got $found")
+      } *> registry { case "/config/orders-value" => (StatusCode.Ok, body) }
+        .subjectCompatibility(orders)
+        .map {
+          case Left(error) =>
+            assertEquals(error.code, ErrorCode.UpstreamUnavailable, clue = body)
+          case Right(found) =>
+            fail(s"expected subjectCompatibility to fail closed for $body, got $found")
+        }
+    }
   }
 
   test("a subject with no level of its own answers None rather than failing") {

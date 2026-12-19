@@ -171,9 +171,13 @@ final class TopicMappingSuite extends FunSuite {
 
     val dto = TopicMapping.configEntry(entry)
 
-    // The domain already refuses the default; the DTO's own encoder drops the value on the way to JSON.
+    // Both the mapper and the DTO encoder drop sensitive values, and neither domain nor DTO `toString` leaks.
+    assertEquals(dto.value, None)
     assertEquals(dto.defaultValue, None)
     assertEquals(dto.sensitive, true)
+    assert(!entry.toString.contains("SENTINEL-c0ffee"), entry.toString)
+    assert(!entry.toString.contains("hunter2"), entry.toString)
+    assert(!dto.toString.contains("SENTINEL-c0ffee"), dto.toString)
 
     import io.circe.syntax.*
     assert(!dto.asJson.noSpaces.contains("SENTINEL-c0ffee"), dto.asJson.noSpaces)

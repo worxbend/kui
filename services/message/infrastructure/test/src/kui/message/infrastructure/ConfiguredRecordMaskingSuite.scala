@@ -338,4 +338,48 @@ final class ConfiguredRecordMaskingSuite extends KuiIOSuite {
       assertEquals(afterOutOfScope, afterInScope)
     }
   }
+
+  test("TopicMask pre-filtering matches maskWith across mixed scoped and unrelated rules over many records") {
+    val rules = List(
+      rule(valuesPattern = Some("unrelated\\..*"), fields = Some(NonEmptyList.of("other"))),
+      rule(keysPattern = Some("payments\\..*")),
+      rule(valuesPattern = Some("payments\\..*"), fields = Some(NonEmptyList.of("card", "authorization"))),
+      rule(
+        kind = MaskingKind.Remove,
+        valuesPattern = Some("payments\\..*"),
+        fields = Some(NonEmptyList.of("secret-header"))
+      )
+    )
+    val sample = record(
+      headers = List(
+        RenderedHeader("authorization", "Bearer secret"),
+        RenderedHeader("secret-header", "drop-me"),
+        RenderedHeader("authorization", "Bearer second"),
+        RenderedHeader("trace-id", "t-1")
+      )
+    )
+
+    for {
+      mask <- masking(rules)
+      viaForTopic <- mask.forTopic(prod, payments)
+      viaDirect = ConfiguredRecordMasking.maskWith(rules, payments, keys = true, values = true)
+      batch = List.fill(5)(sample)
+    } yield {
+      val fromTopicMask = batch.map(viaForTopic.apply)
+      val fromDirect = batch.map(viaDirect.apply)
+      assertEquals(fromTopicMask, fromDirect)
+      fromTopicMask.foreach { masked =>
+        assertEquals(masked.key.text, "******")
+        assertEquals(masked.value.text, """{"card":"****"}""")
+        assertEquals(
+          masked.headers,
+          List(
+            RenderedHeader("authorization", "*" * "Bearer secret".length),
+            RenderedHeader("authorization", "*" * "Bearer second".length),
+            RenderedHeader("trace-id", "t-1")
+          )
+        )
+      }
+    }
+  }
 }

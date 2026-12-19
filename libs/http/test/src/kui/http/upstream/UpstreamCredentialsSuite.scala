@@ -5,8 +5,9 @@ import java.net.SocketTimeoutException
 import java.net.http.HttpTimeoutException
 import java.util.concurrent.TimeoutException
 
-import scala.concurrent.duration.DurationInt
+import scala.concurrent.duration.{Duration, DurationInt, FiniteDuration}
 
+import cats.effect.kernel.{Async, Fiber, Outcome, Unique}
 import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO, Ref}
 import cats.syntax.all.*
@@ -585,6 +586,84 @@ final class UpstreamCredentialsSuite extends KuiIOSuite {
     }
   }
 
+  test("releasing credentials before the supervised refresh fiber enters guaranteeCase completes waiters") {
+    val program = for {
+      calls <- Ref.of[IO, Int](0)
+      armStartGate <- Ref.of[IO, Boolean](false)
+      fiberSpawned <- Deferred[IO, Unit]
+      holdFiber <- Deferred[IO, Unit]
+      given Async[IO] = gatedStartAsync(Async[IO], armStartGate, fiberSpawned, holdFiber)
+      issuer = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ => calls.update(_ + 1).as(tokenResponse("never-used", 3600L)))
+      allocated <- UpstreamCredentials.withBackend[IO](oauthConfig, issuer).allocated
+      (credential, release) = allocated
+      _ <- armStartGate.set(true)
+      firstWaiter <- credential.authenticate(request).start
+      _ <- fiberSpawned.get
+      secondWaiter <- credential.authenticate(request).start
+      _ <- IO.sleep(10.millis)
+      callsBeforeRelease <- calls.get
+      _ <- release
+      firstResult <- firstWaiter.joinWithNever.timeoutTo(
+        1.second,
+        IO.raiseError(new AssertionError("first waiter hung after pre-entry release"))
+      )
+      secondResult <- secondWaiter.joinWithNever.timeoutTo(
+        1.second,
+        IO.raiseError(new AssertionError("second waiter hung after pre-entry release"))
+      )
+      afterRelease <- credential
+        .authenticate(request)
+        .timeoutTo(
+          1.second,
+          IO.raiseError(new AssertionError("post-release caller hung"))
+        )
+      callsAfterRelease <- calls.get
+    } yield (callsBeforeRelease, callsAfterRelease, firstResult, secondResult, afterRelease)
+
+    TestControl.executeEmbed(program).map {
+      case (callsBefore, callsAfter, firstResult, secondResult, afterRelease) =>
+        assertEquals(callsBefore, 0)
+        assertEquals(callsAfter, 0)
+        assertEquals(firstResult.left.toOption, Some(UpstreamCredentials.Failure.Transport))
+        assertEquals(secondResult.left.toOption, Some(UpstreamCredentials.Failure.Transport))
+        assertEquals(afterRelease.left.toOption, Some(UpstreamCredentials.Failure.Transport))
+    }
+  }
+
+  test("a monotonic clock failure during completion still clears refreshing and completes waiters") {
+    val program = for {
+      monotonicReads <- Ref.of[IO, Int](0)
+      calls <- Ref.of[IO, Int](0)
+      given Async[IO] = failingMonotonicOnCall(Async[IO], monotonicReads, failOnCall = 3)
+      issuer = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ =>
+          calls
+            .updateAndGet(_ + 1)
+            .map(n =>
+              if n == 1 then tokenResponse("""{"error":"down"}""", StatusCode.ServiceUnavailable)
+              else tokenResponse("recovered-token", 3600L)
+            )
+        )
+      observed <- UpstreamCredentials.withBackend[IO](oauthConfig, issuer).use { credential =>
+        for {
+          first <- credential
+            .authenticate(request)
+            .timeoutTo(
+              1.second,
+              IO.raiseError(new AssertionError("waiter hung when monotonic clock failed in complete"))
+            )
+          second <- credential.authenticate(request)
+        } yield (first, second)
+      }
+    } yield observed
+
+    TestControl.executeEmbed(program).map { case (first, second) =>
+      assertEquals(first.left.toOption, Some(UpstreamCredentials.Failure.Rejected(503)))
+      assertEquals(second.map(authorizationHeaders), Right(List("Bearer recovered-token")))
+    }
+  }
+
   test("credential rendering and diagnostics never disclose secrets") {
     val canaries = List("basic-secret-canary", "bearer-secret-canary")
     val configured = List(
@@ -628,4 +707,83 @@ final class UpstreamCredentialsSuite extends KuiIOSuite {
 
   private def tokenResponse(body: String, status: StatusCode): Response[StubBody] =
     ResponseStub.adjust(body, status): Response[StubBody]
+
+  private def gatedStartAsync(
+      base: Async[IO],
+      armed: Ref[IO, Boolean],
+      spawned: Deferred[IO, Unit],
+      hold: Deferred[IO, Unit]
+  ): Async[IO] =
+    new Async[IO] {
+      export base.{
+        canceled,
+        cede,
+        cont,
+        deferred,
+        evalOn,
+        executionContext,
+        flatMap,
+        forceR,
+        handleErrorWith,
+        monotonic,
+        onCancel,
+        pure,
+        raiseError,
+        realTime,
+        ref,
+        suspend,
+        tailRecM,
+        uncancelable
+      }
+      override def unique: IO[Unique.Token] = base.unique
+      override protected def sleep(time: FiniteDuration): IO[Unit] = base.sleep(time: Duration)
+      override def racePair[A, B](fa: IO[A], fb: IO[B]): IO[Either[
+        (Outcome[IO, Throwable, A], Fiber[IO, Throwable, B]),
+        (Fiber[IO, Throwable, A], Outcome[IO, Throwable, B])
+      ]] = base.racePair(fa, fb)
+      override def start[A](fa: IO[A]): IO[Fiber[IO, Throwable, A]] =
+        armed.getAndSet(false).flatMap { shouldGate =>
+          if shouldGate then base.start(spawned.complete(()) *> hold.get *> fa)
+          else base.start(fa)
+        }
+    }
+
+  private def failingMonotonicOnCall(
+      base: Async[IO],
+      reads: Ref[IO, Int],
+      failOnCall: Int
+  ): Async[IO] =
+    new Async[IO] {
+      export base.{
+        canceled,
+        cede,
+        cont,
+        deferred,
+        evalOn,
+        executionContext,
+        flatMap,
+        forceR,
+        handleErrorWith,
+        onCancel,
+        pure,
+        raiseError,
+        realTime,
+        ref,
+        start,
+        suspend,
+        tailRecM,
+        uncancelable
+      }
+      override def unique: IO[Unique.Token] = base.unique
+      override protected def sleep(time: FiniteDuration): IO[Unit] = base.sleep(time: Duration)
+      override def racePair[A, B](fa: IO[A], fb: IO[B]): IO[Either[
+        (Outcome[IO, Throwable, A], Fiber[IO, Throwable, B]),
+        (Fiber[IO, Throwable, A], Outcome[IO, Throwable, B])
+      ]] = base.racePair(fa, fb)
+      override def monotonic: IO[FiniteDuration] =
+        reads.updateAndGet(_ + 1).flatMap { n =>
+          if n == failOnCall then IO.raiseError(new IllegalStateException("clock read failed"))
+          else base.monotonic
+        }
+    }
 }

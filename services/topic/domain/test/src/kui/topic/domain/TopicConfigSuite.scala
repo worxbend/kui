@@ -59,6 +59,25 @@ final class TopicConfigSuite extends KuiSuite {
     assert(!entry("retention.ms", Some("604800000"), synonyms = List(default)).isOverridden)
   }
 
+  test("toStringRedactsSensitiveValuesAndSynonymsWhilePreservingPlainEntries") {
+    val secret = entry(
+      "ssl.keystore.password",
+      value = Some("top-secret-value"),
+      sensitive = true,
+      synonyms = List(ConfigSynonym("ssl.keystore.password", Some("hunter2"), ConfigSource.Default))
+    )
+    val plain = entry("retention.ms", Some("604800000"), synonyms = List(default))
+
+    val secretRendered = secret.toString
+    assert(!secretRendered.contains("top-secret-value"), secretRendered)
+    assert(!secretRendered.contains("hunter2"), secretRendered)
+    assert(secretRendered.contains("ssl.keystore.password"), secretRendered)
+    assert(secretRendered.contains("***"), secretRendered)
+
+    val plainRendered = plain.toString
+    assert(plainRendered.contains("604800000"), plainRendered)
+  }
+
   property("entriesAreSortedByName") {
     forAll(Gen.listOf(Gen.identifier)) { names =>
       val config = TopicConfig.of(TopicName.unsafe("orders"), names.distinct.map(n => entry(n, Some("x"))))

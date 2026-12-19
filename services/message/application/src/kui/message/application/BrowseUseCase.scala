@@ -1,6 +1,5 @@
 package kui.message.application
 
-import java.nio.charset.StandardCharsets
 import java.util.Locale
 
 import scala.concurrent.duration.{Duration, FiniteDuration}
@@ -12,7 +11,6 @@ import fs2.{Chunk, Stream}
 
 import kui.kernel.browse.{Direction, PollBudget, SeekMode}
 import kui.kernel.error.KuiError
-import kui.kernel.serde.Target
 import kui.kernel.{ClusterId, Offset, PartitionId, TopicName}
 import kui.message.application.cursor.{BrowseCursor, CursorCodec}
 import kui.message.domain.ports.{
@@ -139,6 +137,20 @@ object BrowseUseCase {
 
   /** How long a minted cursor stays usable. `BrowseCursor.DefaultTtlSeconds`, as a duration. */
   val CursorTtl: FiniteDuration = FiniteDuration(BrowseCursor.DefaultTtlSeconds, "seconds")
+
+  /** How much one browse (or resend/track read) may consume before it stops of its own accord.
+    *
+    * Deliberately not `PollBudget.Conservative`: this is the product's answer rather than a test's, and it is
+    * generous in bytes and time because a filtered scan over a real topic legitimately reads a great deal to
+    * match a little. The record ceiling is `BrowseLimits.Default.max * 100`, so the budget can never be the
+    * thing that stops a browse the caller's own `limit` would have ended.
+    */
+  val DefaultBudget: PollBudget =
+    PollBudget.unsafe(
+      maxRecords = BrowseLimits.Default.max * 100,
+      maxBytes = 64L * 1024L * 1024L,
+      deadline = FiniteDuration(60, "seconds")
+    )
 
   def make[F[_]: {Concurrent, Clock}](
       clusters: ClusterProfileSource[F],
@@ -489,29 +501,14 @@ object BrowseUseCase {
         * a way of asking questions about a field nobody is allowed to see.
         */
       private def decode(request: BrowseRequest, raw: RawRecord, mask: RecordMask): F[DecodedRecord] =
-        for {
-          key <- serdes.decodeWithError(request.cluster, request.topic, Target.Key, request.keySerde, raw.key)
-          value <- serdes.decodeWithError(
-            request.cluster,
-            request.topic,
-            Target.Value,
-            request.valueSerde,
-            raw.value
-          )
-        } yield mask(
-          DecodedRecord(
-            partition = raw.partition,
-            offset = raw.offset,
-            timestamp = raw.timestamp,
-            timestampType = raw.timestampType,
-            key = key._1.copy(absent = raw.key.isEmpty),
-            value = value._1.copy(absent = raw.value.isEmpty),
-            headers = raw.headers.map(render),
-            keySize = raw.keySize,
-            valueSize = raw.valueSize,
-            headersSize = raw.headersSize,
-            decodeErrors = List(key._2, value._2).flatten
-          )
+        RecordDecoder.decode(
+          serdes,
+          request.cluster,
+          request.topic,
+          request.keySerde,
+          request.valueSerde,
+          raw,
+          mask
         )
     }
 
@@ -540,8 +537,7 @@ object BrowseUseCase {
     * beside the record, and a browse that failed on one would fail on every record of a topic whose producer
     * writes a binary trace id.
     */
-  def render(header: RawHeader): RenderedHeader =
-    RenderedHeader(header.key, header.value.fold("")(new String(_, StandardCharsets.UTF_8)))
+  def render(header: RawHeader): RenderedHeader = RecordDecoder.renderHeader(header)
 
   /** True when the browse's time budget is spent: the scan said so, or the clock does. */
   private def deadlinePassed(state: State, elapsed: FiniteDuration, budget: PollBudget): Boolean =

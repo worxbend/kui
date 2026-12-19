@@ -270,15 +270,14 @@ object SttpServiceClient {
 
     private def decoded[O](
         status: Int,
-        body: DecodeResult[Either[ErrorEnvelope, O]]
+        body: DecodeResult[Either[ErrorEnvelope, O]],
+        failureContext: String = "the response could not be decoded"
     ): Either[KuiError, O] =
       body match {
         case DecodeResult.Value(Right(output)) => Right(output)
         case DecodeResult.Value(Left(envelope)) => Left(errorOf(service, status, envelope))
         case failure: DecodeResult.Failure =>
-          Left(
-            InfrastructureError.Unreachable(service.value, s"the response could not be decoded: $failure")
-          )
+          Left(InfrastructureError.Unreachable(service.value, s"$failureContext: $failure"))
       }
 
     /** Streaming deliberately bypasses the resilience wrapper that `call` goes through.
@@ -326,59 +325,40 @@ object SttpServiceClient {
       Stream
         .eval(signed(draft, ctx))
         .flatMap { token =>
-          val ready = withSignedPrincipalStream(draft, token, () => build(token))
-          val openRequest = decorateStream(ready, ctx).readTimeout(streamOpenTimeout)
+          val ready = withSignedPrincipal(draft, token, () => build(token))
+          val openRequest = decorate(ready, ctx).readTimeout(streamOpenTimeout)
           val timeoutRejection =
             UpstreamRejection(InfrastructureError.Timeout(service.value, streamOpenTimeout.toMillis))
           val openResponse = Async[F]
             .timeoutTo(
-              openRequest.send(streaming),
+              streaming.send(openRequest),
               streamOpenTimeout,
               Async[F].raiseError(timeoutRejection)
             )
             .adaptError {
-              case error
-                  if !error.isInstanceOf[UpstreamRejection] &&
-                    UpstreamInstrumentation.isTimeoutCause(error) =>
-                timeoutRejection
+              case rejection: UpstreamRejection => rejection
+              case error if UpstreamInstrumentation.isTimeoutCause(error) => timeoutRejection
             }
           Stream
             .eval(openResponse)
-            .flatMap { response =>
-              response.body match {
-                case DecodeResult.Value(Right(bytes)) => bytes
-                case DecodeResult.Value(Left(envelope)) =>
-                  Stream.raiseError[F](
-                    UpstreamRejection(errorOf(service, response.code.code, envelope))
-                  )
-                case failure: DecodeResult.Failure =>
-                  Stream.raiseError[F](
-                    UpstreamRejection(
-                      InfrastructureError.Unreachable(
-                        service.value,
-                        s"the stream could not be opened: $failure"
-                      )
-                    )
-                  )
+            .flatMap(response =>
+              decoded(
+                response.code.code,
+                response.body,
+                failureContext = "the stream could not be opened"
+              ) match {
+                case Right(bytes) => bytes
+                case Left(error) => Stream.raiseError[F](UpstreamRejection(error))
               }
-            }
+            )
         }
     }
 
-    private def withSignedPrincipal[O](
-        draft: Request[O],
+    private def withSignedPrincipal[O, R](
+        draft: GenericRequest[O, R],
         token: SignedPrincipal,
-        fallback: () => Request[O]
-    ): Request[O] =
-      if draft.header(KuiEndpoint.PrincipalHeader).contains(Placeholder.value) then
-        draft.header(KuiEndpoint.PrincipalHeader, token.value, DuplicateHeaderBehavior.Replace)
-      else fallback()
-
-    private def withSignedPrincipalStream[O](
-        draft: StreamRequest[O, Fs2Streams[F]],
-        token: SignedPrincipal,
-        fallback: () => StreamRequest[O, Fs2Streams[F]]
-    ): StreamRequest[O, Fs2Streams[F]] =
+        fallback: () => GenericRequest[O, R]
+    ): GenericRequest[O, R] =
       if draft.header(KuiEndpoint.PrincipalHeader).contains(Placeholder.value) then
         draft.header(KuiEndpoint.PrincipalHeader, token.value, DuplicateHeaderBehavior.Replace)
       else fallback()
@@ -404,13 +384,10 @@ object SttpServiceClient {
         )
       }
 
-    private def decorate[O](request: Request[O], ctx: CallContext): Request[O] =
-      request.headers(edgeHeaders(ctx)*)
-
-    private def decorateStream[O](
-        request: StreamRequest[O, Fs2Streams[F]],
+    private def decorate[O, R](
+        request: GenericRequest[O, R],
         ctx: CallContext
-    ): StreamRequest[O, Fs2Streams[F]] =
+    ): GenericRequest[O, R] =
       request.headers(edgeHeaders(ctx)*)
 
     private def edgeHeaders(ctx: CallContext): List[Header] =
@@ -424,8 +401,8 @@ object SttpServiceClient {
       * does not finish becomes `InfrastructureError.Timeout` — the same error, the same envelope, the same
       * `503` and the same capability signal — which is what ADR-005 requires of the two deployments.
       */
-    private def send[O](request: Request[O]): F[Either[KuiError, Response[O]]] = {
-      val sent = request.send(calls)
+    private def send[O](request: GenericRequest[O, Any]): F[Either[KuiError, Response[O]]] = {
+      val sent = calls.send(request)
 
       callTimeout
         .fold(sent)(bound =>
@@ -438,7 +415,7 @@ object SttpServiceClient {
           )
         )
         .attempt
-        .map(_.leftMap(transportError))
+        .map(_.leftMap(transportError(service, _)))
     }
   }
 
@@ -470,12 +447,19 @@ object SttpServiceClient {
 
   /** Everything that reached us as a thrown exception rather than as a response. */
   def transportError(error: Throwable): KuiError =
+    transportErrorFor("upstream", error)
+
+  /** Everything that reached us from `service` as a thrown exception rather than as a response. */
+  def transportError(service: ServiceId, error: Throwable): KuiError =
+    transportErrorFor(service.value, error)
+
+  private def transportErrorFor(upstream: String, error: Throwable): KuiError =
     error match {
       case kui.http.upstream.UpstreamFailure(typed) => typed
       case UpstreamRejection(typed) => typed
       case other =>
         InfrastructureError.Unreachable(
-          "upstream",
+          upstream,
           UpstreamClient.safeFailureCause(other)
         )
     }

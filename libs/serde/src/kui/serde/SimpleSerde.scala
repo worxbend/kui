@@ -48,7 +48,7 @@ abstract class SimpleSerde[F[_]](using F: Applicative[F]) extends Serde[F] with 
   def parameters(topic: TopicName, target: Target): F[List[SerdeParameter]] =
     List.empty[SerdeParameter].pure[F]
 
-  final def deserializer(topic: TopicName, target: Target): F[Deserializer[F]] =
+  private lazy val cachedDeserializer: F[Deserializer[F]] =
     (new Deserializer[F] {
       val serde: SerdeName = name
       def deserialize(
@@ -57,12 +57,18 @@ abstract class SimpleSerde[F[_]](using F: Applicative[F]) extends Serde[F] with 
       ): F[Either[DeserializeFailure, DeserializeResult]] = decode(headers, bytes).pure[F]
     }: Deserializer[F]).pure[F]
 
-  final def serializer(topic: TopicName, target: Target, params: Map[String, String]): F[Serializer[F]] =
+  private lazy val cachedSerializer: F[Serializer[F]] =
     (new Serializer[F] {
       val serde: SerdeName = name
       def serialize(input: String, headers: List[RawHeader]): F[Either[SerializeFailure, Array[Byte]]] =
         encode(input, headers).pure[F]
     }: Serializer[F]).pure[F]
+
+  final def deserializer(topic: TopicName, target: Target): F[Deserializer[F]] =
+    cachedDeserializer
+
+  final def serializer(topic: TopicName, target: Target, params: Map[String, String]): F[Serializer[F]] =
+    cachedSerializer
 
   /** Convenience for the common failure, so that every serde's `Left` names itself the same way. */
   final protected def failure(cause: String): Either[DeserializeFailure, DeserializeResult] =

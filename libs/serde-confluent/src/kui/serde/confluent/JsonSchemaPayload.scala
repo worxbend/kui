@@ -53,8 +53,12 @@ object JsonSchemaPayload {
     }
 
   /** The payload, as text, with no judgement passed on it beyond "is this JSON at all". */
-  def decode(body: Array[Byte]): Either[String, String] = {
-    val text = new String(body, StandardCharsets.UTF_8)
+  def decode(body: Array[Byte]): Either[String, String] =
+    decodeSlice(body, 0, body.length)
+
+  /** Decodes a slice of a framed payload directly without copying the body bytes. */
+  private[confluent] def decodeSlice(bytes: Array[Byte], offset: Int, length: Int): Either[String, String] = {
+    val text = new String(bytes, offset, length, StandardCharsets.UTF_8)
     parser
       .parse(text)
       .map(_ => text)

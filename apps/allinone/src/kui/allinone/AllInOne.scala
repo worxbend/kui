@@ -57,9 +57,12 @@ object AllInOne extends IOApp {
   val DrainTimeout: FiniteDuration = 15.seconds
 
   def run(args: List[String]): IO[ExitCode] =
-    IO.delay(sys.env).flatMap(loadConfig(args, _)).flatMap {
-      case Left(errors) => refuseToStart(configProblems(errors))
-      case Right(loaded) => serve(AllInOneConfig.from(loaded))
+    IO.delay(sys.env).flatMap { environment =>
+      val policy = UrlPolicy.fromEnv(environment)
+      loadConfig(args, environment, policy).flatMap {
+        case Left(errors) => refuseToStart(configProblems(errors))
+        case Right(loaded) => serve(AllInOneConfig.from(loaded), policy)
+      }
     }
 
   /** Loads and validates configuration with the URL policy chosen from the environment.
@@ -73,7 +76,14 @@ object AllInOne extends IOApp {
       args: List[String],
       environment: Map[String, String]
   ): IO[Either[ConfigErrors, KuiConfig]] =
-    KuiConfigSource.loadFrom[IO](args, files = Nil, environment, UrlPolicy.fromEnv(environment))
+    loadConfig(args, environment, UrlPolicy.fromEnv(environment))
+
+  private[allinone] def loadConfig(
+      args: List[String],
+      environment: Map[String, String],
+      policy: UrlPolicy
+  ): IO[Either[ConfigErrors, KuiConfig]] =
+    KuiConfigSource.loadFrom[IO](args, files = Nil, environment, policy)
 
   /** Runs until the process is asked to stop.
     *
@@ -81,16 +91,16 @@ object AllInOne extends IOApp {
     * on SIGTERM or SIGINT is also what closes the listener, and closing the listener is what drains the
     * requests still in flight.
     */
-  private def serve(config: AllInOneConfig): IO[ExitCode] =
-    server(config).useForever.as(ExitCode.Success)
+  private def serve(config: AllInOneConfig, policy: UrlPolicy): IO[ExitCode] =
+    server(config, policy).useForever.as(ExitCode.Success)
 
-  private def server(config: AllInOneConfig): Resource[IO, KuiServer.ServerBinding] =
+  private def server(config: AllInOneConfig, policy: UrlPolicy): Resource[IO, KuiServer.ServerBinding] =
     for {
       _ <- Resource.eval(LogbackSelection[IO](config.telemetry.logFormat))
       logger <- Resource.eval(KuiLogger.make[IO](ServiceName))
       startedAt <- Resource.eval(Clock[IO].realTimeInstant)
       telemetry <- Telemetry.resource[IO](ServiceName, config.telemetry)
-      gateway <- AllInOneWiring.resource[IO](config, telemetry, logger)
+      gateway <- AllInOneWiring.resource[IO](config, telemetry, logger, Some(policy))
       // Logged after wiring rather than before it, because the list of services this build actually
       // contains is a property of the wiring and not of the configuration — in this shape there is no
       // configured list to read, which is the whole point.

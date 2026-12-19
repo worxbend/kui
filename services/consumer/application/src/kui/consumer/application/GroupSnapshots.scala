@@ -8,6 +8,7 @@ import cats.effect.kernel.{Ref, Resource, Temporal}
 import cats.effect.std.{Semaphore, Supervisor}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
+import fs2.Stream
 import org.typelevel.log4cats.StructuredLogger
 
 import kui.cache.{CacheMetrics, SnapshotCell, SnapshotLoadFailure}
@@ -105,18 +106,99 @@ object GroupSnapshots {
       metrics: CacheMetrics[F],
       logger: StructuredLogger[F]
   ): Resource[F, GroupSnapshots[F]] =
+    resourceWithCellFactory[F](
+      profiles,
+      cluster =>
+        for {
+          current <- Resource.eval(Ref.of[F, Option[GroupSnapshot]](None))
+          previous <- Resource.eval(Ref.of[F, Option[GroupSnapshot]](None))
+          cell <- SnapshotCell.resource[F, GroupSnapshot](CacheName, cluster, refreshInterval, metrics)(
+            loadOne(admin, logger, cluster, current, previous)
+          )
+        } yield (cell, previous),
+      logger
+    )
+
+  private[application] def resourceWithCellFactory[F[_]: Temporal](
+      profiles: ClusterProfileSource[F],
+      makeCell: ClusterId => Resource[F, (SnapshotCell[F, GroupSnapshot], Ref[F, Option[GroupSnapshot]])],
+      logger: StructuredLogger[F]
+  ): Resource[F, GroupSnapshots[F]] =
     for {
       cells <- Resource.eval(Ref.of[F, Map[ClusterId, Entry[F]]](Map.empty))
       gate <- Resource.eval(Semaphore[F](1L))
       // Finalizers run in reverse: stop reconciliation, cancel forced refreshes, then drain cells.
       _ <- Resource.onFinalize(
-        gate.permit.use(_ => cells.getAndSet(Map.empty).flatMap(_.values.toList.traverse_(_.release)))
+        gate.permit.use(_ =>
+          cells.getAndSet(Map.empty).flatMap { drained =>
+            drained.toList.traverse_ { (cluster, entry) =>
+              releaseQuietly(cluster, entry.release, logger)
+            }
+          }
+        )
       )
       supervisor <- Supervisor[F]
-      impl = new Impl[F](admin, refreshInterval, metrics, logger, supervisor, cells, gate)
+      impl = new Impl[F](makeCell, logger, supervisor, cells, gate)
       _ <- Resource.eval(profiles.all.flatMap(impl.sync))
-      _ <- profiles.changes.evalMap(_ => profiles.all.flatMap(impl.sync)).compile.drain.background
+      _ <- profiles.changes
+        .evalMap(_ =>
+          profiles.all
+            .flatMap(impl.sync)
+            .handleErrorWith(err =>
+              logger.warn(err)(
+                "consumer group snapshot reconciliation failed; retaining current snapshots"
+              )
+            )
+        )
+        .handleErrorWith(err =>
+          Stream.eval(
+            logger.warn(err)(
+              "consumer group profile change stream failed; stopping dynamic reconciliation"
+            )
+          )
+        )
+        .compile
+        .drain
+        .background
     } yield impl
+
+  /** The cell's `load`. It raises rather than returns the failure, because `SnapshotCell` unwraps a
+    * `SnapshotLoadFailure` back into the `KuiError` the adapter already classified.
+    *
+    * The previous snapshot is held in its own `Ref` rather than read back from the cell: pace is computed
+    * between two *successful* passes, and a failed pass must not become one of the two.
+    */
+  private def loadOne[F[_]: Temporal](
+      admin: ClusterId => GroupAdminPort[F],
+      logger: StructuredLogger[F],
+      cluster: ClusterId,
+      current: Ref[F, Option[GroupSnapshot]],
+      previous: Ref[F, Option[GroupSnapshot]]
+  ): F[GroupSnapshot] =
+    for {
+      last <- current.get
+      result <- refreshOne(admin(cluster), last, logger, cluster)
+      snapshot <- result match {
+        case Left(error) => Temporal[F].raiseError[GroupSnapshot](SnapshotLoadFailure(error))
+        // The pass that was current becomes the previous one only when a new pass succeeded. A
+        // failed refresh must not shift the pair along, or a lag delta would be computed against
+        // a snapshot two passes old and report movement that never happened.
+        case Right(value) => previous.set(last) >> current.set(Some(value)).as(value)
+      }
+    } yield snapshot
+
+  private def releaseQuietly[F[_]: Temporal](
+      cluster: ClusterId,
+      release: F[Unit],
+      logger: StructuredLogger[F]
+  ): F[Unit] =
+    release.handleErrorWith(err =>
+      logger
+        .warn(Map("cluster.id" -> cluster.value), err)(
+          s"failed to release consumer-group snapshot cell for ${cluster.value}"
+        )
+        .handleError(_ => ())
+    )
 
   /** The refresh pass: the ordered set of port calls that produce one `GroupSnapshot`.
     *
@@ -207,9 +289,7 @@ object GroupSnapshots {
   )
 
   final private class Impl[F[_]: Temporal](
-      admin: ClusterId => GroupAdminPort[F],
-      refreshInterval: FiniteDuration,
-      metrics: CacheMetrics[F],
+      makeCell: ClusterId => Resource[F, (SnapshotCell[F, GroupSnapshot], Ref[F, Option[GroupSnapshot]])],
       logger: StructuredLogger[F],
       supervisor: Supervisor[F],
       cells: Ref[F, Map[ClusterId, Entry[F]]],
@@ -228,7 +308,11 @@ object GroupSnapshots {
     def requestRefresh(cluster: ClusterId): F[Boolean] =
       of(cluster).flatMap {
         case None => false.pure[F]
-        case Some(cell) => supervisor.supervise(cell.refresh).as(true)
+        case Some(cell) =>
+          supervisor
+            .supervise(cell.refresh.void.handleErrorWith(_ => Temporal[F].unit))
+            .as(true)
+            .handleError(_ => false)
       }
 
     def invalidate(cluster: ClusterId, reason: String): F[Unit] =
@@ -245,56 +329,36 @@ object GroupSnapshots {
       gate.permit.use { _ =>
         for {
           held <- cells.get
-          ids = wanted.map(_.cluster).toSet
+          uniqueWanted = wanted.distinctBy(_.cluster)
+          ids = uniqueWanted.map(_.cluster).toSet
           obsolete = held.view.filterKeys(!ids.contains(_)).toMap
           _ <- Temporal[F].uncancelable(_ =>
-            cells.update(_ -- obsolete.keySet) >> obsolete.values.toList.traverse_(_.release)
+            cells.update(_ -- obsolete.keySet) >>
+              obsolete.toList.traverse_ { (cluster, entry) =>
+                releaseQuietly(cluster, entry.release, logger)
+              }
           )
-          _ <- wanted
+          _ <- uniqueWanted
             .filterNot(profile => held.contains(profile.cluster))
             .traverse_(profile => start(profile.cluster))
         } yield ()
       }
 
-    private def start(cluster: ClusterId): F[Unit] = {
-      val resource = for {
-        current <- Resource.eval(Ref.of[F, Option[GroupSnapshot]](None))
-        previous <- Resource.eval(Ref.of[F, Option[GroupSnapshot]](None))
-        cell <- SnapshotCell.resource[F, GroupSnapshot](CacheName, cluster, refreshInterval, metrics)(
-          load(cluster, current, previous)
-        )
-      } yield (cell, previous)
-
+    private def start(cluster: ClusterId): F[Unit] =
       // No cancellation gap may exist between allocation and the owning map receiving the finalizer.
       Temporal[F].uncancelable { _ =>
-        resource.allocated.flatMap { case ((cell, previous), release) =>
-          cells.update(_.updated(cluster, Entry(cell, previous, release))).onError { case _ => release }
+        makeCell(cluster).allocated.flatMap { case ((cell, previous), release) =>
+          val entry = Entry(cell, previous, release)
+          cells
+            .modify { current =>
+              current.get(cluster) match {
+                case Some(_) => (current, Some(release))
+                case None => (current.updated(cluster, entry), None)
+              }
+            }
+            .flatMap(_.traverse_(redundant => releaseQuietly(cluster, redundant, logger)))
+            .onError { case _ => releaseQuietly(cluster, release, logger) }
         }
       }
-    }
-
-    /** The cell's `load`. It raises rather than returns the failure, because `SnapshotCell` unwraps a
-      * `SnapshotLoadFailure` back into the `KuiError` the adapter already classified.
-      *
-      * The previous snapshot is held in its own `Ref` rather than read back from the cell: pace is computed
-      * between two *successful* passes, and a failed pass must not become one of the two.
-      */
-    private def load(
-        cluster: ClusterId,
-        current: Ref[F, Option[GroupSnapshot]],
-        previous: Ref[F, Option[GroupSnapshot]]
-    ): F[GroupSnapshot] =
-      for {
-        last <- current.get
-        result <- refreshOne(admin(cluster), last, logger, cluster)
-        snapshot <- result match {
-          case Left(error) => Temporal[F].raiseError[GroupSnapshot](SnapshotLoadFailure(error))
-          // The pass that was current becomes the previous one only when a new pass succeeded. A
-          // failed refresh must not shift the pair along, or a lag delta would be computed against
-          // a snapshot two passes old and report movement that never happened.
-          case Right(value) => previous.set(last) >> current.set(Some(value)).as(value)
-        }
-      } yield snapshot
-
   }
 }

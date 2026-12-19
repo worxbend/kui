@@ -1,7 +1,25 @@
 package kui.gateway.api.openapi
 
+import scala.collection.immutable.ListMap
+
 import cats.effect.IO
 import munit.FunSuite
+import sttp.apispec.openapi.{
+  Components,
+  Info,
+  MediaType,
+  OpenAPI,
+  Operation,
+  PathItem,
+  Paths,
+  Reference,
+  Response,
+  Responses,
+  ResponsesCodeKey,
+  ResponsesDefaultKey,
+  ResponsesKey
+}
+import sttp.apispec.{Schema as ApiSchema, SchemaType}
 import sttp.tapir.*
 import sttp.tapir.docs.openapi.OpenAPIDocsInterpreter
 
@@ -131,5 +149,144 @@ final class OpenApiStyleCheckSuite extends FunSuite {
     )
 
     all.foreach(violation => assert(violation.message.nonEmpty, s"$violation has no message"))
+  }
+
+  private def docWithResponses(
+      responses: ListMap[ResponsesKey, Either[Reference, Response]],
+      componentResponses: ListMap[String, Either[Reference, Response]] = ListMap.empty
+  ): OpenAPI =
+    OpenAPI(
+      info = Info("KUI", "1.0"),
+      paths = Paths(
+        ListMap(
+          "/api/v1/probe" -> PathItem(
+            get = Some(
+              Operation(
+                operationId = Some("cluster.probe"),
+                summary = Some("s"),
+                tags = List("cluster"),
+                responses = Responses(responses)
+              )
+            )
+          )
+        )
+      ),
+      components = Some(Components(responses = componentResponses))
+    )
+
+  test("rejectsDescriptionOnlyMentionOfErrorEnvelope") {
+    val proseOnly = Response(description = "Returns an ErrorEnvelope on failure")
+    val doc = docWithResponses(ListMap(ResponsesDefaultKey -> Right(proseOnly)))
+
+    assertEquals(
+      OpenApiStyleCheck.check(doc),
+      List(StyleViolation.ErrorResponseIsNotTheEnvelope("cluster.probe", OpenApiStyleCheck.DefaultResponse))
+    )
+  }
+
+  test("rejectsSubstringCollisionInErrorSchemaName") {
+    val prefixed = Response(
+      description = "bad request",
+      content = ListMap(
+        "application/json" -> MediaType(schema =
+          Some(ApiSchema.referenceTo("#/components/schemas/", "CustomErrorEnvelope"))
+        )
+      )
+    )
+    val suffixed = Response(
+      description = "server error",
+      content = ListMap(
+        "application/json" -> MediaType(schema =
+          Some(ApiSchema.referenceTo("#/components/schemas/", "ErrorEnvelopeV2"))
+        )
+      )
+    )
+    val doc = docWithResponses(
+      ListMap(ResponsesCodeKey(400) -> Right(prefixed), ResponsesCodeKey(500) -> Right(suffixed))
+    )
+
+    assertEquals(
+      OpenApiStyleCheck.check(doc),
+      List(
+        StyleViolation.ErrorResponseIsNotTheEnvelope("cluster.probe", 400),
+        StyleViolation.ErrorResponseIsNotTheEnvelope("cluster.probe", 500)
+      )
+    )
+  }
+
+  test("rejectsInlineSchemaCopyMentioningErrorEnvelopeWithoutReference") {
+    val inline = Response(
+      description = "error",
+      content = ListMap(
+        "application/json" -> MediaType(schema =
+          Some(ApiSchema(SchemaType.Object).copy(description = Some("ErrorEnvelope")))
+        )
+      )
+    )
+    val doc = docWithResponses(ListMap(ResponsesDefaultKey -> Right(inline)))
+
+    assertEquals(
+      OpenApiStyleCheck.check(doc),
+      List(StyleViolation.ErrorResponseIsNotTheEnvelope("cluster.probe", OpenApiStyleCheck.DefaultResponse))
+    )
+  }
+
+  test("rejectsErrorResponseWhenAnyMediaTypeIsNotTheEnvelope") {
+    val mixed = Response(
+      description = "error",
+      content = ListMap(
+        "application/json" -> MediaType(schema =
+          Some(ApiSchema.referenceTo("#/components/schemas/", "ErrorEnvelope"))
+        ),
+        "text/plain" -> MediaType(schema = Some(ApiSchema(SchemaType.String)))
+      )
+    )
+    val doc = docWithResponses(ListMap(ResponsesCodeKey(404) -> Right(mixed)))
+
+    assertEquals(
+      OpenApiStyleCheck.check(doc),
+      List(StyleViolation.ErrorResponseIsNotTheEnvelope("cluster.probe", 404))
+    )
+  }
+
+  test("acceptsComponentResponseReferenceResolvingToErrorEnvelope") {
+    val envelopeResponse = Response(
+      description = "Standard error",
+      content = ListMap(
+        "application/json" -> MediaType(schema =
+          Some(ApiSchema.referenceTo("#/components/schemas/", "ErrorEnvelope"))
+        )
+      )
+    )
+    val doc = docWithResponses(
+      responses = ListMap(ResponsesDefaultKey -> Left(Reference("#/components/responses/StandardError"))),
+      componentResponses = ListMap(
+        "StandardError" -> Left(Reference("#/components/responses/EnvelopeTarget")),
+        "EnvelopeTarget" -> Right(envelopeResponse)
+      )
+    )
+
+    assertEquals(OpenApiStyleCheck.check(doc), Nil)
+  }
+
+  test("rejectsCyclicAndDanglingComponentResponseReferencesWithoutOverflow") {
+    val doc = docWithResponses(
+      responses = ListMap(
+        ResponsesCodeKey(400) -> Left(Reference("#/components/responses/CycleA")),
+        ResponsesCodeKey(500) -> Left(Reference("#/components/responses/Missing"))
+      ),
+      componentResponses = ListMap(
+        "CycleA" -> Left(Reference("#/components/responses/CycleB")),
+        "CycleB" -> Left(Reference("#/components/responses/CycleA"))
+      )
+    )
+
+    assertEquals(
+      OpenApiStyleCheck.check(doc),
+      List(
+        StyleViolation.ErrorResponseIsNotTheEnvelope("cluster.probe", 400),
+        StyleViolation.ErrorResponseIsNotTheEnvelope("cluster.probe", 500)
+      )
+    )
   }
 }

@@ -176,6 +176,12 @@ final class ClusterDtosSuite extends ScalaCheckSuite {
     keystore <- Arbitrary.arbitrary[Boolean]
   } yield ClusterSecurityDto(protocol, mechanism, truststore, keystore)
 
+  private val controllerUptimes: Gen[ControllerUptimeDto] = for {
+    percent <- Gen.option(Gen.choose(0.0d, 100.0d))
+    windowSeconds <- Gen.choose(1L, 86400L)
+    coverageSeconds <- Gen.choose(0L, windowSeconds)
+  } yield ControllerUptimeDto(percent, windowSeconds, coverageSeconds)
+
   private val summaries: Gen[ClusterSummaryDto] = for {
     kafkaClusterId <- Gen.option(Gen.identifier.map(KafkaClusterId.unsafe(_)))
     version <- Gen.option(Gen.oneOf("2.8.2", "3.7.0", "4.0.0"))
@@ -189,6 +195,7 @@ final class ClusterDtosSuite extends ScalaCheckSuite {
     disk <- Gen.option(Gen.choose(0L, 1L << 46))
     features <- Gen.listOf(Gen.identifier).map(_.distinct.sorted)
     scrapedAt <- instants
+    controllerUptime <- Gen.option(controllerUptimes)
   } yield ClusterSummaryDto(
     kafkaClusterId,
     version,
@@ -200,7 +207,8 @@ final class ClusterDtosSuite extends ScalaCheckSuite {
     underReplicated,
     disk,
     features,
-    scrapedAt
+    scrapedAt,
+    controllerUptime
   )
 
   private val sections: Gen[Section[ClusterSummaryDto]] = Gen.oneOf(
@@ -227,7 +235,13 @@ final class ClusterDtosSuite extends ScalaCheckSuite {
     bootstrap <- Gen.oneOf("localhost:9092", "a.example.com:9093,b.example.com:9093")
     security <- securities
     summary <- sections
-  } yield ClusterRowDto(ClusterId.unsafe(id), name, readOnly, bootstrap, security, summary)
+    version <- Gen.option(Gen.choose(1L, 1000L))
+    origin <- Gen.oneOf(
+      ClusterRowDto.OriginStatic,
+      ClusterRowDto.OriginStored,
+      ClusterRowDto.OriginStaticThenStored
+    )
+  } yield ClusterRowDto(ClusterId.unsafe(id), name, readOnly, bootstrap, security, summary, version, origin)
 
   private val brokers: Gen[BrokerDto] = for {
     id <- Gen.choose(0, 5000)
@@ -303,6 +317,52 @@ final class ClusterDtosSuite extends ScalaCheckSuite {
     voters <- Gen.listOf(quorumMembers)
     observers <- Gen.listOf(quorumMembers)
   } yield QuorumDto(BrokerId.unsafe(leaderId), epoch, hw, voters, observers)
+
+  property("everyDtoRoundTrips: a controller uptime survives the wire") {
+    forAll(controllerUptimes)(dto => assertEquals(dto.asJson.as[ControllerUptimeDto], Right(dto)))
+  }
+
+  test("ControllerUptimeDto defaults omitted coverageSeconds to 0 and rejects missing windowSeconds") {
+    assertEquals(
+      parse("""{"percent":null,"windowSeconds":21600}""").flatMap(_.as[ControllerUptimeDto]),
+      Right(ControllerUptimeDto(None, 21600L, 0L))
+    )
+    assert(parse("""{"percent":99.5}""").flatMap(_.as[ControllerUptimeDto]).isLeft)
+    assert(ControllerUptimeDto(None, 21600L, 600L).asJson.noSpaces.contains("\"percent\":null"))
+  }
+
+  test("ClusterRowDto.isEditable and isRemovable enforce the origin matrix") {
+    val staticRow = row.copy(origin = ClusterRowDto.OriginStatic)
+    val storedRow = row.copy(origin = ClusterRowDto.OriginStored)
+    val mergedRow = row.copy(origin = ClusterRowDto.OriginStaticThenStored)
+    val unknownRow = row.copy(origin = "future-origin")
+
+    assertEquals(ClusterRowDto.isEditable(staticRow), false)
+    assertEquals(ClusterRowDto.isRemovable(staticRow), false)
+
+    assertEquals(ClusterRowDto.isEditable(storedRow), true)
+    assertEquals(ClusterRowDto.isRemovable(storedRow), true)
+
+    assertEquals(ClusterRowDto.isEditable(mergedRow), true)
+    assertEquals(ClusterRowDto.isRemovable(mergedRow), false)
+
+    assertEquals(ClusterRowDto.isEditable(unknownRow), true)
+    assertEquals(ClusterRowDto.isRemovable(unknownRow), false)
+  }
+
+  test("omitted version, origin, and controllerUptime decode to safe defaults") {
+    val rowWithoutVersionOrOrigin = row.asJson.mapObject(_.remove("version").remove("origin"))
+    assertEquals(
+      rowWithoutVersionOrOrigin.as[ClusterRowDto],
+      Right(row.copy(version = None, origin = ClusterRowDto.OriginStatic))
+    )
+
+    val summaryWithoutUptime = summary.asJson.mapObject(_.remove("controllerUptime"))
+    assertEquals(
+      summaryWithoutUptime.as[ClusterSummaryDto],
+      Right(summary.copy(controllerUptime = None))
+    )
+  }
 
   property("everyDtoRoundTrips: a security shape survives the wire") {
     forAll(securities)(dto => assertEquals(dto.asJson.as[ClusterSecurityDto], Right(dto)))

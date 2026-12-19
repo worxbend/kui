@@ -8,7 +8,7 @@ import kui.http.principal.SecuredRoutes
 import kui.kernel.ClusterId
 import kui.kernel.browse.PollBudget
 import kui.kernel.error.KuiError
-import kui.message.application.{TrackEvent, TrackUseCase}
+import kui.message.application.{BrowseUseCase, TrackEvent, TrackUseCase}
 import kui.message.contract.{TrackEndpoints, TrackHitDto, TrackMatchDto, TrackQueryDto, TrackResultDto}
 import kui.message.domain.{CorrelationKey, MatchOperator, MatchSource, TrackMatch, TrackQuery}
 import kui.security.rbac.{Action, Resource, ResourceAccess}
@@ -39,7 +39,7 @@ object TrackRoutes {
     * The browse's budget, deliberately: a track *is* a browse, several times over, and giving it a budget of
     * its own would be a second number an operator has to discover the day a scan stops early.
     */
-  val DefaultBudget: PollBudget = MessageRoutes.DefaultBudget
+  val DefaultBudget: PollBudget = BrowseUseCase.DefaultBudget
 
   def apply[F[_]: Async](
       track: TrackUseCase[F],

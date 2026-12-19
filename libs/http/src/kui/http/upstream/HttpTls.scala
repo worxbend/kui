@@ -107,9 +107,9 @@ object HttpTls {
           SafeUrl.from(request.uri.toString, policy) match {
             case Left(_) => Async[F].raiseError(AddressRejected())
             case Right(_) =>
-              Ref.of[F, Option[F[Unit]]](None).flatMap { running =>
+              Ref.of[F, List[F[Unit]]](Nil).flatMap { running =>
                 val client = if streamsResponse(request.response.delegate) then streaming._1 else finite._1
-                val adapterAsync = supervisedAsync(supervisor, running, owners)
+                val adapterAsync = supervisedAsync(supervisor, closed, running, owners)
                 val sent = closed.tryGet
                   .flatMap {
                     case Some(_) => Async[F].raiseError[Response[T]](TransportClosed())
@@ -126,7 +126,7 @@ object HttpTls {
                 }
                 bounded.guaranteeCase {
                   case cats.effect.kernel.Outcome.Succeeded(_) => Async[F].unit
-                  case _ => running.get.flatMap(_.sequence_)
+                  case _ => running.get.flatMap(_.traverse_(_.attempt.void))
                 }
               }
           }
@@ -158,9 +158,10 @@ object HttpTls {
     * primitives delegate unchanged. No response-body cast or extra exchange-owner fiber. Sources: sttp
     * v4.0.26 Http4sBackendBase.send; cats-effect v3.7.1 Async and Supervisor.
     */
-  private def supervisedAsync[F[_]](
+  private[upstream] def supervisedAsync[F[_]](
       supervisor: Supervisor[F],
-      running: Ref[F, Option[F[Unit]]],
+      closed: Deferred[F, Unit],
+      running: Ref[F, List[F[Unit]]],
       owners: Ref[F, Int]
   )(using root: Async[F]): Async[F] = new Async[F] {
     export root.{
@@ -190,14 +191,22 @@ object HttpTls {
     ]] = root.racePair(fa, fb)
     override def start[A](fa: F[A]): F[Fiber[F, Throwable, A]] =
       root.uncancelable { _ =>
-        for {
-          registered <- Deferred[F, Unit]
-          fiber <- supervisor.supervise(
-            registered.get *> Resource.make(owners.update(_ + 1))(_ => owners.update(_ - 1)).use(_ => fa)
-          )
-          _ <- running.update(_.orElse(Some(fiber.cancel)))
-          _ <- registered.complete(())
-        } yield fiber
+        closed.tryGet.flatMap {
+          case Some(_) => root.raiseError(TransportClosed())
+          case None =>
+            for {
+              registered <- Deferred[F, Unit]
+              fiber <- supervisor
+                .supervise(
+                  registered.get *> Resource
+                    .make(owners.update(_ + 1))(_ => owners.update(_ - 1))
+                    .use(_ => fa)
+                )
+                .adaptError { case _: IllegalStateException => TransportClosed() }
+              _ <- running.update(fiber.cancel :: _)
+              _ <- registered.complete(())
+            } yield fiber
+        }
       }
   }
 

@@ -332,7 +332,7 @@ object ClusterMapping {
     ClientProperties.fromMap(properties.entries.map { (key, value) =>
       val redacted = value match {
         case PropertyValue.Sensitive(_) => PropertyValue.Sensitive(RedactedSecret)
-        case PropertyValue.Plain(_) if ClientProperties.isSensitiveKey(key) =>
+        case PropertyValue.Plain(_) if ClientProperties.isSensitiveKey(key.trim) =>
           PropertyValue.Sensitive(RedactedSecret)
         case plain: PropertyValue.Plain => plain
       }

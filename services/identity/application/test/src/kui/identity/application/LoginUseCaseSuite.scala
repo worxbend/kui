@@ -109,6 +109,48 @@ final class LoginUseCaseSuite extends KuiIOSuite {
     } yield assertEquals(calls, 1)
   }
 
+  test("an overlong password is refused before user lookup or hashing for both known and unknown accounts") {
+    val overlong = Secret("x" * (kui.identity.domain.PasswordRules.MaximumLength + 1))
+    for {
+      backing <- FakeDirectory.make(List(account()))
+      lookups <- IO.ref(0)
+      countingUsers = new UserDirectory[IO] {
+        def find(username: String): IO[Option[UserRecord]] =
+          lookups.update(_ + 1) *> backing.find(username)
+        def update(record: UserRecord): IO[Either[UpdateRefused, Unit]] = backing.update(record)
+      }
+      audit <- RecordingAudit.make
+      hasher <- FakeHasher.make
+      challenges <- SingleUseTokens.make[IO, UserName]()
+      logger <- FakeStructuredLogger[IO]
+      login = new LoginUseCase[IO](formConfig(), countingUsers, hasher, challenges, audit, logger)
+      knownResult <- login(Credentials("ada", overlong))
+      unknownResult <- login(Credentials("ghost", overlong))
+      findCalls <- lookups.get
+      hashCalls <- hasher.calls.get
+      entries <- audit.entries.get
+    } yield {
+      assertEquals(knownResult, Left(LoginUseCase.Refusal))
+      assertEquals(unknownResult, Left(LoginUseCase.Refusal))
+      assertEquals(findCalls, 0)
+      assertEquals(hashCalls, 0)
+      assertEquals(entries.map(_.outcome), List(MutationOutcome.Refused, MutationOutcome.Refused))
+      assertEquals(entries.map(_.subject), List("ada", "ghost"))
+    }
+  }
+
+  test("a password at exactly PasswordRules.MaximumLength still runs normal verification") {
+    val atLimit = Secret("x" * kui.identity.domain.PasswordRules.MaximumLength)
+    for {
+      (login, _, _, hasher, _) <- rig(List(account()))
+      result <- login(Credentials("ada", atLimit))
+      hashCalls <- hasher.calls.get
+    } yield {
+      assertEquals(result, Left(LoginUseCase.Refusal))
+      assertEquals(hashCalls, 1)
+    }
+  }
+
   test("an account that must change its password gets a challenge and no principal") {
     for {
       (login, _, _, _, challenges) <- rig(List(account(mustChangePassword = true)))

@@ -109,13 +109,18 @@ final class TopicDtosSuite extends FunSuite {
     assert(!json.contains("-1"), json)
   }
 
-  test("aSensitiveConfigEntryHasNoValueOnTheWire") {
+  test("aSensitiveConfigEntryHasNoValueOnTheWireAndRedactsToString") {
     // Not masked — absent. A mask on the wire is still a value a proxy has written to a log.
     val sensitive = configEntry.copy(name = "ssl.key.password", value = Some("hunter2"), sensitive = true)
     val json = sensitive.asJson.noSpaces
     assert(json.contains("\"value\":null"), json)
     assert(!json.contains("hunter2"), json)
     assertEquals(parse(json).flatMap(_.as[TopicConfigEntryDto]).map(_.value), Right(None))
+
+    val rendered = sensitive.toString
+    assert(!rendered.contains("hunter2"), s"toString leaked sensitive value: $rendered")
+    assert(rendered.contains(kui.kernel.Secret.Redacted), rendered)
+    assert(configEntry.toString.contains("604800000"), configEntry.toString)
   }
 
   test("unknownConfigSourceStringsDecode") {
@@ -125,10 +130,12 @@ final class TopicDtosSuite extends FunSuite {
     assertEquals(parse(json).flatMap(_.as[TopicConfigEntryDto]).map(_.source), Right("quantum_broker_config"))
   }
 
-  test("overriddenIsDerivedFromTheTwoValuesItSummarises") {
+  test("overriddenIsDerivedFromTheTwoValuesItSummarisesAndIsFalseWhenSensitive") {
     assert(!configEntry.overridden)
     assert(configEntry.copy(value = Some("60000")).overridden)
     assert(configEntry.copy(defaultValue = None).overridden)
+    assert(!configEntry.copy(value = Some("hunter2"), defaultValue = None, sensitive = true).overridden)
+    assert(!configEntry.copy(value = None, defaultValue = Some("default"), sensitive = true).overridden)
   }
 
   test("theJvmAndJsEncodersAgree") {

@@ -502,6 +502,96 @@ final class ProtobufPayloadSuite extends FunSuite {
     assert(zeroField.isLeft, zeroField)
   }
 
+  test("decodeSlice matches decode at a non-zero offset for fixed, packed, bytes, and unknown fields") {
+    val schema = ProtoSchema
+      .parse("""syntax = "proto3";
+        |message SliceTest {
+        |  fixed32 f32 = 1;
+        |  sfixed32 sf32 = 2;
+        |  fixed64 f64 = 3;
+        |  sfixed64 sf64 = 4;
+        |  float flt = 5;
+        |  double dbl = 6;
+        |  bytes payload = 7;
+        |  bytes empty_payload = 8;
+        |  repeated fixed32 packed_f32 = 9;
+        |  repeated fixed64 packed_f64 = 10;
+        |}
+        |""".stripMargin)
+      .fold(why => fail(why), identity)
+
+    val out = new ByteArrayOutputStream()
+    // f32 = 0xdeadbeef (unsigned 3735928559)
+    writeVarint(out, (1L << 3) | 5L)
+    writeFixed32(out, 0xdeadbeef)
+    // sf32 = -42
+    writeVarint(out, (2L << 3) | 5L)
+    writeFixed32(out, -42)
+    // f64 = -1L (unsigned 18446744073709551615)
+    writeVarint(out, (3L << 3) | 1L)
+    writeFixed64(out, -1L)
+    // sf64 = -9007199254740993L
+    writeVarint(out, (4L << 3) | 1L)
+    writeFixed64(out, -9007199254740993L)
+    // flt = 2.5f
+    writeVarint(out, (5L << 3) | 5L)
+    writeFixed32(out, java.lang.Float.floatToIntBits(2.5f))
+    // dbl = -12.75
+    writeVarint(out, (6L << 3) | 1L)
+    writeFixed64(out, java.lang.Double.doubleToLongBits(-12.75))
+    // payload = [1, 2, 3, 4]
+    val rawBytes = Array[Byte](1, 2, 3, 4)
+    writeVarint(out, (7L << 3) | 2L)
+    writeVarint(out, rawBytes.length.toLong)
+    out.write(rawBytes)
+    // empty_payload = []
+    writeVarint(out, (8L << 3) | 2L)
+    writeVarint(out, 0L)
+    // packed_f32 = [1, 2]
+    writeVarint(out, (9L << 3) | 2L)
+    writeVarint(out, 8L)
+    writeFixed32(out, 1)
+    writeFixed32(out, 2)
+    // packed_f64 = [100L, 200L]
+    writeVarint(out, (10L << 3) | 2L)
+    writeVarint(out, 16L)
+    writeFixed64(out, 100L)
+    writeFixed64(out, 200L)
+
+    val body = framed(Nil, out.toByteArray)
+    val prefix = Array[Byte](0, 0, 0, 0, 99)
+    val suffix = Array[Byte](0x7f, 0x7f)
+    val padded = prefix ++ body ++ suffix
+
+    val fromBody = ProtobufPayload.decode(schema, body)
+    val fromSlice = ProtobufPayload.decodeSlice(schema, padded, prefix.length, prefix.length + body.length)
+    assertEquals(fromSlice, fromBody)
+
+    val json = fromSlice.flatMap(t => parser.parse(t).left.map(_.getMessage)).fold(fail(_), identity)
+    assertEquals(json.hcursor.get[Long]("f32"), Right(3735928559L))
+    assertEquals(json.hcursor.get[Int]("sf32"), Right(-42))
+    assertEquals(json.hcursor.get[String]("f64"), Right("18446744073709551615"))
+    assertEquals(json.hcursor.get[String]("sf64"), Right("-9007199254740993"))
+    assertEquals(json.hcursor.get[Double]("flt"), Right(2.5))
+    assertEquals(json.hcursor.get[Double]("dbl"), Right(-12.75))
+    assertEquals(json.hcursor.get[String]("payload"), Right("AQIDBA=="))
+    assertEquals(json.hcursor.get[String]("empty_payload"), Right(""))
+    assertEquals(json.hcursor.get[List[Long]]("packed_f32"), Right(List(1L, 2L)))
+    assertEquals(json.hcursor.get[List[String]]("packed_f64"), Right(List("100", "200")))
+
+    // Truncated fixed32 and fixed64 still report exact byte widths.
+    val trunc32 = framed(Nil, Array[Byte](((1 << 3) | 5).toByte, 1, 2))
+    assert(ProtobufPayload.decode(schema, trunc32).left.exists(_.contains("4-byte value")))
+    val trunc64 = framed(Nil, Array[Byte](((3 << 3) | 1).toByte, 1, 2, 3, 4))
+    assert(ProtobufPayload.decode(schema, trunc64).left.exists(_.contains("8-byte value")))
+  }
+
+  private def writeFixed32(out: ByteArrayOutputStream, value: Int): Unit =
+    (0 until 4).foreach(i => out.write((value >>> (8 * i)) & 0xff))
+
+  private def writeFixed64(out: ByteArrayOutputStream, value: Long): Unit =
+    (0 until 8).foreach(i => out.write(((value >>> (8 * i)) & 0xffL).toInt))
+
   private def hex(text: String): Array[Byte] =
     text.grouped(2).map(pair => Integer.parseInt(pair, 16).toByte).toArray
 

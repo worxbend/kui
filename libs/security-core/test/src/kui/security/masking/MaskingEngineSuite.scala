@@ -273,27 +273,109 @@ final class MaskingEngineSuite extends ScalaCheckSuite {
     assertEquals(MaskingEngine.maskHeaders(Nil, topic, headers), headers)
   }
 
+  test("maskHeaders chains multiple matching value rules, drops on Remove, and ignores key-only rules") {
+    val headers = Map(
+      "authorization" -> "Bearer secret-token",
+      "x-token" -> "12345678",
+      "x-drop" -> "bye",
+      "trace-id" -> "keep"
+    )
+    val keyOnly = MaskingRule(
+      MaskingKind.Replace("WRONG"),
+      Some(NonEmptyList.of("trace-id", "authorization")),
+      None,
+      Some("orders".r),
+      None
+    )
+    val rules = List(
+      keyOnly,
+      onField(MaskingKind.Replace("abcdef"), "authorization"),
+      onField(MaskingKind.Mask("*", KeepEnds(0, 2)), "authorization"),
+      onField(MaskingKind.Mask("#", KeepEnds(0, 2)), "x-token"),
+      onField(MaskingKind.Remove, "x-drop"),
+      onField(MaskingKind.Replace("SHOULD-NOT-RESURRECT"), "x-drop")
+    )
+
+    assertEquals(
+      MaskingEngine.maskHeaders(rules, topic, headers),
+      Map(
+        "authorization" -> "****ef",
+        "x-token" -> "######78",
+        "trace-id" -> "keep"
+      )
+    )
+  }
+
+  test("whole-value JSON Remove collapses any JSON value to Json.Null") {
+    val removeAll = List(MaskingRule.everything(MaskingKind.Remove))
+    List("""{"a":1}""", """[1,2,3]""", """"secret"""", "42", "true", "null").foreach { raw =>
+      assertEquals(
+        MaskingEngine.maskJson(removeAll, topic, Target.Value, json(raw)),
+        Json.Null,
+        clue = raw
+      )
+    }
+  }
+
+  test("nested object and array Mask rules preserve Json.Null leaves while masking scalars") {
+    val doc = json("""{"profile":{"name":"alice","age":30,"active":true,"note":null,"tags":["x",null,9]}}""")
+
+    // Matched field whose value is a nested object containing arrays and nulls
+    val fieldMasked = MaskingEngine.maskJson(List(onField(stars, "profile")), topic, Target.Value, doc)
+    assertEquals(
+      fieldMasked,
+      json("""{"profile":{"name":"*****","age":"**","active":"****","note":null,"tags":["*",null,"*"]}}""")
+    )
+
+    // Whole-value Mask preserves Json.Null everywhere
+    val wholeMasked = MaskingEngine.maskJson(
+      List(MaskingRule.everything(stars)),
+      topic,
+      Target.Value,
+      doc
+    )
+    assertEquals(wholeMasked, fieldMasked)
+  }
+
   // ---------------------------------------------------------------- the properties that matter
 
   private val leafLengths: Json => List[Int] = json =>
     json.fold(
       jsonNull = Nil,
-      jsonBoolean = _ => Nil,
+      jsonBoolean = flag => List(flag.toString.length),
       jsonNumber = number => List(number.toString.length),
       jsonString = text => List(text.length),
       jsonArray = values => values.toList.flatMap(v => leafLengths(v)),
       jsonObject = obj => obj.values.toList.flatMap(v => leafLengths(v))
     )
 
-  private val documents: Gen[Json] = Gen.oneOf(
-    List(
-      """{"pin":"1234","nested":{"pin":"56789"},"other":"keep"}""",
-      """{"rows":[{"pin":"1"},{"pin":"22"}]}""",
-      """{"pin":42}""",
-      """{"pin":"🎉🎉🎉"}""",
-      """{"a":{"b":{"c":{"pin":"deep"}}}}"""
-    ).map(json)
+  private val jsonLeaf: Gen[Json] = Gen.oneOf(
+    Gen.const(Json.Null),
+    Arbitrary.arbitrary[Boolean].map(Json.fromBoolean),
+    Gen.chooseNum(-100000, 100000).map(Json.fromInt),
+    Gen.alphaNumStr.map(s => Json.fromString(s.take(12))),
+    Gen.const(Json.fromString("🎉🎉🎉"))
   )
+
+  private val fieldNameGen: Gen[String] =
+    Gen.frequency(3 -> Gen.const("pin"), 1 -> Gen.const("secret"), 2 -> Gen.oneOf("a", "b", "rows", "other"))
+
+  private def recursiveJson(maxDepth: Int): Gen[Json] =
+    if maxDepth <= 0 then jsonLeaf
+    else
+      Gen.frequency(
+        3 -> jsonLeaf,
+        2 -> Gen
+          .chooseNum(0, 3)
+          .flatMap(n => Gen.listOfN(n, recursiveJson(maxDepth - 1)))
+          .map(Json.fromValues),
+        3 -> Gen
+          .chooseNum(0, 3)
+          .flatMap(n => Gen.listOfN(n, Gen.zip(fieldNameGen, recursiveJson(maxDepth - 1))))
+          .map(entries => Json.obj(entries*))
+      )
+
+  private val documents: Gen[Json] = recursiveJson(3)
 
   property("no Mask rule ever lengthens a leaf") {
     // The leak this pins is a length side channel: a mask that padded a four-digit field out to sixteen

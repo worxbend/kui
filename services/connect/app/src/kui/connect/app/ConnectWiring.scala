@@ -1,9 +1,9 @@
 package kui.connect.app
 
-import cats.Parallel
 import cats.data.NonEmptyList
 import cats.effect.kernel.{Async, Resource}
 import cats.syntax.all.*
+import cats.{Functor, Monad, Parallel}
 import org.typelevel.log4cats.StructuredLogger
 import sttp.client4.Backend
 import sttp.tapir.server.ServerEndpoint
@@ -25,6 +25,7 @@ import kui.contracts.capability.ServiceCapabilities
 import kui.http.health.ReadinessCheck
 import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.http.upstream.{HttpTls, UpstreamClient, UpstreamConfig}
+import kui.kernel.error.KuiError
 import kui.kernel.{ClusterId, ConnectName, PositiveInt}
 import kui.observability.Telemetry
 import kui.security.PrincipalCodec
@@ -94,8 +95,8 @@ object ConnectWiring {
   /** How many requests may wait for one of a worker's connections before the transport refuses.
     *
     * Small, because almost nothing waits: the bulkhead admits no more calls than the pool has connections
-    * (see [[TransportCapacity]]), so the queue only ever holds the occasional OAuth token refresh, which is
-    * single-flight.
+    * (see [[TransportCapacity]]), and OAuth token refreshes use their own dedicated pool
+    * ([[TokenTransportCapacity]]).
     */
   val MaxQueuedPerWorker: Int = 4
 
@@ -110,6 +111,16 @@ object ConnectWiring {
       finite = MaxConcurrentPerWorker.value,
       streaming = 1,
       queuedPerPool = MaxQueuedPerWorker
+    )
+
+  /** Dedicated small connection pool for an OAuth token issuer so stalled worker requests never starve token
+    * refreshes and slow token refreshes never consume worker slots.
+    */
+  val TokenTransportCapacity: HttpTls.Capacity =
+    HttpTls.Capacity(
+      finite = 2,
+      streaming = 1,
+      queuedPerPool = 2
     )
 
   /** Builds everything except the listener.
@@ -132,6 +143,33 @@ object ConnectWiring {
       principals: PrincipalCodec[F],
       logger: StructuredLogger[F]
   ): Resource[F, ConnectServer[F]] =
+    makeWithLiveReadOnly[F](
+      clusters,
+      policy,
+      rbac,
+      telemetry,
+      principals,
+      logger,
+      readOnlyOf = Async[F].pure[ClusterId => Option[Boolean]](StaticOnly)
+    )
+
+  /** [[make]], with each cluster's `readOnly` read from a live source on every decision (mirroring
+    * `TopicWiring.makeWithLiveReadOnly`).
+    *
+    * Both `MutationGuard` (via the decorated [[ClusterConnectSource]]) and this service's [[RbacGuard.live]]
+    * consult `readOnlyOf` on every request so runtime `readOnly` toggles take effect immediately without
+    * restarting the service. Unknown clusters preserve existing writable-at-guard semantics so the use case
+    * continues to answer `KUI-CLUSTER-NOT-FOUND`.
+    */
+  def makeWithLiveReadOnly[F[_]: {Async, Parallel}](
+      clusters: List[ClusterConfig],
+      policy: UrlPolicy,
+      rbac: RbacPolicy,
+      telemetry: Telemetry[F],
+      principals: PrincipalCodec[F],
+      logger: StructuredLogger[F],
+      readOnlyOf: F[ClusterId => Option[Boolean]]
+  ): Resource[F, ConnectServer[F]] =
     for {
       meter <- Resource.eval(telemetry.meter(Instrumentation))
       rejections <- Resource.eval(PrincipalVerification.rejectionCounter[F](meter))
@@ -141,7 +179,8 @@ object ConnectWiring {
       workers <- workersFor[F](clusters, policy, telemetry, logger)
       _ <- Resource.eval(startupLog[F](clusters, logger))
 
-      sources = new ConfiguredConnectSource[F](clusters, workers)
+      configured = new ConfiguredConnectSource[F](clusters, workers)
+      sources = liveReadOnlySource[F](configured, readOnlyOf)
 
       audit = LoggingConnectorOperationSink.make[F](logger)
       // Who did it is not wired here. It is a parameter of every `guard` call, threaded from the principal
@@ -158,11 +197,12 @@ object ConnectWiring {
       readiness = List.empty[ReadinessCheck[F]]
 
       // The permission check this service runs for itself, over the same declaration on the same endpoints
-      // the gateway read (ADR-021). Read-only comes from this process's own `kui.clusters[]`, so a pause on
-      // a read-only cluster is refused here whether or not the gateway was asked.
-      permissions = RbacGuard.fromPolicy[F](
+      // the gateway read (ADR-021). Read-only follows `readOnlyOf` with fallback to this process's own
+      // `kui.clusters[]`, so a pause on a read-only cluster is refused here whether or not the gateway was
+      // asked.
+      permissions = RbacGuard.live[F](
         rbac,
-        cluster => ClusterFlags(clusters.find(_.id == cluster).exists(_.readOnly)),
+        liveClusterFlags[F](clusters, readOnlyOf),
         logger
       )
     } yield ConnectServer(
@@ -179,6 +219,48 @@ object ConnectWiring {
       readiness = readiness,
       capabilities = ConnectApi.capabilityDocument[F](capabilities, logger)
     )
+
+  private val StaticOnly: ClusterId => Option[Boolean] = _ => None
+
+  /** The connect application's cluster source, with each cluster's `readOnly` overlaid from `readOnlyOf`. */
+  private[app] def liveReadOnlySource[F[_]: Monad](
+      underlying: ClusterConnectSource[F],
+      readOnlyOf: F[ClusterId => Option[Boolean]]
+  ): ClusterConnectSource[F] =
+    new ClusterConnectSource[F] {
+      private def overlay(lookup: ClusterId => Option[Boolean])(
+          view: ConnectProfileView
+      ): ConnectProfileView =
+        lookup(view.cluster).fold(view)(readOnly => view.copy(readOnly = readOnly))
+
+      def profileOf(cluster: ClusterId): F[Either[KuiError, ConnectProfileView]] =
+        underlying.profileOf(cluster).flatMap {
+          case left @ Left(_) => left.pure[F]
+          case Right(view) => readOnlyOf.map(lookup => Right(overlay(lookup)(view)))
+        }
+
+      def all: F[List[ConnectProfileView]] =
+        underlying.all.flatMap(views => readOnlyOf.map(lookup => views.map(overlay(lookup))))
+
+      def worker(cluster: ClusterId, connect: ConnectName): F[Option[ConnectWorkerPort[F]]] =
+        underlying.worker(cluster, connect)
+    }
+
+  /** Live RBAC cluster flags, preserving existing unknown-cluster semantics (writable at guard so the use
+    * case answers `KUI-CLUSTER-NOT-FOUND`).
+    */
+  private[app] def liveClusterFlags[F[_]: Functor](
+      clusters: List[ClusterConfig],
+      readOnlyOf: F[ClusterId => Option[Boolean]]
+  ): F[ClusterId => ClusterFlags] = {
+    val staticById = clusters.map(cluster => cluster.id -> cluster.readOnly).toMap
+    readOnlyOf.map { lookup => (cluster: ClusterId) =>
+      staticById.get(cluster) match {
+        case None => ClusterFlags.Writable
+        case Some(staticReadOnly) => ClusterFlags(lookup(cluster).getOrElse(staticReadOnly))
+      }
+    }
+  }
 
   /** One client per configured Connect cluster, each with its own pool, breaker, bulkhead and failover list.
     *
@@ -215,8 +297,13 @@ object ConnectWiring {
         ConnectApi.Id,
         logger
       )
-      tokenBackend <- tokenBackendFor[F](cluster, settings, transport, policy, telemetry, logger)
-      credentials <- ConnectCredentials.fromConfig[F](settings.auth, tokenBackend, logger)
+      tokenBackend <- tokenBackendFor[F](cluster, settings, policy, telemetry, logger)
+      credentials <- ConnectCredentials.fromConfig[F](
+        settings.auth,
+        tokenBackend,
+        logger,
+        settings.callTimeout
+      )
       // The first URL only decides how each path is joined; which worker a request actually goes to is the
       // resilient backend's decision, because failover may send it to the second address. Every worker in
       // a Connect cluster serves the same REST API and forwards what it cannot answer itself, so a second
@@ -263,22 +350,25 @@ object ConnectWiring {
   private def tokenBackendFor[F[_]: Async](
       cluster: ClusterId,
       settings: ConnectClusterSettings,
-      transport: Backend[F],
       policy: UrlPolicy,
       telemetry: Telemetry[F],
       logger: StructuredLogger[F]
   ): Resource[F, Option[Backend[F]]] =
     settings.auth match {
       case UpstreamAuthConfig.OAuth(endpoint, _, _, _) =>
-        UpstreamClient
-          .resource[F](
-            tokenUpstreamConfig(cluster, settings, endpoint, policy),
-            transport,
-            telemetry,
-            ConnectApi.Id,
-            logger
+        HttpTls
+          .resource[F](HttpTlsConfig.Default, policy, TokenTransportCapacity)
+          .flatMap(tokenTransport =>
+            UpstreamClient
+              .resource[F](
+                tokenUpstreamConfig(cluster, settings, endpoint, policy),
+                tokenTransport,
+                telemetry,
+                ConnectApi.Id,
+                logger
+              )
+              .map(client => Some(client.backend))
           )
-          .map(client => Some(client.backend))
       case _ => Resource.pure(None)
     }
 
@@ -299,7 +389,7 @@ object ConnectWiring {
       name = s"${ConnectCredentials.TokenUpstreamName}.${settings.name.value}.${cluster.value}",
       urls = NonEmptyList.one(endpoint),
       callTimeout = settings.callTimeout,
-      maxConcurrent = MaxConcurrentPerWorker,
+      maxConcurrent = PositiveInt.unsafe(TokenTransportCapacity.finite),
       // A token request is a POST, and a duplicate one costs an extra token rather than an extra side
       // effect: issuers treat client-credentials grants as repeatable.
       maxRetries = 1,

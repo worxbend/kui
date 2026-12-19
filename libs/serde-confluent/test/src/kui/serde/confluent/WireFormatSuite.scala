@@ -85,4 +85,23 @@ final class WireFormatSuite extends FunSuite {
     assertEquals(a.toString, "Framed(42, 3 bytes)")
     assert(!a.toString.contains("[B@"), a.toString)
   }
+
+  test("readHeader matches read on valid, boundary, and malformed payloads") {
+    val validMax = WireFormat.frame(Int.MaxValue, body)
+    assertEquals(WireFormat.readHeader(validMax), Right(Int.MaxValue))
+    assertEquals(WireFormat.read(validMax).map(_.schemaId), Right(Int.MaxValue))
+
+    val samples = List(
+      Array.emptyByteArray,
+      Array[Byte](0, 0, 0),
+      "{\"id\":1}".getBytes("UTF-8"),
+      Array[Byte](0, 0, 0, 0, 0, 9),
+      Array[Byte](0, -1, -1, -1, -1, 9),
+      WireFormat.frame(1, Array.emptyByteArray),
+      WireFormat.frame(42, body)
+    )
+    samples.foreach { bytes =>
+      assertEquals(WireFormat.readHeader(bytes), WireFormat.read(bytes).map(_.schemaId))
+    }
+  }
 }

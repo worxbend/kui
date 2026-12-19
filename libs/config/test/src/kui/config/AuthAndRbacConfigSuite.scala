@@ -27,10 +27,22 @@ final class AuthAndRbacConfigSuite extends KuiSuite {
   }
 
   test("proxy trust never accepts hostnames, wildcard networks or malformed IPs") {
-    List("localhost", "0.0.0.0/0", "*", "127.1", "999.1.1.1").foreach { value =>
+    List(
+      "localhost",
+      "0.0.0.0/0",
+      "*",
+      "127.1",
+      "999.1.1.1",
+      "010.0.0.1",
+      "dead:beef",
+      "1:2:3",
+      "127.0.0.1:8080",
+      ":::"
+    ).foreach { value =>
       assert(
         problems(s"kui:\n  auth:\n    trustedProxies: ['$value']\n")
-          .exists(_.key == "kui.auth.trustedProxies")
+          .exists(_.key == "kui.auth.trustedProxies"),
+        value
       )
     }
   }
@@ -716,6 +728,61 @@ final class AuthAndRbacConfigSuite extends KuiSuite {
       List(false, true),
       clue = s"and the second is the second role's: ${found.map(_.problem)}"
     )
+  }
+
+  test("overlong user names and case-insensitive duplicate user names are refused at decode time") {
+    val overlong = "u" * 256
+    val overlongFound = problems(
+      s"""kui:
+         |  auth:
+         |    type: form
+         |    users:
+         |      - name: "$overlong"
+         |        passwordHash: "pbkdf2-sha256$$210000$$c2FsdA$$aGFzaA"
+         |""".stripMargin
+    )
+    assertEquals(overlongFound.map(_.key), List("kui.auth.users.0.name"))
+    assert(overlongFound.head.source.isInstanceOf[ConfigSourceName.File], overlongFound.head.source.toString)
+
+    val duplicateFound = problems(
+      """kui:
+        |  auth:
+        |    type: form
+        |    users:
+        |      - name: Ada
+        |        passwordHash: "pbkdf2-sha256$210000$c2FsdA$aGFzaA"
+        |      - name: ada
+        |        passwordHash: "pbkdf2-sha256$210000$c2FsdA$b3RoZXI"
+        |""".stripMargin
+    )
+    assertEquals(duplicateFound.map(_.key), List("kui.auth.users.0.name"))
+    assert(duplicateFound.head.problem.contains("names more than one user"), duplicateFound.head.problem)
+    assert(duplicateFound.head.problem.contains("0, 1"), duplicateFound.head.problem)
+    assert(
+      duplicateFound.head.source.isInstanceOf[ConfigSourceName.File],
+      duplicateFound.head.source.toString
+    )
+  }
+
+  test("overlong RBAC role names are refused at decode time via RoleName.from") {
+    val overlong = "r" * 256
+    val found = problems(
+      s"""kui:
+         |  rbac:
+         |    roles:
+         |      - name: "$overlong"
+         |        clusters: [local]
+         |        subjects:
+         |          - provider: FORM
+         |            kind: group
+         |            value: devs
+         |        permissions:
+         |          - resource: KSQL
+         |            actions: [ALL]
+         |""".stripMargin
+    )
+    assertEquals(found.map(_.key), List("kui.rbac.roles.0.name"))
+    assert(found.head.source.isInstanceOf[ConfigSourceName.File], found.head.source.toString)
   }
 
   test("a good role before a bad one does not shift the bad one's index") {

@@ -825,4 +825,39 @@ final class SttpServiceClientSuite extends CatsEffectSuite {
       assertEquals(fromOver, payload)
     }
   }
+
+  test("transportError with ServiceId attributes the service name and strips credentials") {
+    val canary = "https://user:service-secret@internal.service"
+
+    SttpServiceClient.transportError(Fixture.Cluster, new java.net.ConnectException(canary)) match {
+      case InfrastructureError.Unreachable(upstream, cause) =>
+        assertEquals(upstream, "cluster")
+        assertEquals(cause, "ConnectException")
+        assert(!cause.contains("service-secret"), cause)
+      case other => fail(s"expected an unreachable upstream attributed to cluster, got $other")
+    }
+  }
+
+  test("over mode attributes thrown transport exceptions in Impl.send to the target service") {
+    val canary = "https://user:service-secret@internal.service"
+    val throwingBackend =
+      StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ => IO.raiseError(new java.net.ConnectException(canary)))
+
+    val client = SttpServiceClient.over[IO](
+      Fixture.Topic,
+      "http://topic.in-process",
+      PrincipalCodec.inProcess[IO],
+      throwingBackend,
+      callTimeout = 5.seconds
+    )
+
+    client.call(getCluster, cluster)(Fixture.context()).map {
+      case Left(InfrastructureError.Unreachable(upstream, cause)) =>
+        assertEquals(upstream, "topic")
+        assertEquals(cause, "ConnectException")
+        assert(!cause.contains("service-secret"), cause)
+      case other => fail(s"expected Left(InfrastructureError.Unreachable(\"topic\", ...)), got $other")
+    }
+  }
 }

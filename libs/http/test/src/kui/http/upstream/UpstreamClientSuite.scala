@@ -7,14 +7,17 @@ import cats.effect.testkit.TestControl
 import cats.effect.{IO, Ref}
 import cats.syntax.all.*
 import munit.CatsEffectSuite
+import org.typelevel.log4cats.StructuredLogger
 import sttp.capabilities.StreamMaxLengthExceededException
 import sttp.client4.*
 import sttp.client4.impl.cats.implicits.*
 import sttp.client4.testing.{BackendStub, ResponseStub, StubBody}
 import sttp.model.{Header, Method, StatusCode}
 
-import kui.kernel.PositiveInt
 import kui.kernel.error.{InfrastructureError, KuiError}
+import kui.kernel.{PositiveInt, ServiceId}
+import kui.observability.Telemetry
+import kui.testkit.fakes.FakeStructuredLogger
 
 /** That one slow or dead upstream cannot take a KUI process down, starve another upstream, or hide the fact
   * that it is failing.
@@ -661,6 +664,78 @@ final class UpstreamClientSuite extends CatsEffectSuite {
         1,
         "the circuit opened and nothing was logged; the subscription was not in place yet"
       )
+    }
+  }
+
+  test("a failing or throwing transition logger does not stop subsequent transition logs") {
+    val config = UpstreamFixture
+      .single()
+      .copy(
+        failureThreshold = PositiveInt.unsafe(1),
+        resetTimeout = 5.seconds,
+        maxRetries = 0
+      )
+
+    val program = for {
+      stub <- UpstreamFixture.recording(ResponseKind.Refused)
+      delegate <- FakeStructuredLogger[IO]
+      calls <- Ref.of[IO, Int](0)
+      flakyLogger = new StructuredLogger[IO] {
+        private def nextInfo(ctx: Map[String, String])(message: => String): IO[Unit] =
+          calls.updateAndGet(_ + 1).flatMap {
+            case 1 => IO.raiseError(new IllegalStateException("appender raised error"))
+            case 2 => throw new IllegalStateException("appender threw synchronously")
+            case _ => delegate.info(ctx)(message)
+          }
+
+        def trace(message: => String): IO[Unit] = delegate.trace(message)
+        def debug(message: => String): IO[Unit] = delegate.debug(message)
+        def info(message: => String): IO[Unit] = delegate.info(message)
+        def warn(message: => String): IO[Unit] = delegate.warn(message)
+        def error(message: => String): IO[Unit] = delegate.error(message)
+        def trace(t: Throwable)(message: => String): IO[Unit] = delegate.trace(t)(message)
+        def debug(t: Throwable)(message: => String): IO[Unit] = delegate.debug(t)(message)
+        def info(t: Throwable)(message: => String): IO[Unit] = delegate.info(t)(message)
+        def warn(t: Throwable)(message: => String): IO[Unit] = delegate.warn(t)(message)
+        def error(t: Throwable)(message: => String): IO[Unit] = delegate.error(t)(message)
+        def trace(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.trace(ctx)(message)
+        def debug(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.debug(ctx)(message)
+        def info(ctx: Map[String, String])(message: => String): IO[Unit] = nextInfo(ctx)(message)
+        def warn(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.warn(ctx)(message)
+        def error(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.error(ctx)(message)
+        def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+          delegate.trace(ctx, t)(message)
+        def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+          delegate.debug(ctx, t)(message)
+        def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+          delegate.info(ctx, t)(message)
+        def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+          delegate.warn(ctx, t)(message)
+        def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+          delegate.error(ctx, t)(message)
+      }
+      observed <- UpstreamClient
+        .resource[IO](config, stub.backend, Telemetry.noop[IO], ServiceId.unsafe("gateway"), flakyLogger)
+        .use { client =>
+          for {
+            // Transition 1: Closed -> Open (logger call #1 raises in IO)
+            _ <- request(Method.POST).send(client.backend).attempt
+            _ <- IO.sleep(6.seconds)
+            // Transitions 2 & 3: Open -> HalfOpen (call #2 throws) -> Closed (call #3 succeeds)
+            _ <- stub.set(ResponseKind.Ok)
+            _ <- request(Method.POST).send(client.backend)
+            _ <- IO.sleep(1.second)
+            entries <- delegate.entries
+            totalCalls <- calls.get
+          } yield (entries, totalCalls)
+        }
+    } yield observed
+
+    TestControl.executeEmbed(program).map { case (entries, totalCalls) =>
+      assertEquals(totalCalls, 3)
+      val transitions = entries.filter(_.context.contains("upstream"))
+      assertEquals(transitions.size, 1, transitions.toString)
+      assertEquals(transitions.head.context.get("state"), Some("closed"))
     }
   }
 

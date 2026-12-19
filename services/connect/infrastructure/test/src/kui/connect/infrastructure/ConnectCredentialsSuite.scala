@@ -1,6 +1,9 @@
 package kui.connect.infrastructure
 
+import scala.concurrent.duration.*
+
 import cats.effect.kernel.Resource
+import cats.effect.testkit.TestControl
 import cats.effect.{IO, Ref}
 import sttp.client4.impl.cats.implicits.*
 import sttp.client4.testing.{BackendStub, ResponseStub, StubBody}
@@ -170,6 +173,39 @@ final class ConnectCredentialsSuite extends KuiIOSuite {
     } yield {
       assertEquals(anonymous.map(authorization), Right(None))
       assert(basic.map(authorization).toOption.flatten.isDefined)
+    }
+  }
+
+  test("fromConfig and oauth propagate custom requestTimeout above and below the 5s default") {
+    TestControl.executeEmbed {
+      val slowIssuer: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ =>
+          IO.sleep(7.seconds)
+            .as(
+              ResponseStub.adjust(
+                """{"access_token":"slow-token","expires_in":3600}""",
+                StatusCode.Ok
+              ): sttp.client4.Response[StubBody]
+            )
+        )
+
+      for {
+        logger <- FakeStructuredLogger[IO]
+        // 12s timeout allows a 7s issuer response (would have timed out at the 5s default).
+        accepted <- ConnectCredentials
+          .fromConfig[IO](oauth(), Some(slowIssuer), logger, 12.seconds)
+          .use(_.authenticate(request))
+        // 2s timeout aborts a 7s issuer response promptly at 2s.
+        startShort <- IO.monotonic
+        timedOut <- ConnectCredentials
+          .oauth[IO](oauth(), slowIssuer, logger, 2.seconds)
+          .use(_.authenticate(request))
+        shortElapsed <- IO.monotonic.map(_ - startShort)
+      } yield {
+        assertEquals(accepted.map(authorization), Right(Some("Bearer slow-token")))
+        assertEquals(timedOut.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+        assertEquals(shortElapsed, 2.seconds)
+      }
     }
   }
 }

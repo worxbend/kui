@@ -41,9 +41,28 @@ object ClusterSecurityConfig {
   final case class ClusterSecurityDraft(
       secretRefs: Map[String, SecretRef],
       assemble: Map[String, Secret[String]] => ClusterSecurity
-  )
+  ) {
 
-  /** A TLS block with its three passwords still unresolved.
+    /** Total assembly that verifies every referenced secret was resolved before building [[ClusterSecurity]],
+      * reporting missing keys as [[ConfigProblem]]s rather than throwing or substituting blanks.
+      */
+    def assembleEither(
+        secrets: Map[String, Secret[String]]
+    ): Either[NonEmptyList[ConfigProblem], ClusterSecurity] =
+      assembleEither(secrets, _ => None)
+
+    /** The same, attributing any missing-secret problem to the layer that supplied the reference. */
+    def assembleEither(
+        secrets: Map[String, Secret[String]],
+        lookup: Lookup
+    ): Either[NonEmptyList[ConfigProblem], ClusterSecurity] =
+      missingSecrets(secretRefs, secrets, lookup) match {
+        case Some(problems) => Left(problems)
+        case None => Right(assemble(secrets))
+      }
+  }
+
+  /** A TLS block with its secrets (passwords and inline stores) still unresolved.
     *
     * Same shape and same reason as [[ClusterSecurityDraft]]: the pure phase collects `SecretRef`s keyed by
     * the dotted key they were written at, and [[resolve]] turns that map into secrets before `assemble` runs.
@@ -51,7 +70,54 @@ object ClusterSecurityConfig {
   final case class TlsDraft(
       secretRefs: Map[String, SecretRef],
       assemble: Map[String, Secret[String]] => TlsConfig
-  )
+  ) {
+
+    /** Total assembly that verifies every referenced secret was resolved before building [[TlsConfig]]. */
+    def assembleEither(
+        secrets: Map[String, Secret[String]]
+    ): Either[NonEmptyList[ConfigProblem], TlsConfig] =
+      assembleEither(secrets, _ => None)
+
+    /** The same, attributing any missing-secret problem to the layer that supplied the reference. */
+    def assembleEither(
+        secrets: Map[String, Secret[String]],
+        lookup: Lookup
+    ): Either[NonEmptyList[ConfigProblem], TlsConfig] =
+      missingSecrets(secretRefs, secrets, lookup) match {
+        case Some(problems) => Left(problems)
+        case None => Right(assemble(secrets))
+      }
+  }
+
+  private def missingSecrets(
+      secretRefs: Map[String, SecretRef],
+      secrets: Map[String, Secret[String]],
+      lookup: Lookup
+  ): Option[NonEmptyList[ConfigProblem]] =
+    NonEmptyList.fromList(
+      secretRefs.keys.toList.sorted.filterNot(secrets.contains).map { key =>
+        ConfigProblem(
+          key,
+          s"resolved secret for '$key' is missing",
+          lookup(key).map(_._1).getOrElse(ConfigSourceName.Default)
+        )
+      }
+    )
+
+  private enum StoreSourceDraft {
+    case FromPath(path: String)
+    case Inline(key: String, ref: SecretRef)
+
+    def secretRef: Option[(String, SecretRef)] = this match {
+      case FromPath(_) => None
+      case Inline(key, ref) => Some(key -> ref)
+    }
+
+    def assemble(secrets: Map[String, Secret[String]]): StoreSource = this match {
+      case FromPath(path) => StoreSource.FromPath(path)
+      case Inline(key, _) => StoreSource.Inline(secrets.getOrElse(key, Secret("")))
+    }
+  }
 
   /** Looks up the secret that was resolved for one dotted key.
     *
@@ -175,7 +241,7 @@ object ClusterSecurityConfig {
             ConfigProblem(key, problem, lookup(key).map(_._1).getOrElse(ConfigSourceName.Default)).invalidNel
         }
       }
-      .map(_.sequence.map(pairs => draft.assemble(pairs.toMap)))
+      .map(_.sequence.andThen(pairs => draft.assembleEither(pairs.toMap, lookup).toValidated))
 
   // -----------------------------------------------------------------------------------------------
   // The mechanisms
@@ -250,7 +316,12 @@ object ClusterSecurityConfig {
           (
             Map(clientSecret._1 -> clientSecret._2),
             (secrets: Map[String, Secret[String]]) =>
-              SaslMechanism.OAuthBearer(endpoint, clientId, secrets(clientSecret._1), scope)
+              SaslMechanism.OAuthBearer(
+                endpoint,
+                clientId,
+                secrets.getOrElse(clientSecret._1, Secret("")),
+                scope
+              )
           )
         }
 
@@ -288,7 +359,7 @@ object ClusterSecurityConfig {
     (reader.text("username"), reader.secret("password")).mapN { (username, password) =>
       (
         Map(password._1 -> password._2),
-        (secrets: Map[String, Secret[String]]) => build(username, secrets(password._1))
+        (secrets: Map[String, Secret[String]]) => build(username, secrets.getOrElse(password._1, Secret("")))
       )
     }
 
@@ -387,26 +458,49 @@ object ClusterSecurityConfig {
       * and a secret in KUI may be written as a literal, as `env:NAME` or as `file:/path`. Resolving those
       * needs an effect, so this phase collects the references and the second phase follows them.
       */
-    def tls: Problems[TlsDraft] =
+    def tls: Problems[TlsDraft] = {
+      val keyPass = optionalSecret("ssl.keyPassword")
+      val hasKeystoreSource =
+        raw("ssl.keystore.location").map(_.trim).exists(_.nonEmpty) ||
+          raw("ssl.keystore.inline").map(_.trim).exists(_.nonEmpty)
+      val validatedKeyPass: Problems[Option[(String, SecretRef)]] =
+        keyPass match {
+          case Some(_) if !hasKeystoreSource =>
+            problem(
+              "ssl.keyPassword",
+              "cannot be set without ssl.keystore.location or ssl.keystore.inline; " +
+                "configure a keystore source or remove ssl.keyPassword"
+            ).invalidNel
+          case other => other.validNel
+        }
+
       (
         store("truststore"),
         store("keystore"),
         boolean("ssl.verifyHostname", default = true),
         list("ssl.enabledProtocols"),
         list("ssl.cipherSuites"),
-        optionalSecret("ssl.keyPassword").validNel
-      ).mapN { (trust, keys, verify, protocols, ciphers, keyPass) =>
+        validatedKeyPass
+      ).mapN { (trust, keys, verify, protocols, ciphers, kp) =>
         val refs =
-          (trust.flatMap(_._2).toList ++ keys.flatMap(_._2).toList ++ keyPass.toList).toMap
+          (trust.toList.flatMap((src, pwd, _) => src.secretRef.toList ++ pwd.toList) ++
+            keys.toList.flatMap((src, pwd, _) => src.secretRef.toList ++ pwd.toList) ++
+            kp.toList).toMap
 
         TlsDraft(
           refs,
           secrets =>
             TlsConfig(
-              truststore =
-                trust.map((src, pwd, kind) => TrustStoreRef(src, pwd.flatMap(resolved(secrets)), kind)),
+              truststore = trust.map((src, pwd, kind) =>
+                TrustStoreRef(src.assemble(secrets), pwd.flatMap(resolved(secrets)), kind)
+              ),
               keystore = keys.map((src, pwd, kind) =>
-                KeyStoreRef(src, pwd.flatMap(resolved(secrets)), keyPass.flatMap(resolved(secrets)), kind)
+                KeyStoreRef(
+                  src.assemble(secrets),
+                  pwd.flatMap(resolved(secrets)),
+                  kp.flatMap(resolved(secrets)),
+                  kind
+                )
               ),
               verifyHostname = verify,
               enabledProtocols = protocols,
@@ -414,10 +508,11 @@ object ClusterSecurityConfig {
             )
         )
       }
+    }
 
     private def store(
         which: String
-    ): Problems[Option[(StoreSource, Option[(String, SecretRef)], StoreType)]] = {
+    ): Problems[Option[(StoreSourceDraft, Option[(String, SecretRef)], StoreType)]] = {
       val location = raw(s"ssl.$which.location").map(_.trim).filter(_.nonEmpty)
       val inline = raw(s"ssl.$which.inline").map(_.trim).filter(_.nonEmpty)
       val password = optionalSecret(s"ssl.$which.password")
@@ -427,11 +522,21 @@ object ClusterSecurityConfig {
             s"ssl.$which.location",
             s"cannot be set together with ssl.$which.inline; a store comes from a path or from inline base64, not both"
           ).invalidNel
-        case (None, None) => None.validNel
+        case (None, None) =>
+          password match {
+            case Some(_) =>
+              problem(
+                s"ssl.$which.password",
+                s"cannot be set without ssl.$which.location or ssl.$which.inline; " +
+                  s"configure a $which source or remove the password"
+              ).invalidNel
+            case None => None.validNel
+          }
         case (Some(path), None) =>
-          storeType(which).map(kind => Some((StoreSource.FromPath(path), password, kind)))
-        case (None, Some(base64)) =>
-          storeType(which).map(kind => Some((StoreSource.Inline(Secret(base64)), password, kind)))
+          storeType(which).map(kind => Some((StoreSourceDraft.FromPath(path), password, kind)))
+        case (None, Some(rawInline)) =>
+          val inlineRef = StoreSourceDraft.Inline(key(s"ssl.$which.inline"), SecretRef.parse(rawInline))
+          storeType(which).map(kind => Some((inlineRef, password, kind)))
       }
     }
 

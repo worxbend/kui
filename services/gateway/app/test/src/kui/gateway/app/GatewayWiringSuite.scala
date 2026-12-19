@@ -30,8 +30,9 @@ import kui.http.principal.ProcessPrincipalCodec
 import kui.http.sse.SseEvent
 import kui.http.upstream.{CircuitEvent, HttpTls}
 import kui.kernel.error.{InfrastructureError, KuiError}
-import kui.kernel.{CorrelationId, Host, Port, PositiveInt, Secret, ServiceId, UserName}
+import kui.kernel.{ClusterId, CorrelationId, Host, Port, PositiveInt, Secret, ServiceId, UserName}
 import kui.observability.{MetricNames, Telemetry}
+import kui.security.rbac.ClusterFlags
 import kui.security.{
   Principal,
   PrincipalClaims,
@@ -872,6 +873,104 @@ final class GatewayWiringSuite extends KuiIOSuite {
         _ <- releaseStalled.complete(())
         _ <- stalledFibers.traverse_(_.joinWithNever)
       } yield assertEquals(healthyResult.map(_.ready), Right(true))
+    }
+  }
+
+  test("GatewayWiring.over consults live clusterFlagsFor on every mutating request") {
+    val targetCluster = ClusterId.unsafe("prod-eu")
+    val config = GatewayServiceConfig.Default.copy(
+      server = ServerConfig(Host.unsafe("localhost"), Port.unsafe(0), "/"),
+      gateway = GatewayConfig.Default.copy(readinessInterval = 1.hour),
+      clusterFlags = Map(targetCluster -> ClusterFlags(readOnly = true))
+    )
+
+    for {
+      calls <- Ref.of[IO, List[String]](Nil)
+      readOnlyRef <- Ref.of[IO, Boolean](false)
+      wired = ServiceClients.of[IO](List(recordingClient(calls, GatewayWiring.TopicServiceId)))
+      flagsLookup: (ClusterId => IO[ClusterFlags]) = _ => readOnlyRef.get.map(ClusterFlags(_))
+      result <- (for {
+        logger <- Resource.eval(FakeStructuredLogger[IO])
+        gateway <- GatewayWiring.over[IO](
+          config,
+          Telemetry.noop[IO],
+          logger,
+          Resource.pure(wired),
+          clusterFlagsFor = Some(flagsLookup)
+        )
+        binding <- KuiServer.resource[IO](
+          config.server,
+          gateway.routes,
+          gateway.interceptors,
+          logger,
+          gracefulShutdown = 10.millis
+        )
+        backend <- HttpClientFs2Backend.resource[IO]()
+      } yield (binding, backend)).use { case (binding, backend) =>
+        val baseUrl = s"http://localhost:${binding.port}"
+        val mutateUrl = Uri.unsafeParse(
+          s"$baseUrl/api/v1/clusters/${targetCluster.value}/topics/orders" +
+            s"?${kui.topic.contract.TopicAdminEndpoints.TokenParam}=plan-token"
+        )
+
+        def deleteWithCsrf(cookie: String, csrf: String): IO[Response[String]] =
+          basicRequest
+            .delete(mutateUrl)
+            .header("Cookie", cookie)
+            .header(kui.contracts.HttpHeaders.Csrf, csrf)
+            .response(asStringAlways)
+            .send(backend)
+
+        for {
+          // Establish a session and obtain the CSRF token via GET /api/v1/auth/me.
+          seed <- basicRequest
+            .get(Uri.unsafeParse(s"$baseUrl/api/v1/auth/me"))
+            .response(asStringAlways)
+            .send(backend)
+          cookieHeader = seed
+            .headers("Set-Cookie")
+            .map(_.takeWhile(_ != ';'))
+            .find(_.startsWith("kui_session="))
+            .getOrElse(fail(s"missing session cookie: ${seed.headers("Set-Cookie")}"))
+          csrf = io.circe.parser
+            .parse(seed.body)
+            .flatMap(_.hcursor.get[String]("csrfToken"))
+            .fold(err => fail(s"missing csrfToken in ${seed.body}: $err"), identity)
+          // Live flag is writable (overriding static config readOnly=true) -> reaches upstream (503).
+          whenWritable <- deleteWithCsrf(cookieHeader, csrf)
+          callsAfterWritable <- calls.get
+          // Flip live flag to readOnly=true -> refused at gateway edge with 403, upstream untouched.
+          _ <- readOnlyRef.set(true)
+          whenReadOnly <- deleteWithCsrf(cookieHeader, csrf)
+          callsAfterReadOnly <- calls.get
+          // Flip live flag back to false -> admitted again immediately without restart.
+          _ <- readOnlyRef.set(false)
+          afterClear <- deleteWithCsrf(cookieHeader, csrf)
+          callsAfterClear <- calls.get
+        } yield (
+          whenWritable.code.code,
+          callsAfterWritable.size,
+          whenReadOnly.code.code,
+          callsAfterReadOnly.size,
+          afterClear.code.code,
+          callsAfterClear.size
+        )
+      }
+    } yield result match {
+      case (
+            whenWritableCode,
+            callsAfterWritable,
+            whenReadOnlyCode,
+            callsAfterReadOnly,
+            afterClearCode,
+            callsAfterClear
+          ) =>
+        assertEquals(whenWritableCode, 503)
+        assertEquals(callsAfterWritable, 1)
+        assertEquals(whenReadOnlyCode, 403)
+        assertEquals(callsAfterReadOnly, 1)
+        assertEquals(afterClearCode, 503)
+        assertEquals(callsAfterClear, 2)
     }
   }
 }

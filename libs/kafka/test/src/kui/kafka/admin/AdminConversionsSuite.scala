@@ -273,4 +273,55 @@ final class AdminConversionsSuite extends KuiSuite {
       assert(voter.lagFrom(watermark) >= 0L)
     }
   }
+
+  test("groupDescription converts null and non-null member assignments and authorized operations") {
+    val p0 = new TopicPartition("orders", 0)
+    val p1 = new TopicPartition("orders", 1)
+    val assignedMember = new jadmin.MemberDescription(
+      "m-2",
+      java.util.Optional.empty(),
+      java.util.Optional.empty(),
+      "client-b",
+      "/10.0.0.2",
+      new jadmin.MemberAssignment(Set(p1, p0).asJava),
+      java.util.Optional.empty(),
+      java.util.Optional.empty(),
+      java.util.Optional.empty()
+    )
+    val unassignedMember = new jadmin.MemberDescription(
+      "m-1",
+      java.util.Optional.empty(),
+      java.util.Optional.empty(),
+      "client-a",
+      "/10.0.0.1",
+      null,
+      java.util.Optional.empty(),
+      java.util.Optional.empty(),
+      java.util.Optional.empty()
+    )
+    val raw = new jadmin.ConsumerGroupDescription(
+      "orders-group",
+      false,
+      List(assignedMember, unassignedMember).asJava,
+      "range",
+      org.apache.kafka.common.GroupType.CLASSIC,
+      org.apache.kafka.common.GroupState.STABLE,
+      node(1),
+      Set(AclOperation.DESCRIBE, AclOperation.READ).asJava,
+      java.util.Optional.empty(),
+      java.util.Optional.empty()
+    )
+
+    val converted = AdminConversions.groupDescription(kui.kernel.GroupId.unsafe("orders-group"), raw)
+    assertEquals(converted.members.map(_.memberId), List("m-1", "m-2"))
+    assertEquals(converted.members(0).assignment.partitions, Set.empty[kui.kernel.TopicPartition])
+    assertEquals(
+      converted.members(1).assignment.partitions,
+      Set(
+        kui.kernel.TopicPartition(kui.kernel.TopicName.unsafe("orders"), kui.kernel.PartitionId.unsafe(0)),
+        kui.kernel.TopicPartition(kui.kernel.TopicName.unsafe("orders"), kui.kernel.PartitionId.unsafe(1))
+      )
+    )
+    assertEquals(converted.authorizedOperations, Some(Set(GroupOperation.Describe, GroupOperation.Read)))
+  }
 }

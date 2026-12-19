@@ -42,9 +42,35 @@ final class OffsetWindowSuite extends ScalaCheckSuite {
 
   property("tailOfNothingIsEmptyAtTheEnd") {
     forAll(BrowseGenerators.offsetRange) { range =>
+      assertEquals(range.tail(0L), OffsetRange.emptyAt(range.until))
       assertEquals(range.tail(0L).size, 0L)
       assertEquals(range.tail(0L).from, range.until)
       assertEquals(range.dropTail(0L), range)
+    }
+  }
+
+  property("negativeWindowSizesBehaveLikeZeroAndStillTile") {
+    val negativeN = Gen.oneOf(Gen.chooseNum(-6000L, -1L), Gen.const(Long.MinValue))
+    forAll(BrowseGenerators.offsetRange, negativeN) { (range, n) =>
+      val head = range.dropTail(n)
+      val last = range.tail(n)
+      assertEquals(last, OffsetRange.emptyAt(range.until))
+      assertEquals(head, range)
+      assertEquals(head.until, last.from)
+      assertEquals(head.size + last.size, range.size)
+    }
+  }
+
+  property("emptyAtBuildsAZeroWidthRangeAtTheGivenOffset") {
+    forAll(BrowseGenerators.offset) { at =>
+      val empty = OffsetRange.emptyAt(at)
+      assert(empty.isEmpty)
+      assertEquals(empty.size, 0L)
+      assertEquals(empty.from, at)
+      assertEquals(empty.until, at)
+      assert(!empty.contains(at))
+      assertEquals(empty.tail(10L), empty)
+      assertEquals(empty.dropTail(10L), empty)
     }
   }
 

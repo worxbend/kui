@@ -128,22 +128,21 @@ final class ClusterSerdeSource[F[_]](
             (decoded, Some(DecodeError(target, attributed, refusal.message)))
           )
 
-      case Right(serde) =>
+      case Right((serde, Some(result))) =>
+        // Auto-detection already verified and decoded this payload via `SerdeAutodetect.detectFirst`, so
+        // reuse the verified result directly instead of decoding the bytes a second time.
+        val skipped = skippedError(unusable, target, serde.name)
+        (rendered(result, serde.name, absent = bytes.isEmpty), skipped).pure[F]
+
+      case Right((serde, None)) =>
         // Never a note about the serde that did the decoding. The two reads above are separate, so a
         // registry that recovers between them can be both "could not be used" and the serde that was used;
         // the second is the truth.
-        val skipped = unusable.collect {
-          case (name, reason) if name != serde.name =>
-            DecodeError(
-              target,
-              name,
-              s"the ${name.value} serde is configured for this topic and could not be used: ${reason}"
-            )
-        }
+        val skipped = skippedError(unusable, target, serde.name)
         for {
           primary <- serde.deserializer(topic, target)
           fallback <- serdes.fallback.deserializer(topic, target)
-          outcome <- Deserializers.withFallback(primary, fallback, Nil, bytes.map(identity))
+          outcome <- Deserializers.withFallback(primary, fallback, Nil, bytes)
           _ <- outcome match {
             case (_, Some(_)) => record(metrics.deserializeFailed(serde.name, target, topic))
             case (_, None) => sync.unit
@@ -166,6 +165,20 @@ final class ClusterSerdeSource[F[_]](
         }
     }
 
+  private def skippedError(
+      unusable: Option[(SerdeName, String)],
+      target: Target,
+      used: SerdeName
+  ): Option[DecodeError] =
+    unusable.collect {
+      case (name, reason) if name != used =>
+        DecodeError(
+          target,
+          name,
+          s"the ${name.value} serde is configured for this topic and could not be used: ${reason}"
+        )
+    }
+
   /** A metric increment, best-effort: a counter that cannot record must never cost the record itself — a
     * decode never fails a browse, and that includes the bookkeeping about it.
     */
@@ -185,26 +198,29 @@ final class ClusterSerdeSource[F[_]](
       None
     )
 
-  /** Which serde reads this payload: the caller's choice, then the bytes' own claim, then configuration. */
+  /** Which serde reads this payload: the caller's choice, then the bytes' own claim (carrying its
+    * already-verified decode result when `detectFirst` decoded the sample), then configuration.
+    */
   private def chosen(
       serdes: ClusterSerdes[F],
       topic: TopicName,
       target: Target,
       requested: Option[SerdeName],
       bytes: Option[Array[Byte]]
-  ): F[Either[KuiError, Serde[F]]] =
+  ): F[Either[KuiError, (Serde[F], Option[DeserializeResult])]] =
     requested match {
-      case Some(_) => serdes.resolve(topic, target, requested)
+      case Some(_) =>
+        serdes.resolve(topic, target, requested).map(_.map(serde => (serde, none[DeserializeResult])))
       case None =>
         // The serdes as they are now, not the startup snapshot: a registry serde that was down when the
         // cluster was built and has since recovered is a candidate again.
         serdes.allF.flatMap { candidates =>
-          SerdeAutodetect.rank(candidates, topic, target, bytes).flatMap { ranked =>
-            ranked.headOption.flatMap(name => candidates.find(_.name == name)) match {
-              case Some(detected) =>
-                record(metrics.autodetected(detected.name)).as(detected.asRight[KuiError])
-              case None => serdes.resolve(topic, target, None)
-            }
+          SerdeAutodetect.detectFirst(candidates, topic, target, bytes).flatMap {
+            case Some((detected, predecoded)) =>
+              record(metrics.autodetected(detected.name))
+                .as((detected, predecoded).asRight[KuiError])
+            case None =>
+              serdes.resolve(topic, target, None).map(_.map(serde => (serde, none[DeserializeResult])))
           }
         }
     }

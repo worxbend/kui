@@ -105,9 +105,10 @@ final class NameIndexSuite extends ScalaCheckSuite {
     assertEquals(index.search("ORDER", SearchMode.Fts), List("Orders"))
   }
 
-  test("foldingDoesNotDependOnTheDefaultLocale") {
-    // The Turkish dotless i. `"I".toLowerCase` is locale-sensitive and would fold to 'ı' in a Turkish
-    // JVM, so a cluster in Istanbul would match differently from the same cluster in London.
+  test("folding handles uppercase ASCII 'I' deterministically under the default platform locale") {
+    // Locale-switching Turkish dotless-i coverage lives in `NameIndexLocaleJvmSuite` under `src-jvm`,
+    // where `Locale.setDefault` is available and synchronized.
+    assertEquals(NameIndex.fold("INVENTORY"), "inventory")
     assertEquals(NameIndex.of(List("INVENTORY")).search("inv", SearchMode.Plain), List("INVENTORY"))
   }
 
@@ -240,24 +241,15 @@ final class NameIndexSuite extends ScalaCheckSuite {
 
   test("buildingTenThousandNamesIsUnderTheBudget") {
     // The assertion is on completion and on the answer, never on a stopwatch reading: a clock
-    // assertion on a shared CI machine is a flaky test that teaches nobody anything. The measured
-    // figure is printed for TOP-035's benchmark to quote.
+    // assertion on a shared CI machine is a flaky test that teaches nobody anything.
     val names = (1 to 10000).toList.map(i => f"topic-$i%05d-orders")
-    val startedAt = System.currentTimeMillis()
     val index = NameIndex.of(names)
-    val builtAt = System.currentTimeMillis()
     val plain = index.search("00042", SearchMode.Plain)
-    val plainAt = System.currentTimeMillis()
     val fts = index.search("orders", SearchMode.Fts)
-    val ftsAt = System.currentTimeMillis()
 
     assertEquals(index.size, 10000)
     assertEquals(plain, List("topic-00042-orders"))
     assertEquals(fts.size, 10000)
-    println(
-      s"NameIndex over 10000 names: build ${builtAt - startedAt} ms, " +
-        s"plain query ${plainAt - builtAt} ms, first fts query ${ftsAt - plainAt} ms"
-    )
   }
 
   /** Locale-independent lowercasing, per code point, so the oracle does not copy a UTF-16 fold. */

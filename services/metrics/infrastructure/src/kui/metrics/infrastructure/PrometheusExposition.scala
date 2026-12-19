@@ -399,7 +399,38 @@ object PrometheusExposition {
   private def isLabelNamePart(c: Char): Boolean =
     isLabelNameStart(c) || (c >= '0' && c <= '9')
 
-  /** The three escapes the format defines inside a label value, and nothing else. */
+  /** The three escapes the format defines inside a label value, decoded in a single left-to-right pass so an
+    * escaped backslash (`\\`) is never re-interpreted as the prefix of a following `n` or `"`. Unrecognised
+    * `\x` sequences are preserved verbatim.
+    */
   private def unescape(value: String): String =
-    value.replace("\\\\", "\\").replace("\\\"", "\"").replace("\\n", "\n")
+    if !value.contains('\\') then value
+    else {
+      val out = new StringBuilder(value.length)
+
+      @tailrec
+      def loop(at: Int): String =
+        if at >= value.length then out.result()
+        else if value.charAt(at) == '\\' && at + 1 < value.length then
+          value.charAt(at + 1) match {
+            case '\\' =>
+              val _ = out.append('\\')
+              loop(at + 2)
+            case '"' =>
+              val _ = out.append('"')
+              loop(at + 2)
+            case 'n' =>
+              val _ = out.append('\n')
+              loop(at + 2)
+            case other =>
+              val _ = out.append('\\').append(other)
+              loop(at + 2)
+          }
+        else {
+          val _ = out.append(value.charAt(at))
+          loop(at + 1)
+        }
+
+      loop(0)
+    }
 }

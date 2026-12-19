@@ -774,8 +774,10 @@ object KsqlHttp {
   /** The column names out of a ksqlDB schema string.
     *
     * `` `K` STRING KEY, `V` ARRAY<STRUCT<`A` INT, `B` INT>> `` is one column pair, and a naive split on `,`
-    * would make five columns out of two. So the split is depth-aware over `<>` and `()` and ignores commas
-    * inside a quoted identifier, and each segment's name is its first backticked token.
+    * would make five columns out of two. So the split is depth-aware over `<>` and `()` (clamped at zero so
+    * unmatched closers cannot break later commas) and ignores commas inside a quoted identifier, and each
+    * segment's name is parsed from index 0 as either a leading backticked identifier (unescaping doubled
+    * backticks) or an unquoted identifier up to whitespace, `<`, or `(`.
     */
   def columnsOf(schema: String): List[String] = {
     val scanned =
@@ -786,7 +788,7 @@ object KsqlHttp {
           else if character == '<' || character == '(' then
             (segments, current.append(character), depth + 1, quoted)
           else if character == '>' || character == ')' then
-            (segments, current.append(character), depth - 1, quoted)
+            (segments, current.append(character), math.max(0, depth - 1), quoted)
           else if character == ',' && depth == 0 then
             (segments :+ current.toString, new StringBuilder, depth, quoted)
           else (segments, current.append(character), depth, quoted)
@@ -795,8 +797,23 @@ object KsqlHttp {
     (scanned._1 :+ scanned._2.toString).map(_.trim).filter(_.nonEmpty).map(nameOf)
   }
 
-  private val Backticked = """`([^`]+)`""".r
-
   private def nameOf(segment: String): String =
-    Backticked.findFirstMatchIn(segment).map(_.group(1)).getOrElse(segment.takeWhile(!_.isWhitespace))
+    if segment.startsWith("`") then {
+      val name = new StringBuilder
+
+      @tailrec
+      def scanQuoted(at: Int): String =
+        if at >= segment.length then name.result()
+        else if segment.charAt(at) == '`' then
+          if at + 1 < segment.length && segment.charAt(at + 1) == '`' then {
+            val _ = name.append('`')
+            scanQuoted(at + 2)
+          } else name.result()
+        else {
+          val _ = name.append(segment.charAt(at))
+          scanQuoted(at + 1)
+        }
+
+      scanQuoted(1)
+    } else segment.takeWhile(c => !c.isWhitespace && c != '<' && c != '(')
 }

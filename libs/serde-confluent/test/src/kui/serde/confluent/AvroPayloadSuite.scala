@@ -1,5 +1,9 @@
 package kui.serde.confluent
 
+import java.util.concurrent.{Callable, Executors}
+
+import scala.jdk.CollectionConverters.*
+
 import munit.FunSuite
 
 /** Avro binary in, Avro JSON out, and back again. */
@@ -85,5 +89,61 @@ final class AvroPayloadSuite extends FunSuite {
     assertEquals(cursor.downField("tags").downArray.as[String], Right("fragile"))
     assertEquals(cursor.downField("shipping").downField("city").as[String], Right("Prague"))
     assertEquals(cursor.downField("shipping").downField("cost").as[Double], Right(9.5))
+  }
+
+  test("Compiled.decode decodes from a non-zero offset and survives concurrent valid and malformed records") {
+    val compiled = AvroPayload.compile(nestedSchema)
+    val expectedJsons = (1 to 32).map { i =>
+      s"""{"id":"o-$i","tags":["t$i","shared"],"shipping":{"city":"City-$i","cost":${i.toDouble + 0.25}}}"""
+    }.toVector
+    val framedValid = expectedJsons.map { json =>
+      val body = AvroPayload.encode(nestedSchema, json).fold(why => fail(why), identity)
+      WireFormat.frame(42, body)
+    }
+    val framedMalformed = WireFormat.frame(42, Array[Byte](1, 2, 3, 4, 5, 6, 7, 8))
+
+    val executor = Executors.newFixedThreadPool(8)
+    try {
+      val tasks = (0 until 256).map { i =>
+        val callable: Callable[Either[String, Unit]] = () =>
+          if i % 4 == 0 then
+            compiled.decode(
+              framedMalformed,
+              WireFormat.HeaderSize,
+              framedMalformed.length - WireFormat.HeaderSize
+            ) match {
+              case Left(err) if err.contains("do not match the schema") => Right(())
+              case other => Left(s"expected malformed failure at $i, got $other")
+            }
+          else {
+            val idx = i % framedValid.size
+            val framed = framedValid(idx)
+            val actual = compiled.decode(framed, WireFormat.HeaderSize, framed.length - WireFormat.HeaderSize)
+            if actual == Right(expectedJsons(idx)) then Right(())
+            else Left(s"mismatch at $i: expected ${expectedJsons(idx)}, got $actual")
+          }
+        callable
+      }
+
+      val outcomes = executor.invokeAll(tasks.asJava).asScala.map(_.get())
+      outcomes.foreach {
+        case Right(()) => ()
+        case Left(err) => fail(err)
+      }
+    } finally executor.shutdownNow(): Unit
+
+    // Oversized payload (> 64 KiB) followed by a normal payload still decodes cleanly after buffer detachment.
+    val largeTag = "x" * 70000
+    val largeJson = s"""{"id":"big","tags":["$largeTag"],"shipping":{"city":"Prague","cost":1.0}}"""
+    val largeFramed =
+      WireFormat.frame(42, AvroPayload.encode(nestedSchema, largeJson).fold(why => fail(why), identity))
+    assertEquals(
+      compiled.decode(largeFramed, WireFormat.HeaderSize, largeFramed.length - WireFormat.HeaderSize),
+      Right(largeJson)
+    )
+    assertEquals(
+      compiled.decode(framedValid(0), WireFormat.HeaderSize, framedValid(0).length - WireFormat.HeaderSize),
+      Right(expectedJsons(0))
+    )
   }
 }

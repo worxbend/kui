@@ -113,7 +113,8 @@ object HeaderDecoding {
     * a payload of the same bytes are never described differently.
     */
   private def general(bytes: Array[Byte]): HeaderRendering =
-    if Payloads.looksLikeText(bytes) then
-      HeaderRendering.Text(Payloads.asUtf8(bytes).getOrElse(HexSerde.toHex(bytes)))
-    else HeaderRendering.Binary(HexSerde.toHex(bytes))
+    Payloads.asPrintableText(bytes) match {
+      case Some(text) => HeaderRendering.Text(text)
+      case None => HeaderRendering.Binary(HexSerde.toHex(bytes))
+    }
 }

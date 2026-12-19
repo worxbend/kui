@@ -1,15 +1,18 @@
 package kui.testkit.kafka
 
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import scala.jdk.CollectionConverters.*
 
-import cats.effect.Async
+import cats.effect.{Async, Resource}
 import cats.syntax.all.*
 import org.apache.kafka.clients.admin.{
   Admin,
   ScramCredentialInfo,
   ScramMechanism,
+  UserScramCredentialAlteration,
   UserScramCredentialUpsertion
 }
+import org.apache.kafka.common.KafkaFuture
 
 /** Creates the SCRAM user the SASL fixture authenticates as, on a broker that is already running.
   *
@@ -34,6 +37,7 @@ object ScramProvisioner {
     * answering, and a provisioning step that waits forever is indistinguishable from a hung test.
     */
   private val Attempts: Int = 20
+  private val RetryDelay: FiniteDuration = 500.millis
 
   def create[F[_]: Async](bootstrap: String, admin: ScramCredentials, user: ScramCredentials): F[Unit] = {
     val properties = Map(
@@ -47,32 +51,68 @@ object ScramProvisioner {
           s"""username="${admin.username}" password="${admin.password}";""")
     )
 
-    retrying(Attempts) {
-      Async[F].blocking {
-        val client = Admin.create(properties.map((key, value) => key -> (value: Object)).asJava)
-        try {
-          val upsert = UserScramCredentialUpsertion(
-            user.username,
-            ScramCredentialInfo(ScramMechanism.SCRAM_SHA_512, 4096),
-            user.password
-          )
-          val _ = client
-            .alterUserScramCredentials(
-              List(upsert: org.apache.kafka.clients.admin.UserScramCredentialAlteration).asJava
-            )
-            .all()
-            .get()
-        } finally client.close()
+    val adminResource = Resource.make(
+      Async[F].blocking(Admin.create(properties.map((key, value) => key -> (value: Object)).asJava))
+    )(client => Async[F].blocking(client.close()))
+
+    provisionWith(adminResource, user, Attempts, RetryDelay)
+  }
+
+  private[kafka] def provisionWith[F[_]: Async](
+      adminResource: Resource[F, Admin],
+      user: ScramCredentials,
+      attempts: Int,
+      retryDelay: FiniteDuration
+  ): F[Unit] = {
+    val upsert: UserScramCredentialAlteration = UserScramCredentialUpsertion(
+      user.username,
+      ScramCredentialInfo(ScramMechanism.SCRAM_SHA_512, 4096),
+      user.password
+    )
+
+    adminResource.use { client =>
+      retrying(attempts, retryDelay) {
+        Resource
+          .makeCase(Async[F].delay(client.alterUserScramCredentials(List(upsert).asJava))) {
+            case (_, Resource.ExitCase.Succeeded) => Async[F].unit
+            case (result, Resource.ExitCase.Errored(_) | Resource.ExitCase.Canceled) =>
+              Async[F].delay {
+                result.values().values().asScala.foreach { future =>
+                  if !future.isDone then {
+                    val _ = future.cancel(true)
+                  }
+                }
+              }
+          }
+          .use(result => awaitVoid(Async[F].pure(result.all())))
       }
     }
   }
 
+  private[kafka] def awaitVoid[F[_]: Async](make: F[KafkaFuture[Void]]): F[Unit] =
+    make.flatMap { future =>
+      Async[F].async[Unit] { callback =>
+        Async[F].delay {
+          val _ = future.whenComplete { (_, failure) =>
+            Option(failure) match {
+              case Some(thrown) => callback(Left(thrown))
+              case None => callback(Right(()))
+            }
+          }
+
+          Some(Async[F].delay {
+            val _ = future.cancel(true)
+          })
+        }
+      }
+    }
+
   /** One retry loop, written out rather than pulled in, because the only thing being retried is "the broker
     * is not quite listening yet" and the only sensible response to the last failure is to let it out.
     */
-  private def retrying[F[_]: Async](attempts: Int)(action: F[Unit]): F[Unit] =
+  private def retrying[F[_]: Async](attempts: Int, retryDelay: FiniteDuration)(action: F[Unit]): F[Unit] =
     action.handleErrorWith { error =>
       if attempts <= 1 then Async[F].raiseError(error)
-      else Async[F].sleep(scala.concurrent.duration.DurationInt(500).millis) *> retrying(attempts - 1)(action)
+      else Async[F].sleep(retryDelay) *> retrying(attempts - 1, retryDelay)(action)
     }
 }

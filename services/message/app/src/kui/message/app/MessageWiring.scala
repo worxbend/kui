@@ -1,8 +1,8 @@
 package kui.message.app
 
-import cats.Parallel
 import cats.effect.kernel.{Async, Resource}
 import cats.syntax.all.*
+import cats.{Functor, Monad, Parallel}
 import fs2.io.file.Files
 import org.typelevel.log4cats.StructuredLogger
 import org.typelevel.otel4s.metrics.Meter
@@ -19,12 +19,14 @@ import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.http.sse.Sse
 import kui.http.upstream.HttpTls
 import kui.kafka.{AdminClientPool, AdminMetrics}
+import kui.kernel.error.KuiError
 import kui.kernel.{ClusterId, Secret}
 import kui.message.api.{MessageApi, MessageRoutes}
 import kui.message.application.cursor.CursorCodec
 import kui.message.application.produce.{MutationGuard, ProduceUseCase, ResendUseCase}
 import kui.message.application.purge.{PurgeToken, PurgeUseCase}
 import kui.message.application.{BrowseUseCase, FilterUseCase, RecordMasking, TrackUseCase}
+import kui.message.domain.ports.{BrowseCluster, ClusterProfileSource}
 import kui.message.infrastructure.{
   BrowseTuning,
   CelFilterSource,
@@ -123,14 +125,87 @@ object MessageWiring {
       logger: StructuredLogger[F],
       tuning: BrowseTuning = BrowseTuning.Default
   ): Resource[F, MessageServer[F]] =
+    Resource
+      .eval(Async[F].delay(UrlPolicy.fromEnv(sys.env)))
+      .flatMap(policy =>
+        makeWithLiveReadOnly[F](
+          clusters,
+          policy,
+          rbac,
+          cursorKey,
+          telemetry,
+          principals,
+          logger,
+          readOnlyOf = Async[F].pure[ClusterId => Option[Boolean]](StaticOnly),
+          tuning = tuning
+        )
+      )
+
+  /** [[make]] accepting an explicit [[UrlPolicy]] instead of reading global `sys.env`. */
+  def make[F[_]: {Async, Parallel, Files}](
+      clusters: List[ClusterConfig],
+      policy: UrlPolicy,
+      rbac: RbacPolicy,
+      cursorKey: Option[Secret[String]],
+      telemetry: Telemetry[F],
+      principals: PrincipalCodec[F],
+      logger: StructuredLogger[F]
+  ): Resource[F, MessageServer[F]] =
+    make[F](clusters, policy, rbac, cursorKey, telemetry, principals, logger, BrowseTuning.Default)
+
+  /** [[make]] accepting an explicit [[UrlPolicy]] and [[BrowseTuning]]. */
+  def make[F[_]: {Async, Parallel, Files}](
+      clusters: List[ClusterConfig],
+      policy: UrlPolicy,
+      rbac: RbacPolicy,
+      cursorKey: Option[Secret[String]],
+      telemetry: Telemetry[F],
+      principals: PrincipalCodec[F],
+      logger: StructuredLogger[F],
+      tuning: BrowseTuning
+  ): Resource[F, MessageServer[F]] =
+    makeWithLiveReadOnly[F](
+      clusters,
+      policy,
+      rbac,
+      cursorKey,
+      telemetry,
+      principals,
+      logger,
+      readOnlyOf = Async[F].pure[ClusterId => Option[Boolean]](StaticOnly),
+      tuning = tuning
+    )
+
+  /** [[make]], with an explicit [[UrlPolicy]] and each cluster's `readOnly` read from a live source on every
+    * decision (mirroring `TopicWiring.makeWithLiveReadOnly`).
+    *
+    * Both `MutationGuard` (via the decorated [[ClusterProfileSource]]) and this service's [[RbacGuard.live]]
+    * consult `readOnlyOf` on every request so runtime `readOnly` toggles take effect immediately for produce,
+    * resend, and purge without restarting the service.
+    *
+    * @param readOnlyOf
+    *   the live answer, read once per decision. `None` for a cluster means "no opinion", keeping the static
+    *   `kui.clusters[]` flag. Unknown clusters always fail closed to read-only at the RBAC guard.
+    */
+  def makeWithLiveReadOnly[F[_]: {Async, Parallel, Files}](
+      clusters: List[ClusterConfig],
+      policy: UrlPolicy,
+      rbac: RbacPolicy,
+      cursorKey: Option[Secret[String]],
+      telemetry: Telemetry[F],
+      principals: PrincipalCodec[F],
+      logger: StructuredLogger[F],
+      readOnlyOf: F[ClusterId => Option[Boolean]],
+      tuning: BrowseTuning = BrowseTuning.Default
+  ): Resource[F, MessageServer[F]] =
     for {
       meter <- Resource.eval(telemetry.meter(Instrumentation))
       rejections <- Resource.eval(PrincipalVerification.rejectionCounter[F](meter))
       browseInstruments <- Resource.eval(Sse.instruments[F](telemetry, MessageRoutes.StreamName))
       interceptors <- Resource.eval(MessageApi.interceptors[F](telemetry, rejections, logger))
-      profiles = ConfiguredClusterProfiles.of[F](clusters)
+      configured = ConfiguredClusterProfiles.of[F](clusters)
+      profiles = liveReadOnlyProfiles[F](configured, readOnlyOf)
       cacheMetrics <- Resource.eval(CacheMetrics.otel4s[F](meter))
-      policy <- Resource.eval(Async[F].delay(UrlPolicy.fromEnv(sys.env)))
       serdes <- serdesFor[F](clusters, policy, telemetry, logger, cacheMetrics)
       signingKey <- Resource.eval(cursorKeyFor[F](cursorKey, logger))
       // One CEL engine per cluster (MS-007). It is a `Resource` because it owns a bounded, TTL'd cache of
@@ -140,7 +215,7 @@ object MessageWiring {
       filterEngines <- filterEnginesFor[F](clusters, meter, cacheMetrics)
       filterSource = new CelFilterSource[F](filterEngines)
       source = new KafkaRecordSource[F](
-        KafkaBrowseConsumer.resource[F](profiles.connectionFor, logger),
+        KafkaBrowseConsumer.resource[F](configured.connectionFor, logger),
         tuning
       )
       serdeMetrics <- Resource.eval(SerdeMetrics.otel4s[F](meter))
@@ -173,12 +248,12 @@ object MessageWiring {
       // principal the gateway signed and the route verified (ADR-020), so an audit record names the
       // person who made the request rather than a constant this file chose.
       guard = MutationGuard.make[F](profiles, LoggingAuditSink.make[F](logger), logger)
-      producers = KafkaRecordProducer.resource[F](profiles.connectionFor, logger)
+      producers = KafkaRecordProducer.resource[F](configured.connectionFor, logger)
       produce = ProduceUseCase.make[F](producers, serdeSource, guard)
       // A resend reads through the same record source a browse does, so the seek arithmetic has one
       // implementation, and it is bounded by the same budget a browse is — a copy of ten million
       // records is refused by a ceiling rather than attempted.
-      resend = ResendUseCase.make[F](producers, source, guard, MessageRoutes.DefaultBudget)
+      resend = ResendUseCase.make[F](producers, source, guard, BrowseUseCase.DefaultBudget)
       // The purge (MS-008). It is the one operation in this service that takes data away, so it gets
       // its own port and its own admin client rather than borrowing the browse consumer's: emptying a
       // topic is a pair of admin calls — `listOffsets` for the plan, `deleteRecords` for the apply —
@@ -189,7 +264,7 @@ object MessageWiring {
       // inside the payload.
       adminMetrics <- Resource.eval(AdminMetrics.otel[F](telemetry))
       adminPool <- AdminClientPool.resource[F](adminMetrics, Some(logger))
-      deleter = new KafkaRecordDeleter[F](adminPool, profiles.connectionFor, logger)
+      deleter = new KafkaRecordDeleter[F](adminPool, configured.connectionFor, logger)
       purge = PurgeUseCase.make[F](
         deleter,
         profiles,
@@ -205,11 +280,12 @@ object MessageWiring {
       readiness = List.empty[ReadinessCheck[F]]
 
       // The permission check this service runs for itself, over the same declaration on the same
-      // endpoints the gateway read (ADR-021). Read-only comes from this process's own `kui.clusters[]`,
-      // so a produce against a read-only cluster is refused here whether or not the gateway was asked.
-      permissions = RbacGuard.fromPolicy[F](
+      // endpoints the gateway read (ADR-021). Read-only follows `readOnlyOf` with fail-closed unknown
+      // cluster semantics, so a produce, resend, or purge against a cluster toggled read-only is refused
+      // immediately whether or not the gateway was asked.
+      permissions = RbacGuard.live[F](
         rbac,
-        clusterFlagsFor(clusters),
+        liveClusterFlags[F](clusters, readOnlyOf),
         logger
       )
     } yield MessageServer(
@@ -220,7 +296,7 @@ object MessageWiring {
         produce,
         resend,
         purge,
-        profiles.ids,
+        configured.ids,
         readiness,
         principals,
         rejections,
@@ -230,8 +306,51 @@ object MessageWiring {
       ),
       interceptors = interceptors,
       readiness = readiness,
-      capabilities = MessageApi.capabilityDocument[F](profiles.ids)
+      capabilities = MessageApi.capabilityDocument[F](configured.ids)
     )
+
+  /** The lookup [[make]] passes: no live opinion about any cluster, so every flag is the static one. */
+  private val StaticOnly: ClusterId => Option[Boolean] = _ => None
+
+  /** The message domain's profile port, with each cluster's `readOnly` overlaid from `readOnlyOf`.
+    *
+    * `readOnlyOf` is read once per call and only overrides a cluster the underlying port already knows: it
+    * never adds a cluster, never removes one, and never changes a name. A `None` answer keeps the static
+    * flag.
+    */
+  private[app] def liveReadOnlyProfiles[F[_]: Monad](
+      underlying: ClusterProfileSource[F],
+      readOnlyOf: F[ClusterId => Option[Boolean]]
+  ): ClusterProfileSource[F] =
+    new ClusterProfileSource[F] {
+      def cluster(id: ClusterId): F[Either[KuiError, BrowseCluster]] =
+        underlying.cluster(id).flatMap {
+          case left @ Left(_) => left.pure[F]
+          case Right(profile) =>
+            readOnlyOf.map(lookup =>
+              lookup(profile.id)
+                .fold(profile)(readOnly => profile.copy(readOnly = readOnly))
+                .asRight[KuiError]
+            )
+        }
+    }
+
+  /** The service guard's live cluster flags, preserving fail-closed unknown-cluster behavior.
+    *
+    * Known clusters use `readOnlyOf` when it has an opinion and fall back to [[clusterFlagsFor]] otherwise. A
+    * cluster not present in `clusters` is always treated as read-only even if `readOnlyOf` reports otherwise.
+    */
+  private[app] def liveClusterFlags[F[_]: Functor](
+      clusters: List[ClusterConfig],
+      readOnlyOf: F[ClusterId => Option[Boolean]]
+  ): F[ClusterId => ClusterFlags] = {
+    val staticFlags = clusterFlagsFor(clusters)
+    val configuredIds = clusters.map(_.id).toSet
+    readOnlyOf.map { lookup => (cluster: ClusterId) =>
+      if !configuredIds.contains(cluster) then ClusterFlags(readOnly = true)
+      else lookup(cluster).fold(staticFlags(cluster))(ClusterFlags(_))
+    }
+  }
 
   /** The read-only flag this service's own permission check applies to a cluster.
     *
@@ -409,8 +528,8 @@ object MessageWiring {
     if cluster.schemaRegistry.isDefined then
       HttpTls
         .resource[F](HttpTlsConfig.Default, policy, TransportCapacity)
-        .map(backend =>
-          ClusterSerdeFactories.forCluster[F](cluster, backend, telemetry, logger, metrics, policy)
+        .flatMap(backend =>
+          ClusterSerdeFactories.resourceForCluster[F](cluster, backend, telemetry, logger, metrics, policy)
         )
     else Resource.pure[F, List[SerdeFactory[F]]](Nil)
 
@@ -444,14 +563,14 @@ object MessageWiring {
       )
     }
 
-  /** One INFO line per cluster that configures a registry, and one WARN for the case KUI cannot honour.
+  /** One INFO line per cluster that configures a registry.
     *
     * "Which registry is this cluster decoding against?" is the first question asked when a payload renders
     * unexpectedly, and after the fact it is unanswerable unless the process said so at startup. The address
     * is safe to log — it is the operator's own text and `SchemaRegistrySettings` prints no credential — and
     * the mechanism is named without its secret.
     */
-  private def describe[F[_]: Async](
+  private[app] def describe[F[_]: Async](
       cluster: ClusterConfig,
       logger: StructuredLogger[F]
   ): F[Unit] =
@@ -463,10 +582,8 @@ object MessageWiring {
       ) *>
         Async[F].whenA(!ClusterSerdeFactories.canAuthenticate(settings.auth))(
           logger.warn(
-            s"cluster '${cluster.id.value}' configures OAuth client credentials for its schema registry, " +
-              "and the message service cannot perform that grant yet (SR-007). Registry calls from this " +
-              "process are made anonymously and will be refused if the registry requires a token; the " +
-              "serde picker shows the refusal. Use basic authentication here until the grant lands"
+            s"cluster '${cluster.id.value}' configures a schema registry auth mechanism that cannot be " +
+              "honoured; registry calls from this process will be made anonymously"
           )
         )
     }

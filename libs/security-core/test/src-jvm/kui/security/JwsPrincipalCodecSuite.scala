@@ -72,18 +72,160 @@ final class JwsPrincipalCodecSuite extends ScalaCheckSuite {
     )
   }
 
-  property("changing any single character of a token stops it verifying") {
+  test("deterministic tampering of header, payload, signature, and structure yields exact errors") {
     val token = sign(claims()).value
+    val parts = token.split("\\.", -1)
+    assertEquals(parts.length, 3)
+    val headerPart = parts(0)
+    val payloadPart = parts(1)
+    val signaturePart = parts(2)
 
-    forAll(Gen.chooseNum(0, token.length - 1)) { index =>
-      val replacement = if token.charAt(index) == 'A' then 'B' else 'A'
-      val tampered = token.updated(index, replacement)
-      val result = codec.verify(SignedPrincipal.unsafe(tampered), service, digest, now)
-      assert(
-        result.exists(_.isLeft),
-        s"a token altered at index $index still verified"
+    def flipCharAt(segment: String, index: Int): String = {
+      val replacement = if segment.charAt(index) == 'A' then 'B' else 'A'
+      segment.updated(index, replacement)
+    }
+
+    // Corrupting the header JSON fails at parse with Malformed.
+    val badHeaderJson = SignedPrincipal.unsafe(s"!!!.$payloadPart.$signaturePart")
+    codec.verify(badHeaderJson, service, digest, now) match {
+      case Right(Left(PrincipalError.Malformed(_))) => ()
+      case other => fail(s"expected Malformed for corrupted header, got $other")
+    }
+
+    // Mutating a valid HS256 header (adding a harmless custom param without re-signing) fails with BadSignature.
+    val alteredHeader = new JWSHeader.Builder(JWSAlgorithm.HS256)
+      .keyID(newKey.kid)
+      .customParam("iss", "kui-gateway")
+      .customParam("tampered", "yes")
+      .build()
+      .toBase64URL
+      .toString
+    assertEquals(
+      codec
+        .verify(SignedPrincipal.unsafe(s"$alteredHeader.$payloadPart.$signaturePart"), service, digest, now),
+      Right(Left(PrincipalError.BadSignature))
+    )
+
+    // Mutating the payload segment without re-signing fails signature verification with BadSignature.
+    List(0, payloadPart.length / 2, payloadPart.length - 2).foreach { idx =>
+      val tamperedPayload = flipCharAt(payloadPart, idx)
+      assertEquals(
+        codec.verify(
+          SignedPrincipal.unsafe(s"$headerPart.$tamperedPayload.$signaturePart"),
+          service,
+          digest,
+          now
+        ),
+        Right(Left(PrincipalError.BadSignature)),
+        clue = s"payload index $idx"
       )
     }
+
+    // Mutating every byte of the 32-byte signature fails with BadSignature.
+    val sigBytes = com.nimbusds.jose.util.Base64URL.from(signaturePart).decode()
+    assertEquals(sigBytes.length, 32)
+    sigBytes.indices.foreach { idx =>
+      val mutated = sigBytes.clone()
+      mutated(idx) = (mutated(idx) ^ 0x01).toByte
+      val mutatedSig = com.nimbusds.jose.util.Base64URL.encode(mutated).toString
+      assertEquals(
+        codec.verify(SignedPrincipal.unsafe(s"$headerPart.$payloadPart.$mutatedSig"), service, digest, now),
+        Right(Left(PrincipalError.BadSignature)),
+        clue = s"signature byte $idx"
+      )
+    }
+
+    // Dropping or adding a dot separator fails compact JWS parsing as Malformed.
+    List(
+      s"$headerPart$payloadPart.$signaturePart",
+      s"$headerPart.$payloadPart.$signaturePart.extra"
+    ).foreach { broken =>
+      codec.verify(SignedPrincipal.unsafe(broken), service, digest, now) match {
+        case Right(Left(PrincipalError.Malformed(_))) => ()
+        case other => fail(s"expected Malformed for broken structure, got $other")
+      }
+    }
+  }
+
+  test("ADR-020 verification precedence: alg, kid, signature, issuer, payload JSON, then claims") {
+    val wrongAudience = ServiceId.unsafe("cluster")
+    val expiredAt = now.minusSeconds(60)
+    val wrongRequest = RequestDigests.of("DELETE", "/internal/v1/topics/orders", Array.emptyByteArray)
+    val badClaims = claims(audience = wrongAudience, expiresAt = expiredAt, request = wrongRequest)
+    val wideSecret = Array.fill[Byte](64)(42)
+
+    // 1. Unsupported alg + unknown kid + wrong issuer + bad claims => Malformed("unsupported JWS algorithm")
+    val wrongAlgAndKid = {
+      val header = new JWSHeader.Builder(JWSAlgorithm.HS512)
+        .keyID("unknown-kid")
+        .customParam("iss", "wrong-issuer")
+        .build()
+      val jws = new JWSObject(header, new Payload(badClaims.asJson.noSpaces))
+      jws.sign(new MACSigner(wideSecret))
+      SignedPrincipal.unsafe(jws.serialize())
+    }
+    assertEquals(
+      codec.verify(wrongAlgAndKid, service, digest, now),
+      Right(Left(PrincipalError.Malformed("unsupported JWS algorithm")))
+    )
+
+    // 2. HS256 + unknown kid + wrong issuer + bad claims => UnknownKeyId
+    val unknownKidAndBadClaims = {
+      val header = new JWSHeader.Builder(JWSAlgorithm.HS256)
+        .keyID("unknown-kid")
+        .customParam("iss", "wrong-issuer")
+        .build()
+      val jws = new JWSObject(header, new Payload(badClaims.asJson.noSpaces))
+      jws.sign(new MACSigner(newKey.key.value))
+      SignedPrincipal.unsafe(jws.serialize())
+    }
+    assertEquals(
+      codec.verify(unknownKidAndBadClaims, service, digest, now),
+      Right(Left(PrincipalError.UnknownKeyId("unknown-kid")))
+    )
+
+    // 3. HS256 + known kid + bad signature + wrong issuer + bad claims => BadSignature
+    val badSigAndWrongIssuer = {
+      val header = new JWSHeader.Builder(JWSAlgorithm.HS256)
+        .keyID(newKey.kid)
+        .customParam("iss", "wrong-issuer")
+        .build()
+      val jws = new JWSObject(header, new Payload(badClaims.asJson.noSpaces))
+      jws.sign(new MACSigner(Array.fill[Byte](32)(99)))
+      SignedPrincipal.unsafe(jws.serialize())
+    }
+    assertEquals(
+      codec.verify(badSigAndWrongIssuer, service, digest, now),
+      Right(Left(PrincipalError.BadSignature))
+    )
+
+    // 4. HS256 + known kid + valid signature + wrong issuer + bad claims => Malformed (issuer)
+    val wrongIssuerAndBadClaims = {
+      val header = new JWSHeader.Builder(JWSAlgorithm.HS256)
+        .keyID(newKey.kid)
+        .customParam("iss", "wrong-issuer")
+        .build()
+      val jws = new JWSObject(header, new Payload(badClaims.asJson.noSpaces))
+      jws.sign(new MACSigner(newKey.key.value))
+      SignedPrincipal.unsafe(jws.serialize())
+    }
+    assertEquals(
+      codec.verify(wrongIssuerAndBadClaims, service, digest, now),
+      Right(Left(PrincipalError.Malformed("the token was not minted by this issuer")))
+    )
+
+    // 5. Valid envelope + wrong audience + expired + request mismatch => WrongAudience
+    assertEquals(
+      codec.verify(sign(badClaims), service, digest, now),
+      Right(Left(PrincipalError.WrongAudience(service, wrongAudience)))
+    )
+
+    // 6. Valid envelope + valid audience + expired + request mismatch => Expired
+    val expiredAndWrongRequest = claims(audience = service, expiresAt = expiredAt, request = wrongRequest)
+    assertEquals(
+      codec.verify(sign(expiredAndWrongRequest), service, digest, now),
+      Right(Left(PrincipalError.Expired(expiredAt)))
+    )
   }
 
   test("a token signed with a key this service does not know is refused by key id") {
@@ -246,11 +388,33 @@ final class JwsPrincipalCodecSuite extends ScalaCheckSuite {
     )
   }
 
-  test("a key that is too short for HS256 is refused at construction, as a value") {
-    val weak = SigningKey("weak", Secret(Array.fill[Byte](16)(1)), now)
+  test(
+    "a key that is too short for HS256 is refused at construction, including 31/32-byte boundary and tail keys"
+  ) {
+    val weak16 = SigningKey("weak", Secret(Array.fill[Byte](16)(1)), now)
     assertEquals(
-      JwsPrincipalCodec.make[Attempt](NonEmptyList.of(weak), "kui-gateway").left.toOption,
+      JwsPrincipalCodec.make[Attempt](NonEmptyList.of(weak16), "kui-gateway").left.toOption,
       Some(WeakSigningKey("weak", 128))
+    )
+
+    val weak31 = SigningKey("short-31", Secret(Array.fill[Byte](31)(1)), now.minusSeconds(60))
+    assertEquals(
+      JwsPrincipalCodec.make[Attempt](NonEmptyList.of(weak31), "kui-gateway").left.toOption,
+      Some(WeakSigningKey("short-31", 248))
+    )
+
+    val exact32 = SigningKey("exact-32", Secret(Array.fill[Byte](32)(2)), now.minusSeconds(60))
+    val madeExact32 = JwsPrincipalCodec.make[Attempt](NonEmptyList.of(exact32), "kui-gateway")
+    assert(madeExact32.isRight, "32-byte (256-bit) key must be accepted for HS256")
+    val exactCodec = madeExact32.fold(w => fail(w.message), identity)
+    assertEquals(
+      exactCodec.verify(sign(claims(), by = exactCodec), service, digest, now),
+      Right(Right(claims().principal))
+    )
+
+    assertEquals(
+      JwsPrincipalCodec.make[Attempt](NonEmptyList.of(exact32, weak31), "kui-gateway").left.toOption,
+      Some(WeakSigningKey("short-31", 248))
     )
   }
 

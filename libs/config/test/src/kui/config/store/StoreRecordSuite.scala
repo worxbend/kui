@@ -72,6 +72,19 @@ final class StoreRecordSuite extends KuiSuite {
     }
   }
 
+  test("nonPositiveVersionsAreMalformed") {
+    List(0L, -1L, Long.MinValue).foreach { badVersion =>
+      val mutated = clusterGolden.mapObject(_.add("version", Json.fromLong(badVersion)))
+      StoreRecord.fromJson(mutated) match {
+        case Left(StoreError.MalformedRecord(key, reason)) =>
+          assertEquals(key, "cluster/prod-eu")
+          assert(reason.contains("version"), reason)
+          assert(reason.contains(badVersion.toString), reason)
+        case other => fail(s"expected MalformedRecord for version $badVersion, got $other")
+      }
+    }
+  }
+
   test("updatedAtIsSecondPrecision") {
     val record = StoreRecord.create(
       StoreKey.SettingsGlobal,

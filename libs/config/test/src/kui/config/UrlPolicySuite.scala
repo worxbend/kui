@@ -107,8 +107,73 @@ final class UrlPolicySuite extends KuiSuite {
   }
 
   test("a bracketed host that is not an IPv6 literal is not parsed as one, and is never resolved") {
-    List("[1:2:3:4:5:6:7:8:9]", "[zz::1]", "[example.com]", "[]").foreach { host =>
+    List(
+      "[1:2:3:4:5:6:7:8:9]",
+      "[zz::1]",
+      "[example.com]",
+      "[]",
+      "[dead:beef]",
+      "[1:2:3]",
+      "[127.0.0.1:8080]",
+      "[:::]",
+      "[1::2::3]",
+      "[1:2:3:4:5:6:7:8::]",
+      "[1:2:3:4:5:6::192.0.2.1]",
+      "[192.0.2.1::]",
+      "[::ffff:010.0.0.1]",
+      "dead:beef",
+      "1:2:3",
+      "127.0.0.1:8080",
+      ":::"
+    ).foreach { host =>
       assertEquals(SafeUrl.literalAddress(host), None, host)
+    }
+  }
+
+  test("IpLiteral.canonical parses strict decimal IPv4 and RFC 4291 IPv6 without DNS") {
+    assertEquals(IpLiteral.canonical("0.0.0.0"), Some("0.0.0.0"))
+    assertEquals(IpLiteral.canonical("127.0.0.1"), Some("127.0.0.1"))
+    assertEquals(IpLiteral.canonical("255.255.255.255"), Some("255.255.255.255"))
+    assertEquals(IpLiteral.canonical("::"), Some("0:0:0:0:0:0:0:0"))
+    assertEquals(IpLiteral.canonical("::1"), Some("0:0:0:0:0:0:0:1"))
+    assertEquals(IpLiteral.canonical("2001:db8::1"), Some("2001:db8:0:0:0:0:0:1"))
+    assertEquals(IpLiteral.canonical("2001:0db8:0000:0000:0000:0000:0000:0001"), Some("2001:db8:0:0:0:0:0:1"))
+    assertEquals(IpLiteral.canonical("1:2:3:4:5:6:7::"), Some("1:2:3:4:5:6:7:0"))
+    assertEquals(IpLiteral.canonical("::2:3:4:5:6:7:8"), Some("0:2:3:4:5:6:7:8"))
+    assertEquals(IpLiteral.canonical("64:ff9b::192.0.2.1"), Some("64:ff9b:0:0:0:0:c000:201"))
+    assertEquals(IpLiteral.canonical("::ffff:192.0.2.1"), Some("192.0.2.1"))
+    assertEquals(IpLiteral.canonical("::ffff:c000:0201"), Some("192.0.2.1"))
+    assertEquals(IpLiteral.canonical("0:0:0:0:0:ffff:127.0.0.1"), Some("127.0.0.1"))
+
+    List(
+      "",
+      "dead:beef",
+      "1:2:3",
+      "127.0.0.1:8080",
+      ":::",
+      "[1:2:3:4:5:6:7:8:9]",
+      "1:2:3:4:5:6:7:8:9",
+      ":1",
+      "1:",
+      "::1:",
+      ":1::",
+      "1::2::3",
+      "12345::1",
+      "1:2:3:4:5:6:7:8::",
+      "1:2:3:4:5:6::192.0.2.1",
+      "192.0.2.1::",
+      "::ffff:010.0.0.1",
+      "::ffff:256.0.0.1",
+      "010.0.0.1",
+      "10.00.0.1",
+      "10.0.0.01",
+      "127.1",
+      "2130706433",
+      "0x7f000001",
+      "fe80::1%eth0",
+      "[::1]"
+    ).foreach { malformed =>
+      assertEquals(IpLiteral.canonical(malformed), None, malformed)
     }
   }
 

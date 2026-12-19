@@ -110,6 +110,32 @@ final class PrincipalCodecSuite extends FunSuite {
     assertEquals(codec.verify(token, service, digest, now), Left(PrincipalError.RequestMismatch))
   }
 
+  test("claim verification enforces documented precedence: audience, then expiry, then request binding") {
+    val otherService = ServiceId.unsafe("cluster")
+    val expiredAt = now.minusSeconds(60)
+    val otherRequest = RequestDigest.ofRequestLine("DELETE", "/topics/orders")
+
+    val allThreeWrong = claims(audience = otherService, expiresAt = expiredAt, request = otherRequest)
+    assertEquals(
+      PrincipalCodec.checkClaims(allThreeWrong, service, digest, now),
+      Left(PrincipalError.WrongAudience(service, otherService))
+    )
+    assertEquals(
+      codec.verify(codec.sign(allThreeWrong), service, digest, now),
+      Left(PrincipalError.WrongAudience(service, otherService))
+    )
+
+    val expiredAndWrongRequest = claims(audience = service, expiresAt = expiredAt, request = otherRequest)
+    assertEquals(
+      PrincipalCodec.checkClaims(expiredAndWrongRequest, service, digest, now),
+      Left(PrincipalError.Expired(expiredAt))
+    )
+    assertEquals(
+      codec.verify(codec.sign(expiredAndWrongRequest), service, digest, now),
+      Left(PrincipalError.Expired(expiredAt))
+    )
+  }
+
   test("something that is not a token at all is refused as malformed, not as a bad signature") {
     codec.verify(SignedPrincipal.unsafe("not json"), service, digest, now) match {
       case Left(PrincipalError.Malformed(_)) => ()

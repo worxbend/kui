@@ -416,6 +416,117 @@ final class ClusterSecuritySuite extends KuiSuite {
     )
   }
 
+  test("inlineTruststoreAndKeystoreResolveSecretRefsAndPreserveLiteralBase64") {
+    val keystoreFile = java.nio.file.Files.createTempFile("kui-inline-keystore", ".b64")
+    val _ = java.nio.file.Files.writeString(keystoreFile, "a2V5c3RvcmUtYnl0ZXM=\n")
+
+    try {
+      val resolvedEnvAndFile = securityOf(
+        securedCluster(s"""          truststore:
+                          |            inline: env:KUI_TRUSTSTORE_B64
+                          |            password: env:KUI_TRUSTSTORE_PW
+                          |            type: PKCS12
+                          |          keystore:
+                          |            inline: file:$keystoreFile
+                          |            password: env:KUI_KEYSTORE_PW
+                          |            type: PKCS12""".stripMargin),
+        env = Map(
+          "KUI_PW" -> "scram",
+          "KUI_TRUSTSTORE_B64" -> "dHJ1c3RzdG9yZS1ieXRlcw==",
+          "KUI_TRUSTSTORE_PW" -> "trust-pw",
+          "KUI_KEYSTORE_PW" -> "key-pw"
+        )
+      )
+
+      assertEquals(
+        tlsOf(resolvedEnvAndFile).truststore.map(_.source),
+        Some(kui.kernel.cluster.StoreSource.Inline(kui.kernel.Secret("dHJ1c3RzdG9yZS1ieXRlcw==")))
+      )
+      assertEquals(
+        tlsOf(resolvedEnvAndFile).keystore.map(_.source),
+        Some(kui.kernel.cluster.StoreSource.Inline(kui.kernel.Secret("a2V5c3RvcmUtYnl0ZXM=")))
+      )
+
+      val literal = securityOf(
+        securedCluster("""          truststore:
+                         |            inline: bGl0ZXJhbC1iYXNlNjQ=
+                         |            type: PEM""".stripMargin),
+        env = Map("KUI_PW" -> "scram")
+      )
+      assertEquals(
+        tlsOf(literal).truststore.map(_.source),
+        Some(kui.kernel.cluster.StoreSource.Inline(kui.kernel.Secret("bGl0ZXJhbC1iYXNlNjQ=")))
+      )
+
+      val missing = load(
+        securedCluster("""          truststore:
+                         |            inline: env:MISSING_TRUSTSTORE_B64""".stripMargin),
+        env = Map("KUI_PW" -> "scram")
+      ) match {
+        case Left(errors) => errors.problems.toList
+        case Right(_) => fail("expected unset env: on ssl.truststore.inline to fail")
+      }
+      assertEquals(missing.map(_.key), List("kui.clusters.0.security.ssl.truststore.inline"))
+      assert(missing.head.problem.contains("MISSING_TRUSTSTORE_B64"), missing.head.problem)
+    } finally {
+      val _ = java.nio.file.Files.deleteIfExists(keystoreFile)
+    }
+  }
+
+  test("orphanedTlsPasswordsWithoutAStoreSourceAreRejectedAtDecodeTime") {
+    val yaml = securedCluster("""          truststore:
+                                |            password: env:TRUST_PW
+                                |          keystore:
+                                |            password: env:KEYSTORE_PW
+                                |          keyPassword: env:KEY_PW""".stripMargin)
+
+    assertEquals(
+      problemKeys(yaml),
+      List(
+        "kui.clusters.0.security.ssl.keyPassword",
+        "kui.clusters.0.security.ssl.keystore.password",
+        "kui.clusters.0.security.ssl.truststore.password"
+      )
+    )
+  }
+
+  test("clusterSecurityDraftAssembleEitherReportsMissingSecretsWithoutThrowing") {
+    val prefix = "kui.clusters.0.security"
+    val oauthValues = Map(
+      s"$prefix.protocol" -> "SASL_SSL",
+      s"$prefix.mechanism" -> "OAUTHBEARER",
+      s"$prefix.tokenEndpoint" -> "https://login.example.com/token",
+      s"$prefix.clientId" -> "kui",
+      s"$prefix.clientSecret" -> "env:OAUTH_SECRET",
+      s"$prefix.ssl.truststore.inline" -> "env:TRUSTSTORE_B64"
+    )
+    val draft = ClusterSecurityConfig
+      .decode(
+        prefix,
+        key => oauthValues.get(key).map(value => ConfigSourceName.File("/etc/kui.yaml") -> value),
+        UrlPolicy.Dev
+      )
+      .toEither
+      .fold(errs => fail(errs.toList.mkString(", ")), identity)
+
+    draft.assembleEither(Map.empty) match {
+      case Left(missing) =>
+        assertEquals(
+          missing.toList.map(_.key),
+          List(s"$prefix.clientSecret", s"$prefix.ssl.truststore.inline")
+        )
+      case Right(built) => fail(s"expected Left for missing secrets, got $built")
+    }
+
+    val assembled = draft.assembleEither(
+      Map(
+        s"$prefix.clientSecret" -> kui.kernel.Secret("secret-token"),
+        s"$prefix.ssl.truststore.inline" -> kui.kernel.Secret("dHJ1c3Q=")
+      )
+    )
+    assert(assembled.isRight, assembled.toString)
+  }
+
   // -------------------------------------------------------------------------------------------
   // OAUTHBEARER and AZURE_ENTRA tokenEndpoint UrlPolicy enforcement
   // -------------------------------------------------------------------------------------------

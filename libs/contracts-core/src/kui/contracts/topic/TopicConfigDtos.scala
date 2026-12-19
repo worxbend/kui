@@ -4,6 +4,8 @@ import io.circe.syntax.*
 import io.circe.{Codec, HCursor, Json}
 import sttp.tapir.Schema
 
+import kui.kernel.Secret
+
 /** One key on a topic's settings tab.
   *
   * @param value
@@ -37,9 +39,18 @@ final case class TopicConfigEntryDto(
   /** Whether this key has been overridden away from its default, which is what the settings tab emphasises.
     *
     * Derived rather than sent, for the same reason `PageInfo.pageCount` is: a producer's separately computed
-    * "is overridden" flag can disagree with the two values it is supposed to summarise.
+    * "is overridden" flag can disagree with the two values it is supposed to summarise. Always `false` for a
+    * sensitive entry, matching `TopicConfigEntry.isOverridden`, because whether a hidden value differs from a
+    * default is not knowable on the wire.
     */
-  def overridden: Boolean = defaultValue.isEmpty || value != defaultValue
+  def overridden: Boolean =
+    if sensitive then false
+    else defaultValue.isEmpty || value != defaultValue
+
+  override def toString: String = {
+    val renderedValue = if sensitive then Secret.Redacted else value.toString
+    s"TopicConfigEntryDto($name,$renderedValue,$defaultValue,$source,$sensitive,$readOnly,$documentation)"
+  }
 }
 
 object TopicConfigEntryDto {

@@ -86,15 +86,39 @@ object EncryptionKeyring {
       Left(
         StoreError.InvalidKeyMaterial(activeKeyId, "the keyring is empty; configure kui.store.encryptionKey")
       )
-    else
-      keys.find(_.id == activeKeyId) match {
-        case Some(active) => Right(new EncryptionKeyring(active, keys.map(k => k.id -> k).toMap))
-        case None =>
+    else {
+      val duplicates =
+        keys
+          .groupBy(_.id)
+          .collect { case (id, entries) if entries.sizeIs > 1 => id }
+          .toList
+          .sorted
+      duplicates match {
+        case first :: Nil =>
           Left(
             StoreError.InvalidKeyMaterial(
-              activeKeyId,
-              s"it is not among the configured keys (${keys.map(_.id).sorted.mkString(", ")})"
+              first,
+              s"duplicate key id '$first'; every key in the keyring must have a distinct id"
             )
           )
+        case first :: _ =>
+          Left(
+            StoreError.InvalidKeyMaterial(
+              first,
+              s"duplicate key ids (${duplicates.mkString(", ")}); every key in the keyring must have a distinct id"
+            )
+          )
+        case Nil =>
+          keys.find(_.id == activeKeyId) match {
+            case Some(active) => Right(new EncryptionKeyring(active, keys.map(k => k.id -> k).toMap))
+            case None =>
+              Left(
+                StoreError.InvalidKeyMaterial(
+                  activeKeyId,
+                  s"it is not among the configured keys (${keys.map(_.id).sorted.mkString(", ")})"
+                )
+              )
+          }
       }
+    }
 }

@@ -241,19 +241,21 @@ object ClusterRoutes {
       case Right(profile) => andThen(profile)
     }
 
-  /** A use case's failure becomes a *section* unless it says the cluster does not exist.
+  /** A use case's failure becomes a *section* unless it is a request-level error (`ClusterNotFound` or
+    * `Validation`, such as an unknown `brokerId`).
     *
-    * The test is the error code rather than the branch of the error type, because "no such cluster" is the
-    * one failure that is about the request instead of about the world. Everything else — unreachable,
-    * refused, timed out, breaker open — is a fact about a cluster that does exist, and belongs inside a 200
-    * where a screen can render it next to the cluster's name.
+    * The test is the error code rather than the branch of the error type, because "no such cluster" and
+    * "invalid request parameter" are failures about the request itself rather than about the cluster's
+    * health. Everything else — unreachable, refused, timed out, breaker open — is a fact about a cluster that
+    * does exist, and belongs inside a 200 where a screen can render it next to the cluster's name.
     */
   private def sectionOf[A, B](result: Either[KuiError, A], at: Instant)(
       render: A => Section[B]
   ): Either[KuiError, Section[B]] =
     result match {
       case Right(value) => render(value).asRight[KuiError]
-      case Left(error) if error.code == ErrorCode.ClusterNotFound => error.asLeft[Section[B]]
+      case Left(error) if error.code == ErrorCode.ClusterNotFound || error.code == ErrorCode.Validation =>
+        error.asLeft[Section[B]]
       case Left(error) => Section.fromEither[B](error.asLeft[B], at).asRight[KuiError]
     }
 }

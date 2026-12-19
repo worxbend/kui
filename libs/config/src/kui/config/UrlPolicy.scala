@@ -439,21 +439,11 @@ object SafeUrl {
       case NormalizedHost.Name(name) => ipv4Address(name)
     }
 
-  /** An IPv6 literal, handed to the JDK only once it cannot be anything else.
-    *
-    * `getByName` performs a DNS lookup for a string it does not recognise as a literal, and looks up a
-    * network interface for one that carries a zone id. Both are excluded before it is called: the zone id has
-    * already been cut off, and the text must be made only of hexadecimal digits, colons and the dots of an
-    * embedded IPv4 address, starting with a digit or a colon -- a shape the JDK either parses as a literal or
-    * rejects outright, without a lookup of any kind.
+  /** An IPv6 literal, parsed purely into 16 address bytes and constructed via `InetAddress.getByAddress`
+    * without ever invoking DNS or looking up local network interfaces.
     */
-  private def ipv6Literal(literal: String): Option[InetAddress] = {
-    val shapedAsLiteral =
-      literal.contains(':') &&
-        literal.headOption.exists(c => c == ':' || isDigitIn(16)(c)) &&
-        literal.forall(c => c == ':' || c == '.' || isDigitIn(16)(c))
-    if shapedAsLiteral then Try(InetAddress.getByName(literal)).toOption else None
-  }
+  private def ipv6Literal(literal: String): Option[InetAddress] =
+    IpLiteral.parseIpv6Address(literal)
 
   private def ipv4Address(name: String): Option[InetAddress] =
     ipv4Literal(name).flatMap(bytes => Try(InetAddress.getByAddress(bytes)).toOption)

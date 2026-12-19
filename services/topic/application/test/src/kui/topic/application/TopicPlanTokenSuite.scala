@@ -106,4 +106,22 @@ final class TopicPlanTokenSuite extends KuiIOSuite {
       assertEquals(result.left.map(_.code), Left(ErrorCode.Validation))
     }
   }
+
+  test("rejects tokens exceeding MaxTokenLength even when validly signed") {
+    val oversizedRaw = "a" * (TopicPlanToken.MaxTokenLength + 1)
+    val hugeDetail = "x" * TopicPlanToken.MaxTokenLength
+
+    for {
+      rejectedRaw <- tokens.verify(cluster, topic, TopicMutation.Delete, oversizedRaw, now)
+      oversizedSigned <- tokens.mint(cluster, topic, TopicMutation.Delete, hugeDetail, expiresAt)
+      _ = assert(
+        oversizedSigned.length > TopicPlanToken.MaxTokenLength,
+        s"expected signed token > ${TopicPlanToken.MaxTokenLength}, got ${oversizedSigned.length}"
+      )
+      rejectedSigned <- tokens.verify(cluster, topic, TopicMutation.Delete, oversizedSigned, now)
+    } yield {
+      assertEquals(rejectedRaw.left.map(_.code), Left(ErrorCode.Validation))
+      assertEquals(rejectedSigned.left.map(_.code), Left(ErrorCode.Validation))
+    }
+  }
 }

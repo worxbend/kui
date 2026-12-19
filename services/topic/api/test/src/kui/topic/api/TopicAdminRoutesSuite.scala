@@ -160,10 +160,14 @@ final class TopicAdminRoutesSuite extends KuiIOSuite {
       defaultRole = None
     )
 
-  /** Minimal server backed by a counting `TopicAdminUseCase` to prove domain validation short-circuits before
-    * the use case is ever invoked.
+  /** Minimal server backed by a counting `TopicAdminUseCase` to prove domain validation and RBAC
+    * short-circuit before the use case is ever invoked.
     */
-  private def spyBackend(calls: Ref[IO, Int]): Resource[IO, Backend[IO]] =
+  private def spyBackend(
+      calls: Ref[IO, Int],
+      rbac: RbacPolicy = RbacPolicy.Disabled,
+      created: Either[KuiError, CreatedTopic] = Left(TopicTestServer.NotConfigured)
+  ): Resource[IO, Backend[IO]] =
     OtelJavaTestkit.inMemory[IO]().evalMap { testkit =>
       for {
         logger <- FakeStructuredLogger[IO]
@@ -178,7 +182,7 @@ final class TopicAdminRoutesSuite extends KuiIOSuite {
               cluster: ClusterId,
               spec: NewTopicSpec
           ): IO[Either[KuiError, CreatedTopic]] =
-            calls.update(_ + 1).as(Left(TopicTestServer.NotConfigured))
+            calls.update(_ + 1).as(created)
 
           def alterConfig(
               principal: Principal,
@@ -226,7 +230,7 @@ final class TopicAdminRoutesSuite extends KuiIOSuite {
           TopicTestServer.codec,
           rejections,
           logger,
-          RbacGuard.allowAll[IO]
+          RbacGuard.fromPolicy[IO](rbac, _ => ClusterFlags.Writable, logger)
         )
 
         TapirStubInterpreter(interceptors, BackendStub[IO](catsMonadError))
@@ -497,6 +501,48 @@ final class TopicAdminRoutesSuite extends KuiIOSuite {
       }
 
     rbacCheck *> readOnlyCheck
+  }
+
+  test("POST /topics enforces pattern-scoped body RBAC without invoking TopicAdminUseCase on denial") {
+    val sandboxRole = RoleName.unsafe("sandbox-creator")
+    val createPath = TopicTestServer.path("/topics")
+    val allowedTopic = TopicName.unsafe("sandbox.events")
+    val deniedTopic = TopicName.unsafe("prod.payments")
+    val allowedReq = CreateTopicRequest(allowedTopic, Some(3), Some(1), Map.empty)
+    val deniedReq = CreateTopicRequest(deniedTopic, Some(3), Some(1), Map.empty)
+    val policy = policyGranting(sandboxRole, "sandbox\\..*", Action.TopicCreate)
+
+    Ref.of[IO, Int](0).flatMap { calls =>
+      spyBackend(
+        calls,
+        rbac = policy,
+        created = Right(CreatedTopic(cluster, allowedTopic, Some(3), Some(1)))
+      ).use { backend =>
+        for {
+          tDenied <- bodyToken(createPath, "POST", deniedReq, roles = Set(sandboxRole))
+          rDenied <- sendJson(backend, Method.POST, createPath, deniedReq, tDenied)
+          callsAfterDenied <- calls.get
+          tAllowed <- bodyToken(createPath, "POST", allowedReq, roles = Set(sandboxRole))
+          rAllowed <- sendJson(backend, Method.POST, createPath, allowedReq, tAllowed)
+          callsAfterAllowed <- calls.get
+        } yield {
+          assertEquals(rDenied.code, StatusCode.Forbidden, rDenied.body.toString)
+          assertEquals(decodeBody[ErrorEnvelope](rDenied).code, ErrorCode.Forbidden.wire)
+          assertEquals(
+            callsAfterDenied,
+            0,
+            "pattern-denied POST /topics must never invoke TopicAdminUseCase.create"
+          )
+
+          assertEquals(rAllowed.code, StatusCode.Ok, rAllowed.body.toString)
+          assertEquals(
+            decodeBody[CreatedTopicDto](rAllowed),
+            CreatedTopicDto(cluster, allowedTopic, Some(3), Some(1))
+          )
+          assertEquals(callsAfterAllowed, 1)
+        }
+      }
+    }
   }
 
   // ----------------------------------------------------------------------------- error envelopes

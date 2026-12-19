@@ -62,7 +62,8 @@ object ContractRouting {
 
   private def rewrittenSegments(endpoint: AnyEndpoint): Either[String, List[String]] = {
     val segments = pathSegments(endpoint.input)
-    if segments.take(2) == InternalPrefix then Right(PublicPrefix ++ segments.drop(2))
+    if segments.take(InternalPrefix.length) == InternalPrefix then
+      Right(PublicPrefix ++ segments.drop(InternalPrefix.length))
     else
       Left(
         s"${endpoint.info.name.getOrElse(endpoint.showShort)} is not under /internal/v1 " +
@@ -86,6 +87,27 @@ object ContractRouting {
       case leaf => List(leaf)
     }
 
+  final private case class ProxyTarget[F[_]](
+      service: ServiceId,
+      original: AnyEndpoint,
+      typed: Endpoint[Any, Any, ErrorEnvelope, Any, Any],
+      client: ServiceClient[F],
+      signals: CapabilitySignals[F],
+      rbac: RbacPreCheck[F]
+  )
+
+  final private case class CallerContext(
+      principal: Principal,
+      correlationId: CorrelationId,
+      cluster: Option[ClusterId],
+      requestSegments: List[String]
+  )
+
+  final private case class RewriteState[A](
+      input: EndpointInput[A],
+      remaining: List[(String, String)]
+  )
+
   private def route[F[_]: Async](
       service: ServiceId,
       endpoint: AnyEndpoint,
@@ -95,6 +117,7 @@ object ContractRouting {
   ): Either[String, ServerEndpoint[Fs2Streams[F], F]] =
     rewrittenSegments(endpoint).map { _ =>
       val typed = Unsafe.narrow(endpoint)
+      val target = ProxyTarget(service, endpoint, typed, client, signals, rbac)
 
       val public: Endpoint[ServerRequest, Any, ErrorEnvelope, Any, Fs2Streams[F]] =
         Endpoint(
@@ -107,54 +130,61 @@ object ContractRouting {
 
       public
         .errorOut(statusCode)
-        .serverSecurityLogic[(Principal, CorrelationId, Option[ClusterId], List[String]), F](callerOf[F])
-        .serverLogic { case (principal, correlationId, cluster, segments) =>
-          input =>
-            proxy(
-              service,
-              endpoint,
-              typed,
-              client,
-              signals,
-              rbac,
-              principal,
-              correlationId,
-              cluster,
-              segments,
-              input
-            )
-        }
+        .serverSecurityLogic[CallerContext, F](callerContextOf[F])
+        .serverLogic(caller => input => proxy(target, caller, input))
     }
 
-  /** Replaces the first fixed path segment, which `rewrittenSegments` has already proved is `internal`.
+  /** Replaces the leading fixed prefix segments (`InternalPrefix` -> `PublicPrefix`) in lockstep with
+    * `rewrittenSegments`.
     *
-    * Only the first, and only a *path* segment. An endpoint whose path is `/internal/v1/connect/internal`
-    * keeps its second `internal`, and a query parameter or header whose value happens to be `internal` is
-    * never looked at. A blanket string replacement would corrupt both, silently, on some service nobody is
-    * thinking about today.
+    * Only the leading prefix, and only fixed *path* segments. An endpoint whose path is
+    * `/internal/v1/connect/internal/v1/status` keeps its later `internal` and `v1` segments, and a query
+    * parameter or header whose value happens to match is never looked at. A blanket string replacement would
+    * corrupt both, silently, on some service nobody is thinking about today.
     */
-  def rewritePrefix[T](input: EndpointInput[T]): EndpointInput[T] = {
-    var replaced = false
+  def rewritePrefix[T](input: EndpointInput[T]): EndpointInput[T] =
+    rewritePrefixSegments(input, InternalPrefix, PublicPrefix)
 
-    def go[A](in: EndpointInput[A]): EndpointInput[A] =
-      in match {
-        case EndpointInput.Pair(left, right, combine, split) =>
-          val rewrittenLeft = go(left)
-          Unsafe.retype[A](EndpointInput.Pair(rewrittenLeft, go(right), combine, split))
-        case EndpointInput.MappedPair(wrapped, mapping) =>
-          Unsafe.retype[A](
-            EndpointInput.MappedPair(Unsafe.asPair(go(wrapped)), Unsafe.asMapping[A](mapping))
-          )
-        case fixed @ EndpointInput.FixedPath(segment, codec, info) if !replaced =>
-          replaced = true
-          if segment == InternalPrefix.head then
-            Unsafe.retype[A](EndpointInput.FixedPath(PublicPrefix.head, codec, info))
-          else fixed
-        case other => other
-      }
+  private[routing] def rewritePrefixSegments[T](
+      input: EndpointInput[T],
+      from: List[String],
+      to: List[String]
+  ): EndpointInput[T] =
+    if from.length != to.length || !pathSegments(input).startsWith(from) then input
+    else {
+      def go[A](in: EndpointInput[A], remaining: List[(String, String)]): RewriteState[A] =
+        if remaining.isEmpty then RewriteState(in, Nil)
+        else
+          in match {
+            case EndpointInput.Pair(left, right, combine, split) =>
+              val leftState = go(left, remaining)
+              val rightState = go(right, leftState.remaining)
+              RewriteState(
+                Unsafe.retype[A](
+                  EndpointInput.Pair(leftState.input, rightState.input, combine, split)
+                ),
+                rightState.remaining
+              )
+            case EndpointInput.MappedPair(wrapped, mapping) =>
+              val wrappedState = go(wrapped, remaining)
+              RewriteState(
+                Unsafe.retype[A](
+                  EndpointInput.MappedPair(Unsafe.asPair(wrappedState.input), Unsafe.asMapping[A](mapping))
+                ),
+                wrappedState.remaining
+              )
+            case fixed @ EndpointInput.FixedPath(segment, codec, info) =>
+              remaining match {
+                case (expected, replacement) :: tail if segment == expected =>
+                  RewriteState(Unsafe.retype[A](EndpointInput.FixedPath(replacement, codec, info)), tail)
+                case _ =>
+                  RewriteState(fixed, Nil)
+              }
+            case other => RewriteState(other, remaining)
+          }
 
-    go(input)
-  }
+      go(input, from.zip(to)).input
+    }
 
   /** One proxied call: check permission, call the service, translate the failure.
     *
@@ -162,34 +192,35 @@ object ContractRouting {
     * the service nothing.
     */
   private def proxy[F[_]: Async](
-      service: ServiceId,
-      original: AnyEndpoint,
-      typed: Endpoint[Any, Any, ErrorEnvelope, Any, Any],
-      client: ServiceClient[F],
-      signals: CapabilitySignals[F],
-      rbac: RbacPreCheck[F],
-      principal: Principal,
-      correlationId: CorrelationId,
-      cluster: Option[ClusterId],
-      requestSegments: List[String],
+      target: ProxyTarget[F],
+      caller: CallerContext,
       input: Any
   ): F[Either[(ErrorEnvelope, StatusCode), Any]] =
     for {
-      permitted <- rbac.check(principal, original, cluster, requestSegments)
+      permitted <- target.rbac.check(
+        caller.principal,
+        target.original,
+        caller.cluster,
+        caller.requestSegments
+      )
       result <- permitted match {
         case Left(denied) => Async[F].pure(Left(denied))
         case Right(_) =>
-          client.call(Unsafe.secured(typed), input)(CallContext(principal, correlationId, cluster))
+          target.client.call(Unsafe.secured(target.typed), input)(
+            CallContext(caller.principal, caller.correlationId, caller.cluster)
+          )
       }
       answer <- result match {
         case Right(output) => Async[F].pure(Right(output))
-        case Left(error) => reportIfInfrastructure(service, signals, error).as(Left(error))
+        case Left(error) => reportIfInfrastructure(target.service, target.signals, error).as(Left(error))
       }
       envelope <- answer match {
         case Right(output) => Async[F].pure(Right(output))
         case Left(error) =>
           Clock[F].realTimeInstant.map(now =>
-            Left((ErrorEnvelope.of(error, correlationId, now), StatusCode(ErrorEnvelope.statusOf(error))))
+            Left(
+              (ErrorEnvelope.of(error, caller.correlationId, now), StatusCode(ErrorEnvelope.statusOf(error)))
+            )
           )
       }
     } yield envelope
@@ -209,7 +240,7 @@ object ContractRouting {
   ): F[Unit] =
     signals.reportTransportFailure(service, error)
 
-  /** Who is calling, and under which correlation id.
+  /** Who is calling, under which correlation id, and about which cluster.
     *
     * The principal comes from the session the edge attached: anonymous when there is none, which in M0 is
     * always, because authentication is disabled and the session exists to carry the CSRF secret (ADR-019).
@@ -219,12 +250,11 @@ object ContractRouting {
     * on the response header while the access log and the span use it too. Generating a second id would mean
     * the `correlationId` a user quotes from an error body matches no log line anywhere, and that the id the
     * downstream service logs is not the id the gateway logged for the same request.
-    */
-  /** Which cluster the request is about is decided here too, and a malformed id fails *here*.
     *
-    * The security logic runs before the endpoint's own input decoding finishes and before `client.call`, so a
-    * request that cannot be about any cluster costs the cluster service nothing - the same place, and the
-    * same reason, as an RBAC denial.
+    * Which cluster the request is about is decided here too, and a malformed id fails *here*. The security
+    * logic runs before the endpoint's own input decoding finishes and before `client.call`, so a request that
+    * cannot be about any cluster costs the cluster service nothing - the same place, and the same reason, as
+    * an RBAC denial.
     *
     * The id always comes from the path. An inbound `X-Kui-Cluster-Id` header is stripped at the edge by
     * prefix (ADR-040) and is never read, so a caller cannot label another cluster's metrics as its own.
@@ -236,6 +266,13 @@ object ContractRouting {
   private[api] def callerOf[F[_]: Async](
       request: ServerRequest
   ): F[Either[(ErrorEnvelope, StatusCode), (Principal, CorrelationId, Option[ClusterId], List[String])]] =
+    callerContextOf[F](request).map(
+      _.map(ctx => (ctx.principal, ctx.correlationId, ctx.cluster, ctx.requestSegments))
+    )
+
+  private def callerContextOf[F[_]: Async](
+      request: ServerRequest
+  ): F[Either[(ErrorEnvelope, StatusCode), CallerContext]] =
     ErrorInterceptor.correlationIdOf[F](request).flatMap { correlationId =>
       val principal = request
         .attribute(SessionMiddleware.Attribute)
@@ -256,7 +293,9 @@ object ContractRouting {
           }
 
         case scope =>
-          Async[F].pure(Right((principal, correlationId, ClusterScope.clusterOf(scope), segments)))
+          Async[F].pure(
+            Right(CallerContext(principal, correlationId, ClusterScope.clusterOf(scope), segments))
+          )
       }
     }
 

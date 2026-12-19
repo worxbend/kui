@@ -100,6 +100,14 @@ final case class TopicConfigEntry(
         case Some(default) => !value.contains(default)
         case None => source == ConfigSource.DynamicTopic
       }
+
+  override def toString: String =
+    if isSensitive then {
+      val renderedSynonyms = synonyms
+        .map(synonym => s"ConfigSynonym(${synonym.name},***,${synonym.source})")
+        .mkString("List(", ", ", ")")
+      s"TopicConfigEntry($name,***,$source,$isSensitive,$isReadOnly,$documentation,$renderedSynonyms)"
+    } else s"TopicConfigEntry($name,$value,$source,$isSensitive,$isReadOnly,$documentation,$synonyms)"
 }
 
 object TopicConfigEntry {

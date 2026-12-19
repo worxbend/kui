@@ -43,12 +43,39 @@ final class ErrorEnvelopeSuite extends FunSuite {
     )
   }
 
-  test("both envelope documents decode") {
-    List(
-      "error-envelope-validation.json" -> GoldenDocuments.errorEnvelopeValidation,
-      "error-envelope-upstream.json" -> GoldenDocuments.errorEnvelopeUpstream
-    ).foreach { document =>
-      assert(decode[ErrorEnvelope](document._2).isRight, s"${document._1} did not decode")
+  test("both envelope documents decode to the exact ErrorEnvelope values they were built from") {
+    assertEquals(
+      decode[ErrorEnvelope](GoldenDocuments.errorEnvelopeValidation),
+      Right(ErrorEnvelope.of(validation, correlationId, at))
+    )
+    assertEquals(
+      decode[ErrorEnvelope](GoldenDocuments.errorEnvelopeUpstream),
+      Right(ErrorEnvelope.of(upstream, correlationId, at))
+    )
+  }
+
+  test("ErrorDetail with field = None round-trips cleanly and defaults omitted restrictions to Nil") {
+    val unfielded = ErrorDetail(None, List("request body must not be empty"))
+    val encoded = unfielded.asJson
+    assert(encoded.hcursor.downField("field").focus.exists(_.isNull), encoded.noSpaces)
+    assertEquals(decode[ErrorDetail](encoded.noSpaces), Right(unfielded))
+    assertEquals(decode[ErrorDetail]("""{"field":null}"""), Right(ErrorDetail(None, Nil)))
+    assertEquals(
+      ErrorDetail.of(FieldError(None, List("body invalid"))),
+      ErrorDetail(None, List("body invalid"))
+    )
+  }
+
+  test("malformed RFC 3339 timestamps are rejected with a DecodingFailure") {
+    List("not-a-timestamp", "2026-09-03 10:11:12", "2026-13-45T99:99:99Z", "").foreach { badTs =>
+      val document =
+        GoldenDocuments.errorEnvelopeUpstream.replace("2026-09-03T10:11:12.000Z", badTs)
+      decode[ErrorEnvelope](document) match {
+        case Left(failure: io.circe.DecodingFailure) =>
+          assert(failure.message.contains("RFC 3339"), failure.message)
+        case other =>
+          fail(s"expected DecodingFailure for timestamp '$badTs', got $other")
+      }
     }
   }
 

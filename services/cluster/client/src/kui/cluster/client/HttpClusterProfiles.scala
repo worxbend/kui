@@ -1,8 +1,10 @@
 package kui.cluster.client
 
+import java.util.Locale
+
 import scala.concurrent.duration.{DurationLong, FiniteDuration}
 
-import cats.effect.kernel.{Async, Clock, Ref, Resource}
+import cats.effect.kernel.{Async, Clock, Deferred, Ref, Resource}
 import cats.effect.std.Semaphore
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
@@ -12,7 +14,7 @@ import org.typelevel.otel4s.metrics.{Counter, UpDownCounter}
 import org.typelevel.otel4s.{Attribute, Attributes}
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.*
-import sttp.model.Uri
+import sttp.model.{StatusCode, Uri}
 import sttp.tapir.client.sttp4.SttpClientInterpreter
 
 import kui.cluster.contract.dto.{ClusterProfileDto, ClustersResponse, ProfileResult}
@@ -21,7 +23,7 @@ import kui.contracts.ErrorEnvelope.given
 import kui.contracts.{ErrorEnvelope, KuiEndpoint}
 import kui.http.sse.SseWire
 import kui.http.upstream.UpstreamClient
-import kui.kernel.error.{FieldError, InfrastructureError, KuiError}
+import kui.kernel.error.{ErrorCode, FieldError, InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, UserName}
 import kui.observability.{MetricNames, Telemetry}
 import kui.security.{PrincipalClaims, PrincipalCodec, PrincipalKind, RequestDigest, SignedPrincipal}
@@ -232,6 +234,12 @@ object HttpClusterProfiles {
 
     private def refreshProfile(id: ClusterId, etag: Option[String]): F[Unit] =
       fetchProfile(id, etag).flatMap {
+        case Left(error) if error.code == ErrorCode.ClusterNotFound =>
+          // Authoritative 404 KUI-CLUSTER-NOT-FOUND from the cluster service: evict the deleted profile
+          // immediately without degrading service health. Non-envelope proxy 404s decode as
+          // `UpstreamUnavailable` and stay in the generic failure path below.
+          countFetch("not_found") *> recordSuccess *> forget(id)
+
         case Left(error) =>
           countFetch("failed") *> recordFailure(error) *> logger.debug(
             Map("cluster" -> id.value, "error" -> error.message)
@@ -362,6 +370,8 @@ object HttpClusterProfiles {
       val reason = cause match {
         case EndOfStream => cause.getMessage
         case status: UnexpectedStreamStatus => status.getMessage
+        case contentType: UnexpectedStreamContentType => contentType.getMessage
+        case timeout: StreamOpenTimeout => timeout.getMessage
         case other => UpstreamClient.safeFailureCause(other)
       }
 
@@ -547,9 +557,10 @@ object HttpClusterProfiles {
 
     /** The change stream, as parsed events. Opened once per connection attempt.
       *
-      * `opened` is set — and the client counted as subscribed — only once the far side has answered, not when
-      * the request was built. A client that called itself subscribed while it was failing to connect would
-      * report the healthy state during exactly the outage the flag exists to reveal.
+      * `opened` is set — and the client counted as subscribed — only once the far side has answered with HTTP
+      * 200 and an SSE-compatible content type, not when the request was built or when a proxy returned a 204
+      * or HTML error page. Header open is bounded by `config.requestTimeout` while the live event body runs
+      * unbounded.
       */
     private def events(opened: Ref[F, Boolean]): Stream[F, kui.http.sse.SseEvent] = {
       val uri = baseUri.addPath(streamPath)
@@ -559,21 +570,16 @@ object HttpClusterProfiles {
         .flatMap { token =>
           Stream.eval(Ref.of[F, Boolean](false)).flatMap { bodyEntered =>
             Stream
-              .bracket(
-                basicRequest
-                  .get(uri)
-                  .header(KuiEndpoint.PrincipalHeader, token.value)
-                  .followRedirects(false)
-                  .response(asStreamAlwaysUnsafe(Fs2Streams[F]))
-                  .send(backend)
-              ) { response =>
+              .bracketFull[F, Response[Stream[F, Byte]]] { poll =>
+                poll(openStreamResponse(uri, token))
+              } { (response, _) =>
                 bodyEntered.get.flatMap { entered =>
                   if entered then Async[F].unit
                   else releaseUnenteredBody(response.body)
                 }
               }
               .flatMap { response =>
-                if response.code.isSuccess then
+                if isValidEventStream(response) then
                   Stream
                     .bracket(
                       Async[F].uncancelable { _ =>
@@ -581,25 +587,66 @@ object HttpClusterProfiles {
                       }
                     )(_ => subscribed(false))
                     .flatMap { _ =>
-                      Stream.eval(bodyEntered.set(true)) >> response.body.through(SseWire.parseBounded())
+                      response.body
+                        .onFinalize(bodyEntered.set(true))
+                        .through(SseWire.parseBounded())
                     }
                 else
-                  Stream.eval(
-                    Async[F].uncancelable { _ =>
-                      bodyEntered.set(true) >> response.body.compile.drain.attempt.void
-                    }
-                  ) >> Stream.raiseError[F](UnexpectedStreamStatus(response.code.code))
+                  Stream.eval(drainUnexpectedBody(response.body, bodyEntered)) >>
+                    Stream.raiseError[F](unexpectedStreamError(response))
               }
           }
         }
     }
 
-    /** Enters and cancels a streaming response body whose normal consumer was never entered (for example
-      * because cancellation landed right after `send(backend)` returned) so its underlying transport slot is
-      * released without hanging on an infinite SSE stream.
+    private def openStreamResponse(
+        uri: Uri,
+        token: SignedPrincipal
+    ): F[Response[Stream[F, Byte]]] =
+      Async[F].timeoutTo(
+        basicRequest
+          .get(uri)
+          .header(KuiEndpoint.PrincipalHeader, token.value)
+          .followRedirects(false)
+          .readTimeout(config.requestTimeout)
+          .response(asStreamAlwaysUnsafe(Fs2Streams[F]))
+          .send(backend),
+        config.requestTimeout,
+        Async[F].raiseError(StreamOpenTimeout(config.requestTimeout))
+      )
+
+    private def isValidEventStream(response: Response[?]): Boolean =
+      response.code == StatusCode.Ok &&
+        response.contentType.forall { raw =>
+          val mediaType = raw.takeWhile(_ != ';').trim.toLowerCase(Locale.ROOT)
+          mediaType == "text/event-stream"
+        }
+
+    private def unexpectedStreamError(response: Response[?]): Throwable =
+      if response.code != StatusCode.Ok then UnexpectedStreamStatus(response.code.code)
+      else {
+        val mediaType = response.contentType
+          .map(_.takeWhile(_ != ';').trim.take(64))
+          .filter(_.nonEmpty)
+          .getOrElse("missing")
+        UnexpectedStreamContentType(mediaType)
+      }
+
+    /** Drains an unexpected or non-200 stream response cancelably within `MaxResponseBytes` and
+      * `config.requestTimeout`, preventing stalled 502/503 bodies from hanging reconnection or shutdown.
       */
+    private def drainUnexpectedBody(body: Stream[F, Byte], bodyEntered: Ref[F, Boolean]): F[Unit] =
+      Async[F]
+        .timeoutTo(
+          body.onFinalize(bodyEntered.set(true)).take(MaxResponseBytes).compile.drain,
+          config.requestTimeout,
+          Async[F].unit
+        )
+        .attempt
+        .void
+
     private def releaseUnenteredBody(body: Stream[F, Byte]): F[Unit] =
-      body.compile.drain.start.flatMap(fiber => Async[F].cede >> fiber.cancel).attempt.void
+      HttpClusterProfiles.releaseUnenteredBody[F](body)
 
     private def sign(method: String, path: String): F[SignedPrincipal] =
       Clock[F].realTimeInstant.flatMap(now =>
@@ -696,12 +743,38 @@ object HttpClusterProfiles {
     */
   private val EndOfStream: Throwable = new RuntimeException("the stream ended")
 
-  /** Raised when the SSE endpoint responds with a non-2xx HTTP status so `connect` keeps `wasOpen = false`,
+  /** Raised when the SSE endpoint responds with a non-200 HTTP status so `connect` keeps `wasOpen = false`,
     * preserves exponential backoff, and logs a single warning per outage.
     */
   final private case class UnexpectedStreamStatus(status: Int)
       extends RuntimeException(s"the cluster change stream answered HTTP $status")
       with scala.util.control.NoStackTrace
+
+  /** Raised when the SSE endpoint responds with HTTP 200 but a non-SSE content type (for example an HTML
+    * proxy error page) so `connect` keeps `wasOpen = false` and preserves exponential backoff.
+    */
+  final private case class UnexpectedStreamContentType(contentType: String)
+      extends RuntimeException(s"the cluster change stream answered with content-type '$contentType'")
+      with scala.util.control.NoStackTrace
+
+  /** Raised when opening the SSE response headers exceeds `config.requestTimeout`. */
+  final private case class StreamOpenTimeout(timeout: FiniteDuration)
+      extends RuntimeException(s"opening the cluster change stream timed out after $timeout")
+      with scala.util.control.NoStackTrace
+
+  /** Enters and cancels a streaming response body whose normal consumer was never entered (for example
+    * because cancellation landed right after `send(backend)` returned) so its underlying transport slot is
+    * released without hanging on an infinite SSE stream. Synchronizes fiber entry via a `Deferred` latch and
+    * bounds consumption to a single `pull.uncons1` step before cancelling so transport finalizers always run.
+    */
+  private[client] def releaseUnenteredBody[F[_]: Async](body: Stream[F, Byte]): F[Unit] =
+    Deferred[F, Unit]
+      .flatMap { entered =>
+        (entered.complete(()).void >> body.pull.uncons1.void.stream.compile.drain.attempt.void).start
+          .flatMap(fiber => entered.get >> Async[F].cede >> fiber.cancel)
+      }
+      .attempt
+      .void
 
   /** The token used only to shape the request that is about to be signed. It never leaves the process. */
   private val Placeholder: SignedPrincipal = SignedPrincipal.unsafe("unsigned")

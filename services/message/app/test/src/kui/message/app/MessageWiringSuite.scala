@@ -4,6 +4,7 @@ import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
 import java.time.Instant
+import java.util.Base64
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
 
@@ -38,13 +39,19 @@ import kui.config.{
   SchemaRegistrySettings,
   UrlPolicy
 }
+import kui.http.principal.RbacGuard
 import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, ClusterSecurity}
+import kui.kernel.error.ErrorCode
 import kui.kernel.serde.{SerdeName, Target}
 import kui.kernel.{ClusterId, Secret, TopicName}
+import kui.message.application.produce.MutationGuard
+import kui.message.contract.MessageMutationEndpoints
+import kui.message.infrastructure.ConfiguredClusterProfiles
 import kui.observability.{MetricNames, Telemetry}
+import kui.security.audit.{AuditSink, MutationKind, MutationOutcome, MutationRecord}
 import kui.security.masking.{KeepEnds, MaskingKind, MaskingRule}
 import kui.security.rbac.{ClusterFlags, RbacPolicy}
-import kui.security.{JwsPrincipalCodec, PrincipalCodec, SigningKey}
+import kui.security.{JwsPrincipalCodec, Principal, PrincipalCodec, SigningKey}
 import kui.serde.DeserializeResult
 import kui.serde.confluent.{AvroPayload, SchemaRegistry, SchemaRegistrySerdeFactory, WireFormat}
 import kui.testkit.KuiIOSuite
@@ -400,6 +407,266 @@ final class MessageWiringSuite extends KuiIOSuite {
     } yield assertEquals(lookups, 1)
   }
 
+  // ------------------------------------------------------------------- live readOnly and UrlPolicy DI
+
+  test("liveReadOnlyProfiles overrides static readOnly dynamically and never fabricates unknown clusters") {
+    val prod = ClusterId.unsafe("prod")
+    val archive = ClusterId.unsafe("archive")
+    val ghost = ClusterId.unsafe("ghost")
+    val statics = List(
+      registryCluster(prod.value, None).copy(readOnly = false),
+      registryCluster(archive.value, None).copy(readOnly = true)
+    )
+    val configured = ConfiguredClusterProfiles.of[IO](statics)
+
+    for {
+      live <- Ref.of[IO, Map[ClusterId, Boolean]](Map.empty)
+      profiles = MessageWiring.liveReadOnlyProfiles[IO](configured, live.get.map(m => m.get))
+      beforeProd <- profiles.cluster(prod)
+      beforeArchive <- profiles.cluster(archive)
+      _ <- live.set(Map(prod -> true, archive -> false, ghost -> false))
+      afterProd <- profiles.cluster(prod)
+      afterArchive <- profiles.cluster(archive)
+      afterGhost <- profiles.cluster(ghost)
+    } yield {
+      assertEquals(beforeProd.map(_.readOnly), Right(false))
+      assertEquals(beforeArchive.map(_.readOnly), Right(true))
+      assertEquals(afterProd.map(_.readOnly), Right(true))
+      assertEquals(afterArchive.map(_.readOnly), Right(false))
+      assertEquals(afterGhost.left.map(_.code), Left(ErrorCode.ClusterNotFound))
+    }
+  }
+
+  test("MutationGuard wired with liveReadOnlyProfiles refuses writes as soon as readOnly flips to true") {
+    val prod = ClusterId.unsafe("prod")
+    val configured = ConfiguredClusterProfiles.of[IO](List(registryCluster(prod.value, None)))
+
+    for {
+      live <- Ref.of[IO, Map[ClusterId, Boolean]](Map.empty)
+      auditLog <- Ref.of[IO, List[MutationRecord]](Nil)
+      runs <- Ref.of[IO, Int](0)
+      logger <- FakeStructuredLogger[IO]
+      sink: AuditSink[IO] = entry => auditLog.update(_ :+ entry)
+      guard = MutationGuard.make[IO](
+        MessageWiring.liveReadOnlyProfiles[IO](configured, live.get.map(m => m.get)),
+        sink,
+        logger
+      )
+      write = guard.guard(Principal.Anonymous, prod, MutationKind.Produce, "orders")(
+        runs.update(_ + 1).as(Right(()))
+      )
+      whileWritable <- write
+      _ <- live.set(Map(prod -> true))
+      onceReadOnly <- write
+      totalRuns <- runs.get
+      records <- auditLog.get
+    } yield {
+      assertEquals(whileWritable, Right(()))
+      assertEquals(onceReadOnly.left.map(_.code), Left(ErrorCode.ReadOnly))
+      assertEquals(totalRuns, 1)
+      assertEquals(records.map(_.outcome), List(MutationOutcome.Succeeded, MutationOutcome.Refused))
+    }
+  }
+
+  test("liveClusterFlags and RbacGuard.live follow live readOnly and keep unknown clusters fail-closed") {
+    val prod = ClusterId.unsafe("prod")
+    val archive = ClusterId.unsafe("archive")
+    val ghost = ClusterId.unsafe("ghost")
+    val statics = List(
+      registryCluster(prod.value, None).copy(readOnly = false),
+      registryCluster(archive.value, None).copy(readOnly = true)
+    )
+    val segments = List("internal", "v1", "clusters", prod.value, "topics", "orders", "messages")
+    val path = segments.mkString("/", "/", "")
+    val ghostSegments = List("internal", "v1", "clusters", ghost.value, "topics", "orders", "messages")
+    val ghostPath = ghostSegments.mkString("/", "/", "")
+
+    for {
+      live <- Ref.of[IO, Map[ClusterId, Boolean]](Map.empty)
+      logger <- FakeStructuredLogger[IO]
+      flagsF = MessageWiring.liveClusterFlags[IO](statics, live.get.map(m => m.get))
+      guard = RbacGuard.live[IO](RbacPolicy.Disabled, flagsF, logger)
+      beforeFlags <- flagsF
+      allowed <- guard.authorizeSegments(
+        Principal.Anonymous,
+        MessageMutationEndpoints.produce,
+        path,
+        segments
+      )
+      _ <- live.set(Map(prod -> true, archive -> false, ghost -> false))
+      afterFlags <- flagsF
+      refused <- guard.authorizeSegments(
+        Principal.Anonymous,
+        MessageMutationEndpoints.produce,
+        path,
+        segments
+      )
+      ghostRefused <- guard.authorizeSegments(
+        Principal.Anonymous,
+        MessageMutationEndpoints.produce,
+        ghostPath,
+        ghostSegments
+      )
+    } yield {
+      assertEquals(beforeFlags(prod), ClusterFlags(readOnly = false))
+      assertEquals(beforeFlags(archive), ClusterFlags(readOnly = true))
+      assertEquals(beforeFlags(ghost), ClusterFlags(readOnly = true))
+
+      assertEquals(afterFlags(prod), ClusterFlags(readOnly = true))
+      assertEquals(afterFlags(archive), ClusterFlags(readOnly = false))
+      assertEquals(
+        afterFlags(ghost),
+        ClusterFlags(readOnly = true),
+        "unknown cluster must stay fail-closed even if live lookup reports readOnly=false"
+      )
+      assertEquals(allowed, Right(()))
+      assertEquals(refused.left.map(_.code), Left(ErrorCode.Forbidden))
+      assertEquals(ghostRefused.left.map(_.code), Left(ErrorCode.Forbidden))
+    }
+  }
+
+  test("makeWithLiveReadOnly, UrlPolicy-injected make, and legacy make expose the same routes") {
+    def routeTemplates(build: FakeStructuredLogger[IO] => Resource[IO, MessageServer[IO]]): IO[List[String]] =
+      FakeStructuredLogger[IO].flatMap(logger =>
+        build(logger).use(server =>
+          IO.pure(server.routes.map(_.endpoint.showPathTemplate(showQueryParam = None)).sorted)
+        )
+      )
+
+    val clusters = List(registryCluster("bare", None))
+    val key = Some(Secret("0123456789abcdef0123456789abcdef"))
+
+    for {
+      viaLegacy <- routeTemplates(logger =>
+        MessageWiring.make[IO](
+          clusters,
+          RbacPolicy.Disabled,
+          key,
+          Telemetry.noop[IO],
+          PrincipalCodec.inProcess[IO],
+          logger
+        )
+      )
+      viaPolicy <- routeTemplates(logger =>
+        MessageWiring.make[IO](
+          clusters,
+          UrlPolicy.Dev,
+          RbacPolicy.Disabled,
+          key,
+          Telemetry.noop[IO],
+          PrincipalCodec.inProcess[IO],
+          logger
+        )
+      )
+      viaLive <- routeTemplates(logger =>
+        MessageWiring.makeWithLiveReadOnly[IO](
+          clusters,
+          UrlPolicy.Dev,
+          RbacPolicy.Disabled,
+          key,
+          Telemetry.noop[IO],
+          PrincipalCodec.inProcess[IO],
+          logger,
+          readOnlyOf = IO.pure(_ => Some(true))
+        )
+      )
+    } yield {
+      assert(viaLegacy.nonEmpty)
+      assertEquals(viaPolicy, viaLegacy)
+      assertEquals(viaLive, viaLegacy)
+    }
+  }
+
+  // ------------------------------------------------------------------- OAuth Schema Registry wiring
+
+  test(
+    "ClusterSerdeFactories tokenUpstreamConfig isolates the token endpoint and canAuthenticate supports OAuth"
+  ) {
+    val issuer = SafeUrl.unsafe("http://issuer.internal:9000/oauth/token")
+    val registryUrl = SafeUrl.unsafe("http://registry.internal:8081")
+    val oauth = RegistryAuthConfig.OAuth(issuer, "kui-client", Secret("s3cr3t"), Some("schema.read"))
+    val settings = SchemaRegistrySettings(NonEmptyList.one(registryUrl), oauth, 5.seconds)
+    val upstream = ClusterSerdeFactories.tokenUpstreamConfig(
+      ClusterId.unsafe("prod"),
+      settings,
+      issuer,
+      UrlPolicy.Dev
+    )
+
+    assertEquals(upstream.urls.toList.map(_.value), List(issuer.value))
+    assert(!upstream.urls.toList.map(_.value).contains(registryUrl.value))
+    assertEquals(upstream.callTimeout, 5.seconds)
+    assertEquals(ClusterSerdeFactories.canAuthenticate(RegistryAuthConfig.Anonymous), true)
+    assertEquals(
+      ClusterSerdeFactories.canAuthenticate(RegistryAuthConfig.Basic("u", Secret("p"))),
+      true
+    )
+    assertEquals(ClusterSerdeFactories.canAuthenticate(oauth), true)
+  }
+
+  test("OAuth-authenticated Schema Registry obtains a bearer token and decodes Avro payloads end to end") {
+    val clusterId = ClusterId.unsafe("oauth-prod")
+    val topic = TopicName.unsafe("orders")
+    val clientId = "kui-msg"
+    val clientSecret = "super-secret-oauth-value"
+    val issuedToken = "live-oauth-bearer-token-123"
+    val stringSchema = AvroPayload.parse("\"string\"").fold(why => fail(why), identity)
+    val encodedHello = AvroPayload.encode(stringSchema, "\"hello-oauth\"").fold(why => fail(why), identity)
+    val framedPayload = WireFormat.frame(1, encodedHello)
+
+    (
+      loopbackTokenIssuer(clientId, clientSecret, Some("schema.read"), issuedToken),
+      loopbackBearerRegistry(issuedToken)
+    ).tupled.use { (issuer, registry) =>
+      val settings = SchemaRegistrySettings(
+        urls = NonEmptyList.one(registry.url),
+        auth = RegistryAuthConfig.OAuth(
+          tokenEndpoint = issuer.tokenUrl,
+          clientId = clientId,
+          clientSecret = Secret(clientSecret),
+          scope = Some("schema.read")
+        ),
+        callTimeout = 5.seconds
+      )
+      val cluster = registryCluster(clusterId.value, Some(settings))
+
+      FakeStructuredLogger[IO].flatMap { logger =>
+        MessageWiring
+          .serdesFor[IO](List(cluster), UrlPolicy.Dev, Telemetry.noop[IO], logger, CacheMetrics.noop[IO])
+          .use { serdesByCluster =>
+            val serdes = serdesByCluster(clusterId)
+            for {
+              serde <- serdes
+                .resolve(topic, Target.Value, Some(SerdeName.SchemaRegistry))
+                .map(_.fold(err => fail(s"OAuth SchemaRegistry serde unavailable: $err"), identity))
+              decoder <- serde.deserializer(topic, Target.Value)
+              decoded <- decoder.deserialize(Nil, framedPayload)
+              entries <- logger.entries
+            } yield {
+              decoded match {
+                case Right(DeserializeResult(value, _, _)) => assertEquals(value, "\"hello-oauth\"")
+                case other => fail(s"expected OAuth Avro decode success, got: $other")
+              }
+              assertEquals(
+                issuer.tokenRequests.get(),
+                1,
+                "token should be fetched once and cached across probe and schema lookup"
+              )
+              assert(
+                registry.authorizedRequests.get() >= 2,
+                "probe and schema lookup both ran with bearer auth"
+              )
+              assertEquals(entries.filter(_.level == "warn"), Nil, clue = entries.map(_.message))
+              assert(
+                !entries.exists(_.message.contains(clientSecret)),
+                "OAuth client secret must never appear in startup logs"
+              )
+            }
+          }
+      }
+    }
+  }
+
   private def registryCluster(id: String, registry: Option[SchemaRegistrySettings]): ClusterConfig =
     ClusterConfig(
       id = ClusterId.unsafe(id),
@@ -417,6 +684,131 @@ final class MessageWiringSuite extends KuiIOSuite {
       urls = NonEmptyList.one(at.url),
       auth = RegistryAuthConfig.Anonymous,
       callTimeout = callTimeout
+    )
+
+  final private class LoopbackTokenIssuer(val tokenUrl: SafeUrl, val tokenRequests: AtomicInteger)
+
+  /** A loopback OAuth 2.0 client-credentials token endpoint mounted strictly at `/oauth/token`.
+    *
+    * Mounting only `/oauth/token` (and rejecting any other path with 404) guarantees `Failover.rebase` did
+    * not duplicate the path into `/oauth/token/oauth/token`.
+    */
+  private def loopbackTokenIssuer(
+      expectedClientId: String,
+      expectedClientSecret: String,
+      expectedScope: Option[String],
+      issuedToken: String
+  ): Resource[IO, LoopbackTokenIssuer] = {
+    val expectedBasic =
+      "Basic " + Base64.getEncoder.encodeToString(
+        s"$expectedClientId:$expectedClientSecret".getBytes(StandardCharsets.UTF_8)
+      )
+    for {
+      pool <- Resource.make(IO.delay(Executors.newCachedThreadPool()))(pool =>
+        IO.blocking(pool.shutdownNow()).void
+      )
+      requests <- Resource.eval(IO.delay(new AtomicInteger(0)))
+      server <- Resource.make(
+        IO.blocking {
+          val server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+          server.setExecutor(pool)
+          server.createContext(
+            "/",
+            (exchange: HttpExchange) => {
+              val body = new String(exchange.getRequestBody.readAllBytes(), StandardCharsets.UTF_8)
+              val path = exchange.getRequestURI.getPath
+              val authHeader = Option(exchange.getRequestHeaders.getFirst("Authorization"))
+              val methodOk = exchange.getRequestMethod == "POST"
+              val pathOk = path == "/oauth/token"
+              val authOk = authHeader.contains(expectedBasic)
+              val grantOk = body.contains("grant_type=client_credentials")
+              val scopeOk = expectedScope.forall(s => body.contains(s"scope=$s"))
+
+              if !pathOk then {
+                val msg = s"unexpected path $path".getBytes(StandardCharsets.UTF_8)
+                exchange.sendResponseHeaders(404, msg.length.toLong)
+                exchange.getResponseBody.write(msg)
+                exchange.close()
+              } else if !methodOk || !authOk || !grantOk || !scopeOk then {
+                val msg = "unauthorized".getBytes(StandardCharsets.UTF_8)
+                exchange.sendResponseHeaders(401, msg.length.toLong)
+                exchange.getResponseBody.write(msg)
+                exchange.close()
+              } else {
+                val _ = requests.incrementAndGet()
+                val json = s"""{"access_token":"$issuedToken","token_type":"Bearer","expires_in":3600}"""
+                  .getBytes(StandardCharsets.UTF_8)
+                exchange.getResponseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, json.length.toLong)
+                exchange.getResponseBody.write(json)
+                exchange.close()
+              }
+            }
+          )
+          server.start()
+          server
+        }
+      )(server => IO.blocking(server.stop(0)))
+    } yield new LoopbackTokenIssuer(
+      SafeUrl.unsafe(s"http://127.0.0.1:${server.getAddress.getPort}/oauth/token"),
+      requests
+    )
+  }
+
+  final private class LoopbackBearerRegistry(val url: SafeUrl, val authorizedRequests: AtomicInteger)
+
+  /** A loopback Schema Registry that requires `Authorization: Bearer <expectedToken>` on every request. */
+  private def loopbackBearerRegistry(expectedToken: String): Resource[IO, LoopbackBearerRegistry] =
+    for {
+      pool <- Resource.make(IO.delay(Executors.newCachedThreadPool()))(pool =>
+        IO.blocking(pool.shutdownNow()).void
+      )
+      authorized <- Resource.eval(IO.delay(new AtomicInteger(0)))
+      server <- Resource.make(
+        IO.blocking {
+          val server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+          server.setExecutor(pool)
+          server.createContext(
+            "/",
+            (exchange: HttpExchange) => {
+              val _ = exchange.getRequestBody.readAllBytes()
+              val authHeader = Option(exchange.getRequestHeaders.getFirst("Authorization"))
+              val path = exchange.getRequestURI.getPath
+              if !authHeader.contains(s"Bearer $expectedToken") then {
+                val body =
+                  """{"error_code":40101,"message":"Unauthorized"}""".getBytes(StandardCharsets.UTF_8)
+                exchange.getResponseHeaders.add("Content-Type", "application/vnd.schemaregistry.v1+json")
+                exchange.sendResponseHeaders(401, body.length.toLong)
+                exchange.getResponseBody.write(body)
+                exchange.close()
+              } else {
+                val _ = authorized.incrementAndGet()
+                if path.contains(SchemaRegistrySerdeFactory.ProbeSubject) then {
+                  val body = """{"error_code":40401,"message":"Subject not found"}""".getBytes(
+                    StandardCharsets.UTF_8
+                  )
+                  exchange.getResponseHeaders.add("Content-Type", "application/vnd.schemaregistry.v1+json")
+                  exchange.sendResponseHeaders(404, body.length.toLong)
+                  exchange.getResponseBody.write(body)
+                  exchange.close()
+                } else {
+                  val body =
+                    """{"schema":"\"string\"","schemaType":"AVRO"}""".getBytes(StandardCharsets.UTF_8)
+                  exchange.getResponseHeaders.add("Content-Type", "application/vnd.schemaregistry.v1+json")
+                  exchange.sendResponseHeaders(200, body.length.toLong)
+                  exchange.getResponseBody.write(body)
+                  exchange.close()
+                }
+              }
+            }
+          )
+          server.start()
+          server
+        }
+      )(server => IO.blocking(server.stop(0)))
+    } yield new LoopbackBearerRegistry(
+      SafeUrl.unsafe(s"http://127.0.0.1:${server.getAddress.getPort}"),
+      authorized
     )
 
   /** A loopback Schema Registry: always answers the startup probe subject with 404 so the serde builds, and

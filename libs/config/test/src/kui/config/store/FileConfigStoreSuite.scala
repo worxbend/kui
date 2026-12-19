@@ -126,6 +126,35 @@ final class FileConfigStoreSuite extends KuiIOSuite {
     }
   }
 
+  test("nonPositiveRecordVersionIsSkippedAndRecordedAsUnreadable") {
+    val root = StoreFixtures.fileStoreRoot(List("settings/global.json"))
+    StoreFixtures.writeInto(
+      root,
+      "cluster/zero.json",
+      """{"envelopeVersion":1,"key":"cluster/zero","version":0,"updatedAt":"2026-09-03T09:00:00Z","updatedBy":"gitops","deleted":false,"payload":{}}"""
+    )
+    StoreFixtures.writeInto(
+      root,
+      "cluster/negative.json",
+      """{"envelopeVersion":1,"key":"cluster/negative","version":-2,"updatedAt":"2026-09-03T09:00:00Z","updatedBy":"gitops","deleted":false,"payload":{}}"""
+    )
+    for {
+      store <- storeAt(root)
+      zero <- store.get(StoreKey(StoreSection.Cluster, "zero"))
+      negative <- store.get(StoreKey(StoreSection.Cluster, "negative"))
+      settings <- store.get(StoreKey.SettingsGlobal)
+      health <- store.health
+    } yield {
+      assertEquals(zero, None)
+      assertEquals(negative, None)
+      assert(settings.isDefined)
+      assertEquals(
+        health.unreadableKeys.toSet,
+        Set(StoreKey(StoreSection.Cluster, "zero"), StoreKey(StoreSection.Cluster, "negative"))
+      )
+    }
+  }
+
   test("writesReportNotConfigured") {
     for {
       store <- defaultStore

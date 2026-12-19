@@ -9,7 +9,6 @@ import fs2.Stream
 import kui.kernel.TopicName
 import kui.kernel.browse.{Direction, PollBudget, SeekMode}
 import kui.kernel.error.KuiError
-import kui.kernel.serde.Target
 import kui.message.domain.ports.{ClusterProfileSource, SerdeSource}
 import kui.message.domain.{BrowseLimits, BrowseRequest, DecodedRecord, PreparedMatch, TrackHit, TrackQuery}
 
@@ -255,24 +254,7 @@ object TrackUseCase {
           raw: RawRecord,
           mask: RecordMask
       ): F[DecodedRecord] =
-        for {
-          key <- serdes.decodeWithError(query.cluster, topic, Target.Key, None, raw.key)
-          value <- serdes.decodeWithError(query.cluster, topic, Target.Value, None, raw.value)
-        } yield mask(
-          DecodedRecord(
-            partition = raw.partition,
-            offset = raw.offset,
-            timestamp = raw.timestamp,
-            timestampType = raw.timestampType,
-            key = key._1.copy(absent = raw.key.isEmpty),
-            value = value._1.copy(absent = raw.value.isEmpty),
-            headers = raw.headers.map(BrowseUseCase.render),
-            keySize = raw.keySize,
-            valueSize = raw.valueSize,
-            headersSize = raw.headersSize,
-            decodeErrors = List(key._2, value._2).flatten
-          )
-        )
+        RecordDecoder.decode(serdes, query.cluster, topic, None, None, raw, mask)
     }
 
   /** How much has been read and how much has matched, across every topic in the scan. */

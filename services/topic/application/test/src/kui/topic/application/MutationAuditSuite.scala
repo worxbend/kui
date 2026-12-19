@@ -288,8 +288,8 @@ final class MutationAuditSuite extends KuiIOSuite {
     }
   }
 
-  test("a failing snapshot refresh logs a warning without turning a committed mutation into an error") {
-    val refreshFailure = new IllegalStateException("supervisor already finalized")
+  test("a failing snapshot refresh logs a warning without leaking raw message or failing the mutation") {
+    val refreshFailure = new IllegalStateException("supervisor finalized: secret-pass@kafka-1.internal:9093")
     val failingSnapshots = new TopicSnapshots[IO] {
       def of(id: ClusterId): IO[Option[SnapshotCell[IO, TopicSnapshot]]] = IO.pure(None)
       def requestRefresh(id: ClusterId): IO[Boolean] = IO.raiseError(refreshFailure)
@@ -307,8 +307,12 @@ final class MutationAuditSuite extends KuiIOSuite {
       assertEquals(records.map(_.outcome), List(MutationOutcome.Succeeded))
       val warns = entries.filter(_.level == "warn")
       assertEquals(warns.size, 1)
-      assertEquals(warns.head.message, "post-mutation topic snapshot refresh could not be scheduled")
-      assertEquals(warns.head.throwable, Some(refreshFailure))
+      assertEquals(
+        warns.head.message,
+        "post-mutation topic snapshot refresh could not be scheduled (IllegalStateException)"
+      )
+      assertEquals(warns.head.throwable, None)
+      assert(!warns.head.message.contains("secret-pass"), warns.head.message)
     }
   }
 

@@ -1111,15 +1111,33 @@ object KuiConfigSource {
   /** `id:base64,id:base64`. The material is never echoed, whatever went wrong. */
   private def parseKeyList(raw: String, source: ConfigSourceName): Problems[Map[String, SecretRef]] = {
     val entries = raw.split(',').toList.map(_.trim).filter(_.nonEmpty)
-    val parsed = entries.map(entry => entry.span(_ != ':'))
-    val malformed = parsed.exists((id, rest) => id.isEmpty || rest.length <= 1)
+    val parsed = entries.map { entry =>
+      val colon = entry.indexOf(':')
+      if colon < 0 then ("", "")
+      else (entry.substring(0, colon).trim, entry.substring(colon + 1).trim)
+    }
+    val malformed = parsed.exists((id, material) => id.isEmpty || material.isEmpty)
     if entries.isEmpty || malformed then
       ConfigProblem(
         "kui.store.encryptionKeys",
         "expected 'id:base64,id:base64'; one entry is missing its id or its material",
         source
       ).invalidNel
-    else parsed.map((id, rest) => id -> SecretRef.parse(rest.drop(1))).toMap.validNel
+    else {
+      val duplicates =
+        parsed
+          .groupBy(_._1)
+          .collect { case (id, group) if group.sizeIs > 1 => id }
+          .toList
+          .sorted
+      if duplicates.nonEmpty then
+        ConfigProblem(
+          "kui.store.encryptionKeys",
+          s"contains duplicate key id(s): ${duplicates.mkString(", ")}; every key id must be unique",
+          source
+        ).invalidNel
+      else parsed.map((id, material) => id -> SecretRef.parse(material)).toMap.validNel
+    }
   }
 
   /** The rules no single field can check.
@@ -1131,14 +1149,24 @@ object KuiConfigSource {
     * problem, so the rule that would have used it stays quiet rather than reporting the same mistake twice.
     */
   private def checkStoreRules(layers: Layers): Problems[Unit] = {
-    val replication = layers.first("kui.store.replicationFactor").flatMap(v => v._2.toIntOption)
-    val minIsr = layers.first("kui.store.minInSyncReplicas").flatMap(v => v._2.toIntOption)
+    val replication = effectiveValue(
+      layers,
+      "kui.store.replicationFactor",
+      readReplicationFactor,
+      StoreConfig.DefaultReplicationFactor
+    )
+    val minIsr = effectiveValue(
+      layers,
+      "kui.store.minInSyncReplicas",
+      readPositiveInt,
+      StoreConfig.DefaultMinInSyncReplicas
+    )
 
-    val isrRule = (replication.orElse(Some(StoreConfig.DefaultReplicationFactor.toInt)), minIsr) match {
-      case (Some(factor), Some(isr)) if isr > factor =>
+    val isrRule = (replication, minIsr) match {
+      case (Some(factor), Some(isr)) if isr.value > factor.toInt =>
         ConfigProblem(
           "kui.store.minInSyncReplicas",
-          s"expected <= kui.store.replicationFactor ($factor), got $isr",
+          s"expected <= kui.store.replicationFactor ($factor), got ${isr.value}",
           layers.first("kui.store.minInSyncReplicas").map(_._1).getOrElse(ConfigSourceName.Default)
         ).invalidNel
       case _ => ().validNel
@@ -1968,14 +1996,26 @@ object KuiConfigSource {
     (windowRule, budgetRules).mapN((_, _) => ())
   }
 
-  /** What one duration key is worth once the layers and the default are taken into account, and `None` when
-    * the operator wrote something the field itself will already refuse.
+  /** What one key is worth once the layers and its default are taken into account, and `None` when the
+    * operator wrote something the field's own parser will already refuse.
     *
-    * The `None` is the interesting half. A cross-field rule that compares an out-of-bounds value reports a
-    * second problem about the same key — "your retention is below your interval" on top of "your interval is
-    * above the maximum" — and the second sentence sends the operator looking for a mistake they did not make.
-    * Staying quiet while the field speaks for itself is the discipline [[checkTopicRules]] describes.
+    * The `None` is the interesting half. A cross-field rule that compares an unparseable or out-of-bounds
+    * value — or substitutes the default when the key was present but invalid — reports a second phantom
+    * problem about the same or a neighboring key, sending the operator looking for a mistake they did not
+    * make. Staying quiet while the field speaks for itself is the discipline [[checkTopicRules]] and
+    * [[checkStoreRules]] share.
     */
+  private def effectiveValue[A](
+      layers: Layers,
+      key: String,
+      read: String => Either[String, A],
+      fallback: A
+  ): Option[A] =
+    layers.first(key) match {
+      case None => Some(fallback)
+      case Some((_, raw)) => read(raw).toOption
+    }
+
   private def effectiveDuration(
       layers: Layers,
       key: String,
@@ -1983,10 +2023,7 @@ object KuiConfigSource {
       max: FiniteDuration,
       fallback: FiniteDuration
   ): Option[FiniteDuration] =
-    layers.first(key) match {
-      case None => Some(fallback)
-      case Some((_, raw)) => readBoundedDuration(min, max)(raw).toOption
-    }
+    effectiveValue(layers, key, readBoundedDuration(min, max), fallback)
 
   /** The `kui.alerts.*` slice: a retention window, a cadence, and the five numbers M8's rules compare
     * against. No rule is expressed here — see [[AlertThresholds]] for why that line is drawn where it is.
@@ -2179,68 +2216,91 @@ object KuiConfigSource {
     * stays quiet rather than saying the same thing twice.
     */
   private def checkTopicRules(layers: Layers): Problems[Unit] = {
-    def duration(key: String): Option[FiniteDuration] =
-      layers.first(key).flatMap(value => readDuration(value._2).toOption)
+    val refreshInterval = effectiveDuration(
+      layers,
+      "kui.topics.refreshInterval",
+      TopicsConfig.MinRefreshInterval,
+      TopicsConfig.MaxRefreshInterval,
+      TopicsConfig.DefaultRefreshInterval
+    )
+    val scrapeTimeout = effectiveDuration(
+      layers,
+      "kui.topics.scrapeTimeout",
+      TopicsConfig.MinScrapeTimeout,
+      TopicsConfig.MaxScrapeTimeout,
+      TopicsConfig.DefaultScrapeTimeout
+    )
 
-    def pageSize(key: String): Option[Int] =
-      layers.first(key).flatMap(value => value._2.toIntOption)
+    val budgetRule = (refreshInterval, scrapeTimeout) match {
+      case (Some(interval), Some(timeout)) if timeout >= interval =>
+        ConfigProblem(
+          "kui.topics.scrapeTimeout",
+          s"($timeout) must be shorter than kui.topics.refreshInterval ($interval); a scrape that " +
+            "outlives its interval overlaps the next one and doubles the load on the cluster",
+          layers
+            .first("kui.topics.scrapeTimeout")
+            .map(_._1)
+            .getOrElse(ConfigSourceName.Default)
+        ).invalidNel
+      case _ => ().validNel
+    }
 
-    val refreshInterval = duration("kui.topics.refreshInterval")
-    val scrapeTimeout = duration("kui.topics.scrapeTimeout")
+    val defaultPageSize = effectiveValue(
+      layers,
+      "kui.topics.defaultPageSize",
+      readPageSize,
+      PageSize.Default
+    )
+    val maxPageSize = effectiveValue(
+      layers,
+      "kui.topics.maxPageSize",
+      readPageSize,
+      PageSize.Max
+    )
 
-    val budgetRule =
-      (
-        refreshInterval.orElse(Some(TopicsConfig.DefaultRefreshInterval)),
-        scrapeTimeout.orElse(Some(TopicsConfig.DefaultScrapeTimeout))
-      ) match {
-        case (Some(interval), Some(timeout)) if timeout >= interval =>
-          ConfigProblem(
-            "kui.topics.scrapeTimeout",
-            s"($timeout) must be shorter than kui.topics.refreshInterval ($interval); a scrape that " +
-              "outlives its interval overlaps the next one and doubles the load on the cluster",
-            layers
-              .first("kui.topics.scrapeTimeout")
-              .map(_._1)
-              .getOrElse(ConfigSourceName.Default)
-          ).invalidNel
-        case _ => ().validNel
-      }
-
-    val pageRule =
-      (
-        pageSize("kui.topics.defaultPageSize").orElse(Some(PageSize.Default.value)),
-        pageSize("kui.topics.maxPageSize").orElse(Some(PageSize.Max.value))
-      ) match {
-        case (Some(default), Some(max)) if default > max =>
-          ConfigProblem(
-            "kui.topics.defaultPageSize",
-            s"($default) must not exceed kui.topics.maxPageSize ($max)",
-            layers
-              .first("kui.topics.defaultPageSize")
-              .map(_._1)
-              .getOrElse(ConfigSourceName.Default)
-          ).invalidNel
-        case _ => ().validNel
-      }
+    val pageRule = (defaultPageSize, maxPageSize) match {
+      case (Some(default), Some(max)) if default.value > max.value =>
+        ConfigProblem(
+          "kui.topics.defaultPageSize",
+          s"(${default.value}) must not exceed kui.topics.maxPageSize (${max.value})",
+          layers
+            .first("kui.topics.defaultPageSize")
+            .map(_._1)
+            .getOrElse(ConfigSourceName.Default)
+        ).invalidNel
+      case _ => ().validNel
+    }
 
     val backoffRule =
-      (
-        duration("kui.clusterProfiles.reconnectBackoff")
-          .orElse(Some(ProfileClientConfig.DefaultReconnectBackoff)),
-        duration("kui.clusterProfiles.maxReconnectBackoff")
-          .orElse(Some(ProfileClientConfig.DefaultMaxReconnectBackoff))
-      ) match {
-        case (Some(first), Some(cap)) if cap < first =>
-          ConfigProblem(
-            "kui.clusterProfiles.maxReconnectBackoff",
-            s"($cap) must not be shorter than kui.clusterProfiles.reconnectBackoff ($first); a cap below " +
-              "the first delay would make the backoff shrink instead of grow",
-            layers
-              .first("kui.clusterProfiles.maxReconnectBackoff")
-              .map(_._1)
-              .getOrElse(ConfigSourceName.Default)
-          ).invalidNel
-        case _ => ().validNel
+      if layers.first("kui.clusterProfiles.url").isEmpty then ().validNel
+      else {
+        val reconnectBackoff = effectiveDuration(
+          layers,
+          "kui.clusterProfiles.reconnectBackoff",
+          ProfileClientConfig.MinBackoff,
+          ProfileClientConfig.MaxBackoff,
+          ProfileClientConfig.DefaultReconnectBackoff
+        )
+        val maxReconnectBackoff = effectiveDuration(
+          layers,
+          "kui.clusterProfiles.maxReconnectBackoff",
+          ProfileClientConfig.MinBackoff,
+          ProfileClientConfig.MaxBackoff,
+          ProfileClientConfig.DefaultMaxReconnectBackoff
+        )
+        (reconnectBackoff, maxReconnectBackoff) match {
+          case (Some(first), Some(cap)) if cap < first =>
+            ConfigProblem(
+              "kui.clusterProfiles.maxReconnectBackoff",
+              s"($cap) must not be shorter than kui.clusterProfiles.reconnectBackoff ($first); a cap below " +
+                "the first delay would make the backoff shrink instead of grow",
+              layers
+                .first("kui.clusterProfiles.maxReconnectBackoff")
+                .map(_._1)
+                .getOrElse(ConfigSourceName.Default)
+            ).invalidNel
+          case _ => ().validNel
+        }
       }
 
     (budgetRule, pageRule, backoffRule).mapN((_, _, _) => ())

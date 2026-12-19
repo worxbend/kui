@@ -3,6 +3,7 @@ package kui.http.upstream
 import java.time.Instant
 
 import scala.concurrent.duration.FiniteDuration
+import scala.util.{Failure, Success, Try}
 
 import cats.effect.kernel.{Clock, Outcome, Ref, Resource, Temporal}
 import cats.effect.syntax.all.*
@@ -189,12 +190,23 @@ object CircuitBreaker {
                 case _ => Temporal[F].unit
               }
               .flatMap {
-                case Right(value) if succeeded(value) => onSuccess() *> Temporal[F].pure(value)
                 case Right(value) =>
-                  onFailure(isProbe, UnsuccessfulResponse) *> Temporal[F].pure(value)
-                case Left(error) if countsAsFailure(error) =>
-                  onFailure(isProbe, error) *> Temporal[F].raiseError[A](error)
-                case Left(error) => onIgnoredFailure(isProbe) *> Temporal[F].raiseError[A](error)
+                  Try(succeeded(value)) match {
+                    case Success(true) => onSuccess() *> Temporal[F].pure(value)
+                    case Success(false) =>
+                      onFailure(isProbe, UnsuccessfulResponse) *> Temporal[F].pure(value)
+                    case Failure(err) =>
+                      onIgnoredFailure(isProbe).attempt.void *> Temporal[F].raiseError[A](err)
+                  }
+                case Left(error) =>
+                  Try(countsAsFailure(error)) match {
+                    case Success(true) =>
+                      onFailure(isProbe, error) *> Temporal[F].raiseError[A](error)
+                    case Success(false) =>
+                      onIgnoredFailure(isProbe) *> Temporal[F].raiseError[A](error)
+                    case Failure(err) =>
+                      onIgnoredFailure(isProbe).attempt.void *> Temporal[F].raiseError[A](err)
+                  }
               }
         }
       }
@@ -256,7 +268,8 @@ object CircuitBreaker {
               else (initial, Option.when(state.state != CircuitState.Closed)(CircuitState.Closed))
             }
             .flatMap {
-              case Some(next) => Clock[F].realTimeInstant.flatMap(now => publish(next, now, None))
+              case Some(next) =>
+                Clock[F].realTimeInstant.flatMap(now => publish(next, now, None)).handleError(_ => ())
               case None => Temporal[F].unit
             }
       }
@@ -310,7 +323,7 @@ object CircuitBreaker {
           }
         }
         _ <- transition match {
-          case Some(next) => publish(next, nowWall, Some(reason))
+          case Some(next) => publish(next, nowWall, Some(reason)).handleError(_ => ())
           case None => Temporal[F].unit
         }
       } yield ()
@@ -380,7 +393,7 @@ object CircuitBreaker {
             } else (current, None)
           }
           _ <- transition match {
-            case Some(lastError) => publish(CircuitState.Open, nowWall, lastError)
+            case Some(lastError) => publish(CircuitState.Open, nowWall, lastError).handleError(_ => ())
             case None => Temporal[F].unit
           }
         } yield ()

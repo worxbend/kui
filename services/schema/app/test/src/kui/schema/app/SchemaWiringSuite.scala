@@ -9,8 +9,8 @@ import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 import cats.data.NonEmptyList
-import cats.effect.IO
 import cats.effect.kernel.Resource
+import cats.effect.{IO, Ref}
 import cats.syntax.all.*
 import com.sun.net.httpserver.{HttpExchange, HttpServer}
 import io.circe.Printer
@@ -491,4 +491,89 @@ final class SchemaWiringSuite extends KuiIOSuite {
         if holds(value) then IO.pure(value) else IO.sleep(10.millis) >> eventually(read)(holds)
       )
       .timeout(10.seconds)
+
+  test("makeWithLiveReadOnly toggles cluster readOnly dynamically and keeps unknown clusters fail-closed") {
+    val liveId = bare.id
+    val ghostId = ClusterId.unsafe("ghost")
+    val payload = SetCompatibilityRequest("NONE")
+    val payloadBytes = Printer.noSpaces.print(payload.asJson).getBytes(StandardCharsets.UTF_8)
+    val putPath = s"/internal/v1/clusters/${liveId.value}/schemas/compatibility"
+    val ghostPutPath = s"/internal/v1/clusters/${ghostId.value}/schemas/compatibility"
+
+    def signPut(path: String): IO[SignedPrincipal] =
+      IO.realTimeInstant.flatMap(now =>
+        loopbackCodec.sign(
+          PrincipalClaims(
+            subject = UserName.unsafe("alice"),
+            roles = Set.empty,
+            kind = PrincipalKind.Session,
+            sessionRef = None,
+            issuedAt = now,
+            expiresAt = now.plusSeconds(60L),
+            audience = SchemaApi.Id,
+            requestDigest = RequestDigests.of("PUT", path, payloadBytes)
+          )
+        )
+      )
+
+    for {
+      live <- Ref.of[IO, Map[ClusterId, Boolean]](Map.empty)
+      logger <- FakeStructuredLogger[IO]
+      result <- SchemaWiring
+        .makeWithLiveReadOnly[IO](
+          clusters = List(bare.copy(readOnly = true)),
+          policy = UrlPolicy.Dev,
+          rbac = RbacPolicy.Disabled,
+          telemetry = Telemetry.noop[IO],
+          principals = loopbackCodec,
+          logger = logger,
+          readOnlyOf = live.get.map(m => m.get)
+        )
+        .use { server =>
+          val backend = TapirStubInterpreter(server.interceptors, BackendStub[IO](summon))
+            .whenServerEndpointsRunLogic(server.routes)
+            .backend()
+
+          def putCompatibility(path: String): IO[Response[String]] =
+            signPut(path).flatMap(token =>
+              basicRequest
+                .put(Uri.unsafeParse(s"http://schema$path"))
+                .header(KuiEndpoint.PrincipalHeader, token.value)
+                .header(HttpHeaders.Csrf, "csrf")
+                .contentType("application/json")
+                .body(new String(payloadBytes, StandardCharsets.UTF_8))
+                .response(asStringAlways)
+                .send(backend)
+            )
+
+          for {
+            initialStaticReadOnly <- putCompatibility(putPath)
+            _ <- live.set(Map(liveId -> false, ghostId -> false))
+            afterUnlock <- putCompatibility(putPath)
+            ghostStillRefused <- putCompatibility(ghostPutPath)
+            _ <- live.set(Map(liveId -> true))
+            afterRelock <- putCompatibility(putPath)
+          } yield (initialStaticReadOnly, afterUnlock, ghostStillRefused, afterRelock)
+        }
+    } yield result match {
+      case (initialStaticReadOnly, afterUnlock, ghostStillRefused, afterRelock) =>
+        def codeOf(res: Response[String]): Either[io.circe.Error, String] =
+          parse(res.body).flatMap(_.hcursor.get[String]("code"))
+
+        assertEquals(initialStaticReadOnly.code.code, 403, initialStaticReadOnly.body)
+        assertEquals(codeOf(initialStaticReadOnly), Right("KUI-FORBIDDEN"))
+
+        // Live readOnly=false lifts the block so the use case runs (KUI-UNSUPPORTED because bare has no registry).
+        assertNotEquals(afterUnlock.code.code, 403, afterUnlock.body)
+        assertEquals(codeOf(afterUnlock), Right("KUI-UNSUPPORTED"))
+
+        // Unknown cluster stays fail-closed even when live lookup claims readOnly=false.
+        assertEquals(ghostStillRefused.code.code, 403, ghostStillRefused.body)
+        assertEquals(codeOf(ghostStillRefused), Right("KUI-FORBIDDEN"))
+
+        // Flipping back to readOnly=true blocks mutations immediately.
+        assertEquals(afterRelock.code.code, 403, afterRelock.body)
+        assertEquals(codeOf(afterRelock), Right("KUI-FORBIDDEN"))
+    }
+  }
 }

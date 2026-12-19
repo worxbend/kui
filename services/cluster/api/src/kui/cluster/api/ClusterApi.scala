@@ -31,6 +31,7 @@ import kui.contracts.capability.ServiceCapabilities
 import kui.http.ErrorInterceptor
 import kui.http.health.{HealthEndpoints, ReadinessCheck}
 import kui.http.principal.{PrincipalInterceptor, RbacGuard, RequestContext, SecuredRoutes}
+import kui.http.sse.{Sse, SseConfig}
 import kui.kernel.error.KuiError
 import kui.observability.{KuiInterceptors, Telemetry}
 import kui.security.PrincipalCodec
@@ -120,6 +121,62 @@ object ClusterApi {
     HealthEndpoints.make[F](readiness, capabilityDocument[F](capabilities, logger)) ++
       // The literal /clusters/stream must win over /clusters/{clusterId}: "stream" is a valid id.
       ProfileRoutes[F](registry, principals, rejections, telemetry, logger, guard) ++
+      ClusterRoutes[F](registry, topology, brokers, principals, rejections, logger, guard) ++
+      ClusterWriteRoutes[F](write, probe, principals, rejections, logger, guard) ++
+      UiSettingsRoutes[F](uiSettings, principals, rejections, logger, guard)
+
+  /** Same as [[routes]], reusing pre-allocated SSE [[Sse.Instruments]] across change-stream connections. */
+  def routes[F[_]: {Async, Parallel}](
+      registry: ClusterRegistry[F],
+      topology: ClusterTopologyUseCase[F],
+      brokers: BrokerDetailUseCase[F],
+      write: ClusterWriteUseCase[F],
+      probe: ClusterProbeUseCase[F],
+      uiSettings: UiSettingsUseCase[F],
+      capabilities: CapabilityReportUseCase[F],
+      readiness: List[ReadinessCheck[F]],
+      principals: PrincipalCodec[F],
+      rejections: Counter[F, Long],
+      instruments: Sse.Instruments[F],
+      logger: StructuredLogger[F],
+      guard: RbacGuard[F]
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    routes[F](
+      registry,
+      topology,
+      brokers,
+      write,
+      probe,
+      uiSettings,
+      capabilities,
+      readiness,
+      principals,
+      rejections,
+      instruments,
+      logger,
+      guard,
+      SseConfig.default
+    )
+
+  /** Same as [[routes]], reusing pre-allocated SSE [[Sse.Instruments]] with an explicit [[SseConfig]]. */
+  def routes[F[_]: {Async, Parallel}](
+      registry: ClusterRegistry[F],
+      topology: ClusterTopologyUseCase[F],
+      brokers: BrokerDetailUseCase[F],
+      write: ClusterWriteUseCase[F],
+      probe: ClusterProbeUseCase[F],
+      uiSettings: UiSettingsUseCase[F],
+      capabilities: CapabilityReportUseCase[F],
+      readiness: List[ReadinessCheck[F]],
+      principals: PrincipalCodec[F],
+      rejections: Counter[F, Long],
+      instruments: Sse.Instruments[F],
+      logger: StructuredLogger[F],
+      guard: RbacGuard[F],
+      sse: SseConfig
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    HealthEndpoints.make[F](readiness, capabilityDocument[F](capabilities, logger)) ++
+      ProfileRoutes[F](registry, principals, rejections, instruments, logger, guard, sse) ++
       ClusterRoutes[F](registry, topology, brokers, principals, rejections, logger, guard) ++
       ClusterWriteRoutes[F](write, probe, principals, rejections, logger, guard) ++
       UiSettingsRoutes[F](uiSettings, principals, rejections, logger, guard)

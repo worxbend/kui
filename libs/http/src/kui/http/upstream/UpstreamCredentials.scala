@@ -159,6 +159,11 @@ object UpstreamCredentials {
     for {
       state <- Resource.eval(Ref.of[F, OAuthState[F]](OAuthState(None, None, None)))
       supervisor <- Supervisor[F]
+      _ <- Resource.onFinalize {
+        state
+          .modify(current => (current.copy(refreshing = None, closed = true), current.refreshing))
+          .flatMap(_.traverse_(_.complete(Left(Failure.Transport)).void))
+      }
     } yield new OAuthCredentials[F](config, backend, settings, state, supervisor)
 
   final private class Anonymous[F[_]: Async] extends UpstreamCredentials[F] {
@@ -222,13 +227,17 @@ object UpstreamCredentials {
   final private case class OAuthState[F[_]](
       cached: Option[CachedToken],
       refreshing: Option[Deferred[F, Either[Failure, CachedToken]]],
-      retryAfter: Option[FiniteDuration]
+      retryAfter: Option[FiniteDuration],
+      closed: Boolean = false
   )
 
   /** What one call to the token source does, decided atomically against the shared state. */
   sealed private trait TokenStep[F[_]]
 
   private object TokenStep {
+
+    /** The credentials resource has been released; reject immediately without starting or waiting. */
+    final case class Closed[F[_]]() extends TokenStep[F]
 
     /** Hand out the cached token; nothing else to do. */
     final case class Serve[F[_]](cached: CachedToken) extends TokenStep[F]
@@ -330,6 +339,7 @@ object UpstreamCredentials {
           candidate <- Deferred[F, Either[Failure, CachedToken]]
           step <- state.modify(next(now, candidate))
           result <- step match {
+            case TokenStep.Closed() => Failure.Transport.asLeft[CachedToken].pure[F]
             case TokenStep.Serve(cached) => cached.asRight[Failure].pure[F]
             case TokenStep.Await(running, fallback) => poll(running.get).flatMap(orFallback(fallback))
             case TokenStep.Fetch(mine, fallback) =>
@@ -340,19 +350,21 @@ object UpstreamCredentials {
 
     private def next(now: FiniteDuration, candidate: Deferred[F, Either[Failure, CachedToken]])(
         current: OAuthState[F]
-    ): (OAuthState[F], TokenStep[F]) = {
-      val valid = current.cached.filter(_.isValid(now))
+    ): (OAuthState[F], TokenStep[F]) =
+      if current.closed then (current, TokenStep.Closed())
+      else {
+        val valid = current.cached.filter(_.isValid(now))
 
-      valid match {
-        case Some(cached) if cached.isFresh(now) => (current, TokenStep.Serve(cached))
-        case Some(cached) if current.retryAfter.exists(now < _) => (current, TokenStep.Serve(cached))
-        case _ =>
-          current.refreshing match {
-            case Some(running) => (current, TokenStep.Await(running, valid))
-            case None => (current.copy(refreshing = Some(candidate)), TokenStep.Fetch(candidate, valid))
-          }
+        valid match {
+          case Some(cached) if cached.isFresh(now) => (current, TokenStep.Serve(cached))
+          case Some(cached) if current.retryAfter.exists(now < _) => (current, TokenStep.Serve(cached))
+          case _ =>
+            current.refreshing match {
+              case Some(running) => (current, TokenStep.Await(running, valid))
+              case None => (current.copy(refreshing = Some(candidate)), TokenStep.Fetch(candidate, valid))
+            }
+        }
       }
-    }
 
     /** A refresh's outcome for one caller: the outcome itself, unless it is a transient failure and the token
       * the caller could fall back to is still valid **now** — after the wait, which can have outlasted it.
@@ -371,10 +383,15 @@ object UpstreamCredentials {
       * at once, so neither this caller nor any later one waits on a refresh that will never run.
       */
     private def start(gate: Deferred[F, Either[Failure, CachedToken]]): F[Unit] =
-      supervisor
-        .supervise(refresh(gate))
-        .void
-        .handleErrorWith(_ => complete(gate, Left(Failure.Transport)))
+      state.get.flatMap { current =>
+        if current.closed || !current.refreshing.exists(_ eq gate) then
+          gate.complete(Left(Failure.Transport)).void
+        else
+          supervisor
+            .supervise(refresh(gate))
+            .void
+            .handleErrorWith(_ => complete(gate, Left(Failure.Transport)))
+      }
 
     private def refresh(gate: Deferred[F, Either[Failure, CachedToken]]): F[Unit] =
       fetch.guaranteeCase {
@@ -389,17 +406,32 @@ object UpstreamCredentials {
     private def complete(
         gate: Deferred[F, Either[Failure, CachedToken]],
         result: Either[Failure, CachedToken]
-    ): F[Unit] =
-      Clock[F].monotonic.flatMap { now =>
-        state.update { current =>
-          result match {
-            case Right(fresh) => OAuthState(Some(fresh), None, None)
-            case Left(failure) =>
-              val retryAfter = Option.when(isTransient(failure))(now + EarlyRefreshRetryInterval)
-              OAuthState(current.cached, None, retryAfter)
+    ): F[Unit] = {
+      val updateState = result match {
+        case Right(fresh) =>
+          state.update { current =>
+            if current.closed || !current.refreshing.exists(_ eq gate) then current
+            else current.copy(cached = Some(fresh), refreshing = None, retryAfter = None)
           }
-        }
-      } >> gate.complete(result).void
+        case Left(failure) if isTransient(failure) =>
+          Clock[F].monotonic.attempt.flatMap { nowOpt =>
+            state.update { current =>
+              if current.closed || !current.refreshing.exists(_ eq gate) then current
+              else {
+                val retryAfter = nowOpt.toOption.map(_ + EarlyRefreshRetryInterval)
+                current.copy(refreshing = None, retryAfter = retryAfter)
+              }
+            }
+          }
+        case Left(_) =>
+          state.update { current =>
+            if current.closed || !current.refreshing.exists(_ eq gate) then current
+            else current.copy(refreshing = None, retryAfter = None)
+          }
+      }
+
+      updateState.guarantee(gate.complete(result).void)
+    }
 
     /** One token request. The token's lifetime is counted from when the request was **sent**, not when the
       * answer arrived: the issuer started the clock somewhere in between, so the earlier instant can only

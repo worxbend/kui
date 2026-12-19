@@ -17,7 +17,7 @@ import kui.cluster.contract.dto.{ClusterChangeDto, ProfileResult}
 import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.http.sse.{Sse, SseConfig, SseEvent}
 import kui.kernel.error.{ApplicationError, KuiError}
-import kui.observability.{ContextKeys, Telemetry}
+import kui.observability.{ContextKeys, Correlation, Telemetry}
 import kui.security.{PrincipalCodec, PrincipalKind}
 
 /** How another KUI service reads a cluster's settings, and how it hears that they changed.
@@ -37,14 +37,52 @@ object ProfileRoutes {
       logger: StructuredLogger[F],
       guard: RbacGuard[F],
       sse: SseConfig = SseConfig.default
-  ): List[ServerEndpoint[Fs2Streams[F], F]] = {
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    make[F](registry, principals, rejections, logger, guard)(source =>
+      Sse.stream(source, sse, ClusterStreamEndpoint.EventName, telemetry, logger)
+    )
+
+  /** Same as [[apply]], reusing pre-allocated [[Sse.Instruments]] across change-stream connections instead of
+    * re-registering OpenTelemetry instruments on every request.
+    */
+  def apply[F[_]: Async](
+      registry: ClusterRegistry[F],
+      principals: PrincipalCodec[F],
+      rejections: Counter[F, Long],
+      instruments: Sse.Instruments[F],
+      logger: StructuredLogger[F],
+      guard: RbacGuard[F]
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    apply[F](registry, principals, rejections, instruments, logger, guard, SseConfig.default)
+
+  /** Same as [[apply]], reusing pre-allocated [[Sse.Instruments]] with an explicit [[SseConfig]]. */
+  def apply[F[_]: Async](
+      registry: ClusterRegistry[F],
+      principals: PrincipalCodec[F],
+      rejections: Counter[F, Long],
+      instruments: Sse.Instruments[F],
+      logger: StructuredLogger[F],
+      guard: RbacGuard[F],
+      sse: SseConfig
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    make[F](registry, principals, rejections, logger, guard)(source =>
+      Sse.stream(source, sse, ClusterStreamEndpoint.EventName, instruments, logger)
+    )
+
+  private def make[F[_]: Async](
+      registry: ClusterRegistry[F],
+      principals: PrincipalCodec[F],
+      rejections: Counter[F, Long],
+      logger: StructuredLogger[F],
+      guard: RbacGuard[F]
+  )(wrap: Stream[F, SseEvent] => Stream[F, SseEvent]): List[ServerEndpoint[Fs2Streams[F], F]] = {
     // KUI's own profile distribution (`HttpClusterProfiles`, as a `System` principal) reads both routes
     // whatever the deployment's roles say; every human caller still meets `guard` in full.
     val admitting = SystemProfileAccess.admitting[F](guard)
 
     List(
       profileRoute[F](registry, principals, rejections, logger, admitting),
-      streamRoute[F](registry, principals, rejections, telemetry, logger, admitting, sse)
+      streamRoute[F](registry, principals, rejections, logger, admitting, wrap)
     )
   }
 
@@ -97,25 +135,26 @@ object ProfileRoutes {
       registry: ClusterRegistry[F],
       principals: PrincipalCodec[F],
       rejections: Counter[F, Long],
-      telemetry: Telemetry[F],
       logger: StructuredLogger[F],
       guard: RbacGuard[F],
-      config: SseConfig
+      wrap: Stream[F, SseEvent] => Stream[F, SseEvent]
   ): ServerEndpoint[Fs2Streams[F], F] =
     ClusterApi.Securing[F](principals, rejections, logger, guard).stream(ClusterStreamEndpoint.endpoint[F]) {
-      principal => _ => _ =>
-        Sse
-          .encode(
-            Sse.stream(
+      principal => ctx => _ =>
+        ctx.correlationId
+          .fold(Correlation.newRandom[F])(_.pure[F])
+          .map { correlationId =>
+            // The logging form, under the same stream name as the stream's metrics, so a mid-stream failure
+            // emits one terminal `error` event carrying the correlation id and logs the cause once under
+            // that id without exposing it on the wire (ADR-034, ADR-035).
+            val source = Sse.withErrorEvent(
               visibleChanges[F](registry, principal, guard),
-              config,
-              ClusterStreamEndpoint.EventName,
-              telemetry,
-              logger
+              correlationId,
+              logger,
+              ClusterStreamEndpoint.EventName
             )
-          )
-          .asRight[KuiError]
-          .pure[F]
+            Sse.encode(wrap(source)).asRight[KuiError]
+          }
     }
 
   private[api] def visibleChanges[F[_]: Async](

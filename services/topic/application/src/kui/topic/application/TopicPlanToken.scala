@@ -85,6 +85,9 @@ object TopicPlanToken {
     */
   val Ttl: java.time.Duration = java.time.Duration.ofMinutes(5)
 
+  /** Upper bound on an incoming token string before splitting, Base64-decoding, or computing HMAC-SHA256. */
+  val MaxTokenLength: Int = 4096
+
   /** Uses the existing cursor key (ADR-026): no new secret, and no new configuration for an operator to get
     * wrong.
     */
@@ -111,23 +114,25 @@ object TopicPlanToken {
         token: String,
         now: Instant
     ): F[Either[KuiError, String]] =
-      Sync[F].delay {
-        val verified = for {
-          parts <- splitToken(token)
-          payloadBytes <- decode(parts.payload)
-          mac <- decode(parts.signature)
-          // Constant-time MAC check over raw decoded bytes, before UTF-8 decoding or parsing.
-          _ <- Option.when(MessageDigest.isEqual(signBytes(payloadBytes), mac))(())
-          parsed <- parse(new String(payloadBytes, StandardCharsets.UTF_8))
-          _ <- Option.when(
-            parsed.subject == subjectOf(cluster, topic) &&
-              parsed.operation == operation.operation &&
-              !now.isAfter(parsed.expiresAt)
-          )(())
-        } yield parsed.detail
+      if token.length > MaxTokenLength then Sync[F].pure(Left(invalid))
+      else
+        Sync[F].delay {
+          val verified = for {
+            parts <- splitToken(token)
+            payloadBytes <- decode(parts.payload)
+            mac <- decode(parts.signature)
+            // Constant-time MAC check over raw decoded bytes, before UTF-8 decoding or parsing.
+            _ <- Option.when(MessageDigest.isEqual(signBytes(payloadBytes), mac))(())
+            parsed <- parse(new String(payloadBytes, StandardCharsets.UTF_8))
+            _ <- Option.when(
+              parsed.subject == subjectOf(cluster, topic) &&
+                parsed.operation == operation.operation &&
+                !now.isAfter(parsed.expiresAt)
+            )(())
+          } yield parsed.detail
 
-        verified.toRight(invalid)
-      }
+          verified.toRight(invalid)
+        }
 
     private def signBytes(payloadBytes: Array[Byte]): Array[Byte] = {
       val mac = Mac.getInstance(Algorithm)

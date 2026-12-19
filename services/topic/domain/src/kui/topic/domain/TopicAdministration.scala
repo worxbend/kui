@@ -73,6 +73,11 @@ final case class NewTopicSpec private (
     config: Map[String, String]
 ) {
   val kind: TopicMutation = TopicMutation.Create
+
+  override def toString: String = {
+    val renderedKeys = config.keys.toList.sorted.map(key => s"$key=***").mkString(", ")
+    s"NewTopicSpec($name,$partitions,$replicationFactor,Map($renderedKeys))"
+  }
 }
 
 object NewTopicSpec {
@@ -141,6 +146,12 @@ final case class TopicConfigChange private (set: Map[String, String], remove: Se
   val kind: TopicMutation = TopicMutation.AlterConfig
 
   def isEmpty: Boolean = set.isEmpty && remove.isEmpty
+
+  override def toString: String = {
+    val renderedSet = set.keys.toList.sorted.map(key => s"$key=***").mkString(", ")
+    val renderedRemove = remove.toList.sorted.mkString(", ")
+    s"TopicConfigChange(Map($renderedSet),Set($renderedRemove))"
+  }
 }
 
 object TopicConfigChange {

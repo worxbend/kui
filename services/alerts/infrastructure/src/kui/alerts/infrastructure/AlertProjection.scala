@@ -6,7 +6,7 @@ import scala.concurrent.duration.FiniteDuration
 
 import kui.alerts.application.AlertFeed
 import kui.alerts.domain.*
-import kui.kernel.error.KuiError
+import kui.kernel.error.{ApplicationError, FieldError, KuiError}
 
 /** Shared per-cluster alert projection state and transition rules used by both [[InMemoryAlertStore]] and
   * [[DurableAlertStore]].
@@ -40,19 +40,29 @@ final private[infrastructure] case class AlertProjection(
     )
   }
 
-  /** Marks an open event as acknowledged, truncating the actor name to [[AlertProjection.MaxActorLength]]. */
+  /** Marks an open event as acknowledged, validating and bounding the actor name to
+    * [[AlertProjection.MaxActorLength]] before mutating projection state.
+    */
   def acknowledge(
       event: AlertEventId,
       at: Instant,
       by: String
-  ): Either[KuiError, (AlertProjection, AlertEvent)] =
-    events.indexWhere(_.id == event) match {
-      case -1 => Left(InMemoryAlertStore.notOpen(event))
-      case index if !events(index).isOpen => Left(InMemoryAlertStore.alreadyClosed(event))
-      case index =>
-        val closed = events(index).acknowledged(at, by.take(AlertProjection.MaxActorLength))
-        Right((copy(events = events.updated(index, closed)), closed))
-    }
+  ): Either[KuiError, (AlertProjection, AlertEvent)] = {
+    val boundedActor = by.take(AlertProjection.MaxActorLength)
+    AlertResolution
+      .from(at, AlertResolutionKind.Acknowledged, Some(boundedActor))
+      .left
+      .map(reason => ApplicationError.Invalid(reason, List(FieldError.of("by", reason))))
+      .flatMap { resolution =>
+        events.indexWhere(_.id == event) match {
+          case -1 => Left(InMemoryAlertStore.notOpen(event))
+          case index if !events(index).isOpen => Left(InMemoryAlertStore.alreadyClosed(event))
+          case index =>
+            val closed = events(index).copy(resolution = Some(resolution))
+            Right((copy(events = events.updated(index, closed)), closed))
+        }
+      }
+  }
 
   /** Applies an evaluation pass if `at` is strictly newer than [[evaluatedAt]].
     *
@@ -77,8 +87,8 @@ final private[infrastructure] case class AlertProjection(
             .fold(event)(latest =>
               event.copy(
                 severity = latest.severity,
-                title = latest.title,
-                detail = latest.detail,
+                title = AlertProjection.boundTitle(latest.title, event.key.rule),
+                detail = AlertProjection.boundDetail(latest.detail),
                 lastSeenAt = at
               )
             )
@@ -86,8 +96,9 @@ final private[infrastructure] case class AlertProjection(
       // Concurrent evaluations can both decide that one condition is new before either write becomes visible.
       // Their opening instants (and therefore ids) differ, so id-only deduplication would leave two open
       // rows. Keep the earliest event identity and the latest observation for each still-open condition.
+      val opened = evaluation.opened.map(AlertProjection.boundEvent)
       val byId =
-        AlertProjection.coalesceOpenEvents(updated ++ evaluation.opened).map(event => event.id -> event).toMap
+        AlertProjection.coalesceOpenEvents(updated ++ opened).map(event => event.id -> event).toMap
 
       Some(
         AlertProjection(
@@ -104,9 +115,23 @@ private[infrastructure] object AlertProjection {
 
   val MaxEventsPerCluster: Int = 500
   val MaxRebalancingGroups: Int = 2000
+  val MaxTitleLength: Int = 1024
+  val MaxDetailLength: Int = 4096
   val MaxActorLength: Int = 512
 
   val empty: AlertProjection = AlertProjection(Vector.empty, AlertRuleState.empty, None, Nil)
+
+  private[infrastructure] def boundTitle(title: String, rule: AlertRule): String =
+    if title.isEmpty then rule.wire else title.take(MaxTitleLength)
+
+  private[infrastructure] def boundDetail(detail: String): String =
+    detail.take(MaxDetailLength)
+
+  private[infrastructure] def boundEvent(event: AlertEvent): AlertEvent =
+    event.copy(
+      title = boundTitle(event.title, event.key.rule),
+      detail = boundDetail(event.detail)
+    )
 
   /** Retention first, then the ceiling.
     *

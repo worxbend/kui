@@ -267,6 +267,8 @@ object ClusterRecordCodec {
   private given Encoder[ClientProperties] = Encoder.instance { properties =>
     Json.fromFields(properties.keys.toList.sorted.flatMap { key =>
       properties.get(key).map {
+        case PropertyValue.Plain(value) if ClientProperties.isSensitiveKey(key.trim) =>
+          key -> Json.obj("secret" -> Secret(value).asJson)
         case PropertyValue.Plain(value) => key -> Json.obj("value" -> value.asJson)
         case PropertyValue.Sensitive(value) => key -> Json.obj("secret" -> value.asJson)
       }
@@ -305,7 +307,7 @@ object ClusterRecordCodec {
           )
         else if hasValue then
           entry.get[String]("value").map { raw =>
-            if ClientProperties.isSensitiveKey(key) then PropertyValue.Sensitive(Secret(raw))
+            if ClientProperties.isSensitiveKey(key.trim) then PropertyValue.Sensitive(Secret(raw))
             else PropertyValue.Plain(raw)
           }
         else if hasSecret then entry.get[Secret[String]]("secret").map(PropertyValue.Sensitive.apply)

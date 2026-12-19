@@ -13,7 +13,7 @@ import org.apache.kafka.clients.admin.{
   OffsetSpec,
   TopicDescription
 }
-import org.apache.kafka.common.KafkaFuture
+import org.apache.kafka.common.{KafkaFuture, TopicPartition as KafkaTopicPartition}
 import org.typelevel.log4cats.Logger
 
 import kui.kafka.{AdminBatch, AdminClientPool, BatchResult, KafkaErrorMapper, KafkaFutures, SkipReason}
@@ -97,13 +97,13 @@ object OffsetLookup {
         conn: ClusterConnection,
         partitions: Set[TopicPartition]
     ): F[Either[KuiError, BatchResult[TopicPartition, Offset]]] =
-      lookup(conn, partitions.map(_ -> OffsetSpec.latest()).toMap).map(_.map(required))
+      lookup(conn, partitions.iterator.map(_ -> OffsetSpec.latest()).toMap).map(_.map(required))
 
     def beginningOffsets(
         conn: ClusterConnection,
         partitions: Set[TopicPartition]
     ): F[Either[KuiError, BatchResult[TopicPartition, Offset]]] =
-      lookup(conn, partitions.map(_ -> OffsetSpec.earliest()).toMap).map(_.map(required))
+      lookup(conn, partitions.iterator.map(_ -> OffsetSpec.earliest()).toMap).map(_.map(required))
 
     def offsetsForTimes(
         conn: ClusterConnection,
@@ -179,18 +179,21 @@ object OffsetLookup {
         conn: ClusterConnection,
         chunk: List[(TopicPartition, OffsetSpec)]
     ): F[BatchResult[TopicPartition, Option[Offset]]] = {
-      val request = chunk.map((partition, spec) => AdminConversions.kafkaPartition(partition) -> spec).toMap
+      val prepared =
+        chunk.map((partition, spec) => (partition, AdminConversions.kafkaPartition(partition), spec))
+      val request = prepared.iterator.map((_, kafkaTp, spec) => kafkaTp -> spec).toMap
 
       KafkaFutures.withPending(
         acquire = Async[F].delay(admin.listOffsets(request.asJava, new ListOffsetsOptions())),
-        pending = result =>
-          chunk.flatMap((partition, _) =>
-            Try(result.partitionResult(AdminConversions.kafkaPartition(partition))).toOption
-          )
+        pending = result => prepared.flatMap((_, kafkaTp, _) => Try(result.partitionResult(kafkaTp)).toOption)
       ) { result =>
-        AdminBatch.collectOutcomes(chunk.map(_._1), conn.admin.parallelism)(partition =>
-          awaitPartitionOffset(result, partition)
-        )
+        if prepared.isEmpty then BatchResult.empty[TopicPartition, Option[Offset]].pure[F]
+        else
+          prepared
+            .parTraverseN(bounded(conn)) { (partition, kafkaTp, _) =>
+              awaitPartitionOffset(result, kafkaTp).map(partition -> _)
+            }
+            .map(BatchResult.fromOutcomes)
       }
     }
 
@@ -203,9 +206,9 @@ object OffsetLookup {
       */
     private def awaitPartitionOffset(
         result: ListOffsetsResult,
-        partition: TopicPartition
+        kafkaPartition: KafkaTopicPartition
     ): F[Either[SkipReason, Option[Offset]]] =
-      Async[F].delay(result.partitionResult(AdminConversions.kafkaPartition(partition))).attempt.flatMap {
+      Async[F].delay(result.partitionResult(kafkaPartition)).attempt.flatMap {
         case Left(_: IllegalArgumentException) => Async[F].pure(Right(None))
         case Left(failure) => Async[F].raiseError(failure)
         case Right(future) =>

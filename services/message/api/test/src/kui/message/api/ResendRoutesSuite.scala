@@ -16,10 +16,13 @@ import sttp.tapir.server.stub4.TapirStubInterpreter
 
 import kui.contracts.{ErrorEnvelope, HttpHeaders, KuiEndpoint}
 import kui.http.principal.{PrincipalVerification, RbacGuard}
+import kui.http.sse.Sse
+import kui.kernel.browse.PollBudget
 import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, KuiError}
 import kui.kernel.{ClusterId, Offset, PartitionId, RoleName, Secret, TopicName, UserName}
 import kui.message.application.produce.{ProduceUseCase, ResendLimits, ResendUseCase}
 import kui.message.application.purge.PurgeUseCase
+import kui.message.application.{BrowseEvent, BrowseUseCase, FilterUseCase, TrackEvent, TrackUseCase}
 import kui.message.contract.{OffsetRangeDto, ResendRequestDto, ResendResultDto}
 import kui.message.domain.*
 import kui.observability.Telemetry
@@ -57,7 +60,8 @@ final class ResendRoutesSuite extends KuiIOSuite {
       request: ResendRequestDto,
       outcomes: List[Either[KuiError, ResendResult]],
       roles: Set[RoleName] = Set.empty,
-      rbac: Option[RbacPolicy] = None
+      rbac: Option[RbacPolicy] = None,
+      resendLimits: Option[ResendLimits] = None
   ): IO[(Response[String], List[Int])] =
     for {
       attempted <- Ref.of[IO, List[Int]](Nil)
@@ -82,8 +86,11 @@ final class ResendRoutesSuite extends KuiIOSuite {
         RbacGuard.fromPolicy[IO](policy, _ => ClusterFlags.Writable, logger)
       )
       secured = MessageApi.Securing[IO](codec, rejections, logger, guard)
+      routes = resendLimits.fold(MessageMutationRoutes[IO](produce, resend, purge, secured))(limits =>
+        MessageMutationRoutes[IO](produce, resend, purge, secured, ProduceRequest.DefaultMaxCount, limits)
+      )
       backend = TapirStubInterpreter(interceptors, BackendStub[IO](summon))
-        .whenServerEndpointsRunLogic(MessageMutationRoutes[IO](produce, resend, purge, secured))
+        .whenServerEndpointsRunLogic(routes)
         .backend()
       body = request.asJson.noSpaces
       now <- IO.realTimeInstant
@@ -296,6 +303,146 @@ final class ResendRoutesSuite extends KuiIOSuite {
 
       assertEquals(allowed._1.code.code, 200, allowed._1.body)
       assertEquals(allowed._2, List(0))
+    }
+  }
+
+  test("custom ResendLimits passed to MessageMutationRoutes is enforced at the route boundary") {
+    val twoRecords = ResendRequestDto(
+      destination,
+      List(OffsetRangeDto(PartitionId.unsafe(0), Offset.unsafe(10L), Offset.unsafe(12L)))
+    )
+    val threeRecords = ResendRequestDto(
+      destination,
+      List(OffsetRangeDto(PartitionId.unsafe(0), Offset.unsafe(10L), Offset.unsafe(13L)))
+    )
+    val customLimits = ResendLimits(maxRecords = 2L)
+
+    for {
+      rejected <- runRequest(
+        threeRecords,
+        List(Right(ResendResult(3L, 3L, Nil))),
+        resendLimits = Some(customLimits)
+      )
+      accepted <- runRequest(
+        twoRecords,
+        List(Right(ResendResult(2L, 2L, Nil))),
+        resendLimits = Some(customLimits)
+      )
+    } yield {
+      assertEquals(rejected._1.code.code, 400, rejected._1.body)
+      assertEquals(rejected._2, Nil)
+      val envelope = decode[ErrorEnvelope](rejected._1.body).toOption.get
+      assertEquals(envelope.code, ErrorCode.Validation.wire)
+      assert(envelope.message.contains("at most 2 records"), envelope.message)
+
+      assertEquals(accepted._1.code.code, 200, accepted._1.body)
+      assertEquals(accepted._2, List(0))
+    }
+  }
+
+  test("MessageApi.routes enforces custom RouteLimits.resend and shares application DefaultBudget") {
+    assertEquals(MessageRoutes.DefaultBudget, BrowseUseCase.DefaultBudget)
+    assertEquals(TrackRoutes.DefaultBudget, BrowseUseCase.DefaultBudget)
+    assertEquals(MessageApi.RouteLimits.Default.browseBudget, BrowseUseCase.DefaultBudget)
+    assertEquals(MessageApi.RouteLimits.Default.trackBudget, BrowseUseCase.DefaultBudget)
+
+    val threeRecords = ResendRequestDto(
+      destination,
+      List(OffsetRangeDto(PartitionId.unsafe(0), Offset.unsafe(10L), Offset.unsafe(13L)))
+    )
+    val unusedBrowse = new BrowseUseCase[IO] {
+      def browse(request: BrowseRequest, budget: PollBudget): fs2.Stream[IO, BrowseEvent] =
+        fs2.Stream.raiseError[IO](new AssertionError("browse"))
+      def resume(
+          cluster: ClusterId,
+          topic: TopicName,
+          cursor: String,
+          stringFilter: Option[String],
+          limits: BrowseLimits,
+          filterSource: Option[String]
+      ) = IO.raiseError(new AssertionError("resume"))
+    }
+    val unusedFilters = new FilterUseCase[IO] {
+      def register(cluster: ClusterId, source: String) = IO.raiseError(new AssertionError("register"))
+      def test(cluster: ClusterId, source: String, record: kui.message.domain.ports.FilterSample) =
+        IO.raiseError(new AssertionError("test"))
+    }
+    val unusedTrack = new TrackUseCase[IO] {
+      def track(query: TrackQuery, budget: PollBudget): fs2.Stream[IO, TrackEvent] =
+        fs2.Stream.raiseError[IO](new AssertionError("track"))
+    }
+    val unusedProduce = new ProduceUseCase[IO] {
+      def produce(principal: Principal, request: ProduceRequest) =
+        IO.raiseError(new AssertionError("produce"))
+    }
+    val unusedPurge = new PurgeUseCase[IO] {
+      def plan(cluster: ClusterId, topic: TopicName) = IO.raiseError(new AssertionError("plan"))
+      def apply(principal: Principal, cluster: ClusterId, topic: TopicName, token: String) =
+        IO.raiseError(new AssertionError("purge"))
+    }
+
+    for {
+      attempted <- Ref.of[IO, Int](0)
+      resend = new ResendUseCase[IO] {
+        def resend(principal: Principal, request: ResendRequest) =
+          attempted.update(_ + 1).as(Right(ResendResult(3L, 3L, Nil)))
+      }
+      logger <- FakeStructuredLogger[IO]
+      meter <- MeterProvider.noop[IO].get("kui.message")
+      rejections <- PrincipalVerification.rejectionCounter[IO](meter)
+      instruments <- Sse.instruments[IO](Telemetry.noop[IO], MessageRoutes.StreamName)
+      interceptors <- MessageApi.interceptors[IO](Telemetry.noop[IO], rejections, logger)
+      routes = MessageApi.routes[IO](
+        browse = unusedBrowse,
+        filters = unusedFilters,
+        track = unusedTrack,
+        produce = unusedProduce,
+        resend = resend,
+        purge = unusedPurge,
+        clusters = List(ClusterId.unsafe("local")),
+        readiness = Nil,
+        principals = codec,
+        rejections = rejections,
+        logger = logger,
+        browseInstruments = instruments,
+        guard = RbacGuard.allowAll[IO],
+        limits = MessageApi.RouteLimits(resend = ResendLimits(maxRecords = 2L))
+      )
+      backend = sttp.tapir.server.stub4
+        .TapirStreamStubInterpreter(
+          interceptors,
+          sttp.client4.testing.StreamBackendStub[IO, sttp.capabilities.fs2.Fs2Streams[IO]](summon)
+        )
+        .whenServerEndpointsRunLogic(routes)
+        .backend()
+      body = threeRecords.asJson.noSpaces
+      now <- IO.realTimeInstant
+      signed <- codec.sign(
+        PrincipalClaims(
+          subject = UserName.unsafe("alice"),
+          roles = Set.empty,
+          kind = PrincipalKind.Session,
+          sessionRef = None,
+          issuedAt = now,
+          expiresAt = now.plusSeconds(60),
+          audience = MessageApi.Id,
+          requestDigest = RequestDigests.of("POST", path, body.getBytes(StandardCharsets.UTF_8))
+        )
+      )
+      response <- basicRequest
+        .post(uri"${s"http://message$path"}")
+        .header(KuiEndpoint.PrincipalHeader, signed.value)
+        .header(HttpHeaders.Csrf, "test-csrf")
+        .contentType("application/json")
+        .body(body)
+        .response(asStringAlways)
+        .send(backend)
+      calls <- attempted.get
+    } yield {
+      assertEquals(response.code.code, 400, response.body)
+      assertEquals(calls, 0)
+      val envelope = decode[ErrorEnvelope](response.body).toOption.get
+      assertEquals(envelope.code, ErrorCode.Validation.wire)
     }
   }
 }

@@ -27,8 +27,36 @@ final class KernelCodecsSuite extends ScalaCheckSuite {
   private def roundTrips[A: Codec](value: A)(using munit.Location, CanEqual[A, A]): Unit =
     assertEquals(decode[A](value.asJson.noSpaces), Right(value))
 
-  private val slug: Gen[String] = Gen.oneOf("prod-eu", "staging", "a", "dev-2", "a" * 64)
-  private val name: Gen[String] = Gen.oneOf("orders", "orders.v2", "a", "x" * 200)
+  private val slugEdgeChar: Gen[Char] = Gen.oneOf(('a' to 'z') ++ ('0' to '9'))
+  private val slugMidChar: Gen[Char] = Gen.frequency(8 -> slugEdgeChar, 2 -> Gen.const('-'))
+
+  private val slug: Gen[String] = Gen.frequency(
+    2 -> slugEdgeChar.map(_.toString),
+    6 -> (for {
+      len <- Gen.chooseNum(2, 63)
+      first <- slugEdgeChar
+      mid <- Gen.stringOfN(len - 2, slugMidChar)
+      last <- slugEdgeChar
+    } yield s"$first$mid$last"),
+    2 -> (for {
+      first <- slugEdgeChar
+      mid <- Gen.stringOfN(62, slugMidChar)
+      last <- slugEdgeChar
+    } yield s"$first$mid$last")
+  )
+
+  private val topicChar: Gen[Char] =
+    Gen.oneOf(('a' to 'z') ++ ('A' to 'Z') ++ ('0' to '9') ++ Seq('.', '_', '-'))
+
+  private val name: Gen[String] = Gen.frequency(
+    2 -> topicChar.suchThat(_ != '.').map(_.toString),
+    6 -> Gen
+      .chooseNum(2, 248)
+      .flatMap(n => Gen.stringOfN(n, topicChar))
+      .suchThat(s => s != "." && s != ".."),
+    1 -> Gen.const("..."),
+    2 -> Gen.stringOfN(249, topicChar)
+  )
 
   property("cluster ids round-trip and encode as a bare string") {
     forAll(slug) { raw =>
@@ -166,16 +194,26 @@ final class KernelCodecsSuite extends ScalaCheckSuite {
   }
 
   test("a value the kernel would refuse does not decode, and says why") {
-    val failure = decode[ClusterId](""""Not A Slug"""")
-    assert(failure.isLeft)
-    assert(
-      failure.swap.exists(_.getMessage.contains("clusterId")),
-      s"the failure should name the field, got $failure"
-    )
-    assert(decode[TopicName](""""..."""").isRight)
-    assert(decode[TopicName](""".."""").isLeft)
-    assert(decode[Port]("0").isLeft)
-    assert(decode[PositiveInt]("0").isLeft)
+    def assertDecodingFailureNaming[A: io.circe.Decoder](json: String, fieldName: String): Unit =
+      decode[A](json) match {
+        case Left(failure: io.circe.DecodingFailure) =>
+          assert(
+            failure.message.contains(fieldName),
+            s"expected DecodingFailure naming '$fieldName', got '${failure.message}'"
+          )
+        case other =>
+          fail(s"expected DecodingFailure naming '$fieldName' for $json, got $other")
+      }
+
+    assertDecodingFailureNaming[ClusterId](Json.fromString("Not A Slug").noSpaces, "clusterId")
+    assert(decode[TopicName](Json.fromString("...").noSpaces).isRight)
+    assertDecodingFailureNaming[TopicName](Json.fromString(".").noSpaces, "topicName")
+    assertDecodingFailureNaming[TopicName](Json.fromString("..").noSpaces, "topicName")
+    assertDecodingFailureNaming[TopicName](Json.fromString("x" * 250).noSpaces, "topicName")
+    assertDecodingFailureNaming[Port]("0", "port")
+    assertDecodingFailureNaming[Port]("65536", "port")
+    assertDecodingFailureNaming[PositiveInt]("0", "positiveInt")
+    assertDecodingFailureNaming[PositiveInt]("-1", "positiveInt")
   }
 
   test("a sort order is a lowercase string, not an ordinal") {
@@ -218,17 +256,63 @@ final class KernelCodecsSuite extends ScalaCheckSuite {
     }
   }
 
-  test("a numeric path codec refuses a value outside its range") {
+  test("a numeric path codec refuses a value outside its range with KernelDecodeFailure") {
     val codec = summon[sttp.tapir.Codec[String, Port, sttp.tapir.CodecFormat.TextPlain]]
     assertEquals(codec.decode("9092").map(_.value), DecodeResult.Value(9092))
-    assert(!codec.decode("0").isInstanceOf[DecodeResult.Value[?]])
-    assert(!codec.decode("not-a-number").isInstanceOf[DecodeResult.Value[?]])
+    codec.decode("0") match {
+      case DecodeResult.Error(original, KernelDecodeFailure(error)) =>
+        assertEquals(original, "0")
+        assertEquals(error.fieldName, "port")
+      case other => fail(s"expected KernelDecodeFailure for Port 0, got $other")
+    }
+    codec.decode("not-a-number") match {
+      case DecodeResult.Error("not-a-number", _: NumberFormatException) => ()
+      case other => fail(s"expected NumberFormatException decode error, got $other")
+    }
   }
 
-  test("the sort-order query codec accepts only the two wire strings") {
+  test("the sort-order query codec accepts only the two wire strings and names 'sort' on error") {
     val codec = summon[sttp.tapir.Codec[String, SortOrder, sttp.tapir.CodecFormat.TextPlain]]
     assertEquals(codec.decode("asc"), DecodeResult.Value(SortOrder.Asc))
-    assert(!codec.decode("ascending").isInstanceOf[DecodeResult.Value[?]])
+    assertEquals(codec.encode(SortOrder.Desc), "desc")
+    codec.decode("ascending") match {
+      case DecodeResult.Error(original, KernelDecodeFailure(error)) =>
+        assertEquals(original, "ascending")
+        assertEquals(error.fieldName, "sort")
+      case other => fail(s"expected KernelDecodeFailure for SortOrder, got $other")
+    }
+  }
+
+  test("every KernelSchemas Tapir codec emits KernelDecodeFailure with its exact fieldName") {
+    def assertKernelFailure[A](
+        raw: String,
+        expectedField: String
+    )(using codec: sttp.tapir.Codec[String, A, sttp.tapir.CodecFormat.TextPlain]): Unit =
+      codec.decode(raw) match {
+        case DecodeResult.Error(original, KernelDecodeFailure(error)) =>
+          assertEquals(original, raw, clue = expectedField)
+          assertEquals(error.fieldName, expectedField, clue = expectedField)
+        case other =>
+          fail(s"expected KernelDecodeFailure($expectedField) for '$raw', got $other")
+      }
+
+    assertKernelFailure[KafkaClusterId]("", "kafkaClusterId")
+    assertKernelFailure[TopicName]("..", "topicName")
+    assertKernelFailure[Subject]("", "subject")
+    assertKernelFailure[ConnectName]("", "connectName")
+    assertKernelFailure[ConnectorName]("", "connectorName")
+    assertKernelFailure[CorrelationId]("bad id", "correlationId")
+    assertKernelFailure[ServiceId]("BadService", "serviceId")
+    assertKernelFailure[UserName]("", "userName")
+    assertKernelFailure[RoleName]("", "roleName")
+    assertKernelFailure[Host]("bad host", "host")
+    assertKernelFailure[PartitionId]("-1", "partitionId")
+    assertKernelFailure[BrokerId]("-1", "brokerId")
+    assertKernelFailure[SchemaId]("-1", "schemaId")
+    assertKernelFailure[TaskId]("-1", "taskId")
+    assertKernelFailure[PositiveInt]("0", "positiveInt")
+    assertKernelFailure[Offset]("-1", "offset")
+    assertKernelFailure[ByteSize]("-1", "byteSize")
   }
 
   test(

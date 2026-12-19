@@ -206,6 +206,39 @@ final class SchemaRegistrySerdeSuite extends KuiIOSuite {
     }
   }
 
+  test("concurrent valid and malformed Avro records reuse the compiled codec without poisoning") {
+    val malformed = WireFormat.frame(avroSchema.id, Array[Byte](-1, -1, -1, -1, -1))
+    for {
+      calls <- Ref.of[IO, Int](0)
+      loads <- Ref.of[IO, Int](0)
+      outcome <- parsedCache.use { underlying =>
+        val serde = SchemaRegistrySerde[IO](
+          fake(Map(11 -> avroSchema), Map.empty, calls),
+          countingCache(underlying, loads)
+        )
+        serde.deserializer(topic, Target.Value).flatMap { decoder =>
+          val mixed = (1 to 60).toList.parTraverse { i =>
+            if i % 3 == 0 then decoder.deserialize(Nil, malformed).map(res => (i, false, res))
+            else decoder.deserialize(Nil, avroRecord(s"o-$i")).map(res => (i, true, res))
+          }
+          val followUp = (61 to 70).toList
+            .parTraverse(i => decoder.deserialize(Nil, avroRecord(s"o-$i")).map(res => (i, res)))
+          (mixed, followUp).tupled
+        }
+      }
+      parsedTimes <- loads.get
+    } yield {
+      assertEquals(parsedTimes, 1)
+      outcome._1.foreach { (i, expectValid, result) =>
+        if expectValid then assertEquals(result.map(_.text), Right(s"""{"id":"o-$i"}"""))
+        else assert(result.isLeft, s"expected malformed record at $i to fail, got $result")
+      }
+      outcome._2.foreach { (i, result) =>
+        assertEquals(result.map(_.text), Right(s"""{"id":"o-$i"}"""))
+      }
+    }
+  }
+
   test("a schema that cannot be parsed fails the record with the parser's reason and is not cached") {
     val broken =
       RegistrySchema(21, SchemaType.Avro, """{"type":"record","name":"Broken","fields":[{"name":1}]}""")

@@ -135,7 +135,12 @@ object RbacConfigSection {
 
     val name = ConfigReader
       .required(lookup, s"$prefix.name", "a role name such as 'developers'")
-      .map(RoleName.unsafe)
+      .andThen { raw =>
+        RoleName.from(raw) match {
+          case Right(roleName) => roleName.validNel
+          case Left(reason) => ConfigReader.problem(lookup, s"$prefix.name", reason.message).invalidNel
+        }
+      }
 
     val clusters = ConfigReader.list(lookup, s"$prefix.clusters") match {
       case Nil =>

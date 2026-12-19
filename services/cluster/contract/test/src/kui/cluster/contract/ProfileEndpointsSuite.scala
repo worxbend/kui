@@ -285,6 +285,7 @@ final class ProfileEndpointsSuite extends ScalaCheckSuite {
     val downgraded = parse(
       """{
         |  "ssl.truststore.password": {"sensitive": false, "value": "hunter2"},
+        |  " ssl.key.password ": {"sensitive": false, "value": "padded-secret"},
         |  "ssl.endpoint.identification.algorithm": {"sensitive": false, "value": "https"}
         |}""".stripMargin
     ).flatMap(_.as[ClientProperties])
@@ -292,6 +293,8 @@ final class ProfileEndpointsSuite extends ScalaCheckSuite {
     val props = downgraded.fold(failure => fail(failure.getMessage), identity)
     assertEquals(props.get("ssl.truststore.password"), Some(PropertyValue.Sensitive(Secret("hunter2"))))
     assertEquals(props.redactedValues("ssl.truststore.password"), PropertyValue.RedactedMarker)
+    assertEquals(props.get(" ssl.key.password "), Some(PropertyValue.Sensitive(Secret("padded-secret"))))
+    assertEquals(props.redactedValues(" ssl.key.password "), PropertyValue.RedactedMarker)
     assertEquals(props.get("ssl.endpoint.identification.algorithm"), Some(PropertyValue.Plain("https")))
   }
 

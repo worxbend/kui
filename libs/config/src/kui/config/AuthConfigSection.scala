@@ -4,6 +4,8 @@ import cats.effect.kernel.Sync
 import cats.syntax.all.*
 
 import kui.config.ConfigReader.{Indices, Lookup, Problems}
+import kui.kernel.UserName
+import kui.security.AccountName
 
 /** Reading `kui.auth` — the section that decides whether anybody has to sign in (ADR-015, AU-001).
   *
@@ -114,6 +116,7 @@ object AuthConfigSection {
       ConfigReader.denseIndices(UsersPrefix, userIndices),
       ConfigReader.all(userIndices.map(index => user(lookup, index)))
     ).mapN((_, decoded) => decoded)
+      .andThen(rejectDuplicateUserNames(lookup, _))
 
     val trusted = ConfigReader
       .all(ConfigReader.list(lookup, s"$Prefix.trustedProxies").map { raw =>
@@ -166,10 +169,43 @@ object AuthConfigSection {
       case _ => draft.validNel
     }
 
-  private def user(lookup: Lookup, index: Int): Problems[UserDraft] = {
+  /** Two configured accounts whose canonical names collide are not merged; the later entry silently
+    * overwrites the earlier one inside `ConfiguredUserDirectory.fromRecords`.
+    */
+  private def rejectDuplicateUserNames(
+      lookup: Lookup,
+      users: List[(Int, UserDraft)]
+  ): Problems[List[UserDraft]] =
+    users
+      .groupBy((_, entry) => AccountName.canonical(entry.name))
+      .toList
+      .sortBy((canonical, _) => canonical)
+      .collect {
+        case (canonical, clashing) if clashing.sizeIs > 1 =>
+          val indices = clashing.map((index, _) => index).sorted
+          ConfigReader.problem(
+            lookup,
+            s"$UsersPrefix.${indices.head}.name",
+            s"'$canonical' names more than one user (entries ${indices.mkString(", ")}); " +
+              "usernames are matched case-insensitively, so give each account a distinct name"
+          )
+      } match {
+      case Nil => users.map((_, entry) => entry).validNel
+      case first :: rest => cats.data.Validated.Invalid(cats.data.NonEmptyList(first, rest))
+    }
+
+  private def user(lookup: Lookup, index: Int): Problems[(Int, UserDraft)] = {
     val prefix = s"$UsersPrefix.$index"
+    val name = ConfigReader
+      .required(lookup, s"$prefix.name", "a login name")
+      .andThen { raw =>
+        UserName.from(raw) match {
+          case Right(userName) => userName.value.validNel
+          case Left(reason) => ConfigReader.problem(lookup, s"$prefix.name", reason.message).invalidNel
+        }
+      }
     (
-      ConfigReader.required(lookup, s"$prefix.name", "a login name"),
+      name,
       ConfigReader
         .required(
           lookup,
@@ -178,8 +214,8 @@ object AuthConfigSection {
         )
         .map(SecretRef.parse),
       ConfigReader.boolean(lookup, s"$prefix.mustChangePassword", fallback = false)
-    ).mapN((name, hash, mustChange) =>
-      UserDraft(name, hash, ConfigReader.list(lookup, s"$prefix.groups").toSet, mustChange)
+    ).mapN((validName, hash, mustChange) =>
+      index -> UserDraft(validName, hash, ConfigReader.list(lookup, s"$prefix.groups").toSet, mustChange)
     )
   }
 
