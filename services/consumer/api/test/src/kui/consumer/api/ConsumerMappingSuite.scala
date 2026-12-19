@@ -6,6 +6,8 @@ import munit.FunSuite
 
 import kui.consumer.application.{AssignmentFreshness, GroupDetailView, SnapshotFreshness}
 import kui.consumer.domain.{ConsumerGroup, GroupCompleteness, GroupCoordinatorRef, GroupSummary, LagMath}
+import kui.contracts.capability.ReasonCode
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError}
 import kui.kernel.group.{GroupProtocol, GroupState}
 import kui.kernel.{BrokerId, GroupId}
 
@@ -125,5 +127,34 @@ final class ConsumerMappingSuite extends FunSuite {
     assertEquals(dto.rows.head.topicLag, Some(20L))
     assertEquals(dto.rows.head.partitions, 1)
     assertEquals(dto.rows.head.dormant, false)
+  }
+
+  test(
+    "ConsumerReasons.of delegates exhaustively and preserves Remote, Refused, and SerdeUnavailable reasons"
+  ) {
+    assertEquals(
+      ConsumerReasons.of(InfrastructureError.Remote(ErrorCode.Timeout, "timed out", Nil)),
+      ReasonCode.UpstreamTimeout
+    )
+    assertEquals(
+      ConsumerReasons.of(InfrastructureError.Remote(ErrorCode.UpstreamAuth, "bad creds", Nil)),
+      ReasonCode.UpstreamAuth
+    )
+    assertEquals(
+      ConsumerReasons.of(InfrastructureError.Remote(ErrorCode.UpstreamUnavailable, "broker down", Nil)),
+      ReasonCode.UpstreamUnavailable
+    )
+    assertEquals(
+      ConsumerReasons.of(InfrastructureError.SerdeUnavailable("avro", "registry unreachable")),
+      ReasonCode.UpstreamUnavailable
+    )
+    assertEquals(
+      ConsumerReasons.of(ApplicationError.Refused(ErrorCode.Unsupported, "not supported")),
+      ReasonCode.NotConfigured
+    )
+    assertEquals(
+      ConsumerReasons.of(ApplicationError.Refused(ErrorCode.Forbidden, "no ACL")),
+      ReasonCode.Forbidden
+    )
   }
 }

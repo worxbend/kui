@@ -501,4 +501,72 @@ final class ClusterSerdesSuite extends KuiIOSuite {
       assertEquals(choice, Some((SerdeName.Json, "never built")))
     }
   }
+
+  test(
+    "a factory that raises an exception at startup degrades to Down, releases partial resources, and recovers"
+  ) {
+    val secretMessage = "password=hunter2@registry.internal"
+    val program = for {
+      probe <- scripted {
+        case 1 => IO.raiseError(new IllegalStateException(secretMessage))
+        case _ => IO.pure(Right(()))
+      }
+      outcome <- serdes(List(probe.factory), rules).use { cs =>
+        for {
+          down <- askForRegistry(cs)
+          implicitChoice <- cs.resolve(topic, Target.Value, None)
+          rows <- cs.suggest(topic, Target.Value, SerdeUse.Deserialize)
+          eventsAfterStartup <- probe.events.get
+          recovered <- IO.sleep(cooldown) >> askForRegistry(cs)
+          eventsAfterRecovery <- probe.events.get
+        } yield (down, implicitChoice, rows, eventsAfterStartup, recovered, eventsAfterRecovery)
+      }
+      finalEvents <- probe.events.get
+    } yield (outcome, finalEvents)
+
+    TestControl.executeEmbed(program).map {
+      case ((down, implicitChoice, rows, afterStartup, recovered, _), finalEvents) =>
+        assertUnavailable(down, "IllegalStateException")
+        assert(
+          down.swap.exists(!_.message.contains("hunter2")),
+          s"startup failure reason leaked exception message: $down"
+        )
+        assertEquals(implicitChoice.map(_.name), Right(SerdeName.String))
+        val disabledRow = rows.find(_.name == SerdeName.SchemaRegistry)
+        assertEquals(disabledRow.map(_.available), Some(false))
+        assert(disabledRow.flatMap(_.unavailableReason).exists(_.contains("IllegalStateException")))
+        assertEquals(
+          afterStartup,
+          Vector("acquire-1", "release-1"),
+          "partial allocation inside a throwing startup factory was not released immediately"
+        )
+        assertEquals(recovered.map(_.name), Right(SerdeName.SchemaRegistry))
+        assertEquals(finalEvents, Vector("acquire-1", "release-1", "acquire-2", "release-2"))
+    }
+  }
+
+  test(
+    "a factory that throws synchronously from create at startup degrades to Down without failing siblings"
+  ) {
+    val throwingFactory: SerdeFactory[IO] = new SerdeFactory[IO] {
+      val name: SerdeName = SerdeName.SchemaRegistry
+      val describe: SerdeDescription = SerdeDescription(name, "sync throwing factory", false)
+      def create(profile: SerdeProfile): Resource[IO, Either[String, Serde[IO]]] =
+        throw new IllegalArgumentException("secret-token-xyz")
+    }
+
+    serdes(List(throwingFactory), rules).use { cs =>
+      for {
+        explicit <- askForRegistry(cs)
+        fallbackChoice <- cs.resolve(topic, Target.Value, None)
+      } yield {
+        assertUnavailable(explicit, "IllegalArgumentException")
+        assert(
+          explicit.swap.exists(!_.message.contains("secret-token-xyz")),
+          s"synchronous startup exception message leaked: $explicit"
+        )
+        assertEquals(fallbackChoice.map(_.name), Right(SerdeName.String))
+      }
+    }
+  }
 }

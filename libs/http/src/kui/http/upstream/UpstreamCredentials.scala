@@ -142,14 +142,12 @@ object UpstreamCredentials {
       settings: Settings = Settings(),
       policy: UrlPolicy = UrlPolicy.Strict
   ): Resource[F, UpstreamCredentials[F]] =
-    static[F](config) match {
-      case Some(credentials) => Resource.pure(credentials)
-      case None =>
-        config match {
-          case oauth: UpstreamAuthConfig.OAuth =>
-            HttpTls.resource[F](HttpTlsConfig.Default, policy).flatMap(withBackend(oauth, _, settings))
-          case _ => Resource.eval(Async[F].raiseError(new IllegalStateException("unreachable auth case")))
-        }
+    config match {
+      case UpstreamAuthConfig.Anonymous => Resource.pure(anonymous[F])
+      case UpstreamAuthConfig.Basic(username, password) => Resource.pure(basic[F](username, password))
+      case UpstreamAuthConfig.Bearer(token) => Resource.pure(bearer[F](token))
+      case oauth: UpstreamAuthConfig.OAuth =>
+        HttpTls.resource[F](HttpTlsConfig.Default, policy).flatMap(withBackend(oauth, _, settings))
     }
 
   /** Test seam for the token endpoint transport. Production uses [[resource]] and JVM trust. */
@@ -410,44 +408,49 @@ object UpstreamCredentials {
     private def fetch: F[Either[Failure, CachedToken]] =
       Clock[F].monotonic.flatMap(requestedAt => fetchAt(requestedAt))
 
-    private def fetchAt(requestedAt: FiniteDuration): F[Either[Failure, CachedToken]] = {
-      val form = Map("grant_type" -> "client_credentials") ++ config.scope.map("scope" -> _).toMap
-      val sent = basicRequest
-        .post(endpoint)
-        .auth
-        .basic(config.clientId, config.clientSecret.value)
-        .body(form)
-        .followRedirects(false)
-        .readTimeout(settings.requestTimeout)
-        // The JVM backend enforces this while receiving the stream. ResponseAsInputStream is not supported
-        // by HttpClientFs2Backend, so the shared OAuth transport must cap before `asStringAlways` instead of
-        // delegating to BoundedResponse's InputStream reader.
-        .maxResponseBodyLength(settings.maxResponseBytes)
-        .response(asStringAlways)
+    private def fetchAt(requestedAt: FiniteDuration): F[Either[Failure, CachedToken]] =
+      endpoint match {
+        case Left(_) => Failure.Transport.asLeft[CachedToken].pure[F]
+        case Right(tokenUri) =>
+          val form = Map("grant_type" -> "client_credentials") ++ config.scope.map("scope" -> _).toMap
+          val sent = basicRequest
+            .post(tokenUri)
+            .auth
+            .basic(config.clientId, config.clientSecret.value)
+            .body(form)
+            .followRedirects(false)
+            .readTimeout(settings.requestTimeout)
+            // Http4sBackend enforces this while receiving the stream. ResponseAsInputStream is not supported
+            // by Http4sBackend, so the shared OAuth transport must cap before `asStringAlways` instead of
+            // delegating to BoundedResponse's InputStream reader.
+            .maxResponseBodyLength(settings.maxResponseBytes)
+            .response(asStringAlways)
 
-      sent
-        .send(backend)
-        .attempt
-        .flatMap {
-          case Left(error) if UpstreamClient.isResponseLimitCause(error) =>
-            Failure.ResponseTooLarge(settings.maxResponseBytes).asLeft[CachedToken].pure[F]
-          case Left(_) =>
-            Failure.Transport.asLeft[CachedToken].pure[F]
-          // BackendStub does not enforce request options, and a non-JVM backend may only expose a
-          // materialized body. Keep a defensive byte check here while production's JVM backend rejects the
-          // stream before allocation.
-          case Right(response)
-              if UpstreamClient.exceedsUtf8ByteLimit(response.body, settings.maxResponseBytes) =>
-            Failure.ResponseTooLarge(settings.maxResponseBytes).asLeft[CachedToken].pure[F]
-          case Right(response) if !response.code.isSuccess =>
-            Failure.Rejected(response.code.code).asLeft[CachedToken].pure[F]
-          case Right(response) => parse(response.body, requestedAt).pure[F]
-        }
-        .timeoutTo(
-          settings.requestTimeout,
-          Failure.TimedOut(settings.requestTimeout).asLeft[CachedToken].pure[F]
-        )
-    }
+          sent
+            .send(backend)
+            .attempt
+            .flatMap {
+              case Left(error) if UpstreamClient.isResponseLimitCause(error) =>
+                Failure.ResponseTooLarge(settings.maxResponseBytes).asLeft[CachedToken].pure[F]
+              case Left(error) if Failover.isTimeoutCause(error) =>
+                Failure.TimedOut(settings.requestTimeout).asLeft[CachedToken].pure[F]
+              case Left(_) =>
+                Failure.Transport.asLeft[CachedToken].pure[F]
+              // BackendStub does not enforce request options, and a non-JVM backend may only expose a
+              // materialized body. Keep a defensive byte check here while production's Http4sBackend rejects
+              // the stream before allocation.
+              case Right(response)
+                  if UpstreamClient.exceedsUtf8ByteLimit(response.body, settings.maxResponseBytes) =>
+                Failure.ResponseTooLarge(settings.maxResponseBytes).asLeft[CachedToken].pure[F]
+              case Right(response) if !response.code.isSuccess =>
+                Failure.Rejected(response.code.code).asLeft[CachedToken].pure[F]
+              case Right(response) => parse(response.body, requestedAt).pure[F]
+            }
+            .timeoutTo(
+              settings.requestTimeout,
+              Failure.TimedOut(settings.requestTimeout).asLeft[CachedToken].pure[F]
+            )
+      }
 
     private def parse(body: String, requestedAt: FiniteDuration): Either[Failure, CachedToken] =
       parser.parse(body).leftMap(_ => Failure.Malformed(MalformedReason.InvalidJson)).flatMap { json =>
@@ -479,7 +482,7 @@ object UpstreamCredentials {
         }
       }
 
-    private val endpoint: Uri = Uri.parse(config.tokenEndpoint.value).toOption.get
+    private val endpoint: Either[String, Uri] = Uri.parse(config.tokenEndpoint.value)
   }
 
   private val OAuthDescription = "oauth client credentials"

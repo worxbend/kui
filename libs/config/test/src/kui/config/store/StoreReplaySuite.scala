@@ -53,9 +53,11 @@ final class StoreReplaySuite extends KuiIOSuite {
 
   private def fakeLog(
       end: Long,
-      entries: Stream[IO, KafkaConfigStore.LogRecord]
+      entries: Stream[IO, KafkaConfigStore.LogRecord],
+      beginning: Long = 0L
   ): KafkaConfigStore.StoreLog[IO] =
     new KafkaConfigStore.StoreLog[IO] {
+      def beginningOffset: IO[Long] = IO.pure(beginning)
       def endOffset: IO[Long] = IO.pure(end)
       def resumeFrom(nextOffset: Long): IO[Long] = IO.pure(end)
       def records: Stream[IO, KafkaConfigStore.LogRecord] = entries
@@ -64,13 +66,23 @@ final class StoreReplaySuite extends KuiIOSuite {
   private def run(
       end: Long,
       records: Stream[IO, KafkaConfigStore.LogRecord],
-      timeout: FiniteDuration = 30.seconds
+      timeout: FiniteDuration = 30.seconds,
+      beginning: Long = 0L
   ): IO[(Either[Throwable, Unit], StoreState)] =
     for {
       state <- Ref.of[IO, StoreState](StoreState.empty)
       changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
       outcome <- KafkaConfigStore
-        .replay[IO](fakeLog(end, records), state, changes, crypto, "__kui_config", end, timeout, logger)
+        .replay[IO](
+          fakeLog(end, records, beginning),
+          state,
+          changes,
+          crypto,
+          "__kui_config",
+          end,
+          timeout,
+          logger
+        )
         .attempt
       finalState <- state.get
     } yield (outcome, finalState)
@@ -81,6 +93,78 @@ final class StoreReplaySuite extends KuiIOSuite {
     TestControl.executeEmbed(run(0L, Stream.never[IO])).map { (outcome, state) =>
       assert(outcome.isRight, outcome.toString)
       assertEquals(state.lastAppliedOffset, -1L)
+    }
+  }
+
+  test("aCompactedToEmptyTopicCompletesReplayImmediatelyAndSeeksToEndOffset") {
+    // When Kafka log compaction purges tombstones (or records are deleted), beginningOffset == endOffset > 0.
+    // Replay must treat the range as empty instead of hanging until replayTimeout, and seekAfterReplay must
+    // position the follower at endOffset (5) rather than 0.
+    val test = for {
+      state <- Ref.of[IO, StoreState](StoreState.empty)
+      changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
+      seeks <- Ref.of[IO, List[Long]](Nil)
+      log = new KafkaConfigStore.StoreLog[IO] {
+        def beginningOffset: IO[Long] = IO.pure(5L)
+        def endOffset: IO[Long] = IO.pure(5L)
+        def resumeFrom(nextOffset: Long): IO[Long] = seeks.update(_ :+ nextOffset).as(5L)
+        def records: Stream[IO, KafkaConfigStore.LogRecord] = Stream.never[IO]
+      }
+      started <- IO.monotonic
+      _ <- KafkaConfigStore.replay[IO](log, state, changes, crypto, "__kui_config", 5L, 30.seconds, logger)
+      elapsed <- IO.monotonic.map(_ - started)
+      _ <- KafkaConfigStore.seekAfterReplay[IO](log, state, "__kui_config", 5L, 30.seconds, logger)
+      afterReplay <- state.get
+      recordedSeeks <- seeks.get
+      // Follower starts cleanly at offset 5 when a new record arrives.
+      tailLog = fakeLog(6L, Stream.emit(entry("fresh", 1L, 5L)), beginning = 5L)
+      _ <- KafkaConfigStore.follow[IO](tailLog, state, changes, crypto, None, logger)
+      afterFollow <- state.get
+    } yield (elapsed, afterReplay, recordedSeeks, afterFollow)
+
+    TestControl.executeEmbed(test).map { (elapsed, afterReplay, recordedSeeks, afterFollow) =>
+      assertEquals(elapsed, Duration.Zero)
+      assertEquals(afterReplay.lastAppliedOffset, -1L)
+      assertEquals(afterReplay.records, Map.empty)
+      assertEquals(recordedSeeks, List(5L))
+      assertEquals(afterFollow.lastAppliedOffset, 5L)
+      assertEquals(afterFollow.get(StoreKey(StoreSection.Cluster, "fresh")).map(_.version), Some(1L))
+    }
+  }
+
+  test("beginningOffsetGreaterThanEndOffsetAlsoCompletesImmediately") {
+    TestControl.executeEmbed(run(5L, Stream.never[IO], beginning = 7L)).map { (outcome, state) =>
+      assert(outcome.isRight, outcome.toString)
+      assertEquals(state.lastAppliedOffset, -1L)
+    }
+  }
+
+  test("replayFailsWithReplayTimeoutWhenBeginningOffsetHangs") {
+    val hangingLog = new KafkaConfigStore.StoreLog[IO] {
+      def beginningOffset: IO[Long] = IO.never
+      def endOffset: IO[Long] = IO.pure(5L)
+      def resumeFrom(nextOffset: Long): IO[Long] = IO.pure(5L)
+      def records: Stream[IO, KafkaConfigStore.LogRecord] = Stream.never[IO]
+    }
+    val test = for {
+      state <- Ref.of[IO, StoreState](StoreState.empty)
+      changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
+      outcome <- KafkaConfigStore
+        .replay[IO](hangingLog, state, changes, crypto, "__kui_config", 5L, 12.seconds, logger)
+        .attempt
+    } yield outcome
+
+    TestControl.executeEmbed(test).map {
+      case Left(failure: StoreFailure) =>
+        failure.error match {
+          case StoreError.ReplayTimeout(topic, reached, endOffset, afterMs) =>
+            assertEquals(topic, "__kui_config")
+            assertEquals(reached, -1L)
+            assertEquals(endOffset, 5L)
+            assertEquals(afterMs, 12000L)
+          case other => fail(s"expected ReplayTimeout, got $other")
+        }
+      case other => fail(s"expected StoreFailure(ReplayTimeout), got $other")
     }
   }
 
@@ -334,6 +418,7 @@ final class StoreReplaySuite extends KuiIOSuite {
       emitNext <- Deferred[IO, Unit]
       firstAttempt <- Ref.of[IO, Boolean](true)
       log = new KafkaConfigStore.StoreLog[IO] {
+        def beginningOffset: IO[Long] = IO.pure(0L)
         def endOffset: IO[Long] = IO.pure(1L)
         def resumeFrom(nextOffset: Long): IO[Long] =
           for {
@@ -434,6 +519,7 @@ final class StoreReplaySuite extends KuiIOSuite {
       state <- Ref.of[IO, StoreState](StoreState.empty)
       changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
       log = new KafkaConfigStore.StoreLog[IO] {
+        def beginningOffset: IO[Long] = IO.pure(0L)
         def endOffset: IO[Long] = IO.pure(3L)
         def resumeFrom(nextOffset: Long): IO[Long] =
           cursor.set(nextOffset.toInt).as(allRecords.size.toLong)
@@ -471,6 +557,7 @@ final class StoreReplaySuite extends KuiIOSuite {
       waiter <- WriteWaiter.create[IO]
       health <- StoreHealthRef.of[IO](StoreHealth.Healthy(-1L, Instant.EPOCH, Nil))
       log = new KafkaConfigStore.StoreLog[IO] {
+        def beginningOffset: IO[Long] = IO.pure(0L)
         def endOffset: IO[Long] = IO.pure(allRecords.size.toLong)
         def resumeFrom(nextOffset: Long): IO[Long] =
           cursor.set(nextOffset.toInt).as(allRecords.size.toLong)
@@ -503,6 +590,7 @@ final class StoreReplaySuite extends KuiIOSuite {
 
   test("prepareFailsWithReplayTimeoutWhenEndOffsetHangs") {
     val hangingLog = new KafkaConfigStore.StoreLog[IO] {
+      def beginningOffset: IO[Long] = IO.pure(0L)
       def endOffset: IO[Long] = IO.never
       def resumeFrom(nextOffset: Long): IO[Long] = IO.never
       def records: Stream[IO, KafkaConfigStore.LogRecord] = Stream.never[IO]

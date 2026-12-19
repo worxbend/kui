@@ -824,4 +824,50 @@ final class EndpointDecisionSuite extends FunSuite {
         .isLeft
     )
   }
+
+  test("deep paths with interleaved non-path inputs and MappedPair resolve all captures in order") {
+    val deepPrefix = (1 to 40).foldLeft(KuiEndpoint.internal.get.in("internal")) { (ep, i) =>
+      ep.in(s"seg-$i")
+    }
+    val mappedPairInput =
+      (path[String]("firstParam") / "mid" / path[String]("secondParam")).mapTo[(String, String)]
+    val deepEndpoint: Endpoint[?, ?, ErrorEnvelope, ?, Any] =
+      deepPrefix
+        .in(query[Option[String]]("filter"))
+        .in(header[Option[String]]("X-Trace"))
+        .in(mappedPairInput)
+        .in("tail")
+        .name("deep.multi")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization(
+            "deep.multi",
+            List(
+              ResourceRequirement.named(Resource.Topic, "firstParam", Action.TopicView),
+              ResourceRequirement.named(Resource.Topic, "secondParam", Action.TopicEdit)
+            )
+          )
+        )
+
+    assertEquals(EndpointAuthorization.pathLength(deepEndpoint), 45)
+    val segments =
+      List("kui", "api") ++
+        (1 to 40).toList.map(i => s"seg-$i") ++
+        List("orders-in", "mid", "orders-out", "tail")
+
+    assertEquals(EndpointAuthorization.pathValue(deepEndpoint, "firstParam", segments), Some("orders-in"))
+    assertEquals(EndpointAuthorization.pathValue(deepEndpoint, "secondParam", segments), Some("orders-out"))
+    assertEquals(EndpointAuthorization.pathValue(deepEndpoint, "nonExistent", segments), None)
+
+    val req = EndpointAuthorization
+      .accessRequest(deepEndpoint, Some(cluster), segments)
+      .getOrElse(fail("expected resolved access request"))
+    assertEquals(
+      req.resources,
+      List(
+        ResourceAccess.named(Resource.Topic, "orders-in", Action.TopicView),
+        ResourceAccess.named(Resource.Topic, "orders-out", Action.TopicEdit)
+      )
+    )
+  }
 }

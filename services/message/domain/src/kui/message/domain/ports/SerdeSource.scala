@@ -1,9 +1,11 @@
 package kui.message.domain.ports
 
+import cats.Functor
+
 import kui.kernel.error.KuiError
 import kui.kernel.serde.{SerdeName, SerdeUse, Target}
 import kui.kernel.{ClusterId, TopicName}
-import kui.message.domain.Decoded
+import kui.message.domain.{DecodeError, Decoded}
 
 /** One row of the serde picker, and the answer to "which serde will be used if I say nothing?".
   *
@@ -50,6 +52,24 @@ trait SerdeSource[F[_]] {
       requested: Option[SerdeName],
       bytes: Option[Array[Byte]]
   ): F[(Decoded, Option[String])]
+
+  /** Decodes one payload, carrying the structured [[DecodeError]] so callers preserve which serde failed, was
+    * refused, or was unavailable rather than attributing the failure to the fallback that produced the
+    * rendered text.
+    *
+    * The default delegates to [[decode]] for source and binary compatibility with existing adapters and test
+    * doubles.
+    */
+  def decodeWithError(
+      cluster: ClusterId,
+      topic: TopicName,
+      target: Target,
+      requested: Option[SerdeName],
+      bytes: Option[Array[Byte]]
+  )(using F: Functor[F]): F[(Decoded, Option[DecodeError])] =
+    F.map(decode(cluster, topic, target, requested, bytes)) { (decoded, error) =>
+      (decoded, error.map(DecodeError(target, requested.getOrElse(decoded.serde), _)))
+    }
 
   /** Turns what a user typed into bytes. `Left` is a validation failure naming the field, not a 500. */
   def serialize(

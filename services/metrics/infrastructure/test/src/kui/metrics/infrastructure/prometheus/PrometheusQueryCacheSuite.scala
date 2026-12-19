@@ -382,6 +382,94 @@ final class PrometheusQueryCacheSuite extends CatsEffectSuite {
     }
   }
 
+  test("cancelling a coalesced waiter decrements coalescedWaiters while the shared load continues") {
+    val program = cache().use { stored =>
+      for {
+        started <- Deferred[IO, Unit]
+        release <- Deferred[IO, Unit]
+        load = started.complete(()).void *> release.get.as(Right("answer"))
+        owner <- stored.getOrLoad("key")(load)(transientOnly).start
+        _ <- started.get
+        waiter <- stored.getOrLoad("key")(load)(transientOnly).start
+        _ <- waitUntil(stored.stats.map(_.coalescedWaiters == 1))
+        _ <- waiter.cancel
+        afterCancel <- stored.stats
+        _ <- release.complete(())
+        ownerResult <- owner.joinWithNever
+        finalStats <- stored.stats
+      } yield (afterCancel, ownerResult, finalStats)
+    }
+
+    TestControl.executeEmbed(program).map { case (afterCancel, ownerResult, finalStats) =>
+      assertEquals(afterCancel.inFlight, 1)
+      assertEquals(afterCancel.coalescedWaiters, 0)
+      assertEquals(ownerResult.map(_.value), Right("answer"))
+      assertEquals(finalStats.inFlight, 0)
+      assertEquals(finalStats.coalescedWaiters, 0)
+    }
+  }
+
+  test("closing the cache immediately unblocks coalesced waiters even when the load is uncancelable") {
+    val program = for {
+      allocated <- cache().allocated
+      (stored, release) = allocated
+      started <- Deferred[IO, Unit]
+      unblockLoad <- Deferred[IO, Unit]
+      load = IO.uncancelable(_ => started.complete(()).void *> unblockLoad.get.as(Right("late")))
+      owner <- stored.getOrLoad("key")(load)(transientOnly).start
+      _ <- started.get
+      waiter <- stored.getOrLoad("key")(load)(transientOnly).start
+      _ <- waitUntil(stored.stats.map(_.coalescedWaiters == 1))
+      // Release completes all pending flight gates directly without waiting for the uncancelable load.
+      releasing <- release.start
+      ownerResult <- owner.joinWithNever
+      waiterResult <- waiter.joinWithNever
+      stats <- stored.stats
+      _ <- unblockLoad.complete(())
+      _ <- releasing.joinWithNever
+    } yield (ownerResult, waiterResult, stats)
+
+    TestControl.executeEmbed(program).map { case (ownerResult, waiterResult, stats) =>
+      assert(ownerResult.isLeft, clue = ownerResult)
+      assert(waiterResult.isLeft, clue = waiterResult)
+      assertEquals(stats.inFlight, 0)
+      assertEquals(stats.coalescedWaiters, 0)
+      assert(stats.closed)
+    }
+  }
+
+  test("a weigher failure during finish clears inFlight and completes coalesced waiters") {
+    val program = PrometheusQueryCache
+      .resource[IO, String, String](
+        freshTtl = 10.seconds,
+        staleTtl = 30.seconds,
+        maxBytes = 1024L,
+        weigh = _ => scala.util.Try(Integer.parseInt("not-a-number")).get
+      )
+      .use { stored =>
+        for {
+          started <- Deferred[IO, Unit]
+          release <- Deferred[IO, Unit]
+          load = started.complete(()).void *> release.get.as(Right("answer"))
+          owner <- stored.getOrLoad("key")(load)(transientOnly).start
+          _ <- started.get
+          waiter <- stored.getOrLoad("key")(load)(transientOnly).start
+          _ <- waitUntil(stored.stats.map(_.coalescedWaiters == 1))
+          _ <- release.complete(())
+          ownerResult <- owner.joinWithNever
+          waiterResult <- waiter.joinWithNever
+          stats <- stored.stats
+        } yield (ownerResult, waiterResult, stats)
+      }
+
+    TestControl.executeEmbed(program).map { case (ownerResult, waiterResult, stats) =>
+      assert(ownerResult.isLeft, clue = ownerResult)
+      assert(waiterResult.isLeft, clue = waiterResult)
+      assertEquals(stats.inFlight, 0)
+      assertEquals(stats.coalescedWaiters, 0)
+    }
+  }
+
   private def waitUntil(condition: IO[Boolean]): IO[Unit] =
     condition.flatMap(if _ then IO.unit else IO.cede *> waitUntil(condition))
 

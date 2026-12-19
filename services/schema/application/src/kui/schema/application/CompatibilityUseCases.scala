@@ -232,7 +232,7 @@ object SetCompatibilityUseCase {
 
           case Some(profile) if profile.readOnly =>
             val refusal = MutationAuditPolicy.readOnlyRefusal(profile.displayName, kind.operation)
-            logger.info(context)("refused: the cluster is read-only") >>
+            logger.info(context)("refused: the cluster is read-only").handleError(_ => ()) >>
               write(MutationOutcome.Refused, None, Some(s"${refusal.code.wire}: ${refusal.message}"))
                 .as(refusal.asLeft[A])
 

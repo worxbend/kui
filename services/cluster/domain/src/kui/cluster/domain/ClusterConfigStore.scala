@@ -2,6 +2,8 @@ package kui.cluster.domain
 
 import java.time.Instant
 
+import scala.annotation.unused
+
 import kui.kernel.ClusterId
 import kui.kernel.error.KuiError
 
@@ -69,6 +71,17 @@ trait ClusterConfigStore[F[_]] {
     */
   def put(profile: ClusterProfile, expected: ProfileVersion): F[Either[KuiError, ClusterProfile]]
 
+  /** Actor-attributed variant of [[put]] that records a pseudonymous writer identifier on the store record.
+    * Defaults to delegating to the 2-arg [[put]] so existing implementations remain source- and
+    * binary-compatible.
+    */
+  def put(
+      profile: ClusterProfile,
+      expected: ProfileVersion,
+      @unused updatedBy: String
+  ): F[Either[KuiError, ClusterProfile]] =
+    put(profile, expected)
+
   /** Removes a profile, refusing when `expected` is not the version currently stored.
     *
     * The same optimistic check as [[put]], for the same reason: an unconditional delete races with an edit,
@@ -86,6 +99,12 @@ trait ClusterConfigStore[F[_]] {
     * pretending the removal failed.
     */
   def delete(id: ClusterId, expected: ProfileVersion): F[Either[KuiError, Unit]]
+
+  /** Actor-attributed variant of [[delete]] that records a pseudonymous writer identifier on the tombstone
+    * record. Defaults to delegating to the 2-arg [[delete]] for compatibility.
+    */
+  def delete(id: ClusterId, expected: ProfileVersion, @unused updatedBy: String): F[Either[KuiError, Unit]] =
+    delete(id, expected)
 
   /** Registers a handler invoked with the full resolved profile list on every store change, and returns the
     * action that deregisters it.

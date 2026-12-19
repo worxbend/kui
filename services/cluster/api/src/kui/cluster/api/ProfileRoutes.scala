@@ -14,11 +14,11 @@ import sttp.tapir.server.ServerEndpoint
 import kui.cluster.application.{ClusterRegistry, RegistrySnapshot}
 import kui.cluster.contract.ProfileEndpoints
 import kui.cluster.contract.dto.{ClusterChangeDto, ProfileResult}
-import kui.http.principal.RbacGuard
+import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.http.sse.{Sse, SseConfig, SseEvent}
-import kui.kernel.error.KuiError
-import kui.observability.Telemetry
-import kui.security.PrincipalCodec
+import kui.kernel.error.{ApplicationError, KuiError}
+import kui.observability.{ContextKeys, Telemetry}
+import kui.security.{PrincipalCodec, PrincipalKind}
 
 /** How another KUI service reads a cluster's settings, and how it hears that they changed.
   *
@@ -61,19 +61,34 @@ object ProfileRoutes {
       logger: StructuredLogger[F],
       guard: RbacGuard[F]
   ): ServerEndpoint[Any, F] =
-    ClusterApi.Securing[F](principals, rejections, logger, guard)(ProfileEndpoints.profile) { _ =>
+    ClusterApi.Securing[F](principals, rejections, logger, guard)(ProfileEndpoints.profile) { principal =>
       { case (id, ifNoneMatch) =>
-        registry.resolve(id).flatMap {
-          case Left(error) => error.asLeft[ProfileResult].pure[F]
-          case Right(profile) =>
-            val version = profile.version.value
+        if principal.kind != PrincipalKind.System then
+          logger
+            .warn(
+              Map(
+                ContextKeys.UserId -> PrincipalVerification.hashedUserId(principal),
+                "principal.kind" -> principal.kind.wire,
+                ContextKeys.ClusterId -> id.value
+              )
+            )("refused non-system principal reading resolved cluster profile")
+            .as(
+              (ApplicationError.Forbidden(
+                "reading resolved cluster profiles requires a system principal"
+              ): KuiError).asLeft[ProfileResult]
+            )
+        else
+          registry.resolve(id).flatMap {
+            case Left(error) => error.asLeft[ProfileResult].pure[F]
+            case Right(profile) =>
+              val version = profile.version.value
 
-            if ProfileResult.isCurrent(ifNoneMatch, version) then
-              ProfileResult.notModified(version).asRight[KuiError].pure[F]
-            else
-              Clock[F].realTimeInstant
-                .map(now => ProfileResult.current(ClusterMapping.profile(profile, now)).asRight[KuiError])
-        }
+              if ProfileResult.isCurrent(ifNoneMatch, version) then
+                ProfileResult.notModified(version).asRight[KuiError].pure[F]
+              else
+                Clock[F].realTimeInstant
+                  .map(now => ProfileResult.current(ClusterMapping.profile(profile, now)).asRight[KuiError])
+          }
       }
     }
 

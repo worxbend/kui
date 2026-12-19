@@ -5,7 +5,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 
 import scala.jdk.CollectionConverters.*
 
-import cats.effect.{IO, Ref, Resource}
+import cats.effect.{Deferred, IO, Ref, Resource}
 import org.apache.kafka.clients.admin.{Admin, DescribeTopicsResult, ListOffsetsResult, TopicDescription}
 import org.apache.kafka.common.errors.{
   TimeoutException,
@@ -402,6 +402,107 @@ final class OffsetLookupSuite extends KuiIOSuite {
       assertEquals(totalCreated, 3)
       assertEquals(totalClosed, 3)
       assertEquals(recorded.map(_.succeeded), List(false, false, true))
+    }
+  }
+
+  test("early non-suppressible failure in describeTopics cancels pending sibling topic futures") {
+    val alpha0 = topicPartition("alpha", 0)
+    val beta0 = topicPartition("beta", 0)
+    val gamma0 = topicPartition("gamma", 0)
+    val serialConn = connection.copy(admin = connection.admin.copy(parallelism = 1))
+
+    for {
+      betaPending <- IO(new KafkaFutureImpl[TopicDescription]())
+      gammaPending <- IO(new KafkaFutureImpl[TopicDescription]())
+      described = describeTopicsMap(
+        Map(
+          "alpha" -> failedFuture(new TimeoutException("alpha timed out")),
+          "beta" -> betaPending,
+          "gamma" -> gammaPending
+        )
+      )
+      admin = StubAdmin { case "describeTopics" => described }
+      outcome <- OffsetLookup
+        .make[IO](StubAdmin.pool(admin))
+        .endOffsets(serialConn, Set(alpha0, beta0, gamma0))
+      betaCancelled <- IO(betaPending.isCancelled)
+      gammaCancelled <- IO(gammaPending.isCancelled)
+    } yield {
+      assertEquals(
+        outcome,
+        Left(InfrastructureError.Timeout(OffsetLookup.Operation, serialConn.admin.apiTimeout.toMillis))
+      )
+      assert(betaCancelled, "unawaited beta describeTopics future remained pending after early timeout")
+      assert(gammaCancelled, "unawaited gamma describeTopics future remained pending after early timeout")
+    }
+  }
+
+  test("early non-suppressible failure in listOffsets cancels pending sibling partition futures") {
+    val p0 = partition(0)
+    val p1 = partition(1)
+    val p2 = partition(2)
+    val serialConn = connection.copy(admin = connection.admin.copy(parallelism = 1))
+
+    for {
+      pending1 <- IO(new KafkaFutureImpl[ListOffsetsResult.ListOffsetsResultInfo]())
+      pending2 <- IO(new KafkaFutureImpl[ListOffsetsResult.ListOffsetsResultInfo]())
+      offsets = listOffsetsMap(
+        Map(
+          kafkaPartition(0) -> failedFuture(new TimeoutException("p0 timed out")),
+          kafkaPartition(1) -> pending1,
+          kafkaPartition(2) -> pending2
+        )
+      )
+      admin = StubAdmin {
+        case "describeTopics" =>
+          describeTopics(
+            List(info(0, hasLeader = true), info(1, hasLeader = true), info(2, hasLeader = true))
+          )
+        case "listOffsets" => offsets
+      }
+      outcome <- OffsetLookup.make[IO](StubAdmin.pool(admin)).endOffsets(serialConn, Set(p0, p1, p2))
+      p1Cancelled <- IO(pending1.isCancelled)
+      p2Cancelled <- IO(pending2.isCancelled)
+    } yield {
+      assertEquals(
+        outcome,
+        Left(InfrastructureError.Timeout(OffsetLookup.Operation, serialConn.admin.apiTimeout.toMillis))
+      )
+      assert(p1Cancelled, "unawaited partition 1 listOffsets future remained pending")
+      assert(p2Cancelled, "unawaited partition 2 listOffsets future remained pending")
+    }
+  }
+
+  test("cancelling endOffsets mid-flight cancels all pending sibling listOffsets futures") {
+    val p0 = partition(0)
+    val p1 = partition(1)
+    val serialConn = connection.copy(admin = connection.admin.copy(parallelism = 1))
+
+    for {
+      pending0 <- IO(new KafkaFutureImpl[ListOffsetsResult.ListOffsetsResultInfo]())
+      pending1 <- IO(new KafkaFutureImpl[ListOffsetsResult.ListOffsetsResultInfo]())
+      called <- Deferred[IO, Unit]
+      offsets = listOffsetsMap(
+        Map(
+          kafkaPartition(0) -> pending0,
+          kafkaPartition(1) -> pending1
+        )
+      )
+      admin = StubAdmin {
+        case "describeTopics" =>
+          describeTopics(List(info(0, hasLeader = true), info(1, hasLeader = true)))
+        case "listOffsets" =>
+          called.complete(()).void.unsafeRunSyncHere()
+          offsets
+      }
+      fiber <- OffsetLookup.make[IO](StubAdmin.pool(admin)).endOffsets(serialConn, Set(p0, p1)).start
+      _ <- called.get
+      _ <- fiber.cancel
+      p0Cancelled <- IO(pending0.isCancelled)
+      p1Cancelled <- IO(pending1.isCancelled)
+    } yield {
+      assert(p0Cancelled, "awaited partition 0 listOffsets future was not cancelled")
+      assert(p1Cancelled, "unawaited sibling partition 1 listOffsets future was not cancelled")
     }
   }
 }

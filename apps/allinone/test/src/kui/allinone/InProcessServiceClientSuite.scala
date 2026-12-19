@@ -1,7 +1,11 @@
 package kui.allinone
 
+import scala.concurrent.duration.DurationInt
+
 import cats.data.NonEmptyList
 import cats.effect.IO
+import cats.effect.kernel.Deferred
+import cats.effect.testkit.TestControl
 import cats.syntax.all.*
 
 import kui.cluster.contract.ClusterEndpoints
@@ -101,7 +105,13 @@ final class InProcessServiceClientSuite extends KuiIOSuite {
     val accepted = both { transports =>
       transports.inProcess
         .call(ClusterEndpoints.listClusters, ())(AllInOneFixture.context)
-        .map(result => assert(result.isRight, s"the in-process principal must be accepted, got $result"))
+        .map(result =>
+          assertEquals(
+            result.map(_.items),
+            Right(Nil),
+            s"the in-process principal must be accepted with an empty cluster list, got $result"
+          )
+        )
     }
 
     // The second says the service is not simply waving everything through. Handed a codec that expects a
@@ -156,6 +166,30 @@ final class InProcessServiceClientSuite extends KuiIOSuite {
     AllInOneFixture.bothTransports.use { transports =>
       transports.inProcess.circuitStates.compile.toList.map(events =>
         assertEquals(events, Nil, "an in-process client reports no circuit transitions, ever")
+      )
+    }
+  }
+
+  test("callTimeout bounds a hung in-process endpoint and surfaces ErrorCode.Timeout") {
+    TestControl.executeEmbed {
+      for {
+        cancelled <- Deferred[IO, Unit]
+        hangingRoute = HealthEndpoints.ready.serverLogicSuccess[IO](_ =>
+          IO.never.onCancel(cancelled.complete(()).void)
+        )
+        client = InProcessServiceClient.make[IO](
+          AllInOneFixture.Cluster,
+          List(hangingRoute),
+          interceptors = Nil,
+          AllInOneFixture.principals,
+          callTimeout = 250.millis
+        )
+        result <- client.callPublic(HealthEndpoints.ready, ())(AllInOneFixture.context)
+        _ <- cancelled.get.timeout(1.second)
+      } yield assertEquals(
+        result.leftMap(_.code),
+        Left(ErrorCode.Timeout),
+        s"a hung in-process call must fail with Timeout, got $result"
       )
     }
   }

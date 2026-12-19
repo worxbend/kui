@@ -1,15 +1,14 @@
 package kui.http.upstream
 
-import scala.annotation.tailrec
 import scala.concurrent.duration.FiniteDuration
 
 import cats.data.NonEmptyList
 import cats.effect.kernel.{Clock, Ref, Temporal}
 import cats.syntax.all.*
-import sttp.client4.SttpClientException
 import sttp.model.Uri
 
 import kui.config.SafeUrl
+import kui.observability.UpstreamInstrumentation
 
 /** Rotating between several addresses for the same upstream.
   *
@@ -48,15 +47,8 @@ object Failover {
       new Failover[F] {
 
         def candidates: F[NonEmptyList[SafeUrl]] =
-          for {
-            now <- Clock[F].monotonic
-            setAside <- state.get
-          } yield {
-            val stillFailed = setAside.filter((_, until) => until > now).keySet
-            val healthy = urls.filterNot(stillFailed.contains)
-
-            NonEmptyList.fromList(healthy).getOrElse(urls)
-          }
+          failed
+            .map(stillFailed => NonEmptyList.fromList(urls.filterNot(stillFailed.contains)).getOrElse(urls))
 
         def markFailed(url: SafeUrl): F[Unit] =
           Clock[F].monotonic
@@ -91,7 +83,7 @@ object Failover {
           .withPath(prefix ++ uri.path.filter(_.nonEmpty))
     }
 
-  private[upstream] val DefaultMaxCauseDepth: Int = 16
+  private[upstream] val DefaultMaxCauseDepth: Int = UpstreamInstrumentation.MaxCauseDepth
 
   /** Walks `error` and up to `maxDepth` nested causes with a cycle guard, returning `true` on the first
     * match.
@@ -99,28 +91,12 @@ object Failover {
   private[upstream] def hasCause(
       error: Throwable,
       maxDepth: Int = DefaultMaxCauseDepth
-  )(predicate: Throwable => Boolean): Boolean = {
-    @tailrec
-    def loop(current: Throwable, remaining: Int): Boolean =
-      if predicate(current) then true
-      else if remaining <= 0 then false
-      else
-        Option(current.getCause) match {
-          case Some(cause) if cause ne current => loop(cause, remaining - 1)
-          case _ => false
-        }
-
-    loop(error, math.max(0, maxDepth))
-  }
+  )(predicate: Throwable => Boolean): Boolean =
+    UpstreamInstrumentation.hasCause(error, maxDepth)(predicate)
 
   /** Whether `error`, or anything in its bounded cause chain, represents a transport or deadline timeout. */
   private[upstream] def isTimeoutCause(error: Throwable): Boolean =
-    hasCause(error) {
-      case _: java.util.concurrent.TimeoutException | _: java.net.SocketTimeoutException |
-          _: java.net.http.HttpTimeoutException | _: SttpClientException.TimeoutException =>
-        true
-      case _ => false
-    }
+    UpstreamInstrumentation.isTimeoutCause(error)
 
   /** These failures occur during address resolution or connection establishment, before HTTP transmission. A
     * generic SocketException is deliberately excluded: it can be a reset after a committed mutation.

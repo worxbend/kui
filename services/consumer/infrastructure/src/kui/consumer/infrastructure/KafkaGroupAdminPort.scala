@@ -19,7 +19,7 @@ import kui.kafka.admin.{
 }
 import kui.kafka.{BatchResult, SkipReason}
 import kui.kernel.cluster.ClusterConnection
-import kui.kernel.error.KuiError
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.group.GroupState
 import kui.kernel.{GroupId, Offset, TopicPartition}
 
@@ -41,6 +41,11 @@ object KafkaGroupAdminPort {
       connection: ClusterConnection,
       logger: StructuredLogger[F]
   ): GroupAdminPort[F] = new Impl[F](admin, offsets, connection, logger)
+
+  private enum MissingResource(val what: String, val code: ErrorCode) {
+    case Group extends MissingResource("consumer group", ErrorCode.GroupNotFound)
+    case TopicPartition extends MissingResource("topic partition", ErrorCode.TopicNotFound)
+  }
 
   final private class Impl[F[_]: Async](
       admin: GroupAdmin[F],
@@ -87,7 +92,7 @@ object KafkaGroupAdminPort {
         case (Right(described), committed) =>
           ids match {
             case single :: Nil =>
-              requireResult(described, single) match {
+              requireResult(described, single, MissingResource.Group) match {
                 case Left(error) => error.asLeft[Map[GroupId, ConsumerGroup]].pure[F]
                 case Right(_) => describeBatch(described, committed)
               }
@@ -132,7 +137,7 @@ object KafkaGroupAdminPort {
             id -> groupOf(
               description = description,
               commits = commitsByGroup.getOrElse(id, Nil),
-              committedKnown = committed.exists(requireResult(_, id).isRight),
+              committedKnown = committed.exists(requireResult(_, id, MissingResource.Group).isRight),
               endOffsetsKnown = endOffsetsKnown,
               endOffsets = endOffsets,
               beginOffsets = beginOffsets,
@@ -160,13 +165,19 @@ object KafkaGroupAdminPort {
         offline <- EitherT(offsets.leaderless(connection, partitions))
         askable = partitions.diff(offline)
         begin <- EitherT(
-          offsets.beginningOffsets(connection, askable).map(_.flatMap(requireResults(_, askable)))
+          offsets
+            .beginningOffsets(connection, askable)
+            .map(_.flatMap(requireResults(_, askable, MissingResource.TopicPartition)))
         )
-        end <- EitherT(offsets.endOffsets(connection, askable).map(_.flatMap(requireResults(_, askable))))
+        end <- EitherT(
+          offsets
+            .endOffsets(connection, askable)
+            .map(_.flatMap(requireResults(_, askable, MissingResource.TopicPartition)))
+        )
         committed <- EitherT(
           admin
             .committedOffsets(connection, List(group), Some(partitions), requireStable = true)
-            .map(_.flatMap(requireResult(_, group)))
+            .map(_.flatMap(requireResult(_, group, MissingResource.Group)))
         )
         timestamps <- at match {
           case None => EitherT.pure[F, KuiError](Map.empty[TopicPartition, Option[Offset]])
@@ -174,7 +185,7 @@ object KafkaGroupAdminPort {
             EitherT(
               offsets
                 .offsetsForTimes(connection, askable.map(_ -> instant.toEpochMilli).toMap)
-                .map(_.flatMap(requireResults(_, askable)))
+                .map(_.flatMap(requireResults(_, askable, MissingResource.TopicPartition)))
             )
         }
       } yield OffsetWindow(
@@ -202,7 +213,7 @@ object KafkaGroupAdminPort {
             case Right(_) => ().asRight[KuiError]
             // A per-group skip in a batch of one is that group's failure, and it is reported as one
             // rather than as an empty success.
-            case Left(reason) => skipToError(reason).asLeft[Unit]
+            case Left(reason) => skipToError(reason, MissingResource.Group).asLeft[Unit]
           }
       }
 
@@ -333,23 +344,31 @@ object KafkaGroupAdminPort {
       )
 
     /** A missing batch key is a failed lookup, not a successful absent offset. */
-    private def requireResults[K, V](batch: BatchResult[K, V], keys: Set[K]): Either[KuiError, Map[K, V]] =
-      keys.toList.traverse(key => requireResult(batch, key).map(key -> _)).map(_.toMap)
+    private def requireResults[K, V](
+        batch: BatchResult[K, V],
+        keys: Set[K],
+        missing: MissingResource
+    ): Either[KuiError, Map[K, V]] =
+      keys.toList.traverse(key => requireResult(batch, key, missing).map(key -> _)).map(_.toMap)
 
-    private def requireResult[K, V](batch: BatchResult[K, V], key: K): Either[KuiError, V] =
+    private def requireResult[K, V](
+        batch: BatchResult[K, V],
+        key: K,
+        missing: MissingResource
+    ): Either[KuiError, V] =
       batch.skipped.get(key) match {
-        case Some(reason) => Left(skipToError(reason))
-        case None => batch.get(key).left.map(skipToError)
+        case Some(reason) => Left(skipToError(reason, missing))
+        case None => batch.get(key).left.map(skipToError(_, missing))
       }
 
-    private def skipToError(reason: SkipReason): KuiError = reason match {
-      case SkipReason.NotAuthorized(detail) => kui.kernel.error.ApplicationError.Forbidden(detail)
-      case SkipReason.NotFound(detail) =>
-        kui.kernel.error.ApplicationError
-          .NotFound("consumer group", detail, kui.kernel.error.ErrorCode.GroupNotFound)
-      case SkipReason.Unsupported(feature) => kui.kernel.error.ApplicationError.Unsupported(feature)
-      case SkipReason.NoLeader => kui.kernel.error.ApplicationError.InvalidState(reason.message)
-      case SkipReason.Failed(code, detail) => kui.kernel.error.ApplicationError.Refused(code, detail)
+    private def skipToError(reason: SkipReason, missing: MissingResource): KuiError = reason match {
+      case SkipReason.NotAuthorized(detail) => ApplicationError.Forbidden(detail)
+      case SkipReason.NotFound(detail) => ApplicationError.NotFound(missing.what, detail, missing.code)
+      case SkipReason.Unsupported(feature) => ApplicationError.Unsupported(feature)
+      case SkipReason.NoLeader => ApplicationError.InvalidState(reason.message)
+      case SkipReason.Failed(code, detail) =>
+        if KuiError.isInfrastructure(code) then InfrastructureError.Remote(code, detail, Nil)
+        else ApplicationError.Refused(code, detail)
     }
   }
 }

@@ -743,6 +743,161 @@ final class HttpClusterProfilesSuite extends CatsEffectSuite {
 
     TestControl.executeEmbed(program)
   }
+
+  // ---------------------------------------------------------------------------------------------
+  // Redirect suppression, response bounds, and secret-free decode diagnostics
+  // ---------------------------------------------------------------------------------------------
+
+  test("everyRequestDisablesRedirectsAndBoundsFiniteResponses") {
+    TestControl.executeEmbed(
+      for {
+        fake <- fake(Behaviour.of(profile(Prod, 1L)).copy(events = silent))
+        calls <- client(fake, fastConfig).use { (_, _) =>
+          IO.sleep(1.second) *> fake.recorded
+        }
+      } yield {
+        val listCalls = calls.filter(_.path == "/internal/v1/clusters")
+        val profileCalls = calls.filter(_.path.endsWith("/profile"))
+        val streamCalls = calls.filter(_.path.endsWith("/stream"))
+
+        assert(listCalls.nonEmpty, calls.toString)
+        assert(profileCalls.nonEmpty, calls.toString)
+        assert(streamCalls.nonEmpty, calls.toString)
+
+        assert(calls.forall(!_.followRedirects), s"redirects must be disabled on every request: $calls")
+        assert(
+          listCalls.forall(_.maxResponseBodyLength.contains(HttpClusterProfiles.MaxResponseBytes)),
+          listCalls.toString
+        )
+        assert(
+          profileCalls.forall(_.maxResponseBodyLength.contains(HttpClusterProfiles.MaxResponseBytes)),
+          profileCalls.toString
+        )
+      }
+    )
+  }
+
+  test("redirectResponsesAreTreatedAsErrorsAndNeverFollowed") {
+    val redirect = IO.pure(
+      sttp.client4.testing.ResponseStub.adjust(
+        "",
+        StatusCode.Found,
+        List(sttp.model.Header("Location", "http://169.254.169.254/latest/meta-data/"))
+      )
+    )
+    TestControl.executeEmbed(
+      for {
+        fake <- fake(
+          Behaviour
+            .of(profile(Prod, 1L))
+            .copy(
+              profileOverride = Some(redirect),
+              events = Some(Stream.empty),
+              streamStatus = StatusCode.Found
+            )
+        )
+        outcome <- client(fake, fastConfig).use { (profiles, _) =>
+          IO.sleep(1.second) *> (profiles.all, profiles.health, fake.recorded).tupled
+        }
+      } yield {
+        val (all, health, calls) = outcome
+        assertEquals(all, Map.empty[kui.kernel.ClusterId, ClusterProfile])
+        assertEquals(health.subscribed, false)
+        assert(health.lastError.isDefined, health.toString)
+        assert(calls.forall(!_.followRedirects), calls.toString)
+      }
+    )
+  }
+
+  test("oversizedProfileAndListResponsesAreRejectedWithoutDecoding") {
+    val oversized = "a" * (HttpClusterProfiles.MaxResponseBytes.toInt + 1)
+    val limitException = new RuntimeException(
+      "stream aborted",
+      kui.http.upstream.BoundedResponse.LimitExceeded(HttpClusterProfiles.MaxResponseBytes)
+    )
+
+    TestControl.executeEmbed(
+      for {
+        fakeBody <- fake(
+          Behaviour
+            .of(profile(Prod, 1L))
+            .copy(profileOverride =
+              Some(IO.pure(sttp.client4.testing.ResponseStub.adjust(oversized, StatusCode.Ok)))
+            )
+        )
+        bodyHealth <- client(fakeBody, fastConfig).use((profiles, _) => profiles.health)
+        fakeLimit <- fake(
+          Behaviour
+            .of(profile(Prod, 1L))
+            .copy(listOverride = Some(IO.raiseError(limitException)))
+        )
+        limitHealth <- client(fakeLimit, fastConfig).use((profiles, _) => profiles.health)
+      } yield {
+        assertEquals(
+          bodyHealth.lastError,
+          Some(
+            kui.kernel.error.InfrastructureError.Unreachable(
+              "cluster",
+              "response exceeded its configured size limit"
+            )
+          )
+        )
+        assertEquals(
+          limitHealth.lastError,
+          Some(
+            kui.kernel.error.InfrastructureError.Unreachable(
+              "cluster",
+              "response exceeded its configured size limit"
+            )
+          )
+        )
+      }
+    )
+  }
+
+  test("malformedCredentialBearingBodiesNeverLeakSecretsIntoHealthOrLogs") {
+    val canary = "super-secret-profile-canary-987654"
+    val brokenProfileJson = s"""{"id":"prod-eu","password":"$canary","version":"not-a-number"}"""
+    val brokenListJson = s"""{"items":[{"secret":"$canary"}],"generatedAt":12345}"""
+
+    TestControl.executeEmbed(
+      for {
+        fakeProfile <- fake(
+          Behaviour
+            .of(profile(Prod, 1L))
+            .copy(
+              profileOverride =
+                Some(IO.pure(sttp.client4.testing.ResponseStub.adjust(brokenProfileJson, StatusCode.Ok)))
+            )
+        )
+        profileResult <- client(fakeProfile, fastConfig).use { (profiles, logger) =>
+          (profiles.health, logger.entries).tupled
+        }
+        fakeList <- fake(
+          Behaviour
+            .of(profile(Prod, 1L))
+            .copy(
+              listOverride =
+                Some(IO.pure(sttp.client4.testing.ResponseStub.adjust(brokenListJson, StatusCode.Ok)))
+            )
+        )
+        listResult <- client(fakeList, fastConfig).use { (profiles, logger) =>
+          (profiles.health, logger.entries).tupled
+        }
+      } yield {
+        val (pHealth, pLogs) = profileResult
+        val (lHealth, lLogs) = listResult
+
+        assert(pHealth.lastError.isDefined, pHealth.toString)
+        assert(!pHealth.toString.contains(canary), pHealth.toString)
+        assert(!pLogs.mkString("\n").contains(canary), pLogs.toString)
+
+        assert(lHealth.lastError.isDefined, lHealth.toString)
+        assert(!lHealth.toString.contains(canary), lHealth.toString)
+        assert(!lLogs.mkString("\n").contains(canary), lLogs.toString)
+      }
+    )
+  }
 }
 
 /** The backoff curve, on its own.

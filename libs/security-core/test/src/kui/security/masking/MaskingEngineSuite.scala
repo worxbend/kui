@@ -408,4 +408,99 @@ final class MaskingEngineSuite extends ScalaCheckSuite {
       MaskingEngine.maskJson(rules, topic, Target.Value, document).noSpaces.nonEmpty
     }
   }
+
+  test("unchanged JSON documents and untouched subtrees preserve structural sharing") {
+    val untouchedBranch = json("""{"items":[1,2,{"keep":"ok"}],"flag":true}""")
+    val document = Json.obj(
+      "safe" -> untouchedBranch,
+      "other" -> json("""{"nested":["a","b"]}""")
+    )
+
+    val noMatch = MaskingEngine.maskJson(List(onField(stars, "secret")), topic, Target.Value, document)
+    assert(noMatch eq document, "expected unchanged JSON document to keep identical reference")
+
+    val withSecret = Json.obj(
+      "safe" -> untouchedBranch,
+      "secret" -> Json.fromString("1234")
+    )
+    val masked = MaskingEngine.maskJson(List(onField(stars, "secret")), topic, Target.Value, withSecret)
+    assertEquals(masked.hcursor.get[String]("secret").toOption, Some("****"))
+    val maskedSafe = masked.asObject.flatMap(_("safe")).getOrElse(fail("missing safe branch"))
+    assert(maskedSafe eq untouchedBranch, "expected untouched sibling subtree to keep identical reference")
+  }
+
+  test("multi-field rule and empty replacement chars mask all named fields correctly") {
+    val rule = MaskingRule.onFields(MaskingKind.Mask("", KeepEnds(0, 2)), "pin", "cvv", "token")
+    assertEquals(
+      maskValue(List(rule), """{"pin":"1234","cvv":"987","token":"abcdef","keep":"visible"}"""),
+      """{"pin":"**34","cvv":"*87","token":"****ef","keep":"visible"}"""
+    )
+  }
+
+  test("forTopic pre-filtered TopicMask agrees with MaskingEngine across keys, values, and headers") {
+    val keyRule = MaskingRule(stars, Some(NonEmptyList.of("keySecret")), None, Some("orders".r), None)
+    val valueRule = MaskingRule(
+      MaskingKind.Mask("#", KeepEnds(0, 2)),
+      Some(NonEmptyList.of("card", "authorization")),
+      None,
+      None,
+      Some("orders".r)
+    )
+    val removeHeader = MaskingRule(
+      MaskingKind.Remove,
+      Some(NonEmptyList.of("x-drop")),
+      None,
+      None,
+      Some("orders".r)
+    )
+    val otherTopicRule = MaskingRule(stars, Some(NonEmptyList.of("card")), None, None, Some("payments".r))
+    val rules = List(keyRule, valueRule, removeHeader, otherTopicRule)
+
+    val ordersMask = MaskingEngine.forTopic(rules, topic)
+    val unrelatedMask = MaskingEngine.forTopic(rules, TopicName.unsafe("audit"))
+
+    assert(ordersMask.applies(Target.Key))
+    assert(ordersMask.applies(Target.Value))
+    assert(!unrelatedMask.applies(Target.Key))
+    assert(!unrelatedMask.applies(Target.Value))
+
+    val keyDoc = json("""{"keySecret":"abcd","card":"1234"}""")
+    val valueDoc = json("""{"keySecret":"abcd","card":"1234"}""")
+    assertEquals(
+      ordersMask.maskJson(Target.Key, keyDoc),
+      MaskingEngine.maskJson(rules, topic, Target.Key, keyDoc)
+    )
+    assertEquals(
+      ordersMask.maskJson(Target.Value, valueDoc),
+      MaskingEngine.maskJson(rules, topic, Target.Value, valueDoc)
+    )
+    assertEquals(
+      ordersMask.maskText(Target.Value, "123456"),
+      MaskingEngine.maskText(rules, topic, Target.Value, "123456")
+    )
+    assertEquals(
+      ordersMask.maskPayload(Target.Value, kui.kernel.serde.PayloadKind.Json, valueDoc.noSpaces),
+      MaskingEngine.maskPayload(
+        rules,
+        topic,
+        Target.Value,
+        kui.kernel.serde.PayloadKind.Json,
+        valueDoc.noSpaces
+      )
+    )
+    assertEquals(
+      ordersMask.maskPayload(Target.Value, kui.kernel.serde.PayloadKind.Json, """{"broken"""),
+      MaskingEngine.maskPayload(rules, topic, Target.Value, kui.kernel.serde.PayloadKind.Json, """{"broken""")
+    )
+
+    val headers = Map("authorization" -> "Bearer 12", "x-drop" -> "secret", "trace" -> "ok")
+    assertEquals(
+      ordersMask.maskHeaders(headers),
+      MaskingEngine.maskHeaders(rules, topic, headers)
+    )
+    assertEquals(
+      unrelatedMask.maskHeaders(headers),
+      headers
+    )
+  }
 }

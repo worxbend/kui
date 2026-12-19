@@ -22,7 +22,7 @@ import kui.http.sse.{SseEvent, SseWire}
 import kui.http.upstream.{CircuitEvent, UpstreamClient, UpstreamConfig}
 import kui.kernel.ServiceId
 import kui.kernel.error.{FieldError, InfrastructureError, KuiError}
-import kui.observability.{Correlation, Telemetry}
+import kui.observability.{Correlation, Telemetry, UpstreamInstrumentation}
 import kui.security.{PrincipalClaims, PrincipalCodec, RequestDigests, SignedPrincipal}
 
 /** The distributed implementation of `ServiceClient`: a Tapir client interpreter over the resilient backend
@@ -95,7 +95,10 @@ object SttpServiceClient {
           circuits = upstream.circuitStates,
           // `UpstreamClient` already bounds the call, retries inside that bound and trips a breaker on it.
           // A second timeout here would only be a slower copy of the first.
-          callTimeout = None
+          callTimeout = None,
+          // Streaming bypasses `UpstreamClient` so the body remains unbounded, while response-header
+          // acquisition is still explicitly bounded by `config.timeout`.
+          streamOpenTimeout = config.timeout
         )
       )
 
@@ -135,7 +138,8 @@ object SttpServiceClient {
     * @param callTimeout
     *   how long one request/response call may take before it becomes `KUI-UPSTREAM-TIMEOUT`. It must be
     *   shorter than the HTTP server's own response timeout, or the server answers first and the answer is not
-    *   KUI's. Streaming is not bounded by it, for the reason `stream` records.
+    *   KUI's. Streaming bounds response-header acquisition by this timeout while leaving the body stream
+    *   unbounded.
     */
   def over[F[_]: Async](
       service: ServiceId,
@@ -151,7 +155,8 @@ object SttpServiceClient {
       calls = backend,
       streaming = backend,
       circuits = Stream.empty,
-      callTimeout = Some(callTimeout)
+      callTimeout = Some(callTimeout),
+      streamOpenTimeout = callTimeout
     )
 
   /** The gateway's per-service upstream policy, derived from the two knobs an operator sets.
@@ -236,7 +241,8 @@ object SttpServiceClient {
       calls: Backend[F],
       streaming: StreamBackend[F, Fs2Streams[F]],
       circuits: Stream[F, CircuitEvent],
-      callTimeout: Option[FiniteDuration]
+      callTimeout: Option[FiniteDuration],
+      streamOpenTimeout: FiniteDuration
   ) extends ServiceClient[F] {
 
     private val baseUri: Option[sttp.model.Uri] = uri"$baseUrl".some
@@ -321,8 +327,23 @@ object SttpServiceClient {
         .eval(signed(draft, ctx))
         .flatMap { token =>
           val ready = withSignedPrincipalStream(draft, token, () => build(token))
+          val openRequest = decorateStream(ready, ctx).readTimeout(streamOpenTimeout)
+          val timeoutRejection =
+            UpstreamRejection(InfrastructureError.Timeout(service.value, streamOpenTimeout.toMillis))
+          val openResponse = Async[F]
+            .timeoutTo(
+              openRequest.send(streaming),
+              streamOpenTimeout,
+              Async[F].raiseError(timeoutRejection)
+            )
+            .adaptError {
+              case error
+                  if !error.isInstanceOf[UpstreamRejection] &&
+                    UpstreamInstrumentation.isTimeoutCause(error) =>
+                timeoutRejection
+            }
           Stream
-            .eval(decorateStream(ready, ctx).send(streaming))
+            .eval(openResponse)
             .flatMap { response =>
               response.body match {
                 case DecodeResult.Value(Right(bytes)) => bytes

@@ -621,4 +621,62 @@ final class ReadinessPollerSuite extends CatsEffectSuite {
         fail(s"a probe that threw left the service reported as $other rather than as unreachable")
     }
   }
+
+  test("failedReadinessSkipsCapabilitiesAndCompletesWithinMaxPollTimeout") {
+    val program = for {
+      down <- stub(cluster, ServiceHealth.Down)
+      hanging <- stub(topic, ServiceHealth.Hanging)
+      outcome <- fixture(List(down, hanging)).use { (_, _, trigger) =>
+        for {
+          _ <- trigger.probe(cluster)
+          downCaps <- down.capabilityCalls
+          started <- IO.monotonic
+          _ <- trigger.probe(topic)
+          ended <- IO.monotonic
+          hangingCaps <- hanging.capabilityCalls
+        } yield (downCaps, hangingCaps, ended - started)
+      }
+    } yield outcome
+
+    TestControl.executeEmbed(program).map { case (downCaps, hangingCaps, elapsed) =>
+      assertEquals(downCaps, 0, "a failed /health/ready poll must not also call /capabilities")
+      assertEquals(hangingCaps, 0, "a timed-out /health/ready poll must not also call /capabilities")
+      assert(
+        elapsed <= ReadinessPoller.MaxPollTimeout,
+        s"a hanging poll took $elapsed, exceeding MaxPollTimeout (${ReadinessPoller.MaxPollTimeout})"
+      )
+    }
+  }
+
+  test("timedOutReadinessPollsDoNotPolluteLatencyWindowAfterRecovery") {
+    val program = stub(cluster, ServiceHealth.Hanging).flatMap { service =>
+      fixture(List(service)).use { (registry, _, trigger) =>
+        for {
+          // Five consecutive 5s timeouts would dominate the p95 of the 50-sample LatencyWindow
+          // (threshold = 2s) for ~8 minutes if failed poll durations were recorded.
+          _ <- (1 to 5).toList.traverse_(_ => trigger.probe(cluster))
+          _ <- IO.sleep(10.millis)
+          duringOutage <- registry.state(keyOf(cluster))
+          _ <- service.health.set(ServiceHealth.Healthy)
+          _ <- trigger.probe(cluster)
+          afterRecovery <- registry.state(keyOf(cluster))
+        } yield (duringOutage, afterRecovery)
+      }
+    }
+
+    TestControl.executeEmbed(program).map { case (duringOutage, afterRecovery) =>
+      assert(
+        duringOutage match {
+          case CapabilityState.Unavailable(_, _, _) => true
+          case _ => false
+        },
+        s"expected Unavailable during timeouts, got $duringOutage"
+      )
+      assertEquals(
+        afterRecovery,
+        CapabilityState.Available,
+        "timed-out polls must not pollute LatencyWindow and keep a recovered service Degraded"
+      )
+    }
+  }
 }

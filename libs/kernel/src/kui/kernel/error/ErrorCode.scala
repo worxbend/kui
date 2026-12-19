@@ -295,10 +295,13 @@ enum ErrorCode(
 
 object ErrorCode {
 
+  private val ByWire: Map[String, ErrorCode] =
+    values.iterator.map(code => code.wire -> code).toMap
+
   /** Reads a code back from the wire. `None` for anything unrecognised — a client talking to a newer KUI must
     * fall back to the envelope's `message` rather than fail to parse the response.
     */
-  def fromWire(raw: String): Option[ErrorCode] = values.find(_.wire == raw)
+  def fromWire(raw: String): Option[ErrorCode] = ByWire.get(raw)
 
   given CanEqual[ErrorCode, ErrorCode] = CanEqual.derived
 }

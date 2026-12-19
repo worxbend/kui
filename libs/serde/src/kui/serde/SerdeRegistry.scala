@@ -38,10 +38,25 @@ object SerdeRegistry {
       factories: List[SerdeFactory[F]],
       metrics: SerdeRegistryMetrics[F],
       log: Option[Logger[F]] = None
+  ): SerdeRegistry[F] =
+    dynamic[F](_ => Resource.pure(factories), metrics, log)
+
+  /** A registry whose factories are resolved per cluster profile, allowing each cluster to own its own
+    * factory resources (such as TLS HTTP clients or OAuth credential providers).
+    *
+    * `factoriesFor(profile)` is acquired before `ClusterSerdes` and released after it, so cooldown rebuilds
+    * inside `ClusterSerdes` never observe a closed factory resource. Each successful build still reports
+    * `metrics.registryBuilt(profile)` and writes the startup resolution-order INFO line when `log` is given.
+    */
+  def dynamic[F[_]: Sync](
+      factoriesFor: SerdeProfile => Resource[F, List[SerdeFactory[F]]],
+      metrics: SerdeRegistryMetrics[F],
+      log: Option[Logger[F]] = None
   ): SerdeRegistry[F] = new SerdeRegistry[F] {
 
     def forCluster(profile: SerdeProfile): Resource[F, ClusterSerdes[F]] =
       for {
+        factories <- factoriesFor(profile)
         serdes <- ClusterSerdes.resource[F](profile, factories)
         _ <- Resource.eval(metrics.registryBuilt(profile))
         _ <- Resource.eval(

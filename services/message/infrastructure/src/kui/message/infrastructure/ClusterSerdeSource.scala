@@ -1,5 +1,8 @@
 package kui.message.infrastructure
 
+import scala.annotation.unused
+
+import cats.Functor
 import cats.effect.kernel.Sync
 import cats.syntax.all.*
 import io.circe.Json
@@ -7,8 +10,8 @@ import io.circe.Json
 import kui.kernel.error.{ApplicationError, KuiError}
 import kui.kernel.serde.{PayloadKind, SerdeName, SerdeUse, Target}
 import kui.kernel.{ClusterId, TopicName}
-import kui.message.domain.Decoded
 import kui.message.domain.ports.{SerdeChoice, SerdeSource}
+import kui.message.domain.{DecodeError, Decoded}
 import kui.serde.{
   ClusterSerdes,
   DeserializeResult,
@@ -56,12 +59,23 @@ final class ClusterSerdeSource[F[_]](
       requested: Option[SerdeName],
       bytes: Option[Array[Byte]]
   ): F[(Decoded, Option[String])] =
+    decodeWithError(cluster, topic, target, requested, bytes).map((decoded, error) =>
+      (decoded, error.map(_.cause))
+    )
+
+  override def decodeWithError(
+      cluster: ClusterId,
+      topic: TopicName,
+      target: Target,
+      requested: Option[SerdeName],
+      bytes: Option[Array[Byte]]
+  )(using @unused F: Functor[F]): F[(Decoded, Option[DecodeError])] =
     serdes.get(cluster) match {
       case None =>
         // No serdes for a cluster nobody configured. The browse cannot have reached here for an unknown
         // cluster — the profile source refuses it first — so this is the honest floor rather than a case
         // anyone should see, and it still produces a record instead of an exception.
-        (Decoded.absent(SerdeName.Fallback), Option.empty[String]).pure[F]
+        (Decoded.absent(SerdeName.Fallback), Option.empty[DecodeError]).pure[F]
 
       case Some(cluster) => decodeWith(cluster, topic, target, requested, bytes)
     }
@@ -72,7 +86,7 @@ final class ClusterSerdeSource[F[_]](
       target: Target,
       requested: Option[SerdeName],
       bytes: Option[Array[Byte]]
-  ): F[(Decoded, Option[String])] =
+  ): F[(Decoded, Option[DecodeError])] =
     // Asked *before* a serde is chosen, and through the effectful member rather than the startup snapshot:
     // this is the call that gives a configured serde which was down a chance to come back, so the choice
     // below already sees a registry that has recovered and the note is not about one that has.
@@ -101,14 +115,18 @@ final class ClusterSerdeSource[F[_]](
       requested: Option[SerdeName],
       bytes: Option[Array[Byte]],
       unusable: Option[(SerdeName, String)]
-  ): F[(Decoded, Option[String])] =
+  ): F[(Decoded, Option[DecodeError])] =
     chosen(serdes, topic, target, requested, bytes).flatMap {
       case Left(refusal) =>
         // The caller named a serde this cluster cannot use. The record is still shown — through the
-        // fallback — and the refusal is what the row's marker says, so the user learns their choice was
-        // not honoured instead of reading a screen of mojibake and blaming the data.
+        // fallback — and the refusal is what the row's marker says, attributed to the requested serde so the
+        // user learns their choice was not honoured instead of reading a screen of mojibake and blaming the
+        // data.
+        val attributed = requested.getOrElse(serdes.fallback.name)
         record(requested.traverse_(metrics.deserializeFailed(_, target, topic))) >>
-          fallbackOnly(serdes, topic, target, bytes).map((decoded, _) => (decoded, Some(refusal.message)))
+          fallbackOnly(serdes, topic, target, bytes).map((decoded, _) =>
+            (decoded, Some(DecodeError(target, attributed, refusal.message)))
+          )
 
       case Right(serde) =>
         // Never a note about the serde that did the decoding. The two reads above are separate, so a
@@ -116,7 +134,11 @@ final class ClusterSerdeSource[F[_]](
         // the second is the truth.
         val skipped = unusable.collect {
           case (name, reason) if name != serde.name =>
-            s"the ${name.value} serde is configured for this topic and could not be used: ${reason}"
+            DecodeError(
+              target,
+              name,
+              s"the ${name.value} serde is configured for this topic and could not be used: ${reason}"
+            )
         }
         for {
           primary <- serde.deserializer(topic, target)
@@ -130,7 +152,7 @@ final class ClusterSerdeSource[F[_]](
           case (result, None) => (rendered(result, serde.name, absent = bytes.isEmpty), skipped)
           // The text on the record is the fallback's, so the serde named on it is the fallback's too:
           // `serde` answers "what produced this text?", and the failure beside it answers "what did I
-          // configure wrongly?".
+          // configure wrongly?" — attributing to the unavailable or failed serde, never the fallback.
           //
           // `skipped` wins over the fallback's own complaint when both are present, and that ordering is
           // the whole point of it: "the SchemaRegistry serde is configured for this topic and could not be
@@ -139,7 +161,7 @@ final class ClusterSerdeSource[F[_]](
           case (result, Some(failure)) =>
             (
               rendered(result, serdes.fallback.name, absent = bytes.isEmpty),
-              skipped.orElse(Some(failure.cause))
+              skipped.orElse(Some(DecodeError(target, failure.serde, failure.cause)))
             )
         }
     }

@@ -1,13 +1,18 @@
 package kui.cluster.infrastructure
 
+import java.net.InetAddress
+
 import scala.concurrent.duration.*
+import scala.util.Try
 
 import cats.effect.kernel.{Async, Resource}
+import cats.effect.std.Semaphore
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
 
 import kui.cluster.domain.{ClusterProfile, Connectivity, ConnectivityProbe}
+import kui.config.{SafeUrl, UrlPolicy}
 import kui.kafka.admin as adm
 import kui.kernel.error.{ErrorCode, KuiError}
 
@@ -24,21 +29,56 @@ import kui.kernel.error.{ErrorCode, KuiError}
   * writes). It exercises the whole connection path — DNS, TCP, the TLS handshake, the SASL handshake, a
   * metadata request — which is the entire set of things a misconfiguration breaks.
   */
-final class ConnectivityProbeAdapter[F[_]: Async](
+final class ConnectivityProbeAdapter[F[_]] private (
     admin: Resource[F, adm.ClusterAdmin[F]],
-    logger: StructuredLogger[F]
-) extends ConnectivityProbe[F] {
+    logger: StructuredLogger[F],
+    bulkhead: Option[Semaphore[F]],
+    urlPolicy: UrlPolicy,
+    resolve: String => Array[InetAddress]
+)(using Async[F])
+    extends ConnectivityProbe[F] {
+
+  /** Binary- and source-compatible 2-arg constructor, defaulting to unconstrained concurrency and
+    * [[UrlPolicy.Dev]] so existing callers and unit tests keep working unchanged. Production composition
+    * roots should use [[ConnectivityProbeAdapter.resource]].
+    */
+  def this(
+      admin: Resource[F, adm.ClusterAdmin[F]],
+      logger: StructuredLogger[F]
+  )(using Async[F]) =
+    this(admin, logger, None, UrlPolicy.Dev, InetAddress.getAllByName)
 
   def probe(profile: ClusterProfile): F[Connectivity] = {
     val bound = ConnectivityProbeAdapter.timeoutFor(profile)
 
-    admin
-      .use(_.describeCluster(ClusterProfileConnection.of(profile)))
-      .timeoutTo(bound, Async[F].pure(Left(ConnectivityProbeAdapter.timedOut(bound))))
+    val runProbe: F[Connectivity] =
+      checkPolicy(profile).flatMap {
+        case ConnectivityProbeAdapter.PolicyVerdict.Refused =>
+          logger
+            .warn(Map("cluster.id" -> profile.id.value))(
+              "connectivity probe refused by URL policy"
+            )
+            .as(Connectivity.Unreachable(ConnectivityProbeAdapter.CouldNotConnect))
+
+        case ConnectivityProbeAdapter.PolicyVerdict.Unresolvable =>
+          logger
+            .info(Map("cluster.id" -> profile.id.value))(
+              "connectivity probe could not resolve bootstrap host"
+            )
+            .as(Connectivity.Unreachable(ConnectivityProbeAdapter.CouldNotConnect))
+
+        case ConnectivityProbeAdapter.PolicyVerdict.Allowed =>
+          withBulkhead(admin.use(_.describeCluster(ClusterProfileConnection.of(profile)))).flatMap {
+            case Right(_) => Async[F].pure(Connectivity.Reachable)
+            case Left(error) => refused(profile, bound, error)
+          }
+      }
+
+    runProbe
+      .timeoutTo(bound, refused(profile, bound, ConnectivityProbeAdapter.timedOut(bound)))
       .attempt
       .flatMap {
-        case Right(Right(_)) => Async[F].pure(Connectivity.Reachable)
-        case Right(Left(error)) => refused(profile, bound, error)
+        case Right(verdict) => Async[F].pure(verdict)
         // An exception this far out is a defect in `libs/kafka`, not an answer about the cluster; it is
         // still not allowed to take a dashboard row down, so it is recorded and reported as unreachable.
         case Left(failure) =>
@@ -49,6 +89,39 @@ final class ConnectivityProbeAdapter[F[_]: Async](
             )
             .as(Connectivity.Unreachable(ConnectivityProbeAdapter.CouldNotConnect))
       }
+  }
+
+  private def withBulkhead[A](effect: F[A]): F[A] =
+    bulkhead.fold(effect)(_.permit.use(_ => effect))
+
+  private def checkPolicy(profile: ClusterProfile): F[ConnectivityProbeAdapter.PolicyVerdict] =
+    if urlPolicy.allowLoopback && urlPolicy.allowPrivate then
+      Async[F].pure(ConnectivityProbeAdapter.PolicyVerdict.Allowed)
+    else
+      profile.bootstrap.hosts.foldM(
+        ConnectivityProbeAdapter.PolicyVerdict.Allowed: ConnectivityProbeAdapter.PolicyVerdict
+      ) {
+        case (ConnectivityProbeAdapter.PolicyVerdict.Allowed, entry) => checkEntry(entry)
+        case (denied, _) => Async[F].pure(denied)
+      }
+
+  private def checkEntry(entry: String): F[ConnectivityProbeAdapter.PolicyVerdict] = {
+    val rawHost = ConnectivityProbeAdapter.rawHostOf(entry)
+    val host = ConnectivityProbeAdapter.hostOf(entry)
+
+    if SafeUrl.from(s"http://$rawHost:9092", urlPolicy).isLeft then
+      Async[F].pure(ConnectivityProbeAdapter.PolicyVerdict.Refused)
+    else
+      Async[F]
+        .blocking(Try(resolve(host).toList).toOption)
+        .map {
+          case None => ConnectivityProbeAdapter.PolicyVerdict.Unresolvable
+          case Some(Nil) => ConnectivityProbeAdapter.PolicyVerdict.Unresolvable
+          case Some(addresses) =>
+            if addresses.forall(UrlPolicy.allowsAddress(_, urlPolicy)) then
+              ConnectivityProbeAdapter.PolicyVerdict.Allowed
+            else ConnectivityProbeAdapter.PolicyVerdict.Refused
+        }
   }
 
   private def refused(
@@ -62,6 +135,46 @@ final class ConnectivityProbeAdapter[F[_]: Async](
 }
 
 object ConnectivityProbeAdapter {
+
+  /** Default concurrency cap on simultaneous admin-client connection probes, preventing unbounded Kafka I/O
+    * thread creation when multiple probes target blackhole addresses.
+    */
+  val DefaultMaxConcurrentProbes: Int = 8
+
+  private[infrastructure] enum PolicyVerdict {
+    case Allowed, Refused, Unresolvable
+  }
+
+  /** Builds a bulkhead- and URL-policy-enforced probe adapter for production wiring. */
+  def resource[F[_]: Async](
+      admin: Resource[F, adm.ClusterAdmin[F]],
+      logger: StructuredLogger[F],
+      maxConcurrentProbes: Int = DefaultMaxConcurrentProbes,
+      urlPolicy: UrlPolicy = UrlPolicy.Strict
+  ): Resource[F, ConnectivityProbeAdapter[F]] =
+    resourceWithResolver[F](admin, logger, maxConcurrentProbes, urlPolicy, InetAddress.getAllByName)
+
+  private[infrastructure] def resourceWithResolver[F[_]: Async](
+      admin: Resource[F, adm.ClusterAdmin[F]],
+      logger: StructuredLogger[F],
+      maxConcurrentProbes: Int,
+      urlPolicy: UrlPolicy,
+      resolve: String => Array[InetAddress]
+  ): Resource[F, ConnectivityProbeAdapter[F]] = {
+    require(maxConcurrentProbes > 0, "maxConcurrentProbes must be positive")
+    Resource.eval(Semaphore[F](maxConcurrentProbes.toLong)).map { semaphore =>
+      new ConnectivityProbeAdapter[F](admin, logger, Some(semaphore), urlPolicy, resolve)
+    }
+  }
+
+  private[infrastructure] def rawHostOf(entry: String): String = {
+    val separator = entry.lastIndexOf(':')
+    val host = if separator > 0 then entry.substring(0, separator) else entry
+    host.trim
+  }
+
+  private[infrastructure] def hostOf(entry: String): String =
+    rawHostOf(entry).stripPrefix("[").stripSuffix("]")
 
   /** The probe's own bound, and the reason it is not the admin client's.
     *

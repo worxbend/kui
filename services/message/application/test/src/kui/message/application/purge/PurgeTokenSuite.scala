@@ -4,6 +4,7 @@ import java.time.Instant
 
 import cats.effect.IO
 
+import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.{ClusterId, Offset, PartitionId, Secret, TopicName}
 import kui.message.domain.PlannedPurge
 
@@ -217,5 +218,65 @@ final class PurgeTokenSuite extends munit.CatsEffectSuite {
         Right(List(PlannedPurge(PartitionId.unsafe(0), Offset.unsafe(10L), Offset.unsafe(10L))))
       )
     }
+  }
+
+  test("mintCheckedEnforcesTheExactMaxBytesLimitSharedWithVerify") {
+    val rawKey = Secret("a key long enough for HMAC-SHA256".getBytes("UTF-8"))
+    for {
+      rawToken <- tokens.mint(cluster, topic, planned, at.plusSeconds(300), "topic-uuid-1")
+      exactBound = PurgeToken.make[IO](rawKey, maxBytes = rawToken.length)
+      tooSmall = PurgeToken.make[IO](rawKey, maxBytes = rawToken.length - 1)
+      accepted <- exactBound.mintChecked(cluster, topic, planned, at.plusSeconds(300), "topic-uuid-1")
+      verified <- accepted match {
+        case Right(token) => exactBound.verifyClaims(cluster, topic, token, later)
+        case Left(error) => fail(s"expected exact boundary token to succeed, got $error")
+      }
+      refused <- tooSmall.mintChecked(cluster, topic, planned, at.plusSeconds(300), "topic-uuid-1")
+    } yield {
+      assertEquals(exactBound.maxBytes, rawToken.length)
+      assertEquals(accepted, Right(rawToken))
+      assertEquals(verified, Right(VerifiedPurgeToken(planned, "topic-uuid-1")))
+      assertEquals(refused.left.map(_.code), Left(ErrorCode.InvalidState))
+    }
+  }
+
+  test("mintCheckedRefusesHighPartitionTopicInsteadOfEmittingUnverifiableToken") {
+    val manyPartitions = (0 until 500).toList.map(p =>
+      PlannedPurge(PartitionId.unsafe(p), Offset.unsafe(1000L), Offset.unsafe(200000L))
+    )
+    for {
+      unchecked <- tokens.mint(cluster, topic, manyPartitions, at.plusSeconds(300), "topic-uuid-500")
+      verifyUnchecked <- tokens.verifyClaims(cluster, topic, unchecked, later)
+      checked <- tokens.mintChecked(cluster, topic, manyPartitions, at.plusSeconds(300), "topic-uuid-500")
+    } yield {
+      assert(unchecked.length > PurgeToken.DefaultMaxBytes)
+      assert(verifyUnchecked.isLeft)
+      assertEquals(checked.left.map(_.code), Left(ErrorCode.InvalidState))
+    }
+  }
+
+  test("defaultMintCheckedOnCustomPurgeTokenRespectsMaxBytes") {
+    val custom = new PurgeToken[IO] {
+      override def maxBytes: Int = 10
+      def mint(
+          cluster: ClusterId,
+          topic: TopicName,
+          partitions: List[PlannedPurge],
+          expiresAt: Instant,
+          topicId: String
+      ): IO[String] = IO.pure("0123456789x")
+      def verify(
+          cluster: ClusterId,
+          topic: TopicName,
+          token: String,
+          now: Instant,
+          topicId: String
+      ): IO[Either[KuiError, List[PlannedPurge]]] =
+        IO.pure(Left(ApplicationError.Invalid("unused", Nil)))
+    }
+
+    custom
+      .mintChecked(cluster, topic, planned, at.plusSeconds(300), "topic-uuid")
+      .map(result => assertEquals(result.left.map(_.code), Left(ErrorCode.InvalidState)))
   }
 }

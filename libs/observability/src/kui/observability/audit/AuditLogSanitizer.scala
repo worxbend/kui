@@ -15,9 +15,17 @@ private[audit] object AuditLogSanitizer {
     sanitize(raw, MaxFieldLength)
 
   def sanitize(raw: String, maxLength: Int): String = {
-    val bounded = if raw.length <= maxLength then raw else raw.take(maxLength)
+    val truncated = raw.length > maxLength
+    val bounded =
+      if !truncated then raw
+      else {
+        val limit =
+          if maxLength > 0 && Character.isHighSurrogate(raw.charAt(maxLength - 1)) then maxLength - 1
+          else maxLength
+        raw.take(limit)
+      }
     val escaped = if bounded.exists(isUnsafe) then escape(bounded) else bounded
-    if raw.length > maxLength then s"$escaped$TruncatedSuffix" else escaped
+    if truncated then s"$escaped$TruncatedSuffix" else escaped
   }
 
   private def isUnsafe(c: Char): Boolean =

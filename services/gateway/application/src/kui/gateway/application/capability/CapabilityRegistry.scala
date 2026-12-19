@@ -2,6 +2,8 @@ package kui.gateway.application.capability
 
 import java.time.Instant
 
+import scala.util.control.NoStackTrace
+
 import cats.effect.kernel.{Async, Clock, Ref, Resource}
 import cats.effect.std.{Queue, Semaphore, Supervisor}
 import cats.syntax.all.*
@@ -91,11 +93,34 @@ trait CapabilityRegistry[F[_]] {
 
 object CapabilityRegistry {
 
+  /** Default cap on concurrent capability stream subscribers per gateway instance.
+    *
+    * Each subscriber holds its own bounded mailbox queue and is traversed on every committed capability
+    * transition; bounding concurrency prevents unbounded heap and lock-hold growth under connection floods.
+    */
+  val DefaultMaxSubscribers: Int = 1024
+
+  /** Raised when a new capability subscription arrives while `maxSubscribers` connections are already active.
+    */
+  final case class SubscriberLimitExceeded(limit: Int)
+      extends RuntimeException(s"capability subscriber limit ($limit) reached")
+      with NoStackTrace
+
   def resource[F[_]: Async](
       config: RegistryConfig,
       telemetry: Telemetry[F],
       logger: StructuredLogger[F]
   ): Resource[F, CapabilityRegistry[F]] =
+    resource(config, telemetry, logger, DefaultMaxSubscribers)
+
+  /** Same as [[resource]], with an explicit upper bound on concurrent stream subscribers. */
+  def resource[F[_]: Async](
+      config: RegistryConfig,
+      telemetry: Telemetry[F],
+      logger: StructuredLogger[F],
+      maxSubscribers: Int
+  ): Resource[F, CapabilityRegistry[F]] = {
+    val subscriberLimit = math.max(1, maxSubscribers)
     for {
       supervisor <- Supervisor[F](await = false)
       gauge <- Resource.eval(stateGauge[F](telemetry))
@@ -104,6 +129,7 @@ object CapabilityRegistry {
       // decide against the same `previous`: the gauge would be decremented twice for one increment and
       // one of the two published changes would name a `previous` that was never a committed state.
       lock <- Resource.eval(Semaphore[F](1))
+      subscriberSlots <- Resource.eval(Semaphore[F](subscriberLimit.toLong))
       states <- Resource.eval(Ref.of[F, Map[CapabilityKey, CapabilityEntry]](Map.empty))
       pending <- Resource.eval(Ref.of[F, Map[CapabilityKey, CapabilityState]](Map.empty))
       subscribers <- Resource.eval(Ref.of[F, Map[Long, Subscriber[F]]](Map.empty))
@@ -115,6 +141,8 @@ object CapabilityRegistry {
       logger,
       supervisor,
       lock,
+      subscriberSlots,
+      subscriberLimit,
       gauge,
       states,
       pending,
@@ -123,6 +151,7 @@ object CapabilityRegistry {
       probe,
       names
     )
+  }
 
   /** One subscriber's bounded mailbox. `None` ends the stream. */
   final private case class Subscriber[F[_]](queue: Queue[F, Option[CapabilityChange]])
@@ -141,6 +170,8 @@ object CapabilityRegistry {
       logger: StructuredLogger[F],
       supervisor: Supervisor[F],
       lock: Semaphore[F],
+      subscriberSlots: Semaphore[F],
+      subscriberLimit: Int,
       gauge: UpDownCounter[F, Long],
       states: Ref[F, Map[CapabilityKey, CapabilityEntry]],
       pending: Ref[F, Map[CapabilityKey, CapabilityState]],
@@ -333,20 +364,34 @@ object CapabilityRegistry {
     private def mailbox: Resource[F, Subscriber[F]] =
       Resource
         .make(
-          for {
-            id <- nextId.getAndUpdate(_ + 1)
-            queue <- Queue.bounded[F, Option[CapabilityChange]](math.max(1, config.subscriberQueueSize))
-            subscriber = Subscriber(queue)
-            _ <- subscribers.update(_.updated(id, subscriber))
-          } yield (id, subscriber)
-        )((id, subscriber) =>
-          // `tryOffer` and never `offer`. Release runs when the consumer is already going away, and a
-          // subscriber that fell far enough behind has a full mailbox: a blocking offer there would hang
-          // the very cancellation that is trying to clean it up, so the one subscriber this component is
-          // designed to survive would be the one that could deadlock it.
-          subscribers.update(_ - id) *> subscriber.queue.tryOffer(None).void
-        )
-        .map(_._2)
+          subscriberSlots.tryAcquire.flatMap {
+            case true => Async[F].unit
+            case false =>
+              logger.warn(
+                Map("maxSubscribers" -> subscriberLimit.toString)
+              )(
+                s"capability subscriber limit ($subscriberLimit) reached; refusing new subscription"
+              ) *> Async[F].raiseError[Unit](SubscriberLimitExceeded(subscriberLimit))
+          }
+        )(_ => subscriberSlots.release)
+        .flatMap { _ =>
+          Resource
+            .make(
+              for {
+                id <- nextId.getAndUpdate(_ + 1)
+                queue <- Queue.bounded[F, Option[CapabilityChange]](math.max(1, config.subscriberQueueSize))
+                subscriber = Subscriber(queue)
+                _ <- subscribers.update(_.updated(id, subscriber))
+              } yield (id, subscriber)
+            )((id, subscriber) =>
+              // `tryOffer` and never `offer`. Release runs when the consumer is already going away, and a
+              // subscriber that fell far enough behind has a full mailbox: a blocking offer there would hang
+              // the very cancellation that is trying to clean it up, so the one subscriber this component is
+              // designed to survive would be the one that could deadlock it.
+              subscribers.update(_ - id) *> subscriber.queue.tryOffer(None).void
+            )
+            .map(_._2)
+        }
 
     /** Offers to every subscriber without ever waiting for one.
       *

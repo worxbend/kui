@@ -1,6 +1,9 @@
 package kui.http.upstream
 
 import java.io.IOException
+import java.net.SocketTimeoutException
+import java.net.http.HttpTimeoutException
+import java.util.concurrent.TimeoutException
 
 import scala.concurrent.duration.DurationInt
 
@@ -537,6 +540,48 @@ final class UpstreamCredentialsSuite extends KuiIOSuite {
       val failure = result.left.toOption.getOrElse(fail("expected a transport failure"))
       assertEquals(failure, UpstreamCredentials.Failure.Transport)
       assert(!failure.message.contains("transport-secret-canary"), failure.message)
+    }
+  }
+
+  test("backend timeout exceptions classify as Failure.TimedOut instead of Failure.Transport") {
+    val settings = UpstreamCredentials.Settings(requestTimeout = 3.seconds)
+    val timeoutErrors: List[Throwable] = List(
+      new TimeoutException("read timeout secret-canary"),
+      new SocketTimeoutException("socket timed out"),
+      new HttpTimeoutException("http timed out"),
+      new SttpClientException.TimeoutException(request, new RuntimeException("sttp timeout")),
+      new SttpClientException.ReadException(request, new SocketTimeoutException("wrapped socket timeout"))
+    )
+
+    timeoutErrors.traverse_ { error =>
+      val issuer: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenThrow(error)
+
+      UpstreamCredentials.withBackend[IO](oauthConfig, issuer, settings).use(_.authenticate(request)).map {
+        result =>
+          assertEquals(
+            result.left.toOption,
+            Some(UpstreamCredentials.Failure.TimedOut(settings.requestTimeout)),
+            clue = error.toString
+          )
+      }
+    }
+  }
+
+  test("malformed token endpoint URI fails safely with Failure.Transport instead of throwing") {
+    val rawInvalid = "http://issuer.example:notaport/token"
+    assert(sttp.model.Uri.parse(rawInvalid).isLeft, s"expected invalid URI: $rawInvalid")
+    val invalidEndpointConfig: UpstreamAuthConfig.OAuth = UpstreamAuthConfig.OAuth(
+      SafeUrl.unsafe(rawInvalid),
+      oauthConfig.clientId,
+      oauthConfig.clientSecret,
+      oauthConfig.scope
+    )
+    val issuer: Backend[IO] = responding(StatusCode.Ok, validTokenBody)
+
+    UpstreamCredentials.withBackend[IO](invalidEndpointConfig, issuer).use(_.authenticate(request)).map {
+      result =>
+        assertEquals(result.left.toOption, Some(UpstreamCredentials.Failure.Transport))
     }
   }
 

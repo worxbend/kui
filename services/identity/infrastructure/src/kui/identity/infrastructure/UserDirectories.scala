@@ -1,5 +1,6 @@
 package kui.identity.infrastructure
 
+import cats.Functor
 import cats.effect.kernel.Sync
 import cats.syntax.all.*
 import io.circe.{Json, JsonObject}
@@ -7,7 +8,8 @@ import org.typelevel.log4cats.StructuredLogger
 
 import kui.config.FormUserConfig
 import kui.config.store.{ConfigStore, SecretJson, StoreHealth, StoreKey, StoreRecord, StoreSection}
-import kui.identity.domain.{PasswordHash, UpdateRefused, UserDirectory, UserRecord}
+import kui.identity.domain.{PasswordHash, UpdateFailure, UpdateRefused, UserDirectory, UserRecord}
+import kui.kernel.error.{ErrorCode, KuiError}
 import kui.kernel.{Secret, UserName}
 
 /** The accounts an operator wrote in `kui.auth.users[]`, and nothing else (AU-002).
@@ -158,6 +160,9 @@ object StoredUserDirectory {
         }
 
       def update(record: UserRecord): F[Either[UpdateRefused, Unit]] =
+        updateOutcome(record).map(_.leftMap(failure => UpdateRefused(failure.message)))
+
+      override def updateOutcome(record: UserRecord)(using Functor[F]): F[Either[UpdateFailure, Unit]] =
         (for {
           existing <- store.get(keyFor(record.name.value))
           written <- store.put(
@@ -166,13 +171,39 @@ object StoredUserDirectory {
             existing.map(_.version),
             record.name.value
           )
-        } yield written.bimap(error => UpdateRefused(error.message), _ => ()))
+        } yield written.bimap(classifyWriteError, _ => ()))
           .handleErrorWith(error =>
             logger
               .error(error)("identity: a password change could not be written to the metadata store")
-              .as(Left(UpdateRefused("the change could not be saved; KUI's metadata store is not available")))
+              .as(
+                Left(
+                  UpdateFailure.Unavailable(
+                    "the change could not be saved; KUI's metadata store is not available"
+                  )
+                )
+              )
           )
     }
+
+  /** Exhaustively classifies a `ConfigStore.put` failure by its wire `ErrorCode` so transient outages,
+    * indeterminate write timeouts, and optimistic-lock conflicts are never flattened into read-only refusals.
+    */
+  private[infrastructure] def classifyWriteError(error: KuiError): UpdateFailure = error.code match {
+    case ErrorCode.StoreNotConfigured => UpdateFailure.NotConfigured(error.message)
+    case ErrorCode.ReadOnly | ErrorCode.Unsupported => UpdateFailure.ReadOnly(error.message)
+    case ErrorCode.ConfigVersionConflict => UpdateFailure.Conflict(error.message)
+    case ErrorCode.Timeout | ErrorCode.StoreReplayTimeout => UpdateFailure.Timeout(error.message)
+    case ErrorCode.StoreUnavailable | ErrorCode.UpstreamUnavailable | ErrorCode.UpstreamUnusable |
+        ErrorCode.UpstreamAuth | ErrorCode.UpstreamKsql | ErrorCode.StoreTopicIncompatible |
+        ErrorCode.StoreEnvelope | ErrorCode.StoreCrypto | ErrorCode.SerdeUnavailable | ErrorCode.Internal |
+        ErrorCode.ClusterNotFound | ErrorCode.TopicNotFound | ErrorCode.SchemaNotFound |
+        ErrorCode.Validation | ErrorCode.ConnectRebalancing | ErrorCode.GroupNotFound |
+        ErrorCode.GroupNotEmpty | ErrorCode.InvalidState | ErrorCode.FilterCompile |
+        ErrorCode.ConnectorOffsets | ErrorCode.Forbidden | ErrorCode.Unauthenticated |
+        ErrorCode.CursorExpired | ErrorCode.CursorInvalid | ErrorCode.CursorTooLarge |
+        ErrorCode.RouteNotFound =>
+      UpdateFailure.Unavailable(error.message)
+  }
 
   /** The stored shape: the encoded hash, marked as a secret so the store encrypts it (ADR-044). */
   private def payloadOf(hash: PasswordHash): Json =

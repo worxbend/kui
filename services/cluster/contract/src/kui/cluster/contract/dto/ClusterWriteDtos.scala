@@ -5,6 +5,7 @@ import io.circe.{Codec, HCursor, Json}
 import sttp.tapir.Schema
 
 import kui.kernel.Secret
+import kui.kernel.cluster.{ClientProperties, PropertyValue}
 
 /** Keystore or truststore material, as a caller supplies it.
   *
@@ -158,7 +159,24 @@ final case class ClusterWriteRequest(
     security: ClusterSecurityWrite,
     properties: Map[String, String],
     admin: AdminTuningWrite
-)
+) {
+
+  /** Redacts every sensitive entry in `properties` alongside the `Secret`-wrapped fields in `security` so
+    * accidentally logging or formatting a write request cannot expose plaintext credentials.
+    */
+  override def toString: String = {
+    val redactedProperties = properties.toList
+      .sortBy(_._1)
+      .map { (key, value) =>
+        val shown =
+          if ClientProperties.isSensitiveKey(key.trim) then PropertyValue.RedactedMarker else value
+        s"$key=$shown"
+      }
+      .mkString(", ")
+
+    s"ClusterWriteRequest($name,$readOnly,$bootstrapServers,$security,Map($redactedProperties),$admin)"
+  }
+}
 
 object ClusterWriteRequest {
 

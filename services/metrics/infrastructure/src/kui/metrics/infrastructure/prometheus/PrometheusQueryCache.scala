@@ -2,7 +2,6 @@ package kui.metrics.infrastructure.prometheus
 
 import scala.concurrent.duration.FiniteDuration
 
-import cats.effect.kernel.Outcome
 import cats.effect.std.Supervisor
 import cats.effect.syntax.all.*
 import cats.effect.{Deferred, Ref, Resource, Temporal}
@@ -105,7 +104,7 @@ object PrometheusQueryCache {
       waiters: Int
   )
 
-  sealed private trait Decision[F[_], +V]
+  sealed private trait Decision[F[_], V]
 
   private object Decision {
     final case class Hit[F[_], V](value: V) extends Decision[F, V]
@@ -143,9 +142,14 @@ object PrometheusQueryCache {
                 QueryCacheAccess.Hit
               ).pure[F]
             case Decision.Join(running) =>
-              poll(running.get).map(result => lookupOf(result, QueryCacheAccess.Coalesced))
+              poll(running.get)
+                .onCancel(decrementWaiter(key, running))
+                .map(result => lookupOf(result, QueryCacheAccess.Coalesced))
             case Decision.Load() =>
-              supervisor.supervise(runLoad(key, candidate, load, isTransient)) *>
+              supervisor
+                .supervise(runLoad(key, candidate, load, isTransient))
+                .void
+                .handleErrorWith(_ => clearAndComplete(key, candidate, cacheClosed)) *>
                 poll(candidate.get).map(result => lookupOf(result, QueryCacheAccess.Loaded))
             case Decision.Closed() =>
               lookupOf(cacheClosed.asLeft[CachedQuery[V]], QueryCacheAccess.Loaded).pure[F]
@@ -177,7 +181,28 @@ object PrometheusQueryCache {
       )
 
     private[prometheus] def close: F[Unit] =
-      state.update(_.copy(entries = Map.empty, inFlight = Map.empty, weightBytes = 0L, closed = true))
+      Temporal[F].uncancelable { _ =>
+        state
+          .modify { current =>
+            val pending = current.inFlight.values.map(_.gate).toList
+            val next = State.empty[F, K, V].copy(closed = true)
+            (next, pending)
+          }
+          .flatMap(_.traverse_(_.complete(Left(cacheClosed)).void))
+      }
+
+    private def decrementWaiter(
+        key: K,
+        gate: Deferred[F, Either[KuiError, CachedQuery[V]]]
+    ): F[Unit] =
+      state.update { current =>
+        current.inFlight.get(key) match {
+          case Some(flight) if flight.gate eq gate =>
+            val updated = flight.copy(waiters = math.max(0, flight.waiters - 1))
+            current.copy(inFlight = current.inFlight.updated(key, updated))
+          case _ => current
+        }
+      }
 
     private def register(
         key: K,
@@ -218,26 +243,29 @@ object PrometheusQueryCache {
         load: F[Either[KuiError, V]],
         isTransient: KuiError => Boolean
     ): F[Unit] =
-      load.attempt
-        .flatMap {
-          case Right(result) => finish(key, result, isTransient)
-          case Left(_) => finish(key, Left(loadFailed), isTransient)
+      Temporal[F]
+        .uncancelable { poll =>
+          poll(load.attempt)
+            .flatMap { attempt =>
+              val outcome = attempt.fold(_ => Left(loadFailed), identity)
+              finish(key, gate, outcome, isTransient).flatMap(result => gate.complete(result).void)
+            }
+            .handleErrorWith(_ => clearAndComplete(key, gate, loadFailed))
         }
-        .flatMap(result => gate.complete(result).void)
-        .guaranteeCase {
-          case Outcome.Succeeded(_) => Temporal[F].unit
-          case Outcome.Errored(_) => clearAndComplete(key, gate, loadFailed)
-          case Outcome.Canceled() => clearAndComplete(key, gate, loadCancelled)
-        }
+        .onCancel(clearAndComplete(key, gate, loadCancelled))
 
     private def finish(
         key: K,
+        gate: Deferred[F, Either[KuiError, CachedQuery[V]]],
         result: Either[KuiError, V],
         isTransient: KuiError => Boolean
     ): F[Either[KuiError, CachedQuery[V]]] =
       Temporal[F].monotonic.flatMap { now =>
         state.modify { current =>
-          val withoutFlight = prune(current.copy(inFlight = current.inFlight - key), now)
+          val nextInFlight =
+            if current.inFlight.get(key).exists(_.gate eq gate) then current.inFlight - key
+            else current.inFlight
+          val withoutFlight = prune(current.copy(inFlight = nextInFlight), now)
           result match {
             case Right(value) if !withoutFlight.closed =>
               val inserted = insert(withoutFlight, key, value, now)
@@ -304,8 +332,11 @@ object PrometheusQueryCache {
         gate: Deferred[F, Either[KuiError, CachedQuery[V]]],
         error: KuiError
     ): F[Unit] =
-      state.update(current => current.copy(inFlight = current.inFlight - key)) *>
-        gate.complete(Left(error)).void
+      state.update { current =>
+        if current.inFlight.get(key).exists(_.gate eq gate) then
+          current.copy(inFlight = current.inFlight - key)
+        else current
+      } *> gate.complete(Left(error)).void
   }
 
   private val cacheClosed: KuiError =

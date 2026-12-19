@@ -229,7 +229,8 @@ final class SecretLeakSuite extends CatsEffectSuite {
       method: String,
       path: String,
       body: Option[String],
-      headers: Map[String, String]
+      headers: Map[String, String],
+      kind: PrincipalKind
   ): IO[Response[String]] =
     IO.realTimeInstant
       .flatMap(now =>
@@ -237,7 +238,7 @@ final class SecretLeakSuite extends CatsEffectSuite {
           PrincipalClaims(
             subject = kui.kernel.UserName.unsafe("alice"),
             roles = Set.empty,
-            kind = PrincipalKind.Session,
+            kind = kind,
             sessionRef = None,
             issuedAt = now,
             expiresAt = now.plusSeconds(60L),
@@ -267,11 +268,14 @@ final class SecretLeakSuite extends CatsEffectSuite {
           .send(service.backend)
       }
 
+  private def principalKindFor(endpoint: AnyEndpoint): PrincipalKind =
+    if endpoint == ProfileEndpoints.profile then PrincipalKind.System else PrincipalKind.Session
+
   private def responses: IO[(ClusterTestServer, List[(String, Response[String])])] =
     server.use { service =>
       requests
-        .traverse((_, method, path, body, headers) =>
-          call(service, method, path, body, headers).map(s"$method $path" -> _)
+        .traverse((endpoint, method, path, body, headers) =>
+          call(service, method, path, body, headers, principalKindFor(endpoint)).map(s"$method $path" -> _)
         )
         .map(service -> _)
     }
@@ -336,8 +340,8 @@ final class SecretLeakSuite extends CatsEffectSuite {
     server
       .use { service =>
         for {
-          _ <- requests.traverse_((_, method, path, body, headers) =>
-            call(service, method, path, body, headers)
+          _ <- requests.traverse_((endpoint, method, path, body, headers) =>
+            call(service, method, path, body, headers, principalKindFor(endpoint))
           )
           entries <- service.logger.entries
           spans <- service.telemetry.finishedSpans
@@ -352,6 +356,16 @@ final class SecretLeakSuite extends CatsEffectSuite {
           assert(spans.nonEmpty, "no span was recorded, so this assertion proved nothing")
         }
       }
+  }
+
+  test("aSessionCallerCannotReadSecretsFromTheProfileEndpoint") {
+    server.use { service =>
+      call(service, "GET", "/internal/v1/clusters/prod-eu/profile", None, Map.empty, PrincipalKind.Session)
+        .map { response =>
+          assertEquals(response.code.code, 403, response.body)
+          assert(!response.body.contains(canary), response.body)
+        }
+    }
   }
 
   test("theRedactedClusterDtoStillRedacts") {

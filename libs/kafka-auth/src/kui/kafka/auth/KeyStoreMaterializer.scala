@@ -1,16 +1,14 @@
 package kui.kafka.auth
 
-import java.util.Base64
-
 import cats.effect.{Async, Resource}
 import cats.syntax.all.*
 import fs2.Stream
 import fs2.io.file.{Files, Flag, Flags, Path, PosixPermissions}
 
 import kui.kafka.auth.ClientPropertyRenderer.StoreRole
+import kui.kernel.ClusterId
 import kui.kernel.cluster.*
 import kui.kernel.error.{DomainError, FieldError, InfrastructureError, KuiError}
-import kui.kernel.{ClusterId, Secret, ValidationError}
 
 /** Writes inline keystores to disk for exactly as long as a client needs them.
   *
@@ -95,7 +93,7 @@ object KeyStoreMaterializer {
 
     needed
       .traverse { (role, field, base64) =>
-        decode(base64, field).toValidatedNel.map(role -> _)
+        Base64Decoding.decodeBytes(base64, field).toValidatedNel.map(role -> _)
       }
       .toEither
       .leftMap(errors =>
@@ -105,13 +103,6 @@ object KeyStoreMaterializer {
         )
       )
   }
-
-  private def decode(base64: Secret[String], field: String): Either[ValidationError, Array[Byte]] =
-    scala.util
-      .Try(Base64.getDecoder.decode(base64.value.replaceAll("\\s", "")))
-      .toEither
-      .left
-      .map(_ => ValidationError.Format(field, "valid base64", "<the configured value>"))
 
   // ------------------------------------------------------------------ writing
 

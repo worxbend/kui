@@ -16,8 +16,8 @@ import kui.config.store.{
   StoreRecord,
   StoreSection
 }
-import kui.identity.domain.{PasswordAlgorithm, PasswordHash, UserDirectory, UserRecord}
-import kui.kernel.error.KuiError
+import kui.identity.domain.{PasswordAlgorithm, PasswordHash, UpdateFailure, UserDirectory, UserRecord}
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{Secret, UserName}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
@@ -228,6 +228,73 @@ final class UserDirectoriesSuite extends KuiIOSuite {
       assertEquals(found.map(_.name.value), Some("Ada"))
       assert(blankResult.isLeft, "blank configured username must fail fast")
       assert(overlongResult.isLeft, "overlong configured username must fail fast")
+    }
+  }
+
+  test("StoredUserDirectory.updateOutcome classifies ConfigStore errors without flattening into ReadOnly") {
+    def failingStore(result: IO[Either[KuiError, StoreRecord]]): ConfigStore[IO] =
+      new StubStore {
+        override def put(
+            key: StoreKey,
+            payload: Json,
+            baseVersion: Option[Long],
+            updatedBy: String
+        ): IO[Either[KuiError, StoreRecord]] = result
+      }
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      notConfigured <- StoredUserDirectory
+        .make[IO](configured, failingStore(IO.pure(Left(ConfigStore.notConfigured))), logger)
+        .updateOutcome(account.withPassword(changed))
+      readOnly <- StoredUserDirectory
+        .make[IO](
+          configured,
+          failingStore(IO.pure(Left(ApplicationError.Refused(ErrorCode.ReadOnly, "read-only store")))),
+          logger
+        )
+        .updateOutcome(account.withPassword(changed))
+      conflict <- StoredUserDirectory
+        .make[IO](
+          configured,
+          failingStore(
+            IO.pure(Left(ApplicationError.Refused(ErrorCode.ConfigVersionConflict, "stale version")))
+          ),
+          logger
+        )
+        .updateOutcome(account.withPassword(changed))
+      timedOut <- StoredUserDirectory
+        .make[IO](
+          configured,
+          failingStore(IO.pure(Left(InfrastructureError.Timeout("store.put", 5000L)))),
+          logger
+        )
+        .updateOutcome(account.withPassword(changed))
+      unavailable <- StoredUserDirectory
+        .make[IO](
+          configured,
+          failingStore(
+            IO.pure(Left(InfrastructureError.Remote(ErrorCode.StoreUnavailable, "broker down", Nil)))
+          ),
+          logger
+        )
+        .updateOutcome(account.withPassword(changed))
+      thrown <- StoredUserDirectory
+        .make[IO](
+          configured,
+          failingStore(IO.raiseError(new RuntimeException("boom"))),
+          logger
+        )
+        .updateOutcome(account.withPassword(changed))
+      configuredReadOnly <- configured.updateOutcome(account.withPassword(changed))
+    } yield {
+      assertEquals(notConfigured, Left(UpdateFailure.NotConfigured(ConfigStore.notConfigured.message)))
+      assertEquals(readOnly, Left(UpdateFailure.ReadOnly("read-only store")))
+      assertEquals(conflict, Left(UpdateFailure.Conflict("stale version")))
+      assertEquals(timedOut, Left(UpdateFailure.Timeout("store.put did not finish within 5000ms")))
+      assertEquals(unavailable, Left(UpdateFailure.Unavailable("broker down")))
+      assert(thrown.left.toOption.exists(_.isInstanceOf[UpdateFailure.Unavailable]), thrown.toString)
+      assertEquals(configuredReadOnly, Left(UpdateFailure.ReadOnly(ConfiguredUserDirectory.ReadOnly.message)))
     }
   }
 

@@ -389,4 +389,61 @@ final class ClusterSerdeSourceSuite extends KuiIOSuite {
       })
     }
   }
+
+  test(
+    "decodeWithError attributes refusal, skipped unavailable serde, and decode failure to the failed serde"
+  ) {
+    sourceOver { source =>
+      for {
+        // 1. Explicit refusal: requested unavailable registry serde.
+        refused <- source.decodeWithError(
+          cluster,
+          topic,
+          Target.Value,
+          requested = Some(registry),
+          bytes = Some("""{"id":7}""".getBytes("UTF-8"))
+        )
+        // 2. Skipped unavailable configured serde when fall-through JSON succeeds.
+        skippedOnSuccess <- source.decodeWithError(
+          cluster,
+          topic,
+          Target.Value,
+          requested = None,
+          bytes = Some("""{"id":7}""".getBytes("UTF-8"))
+        )
+        // 3. Skipped unavailable configured serde when fall-through JSON also fails.
+        skippedOnFailure <- source.decodeWithError(
+          cluster,
+          topic,
+          Target.Value,
+          requested = None,
+          bytes = Some(NotUtf8)
+        )
+        // 4. Direct decode failure: explicitly requested JSON on invalid bytes.
+        directFailure <- source.decodeWithError(
+          cluster,
+          topic,
+          Target.Value,
+          requested = Some(SerdeName.Json),
+          bytes = Some(NotUtf8)
+        )
+      } yield {
+        assertEquals(refused._1.serde, SerdeName.Fallback)
+        assertEquals(refused._2.map(_.target), Some(Target.Value))
+        assertEquals(refused._2.map(_.serde), Some(registry))
+
+        assertEquals(skippedOnSuccess._1.serde, SerdeName.Json)
+        assertEquals(skippedOnSuccess._2.map(_.target), Some(Target.Value))
+        assertEquals(skippedOnSuccess._2.map(_.serde), Some(registry))
+
+        assertEquals(skippedOnFailure._1.serde, SerdeName.Fallback)
+        assertEquals(skippedOnFailure._2.map(_.target), Some(Target.Value))
+        assertEquals(skippedOnFailure._2.map(_.serde), Some(registry))
+
+        assertEquals(directFailure._1.serde, SerdeName.Fallback)
+        assertEquals(directFailure._2.map(_.target), Some(Target.Value))
+        assertEquals(directFailure._2.map(_.serde), Some(SerdeName.Json))
+      }
+    }
+  }
 }

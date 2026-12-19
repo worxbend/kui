@@ -347,7 +347,7 @@ final class LiveTopicSnapshotsSuite extends KuiIOSuite {
         .attempt
       kept <- previous.get
     } yield {
-      assert(outcome.isLeft)
+      assertEquals(outcome, Left(SnapshotLoadFailure(InfrastructureError.Timeout("kafka: down", 0L))))
       assertEquals(kept, Some(initial))
     }
   }

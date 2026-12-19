@@ -299,6 +299,60 @@ final class JwsPrincipalCodecSuite extends ScalaCheckSuite {
     )
   }
 
+  property("sha256Hex always produces 64 lowercase hex characters matching zero-padded bytes") {
+    forAll(Gen.listOf(Gen.choose(Byte.MinValue, Byte.MaxValue)).map(_.toArray)) { bytes =>
+      val hex = RequestDigests.sha256Hex(bytes)
+      val reference = java.security.MessageDigest
+        .getInstance("SHA-256")
+        .digest(bytes)
+        .map(b => f"${b & 0xff}%02x")
+        .mkString
+      assertEquals(hex.length, 64)
+      assertEquals(hex, reference)
+    }
+  }
+
+  test("signingKeyAt breaks equal notBefore ties by first configuration occurrence") {
+    val first = key("first-tie", 11, now.minusSeconds(60))
+    val second = key("second-tie", 12, now.minusSeconds(60))
+    val older = key("older", 10, now.minusSeconds(120))
+    val tieCodec = codecOf(older, first, second)
+
+    val token = sign(claims(), by = tieCodec)
+    assert(codecOf(first).verify(token, service, digest, now).exists(_.isRight))
+    assertEquals(
+      codecOf(second).verify(token, service, digest, now),
+      Right(Left(PrincipalError.UnknownKeyId("first-tie")))
+    )
+  }
+
+  test("reused JwsCodec signer and verifier remain thread-safe under concurrent calls") {
+    import java.util.concurrent.{Callable, Executors}
+
+    val pool = Executors.newFixedThreadPool(4)
+    try {
+      val tasks = (1 to 32).map { i =>
+        val req = RequestDigests.of("POST", s"/internal/v1/topics/$i", s"""{"n":$i}""".getBytes("UTF-8"))
+        val c = claims(request = req)
+        new Callable[Either[String, Unit]] {
+          def call(): Either[String, Unit] =
+            for {
+              token <- codec.sign(c).left.map(_.toString)
+              verified <- codec.verify(token, service, req, now).left.map(_.toString)
+              principal <- verified.left.map(_.toString)
+              _ <- Either.cond(principal == c.principal, (), s"principal mismatch: $principal")
+            } yield ()
+        }
+      }
+      val futures = tasks.map(pool.submit)
+      futures.foreach { f =>
+        assertEquals(f.get(), Right(()))
+      }
+    } finally {
+      val _ = pool.shutdownNow()
+    }
+  }
+
   test("tokens signed with HS384 or HS512 are rejected even with a matching key and issuer") {
     val wideSecret = Array.fill[Byte](64)(42)
     val wideKey = SigningKey("k512", Secret(wideSecret), now.minusSeconds(60))

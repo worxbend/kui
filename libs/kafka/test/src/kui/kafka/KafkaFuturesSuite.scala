@@ -4,7 +4,7 @@ import java.util.concurrent.{CompletionException, ExecutionException}
 
 import scala.concurrent.duration.*
 
-import cats.effect.{IO, Ref}
+import cats.effect.{Deferred, IO, Ref}
 import org.apache.kafka.common.errors.TimeoutException
 import org.apache.kafka.common.internals.KafkaFutureImpl
 
@@ -109,5 +109,69 @@ final class KafkaFuturesSuite extends KuiIOSuite {
       _ <- fiber.join
       name <- observed.get
     } yield assertEquals(name.map(_ == "kafka-admin-io"), Some(false), s"ran on $name")
+  }
+
+  test("withPendingCancelsUnawaitedSiblingFuturesOnEarlyErrorAndLeavesDoneFuturesAlone") {
+    val boom = new TimeoutException("first future timed out")
+
+    for {
+      done <- pending[String]
+      _ <- IO(done.complete("already-done"))
+      failing <- pending[String]
+      _ <- IO(failing.completeExceptionally(boom))
+      unawaited1 <- pending[String]
+      unawaited2 <- pending[String]
+      outcome <- KafkaFutures
+        .withPending(
+          acquire = IO.pure(List(done, failing, unawaited1, unawaited2)),
+          pending = identity
+        )(futures => KafkaFutures.fromFuture(IO.pure(futures(1))))
+        .attempt
+      doneCancelled <- IO(done.isCancelled)
+      unawaited1Cancelled <- IO(unawaited1.isCancelled)
+      unawaited2Cancelled <- IO(unawaited2.isCancelled)
+    } yield {
+      assert(outcome.left.exists(_ eq boom), s"expected original error, got $outcome")
+      assert(!doneCancelled, "an already-completed future should not be marked cancelled")
+      assert(unawaited1Cancelled, "first unawaited sibling future was left pending after error")
+      assert(unawaited2Cancelled, "second unawaited sibling future was left pending after error")
+    }
+  }
+
+  test("withPendingCancelsAllPendingFuturesOnFiberCancellation") {
+    for {
+      f1 <- pending[String]
+      f2 <- pending[String]
+      started <- Deferred[IO, Unit]
+      fiber <- KafkaFutures
+        .withPending(
+          acquire = IO.pure(List(f1, f2)),
+          pending = identity
+        )(_ => started.complete(()) >> IO.never[Unit])
+        .start
+      _ <- started.get
+      _ <- fiber.cancel
+      f1Cancelled <- IO(f1.isCancelled)
+      f2Cancelled <- IO(f2.isCancelled)
+    } yield {
+      assert(f1Cancelled, "first pending future was not cancelled on fiber cancellation")
+      assert(f2Cancelled, "second pending future was not cancelled on fiber cancellation")
+    }
+  }
+
+  test("withPendingDoesNotCancelFuturesWhenUseSucceeds") {
+    for {
+      awaited <- pending[String]
+      _ <- IO(awaited.complete("ok"))
+      other <- pending[String]
+      value <- KafkaFutures.withPending(
+        acquire = IO.pure((awaited, other)),
+        pending = pair => List(pair._1, pair._2)
+      )(pair => KafkaFutures.fromFuture(IO.pure(pair._1)))
+      otherCancelled <- IO(other.isCancelled)
+    } yield {
+      assertEquals(value, "ok")
+      assert(!otherCancelled, "withPending cancelled a future even though use succeeded")
+    }
   }
 }

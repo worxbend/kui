@@ -1,14 +1,18 @@
 package kui.schema.application
 
+import scala.concurrent.duration.DurationInt
+
+import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO, Ref}
+import org.typelevel.log4cats.StructuredLogger
 
 import kui.kernel.Subject
 import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
 import kui.schema.domain.*
 import kui.security.Principal
-import kui.security.audit.{AuditSink, MutationOutcome, MutationRecord}
+import kui.security.audit.{AuditSink, MutationAuditPolicy, MutationOutcome, MutationRecord}
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 final class SchemaRegistrationAuditSuite extends KuiIOSuite {
   private val subject = Subject.unsafe("orders-value")
@@ -145,5 +149,61 @@ final class SchemaRegistrationAuditSuite extends KuiIOSuite {
       _ <- fiber.cancel
       written <- records.get
     } yield assertEquals(written.map(_.outcome), List(MutationOutcome.Unknown))
+  }
+
+  test("a failing structured logger cannot replace Right(RegisteredVersion) or mis-audit Succeeded") {
+    for {
+      registry <- SchemaRig.registry()
+      records <- Ref.of[IO, List[MutationRecord]](Nil)
+      failingLogger = new FailingStructuredLogger[IO](new IllegalStateException("log backend down"))
+      useCase = RegisterSchemaUseCase.make[IO](
+        SchemaRig.registries(registry),
+        new RecordingAudit(records),
+        failingLogger
+      )
+      registered <- useCase.register(Principal.Anonymous, SchemaRig.WithRegistry, subject, proposed)
+      refused <- useCase.register(Principal.Anonymous, SchemaRig.ReadOnly, subject, proposed)
+      written <- records.get
+    } yield {
+      assert(registered.isRight, clue = registered)
+      assertEquals(
+        refused,
+        Left(MutationAuditPolicy.readOnlyRefusal("Read only", RegisterSchemaUseCase.Operation))
+      )
+      assertEquals(written.map(_.outcome), List(MutationOutcome.Succeeded, MutationOutcome.Refused))
+    }
+  }
+
+  test("late cancellation during post-registration logging still audits Succeeded once") {
+    TestControl.executeEmbed {
+      for {
+        logStarted <- Deferred[IO, Unit]
+        releaseLog <- Deferred[IO, Unit]
+        registry <- SchemaRig.registry()
+        records <- Ref.of[IO, List[MutationRecord]](Nil)
+        baseLogger <- FakeStructuredLogger[IO]
+        blockingLogger = new StructuredLogger[IO] {
+          export baseLogger.{error, warn, debug, trace, info as baseInfo}
+          def info(ctx: Map[String, String])(msg: => String): IO[Unit] =
+            logStarted.complete(()) >> releaseLog.get >> baseInfo(ctx)(msg)
+          def info(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] =
+            baseInfo(ctx, t)(msg)
+          def info(message: => String): IO[Unit] = baseInfo(message)
+          def info(t: Throwable)(message: => String): IO[Unit] = baseInfo(t)(message)
+        }
+        useCase = RegisterSchemaUseCase.make[IO](
+          SchemaRig.registries(registry),
+          new RecordingAudit(records),
+          blockingLogger
+        )
+        running <- useCase.register(Principal.Anonymous, SchemaRig.WithRegistry, subject, proposed).start
+        _ <- logStarted.get
+        cancelling <- running.cancel.start
+        _ <- IO.sleep(1.milli)
+        _ <- releaseLog.complete(())
+        _ <- cancelling.joinWithNever
+        written <- records.get
+      } yield assertEquals(written.map(_.outcome), List(MutationOutcome.Succeeded))
+    }
   }
 }

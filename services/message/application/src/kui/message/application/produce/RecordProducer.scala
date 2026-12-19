@@ -2,6 +2,8 @@ package kui.message.application.produce
 
 import java.time.Instant
 
+import scala.compiletime.asMatchable
+
 import cats.effect.kernel.Resource
 
 import kui.kernel.error.KuiError
@@ -32,7 +34,36 @@ final case class RawProducerRecord(
     value: Option[Array[Byte]],
     headers: List[RawHeader],
     timestamp: Option[Instant] = None
-)
+) {
+
+  override def equals(other: Any): Boolean =
+    other.asMatchable match {
+      case that: RawProducerRecord =>
+        (this eq that) || (
+          topic == that.topic &&
+            partition == that.partition &&
+            RawHeader.sameBytes(key, that.key) &&
+            RawHeader.sameBytes(value, that.value) &&
+            headers == that.headers &&
+            timestamp == that.timestamp
+        )
+      case _ => false
+    }
+
+  override def hashCode(): Int =
+    (
+      topic,
+      partition,
+      RawHeader.bytesHash(key),
+      RawHeader.bytesHash(value),
+      headers,
+      timestamp
+    ).##
+}
+
+object RawProducerRecord {
+  given CanEqual[RawProducerRecord, RawProducerRecord] = CanEqual.derived
+}
 
 /** Writing records, stated so that the use cases above never see a Kafka type.
   *

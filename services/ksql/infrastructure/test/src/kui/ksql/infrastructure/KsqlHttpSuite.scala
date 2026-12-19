@@ -3,9 +3,12 @@ package kui.ksql.infrastructure
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
+
+import scala.concurrent.duration.DurationInt
 
 import cats.data.NonEmptyList
-import cats.effect.{IO, Ref, Resource}
+import cats.effect.{Deferred, IO, Ref, Resource}
 import com.sun.net.httpserver.HttpServer
 import fs2.{Chunk, Stream}
 import sttp.capabilities.fs2.Fs2Streams
@@ -938,6 +941,124 @@ final class KsqlHttpSuite extends KuiIOSuite {
         case other => fail(s"expected single Unreachable frame, got $other")
       }
       assertEquals(upstreamFrames, List(Left(timeoutError)))
+    }
+  }
+
+  test("rows halts immediately after an error frame and never emits trailing rows") {
+    val chunks =
+      "[{\"header\":{\"queryId\":\"q\",\"schema\":\"`ID` STRING\"}},\n" +
+        "{\"errorMessage\":{\"message\":\"the query was terminated\"}},\n" +
+        "{\"row\":{\"columns\":[\"should-never-appear\"]}},\n"
+
+    val statement = KsqlStatement.parse("SELECT * FROM ORDERS EMIT CHANGES;").toOption.get
+
+    server(PartialFunction.empty, streamBody = chunks)
+      .rows(statement)
+      .compile
+      .toList
+      .map { frames =>
+        assertEquals(frames.size, 2, clue = frames)
+        assertEquals(frames.head, Right(QueryFrame.Header(List("ID"))))
+        assertEquals(frames.last.left.toOption.map(_.code), Some(ErrorCode.UpstreamKsql))
+      }
+  }
+
+  test("cancelling or timing out rows over loopback HttpTls(streaming = 1) releases the streaming slot") {
+    val headerLine = "[{\"header\":{\"queryId\":\"q\",\"schema\":\"`ID` STRING\"}},\n"
+    val rowLine = "{\"row\":{\"columns\":[\"17\"]}},\n"
+    val finalLine = "{\"finalMessage\":\"Limit Reached\"}]\n"
+    val calls = new AtomicInteger(0)
+
+    val loopback: Resource[IO, (HttpServer, CountDownLatch)] =
+      for {
+        pool <- Resource.make(IO.delay(Executors.newCachedThreadPool()))(exec =>
+          IO.blocking(exec.shutdownNow()).void
+        )
+        releaseStalled <- Resource.eval(IO.delay(new CountDownLatch(1)))
+        running <- Resource.make(IO.blocking {
+          val srv = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+          srv.setExecutor(pool)
+          val _ = srv.createContext(
+            "/query",
+            exchange => {
+              val n = calls.incrementAndGet()
+              val _ = exchange.getRequestBody.readAllBytes()
+              exchange.getResponseHeaders.add("Content-Type", KsqlHttp.MediaType)
+              exchange.sendResponseHeaders(200, 0L)
+              val out = exchange.getResponseBody
+              if n <= 3 then {
+                // First 3 calls send headers + header frame and stall until client cancels/times out.
+                out.write(headerLine.getBytes(StandardCharsets.UTF_8))
+                out.flush()
+                val _ = releaseStalled.await(15L, TimeUnit.SECONDS)
+              } else {
+                // Final verification call completes cleanly; succeeds only if the sole streaming slot was freed.
+                out.write((headerLine + rowLine + finalLine).getBytes(StandardCharsets.UTF_8))
+                out.flush()
+              }
+              out.close()
+              exchange.close()
+            }
+          )
+          srv.start()
+          srv
+        })(srv => IO.blocking(srv.stop(0)))
+        _ <- Resource.onFinalize(IO.delay(releaseStalled.countDown()))
+      } yield (running, releaseStalled)
+
+    val statement = KsqlStatement.parse("SELECT * FROM ORDERS EMIT CHANGES;").toOption.get
+    val callsStub: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ => IO.pure(ResponseStub.adjust("[]", StatusCode.Ok): sttp.client4.Response[StubBody]))
+
+    loopback.use { case (running, _) =>
+      val url = SafeUrl.unsafe(s"http://127.0.0.1:${running.getAddress.getPort}")
+      val capacity = HttpTls.Capacity(finite = 1, streaming = 1, queuedPerPool = 0)
+      HttpTls.resource[IO](HttpTlsConfig.Default, UrlPolicy.Dev, capacity).use { transport =>
+        val shortTimeout = new KsqlHttp[IO](
+          callsStub,
+          transport,
+          url,
+          120.millis,
+          KsqlCredentials.anonymous[IO]
+        )
+        val longTimeout = new KsqlHttp[IO](
+          callsStub,
+          transport,
+          url,
+          5.seconds,
+          KsqlCredentials.anonymous[IO]
+        )
+
+        for {
+          // 1. Downstream stops after header via `.take(1)`.
+          taken <- longTimeout.rows(statement).take(1).compile.toList
+          // 2. Fiber cancelled while streaming an open response.
+          gotHeader <- Deferred[IO, Unit]
+          fiber <- longTimeout
+            .rows(statement)
+            .evalTap(_ => gotHeader.complete(()).void)
+            .compile
+            .drain
+            .start
+          _ <- gotHeader.get
+          _ <- fiber.cancel
+          // 3. Stream interrupted by `streamTimeout`.
+          timedOut <- shortTimeout.rows(statement).compile.toList
+          // 4. With streaming = 1 and queuedPerPool = 0, any leaked slot immediately fails with CapacityExceeded.
+          fresh <- longTimeout.rows(statement).compile.toList.timeout(5.seconds)
+        } yield {
+          assertEquals(taken, List(Right(QueryFrame.Header(List("ID")))))
+          assertEquals(timedOut, List(Right(QueryFrame.Header(List("ID")))))
+          assertEquals(
+            fresh,
+            List(
+              Right(QueryFrame.Header(List("ID"))),
+              Right(QueryFrame.Row(QueryRow(List(Some("17"))))),
+              Right(QueryFrame.Ended(exhausted = true))
+            )
+          )
+        }
+      }
     }
   }
 }

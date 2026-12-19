@@ -98,6 +98,29 @@ object KsqlRoutes {
       logger: StructuredLogger[F],
       config: SseConfig
   ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    streamWith[F](ksql, secured, logger)(source =>
+      Sse.stream(source, config, KsqlApi.StreamName, telemetry, logger)
+    )
+
+  /** Same as [[stream]], reusing pre-allocated [[Sse.Instruments]] across push-query connections instead of
+    * re-registering OpenTelemetry instruments on every incoming SSE request.
+    */
+  def stream[F[_]: Async](
+      ksql: KsqlUseCases[F],
+      secured: KsqlApi.Securing[F],
+      instruments: Sse.Instruments[F],
+      logger: StructuredLogger[F],
+      config: SseConfig
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    streamWith[F](ksql, secured, logger)(source =>
+      Sse.stream(source, config, KsqlApi.StreamName, instruments, logger)
+    )
+
+  private def streamWith[F[_]: Async](
+      ksql: KsqlUseCases[F],
+      secured: KsqlApi.Securing[F],
+      logger: StructuredLogger[F]
+  )(wrap: Stream[F, SseEvent] => Stream[F, SseEvent]): List[ServerEndpoint[Fs2Streams[F], F]] =
     List(
       secured.stream(KsqlStreamEndpoint.endpoint[F]) { principal => ctx => (cluster, statement) =>
         for {
@@ -108,17 +131,13 @@ object KsqlRoutes {
           answer <- ksql.stream(principal, cluster, statement)
         } yield answer.map { rows =>
           Sse.encode(
-            Sse.stream(
+            wrap(
               Sse.withErrorEvent(
                 frames(rows, correlationId),
                 correlationId,
                 logger,
                 KsqlApi.StreamName
-              ),
-              config,
-              KsqlApi.StreamName,
-              telemetry,
-              logger
+              )
             )
           )
         }

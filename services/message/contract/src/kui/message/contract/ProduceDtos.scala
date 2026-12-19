@@ -224,6 +224,8 @@ object ResendFailureDto {
       )
   )
   given Schema[ResendFailureDto] = Schema.derived[ResendFailureDto]
+
+  given CanEqual[ResendFailureDto, ResendFailureDto] = CanEqual.derived
 }
 
 final case class ResendRangeFailureDto(range: OffsetRangeDto, code: String, error: String)
@@ -240,6 +242,8 @@ object ResendRangeFailureDto {
       Json.obj("range" -> v.range.asJson, "code" -> v.code.asJson, "error" -> v.error.asJson)
   )
   given Schema[ResendRangeFailureDto] = Schema.derived[ResendRangeFailureDto]
+
+  given CanEqual[ResendRangeFailureDto, ResendRangeFailureDto] = CanEqual.derived
 }
 
 /** Successful counts alongside individual write failures and source ranges that could not be copied. */

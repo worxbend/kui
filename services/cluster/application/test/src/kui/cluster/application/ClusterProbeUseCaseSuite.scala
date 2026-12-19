@@ -76,4 +76,25 @@ final class ClusterProbeUseCaseSuite extends KuiIOSuite {
     )
     assertEquals(ClusterProbeUseCase.nameOf(Connectivity.Unreachable("timeout")), "unreachable")
   }
+
+  test("actor-attributed probe emits user.id, principal.kind, and outcome without leaking secrets") {
+    for {
+      logger <- FakeStructuredLogger[IO]
+      port = new ConnectivityProbe[IO] {
+        def probe(profile: ClusterProfile): IO[Connectivity] = IO.pure(Connectivity.Reachable)
+      }
+      useCase = ClusterProbeUseCase.make[IO](port, logger)
+      outcome <- useCase.probe(sampleProfile, "a1b2c3d4e5f60708", "session")
+      entries <- logger.entries
+    } yield {
+      assertEquals(outcome, Right(Connectivity.Reachable))
+      assertEquals(entries.size, 1, entries.toString)
+      val ctx = entries.head.context
+      assertEquals(ctx.get("user.id"), Some("a1b2c3d4e5f60708"))
+      assertEquals(ctx.get("principal.kind"), Some("session"))
+      assertEquals(ctx.get("outcome"), Some("reachable"))
+      assertEquals(ctx.get("cluster.id"), Some(sampleProfile.id.value))
+      assert(ctx.values.forall(!_.contains(canary)), ctx.toString)
+    }
+  }
 }

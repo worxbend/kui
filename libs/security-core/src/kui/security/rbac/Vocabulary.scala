@@ -71,7 +71,7 @@ enum Resource(val wire: String) {
   case Alerts extends Resource("ALERTS")
 
   /** Every action this resource has. `ALL` in a configuration file expands to exactly this set. */
-  def allActions: Set[Action] = Action.values.filter(_.resource == this).toSet
+  def allActions: Set[Action] = Resource.ActionsByResource.getOrElse(this, Set.empty)
 
   /** Whether an access to this resource names a particular one of them.
     *
@@ -89,11 +89,15 @@ enum Resource(val wire: String) {
 
 object Resource {
 
+  private val ByWire: Map[String, Resource] =
+    values.iterator.map(resource => resource.wire -> resource).toMap
+
+  private lazy val ActionsByResource: Map[Resource, Set[Action]] =
+    Action.values.toList.groupBy(_.resource).view.mapValues(_.toSet).toMap
+
   /** Parses the configuration spelling, case-insensitively as Kafbat does. */
-  def fromWire(raw: String): Option[Resource] = {
-    val normalised = raw.trim.toUpperCase(Locale.ROOT)
-    values.find(_.wire == normalised)
-  }
+  def fromWire(raw: String): Option[Resource] =
+    ByWire.get(raw.trim.toUpperCase(Locale.ROOT))
 
   given CanEqual[Resource, Resource] = CanEqual.derived
 }
@@ -291,6 +295,13 @@ object Action {
 
   given CanEqual[Action, Action] = CanEqual.derived
 
+  private val ByResourceAndWire: Map[Resource, Map[String, Action]] =
+    values.toList
+      .groupBy(_.resource)
+      .view
+      .mapValues(_.iterator.map(action => action.wire -> action).toMap)
+      .toMap
+
   /** Parses one action name against one resource, case-insensitively as Kafbat does.
     *
     * It is scoped to a resource because the names are not unique on their own: `VIEW` means thirteen
@@ -303,7 +314,7 @@ object Action {
       if resource == Resource.Connect && normalised == ConnectRestartAlias then ConnectOperate.wire
       else normalised
 
-    values.find(action => action.resource == resource && action.wire == aliased)
+    ByResourceAndWire.get(resource).flatMap(_.get(aliased))
   }
 
   /** Every action reachable from `actions` by following [[Action.directlyImplies]] to exhaustion.

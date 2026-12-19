@@ -1,7 +1,7 @@
 package kui.security
 
 import java.security.MessageDigest
-import java.util.Locale
+import java.util.{HexFormat, Locale}
 
 /** Building a [[RequestDigest]] from a request body.
   *
@@ -15,13 +15,13 @@ import java.util.Locale
   */
 object RequestDigests {
 
+  private val Hex: HexFormat = HexFormat.of()
+
   /** The digest of a call whose body has been read into memory. */
   def of(method: String, path: String, body: Array[Byte]): RequestDigest =
     RequestDigest(method.toUpperCase(Locale.ROOT), path, sha256Hex(body))
 
   /** Lowercase hexadecimal SHA-256, the form every claim and log line in KUI uses. */
-  def sha256Hex(bytes: Array[Byte]): String = {
-    val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-    digest.map(byte => String.format("%02x", Integer.valueOf(byte & 0xff))).mkString
-  }
+  def sha256Hex(bytes: Array[Byte]): String =
+    Hex.formatHex(MessageDigest.getInstance("SHA-256").digest(bytes))
 }

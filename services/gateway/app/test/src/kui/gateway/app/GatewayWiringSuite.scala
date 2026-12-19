@@ -8,7 +8,8 @@ import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 import cats.effect.IO
-import cats.effect.kernel.{Ref, Resource}
+import cats.effect.kernel.{Deferred, Ref, Resource}
+import cats.effect.std.CountDownLatch
 import cats.syntax.all.*
 import fs2.Stream
 import io.circe.parser.decode
@@ -27,7 +28,7 @@ import kui.http.KuiServer
 import kui.http.health.HealthEndpoints
 import kui.http.principal.ProcessPrincipalCodec
 import kui.http.sse.SseEvent
-import kui.http.upstream.CircuitEvent
+import kui.http.upstream.{CircuitEvent, HttpTls}
 import kui.kernel.error.{InfrastructureError, KuiError}
 import kui.kernel.{CorrelationId, Host, Port, PositiveInt, Secret, ServiceId, UserName}
 import kui.observability.{MetricNames, Telemetry}
@@ -767,6 +768,110 @@ final class GatewayWiringSuite extends KuiIOSuite {
       assertEquals(entry.context.get("startedAt"), Some(startedAt.toString))
       assert(entry.message.contains(GatewayApi.ServiceName), entry.message)
       assert(entry.message.contains(InfoRoutes.buildInfo.version), entry.message)
+    }
+  }
+
+  test("transportCapacityFor sizes finite pool to maxConcurrent and isolates streaming budgets") {
+    val upstream = UpstreamServiceConfig(
+      url = kui.config.SafeUrl.unsafe("http://127.0.0.1:8081"),
+      timeout = 5.seconds,
+      maxConcurrent = PositiveInt.unsafe(24)
+    )
+
+    GatewayWiring.StreamingServices.foreach { service =>
+      assertEquals(
+        GatewayWiring.transportCapacityFor(service, upstream),
+        HttpTls.Capacity(
+          finite = 24,
+          streaming = GatewayWiring.DefaultStreamingConcurrency,
+          queuedPerPool = GatewayWiring.DefaultQueuedPerPool
+        ),
+        s"expected dedicated streaming budget for ${service.value}"
+      )
+    }
+
+    List(
+      GatewayWiring.ClusterServiceId,
+      GatewayWiring.TopicServiceId,
+      GatewayWiring.ConsumerServiceId,
+      GatewayWiring.IdentityServiceId
+    ).foreach { service =>
+      assertEquals(
+        GatewayWiring.transportCapacityFor(service, upstream),
+        HttpTls.Capacity(
+          finite = 24,
+          streaming = 1,
+          queuedPerPool = GatewayWiring.DefaultQueuedPerPool
+        ),
+        s"expected minimal streaming budget for non-streaming service ${service.value}"
+      )
+    }
+  }
+
+  test("httpUpstreams isolates per-service pools so a stalled upstream cannot block a healthy sibling") {
+    // Twelve concurrent in-flight requests to a stalled optional upstream (`ksql`) exceed the old shared
+    // HttpTls default finite pool of 10. With dedicated per-upstream pools, the healthy sibling (`cluster`)
+    // must still answer immediately.
+    val stalledConcurrency = 12
+    val readyReport = kui.contracts.health.ReadinessReport(ready = true, Nil, Instant.EPOCH)
+
+    (for {
+      logger <- Resource.eval(FakeStructuredLogger[IO])
+      arrived <- Resource.eval(CountDownLatch[IO](stalledConcurrency))
+      releaseStalled <- Resource.eval(Deferred[IO, Unit])
+      stalledRoute = HealthEndpoints.ready.serverLogicSuccess[IO](_ =>
+        arrived.release *> releaseStalled.get.as(readyReport)
+      )
+      healthyRoute = HealthEndpoints.ready.serverLogicSuccess[IO](_ => IO.pure(readyReport))
+      stalledServer <- KuiServer.resource[IO](
+        ServerConfig(Host.unsafe("127.0.0.1"), Port.unsafe(0), "/"),
+        List(stalledRoute),
+        Nil,
+        logger,
+        gracefulShutdown = 10.millis
+      )
+      healthyServer <- KuiServer.resource[IO](
+        ServerConfig(Host.unsafe("127.0.0.1"), Port.unsafe(0), "/"),
+        List(healthyRoute),
+        Nil,
+        logger,
+        gracefulShutdown = 10.millis
+      )
+      config = GatewayServiceConfig.Default.copy(
+        gateway = GatewayConfig.Default.copy(
+          services = Map(
+            GatewayWiring.KsqlServiceId -> UpstreamServiceConfig(
+              url = kui.config.SafeUrl.unsafe(s"http://127.0.0.1:${stalledServer.port}"),
+              timeout = 15.seconds,
+              maxConcurrent = PositiveInt.unsafe(stalledConcurrency)
+            ),
+            GatewayWiring.ClusterServiceId -> UpstreamServiceConfig(
+              url = kui.config.SafeUrl.unsafe(s"http://127.0.0.1:${healthyServer.port}"),
+              timeout = 5.seconds,
+              maxConcurrent = PositiveInt.unsafe(4)
+            )
+          )
+        ),
+        urlPolicy = UrlPolicy.Dev
+      )
+      clients <- GatewayWiring.httpUpstreams[IO](config, Telemetry.noop[IO], logger, PrincipalCodec.unsigned)
+    } yield (clients, arrived, releaseStalled)).use { case (clients, arrived, releaseStalled) =>
+      val ksqlClient =
+        clients.get(GatewayWiring.KsqlServiceId).getOrElse(fail("missing ksql client"))
+      val clusterClient =
+        clients.get(GatewayWiring.ClusterServiceId).getOrElse(fail("missing cluster client"))
+
+      for {
+        stalledFibers <- List
+          .fill(stalledConcurrency)(ksqlClient.callPublic(HealthEndpoints.ready, ())(pollContext).start)
+          .sequence
+        _ <- arrived.await.timeout(10.seconds)
+        healthyResult <- clusterClient
+          .callPublic(HealthEndpoints.ready, ())(pollContext)
+          .timeout(5.seconds)
+        _ <- releaseStalled.complete(())
+        _ <- stalledFibers.traverse_(_.joinWithNever)
+      } yield assertEquals(healthyResult.map(_.ready), Right(true))
     }
   }
 }

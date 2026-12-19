@@ -189,4 +189,21 @@ final class CompatibilityAuditSuite extends CatsEffectSuite {
       Left(MutationAuditPolicy.readOnlyRefusal("Read only", "schema.compatibility.global.set"))
     )
   }
+
+  test("a failing pre-audit logger on read-only refusal still returns KUI-READ-ONLY and audits Refused") {
+    for {
+      registry <- SchemaRig.registry()
+      audit <- Ref.of[IO, List[MutationRecord]](Nil).map(new RecordingAudit(_))
+      logger = new FailingStructuredLogger[IO](new IllegalStateException("log disk full"))
+      useCase = SetCompatibilityUseCase.make[IO](SchemaRig.registries(registry), audit, logger)
+      result <- useCase.setGlobal(Caller, SchemaRig.ReadOnly, CompatibilityLevel.Full)
+      written <- audit.records.get
+    } yield {
+      assertEquals(
+        result,
+        Left(MutationAuditPolicy.readOnlyRefusal("Read only", "schema.compatibility.global.set"))
+      )
+      assertEquals(written.map(_.outcome), List(MutationOutcome.Refused))
+    }
+  }
 }

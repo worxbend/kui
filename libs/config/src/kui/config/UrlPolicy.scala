@@ -121,6 +121,7 @@ object SafeUrl {
       _ <- schemeIsAllowed(uri, raw, policy)
       _ <- noUserInfo(uri)
       host <- hostOf(uri, raw)
+      _ <- portIsValid(uri, raw)
       _ <- hostIsAllowed(host, raw, policy)
     } yield raw
 
@@ -180,6 +181,27 @@ object SafeUrl {
       case Some(host) => Right(host.toLowerCase(Locale.ROOT))
       case None => Left(ValidationError.Format(Field, "a URL with a host name", redactUserInfo(raw)))
     }
+
+  /** Checks that `uri` either omits the port (`-1`) or carries a valid TCP port in `1..65535`, and does not
+    * end its authority with an empty port separator (`:`).
+    */
+  private[config] def isValidPort(uri: URI): Boolean = {
+    val port = uri.getPort
+    val inRange = port == -1 || (port >= 1 && port <= 65535)
+    val emptyPortSuffix = Option(uri.getRawAuthority).exists(_.endsWith(":"))
+    inRange && !emptyPortSuffix
+  }
+
+  private def portIsValid(uri: URI, raw: String): Either[ValidationError, Unit] =
+    if isValidPort(uri) then Right(())
+    else
+      Left(
+        ValidationError.Format(
+          Field,
+          "a URL with a valid TCP port (1-65535)",
+          redactUserInfo(raw)
+        )
+      )
 
   private def hostIsAllowed(
       host: String,

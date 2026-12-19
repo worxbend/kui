@@ -1,10 +1,13 @@
 package kui.message.api
 
+import scala.util.Try
+
 import cats.effect.kernel.Async
 import cats.syntax.all.*
 import sttp.tapir.server.ServerEndpoint
 
 import kui.http.principal.SecuredRoutes
+import kui.kernel.error.{ApplicationError, FieldError, KuiError}
 import kui.message.application.FilterUseCase
 import kui.message.contract.{FilterEndpoints, FilterIdDto, FilterTestResultDto, MessageDto}
 import kui.message.domain.ports.{FilterSample, FilterVerdict}
@@ -52,7 +55,10 @@ object FilterRoutes {
   ): ServerEndpoint[Any, F] =
     secured.withBody(FilterEndpoints.test)((_, request) => SecuredRoutes.bodyBytes(request)) {
       _ => (cluster, request) =>
-        filters.test(cluster, request.source, sample(request.record)).map(_.map(result))
+        sample(request.record) match {
+          case Left(error) => error.asLeft[FilterTestResultDto].pure[F]
+          case Right(value) => filters.test(cluster, request.source, value).map(_.map(result))
+        }
     }
 
   /** The record the caller sent, as the filter sees it.
@@ -60,15 +66,24 @@ object FilterRoutes {
     * The decoded text of both halves, exactly as it is on the caller's screen, because a person writing
     * `record.value.status` means the document they can see rather than the bytes underneath it.
     */
-  private def sample(record: MessageDto): FilterSample =
-    FilterSample(
-      partition = record.partition.value,
-      offset = record.offset.value,
-      timestampMs = record.timestamp.toEpochMilli,
-      keyAsText = record.key.text,
-      valueAsText = record.value.text,
-      headers = record.headers
-    )
+  private def sample(record: MessageDto): Either[KuiError, FilterSample] =
+    Try(record.timestamp.toEpochMilli).toEither
+      .leftMap(_ =>
+        ApplicationError.Invalid(
+          "the sample record timestamp is outside the supported epoch-millisecond range",
+          List(FieldError.of("record.timestamp", "an instant representable in epoch milliseconds"))
+        ): KuiError
+      )
+      .map { timestampMs =>
+        FilterSample(
+          partition = record.partition.value,
+          offset = record.offset.value,
+          timestampMs = timestampMs,
+          keyAsText = record.key.text,
+          valueAsText = record.value.text,
+          headers = record.headers
+        )
+      }
 
   /** The verdict, as the wire's two fields.
     *

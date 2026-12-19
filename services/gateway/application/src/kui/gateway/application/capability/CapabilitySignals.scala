@@ -1,6 +1,7 @@
 package kui.gateway.application.capability
 
 import cats.effect.kernel.{Async, Clock, Ref}
+import cats.effect.std.Semaphore
 import cats.syntax.all.*
 
 import kui.contracts.capability.{CapabilityKey, ReasonCode}
@@ -23,7 +24,8 @@ import kui.kernel.error.{ApplicationError, DomainError, InfrastructureError, Kui
 final class CapabilitySignals[F[_]: Async] private (
     config: RegistryConfig,
     registry: CapabilityRegistry[F],
-    store: Ref[F, Map[CapabilityKey, CapabilityInputs]]
+    store: Ref[F, Map[CapabilityKey, CapabilityInputs]],
+    lock: Semaphore[F]
 ) {
 
   /** Applies one observation, refolds, and reports the result.
@@ -37,28 +39,35 @@ final class CapabilitySignals[F[_]: Async] private (
     * The distinction is the whole reason this signature changed. Folding a cluster's state into the service's
     * meant one unreachable Kafka cluster dimmed the cluster feature for everybody, which is exactly the
     * failure DEVPLAN D4 and ADR-039 §6 exist to prevent.
+    *
+    * Serialized by `lock` so concurrent writers (readiness polls, circuit transitions, and request-path
+    * transport failures) cannot interleave between updating `store`, folding against `registry.snapshot`, and
+    * committing to `registry.report` — preventing a stale fold from overwriting a newer committed state.
     */
   def update(key: CapabilityKey)(observe: CapabilityInputs => CapabilityInputs): F[Unit] =
-    for {
-      inputs <- store.updateAndGet(current =>
-        current.updated(key, observe(current.getOrElse(key, CapabilityInputs.unknown)))
-      )
-      now <- Clock[F].realTimeInstant
-      previous <- registry.snapshot.map(_.get(key))
-      folded = CapabilityFold.fold(
-        previous,
-        inputs.getOrElse(key, CapabilityInputs.unknown),
-        now,
-        config.degradedP95Threshold
-      )
-      // The name travels with the state because the registry is where the browser reads both. A cluster
-      // key's name is the display name the owning service reported for it; a service-wide key has none.
-      _ <- registry.report(
-        key,
-        folded,
-        inputs.getOrElse(key, CapabilityInputs.unknown).serviceReport.flatMap(_.name)
-      )
-    } yield ()
+    lock.permit.surround {
+      for {
+        inputs <- store.updateAndGet(current =>
+          current.updated(key, observe(current.getOrElse(key, CapabilityInputs.unknown)))
+        )
+        now <- Clock[F].realTimeInstant
+        previous <- registry.snapshot.map(_.get(key))
+        current = inputs.getOrElse(key, CapabilityInputs.unknown)
+        folded = CapabilityFold.fold(
+          previous,
+          current,
+          now,
+          config.degradedP95Threshold
+        )
+        // The name travels with the state because the registry is where the browser reads both. A cluster
+        // key's name is the display name the owning service reported for it; a service-wide key has none.
+        _ <- registry.report(
+          key,
+          folded,
+          current.serviceReport.flatMap(_.name)
+        )
+      } yield ()
+    }
 
   /** The service-wide key of one service, for the callers that only ever mean that one. */
   def updateService(service: ServiceId)(observe: CapabilityInputs => CapabilityInputs): F[Unit] =
@@ -137,7 +146,8 @@ object CapabilitySignals {
       store <- Ref.of[F, Map[CapabilityKey, CapabilityInputs]](
         services.map(service => CapabilityKey(service, None) -> CapabilityInputs.unknown).toMap
       )
-      signals = new CapabilitySignals[F](config, registry, store)
+      lock <- Semaphore[F](1)
+      signals = new CapabilitySignals[F](config, registry, store, lock)
       // Every configured service is reported before the first poll runs, as degraded-and-starting. A
       // service that is missing from the snapshot and one that is present but not yet checked look
       // identical to a browser, and the second is the truth: the gateway knows about it and has not

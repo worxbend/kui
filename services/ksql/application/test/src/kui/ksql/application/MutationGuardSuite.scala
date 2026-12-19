@@ -233,4 +233,20 @@ final class MutationGuardSuite extends CatsEffectSuite {
       assert(raised.left.exists(_ eq failure), s"the original throwable was replaced: $raised")
     }
   }
+
+  test("a failing pre-audit logger on read-only refusal still returns KUI-READ-ONLY and audits Refused") {
+    for {
+      entries <- Ref.of[IO, List[KsqlStatementRecord]](Nil)
+      sink = new RecordingSink(entries)
+      logger = new FailingStructuredLogger[IO](new IllegalStateException("log disk full"))
+      guard = MutationGuard.make[IO](new Source(Map.empty), sink, logger)
+      result <- guard.guard(alice, readOnly, statement, "ksql.statement")(
+        IO.raiseError[Either[KuiError, Unit]](new AssertionError("ksql must not be called"))
+      )
+      recorded <- entries.get
+    } yield {
+      assertEquals(result.left.toOption.map(_.code), Some(ErrorCode.ReadOnly))
+      assertEquals(recorded.map(_.outcome), List(MutationOutcome.Refused))
+    }
+  }
 }

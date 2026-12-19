@@ -3,11 +3,10 @@ package kui.kafka
 import cats.effect.{Async, Resource}
 import fs2.io.file.Files
 import fs2.kafka.{ProducerSettings, Serializer}
-import org.apache.kafka.clients.producer.ProducerConfig
 import org.typelevel.log4cats.Logger
 
 import kui.kafka.auth.{ClientPurpose, ConnectionProperties}
-import kui.kernel.cluster.{ClientProperties, ClusterConnection, PropertyValue}
+import kui.kernel.cluster.ClusterConnection
 import kui.kernel.error.KuiError
 
 /** Turns a typed connection into fs2-kafka producer settings.
@@ -17,11 +16,6 @@ import kui.kernel.error.KuiError
   * site.
   */
 object ProducerFactory {
-
-  /** Kafka 4.x defaults `linger.ms` to 5ms and requires `delivery.timeout.ms >= linger.ms +
-    * request.timeout.ms`.
-    */
-  private val DefaultLingerMs: Long = 5L
 
   /** `acks=all` and `enable.idempotence=true`.
     *
@@ -45,7 +39,7 @@ object ProducerFactory {
           .resource[F](connection, ClientPurpose.Producer, clientId.value, log)
           .map(
             _.map { properties =>
-              val effective = withProducerSettings(properties, connection)
+              val effective = ClientTimeouts.forProducer(properties, connection)
 
               ProducerSettings[F, Array[Byte], Array[Byte]](
                 Serializer.identity[F],
@@ -57,26 +51,4 @@ object ProducerFactory {
             }
           )
       }
-
-  /** Applies cluster timeout defaults from `connection.admin` before re-applying `connection.overrides`,
-    * matching `AdminClientPool.withAdminSettings` so explicit operator overrides always win.
-    */
-  private def withProducerSettings(
-      rendered: ClientProperties,
-      connection: ClusterConnection
-  ): ClientProperties = {
-    val requestTimeoutMs = connection.admin.requestTimeout.toMillis
-    val apiTimeoutMs = connection.admin.apiTimeout.toMillis
-    val deliveryTimeoutMs = math.max(apiTimeoutMs, requestTimeoutMs + DefaultLingerMs)
-
-    val tuned = ClientProperties.fromMap(
-      Map(
-        ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG -> PropertyValue.Plain(requestTimeoutMs.toString),
-        ProducerConfig.MAX_BLOCK_MS_CONFIG -> PropertyValue.Plain(apiTimeoutMs.toString),
-        ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG -> PropertyValue.Plain(deliveryTimeoutMs.toString)
-      )
-    )
-
-    rendered ++ tuned ++ connection.overrides
-  }
 }

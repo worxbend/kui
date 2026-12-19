@@ -354,14 +354,16 @@ object Rbac {
     * The answer is advisory and always was: it says what the *server* will allow, so the interface can hide
     * what it would refuse. It is not a capability, and holding it grants nothing.
     */
-  def grants(policy: RbacPolicy, principal: Principal): List[ClusterPermission] =
-    if !policy.enabled then
-      Resource.values.toList.map(resource =>
-        ClusterPermission(
-          ClusterScope.Every,
-          RbacPolicy.allPermission(resource, Option.when(resource.isNamed)(ResourcePattern.Everything))
-        )
+  private val UnrestrictedGrants: List[ClusterPermission] =
+    Resource.values.toList.map(resource =>
+      ClusterPermission(
+        ClusterScope.Every,
+        RbacPolicy.allPermission(resource, Option.when(resource.isNamed)(ResourcePattern.Everything))
       )
+    )
+
+  def grants(policy: RbacPolicy, principal: Principal): List[ClusterPermission] =
+    if !policy.enabled then UnrestrictedGrants
     else {
       val fromRoles = policy
         .held(principal.roles)
@@ -447,15 +449,7 @@ object Rbac {
   /** The resource gate for one access, including its fallback. */
   @tailrec
   private def resourceGate(granted: List[Permission], access: ResourceAccess): Decision = {
-    val held = granted
-      .filter(permission =>
-        if access.anyNamed then permission.resource == access.resource && permission.value.isDefined
-        else permission.covers(access.resource, access.name)
-      )
-      .flatMap(_.actions)
-      .toSet
-
-    val missing = access.actions.diff(held)
+    val missing = missingActions(granted, access, access.actions)
 
     if missing.isEmpty then Decision.Allowed
     else
@@ -465,4 +459,25 @@ object Rbac {
           Decision.Denied(DenialReason.MissingActions(access.resource, access.name, missing))
       }
   }
+
+  @tailrec
+  private def missingActions(
+      remaining: List[Permission],
+      access: ResourceAccess,
+      missing: Set[Action]
+  ): Set[Action] =
+    if missing.isEmpty then missing
+    else
+      remaining match {
+        case Nil => missing
+        case permission :: tail =>
+          val nextMissing =
+            if permission.resource == access.resource && missing.exists(permission.actions.contains) then {
+              val covered =
+                if access.anyNamed then permission.value.isDefined
+                else permission.covers(access.resource, access.name)
+              if covered then missing.diff(permission.actions) else missing
+            } else missing
+          missingActions(tail, access, nextMissing)
+      }
 }

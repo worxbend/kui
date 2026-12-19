@@ -168,20 +168,35 @@ final class CircuitBreakerSuite extends CatsEffectSuite {
   test("a terminal non-counting half-open probe reopens without wedging or immediately probing again") {
     val program = for {
       b <- breaker
-      _ <- fail(b).replicateA_(3)
-      _ <- IO.sleep(reset + 1.second)
-      _ <- ignore(b)
-      reopened <- b.state
-      immediate <- b.protect(IO.unit).attempt
-      _ <- IO.sleep(reset + 1.second)
-      _ <- succeed(b)
-      recovered <- b.state
-    } yield (reopened, immediate, recovered)
+      events <- b.subscribed.use { stream =>
+        for {
+          collected <- stream.take(4).compile.toList.start
+          _ <- fail(b).replicateA_(3)
+          _ <- IO.sleep(reset + 1.second)
+          _ <- ignore(b)
+          reopened <- b.state
+          immediate <- b.protect(IO.unit).attempt
+          _ <- IO.sleep(reset + 1.second)
+          _ <- succeed(b)
+          recovered <- b.state
+          ev <- collected.joinWithNever
+        } yield (reopened, immediate, recovered, ev)
+      }
+    } yield events
 
-    TestControl.executeEmbed(program).map { (reopened, immediate, recovered) =>
+    TestControl.executeEmbed(program).map { case (reopened, immediate, recovered, events) =>
       assertEquals(reopened, CircuitState.Open)
       assert(immediate.left.toOption.exists(_.isInstanceOf[CircuitOpenException]))
       assertEquals(recovered, CircuitState.Closed)
+      assertEquals(
+        events.map(e => (e.state, e.lastError)),
+        List(
+          (CircuitState.Open, Some("transport")),
+          (CircuitState.HalfOpen, None),
+          (CircuitState.Open, Some("transport")),
+          (CircuitState.HalfOpen, None)
+        )
+      )
     }
   }
 
@@ -231,26 +246,42 @@ final class CircuitBreakerSuite extends CatsEffectSuite {
     // readiness poll — is refused forever.
     val program = for {
       b <- breaker
-      _ <- fail(b).replicateA_(3) // -> Open
-      _ <- IO.sleep(reset + 1.second)
-      // The probe: admitted, never answers, cancelled from outside.
-      _ <- b.protect(IO.never[Unit]).timeoutTo(5.seconds, IO.unit)
-      afterCancellation <- b.state
-      // A fresh timer, so the upstream is left alone for another full reset...
-      refused <- b.protect(IO.unit).attempt
-      _ <- IO.sleep(reset + 1.second)
-      // ...and then the circuit can be probed again and recover, which is the whole point.
-      _ <- succeed(b)
-      recovered <- b.state
-    } yield (afterCancellation, refused, recovered)
+      observed <- b.subscribed.use { stream =>
+        for {
+          collected <- stream.take(5).compile.toList.start
+          _ <- fail(b).replicateA_(3) // -> Open
+          _ <- IO.sleep(reset + 1.second)
+          // The probe: admitted, never answers, cancelled from outside.
+          _ <- b.protect(IO.never[Unit]).timeoutTo(5.seconds, IO.unit)
+          afterCancellation <- b.state
+          // A fresh timer, so the upstream is left alone for another full reset...
+          refused <- b.protect(IO.unit).attempt
+          _ <- IO.sleep(reset + 1.second)
+          // ...and then the circuit can be probed again and recover, which is the whole point.
+          _ <- succeed(b)
+          recovered <- b.state
+          events <- collected.joinWithNever
+        } yield (afterCancellation, refused, recovered, events)
+      }
+    } yield observed
 
-    TestControl.executeEmbed(program).map { (afterCancellation, refused, recovered) =>
+    TestControl.executeEmbed(program).map { case (afterCancellation, refused, recovered, events) =>
       assertEquals(afterCancellation, CircuitState.Open, "a cancelled probe left the circuit half-open")
       assert(
         refused.left.toOption.exists(_.isInstanceOf[CircuitOpenException]),
         s"the reopened circuit admitted a second probe immediately: $refused"
       )
       assertEquals(recovered, CircuitState.Closed, "the circuit could never recover after a cancelled probe")
+      assertEquals(
+        events.map(e => (e.state, e.lastError)),
+        List(
+          (CircuitState.Open, Some("transport")),
+          (CircuitState.HalfOpen, None),
+          (CircuitState.Open, Some("cancelled")),
+          (CircuitState.HalfOpen, None),
+          (CircuitState.Closed, None)
+        )
+      )
     }
   }
 

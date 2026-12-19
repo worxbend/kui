@@ -182,6 +182,46 @@ final class AuthAndRbacConfigSuite extends KuiSuite {
     assertEquals(problems("kui:\n  auth:\n    type: oidc\n").map(_.key), List("kui.auth.oidc"))
   }
 
+  test("devInsecureCookies: true is refused with https OIDC redirectUri and allowed with http") {
+    val env = Map("KUI_OIDC_SECRET" -> "s3cret")
+    def yamlFor(redirectUri: String, devInsecure: Boolean): String =
+      s"""kui:
+         |  server:
+         |    devInsecureCookies: $devInsecure
+         |  auth:
+         |    type: oidc
+         |    oidc:
+         |      issuer: https://accounts.example.com
+         |      clientId: kui
+         |      clientSecret: "env:KUI_OIDC_SECRET"
+         |      redirectUri: $redirectUri
+         |""".stripMargin
+
+    List(
+      "https://kui.example.com/api/v1/auth/oidc/callback",
+      "HTTPS://kui.example.com/api/v1/auth/oidc/callback"
+    ).foreach { httpsRedirect =>
+      val found = problems(yamlFor(httpsRedirect, devInsecure = true), env)
+      assertEquals(found.map(_.key), List("kui.server.devInsecureCookies"), clue = httpsRedirect)
+      assert(found.head.problem.contains("kui.auth.oidc.redirectUri"), found.head.problem)
+    }
+
+    assertEquals(
+      loaded(
+        yamlFor("https://kui.example.com/api/v1/auth/oidc/callback", devInsecure = false),
+        env
+      ).gateway.devInsecureCookies,
+      false
+    )
+    assertEquals(
+      loaded(
+        yamlFor("http://localhost:8080/api/v1/auth/oidc/callback", devInsecure = true),
+        env
+      ).gateway.devInsecureCookies,
+      true
+    )
+  }
+
   test("oidc issuer obeys UrlPolicy while redirectUri allows loopback/private callback URLs") {
     def oidcYaml(issuer: String, redirectUri: String): String =
       s"""kui:

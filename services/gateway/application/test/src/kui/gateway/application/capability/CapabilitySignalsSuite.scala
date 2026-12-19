@@ -5,11 +5,18 @@ import java.time.Instant
 import scala.concurrent.duration.DurationInt
 
 import cats.effect.IO
-import cats.effect.kernel.Resource
+import cats.effect.kernel.{Deferred, Ref, Resource}
 import cats.effect.testkit.TestControl
+import fs2.Stream
 import munit.CatsEffectSuite
 
-import kui.contracts.capability.{CapabilityKey, CapabilityState, ReasonCode}
+import kui.contracts.capability.{
+  CapabilityChange,
+  CapabilityEntry,
+  CapabilityKey,
+  CapabilityState,
+  ReasonCode
+}
 import kui.kernel.ServiceId
 import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, InfrastructureError}
 import kui.observability.Telemetry
@@ -127,6 +134,82 @@ final class CapabilitySignalsSuite extends CatsEffectSuite {
       assertEquals(replay, ReasonCode.UpstreamTimeout)
       assertEquals(auth, ReasonCode.UpstreamAuth)
       assertEquals(internal, ReasonCode.UpstreamUnavailable)
+    }
+  }
+
+  test("concurrent update calls are serialized so a stale fold cannot overwrite a newer state") {
+    val program = for {
+      logger <- FakeStructuredLogger[IO]
+      reported <- Ref.of[IO, Vector[CapabilityState]](Vector.empty)
+      snapshotCalls <- Ref.of[IO, Int](0)
+      staleInsideSnapshot <- Deferred[IO, Unit]
+      result <- CapabilityRegistry
+        .resource[IO](
+          RegistryConfig.Default.copy(debounce = 1.millisecond),
+          Telemetry.noop[IO],
+          logger
+        )
+        .use { backing =>
+          // Wraps the real registry so that the first non-initial snapshot call (from the failing writer)
+          // pauses for 100ms of virtual time. Without serialization in CapabilitySignals.update, the
+          // concurrent recovery writer overtakes it, commits Available, and is then overwritten by the
+          // stale Unavailable fold.
+          val spying = new CapabilityRegistry[IO] {
+            def snapshot: IO[Map[CapabilityKey, CapabilityState]] =
+              snapshotCalls.updateAndGet(_ + 1).flatMap { call =>
+                // Call 1 is the initial registration inside CapabilitySignals.make; call 2 is writer A.
+                if call == 2 then staleInsideSnapshot.complete(()) *> IO.sleep(100.millis) *> backing.snapshot
+                else backing.snapshot
+              }
+
+            def entries: IO[List[CapabilityEntry]] = backing.entries
+            def state(key: CapabilityKey): IO[CapabilityState] = backing.state(key)
+            def changes: Stream[IO, CapabilityChange] = backing.changes
+            def subscribe: Resource[IO, Stream[IO, CapabilityChange]] = backing.subscribe
+
+            def report(key: CapabilityKey, state: CapabilityState, name: Option[String]): IO[Unit] =
+              reported.update(_ :+ state) *> backing.report(key, state, name)
+
+            def probeNow(service: ServiceId): IO[Unit] = backing.probeNow(service)
+            def attachProbe(probe: ServiceId => IO[Unit]): IO[Unit] = backing.attachProbe(probe)
+          }
+
+          for {
+            signals <- CapabilitySignals.make[IO](RegistryConfig.Default, spying, List(cluster))
+            _ <- reported.set(Vector.empty)
+            writerA <- signals
+              .updateService(cluster)(
+                _.copy(readiness =
+                  Some(ReadinessSignal.NotReady(ReasonCode.UpstreamUnavailable, "refused", at))
+                )
+              )
+              .start
+            _ <- staleInsideSnapshot.get
+            writerB <- signals
+              .updateService(cluster)(_.copy(readiness = Some(ReadinessSignal.Ready)))
+              .start
+            _ <- writerA.joinWithNever
+            _ <- writerB.joinWithNever
+            _ <- IO.sleep(10.millis)
+            finalState <- backing.state(clusterKey)
+            finalInputs <- signals.inputs(clusterKey)
+            sequence <- reported.get
+          } yield (finalState, finalInputs.readiness, sequence.toList)
+        }
+    } yield result
+
+    TestControl.executeEmbed(program).map { case (finalState, finalReadiness, sequence) =>
+      assertEquals(finalReadiness, Some(ReadinessSignal.Ready))
+      assertEquals(finalState, CapabilityState.Available)
+      assertEquals(sequence.size, 2, s"expected two serialized reports, got $sequence")
+      assert(
+        sequence.head match {
+          case CapabilityState.Unavailable(_, _, _) => true
+          case _ => false
+        },
+        s"expected writer A's Unavailable first, got $sequence"
+      )
+      assertEquals(sequence(1), CapabilityState.Available)
     }
   }
 }

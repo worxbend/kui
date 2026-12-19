@@ -5,11 +5,11 @@ import java.util.Locale
 
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
-import cats.Applicative
 import cats.effect.kernel.{Clock, Concurrent}
 import cats.effect.testkit.TestControl
 import cats.effect.{IO, Ref}
 import cats.syntax.all.*
+import cats.{Applicative, Functor}
 import fs2.Stream
 
 import kui.kernel.browse.{Direction, PollBudget, SeekMode}
@@ -27,7 +27,15 @@ import kui.message.domain.ports.{
   SerdeChoice,
   SerdeSource
 }
-import kui.message.domain.{BrowseLimits, BrowseRequest, Decoded, DecodedRecord, FilterRef, TimestampType}
+import kui.message.domain.{
+  BrowseLimits,
+  BrowseRequest,
+  DecodeError,
+  Decoded,
+  DecodedRecord,
+  FilterRef,
+  TimestampType
+}
 import kui.testkit.KuiIOSuite
 
 /** The browse use case's promises: a record that cannot be decoded is still delivered, a browse accounts for
@@ -1268,6 +1276,68 @@ final class BrowseUseCaseSuite extends KuiIOSuite {
         case Some(BrowseEvent.Finished(BrowseEnd.Limit, Some(_))) => true
         case _ => false
       })
+    }
+  }
+
+  test("browse preserves the failed serde from decodeWithError rather than attributing Fallback") {
+    val avro = SerdeName.unsafe("Avro")
+    val structuredSerdes = new SerdeSource[IO] {
+      def decode(
+          cluster: ClusterId,
+          topic: TopicName,
+          target: Target,
+          requested: Option[SerdeName],
+          bytes: Option[Array[Byte]]
+      ): IO[(Decoded, Option[String])] =
+        IO.raiseError(new AssertionError("BrowseUseCase must call decodeWithError, not decode"))
+
+      override def decodeWithError(
+          cluster: ClusterId,
+          topic: TopicName,
+          target: Target,
+          requested: Option[SerdeName],
+          bytes: Option[Array[Byte]]
+      )(using F: Functor[IO]): IO[(Decoded, Option[DecodeError])] =
+        IO.pure(
+          if target == Target.Value then
+            (
+              Decoded("raw-fallback", PayloadKind.Text, SerdeName.Fallback, Map.empty),
+              Some(DecodeError(Target.Value, avro, "Unknown magic byte"))
+            )
+          else (Decoded.absent(SerdeName.String), None)
+        )
+
+      def serialize(
+          cluster: ClusterId,
+          topic: TopicName,
+          target: Target,
+          requested: Option[SerdeName],
+          properties: Map[String, String],
+          text: Option[String]
+      ): IO[Either[KuiError, Option[Array[Byte]]]] = IO.pure(Right(None))
+
+      def choices(
+          cluster: ClusterId,
+          topic: TopicName,
+          target: Target,
+          use: SerdeUse
+      ): IO[Either[KuiError, List[SerdeChoice]]] = IO.pure(Right(Nil))
+    }
+
+    val browse = BrowseUseCase.make[IO](
+      clusters,
+      structuredSerdes,
+      source(List(Right(raw(0L, "bad")))),
+      CursorCodec.hmacSha256[IO](key),
+      FilterSource.unsupported[IO],
+      RecordMasking.none[IO]
+    )
+
+    events(browse, request(limit = 10)).map { produced =>
+      val records = produced.collect { case BrowseEvent.Record(r) => r }
+      assertEquals(records.size, 1)
+      assertEquals(records.head.value.serde, SerdeName.Fallback)
+      assertEquals(records.head.decodeErrors, List(DecodeError(Target.Value, avro, "Unknown magic byte")))
     }
   }
 }

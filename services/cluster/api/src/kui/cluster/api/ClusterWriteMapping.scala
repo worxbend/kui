@@ -1,13 +1,14 @@
 package kui.cluster.api
 
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 import scala.concurrent.duration.FiniteDuration
 
-import cats.data.{Validated, ValidatedNel}
+import cats.data.{NonEmptyList, Validated, ValidatedNel}
 import cats.syntax.all.*
 
-import kui.cluster.contract.dto.{ClusterSecurityWrite, ClusterWriteRequest}
+import kui.cluster.contract.dto.{ClusterSecurityWrite, ClusterWriteRequest, StoreMaterialWrite}
 import kui.cluster.domain.{ClusterProfile, ProfileOrigin, ProfileVersion}
 import kui.kernel.cluster.*
 import kui.kernel.error.{ApplicationError, FieldError, KuiError}
@@ -27,6 +28,27 @@ object ClusterWriteMapping {
   val SaslPlaintext: String = "SASL_PLAINTEXT"
   val SaslSsl: String = "SASL_SSL"
 
+  /** Maximum decoded size in bytes of an inline base64 keystore or truststore uploaded through the write or
+    * connection-test endpoints, capping tmpfs usage when materializing stores.
+    */
+  val MaxInlineStoreBytes: Int = 256 * 1024
+
+  private val MaxInlineStoreRawChars: Int = MaxInlineStoreBytes * 2
+
+  private val ForbiddenPropertySuffixes: List[String] =
+    List(".class", ".classes", ".cmd", ".endpoint.url", ".location")
+
+  private val ForbiddenPropertyNames: Set[String] = Set(
+    "metric.reporters",
+    "ssl.provider",
+    "ssl.keymanager.algorithm",
+    "ssl.trustmanager.algorithm",
+    "request.timeout.ms",
+    "default.api.timeout.ms"
+  )
+
+  private val HostnameVerificationKey: String = "ssl.endpoint.identification.algorithm"
+
   /** Builds the profile, or reports every problem at once.
     *
     * @param id
@@ -42,20 +64,21 @@ object ClusterWriteMapping {
     val checked = (
       bootstrapOf(request.bootstrapServers),
       securityOf(request.security),
+      propertiesOf(request.properties, request.security.verifyHostname),
       tuningOf(request),
       idMatches(id, request.name)
-    ).mapN((bootstrap, security, admin, _) => (bootstrap, security, admin))
+    ).mapN((bootstrap, security, properties, admin, _) => (bootstrap, security, properties, admin))
 
     checked.toEither
       .leftMap(problems => ApplicationError.Invalid("the cluster is not valid", problems.toList): KuiError)
-      .flatMap { (bootstrap, security, admin) =>
+      .flatMap { (bootstrap, security, properties, admin) =>
         ClusterProfile
           .from(
             id = id,
             displayName = request.name,
             bootstrap = bootstrap,
             security = security,
-            properties = ClientProperties.fromRaw(request.properties),
+            properties = properties,
             admin = admin,
             readOnly = request.readOnly,
             colour = None,
@@ -68,6 +91,52 @@ object ClusterWriteMapping {
           .leftMap(error => ApplicationError.Invalid(error.message, error.details): KuiError)
       }
   }
+
+  /** Validates caller-supplied Kafka client property overrides at the HTTP write/probe boundary.
+    *
+    * Because `ClientPropertyRenderer` applies overrides last, unrestricted keys would allow class loading
+    * (`*.class`, `*.classes`, `metric.reporters`, `ssl.provider`), OS command execution (`*.cmd`), OAuth
+    * SSRF/file URI loading (`*.endpoint.url`), local filesystem probing (`*.location`), admin timeout
+    * overrides, or silently clearing `ssl.endpoint.identification.algorithm` when `verifyHostname` is true.
+    */
+  private[api] def propertiesOf(
+      raw: Map[String, String],
+      verifyHostname: Boolean
+  ): ValidatedNel[FieldError, ClientProperties] = {
+    val errors = raw.toList.sortBy(_._1).flatMap { (key, value) =>
+      val normalized = key.trim.toLowerCase(Locale.ROOT)
+
+      if normalized.isEmpty then List(FieldError.of("properties", "property names must not be blank"))
+      else if isForbiddenPropertyKey(normalized) then
+        List(
+          FieldError.of(
+            "properties",
+            s"'$key' is not allowed as a client property override"
+          )
+        )
+      else if verifyHostname && matchesNamedKey(normalized, HostnameVerificationKey) && value.trim.isEmpty
+      then
+        List(
+          FieldError.of(
+            "properties",
+            s"'$key' cannot be blank when verifyHostname is true"
+          )
+        )
+      else Nil
+    }
+
+    NonEmptyList.fromList(errors) match {
+      case None => Validated.validNel(ClientProperties.fromRaw(raw))
+      case Some(failures) => Validated.invalid(failures)
+    }
+  }
+
+  private def isForbiddenPropertyKey(normalized: String): Boolean =
+    ForbiddenPropertySuffixes.exists(normalized.endsWith) ||
+      ForbiddenPropertyNames.exists(matchesNamedKey(normalized, _))
+
+  private def matchesNamedKey(normalized: String, target: String): Boolean =
+    normalized == target || normalized.endsWith(s".$target")
 
   /** The version a caller stated in `If-Match`, or the reason it could not be read.
     *
@@ -162,26 +231,16 @@ object ClusterWriteMapping {
     * The vocabulary is the one an operator already writes in a configuration file, so a cluster registered
     * through this endpoint and one written into `kui.clusters[]` are described the same way.
     */
-  private def securityOf(request: ClusterSecurityWrite): ValidatedNel[FieldError, ClusterSecurity] = {
-    val tls = TlsConfig(
-      truststore = request.truststore.map(material =>
-        TrustStoreRef(StoreSource.Inline(material.base64), material.password, StoreType.Jks)
-      ),
-      keystore = request.keystore.map(material =>
-        KeyStoreRef(StoreSource.Inline(material.base64), material.password, None, StoreType.Jks)
-      ),
-      verifyHostname = request.verifyHostname,
-      enabledProtocols = None,
-      cipherSuites = None
-    )
-
-    request.protocol.toUpperCase(java.util.Locale.ROOT) match {
+  private def securityOf(request: ClusterSecurityWrite): ValidatedNel[FieldError, ClusterSecurity] =
+    request.protocol.toUpperCase(Locale.ROOT) match {
       case Plaintext => Validated.validNel(ClusterSecurity.Plaintext)
-      case Ssl => Validated.validNel(ClusterSecurity.Ssl(tls))
+      case Ssl => tlsOf(request).map(ClusterSecurity.Ssl.apply)
       case SaslPlaintext =>
         mechanismOf(request).map(ClusterSecurity.Sasl(SaslProtocol.SaslPlaintext, _, None))
       case SaslSsl =>
-        mechanismOf(request).map(ClusterSecurity.Sasl(SaslProtocol.SaslSsl, _, Some(tls)))
+        (mechanismOf(request), tlsOf(request)).mapN((mechanism, tls) =>
+          ClusterSecurity.Sasl(SaslProtocol.SaslSsl, mechanism, Some(tls))
+        )
       case other =>
         Validated.invalidNel(
           FieldError(
@@ -190,6 +249,55 @@ object ClusterWriteMapping {
           )
         )
     }
+
+  private def tlsOf(request: ClusterSecurityWrite): ValidatedNel[FieldError, TlsConfig] = {
+    val validatedTruststore =
+      request.truststore.traverse(material =>
+        checkInlineStoreSize("security.truststore.base64", material).map(_ =>
+          TrustStoreRef(StoreSource.Inline(material.base64), material.password, StoreType.Jks)
+        )
+      )
+
+    val validatedKeystore =
+      request.keystore.traverse(material =>
+        checkInlineStoreSize("security.keystore.base64", material).map(_ =>
+          KeyStoreRef(StoreSource.Inline(material.base64), material.password, None, StoreType.Jks)
+        )
+      )
+
+    (validatedTruststore, validatedKeystore).mapN { (truststore, keystore) =>
+      TlsConfig(
+        truststore = truststore,
+        keystore = keystore,
+        verifyHostname = request.verifyHostname,
+        enabledProtocols = None,
+        cipherSuites = None
+      )
+    }
+  }
+
+  private def checkInlineStoreSize(
+      field: String,
+      material: StoreMaterialWrite
+  ): ValidatedNel[FieldError, Unit] = {
+    val raw = material.base64.value
+    val exceedsCap =
+      if raw.length > MaxInlineStoreRawChars then true
+      else {
+        val compact = raw.filterNot(_.isWhitespace)
+        val padding =
+          if compact.endsWith("==") then 2L
+          else if compact.endsWith("=") then 1L
+          else 0L
+        val estimatedBytes = math.max(0L, (compact.length.toLong * 3L) / 4L - padding)
+        estimatedBytes > MaxInlineStoreBytes.toLong
+      }
+
+    if exceedsCap then
+      Validated.invalidNel(
+        FieldError.of(field, s"inline store exceeds maximum size of $MaxInlineStoreBytes bytes")
+      )
+    else Validated.validNel(())
   }
 
   /** The mechanisms a write may set. Deliberately the three KUI integration-tests against a real broker: the

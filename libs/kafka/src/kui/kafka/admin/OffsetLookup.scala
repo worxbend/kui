@@ -1,6 +1,7 @@
 package kui.kafka.admin
 
 import scala.jdk.CollectionConverters.*
+import scala.util.Try
 
 import cats.effect.Async
 import cats.effect.syntax.all.*
@@ -162,13 +163,11 @@ object OffsetLookup {
                 ).as(skipped)
               else
                 AdminBatch
-                  .chunks(askable.toList, conn.admin.partitionChunkSize)
-                  .parTraverseN(bounded(conn))(chunk => listChunk(admin, conn, chunk))
-                  .map(
-                    _.foldLeft(BatchResult.empty[TopicPartition, Option[Offset]])((acc, part) =>
-                      acc.combine(part)
-                    )
-                  )
+                  .chunkedBatch(
+                    askable.toList,
+                    conn.admin.partitionChunkSize,
+                    conn.admin.parallelism
+                  )(chunk => listChunk(admin, conn, chunk))
                   .map(_.combine(skipped))
             }
           }
@@ -182,12 +181,16 @@ object OffsetLookup {
     ): F[BatchResult[TopicPartition, Option[Offset]]] = {
       val request = chunk.map((partition, spec) => AdminConversions.kafkaPartition(partition) -> spec).toMap
 
-      Async[F].delay(admin.listOffsets(request.asJava, new ListOffsetsOptions())).flatMap { result =>
-        chunk
-          .parTraverseN(bounded(conn))((partition, _) =>
-            awaitPartitionOffset(result, partition).map(partition -> _)
+      KafkaFutures.withPending(
+        acquire = Async[F].delay(admin.listOffsets(request.asJava, new ListOffsetsOptions())),
+        pending = result =>
+          chunk.flatMap((partition, _) =>
+            Try(result.partitionResult(AdminConversions.kafkaPartition(partition))).toOption
           )
-          .map(BatchResult.fromOutcomes)
+      ) { result =>
+        AdminBatch.collectOutcomes(chunk.map(_._1), conn.admin.parallelism)(partition =>
+          awaitPartitionOffset(result, partition)
+        )
       }
     }
 
@@ -240,7 +243,10 @@ object OffsetLookup {
         chunk: List[String],
         byTopic: Map[String, Set[TopicPartition]]
     ): F[List[(TopicPartition, SkipReason)]] =
-      Async[F].delay(admin.describeTopics(chunk.asJava).topicNameValues()).flatMap { futures =>
+      KafkaFutures.withPending(
+        acquire = Async[F].delay(admin.describeTopics(chunk.asJava).topicNameValues()),
+        pending = _.values.asScala
+      ) { futures =>
         chunk
           .parTraverseN(bounded(conn)) { topicName =>
             offlinePartitionsForTopic(Option(futures.get(topicName)), byTopic.getOrElse(topicName, Set.empty))

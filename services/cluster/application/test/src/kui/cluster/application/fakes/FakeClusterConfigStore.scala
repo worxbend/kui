@@ -28,7 +28,24 @@ final class FakeClusterConfigStore[F[_]: Concurrent] private (
     record(s"get:${id.value}") >> guarded(_.profiles.get(id))
 
   def put(profile: ClusterProfile, expected: ProfileVersion): F[Either[KuiError, ClusterProfile]] =
-    record(s"put:${profile.id.value}@${expected.value}") >> state.modify { current =>
+    putWithActor(profile, expected, None)
+
+  override def put(
+      profile: ClusterProfile,
+      expected: ProfileVersion,
+      updatedBy: String
+  ): F[Either[KuiError, ClusterProfile]] =
+    putWithActor(profile, expected, Some(updatedBy))
+
+  private def putWithActor(
+      profile: ClusterProfile,
+      expected: ProfileVersion,
+      updatedBy: Option[String]
+  ): F[Either[KuiError, ClusterProfile]] = {
+    val label = updatedBy.fold(s"put:${profile.id.value}@${expected.value}")(actor =>
+      s"put:${profile.id.value}@${expected.value}:$actor"
+    )
+    record(label) >> state.modify { current =>
       current.failWith match {
         case Some(error) => (current, error.asLeft[ClusterProfile])
         case None =>
@@ -51,9 +68,27 @@ final class FakeClusterConfigStore[F[_]: Concurrent] private (
           }
       }
     }
+  }
 
   def delete(id: ClusterId, expected: ProfileVersion): F[Either[KuiError, Unit]] =
-    record(s"delete:${id.value}@${expected.value}") >> state.modify { current =>
+    deleteWithActor(id, expected, None)
+
+  override def delete(
+      id: ClusterId,
+      expected: ProfileVersion,
+      updatedBy: String
+  ): F[Either[KuiError, Unit]] =
+    deleteWithActor(id, expected, Some(updatedBy))
+
+  private def deleteWithActor(
+      id: ClusterId,
+      expected: ProfileVersion,
+      updatedBy: Option[String]
+  ): F[Either[KuiError, Unit]] = {
+    val label = updatedBy.fold(s"delete:${id.value}@${expected.value}")(actor =>
+      s"delete:${id.value}@${expected.value}:$actor"
+    )
+    record(label) >> state.modify { current =>
       current.failWith match {
         case Some(error) => (current, error.asLeft[Unit])
         case None =>
@@ -76,6 +111,7 @@ final class FakeClusterConfigStore[F[_]: Concurrent] private (
           }
       }
     }
+  }
 
   def onChange(handler: List[ClusterProfile] => F[Unit]): F[F[Unit]] =
     state

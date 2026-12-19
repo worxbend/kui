@@ -12,6 +12,7 @@ import kui.contracts.rbac.{EndpointAuthorization, EndpointDecision}
 import kui.kernel.ClusterId
 import kui.kernel.error.{ApplicationError, KuiError}
 import kui.observability.ContextKeys
+import kui.observability.audit.LoggingAuditSink
 import kui.security.Principal
 import kui.security.rbac.{
   AccessRequest,
@@ -42,10 +43,10 @@ import kui.security.rbac.{
   *
   * ==What it can check that the gateway cannot==
   *
-  * The cluster's name and the resource's name, from the same path — and, in due course, the names that are
-  * only in the request body, which the gateway does not decode. `SecuredRoutes.withBody` has the decoded
-  * input in hand and is where that check belongs; it is not implemented here yet, and the endpoints in that
-  * position are enumerated by the gateway's `EndpointAuthorizationSuite` rather than left to be discovered.
+  * The cluster's name and the resource's name, from the same path — and the names that are only in the
+  * request body, which the gateway does not decode. `SecuredRoutes.withBodyAuthorized` extracts those
+  * body-named resources from the decoded input and delegates to [[authorizeWithBodySegments]], while
+  * endpoints with dynamic body-carried resource lists call [[authorizeResources]].
   *
   * ==Implementing it==
   *
@@ -270,9 +271,9 @@ object RbacGuard {
               .warn(
                 Map(
                   ContextKeys.UserId -> PrincipalVerification.hashedUserId(principal),
-                  "operation" -> sanitizeForLog(operation),
+                  "operation" -> LoggingAuditSink.sanitize(operation),
                   "cluster" -> cluster.value,
-                  "reason" -> sanitizeForLog(reason.describe)
+                  "reason" -> LoggingAuditSink.sanitize(reason.describe)
                 )
               )("a request was refused by this service's own permission check")
               .as(refusal.asLeft[Unit])
@@ -296,17 +297,6 @@ object RbacGuard {
           .pathValue(endpoint, ClusterIdParam, segments)
           .flatMap(ClusterId.from(_).toOption)
 
-      private def sanitizeForLog(value: String): String =
-        if value.forall(c => c >= 0x20 && c != 0x7f) then value
-        else
-          value.flatMap {
-            case '\r' => "\\r"
-            case '\n' => "\\n"
-            case '\t' => "\\t"
-            case c if c < 0x20 || c == 0x7f => "?"
-            case c => c.toString
-          }
-
       private def evaluate(
           principal: Principal,
           requestPath: String,
@@ -321,16 +311,16 @@ object RbacGuard {
               .warn(
                 Map(
                   ContextKeys.UserId -> PrincipalVerification.hashedUserId(principal),
-                  "path" -> sanitizeForLog(requestPath),
+                  "path" -> LoggingAuditSink.sanitize(requestPath),
                   "cluster" -> cluster.fold("-")(_.value),
-                  "reason" -> sanitizeForLog(reason.describe)
+                  "reason" -> LoggingAuditSink.sanitize(reason.describe)
                 )
               )("a request was refused by this service's own permission check")
               .as(refusal.asLeft[Unit])
 
           case Left(problem) =>
             logger
-              .error(Map("path" -> sanitizeForLog(requestPath)))(
+              .error(Map("path" -> LoggingAuditSink.sanitize(requestPath)))(
                 s"$problem; the request was refused because it could not be authorized"
               )
               .as(refusal.asLeft[Unit])

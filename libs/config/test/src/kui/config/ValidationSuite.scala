@@ -323,6 +323,145 @@ final class ValidationSuite extends KuiSuite {
     assertEquals(found.map(_.key), List("kui.gateway.cors.origins"))
   }
 
+  test("cors origins enforce strict RFC 6454 http(s) origins and redact embedded credentials") {
+    val validFile = ConfigFixtures.yaml(
+      """kui:
+        |  gateway:
+        |    cors:
+        |      enabled: true
+        |      origins:
+        |        - "https://console.example.com"
+        |        - "http://localhost:3000"
+        |        - "https://console.example.com:8443"
+        |        - "http://[::1]:8080"
+        |        - "HTTPS://INTERNAL.EXAMPLE.COM"
+        |""".stripMargin
+    )
+    val loaded = load(List(validFile)).fold(errors => fail(errors.render), identity)
+    assertEquals(
+      loaded.gateway.cors.origins,
+      List(
+        "https://console.example.com",
+        "http://localhost:3000",
+        "https://console.example.com:8443",
+        "http://[::1]:8080",
+        "HTTPS://INTERNAL.EXAMPLE.COM"
+      )
+    )
+
+    val secret = "cors-origin-secret-42"
+    val invalidOrigins = List(
+      "*",
+      "null",
+      "NULL",
+      "Null",
+      "https://console.example.com/",
+      "https://console.example.com/app",
+      "https://console.example.com?a=1",
+      "https://console.example.com#frag",
+      "https://*.example.com",
+      "ftp://console.example.com",
+      "https://console.example.com:0",
+      "https://console.example.com:65536",
+      "https://console.example.com:",
+      s"http://user:$secret@console.example.com",
+      s"https://user:$secret@*.example.com"
+    )
+    invalidOrigins.foreach { origin =>
+      val file = ConfigFixtures.yaml(
+        s"""kui:
+           |  gateway:
+           |    cors:
+           |      enabled: true
+           |      origins: ["$origin"]
+           |""".stripMargin
+      )
+      val found = problems(load(List(file)))
+      assertEquals(found.map(_.key), List("kui.gateway.cors.origins"), clue = origin)
+      val rendered = found.map(_.render).mkString("\n")
+      assert(!rendered.contains(secret), s"CORS origin diagnostic leaked secret: $rendered")
+    }
+  }
+
+  test("server.basePath accepts clean path prefixes and refuses delimiters, controls, and dot segments") {
+    List("/", "/kui", "/kui/", "kui/admin", "/kui/v1.0_beta~1-rc").foreach { valid =>
+      val file = ConfigFixtures.yaml(
+        s"""kui:
+           |  server:
+           |    basePath: "$valid"
+           |""".stripMargin
+      )
+      val loaded = load(List(file)).fold(errors => fail(s"$valid failed: ${errors.render}"), identity)
+      assertEquals(loaded.server.basePath, valid)
+    }
+
+    List(
+      "",
+      "   ",
+      " /kui",
+      "/kui ",
+      "/kui/a b",
+      "/kui\r\nSet-Cookie: x=1",
+      "/kui\tadmin",
+      "/kui;SameSite=None",
+      "/kui?x=1",
+      "/kui#frag",
+      "/kui\\admin",
+      "/kui%2fadmin",
+      "/.",
+      "/kui/.",
+      "/..",
+      "/kui/../admin",
+      "..",
+      "/kui/<script>"
+    ).foreach { invalid =>
+      val found = problems(load(Nil, env = Map("KUI_SERVER_BASEPATH" -> invalid)))
+      assertEquals(found.map(_.key), List("kui.server.basePath"), clue = invalid)
+    }
+  }
+
+  test("devInsecureCookies=true is refused for https OIDC redirectUri with accurate source attribution") {
+    val oidcHttps =
+      """kui:
+        |  auth:
+        |    type: oidc
+        |    oidc:
+        |      issuer: https://accounts.example.com
+        |      clientId: kui
+        |      clientSecret: "env:KUI_OIDC_SECRET"
+        |      redirectUri: https://kui.example.com/api/v1/auth/oidc/callback
+        |""".stripMargin
+    val env = Map("KUI_OIDC_SECRET" -> "s3cret")
+
+    val fileWithFlag = ConfigFixtures.yaml(
+      s"""$oidcHttps
+         |  server:
+         |    devInsecureCookies: true
+         |""".stripMargin
+    )
+    val fromFile = problems(load(List(fileWithFlag), env = env))
+    assertEquals(fromFile.map(_.key), List("kui.server.devInsecureCookies"))
+    assertEquals(fromFile.head.source, ConfigSourceName.File(fileWithFlag.toString))
+
+    val baseFile = ConfigFixtures.yaml(oidcHttps)
+    val fromEnv = problems(load(List(baseFile), env = env + ("KUI_SERVER_DEVINSECURECOOKIES" -> "true")))
+    assertEquals(fromEnv.map(_.key), List("kui.server.devInsecureCookies"))
+    assertEquals(fromEnv.head.source, ConfigSourceName.Env)
+
+    val fromCli = problems(
+      KuiConfigSource
+        .loadFrom[IO](
+          List("--kui.server.devInsecureCookies=true"),
+          List(baseFile),
+          env,
+          UrlPolicy.Dev
+        )
+        .unsafeRunSync()
+    )
+    assertEquals(fromCli.map(_.key), List("kui.server.devInsecureCookies"))
+    assertEquals(fromCli.head.source, ConfigSourceName.Cli)
+  }
+
   test("an upstream service without a url is a named, required-key problem") {
     val file = ConfigFixtures.yaml(
       "kui:\n  gateway:\n    services:\n      cluster:\n        timeout: \"3s\"\n"

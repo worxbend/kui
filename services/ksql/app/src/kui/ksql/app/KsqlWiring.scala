@@ -17,7 +17,7 @@ import kui.config.{ClusterConfig, HttpTlsConfig, KsqlSettings, SafeUrl, Upstream
 import kui.contracts.capability.ServiceCapabilities
 import kui.http.health.ReadinessCheck
 import kui.http.principal.{PrincipalVerification, RbacGuard}
-import kui.http.sse.SseConfig
+import kui.http.sse.{Sse, SseConfig}
 import kui.http.upstream.{HttpTls, UpstreamClient, UpstreamConfig}
 import kui.kernel.{ClusterId, PositiveInt, Secret}
 import kui.ksql.api.{KsqlApi, KsqlCapabilities}
@@ -148,6 +148,7 @@ object KsqlWiring {
     for {
       meter <- Resource.eval(telemetry.meter(Instrumentation))
       rejections <- Resource.eval(PrincipalVerification.rejectionCounter[F](meter))
+      streamInstruments <- Resource.eval(Sse.instruments[F](telemetry, KsqlApi.StreamName))
       interceptors <- Resource.eval(KsqlApi.interceptors[F](telemetry, rejections, logger))
 
       // One connection pool per configured ksqlDB, and none at all when no cluster configures one.
@@ -189,7 +190,7 @@ object KsqlWiring {
         rejections,
         logger,
         permissions,
-        telemetry,
+        streamInstruments,
         sse
       ),
       interceptors = interceptors,

@@ -6,6 +6,7 @@ import cats.effect.syntax.all.*
 import cats.syntax.all.*
 
 import kui.kernel.cluster.AdminTuning
+import kui.kernel.error.KuiError
 
 /** Splitting a large admin request into chunks, running a bounded number of them at once, and merging what
   * comes back without losing a key.
@@ -90,6 +91,89 @@ object AdminBatch {
         }
         .map(BatchResult.fromOutcomes)
 
+  /** Splits `items` into chunks of `chunkSize`, runs at most `parallelism` chunks concurrently, and merges
+    * each chunk's [[BatchResult]] deterministically in input order.
+    *
+    * Unlike [[chunked]], this combinator does not catch arbitrary exceptions: callers convert suppressible
+    * failures into `BatchResult.skipped` and let non-suppressible transport or authentication failures
+    * propagate so `AdminClientPool` can invalidate dead client generations and record failure metrics.
+    */
+  def chunkedBatch[F[_]: Concurrent, I, K, A](
+      items: List[I],
+      chunkSize: Int,
+      parallelism: Int
+  )(run: List[I] => F[BatchResult[K, A]]): F[BatchResult[K, A]] =
+    if items.isEmpty then BatchResult.empty[K, A].pure[F]
+    else
+      chunks(items, chunkSize)
+        .parTraverseN(bounded(parallelism))(run)
+        // `foldLeft` in the order the chunks were cut, not in the order they finished.
+        .map(_.foldLeft(BatchResult.empty[K, A])((acc, part) => acc.combine(part)))
+
+  /** Runs one outcome-producing effect per key with bounded concurrency and assembles a [[BatchResult]] in
+    * input order.
+    *
+    * Unlike [[perKey]], this combinator lets non-suppressible exceptions escape while callers map
+    * suppressible per-key failures into `Left(skipReason)` (for example via [[skipOrRaise]]).
+    */
+  def collectOutcomes[F[_]: Concurrent, K, A](
+      keys: List[K],
+      parallelism: Int
+  )(outcome: K => F[Either[SkipReason, A]]): F[BatchResult[K, A]] =
+    if keys.isEmpty then BatchResult.empty[K, A].pure[F]
+    else
+      keys
+        .parTraverseN(bounded(parallelism))(key => outcome(key).map(key -> _))
+        .map(BatchResult.fromOutcomes)
+
+  /** A bounded per-broker fan-out that preserves partial success while surfacing total outages as errors.
+    *
+    * Unlike [[perBroker]], which converts every failure into a skipped entry even when every broker failed,
+    * this combinator fails with the first non-suppressible error (mapped through [[KafkaErrorMapper.map]]
+    * with `apiTimeoutMs`) whenever no broker succeeded. If at least one broker succeeded — or every failure
+    * was suppressible — it returns `Right(BatchResult)` with each failed broker recorded in `skipped`.
+    */
+  def perBrokerPartial[F[_]: Concurrent, K, A](
+      keys: List[K],
+      parallelism: Int,
+      operation: String,
+      apiTimeoutMs: Long = 0L
+  )(run: K => F[A]): F[Either[KuiError, BatchResult[K, A]]] =
+    if keys.isEmpty then Right(BatchResult.empty[K, A]).pure[F]
+    else
+      keys
+        .parTraverseN(bounded(parallelism)) { key =>
+          run(key).attempt.map {
+            case Right(value) => KeyOutcome.Succeeded(key, value)
+            case Left(failure) =>
+              KafkaErrorMapper.suppressible(failure) match {
+                case Some(reason) => KeyOutcome.Suppressed(key, reason)
+                case None => KeyOutcome.Failed(key, failure)
+              }
+          }
+        }
+        .map { outcomes =>
+          val anySucceeded = outcomes.exists {
+            case KeyOutcome.Succeeded(_, _) => true
+            case _ => false
+          }
+          val firstNonSuppressible = outcomes.collectFirst { case KeyOutcome.Failed(_, failure) => failure }
+
+          firstNonSuppressible match {
+            case Some(failure) if !anySucceeded =>
+              Left(KafkaErrorMapper.map(operation, failure, apiTimeoutMs))
+            case _ =>
+              val batchOutcomes = outcomes.map {
+                case KeyOutcome.Succeeded(key, value) => key -> Right(value)
+                case KeyOutcome.Suppressed(key, reason) => key -> Left(reason)
+                case KeyOutcome.Failed(key, failure) =>
+                  val mapped = KafkaErrorMapper.map(operation, failure, apiTimeoutMs)
+                  key -> Left(SkipReason.Failed(mapped.code, mapped.message))
+              }
+              Right(BatchResult.fromOutcomes(batchOutcomes))
+          }
+        }
+
   /** The chunks `chunked` would produce. Exposed so a test can assert the partition and a log line can report
     * the count.
     */
@@ -126,6 +210,12 @@ object AdminBatch {
     )
 
   // ------------------------------------------------------------------ internals
+
+  private enum KeyOutcome[+K, +A] {
+    case Succeeded(key: K, value: A)
+    case Suppressed(key: K, reason: SkipReason)
+    case Failed(key: K, failure: Throwable)
+  }
 
   /** `parTraverseN` refuses a non-positive bound, and a configuration that produced one would fail at
     * validation (`AdminTuning.validate`) — but a defensive floor here costs nothing and turns a hypothetical

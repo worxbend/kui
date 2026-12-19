@@ -2,7 +2,6 @@ package kui.metrics.infrastructure.prometheus
 
 import java.nio.charset.StandardCharsets
 import java.time.Instant
-import java.util.concurrent.TimeoutException
 
 import scala.concurrent.duration.FiniteDuration
 
@@ -16,6 +15,7 @@ import kui.config.MetricsSourceSettings
 import kui.http.upstream.{UpstreamClient, UpstreamCredentials, UpstreamFailure}
 import kui.kernel.ClusterId
 import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, InfrastructureError, KuiError}
+import kui.observability.UpstreamInstrumentation
 
 /** The bounded provider boundary used by the server-owned Kafka metrics catalog.
   *
@@ -405,7 +405,7 @@ object PrometheusQueryClient {
           // A body ceiling is a contract failure of this response, not a transient transport fault:
           // it must not be served stale or retried as if the upstream were merely unreachable.
           upstreamContractFailure
-        case _: TimeoutException | _: java.net.http.HttpTimeoutException =>
+        case other if UpstreamInstrumentation.isTimeoutCause(other) =>
           InfrastructureError.Timeout("Prometheus query", settings.callTimeout.toMillis)
         case other => InfrastructureError.Unreachable(UpstreamName, other.getClass.getSimpleName)
       }

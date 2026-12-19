@@ -4,16 +4,19 @@ import scala.concurrent.duration.DurationInt
 
 import cats.effect.IO
 import cats.effect.kernel.Resource
-import io.circe.parser
+import io.circe.{parser, Decoder, Json}
 import sttp.client4.httpclient.fs2.HttpClientFs2Backend
 import sttp.client4.{basicRequest, Backend, UriContext}
 import sttp.model.StatusCode
 
 import kui.config.{AuthConfig, AuthType, FormUserConfig, ServerConfig}
-import kui.contracts.HttpHeaders
+import kui.contracts.{ErrorEnvelope, HttpHeaders}
+import kui.gateway.contract.dto.{AuthMeResponse, PrincipalDto}
 import kui.http.KuiServer
+import kui.identity.contract.dto.{AuthSettingsDto, IdentityPrincipalDto, LoginResponse}
 import kui.identity.domain.PasswordHash
 import kui.identity.infrastructure.Pbkdf2PasswordHasher
+import kui.kernel.error.ErrorCode
 import kui.kernel.{ClusterId, Host, Port, RoleName, Secret}
 import kui.observability.Telemetry
 import kui.security.rbac.*
@@ -111,8 +114,13 @@ final class SignInSeamSuite extends KuiIOSuite {
       .body(s"""{"username":"$username","password":"$password"}""")
       .send(backend)
 
-  private def field(body: String, name: String): Option[String] =
-    parser.parse(body).toOption.flatMap(_.hcursor.get[String](name).toOption)
+  private def parseJson(body: String): Json =
+    parser.parse(body).fold(err => fail(s"response is not valid JSON: ${err.message}\nbody: $body"), identity)
+
+  private def decodeDto[A: Decoder](body: String): A =
+    parser
+      .decode[A](body)
+      .fold(err => fail(s"failed to decode response JSON: ${err.getMessage}\nbody: $body"), identity)
 
   private def sessionCookieOf(headers: Seq[sttp.model.Header]): Option[String] =
     headers
@@ -131,13 +139,17 @@ final class SignInSeamSuite extends KuiIOSuite {
           firstCookie = sessionCookieOf(anonymous.headers).getOrElse(
             fail("the anonymous request was given no session cookie")
           )
-          csrf = anonymous.body.toOption.flatMap(field(_, "csrfToken")).getOrElse(fail("no CSRF token"))
+          anonymousMe = decodeDto[AuthMeResponse](anonymous.body.merge)
+          csrf = anonymousMe.csrfToken
           signedIn <- login(base, backend, firstCookie, csrf, "ada", Password)
           secondCookie = sessionCookieOf(signedIn.headers)
           after <- me(base, backend, secondCookie)
         } yield {
           assertEquals(signedIn.code, StatusCode.Ok, signedIn.body.toString)
-          assertEquals(field(signedIn.body.merge, "status"), Some("signed_in"))
+          assertEquals(
+            decodeDto[LoginResponse](signedIn.body.merge),
+            LoginResponse.SignedIn(IdentityPrincipalDto("ada", List("operators"), "session"))
+          )
 
           // The session was *replaced*, not edited: the id the browser now holds is not the one it
           // presented. That is ADR-019's session-fixation defence, and it is the property a browser can
@@ -162,11 +174,13 @@ final class SignInSeamSuite extends KuiIOSuite {
             signedIn.headers.toString
           )
 
-          val body = after.body.merge
-          assertEquals(field(body, "authType"), Some("form"))
-          assert(body.contains("\"name\":\"ada\""), body)
-          assert(body.contains("operators"), s"the role resolved at sign-in did not reach /auth/me: $body")
-          assert(body.contains("\"kind\":\"session\""), body)
+          val afterMe = decodeDto[AuthMeResponse](after.body.merge)
+          assertEquals(afterMe.authType, "form")
+          assertEquals(afterMe.principal, PrincipalDto("ada", List("operators"), "session"))
+          assert(
+            afterMe.permissions.exists(p => p.resource == "TOPIC" && p.clusters == List("local")),
+            s"expected TOPIC grant on local cluster, got ${afterMe.permissions}"
+          )
         }
       }
     }
@@ -178,16 +192,19 @@ final class SignInSeamSuite extends KuiIOSuite {
         for {
           anonymous <- me(base, backend, None)
           cookie = sessionCookieOf(anonymous.headers).getOrElse(fail("no session cookie"))
-          csrf = anonymous.body.toOption.flatMap(field(_, "csrfToken")).getOrElse(fail("no CSRF token"))
+          csrf = decodeDto[AuthMeResponse](anonymous.body.merge).csrfToken
           refused <- login(base, backend, cookie, csrf, "ada", "hunter2")
           after <- me(base, backend, Some(cookie))
         } yield {
           assertEquals(refused.code, StatusCode.Unauthorized, refused.body.toString)
           // The same sentence for a wrong password as for an unknown name, and no hint which it was.
-          val error = refused.body.merge
-          assert(error.contains("KUI-UNAUTHENTICATED"), error)
-          assert(!error.toLowerCase.contains("no such user"), error)
-          assert(after.body.merge.contains("\"name\":\"anonymous\""), after.body.merge)
+          val error = decodeDto[ErrorEnvelope](refused.body.merge)
+          assertEquals(error.code, ErrorCode.Unauthenticated.wire)
+          assert(!error.message.toLowerCase.contains("no such user"), error.message)
+
+          val afterMe = decodeDto[AuthMeResponse](after.body.merge)
+          assertEquals(afterMe.principal.name, "anonymous")
+          assertEquals(afterMe.principal.kind, "anonymous")
         }
       }
     }
@@ -199,12 +216,15 @@ final class SignInSeamSuite extends KuiIOSuite {
         for {
           anonymous <- me(base, backend, None)
           cookie = sessionCookieOf(anonymous.headers).getOrElse(fail("no session cookie"))
-          csrf = anonymous.body.toOption.flatMap(field(_, "csrfToken")).getOrElse(fail("no CSRF token"))
+          csrf = decodeDto[AuthMeResponse](anonymous.body.merge).csrfToken
           unknown <- login(base, backend, cookie, csrf, "grace", Password)
           wrong <- login(base, backend, cookie, csrf, "ada", "hunter2")
         } yield {
+          val unknownErr = decodeDto[ErrorEnvelope](unknown.body.merge)
+          val wrongErr = decodeDto[ErrorEnvelope](wrong.body.merge)
           assertEquals(unknown.code, wrong.code)
-          assertEquals(field(unknown.body.merge, "message"), field(wrong.body.merge, "message"))
+          assertEquals(unknownErr.code, wrongErr.code)
+          assertEquals(unknownErr.message, wrongErr.message)
         }
       }
     }
@@ -226,7 +246,7 @@ final class SignInSeamSuite extends KuiIOSuite {
           // The protection the reference products switch off entirely. A hostile page can make a browser
           // send the cookie; it cannot read `/auth/me` to learn the token that has to go beside it.
           assertEquals(forged.code, StatusCode.Forbidden, forged.body.toString)
-          assert(forged.body.merge.contains("KUI-FORBIDDEN"), forged.body.merge)
+          assertEquals(decodeDto[ErrorEnvelope](forged.body.merge).code, ErrorCode.Forbidden.wire)
         }
       }
     }
@@ -238,11 +258,11 @@ final class SignInSeamSuite extends KuiIOSuite {
         for {
           anonymous <- me(base, backend, None)
           firstCookie = sessionCookieOf(anonymous.headers).getOrElse(fail("no session cookie"))
-          csrf = anonymous.body.toOption.flatMap(field(_, "csrfToken")).getOrElse(fail("no CSRF token"))
+          csrf = decodeDto[AuthMeResponse](anonymous.body.merge).csrfToken
           signedIn <- login(base, backend, firstCookie, csrf, "ada", Password)
           cookie = sessionCookieOf(signedIn.headers).getOrElse(fail("signing in issued no cookie"))
-          nowCsrf <- me(base, backend, Some(cookie)).map(
-            _.body.toOption.flatMap(field(_, "csrfToken")).getOrElse(fail("no CSRF token"))
+          nowCsrf <- me(base, backend, Some(cookie)).map(resp =>
+            decodeDto[AuthMeResponse](resp.body.merge).csrfToken
           )
           out <- basicRequest
             .post(uri"$base/api/v1/auth/logout")
@@ -254,7 +274,9 @@ final class SignInSeamSuite extends KuiIOSuite {
           assertEquals(out.code, StatusCode.Ok, out.body.toString)
           // The old cookie no longer names a session, so the browser presenting it is given a fresh
           // anonymous one rather than the identity it used to have.
-          assert(after.body.merge.contains("\"name\":\"anonymous\""), after.body.merge)
+          val afterMe = decodeDto[AuthMeResponse](after.body.merge)
+          assertEquals(afterMe.principal.name, "anonymous")
+          assertEquals(afterMe.principal.kind, "anonymous")
         }
       }
     }
@@ -265,10 +287,16 @@ final class SignInSeamSuite extends KuiIOSuite {
       running(configWith(hash)).use { (base, backend) =>
         basicRequest.get(uri"$base/api/v1/auth/settings").send(backend).map { response =>
           val body = response.body.merge
+          val json = parseJson(body)
+          val settings = decodeDto[AuthSettingsDto](body)
 
           assertEquals(response.code, StatusCode.Ok, body)
-          assertEquals(field(body, "authType"), Some("form"))
-          assert(body.contains("\"rbacEnabled\":true"), body)
+          assertEquals(settings, AuthSettingsDto("form", None, rbacEnabled = true))
+          assertEquals(json.hcursor.get[Boolean]("rbacEnabled"), Right(true))
+          assertEquals(
+            json.asObject.map(_.keys.toSet),
+            Some(Set("authType", "providerLabel", "rbacEnabled"))
+          )
           // The whole of the answer. `research/scala/security-research.md` records a reference product
           // serving its Kafka settings from an endpoint like this one; there is nothing here to serve.
           assert(!body.contains(hash.encoded), body)
@@ -285,16 +313,22 @@ final class SignInSeamSuite extends KuiIOSuite {
         settings <- basicRequest.get(uri"$base/api/v1/auth/settings").send(backend)
         identity <- me(base, backend, None)
       } yield {
-        assertEquals(field(settings.body.merge, "authType"), Some("disabled"))
-        assertEquals(field(settings.body.merge, "rbacEnabled"), None)
-        assert(settings.body.merge.contains("\"rbacEnabled\":false"), settings.body.merge)
+        val settingsJson = parseJson(settings.body.merge)
+        val settingsDto = decodeDto[AuthSettingsDto](settings.body.merge)
+        assertEquals(settingsJson.hcursor.get[String]("authType"), Right("disabled"))
+        assertEquals(settingsJson.hcursor.get[Boolean]("rbacEnabled"), Right(false))
+        assertEquals(settingsDto, AuthSettingsDto("disabled", None, rbacEnabled = false))
 
-        val body = identity.body.merge
-        assert(body.contains("\"name\":\"anonymous\""), body)
-        assertEquals(field(body, "authType"), Some("disabled"))
+        val identityDto = decodeDto[AuthMeResponse](identity.body.merge)
+        assertEquals(identityDto.principal.name, "anonymous")
+        assertEquals(identityDto.authType, "disabled")
         // Every write control stays visible in the quickstart: no roles configured means no restriction,
         // which is a wildcard grant per resource and never an empty list.
-        assert(body.contains("\"clusters\":[\"*\"]"), body)
+        assert(identityDto.permissions.nonEmpty, "expected wildcard grants when RBAC is disabled")
+        assert(
+          identityDto.permissions.forall(_.clusters == List("*")),
+          s"expected wildcard clusters on every grant, got ${identityDto.permissions}"
+        )
       }
     }
   }
@@ -304,13 +338,13 @@ final class SignInSeamSuite extends KuiIOSuite {
       for {
         anonymous <- me(base, backend, None)
         cookie = sessionCookieOf(anonymous.headers).getOrElse(fail("no session cookie"))
-        csrf = anonymous.body.toOption.flatMap(field(_, "csrfToken")).getOrElse(fail("no CSRF token"))
+        csrf = decodeDto[AuthMeResponse](anonymous.body.merge).csrfToken
         attempt <- login(base, backend, cookie, csrf, "ada", Password)
       } yield {
         // Not a 401, which would invite guessing: a deployment with authentication switched off has no
         // password to be wrong about, and says so.
         assertEquals(attempt.code, StatusCode.NotImplemented, attempt.body.toString)
-        assert(attempt.body.merge.contains("KUI-UNSUPPORTED"), attempt.body.merge)
+        assertEquals(decodeDto[ErrorEnvelope](attempt.body.merge).code, ErrorCode.Unsupported.wire)
       }
     }
   }

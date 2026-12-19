@@ -71,47 +71,49 @@ object ResetPlanner {
     val end = window.end.getOrElse(partition, begin)
     val current = window.committed.get(partition)
 
-    val proposal: Either[ResetRefusal, (Long, List[ResetWarning])] = spec match {
-      case ResetSpec.ToEarliest => Right((begin.value, Nil))
-      case ResetSpec.ToLatest => Right((end.value, Nil))
+    val proposal: Either[ResetRefusal, (BigInt, Boolean, List[ResetWarning])] = spec match {
+      case ResetSpec.ToEarliest => Right((BigInt(begin.value), false, Nil))
+      case ResetSpec.ToLatest => Right((BigInt(end.value), false, Nil))
 
       case ResetSpec.ToTimestamp(_) | ResetSpec.ByDuration(_) =>
         window.atTimestamp.get(partition).flatten match {
-          case Some(at) => Right((at.value, Nil))
+          case Some(at) => Right((BigInt(at.value), false, Nil))
           // KIP-122: no record at or after that time means the end of the partition. That is
           // "skip everything", so it is warned about rather than quietly applied.
-          case None => Right((end.value, List(ResetWarning.TimestampBeyondEnd(partition, end))))
+          case None =>
+            Right((BigInt(end.value), false, List(ResetWarning.TimestampBeyondEnd(partition, end))))
         }
 
       case ResetSpec.ToOffsets(offsets) =>
         offsets.get(partition) match {
-          case Some(requested) => Right((requested.value, Nil))
+          case Some(requested) => Right((BigInt(requested.value), true, Nil))
           // A mode that names offsets per partition and names none for this one leaves it where it
           // is, rather than inventing a target for a partition the operator did not mention.
-          case None => Right((current.getOrElse(begin).value, Nil))
+          case None => Right((BigInt(current.getOrElse(begin).value), false, Nil))
         }
 
       case ResetSpec.ShiftBy(records) =>
         val from = current.getOrElse(begin)
         val warned =
           if current.isEmpty then List(ResetWarning.ShiftedFromBeginning(partition)) else Nil
-        val shifted = from.value + records
-
-        if shifted < 0L && records < 0L then
-          // Shifting back past the start of the log is clamped to the start, like every other
-          // out-of-range offset; only arithmetic that cannot be clamped is a refusal.
-          Right((begin.value, warned))
-        else Right((shifted, warned))
+        // Exact arbitrary-precision arithmetic: `from.value + records` overflows signed 64-bit `Long`
+        // for large positive or negative shifts, and shifting back past `0` must clamp to `begin`
+        // while still emitting `ResetWarning.Clamped`.
+        Right((BigInt(from.value) + BigInt(records), false, warned))
     }
 
-    proposal.flatMap { (raw, warnings) =>
-      if raw < 0L then Left(ResetRefusal.NegativeResult(partition))
+    proposal.flatMap { (raw, refuseNegative, warnings) =>
+      if refuseNegative && raw < BigInt(0L) then Left(ResetRefusal.NegativeResult(partition))
       else {
-        val clamped = math.max(begin.value, math.min(end.value, raw))
+        val beginBig = BigInt(begin.value)
+        val endBig = BigInt(end.value)
+        val clamped = raw.min(endBig).max(beginBig).toLong
+        val outOfBounds = raw < beginBig || raw > endBig
         val clampWarning =
-          Option.when(clamped != raw)(
-            ResetWarning.Clamped(partition, Offset.unsafe(raw), Offset.unsafe(clamped))
-          )
+          Option.when(outOfBounds) {
+            val reportedRequested = raw.max(BigInt(0L)).min(BigInt(Long.MaxValue)).toLong
+            ResetWarning.Clamped(partition, Offset.unsafe(reportedRequested), Offset.unsafe(clamped))
+          }
 
         Right(
           (
@@ -137,6 +139,6 @@ object ResetPlanner {
   def timestampOf(spec: ResetSpec, now: Instant): Option[Instant] = spec match {
     case ResetSpec.ToTimestamp(at) => Some(at)
     case ResetSpec.ByDuration(back) => Some(now.minusMillis(back.toMillis))
-    case _ => None
+    case ResetSpec.ToEarliest | ResetSpec.ToLatest | ResetSpec.ToOffsets(_) | ResetSpec.ShiftBy(_) => None
   }
 }

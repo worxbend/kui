@@ -40,6 +40,11 @@ enum MaskingKind {
   case Remove
   case Mask(replacementChars: String, keep: KeepEnds)
   case Replace(replacement: String)
+
+  private[masking] lazy val replacementCycle: Vector[String] = this match {
+    case Mask(chars, _) => MaskingEngine.computeReplacementCycle(chars)
+    case Remove | Replace(_) => Vector.empty
+  }
 }
 
 object MaskingKind {
@@ -90,7 +95,10 @@ final case class MaskingRule(
     fieldsNamePattern: Option[Regex],
     topicKeysPattern: Option[Regex],
     topicValuesPattern: Option[Regex]
-)
+) {
+  private[masking] lazy val fieldSet: Option[Set[String]] =
+    fields.map(_.toList.toSet)
+}
 
 object MaskingRule {
 

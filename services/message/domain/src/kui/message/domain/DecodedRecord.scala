@@ -116,5 +116,5 @@ object DecodedRecord {
     * itself guarantees, so it is the one that must survive the merge.
     */
   given Ordering[DecodedRecord] =
-    Ordering.by(r => (r.timestamp.toEpochMilli, r.partition.value, r.offset.value))
+    Ordering.by(r => (r.timestamp, r.partition.value, r.offset.value))
 }

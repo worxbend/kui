@@ -10,6 +10,8 @@ import cats.effect.std.CountDownLatch
 import cats.syntax.all.*
 import io.circe.parser.decode
 import munit.CatsEffectSuite
+import org.typelevel.otel4s.metrics.{Meter, MeterProvider}
+import org.typelevel.otel4s.trace.{Tracer, TracerProvider}
 import sttp.client4.*
 
 import kui.contracts.ErrorEnvelope
@@ -430,6 +432,110 @@ final class CapabilityRoutesSuite extends CatsEffectSuite {
         .send(server.backend)
         .flatMap(response => response.body.take(1).compile.drain.as(response.header("X-Kui-Correlation-Id")))
         .map(id => assert(id.exists(_.nonEmpty), "the stream response carries no correlation id"))
+    }
+  }
+
+  test("pre-allocated Sse.Instruments are reused across multiple capability SSE connections") {
+    val resource = for {
+      meterLookups <- Resource.eval(Ref.of[IO, Int](0))
+      telemetry = new kui.observability.Telemetry[IO] {
+        def tracer(name: String): IO[Tracer[IO]] = TracerProvider.noop[IO].get(name)
+        def meter(name: String): IO[Meter[IO]] =
+          IO.whenA(name == "kui.stream")(meterLookups.update(_ + 1)) *>
+            MeterProvider.noop[IO].get(name)
+      }
+      logger <- Resource.eval(FakeStructuredLogger[IO])
+      registry <- CapabilityRegistry.resource[IO](
+        RegistryConfig.Default.copy(debounce = 1.millisecond),
+        GatewayTestServer.noTelemetry,
+        logger
+      )
+      _ <- Resource.eval(CapabilitySignals.make[IO](RegistryConfig.Default, registry, List(cluster)))
+      instruments <- Resource.eval(kui.http.sse.Sse.instruments[IO](telemetry, CapabilityRoutes.EventName))
+      trigger = new Trigger[IO] {
+        def probe(service: ServiceId): IO[Unit] = IO.unit
+      }
+      routes = CapabilityRoutes[IO](
+        registry,
+        trigger,
+        instruments,
+        logger,
+        kui.http.sse.SseConfig(heartbeatInterval = 30.seconds),
+        kui.security.rbac.RbacPolicy.Disabled
+      )
+      server <- GatewayTestServer.resource(extraRoutes = routes)
+    } yield (server, meterLookups)
+
+    resource.use { case (server, meterLookups) =>
+      for {
+        before <- meterLookups.get
+        first <- frames(server, 1)
+        second <- frames(server, 1)
+        after <- meterLookups.get
+      } yield {
+        assertEquals(before, 1)
+        assertEquals(after, 1, "connecting to /capabilities/stream must not re-allocate OTel instruments")
+        assertEquals(eventNameOf(first.head), CapabilityRoutes.EventName)
+        assertEquals(eventNameOf(second.head), CapabilityRoutes.EventName)
+      }
+    }
+  }
+
+  test("streamRoute returns a terminal error event when registry subscriber limit is reached") {
+    val resource = for {
+      logger <- Resource.eval(FakeStructuredLogger[IO])
+      registry <- CapabilityRegistry.resource[IO](
+        RegistryConfig.Default.copy(debounce = 1.millisecond),
+        GatewayTestServer.noTelemetry,
+        logger,
+        maxSubscribers = 1
+      )
+      _ <- Resource.eval(CapabilitySignals.make[IO](RegistryConfig.Default, registry, List(cluster)))
+      instruments <- Resource.eval(
+        kui.http.sse.Sse.instruments[IO](GatewayTestServer.noTelemetry, CapabilityRoutes.EventName)
+      )
+      trigger = new Trigger[IO] {
+        def probe(service: ServiceId): IO[Unit] = IO.unit
+      }
+      routes = CapabilityRoutes[IO](
+        registry,
+        trigger,
+        instruments,
+        logger,
+        kui.http.sse.SseConfig(heartbeatInterval = 30.seconds),
+        kui.security.rbac.RbacPolicy.Disabled
+      )
+      server <- GatewayTestServer.resource(extraRoutes = routes)
+    } yield (server, registry)
+
+    resource.use { case (server, registry) =>
+      for {
+        firstReady <- Deferred[IO, Unit]
+        firstFiber <- frames(server, 2, onFirstFrame = firstReady.complete(()).void).start
+        _ <- firstReady.get.timeout(10.seconds)
+        // Second subscriber exceeds maxSubscribers = 1 and receives a terminal error event.
+        rejected <- frames(server, 1)
+        // Existing subscriber is unaffected and receives subsequent changes, then closes cleanly after frame 2.
+        _ <- registry.report(clusterKey, outage)
+        firstFrames <- firstFiber.joinWithNever
+        // Wait for the server-side socket close to release the first subscriber's slot, then verify a new
+        // subscriber can connect cleanly.
+        recovered <- {
+          def awaitSlot(remaining: Int): IO[Boolean] =
+            registry.subscribe.use(_ => IO.pure(true)).attempt.flatMap {
+              case Right(ok) => IO.pure(ok)
+              case Left(_) if remaining > 0 => IO.sleep(25.millis) *> awaitSlot(remaining - 1)
+              case Left(error) => IO.raiseError(error)
+            }
+
+          awaitSlot(80)
+        }
+      } yield {
+        assertEquals(eventNameOf(rejected.head), "error")
+        assertEquals(firstFrames.size, 2)
+        assertEquals(decodeChange(firstFrames(1)).entry.state, outage)
+        assert(recovered)
+      }
     }
   }
 }

@@ -4,7 +4,8 @@ import java.time.Instant
 
 import scala.concurrent.duration.DurationInt
 
-import cats.effect.{IO, Ref}
+import cats.effect.{Deferred, IO, Ref}
+import cats.syntax.all.*
 import munit.CatsEffectSuite
 
 import kui.alerts.application.EvaluateAlerts
@@ -413,7 +414,7 @@ final class InMemoryAlertStoreSuite extends CatsEffectSuite {
 
   test("a pass that changed nothing publishes no frame, so an idle cluster does not wake every bell") {
     // A no-change pass and a change, published in that order on the same cluster. `framesFor` waits for
-    // the sentinel, which fs2's `Topic` delivers after both, so the answer is the complete list: one
+    // the sentinel, which the change hub delivers after both, so the answer is the complete list: one
     // frame if only the change published, two if the empty pass published as well. A sleep-and-look
     // would have given a false pass on a loaded machine, which is what this case did on its first run
     // under `./scripts/run-tests.sh`.
@@ -422,6 +423,83 @@ final class InMemoryAlertStoreSuite extends CatsEffectSuite {
         held.record(cluster, Evaluation(Nil, Nil, Nil, AlertRuleState.empty, Nil), at) >>
           held.record(cluster, opening(List(event("broker-1:/var", at.plusSeconds(1)))), at.plusSeconds(1))
       ).map(frames => assertEquals(frames, List(cluster)))
+    }
+  }
+
+  test("releasing the store closes the change hub and delivers clean EOF to active subscribers") {
+    for {
+      allocated <- store.allocated
+      (held, release) = allocated
+      subscribed <- Deferred[IO, Unit]
+      warmUpTick <- Ref.of[IO, Long](0L)
+      done <- Deferred[IO, List[ClusterId]]
+      watching <- held.changes
+        .evalTap(id => IO.whenA(id == warmUp)(subscribed.complete(()).void))
+        .compile
+        .toList
+        .flatMap(items => done.complete(items).void)
+        .start
+      _ <- (warmUpTick
+        .getAndUpdate(_ + 1L)
+        .flatMap(tick =>
+          held.record(warmUp, opening(List(event("warm-up:/eof", at.plusMillis(tick)))), at.plusMillis(tick))
+        ) >> IO.sleep(10.millis))
+        .untilM_(subscribed.tryGet.map(_.isDefined))
+      _ <- release
+      delivered <- done.get.timeout(5.seconds)
+      _ <- watching.joinWithNever
+      afterClose <- held.changes.compile.toList.timeout(5.seconds)
+    } yield {
+      assert(delivered.contains(warmUp), clue = delivered)
+      assertEquals(afterClose, Nil)
+    }
+  }
+
+  test("a stalled subscriber never blocks writes and its pending queue stays bounded") {
+    val overflowCount = InMemoryAlertStore.MaxQueuedChanges + 40
+    for {
+      allocated <- store.allocated
+      (held, release) = allocated
+      firstSeen <- Deferred[IO, Unit]
+      resume <- Deferred[IO, Unit]
+      warmUpTick <- Ref.of[IO, Long](0L)
+      received <- Ref.of[IO, List[ClusterId]](Nil)
+      watching <- held.changes
+        .evalMap { id =>
+          received.update(_ :+ id) *>
+            firstSeen.complete(()).void *>
+            resume.get
+        }
+        .compile
+        .drain
+        .start
+      _ <- (warmUpTick
+        .getAndUpdate(_ + 1L)
+        .flatMap(tick =>
+          held
+            .record(warmUp, opening(List(event("warm-up:/stall", at.plusMillis(tick)))), at.plusMillis(tick))
+        ) >> IO.sleep(10.millis))
+        .untilM_(firstSeen.tryGet.map(_.isDefined))
+      // While the subscriber is blocked on `resume.get`, publish well beyond `MaxQueuedChanges`.
+      _ <- (1 to overflowCount).toList
+        .traverse_ { idx =>
+          val c = ClusterId.unsafe(s"cluster-$idx")
+          held.record(c, opening(List(event(s"broker-1:/disk-$idx", at.plusSeconds(idx.toLong)))), at)
+        }
+        .timeout(5.seconds)
+      _ <- release
+      _ <- resume.complete(())
+      _ <- watching.joinWithNever.timeout(5.seconds)
+      items <- received.get
+    } yield {
+      val nonWarmUp = items.filterNot(_ == warmUp)
+      assert(nonWarmUp.nonEmpty)
+      assert(
+        nonWarmUp.size <= InMemoryAlertStore.MaxQueuedChanges,
+        clue = s"expected bounded <= ${InMemoryAlertStore.MaxQueuedChanges}, got ${nonWarmUp.size}"
+      )
+      // Drop-oldest retains the newest cluster id published before close.
+      assertEquals(nonWarmUp.last, ClusterId.unsafe(s"cluster-$overflowCount"))
     }
   }
 }

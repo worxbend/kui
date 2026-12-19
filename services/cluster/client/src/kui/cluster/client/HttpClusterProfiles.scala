@@ -13,10 +13,9 @@ import org.typelevel.otel4s.{Attribute, Attributes}
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.*
 import sttp.model.Uri
-import sttp.tapir.DecodeResult
 import sttp.tapir.client.sttp4.SttpClientInterpreter
 
-import kui.cluster.contract.dto.{ClusterProfileDto, ProfileResult}
+import kui.cluster.contract.dto.{ClusterProfileDto, ClustersResponse, ProfileResult}
 import kui.cluster.contract.{ClusterEndpoints, ProfileEndpoints}
 import kui.contracts.ErrorEnvelope.given
 import kui.contracts.{ErrorEnvelope, KuiEndpoint}
@@ -62,6 +61,11 @@ object HttpClusterProfiles {
     * for; the only thing it has to survive is clock skew between two processes.
     */
   val TokenLifetimeSeconds: Long = 30L
+
+  /** Upper bound in bytes on a single JSON response read from the cluster service (`listClusters` or
+    * `fetchProfile`), protecting memory against malformed or hostile oversized payloads.
+    */
+  val MaxResponseBytes: Long = 4L * 1024L * 1024L
 
   /** Builds the client and starts its two fibers.
     *
@@ -354,16 +358,23 @@ object HttpClusterProfiles {
       }
 
     /** One WARN per disconnect, not one per attempt (behaviour 4). */
-    private def noteDisconnect(cause: Throwable): F[Unit] =
+    private def noteDisconnect(cause: Throwable): F[Unit] = {
+      val reason = cause match {
+        case EndOfStream => cause.getMessage
+        case status: UnexpectedStreamStatus => status.getMessage
+        case other => UpstreamClient.safeFailureCause(other)
+      }
+
       state
         .modify(current => (current.copy(disconnectLogged = true), current.disconnectLogged))
         .flatMap(alreadyLogged =>
           Async[F].unlessA(alreadyLogged)(
-            logger.warn(Map("reason" -> Option(cause.getMessage).getOrElse(cause.toString)))(
+            logger.warn(Map("reason" -> reason))(
               "the cluster change stream closed; falling back to polling until it reconnects"
             )
           )
         )
+    }
 
     private def subscribed(open: Boolean): F[Unit] =
       Async[F].uncancelable { _ =>
@@ -391,11 +402,54 @@ object HttpClusterProfiles {
     // -------------------------------------------------------------------------------------------
 
     private def listClusters: F[Either[KuiError, Set[ClusterId]]] = {
-      val request = (token: SignedPrincipal) =>
-        interpreter.toSecureRequest(ClusterEndpoints.listClusters, Some(baseUri)).apply(token).apply(())
+      val shape =
+        interpreter.toSecureRequest(ClusterEndpoints.listClusters, Some(baseUri)).apply(Placeholder).apply(())
+      val uri = shape.uri
 
-      signedSend(request).map(_.map(_.items.map(_.id).toSet))
+      sign(shape.method.method, pathOf(uri))
+        .flatMap { token =>
+          basicRequest
+            .method(shape.method, uri)
+            .header(KuiEndpoint.PrincipalHeader, token.value)
+            .followRedirects(false)
+            .maxResponseBodyLength(MaxResponseBytes)
+            .response(asStringAlways)
+            .readTimeout(config.requestTimeout)
+            .send(backend)
+            .attempt
+        }
+        .map {
+          case Left(failure) => Left(unreachable(failure))
+          case Right(response) => listAnswer(response)
+        }
     }
+
+    private def listAnswer(response: Response[String]): Either[KuiError, Set[ClusterId]] =
+      if UpstreamClient.exceedsUtf8ByteLimit(response.body, MaxResponseBytes) then Left(responseLimitError)
+      else
+        response.code.code match {
+          case 200 =>
+            io.circe.parser
+              .parse(response.body)
+              .flatMap(_.as[ClustersResponse])
+              .fold(
+                _ =>
+                  Left(
+                    InfrastructureError.Unreachable(ServiceName, "the cluster list could not be decoded")
+                  ),
+                clusters => Right(clusters.items.map(_.id).toSet)
+              )
+          case status =>
+            Left(
+              io.circe.parser
+                .parse(response.body)
+                .flatMap(_.as[ErrorEnvelope])
+                .fold(
+                  _ => InfrastructureError.Upstream(ServiceName, status),
+                  errorFromEnvelope(status, _)
+                )
+            )
+        }
 
     /** Fetches one profile, conditionally.
       *
@@ -427,6 +481,8 @@ object HttpClusterProfiles {
             .get(uri)
             .header(KuiEndpoint.PrincipalHeader, token.value)
             .headers(etag.map(sttp.model.Header(ProfileEndpoints.IfNoneMatchHeader, _)).toList*)
+            .followRedirects(false)
+            .maxResponseBodyLength(MaxResponseBytes)
             .response(asStringAlways)
             .readTimeout(config.requestTimeout)
             .send(backend)
@@ -438,84 +494,45 @@ object HttpClusterProfiles {
         }
     }
 
-    private def profileAnswer(response: Response[String]): Either[KuiError, ProfileResult] = {
-      val tag = response.header(ProfileEndpoints.ETagHeader)
+    private def profileAnswer(response: Response[String]): Either[KuiError, ProfileResult] =
+      if UpstreamClient.exceedsUtf8ByteLimit(response.body, MaxResponseBytes) then Left(responseLimitError)
+      else {
+        val tag = response.header(ProfileEndpoints.ETagHeader)
 
-      response.code.code match {
-        case 304 =>
-          // A 304 with no ETag is a proxy that stripped it. The caller's copy is still current — that is
-          // what the status means — so the tag it already holds stands.
-          Right(ProfileResult.NotModified(tag.getOrElse("")))
-        case 200 =>
-          io.circe.parser
-            .parse(response.body)
-            .flatMap(_.as[ClusterProfileDto])
-            .fold(
-              failure =>
-                Left(
-                  InfrastructureError
-                    .Unreachable(ServiceName, s"the profile could not be decoded: ${failure.getMessage}")
-                ),
-              // The tag the service sent, and only as a fallback the one derived from the body's own
-              // version — the two always agree, and `theBodyVersionAndTheETagAgree` on the producing side
-              // is what keeps them agreeing.
-              dto => Right(ProfileResult.Current(tag.getOrElse(ClusterProfileDto.etagOf(dto.version)), dto))
-            )
-        case status =>
-          Left(
+        response.code.code match {
+          case 304 =>
+            // A 304 with no ETag is a proxy that stripped it. The caller's copy is still current — that is
+            // what the status means — so the tag it already holds stands.
+            Right(ProfileResult.NotModified(tag.getOrElse("")))
+          case 200 =>
             io.circe.parser
               .parse(response.body)
-              .flatMap(_.as[ErrorEnvelope])
+              .flatMap(_.as[ClusterProfileDto])
               .fold(
-                _ => InfrastructureError.Upstream(ServiceName, status),
-                errorFromEnvelope(status, _)
+                _ =>
+                  Left(
+                    InfrastructureError.Unreachable(ServiceName, "the profile could not be decoded")
+                  ),
+                // The tag the service sent, and only as a fallback the one derived from the body's own
+                // version — the two always agree, and `theBodyVersionAndTheETagAgree` on the producing side
+                // is what keeps them agreeing.
+                dto => Right(ProfileResult.Current(tag.getOrElse(ClusterProfileDto.etagOf(dto.version)), dto))
               )
-          )
+          case status =>
+            Left(
+              io.circe.parser
+                .parse(response.body)
+                .flatMap(_.as[ErrorEnvelope])
+                .fold(
+                  _ => InfrastructureError.Upstream(ServiceName, status),
+                  errorFromEnvelope(status, _)
+                )
+            )
+        }
       }
-    }
 
     private def profilePath(id: ClusterId): List[String] =
       List("internal", "v1", ClusterEndpoints.ClustersSegment, id.value, ProfileEndpoints.ProfileSegment)
-
-    /** Signs, sends and decodes. Interpreting twice is the only honest way to sign a request whose digest
-      * covers its own method and path: the request has to exist before it can be signed, and the token is
-      * part of the request. The cost is an in-memory object, not a round trip.
-      */
-    private def signedSend[O](
-        build: SignedPrincipal => Request[DecodeResult[Either[ErrorEnvelope, O]]]
-    ): F[Either[KuiError, O]] = {
-      val shape = build(Placeholder)
-
-      sign(shape.method.method, pathOf(shape.uri))
-        .map(build)
-        .flatMap(request =>
-          request
-            .readTimeout(config.requestTimeout)
-            .send(backend)
-            .attempt
-            .map {
-              case Left(failure) => Left(unreachable(failure))
-              case Right(response) => decoded(response.code.code, response.body)
-            }
-        )
-    }
-
-    private def decoded[O](
-        status: Int,
-        body: DecodeResult[Either[ErrorEnvelope, O]]
-    ): Either[KuiError, O] =
-      body match {
-        case DecodeResult.Value(Right(output)) => Right(output)
-        // The service's own error code wins over a verdict derived from the status. A 404 here means
-        // "there is no such cluster", which a consumer answers by releasing its snapshot — not
-        // "the cluster service is broken", which would dim the whole feature (ADR-039 §6).
-        case DecodeResult.Value(Left(envelope)) =>
-          Left(errorFromEnvelope(status, envelope))
-        case failure: DecodeResult.Failure =>
-          // A profile this version cannot decode leaves that cluster at the profile it already has, and
-          // says so once. One malformed cluster must not blind a service to the other thirty-nine.
-          Left(InfrastructureError.Unreachable(ServiceName, s"the response could not be decoded: $failure"))
-      }
 
     private def errorFromEnvelope(status: Int, envelope: ErrorEnvelope): KuiError =
       ErrorEnvelope
@@ -546,6 +563,7 @@ object HttpClusterProfiles {
                 basicRequest
                   .get(uri)
                   .header(KuiEndpoint.PrincipalHeader, token.value)
+                  .followRedirects(false)
                   .response(asStreamAlwaysUnsafe(Fs2Streams[F]))
                   .send(backend)
               ) { response =>
@@ -662,7 +680,12 @@ object HttpClusterProfiles {
       metrics.fetches.inc(Attributes(Attribute(MetricNames.Attr.Outcome, outcome)))
 
     private def unreachable(failure: Throwable): KuiError =
-      InfrastructureError.Unreachable(ServiceName, UpstreamClient.safeFailureCause(failure))
+      if UpstreamClient.isResponseLimitCause(failure) || UpstreamClient.isResponseLimitFailure(failure) then
+        responseLimitError
+      else InfrastructureError.Unreachable(ServiceName, UpstreamClient.safeFailureCause(failure))
+
+    private val responseLimitError: KuiError =
+      InfrastructureError.Unreachable(ServiceName, "response exceeded its configured size limit")
   }
 
   /** What this client calls the far side in an error message and on a metric. */

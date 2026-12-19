@@ -188,4 +188,34 @@ final class IdentityContractSuite extends ScalaCheckSuite {
     assert(paths.forall(_.contains(IdentityEndpoints.Segment)), paths.toString)
     assert(paths.forall(!_.contains("/api/")), paths.toString)
   }
+
+  test("sensitive wire DTOs redact passwords, challenges, and OAuth codes/states in toString") {
+    val login = LoginRequest("ada", "super-secret-password")
+    val changeRequired: LoginResponse = LoginResponse.PasswordChangeRequired("secret-challenge-token")
+    val signedIn: LoginResponse = LoginResponse.SignedIn(IdentityPrincipalDto("ada", List("ops"), "session"))
+    val changePassword = ChangePasswordRequest("secret-challenge-token", "new-secret-password")
+    val oidcStart =
+      OidcStartResponse("https://idp.example/auth?state=secret-csrf-state&nonce=n1", "secret-csrf-state")
+    val oidcCallback = OidcCallbackRequest("secret-auth-code", "secret-csrf-state")
+
+    assert(!login.toString.contains("super-secret-password"), login.toString)
+    assert(login.toString.contains("ada"), login.toString)
+    assert(login.toString.contains("***"), login.toString)
+
+    assert(!changeRequired.toString.contains("secret-challenge-token"), changeRequired.toString)
+    assert(changeRequired.toString.contains("***"), changeRequired.toString)
+    assert(signedIn.toString.contains("ada"), signedIn.toString)
+
+    assert(!changePassword.toString.contains("secret-challenge-token"), changePassword.toString)
+    assert(!changePassword.toString.contains("new-secret-password"), changePassword.toString)
+    assert(changePassword.toString.contains("***"), changePassword.toString)
+
+    assert(!oidcStart.toString.contains("secret-csrf-state"), oidcStart.toString)
+    assert(!oidcStart.toString.contains("nonce=n1"), oidcStart.toString)
+    assert(oidcStart.toString.contains("***"), oidcStart.toString)
+
+    assert(!oidcCallback.toString.contains("secret-auth-code"), oidcCallback.toString)
+    assert(!oidcCallback.toString.contains("secret-csrf-state"), oidcCallback.toString)
+    assert(oidcCallback.toString.contains("***"), oidcCallback.toString)
+  }
 }

@@ -12,7 +12,7 @@ import sttp.client4.*
 import sttp.model.{StatusCode, Uri}
 
 import kui.config.{SafeUrl, UrlPolicy}
-import kui.http.upstream.{UpstreamClient, UpstreamConfig, UpstreamFailure}
+import kui.http.upstream.{UpstreamClient, UpstreamConfig, UpstreamCredentials, UpstreamFailure}
 import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, InfrastructureError, KuiError}
 import kui.kernel.{PositiveInt, Secret}
 import kui.serde.SchemaDescription
@@ -215,12 +215,30 @@ object SchemaRegistry {
       auth: SchemaRegistryAuth,
       maxResponseBytes: Long
   ): SchemaRegistry[F] =
-    new Http[F](backend, baseUrl, auth, math.max(1L, maxResponseBytes))
+    httpWithCredentials[F](backend, baseUrl, credentialsFor[F](auth), maxResponseBytes)
+
+  /** The registry over HTTP authenticated through [[UpstreamCredentials]], supporting both static credentials
+    * and dynamic OAuth client-credentials token providers.
+    */
+  def httpWithCredentials[F[_]: Async](
+      backend: Backend[F],
+      baseUrl: SafeUrl,
+      credentials: UpstreamCredentials[F],
+      maxResponseBytes: Long = DefaultMaxResponseBytes
+  ): SchemaRegistry[F] =
+    new Http[F](backend, baseUrl, credentials, math.max(1L, maxResponseBytes))
+
+  private[confluent] def credentialsFor[F[_]: Async](auth: SchemaRegistryAuth): UpstreamCredentials[F] =
+    auth match {
+      case SchemaRegistryAuth.Anonymous => UpstreamCredentials.anonymous[F]
+      case SchemaRegistryAuth.Basic(user, password) => UpstreamCredentials.basic[F](user, Secret(password))
+      case SchemaRegistryAuth.Bearer(token) => UpstreamCredentials.bearer[F](Secret(token))
+    }
 
   final private class Http[F[_]: Async](
       backend: Backend[F],
       baseUrl: SafeUrl,
-      auth: SchemaRegistryAuth,
+      credentials: UpstreamCredentials[F],
       maxResponseBytes: Long
   ) extends SchemaRegistry[F] {
 
@@ -299,26 +317,34 @@ object SchemaRegistry {
       * registered, and a schema id that does not exist. Which of them a 404 means is the caller's business,
       * so this returns the absence and says nothing about what it means.
       */
-    private def get(uri: Uri): F[Either[KuiError, Option[String]]] =
-      authenticated(
-        basicRequest
-          .get(uri)
-          .header("Accept", AcceptHeader)
-          // sttp's JVM backend enforces this while receiving the stream, before `asStringAlways` buffers an
-          // unbounded body.
-          .maxResponseBodyLength(maxResponseBytes)
-          .response(asStringAlways)
-      )
-        .send(backend)
-        .map { response =>
-          // BackendStub does not enforce request options, and non-JVM backends may only expose a
-          // materialized body, so enforce the UTF-8 byte ceiling defensively here as well.
-          if UpstreamClient.exceedsUtf8ByteLimit(response.body, maxResponseBytes) then Left(responseTooLarge)
-          else if response.code == StatusCode.NotFound then Right(None)
-          else if response.code.isSuccess then Right(Some(response.body))
-          else if response.code == StatusCode.Unauthorized || response.code == StatusCode.Forbidden then
-            Left(InfrastructureError.AuthFailed(UpstreamName))
-          else Left(InfrastructureError.Upstream(UpstreamName, response.code.code))
+    private def get(uri: Uri): F[Either[KuiError, Option[String]]] = {
+      val request = basicRequest
+        .get(uri)
+        .header("Accept", AcceptHeader)
+        // sttp's JVM backend enforces this while receiving the stream, before `asStringAlways` buffers an
+        // unbounded body.
+        .maxResponseBodyLength(maxResponseBytes)
+        .response(asStringAlways)
+
+      credentials
+        .authenticate(request)
+        .flatMap {
+          case Left(failure) =>
+            Async[F].pure(Left(UpstreamCredentials.toKuiError(UpstreamName, failure)))
+          case Right(authenticatedRequest) =>
+            authenticatedRequest
+              .send(backend)
+              .map { response =>
+                // BackendStub does not enforce request options, and non-JVM backends may only expose a
+                // materialized body, so enforce the UTF-8 byte ceiling defensively here as well.
+                if UpstreamClient.exceedsUtf8ByteLimit(response.body, maxResponseBytes) then
+                  Left(responseTooLarge)
+                else if response.code == StatusCode.NotFound then Right(None)
+                else if response.code.isSuccess then Right(Some(response.body))
+                else if response.code == StatusCode.Unauthorized || response.code == StatusCode.Forbidden then
+                  Left(InfrastructureError.AuthFailed(UpstreamName))
+                else Left(InfrastructureError.Upstream(UpstreamName, response.code.code))
+              }
         }
         .recover {
           // The resilient backend carries its typed error inside this one exception rather than losing it in
@@ -329,13 +355,7 @@ object SchemaRegistry {
           case failure: Exception =>
             Left(InfrastructureError.Unreachable(UpstreamName, UpstreamClient.safeFailureCause(failure)))
         }
-
-    private def authenticated(request: Request[String]): Request[String] =
-      auth match {
-        case SchemaRegistryAuth.Anonymous => request
-        case SchemaRegistryAuth.Basic(user, password) => request.auth.basic(user, password)
-        case SchemaRegistryAuth.Bearer(token) => request.auth.bearer(token)
-      }
+    }
 
     /** The registry's `{schema, schemaType, id}` object.
       *

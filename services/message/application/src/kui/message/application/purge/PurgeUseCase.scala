@@ -94,8 +94,8 @@ object PurgeUseCase {
           now <- EitherT.liftF(Temporal[F].realTimeInstant)
           plan = PurgePlan.of(topic, partitions, policy, now)
           expiresAt = now.plus(PurgeToken.Ttl)
-          token <- EitherT.liftF(
-            tokens.mint(cluster, topic, plan.partitions.filterNot(_.isEmpty), expiresAt, identity)
+          token <- EitherT(
+            tokens.mintChecked(cluster, topic, plan.partitions.filterNot(_.isEmpty), expiresAt, identity)
           )
           _ <- EitherT.liftF(
             logger

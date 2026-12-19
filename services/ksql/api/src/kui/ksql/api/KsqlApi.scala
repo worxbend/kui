@@ -17,7 +17,7 @@ import kui.contracts.capability.ServiceCapabilities
 import kui.http.ErrorInterceptor
 import kui.http.health.{HealthEndpoints, ReadinessCheck}
 import kui.http.principal.{PrincipalInterceptor, RbacGuard, SecuredRoutes}
-import kui.http.sse.{SseConfig, SseEvent}
+import kui.http.sse.{Sse, SseConfig, SseEvent}
 import kui.kernel.error.KuiError
 import kui.kernel.{CorrelationId, ServiceId}
 import kui.ksql.application.{KsqlService, KsqlUseCases}
@@ -87,6 +87,48 @@ object KsqlApi {
     HealthEndpoints.make[F](readiness, capabilityDocument[F](capabilities, logger)) ++
       KsqlRoutes[F](ksql, secured) ++
       KsqlRoutes.stream[F](ksql, secured, telemetry, logger, sse)
+  }
+
+  /** Same as [[routes]], reusing pre-allocated SSE [[Sse.Instruments]] across push-query connections. */
+  def routes[F[_]: {Async, Parallel}](
+      ksql: KsqlUseCases[F],
+      readiness: List[ReadinessCheck[F]],
+      capabilities: KsqlCapabilities[F],
+      principals: PrincipalCodec[F],
+      rejections: Counter[F, Long],
+      logger: StructuredLogger[F],
+      guard: RbacGuard[F],
+      instruments: Sse.Instruments[F]
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    routes[F](
+      ksql,
+      readiness,
+      capabilities,
+      principals,
+      rejections,
+      logger,
+      guard,
+      instruments,
+      SseConfig.default
+    )
+
+  /** Same as [[routes]], reusing pre-allocated SSE [[Sse.Instruments]] with explicit [[SseConfig]]. */
+  def routes[F[_]: {Async, Parallel}](
+      ksql: KsqlUseCases[F],
+      readiness: List[ReadinessCheck[F]],
+      capabilities: KsqlCapabilities[F],
+      principals: PrincipalCodec[F],
+      rejections: Counter[F, Long],
+      logger: StructuredLogger[F],
+      guard: RbacGuard[F],
+      instruments: Sse.Instruments[F],
+      sse: SseConfig
+  ): List[ServerEndpoint[Fs2Streams[F], F]] = {
+    val secured = Securing[F](principals, rejections, logger, guard)
+
+    HealthEndpoints.make[F](readiness, capabilityDocument[F](capabilities, logger)) ++
+      KsqlRoutes[F](ksql, secured) ++
+      KsqlRoutes.stream[F](ksql, secured, instruments, logger, sse)
   }
 
   /** The cross-cutting chain, outermost first, in the order `libs/http`'s server wants it: principal, then

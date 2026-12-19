@@ -63,8 +63,11 @@ enum ReasonCode {
 
 object ReasonCode {
 
+  private val ByWire: Map[String, ReasonCode] =
+    values.iterator.map(reason => reason.wire -> reason).toMap
+
   /** Anything unrecognised becomes `Unknown` rather than a decode failure (ADR-032). */
-  def fromWire(raw: String): ReasonCode = values.find(_.wire == raw).getOrElse(Unknown)
+  def fromWire(raw: String): ReasonCode = ByWire.getOrElse(raw, Unknown)
 
   /** Maps a wire [[ErrorCode]] to the coarse [[ReasonCode]] vocabulary used by capabilities and sections.
     *

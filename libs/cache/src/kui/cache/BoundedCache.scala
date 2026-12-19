@@ -93,6 +93,15 @@ object BoundedCache {
       ttl: Option[FiniteDuration],
       metrics: CacheMetrics[F]
   ): Resource[F, BoundedCache[F, K, V]] =
+    makeImpl[F, K, V](name, cluster, maxSize, ttl, metrics).widen
+
+  private[cache] def makeImpl[F[_]: Async, K <: AnyRef, V <: AnyRef](
+      name: String,
+      cluster: ClusterId,
+      maxSize: Long,
+      ttl: Option[FiniteDuration],
+      metrics: CacheMetrics[F]
+  ): Resource[F, Impl[F, K, V]] =
     Resource.make(
       for {
         clock <- ttl.traverse(_ => Clock[F].monotonic.flatMap(d => Sync[F].delay(new AtomicLong(d.toNanos))))
@@ -105,7 +114,7 @@ object BoundedCache {
         clock,
         CacheMetrics.bind(metrics, name, cluster),
         lock
-      ): BoundedCache[F, K, V]
+      )
     )(cache => cache.invalidateAll)
 
   /** Caffeine reads `System.nanoTime` unless it is given a ticker, and `System.nanoTime` is not the clock the
@@ -130,7 +139,7 @@ object BoundedCache {
     timed.build[K, V]()
   }
 
-  final private class Impl[F[_]: Async, K <: AnyRef, V <: AnyRef](
+  final private[cache] class Impl[F[_]: Async, K <: AnyRef, V <: AnyRef](
       underlying: CaffeineCache[K, V],
       inFlight: Ref[F, Map[K, Deferred[F, Option[Either[Throwable, V]]]]],
       clock: Option[AtomicLong],
@@ -186,7 +195,7 @@ object BoundedCache {
       * `None` is a cancelled leader: waiters retry rather than hang. A completed failure is shared with the
       * callers that were already waiting, then removed so the next caller can recover immediately.
       */
-    private def joinOrLoad(key: K)(load: => F[V]): F[V] =
+    private[cache] def joinOrLoad(key: K)(load: => F[V]): F[V] =
       Async[F].uncancelable { poll =>
         Deferred[F, Option[Either[Throwable, V]]].flatMap { candidate =>
           lock.lock
@@ -209,34 +218,38 @@ object BoundedCache {
                 }
 
               case Right(()) =>
-                // The gate is the generation token. Publication and invalidation share this short lock;
-                // loaders never hold it while doing I/O, so unrelated keys still load concurrently.
-                def complete(result: Option[Either[Throwable, V]]): F[Boolean] =
+                // The gate is the generation token. Publication, puts, and invalidation share this short
+                // lock; loaders never hold it while doing I/O, so unrelated keys still load concurrently.
+                // Only entries produced by `load` (`loaded == true`) are written back to Caffeine so a
+                // post-race `peek` hit never resets `expireAfterWrite`.
+                def complete(result: Option[Either[Throwable, (V, Boolean)]]): F[Boolean] =
                   lock.lock.surround {
                     inFlight.get.flatMap { current =>
                       if current.get(key).contains(candidate) then
-                        result.traverse_(
-                          _.toOption.traverse_(value => writeEntry(key, value))
-                        ) >>
-                          inFlight.update(_ - key) >> candidate.complete(result).as(true)
+                        result.traverse_ {
+                          case Right((value, true)) => writeEntry(key, value)
+                          case _ => Async[F].unit
+                        } >>
+                          inFlight.update(_ - key) >>
+                          candidate.complete(result.map(_.map(_._1))).as(true)
                       else candidate.complete(None).as(false)
                     }
                   }
 
                 // Close the race between the fast-path miss and registering this flight: an earlier leader
                 // may have populated the cache before this caller won the empty slot.
-                val readThrough =
+                val readThrough: F[(V, Boolean)] =
                   peek(key).flatMap {
-                    case Some(value) => metrics.hit.as(value)
+                    case Some(value) => metrics.hit.as((value, false))
                     case None =>
-                      metrics.miss >> load
+                      metrics.miss >> load.map(value => (value, true))
                   }
 
                 poll(readThrough.attempt)
                   .onCancel(complete(None).void)
                   .flatMap { result =>
                     complete(Some(result)).flatMap {
-                      case true => Async[F].fromEither(result)
+                      case true => Async[F].fromEither(result.map(_._1))
                       case false => poll(getOrLoad(key)(load))
                     }
                   }
@@ -244,7 +257,13 @@ object BoundedCache {
         }
       }
 
-    def put(key: K, value: V): F[Unit] = writeEntry(key, value)
+    def put(key: K, value: V): F[Unit] = Async[F].uncancelable { _ =>
+      lock.lock.surround {
+        inFlight.modify(current => (current - key, current.get(key))).flatMap { old =>
+          writeEntry(key, value).guarantee(old.traverse_(_.complete(None).void))
+        }
+      }
+    }
 
     def invalidate(key: K): F[Unit] = Async[F].uncancelable { _ =>
       lock.lock.surround {

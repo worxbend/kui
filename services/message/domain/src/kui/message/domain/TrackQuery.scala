@@ -2,6 +2,7 @@ package kui.message.domain
 
 import java.time.{Duration, Instant}
 
+import scala.util.Try
 import scala.util.control.NonFatal
 
 import cats.data.NonEmptyList
@@ -119,6 +120,8 @@ object TrackQuery {
   ): Either[KuiError, TrackQuery] =
     for {
       chosen <- atLeastOneTopic(topics)
+      _ <- validEpochMilli("from", from)
+      _ <- validEpochMilli("until", until)
       _ <- windowIsOrdered(from, until)
       _ <- windowIsNotTooWide(from, until, maxWindow)
       _ <- matcherIsUsable(matcher)
@@ -152,6 +155,21 @@ object TrackQuery {
           )
         )
     }
+
+  private def validEpochMilli(field: String, instant: Instant): Either[KuiError, Unit] =
+    if !instant.isBefore(Instant.EPOCH) && Try(instant.toEpochMilli).isSuccess then Right(())
+    else
+      Left(
+        DomainError.InvariantViolation(
+          s"the $field timestamp is outside the supported epoch-millisecond range",
+          List(
+            FieldError.of(
+              field,
+              "an instant at or after 1970-01-01T00:00:00Z representable in epoch milliseconds"
+            )
+          )
+        )
+      )
 
   private def windowIsOrdered(from: Instant, until: Instant): Either[KuiError, Unit] =
     if until.isAfter(from) then Right(())

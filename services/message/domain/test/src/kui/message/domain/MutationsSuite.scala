@@ -130,4 +130,11 @@ final class MutationsSuite extends ScalaCheckSuite {
     // The range type refuses it, so no request can carry one and no use case has to check for it.
     assert(OffsetRange.from(Offset.unsafe(10), Offset.unsafe(9)).isLeft)
   }
+
+  test("resendFailureAndResendResultProvideCanEqualInstances") {
+    val _ = summon[CanEqual[ResendFailure, ResendFailure]]
+    val _ = summon[CanEqual[ResendResult, ResendResult]]
+    val failure = ResendFailure(Offset.unsafe(3L), kui.kernel.error.ApplicationError.Invalid("bad", Nil))
+    assertEquals(ResendResult(1L, 0L, List(failure)), ResendResult(1L, 0L, List(failure)))
+  }
 }

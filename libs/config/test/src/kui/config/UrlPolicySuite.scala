@@ -262,6 +262,41 @@ final class UrlPolicySuite extends KuiSuite {
     assert(!accepted("not-a-url", UrlPolicy.Dev))
   }
 
+  test("TCP port bounds and empty port suffixes are validated under every policy") {
+    List(
+      "https://example.com/token",
+      "https://example.com:1/token",
+      "https://example.com:443/token",
+      "https://example.com:65535/token"
+    ).foreach { valid =>
+      assert(accepted(valid, UrlPolicy.Strict), s"$valid was refused under Strict")
+      assert(accepted(valid, UrlPolicy.Dev), s"$valid was refused under Dev")
+    }
+
+    assert(accepted("http://[::1]:65535/token", UrlPolicy.Dev))
+    assert(accepted("http://[::1]/token", UrlPolicy.Dev))
+
+    List(
+      "https://example.com:0/token",
+      "https://example.com:65536/token",
+      "https://example.com:99999/token",
+      "https://example.com:/token",
+      "http://127.0.0.1:0/token",
+      "http://[::1]:/token",
+      "http://[::1]:65536/token"
+    ).foreach { invalid =>
+      List(UrlPolicy.Strict, UrlPolicy.Dev).foreach { policy =>
+        SafeUrl.from(invalid, policy) match {
+          case Right(_) => fail(s"expected $invalid to be refused under $policy")
+          case Left(error: kui.kernel.ValidationError.Format) =>
+            assertEquals(error.field, "url")
+            assertEquals(error.expected, "a URL with a valid TCP port (1-65535)")
+          case Left(other) => fail(s"expected Format error for $invalid, got $other")
+        }
+      }
+    }
+  }
+
   test("the failure message names the field and does not echo an empty expectation") {
     SafeUrl.from("ftp://x/", UrlPolicy.Strict) match {
       case Right(_) => fail("ftp was accepted")

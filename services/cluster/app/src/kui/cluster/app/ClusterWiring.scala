@@ -98,7 +98,13 @@ object ClusterWiring {
       meter <- Resource.eval(telemetry.meter(Instrumentation))
       rejections <- Resource.eval(PrincipalVerification.rejectionCounter[F](meter))
       interceptors <- Resource.eval(ClusterApi.interceptors[F](telemetry, rejections, logger))
-      bootstrapped <- ClusterBootstrap.resource[F](config.clusters, config.store, telemetry, logger)
+      bootstrapped <- ClusterBootstrap.resource[F](
+        config.clusters,
+        config.store,
+        telemetry,
+        logger,
+        config.urlPolicy
+      )
       readiness = ClusterBootstrap.readiness[F](bootstrapped)
       uiSettings = new UiSettingsUseCase[F](
         bootstrapped.registry,

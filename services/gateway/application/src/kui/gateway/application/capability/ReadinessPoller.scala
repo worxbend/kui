@@ -221,8 +221,17 @@ object ReadinessPoller {
         startedAt <- Clock[F].monotonic
         readiness <- timed(client.callPublic(HealthEndpoints.ready, ())(context))
         endedAt <- Clock[F].monotonic
-        latency <- window.updateAndGet(_.record(endedAt - startedAt)).map(_.p95)
-        capabilities <- timed(client.callPublic(HealthEndpoints.capabilities, ())(context))
+        // Record duration only for responses that actually arrived; recording timeout or transport-failure
+        // durations into the sliding p95 window keeps a recovered service falsely Degraded for minutes.
+        latency <-
+          if readiness.isRight then window.updateAndGet(_.record(endedAt - startedAt)).map(_.p95)
+          else window.get.map(_.p95)
+        // Skip /capabilities when /health/ready already failed: calling it would double the failure budget
+        // past MaxPollTimeout and burn an extra consecutive failure on the upstream's circuit breaker.
+        capabilities <- readiness match {
+          case Right(_) => timed(client.callPublic(HealthEndpoints.capabilities, ())(context))
+          case Left(error) => Async[F].pure(Left(error))
+        }
         _ <- apply(readiness, capabilities, latency)
         _ <- warnOnFailure(readiness, capabilities)
       } yield ()

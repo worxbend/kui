@@ -1,6 +1,14 @@
 package kui.cluster.app
 
-import kui.config.{ClusterConfig, KuiConfig, PrincipalKeyConfig, ServerConfig, StoreConfig, TelemetryConfig}
+import kui.config.{
+  ClusterConfig,
+  KuiConfig,
+  PrincipalKeyConfig,
+  ServerConfig,
+  StoreConfig,
+  TelemetryConfig,
+  UrlPolicy
+}
 import kui.security.rbac.RbacPolicy
 
 /** Everything the cluster process reads out of the configuration, and nothing else.
@@ -37,7 +45,8 @@ final case class ClusterServiceConfig(
     // This deployment's roles, so that the service can re-run the gateway's permission decision itself
     // (ADR-021) rather than trusting the edge. Without it the cluster-write routes had no policy to consult
     // and refused every caller.
-    rbac: RbacPolicy
+    rbac: RbacPolicy,
+    urlPolicy: UrlPolicy = UrlPolicy.Strict
 )
 
 object ClusterServiceConfig {
@@ -57,13 +66,17 @@ object ClusterServiceConfig {
     * commit, not in this one.
     */
   def from(config: KuiConfig): ClusterServiceConfig =
+    from(config, UrlPolicy.Strict)
+
+  def from(config: KuiConfig, urlPolicy: UrlPolicy): ClusterServiceConfig =
     ClusterServiceConfig(
       config.server,
       config.telemetry,
       config.gateway.principalKeys,
       config.clusters,
       config.store,
-      config.rbac
+      config.rbac,
+      urlPolicy
     )
 
   /** What the process runs on when nothing at all is configured: every interface, port 8080, no telemetry

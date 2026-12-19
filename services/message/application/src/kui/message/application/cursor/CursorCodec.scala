@@ -77,18 +77,20 @@ object CursorCodec {
 
       def encode(cursor: BrowseCursor): F[Either[KuiError, String]] =
         Sync[F].delay {
-          val payload = render(cursor).getBytes(StandardCharsets.UTF_8)
-          val encoded =
-            s"${encoder.encodeToString(payload)}$Separator${encoder.encodeToString(sign(payload))}"
-          if encoded.length > maxBytes then
-            Left(
-              ApplicationError.Refused(
-                ErrorCode.CursorTooLarge,
-                s"this topic has too many partitions to page through in one cursor " +
-                  s"(${cursor.perPartitionNext.size}); browse a subset of its partitions"
+          validateForEncode(cursor).flatMap { _ =>
+            val payload = render(cursor).getBytes(StandardCharsets.UTF_8)
+            val encoded =
+              s"${encoder.encodeToString(payload)}$Separator${encoder.encodeToString(sign(payload))}"
+            if encoded.length > maxBytes then
+              Left(
+                ApplicationError.Refused(
+                  ErrorCode.CursorTooLarge,
+                  s"this topic has too many partitions to page through in one cursor " +
+                    s"(${cursor.perPartitionNext.size}); browse a subset of its partitions"
+                )
               )
-            )
-          else Right(encoded)
+            else Right(encoded)
+          }
         }
 
       def decode(
@@ -137,6 +139,25 @@ object CursorCodec {
         mac.doFinal(payload)
       }
     }
+
+  private def validateForEncode(cursor: BrowseCursor): Either[KuiError, Unit] =
+    for {
+      _ <- Either.cond(
+        cursor.v == BrowseCursor.Version,
+        (),
+        invalid(s"it is version '${cursor.v}' and this build mints version ${BrowseCursor.Version}")
+      )
+      _ <- Either.cond(
+        cursor.limit >= 1,
+        (),
+        invalid("its limit is not a positive integer")
+      )
+      _ <- Either.cond(
+        cursor.filterId.forall(id => id.nonEmpty && !id.contains(Field)),
+        (),
+        invalid("its filter id is empty or contains a reserved delimiter")
+      )
+    } yield ()
 
   /** The payload, one line, version first.
     *

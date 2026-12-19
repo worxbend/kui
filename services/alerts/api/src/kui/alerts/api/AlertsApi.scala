@@ -18,7 +18,7 @@ import kui.contracts.capability.ServiceCapabilities
 import kui.http.ErrorInterceptor
 import kui.http.health.{HealthEndpoints, ReadinessCheck}
 import kui.http.principal.{PrincipalInterceptor, RbacGuard, SecuredRoutes}
-import kui.http.sse.SseConfig
+import kui.http.sse.{Sse, SseConfig}
 import kui.kernel.ServiceId
 import kui.observability.{KuiInterceptors, Telemetry}
 import kui.security.PrincipalCodec
@@ -46,6 +46,9 @@ object AlertsApi {
     * `AlertsService.Id`, declared in the application layer because the audit line carries it too.
     */
   val Id: ServiceId = AlertsService.Id
+
+  /** The change stream's name in `kui.stream.active` and `kui.stream.events`. */
+  val StreamName: String = AlertsStreamEndpoint.EventName
 
   // -----------------------------------------------------------------------------------------------
   // Routes
@@ -77,6 +80,51 @@ object AlertsApi {
     HealthEndpoints.make[F](readiness, capabilityDocument[F](capabilities, logger)) ++
       AlertsRoutes[F](alerts, secured) ++
       AlertsRoutes.stream[F](alerts, store, secured, telemetry, logger, sse)
+  }
+
+  /** Same as [[routes]], reusing pre-allocated SSE [[Sse.Instruments]] across change-stream connections. */
+  def routes[F[_]: {Async, Parallel}](
+      alerts: AlertUseCases[F],
+      store: AlertStore[F],
+      readiness: List[ReadinessCheck[F]],
+      capabilities: AlertsCapabilities[F],
+      principals: PrincipalCodec[F],
+      rejections: Counter[F, Long],
+      instruments: Sse.Instruments[F],
+      logger: StructuredLogger[F],
+      guard: RbacGuard[F]
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    routes[F](
+      alerts,
+      store,
+      readiness,
+      capabilities,
+      principals,
+      rejections,
+      instruments,
+      logger,
+      guard,
+      SseConfig.default
+    )
+
+  /** Same as [[routes]], reusing pre-allocated SSE [[Sse.Instruments]] with explicit [[SseConfig]]. */
+  def routes[F[_]: {Async, Parallel}](
+      alerts: AlertUseCases[F],
+      store: AlertStore[F],
+      readiness: List[ReadinessCheck[F]],
+      capabilities: AlertsCapabilities[F],
+      principals: PrincipalCodec[F],
+      rejections: Counter[F, Long],
+      instruments: Sse.Instruments[F],
+      logger: StructuredLogger[F],
+      guard: RbacGuard[F],
+      sse: SseConfig
+  ): List[ServerEndpoint[Fs2Streams[F], F]] = {
+    val secured = Securing[F](principals, rejections, logger, guard)
+
+    HealthEndpoints.make[F](readiness, capabilityDocument[F](capabilities, logger)) ++
+      AlertsRoutes[F](alerts, secured) ++
+      AlertsRoutes.stream[F](alerts, store, secured, instruments, logger, sse)
   }
 
   /** The cross-cutting chain, outermost first, in the order `libs/http`'s server wants it: principal, then

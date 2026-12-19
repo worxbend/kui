@@ -197,4 +197,34 @@ final class ClusterBootstrapSuite extends CatsEffectSuite {
       assertEquals(afterCancelRefresh.left.map(_.code), Left(ErrorCode.InvalidState))
     }
   }
+
+  test("bootstrappedProbeEnforcesStrictUrlPolicyByDefault") {
+    val metadataProfile = kui.cluster.domain.ClusterProfile
+      .from(
+        id = ClusterId.unsafe("ssrf-probe"),
+        displayName = "SSRF Probe",
+        bootstrap = BootstrapServers.unsafe("169.254.169.254:9092"),
+        security = ClusterSecurity.Plaintext,
+        properties = ClientProperties.empty,
+        admin = AdminTuning.default,
+        readOnly = false,
+        colour = None,
+        version = kui.cluster.domain.ProfileVersion.Static,
+        origin = kui.cluster.domain.ProfileOrigin.Stored
+      )
+      .fold(error => fail(error.message), identity)
+
+    bootstrapped(Nil).use { started =>
+      started.probe.probe(metadataProfile).map { verdict =>
+        assertEquals(
+          verdict,
+          Right(
+            kui.cluster.domain.Connectivity.Unreachable(
+              kui.cluster.infrastructure.ConnectivityProbeAdapter.CouldNotConnect
+            )
+          )
+        )
+      }
+    }
+  }
 }

@@ -174,6 +174,23 @@ final class LoggingAuditSinkSuite extends CatsEffectSuite {
     )
   }
 
+  test("sanitize does not split a UTF-16 surrogate pair at the truncation boundary") {
+    val emoji = "\uD83D\uDE00"
+    val straddling = ("a" * (AuditLogSanitizer.MaxFieldLength - 1)) + emoji
+    val sanitized = LoggingAuditSink.sanitize(straddling)
+    assertEquals(sanitized, s"${"a" * (AuditLogSanitizer.MaxFieldLength - 1)}...(truncated)")
+    assert(!sanitized.exists(Character.isSurrogate), s"unpaired surrogate survived in: $sanitized")
+
+    val fittingBeforeCut = ("a" * (AuditLogSanitizer.MaxFieldLength - 2)) + emoji + "z"
+    assertEquals(
+      LoggingAuditSink.sanitize(fittingBeforeCut),
+      s"${"a" * (AuditLogSanitizer.MaxFieldLength - 2)}$emoji...(truncated)"
+    )
+
+    assertEquals(AuditLogSanitizer.sanitize(emoji, maxLength = 1), "...(truncated)")
+    assertEquals(AuditLogSanitizer.sanitize("abc", maxLength = 0), "...(truncated)")
+  }
+
   test("sanitize is exactly the rule the sink applies to the fields it writes") {
     val crafted = record.copy(resource = "orders\r\n\u001b[31mforged\u2028")
 

@@ -69,6 +69,21 @@ object KuiTopicAdminResults {
   def alterConfigs(values: JMap[ConfigResource, KafkaFuture[java.lang.Void]]): AlterConfigsResult =
     new AlterConfigsResult(values)
 
+  /** `createPartitions`, whose constructor is package-private. */
+  def createPartitions(values: JMap[String, KafkaFuture[java.lang.Void]]): CreatePartitionsResult =
+    new CreatePartitionsResult(values)
+
+  /** `describeCluster`, whose constructor is package-private. */
+  def describeCluster(
+      nodes: KafkaFuture[java.util.Collection[org.apache.kafka.common.Node]]
+  ): DescribeClusterResult =
+    new DescribeClusterResult(
+      nodes,
+      KafkaFuture.completedFuture(org.apache.kafka.common.Node.noNode()),
+      KafkaFuture.completedFuture("cluster-1"),
+      KafkaFuture.completedFuture(java.util.Set.of[org.apache.kafka.common.acl.AclOperation]())
+    )
+
   /** A `KafkaFuture[Void]` that has completed.
     *
     * `java.lang.Void` has exactly one value and it is `null`; Kafka's own clients complete these futures the

@@ -11,15 +11,7 @@ import kui.kernel.browse.{Direction, PollBudget, SeekMode}
 import kui.kernel.error.KuiError
 import kui.kernel.serde.Target
 import kui.message.domain.ports.{ClusterProfileSource, SerdeSource}
-import kui.message.domain.{
-  BrowseLimits,
-  BrowseRequest,
-  DecodeError,
-  DecodedRecord,
-  PreparedMatch,
-  TrackHit,
-  TrackQuery
-}
+import kui.message.domain.{BrowseLimits, BrowseRequest, DecodedRecord, PreparedMatch, TrackHit, TrackQuery}
 
 /** What a track has to say. */
 enum TrackEvent {
@@ -264,8 +256,8 @@ object TrackUseCase {
           mask: RecordMask
       ): F[DecodedRecord] =
         for {
-          key <- serdes.decode(query.cluster, topic, Target.Key, None, raw.key)
-          value <- serdes.decode(query.cluster, topic, Target.Value, None, raw.value)
+          key <- serdes.decodeWithError(query.cluster, topic, Target.Key, None, raw.key)
+          value <- serdes.decodeWithError(query.cluster, topic, Target.Value, None, raw.value)
         } yield mask(
           DecodedRecord(
             partition = raw.partition,
@@ -278,10 +270,7 @@ object TrackUseCase {
             keySize = raw.keySize,
             valueSize = raw.valueSize,
             headersSize = raw.headersSize,
-            decodeErrors = List(
-              key._2.map(DecodeError(Target.Key, key._1.serde, _)),
-              value._2.map(DecodeError(Target.Value, value._1.serde, _))
-            ).flatten
+            decodeErrors = List(key._2, value._2).flatten
           )
         )
     }

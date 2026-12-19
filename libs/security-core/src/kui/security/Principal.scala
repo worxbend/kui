@@ -33,7 +33,10 @@ enum PrincipalKind {
 
 object PrincipalKind {
 
-  def fromWire(raw: String): Option[PrincipalKind] = values.find(_.wire == raw)
+  private val ByWire: Map[String, PrincipalKind] =
+    values.iterator.map(kind => kind.wire -> kind).toMap
+
+  def fromWire(raw: String): Option[PrincipalKind] = ByWire.get(raw)
 
   given CanEqual[PrincipalKind, PrincipalKind] = CanEqual.derived
 }

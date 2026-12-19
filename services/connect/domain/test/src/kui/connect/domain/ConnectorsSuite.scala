@@ -4,6 +4,7 @@ import munit.ScalaCheckSuite
 import org.scalacheck.Prop.forAll
 import org.scalacheck.{Arbitrary, Gen}
 
+import kui.kernel.error.ErrorCode
 import kui.kernel.{ConnectName, ConnectorName, TaskId}
 
 /** What a connector and its tasks *are*, before anything has been mapped or serialised.
@@ -174,6 +175,38 @@ final class ConnectorsSuite extends ScalaCheckSuite {
     // `fromWire` any more: the routes bind one operation per endpoint statically, so nothing in the product
     // ever parsed one out of a string and the parser had only this line reading it.
     assertEquals(ConnectorOperation.values.map(_.wire).toList, List("pause", "resume", "restart"))
+  }
+
+  test("ConnectorNames.parseSegment accepts valid names and rejects unsafe path segments") {
+    assertEquals(ConnectorNames.parseSegment("elastic-sink").map(_.value), Right("elastic-sink"))
+    assertEquals(ConnectorNames.parseSegment("orders.v1-sink").map(_.value), Right("orders.v1-sink"))
+
+    val invalid = List(
+      "",
+      "   ",
+      "c" * 256,
+      ".",
+      "..",
+      " . ",
+      " .. ",
+      "../admin",
+      "a/b",
+      "a\\b",
+      "a?expand=status",
+      "a#frag",
+      "a\u0000b",
+      "a\nb",
+      "a\u007fb"
+    )
+
+    invalid.foreach { raw =>
+      ConnectorNames.parseSegment(raw, "customField") match {
+        case Left(error) =>
+          assertEquals(error.code, ErrorCode.Validation, clue = raw)
+          assertEquals(error.details.flatMap(_.field), List("customField"), clue = raw)
+        case Right(accepted) => fail(s"expected parseSegment rejection for '$raw', got $accepted")
+      }
+    }
   }
 
   // -----------------------------------------------------------------------------------------------

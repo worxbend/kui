@@ -159,6 +159,7 @@ object RegisterSchemaUseCase {
             val refusal = MutationAuditPolicy.readOnlyRefusal(profile.displayName, Operation)
             logger
               .info(context(cluster, subject, principal))("refused: the cluster is read-only")
+              .handleError(_ => ())
               .as(refusal.asLeft[RegisteredVersion])
 
           // The document is checked once the cluster is known to be one this deployment writes to, so
@@ -187,18 +188,32 @@ object RegisterSchemaUseCase {
           principal: Principal,
           proposed: ProposedSchema
       ): F[Either[KuiError, RegisteredVersion]] =
-        port.register(subject, proposed).flatTap {
-          case Right(registered) =>
-            logger.info(context(cluster, subject, principal))(
-              s"registered schema id ${registered.id.value} under ${subject.value}" +
-                registered.version.fold(
-                  ", and the registry did not say which version it became"
-                )(version => s" as version ${version.value}")
-            )
-          case Left(error) =>
-            logger.warn(context(cluster, subject, principal))(
-              s"the registration was refused: ${error.code.wire}: ${error.message}"
-            )
+        Temporal[F].uncancelable { poll =>
+          poll(port.register(subject, proposed)).flatTap(outcome =>
+            logOutcome(cluster, subject, principal, outcome).handleError(_ => ())
+          )
+        }
+
+      private def logOutcome(
+          cluster: ClusterId,
+          subject: Subject,
+          principal: Principal,
+          outcome: Either[KuiError, RegisteredVersion]
+      ): F[Unit] =
+        Temporal[F].unit.flatMap { _ =>
+          outcome match {
+            case Right(registered) =>
+              logger.info(context(cluster, subject, principal))(
+                s"registered schema id ${registered.id.value} under ${subject.value}" +
+                  registered.version.fold(
+                    ", and the registry did not say which version it became"
+                  )(version => s" as version ${version.value}")
+              )
+            case Left(error) =>
+              logger.warn(context(cluster, subject, principal))(
+                s"the registration was refused: ${error.code.wire}: ${error.message}"
+              )
+          }
         }
 
       private def context(

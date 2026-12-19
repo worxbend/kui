@@ -8,13 +8,20 @@ import cats.effect.IO
 import org.apache.kafka.clients.admin.{
   Admin,
   AlterConfigOp,
+  Config,
+  ConfigEntry,
   CreateTopicsResult,
   KuiTopicAdminResults,
+  NewPartitions,
   NewTopic
 }
-import org.apache.kafka.common.KafkaFuture
 import org.apache.kafka.common.config.ConfigResource
-import org.apache.kafka.common.errors.{TimeoutException, TopicAuthorizationException}
+import org.apache.kafka.common.errors.{
+  InvalidPartitionsException,
+  TimeoutException,
+  TopicAuthorizationException
+}
+import org.apache.kafka.common.{KafkaFuture, Node}
 
 import kui.kernel.cluster.{
   AdminTuning,
@@ -250,6 +257,222 @@ final class KafkaTopicWriteCallSuite extends KuiIOSuite {
       assertEquals(refused, Left(TopicError.Forbidden("TopicAuthorization")))
       assert(entries.exists(e => e.level == "warn" && e.throwable.contains(timeout)))
       assert(entries.exists(e => e.level == "debug" && e.throwable.contains(forbidden)))
+    }
+  }
+
+  // --------------------------------------------------------------------------- increasePartitions
+
+  test("increasePartitions submits NewPartitions.increaseTo for the topic and returns Right") {
+    val seen = new AtomicReference[Map[String, Int]](Map.empty)
+    val admin = StubAdmin { case ("createPartitions", (asked: java.util.Map[?, ?]) :: _) =>
+      val captured: Map[String, Int] = asked.asScala.toList.collect {
+        case (name: String, spec: NewPartitions) =>
+          (name: String) -> spec.totalCount
+      }.toMap
+      val _ = seen.set(captured)
+      KuiTopicAdminResults.createPartitions(
+        captured.keys.map(name => name -> KuiTopicAdminResults.completedVoid).toMap.asJava
+      )
+    }
+
+    for {
+      (writer, pool, _) <- writerAndLoggerOver(admin)
+      result <- writer.increasePartitions(cluster, orders, 12)
+      ops <- pool.runs.get
+    } yield {
+      assertEquals(result, Right(()))
+      assertEquals(seen.get, Map(orders.value -> 12))
+      assertEquals(ops, List("createPartitions"))
+    }
+  }
+
+  test("increasePartitions returns ClusterNotFound for an unknown cluster without calling Kafka") {
+    val unknown = ClusterId.unsafe("no-such-cluster")
+
+    for {
+      (writer, pool, _) <- writerAndLoggerOver(StubAdmin(PartialFunction.empty))
+      result <- writer.increasePartitions(unknown, orders, 12)
+      ops <- pool.runs.get
+    } yield {
+      assertEquals(result, Left(TopicError.ClusterNotFound(unknown)))
+      assertEquals(ops, Nil)
+    }
+  }
+
+  test("increasePartitions maps broker refusals through writeError") {
+    val admin = StubAdmin { case ("createPartitions", _) =>
+      KuiTopicAdminResults.createPartitions(
+        Map(
+          orders.value -> KuiTopicAdminResults.failed[java.lang.Void](
+            new InvalidPartitionsException("target <= current on broker-1:9092")
+          )
+        ).asJava
+      )
+    }
+
+    for {
+      writer <- writerOver(admin)
+      result <- writer.increasePartitions(cluster, orders, 2)
+    } yield assertEquals(
+      result,
+      Left(
+        TopicError.Rejected(
+          "the broker refused the partition count; a topic's partitions can only ever be increased"
+        )
+      )
+    )
+  }
+
+  // ---------------------------------------------------------------------------- autoCreateEnabled
+
+  private def brokerConfig(entries: List[ConfigEntry]): Config =
+    new Config(entries.asJava)
+
+  private def brokerEntry(name: String, value: String): ConfigEntry =
+    new ConfigEntry(
+      name,
+      value,
+      ConfigEntry.ConfigSource.STATIC_BROKER_CONFIG,
+      false,
+      false,
+      List.empty[ConfigEntry.ConfigSynonym].asJava,
+      ConfigEntry.ConfigType.BOOLEAN,
+      null
+    )
+
+  test("autoCreateEnabled returns None for an unknown cluster without calling Kafka") {
+    val unknown = ClusterId.unsafe("no-such-cluster")
+
+    for {
+      (writer, pool, _) <- writerAndLoggerOver(StubAdmin(PartialFunction.empty))
+      answer <- writer.autoCreateEnabled(unknown)
+      ops <- pool.runs.get
+    } yield {
+      assertEquals(answer, None)
+      assertEquals(ops, Nil)
+    }
+  }
+
+  test("autoCreateEnabled returns None when describeCluster reports no brokers") {
+    val admin = StubAdmin { case ("describeCluster", _) =>
+      KuiTopicAdminResults.describeCluster(
+        KafkaFuture.completedFuture(List.empty[Node].asJava: java.util.Collection[Node])
+      )
+    }
+
+    for {
+      writer <- writerOver(admin)
+      answer <- writer.autoCreateEnabled(cluster)
+    } yield assertEquals(answer, None)
+  }
+
+  test("autoCreateEnabled reads true and false off the first broker's ConfigResource") {
+    val node = new Node(7, "broker-7.example", 9092)
+
+    def adminWith(settingValue: String, seenResource: AtomicReference[Option[ConfigResource]]): Admin =
+      StubAdmin {
+        case ("describeCluster", _) =>
+          KuiTopicAdminResults.describeCluster(
+            KafkaFuture.completedFuture(List(node).asJava: java.util.Collection[Node])
+          )
+        case ("describeConfigs", (asked: java.util.Collection[?]) :: _) =>
+          val resources = asked.asScala.toList.collect { case resource: ConfigResource => resource }
+          val _ = seenResource.set(resources.headOption)
+          KuiTopicAdminResults.describeConfigs(
+            resources
+              .map(resource =>
+                resource -> KafkaFuture.completedFuture(
+                  brokerConfig(List(brokerEntry("auto.create.topics.enable", settingValue)))
+                )
+              )
+              .toMap
+              .asJava
+          )
+      }
+
+    val seenTrue = new AtomicReference[Option[ConfigResource]](None)
+    val seenFalse = new AtomicReference[Option[ConfigResource]](None)
+
+    for {
+      writerTrue <- writerOver(adminWith("true", seenTrue))
+      enabled <- writerTrue.autoCreateEnabled(cluster)
+      writerFalse <- writerOver(adminWith("false", seenFalse))
+      disabled <- writerFalse.autoCreateEnabled(cluster)
+    } yield {
+      assertEquals(enabled, Some(true))
+      assertEquals(disabled, Some(false))
+      assertEquals(seenTrue.get, Some(new ConfigResource(ConfigResource.Type.BROKER, "7")))
+      assertEquals(seenFalse.get, Some(new ConfigResource(ConfigResource.Type.BROKER, "7")))
+    }
+  }
+
+  test("autoCreateEnabled returns None when the key is missing, null, or non-boolean") {
+    val node = new Node(1, "broker-1.example", 9092)
+
+    def adminWith(config: Config): Admin = StubAdmin {
+      case ("describeCluster", _) =>
+        KuiTopicAdminResults.describeCluster(
+          KafkaFuture.completedFuture(List(node).asJava: java.util.Collection[Node])
+        )
+      case ("describeConfigs", (asked: java.util.Collection[?]) :: _) =>
+        val resources = asked.asScala.toList.collect { case resource: ConfigResource => resource }
+        KuiTopicAdminResults.describeConfigs(
+          resources.map(r => r -> KafkaFuture.completedFuture(config)).toMap.asJava
+        )
+    }
+
+    for {
+      missingWriter <- writerOver(adminWith(brokerConfig(Nil)))
+      missing <- missingWriter.autoCreateEnabled(cluster)
+      nullValueWriter <- writerOver(
+        adminWith(brokerConfig(List(brokerEntry("auto.create.topics.enable", null))))
+      )
+      nullValue <- nullValueWriter.autoCreateEnabled(cluster)
+      malformedWriter <- writerOver(
+        adminWith(brokerConfig(List(brokerEntry("auto.create.topics.enable", "maybe"))))
+      )
+      malformed <- malformedWriter.autoCreateEnabled(cluster)
+    } yield {
+      assertEquals(missing, None)
+      assertEquals(nullValue, None)
+      assertEquals(malformed, None)
+    }
+  }
+
+  test("autoCreateEnabled returns None and logs at debug when describeCluster or describeConfigs fails") {
+    val node = new Node(1, "broker-1.example", 9092)
+    val clusterFailure = new TimeoutException("describeCluster timed out")
+    val configFailure = new TopicAuthorizationException("no broker describeConfigs acl")
+
+    val failingClusterAdmin = StubAdmin { case ("describeCluster", _) =>
+      KuiTopicAdminResults.describeCluster(
+        KuiTopicAdminResults.failed[java.util.Collection[Node]](clusterFailure)
+      )
+    }
+    val failingConfigAdmin = StubAdmin {
+      case ("describeCluster", _) =>
+        KuiTopicAdminResults.describeCluster(
+          KafkaFuture.completedFuture(List(node).asJava: java.util.Collection[Node])
+        )
+      case ("describeConfigs", (asked: java.util.Collection[?]) :: _) =>
+        val resources = asked.asScala.toList.collect { case resource: ConfigResource => resource }
+        KuiTopicAdminResults.describeConfigs(
+          resources.map(r => r -> KuiTopicAdminResults.failed[Config](configFailure)).toMap.asJava
+        )
+    }
+
+    for {
+      (clusterWriter, _, clusterLogger) <- writerAndLoggerOver(failingClusterAdmin)
+      clusterResult <- clusterWriter.autoCreateEnabled(cluster)
+      clusterEntries <- clusterLogger.entries
+      (configWriter, _, configLogger) <- writerAndLoggerOver(failingConfigAdmin)
+      configResult <- configWriter.autoCreateEnabled(cluster)
+      configEntries <- configLogger.entries
+    } yield {
+      assertEquals(clusterResult, None)
+      assertEquals(configResult, None)
+      assert(clusterEntries.exists(e => e.level == "debug" && e.throwable.isDefined), clusterEntries.toString)
+      assert(configEntries.exists(e => e.level == "debug" && e.throwable.isDefined), configEntries.toString)
     }
   }
 }

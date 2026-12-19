@@ -22,7 +22,7 @@ import kui.message.domain.ports.{
   FilterVerdict,
   SerdeSource
 }
-import kui.message.domain.{BrowseLimits, BrowseRequest, DecodeError, DecodedRecord, FilterRef, RenderedHeader}
+import kui.message.domain.{BrowseLimits, BrowseRequest, DecodedRecord, FilterRef, RenderedHeader}
 
 /** Why a browse stopped. */
 enum BrowseEnd {
@@ -490,8 +490,14 @@ object BrowseUseCase {
         */
       private def decode(request: BrowseRequest, raw: RawRecord, mask: RecordMask): F[DecodedRecord] =
         for {
-          key <- serdes.decode(request.cluster, request.topic, Target.Key, request.keySerde, raw.key)
-          value <- serdes.decode(request.cluster, request.topic, Target.Value, request.valueSerde, raw.value)
+          key <- serdes.decodeWithError(request.cluster, request.topic, Target.Key, request.keySerde, raw.key)
+          value <- serdes.decodeWithError(
+            request.cluster,
+            request.topic,
+            Target.Value,
+            request.valueSerde,
+            raw.value
+          )
         } yield mask(
           DecodedRecord(
             partition = raw.partition,
@@ -504,10 +510,7 @@ object BrowseUseCase {
             keySize = raw.keySize,
             valueSize = raw.valueSize,
             headersSize = raw.headersSize,
-            decodeErrors = List(
-              key._2.map(DecodeError(Target.Key, key._1.serde, _)),
-              value._2.map(DecodeError(Target.Value, value._1.serde, _))
-            ).flatten
+            decodeErrors = List(key._2, value._2).flatten
           )
         )
     }

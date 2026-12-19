@@ -222,6 +222,27 @@ final class BrowserConstantsSuite extends FunSuite {
     assertEquals(BrowserConstants.validateCodeWires(ErrorCode.values.toList.map(_.wire)), Right(()))
   }
 
+  test("validateCodeWires rejects wire values whose derived TypeScript identifier is invalid") {
+    List("", "KUI-", "KUI-404", "KUI-FOO BAR", "KUI-1ST-CODE").foreach { invalid =>
+      BrowserConstants.validateCodeWires(List(invalid)) match {
+        case Left(message) =>
+          assert(message.contains("invalid TypeScript error code identifiers"), message)
+          assert(message.contains(invalid), message)
+        case Right(_) =>
+          fail(s"wire '$invalid' must be rejected as an invalid TypeScript identifier")
+      }
+    }
+  }
+
+  test("render emits every CapabilityState discriminator in CapabilityStatuses") {
+    val rendered = BrowserConstants.render(ErrorCode.values.toList).fold(fail(_), identity)
+
+    assert(rendered.contains("""  Available: "available","""), rendered)
+    assert(rendered.contains("""  Degraded: "degraded","""), rendered)
+    assert(rendered.contains("""  Unavailable: "unavailable","""), rendered)
+    assert(rendered.contains("""  NotConfigured: "not_configured","""), rendered)
+  }
+
   test("quoted and jsdoc escape special characters safely") {
     assertEquals(
       BrowserConstants.quoted("a\\b\"c\nd\re\tf\u2028g\u2029h\u0000"),

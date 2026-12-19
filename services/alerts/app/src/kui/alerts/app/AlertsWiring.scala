@@ -28,6 +28,7 @@ import kui.contracts.capability.ServiceCapabilities
 import kui.http.ProcessLoggerFactory
 import kui.http.health.ReadinessCheck
 import kui.http.principal.{PrincipalVerification, RbacGuard}
+import kui.http.sse.Sse
 import kui.kafka.admin.{KafkaClusterAdmin, KafkaGroupAdmin}
 import kui.kafka.{AdminClientPool, AdminMetrics}
 import kui.kernel.ClusterId
@@ -137,6 +138,7 @@ object AlertsWiring {
     for {
       meter <- Resource.eval(telemetry.meter(Instrumentation))
       rejections <- Resource.eval(PrincipalVerification.rejectionCounter[F](meter))
+      streamInstruments <- Resource.eval(Sse.instruments[F](telemetry, AlertsApi.StreamName))
       interceptors <- Resource.eval(AlertsApi.interceptors[F](telemetry, rejections, logger))
 
       cacheMetrics <- Resource.eval(CacheMetrics.otel4s[F](meter))
@@ -186,7 +188,7 @@ object AlertsWiring {
         capabilities,
         principals,
         rejections,
-        telemetry,
+        streamInstruments,
         logger,
         permissions
       ),

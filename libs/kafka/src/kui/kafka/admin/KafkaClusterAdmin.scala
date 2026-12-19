@@ -41,12 +41,6 @@ object KafkaClusterAdmin {
 
   private val DeleteTopicEnable: String = "delete.topic.enable"
 
-  private enum BrokerLogDirOutcome {
-    case Succeeded(broker: BrokerId, dirs: List[LogDir])
-    case Suppressed(broker: BrokerId, reason: SkipReason)
-    case Failed(broker: BrokerId, failure: Throwable)
-  }
-
   def apply[F[_]: Async](
       pool: AdminClientPool[F],
       log: Option[Logger[F]] = None
@@ -76,26 +70,32 @@ object KafkaClusterAdmin {
         includeAuthorizedOperations: Boolean
     ): F[ClusterDescription] =
       pool.run(connection, "describeCluster") { admin =>
-        val result = admin.describeCluster(
-          new DescribeClusterOptions().includeAuthorizedOperations(includeAuthorizedOperations)
-        )
-
-        for {
-          nodes <- KafkaFutures.fromFuture[F, java.util.Collection[org.apache.kafka.common.Node]](
-            Async[F].delay(result.nodes)
+        KafkaFutures.withPending(
+          acquire = Async[F].delay(
+            admin.describeCluster(
+              new DescribeClusterOptions().includeAuthorizedOperations(includeAuthorizedOperations)
+            )
+          ),
+          pending =
+            result => List(result.nodes, result.controller, result.clusterId, result.authorizedOperations)
+        ) { result =>
+          for {
+            nodes <- KafkaFutures.fromFuture[F, java.util.Collection[org.apache.kafka.common.Node]](
+              Async[F].delay(result.nodes)
+            )
+            controller <- KafkaFutures.fromNullableFuture(Async[F].delay(result.controller))
+            clusterId <- KafkaFutures.fromNullableFuture(Async[F].delay(result.clusterId))
+            operations <-
+              if includeAuthorizedOperations then
+                KafkaFutures.fromNullableFuture(Async[F].delay(result.authorizedOperations))
+              else Async[F].pure(None)
+          } yield AdminConversions.clusterDescription(
+            clusterId.orNull,
+            controller.orNull,
+            nodes,
+            operations.orNull
           )
-          controller <- KafkaFutures.fromNullableFuture(Async[F].delay(result.controller))
-          clusterId <- KafkaFutures.fromNullableFuture(Async[F].delay(result.clusterId))
-          operations <-
-            if includeAuthorizedOperations then
-              KafkaFutures.fromNullableFuture(Async[F].delay(result.authorizedOperations))
-            else Async[F].pure(None)
-        } yield AdminConversions.clusterDescription(
-          clusterId.orNull,
-          controller.orNull,
-          nodes,
-          operations.orNull
-        )
+        }
       }
 
     // ---------------------------------------------------------------- version
@@ -275,47 +275,12 @@ object KafkaClusterAdmin {
         connection: ClusterConnection,
         brokers: Set[BrokerId]
     ): F[Either[KuiError, BatchResult[BrokerId, List[LogDir]]]] =
-      if brokers.isEmpty then Async[F].pure(Right(BatchResult.empty[BrokerId, List[LogDir]]))
-      else
-        brokers.toList
-          .sortBy(_.value)
-          .parTraverseN(math.max(1, connection.admin.parallelism)) { broker =>
-            logDirsOf(connection, broker).attempt.map {
-              case Right(dirs) => BrokerLogDirOutcome.Succeeded(broker, dirs)
-              case Left(failure) =>
-                KafkaErrorMapper.suppressible(failure) match {
-                  case Some(reason) => BrokerLogDirOutcome.Suppressed(broker, reason)
-                  case None => BrokerLogDirOutcome.Failed(broker, failure)
-                }
-            }
-          }
-          .map { outcomes =>
-            val values = outcomes.collect { case BrokerLogDirOutcome.Succeeded(broker, dirs) =>
-              broker -> dirs
-            }.toMap
-
-            val firstNonSuppressible = outcomes.collectFirst { case BrokerLogDirOutcome.Failed(_, failure) =>
-              failure
-            }
-
-            firstNonSuppressible match {
-              // Only when no broker answered does a real failure become the whole call's failure.
-              case Some(failure) if values.isEmpty =>
-                Left(KafkaErrorMapper.map("describeLogDirs", failure, apiTimeout(connection)))
-              case _ => Right(BatchResult(values, skippedLogDirs(connection, outcomes)))
-            }
-          }
-
-    private def skippedLogDirs(
-        connection: ClusterConnection,
-        outcomes: List[BrokerLogDirOutcome]
-    ): Map[BrokerId, SkipReason] =
-      outcomes.collect {
-        case BrokerLogDirOutcome.Suppressed(broker, reason) => broker -> reason
-        case BrokerLogDirOutcome.Failed(broker, failure) =>
-          val mapped = KafkaErrorMapper.map("describeLogDirs", failure, apiTimeout(connection))
-          broker -> SkipReason.Failed(mapped.code, mapped.message)
-      }.toMap
+      AdminBatch.perBrokerPartial(
+        brokers.toList.sortBy(_.value),
+        connection.admin.parallelism,
+        "describeLogDirs",
+        apiTimeout(connection)
+      )(logDirsOf(connection, _))
 
     /** One call per broker.
       *

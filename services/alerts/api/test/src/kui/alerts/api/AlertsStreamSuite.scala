@@ -6,7 +6,8 @@ import cats.effect.{IO, Ref}
 import fs2.Stream
 import io.circe.parser.parse
 import munit.CatsEffectSuite
-import org.typelevel.otel4s.metrics.MeterProvider
+import org.typelevel.otel4s.metrics.{Meter, MeterProvider}
+import org.typelevel.otel4s.trace.{Tracer, TracerProvider}
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.*
 import sttp.client4.impl.cats.implicits.*
@@ -18,7 +19,7 @@ import kui.alerts.contract.AlertsStreamEndpoint
 import kui.alerts.domain.*
 import kui.contracts.KuiEndpoint
 import kui.http.principal.{PrincipalVerification, RbacGuard}
-import kui.http.sse.SseConfig
+import kui.http.sse.{Sse, SseConfig}
 import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, CorrelationId}
 import kui.observability.{ContextKeys, Correlation, MetricNames, Telemetry}
@@ -430,6 +431,62 @@ final class AlertsStreamSuite extends CatsEffectSuite {
       assert(clue(wire).contains("KUI-STORE-ENVELOPE"), wire)
       assert(!wire.contains("KUI-INTERNAL"), wire)
       assert(clue(wire).contains(correlation), wire)
+    }
+  }
+
+  test("pre-allocated Sse.Instruments are reused across multiple alerts SSE connections") {
+    val store = new Publishing(List(AlertsTestServer.cluster), Map(AlertsTestServer.cluster -> 2))
+
+    for {
+      streamMeterLookups <- Ref.of[IO, Int](0)
+      telemetry = new Telemetry[IO] {
+        def tracer(name: String): IO[Tracer[IO]] = TracerProvider.noop[IO].get(name)
+        def meter(name: String): IO[Meter[IO]] =
+          IO.whenA(name == "kui.stream")(streamMeterLookups.update(_ + 1)) *>
+            MeterProvider.noop[IO].get(name)
+      }
+      logger <- FakeStructuredLogger[IO]
+      meter <- MeterProvider.noop[IO].get("kui.alerts")
+      rejections <- PrincipalVerification.rejectionCounter[IO](meter)
+      instruments <- Sse.instruments[IO](telemetry, AlertsApi.StreamName)
+      interceptors <- AlertsApi.interceptors[IO](Telemetry.noop[IO], rejections, logger)
+      profiles = new AlertsTestServer.Profiles
+      guard = MutationGuard.make[IO](profiles, AcknowledgementSink.noop[IO], logger)
+      useCases = AlertUseCases.make[IO](profiles, store, guard)
+      capabilities = AlertsCapabilities.make[IO](profiles)
+      routes = AlertsApi.routes[IO](
+        useCases,
+        store,
+        Nil,
+        capabilities,
+        AlertsTestServer.codec,
+        rejections,
+        instruments,
+        logger,
+        RbacGuard.allowAll[IO]
+      )
+      backend = TapirStreamStubInterpreter(interceptors, StreamBackendStub[IO, Fs2Streams[IO]](summon))
+        .whenServerEndpointsRunLogic(routes)
+        .backend()
+      path = streamPath(AlertsTestServer.cluster)
+      signed <- AlertsTestServer.token("GET", path)
+      openOnce = basicRequest
+        .get(AlertsTestServer.address(path))
+        .header(KuiEndpoint.PrincipalHeader, signed.value)
+        .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+        .send(backend)
+        .flatMap(resp =>
+          resp.body.through(fs2.text.utf8.decode).compile.string.map(wire => (resp.code.code, wire))
+        )
+      beforeStreams <- streamMeterLookups.get
+      first <- openOnce
+      second <- openOnce
+      afterStreams <- streamMeterLookups.get
+    } yield {
+      assertEquals(beforeStreams, 1)
+      assertEquals(first._1, 200)
+      assertEquals(second._1, 200)
+      assertEquals(afterStreams, 1)
     }
   }
 }

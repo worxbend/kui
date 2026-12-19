@@ -47,7 +47,9 @@ object AuthSettingsDto {
 }
 
 /** A username and a password, on their way in. It exists only as a request body and never as a response. */
-final case class LoginRequest(username: String, password: String)
+final case class LoginRequest(username: String, password: String) {
+  override def toString: String = s"LoginRequest($username,***)"
+}
 
 object LoginRequest {
 
@@ -114,6 +116,11 @@ enum LoginResponse {
     *   caller gets: no principal, no roles, no permissions.
     */
   case PasswordChangeRequired(challenge: String)
+
+  override def toString: String = this match {
+    case LoginResponse.SignedIn(principal) => s"SignedIn($principal)"
+    case LoginResponse.PasswordChangeRequired(_) => "PasswordChangeRequired(***)"
+  }
 }
 
 object LoginResponse {
@@ -152,7 +159,9 @@ object LoginResponse {
   * password was verified moments ago. Accepting a username and a password here would make this a second login
   * endpoint with its own logging and its own rate limiting.
   */
-final case class ChangePasswordRequest(challenge: String, newPassword: String)
+final case class ChangePasswordRequest(challenge: String, newPassword: String) {
+  override def toString: String = "ChangePasswordRequest(***,***)"
+}
 
 object ChangePasswordRequest {
 
@@ -238,7 +247,9 @@ object PermissionsResponse {
   * callback as belonging to this flow. It is single-use and short-lived, and the provider never interprets
   * it.
   */
-final case class OidcStartResponse(authorizationUrl: String, state: String)
+final case class OidcStartResponse(authorizationUrl: String, state: String) {
+  override def toString: String = "OidcStartResponse(***,***)"
+}
 
 object OidcStartResponse {
 
@@ -258,7 +269,9 @@ object OidcStartResponse {
 }
 
 /** What the provider sent the browser back with. */
-final case class OidcCallbackRequest(code: String, state: String)
+final case class OidcCallbackRequest(code: String, state: String) {
+  override def toString: String = "OidcCallbackRequest(***,***)"
+}
 
 object OidcCallbackRequest {
 

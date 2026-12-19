@@ -121,6 +121,66 @@ final class NameIndexSuite extends ScalaCheckSuite {
     assertEquals(NameIndex.takePlain(List(name), small, 5)(identity), List(name))
   }
 
+  test("fold returns the original string reference when already lowercase BMP") {
+    List("", "orders", "orders-retry", "__consumer_offsets", "topic_01.v2").foreach { raw =>
+      assert(NameIndex.fold(raw) eq raw, s"expected zero-copy fold for '$raw'")
+    }
+    assertEquals(NameIndex.fold("orders-RETRY"), "orders-retry")
+    assertEquals(NameIndex.fold("ORDERS"), "orders")
+  }
+
+  property("ftsRankingMatchesNaiveScoreOrderingExactly") {
+    val edgeNameGen = Gen.oneOf(
+      nameGen,
+      Gen.const("a"),
+      Gen.const("ab"),
+      Gen.const("aaaa"),
+      Gen.const("aaab"),
+      Gen.const("orders-orders")
+    )
+    val edgeNamesGen = Gen.listOf(edgeNameGen)
+    val ftsQueryGen = Gen.oneOf(
+      nameGen.filter(_.length >= NameIndex.NGram).map(_.take(8)),
+      Gen.const("aaa"),
+      Gen.const("aaaa"),
+      Gen.const("ord"),
+      Gen.const("odrers")
+    )
+
+    forAll(edgeNamesGen, ftsQueryGen) { (names: List[String], query: String) =>
+      val actual = NameIndex.of(names).search(query, SearchMode.Fts)
+      val expected = names.zipWithIndex
+        .map((name, idx) => (name, idx, NameIndex.score(name, query)))
+        .filter(_._3 > 0.0)
+        .sortBy(row => (-row._3, row._2))
+        .map(_._1)
+      assertEquals(actual, expected)
+    }
+  }
+
+  test("ftsHandlesSingleTrigramSparseAndDensePostingPathsWithStableTies") {
+    val names =
+      (1 to 100).toList.map(i => f"topic-$i%03d-common") ++
+        List("rare-alpha-01", "rare-beta-02", "rare-alpha-03")
+    val index = NameIndex.of(names)
+
+    // Single trigram query (lists.length == 1)
+    assertEquals(index.search("rar", SearchMode.Fts), List("rare-alpha-01", "rare-beta-02", "rare-alpha-03"))
+
+    // Sparse multi-trigram query (packSparse path)
+    assertEquals(
+      index.search("rare-alpha", SearchMode.Fts),
+      List("rare-alpha-01", "rare-alpha-03", "rare-beta-02")
+    )
+
+    // Dense multi-trigram query (packDense path)
+    val dense = index.search("common", SearchMode.Fts)
+    assertEquals(dense, (1 to 100).toList.map(i => f"topic-$i%03d-common"))
+
+    // Query with zero matching trigrams
+    assertEquals(index.search("zzzzzz", SearchMode.Fts), Nil)
+  }
+
   property("takePlainMatchesIndexPlainSearchTakenToLimit") {
     forAll(namesGen, queryGen, Gen.chooseNum(-1, 20)) { (names: List[String], query: String, limit: Int) =>
       val expected = NameIndex.of(names).search(query, SearchMode.Plain).take(limit)

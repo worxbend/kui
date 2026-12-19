@@ -74,6 +74,23 @@ object CapabilityRoutes {
       probeRoute[F](registry, trigger, rbac)
     )
 
+  /** Same as [[apply]], reusing pre-allocated SSE [[Sse.Instruments]] across connections instead of
+    * re-allocating OpenTelemetry instruments on every subscribe/reconnect.
+    */
+  def apply[F[_]: Async](
+      registry: CapabilityRegistry[F],
+      trigger: Trigger[F],
+      instruments: Sse.Instruments[F],
+      logger: StructuredLogger[F],
+      sse: SseConfig,
+      rbac: RbacPolicy
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    List(
+      snapshotRoute[F](registry, rbac),
+      streamRouteWithInstruments[F](registry, instruments, logger, sse, rbac),
+      probeRoute[F](registry, trigger, rbac)
+    )
+
   /** Everything known right now, including services that have not been checked yet. */
   def snapshotOf[F[_]: Async](registry: CapabilityRegistry[F]): F[CapabilitySnapshot] =
     (registry.entries, Clock[F].realTimeInstant).mapN(CapabilitySnapshot.apply)
@@ -133,18 +150,7 @@ object CapabilityRoutes {
       Correlation.newRandom[F].map { correlationId =>
         Sse.encode(
           Sse.stream(
-            // Without this, a failure raised after the response headers are already on the wire reaches
-            // the browser as a truncated body: `EventSource` reconnects, re-runs the same failing
-            // subscription and loops, with nothing on screen or in the client's hands to say why. ADR-035
-            // requires exactly one terminal `done` or `error` event, and this is the `error` half. The
-            // logging form, under the stream's own name, so the correlation id the event carries leads to
-            // the one log entry holding the cause; the cause itself never reaches the wire (ADR-034).
-            Sse.withErrorEvent(
-              snapshotThenChanges(registry, visible(rbac, principal)),
-              correlationId,
-              logger,
-              EventName
-            ),
+            guardedEvents(registry, rbac, principal, correlationId, logger),
             config,
             EventName,
             telemetry,
@@ -153,6 +159,47 @@ object CapabilityRoutes {
         )
       }
     }
+
+  private def streamRouteWithInstruments[F[_]: Async](
+      registry: CapabilityRegistry[F],
+      instruments: Sse.Instruments[F],
+      logger: StructuredLogger[F],
+      config: SseConfig,
+      rbac: RbacPolicy
+  ): ServerEndpoint[Fs2Streams[F], F] =
+    streamEndpoint[F].in(caller).serverLogicSuccess[F] { principal =>
+      Correlation.newRandom[F].map { correlationId =>
+        Sse.encode(
+          Sse.stream(
+            guardedEvents(registry, rbac, principal, correlationId, logger),
+            config,
+            EventName,
+            instruments,
+            logger
+          )
+        )
+      }
+    }
+
+  // Without this, a failure raised after the response headers are already on the wire reaches
+  // the browser as a truncated body: `EventSource` reconnects, re-runs the same failing
+  // subscription and loops, with nothing on screen or in the client's hands to say why. ADR-035
+  // requires exactly one terminal `done` or `error` event, and this is the `error` half. The
+  // logging form, under the stream's own name, so the correlation id the event carries leads to
+  // the one log entry holding the cause; the cause itself never reaches the wire (ADR-034).
+  private def guardedEvents[F[_]: Async](
+      registry: CapabilityRegistry[F],
+      rbac: RbacPolicy,
+      principal: Principal,
+      correlationId: kui.kernel.CorrelationId,
+      logger: StructuredLogger[F]
+  ): Stream[F, SseEvent] =
+    Sse.withErrorEvent(
+      snapshotThenChanges(registry, visible(rbac, principal)),
+      correlationId,
+      logger,
+      EventName
+    )
 
   /** `POST /capabilities/{service}/probe`: the "Retry now" button.
     *

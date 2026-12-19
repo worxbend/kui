@@ -15,7 +15,7 @@ import sttp.model.{StatusCode, Uri}
 import kui.config.SafeUrl
 import kui.connect.domain.*
 import kui.http.upstream.{UpstreamClient, UpstreamFailure}
-import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, InfrastructureError, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{ConnectName, ConnectorName, TaskId}
 
 /** The Kafka Connect REST API, as KUI's own client.
@@ -242,7 +242,7 @@ final class ConnectHttp[F[_]: Async](
     */
   private def connectorFrom(name: String, status: Option[Json], info: Option[Json]): Option[Connector] =
     for {
-      connectorName <- ConnectorName.from(name).toOption
+      connectorName <- ConnectorNames.parseSegment(name).toOption
       document <- status
       cursor = document.hcursor
       connectorNode = cursor.downField("connector")
@@ -450,39 +450,10 @@ object ConnectHttp {
   /** Validates that a connector name cannot alter upstream Kafka Connect path resolution or inject query,
     * fragment, or control characters when interpolated as a single path segment.
     */
-  private[infrastructure] def validateConnectorName(raw: String): Either[KuiError, String] = {
-    val trimmed = raw.trim
-
-    if trimmed.isEmpty then
-      Left(
-        ApplicationError.Invalid(
-          "connector name must not be blank",
-          List(FieldError.of("connectorName", "must not be blank"))
-        )
-      )
-    else if raw == "." || raw == ".." || trimmed == "." || trimmed == ".." then
-      Left(
-        ApplicationError.Invalid(
-          "connector name must not be a dot path segment",
-          List(FieldError.of("connectorName", "must not be '.' or '..'"))
-        )
-      )
-    else if raw.exists(ch => ch == '/' || ch == '\\' || ch == '?' || ch == '#') then
-      Left(
-        ApplicationError.Invalid(
-          "connector name must not contain '/', '\\', '?' or '#'",
-          List(FieldError.of("connectorName", "must not contain '/', '\\', '?' or '#'"))
-        )
-      )
-    else if raw.exists(ch => ch <= 0x1f || ch == 0x7f) then
-      Left(
-        ApplicationError.Invalid(
-          "connector name must not contain control characters",
-          List(FieldError.of("connectorName", "must not contain control characters"))
-        )
-      )
-    else Right(raw)
-  }
+  private[infrastructure] def validateConnectorName(raw: String): Either[KuiError, String] =
+    ConnectorNames
+      .parseSegment(raw)
+      .bimap(error => ApplicationError.Invalid(error.message, error.details), _.value)
 
   private def exceedsLimit(body: String, maxBytes: Long): Boolean =
     if body.length.toLong > maxBytes then true

@@ -56,6 +56,20 @@ final class ClusterConfigStoreAdapter[F[_]: Async] private (
     }
 
   def put(profile: ClusterProfile, expected: ProfileVersion): F[Either[KuiError, ClusterProfile]] =
+    putWithWriter(profile, expected, ClusterConfigStoreAdapter.WrittenBy)
+
+  override def put(
+      profile: ClusterProfile,
+      expected: ProfileVersion,
+      updatedBy: String
+  ): F[Either[KuiError, ClusterProfile]] =
+    putWithWriter(profile, expected, ClusterConfigStoreAdapter.writtenBy(updatedBy))
+
+  private def putWithWriter(
+      profile: ClusterProfile,
+      expected: ProfileVersion,
+      writer: String
+  ): F[Either[KuiError, ClusterProfile]] =
     ClusterConfigStoreAdapter.keyFor(profile.id) match {
       case Left(error) => Async[F].pure(Left(error))
       case Right(key) =>
@@ -67,7 +81,7 @@ final class ClusterConfigStoreAdapter[F[_]: Async] private (
             // spells that as `None` — "this key must not exist yet" — and mapping it to `Some(0)` would ask
             // the store to match a version no record ever has, so every create would look like a conflict.
             baseVersion = Option.when(!expected.isStatic)(expected.value),
-            updatedBy = ClusterConfigStoreAdapter.WrittenBy
+            updatedBy = writer
           )
           // The store returns only once the write has been read back from the log (ADR-042 §3), so there is
           // no second read-back loop here. Two waiters for one write is two timeouts to tune.
@@ -75,6 +89,20 @@ final class ClusterConfigStoreAdapter[F[_]: Async] private (
     }
 
   def delete(id: ClusterId, expected: ProfileVersion): F[Either[KuiError, Unit]] =
+    deleteWithWriter(id, expected, ClusterConfigStoreAdapter.WrittenBy)
+
+  override def delete(
+      id: ClusterId,
+      expected: ProfileVersion,
+      updatedBy: String
+  ): F[Either[KuiError, Unit]] =
+    deleteWithWriter(id, expected, ClusterConfigStoreAdapter.writtenBy(updatedBy))
+
+  private def deleteWithWriter(
+      id: ClusterId,
+      expected: ProfileVersion,
+      writer: String
+  ): F[Either[KuiError, Unit]] =
     ClusterConfigStoreAdapter.keyFor(id) match {
       case Left(error) => Async[F].pure(Left(error))
       case Right(key) =>
@@ -92,7 +120,7 @@ final class ClusterConfigStoreAdapter[F[_]: Async] private (
           )
         else
           store
-            .delete(key = key, baseVersion = expected.value, updatedBy = ClusterConfigStoreAdapter.WrittenBy)
+            .delete(key = key, baseVersion = expected.value, updatedBy = writer)
     }
 
   /** Registers a handler called with the whole resolved profile list on every store change.
@@ -189,6 +217,14 @@ object ClusterConfigStoreAdapter {
     * left holding something that looks like one now.
     */
   val WrittenBy: String = "kui-cluster"
+
+  /** Formats the pseudonymous actor identity recorded in `StoreRecord.updatedBy`. */
+  def writtenBy(actorId: String): String = {
+    val trimmed = actorId.trim
+    if trimmed.isEmpty then WrittenBy
+    else if trimmed.startsWith(s"$WrittenBy/") then trimmed
+    else s"$WrittenBy/$trimmed"
+  }
 
   /** The adapter and its change-feed subscription, as one resource.
     *

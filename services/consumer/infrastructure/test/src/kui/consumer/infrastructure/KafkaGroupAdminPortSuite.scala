@@ -219,8 +219,8 @@ final class KafkaGroupAdminPortSuite extends KuiIOSuite {
     } yield {
       assertEquals(refused.left.toOption.map(_.message), Some("timestamp denied"))
       assertEquals(accepted.map(_.atTimestamp), Right(Map(partition(0) -> None)))
-      // A partition the lookup did not answer for is a failed lookup, named as such.
-      assertEquals(incomplete.left.map(_.code), Left(ErrorCode.GroupNotFound))
+      // A partition the lookup did not answer for is a failed topic-partition lookup, named as such.
+      assertEquals(incomplete.left.map(_.code), Left(ErrorCode.TopicNotFound))
       assert(
         incomplete.left.exists(_.message.contains("was not part of this request")),
         s"the missing timestamp was not named: $incomplete"
@@ -237,7 +237,7 @@ final class KafkaGroupAdminPortSuite extends KuiIOSuite {
       noCommit <- rig(committed = Right(BatchResult.complete(Map(orders -> Nil))))
       absent <- noCommit._1.offsetWindow(orders, ResetScope(topic, Set(partition(0))), None)
     } yield {
-      assertEquals(bounds.left.map(_.code), Left(ErrorCode.GroupNotFound))
+      assertEquals(bounds.left.map(_.code), Left(ErrorCode.TopicNotFound))
       assert(
         bounds.left.exists(_.message.contains("was not part of this request")),
         s"the missing log end was not named: $bounds"
@@ -671,5 +671,63 @@ final class KafkaGroupAdminPortSuite extends KuiIOSuite {
       rigged <- rig(beginsSkipped = Map(partition(0) -> SkipReason.NotAuthorized("begin denied")))
       result <- rigged._1.offsetWindow(orders, ResetScope(topic, Set(partition(0))), None)
     } yield assertEquals(result, Left(ApplicationError.Forbidden("begin denied")))
+  }
+
+  test(
+    "SkipReason.Failed maps infrastructure codes to InfrastructureError.Remote and application codes to Refused"
+  ) {
+    for {
+      unavailableRig <- rig(endsSkipped =
+        Map(partition(0) -> SkipReason.Failed(ErrorCode.UpstreamUnavailable, "broker disconnected"))
+      )
+      unavailable <- unavailableRig._1.offsetWindow(orders, ResetScope(topic, Set(partition(0))), None)
+      timeoutRig <- rig(described =
+        Right(
+          BatchResult(Map.empty, Map(orders -> SkipReason.Failed(ErrorCode.Timeout, "describe timed out")))
+        )
+      )
+      timedOut <- timeoutRig._1.describe(List(orders))
+      refusedRig <- rig()
+      (refusedPort, refusedAdmin) = refusedRig
+      _ <- refusedAdmin.deletions.set(
+        Map(orders -> SkipReason.Failed(ErrorCode.GroupNotEmpty, "group still has active members"))
+      )
+      refused <- refusedPort.deleteGroup(orders)
+    } yield {
+      assertEquals(
+        unavailable,
+        Left(InfrastructureError.Remote(ErrorCode.UpstreamUnavailable, "broker disconnected", Nil))
+      )
+      assertEquals(
+        timedOut,
+        Left(InfrastructureError.Remote(ErrorCode.Timeout, "describe timed out", Nil))
+      )
+      assertEquals(
+        refused,
+        Left(ApplicationError.Refused(ErrorCode.GroupNotEmpty, "group still has active members"))
+      )
+    }
+  }
+
+  test(
+    "SkipReason.NotFound maps topic-partition lookups to TopicNotFound and group lookups to GroupNotFound"
+  ) {
+    for {
+      missingTopicRig <- rig(beginsSkipped = Map(partition(0) -> SkipReason.NotFound("orders-0")))
+      missingTopic <- missingTopicRig._1.offsetWindow(orders, ResetScope(topic, Set(partition(0))), None)
+      missingGroupRig <- rig(described =
+        Right(BatchResult(Map.empty, Map(orders -> SkipReason.NotFound(orders.value))))
+      )
+      missingGroup <- missingGroupRig._1.describe(List(orders))
+    } yield {
+      assertEquals(
+        missingTopic,
+        Left(ApplicationError.NotFound("topic partition", "orders-0", ErrorCode.TopicNotFound))
+      )
+      assertEquals(
+        missingGroup,
+        Left(ApplicationError.NotFound("consumer group", orders.value, ErrorCode.GroupNotFound))
+      )
+    }
   }
 }

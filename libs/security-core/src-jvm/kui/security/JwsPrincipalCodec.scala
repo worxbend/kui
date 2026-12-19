@@ -3,6 +3,8 @@ package kui.security
 import java.text.ParseException
 import java.time.Instant
 
+import scala.collection.mutable
+
 import cats.MonadThrow
 import cats.data.NonEmptyList
 import cats.syntax.all.*
@@ -73,15 +75,51 @@ object JwsPrincipalCodec {
     * already depend on, and its verifier tolerates the duplicate instead (see `JwsCodec`).
     */
   def duplicateKeyIds(keys: NonEmptyList[SigningKey]): List[String] = {
-    val kids = keys.toList.map(_.kid)
-    kids.distinct.filter(kid => kids.count(_ == kid) > 1)
+    val counts = mutable.LinkedHashMap.empty[String, Int]
+    keys.toList.foreach { key =>
+      val _ = counts.updateWith(key.kid)(prev => Some(prev.getOrElse(0) + 1))
+    }
+    val result = List.newBuilder[String]
+    counts.foreach { (kid, count) =>
+      if count > 1 then {
+        val _ = result.addOne(kid)
+      }
+    }
+    result.result()
   }
+
+  final private case class PreparedKey(
+      kid: String,
+      notBefore: Instant,
+      header: JWSHeader,
+      signer: MACSigner,
+      verifier: MACVerifier
+  )
 
   final private class JwsCodec[F[_]: MonadThrow](rawKeys: NonEmptyList[SigningKey], issuer: String)
       extends PrincipalCodec[F] {
 
-    private val keys: NonEmptyList[SigningKey] =
-      rawKeys.map(key => key.copy(key = Secret(key.key.value.clone())))
+    private val preparedKeys: NonEmptyList[PreparedKey] =
+      rawKeys.map { key =>
+        val cloned = key.key.value.clone()
+        val header = new JWSHeader.Builder(JWSAlgorithm.HS256)
+          .keyID(key.kid)
+          .customParam("iss", issuer)
+          .build()
+        PreparedKey(
+          kid = key.kid,
+          notBefore = key.notBefore,
+          header = header,
+          signer = new MACSigner(cloned),
+          verifier = new MACVerifier(cloned)
+        )
+      }
+
+    /** Active-key candidates ordered newest `notBefore` first, stably preserving first-occurrence order on
+      * equal timestamps so `signingKeyAt` matches `maxByOption(_.notBefore)` with zero allocations.
+      */
+    private val signingOrder: Vector[PreparedKey] =
+      preparedKeys.toList.toVector.sortBy(_.notBefore)(using Ordering[Instant].reverse)
 
     /** Every key under each id, in configuration order.
       *
@@ -90,7 +128,7 @@ object JwsPrincipalCodec {
       * token is accepted when any key under its id verifies it, so the MAC checks per token are bounded by
       * how many times the id is repeated -- once, for a well-formed key set.
       */
-    private val byKid: Map[String, NonEmptyList[SigningKey]] = keys.groupBy(_.kid)
+    private val byKid: Map[String, NonEmptyList[PreparedKey]] = preparedKeys.groupBy(_.kid)
 
     def sign(claims: PrincipalClaims): F[SignedPrincipal] =
       MonadThrow[F].unit.flatMap { _ =>
@@ -103,12 +141,8 @@ object JwsPrincipalCodec {
             )
           case Some(key) =>
             MonadThrow[F].catchNonFatal {
-              val header = new JWSHeader.Builder(JWSAlgorithm.HS256)
-                .keyID(key.kid)
-                .customParam("iss", issuer)
-                .build()
-              val jws = new JWSObject(header, new Payload(claims.asJson.noSpaces))
-              jws.sign(new MACSigner(key.key.value))
+              val jws = new JWSObject(key.header, new Payload(claims.asJson.noSpaces))
+              jws.sign(key.signer)
               SignedPrincipal.unsafe(jws.serialize())
             }
         }
@@ -136,8 +170,8 @@ object JwsPrincipalCodec {
         case failure: ParseException => Left(PrincipalError.Malformed(failureText(failure)))
       }
 
-    private def verifySignature(jws: JWSObject, key: SigningKey): Either[PrincipalError, Unit] =
-      try Either.cond(jws.verify(new MACVerifier(key.key.value)), (), PrincipalError.BadSignature)
+    private def verifySignature(jws: JWSObject, key: PreparedKey): Either[PrincipalError, Unit] =
+      try Either.cond(jws.verify(key.verifier), (), PrincipalError.BadSignature)
       catch {
         case failure: JOSEException => Left(PrincipalError.Malformed(failureText(failure)))
       }
@@ -147,7 +181,7 @@ object JwsPrincipalCodec {
       */
     private def verifySignatureWithAny(
         jws: JWSObject,
-        candidates: NonEmptyList[SigningKey]
+        candidates: NonEmptyList[PreparedKey]
     ): Either[PrincipalError, Unit] =
       candidates.tail.foldLeft(verifySignature(jws, candidates.head)) { (verified, key) =>
         verified.orElse(verifySignature(jws, key))
@@ -183,8 +217,8 @@ object JwsPrincipalCodec {
       } yield principal
     }
 
-    private def signingKeyAt(now: Instant): Option[SigningKey] =
-      keys.toList.filter(!_.notBefore.isAfter(now)).maxByOption(_.notBefore)
+    private def signingKeyAt(now: Instant): Option[PreparedKey] =
+      signingOrder.find(!_.notBefore.isAfter(now))
 
     /** Exception text is for this service's own log; it never reaches an HTTP response, which is always
       * `401 KUI-UNAUTHENTICATED` regardless of what went wrong.

@@ -19,6 +19,7 @@ import org.apache.kafka.clients.admin.{
 import org.apache.kafka.common.acl.AclOperation
 import org.apache.kafka.common.config.ConfigResource
 import org.apache.kafka.common.errors.*
+import org.apache.kafka.common.internals.KafkaFutureImpl
 import org.apache.kafka.common.{KafkaFuture, Node}
 
 import kui.kafka.{AdminClientPool, SkipReason}
@@ -428,5 +429,30 @@ final class KafkaClusterAdminSuite extends KuiIOSuite {
     KafkaClusterAdmin[IO](StubAdmin.pool(admin))
       .describeQuorum(connection())
       .map(result => assertEquals(result, Right(None)))
+  }
+
+  test("describeClusterCancelsPendingSiblingFuturesWhenNodesFutureFails") {
+    for {
+      pendingController <- IO(new KafkaFutureImpl[Node]())
+      pendingClusterId <- IO(new KafkaFutureImpl[String]())
+      pendingOps <- IO(new KafkaFutureImpl[JSet[AclOperation]]())
+      admin = adminWith { case ("describeCluster", _) =>
+        KuiTestAdminResults.describeClusterFutures(
+          KuiTestAdminResults.failed[java.util.Collection[Node]](new TimeoutException("nodes timed out")),
+          pendingController,
+          pendingClusterId,
+          pendingOps
+        )
+      }
+      outcome <- KafkaClusterAdmin[IO](StubAdmin.pool(admin)).describeCluster(connection())
+      controllerCancelled <- IO(pendingController.isCancelled)
+      clusterIdCancelled <- IO(pendingClusterId.isCancelled)
+      opsCancelled <- IO(pendingOps.isCancelled)
+    } yield {
+      assertEquals(outcome, Left(InfrastructureError.Timeout("describeCluster", 60000L)))
+      assert(controllerCancelled, "pending controller future was not cancelled on nodes failure")
+      assert(clusterIdCancelled, "pending clusterId future was not cancelled on nodes failure")
+      assert(opsCancelled, "pending authorizedOperations future was not cancelled on nodes failure")
+    }
   }
 }

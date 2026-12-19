@@ -74,12 +74,12 @@ final class ProfileCompositionSuite extends KuiIOSuite {
         ("csrf", cluster.id, TopicName.unsafe("orders"), "not-a-plan-token")
       )(AllInOneFixture.context)
 
-  private def eventually[A](read: IO[A])(holds: A => Boolean): IO[A] =
-    read
-      .flatMap(value =>
-        if holds(value) then IO.pure(value) else IO.sleep(20.millis) >> eventually(read)(holds)
-      )
-      .timeout(10.seconds)
+  private def eventually[A](read: IO[A])(holds: A => Boolean): IO[A] = {
+    def loop: IO[A] =
+      read.flatMap(value => if holds(value) then IO.pure(value) else IO.sleep(20.millis) >> loop)
+
+    loop.timeout(10.seconds)
+  }
 
   test("all-in-one collectors use the cluster service's resolved snapshot, not the bootstrap list") {
     for {
@@ -113,12 +113,13 @@ final class ProfileCompositionSuite extends KuiIOSuite {
     for {
       logger <- FakeStructuredLogger[IO]
       answered <- services(List(cluster), List(cluster), logger).use(deleteTopic)
-    } yield {
+    } yield
       // Refused for its token, which is the use case answering — not the guard, and not as read-only.
-      assert(answered.isLeft, s"a delete with a forged token succeeded: $answered")
-      assertNotEquals(answered.left.map(_.code), Left(ErrorCode.Forbidden))
-      assertNotEquals(answered.left.map(_.code), Left(ErrorCode.ReadOnly))
-    }
+      assertEquals(
+        answered.left.map(_.code),
+        Left(ErrorCode.Validation),
+        s"a delete with a forged token must be refused as validation, got: $answered"
+      )
   }
 
   test("the topic service's live lookup answers only for the clusters the cluster service holds") {

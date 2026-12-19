@@ -182,12 +182,39 @@ object ClusterSerdes {
       retryAfter: FiniteDuration
   ): Resource[F, ClusterSerdes[F]] =
     for {
-      startup <- factories.traverse(factory => factory.create(profile).tupleLeft(factory))
+      startup <- factories.traverse(factory => safeStartup(factory, profile).tupleLeft(factory))
       builtAt <- Resource.eval(Sync[F].monotonic)
       entries = startup.map((factory, built) => Entry.startup(factory, built, builtAt)).toVector
       initial = State[F](entries, BuiltinSerdes.all[F], closed = false)
       state <- Resource.make(Ref.of[F, State[F]](initial))(releaseRebuilt[F])
     } yield new Impl[F](profile, retryAfter, initial.view, state)
+
+  /** Acquires one factory's serde at startup, isolating unexpected exceptions into a safe `Left` reason so a
+    * throwing factory degrades to `Slot.Down` instead of failing the cluster's other serdes.
+    *
+    * Uses `Resource.suspend` + `Resource#attempt` so both synchronous throws from `factory.create(profile)`
+    * and raised errors during acquisition are caught while partial inner allocations are still released and
+    * fiber cancellation propagates normally.
+    */
+  private def safeStartup[F[_]: Sync](
+      factory: SerdeFactory[F],
+      profile: SerdeProfile
+  ): Resource[F, Either[String, Serde[F]]] =
+    Resource
+      .suspend(Sync[F].delay(factory.create(profile)))
+      .attempt
+      .map {
+        case Right(built) => built
+        case Left(error) => Left(startupFailureReason(factory.name, error))
+      }
+
+  /** A safe user-facing reason when a factory throws instead of returning `Left`.
+    *
+    * Names only the serde and exception class — never `error.getMessage` — because an unexpected exception
+    * from an HTTP client or parser may contain credentials, URLs, or payloads (ADR-023).
+    */
+  private def startupFailureReason(name: SerdeName, error: Throwable): String =
+    s"the '${name.value}' serde failed to initialize (${error.getClass.getSimpleName})"
 
   /** What one configured serde is right now. */
   sealed private trait Slot[F[_]]
@@ -425,7 +452,7 @@ object ClusterSerdes {
       */
     private def rebuild(claimed: Claim[F]): F[Unit] =
       F.uncancelable { poll =>
-        poll(claimed.factory.create(profile).allocated).attempt
+        poll(F.defer(claimed.factory.create(profile).allocated)).attempt
           .onCancel(state.update(_.updated(claimed.index, claimed.previous)))
           .flatMap {
             case Right((Right(serde), release)) => install(claimed.index, serde, release)

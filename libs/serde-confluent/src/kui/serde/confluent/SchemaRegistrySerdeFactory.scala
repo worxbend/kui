@@ -7,7 +7,7 @@ import org.typelevel.log4cats.StructuredLogger
 import sttp.client4.Backend
 
 import kui.cache.{BoundedCache, CacheMetrics}
-import kui.http.upstream.UpstreamClient
+import kui.http.upstream.{UpstreamClient, UpstreamCredentials}
 import kui.kernel.ServiceId
 import kui.observability.Telemetry
 import kui.serde.{Serde, SerdeDescription, SerdeFactory, SerdeName, SerdeProfile}
@@ -61,10 +61,33 @@ object SchemaRegistrySerdeFactory {
       service: ServiceId,
       logger: StructuredLogger[F],
       metrics: CacheMetrics[F]
-  ): SerdeFactory[F] = new Impl[F](config, underlying, telemetry, service, logger, metrics)
+  ): SerdeFactory[F] =
+    withCredentials[F](
+      config,
+      SchemaRegistry.credentialsFor[F](config.auth),
+      underlying,
+      telemetry,
+      service,
+      logger,
+      metrics
+    )
+
+  /** Builds a Schema Registry serde factory using a caller-owned [[UpstreamCredentials]] seam (such as OAuth
+    * client credentials) instead of static [[SchemaRegistryConfig.auth]].
+    */
+  def withCredentials[F[_]: Async](
+      config: SchemaRegistryConfig,
+      credentials: UpstreamCredentials[F],
+      underlying: Backend[F],
+      telemetry: Telemetry[F],
+      service: ServiceId,
+      logger: StructuredLogger[F],
+      metrics: CacheMetrics[F]
+  ): SerdeFactory[F] = new Impl[F](config, credentials, underlying, telemetry, service, logger, metrics)
 
   final private class Impl[F[_]: Async](
       config: SchemaRegistryConfig,
+      credentials: UpstreamCredentials[F],
       underlying: Backend[F],
       telemetry: Telemetry[F],
       service: ServiceId,
@@ -82,7 +105,7 @@ object SchemaRegistrySerdeFactory {
           upstream <- UpstreamClient.resource[F](config.upstream, underlying, telemetry, service, logger)
           // The first URL only decides how the path is joined; which host a request actually goes to is the
           // resilient backend's decision, because failover may send it to the second address (CL-008).
-          direct = SchemaRegistry.http[F](upstream.backend, config.urls.head, config.auth)
+          direct = SchemaRegistry.httpWithCredentials[F](upstream.backend, config.urls.head, credentials)
           cached <- CachingSchemaRegistry.resource[F](direct, config, profile.cluster, metrics)
         } yield cached,
         acquireParsed = BoundedCache.make[F, java.lang.Integer, ParsedSchema](

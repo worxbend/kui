@@ -1,13 +1,20 @@
 package kui.gateway.application.capability
 
+import java.util.Locale
+
+import scala.util.control.NonFatal
+
 import cats.Applicative
 import cats.effect.kernel.{Async, Resource}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
+import fs2.Stream
+import org.typelevel.log4cats.StructuredLogger
 
 import kui.gateway.application.client.ServiceClients
 import kui.http.upstream.CircuitEvent
 import kui.kernel.ServiceId
+import kui.observability.MetricNames
 
 /** Turns every circuit-breaker transition into a capability signal.
   *
@@ -22,12 +29,62 @@ object CircuitFeed {
       clients: ServiceClients[F],
       signals: CapabilitySignals[F]
   ): Resource[F, Unit] =
+    run[F](clients, signals, logger = None)
+
+  /** Same as [[resource]], logging any non-fatal failure to apply a transition or read the circuit stream so
+    * one transient error never silently kills circuit-breaker capability updates.
+    */
+  def resource[F[_]: Async](
+      clients: ServiceClients[F],
+      signals: CapabilitySignals[F],
+      logger: StructuredLogger[F]
+  ): Resource[F, Unit] =
+    run[F](clients, signals, logger = Some(logger))
+
+  private def run[F[_]: Async](
+      clients: ServiceClients[F],
+      signals: CapabilitySignals[F],
+      logger: Option[StructuredLogger[F]]
+  ): Resource[F, Unit] =
     clients.circuitStates
-      .evalMap(event => report(event, signals))
+      .evalMap(event =>
+        report(event, signals).recoverWith { case NonFatal(error) =>
+          logEventFailure(logger, event, error)
+        }
+      )
+      .handleErrorWith {
+        case NonFatal(error) => Stream.exec(logStreamFailure(logger, error))
+        case fatal => Stream.raiseError[F](fatal)
+      }
       .compile
       .drain
       .background
       .void
+
+  private def logEventFailure[F[_]: Async](
+      logger: Option[StructuredLogger[F]],
+      event: CircuitEvent,
+      error: Throwable
+  ): F[Unit] =
+    logger
+      .traverse_(
+        _.warn(
+          Map(
+            MetricNames.Attr.Service -> event.upstream,
+            MetricNames.Attr.State -> event.state.toString.toLowerCase(Locale.ROOT)
+          ),
+          error
+        )(s"failed to apply circuit transition for ${event.upstream}")
+      )
+      .handleError(_ => ())
+
+  private def logStreamFailure[F[_]: Async](
+      logger: Option[StructuredLogger[F]],
+      error: Throwable
+  ): F[Unit] =
+    logger
+      .traverse_(_.warn(error)("circuit state feed terminated with an error"))
+      .handleError(_ => ())
 
   /** The breaker names its upstream by the service id, which is how `SttpServiceClient` configures it. An
     * event for a name that is not a service id is dropped rather than guessed at.

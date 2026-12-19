@@ -102,7 +102,7 @@ object MutationGuard {
             val refusal =
               MutationAuditPolicy.readOnlyRefusal(profile.displayName, AcknowledgementRecord.Operation)
 
-            logger.info(context)("refused: the cluster is read-only") >>
+            logger.info(context)("refused: the cluster is read-only").handleError(_ => ()) >>
               write(MutationOutcome.Refused, Some(s"${refusal.code.wire}: ${refusal.message}"))
                 .as(refusal.asLeft[A])
 

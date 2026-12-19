@@ -9,7 +9,8 @@ import sttp.client4.impl.cats.implicits.*
 import sttp.client4.testing.{BackendStub, ResponseStub, StubBody}
 import sttp.model.StatusCode
 
-import kui.config.SafeUrl
+import kui.config.{SafeUrl, UpstreamAuthConfig}
+import kui.http.upstream.UpstreamCredentials
 import kui.kernel.Secret
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError}
 import kui.testkit.{KuiIOSuite, RedactionAssertions}
@@ -365,6 +366,74 @@ final class SchemaRegistryHttpSuite extends KuiIOSuite {
           assert(message.contains("positive"), message)
         case other => fail(s"expected malformed id failure for id=$badId, got $other")
       }
+    }
+  }
+
+  test("httpWithCredentials authenticates requests using OAuth UpstreamCredentials") {
+    val oauthConfig: UpstreamAuthConfig.OAuth = UpstreamAuthConfig.OAuth(
+      tokenEndpoint = SafeUrl.unsafe("https://auth.example.test/oauth/token"),
+      clientId = "kui-message",
+      clientSecret = Secret("oauth-super-secret"),
+      scope = Some("schema-registry.read")
+    )
+    val tokenBackend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ =>
+        IO.pure(
+          ResponseStub.adjust(
+            """{"access_token":"oauth-tok-123","expires_in":300}""",
+            StatusCode.Ok
+          ): sttp.client4.Response[StubBody]
+        )
+      )
+    val registryBackend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF { request =>
+        val authorized = request.headers.exists(header =>
+          header.name == "Authorization" && header.value == "Bearer oauth-tok-123"
+        )
+        val response =
+          if authorized then ResponseStub.adjust("""{"schema":"\"string\""}""", StatusCode.Ok)
+          else ResponseStub.adjust("", StatusCode.Unauthorized)
+        IO.pure(response: sttp.client4.Response[StubBody])
+      }
+
+    UpstreamCredentials.withBackend[IO](oauthConfig, tokenBackend).use { credentials =>
+      SchemaRegistry
+        .httpWithCredentials[IO](registryBackend, base, credentials)
+        .schemaById(42)
+        .map(assertEquals(_, Right(RegistrySchema(42, SchemaType.Avro, "\"string\""))))
+    }
+  }
+
+  test("httpWithCredentials maps OAuth credential failures via UpstreamCredentials.toKuiError") {
+    val oauthConfig: UpstreamAuthConfig.OAuth = UpstreamAuthConfig.OAuth(
+      tokenEndpoint = SafeUrl.unsafe("https://auth.example.test/oauth/token"),
+      clientId = "kui-message",
+      clientSecret = Secret("oauth-super-secret"),
+      scope = None
+    )
+
+    def runWithTokenStatus(status: StatusCode): IO[(Either[kui.kernel.error.KuiError, RegistrySchema], Int)] =
+      for {
+        registryCalls <- Ref.of[IO, Int](0)
+        tokenBackend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+          .thenRespondF(_ => IO.pure(ResponseStub.adjust("secret=hunter2", status)))
+        registryBackend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+          .thenRespondF(_ => registryCalls.update(_ + 1).as(ResponseStub.adjust("", StatusCode.Ok)))
+        outcome <- UpstreamCredentials.withBackend[IO](oauthConfig, tokenBackend).use { credentials =>
+          SchemaRegistry.httpWithCredentials[IO](registryBackend, base, credentials).schemaById(1)
+        }
+        calls <- registryCalls.get
+      } yield (outcome, calls)
+
+    for {
+      unauthorized <- runWithTokenStatus(StatusCode.Unauthorized)
+      serverError <- runWithTokenStatus(StatusCode.BadGateway)
+    } yield {
+      assertEquals(unauthorized._1, Left(InfrastructureError.AuthFailed(SchemaRegistry.UpstreamName)))
+      assertEquals(unauthorized._2, 0, "registry backend must not be called when OAuth fails")
+      assertEquals(serverError._1, Left(InfrastructureError.Upstream(SchemaRegistry.UpstreamName, 502)))
+      assertEquals(serverError._2, 0)
+      assert(!serverError._1.left.exists(_.message.contains("hunter2")))
     }
   }
 

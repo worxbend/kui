@@ -290,4 +290,36 @@ final class ClusterWriteUseCaseSuite extends KuiIOSuite {
         .map(outcome => assertEquals(outcome.left.map(_.code), Left(ErrorCode.ClusterNotFound)))
     }
   }
+
+  test("actor-attributed put and delete forward actorId to store and emit structured audit logs") {
+    val candidate = profile("prod", ProfileVersion.Static, ProfileOrigin.Stored, name = Some("Prod EU"))
+
+    rig(static = Nil, stored = Nil).use { env =>
+      for {
+        _ <- env.logger.reset
+        written <- env.writes.put(candidate, ProfileVersion.Static, "0123456789abcdef", "session")
+        removed <- env.writes.delete(Prod, ProfileVersion.unsafe(1L), "fedcba9876543210", "bearer")
+        calls <- env.store.calls
+        entries <- env.logger.entries
+      } yield {
+        assert(written.isRight, written.toString)
+        assertEquals(removed, Right(()))
+        assert(calls.contains("put:prod@0:0123456789abcdef"), calls.toString)
+        assert(calls.contains("delete:prod@1:fedcba9876543210"), calls.toString)
+
+        val putLog = entries.find(_.message == "a cluster was written").getOrElse(fail(entries.toString))
+        assertEquals(putLog.context.get("user.id"), Some("0123456789abcdef"))
+        assertEquals(putLog.context.get("principal.kind"), Some("session"))
+        assertEquals(putLog.context.get("outcome"), Some("succeeded"))
+        assertEquals(putLog.context.get("version.from"), Some("0"))
+        assertEquals(putLog.context.get("version.to"), Some("1"))
+
+        val deleteLog = entries.find(_.message == "a cluster was removed").getOrElse(fail(entries.toString))
+        assertEquals(deleteLog.context.get("user.id"), Some("fedcba9876543210"))
+        assertEquals(deleteLog.context.get("principal.kind"), Some("bearer"))
+        assertEquals(deleteLog.context.get("outcome"), Some("succeeded"))
+        assertEquals(deleteLog.context.get("version.from"), Some("1"))
+      }
+    }
+  }
 }

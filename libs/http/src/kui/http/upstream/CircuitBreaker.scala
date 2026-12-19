@@ -344,29 +344,7 @@ object CircuitBreaker {
       * last real failure category.
       */
     private def onIgnoredFailure(isProbe: Boolean): F[Unit] =
-      Temporal[F].whenA(isProbe) {
-        for {
-          nowMono <- Clock[F].monotonic
-          nowWall <- Clock[F].realTimeInstant
-          transition <- memory.modify { current =>
-            if current.state == CircuitState.HalfOpen then
-              (
-                current.copy(
-                  state = CircuitState.Open,
-                  openedAt = Some(nowWall),
-                  openedAtMonotonic = Some(nowMono),
-                  probeInFlight = false
-                ),
-                Some(current.lastError)
-              )
-            else (current, None)
-          }
-          _ <- transition match {
-            case Some(lastError) => publish(CircuitState.Open, nowWall, lastError)
-            case None => Temporal[F].unit
-          }
-        } yield ()
-      }
+      reopenProbe(isProbe, identity)
 
     /** Releases a probe claim whose call was cancelled before it could answer.
       *
@@ -379,25 +357,32 @@ object CircuitBreaker {
       * A cancelled non-probe call changes nothing: it never claimed anything.
       */
     private def onCancelled(isProbe: Boolean): F[Unit] =
+      reopenProbe(isProbe, _ => Some(ProbeCancelled))
+
+    private def reopenProbe(isProbe: Boolean, nextError: Option[String] => Option[String]): F[Unit] =
       Temporal[F].whenA(isProbe) {
         for {
           nowMono <- Clock[F].monotonic
           nowWall <- Clock[F].realTimeInstant
           transition <- memory.modify { current =>
-            if current.state == CircuitState.HalfOpen then
+            if current.state == CircuitState.HalfOpen then {
+              val updatedError = nextError(current.lastError)
               (
                 current.copy(
                   state = CircuitState.Open,
                   openedAt = Some(nowWall),
                   openedAtMonotonic = Some(nowMono),
                   probeInFlight = false,
-                  lastError = Some(ProbeCancelled)
+                  lastError = updatedError
                 ),
-                true
+                Some(updatedError)
               )
-            else (current, false)
+            } else (current, None)
           }
-          _ <- Temporal[F].whenA(transition)(publish(CircuitState.Open, nowWall, Some(ProbeCancelled)))
+          _ <- transition match {
+            case Some(lastError) => publish(CircuitState.Open, nowWall, lastError)
+            case None => Temporal[F].unit
+          }
         } yield ()
       }
 

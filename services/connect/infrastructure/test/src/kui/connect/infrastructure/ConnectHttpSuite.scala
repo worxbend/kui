@@ -498,6 +498,47 @@ final class ConnectHttpSuite extends KuiIOSuite {
     }
   }
 
+  test(
+    "expanded listing classifies invalid worker-reported connector names as unreadable, matching perConnector"
+  ) {
+    val badNames = List(".", "..", "../admin", "a/b", "a\\b", "a?x=1", "a#frag", "a\u0000b", "   ", "c" * 256)
+    val goodName = "orders.v1-sink"
+
+    def statusEntry(name: String): io.circe.Json =
+      io.circe.Json.obj(
+        "status" -> io.circe.Json.obj(
+          "name" -> io.circe.Json.fromString(name),
+          "connector" -> io.circe.Json.obj("state" -> io.circe.Json.fromString("RUNNING")),
+          "tasks" -> io.circe.Json.arr()
+        )
+      )
+
+    val expandedDoc = io.circe.Json
+      .obj((goodName :: badNames).map(name => name -> statusEntry(name))*)
+      .noSpaces
+
+    val legacyArray = io.circe.Json
+      .arr((goodName :: badNames).map(io.circe.Json.fromString)*)
+      .noSpaces
+
+    for {
+      fromExpanded <- worker { case "/connectors" => (StatusCode.Ok, expandedDoc) }.connectors
+      fromLegacy <- worker {
+        case "/connectors" => (StatusCode.Ok, legacyArray)
+        case "/connectors/orders.v1-sink/status" =>
+          (StatusCode.Ok, """{"name":"orders.v1-sink","connector":{"state":"RUNNING"},"tasks":[]}""")
+      }.connectors
+    } yield {
+      assertEquals(fromExpanded, fromLegacy)
+      fromExpanded match {
+        case Right(facts) =>
+          assertEquals(facts.connectors.map(_.name.value), List(goodName))
+          assertEquals(facts.unreadable, badNames.sorted)
+        case Left(error) => fail(s"expected ConnectorFacts, got $error")
+      }
+    }
+  }
+
   test("legitimate dotted connector names like orders.v1-sink are accepted for operate") {
     val dotted = ConnectorName.unsafe("orders.v1-sink")
     worker { case "/connectors/orders.v1-sink/pause" => (StatusCode.Accepted, "") }

@@ -10,9 +10,10 @@ import kui.cluster.application.{ClusterProbeUseCase, ClusterWriteUseCase}
 import kui.cluster.contract.ClusterWriteEndpoints
 import kui.cluster.contract.dto.{ClusterWriteRequest, ConnectivityDto}
 import kui.cluster.domain.{Connectivity, ProfileVersion}
-import kui.http.principal.{RbacGuard, SecuredRoutes}
+import kui.http.principal.{PrincipalVerification, RbacGuard, SecuredRoutes}
 import kui.kernel.ClusterId
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
+import kui.observability.ContextKeys
 import kui.security.rbac.{AccessRequest, Action, ClusterFlags, Decision, Rbac, RbacPolicy, Resource}
 import kui.security.{Principal, PrincipalCodec}
 
@@ -71,15 +72,35 @@ object ClusterWriteRoutes {
   ): List[ServerEndpoint[Any, F]] = {
     val secured = ClusterApi.Securing[F](principals, rejections, logger, guard)
 
+    def actorContext(
+        principal: Principal,
+        operation: String,
+        clusterId: Option[ClusterId] = None,
+        extra: Map[String, String]
+    ): Map[String, String] =
+      Map(
+        ContextKeys.UserId -> PrincipalVerification.hashedUserId(principal),
+        "principal.kind" -> principal.kind.wire,
+        ContextKeys.Operation -> operation
+      ) ++ clusterId.map(id => ContextKeys.ClusterId -> id.value) ++ extra
+
     /** The permission gate, as one value, so that three routes cannot check it three slightly different ways
       * — or, as has happened elsewhere in this project, so that the third route cannot forget.
       */
-    def guarded[A](principal: Principal)(action: => F[Either[KuiError, A]]): F[Either[KuiError, A]] =
+    def guarded[A](
+        principal: Principal,
+        operation: String,
+        clusterId: Option[ClusterId] = None
+    )(action: => F[Either[KuiError, A]]): F[Either[KuiError, A]] =
       if permitted(principal) then action
       else
-        Async[F].pure(
-          Left(ApplicationError.Forbidden(s"changing a cluster requires $RequiredPermission"): KuiError)
-        )
+        logger
+          .warn(actorContext(principal, operation, clusterId, Map("outcome" -> "forbidden")))(
+            s"refused $operation: caller lacks $RequiredPermission"
+          )
+          .as(
+            Left(ApplicationError.Forbidden(s"changing a cluster requires $RequiredPermission"): KuiError)
+          )
 
     List(
       // `withBody`, not `secured`: this endpoint carries a request body, and ADR-020 Amendment 1 binds
@@ -89,15 +110,70 @@ object ClusterWriteRoutes {
       secured.withBody(ClusterWriteEndpoints.put)((_, _, _, request) => SecuredRoutes.bodyBytes(request)) {
         principal =>
           { case (_, id, ifMatch, request) =>
-            guarded(principal) {
+            val operation = ClusterWriteEndpoints.WriteOperation
+            guarded(principal, operation, Some(id)) {
               ClusterWriteMapping.versionOf(ifMatch) match {
-                case Left(error) => Async[F].pure(Left(error))
+                case Left(error) =>
+                  logger
+                    .warn(
+                      actorContext(
+                        principal,
+                        operation,
+                        Some(id),
+                        Map("outcome" -> "invalid", "error.code" -> error.code.wire)
+                      )
+                    )("cluster write rejected during version validation")
+                    .as(Left(error))
                 case Right(expected) =>
                   ClusterWriteMapping.profileOf(id, expected, request) match {
-                    case Left(error) => Async[F].pure(Left(error))
+                    case Left(error) =>
+                      logger
+                        .warn(
+                          actorContext(
+                            principal,
+                            operation,
+                            Some(id),
+                            Map(
+                              "version.from" -> expected.value.toString,
+                              "outcome" -> "invalid",
+                              "error.code" -> error.code.wire
+                            )
+                          )
+                        )("cluster write rejected during request validation")
+                        .as(Left(error))
                     case Right(profile) =>
+                      val actorId = PrincipalVerification.hashedUserId(principal)
+                      val kind = principal.kind.wire
                       for {
-                        written <- write.put(profile, expected)
+                        written <- write.put(profile, expected, actorId, kind)
+                        _ <- written match {
+                          case Right(saved) =>
+                            logger.info(
+                              actorContext(
+                                principal,
+                                operation,
+                                Some(saved.id),
+                                Map(
+                                  "version.from" -> expected.value.toString,
+                                  "version.to" -> saved.version.value.toString,
+                                  "outcome" -> "succeeded"
+                                )
+                              )
+                            )("cluster write audit")
+                          case Left(error) =>
+                            logger.warn(
+                              actorContext(
+                                principal,
+                                operation,
+                                Some(id),
+                                Map(
+                                  "version.from" -> expected.value.toString,
+                                  "outcome" -> "failed",
+                                  "error.code" -> error.code.wire
+                                )
+                              )
+                            )("cluster write failed")
+                        }
                         now <- Clock[F].realTimeInstant
                       } yield written.map(ClusterMapping.redactedProfile(_, now))
                   }
@@ -109,14 +185,64 @@ object ClusterWriteRoutes {
       // No body, so the ordinary binding: the request line is the whole digest.
       secured(ClusterWriteEndpoints.delete) { principal =>
         { case (_, id, ifMatch) =>
-          guarded(principal) {
+          val operation = ClusterWriteEndpoints.DeleteOperation
+          guarded(principal, operation, Some(id)) {
             ClusterWriteMapping.versionOf(ifMatch) match {
-              case Left(error) => Async[F].pure(Left(error))
+              case Left(error) =>
+                logger
+                  .warn(
+                    actorContext(
+                      principal,
+                      operation,
+                      Some(id),
+                      Map("outcome" -> "invalid", "error.code" -> error.code.wire)
+                    )
+                  )("cluster delete rejected during version validation")
+                  .as(Left(error))
               // "Create" is not a version anything can be deleted at. Refusing it by name beats handing
               // zero to the store, which would answer "no record at version 0" and read as a bug.
               case Right(expected) if expected.isStatic =>
-                Async[F].pure(Left(NotAVersionToDeleteAt))
-              case Right(expected) => write.delete(id, expected)
+                logger
+                  .warn(
+                    actorContext(
+                      principal,
+                      operation,
+                      Some(id),
+                      Map(
+                        "version.from" -> expected.value.toString,
+                        "outcome" -> "invalid",
+                        "error.code" -> NotAVersionToDeleteAt.code.wire
+                      )
+                    )
+                  )("cluster delete rejected for version 0")
+                  .as(Left(NotAVersionToDeleteAt))
+              case Right(expected) =>
+                val actorId = PrincipalVerification.hashedUserId(principal)
+                val kind = principal.kind.wire
+                write.delete(id, expected, actorId, kind).flatTap {
+                  case Right(()) =>
+                    logger.info(
+                      actorContext(
+                        principal,
+                        operation,
+                        Some(id),
+                        Map("version.from" -> expected.value.toString, "outcome" -> "succeeded")
+                      )
+                    )("cluster delete audit")
+                  case Left(error) =>
+                    logger.warn(
+                      actorContext(
+                        principal,
+                        operation,
+                        Some(id),
+                        Map(
+                          "version.from" -> expected.value.toString,
+                          "outcome" -> "failed",
+                          "error.code" -> error.code.wire
+                        )
+                      )
+                    )("cluster delete failed")
+                }
             }
           }
         }
@@ -125,10 +251,45 @@ object ClusterWriteRoutes {
       secured.withBody(ClusterWriteEndpoints.probe)((_, request) => SecuredRoutes.bodyBytes(request)) {
         principal =>
           { case (_, request) =>
-            guarded(principal) {
+            val operation = ClusterProbeUseCase.Operation
+            guarded(principal, operation) {
               profileToProbe(request) match {
-                case Left(error) => Async[F].pure(Left(error))
-                case Right(profile) => probe.probe(profile).map(_.map(connectivity))
+                case Left(error) =>
+                  logger
+                    .warn(
+                      actorContext(
+                        principal,
+                        operation,
+                        extra = Map("outcome" -> "invalid", "error.code" -> error.code.wire)
+                      )
+                    )("cluster connection test rejected during request validation")
+                    .as(Left(error))
+                case Right(profile) =>
+                  val actorId = PrincipalVerification.hashedUserId(principal)
+                  val kind = principal.kind.wire
+                  probe
+                    .probe(profile, actorId, kind)
+                    .flatTap {
+                      case Right(verdict) =>
+                        logger.info(
+                          actorContext(
+                            principal,
+                            operation,
+                            Some(profile.id),
+                            Map("outcome" -> ClusterProbeUseCase.nameOf(verdict))
+                          )
+                        )("cluster connection test audit")
+                      case Left(error) =>
+                        logger.warn(
+                          actorContext(
+                            principal,
+                            operation,
+                            Some(profile.id),
+                            Map("outcome" -> "failed", "error.code" -> error.code.wire)
+                          )
+                        )("cluster connection test failed")
+                    }
+                    .map(_.map(connectivity))
               }
             }
           }

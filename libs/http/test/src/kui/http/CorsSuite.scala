@@ -127,4 +127,36 @@ final class CorsSuite extends CatsEffectSuite {
       case Left(errors) => assertEquals(errors.keys, List("kui.gateway.cors.origins"))
     }
   }
+
+  test(
+    "'null', trailing slashes, paths, wildcards, and credentials in CORS origins are refused at load time"
+  ) {
+    val invalidOrigins = List(
+      "null",
+      "NULL",
+      "https://console.example.com/",
+      "https://console.example.com/app",
+      "https://*.example.com",
+      "https://console.example.com:0",
+      "https://console.example.com:65536",
+      "http://user:pass@console.example.com"
+    )
+
+    invalidOrigins
+      .map { origin =>
+        val file = writeYaml(
+          s"""kui:
+             |  gateway:
+             |    cors:
+             |      enabled: true
+             |      origins: ["$origin"]
+             |""".stripMargin
+        )
+        KuiConfigSource.loadFrom[IO](Nil, List(file), Map.empty, UrlPolicy.Dev).map {
+          case Right(_) => fail(s"invalid origin '$origin' was accepted")
+          case Left(errors) => assertEquals(errors.keys, List("kui.gateway.cors.origins"), clue = origin)
+        }
+      }
+      .foldLeft(IO.unit)(_ *> _)
+  }
 }

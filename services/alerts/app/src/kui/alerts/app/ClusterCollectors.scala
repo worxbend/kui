@@ -1,6 +1,6 @@
 package kui.alerts.app
 
-import cats.effect.kernel.{Async, Ref, Resource}
+import cats.effect.kernel.{Async, Deferred, Ref, Resource}
 import cats.effect.std.Semaphore
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
@@ -11,8 +11,9 @@ import kui.config.ClusterConfig
 import kui.kernel.ClusterId
 
 /** Owns one resource per resolved profile. Replacement closes the old collector before opening the new one;
-  * unchanged profiles retain their buffers. Allocation-to-registration is masked, but acquisition itself
-  * remains cancellable. The watcher must be released before this owner's drain.
+  * unchanged profiles retain their buffers. Each collector is owned by a dedicated `Resource#use` fiber so
+  * cancelling acquisition at any boundary — including right as acquisition completes — deterministically
+  * releases the resource. The watcher must be released before this owner's drain.
   */
 final private[app] class ClusterCollectors[F[_]: Async, A] private (
     entries: Ref[F, Map[ClusterId, (ClusterConfig, A, F[Unit])]],
@@ -26,20 +27,45 @@ final private[app] class ClusterCollectors[F[_]: Async, A] private (
     val wanted = profiles.map(profile => profile.id -> profile).toMap
     for {
       held <- entries.get
-      _ <- held.toList.traverse_ { (id, entry) =>
-        if wanted.get(id).contains(entry._1) then Async[F].unit
-        else Async[F].uncancelable(_ => entries.update(_ - id) *> entry._3)
+      stale = held.toList.filterNot { case (id, entry) => wanted.get(id).contains(entry._1) }
+      staleOutcomes <- stale.traverse { case (id, entry) =>
+        Async[F].uncancelable(_ => entries.update(_ - id) *> entry._3.attempt)
       }
       remaining <- entries.get
-      _ <- profiles.filterNot(profile => remaining.contains(profile.id)).traverse_ { profile =>
-        Async[F].uncancelable { poll =>
-          poll(build(profile).allocated).flatMap { (value, release) =>
-            entries.update(_.updated(profile.id, (profile, value, release)))
-          }
-        }
-      }
+      missing = wanted.values.toList.filterNot(profile => remaining.contains(profile.id))
+      _ <- missing.traverse_(registerOwned)
+      _ <- staleOutcomes.collectFirst { case Left(error) => error }.traverse_(Async[F].raiseError[Unit])
     } yield ()
   }
+
+  private def registerOwned(profile: ClusterConfig): F[Unit] =
+    Async[F].uncancelable { poll =>
+      for {
+        ready <- Deferred[F, Option[Either[Throwable, A]]]
+        stop <- Deferred[F, Unit]
+        fiber <- build(profile)
+          .use(value => ready.complete(Some(Right(value))) *> stop.get)
+          .onError(error => ready.complete(Some(Left(error))).void)
+          .onCancel(ready.complete(None).void)
+          .start
+        outcome <- poll(ready.get).onCancel(fiber.cancel)
+        _ <- outcome match {
+          case Some(Right(value)) =>
+            val release: F[Unit] =
+              Async[F].uncancelable(_ => stop.complete(()) *> fiber.join.flatMap(_.embed(Async[F].unit)))
+            entries
+              .modify { current =>
+                val previous = current.get(profile.id).map(_._3)
+                (current.updated(profile.id, (profile, value, release)), previous)
+              }
+              .flatMap(_.traverse_(_.attempt.void))
+          case Some(Left(error)) =>
+            fiber.join *> Async[F].raiseError[Unit](error)
+          case None =>
+            fiber.join *> poll(Async[F].canceled)
+        }
+      } yield ()
+    }
 
   def watch(changes: Stream[F, List[ClusterConfig]], logger: StructuredLogger[F]): Resource[F, Unit] =
     changes

@@ -26,12 +26,20 @@ object KuiTestAdminResults {
       clusterId: String | Null,
       authorizedOperations: JSet[AclOperation] | Null
   ): DescribeClusterResult =
-    new DescribeClusterResult(
+    describeClusterFutures(
       KafkaFuture.completedFuture(nodes),
       KafkaFuture.completedFuture(controller),
       KafkaFuture.completedFuture(clusterId),
       KafkaFuture.completedFuture(authorizedOperations)
     )
+
+  def describeClusterFutures(
+      nodes: KafkaFuture[JCollection[Node]],
+      controller: KafkaFuture[Node],
+      clusterId: KafkaFuture[String],
+      authorizedOperations: KafkaFuture[JSet[AclOperation]]
+  ): DescribeClusterResult =
+    new DescribeClusterResult(nodes, controller, clusterId, authorizedOperations)
 
   def describeFeatures(
       finalized: JMap[String, FinalizedVersionRange]

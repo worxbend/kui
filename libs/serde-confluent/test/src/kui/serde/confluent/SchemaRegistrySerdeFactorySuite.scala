@@ -11,9 +11,10 @@ import sttp.client4.testing.{BackendStub, ResponseStub, StubBody}
 import sttp.model.StatusCode
 
 import kui.cache.{BoundedCache, CacheMetrics}
-import kui.config.{SafeUrl, UrlPolicy}
+import kui.config.{SafeUrl, UpstreamAuthConfig, UrlPolicy}
+import kui.http.upstream.UpstreamCredentials
 import kui.kernel.error.{InfrastructureError, KuiError}
-import kui.kernel.{ClusterId, ServiceId, TopicName}
+import kui.kernel.{ClusterId, Secret, ServiceId, TopicName}
 import kui.observability.Telemetry
 import kui.serde.SerdeResolution.{PatternRule, Rules}
 import kui.serde.{ClusterSerdes, Deserializers, SerdeName, SerdeProfile, SerdeUse, Target}
@@ -314,6 +315,98 @@ final class SchemaRegistrySerdeFactorySuite extends KuiIOSuite {
         afterRelease,
         List("registry:acquire", "parsed:acquire", "parsed:release", "registry:release")
       )
+    }
+  }
+
+  test("withCredentials authenticates probe and schema fetches using OAuth UpstreamCredentials") {
+    val oauthConfig: UpstreamAuthConfig.OAuth = UpstreamAuthConfig.OAuth(
+      tokenEndpoint = SafeUrl.unsafe("https://auth.example.test/oauth/token"),
+      clientId = "kui-message",
+      clientSecret = Secret("oauth-client-secret"),
+      scope = Some("registry.read")
+    )
+    val tokenBackend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ =>
+        IO.pure(
+          ResponseStub.adjust(
+            """{"access_token":"oauth-factory-token","expires_in":300}""",
+            StatusCode.Ok
+          ): sttp.client4.Response[StubBody]
+        )
+      )
+    val schemaBody = Json
+      .obj("schema" -> Json.fromString(avroDefinition), "schemaType" -> Json.fromString("AVRO"))
+      .noSpaces
+    val registryBackend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF { request =>
+        val hasOAuth = request.headers.exists(header =>
+          header.name == "Authorization" && header.value == "Bearer oauth-factory-token"
+        )
+        val response =
+          if !hasOAuth then ResponseStub.adjust("", StatusCode.Unauthorized)
+          else if request.uri.path == List("schemas", "ids", schemaId.toString) then
+            ResponseStub.adjust(schemaBody, StatusCode.Ok)
+          else ResponseStub.adjust("", StatusCode.NotFound)
+        IO.pure(response: sttp.client4.Response[StubBody])
+      }
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      record = framedAvro("oauth-1")
+      decoded <- UpstreamCredentials.withBackend[IO](oauthConfig, tokenBackend).use { credentials =>
+        val oauthFactory = SchemaRegistrySerdeFactory.withCredentials[IO](
+          config = config.copy(auth = SchemaRegistryAuth.Anonymous),
+          credentials = credentials,
+          underlying = registryBackend,
+          telemetry = Telemetry.noop[IO],
+          service = ServiceId.unsafe("message"),
+          logger = logger,
+          metrics = CacheMetrics.noop[IO]
+        )
+        oauthFactory.create(profile).use {
+          case Left(reason) => IO.raiseError(new AssertionError(s"expected OAuth serde, got Left($reason)"))
+          case Right(serde) =>
+            serde.deserializer(topic, Target.Value).flatMap(_.deserialize(Nil, record))
+        }
+      }
+    } yield decoded match {
+      case Right(result) => assertEquals(result.text, """{"id":"oauth-1"}""")
+      case Left(failure) => fail(s"OAuth schema decode failed: $failure")
+    }
+  }
+
+  test("withCredentials degrades cleanly to disabled serde when OAuth token endpoint rejects credentials") {
+    val oauthConfig: UpstreamAuthConfig.OAuth = UpstreamAuthConfig.OAuth(
+      tokenEndpoint = SafeUrl.unsafe("https://auth.example.test/oauth/token"),
+      clientId = "kui-message",
+      clientSecret = Secret("bad-oauth-secret"),
+      scope = None
+    )
+    val rejectingTokenBackend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ => IO.pure(ResponseStub.adjust("bad client secret", StatusCode.Unauthorized)))
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      rows <- UpstreamCredentials.withBackend[IO](oauthConfig, rejectingTokenBackend).use { credentials =>
+        val oauthFactory = SchemaRegistrySerdeFactory.withCredentials[IO](
+          config = config,
+          credentials = credentials,
+          underlying = answering(StatusCode.NotFound, ""),
+          telemetry = Telemetry.noop[IO],
+          service = ServiceId.unsafe("message"),
+          logger = logger,
+          metrics = CacheMetrics.noop[IO]
+        )
+        ClusterSerdes
+          .resource[IO](profile, List(oauthFactory))
+          .use(_.suggest(topic, Target.Value, SerdeUse.Deserialize))
+      }
+    } yield {
+      val row = rows.find(_.name == SerdeName.SchemaRegistry)
+      assert(row.isDefined, rows.map(_.name))
+      assertEquals(row.map(_.available), Some(false))
+      assert(row.flatMap(_.unavailableReason).exists(_.nonEmpty))
+      assert(row.flatMap(_.unavailableReason).forall(!_.contains("bad-oauth-secret")))
     }
   }
 }

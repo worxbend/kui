@@ -58,7 +58,8 @@ object StreamingEndpoint {
     */
   def route(
       produced: Ref[IO, Int],
-      verify: SignedPrincipal => IO[Either[ErrorEnvelope, Principal]]
+      verify: SignedPrincipal => IO[Either[ErrorEnvelope, Principal]],
+      onFinalize: IO[Unit] = IO.unit
   ): ServerEndpoint[Fs2Streams[IO], IO] =
     ticks
       .serverSecurityLogic[Principal, IO](verify)
@@ -70,6 +71,7 @@ object StreamingEndpoint {
                 .awakeEvery[IO](Tick)
                 .evalTap(_ => produced.update(_ + 1))
                 .map(elapsed => SseEvent.data("tick", Json.fromLong(elapsed.toMillis)))
+                .onFinalize(onFinalize)
             )
           )
       )

@@ -1,8 +1,10 @@
 package kui.topic.infrastructure
 
+import java.util.concurrent.CompletableFuture
+
 import scala.jdk.CollectionConverters.*
 
-import cats.effect.{Deferred, IO, Ref, Resource}
+import cats.effect.{IO, Ref, Resource}
 import org.apache.kafka.clients.admin.{
   Admin,
   Config,
@@ -391,7 +393,7 @@ final class KafkaTopicScrapeSuite extends KuiIOSuite {
         val result = first.toOption.getOrElse(fail(s"expected partial scrape success, got $first"))
         assertEquals(result.topics.map(_.name), List(TopicName.unsafe("orders")))
         assertEquals(result.incomplete.keySet, Set(TopicName.unsafe("secret")))
-        assert(second.isRight)
+        assertEquals(second, first)
         // Client was NOT invalidated because TopicAuthorizationException is suppressible.
         assertEquals(count, 1)
       }
@@ -651,7 +653,7 @@ final class KafkaTopicScrapeSuite extends KuiIOSuite {
       } yield {
         val result = first.toOption.getOrElse(fail(s"scrape must survive logDirs failure: $first"))
         assertEquals(result.topics.map(_.sizeBytes), List(None))
-        assert(second.isRight)
+        assertEquals(second.map(_.topics.map(_.sizeBytes)), Right(List(None)))
         // Pool observed the suspended TimeoutException inside `logDirsOf`, invalidated generation 1,
         // and rebuilt generation 2 for `cleanupPolicies` in scrape 1 (then generation 3 in scrape 2).
         assertEquals(afterFirst, 2)
@@ -669,21 +671,21 @@ final class KafkaTopicScrapeSuite extends KuiIOSuite {
       future
     }
 
+    val called = new CompletableFuture[Unit]()
+    val client = StubAdmin {
+      case ("listTopics", _) =>
+        KuiTopicAdminResults.listTopics(
+          names.map(name => name -> new TopicListing(name, Uuid.randomUuid(), false)).toMap.asJava
+        )
+      case ("describeTopics", _) =>
+        val _ = called.complete(())
+        KuiTopicAdminResults.describeTopics(futures)
+    }
+
     for {
-      called <- Deferred[IO, Unit]
-      client = StubAdmin {
-        case ("listTopics", _) =>
-          KuiTopicAdminResults.listTopics(
-            names.map(name => name -> new TopicListing(name, Uuid.randomUuid(), false)).toMap.asJava
-          )
-        case ("describeTopics", _) =>
-          // Complete synchronously on the stub invocation so the test waits until the batch is in flight.
-          called.complete(()).void.unsafeRunSync()(using munitIORuntime)
-          KuiTopicAdminResults.describeTopics(futures)
-      }
       (admin, _) <- adminOver(client)
       fiber <- admin.scrape(cluster).start
-      _ <- called.get
+      _ <- IO.fromCompletableFuture(IO.pure(called))
       _ <- fiber.cancel
     } yield assert(pending.forall(_.isCancelled), s"expected all pending futures cancelled: $pending")
   }
@@ -725,47 +727,48 @@ final class KafkaTopicScrapeSuite extends KuiIOSuite {
       future
     }
 
-    for {
-      called <- Deferred[IO, Unit]
-      client = StubAdmin {
-        case ("listTopics", _) =>
-          KuiTopicAdminResults.listTopics(
-            names.map(name => name -> new TopicListing(name, Uuid.randomUuid(), false)).toMap.asJava
-          )
-        case ("describeTopics", (asked: TopicCollection.TopicNameCollection) :: _) =>
-          KuiTopicAdminResults.describeTopics(
-            asked.topicNames.asScala.toList
-              .map(name => name -> KafkaFuture.completedFuture(description(name, Uuid.ZERO_UUID)))
-              .toMap
-              .asJava
-          )
-        case ("listOffsets", (asked: java.util.Map[?, ?]) :: _) =>
-          new ListOffsetsResult(
-            asked.keySet.asScala.toList
-              .collect { case partition: TopicPartition => partition }
-              .map(partition =>
-                partition -> KafkaFuture.completedFuture(
-                  new ListOffsetsResult.ListOffsetsResultInfo(0L, 0L, java.util.Optional.empty[Integer])
-                )
+    val called = new CompletableFuture[Unit]()
+    val client = StubAdmin {
+      case ("listTopics", _) =>
+        KuiTopicAdminResults.listTopics(
+          names.map(name => name -> new TopicListing(name, Uuid.randomUuid(), false)).toMap.asJava
+        )
+      case ("describeTopics", (asked: TopicCollection.TopicNameCollection) :: _) =>
+        KuiTopicAdminResults.describeTopics(
+          asked.topicNames.asScala.toList
+            .map(name => name -> KafkaFuture.completedFuture(description(name, Uuid.ZERO_UUID)))
+            .toMap
+            .asJava
+        )
+      case ("listOffsets", (asked: java.util.Map[?, ?]) :: _) =>
+        new ListOffsetsResult(
+          asked.keySet.asScala.toList
+            .collect { case partition: TopicPartition => partition }
+            .map(partition =>
+              partition -> KafkaFuture.completedFuture(
+                new ListOffsetsResult.ListOffsetsResultInfo(0L, 0L, java.util.Optional.empty[Integer])
               )
-              .toMap
-              .asJava
-          )
-        case ("describeLogDirs", (asked: java.util.Collection[?]) :: _) =>
-          KuiTopicAdminResults.describeLogDirs(
-            asked.asScala.toList
-              .collect { case id: Integer => id }
-              .map(id => id -> KafkaFuture.completedFuture(Map.empty[String, LogDirDescription].asJava))
-              .toMap
-              .asJava
-          )
-        case ("describeConfigs", _) =>
-          called.complete(()).void.unsafeRunSync()(using munitIORuntime)
-          KuiTopicAdminResults.describeConfigs(futures)
-      }
+            )
+            .toMap
+            .asJava
+        )
+      case ("describeLogDirs", (asked: java.util.Collection[?]) :: _) =>
+        KuiTopicAdminResults.describeLogDirs(
+          asked.asScala.toList
+            .collect { case id: Integer => id }
+            .map(id => id -> KafkaFuture.completedFuture(Map.empty[String, LogDirDescription].asJava))
+            .toMap
+            .asJava
+        )
+      case ("describeConfigs", _) =>
+        val _ = called.complete(())
+        KuiTopicAdminResults.describeConfigs(futures)
+    }
+
+    for {
       (admin, _) <- adminOver(client)
       fiber <- admin.scrape(cluster).start
-      _ <- called.get
+      _ <- IO.fromCompletableFuture(IO.pure(called))
       _ <- fiber.cancel
     } yield assert(pending.forall(_.isCancelled), s"expected all pending config futures cancelled: $pending")
   }

@@ -4,6 +4,7 @@ import java.time.Instant
 
 import scala.concurrent.duration.DurationInt
 
+import cats.Functor
 import cats.effect.IO
 import cats.effect.testkit.TestControl
 import cats.syntax.all.*
@@ -16,6 +17,7 @@ import kui.kernel.{ClusterId, Offset, PartitionId, TopicName}
 import kui.message.domain.ports.{BrowseCluster, ClusterProfileSource, SerdeChoice, SerdeSource}
 import kui.message.domain.{
   BrowseRequest,
+  DecodeError,
   Decoded,
   MatchOperator,
   MatchSource,
@@ -378,5 +380,67 @@ final class TrackUseCaseSuite extends KuiIOSuite {
         List(orders.value -> "card=4111111111111111", shipments.value -> "card=****")
       )
     }
+  }
+
+  test("track preserves the failed serde from decodeWithError rather than attributing Fallback") {
+    val avro = SerdeName.unsafe("Avro")
+    val structuredSerdes = new SerdeSource[IO] {
+      def decode(
+          cluster: ClusterId,
+          topic: TopicName,
+          target: Target,
+          requested: Option[SerdeName],
+          bytes: Option[Array[Byte]]
+      ): IO[(Decoded, Option[String])] =
+        IO.raiseError(new AssertionError("TrackUseCase must call decodeWithError, not decode"))
+
+      override def decodeWithError(
+          cluster: ClusterId,
+          topic: TopicName,
+          target: Target,
+          requested: Option[SerdeName],
+          bytes: Option[Array[Byte]]
+      )(using F: Functor[IO]): IO[(Decoded, Option[DecodeError])] =
+        IO.pure(
+          if target == Target.Value then
+            (
+              Decoded("order-4711-fallback", PayloadKind.Text, SerdeName.Fallback, Map.empty),
+              Some(DecodeError(Target.Value, avro, "Unknown magic byte"))
+            )
+          else (Decoded("k", PayloadKind.Text, SerdeName.String, Map.empty), None)
+        )
+
+      def serialize(
+          cluster: ClusterId,
+          topic: TopicName,
+          target: Target,
+          requested: Option[SerdeName],
+          properties: Map[String, String],
+          text: Option[String]
+      ): IO[Either[KuiError, Option[Array[Byte]]]] = IO.pure(Right(None))
+
+      def choices(
+          cluster: ClusterId,
+          topic: TopicName,
+          target: Target,
+          use: SerdeUse
+      ): IO[Either[KuiError, List[SerdeChoice]]] = IO.pure(Right(Nil))
+    }
+
+    val logs = Map(orders -> List(record(0L, "order-4711")))
+    TrackUseCase
+      .make[IO](clusters, structuredSerdes, sourceOf(logs), RecordMasking.none[IO])
+      .track(queryOver(List(orders), "order-4711"), budget)
+      .compile
+      .toList
+      .map { events =>
+        val matched = events.collect { case TrackEvent.Hit(hit) => hit.record }
+        assertEquals(matched.size, 1)
+        assertEquals(matched.head.value.serde, SerdeName.Fallback)
+        assertEquals(
+          matched.head.decodeErrors,
+          List(DecodeError(Target.Value, avro, "Unknown magic byte"))
+        )
+      }
   }
 }

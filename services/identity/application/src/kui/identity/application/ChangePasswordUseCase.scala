@@ -4,7 +4,7 @@ import cats.effect.kernel.{Clock, Sync}
 import cats.syntax.all.*
 
 import kui.identity.domain.*
-import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, KuiError}
+import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{Secret, UserName}
 import kui.security.audit.{AuthAuditSink, AuthenticationEvent, AuthenticationRecord, MutationOutcome}
 import kui.security.{Principal, PrincipalKind}
@@ -61,24 +61,27 @@ final class ChangePasswordUseCase[F[_]: Sync](
             case Some(account) =>
               for {
                 hashed <- hasher.hash(newPassword)
-                written <- users.update(account.withPassword(hashed))
+                written <- users.updateOutcome(account.withPassword(hashed))
                 result <- written match {
-                  case Left(refused) =>
-                    // The change could not be saved. The audit record says so, and the caller is told the
-                    // deployment's reason — "configure kui.store" — rather than a generic failure, because
-                    // that is the only sentence an operator can act on.
-                    audit
-                      .record(
-                        AuthenticationRecord(
-                          now,
-                          AuthenticationEvent.PasswordChange,
-                          account.name.value,
-                          Principal(account.name, Set.empty, PrincipalKind.Session),
-                          MutationOutcome.Failed,
-                          Map.empty
-                        )
-                      )
-                      .as(ApplicationError.Refused(ErrorCode.Unsupported, refused.message).asLeft[Unit])
+                  case Left(failure) =>
+                    // The change could not be saved. The audit outcome and error code reflect why:
+                    // deployment configuration vs concurrent conflict vs indeterminate timeout (ADR-047)
+                    // vs transient store outage.
+                    classifyFailure(failure) match {
+                      case (outcome, error) =>
+                        audit
+                          .record(
+                            AuthenticationRecord(
+                              now,
+                              AuthenticationEvent.PasswordChange,
+                              account.name.value,
+                              Principal(account.name, Set.empty, PrincipalKind.Session),
+                              outcome,
+                              Map.empty
+                            )
+                          )
+                          .as(error.asLeft[Unit])
+                    }
 
                   case Right(()) =>
                     audit
@@ -98,6 +101,19 @@ final class ChangePasswordUseCase[F[_]: Sync](
           }
       }
     } yield result
+
+  private def classifyFailure(failure: UpdateFailure): (MutationOutcome, KuiError) = failure match {
+    case UpdateFailure.ReadOnly(message) =>
+      MutationOutcome.Failed -> ApplicationError.Refused(ErrorCode.Unsupported, message)
+    case UpdateFailure.NotConfigured(message) =>
+      MutationOutcome.Failed -> ApplicationError.Refused(ErrorCode.StoreNotConfigured, message)
+    case UpdateFailure.Conflict(message) =>
+      MutationOutcome.Failed -> ApplicationError.Refused(ErrorCode.ConfigVersionConflict, message)
+    case UpdateFailure.Timeout(message) =>
+      MutationOutcome.Unknown -> InfrastructureError.Remote(ErrorCode.Timeout, message, Nil)
+    case UpdateFailure.Unavailable(message) =>
+      MutationOutcome.Failed -> InfrastructureError.Remote(ErrorCode.StoreUnavailable, message, Nil)
+  }
 }
 
 object ChangePasswordUseCase {

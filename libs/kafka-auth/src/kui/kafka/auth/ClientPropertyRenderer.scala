@@ -2,7 +2,6 @@ package kui.kafka.auth
 
 import java.nio.ByteBuffer
 import java.nio.charset.{CodingErrorAction, StandardCharsets}
-import java.util.Base64
 
 import scala.util.Try
 import scala.util.matching.Regex
@@ -257,12 +256,7 @@ object ClientPropertyRenderer {
       field: String
   ): Either[NonEmptyList[ValidationError], String] =
     for {
-      bytes <- Try(Base64.getDecoder.decode(base64.value.replaceAll("\\s", ""))).toEither.left
-        .map(_ =>
-          NonEmptyList.one(
-            ValidationError.Format(field, "valid base64", "<the configured value>")
-          )
-        )
+      bytes <- Base64Decoding.decodeBytes(base64, field).left.map(NonEmptyList.one)
       text <- decodeUtf8(bytes, field)
     } yield text
 

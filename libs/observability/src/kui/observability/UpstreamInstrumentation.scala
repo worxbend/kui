@@ -117,25 +117,37 @@ object UpstreamInstrumentation {
       case Left(_) => UpstreamOutcome.Unreachable
     }
 
-  private val MaxCauseDepth: Int = 16
+  /** Maximum number of `Throwable.getCause` hops walked when classifying nested failures. */
+  val MaxCauseDepth: Int = 16
 
-  private def isTimeoutCause(error: Throwable): Boolean = {
+  /** Walks `error` and up to `maxDepth` nested causes with a cycle guard, returning `true` on the first
+    * match.
+    */
+  def hasCause(
+      error: Throwable,
+      maxDepth: Int = MaxCauseDepth
+  )(predicate: Throwable => Boolean): Boolean = {
     @tailrec
     def loop(current: Throwable, remaining: Int): Boolean =
-      current match {
-        case _: TimeoutException | _: SocketTimeoutException | _: HttpTimeoutException |
-            _: SttpClientException.TimeoutException =>
-          true
-        case _ if remaining > 0 =>
-          Option(current.getCause) match {
-            case Some(cause) if cause ne current => loop(cause, remaining - 1)
-            case _ => false
-          }
-        case _ => false
-      }
+      if predicate(current) then true
+      else if remaining <= 0 then false
+      else
+        Option(current.getCause) match {
+          case Some(cause) if cause ne current => loop(cause, remaining - 1)
+          case _ => false
+        }
 
-    loop(error, MaxCauseDepth)
+    loop(error, math.max(0, maxDepth))
   }
+
+  /** Whether `error`, or anything in its bounded cause chain, represents a transport or deadline timeout. */
+  def isTimeoutCause(error: Throwable): Boolean =
+    hasCause(error) {
+      case _: TimeoutException | _: SocketTimeoutException | _: HttpTimeoutException |
+          _: SttpClientException.TimeoutException =>
+        true
+      case _ => false
+    }
 
   private[observability] def elapsedSeconds(started: FiniteDuration, ended: FiniteDuration): Double =
     math.max(0L, (ended - started).toNanos).toDouble / 1e9

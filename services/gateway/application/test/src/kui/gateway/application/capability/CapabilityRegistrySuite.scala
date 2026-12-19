@@ -390,4 +390,31 @@ final class CapabilityRegistrySuite extends CatsEffectSuite {
       assertEquals(replayed, snapshot)
     }
   }
+
+  test("subscriberLimitRefusesExcessConcurrentSubscribersAndReleasesSlotsOnDisconnect") {
+    val program = for {
+      logger <- FakeStructuredLogger[IO]
+      outcome <- CapabilityRegistry
+        .resource[IO](RegistryConfig.Default, Telemetry.noop[IO], logger, maxSubscribers = 2)
+        .use { registry =>
+          for {
+            sub1 <- registry.subscribe.allocated
+            sub2 <- registry.subscribe.allocated
+            rejected <- registry.subscribe.use(_ => IO.unit).attempt
+            // Release the first subscriber; its slot must immediately become available again.
+            _ <- sub1._2
+            admitted <- registry.subscribe.use(_ => IO.pure("ok")).attempt
+            _ <- sub2._2
+            warnings <- logger.entries.map(_.filter(_.level == "warn"))
+          } yield (rejected, admitted, warnings)
+        }
+    } yield outcome
+
+    TestControl.executeEmbed(program).map { case (rejected, admitted, warnings) =>
+      assertEquals(rejected, Left(CapabilityRegistry.SubscriberLimitExceeded(2)))
+      assertEquals(admitted, Right("ok"))
+      assertEquals(warnings.size, 1, warnings.toString)
+      assertEquals(warnings.head.context.get("maxSubscribers"), Some("2"))
+    }
+  }
 }

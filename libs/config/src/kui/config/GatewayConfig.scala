@@ -76,8 +76,8 @@ object PrincipalKeyConfig {
   *   the cross-origin posture
   * @param devInsecureCookies
   *   omits `Secure` from the session cookie, for `localhost` development over plain HTTP (ADR-019). Off by
-  *   default, and CFG-001 refuses it outright when the deployment's configured base URL is `https`: a flag
-  *   meant for a laptop must not be reachable in a configuration that could also describe production.
+  *   default, and CFG-001 refuses it outright when `kui.auth.oidc.redirectUri` uses `https://`: a flag meant
+  *   for a laptop must not be reachable in a configuration that describes an HTTPS deployment.
   */
 final case class GatewayConfig(
     services: Map[ServiceId, UpstreamServiceConfig],

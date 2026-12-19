@@ -1,5 +1,7 @@
 package kui.message.infrastructure
 
+import java.time.Instant
+
 import scala.concurrent.duration.{Duration, DurationInt, FiniteDuration}
 
 import cats.data.EitherT
@@ -832,8 +834,8 @@ object KafkaRecordSource {
   /** Deterministic ordering between partition heads; never applied to a whole partition. */
   private val Newest: Ordering[RawRecord] =
     Ordering
-      .by[RawRecord, (Long, Int, Long)](record =>
-        (record.timestamp.toEpochMilli, record.partition.value, record.offset.value)
+      .by[RawRecord, (Instant, Int, Long)](record =>
+        (record.timestamp, record.partition.value, record.offset.value)
       )
       .reverse
 

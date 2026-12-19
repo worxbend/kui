@@ -29,7 +29,7 @@ import kui.cluster.infrastructure.{
   KafkaPartitionSweeper
 }
 import kui.config.store.*
-import kui.config.{ClusterConfig, StoreConfig}
+import kui.config.{ClusterConfig, StoreConfig, UrlPolicy}
 import kui.contracts.health.CheckResult
 import kui.http.health.ReadinessCheck
 import kui.kafka.admin.KafkaClusterAdmin
@@ -129,6 +129,15 @@ object ClusterBootstrap {
       telemetry: Telemetry[F],
       logger: StructuredLogger[F]
   ): Resource[F, Bootstrapped[F]] =
+    resource[F](clusters, store, telemetry, logger, UrlPolicy.Strict)
+
+  def resource[F[_]: {Async, Parallel, Files, LoggerFactory}](
+      clusters: List[ClusterConfig],
+      store: StoreConfig,
+      telemetry: Telemetry[F],
+      logger: StructuredLogger[F],
+      urlPolicy: UrlPolicy
+  ): Resource[F, Bootstrapped[F]] =
     for {
       // Step 0. Static configuration becomes domain profiles, or the process does not start. This is the
       // one failure in the whole chain that is about what the operator *wrote* rather than about what it
@@ -190,18 +199,16 @@ object ClusterBootstrap {
       brokers = BrokerDetailUseCase.make[F](registry, snapshots, admin, logger)
       capabilities = CapabilityReportUseCase.make[F](registry, snapshots)
       write = ClusterWriteUseCase.make[F](registry, clusterStore, logger)
-      // The connectivity probe. It has been a working, tested adapter with no constructor since M1 — the
-      // "test connection" button it was written for did not exist, so nothing ever built one. It takes the
-      // raw `KafkaClusterAdmin` rather than `admin` above, because it must not be traced and retried as a
-      // read: it is a bounded yes/no with its own five-second timeout, and inheriting the read path's
-      // minute would make the button useless on exactly the address it exists to diagnose.
-      probe = ClusterProbeUseCase.make[F](
-        new ConnectivityProbeAdapter[F](
-          AdminClientPool.resource[F](metrics).map(KafkaClusterAdmin[F](_)),
-          logger
-        ),
-        logger
+      // The connectivity probe. It takes the raw `KafkaClusterAdmin` rather than `admin` above, because it
+      // must not be traced and retried as a read: it is a bounded yes/no with its own five-second timeout,
+      // concurrency bulkhead, and URL policy enforcement against caller-supplied bootstrap servers.
+      probeAdapter <- ConnectivityProbeAdapter.resource[F](
+        AdminClientPool.resource[F](metrics).map(KafkaClusterAdmin[F](_)),
+        logger,
+        maxConcurrentProbes = ConnectivityProbeAdapter.DefaultMaxConcurrentProbes,
+        urlPolicy = urlPolicy
       )
+      probe = ClusterProbeUseCase.make[F](probeAdapter, logger)
     } yield Bootstrapped(
       store = configStore,
       registry = registry,

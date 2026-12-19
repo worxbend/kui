@@ -68,6 +68,105 @@ final class RbacLawsSuite extends ScalaCheckSuite {
     }
   }
 
+  test("all enum wire lookups round-trip every value and reject unknown strings") {
+    Resource.values.foreach { r =>
+      assertEquals(Resource.fromWire(r.wire), Some(r))
+      assertEquals(Resource.fromWire(s"  ${r.wire.toLowerCase(Locale.ROOT)}  "), Some(r))
+      assertEquals(r.allActions, Action.values.filter(_.resource == r).toSet)
+    }
+    assertEquals(Resource.fromWire("NO_SUCH_RESOURCE"), None)
+
+    Action.values.foreach { a =>
+      assertEquals(Action.fromWire(a.resource, a.wire), Some(a))
+      assertEquals(Action.fromWire(a.resource, s" ${a.wire.toLowerCase(Locale.ROOT)} "), Some(a))
+    }
+    assertEquals(Action.fromWire(Resource.Connect, "restart"), Some(Action.ConnectOperate))
+    assertEquals(Action.fromWire(Resource.Connector, "restart"), None)
+    assertEquals(Action.fromWire(Resource.Topic, "NO_SUCH_ACTION"), None)
+
+    Provider.values.foreach { p =>
+      assertEquals(Provider.fromWire(p.wire), Some(p))
+      assertEquals(Provider.fromWire(s" ${p.wire.toLowerCase(Locale.ROOT)} "), Some(p))
+    }
+    assertEquals(Provider.fromWire("UNKNOWN_PROVIDER"), None)
+
+    SubjectKind.values.foreach { sk =>
+      assertEquals(SubjectKind.fromWire(sk.wire), Some(sk))
+      assertEquals(SubjectKind.fromWire(s" ${sk.wire.toUpperCase(Locale.ROOT)} "), Some(sk))
+    }
+    assertEquals(SubjectKind.fromWire("unknown"), None)
+
+    PrincipalKind.values.foreach { pk =>
+      assertEquals(PrincipalKind.fromWire(pk.wire), Some(pk))
+    }
+    assertEquals(PrincipalKind.fromWire("unknown"), None)
+  }
+
+  property("RbacPolicy.held matches linear filter preserving declaration order and duplicates") {
+    val rolePool = List(
+      RoleName.unsafe("alpha"),
+      RoleName.unsafe("beta"),
+      RoleName.unsafe("gamma"),
+      RoleName.unsafe("delta")
+    )
+    val genRoles = Gen.listOf(
+      for {
+        name <- Gen.oneOf(rolePool)
+        perm <- permission
+      } yield Role(name, Set(Cluster), Nil, List(perm))
+    )
+    val genQuery = Gen.listOf(Gen.oneOf(rolePool :+ RoleName.unsafe("missing"))).map(_.toSet)
+
+    forAll(genRoles, genQuery) { (roles, queryNames) =>
+      val policy = RbacPolicy(roles, None)
+      assertEquals(policy.held(queryNames), roles.filter(r => queryNames.contains(r.name)))
+    }
+  }
+
+  test("resourceGate combines partial permissions and reports only genuinely missing actions") {
+    val combinedRole = Role(
+      RoleName.unsafe("split"),
+      Set(Cluster),
+      Nil,
+      List(
+        RbacPolicy.permission(Resource.Topic, Some(compile("orders.*")), Set(Action.TopicMessagesRead)),
+        RbacPolicy.permission(Resource.Topic, Some(compile("orders")), Set(Action.TopicEdit))
+      )
+    )
+    val policy = RbacPolicy(List(combinedRole), None)
+    val reqBoth = AccessRequest(
+      Cluster,
+      "readAndEdit",
+      ResourceAccess.named(Resource.Topic, "orders", Action.TopicMessagesRead, Action.TopicEdit)
+    )
+    val reqPlusDelete = AccessRequest(
+      Cluster,
+      "readEditDelete",
+      ResourceAccess.named(
+        Resource.Topic,
+        "orders",
+        Action.TopicMessagesRead,
+        Action.TopicEdit,
+        Action.TopicDelete
+      )
+    )
+    val reqEmptyActions = AccessRequest(
+      Cluster,
+      "noop",
+      ResourceAccess(Resource.Topic, Some("orders"), Set.empty, None)
+    )
+
+    assertEquals(Rbac.decide(policy, user(RoleName.unsafe("split")), Writable, reqBoth), Decision.Allowed)
+    assertEquals(
+      Rbac.decide(policy, user(RoleName.unsafe("split")), Writable, reqPlusDelete),
+      Decision.Denied(DenialReason.MissingActions(Resource.Topic, Some("orders"), Set(Action.TopicDelete)))
+    )
+    assertEquals(
+      Rbac.decide(policy, user(RoleName.unsafe("split")), Writable, reqEmptyActions),
+      Decision.Allowed
+    )
+  }
+
   // -- Law 1: the implies closure is idempotent -----------------------------------------------------
 
   property("theImpliesClosureIsIdempotent") {

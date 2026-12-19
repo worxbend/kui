@@ -347,4 +347,17 @@ final class MessageDtosSuite extends FunSuite {
       assert(parse(document).isRight, s"$file is not JSON on this platform")
     }
   }
+
+  test("resendFailureDtosProvideCanEqualInstances") {
+    val _ = summon[CanEqual[ResendFailureDto, ResendFailureDto]]
+    val _ = summon[CanEqual[ResendRangeFailureDto, ResendRangeFailureDto]]
+    val failure = ResendFailureDto(PartitionId.unsafe(0), Offset.unsafe(5L), "KUI-TIMEOUT", "timed out")
+    val rangeFailure = ResendRangeFailureDto(
+      OffsetRangeDto(PartitionId.unsafe(0), Offset.unsafe(0L), Offset.unsafe(5L)),
+      "KUI-TIMEOUT",
+      "timed out"
+    )
+    assertEquals(failure, failure.copy())
+    assertEquals(rangeFailure, rangeFailure.copy())
+  }
 }

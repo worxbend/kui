@@ -2,9 +2,9 @@ package kui.kafka.admin
 
 import scala.jdk.CollectionConverters.*
 import scala.jdk.OptionConverters.*
+import scala.util.Try
 
 import cats.effect.Async
-import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import org.apache.kafka.clients.admin.{
   ConsumerGroupDescription,
@@ -91,43 +91,47 @@ object KafkaGroupAdmin {
         val options = new ListGroupsOptions()
         brokerFilter.foreach(requested => options.inGroupStates(requested.asJava): Unit)
 
-        for {
-          result <- Async[F].delay(admin.listGroups(options))
-          listings <- KafkaFutures.fromFuture(Async[F].delay(result.valid()))
-          failures <- KafkaFutures.fromFuture(Async[F].delay(result.errors()))
-          seen = listings.asScala.toList
-          consumerGroups = seen.filter(raw => AdminConversions.isConsumerGroup(raw.`type`.toScala))
-          reasons = failures.asScala.toList.map(coordinatorFailure)
-          converted = consumerGroups.map(AdminConversions.groupListing)
-          // Today only the legacy empty id lands here. It is dropped rather than raised: one row KUI
-          // cannot address must not cost the operator every other row on the page.
-          unaddressable = converted.count(_.isLeft)
-          groups = converted
-            .collect { case Right(listing) => listing }
-            // The in-memory half of the filter. It runs on both paths: on the broker-filtered one it
-            // removes nothing, and running it unconditionally is what keeps the two paths' answers
-            // identical rather than merely intended to be.
-            .filter(listing => matches(states, listing))
-            .sortBy(_.groupId.value)
-          // Nothing answered, and something failed. "There are no groups" and "no coordinator would
-          // tell me" are different screens, so this is a failure rather than an empty list.
-          _ <-
-            if groups.isEmpty && seen.isEmpty && reasons.nonEmpty then
-              Async[F].raiseError[Unit](
-                failures.asScala.headOption.getOrElse(
-                  new IllegalStateException("every coordinator failed to list groups")
+        KafkaFutures.withPending(
+          acquire = Async[F].delay(admin.listGroups(options)),
+          pending = result => List(result.valid(), result.errors())
+        ) { result =>
+          for {
+            listings <- KafkaFutures.fromFuture(Async[F].delay(result.valid()))
+            failures <- KafkaFutures.fromFuture(Async[F].delay(result.errors()))
+            seen = listings.asScala.toList
+            consumerGroups = seen.filter(raw => AdminConversions.isConsumerGroup(raw.`type`.toScala))
+            reasons = failures.asScala.toList.map(coordinatorFailure)
+            converted = consumerGroups.map(AdminConversions.groupListing)
+            // Today only the legacy empty id lands here. It is dropped rather than raised: one row KUI
+            // cannot address must not cost the operator every other row on the page.
+            unaddressable = converted.count(_.isLeft)
+            groups = converted
+              .collect { case Right(listing) => listing }
+              // The in-memory half of the filter. It runs on both paths: on the broker-filtered one it
+              // removes nothing, and running it unconditionally is what keeps the two paths' answers
+              // identical rather than merely intended to be.
+              .filter(listing => matches(states, listing))
+              .sortBy(_.groupId.value)
+            // Nothing answered, and something failed. "There are no groups" and "no coordinator would
+            // tell me" are different screens, so this is a failure rather than an empty list.
+            _ <-
+              if groups.isEmpty && seen.isEmpty && reasons.nonEmpty then
+                Async[F].raiseError[Unit](
+                  failures.asScala.headOption.getOrElse(
+                    new IllegalStateException("every coordinator failed to list groups")
+                  )
                 )
+              else Async[F].unit
+            _ <- logged(
+              _.debug(
+                s"cluster ${conn.id.value} listed ${groups.size} consumer group(s); " +
+                  s"${seen.size - consumerGroups.size} non-consumer group(s) dropped; " +
+                  s"$unaddressable group(s) with an id KUI cannot address dropped; " +
+                  s"${reasons.size} coordinator(s) did not answer"
               )
-            else Async[F].unit
-          _ <- logged(
-            _.debug(
-              s"cluster ${conn.id.value} listed ${groups.size} consumer group(s); " +
-                s"${seen.size - consumerGroups.size} non-consumer group(s) dropped; " +
-                s"$unaddressable group(s) with an id KUI cannot address dropped; " +
-                s"${reasons.size} coordinator(s) did not answer"
             )
-          )
-        } yield GroupListingResult(groups, reasons, seen.size - consumerGroups.size)
+          } yield GroupListingResult(groups, reasons, seen.size - consumerGroups.size)
+        }
       }
 
     /** A group whose state is `Unknown` survives an in-memory filter.
@@ -192,9 +196,14 @@ object KafkaGroupAdmin {
         val options = new DescribeConsumerGroupsOptions()
           .includeAuthorizedOperations(includeAuthorizedOperations)
 
-        Async[F]
-          .delay(admin.describeConsumerGroups(chunk.map(_.value).asJava, options).describedGroups())
-          .flatMap(described => collectChunk(conn, chunk)(id => describeOne(conn, described, id)))
+        KafkaFutures.withPending(
+          acquire = Async[F].delay(
+            admin.describeConsumerGroups(chunk.map(_.value).asJava, options).describedGroups()
+          ),
+          pending = _.values.asScala
+        ) { described =>
+          AdminBatch.collectOutcomes(chunk, conn.admin.parallelism)(id => describeOne(conn, described, id))
+        }
       }
 
     /** One group's description, or the reason there is none.
@@ -234,8 +243,6 @@ object KafkaGroupAdmin {
         case _ => false
       }
 
-    private def bounded(parallelism: Int): Int = math.max(1, parallelism)
-
     /** The scaffolding the three group batches share: distinct ids, cut into chunks of `groupChunkSize`, at
       * most `parallelism` chunks in flight, merged in the order the chunks were cut rather than the order
       * they finished — a result that depends on scheduling cannot be reproduced from a bug report — and one
@@ -248,20 +255,9 @@ object KafkaGroupAdmin {
       if ids.isEmpty then Async[F].pure(Right(BatchResult.empty[GroupId, A]))
       else
         AdminBatch
-          .chunks(ids.distinct, conn.admin.groupChunkSize)
-          .parTraverseN(bounded(conn.admin.parallelism))(chunk)
-          .map(_.foldLeft(BatchResult.empty[GroupId, A])((acc, part) => acc.combine(part)))
+          .chunkedBatch(ids.distinct, conn.admin.groupChunkSize, conn.admin.parallelism)(chunk)
           .attempt
           .map(_.leftMap(mapError))
-
-    /** Awaits one outcome per id of a chunk, at most `parallelism` at once, and assembles them in one pass.
-      */
-    private def collectChunk[A](conn: ClusterConnection, chunk: List[GroupId])(
-        outcome: GroupId => F[Either[SkipReason, A]]
-    ): F[BatchResult[GroupId, A]] =
-      chunk
-        .parTraverseN(bounded(conn.admin.parallelism))(id => outcome(id).map(id -> _))
-        .map(BatchResult.fromOutcomes)
 
     // ---------------------------------------------------------------- committedOffsets
 
@@ -299,9 +295,15 @@ object KafkaGroupAdmin {
           val request = chunk.map(id => id.value -> spec).toMap.asJava
           val options = new ListConsumerGroupOffsetsOptions().requireStable(requireStable)
 
-          Async[F]
-            .delay(admin.listConsumerGroupOffsets(request, options))
-            .flatMap(result => collectChunk(conn, chunk)(id => offsetsForOne(result, id, requireStable)))
+          KafkaFutures.withPending(
+            acquire = Async[F].delay(admin.listConsumerGroupOffsets(request, options)),
+            pending =
+              result => chunk.flatMap(id => Try(result.partitionsToOffsetAndMetadata(id.value)).toOption)
+          ) { result =>
+            AdminBatch.collectOutcomes(chunk, conn.admin.parallelism)(id =>
+              offsetsForOne(result, id, requireStable)
+            )
+          }
         }
         .recoverWith {
           case failure if requireStable && isFilterUnsupported(failure) =>
@@ -399,9 +401,12 @@ object KafkaGroupAdmin {
         chunk: List[GroupId]
     ): F[BatchResult[GroupId, Unit]] =
       pool.run(conn, GroupAdmin.Operation.Delete) { admin =>
-        Async[F]
-          .delay(admin.deleteConsumerGroups(chunk.map(_.value).asJava))
-          .flatMap(result => collectChunk(conn, chunk)(id => deleteOne(result, id)))
+        KafkaFutures.withPending(
+          acquire = Async[F].delay(admin.deleteConsumerGroups(chunk.map(_.value).asJava)),
+          pending = _.deletedGroups.values.asScala
+        ) { result =>
+          AdminBatch.collectOutcomes(chunk, conn.admin.parallelism)(id => deleteOne(result, id))
+        }
       }
 
     private def deleteOne(result: DeleteConsumerGroupsResult, id: GroupId): F[Either[SkipReason, Unit]] =

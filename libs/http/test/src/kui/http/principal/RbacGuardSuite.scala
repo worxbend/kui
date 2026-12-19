@@ -7,6 +7,7 @@ import sttp.tapir.*
 import kui.contracts.rbac.{EndpointAuthorization, ResourceRequirement}
 import kui.kernel.{ClusterId, RoleName, UserName}
 import kui.observability.ContextKeys
+import kui.observability.audit.LoggingAuditSink
 import kui.security.rbac.*
 import kui.security.{Principal, PrincipalKind}
 import kui.testkit.fakes.FakeStructuredLogger
@@ -576,6 +577,62 @@ final class RbacGuardSuite extends CatsEffectSuite {
           undecidableEntry.context.get("path").exists(_.contains("\\r\\n")),
           undecidableEntry.context.toString
         )
+      }
+    }
+  }
+
+  test("denial and error logs neutralize C1 controls, Unicode line separators, and cap overlong paths") {
+    val trickyPath =
+      s"/internal/v1/clusters/${Cluster.value}/topics/c1\u0085nel\u009bcsi\u2028ls\u2029ps"
+    val overlongPath = s"/internal/v1/clusters/${Cluster.value}/topics/${"x" * 2048}"
+    val trickyOp = "track\u0085nel\u2028ls\u2029ps"
+
+    FakeStructuredLogger[IO].flatMap { logger =>
+      val guard = RbacGuard.fromPolicy[IO](
+        policy(Resource.ConsumerGroup, Action.ConsumerGroupView),
+        _ => ClusterFlags.Writable,
+        logger
+      )
+
+      for {
+        _ <- guard.authorizeSegments(
+          principal(reader),
+          declared,
+          trickyPath,
+          List("internal", "v1", "clusters", Cluster.value, "topics")
+        )
+        _ <- guard.authorizeResources(
+          principal(reader),
+          Cluster,
+          trickyOp,
+          List(ResourceAccess.named(Resource.Topic, "secrets", Action.TopicMessagesRead))
+        )
+        _ <- guard.authorizeSegments(
+          principal(reader),
+          undeclared,
+          overlongPath,
+          List("internal", "v1", "clusters", Cluster.value, "topics")
+        )
+        entries <- logger.entries
+      } yield {
+        assertEquals(entries.map(_.level), List("warn", "warn", "error"))
+
+        val trickyLoggedPath = entries(0).context.getOrElse("path", fail("missing path"))
+        assertEquals(trickyLoggedPath, LoggingAuditSink.sanitize(trickyPath))
+        List('\u0085', '\u009b', '\u2028', '\u2029').foreach { unsafe =>
+          assert(!trickyLoggedPath.contains(unsafe), s"unsafe char survived in path: $trickyLoggedPath")
+        }
+
+        val trickyLoggedOp = entries(1).context.getOrElse("operation", fail("missing operation"))
+        assertEquals(trickyLoggedOp, LoggingAuditSink.sanitize(trickyOp))
+        List('\u0085', '\u2028', '\u2029').foreach { unsafe =>
+          assert(!trickyLoggedOp.contains(unsafe), s"unsafe char survived in operation: $trickyLoggedOp")
+        }
+
+        val cappedPath = entries(2).context.getOrElse("path", fail("missing overlong path"))
+        assertEquals(cappedPath, LoggingAuditSink.sanitize(overlongPath))
+        assert(cappedPath.endsWith("...(truncated)"), cappedPath)
+        assert(cappedPath.length < 600, s"overlong path was not bounded: ${cappedPath.length}")
       }
     }
   }

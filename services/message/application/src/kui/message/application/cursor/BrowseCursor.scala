@@ -1,6 +1,7 @@
 package kui.message.application.cursor
 
 import java.time.Instant
+import java.time.temporal.ChronoUnit
 
 import scala.concurrent.duration.FiniteDuration
 
@@ -99,7 +100,7 @@ object BrowseCursor {
       valueSerde = request.valueSerde,
       limit = request.limit,
       isolation = request.isolation,
-      expiresAt = now.plusSeconds(ttl.toSeconds)
+      expiresAt = now.plusSeconds(ttl.toSeconds).truncatedTo(ChronoUnit.SECONDS)
     )
 
   given CanEqual[BrowseCursor, BrowseCursor] = CanEqual.derived

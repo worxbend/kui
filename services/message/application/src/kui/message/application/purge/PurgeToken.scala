@@ -8,13 +8,14 @@ import java.util.regex.Pattern
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
+import scala.annotation.unused
 import scala.util.control.NonFatal
 
 import cats.Functor
 import cats.effect.kernel.Sync
 import cats.syntax.all.*
 
-import kui.kernel.error.{ApplicationError, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.{ClusterId, Offset, PartitionId, Secret, TopicName}
 import kui.message.domain.PlannedPurge
 
@@ -47,6 +48,12 @@ object VerifiedPurgeToken {
 
 trait PurgeToken[F[_]] {
 
+  /** Maximum encoded token length this instance accepts during verification and permits during
+    * [[mintChecked]]. Implementations with a custom size bound should override this so minting and
+    * verification enforce the exact same limit.
+    */
+  def maxBytes: Int = PurgeToken.DefaultMaxBytes
+
   def mint(
       cluster: ClusterId,
       topic: TopicName,
@@ -54,6 +61,23 @@ trait PurgeToken[F[_]] {
       expiresAt: Instant,
       topicId: String = ""
   ): F[String]
+
+  /** Mints a purge token and verifies its encoded length fits within [[maxBytes]], matching the bound
+    * enforced by [[verify]] and [[verifyClaims]].
+    *
+    * Returns `Left(KUI-INVALID-STATE)` instead of emitting an oversized token that confirmation would always
+    * reject.
+    */
+  def mintChecked(
+      cluster: ClusterId,
+      topic: TopicName,
+      partitions: List[PlannedPurge],
+      expiresAt: Instant,
+      topicId: String = ""
+  )(using Functor[F]): F[Either[KuiError, String]] =
+    Functor[F].map(mint(cluster, topic, partitions, expiresAt, topicId)) { encoded =>
+      PurgeToken.checkSize(encoded, partitions.size, maxBytes)
+    }
 
   /** `Left(KUI-VALIDATION)` for a bad signature, an expired token, or one minted for another cluster or
     * topic. `Right` carries the offsets that were signed.
@@ -72,6 +96,11 @@ trait PurgeToken[F[_]] {
   /** Verifies length, HMAC signature, expiry, cluster, and topic without requiring the live topic UUID first,
     * returning both the signed partition plan and the signed `topicId` for caller-side comparison against the
     * broker.
+    *
+    * The default delegates to [[verify]] with an empty `topicId` and returns `VerifiedPurgeToken(_, "")`
+    * solely for source and binary compatibility with legacy test doubles. Implementers supporting topic-UUID
+    * binding (such as [[PurgeUseCase.apply]]) **must** override `verifyClaims` to recover and return the
+    * signed `topicId`.
     */
   def verifyClaims(
       cluster: ClusterId,
@@ -107,7 +136,8 @@ object PurgeToken {
   def make[F[_]: Sync](key: Secret[Array[Byte]], maxBytes: Int): PurgeToken[F] =
     new Impl[F](key, maxBytes)
 
-  final private class Impl[F[_]: Sync](key: Secret[Array[Byte]], maxBytes: Int) extends PurgeToken[F] {
+  final private class Impl[F[_]: Sync](key: Secret[Array[Byte]], override val maxBytes: Int)
+      extends PurgeToken[F] {
 
     def mint(
         cluster: ClusterId,
@@ -116,10 +146,30 @@ object PurgeToken {
         expiresAt: Instant,
         topicId: String
     ): F[String] =
+      Sync[F].delay(mintSync(cluster, topic, partitions, expiresAt, topicId))
+
+    override def mintChecked(
+        cluster: ClusterId,
+        topic: TopicName,
+        partitions: List[PlannedPurge],
+        expiresAt: Instant,
+        topicId: String
+    )(using @unused F: Functor[F]): F[Either[KuiError, String]] =
       Sync[F].delay {
-        val payload = render(cluster, topic, partitions, expiresAt, topicId).getBytes(StandardCharsets.UTF_8)
-        s"${encode(payload)}$Separator${encode(sign(payload))}"
+        val encoded = mintSync(cluster, topic, partitions, expiresAt, topicId)
+        PurgeToken.checkSize(encoded, partitions.size, maxBytes)
       }
+
+    private def mintSync(
+        cluster: ClusterId,
+        topic: TopicName,
+        partitions: List[PlannedPurge],
+        expiresAt: Instant,
+        topicId: String
+    ): String = {
+      val payload = render(cluster, topic, partitions, expiresAt, topicId).getBytes(StandardCharsets.UTF_8)
+      s"${encode(payload)}$Separator${encode(sign(payload))}"
+    }
 
     def verify(
         cluster: ClusterId,
@@ -173,6 +223,21 @@ object PurgeToken {
       mac.doFinal(payload)
     }
   }
+
+  private[purge] def checkSize(
+      encoded: String,
+      partitionCount: Int,
+      limit: Int
+  ): Either[KuiError, String] =
+    if encoded.length <= limit then Right(encoded)
+    else
+      Left(
+        ApplicationError.Refused(
+          ErrorCode.InvalidState,
+          s"this topic has too many non-empty partitions ($partitionCount) to fit in one purge " +
+            s"confirmation token (exceeds $limit bytes)"
+        )
+      )
 
   private[purge] val InvalidToken: KuiError =
     ApplicationError.Invalid(

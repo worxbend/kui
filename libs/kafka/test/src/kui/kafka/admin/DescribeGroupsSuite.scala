@@ -2,7 +2,7 @@ package kui.kafka.admin
 
 import scala.jdk.CollectionConverters.*
 
-import cats.effect.{IO, Ref, Resource}
+import cats.effect.{Deferred, IO, Ref, Resource}
 import org.apache.kafka.clients.admin.{
   ConsumerGroupDescription,
   DescribeConsumerGroupsResult,
@@ -265,5 +265,68 @@ final class DescribeGroupsSuite extends KuiIOSuite {
     port(answers)
       .describeGroups(badChunkConn, List(orders), includeAuthorizedOperations = false)
       .map(result => assertEquals(result.map(_.values.keySet), Right(Set(orders))))
+  }
+
+  test("early non-suppressible failure cancels unawaited sibling describeGroups futures") {
+    val serialConn = connection.copy(admin = connection.admin.copy(parallelism = 1))
+
+    for {
+      pendingGhost <- IO(new KafkaFutureImplLike)
+      pendingSecret <- IO(new KafkaFutureImplLike)
+      answers = Map(
+        orders.value -> failed(new TimeoutException("orders timed out")),
+        ghost.value -> (pendingGhost: KafkaFuture[ConsumerGroupDescription]),
+        secret.value -> (pendingSecret: KafkaFuture[ConsumerGroupDescription])
+      )
+      outcome <- port(answers).describeGroups(
+        serialConn,
+        List(orders, ghost, secret),
+        includeAuthorizedOperations = false
+      )
+      ghostCancelled <- IO(pendingGhost.isCancelled)
+      secretCancelled <- IO(pendingSecret.isCancelled)
+    } yield {
+      assertEquals(
+        outcome,
+        Left(InfrastructureError.Timeout(GroupAdmin.Operation.Describe, serialConn.admin.apiTimeout.toMillis))
+      )
+      assert(ghostCancelled, "unawaited ghost future remained pending after early timeout")
+      assert(secretCancelled, "unawaited secret future remained pending after early timeout")
+    }
+  }
+
+  test("cancelling describeGroups mid-flight cancels all pending sibling group futures") {
+    val serialConn = connection.copy(admin = connection.admin.copy(parallelism = 1))
+    val constructor = classOf[DescribeConsumerGroupsResult].getDeclaredConstructors.head
+    constructor.setAccessible(true)
+
+    for {
+      pendingOrders <- IO(new KafkaFutureImplLike)
+      pendingGhost <- IO(new KafkaFutureImplLike)
+      called <- Deferred[IO, Unit]
+      result = constructor
+        .newInstance(
+          Map(
+            orders.value -> (pendingOrders: KafkaFuture[ConsumerGroupDescription]),
+            ghost.value -> (pendingGhost: KafkaFuture[ConsumerGroupDescription])
+          ).asJava
+        )
+        .asInstanceOf[DescribeConsumerGroupsResult]
+      admin = StubAdmin { case "describeConsumerGroups" =>
+        import cats.effect.unsafe.implicits.global
+        val _ = called.complete(()).unsafeRunSync()
+        result
+      }
+      fiber <- KafkaGroupAdmin[IO](StubAdmin.pool(admin))
+        .describeGroups(serialConn, List(orders, ghost), includeAuthorizedOperations = false)
+        .start
+      _ <- called.get
+      _ <- fiber.cancel
+      ordersCancelled <- IO(pendingOrders.isCancelled)
+      ghostCancelled <- IO(pendingGhost.isCancelled)
+    } yield {
+      assert(ordersCancelled, "awaited orders future was not cancelled")
+      assert(ghostCancelled, "unawaited sibling ghost future was not cancelled")
+    }
   }
 }

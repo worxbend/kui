@@ -48,6 +48,11 @@ object KafkaConfigStore {
     */
   private[store] trait StoreLog[F[_]] {
 
+    /** Where the log begins (earliest retained offset). Compaction or record deletion can advance this past
+      * `0L`; when `beginningOffset >= endOffset` the log holds no readable records.
+      */
+    def beginningOffset: F[Long]
+
     /** Where the log ends, read once before anything is consumed. */
     def endOffset: F[Long]
 
@@ -257,6 +262,9 @@ object KafkaConfigStore {
       partition: TopicPartition
   ): StoreLog[F] =
     new StoreLog[F] {
+      def beginningOffset: F[Long] =
+        consumer.beginningOffsets(Set(partition)).map(_.getOrElse(partition, 0L))
+
       def endOffset: F[Long] =
         for {
           _ <- consumer.assign(topic, NonEmptySet.one(partition.partition))
@@ -304,11 +312,14 @@ object KafkaConfigStore {
       }
     } yield end
 
-  /** Positions the consumer explicitly at `lastAppliedOffset + 1L` before `followForever` starts.
+  /** Positions the consumer explicitly at `math.max(lastAppliedOffset + 1L, endOffset)` before
+    * `followForever` starts.
     *
     * `replay` stops with `takeThrough`, which discards any records fetched beyond `endOffset - 1L` in the
     * final poll chunk while the underlying Kafka consumer has already advanced past them. Seeking back to
-    * `lastAppliedOffset + 1L` guarantees zero skipped records across the replay-to-follow handoff.
+    * `lastAppliedOffset + 1L` guarantees zero skipped records across the replay-to-follow handoff, while
+    * clamping up to `endOffset` advances past an empty compacted prefix (`beginningOffset >= endOffset >
+    * 0L`).
     */
   private[store] def seekAfterReplay[F[_]: Async](
       log: StoreLog[F],
@@ -320,13 +331,14 @@ object KafkaConfigStore {
   ): F[Unit] =
     for {
       started <- Clock[F].monotonic
-      nextOffset <- state.get.map(_.lastAppliedOffset + 1L)
+      current <- state.get
+      nextOffset = math.max(current.lastAppliedOffset + 1L, endOffset)
       outcome <- log.resumeFrom(nextOffset).timeout(timeout).attempt
       elapsed <- Clock[F].monotonic.map(_ - started)
       _ <- outcome match {
         case Right(_) => Async[F].unit
         case Left(_: java.util.concurrent.TimeoutException) =>
-          val error = StoreError.ReplayTimeout(topic, nextOffset - 1L, endOffset, elapsed.toMillis)
+          val error = StoreError.ReplayTimeout(topic, current.lastAppliedOffset, endOffset, elapsed.toMillis)
           logger.error(s"${error.code.wire}: ${error.message}") *>
             Async[F].raiseError[Unit](new StoreFailure(error))
         case Left(other) => Async[F].raiseError[Unit](other)
@@ -335,8 +347,9 @@ object KafkaConfigStore {
 
   /** Fold the log into the state until the end offset is reached, or fail by name.
     *
-    * An empty log completes immediately. Waiting for a record that will never come is precisely the hang this
-    * whole design is arranged to avoid.
+    * An empty log — including a compacted topic whose tombstones were purged so
+    * `beginningOffset >= endOffset` with `endOffset > 0L` — completes immediately. Waiting for a record that
+    * will never come is precisely the hang this whole design is arranged to avoid.
     */
   private[store] def replay[F[_]: Async](
       log: StoreLog[F],
@@ -349,21 +362,32 @@ object KafkaConfigStore {
       logger: Logger[F]
   ): F[Unit] =
     if endOffset <= 0L then
-      logger.info(s"store replay complete: topic=$topic records=0 endOffset=0 (empty log)")
+      logger.info(s"store replay complete: topic=$topic records=0 beginningOffset=0 endOffset=0 (empty log)")
     else
       for {
         started <- Clock[F].monotonic
-        outcome <- log.records
-          .through(applyEach(state, changes, crypto, None, logger, replaying = true))
-          .takeThrough(offset => offset < endOffset - 1L)
-          .compile
-          .drain
+        outcome <- log.beginningOffset
+          .flatMap { begin =>
+            if begin >= endOffset then Async[F].pure(Some(begin))
+            else
+              log.records
+                .through(applyEach(state, changes, crypto, None, logger, replaying = true))
+                .takeThrough(offset => offset < endOffset - 1L)
+                .compile
+                .drain
+                .as(None)
+          }
           .timeout(timeout)
           .attempt
         elapsed <- Clock[F].monotonic.map(_ - started)
         current <- state.get
         _ <- outcome match {
-          case Right(_) =>
+          case Right(Some(begin)) =>
+            logger.info(
+              s"store replay complete: topic=$topic records=0 beginningOffset=$begin " +
+                s"endOffset=$endOffset (empty compacted log) elapsedMs=${elapsed.toMillis}"
+            )
+          case Right(None) =>
             logger.info(
               s"store replay complete: topic=$topic reached=${current.lastAppliedOffset} " +
                 s"endOffset=$endOffset unreadable=${current.unreadable.size} elapsedMs=${elapsed.toMillis}"

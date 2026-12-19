@@ -12,7 +12,7 @@ import sttp.client4.StreamBackend
 import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.interceptor.Interceptor
 
-import kui.config.{HttpTlsConfig, PrincipalKeyConfig}
+import kui.config.{HttpTlsConfig, PrincipalKeyConfig, UpstreamServiceConfig}
 import kui.gateway.api.auth.{BrowserOidcState, EdgeRateLimiter, SessionMiddleware}
 import kui.gateway.api.client.SttpServiceClient
 import kui.gateway.api.openapi.DocsRoutes
@@ -44,6 +44,7 @@ import kui.gateway.application.session.{InMemorySessionStore, SessionConfig, Ses
 import kui.gateway.application.topic.{ConsumerGroupsSource, TopicOverviewUseCase}
 import kui.http.health.ReadinessCheck
 import kui.http.principal.ProcessPrincipalCodec
+import kui.http.sse.{Sse, SseConfig}
 import kui.http.upstream.HttpTls
 import kui.http.{BasePath, Cors, ErrorInterceptor}
 import kui.kernel.ServiceId
@@ -187,6 +188,8 @@ object GatewayWiring {
       signals <- Resource.eval(
         CapabilitySignals.make[F](RegistryConfig.Default, registry, routed)
       )
+      // Start the circuit feed before the readiness poller so initial circuit transitions cannot be missed.
+      _ <- CircuitFeed.resource[F](clients, signals, logger)
       trigger <- ReadinessPoller.resource[F](
         clients,
         signals,
@@ -194,7 +197,6 @@ object GatewayWiring {
         logger
       )
       _ <- Resource.eval(registry.attachProbe(trigger.probe))
-      _ <- CircuitFeed.resource[F](clients, signals)
       docs <- Resource.eval(
         Async[F].fromEither(
           DocsRoutes
@@ -272,6 +274,7 @@ object GatewayWiring {
       // contract the gateway does *not* proxy: a login is the moment a browser is given a session, and
       // sessions live here, so `AuthRoutes` serves `/api/v1/auth/*` itself and calls this client.
       identity = clients.all.find(_.service == IdentityServiceId)
+      capabilityInstruments <- Resource.eval(Sse.instruments[F](telemetry, CapabilityRoutes.EventName))
       instrumentation <- Resource.eval(
         KuiInterceptors.serverInterceptors[F](telemetry, GatewayApi.ServiceName)
       )
@@ -280,7 +283,14 @@ object GatewayWiring {
         config.view,
         readiness,
         sessions,
-        CapabilityRoutes[F](registry, trigger, telemetry, logger, rbac = config.rbac) ++
+        CapabilityRoutes[F](
+          registry,
+          trigger,
+          capabilityInstruments,
+          logger,
+          SseConfig.default,
+          config.rbac
+        ) ++
           overview.toList.flatMap(ClusterOverviewRoutes[F](_)) ++
           topicOverview.toList.flatMap(TopicOverviewRoutes[F](_)) ++
           search.toList.flatMap(SearchRoutes[F](_)) ++
@@ -353,9 +363,38 @@ object GatewayWiring {
   final case class BadContract(problem: String)
       extends Exception(s"the gateway cannot derive routes from a service contract: $problem")
 
-  /** Every configured service, reached over HTTP, with the process-wide connection pool underneath.
+  /** Services that relay long-lived upstream SSE streams and therefore need a dedicated streaming connection
+    * budget in their per-upstream transport pool.
+    */
+  val StreamingServices: Set[ServiceId] = Set(MessageServiceId, AlertsServiceId, KsqlServiceId)
+
+  /** Dedicated streaming connection budget per streaming upstream service. */
+  val DefaultStreamingConcurrency: Int = 16
+
+  /** Small per-pool transport wait queue: each service's `UpstreamClient` bulkhead already bounds finite
+    * concurrency, so keeping the transport queue shallow preserves fail-fast isolation.
+    */
+  val DefaultQueuedPerPool: Int = 4
+
+  /** Computes the isolated HTTP transport pool budget for one downstream service.
     *
-    * The pool is opened here and nowhere else. It is the distributed shape's one piece of real transport, so
+    * Each upstream receives its own `HttpTls` pool sized to match its configured `maxConcurrent` bulkhead on
+    * finite calls and an isolated streaming pool for SSE-relaying services, preventing one stalled or
+    * stream-heavy downstream service from starving healthy siblings or readiness probes.
+    */
+  def transportCapacityFor(
+      service: ServiceId,
+      config: UpstreamServiceConfig
+  ): HttpTls.Capacity =
+    HttpTls.Capacity(
+      finite = config.maxConcurrent.value,
+      streaming = if StreamingServices.contains(service) then DefaultStreamingConcurrency else 1,
+      queuedPerPool = DefaultQueuedPerPool
+    )
+
+  /** Every configured service, reached over HTTP, each with its own isolated connection pool underneath.
+    *
+    * Pools are opened here and nowhere else. It is the distributed shape's one piece of real transport, so
     * this is also the whole of what the all-in-one shape replaces.
     */
   def httpUpstreams[F[_]: Async](
@@ -363,20 +402,33 @@ object GatewayWiring {
       telemetry: Telemetry[F],
       logger: StructuredLogger[F]
   ): Resource[F, ServiceClients[F]] =
-    HttpTls
-      .resource[F](HttpTlsConfig.Default, config.urlPolicy)
-      .flatMap(backend => upstreams[F](config, telemetry, logger, backend))
+    Resource
+      .eval(announcedPrincipals[F](config, logger))
+      .flatMap(codec => httpUpstreams[F](config, telemetry, logger, codec))
 
-  /** The same pool and clients, signing with a codec the caller has already decided on. */
+  /** The same isolated per-service pools and clients, signing with a codec the caller has already decided on.
+    */
   def httpUpstreams[F[_]: Async](
       config: GatewayServiceConfig,
       telemetry: Telemetry[F],
       logger: StructuredLogger[F],
       principals: PrincipalCodec[F]
   ): Resource[F, ServiceClients[F]] =
-    HttpTls
-      .resource[F](HttpTlsConfig.Default, config.urlPolicy)
-      .flatMap(backend => upstreams[F](config, telemetry, logger, backend, principals))
+    config.gateway.services.toList
+      .sortBy(_._1.value)
+      .traverse((service, upstream) =>
+        HttpTls
+          .resource[F](
+            HttpTlsConfig.Default,
+            config.urlPolicy,
+            transportCapacityFor(service, upstream)
+          )
+          .flatMap(backend =>
+            SttpServiceClient
+              .resource[F](service, upstream, principals, telemetry, logger, backend, config.urlPolicy)
+          )
+      )
+      .map(ServiceClients.of[F])
 
   /** One client per configured service, each with its own bulkhead and circuit breaker (PLAN §16.4).
     *

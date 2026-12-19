@@ -144,14 +144,31 @@ final class ClusterWriteRoutesSuite extends CatsEffectSuite {
       val takes: FiniteDuration = Duration.Zero,
       val seen: Option[Ref[IO, List[(ClusterProfile, ProfileVersion)]]] = None,
       val removal: Either[KuiError, Unit] = Right(()),
-      val removals: Option[Ref[IO, List[(ClusterId, ProfileVersion)]]] = None
+      val removals: Option[Ref[IO, List[(ClusterId, ProfileVersion)]]] = None,
+      val seenActors: Option[Ref[IO, List[(String, String, String)]]] = None
   ) extends kui.cluster.application.ClusterWriteUseCase[IO] {
 
     def put(profile: ClusterProfile, expected: ProfileVersion): IO[Either[KuiError, ClusterProfile]] =
       seen.traverse_(_.update(_ :+ ((profile, expected)))) *> IO.sleep(takes).as(answer(profile))
 
+    override def put(
+        profile: ClusterProfile,
+        expected: ProfileVersion,
+        actorId: String,
+        principalKind: String
+    ): IO[Either[KuiError, ClusterProfile]] =
+      seenActors.traverse_(_.update(_ :+ (("put", actorId, principalKind)))) *> put(profile, expected)
+
     def delete(id: ClusterId, expected: ProfileVersion): IO[Either[KuiError, Unit]] =
       removals.traverse_(_.update(_ :+ ((id, expected)))) *> IO.sleep(takes).as(removal)
+
+    override def delete(
+        id: ClusterId,
+        expected: ProfileVersion,
+        actorId: String,
+        principalKind: String
+    ): IO[Either[KuiError, Unit]] =
+      seenActors.traverse_(_.update(_ :+ (("delete", actorId, principalKind)))) *> delete(id, expected)
   }
 
   private def put(
@@ -757,5 +774,116 @@ final class ClusterWriteRoutesSuite extends CatsEffectSuite {
     server(new ClusterWriteUseCaseStub(), guard = realGuard)
       .use(test_connection(_))
       .map(response => assertEquals(response.code.code, 200, response.body))
+  }
+
+  test("dangerousKafkaPropertiesAreRejectedWith400BeforeReachingWriteOrProbe") {
+    val injected = request.copy(
+      properties = Map(
+        "sasl.kerberos.kinit.cmd" -> "/bin/sh",
+        "ssl.keystore.location" -> "/etc/passwd",
+        "sasl.oauthbearer.token.endpoint.url" -> "http://169.254.169.254/latest/meta-data/",
+        "ssl.endpoint.identification.algorithm" -> ""
+      )
+    )
+
+    for {
+      seenWrites <- Ref.of[IO, List[(ClusterProfile, ProfileVersion)]](Nil)
+      seenProbes <- Ref.of[IO, List[ClusterProfile]](Nil)
+      recordingProbe = new kui.cluster.application.ClusterProbeUseCase[IO] {
+        def probe(profile: ClusterProfile): IO[Either[KuiError, Connectivity]] =
+          seenProbes.update(_ :+ profile).as(Right(Connectivity.Reachable))
+      }
+      outcome <- server(new ClusterWriteUseCaseStub(seen = Some(seenWrites)), probe = recordingProbe).use {
+        service =>
+          for {
+            putResp <- put(service, body = injected.asJson)
+            probeResp <- test_connection(service, body = injected.asJson)
+            writes <- seenWrites.get
+            probes <- seenProbes.get
+          } yield (putResp, probeResp, writes, probes)
+      }
+    } yield {
+      val (putResp, probeResp, writes, probes) = outcome
+      assertEquals(putResp.code.code, 400, putResp.body)
+      assertEquals(code(putResp), Some(ErrorCode.Validation.wire))
+      assertEquals(probeResp.code.code, 400, probeResp.body)
+      assertEquals(code(probeResp), Some(ErrorCode.Validation.wire))
+      assertEquals(writes, Nil)
+      assertEquals(probes, Nil)
+    }
+  }
+
+  test("writesDeletesAndProbesForwardHashedActorIdentityAndEmitStructuredAuditLogsWithoutPlaintextUser") {
+    import kui.http.principal.PrincipalVerification
+
+    val expectedHash = PrincipalVerification.hashedUserId(editor)
+
+    for {
+      writeActors <- Ref.of[IO, List[(String, String, String)]](Nil)
+      probeActors <- Ref.of[IO, List[(String, String)]](Nil)
+      recordingProbe = new kui.cluster.application.ClusterProbeUseCase[IO] {
+        def probe(profile: ClusterProfile): IO[Either[KuiError, Connectivity]] =
+          IO.pure(Right(Connectivity.Reachable))
+        override def probe(
+            profile: ClusterProfile,
+            actorId: String,
+            principalKind: String
+        ): IO[Either[KuiError, Connectivity]] =
+          probeActors.update(_ :+ ((actorId, principalKind))).as(Right(Connectivity.Reachable))
+      }
+      writes = new ClusterWriteUseCaseStub(
+        answer = p => Right(p.at(ProfileVersion.unsafe(1L), kui.cluster.domain.ProfileOrigin.Stored)),
+        seenActors = Some(writeActors)
+      )
+      outcome <- server(writes, probe = recordingProbe).use { service =>
+        for {
+          putResp <- put(service, principal = editor)
+          delResp <- remove(service, principal = editor)
+          probeResp <- test_connection(service, principal = editor)
+          logs <- service.logger.entries
+          wActors <- writeActors.get
+          pActors <- probeActors.get
+        } yield (putResp, delResp, probeResp, logs, wActors, pActors)
+      }
+    } yield {
+      val (putResp, delResp, probeResp, logs, wActors, pActors) = outcome
+      assertEquals(putResp.code.code, 200, putResp.body)
+      assertEquals(delResp.code.code, 200, delResp.body)
+      assertEquals(probeResp.code.code, 200, probeResp.body)
+
+      assertEquals(wActors, List(("put", expectedHash, "session"), ("delete", expectedHash, "session")))
+      assertEquals(pActors, List((expectedHash, "session")))
+
+      val putAudit = logs.find(_.message == "cluster write audit").getOrElse(fail(logs.toString))
+      assertEquals(putAudit.context.get("user.id"), Some(expectedHash))
+      assertEquals(putAudit.context.get("principal.kind"), Some("session"))
+      assertEquals(putAudit.context.get("operation"), Some(ClusterWriteEndpoints.WriteOperation))
+      assertEquals(putAudit.context.get("cluster.id"), Some("prod-eu"))
+      assertEquals(putAudit.context.get("version.from"), Some("0"))
+      assertEquals(putAudit.context.get("version.to"), Some("1"))
+      assertEquals(putAudit.context.get("outcome"), Some("succeeded"))
+
+      val delAudit = logs.find(_.message == "cluster delete audit").getOrElse(fail(logs.toString))
+      assertEquals(delAudit.context.get("user.id"), Some(expectedHash))
+      assertEquals(delAudit.context.get("principal.kind"), Some("session"))
+      assertEquals(delAudit.context.get("operation"), Some(ClusterWriteEndpoints.DeleteOperation))
+      assertEquals(delAudit.context.get("cluster.id"), Some("prod-eu"))
+      assertEquals(delAudit.context.get("version.from"), Some("3"))
+      assertEquals(delAudit.context.get("outcome"), Some("succeeded"))
+
+      val probeAudit = logs.find(_.message == "cluster connection test audit").getOrElse(fail(logs.toString))
+      assertEquals(probeAudit.context.get("user.id"), Some(expectedHash))
+      assertEquals(probeAudit.context.get("principal.kind"), Some("session"))
+      assertEquals(
+        probeAudit.context.get("operation"),
+        Some(kui.cluster.application.ClusterProbeUseCase.Operation)
+      )
+      assertEquals(probeAudit.context.get("cluster.id"), Some("prod-eu"))
+      assertEquals(probeAudit.context.get("outcome"), Some("reachable"))
+
+      val renderedLogs = logs.mkString("\n")
+      assert(!renderedLogs.contains("operator"), s"plaintext username leaked into logs: $renderedLogs")
+      assert(!renderedLogs.contains(ClusterFixtures.Canary), s"secret canary leaked into logs: $renderedLogs")
+    }
   }
 }

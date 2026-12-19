@@ -225,6 +225,25 @@ final class ClusterConfigStoreAdapterSuite extends KuiIOSuite {
     }
   }
 
+  test("actorAttributedPutAndDeleteWriteKuiClusterSlashHashedActorId") {
+    adapter { (a, store) =>
+      val id = ClusterId.unsafe("prod")
+      val expectedKey = ClusterConfigStoreAdapter.keyFor(id).toOption.get
+      val actor = "0123456789abcdef"
+      for {
+        putRes <- a.put(TestProfiles.profile(id = "prod"), ProfileVersion.Static, actor)
+        stored <- store.get(expectedKey)
+        delRes <- a.delete(id, ProfileVersion.unsafe(1L), actor)
+        recordedDeletes <- store.deletes.get
+      } yield {
+        assert(putRes.isRight, putRes.toString)
+        assertEquals(stored.map(_.updatedBy), Some(s"kui-cluster/$actor"))
+        assertEquals(delRes, Right(()))
+        assertEquals(recordedDeletes, List((expectedKey, 1L, s"kui-cluster/$actor")))
+      }
+    }
+  }
+
   test("deletePropagatesVersionConflictAndStoreErrors") {
     adapter { (a, store) =>
       val id = ClusterId.unsafe("prod")

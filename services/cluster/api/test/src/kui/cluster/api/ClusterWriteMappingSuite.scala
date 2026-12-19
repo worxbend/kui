@@ -408,4 +408,119 @@ final class ClusterWriteMappingSuite extends ScalaCheckSuite {
     assert(fieldNames.contains("admin"), fields.toString)
     assert(fieldNames.contains("name"), fields.toString)
   }
+
+  // ---------------------------------------------------------------------------------------------
+  // Property override hardening & inline store size cap
+  // ---------------------------------------------------------------------------------------------
+
+  test("propertiesOf rejects class loading, command execution, SSRF, file path, and timeout overrides") {
+    val dangerous = List(
+      "sasl.login.callback.handler.class" -> "evil.Handler",
+      "SSL.ENGINE.FACTORY.CLASS" -> "evil.Factory",
+      "interceptor.classes" -> "evil.Interceptor",
+      "metric.reporters" -> "evil.Reporter",
+      "producer.override.metric.reporters" -> "evil.Reporter",
+      "ssl.provider" -> "evil.Provider",
+      "ssl.keymanager.algorithm" -> "evil.Alg",
+      "ssl.trustmanager.algorithm" -> "evil.Alg",
+      "sasl.kerberos.kinit.cmd" -> "/bin/sh",
+      "sasl.oauthbearer.token.endpoint.url" -> "http://169.254.169.254/latest/meta-data/",
+      "sasl.oauthbearer.jwks.endpoint.url" -> "file:///etc/passwd",
+      "ssl.keystore.location" -> "/etc/shadow",
+      " ssl.truststore.location " -> "/etc/passwd",
+      "request.timeout.ms" -> "999999",
+      "default.api.timeout.ms" -> "999999"
+    )
+
+    dangerous.foreach { case (key, value) =>
+      val fields = invalidFields(
+        ClusterWriteMapping.profileOf(
+          ProdId,
+          ProfileVersion.Static,
+          validRequest(properties = Map(key -> value))
+        )
+      )
+      assertEquals(fields.flatMap(_.field), List("properties"), s"expected '$key' to be rejected")
+      assert(fields.forall(_.restrictions.forall(!_.contains(value))), s"value must not be echoed: $fields")
+    }
+  }
+
+  test("propertiesOf blocks blank ssl.endpoint.identification.algorithm when verifyHostname is true") {
+    List("", "   ").foreach { blank =>
+      val fields = invalidFields(
+        ClusterWriteMapping.profileOf(
+          ProdId,
+          ProfileVersion.Static,
+          validRequest(
+            security = plainSecurity.copy(protocol = "SSL", verifyHostname = true),
+            properties = Map("ssl.endpoint.identification.algorithm" -> blank)
+          )
+        )
+      )
+      assertEquals(fields.flatMap(_.field), List("properties"))
+    }
+
+    // Valid "https" override and password overrides remain accepted when verifyHostname is true.
+    val valid = ClusterWriteMapping.profileOf(
+      ProdId,
+      ProfileVersion.Static,
+      validRequest(
+        security = plainSecurity.copy(protocol = "SSL", verifyHostname = true),
+        properties = Map(
+          "ssl.endpoint.identification.algorithm" -> "https",
+          "ssl.truststore.password" -> "safe-pw"
+        )
+      )
+    )
+    assert(valid.isRight, valid.toString)
+
+    // Blank algorithm is permitted only when verifyHostname is explicitly false.
+    val disabledHostname = ClusterWriteMapping.profileOf(
+      ProdId,
+      ProfileVersion.Static,
+      validRequest(
+        security = plainSecurity.copy(protocol = "SSL", verifyHostname = false),
+        properties = Map("ssl.endpoint.identification.algorithm" -> "")
+      )
+    )
+    assert(disabledHostname.isRight, disabledHostname.toString)
+  }
+
+  test("inline truststore and keystore base64 payloads are capped at MaxInlineStoreBytes") {
+    val exactBytes = new Array[Byte](ClusterWriteMapping.MaxInlineStoreBytes)
+    val overBytes = new Array[Byte](ClusterWriteMapping.MaxInlineStoreBytes + 1)
+    val exactBase64 = java.util.Base64.getEncoder.encodeToString(exactBytes)
+    val overBase64 = java.util.Base64.getEncoder.encodeToString(overBytes)
+
+    val ok = ClusterWriteMapping.profileOf(
+      ProdId,
+      ProfileVersion.Static,
+      validRequest(
+        security = plainSecurity.copy(
+          protocol = "SSL",
+          truststore = Some(StoreMaterialWrite(Secret(exactBase64), None)),
+          keystore = Some(StoreMaterialWrite(Secret(exactBase64), None))
+        )
+      )
+    )
+    assert(ok.isRight, ok.toString)
+
+    val rejected = invalidFields(
+      ClusterWriteMapping.profileOf(
+        ProdId,
+        ProfileVersion.Static,
+        validRequest(
+          security = plainSecurity.copy(
+            protocol = "SSL",
+            truststore = Some(StoreMaterialWrite(Secret(overBase64), None)),
+            keystore = Some(StoreMaterialWrite(Secret(overBase64), None))
+          )
+        )
+      )
+    )
+    assertEquals(
+      rejected.flatMap(_.field).toSet,
+      Set("security.truststore.base64", "security.keystore.base64")
+    )
+  }
 }

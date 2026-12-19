@@ -122,6 +122,32 @@ final class UpstreamInstrumentationSuite extends CatsEffectSuite {
     assertEquals(UpstreamInstrumentation.outcomeOf(Left(beyondLimit)), UpstreamOutcome.Unreachable)
   }
 
+  test("hasCause and isTimeoutCause honor depth limits, non-positive bounds, and cycle guards") {
+    val req = basicRequest.get(target)
+    val rootTimeout = new TimeoutException("deadline")
+    val nested = new RuntimeException("outer", new SocketTimeoutException("read"))
+
+    assert(UpstreamInstrumentation.isTimeoutCause(rootTimeout))
+    assert(UpstreamInstrumentation.isTimeoutCause(nested))
+    assert(
+      UpstreamInstrumentation.isTimeoutCause(
+        new SttpClientException.TimeoutException(req, new RuntimeException("timed out"))
+      )
+    )
+    assert(UpstreamInstrumentation.isTimeoutCause(new HttpTimeoutException("http")))
+    assert(!UpstreamInstrumentation.isTimeoutCause(new ConnectException("refused")))
+
+    assert(UpstreamInstrumentation.hasCause(rootTimeout, maxDepth = 0)(_.isInstanceOf[TimeoutException]))
+    assert(!UpstreamInstrumentation.hasCause(nested, maxDepth = 0)(_.isInstanceOf[SocketTimeoutException]))
+    assert(!UpstreamInstrumentation.hasCause(nested, maxDepth = -5)(_.isInstanceOf[SocketTimeoutException]))
+    assert(UpstreamInstrumentation.hasCause(nested, maxDepth = 1)(_.isInstanceOf[SocketTimeoutException]))
+
+    val selfCycle = new RuntimeException("self") {
+      override def getCause: Throwable = this
+    }
+    assert(!UpstreamInstrumentation.hasCause(selfCycle)(_.isInstanceOf[TimeoutException]))
+  }
+
   test("elapsedSeconds clamps negative monotonic deltas to zero") {
     assertEquals(UpstreamInstrumentation.elapsedSeconds(10.seconds, 5.seconds), 0.0)
     assertEquals(UpstreamInstrumentation.elapsedSeconds(1.second, 1500.millis), 0.5)

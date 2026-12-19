@@ -58,14 +58,16 @@ final class ProfileRoutesSuite extends CatsEffectSuite {
       service: ClusterTestServer,
       at: String,
       ifNoneMatch: Option[String] = None,
-      kind: PrincipalKind = PrincipalKind.Session
+      kind: PrincipalKind = PrincipalKind.System,
+      subject: String = "kui-topic",
+      roles: Set[kui.kernel.RoleName] = Set.empty
   ): IO[Response[String]] =
     IO.realTimeInstant.flatMap { now =>
       service.principals
         .sign(
           PrincipalClaims(
-            subject = kui.kernel.UserName.unsafe("kui-topic"),
-            roles = Set.empty,
+            subject = kui.kernel.UserName.unsafe(subject),
+            roles = roles,
             kind = kind,
             sessionRef = None,
             issuedAt = now,
@@ -363,6 +365,65 @@ final class ProfileRoutesSuite extends CatsEffectSuite {
         .admitting[IO](strictGuard(logger))
         .authorize(system, kui.cluster.contract.ClusterEndpoints.getCluster, "/internal/v1/clusters/prod-eu")
         .map(decision => assert(decision.isLeft, decision.toString))
+    }
+  }
+
+  test("nonSystemPrincipalsAreAlwaysForbiddenFromReadingProfilesEvenWithRbacDisabledOrAdminRole") {
+    import kui.http.principal.PrincipalVerification
+    import kui.kernel.{RoleName, UserName}
+    import kui.security.rbac.{Action, ClusterFlags, RbacPolicy, Resource, Role}
+
+    val adminRole = RoleName.unsafe("super-admin")
+    val adminPolicy = RbacPolicy(
+      roles = List(
+        Role(
+          name = adminRole,
+          clusters = Set(profile.id),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(Resource.ApplicationConfig, None, Set(Action.ApplicationConfigEdit))
+          )
+        )
+      ),
+      defaultRole = None
+    )
+
+    val guards: List[(String, FakeStructuredLogger[IO] => RbacGuard[IO])] = List(
+      "RbacPolicy.Disabled" -> (logger =>
+        RbacGuard.fromPolicy[IO](RbacPolicy.Disabled, _ => ClusterFlags.Writable, logger)
+      ),
+      "ApplicationConfig.Edit" -> (logger =>
+        RbacGuard.fromPolicy[IO](adminPolicy, _ => ClusterFlags.Writable, logger)
+      )
+    )
+
+    val disallowedKinds = List(PrincipalKind.Session, PrincipalKind.Bearer, PrincipalKind.Anonymous)
+
+    guards.foldLeft(IO.unit) { case (acc, (label, guardFactory)) =>
+      acc *> server(guard = guardFactory).use { service =>
+        disallowedKinds.foldLeft(IO.unit) { (inner, kind) =>
+          inner *> (for {
+            _ <- service.logger.reset
+            response <- get(service, path, kind = kind, subject = "alice-secret-name", roles = Set(adminRole))
+            entries <- service.logger.entries
+          } yield {
+            assertEquals(response.code.code, 403, s"$label/$kind: ${response.body}")
+            assert(response.body.contains("KUI-FORBIDDEN"), s"$label/$kind: ${response.body}")
+            assert(!response.body.contains(ClusterFixtures.Canary), s"$label/$kind leaked canary")
+
+            val expectedHash = PrincipalVerification.hashedUserId(
+              Principal(UserName.unsafe("alice-secret-name"), Set(adminRole), kind)
+            )
+            val warns = entries.filter(_.level == "warn")
+            assert(warns.nonEmpty, s"expected WARN log for $label/$kind, got $entries")
+            val ctx = warns.last.context
+            assertEquals(ctx.get("user.id"), Some(expectedHash))
+            assertEquals(ctx.get("principal.kind"), Some(kind.wire))
+            assertEquals(ctx.get("cluster.id"), Some(profile.id.value))
+            assert(!warns.mkString("\n").contains("alice-secret-name"), warns.toString)
+          })
+        }
+      }
     }
   }
 }

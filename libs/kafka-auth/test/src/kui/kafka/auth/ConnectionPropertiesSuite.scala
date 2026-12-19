@@ -223,4 +223,117 @@ final class ConnectionPropertiesSuite extends KuiIOSuite {
         }
       )
   }
+
+  test("aRenderFailureImmediatelyReleasesMaterializedKeystoresAndSkipsReporting") {
+    val certificateOnly = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"
+    val renderFailedId = ClusterId.unsafe("render-failed-cleanup")
+    val temporaryDirectory = JPath.of(System.getProperty("java.io.tmpdir", "/tmp"))
+    val prefix = KeyStoreMaterializer.directoryName(renderFailedId, "")
+
+    def materializedDirectories: IO[Long] =
+      IO(
+        Using.resource(JFiles.list(temporaryDirectory))(
+          _.filter(_.getFileName.toString.startsWith(prefix)).count()
+        )
+      )
+
+    val security = ClusterSecurity.Ssl(
+      TlsConfig.default.copy(
+        verifyHostname = false,
+        truststore = Some(
+          TrustStoreRef(
+            StoreSource.Inline(Secret(storeBase64)),
+            Some(Secret("changeit")),
+            StoreType.Pkcs12
+          )
+        ),
+        keystore = Some(
+          KeyStoreRef(
+            StoreSource.Inline(Secret(Base64.getEncoder.encodeToString(certificateOnly.getBytes))),
+            None,
+            None,
+            StoreType.Pem
+          )
+        )
+      )
+    )
+
+    for {
+      before <- materializedDirectories
+      fake <- FakeStructuredLogger[IO]
+      observed <- ConnectionProperties
+        .resource[IO](connection(security, renderFailedId), ClientPurpose.Admin, "kui-admin-1", Some(fake))
+        .use { result =>
+          for {
+            during <- materializedDirectories
+            entries <- fake.entries
+          } yield (result, during, entries)
+        }
+      after <- materializedDirectories
+    } yield {
+      val result = observed._1
+      val during = observed._2
+      val entries = observed._3
+      assert(result.isLeft, s"expected render failure, got $result")
+      assert(
+        result.left.exists(_.details.exists(_.field.contains("ssl.keystore.key"))),
+        result.left.map(_.message).toString
+      )
+      assertEquals(
+        during,
+        before,
+        "materialized truststore directory remained on disk while outer Resource was still open"
+      )
+      assertEquals(after, before)
+      assertEquals(
+        entries,
+        Nil,
+        s"report must not emit materialization or hostname logs when rendering fails: $entries"
+      )
+    }
+  }
+
+  test("aFailingLoggerDuringReportReleasesMaterializedKeystoresImmediately") {
+    val failingLogId = ClusterId.unsafe("report-failed-cleanup")
+    val temporaryDirectory = JPath.of(System.getProperty("java.io.tmpdir", "/tmp"))
+    val prefix = KeyStoreMaterializer.directoryName(failingLogId, "")
+
+    def materializedDirectories: IO[Long] =
+      IO(
+        Using.resource(JFiles.list(temporaryDirectory))(
+          _.filter(_.getFileName.toString.startsWith(prefix)).count()
+        )
+      )
+
+    val failingLogger: org.typelevel.log4cats.Logger[IO] = new org.typelevel.log4cats.Logger[IO] {
+      private val boom = IO.raiseError[Unit](new IllegalStateException("log appender full"))
+      def error(message: => String): IO[Unit] = IO.unit
+      def warn(message: => String): IO[Unit] = IO.unit
+      def info(message: => String): IO[Unit] = boom
+      def debug(message: => String): IO[Unit] = IO.unit
+      def trace(message: => String): IO[Unit] = IO.unit
+      def error(t: Throwable)(message: => String): IO[Unit] = IO.unit
+      def warn(t: Throwable)(message: => String): IO[Unit] = IO.unit
+      def info(t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(t: Throwable)(message: => String): IO[Unit] = IO.unit
+      def trace(t: Throwable)(message: => String): IO[Unit] = IO.unit
+    }
+
+    for {
+      before <- materializedDirectories
+      outcome <- ConnectionProperties
+        .resource[IO](
+          connection(inlineTls, failingLogId),
+          ClientPurpose.Admin,
+          "kui-admin-1",
+          Some(failingLogger)
+        )
+        .use(IO.pure)
+        .attempt
+      after <- materializedDirectories
+    } yield {
+      assert(outcome.isLeft, s"expected logger failure to propagate, got $outcome")
+      assertEquals(after, before, "materialized truststore leaked when report failed")
+    }
+  }
 }

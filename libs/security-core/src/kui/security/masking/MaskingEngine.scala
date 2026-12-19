@@ -39,6 +39,41 @@ import kui.kernel.serde.{PayloadKind, Target}
   */
 object MaskingEngine {
 
+  /** Pre-filtered masking rules scoped to one topic, avoiding repeated topic regex checks across records. */
+  final class TopicMask private[masking] (
+      keyRules: List[MaskingRule],
+      valueRules: List[MaskingRule]
+  ) {
+
+    def applies(target: Target): Boolean = rulesFor(target).nonEmpty
+
+    def maskJson(target: Target, json: Json): Json =
+      maskJsonApplicable(rulesFor(target), json)
+
+    def maskText(target: Target, text: String): String =
+      maskTextApplicable(rulesFor(target), text)
+
+    def maskPayload(target: Target, kind: PayloadKind, text: String): String =
+      maskPayloadApplicable(rulesFor(target), kind, text)
+
+    def maskHeaders(headers: Map[String, String]): Map[String, String] =
+      maskHeadersApplicable(valueRules, headers)
+
+    private def rulesFor(target: Target): List[MaskingRule] = target match {
+      case Target.Key => keyRules
+      case Target.Value => valueRules
+    }
+  }
+
+  /** Pre-filters `rules` for a single topic so callers processing many records avoid re-evaluating topic
+    * regexes per record.
+    */
+  def forTopic(rules: List[MaskingRule], topic: TopicName): TopicMask =
+    new TopicMask(
+      keyRules = rules.filter(scopeMatches(_, topic, Target.Key)),
+      valueRules = rules.filter(scopeMatches(_, topic, Target.Value))
+    )
+
   /** Whether any rule could apply to this topic and target.
     *
     * The fast path for the overwhelmingly common case of no rules at all. Without it every record would be
@@ -50,7 +85,9 @@ object MaskingEngine {
 
   /** All matching rules, in configuration order, applied to a JSON document. */
   def maskJson(rules: List[MaskingRule], topic: TopicName, target: Target, json: Json): Json =
-    rules.filter(scopeMatches(_, topic, target)).foldLeft(json)((document, rule) => apply(rule, document))
+    rules.foldLeft(json)((document, rule) =>
+      if scopeMatches(rule, topic, target) then apply(rule, document) else document
+    )
 
   /** The first matching rule's string form, for a payload that is not JSON. */
   def maskText(rules: List[MaskingRule], topic: TopicName, target: Target, text: String): String =
@@ -86,16 +123,11 @@ object MaskingEngine {
       kind: PayloadKind,
       text: String
   ): String =
-    if !applies(rules, topic, target) then text
-    else
-      kind match {
-        case PayloadKind.Text => maskText(rules, topic, target, text)
-        case PayloadKind.Json =>
-          parser.parse(text) match {
-            case Right(json) => maskJson(rules, topic, target, json).noSpaces
-            case Left(_) => maskText(rules, topic, target, text)
-          }
-      }
+    kind match {
+      case PayloadKind.Text => maskText(rules, topic, target, text)
+      case PayloadKind.Json =>
+        maskPayloadApplicable(rules.filter(scopeMatches(_, topic, target)), kind, text)
+    }
 
   /** Header values, masked by header name against the same field rules.
     *
@@ -108,20 +140,52 @@ object MaskingEngine {
       rules: List[MaskingRule],
       topic: TopicName,
       headers: Map[String, String]
-  ): Map[String, String] = {
-    val applicable = rules.filter(scopeMatches(_, topic, Target.Value))
-    if applicable.isEmpty then headers
+  ): Map[String, String] =
+    if rules.isEmpty || headers.isEmpty then headers
+    else maskHeadersApplicable(rules.filter(scopeMatches(_, topic, Target.Value)), headers)
+
+  private def maskJsonApplicable(applicable: List[MaskingRule], json: Json): Json =
+    applicable.foldLeft(json)((document, rule) => apply(rule, document))
+
+  private def maskTextApplicable(applicable: List[MaskingRule], text: String): String =
+    applicable.headOption.fold(text)(rule => maskString(rule.kind, text))
+
+  private def maskPayloadApplicable(
+      applicable: List[MaskingRule],
+      kind: PayloadKind,
+      text: String
+  ): String =
+    if applicable.isEmpty then text
+    else
+      kind match {
+        case PayloadKind.Text => maskTextApplicable(applicable, text)
+        case PayloadKind.Json =>
+          parser.parse(text) match {
+            case Right(json) => maskJsonApplicable(applicable, json).noSpaces
+            case Left(_) => maskTextApplicable(applicable, text)
+          }
+      }
+
+  private def maskHeadersApplicable(
+      applicable: List[MaskingRule],
+      headers: Map[String, String]
+  ): Map[String, String] =
+    if applicable.isEmpty || headers.isEmpty then headers
     else
       headers.flatMap { (name, value) =>
-        applicable.filter(rule => fieldMatches(rule, name)) match {
-          case Nil => Some(name -> value)
-          case matched =>
-            // `Remove` on a header drops the header entirely, matching what it does to an object key.
-            if matched.exists(_.kind == MaskingKind.Remove) then None
-            else Some(name -> matched.foldLeft(value)((current, rule) => maskString(rule.kind, current)))
-        }
+        @tailrec
+        def applyRules(remaining: List[MaskingRule], current: String): Option[String] =
+          remaining match {
+            case Nil => Some(current)
+            case rule :: tail =>
+              if !fieldMatches(rule, name) then applyRules(tail, current)
+              // `Remove` on a header drops the header entirely, matching what it does to an object key.
+              else if rule.kind == MaskingKind.Remove then None
+              else applyRules(tail, maskString(rule.kind, current))
+          }
+
+        applyRules(applicable, value).map(name -> _)
       }
-  }
 
   // -------------------------------------------------------------------------------------------
   // scope
@@ -155,10 +219,9 @@ object MaskingEngine {
     * value instead, which [[apply]] handles before it ever walks into the document.
     */
   private def fieldMatches(rule: MaskingRule, name: String): Boolean =
-    (rule.fields, rule.fieldsNamePattern) match {
-      case (Some(names), _) => names.exists(_ == name)
-      case (None, Some(regex)) => regex.matches(name)
-      case (None, None) => false
+    rule.fieldSet match {
+      case Some(names) => names.contains(name)
+      case None => rule.fieldsNamePattern.exists(_.matches(name))
     }
 
   private def isWholeValueRule(rule: MaskingRule): Boolean =
@@ -183,27 +246,72 @@ object MaskingEngine {
       jsonBoolean = _ => Eval.now(json),
       jsonNumber = _ => Eval.now(json),
       jsonString = _ => Eval.now(json),
-      jsonArray = values => traverseEval(values)(v => walk(rule, v)).map(Json.fromValues),
-      jsonObject = obj => walkObject(rule, obj).map(Json.fromJsonObject)
+      jsonArray = values => walkArray(rule, values, json),
+      jsonObject = obj => walkObject(rule, obj, json)
     )
 
-  private def walkObject(rule: MaskingRule, obj: JsonObject): Eval[JsonObject] = {
+  private def walkArray(rule: MaskingRule, values: Vector[Json], original: Json): Eval[Json] = {
+    val len = values.length
+    def loop(index: Int, changed: Boolean, reversed: List[Json]): Eval[Json] =
+      if index >= len then
+        if !changed then Eval.now(original)
+        else Eval.now(Json.fromValues(reversed.reverse))
+      else {
+        val current = values(index)
+        Eval.defer(walk(rule, current)).flatMap { walked =>
+          if changed then loop(index + 1, changed = true, walked :: reversed)
+          else if walked eq current then loop(index + 1, changed = false, reversed)
+          else loop(index + 1, changed = true, walked :: prependPrefix(values, 0, index, Nil))
+        }
+      }
+    loop(0, changed = false, Nil)
+  }
+
+  private def walkObject(rule: MaskingRule, obj: JsonObject, original: Json): Eval[Json] = {
     val entries = obj.toVector
-    def loop(index: Int, acc: Vector[(String, Json)]): Eval[JsonObject] =
-      if index >= entries.length then Eval.now(JsonObject.fromIterable(acc))
+    val len = entries.length
+    def loop(index: Int, changed: Boolean, reversed: List[(String, Json)]): Eval[Json] =
+      if index >= len then
+        if !changed then Eval.now(original)
+        else Eval.now(Json.fromJsonObject(JsonObject.fromIterable(reversed.reverse)))
       else {
         val entry = entries(index)
         val name = entry._1
         val value = entry._2
         if fieldMatches(rule, name) then
           Eval.defer(maskLeaf(rule.kind, value)).flatMap {
-            case Some(masked) => loop(index + 1, acc :+ (name -> masked))
-            case None => loop(index + 1, acc)
+            case Some(masked) =>
+              if changed then loop(index + 1, changed = true, (name -> masked) :: reversed)
+              else if masked eq value then loop(index + 1, changed = false, reversed)
+              else
+                loop(
+                  index + 1,
+                  changed = true,
+                  (name -> masked) :: prependPrefix(entries, 0, index, Nil)
+                )
+            case None =>
+              val base = if changed then reversed else prependPrefix(entries, 0, index, Nil)
+              loop(index + 1, changed = true, base)
           }
-        else Eval.defer(walk(rule, value)).flatMap(walked => loop(index + 1, acc :+ (name -> walked)))
+        else
+          Eval.defer(walk(rule, value)).flatMap { walked =>
+            if changed then loop(index + 1, changed = true, (name -> walked) :: reversed)
+            else if walked eq value then loop(index + 1, changed = false, reversed)
+            else
+              loop(
+                index + 1,
+                changed = true,
+                (name -> walked) :: prependPrefix(entries, 0, index, Nil)
+              )
+          }
       }
-    loop(0, Vector.empty)
+    loop(0, changed = false, Nil)
   }
+
+  @tailrec
+  private def prependPrefix[A](items: Vector[A], index: Int, end: Int, acc: List[A]): List[A] =
+    if index >= end then acc
+    else prependPrefix(items, index + 1, end, items(index) :: acc)
 
   /** One matched value.
     *
@@ -225,20 +333,21 @@ object MaskingEngine {
   private def maskJsonValue(mask: MaskingKind.Mask, value: Json): Eval[Json] =
     value.fold(
       jsonNull = Eval.now(value),
-      jsonBoolean = flag => Eval.now(Json.fromString(maskString(mask, flag.toString))),
-      jsonNumber = number => Eval.now(Json.fromString(maskString(mask, number.toString))),
-      jsonString = text => Eval.now(Json.fromString(maskString(mask, text))),
+      jsonBoolean = flag => Eval.now(Json.fromString(maskKeepingEnds(flag.toString, mask))),
+      jsonNumber = number => Eval.now(Json.fromString(maskKeepingEnds(number.toString, mask))),
+      jsonString = text => Eval.now(Json.fromString(maskKeepingEnds(text, mask))),
       jsonArray = values => traverseEval(values)(v => maskJsonValue(mask, v)).map(Json.fromValues),
       jsonObject = obj =>
         traverseEval(obj.toVector)(entry => maskJsonValue(mask, entry._2).map(entry._1 -> _))
           .map(entries => Json.fromJsonObject(JsonObject.fromIterable(entries)))
     )
 
-  private def traverseEval[A, B](items: Vector[A])(f: A => Eval[B]): Eval[Vector[B]] = {
-    def loop(index: Int, acc: Vector[B]): Eval[Vector[B]] =
-      if index >= items.length then Eval.now(acc)
-      else Eval.defer(f(items(index))).flatMap(mapped => loop(index + 1, acc :+ mapped))
-    loop(0, Vector.empty)
+  private def traverseEval[A, B](items: Vector[A])(f: A => Eval[B]): Eval[List[B]] = {
+    val len = items.length
+    def loop(index: Int, reversed: List[B]): Eval[List[B]] =
+      if index >= len then Eval.now(reversed.reverse)
+      else Eval.defer(f(items(index))).flatMap(mapped => loop(index + 1, mapped :: reversed))
+    loop(0, Nil)
   }
 
   /** The string form of a rule, which is what a non-JSON payload and a header value get.
@@ -251,7 +360,7 @@ object MaskingEngine {
     kind match {
       case MaskingKind.Remove => ""
       case MaskingKind.Replace(replacement) => replacement
-      case MaskingKind.Mask(chars, keep) => maskKeepingEnds(text, chars, keep)
+      case mask @ MaskingKind.Mask(_, _) => maskKeepingEnds(text, mask)
     }
 
   /** A mask whose kept ends leave nothing to mask masks the **whole** value.
@@ -271,7 +380,8 @@ object MaskingEngine {
     * The result is still never longer than the input: every kept end is dropped and one replacement code
     * point is written per input code point.
     */
-  private def maskKeepingEnds(text: String, chars: String, keep: KeepEnds): String = {
+  private def maskKeepingEnds(text: String, mask: MaskingKind.Mask): String = {
+    val keep = mask.keep
     val total = countCodePoints(text, 0, 0)
     val prefix = keep.prefix.max(0).min(total)
     // If the two kept ends would overlap, the suffix yields: keeping more than the input has would mean
@@ -279,17 +389,18 @@ object MaskingEngine {
     // more than its author intended.
     val suffix = keep.suffix.max(0).min(total - prefix)
     val maskedCount = total - prefix - suffix
+    val cycle = mask.replacementCycle
+    val rawLength = mask.replacementChars.length
 
-    if maskedCount <= 0 then replacementFor(chars, total)
+    if maskedCount <= 0 then replacementFor(cycle, rawLength, total)
     else {
       val prefixEnd = offsetOfCodePoint(text, 0, prefix)
       val suffixStart = offsetOfCodePoint(text, prefixEnd, maskedCount)
-      val cycle = replacementCycle(chars)
       val estimated = math
         .min(
           Int.MaxValue.toLong,
           prefixEnd.toLong + (text.length - suffixStart).toLong +
-            replacementCharLength(cycle, chars.length, maskedCount).toLong
+            replacementCharLength(cycle, rawLength, maskedCount).toLong
         )
         .toInt
       val sb = new java.lang.StringBuilder(estimated)
@@ -300,21 +411,20 @@ object MaskingEngine {
     }
   }
 
-  /** `count` replacement code points, cycling through `chars`.
+  /** `count` replacement code points, cycling through `cycle`.
     *
     * Cycling is Kafbat's behaviour, and it is one replacement code point per masked input code point — never
     * more — which is what keeps the result no longer than the input.
     */
-  private def replacementFor(chars: String, count: Int): String =
+  private def replacementFor(cycle: Vector[String], rawLength: Int, count: Int): String =
     if count <= 0 then ""
     else {
-      val cycle = replacementCycle(chars)
-      val sb = new java.lang.StringBuilder(replacementCharLength(cycle, chars.length, count))
+      val sb = new java.lang.StringBuilder(replacementCharLength(cycle, rawLength, count))
       appendReplacement(sb, cycle, count)
       sb.toString
     }
 
-  private def replacementCycle(chars: String): Vector[String] =
+  private[masking] def computeReplacementCycle(chars: String): Vector[String] =
     if chars.isEmpty then Vector("*")
     else codePointStrings(chars)
 

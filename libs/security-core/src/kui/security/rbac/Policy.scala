@@ -27,7 +27,10 @@ enum Provider(val wire: String) {
 }
 
 object Provider {
-  def fromWire(raw: String): Option[Provider] = values.find(_.wire == raw.trim.toUpperCase(Locale.ROOT))
+  private val ByWire: Map[String, Provider] =
+    values.iterator.map(provider => provider.wire -> provider).toMap
+
+  def fromWire(raw: String): Option[Provider] = ByWire.get(raw.trim.toUpperCase(Locale.ROOT))
   given CanEqual[Provider, Provider] = CanEqual.derived
 }
 
@@ -48,7 +51,10 @@ enum SubjectKind(val wire: String) {
 }
 
 object SubjectKind {
-  def fromWire(raw: String): Option[SubjectKind] = values.find(_.wire == raw.trim.toLowerCase(Locale.ROOT))
+  private val ByWire: Map[String, SubjectKind] =
+    values.iterator.map(kind => kind.wire -> kind).toMap
+
+  def fromWire(raw: String): Option[SubjectKind] = ByWire.get(raw.trim.toLowerCase(Locale.ROOT))
   given CanEqual[SubjectKind, SubjectKind] = CanEqual.derived
 }
 
@@ -177,13 +183,24 @@ final case class RbacPolicy(roles: List[Role], defaultRole: Option[DefaultRole])
   def rolesFor(identity: Map[Provider, IdentityAttributes]): Set[RoleName] =
     roles.filter(_.admits(identity)).map(_.name).toSet
 
+  private lazy val rolesByName: Map[RoleName, List[(Role, Int)]] =
+    roles.zipWithIndex.groupBy(_._1.name)
+
   /** The role definitions behind a principal's role names.
     *
     * By name rather than by re-running subject matching: subject matching happens once, at login, and the
     * result travels in the signed principal (ADR-020). A service re-running it would need the identity
     * provider's attributes, which it does not have and must not need.
     */
-  def held(roleNames: Set[RoleName]): List[Role] = roles.filter(role => roleNames.contains(role.name))
+  def held(roleNames: Set[RoleName]): List[Role] =
+    if roleNames.isEmpty || roles.isEmpty then Nil
+    else if roleNames.size == 1 then rolesByName.get(roleNames.head).fold(Nil)(_.map(_._1))
+    else
+      roleNames.iterator.flatMap(rolesByName.get).flatten.toList match {
+        case Nil => Nil
+        case (role, _) :: Nil => List(role)
+        case many => many.sortBy(_._2).map(_._1)
+      }
 }
 
 object RbacPolicy {

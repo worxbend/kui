@@ -74,6 +74,41 @@ final class ClusterWriteDtosSuite extends FunSuite {
     assert(printed.contains("SASL_SSL"), printed)
   }
 
+  test("sensitive entries in properties redact on toString while non-sensitive entries remain visible") {
+    val sensitiveKeys = List(
+      "ssl.truststore.password",
+      "ssl.keystore.password",
+      "ssl.key.password",
+      "sasl.jaas.config",
+      "SSL.TRUSTSTORE.PASSWORD",
+      " ssl.keystore.password ",
+      "my.custom.secret",
+      "oauth.bearer.token",
+      "client.credential.value",
+      "ssl.keystore.key",
+      "ssl.keystore.certificate.chain",
+      "custom.passphrase"
+    )
+    val secretProps = sensitiveKeys.zipWithIndex.map { (key, idx) =>
+      key -> s"canary-prop-secret-$idx"
+    }.toMap
+
+    val withSecrets = request.copy(
+      properties = secretProps + ("ssl.endpoint.identification.algorithm" -> "https")
+    )
+
+    val printed = withSecrets.toString
+    secretProps.values.foreach { canary =>
+      assert(!printed.contains(canary), s"canary '$canary' leaked in ClusterWriteRequest.toString: $printed")
+    }
+    assert(printed.contains("ssl.endpoint.identification.algorithm=https"), printed)
+    assert(printed.contains("ssl.truststore.password=***"), printed)
+
+    // Wire round-trip still preserves the actual property values.
+    val roundTripped = withSecrets.asJson.as[ClusterWriteRequest]
+    assertEquals(roundTripped, Right(withSecrets))
+  }
+
   test("the write reads back the internal profile, on the internal channel and nowhere else") {
     // In M1 this asserted that the response had no field a credential could travel back in. ADR-046
     // changed that: the write endpoint is on `/internal/v1`, it answers with the same credential-bearing

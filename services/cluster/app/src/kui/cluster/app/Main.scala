@@ -4,6 +4,7 @@ import cats.effect.kernel.{Clock, Resource}
 import cats.effect.{ExitCode, IO, IOApp}
 
 import kui.cluster.api.ClusterApi
+import kui.config.UrlPolicy
 import kui.http.ServiceMain
 
 /** The cluster service process.
@@ -31,14 +32,13 @@ object Main extends IOApp {
     ServiceMain.run(
       ClusterApi.ServiceName,
       args,
-      (loaded, telemetry, principals, logger) => {
-        val config = ClusterServiceConfig.from(loaded)
-
+      (loaded, telemetry, principals, logger) =>
         for {
+          policy <- Resource.eval(IO.delay(UrlPolicy.fromEnv(sys.env)))
+          config = ClusterServiceConfig.from(loaded, policy)
           startedAt <- Resource.eval(Clock[IO].realTimeInstant)
           _ <- Resource.eval(ClusterWiring.startupLog[IO](logger, config, startedAt))
           cluster <- ClusterWiring.make[IO](config, telemetry, principals, logger)
         } yield ServiceMain.Serving(cluster.routes, cluster.interceptors)
-      }
     )
 }

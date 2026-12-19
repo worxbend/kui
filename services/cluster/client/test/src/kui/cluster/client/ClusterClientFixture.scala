@@ -68,7 +68,9 @@ object ClusterClientFixture {
       /** `None` means the change stream cannot be opened at all. */
       events: Option[Stream[IO, Byte]] = Some(Stream.never[IO]),
       streamStatus: StatusCode = StatusCode.Ok,
-      beforeProfileAnswer: IO[Unit] = IO.unit
+      beforeProfileAnswer: IO[Unit] = IO.unit,
+      listOverride: Option[IO[sttp.client4.Response[StubBody]]] = None,
+      profileOverride: Option[IO[sttp.client4.Response[StubBody]]] = None
   )
 
   object Behaviour {
@@ -76,8 +78,14 @@ object ClusterClientFixture {
       Behaviour(profiles.map(dto => dto.id -> dto).toMap)
   }
 
-  /** One request the client made, as its method and path. */
-  final case class Call(method: String, path: String, ifNoneMatch: Option[String])
+  /** One request the client made, as its method, path, conditional header, and safety options. */
+  final case class Call(
+      method: String,
+      path: String,
+      ifNoneMatch: Option[String],
+      followRedirects: Boolean = false,
+      maxResponseBodyLength: Option[Long] = None
+  )
 
   final class Fake(
       behaviour: Ref[IO, Behaviour],
@@ -109,7 +117,15 @@ object ClusterClientFixture {
             .map(_.value)
 
           principals.update(_ ++ principal.toVector) >>
-            calls.update(_ :+ Call(request.method.method, path, ifNoneMatch)) >>
+            calls.update(
+              _ :+ Call(
+                request.method.method,
+                path,
+                ifNoneMatch,
+                request.options.followRedirects,
+                request.options.maxResponseBodyLength
+              )
+            ) >>
             behaviour.get.flatMap(current =>
               (if path.endsWith("/profile") then current.beforeProfileAnswer else IO.unit) >>
                 answer(path, ifNoneMatch, current)
@@ -127,23 +143,28 @@ object ClusterClientFixture {
           case Some(body) => IO.pure(ResponseStub.adjust(body, current.streamStatus))
         }
       else if path.endsWith("/profile") then
-        if current.profileFails then IO.raiseError(new RuntimeException("connection refused"))
-        else {
-          val id = ClusterId.unsafe(path.split('/').dropRight(1).last)
-          current.profiles.get(id) match {
-            case None => IO.pure(ResponseStub.adjust(notFound.noSpaces, StatusCode.NotFound))
-            case Some(dto) =>
-              val etag = ClusterProfileDto.etagOf(dto.version)
-              if ifNoneMatch.contains(etag) then
-                IO.pure(ResponseStub.adjust("", StatusCode.NotModified, List(Header("ETag", etag))))
-              else
-                IO.pure(
-                  ResponseStub.adjust(dto.asJson.noSpaces, StatusCode.Ok, List(Header("ETag", etag)))
-                )
+        current.profileOverride.getOrElse {
+          if current.profileFails then IO.raiseError(new RuntimeException("connection refused"))
+          else {
+            val id = ClusterId.unsafe(path.split('/').dropRight(1).last)
+            current.profiles.get(id) match {
+              case None => IO.pure(ResponseStub.adjust(notFound.noSpaces, StatusCode.NotFound))
+              case Some(dto) =>
+                val etag = ClusterProfileDto.etagOf(dto.version)
+                if ifNoneMatch.contains(etag) then
+                  IO.pure(ResponseStub.adjust("", StatusCode.NotModified, List(Header("ETag", etag))))
+                else
+                  IO.pure(
+                    ResponseStub.adjust(dto.asJson.noSpaces, StatusCode.Ok, List(Header("ETag", etag)))
+                  )
+            }
           }
         }
-      else if current.listFails then IO.raiseError(new RuntimeException("connection refused"))
-      else IO.pure(ResponseStub.adjust(list(current).noSpaces, StatusCode.Ok))
+      else
+        current.listOverride.getOrElse {
+          if current.listFails then IO.raiseError(new RuntimeException("connection refused"))
+          else IO.pure(ResponseStub.adjust(list(current).noSpaces, StatusCode.Ok))
+        }
 
     private def list(current: Behaviour): Json =
       Json.obj(

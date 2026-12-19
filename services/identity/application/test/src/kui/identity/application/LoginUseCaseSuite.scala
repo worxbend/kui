@@ -1,10 +1,12 @@
 package kui.identity.application
 
+import cats.Functor
 import cats.effect.IO
+import cats.syntax.all.*
 
 import kui.identity.application.IdentityFixtures.*
-import kui.identity.domain.{AuthMode, Credentials}
-import kui.kernel.error.ErrorCode
+import kui.identity.domain.{AuthMode, Credentials, UpdateFailure, UpdateRefused, UserDirectory, UserRecord}
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError}
 import kui.kernel.{RoleName, Secret, UserName}
 import kui.security.audit.{AuthenticationEvent, MutationOutcome}
 import kui.security.rbac.RbacPolicy
@@ -305,6 +307,67 @@ final class ChangePasswordUseCaseSuite extends KuiIOSuite {
       )
       result <- change(Secret("anything"), Secret("a much longer new password"))
     } yield assertEquals(result.left.toOption.map(_.code), Some(ErrorCode.Unsupported))
+  }
+
+  test("ChangePasswordUseCase maps each UpdateFailure to its HTTP error taxonomy and audit outcome") {
+    val cases = List(
+      (
+        UpdateFailure.ReadOnly("file-backed accounts"),
+        ApplicationError.Refused(ErrorCode.Unsupported, "file-backed accounts"),
+        MutationOutcome.Failed
+      ),
+      (
+        UpdateFailure.NotConfigured("no metadata store configured"),
+        ApplicationError.Refused(ErrorCode.StoreNotConfigured, "no metadata store configured"),
+        MutationOutcome.Failed
+      ),
+      (
+        UpdateFailure.Conflict("concurrent password update"),
+        ApplicationError.Refused(ErrorCode.ConfigVersionConflict, "concurrent password update"),
+        MutationOutcome.Failed
+      ),
+      (
+        UpdateFailure.Timeout("metadata store write timed out"),
+        InfrastructureError.Remote(ErrorCode.Timeout, "metadata store write timed out", Nil),
+        MutationOutcome.Unknown
+      ),
+      (
+        UpdateFailure.Unavailable("metadata store unreachable"),
+        InfrastructureError.Remote(ErrorCode.StoreUnavailable, "metadata store unreachable", Nil),
+        MutationOutcome.Failed
+      )
+    )
+
+    cases.traverse_ { (failure, expectedError, expectedOutcome) =>
+      val failingUsers = new UserDirectory[IO] {
+        def find(username: String): IO[Option[UserRecord]] =
+          IO.pure(Option.when(username.equalsIgnoreCase(Ada.value))(account(mustChangePassword = true)))
+        def update(record: UserRecord): IO[Either[UpdateRefused, Unit]] =
+          IO.pure(Left(UpdateRefused(failure.message)))
+        override def updateOutcome(record: UserRecord)(using Functor[IO]): IO[Either[UpdateFailure, Unit]] =
+          IO.pure(Left(failure))
+      }
+
+      for {
+        audit <- RecordingAudit.make
+        hasher <- FakeHasher.make
+        challenges <- SingleUseTokens.make[IO, UserName]()
+        logger <- FakeStructuredLogger[IO]
+        config = formConfig()
+        login = new LoginUseCase[IO](config, failingUsers, hasher, challenges, audit, logger)
+        change = new ChangePasswordUseCase[IO](config, failingUsers, hasher, challenges, audit)
+        first <- login(Credentials("ada", Secret("correct horse battery staple")))
+        result <- change(challengeFrom(first), Secret("a much longer new password"))
+        entries <- audit.entries.get
+      } yield {
+        assertEquals(result, Left(expectedError), clue = s"failure=$failure")
+        assertEquals(
+          entries.filter(_.event == AuthenticationEvent.PasswordChange).map(_.outcome),
+          List(expectedOutcome),
+          clue = s"failure=$failure"
+        )
+      }
+    }
   }
 }
 

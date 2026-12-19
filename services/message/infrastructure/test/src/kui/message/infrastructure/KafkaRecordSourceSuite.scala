@@ -1045,4 +1045,22 @@ final class KafkaRecordSourceSuite extends KuiIOSuite {
       assert(wasClosed, "expected the consumer resource to be closed after assignedStartsWithin")
     }
   }
+
+  test("backward merge orders extreme Instant timestamps without throwing ArithmeticException") {
+    val earliest = FakeBrowseConsumer.record(0, 0L).copy(timestamp = Instant.MIN)
+    val epoch = FakeBrowseConsumer.record(1, 0L).copy(timestamp = Instant.EPOCH)
+    val latest = FakeBrowseConsumer.record(2, 0L).copy(timestamp = Instant.MAX)
+    val log = Map(
+      PartitionId.unsafe(0) -> Vector(earliest),
+      PartitionId.unsafe(1) -> Vector(epoch),
+      PartitionId.unsafe(2) -> Vector(latest)
+    )
+
+    browse(log, request(SeekMode.Latest, Direction.Backward, limit = 10)).map { records =>
+      assertEquals(
+        records.map(_.map(_.timestamp)),
+        List(Right(Instant.MAX), Right(Instant.EPOCH), Right(Instant.MIN))
+      )
+    }
+  }
 }

@@ -286,6 +286,37 @@ final class CursorCodecSuite extends ScalaCheckSuite {
     assertEquals(cursor.expiresAt, now.plusSeconds(3600))
   }
 
+  test("mintedCursorsTruncateSubSecondInstantsAndRoundTripIdentically") {
+    val subSecondNow = now.plusNanos(987_654_321L)
+    val boundary = Map(PartitionId.unsafe(0) -> Offset.unsafe(42L))
+
+    val forward = BrowseCursor.afterForward(browseRequest(Direction.Forward), boundary, subSecondNow, 1.hour)
+    val backward =
+      BrowseCursor.beforeBackward(browseRequest(Direction.Backward), boundary, subSecondNow, 1.hour)
+
+    assertEquals(forward.expiresAt.getNano, 0)
+    assertEquals(backward.expiresAt.getNano, 0)
+    assertEquals(decodedBy(codec, encoded(forward), at = subSecondNow), Right(forward))
+    assertEquals(decodedBy(codec, encoded(backward), at = subSecondNow), Right(backward))
+  }
+
+  test("encodeRejectsInvalidVersionNonPositiveLimitAndUnparseableFilterIdBeforeSigning") {
+    val valid = cursorOf(Map(PartitionId.unsafe(0) -> Offset.unsafe(10L)))
+    val invalidCases = List(
+      "version=0" -> valid.copy(v = 0),
+      "version=2" -> valid.copy(v = 2),
+      "limit=0" -> valid.copy(limit = 0),
+      "limit=-1" -> valid.copy(limit = -1),
+      "filterId with delimiter" -> valid.copy(filterId = Some("abc|def")),
+      "empty filterId" -> valid.copy(filterId = Some(""))
+    )
+
+    invalidCases.foreach { (label, badCursor) =>
+      val result = codec.encode(badCursor).unsafeRunSync()
+      assertEquals(result.swap.map(_.code), Right(ErrorCode.CursorInvalid), label)
+    }
+  }
+
   property("keyNeverAppearsInAToStringOrAnErrorMessage") {
     val secret = "a-shared-signing-key-for-every-replica"
 

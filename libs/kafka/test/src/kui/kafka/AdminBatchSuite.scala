@@ -5,10 +5,15 @@ import scala.concurrent.duration.*
 import cats.effect.testkit.TestControl
 import cats.effect.{IO, Ref}
 import cats.syntax.all.*
-import org.apache.kafka.common.errors.{TimeoutException, TopicAuthorizationException}
+import org.apache.kafka.common.errors.{
+  BrokerNotAvailableException,
+  KafkaStorageException,
+  TimeoutException,
+  TopicAuthorizationException
+}
 
 import kui.kernel.cluster.AdminTuning
-import kui.kernel.error.ErrorCode
+import kui.kernel.error.{ErrorCode, InfrastructureError}
 import kui.testkit.KuiIOSuite
 
 /** The batching rules, including the two that are only visible in time.
@@ -220,6 +225,131 @@ final class AdminBatchSuite extends KuiIOSuite {
   test("duplicateKeysAreReportedNotDeduplicated") {
     assertEquals(AdminBatch.rejectDuplicates(List(1, 2, 3)), Right(List(1, 2, 3)))
     assert(AdminBatch.rejectDuplicates(List(1, 2, 2, 3)).left.exists(_.contains("2")))
+  }
+
+  test("chunkedBatchMergesDeterministicallyBoundsParallelismAndPropagatesErrors") {
+    val boom = new TimeoutException("broker stalled")
+
+    val boundedProgram = for {
+      running <- Ref.of[IO, Int](0)
+      peak <- Ref.of[IO, Int](0)
+      merged <- AdminBatch.chunkedBatch[IO, Int, Int, String](
+        (1 to 6).toList,
+        chunkSize = 2,
+        parallelism = 2
+      ) { chunk =>
+        running.updateAndGet(_ + 1).flatMap(now => peak.update(_.max(now))) >>
+          IO.sleep(((4 - chunk.head / 2) * 100).millis) >>
+          running.update(_ - 1).as(BatchResult.complete(chunk.map(k => k -> s"v$k").toMap))
+      }
+      maxInFlight <- peak.get
+    } yield (merged, maxInFlight)
+
+    for {
+      empty <- AdminBatch.chunkedBatch[IO, Int, Int, String](Nil, 10, 2)(_ =>
+        IO.raiseError(new AssertionError("chunkedBatch called run for empty input"))
+      )
+      boundedResult <- TestControl.executeEmbed(boundedProgram)
+      propagated <- AdminBatch
+        .chunkedBatch[IO, Int, Int, String](List(1, 2, 3, 4), chunkSize = 2, parallelism = 2) {
+          case List(1, 2) => IO.pure(BatchResult.complete(Map(1 -> "a", 2 -> "b")))
+          case _ => IO.raiseError(boom)
+        }
+        .attempt
+    } yield {
+      assertEquals(empty, BatchResult.empty[Int, String])
+      assertEquals(boundedResult._1.values, (1 to 6).map(k => k -> s"v$k").toMap)
+      assertEquals(boundedResult._2, 2)
+      assert(propagated.left.exists(_ eq boom), s"expected error propagation, got $propagated")
+    }
+  }
+
+  test("collectOutcomesAssemblesValuesAndSkipsAndPropagatesNonSuppressibleFailures") {
+    val boom = new BrokerNotAvailableException("broker down")
+
+    for {
+      empty <- AdminBatch.collectOutcomes[IO, Int, String](Nil, parallelism = 2)(_ =>
+        IO.raiseError(new AssertionError("collectOutcomes called outcome for empty input"))
+      )
+      partial <- AdminBatch.collectOutcomes[IO, Int, String](List(1, 2, 3), parallelism = 2) {
+        case 2 => IO.pure(Left(SkipReason.NotAuthorized("TopicAuthorization")))
+        case key => IO.pure(Right(s"v$key"))
+      }
+      failed <- AdminBatch
+        .collectOutcomes[IO, Int, String](List(1, 2), parallelism = 2) {
+          case 1 => IO.pure(Right("v1"))
+          case _ => IO.raiseError(boom)
+        }
+        .attempt
+    } yield {
+      assertEquals(empty, BatchResult.empty[Int, String])
+      assertEquals(partial.values, Map(1 -> "v1", 3 -> "v3"))
+      assertEquals(partial.skipped, Map(2 -> SkipReason.NotAuthorized("TopicAuthorization")))
+      assert(failed.left.exists(_ eq boom), s"expected error propagation, got $failed")
+    }
+  }
+
+  test("perBrokerPartialFailsOnTotalOutageAndPreservesPartialOrSuppressibleResults") {
+    for {
+      empty <- AdminBatch.perBrokerPartial[IO, Int, String](Nil, 2, "describeLogDirs", 15000L)(_ =>
+        IO.raiseError(new AssertionError("perBrokerPartial called run for empty input"))
+      )
+      allTimedOut <- AdminBatch.perBrokerPartial[IO, Int, String](
+        List(1, 2),
+        parallelism = 2,
+        operation = "describeLogDirs",
+        apiTimeoutMs = 42000L
+      )(_ => IO.raiseError(new TimeoutException("timed out")))
+      mixedOutage <- AdminBatch.perBrokerPartial[IO, Int, String](
+        List(1, 2),
+        parallelism = 2,
+        operation = "describeLogDirs",
+        apiTimeoutMs = 42000L
+      ) {
+        case 1 => IO.raiseError(new KafkaStorageException("offline"))
+        case _ => IO.raiseError(new BrokerNotAvailableException("down"))
+      }
+      allSuppressible <- AdminBatch.perBrokerPartial[IO, Int, String](
+        List(1, 2),
+        parallelism = 2,
+        operation = "describeLogDirs",
+        apiTimeoutMs = 42000L
+      )(_ => IO.raiseError(new TopicAuthorizationException("denied")))
+      partialSuccess <- AdminBatch.perBrokerPartial[IO, Int, String](
+        List(1, 2),
+        parallelism = 2,
+        operation = "describeLogDirs",
+        apiTimeoutMs = 25000L
+      ) {
+        case 1 => IO.pure("dirs-1")
+        case _ => IO.raiseError(new TimeoutException("slow broker"))
+      }
+    } yield {
+      assertEquals(empty, Right(BatchResult.empty[Int, String]))
+      assertEquals(allTimedOut, Left(InfrastructureError.Timeout("describeLogDirs", 42000L)))
+      assertEquals(mixedOutage.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+      assertEquals(
+        allSuppressible,
+        Right(
+          BatchResult[Int, String](
+            Map.empty,
+            Map(
+              1 -> SkipReason.NotAuthorized("TopicAuthorization"),
+              2 -> SkipReason.NotAuthorized("TopicAuthorization")
+            )
+          )
+        )
+      )
+      assertEquals(
+        partialSuccess,
+        Right(
+          BatchResult[Int, String](
+            Map(1 -> "dirs-1"),
+            Map(2 -> SkipReason.Failed(ErrorCode.Timeout, "describeLogDirs did not finish within 25000ms"))
+          )
+        )
+      )
+    }
   }
 
 }

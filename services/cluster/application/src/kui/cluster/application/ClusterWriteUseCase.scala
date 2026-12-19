@@ -1,5 +1,7 @@
 package kui.cluster.application
 
+import scala.annotation.unused
+
 import cats.effect.kernel.Concurrent
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
@@ -32,6 +34,17 @@ trait ClusterWriteUseCase[F[_]] {
     */
   def put(profile: ClusterProfile, expected: ProfileVersion): F[Either[KuiError, ClusterProfile]]
 
+  /** Actor-attributed variant of [[put]] that forwards a pseudonymous actor identifier and principal kind for
+    * audit logging and store attribution. Defaults to delegating to the 2-arg [[put]] for compatibility.
+    */
+  def put(
+      profile: ClusterProfile,
+      expected: ProfileVersion,
+      @unused actorId: String,
+      @unused principalKind: String
+  ): F[Either[KuiError, ClusterProfile]] =
+    put(profile, expected)
+
   /** Removes the cluster, expecting the store to currently hold `expected`.
     *
     * The same three steps as [[put]], and one more that only removal needs. A cluster this deployment also
@@ -40,6 +53,18 @@ trait ClusterWriteUseCase[F[_]] {
     * reappear. That is refused here, by name, with the file that has to change instead.
     */
   def delete(id: ClusterId, expected: ProfileVersion): F[Either[KuiError, Unit]]
+
+  /** Actor-attributed variant of [[delete]] that forwards a pseudonymous actor identifier and principal kind
+    * for audit logging and store attribution. Defaults to delegating to the 2-arg [[delete]] for
+    * compatibility.
+    */
+  def delete(
+      id: ClusterId,
+      expected: ProfileVersion,
+      @unused actorId: String,
+      @unused principalKind: String
+  ): F[Either[KuiError, Unit]] =
+    delete(id, expected)
 }
 
 object ClusterWriteUseCase {
@@ -67,21 +92,81 @@ object ClusterWriteUseCase {
       private val context: Map[String, String] =
         Map("service.name" -> ClusterService.Id.value, "operation" -> Operation)
 
+      private def actorFields(actor: Option[(String, String)], outcome: String): Map[String, String] =
+        actor match {
+          case None => Map.empty
+          case Some((actorId, principalKind)) =>
+            Map(
+              "user.id" -> actorId,
+              "principal.kind" -> principalKind,
+              "outcome" -> outcome
+            )
+        }
+
       def delete(id: ClusterId, expected: ProfileVersion): F[Either[KuiError, Unit]] =
+        doDelete(id, expected, actor = None)
+
+      override def delete(
+          id: ClusterId,
+          expected: ProfileVersion,
+          actorId: String,
+          principalKind: String
+      ): F[Either[KuiError, Unit]] =
+        doDelete(id, expected, actor = Some((actorId, principalKind)))
+
+      private def doDelete(
+          id: ClusterId,
+          expected: ProfileVersion,
+          actor: Option[(String, String)]
+      ): F[Either[KuiError, Unit]] =
         registry.resolve(id).flatMap {
-          case Left(error) => error.asLeft[Unit].pure[F]
+          case Left(error) =>
+            actor
+              .traverse_ { (actorId, principalKind) =>
+                logger.warn(
+                  context ++ Map(
+                    "cluster.id" -> id.value,
+                    "version.from" -> expected.value.toString,
+                    "user.id" -> actorId,
+                    "principal.kind" -> principalKind,
+                    "outcome" -> "failed"
+                  )
+                )(s"the cluster could not be removed: ${error.code.wire}")
+              }
+              .as(error.asLeft[Unit])
 
           // Static, or static-then-stored: the file this process was started with still names it. Removing
           // the store record would leave the row on the screen, which reads as a delete that silently
           // failed.
           case Right(profile) if profile.origin != ProfileOrigin.Stored =>
-            (ClusterWriteUseCase.staticallyDefined(id): KuiError).asLeft[Unit].pure[F]
+            val refused = ClusterWriteUseCase.staticallyDefined(id)
+            actor
+              .traverse_ { (actorId, principalKind) =>
+                logger.warn(
+                  context ++ Map(
+                    "cluster.id" -> id.value,
+                    "version.from" -> expected.value.toString,
+                    "user.id" -> actorId,
+                    "principal.kind" -> principalKind,
+                    "outcome" -> "rejected"
+                  )
+                )(s"the cluster could not be removed: ${refused.code.wire}")
+              }
+              .as((refused: KuiError).asLeft[Unit])
 
           case Right(_) =>
-            store.delete(id, expected).flatMap {
+            val deletion = actor match {
+              case Some((actorId, _)) => store.delete(id, expected, actorId)
+              case None => store.delete(id, expected)
+            }
+            deletion.flatMap {
               case Left(error) =>
+                val base = context ++ Map("cluster.id" -> id.value) ++
+                  actor
+                    .fold(Map.empty[String, String])(_ => Map("version.from" -> expected.value.toString)) ++
+                  actorFields(actor, "failed")
                 logger
-                  .warn(context ++ Map("cluster.id" -> id.value))(
+                  .warn(base)(
                     s"the cluster could not be removed: ${error.message}"
                   )
                   .as(error.asLeft[Unit])
@@ -92,17 +177,42 @@ object ClusterWriteUseCase {
                 registry.reload *>
                   logger
                     .info(
-                      context ++ Map("cluster.id" -> id.value, "version.from" -> expected.value.toString)
+                      context ++ Map(
+                        "cluster.id" -> id.value,
+                        "version.from" -> expected.value.toString
+                      ) ++ actorFields(actor, "succeeded")
                     )("a cluster was removed")
                     .as(().asRight[KuiError])
             }
         }
 
       def put(profile: ClusterProfile, expected: ProfileVersion): F[Either[KuiError, ClusterProfile]] =
-        store.put(profile, expected).flatMap {
+        doPut(profile, expected, actor = None)
+
+      override def put(
+          profile: ClusterProfile,
+          expected: ProfileVersion,
+          actorId: String,
+          principalKind: String
+      ): F[Either[KuiError, ClusterProfile]] =
+        doPut(profile, expected, actor = Some((actorId, principalKind)))
+
+      private def doPut(
+          profile: ClusterProfile,
+          expected: ProfileVersion,
+          actor: Option[(String, String)]
+      ): F[Either[KuiError, ClusterProfile]] = {
+        val write = actor match {
+          case Some((actorId, _)) => store.put(profile, expected, actorId)
+          case None => store.put(profile, expected)
+        }
+        write.flatMap {
           case Left(error) =>
+            val base = context ++ Map("cluster.id" -> profile.id.value) ++
+              actor.fold(Map.empty[String, String])(_ => Map("version.from" -> expected.value.toString)) ++
+              actorFields(actor, "failed")
             logger
-              .warn(context ++ Map("cluster.id" -> profile.id.value))(
+              .warn(base)(
                 s"the cluster could not be written: ${error.message}"
               )
               .as(error.asLeft[ClusterProfile])
@@ -118,9 +228,10 @@ object ClusterWriteUseCase {
                     "cluster.id" -> written.id.value,
                     "version.from" -> expected.value.toString,
                     "version.to" -> written.version.value.toString
-                  )
+                  ) ++ actorFields(actor, "succeeded")
                 )("a cluster was written")
                 .as(written.asRight[KuiError])
         }
+      }
     }
 }

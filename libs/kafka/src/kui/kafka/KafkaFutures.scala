@@ -4,7 +4,7 @@ import java.util.concurrent.{CompletionException, ExecutionException}
 
 import scala.annotation.tailrec
 
-import cats.effect.Async
+import cats.effect.{Async, Resource}
 import cats.syntax.all.*
 import org.apache.kafka.common.KafkaFuture
 
@@ -59,6 +59,37 @@ object KafkaFutures {
     */
   def fromNullableFuture[F[_]: Async, A](make: F[KafkaFuture[A]]): F[Option[A]] =
     fromFuture(make).map(Option(_))
+
+  /** Acquires a Kafka Admin result carrying one or more `KafkaFuture`s and runs `use`, cancelling every
+    * pending future from `pending(result)` if `use` fails or is cancelled.
+    *
+    * [[fromFuture]] cancels only the single future currently being awaited. Multi-key Admin RPCs allocate up
+    * to hundreds of `KafkaFuture`s up front and traverse them with bounded concurrency; without a
+    * batch-scoped cancellation bracket, an early non-suppressible failure or fiber cancellation leaves
+    * unawaited sibling futures pending on the `AdminClient`'s single I/O thread.
+    */
+  def withPending[F[_]: Async, R, A](
+      acquire: F[R],
+      pending: R => Iterable[KafkaFuture[?]]
+  )(use: R => F[A]): F[A] =
+    Resource
+      .makeCase(acquire) {
+        case (_, Resource.ExitCase.Succeeded) => Async[F].unit
+        case (acquired, Resource.ExitCase.Errored(_) | Resource.ExitCase.Canceled) =>
+          cancelPending(pending(acquired))
+      }
+      .use(use)
+
+  private def cancelPending[F[_]: Async](futures: Iterable[KafkaFuture[?]]): F[Unit] =
+    Async[F].delay {
+      futures.foreach { future =>
+        Option(future).foreach { current =>
+          if !current.isDone then {
+            val _ = current.cancel(true)
+          }
+        }
+      }
+    }
 
   /** Unwraps `CompletionException` and `ExecutionException`, repeatedly, down to the first cause that is
     * neither.

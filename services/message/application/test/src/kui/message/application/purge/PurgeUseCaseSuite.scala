@@ -258,4 +258,12 @@ final class PurgeUseCaseSuite extends KuiIOSuite {
       assertEquals(asked, Nil)
     }
   }
+
+  test("planning a purge on a high-partition topic refuses instead of handing back an unverifiable token") {
+    val manyPartitions = (0 until 500).toList.map(p => planned(p, 1000L, 200000L))
+    for {
+      built <- rig(manyPartitions)
+      offer <- built.purge.plan(ProduceRig.Cluster, ProduceRig.Topic)
+    } yield assertEquals(offer.left.map(_.code), Left(ErrorCode.InvalidState))
+  }
 }

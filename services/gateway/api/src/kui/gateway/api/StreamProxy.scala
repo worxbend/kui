@@ -22,9 +22,9 @@ import kui.http.sse.SseEvent
   *   1. **The per-upstream request timeout applies to the response headers, not to the body.** A tail is
   *      supposed to stay open for hours. A thirty-second call timeout applied to the body would kill live
   *      mode every thirty seconds, and it would look to the user like a Kafka problem rather than a gateway
-  *      one. `UpstreamClient` bounds the call that *obtains* the response; nothing here bounds the body, and
-  *      `StreamProxySuite.doesNotApplyTheRequestTimeoutToTheBody` runs five minutes of virtual time through
-  *      it to say so.
+  *      one. `SttpServiceClient.streamBytes` bounds the call that *obtains* the response headers; nothing
+  *      here bounds the body, and `StreamProxySuite.doesNotApplyTheRequestTimeoutToTheBody` runs five minutes
+  *      of virtual time through it to say so.
   *   2. **The queue between upstream and downstream is bounded and blocks.** It never drops. Dropping here
   *      would lose records the service has already counted as delivered and reported in its `consumed` event,
   *      and no client could detect the discrepancy: the numbers would simply be wrong. Blocking instead

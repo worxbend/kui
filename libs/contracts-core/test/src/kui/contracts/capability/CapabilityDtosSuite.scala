@@ -77,6 +77,11 @@ final class CapabilityDtosSuite extends FunSuite {
   test("a reason code from a newer gateway decodes as Unknown rather than failing") {
     assertEquals(decode[ReasonCode](""""QUOTA_EXCEEDED""""), Right(ReasonCode.Unknown))
     assertEquals(decode[ReasonCode](""""UPSTREAM_TIMEOUT""""), Right(ReasonCode.UpstreamTimeout))
+    ReasonCode.values.foreach { code =>
+      assertEquals(ReasonCode.fromWire(code.wire), code)
+    }
+    assertEquals(ReasonCode.fromWire(""), ReasonCode.Unknown)
+    assertEquals(ReasonCode.fromWire("upstream_timeout"), ReasonCode.Unknown)
   }
 
   test("a status this build does not know is a decode failure, not a silent Available") {

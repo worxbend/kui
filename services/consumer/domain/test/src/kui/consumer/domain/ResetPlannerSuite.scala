@@ -104,6 +104,41 @@ final class ResetPlannerSuite extends ScalaCheckSuite {
     assertEquals(plan.map(_.warnings.count(_.isInstanceOf[ResetWarning.ShiftedFromBeginning])), Right(2))
   }
 
+  test("ShiftBy(Long.MaxValue) clamps to end with Clamped warning instead of overflowing") {
+    val plan = ResetPlanner.plan(group, scope, ResetSpec.ShiftBy(Long.MaxValue), window, now)
+
+    assertEquals(planned(plan), Map(0 -> 100L, 1 -> 50L))
+    val clamped = plan.fold(r => fail(r.message), _.warnings.collect { case c: ResetWarning.Clamped => c })
+    assertEquals(
+      clamped.map(c => c.partition.partition.value -> c.applied.value).toMap,
+      Map(0 -> 100L, 1 -> 50L)
+    )
+    assert(clamped.forall(_.requested.value >= 0L))
+  }
+
+  test("ShiftBy(Long.MinValue) and negative shifts past 0 clamp to begin and always emit Clamped") {
+    for (records <- List(Long.MinValue, -100L)) {
+      val plan = ResetPlanner.plan(group, scope, ResetSpec.ShiftBy(records), window, now)
+
+      assertEquals(planned(plan), Map(0 -> 10L, 1 -> 0L))
+      val clamped = plan.fold(r => fail(r.message), _.warnings.collect { case c: ResetWarning.Clamped => c })
+      assertEquals(
+        clamped.map(c => c.partition.partition.value -> c.applied.value).toMap,
+        Map(0 -> 10L, 1 -> 0L),
+        clue = s"records=$records must emit Clamped even when shifting below 0"
+      )
+      assert(clamped.forall(_.requested.value >= 0L))
+    }
+  }
+
+  test("timestampOf resolves only timestamp and duration specs") {
+    assertEquals(ResetPlanner.timestampOf(ResetSpec.ToEarliest, now), None)
+    assertEquals(ResetPlanner.timestampOf(ResetSpec.ToLatest, now), None)
+    assertEquals(ResetPlanner.timestampOf(ResetSpec.ToOffsets(Map.empty), now), None)
+    assertEquals(ResetPlanner.timestampOf(ResetSpec.ShiftBy(10L), now), None)
+    assertEquals(ResetPlanner.timestampOf(ResetSpec.ToTimestamp(now), now), Some(now))
+  }
+
   test("a partition with no leader refuses the whole reset rather than resetting the rest") {
     val offline = window.copy(leaderless = Set(partition(1)))
 
@@ -209,12 +244,35 @@ final class ResetPlannerSuite extends ScalaCheckSuite {
     }
   }
 
-  property("a shift of any size stays inside the partition, in both directions") {
-    forAll(Gen.choose(-1000000L, 1000000L)) { records =>
-      val proposed = planned(ResetPlanner.plan(group, scope, ResetSpec.ShiftBy(records), window, now))
+  property(
+    "a shift of any size stays inside the partition and reports every clamp, including Long extremes"
+  ) {
+    val shifts: Gen[Long] = Gen.frequency(
+      1 -> Gen.const(Long.MaxValue),
+      1 -> Gen.const(Long.MinValue),
+      1 -> Gen.const(Long.MaxValue - 1L),
+      1 -> Gen.const(Long.MinValue + 1L),
+      6 -> Gen.choose(-1000000L, 1000000L)
+    )
 
-      assert(proposed(0) >= 10L && proposed(0) <= 100L)
-      assert(proposed(1) >= 0L && proposed(1) <= 50L)
+    forAll(shifts) { records =>
+      val result = ResetPlanner.plan(group, scope, ResetSpec.ShiftBy(records), window, now)
+      val plan = result.fold(r => fail(s"ShiftBy($records) refused: ${r.message}"), identity)
+      val byPartition = plan.partitions.map(p => p.partition.partition.value -> p.proposed.value).toMap
+
+      assert(byPartition(0) >= 10L && byPartition(0) <= 100L)
+      assert(byPartition(1) >= 0L && byPartition(1) <= 50L)
+
+      val expectedClamped0 =
+        BigInt(40L) + BigInt(records) < BigInt(10L) || BigInt(40L) + BigInt(records) > BigInt(100L)
+      val expectedClamped1 =
+        BigInt(25L) + BigInt(records) < BigInt(0L) || BigInt(25L) + BigInt(records) > BigInt(50L)
+      val clampedPartitions = plan.warnings.collect { case ResetWarning.Clamped(tp, _, _) =>
+        tp.partition.value
+      }.toSet
+
+      assertEquals(clampedPartitions.contains(0), expectedClamped0, clue = s"p0 records=$records")
+      assertEquals(clampedPartitions.contains(1), expectedClamped1, clue = s"p1 records=$records")
     }
   }
 

@@ -4,10 +4,10 @@ import java.time.Instant
 
 import scala.concurrent.duration.FiniteDuration
 
-import cats.effect.kernel.{Async, Ref, Resource}
+import cats.effect.kernel.{Async, Deferred, Ref, Resource}
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
-import fs2.Stream
-import fs2.concurrent.Topic
+import fs2.{Chunk, Stream}
 
 import kui.alerts.application.{AlertFeed, AlertStore}
 import kui.alerts.domain.*
@@ -43,7 +43,7 @@ import kui.security.audit.AuditPrincipal
 final class InMemoryAlertStore[F[_]: Async] private (
     state: Ref[F, Map[ClusterId, AlertProjection]],
     markers: BoundedCache[F, String, Instant],
-    updates: Topic[F, ClusterId],
+    updates: InMemoryAlertStore.ChangeHub[F],
     retention: FiniteDuration
 ) extends AlertStore[F] {
 
@@ -74,36 +74,40 @@ final class InMemoryAlertStore[F[_]: Async] private (
       at: Instant,
       by: String
   ): F[Either[KuiError, AlertEvent]] =
-    state
-      .modify { clusters =>
-        val held = clusters.getOrElse(cluster, AlertProjection.empty)
-        held.acknowledge(event, at, by) match {
-          case Left(error) => (clusters, error.asLeft[AlertEvent])
-          case Right((next, closed)) => (clusters.updated(cluster, next), closed.asRight[KuiError])
+    Async[F].uncancelable { _ =>
+      state
+        .modify { clusters =>
+          val held = clusters.getOrElse(cluster, AlertProjection.empty)
+          held.acknowledge(event, at, by) match {
+            case Left(error) => (clusters, error.asLeft[AlertEvent])
+            case Right((next, closed)) => (clusters.updated(cluster, next), closed.asRight[KuiError])
+          }
         }
-      }
-      .flatTap(_.traverse_(_ => updates.publish1(cluster).void))
+        .flatTap(_.traverse_(_ => updates.publish(cluster)))
+    }
 
   def record(cluster: ClusterId, evaluation: Evaluation, at: Instant): F[Unit] = {
     val hasChanges =
       evaluation.opened.nonEmpty || evaluation.resolved.nonEmpty || evaluation.refreshed.nonEmpty
 
-    state
-      .modify { clusters =>
-        val held = clusters.getOrElse(cluster, AlertProjection.empty)
-        held.applyEvaluation(evaluation, at, retention) match {
-          case None => (clusters, false)
-          case Some(next) => (clusters.updated(cluster, next), hasChanges)
+    Async[F].uncancelable { _ =>
+      state
+        .modify { clusters =>
+          val held = clusters.getOrElse(cluster, AlertProjection.empty)
+          held.applyEvaluation(evaluation, at, retention) match {
+            case None => (clusters, false)
+            case Some(next) => (clusters.updated(cluster, next), hasChanges)
+          }
         }
-      }
-      .flatTap(publish => updates.publish1(cluster).void.whenA(publish))
-      .void
+        .flatTap(publish => updates.publish(cluster).whenA(publish))
+        .void
+    }
   }
 
   def ruleState(cluster: ClusterId): F[AlertRuleState] =
     state.get.map(_.get(cluster).fold(AlertRuleState.empty)(_.ruleState))
 
-  def changes: Stream[F, ClusterId] = updates.subscribeUnbounded
+  def changes: Stream[F, ClusterId] = updates.subscribe
 }
 
 object InMemoryAlertStore {
@@ -138,6 +142,9 @@ object InMemoryAlertStore {
     */
   val MarkerCacheScope: ClusterId = ClusterId.unsafe("all-clusters")
 
+  /** Maximum pending change notifications retained per subscriber before dropping the oldest. */
+  val MaxQueuedChanges: Int = 256
+
   def resource[F[_]: Async](
       retention: FiniteDuration,
       metrics: CacheMetrics[F]
@@ -152,8 +159,139 @@ object InMemoryAlertStore {
         None,
         metrics
       )
-      updates <- Resource.eval(Topic[F, ClusterId])
+      updates <- Resource.make(ChangeHub.create[F](MaxQueuedChanges))(_.close)
     } yield new InMemoryAlertStore[F](state, markers, updates, retention)
+
+  /** Non-blocking bounded drop-oldest broadcast hub for alert change notifications.
+    *
+    * A slow or stalled SSE subscriber must never back-pressure `record` or `acknowledge` or grow an unbounded
+    * queue in memory. Releasing the store closes the hub so active subscribers drain cleanly to EOF.
+    */
+  final private class ChangeHub[F[_]: Async] private (
+      maxQueued: Int,
+      state: Ref[F, ChangeHub.HubState[F]]
+  ) {
+
+    def publish(cluster: ClusterId): F[Unit] =
+      Async[F].uncancelable { _ =>
+        state
+          .modify { current =>
+            if current.closed || current.subscribers.isEmpty then (current, Nil)
+            else {
+              val toWake = List.newBuilder[Deferred[F, Unit]]
+              val updatedSubs = current.subscribers.view.mapValues { sub =>
+                sub.waiter.foreach(toWake += _)
+                val nextBuffer =
+                  if sub.buffer.size >= maxQueued then sub.buffer.drop(1) :+ cluster
+                  else sub.buffer :+ cluster
+                ChangeHub.Subscriber[F](nextBuffer, None)
+              }.toMap
+              (current.copy(subscribers = updatedSubs), toWake.result())
+            }
+          }
+          .flatMap(_.traverse_(_.complete(()).void))
+      }
+
+    def close: F[Unit] =
+      Async[F].uncancelable { _ =>
+        state
+          .modify { current =>
+            if current.closed then (current, Nil)
+            else {
+              val waiters = current.subscribers.values.flatMap(_.waiter).toList
+              val remaining = current.subscribers.collect {
+                case (id, sub) if sub.buffer.nonEmpty =>
+                  id -> sub.copy(waiter = none[Deferred[F, Unit]])
+              }
+              (current.copy(closed = true, subscribers = remaining), waiters)
+            }
+          }
+          .flatMap(_.traverse_(_.complete(()).void))
+      }
+
+    def subscribe: Stream[F, ClusterId] =
+      Stream
+        .bracket(register)(unregister)
+        .flatMap {
+          case None => Stream.empty
+          case Some(id) => Stream.repeatEval(nextChunk(id)).unNoneTerminate.flatMap(Stream.chunk)
+        }
+
+    private def register: F[Option[Long]] =
+      state.modify { current =>
+        if current.closed then (current, None)
+        else {
+          val id = current.nextId
+          val next = current.copy(
+            nextId = id + 1L,
+            subscribers = current.subscribers.updated(id, ChangeHub.Subscriber(Vector.empty, None))
+          )
+          (next, Some(id))
+        }
+      }
+
+    private def unregister(id: Option[Long]): F[Unit] =
+      id.traverse_(subId => state.update(current => current.copy(subscribers = current.subscribers - subId)))
+
+    private def clearWaiter(id: Long, gate: Deferred[F, Unit]): F[Unit] =
+      state.update { current =>
+        current.subscribers.get(id) match {
+          case Some(sub) if sub.waiter.exists(_ eq gate) =>
+            current.copy(subscribers = current.subscribers.updated(id, sub.copy(waiter = None)))
+          case _ => current
+        }
+      }
+
+    private def nextChunk(id: Long): F[Option[Chunk[ClusterId]]] =
+      Async[F].uncancelable { poll =>
+        Deferred[F, Unit].flatMap { gate =>
+          state
+            .modify { current =>
+              current.subscribers.get(id) match {
+                case None => (current, Right(none[Chunk[ClusterId]]))
+                case Some(sub) if sub.buffer.nonEmpty =>
+                  val chunk = Chunk.from(sub.buffer)
+                  val nextSubs =
+                    if current.closed then current.subscribers - id
+                    else current.subscribers.updated(id, ChangeHub.Subscriber(Vector.empty, None))
+                  (current.copy(subscribers = nextSubs), Right(Some(chunk)))
+                case Some(_) if current.closed =>
+                  (current.copy(subscribers = current.subscribers - id), Right(none[Chunk[ClusterId]]))
+                case Some(sub) =>
+                  (
+                    current
+                      .copy(subscribers = current.subscribers.updated(id, sub.copy(waiter = Some(gate)))),
+                    Left(gate)
+                  )
+              }
+            }
+            .flatMap {
+              case Right(result) => Async[F].pure(result)
+              case Left(waiting) =>
+                poll(waiting.get).onCancel(clearWaiter(id, waiting)) *> poll(nextChunk(id))
+            }
+        }
+      }
+  }
+
+  private object ChangeHub {
+
+    final private[ChangeHub] case class Subscriber[F[_]](
+        buffer: Vector[ClusterId],
+        waiter: Option[Deferred[F, Unit]]
+    )
+
+    final private[ChangeHub] case class HubState[F[_]](
+        nextId: Long,
+        closed: Boolean,
+        subscribers: Map[Long, Subscriber[F]]
+    )
+
+    def create[F[_]: Async](maxQueued: Int): F[ChangeHub[F]] = {
+      val bounded = math.max(1, maxQueued)
+      Ref.of[F, HubState[F]](HubState(0L, closed = false, Map.empty)).map(new ChangeHub(bounded, _))
+    }
+  }
 
   /** One principal's marker for one cluster.
     *

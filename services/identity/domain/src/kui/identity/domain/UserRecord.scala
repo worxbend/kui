@@ -1,5 +1,8 @@
 package kui.identity.domain
 
+import cats.Functor
+import cats.syntax.functor.*
+
 import kui.kernel.{Secret, UserName}
 
 /** One account KUI itself knows about — the form-login mode's whole model of a person.
@@ -69,6 +72,35 @@ trait UserDirectory[F[_]] {
     * as a sentence rather than as a 500.
     */
   def update(record: UserRecord): F[Either[UpdateRefused, Unit]]
+
+  /** Replaces an account's stored password, reporting a classified [[UpdateFailure]] when it cannot.
+    *
+    * Defaults to lifting [[update]]'s [[UpdateRefused]] as [[UpdateFailure.ReadOnly]] so existing
+    * implementations stay compatible while store-backed adapters override it to preserve conflict, timeout,
+    * and availability semantics.
+    */
+  def updateOutcome(record: UserRecord)(using Functor[F]): F[Either[UpdateFailure, Unit]] =
+    update(record).map(_.left.map(refused => UpdateFailure.ReadOnly(refused.message)))
+}
+
+/** Why an account could not be written, classified by what the caller and operator can do about it.
+  *
+  * Pure domain vocabulary preserving the distinction between a deployment choice (read-only configuration or
+  * no metadata store), a concurrent version conflict, an indeterminate write timeout (ADR-047), and a
+  * transient metadata store outage.
+  */
+enum UpdateFailure {
+  def message: String
+
+  case ReadOnly(message: String)
+  case NotConfigured(message: String)
+  case Conflict(message: String)
+  case Timeout(message: String)
+  case Unavailable(message: String)
+}
+
+object UpdateFailure {
+  given CanEqual[UpdateFailure, UpdateFailure] = CanEqual.derived
 }
 
 /** Why an account could not be written.

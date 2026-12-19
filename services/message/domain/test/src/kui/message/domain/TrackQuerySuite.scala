@@ -46,6 +46,37 @@ final class TrackQuerySuite extends ScalaCheckSuite {
     assert(build(until = t0.plusSeconds(1)).isRight)
   }
 
+  test("windowEndpointsMustBeNonNegativeEpochMilliseconds") {
+    val overflow = Instant.ofEpochSecond(Long.MaxValue / 1000L + 1L)
+
+    List(Instant.EPOCH.minusMillis(1), Instant.MIN, overflow, Instant.MAX).foreach { bad =>
+      build(from = bad, until = t0) match {
+        case Left(error) =>
+          assertEquals(error.code, ErrorCode.Validation)
+          assertEquals(error.details.flatMap(_.field), List("from"), s"for from=$bad")
+        case Right(query) => fail(s"expected out-of-range from=$bad to be rejected, got $query")
+      }
+    }
+
+    List(Instant.EPOCH.minusMillis(1), Instant.MIN, overflow, Instant.MAX).foreach { bad =>
+      build(from = t0, until = bad) match {
+        case Left(error) =>
+          assertEquals(error.code, ErrorCode.Validation)
+          assertEquals(error.details.flatMap(_.field), List("until"), s"for until=$bad")
+        case Right(query) => fail(s"expected out-of-range until=$bad to be rejected, got $query")
+      }
+    }
+
+    // Both endpoints extreme must not throw ArithmeticException in Duration.between or toEpochMilli.
+    assertEquals(
+      build(from = Instant.MIN, until = Instant.MAX).left.map(_.code),
+      Left(ErrorCode.Validation)
+    )
+
+    // Epoch itself is valid as the inclusive lower bound.
+    assert(build(from = Instant.EPOCH, until = Instant.EPOCH.plusMillis(1)).isRight)
+  }
+
   test("windowWidthIsBounded") {
     assert(build(until = t0.plus(Duration.ofDays(8))).isLeft)
     assert(build(until = t0.plus(Duration.ofDays(7))).isRight)
@@ -113,6 +144,9 @@ final class TrackQuerySuite extends ScalaCheckSuite {
   property("everyRejectionIsAValidationErrorNamingAField") {
     val rejections = Gen.oneOf(
       build(topics = Nil),
+      build(from = Instant.EPOCH.minusMillis(1)),
+      build(from = Instant.MIN),
+      build(until = Instant.MAX),
       build(until = t0.minusSeconds(1)),
       build(until = t0.plus(Duration.ofDays(30))),
       build(matcher = TrackMatch(MatchSource.Value, MatchOperator.Regex, "((")),

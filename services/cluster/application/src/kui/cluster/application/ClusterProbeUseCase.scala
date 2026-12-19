@@ -1,5 +1,7 @@
 package kui.cluster.application
 
+import scala.annotation.unused
+
 import cats.effect.kernel.Concurrent
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
@@ -34,6 +36,16 @@ trait ClusterProbeUseCase[F[_]] {
 
   /** Opens one bounded connection using `profile` and reports what happened. Stores nothing. */
   def probe(profile: ClusterProfile): F[Either[KuiError, Connectivity]]
+
+  /** Actor-attributed variant of [[probe]] that records pseudonymous actor identity and principal kind in
+    * audit logs. Defaults to delegating to the 1-arg [[probe]] for compatibility.
+    */
+  def probe(
+      profile: ClusterProfile,
+      @unused actorId: String,
+      @unused principalKind: String
+  ): F[Either[KuiError, Connectivity]] =
+    probe(profile)
 }
 
 object ClusterProbeUseCase {
@@ -50,15 +62,39 @@ object ClusterProbeUseCase {
         Map("service.name" -> ClusterService.Id.value, "operation" -> Operation)
 
       def probe(profile: ClusterProfile): F[Either[KuiError, Connectivity]] =
+        doProbe(profile, actor = None)
+
+      override def probe(
+          profile: ClusterProfile,
+          actorId: String,
+          principalKind: String
+      ): F[Either[KuiError, Connectivity]] =
+        doProbe(profile, actor = Some((actorId, principalKind)))
+
+      private def doProbe(
+          profile: ClusterProfile,
+          actor: Option[(String, String)]
+      ): F[Either[KuiError, Connectivity]] =
         probes
           .probe(profile)
-          .flatMap(verdict =>
-            logger
-              .info(context ++ Map("cluster.id" -> profile.id.value, "probe.verdict" -> nameOf(verdict)))(
-                "a connection test was run"
+          .flatMap { verdict =>
+            val outcomeName = nameOf(verdict)
+            val actorFields = actor.fold(Map.empty[String, String]) { (actorId, principalKind) =>
+              Map(
+                "user.id" -> actorId,
+                "principal.kind" -> principalKind,
+                "outcome" -> outcomeName
               )
+            }
+            logger
+              .info(
+                context ++ Map(
+                  "cluster.id" -> profile.id.value,
+                  "probe.verdict" -> outcomeName
+                ) ++ actorFields
+              )("a connection test was run")
               .as(verdict.asRight[KuiError])
-          )
+          }
 
       // The adapter already turns every failure into a verdict — that is its whole contract — so there is
       // no error branch to handle here. The `Either` is in the signature anyway because a route that had to

@@ -1,6 +1,7 @@
 package kui.kafka.auth
 
-import cats.effect.{Async, Resource}
+import cats.effect.syntax.all.*
+import cats.effect.{Async, Outcome, Resource}
 import cats.syntax.all.*
 import fs2.io.file.Files
 import org.typelevel.log4cats.Logger
@@ -30,15 +31,32 @@ object ConnectionProperties {
       .flatMap {
         case Left(error) => Resource.pure[F, Either[KuiError, ClientProperties]](Left(error))
         case Right(()) =>
-          KeyStoreMaterializer
-            .resource[F](connection)
-            .evalMap {
-              case Left(error) =>
-                Async[F].pure(Left(error): Either[KuiError, ClientProperties])
-              case Right(materialized) =>
-                report(connection, materialized, log)
-                  .as(renderWith(connection, purpose, clientId, materialized))
+          Resource.applyFull[F, Either[KuiError, ClientProperties]] { poll =>
+            KeyStoreMaterializer.resource[F](connection).allocatedCase.flatMap {
+              (materializedResult, releaseMaterialized) =>
+                materializedResult match {
+                  case Left(error) =>
+                    releaseMaterialized(Resource.ExitCase.Succeeded)
+                      .as((Left(error), (_: Resource.ExitCase) => Async[F].unit))
+                  case Right(materialized) =>
+                    renderWith(connection, purpose, clientId, materialized) match {
+                      case Left(error) =>
+                        releaseMaterialized(Resource.ExitCase.Succeeded)
+                          .as((Left(error), (_: Resource.ExitCase) => Async[F].unit))
+                      case Right(properties) =>
+                        poll(report(connection, materialized, log))
+                          .guaranteeCase {
+                            case Outcome.Succeeded(_) => Async[F].unit
+                            case Outcome.Errored(error) =>
+                              releaseMaterialized(Resource.ExitCase.Errored(error))
+                            case Outcome.Canceled() =>
+                              releaseMaterialized(Resource.ExitCase.Canceled)
+                          }
+                          .as((Right(properties), releaseMaterialized))
+                    }
+                }
             }
+          }
       }
 
   /** Every SASL mechanism the connection uses has its classes on this classpath. */

@@ -422,8 +422,37 @@ object KuiConfigSource {
   private def readInstant(raw: String): Either[String, Instant] =
     Try(Instant.parse(raw)).toEither.left.map(_ => s"'$raw' is not an RFC 3339 instant")
 
+  private val BasePathSegmentPattern: Regex = "^[A-Za-z0-9._~-]+$".r
+  private val ForbiddenBasePathChars: Set[Char] = Set(';', '?', '#', '\\', '%')
+
   private def readNonEmpty(raw: String): Either[String, String] =
     if raw.trim.nonEmpty then Right(raw) else Left("must not be empty")
+
+  /** Validates `kui.server.basePath` before it is interpolated into `Set-Cookie` attributes, route prefixes,
+    * OpenAPI `servers`, and `<base href>`. Accepts `"/"`, `"/kui"`, `"/kui/"`, and `"kui/admin"`, while
+    * refusing whitespace, control characters, URI/cookie delimiters, dot segments, and non-unreserved
+    * characters.
+    */
+  private def readBasePath(raw: String): Either[String, String] =
+    if raw.trim.isEmpty then Left("must not be empty")
+    else if raw.exists(c => Character.isWhitespace(c) || Character.isISOControl(c)) then
+      Left("must not contain whitespace or control characters")
+    else if raw.exists(ForbiddenBasePathChars.contains) then
+      Left("must not contain ';', '?', '#', '\\\\', or '%'")
+    else {
+      val segments = raw.split('/').toList.filter(_.nonEmpty)
+      segments.find(segment => segment == "." || segment == "..") match {
+        case Some(dot) => Left(s"must not contain dot segment '$dot'")
+        case None =>
+          segments.find(segment => !BasePathSegmentPattern.matches(segment)) match {
+            case Some(bad) =>
+              Left(
+                s"segment '$bad' contains unsupported characters; only [A-Za-z0-9._~-] and '/' separators are allowed"
+              )
+            case None => Right(raw)
+          }
+      }
+    }
 
   private def readLogFormat(raw: String): Either[String, LogFormat] =
     LogFormat.fromWire(raw).toRight(s"'$raw' is neither json nor text")
@@ -438,16 +467,51 @@ object KuiConfigSource {
   private def readMetricsSourceUrl(policy: UrlPolicy)(raw: String): Either[String, SafeUrl] =
     SafeUrl.from(raw, policy).leftMap(_ => "is not an allowed http or https upstream URL")
 
-  /** Origins are a list, and `*` is refused: combined with credentials it would let any website read a
-    * signed-in user's Kafka data. ADR-019 makes the allow-list explicit for that reason.
+  /** Origins are a list of strict RFC 6454 HTTP(S) serialized origins (`scheme://host[:port]`). Both `*` and
+    * `null` are refused: combined with credentials they would let untrusted websites or sandboxed iframes
+    * read a signed-in user's Kafka data. ADR-019 makes the allow-list explicit for that reason.
     */
   private def readOrigins(raw: String): Either[String, List[String]] = {
     val origins = raw.split(',').toList.map(_.trim).filter(_.nonEmpty)
-    if origins.contains("*") then
+    origins.traverse(validateOrigin)
+  }
+
+  private def validateOrigin(origin: String): Either[String, String] = {
+    val safe = SafeUrl.redactUserInfo(origin)
+    if origin == "*" then
       Left(
         "must be an explicit list of origins; '*' is refused because it cannot be combined safely with credentials"
       )
-    else Right(origins)
+    else if origin.equalsIgnoreCase("null") then
+      Left(
+        "must be an explicit list of origins; 'null' is refused because it cannot be combined safely with credentials"
+      )
+    else
+      Try(new URI(origin)).toEither.left
+        .map(_ => s"'$safe' is not a valid http or https origin (expected scheme://host[:port])")
+        .flatMap { uri =>
+          val schemeOk =
+            Option(uri.getScheme).map(_.toLowerCase(Locale.ROOT)).exists(UrlPolicy.HttpSchemes.contains)
+          val noUserInfo =
+            Option(uri.getRawUserInfo).isEmpty &&
+              Option(uri.getUserInfo).isEmpty &&
+              !Option(uri.getRawAuthority).exists(_.contains('@'))
+          val hostOk = Option(uri.getHost).exists(host => host.nonEmpty && !host.contains('*'))
+          val portOk = SafeUrl.isValidPort(uri)
+          val noPath = Option(uri.getRawPath).forall(_.isEmpty)
+          val noQuery = Option(uri.getRawQuery).isEmpty
+          val noFragment = Option(uri.getRawFragment).isEmpty
+
+          if !schemeOk then Left(s"'$safe' must use the http or https scheme")
+          else if !noUserInfo then Left(s"'$safe' must not include a username or password")
+          else if !hostOk then Left(s"'$safe' must name a concrete host without wildcards")
+          else if !portOk then Left(s"'$safe' must use a valid TCP port (1-65535)")
+          else if !noPath || !noQuery || !noFragment then
+            Left(
+              s"'$safe' must be a bare origin (scheme://host[:port]) without a trailing slash, path, query, or fragment"
+            )
+          else Right(origin)
+        }
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -541,11 +605,33 @@ object KuiConfigSource {
     ).mapN((_, s, g, t, st, tp, cn, sr, cs, a, r, m, al) =>
       KuiConfig(s, g, t, st, tp, cn, sr, cs, a, r, m, al)
     )
-      // The one rule that needs two decoded sections at once, so it cannot live in either of them.
-      // `.andThen` and not a fourteenth `mapN` argument: if any section above is invalid this stays quiet,
+      // Cross-section rules that need two decoded sections at once, so they cannot live in either of them.
+      // `.andThen` and not a fourteenth `mapN` argument: if any section above is invalid these stay quiet,
       // which is `checkStoreRules`' discipline applied one level up -- a role naming an unknown cluster is
       // not worth reporting when the cluster list itself did not decode.
-      .andThen(config => rolesNameConfiguredClusters(config).map(_ => config))
+      .andThen(config =>
+        (
+          rolesNameConfiguredClusters(config),
+          devInsecureCookiesMatchesScheme(config, layers)
+        ).mapN((_, _) => config)
+      )
+
+  /** CFG-001: refuse `kui.server.devInsecureCookies: true` when `kui.auth.oidc.redirectUri` uses `https://`
+    * so a production HTTPS OIDC deployment cannot accidentally emit non-`Secure` session cookies.
+    */
+  private def devInsecureCookiesMatchesScheme(config: KuiConfig, layers: Layers): Problems[Unit] = {
+    val httpsRedirect =
+      config.auth.oidc.exists(_.redirectUri.toLowerCase(Locale.ROOT).startsWith("https://"))
+    if config.gateway.devInsecureCookies && httpsRedirect then {
+      val source = layers.first("kui.server.devInsecureCookies").map(_._1).getOrElse(ConfigSourceName.Default)
+      ConfigProblem(
+        "kui.server.devInsecureCookies",
+        "must not be true when kui.auth.oidc.redirectUri uses https://; omit this flag or set it to " +
+          "false so session cookies keep the Secure attribute in HTTPS deployments",
+        source
+      ).invalidNel
+    } else ().validNel
+  }
 
   /** A role may only name a cluster this deployment has, when this file is the whole list of them.
     *
@@ -609,7 +695,7 @@ object KuiConfigSource {
         layers
       )
       basePath <- read[F, String](
-        field("kui.server.basePath", "a path such as / or /kui", readNonEmpty, ServerConfig.Default.basePath),
+        field("kui.server.basePath", "a path such as / or /kui", readBasePath, ServerConfig.Default.basePath),
         layers
       )
     } yield (host, port, basePath).mapN(ServerConfig.apply)

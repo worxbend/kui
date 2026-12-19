@@ -43,13 +43,17 @@ object BrowserConstants {
       "// `kui.contracts.sse.SseEventName` constants and the `kui.security.rbac` vocabulary. Do not\n" +
       "// edit by hand: your change will be overwritten."
 
-  /** Renders the whole file, or names the one thing that would make the rendering a lie.
+  /** Renders the whole file, or refuses with the invariant that would make the rendering invalid.
     *
-    * The `Left` is the RBAC vocabulary's invariant below, and it is a returned value rather than a thrown
-    * exception because this is the only thing the generator can get *wrong* as opposed to out of date: a
-    * caller has to decide what to do about it, and `Either` is what makes that decision visible at the call
-    * site instead of arriving as a stack trace from three frames down. `BrowserConstantsMain` prints it and
-    * exits non-zero, so the build still stops -- the failure is unchanged and only the mechanism is.
+    * A `Left` is returned for either of two refusal conditions:
+    *   - Error code wire validation ([[validateCodeWires]]): duplicate wire values, wire values whose derived
+    *     TypeScript identifier is not a legal non-empty identifier (`^[A-Za-z_$][A-Za-z0-9_$]*$`), or
+    *     distinct wire values colliding onto the same TypeScript identifier.
+    *   - RBAC fallback invariant ([[vocabulary]]): a connector action whose parent-connect fallback is
+    *     spelled differently from the action itself.
+    *
+    * Returning `Either` rather than throwing makes the failure decision visible at the call site.
+    * `BrowserConstantsMain` prints the `Left` and exits non-zero, so the build stops cleanly.
     */
   def render(codes: List[ErrorCode]): Either[String, String] =
     render(codes, declaredFallbacks)
@@ -135,7 +139,9 @@ object BrowserConstants {
     )
 
     val statusEntries = statuses.map { state =>
-      s"""  ${state.productPrefix}: ${quoted(state.status)},"""
+      capabilityStatusEntry(state) match {
+        case (key, wire) => s"""  $key: ${quoted(wire)},"""
+      }
     }
 
     val reasonEntries = ReasonCode.values.toList.map { code =>
@@ -192,6 +198,17 @@ object BrowserConstants {
   /** Only ever used to reach `CapabilityState.Degraded`'s `status` string; none of its fields is rendered. */
   private val DegradedPlaceholder: DegradedReason =
     DegradedReason(ReasonCode.Unknown, "", None, None)
+
+  /** Compile-time exhaustive mapping over [[CapabilityState]] (no wildcards or `productPrefix`), so adding a
+    * new `CapabilityState` case fails compilation under `-Werror` rather than silently omitting it from the
+    * generated TypeScript constants.
+    */
+  private def capabilityStatusEntry(state: CapabilityState): (String, String) = state match {
+    case CapabilityState.Available => ("Available", state.status)
+    case _: CapabilityState.Degraded => ("Degraded", state.status)
+    case _: CapabilityState.Unavailable => ("Unavailable", state.status)
+    case CapabilityState.NotConfigured => ("NotConfigured", state.status)
+  }
 
   /** The `event:` names of ADR-035, so a browser listener and a server writer cannot be renamed apart.
     *
@@ -324,6 +341,8 @@ object BrowserConstants {
     ) ++ parents ++ List("];")
   }
 
+  private val ValidTsIdentifier = "^[A-Za-z_$][A-Za-z0-9_$]*$".r
+
   private[tools] def validateCodeWires(wires: List[String]): Either[String, Unit] = {
     val duplicateWires = wires
       .groupBy(identity)
@@ -334,15 +353,24 @@ object BrowserConstants {
     if duplicateWires.nonEmpty then
       Left(s"duplicate error code wire values: ${duplicateWires.mkString(", ")}")
     else {
-      val collisions = wires
-        .groupBy(identifierForWire)
-        .collect { case (id, group) if group.size > 1 => s"$id (${group.sorted.mkString(", ")})" }
-        .toList
-        .sorted
+      val invalidIdentifiers = wires.flatMap { wire =>
+        val id = identifierForWire(wire)
+        Option.when(!ValidTsIdentifier.matches(id))(s"$wire -> '$id'")
+      }.sorted
 
-      if collisions.nonEmpty then
-        Left(s"colliding TypeScript error code identifiers: ${collisions.mkString("; ")}")
-      else Right(())
+      if invalidIdentifiers.nonEmpty then
+        Left(s"invalid TypeScript error code identifiers: ${invalidIdentifiers.mkString(", ")}")
+      else {
+        val collisions = wires
+          .groupBy(identifierForWire)
+          .collect { case (id, group) if group.size > 1 => s"$id (${group.sorted.mkString(", ")})" }
+          .toList
+          .sorted
+
+        if collisions.nonEmpty then
+          Left(s"colliding TypeScript error code identifiers: ${collisions.mkString("; ")}")
+        else Right(())
+      }
     }
   }
 

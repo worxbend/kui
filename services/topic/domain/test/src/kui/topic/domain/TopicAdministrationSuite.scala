@@ -2,7 +2,12 @@ package kui.topic.domain
 
 import java.time.Instant
 
+import org.scalacheck.Gen
+import org.scalacheck.Prop.forAll
+
 import kui.kernel.TopicName
+import kui.kernel.error.{ErrorCode, KuiError}
+import kui.testkit.KuiSuite
 
 /** The rules that hold before anything reaches a cluster.
   *
@@ -10,10 +15,33 @@ import kui.kernel.TopicName
   * and not about HTTP: "a partition count can only go up" is true of a `curl`, of a future MCP tool and of
   * the screen, and a rule asserted only through a route is a rule the next caller can walk around.
   */
-final class TopicAdministrationSuite extends munit.FunSuite {
+final class TopicAdministrationSuite extends KuiSuite {
 
   private val orders: TopicName = TopicName.unsafe("orders.v1")
   private val now: Instant = Instant.parse("2026-09-04T09:00:00Z")
+
+  private val nonBlankKeyGen: Gen[String] =
+    for {
+      head <- Gen.alphaLowerChar
+      tail <- Gen.listOfN(6, Gen.oneOf(Gen.alphaLowerChar, Gen.const('.')))
+    } yield (head :: tail).mkString
+
+  private val blankStringGen: Gen[String] =
+    Gen.listOf(Gen.oneOf(' ', '\t', '\n')).map(_.mkString)
+
+  private def assertValidationError[A](
+      result: Either[KuiError, A],
+      expectedField: String,
+      clue: String = ""
+  ): KuiError =
+    result match {
+      case Left(error) =>
+        assertEquals(error.code, ErrorCode.Validation, clue)
+        assertEquals(error.details.flatMap(_.field), List(expectedField), clue)
+        error
+      case Right(value) =>
+        fail(s"expected validation refusal on '$expectedField' ($clue), got Right($value)")
+    }
 
   // ------------------------------------------------------------------------------------ create
 
@@ -31,17 +59,28 @@ final class TopicAdministrationSuite extends munit.FunSuite {
     // Refused, not clamped: silently creating a hundred partitions when ten thousand and one were asked
     // for is a topic the operator did not ask for and cannot tell apart from one they did.
     List(0, -1, NewTopicSpec.MaxPartitions + 1).foreach { count =>
-      val refusal = NewTopicSpec.of(orders, Some(count), None, Map.empty)
-      assert(refusal.isLeft, s"$count partitions should be refused")
-      assertEquals(refusal.left.toOption.map(_.details.flatMap(_.field)), Some(List("partitions")))
+      val _ = assertValidationError(
+        NewTopicSpec.of(orders, Some(count), None, Map.empty),
+        "partitions",
+        s"$count partitions should be refused"
+      )
     }
 
-    assert(NewTopicSpec.of(orders, Some(NewTopicSpec.MaxPartitions), None, Map.empty).isRight)
+    assertEquals(
+      NewTopicSpec.of(orders, Some(NewTopicSpec.MaxPartitions), None, Map.empty).map(_.partitions),
+      Right(Some(NewTopicSpec.MaxPartitions))
+    )
   }
 
   test("aReplicationFactorAboveKafkasOwnCeilingIsRefused") {
-    assert(NewTopicSpec.of(orders, None, Some(NewTopicSpec.MaxReplicationFactor + 1), Map.empty).isLeft)
-    assert(NewTopicSpec.of(orders, None, Some(0), Map.empty).isLeft)
+    val _ = assertValidationError(
+      NewTopicSpec.of(orders, None, Some(NewTopicSpec.MaxReplicationFactor + 1), Map.empty),
+      "replicationFactor"
+    )
+    val _ = assertValidationError(
+      NewTopicSpec.of(orders, None, Some(0), Map.empty),
+      "replicationFactor"
+    )
     assertEquals(
       NewTopicSpec.of(orders, None, Some(3), Map.empty).map(_.replicationFactor),
       Right(Some(3.toShort))
@@ -52,20 +91,66 @@ final class TopicAdministrationSuite extends munit.FunSuite {
     // Deliberate: Kafka's set of topic settings changes with every release, so a list held here would go
     // stale and start refusing settings the broker accepts. Only a *blank* key is refused, because that
     // one cannot be a setting on any broker.
-    assert(NewTopicSpec.of(orders, None, None, Map("not.a.real.kafka.setting" -> "7")).isRight)
-    assert(NewTopicSpec.of(orders, None, None, Map(" " -> "7")).isLeft)
+    assertEquals(
+      NewTopicSpec.of(orders, None, None, Map("not.a.real.kafka.setting" -> "7")).map(_.config),
+      Right(Map("not.a.real.kafka.setting" -> "7"))
+    )
+    val _ = assertValidationError(
+      NewTopicSpec.of(orders, None, None, Map(" " -> "7")),
+      "config"
+    )
+  }
+
+  property("newTopicSpecAcceptsAllInBoundDimensionsAndNonBlankConfig") {
+    val gen = for {
+      name <- TopicGenerators.topicName
+      partitions <- Gen.option(Gen.choose(1, NewTopicSpec.MaxPartitions))
+      rf <- Gen.option(Gen.choose(1, NewTopicSpec.MaxReplicationFactor))
+      keys <- Gen.listOfN(3, nonBlankKeyGen).map(_.distinct)
+      values <- Gen.listOfN(keys.size, Gen.alphaNumStr)
+    } yield (name, partitions, rf, keys.zip(values).toMap)
+
+    forAll(gen) { case (name, partitions, rf, config) =>
+      NewTopicSpec.of(name, partitions, rf, config) match {
+        case Right(spec) =>
+          assertEquals(spec.name, name)
+          assertEquals(spec.partitions, partitions)
+          assertEquals(spec.replicationFactor, rf.map(_.toShort))
+          assertEquals(spec.config, config)
+        case Left(error) =>
+          fail(s"expected valid NewTopicSpec, got $error")
+      }
+    }
+  }
+
+  property("newTopicSpecRefusesOutOfBoundsPartitionsAndReplicationFactors") {
+    val badPartitions = Gen.oneOf(
+      Gen.choose(Int.MinValue, 0),
+      Gen.choose(NewTopicSpec.MaxPartitions + 1, NewTopicSpec.MaxPartitions + 100_000)
+    )
+    val badRf = Gen.oneOf(
+      Gen.choose(Int.MinValue, 0),
+      Gen.choose(NewTopicSpec.MaxReplicationFactor + 1, NewTopicSpec.MaxReplicationFactor + 100_000)
+    )
+
+    forAll(badPartitions, badRf, blankStringGen) { (p, rf, blank) =>
+      val _ = assertValidationError(NewTopicSpec.of(orders, Some(p), None, Map.empty), "partitions")
+      val _ = assertValidationError(NewTopicSpec.of(orders, None, Some(rf), Map.empty), "replicationFactor")
+      val _ = assertValidationError(NewTopicSpec.of(orders, None, None, Map(blank -> "v")), "config")
+    }
   }
 
   // ------------------------------------------------------------------------------ configuration
 
   test("aKeyCannotBeSetAndRemovedByTheSameChange") {
-    val refusal = TopicConfigChange.of(Map("retention.ms" -> "1"), Set("retention.ms"))
-
-    assert(refusal.isLeft)
+    val error = assertValidationError(
+      TopicConfigChange.of(Map("retention.ms" -> "1"), Set("retention.ms")),
+      "config"
+    )
     assert(
-      refusal.left.toOption.exists(_.message.contains("retention.ms")),
+      error.message.contains("retention.ms"),
       // Kafka's own error for sending both names neither the key nor the caller's mistake.
-      refusal.left.toOption.map(_.message).toString
+      error.message
     )
   }
 
@@ -79,7 +164,41 @@ final class TopicAdministrationSuite extends munit.FunSuite {
   }
 
   test("aChangeThatChangesNothingIsRefused") {
-    assert(TopicConfigChange.of(Map.empty, Set.empty).isLeft)
+    val _ = assertValidationError(TopicConfigChange.of(Map.empty, Set.empty), "config")
+  }
+
+  property("topicConfigChangeAcceptsDisjointNonEmptyChangesAndRefusesOverlapsOrBlanks") {
+    val gen = for {
+      setKeys <- Gen.listOfN(3, nonBlankKeyGen).map(_.distinct)
+      removeKeys <- Gen.listOfN(3, nonBlankKeyGen).map(_.distinct.filterNot(setKeys.contains))
+      blank <- blankStringGen
+    } yield (setKeys, removeKeys, blank)
+
+    forAll(gen) { case (setKeys, removeKeys, blank) =>
+      val setMap = setKeys.map(_ -> "val").toMap
+      val removeSet = removeKeys.toSet
+
+      if setMap.nonEmpty || removeSet.nonEmpty then {
+        TopicConfigChange.of(setMap, removeSet) match {
+          case Right(change) =>
+            assertEquals(change.set, setMap)
+            assertEquals(change.remove, removeSet)
+          case Left(error) =>
+            fail(s"expected valid TopicConfigChange, got $error")
+        }
+      }
+
+      setKeys.headOption.foreach { shared =>
+        val error = assertValidationError(
+          TopicConfigChange.of(setMap, removeSet + shared),
+          "config"
+        )
+        assert(error.message.contains(shared), error.message)
+      }
+
+      val _ = assertValidationError(TopicConfigChange.of(Map(blank -> "1"), Set.empty), "config")
+      val _ = assertValidationError(TopicConfigChange.of(Map.empty, Set(blank)), "config")
+    }
   }
 
   // --------------------------------------------------------------------------------- partitions
@@ -87,8 +206,8 @@ final class TopicAdministrationSuite extends munit.FunSuite {
   test("aPartitionCountCanOnlyEverGoUp") {
     // Kafka has no call that removes a partition. Refusing here rather than letting the broker refuse is
     // what puts a sentence about the operator's topic on the screen instead of an exception's class name.
-    assert(PartitionPlan.of(orders, current = 6, target = 6, now).isLeft)
-    assert(PartitionPlan.of(orders, current = 6, target = 3, now).isLeft)
+    val _ = assertValidationError(PartitionPlan.of(orders, current = 6, target = 6, now), "partitions")
+    val _ = assertValidationError(PartitionPlan.of(orders, current = 6, target = 3, now), "partitions")
     assertEquals(PartitionPlan.of(orders, current = 6, target = 12, now).map(_.added), Right(6))
   }
 
@@ -99,6 +218,39 @@ final class TopicAdministrationSuite extends munit.FunSuite {
 
     assertEquals(plan.map(_.warnings.map(_.code)), Right(List(PlanWarning.KeyRouting)))
     assert(plan.exists(_.warnings.exists(_.message.contains("cannot be undone"))))
+  }
+
+  property("partitionPlanValidatesStrictIncreaseWithinMaxPartitions") {
+    val validGen = for {
+      current <- Gen.choose(0, NewTopicSpec.MaxPartitions - 1)
+      target <- Gen.choose(current + 1, NewTopicSpec.MaxPartitions)
+    } yield (current, target)
+
+    forAll(validGen) { case (current, target) =>
+      PartitionPlan.of(orders, current, target, now) match {
+        case Right(plan) =>
+          assertEquals(plan.current, current)
+          assertEquals(plan.target, target)
+          assertEquals(plan.added, target - current)
+          assertEquals(plan.warnings.map(_.code), List(PlanWarning.KeyRouting))
+        case Left(error) =>
+          fail(s"expected valid PartitionPlan($current -> $target), got $error")
+      }
+    }
+  }
+
+  property("partitionPlanRefusesNonIncreasesAndTargetsAboveMax") {
+    val invalidGen = for {
+      current <- Gen.choose(1, NewTopicSpec.MaxPartitions)
+      target <- Gen.oneOf(
+        Gen.choose(Int.MinValue, current),
+        Gen.choose(NewTopicSpec.MaxPartitions + 1, NewTopicSpec.MaxPartitions + 100_000)
+      )
+    } yield (current, target)
+
+    forAll(invalidGen) { case (current, target) =>
+      val _ = assertValidationError(PartitionPlan.of(orders, current, target, now), "partitions")
+    }
   }
 
   // ------------------------------------------------------------------------------------ delete

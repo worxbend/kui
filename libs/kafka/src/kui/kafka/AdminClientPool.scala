@@ -6,7 +6,7 @@ import cats.effect.std.Semaphore
 import cats.effect.{Async, Ref, Resource}
 import cats.syntax.all.*
 import fs2.io.file.Files
-import org.apache.kafka.clients.admin.{Admin, AdminClientConfig}
+import org.apache.kafka.clients.admin.Admin
 import org.typelevel.log4cats.Logger
 
 import kui.kafka.auth.{ClientPurpose, ConnectionProperties}
@@ -130,32 +130,6 @@ object AdminClientPool {
     val map = new java.util.HashMap[String, Object]()
     properties.unsafeValues.foreach((key, value) => map.put(key, value))
     map
-  }
-
-  /** The timeouts every KUI admin client runs under.
-    *
-    * Applied *after* the renderer and *before* the operator's overrides would be — except that the overrides
-    * already won inside `ConnectionProperties`, so they are re-applied here on top. A cluster whose
-    * `properties` set `request.timeout.ms` means it, and `AdminTuning` is the default rather than the law.
-    */
-  private def withAdminSettings(
-      rendered: ClientProperties,
-      connection: ClusterConnection,
-      clientId: ClientId
-  ): ClientProperties = {
-    import kui.kernel.cluster.PropertyValue
-
-    val tuned = ClientProperties.fromMap(
-      Map(
-        AdminClientConfig.REQUEST_TIMEOUT_MS_CONFIG ->
-          PropertyValue.Plain(connection.admin.requestTimeout.toMillis.toString),
-        AdminClientConfig.DEFAULT_API_TIMEOUT_MS_CONFIG ->
-          PropertyValue.Plain(connection.admin.apiTimeout.toMillis.toString),
-        AdminClientConfig.CLIENT_ID_CONFIG -> PropertyValue.Plain(clientId.value)
-      )
-    )
-
-    rendered ++ tuned ++ connection.overrides
   }
 
   final private class Impl[F[_]: {Async, Files}](
@@ -331,7 +305,7 @@ object AdminClientPool {
             allocated <- factory(
               connection,
               clientId,
-              withAdminSettings(properties, connection, clientId)
+              ClientTimeouts.forAdmin(properties, connection)
             ).allocated.onError(_ => releaseProperties)
             (client, releaseClient) = allocated
             // Order matters: the client has to stop using the keystore before the keystore is deleted.

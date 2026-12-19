@@ -35,21 +35,49 @@ final class TopicErrorsSuite extends FunSuite {
       codeAndStatus(TopicError.Unreachable("bad truststore", retryable = false)),
       (ErrorCode.UpstreamUnavailable, 503)
     )
+    assertEquals(codeAndStatus(TopicError.AlreadyExists(topic)), (ErrorCode.InvalidState, 409))
+    assertEquals(codeAndStatus(TopicError.Rejected("unknown config key")), (ErrorCode.Validation, 400))
   }
 
-  test("every domain case is covered, so a sixth cannot be added silently") {
-    // `TopicError` is a sealed enum, so this is the exhaustive list at the moment the suite was written.
-    // A new case makes `TopicErrors.toKui` fail to compile, which is the real enforcement; this asserts
-    // that none of the five is quietly mapped to the same code as another.
-    val codes = List(
+  test("every domain case is covered, so an eighth cannot be added silently") {
+    // Exhaustive match witness over `TopicError`, so adding a new case fails compilation under `-Werror`,
+    // and asserting distinct error codes ensures none of the seven silently collapse onto another.
+    val sampleCases: List[TopicError] = List(
       TopicError.NotFound(topic),
       TopicError.ClusterNotFound(cluster),
       TopicError.Forbidden("x"),
       TopicError.Unreachable("x", retryable = true),
-      TopicError.Unreachable("x", retryable = false)
-    ).map(error => TopicErrors.toKui(error).code)
+      TopicError.Unreachable("x", retryable = false),
+      TopicError.AlreadyExists(topic),
+      TopicError.Rejected("x")
+    )
 
-    assertEquals(codes.distinct.size, codes.size, codes.toString)
+    val mapped = sampleCases.map {
+      case e: TopicError.NotFound => TopicErrors.toKui(e).code
+      case e: TopicError.ClusterNotFound => TopicErrors.toKui(e).code
+      case e: TopicError.Forbidden => TopicErrors.toKui(e).code
+      case e: TopicError.Unreachable => TopicErrors.toKui(e).code
+      case e: TopicError.AlreadyExists => TopicErrors.toKui(e).code
+      case e: TopicError.Rejected => TopicErrors.toKui(e).code
+    }
+
+    assertEquals(mapped.distinct.size, mapped.size, mapped.toString)
+  }
+
+  test("AlreadyExists and Rejected are application errors, so neither can dim a capability") {
+    val alreadyExists = TopicErrors.toKui(TopicError.AlreadyExists(topic))
+    val rejected = TopicErrors.toKui(TopicError.Rejected("delete.topic.enable=false"))
+
+    assert(
+      alreadyExists.isInstanceOf[kui.kernel.error.ApplicationError],
+      alreadyExists.getClass.getName
+    )
+    assert(
+      rejected.isInstanceOf[kui.kernel.error.ApplicationError],
+      rejected.getClass.getName
+    )
+    assert(alreadyExists.message.contains("orders"), alreadyExists.message)
+    assert(rejected.message.contains("delete.topic.enable=false"), rejected.message)
   }
 
   test("the two 404s are different codes, because the remedies differ") {

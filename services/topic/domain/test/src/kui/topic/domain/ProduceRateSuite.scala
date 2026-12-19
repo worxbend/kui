@@ -2,6 +2,9 @@ package kui.topic.domain
 
 import java.time.{Duration, Instant}
 
+import org.scalacheck.Gen
+import org.scalacheck.Prop.forAll
+
 import kui.kernel.{BrokerId, PartitionId, TopicName}
 import kui.testkit.KuiSuite
 
@@ -87,6 +90,75 @@ final class ProduceRateSuite extends KuiSuite {
     val later = broken.sample(at.plus(Duration.ofMinutes(1)))
 
     assertEquals(ProduceRate.of(Some(healthy.sample(at)), later), None)
+  }
+
+  property("validSamplesAlwaysProduceExactNonNegativeFiniteRate") {
+    val gen = for {
+      start <- TopicGenerators.instant
+      before <- Gen.choose(0L, 1_000_000_000L)
+      delta <- Gen.choose(0L, 1_000_000_000L)
+      intervalMs <- Gen.choose(ProduceRate.MinimumInterval.toMillis, 3_600_000L)
+      partitions <- Gen.choose(0, 100)
+    } yield (start, before, delta, intervalMs, partitions)
+
+    forAll(gen) { case (start, before, delta, intervalMs, partitions) =>
+      val first = ProduceRate.Sample(start, Some(before), partitions)
+      val second = ProduceRate.Sample(start.plusMillis(intervalMs), Some(before + delta), partitions)
+      val rate = ProduceRate.of(Some(first), second)
+      val expected = delta.toDouble / (intervalMs.toDouble / 1000.0)
+
+      assertEquals(rate, Some(expected))
+      assert(rate.exists(value => value >= 0.0d && !value.isNaN && !value.isInfinite))
+    }
+  }
+
+  property("subMinimumOrNonPositiveIntervalsAlwaysRefuse") {
+    val gen = for {
+      start <- TopicGenerators.instant
+      before <- Gen.choose(0L, 1_000_000L)
+      delta <- Gen.choose(0L, 1_000_000L)
+      intervalMs <- Gen.choose(-60_000L, ProduceRate.MinimumInterval.toMillis - 1L)
+      partitions <- Gen.choose(1, 50)
+    } yield (start, before, delta, intervalMs, partitions)
+
+    forAll(gen) { case (start, before, delta, intervalMs, partitions) =>
+      val first = ProduceRate.Sample(start, Some(before), partitions)
+      val second = ProduceRate.Sample(start.plusMillis(intervalMs), Some(before + delta), partitions)
+      assertEquals(ProduceRate.of(Some(first), second), None)
+    }
+  }
+
+  property("changedPartitionCountsAlwaysRefuse") {
+    val gen = for {
+      start <- TopicGenerators.instant
+      before <- Gen.choose(0L, 1_000_000L)
+      delta <- Gen.choose(0L, 1_000_000L)
+      intervalMs <- Gen.choose(ProduceRate.MinimumInterval.toMillis, 60_000L)
+      p1 <- Gen.choose(0, 50)
+      p2 <- Gen.choose(0, 50).suchThat(_ != p1)
+    } yield (start, before, delta, intervalMs, p1, p2)
+
+    forAll(gen) { case (start, before, delta, intervalMs, p1, p2) =>
+      val first = ProduceRate.Sample(start, Some(before), p1)
+      val second = ProduceRate.Sample(start.plusMillis(intervalMs), Some(before + delta), p2)
+      assertEquals(ProduceRate.of(Some(first), second), None)
+    }
+  }
+
+  property("backwardsOffsetsAlwaysRefuse") {
+    val gen = for {
+      start <- TopicGenerators.instant
+      after <- Gen.choose(0L, 1_000_000L)
+      drop <- Gen.choose(1L, 1_000_000L)
+      intervalMs <- Gen.choose(ProduceRate.MinimumInterval.toMillis, 60_000L)
+      partitions <- Gen.choose(1, 50)
+    } yield (start, after + drop, after, intervalMs, partitions)
+
+    forAll(gen) { case (start, before, after, intervalMs, partitions) =>
+      val first = ProduceRate.Sample(start, Some(before), partitions)
+      val second = ProduceRate.Sample(start.plusMillis(intervalMs), Some(after), partitions)
+      assertEquals(ProduceRate.of(Some(first), second), None)
+    }
   }
 
   private def partition(id: Int, leader: Option[Int], latest: Long): PartitionView =

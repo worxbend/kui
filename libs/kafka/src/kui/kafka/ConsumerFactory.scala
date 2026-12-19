@@ -3,11 +3,10 @@ package kui.kafka
 import cats.effect.{Async, Resource}
 import fs2.io.file.Files
 import fs2.kafka.{AutoOffsetReset, ConsumerSettings, Deserializer}
-import org.apache.kafka.clients.consumer.ConsumerConfig
 import org.typelevel.log4cats.Logger
 
 import kui.kafka.auth.{ClientPurpose, ConnectionProperties}
-import kui.kernel.cluster.{ClientProperties, ClusterConnection, PropertyValue}
+import kui.kernel.cluster.ClusterConnection
 import kui.kernel.error.KuiError
 
 /** Turns a typed connection into fs2-kafka consumer settings.
@@ -51,7 +50,7 @@ object ConsumerFactory {
         ConnectionProperties
           .resource[F](connection, ClientPurpose.Consumer, clientId.value, log)
           .map(_.map { properties =>
-            val effective = withConsumerSettings(properties, connection)
+            val effective = ClientTimeouts.forConsumer(properties, connection)
 
             val base = ConsumerSettings[F, Array[Byte], Array[Byte]](
               Deserializer.identity[F],
@@ -65,25 +64,6 @@ object ConsumerFactory {
             groupId.fold(base)(base.withGroupId)
           })
       }
-
-  /** Applies cluster timeout defaults from `connection.admin` before re-applying `connection.overrides`,
-    * matching `AdminClientPool.withAdminSettings` so explicit operator overrides always win.
-    */
-  private def withConsumerSettings(
-      rendered: ClientProperties,
-      connection: ClusterConnection
-  ): ClientProperties = {
-    val tuned = ClientProperties.fromMap(
-      Map(
-        ConsumerConfig.REQUEST_TIMEOUT_MS_CONFIG ->
-          PropertyValue.Plain(connection.admin.requestTimeout.toMillis.toString),
-        ConsumerConfig.DEFAULT_API_TIMEOUT_MS_CONFIG ->
-          PropertyValue.Plain(connection.admin.apiTimeout.toMillis.toString)
-      )
-    )
-
-    rendered ++ tuned ++ connection.overrides
-  }
 
   /** `allow.auto.create.topics`, the consumer-side switch that stops a metadata request from creating a
     * topic. Named here rather than written as a literal so the suite that pins it and the setting itself

@@ -212,6 +212,72 @@ final class BoundedCacheSuite extends KuiIOSuite {
     }
   }
 
+  test("put fences an active getOrLoad loader so stale loads cannot overwrite the newer put value") {
+    TestControl.executeEmbed {
+      cacheOf(10, None).use { (cache, _) =>
+        for {
+          entered <- Deferred[IO, Unit]
+          release <- Deferred[IO, Unit]
+          attempts <- Ref.of[IO, Int](0)
+          staleLoad = attempts.getAndUpdate(_ + 1).flatMap {
+            case 0 => entered.complete(()).void >> release.get.as("stale")
+            case _ => IO.raiseError(new AssertionError("unexpected second load after put"))
+          }
+          leader <- cache.getOrLoad("k")(staleLoad).start
+          _ <- entered.get
+          waiter <- cache
+            .getOrLoad("k")(IO.raiseError(new AssertionError("waiter should read put value, not reload")))
+            .start
+          _ <- IO.sleep(1.millisecond)
+          _ <- cache.put("k", "fresh")
+          // Waiter is released immediately by `put` and reads "fresh" without waiting for the stale loader.
+          waiterResult <- waiter.joinWithNever
+          // Release the displaced stale loader; it must not overwrite "fresh" in the cache.
+          _ <- release.complete(())
+          leaderResult <- leader.joinWithNever
+          stored <- cache.get("k")
+          loadCount <- attempts.get
+        } yield {
+          assertEquals(waiterResult, "fresh")
+          assertEquals(leaderResult, "fresh")
+          assertEquals(stored, Some("fresh"))
+          assertEquals(loadCount, 1)
+        }
+      }
+    }
+  }
+
+  test("post-race peek hit inside joinOrLoad does not reset expireAfterWrite TTL") {
+    TestControl.executeEmbed {
+      for {
+        metrics <- FakeCacheMetrics.create[IO]
+        _ <- BoundedCache
+          .makeImpl[IO, String, String]("test.ttl", cluster, 10, Some(10.minutes), metrics)
+          .use { impl =>
+            for {
+              _ <- impl.put("k", "v1")
+              _ <- IO.sleep(6.minutes)
+              // Simulates a fiber that missed the fast-path peek before `put` and later enters `joinOrLoad`.
+              value <- impl.joinOrLoad("k")(
+                IO.raiseError(new AssertionError("post-race peek should hit without calling load"))
+              )
+              hitsAfterJoin <- metrics.countOf("hit")
+              missesAfterJoin <- metrics.countOf("miss")
+              // 6m + 5m = 11m > 10m TTL from the original `put`. If `joinOrLoad` had re-written the entry
+              // at t=6m, it would still be alive until t=16m.
+              _ <- IO.sleep(5.minutes)
+              afterExpiry <- impl.get("k")
+            } yield {
+              assertEquals(value, "v1")
+              assertEquals(hitsAfterJoin, 1)
+              assertEquals(missesAfterJoin, 0)
+              assertEquals(afterExpiry, None)
+            }
+          }
+      } yield ()
+    }
+  }
+
   test("invalidateAll drops everything, which is what a profile change needs") {
     cacheOf(10, None).use { (cache, _) =>
       for {

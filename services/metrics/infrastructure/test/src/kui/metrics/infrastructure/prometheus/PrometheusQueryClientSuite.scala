@@ -1,6 +1,6 @@
 package kui.metrics.infrastructure.prometheus
 
-import java.net.URLDecoder
+import java.net.{SocketTimeoutException, URLDecoder}
 import java.nio.charset.StandardCharsets
 import java.time.Instant
 
@@ -13,11 +13,11 @@ import cats.effect.{Deferred, IO}
 import cats.syntax.all.*
 import munit.CatsEffectSuite
 import sttp.capabilities.StreamMaxLengthExceededException
-import sttp.client4.Backend
 import sttp.client4.httpclient.fs2.HttpClientFs2Backend
 import sttp.client4.impl.cats.implicits.*
 import sttp.client4.testing.{BackendStub, ResponseStub}
-import sttp.model.StatusCode
+import sttp.client4.{basicRequest, Backend, SttpClientException}
+import sttp.model.{StatusCode, Uri}
 
 import kui.config.{MetricsSourceKind, MetricsSourceSettings, SafeUrl, UpstreamAuthConfig, UrlPolicy}
 import kui.http.upstream.{UpstreamClient, UpstreamConfig, UpstreamCredentials, UpstreamFailure}
@@ -847,6 +847,32 @@ final class PrometheusQueryClientSuite extends CatsEffectSuite {
       )
       .instant(query, at)
       .map(result => assert(result.isRight, clue(result)))
+  }
+
+  test("wrapped socket and sttp timeout causes are classified as Timeout via UpstreamInstrumentation") {
+    val wrappedSocketTimeout = new RuntimeException("transport", new SocketTimeoutException("read timed out"))
+    val sttpTimeout = new SttpClientException.TimeoutException(
+      basicRequest.get(Uri.unsafeParse("http://prometheus.example/api/v1/query")),
+      new SocketTimeoutException("connect timed out")
+    )
+    val configured = settingsFor("http://prometheus.example/base", 2.seconds)
+    val credentials = UpstreamCredentials.static[IO](configured.auth).get
+
+    List(wrappedSocketTimeout, sttpTimeout).traverse_ { failure =>
+      val backend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ => IO.raiseError(failure))
+      val physical = PrometheusQueryClient.physical[IO](
+        backend,
+        configured,
+        credentials,
+        ClusterId.unsafe("prod"),
+        PrometheusQueryMetrics.noop[IO]
+      )
+      physical.instant(query, at).map { result =>
+        assertEquals(result.left.map(_.code), Left(ErrorCode.Timeout), clue = result)
+        assert(result.left.exists(_.isInstanceOf[InfrastructureError.Timeout]), clue = result)
+      }
+    }
   }
 
   private def client(

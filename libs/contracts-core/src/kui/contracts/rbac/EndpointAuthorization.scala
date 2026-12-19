@@ -1,5 +1,7 @@
 package kui.contracts.rbac
 
+import scala.annotation.tailrec
+
 import cats.syntax.all.*
 import sttp.tapir.{AnyEndpoint, AttributeKey, EndpointIO, EndpointInput}
 
@@ -170,23 +172,34 @@ object EndpointAuthorization {
     * position of a parameter in this list is its position in the request — which is the only fact needed to
     * read its value back out of a concrete request.
     */
-  private def slots(input: EndpointInput[?]): List[Slot] =
-    leaves(input).collect {
-      case EndpointInput.FixedPath(segment, _, _) => Slot.Fixed(segment)
-      case EndpointInput.PathCapture(name, _, _) => Slot.Capture(name)
-    }
+  private def slots(input: EndpointInput[?]): Vector[Slot] = {
+    val acc = Vector.newBuilder[Slot]
 
-  private def leaves(input: EndpointInput[?]): List[EndpointInput[?]] =
-    input match {
-      case EndpointInput.Pair(left, right, _, _) => leaves(left) ++ leaves(right)
-      case EndpointIO.Pair(left, right, _, _) => leaves(left) ++ leaves(right)
-      case EndpointInput.MappedPair(wrapped, _) => leaves(wrapped)
-      case EndpointIO.MappedPair(wrapped, _) => leaves(wrapped)
-      case leaf => List(leaf)
-    }
+    @tailrec
+    def collectSlots(worklist: List[EndpointInput[?]]): Vector[Slot] =
+      worklist match {
+        case Nil => acc.result()
+        case head :: tail =>
+          head match {
+            case EndpointInput.Pair(left, right, _, _) => collectSlots(left :: right :: tail)
+            case EndpointIO.Pair(left, right, _, _) => collectSlots(left :: right :: tail)
+            case EndpointInput.MappedPair(wrapped, _) => collectSlots(wrapped :: tail)
+            case EndpointIO.MappedPair(wrapped, _) => collectSlots(wrapped :: tail)
+            case EndpointInput.FixedPath(segment, _, _) =>
+              val _ = acc.addOne(Slot.Fixed(segment))
+              collectSlots(tail)
+            case EndpointInput.PathCapture(name, _, _) =>
+              val _ = acc.addOne(Slot.Capture(name))
+              collectSlots(tail)
+            case _ => collectSlots(tail)
+          }
+      }
+
+    collectSlots(List(input))
+  }
 
   /** How many path segments this endpoint's own path is made of. */
-  def pathLength(endpoint: AnyEndpoint): Int = slots(endpoint.input).size
+  def pathLength(endpoint: AnyEndpoint): Int = slots(endpoint.input).length
 
   /** The value of one of the endpoint's path parameters, read out of a concrete request's path.
     *
@@ -200,15 +213,25 @@ object EndpointAuthorization {
     * path. A caller must treat that as a refusal, never as "no name required": a decision taken over the
     * wrong name, or over none, is the one outcome worse than a wrong refusal.
     */
-  def pathValue(endpoint: AnyEndpoint, param: String, requestSegments: List[String]): Option[String] = {
-    val declared = slots(endpoint.input)
+  def pathValue(endpoint: AnyEndpoint, param: String, requestSegments: List[String]): Option[String] =
+    pathValueFrom(slots(endpoint.input), param, requestSegments)
+
+  private def pathValueFrom(
+      declared: Vector[Slot],
+      param: String,
+      requestSegments: List[String]
+  ): Option[String] = {
     val index = declared.indexWhere {
       case Slot.Capture(Some(name)) => name == param
       case _ => false
     }
 
-    if index < 0 || requestSegments.sizeIs < declared.size then None
-    else requestSegments.drop(requestSegments.size - declared.size).lift(index)
+    if index < 0 then None
+    else {
+      val segLen = requestSegments.length
+      if segLen < declared.length then None
+      else requestSegments.drop(segLen - declared.length + index).headOption
+    }
   }
 
   final private[rbac] case class ResolvedAuthorization(
@@ -248,20 +271,24 @@ object EndpointAuthorization {
       endpoint: AnyEndpoint,
       cluster: Option[ClusterId],
       requestSegments: List[String]
-  ): Either[String, ResolvedAuthorization] =
+  ): Either[String, ResolvedAuthorization] = {
+    lazy val declared = slots(endpoint.input)
     buildRequest(endpoint, cluster)(requirement =>
-      access(endpoint, requirement, requestSegments).map(List(_))
+      access(endpoint, declared, requirement, requestSegments).map(List(_))
     )
+  }
 
   private[rbac] def resolveForDecisionWithBody(
       endpoint: AnyEndpoint,
       cluster: Option[ClusterId],
       requestSegments: List[String],
       bodyResources: Map[String, List[String]]
-  ): Either[String, ResolvedAuthorization] =
+  ): Either[String, ResolvedAuthorization] = {
+    lazy val declared = slots(endpoint.input)
     buildRequest(endpoint, cluster)(requirement =>
-      accessWithBody(endpoint, requirement, requestSegments, bodyResources)
+      accessWithBody(endpoint, declared, requirement, requestSegments, bodyResources)
     )
+  }
 
   /** The authorization question this request asks, ready for `Rbac.decide`.
     *
@@ -292,6 +319,7 @@ object EndpointAuthorization {
 
   private def accessWithBody(
       endpoint: AnyEndpoint,
+      declared: => Vector[Slot],
       requirement: ResourceRequirement,
       requestSegments: List[String],
       bodyResources: Map[String, List[String]]
@@ -311,11 +339,12 @@ object EndpointAuthorization {
         }
 
       case _ =>
-        access(endpoint, requirement, requestSegments).map(List(_))
+        access(endpoint, declared, requirement, requestSegments).map(List(_))
     }
 
   private def access(
       endpoint: AnyEndpoint,
+      declared: => Vector[Slot],
       requirement: ResourceRequirement,
       requestSegments: List[String]
   ): Either[String, ResourceAccess] =
@@ -333,7 +362,7 @@ object EndpointAuthorization {
         Right(ResourceAccess.anyNamed(requirement.resource, requirement.actions.toSeq*))
 
       case NameSource.PathParam(param) =>
-        pathValue(endpoint, param, requestSegments) match {
+        pathValueFrom(declared, param, requestSegments) match {
           case Some(value) =>
             Right(ResourceAccess(requirement.resource, Some(value), requirement.actions, None))
           case None =>
@@ -344,9 +373,10 @@ object EndpointAuthorization {
         }
 
       case NameSource.ConnectorPath(connectParam, connectorParam) =>
+        val slots = declared
         (
-          pathValue(endpoint, connectParam, requestSegments),
-          pathValue(endpoint, connectorParam, requestSegments)
+          pathValueFrom(slots, connectParam, requestSegments),
+          pathValueFrom(slots, connectorParam, requestSegments)
         ) match {
           case (Some(connect), Some(connector)) =>
             Right(ResourceAccess.connector(connect, connector, requirement.actions.toSeq*))

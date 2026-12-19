@@ -5,13 +5,23 @@ import java.time.Instant
 import scala.concurrent.duration.DurationInt
 
 import cats.effect.IO
+import cats.effect.kernel.{Ref, Resource}
 import cats.effect.testkit.TestControl
+import fs2.Stream
 import munit.CatsEffectSuite
 
-import kui.contracts.capability.{CapabilityKey, CapabilityState, ReasonCode}
-import kui.gateway.application.client.{ServiceClients, StubServiceClient}
+import kui.contracts.capability.{
+  CapabilityChange,
+  CapabilityEntry,
+  CapabilityKey,
+  CapabilityState,
+  ReasonCode
+}
+import kui.gateway.application.client.{CallContext, ServiceClient, ServiceClients, StubServiceClient}
+import kui.http.sse.SseEvent
 import kui.http.upstream.{CircuitEvent, CircuitState}
 import kui.kernel.ServiceId
+import kui.kernel.error.KuiError
 import kui.testkit.fakes.FakeStructuredLogger
 
 /** That an open circuit reaches the user.
@@ -78,6 +88,109 @@ final class CircuitFeedSuite extends CatsEffectSuite {
     run(List(CircuitState.Open, CircuitState.HalfOpen, CircuitState.Closed)).map {
       case CapabilityState.Degraded(reason) => assertEquals(reason.code, ReasonCode.Starting)
       case other => fail(s"expected degraded-starting, got $other")
+    }
+  }
+
+  test("aTransientErrorHandlingOneEventIsLoggedAndDoesNotStopSubsequentTransitions") {
+    val program = StubServiceClient[IO](cluster).flatMap { stub =>
+      for {
+        logger <- FakeStructuredLogger[IO]
+        failNext <- Ref.of[IO, Boolean](false)
+        outcome <- (for {
+          backing <- CapabilityRegistry.resource[IO](
+            RegistryConfig.Default.copy(debounce = 1.millisecond),
+            kui.observability.Telemetry.noop[IO],
+            logger
+          )
+          flaky = new CapabilityRegistry[IO] {
+            def snapshot: IO[Map[CapabilityKey, CapabilityState]] = backing.snapshot
+            def entries: IO[List[CapabilityEntry]] = backing.entries
+            def state(k: CapabilityKey): IO[CapabilityState] = backing.state(k)
+            def changes: Stream[IO, CapabilityChange] = backing.changes
+            def subscribe: Resource[IO, Stream[IO, CapabilityChange]] = backing.subscribe
+
+            def report(k: CapabilityKey, s: CapabilityState, name: Option[String]): IO[Unit] =
+              failNext.getAndSet(false).flatMap {
+                case true => IO.raiseError(new RuntimeException("transient failure"))
+                case false => backing.report(k, s, name)
+              }
+
+            def probeNow(service: ServiceId): IO[Unit] = backing.probeNow(service)
+            def attachProbe(probe: ServiceId => IO[Unit]): IO[Unit] = backing.attachProbe(probe)
+          }
+          signals <- Resource.eval(CapabilitySignals.make[IO](RegistryConfig.Default, flaky, List(cluster)))
+          _ <- CircuitFeed.resource[IO](ServiceClients.of(List(stub)), signals, logger)
+        } yield backing).use { registry =>
+          for {
+            _ <- failNext.set(true)
+            // First transition triggers the transient failure inside report.
+            _ <- stub.circuit(event(CircuitState.HalfOpen))
+            _ <- IO.sleep(100.millis)
+            // Second transition must still be processed by the surviving feed fiber.
+            _ <- stub.circuit(event(CircuitState.Open))
+            _ <- IO.sleep(1.second)
+            state <- registry.state(key)
+            warnings <- logger.entries.map(_.filter(_.level == "warn"))
+          } yield (state, warnings)
+        }
+      } yield outcome
+    }
+
+    TestControl.executeEmbed(program).map { case (state, warnings) =>
+      state match {
+        case CapabilityState.Unavailable(reason, _, _) => assertEquals(reason, ReasonCode.CircuitOpen)
+        case other => fail(s"expected subsequent Open transition to apply, got $other")
+      }
+      assertEquals(warnings.size, 1, warnings.toString)
+      assertEquals(warnings.head.throwable.map(_.getMessage), Some("transient failure"))
+    }
+  }
+
+  test("aNonFatalStreamErrorFromCircuitStatesIsLoggedCleanly") {
+    val failingClient = new ServiceClient[IO] {
+      val service: ServiceId = cluster
+      def circuitStates: Stream[IO, CircuitEvent] =
+        Stream.raiseError[IO](new RuntimeException("circuit stream died"))
+      def call[I, O](
+          endpoint: sttp.tapir.Endpoint[kui.security.SignedPrincipal, I, kui.contracts.ErrorEnvelope, O, Any],
+          input: I
+      )(ctx: CallContext): IO[Either[KuiError, O]] =
+        IO.raiseError(new UnsupportedOperationException("unused"))
+      def callPublic[I, O](
+          endpoint: sttp.tapir.PublicEndpoint[I, kui.contracts.ErrorEnvelope, O, Any],
+          input: I
+      )(ctx: CallContext): IO[Either[KuiError, O]] =
+        IO.raiseError(new UnsupportedOperationException("unused"))
+      def stream[I](
+          endpoint: sttp.tapir.Endpoint[
+            kui.security.SignedPrincipal,
+            I,
+            kui.contracts.ErrorEnvelope,
+            Stream[IO, Byte],
+            sttp.capabilities.fs2.Fs2Streams[IO]
+          ],
+          input: I
+      )(ctx: CallContext): Stream[IO, SseEvent] = Stream.empty
+    }
+
+    val program = for {
+      logger <- FakeStructuredLogger[IO]
+      warnings <- (for {
+        registry <- CapabilityRegistry.resource[IO](
+          RegistryConfig.Default,
+          kui.observability.Telemetry.noop[IO],
+          logger
+        )
+        signals <- Resource.eval(CapabilitySignals.make[IO](RegistryConfig.Default, registry, List(cluster)))
+        _ <- CircuitFeed.resource[IO](ServiceClients.of(List(failingClient)), signals, logger)
+      } yield ()).use { _ =>
+        IO.sleep(100.millis) *> logger.entries.map(_.filter(_.level == "warn"))
+      }
+    } yield warnings
+
+    TestControl.executeEmbed(program).map { warnings =>
+      assertEquals(warnings.size, 1, warnings.toString)
+      assertEquals(warnings.head.throwable.map(_.getMessage), Some("circuit stream died"))
     }
   }
 }

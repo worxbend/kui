@@ -9,14 +9,16 @@ import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 import cats.data.NonEmptyList
-import cats.effect.IO
 import cats.effect.kernel.Resource
+import cats.effect.{IO, Ref}
 import cats.syntax.all.*
 import com.sun.net.httpserver.{HttpExchange, HttpServer}
 import io.circe.Printer
 import io.circe.parser.parse
 import io.circe.syntax.*
 import munit.CatsEffectSuite
+import org.typelevel.otel4s.metrics.{Meter, MeterProvider}
+import org.typelevel.otel4s.trace.{Tracer, TracerProvider}
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.*
 import sttp.client4.impl.cats.implicits.*
@@ -182,6 +184,77 @@ final class KsqlWiringSuite extends CatsEffectSuite {
 
   test("the instrumentation scope is the one the audit line and the metrics share") {
     assertEquals(KsqlWiring.Instrumentation, "kui.ksql")
+  }
+
+  test("KsqlWiring.make allocates SSE instruments once and reuses them across stream requests") {
+    loopback(answer =
+      Some("[{\"header\":{\"schema\":\"`ID` STRING\"}},\n{\"finalMessage\":\"Limit Reached\"}]")
+    )
+      .use { ksqlServer =>
+        val pushStatement = "SELECT * FROM ORDERS EMIT CHANGES;"
+        val encodedQuery = java.net.URLEncoder.encode(pushStatement, StandardCharsets.UTF_8)
+        val streamPath = s"/internal/v1/clusters/${cluster.value}/ksql/stream"
+        val pathWithQuery = s"$streamPath?statement=$encodedQuery"
+
+        for {
+          streamMeterLookups <- Ref.of[IO, Int](0)
+          telemetry = new Telemetry[IO] {
+            def tracer(name: String): IO[Tracer[IO]] = TracerProvider.noop[IO].get(name)
+            def meter(name: String): IO[Meter[IO]] =
+              IO.whenA(name == "kui.stream")(streamMeterLookups.update(_ + 1)) *>
+                MeterProvider.noop[IO].get(name)
+          }
+          logger <- FakeStructuredLogger[IO]
+          _ <- KsqlWiring
+            .make[IO](
+              clusters = List(loopbackCluster(cluster, loopbackSettings(ksqlServer, 5.seconds))),
+              policy = UrlPolicy.Dev,
+              rbac = RbacPolicy.Disabled,
+              cursorKey = Some(Secret("test-cursor-key")),
+              telemetry = telemetry,
+              principals = loopbackCodec,
+              logger = logger
+            )
+            .use { server =>
+              val backend = TapirStreamStubInterpreter(
+                server.interceptors,
+                StreamBackendStub[IO, Fs2Streams[IO]](summon)
+              )
+                .whenServerEndpointsRunLogic(server.routes)
+                .backend()
+
+              def openOnce: IO[(Int, String)] =
+                signedFor("GET", streamPath).flatMap(principal =>
+                  basicRequest
+                    .get(Uri.unsafeParse(s"http://ksql$pathWithQuery"))
+                    .header(KuiEndpoint.PrincipalHeader, principal.value)
+                    .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+                    .send(backend)
+                    .flatMap(resp =>
+                      resp.body
+                        .through(fs2.text.utf8.decode)
+                        .compile
+                        .string
+                        .map(wire => (resp.code.code, wire))
+                    )
+                )
+
+              for {
+                atStartup <- streamMeterLookups.get
+                first <- openOnce
+                second <- openOnce
+                afterTwoStreams <- streamMeterLookups.get
+              } yield {
+                assertEquals(atStartup, 1)
+                assertEquals(first._1, 200, first._2)
+                assertEquals(second._1, 200, second._2)
+                assert(first._2.contains("event: phase"), first._2)
+                assert(second._2.contains("event: phase"), second._2)
+                assertEquals(afterTwoStreams, 1)
+              }
+            }
+        } yield ()
+      }
   }
 
   test(

@@ -3,7 +3,8 @@ package kui.allinone
 import scala.concurrent.duration.DurationInt
 
 import cats.effect.IO
-import cats.effect.kernel.Ref
+import cats.effect.kernel.{Deferred, Ref}
+import cats.effect.testkit.TestControl
 import cats.syntax.all.*
 
 import kui.contracts.ErrorEnvelope
@@ -51,38 +52,42 @@ final class InProcessStreamingSuite extends KuiIOSuite {
         )
     )
 
-  private def client(produced: Ref[IO, Int]): ServiceClient[IO] =
+  private def client(produced: Ref[IO, Int], onFinalize: IO[Unit]): ServiceClient[IO] =
     InProcessServiceClient.make[IO](
       AllInOneFixture.Cluster,
-      List(StreamingEndpoint.route(produced, verify)),
+      List(StreamingEndpoint.route(produced, verify, onFinalize)),
       interceptors = Nil,
       principals
     )
 
   test("cancellationPropagatesForStreamingEndpoints") {
-    for {
-      produced <- Ref.of[IO, Int](0)
-      // Take a handful of events and then stop reading. `take` completes the consumer, which is exactly
-      // what a browser closing a tab does to the stream on this side of the process.
-      events <- client(produced)
-        .stream(StreamingEndpoint.ticks, ())(AllInOneFixture.context)
-        .take(3)
-        .compile
-        .toList
-        .timeout(10.seconds)
-      atCancellation <- produced.get
-      // Long enough for a producer that ignored the cancellation to emit dozens more at a 10ms tick, and
-      // short enough not to slow the suite down noticeably.
-      _ <- IO.sleep(300.millis)
-      afterwards <- produced.get
-    } yield {
-      assertEquals(events.size, 3, "the consumer must receive the events it asked for")
-      assertEquals(
-        afterwards,
-        atCancellation,
-        s"the producer emitted ${afterwards - atCancellation} more events after its reader stopped; " +
-          "cancellation did not reach it"
-      )
+    TestControl.executeEmbed {
+      for {
+        produced <- Ref.of[IO, Int](0)
+        finalized <- Deferred[IO, Unit]
+        // Take a handful of events and then stop reading. `take` completes the consumer, which is exactly
+        // what a browser closing a tab does to the stream on this side of the process.
+        events <- client(produced, finalized.complete(()).void)
+          .stream(StreamingEndpoint.ticks, ())(AllInOneFixture.context)
+          .take(3)
+          .compile
+          .toList
+          .timeout(10.seconds)
+        // Prove the producer stream's finalizer actually ran rather than merely observing an absence of ticks.
+        _ <- finalized.get.timeout(1.second)
+        atCancellation <- produced.get
+        // Advance virtual time deterministically to prove no detached producer fiber keeps ticking.
+        _ <- IO.sleep(300.millis)
+        afterwards <- produced.get
+      } yield {
+        assertEquals(events.size, 3, "the consumer must receive the events it asked for")
+        assertEquals(
+          afterwards,
+          atCancellation,
+          s"the producer emitted ${afterwards - atCancellation} more events after its reader stopped; " +
+            "cancellation did not reach it"
+        )
+      }
     }
   }
 }

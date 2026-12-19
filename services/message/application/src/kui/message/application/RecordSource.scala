@@ -1,8 +1,10 @@
 package kui.message.application
 
 import java.time.Instant
+import java.util.Arrays
 
 import scala.annotation.unused
+import scala.compiletime.asMatchable
 import scala.concurrent.duration.FiniteDuration
 
 import fs2.Stream
@@ -18,7 +20,35 @@ import kui.message.domain.{BrowseRequest, TimestampType}
   * integers Spring's retry machinery writes — and a port that handed text down would have made that decision
   * inside the adapter where no test can see it.
   */
-final case class RawHeader(key: String, value: Option[Array[Byte]])
+final case class RawHeader(key: String, value: Option[Array[Byte]]) {
+
+  override def equals(other: Any): Boolean =
+    other.asMatchable match {
+      case that: RawHeader =>
+        (this eq that) || (key == that.key && RawHeader.sameBytes(value, that.value))
+      case _ => false
+    }
+
+  override def hashCode(): Int =
+    (key, RawHeader.bytesHash(value)).##
+}
+
+object RawHeader {
+  given CanEqual[RawHeader, RawHeader] = CanEqual.derived
+
+  private[application] def sameBytes(left: Option[Array[Byte]], right: Option[Array[Byte]]): Boolean =
+    (left, right) match {
+      case (None, None) => true
+      case (Some(a), Some(b)) => Arrays.equals(a, b)
+      case _ => false
+    }
+
+  private[application] def bytesHash(bytes: Option[Array[Byte]]): Int =
+    bytes match {
+      case None => 0
+      case Some(arr) => 31 + Arrays.hashCode(arr)
+    }
+}
 
 /** One record as it left the broker: nothing decoded, nothing rendered, nothing filtered.
   *
@@ -41,7 +71,44 @@ final case class RawRecord(
     keySize: Int,
     valueSize: Int,
     headersSize: Int
-)
+) {
+
+  override def equals(other: Any): Boolean =
+    other.asMatchable match {
+      case that: RawRecord =>
+        (this eq that) || (
+          partition == that.partition &&
+            offset == that.offset &&
+            timestamp == that.timestamp &&
+            timestampType == that.timestampType &&
+            RawHeader.sameBytes(key, that.key) &&
+            RawHeader.sameBytes(value, that.value) &&
+            headers == that.headers &&
+            keySize == that.keySize &&
+            valueSize == that.valueSize &&
+            headersSize == that.headersSize
+        )
+      case _ => false
+    }
+
+  override def hashCode(): Int =
+    (
+      partition,
+      offset,
+      timestamp,
+      timestampType,
+      RawHeader.bytesHash(key),
+      RawHeader.bytesHash(value),
+      headers,
+      keySize,
+      valueSize,
+      headersSize
+    ).##
+}
+
+object RawRecord {
+  given CanEqual[RawRecord, RawRecord] = CanEqual.derived
+}
 
 /** Where records come from, stated so that the use case above it never sees a Kafka type.
   *

@@ -1,5 +1,10 @@
 package kui.kernel.search
 
+import java.util.Arrays
+
+import scala.annotation.tailrec
+import scala.collection.mutable
+
 /** A searchable set of names, built once and queried many times.
   *
   * It is built inside a per-context snapshot (ADR-027) and thrown away with it, so construction cost is paid
@@ -16,12 +21,46 @@ final class NameIndex private (names: Vector[String]) {
   /** The names, case-folded once. Every match compares against these rather than re-folding per query. */
   private val folded: Vector[String] = names.map(NameIndex.fold)
 
-  /** One trigram set per name, built on first use of [[SearchMode.Fts]] and kept for the index's lifetime.
+  /** Inverted trigram index mapping each distinct trigram to the sorted, distinct document indices that
+    * contain it, built on first use of [[SearchMode.Fts]] and kept for the index's lifetime.
     *
     * `lazy` is the whole point: an index over ten thousand names costs a scan and no allocation until
     * somebody actually asks for a fuzzy match.
     */
-  private lazy val trigrams: Vector[Set[String]] = folded.map(NameIndex.trigramsOf)
+  private lazy val postingLists: Map[String, IArray[Int]] = {
+    val buckets = mutable.HashMap.empty[String, mutable.ArrayBuffer[Int]]
+
+    @tailrec
+    def indexDoc(docIdx: Int): Unit =
+      if docIdx >= folded.length then ()
+      else {
+        val doc = folded(docIdx)
+        val lastStart = doc.length - NameIndex.NGram
+        if lastStart >= 0 then {
+          @tailrec
+          def indexPos(pos: Int): Unit =
+            if pos > lastStart then ()
+            else {
+              val trigram = doc.substring(pos, pos + NameIndex.NGram)
+              val buf = buckets.getOrElseUpdate(trigram, new mutable.ArrayBuffer[Int](4))
+              if buf.isEmpty || buf.last != docIdx then {
+                val _ = buf.addOne(docIdx)
+              }
+              indexPos(pos + 1)
+            }
+
+          indexPos(0)
+        }
+        indexDoc(docIdx + 1)
+      }
+
+    indexDoc(0)
+    val result = Map.newBuilder[String, IArray[Int]]
+    buckets.foreach { (trigram, docs) =>
+      val _ = result.addOne(trigram -> IArray.from(docs))
+    }
+    result.result()
+  }
 
   /** The names matching `query` under `mode`, best first.
     *
@@ -53,14 +92,128 @@ final class NameIndex private (names: Vector[String]) {
 
   private def rankedMatches(needle: String): List[String] = {
     val wanted = NameIndex.trigramsOf(needle)
-    val scored = folded.indices.iterator
-      .map(i => (i, NameIndex.overlap(trigrams(i), wanted)))
-      .filter(_._2 > 0.0)
-      .toList
-    // `sortBy` is stable, so equal scores come out in build order rather than in whatever order the
-    // underlying sort happened to produce. That stability is a contract, not an implementation detail:
-    // without it a list would reshuffle between two identical requests.
-    scored.sortBy(-_._2).map(pair => names(pair._1))
+    val lists = wanted.iterator.flatMap(postingLists.get).toVector
+
+    if lists.isEmpty then Nil
+    else if lists.length == 1 then {
+      val docs = lists(0)
+
+      @tailrec
+      def collectSingle(pos: Int, acc: List[String]): List[String] =
+        if pos < 0 then acc
+        else collectSingle(pos - 1, names(docs(pos)) :: acc)
+
+      collectSingle(docs.length - 1, Nil)
+    } else {
+      val totalPostings = sumLengths(lists, 0, 0L)
+      // Each doc's score is `hits / wanted.size`; for a fixed query, ordering by `(-hits, docIdx)` matches
+      // `(-overlap, buildOrder)` exactly and guarantees stable build-order tie breaking.
+      val packed =
+        if totalPostings >= (names.length >>> 3).toLong then packDense(lists)
+        else packSparse(lists)
+      Arrays.sort(packed)
+
+      @tailrec
+      def collectSorted(pos: Int, acc: List[String]): List[String] =
+        if pos < 0 then acc
+        else {
+          val docIdx = (packed(pos) & 0xffffffffL).toInt
+          collectSorted(pos - 1, names(docIdx) :: acc)
+        }
+
+      collectSorted(packed.length - 1, Nil)
+    }
+  }
+
+  @tailrec
+  private def sumLengths(lists: Vector[IArray[Int]], idx: Int, acc: Long): Long =
+    if idx >= lists.length then acc
+    else sumLengths(lists, idx + 1, acc + lists(idx).length.toLong)
+
+  private def packDense(lists: Vector[IArray[Int]]): Array[Long] = {
+    val counts = new Array[Int](names.length)
+    val matched = new mutable.ArrayBuffer[Int]()
+
+    @tailrec
+    def scanLists(listIdx: Int): Unit =
+      if listIdx >= lists.length then ()
+      else {
+        val docs = lists(listIdx)
+
+        @tailrec
+        def scanDocs(pos: Int): Unit =
+          if pos >= docs.length then ()
+          else {
+            val docIdx = docs(pos)
+            val prev = counts(docIdx)
+            if prev == 0 then {
+              val _ = matched.addOne(docIdx)
+            }
+            counts(docIdx) = prev + 1
+            scanDocs(pos + 1)
+          }
+
+        scanDocs(0)
+        scanLists(listIdx + 1)
+      }
+
+    scanLists(0)
+    val maxHits = lists.length
+    val packed = new Array[Long](matched.length)
+
+    @tailrec
+    def fill(pos: Int): Unit =
+      if pos >= matched.length then ()
+      else {
+        val docIdx = matched(pos)
+        packed(pos) = ((maxHits - counts(docIdx)).toLong << 32) | docIdx.toLong
+        fill(pos + 1)
+      }
+
+    fill(0)
+    packed
+  }
+
+  private def packSparse(lists: Vector[IArray[Int]]): Array[Long] = {
+    val counts = mutable.HashMap.empty[Int, Int]
+
+    @tailrec
+    def scanLists(listIdx: Int): Unit =
+      if listIdx >= lists.length then ()
+      else {
+        val docs = lists(listIdx)
+
+        @tailrec
+        def scanDocs(pos: Int): Unit =
+          if pos >= docs.length then ()
+          else {
+            val docIdx = docs(pos)
+            val _ = counts.put(docIdx, counts.getOrElse(docIdx, 0) + 1)
+            scanDocs(pos + 1)
+          }
+
+        scanDocs(0)
+        scanLists(listIdx + 1)
+      }
+
+    scanLists(0)
+    val maxHits = lists.length
+    val packed = new Array[Long](counts.size)
+    val iter = counts.iterator
+
+    @tailrec
+    def fill(pos: Int): Unit =
+      if !iter.hasNext then ()
+      else {
+        val entry = iter.next()
+        val docIdx = entry._1
+        val hits = entry._2
+        packed(pos) = ((maxHits - hits).toLong << 32) | docIdx.toLong
+        fill(pos + 1)
+      }
+
+    fill(0)
+    packed
   }
 }
 
@@ -128,24 +281,39 @@ object NameIndex {
     */
   private[search] def fold(raw: String): String = {
     val len = raw.length
-    val builder = new java.lang.StringBuilder(len)
 
-    @annotation.tailrec
-    def appendAt(index: Int): String =
-      if index >= len then builder.toString
+    @tailrec
+    def firstChange(index: Int): Int =
+      if index >= len then -1
       else {
         val ch = raw.charAt(index)
-        if !Character.isHighSurrogate(ch) then {
-          val _ = builder.append(Character.toLowerCase(ch))
-          appendAt(index + 1)
-        } else {
-          val codePoint = raw.codePointAt(index)
-          val _ = builder.appendCodePoint(Character.toLowerCase(codePoint))
-          appendAt(index + Character.charCount(codePoint))
-        }
+        if Character.isHighSurrogate(ch) || Character.toLowerCase(ch) != ch then index
+        else firstChange(index + 1)
       }
 
-    appendAt(0)
+    val start = firstChange(0)
+    if start < 0 then raw
+    else {
+      val builder = new java.lang.StringBuilder(len)
+      val _ = builder.append(raw, 0, start)
+
+      @tailrec
+      def appendAt(index: Int): String =
+        if index >= len then builder.toString
+        else {
+          val ch = raw.charAt(index)
+          if !Character.isHighSurrogate(ch) then {
+            val _ = builder.append(Character.toLowerCase(ch))
+            appendAt(index + 1)
+          } else {
+            val codePoint = raw.codePointAt(index)
+            val _ = builder.appendCodePoint(Character.toLowerCase(codePoint))
+            appendAt(index + Character.charCount(codePoint))
+          }
+        }
+
+      appendAt(start)
+    }
   }
 
   /** The distinct trigrams of an already folded string. Shorter than [[NGram]] gives the empty set. */

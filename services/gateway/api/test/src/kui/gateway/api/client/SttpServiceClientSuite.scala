@@ -1,16 +1,24 @@
 package kui.gateway.api.client
 
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 
-import scala.concurrent.duration.DurationInt
+import scala.concurrent.duration.{Duration, DurationInt}
 
 import cats.effect.IO
+import cats.effect.kernel.Ref
+import cats.effect.testkit.TestControl
 import cats.syntax.all.*
+import fs2.Stream
 import io.circe.parser.decode
 import io.circe.{Decoder, Encoder, Json}
 import munit.CatsEffectSuite
 import org.typelevel.otel4s.oteljava.testkit.trace.TracesTestkit
+import sttp.capabilities.fs2.Fs2Streams
+import sttp.client4.impl.cats.implicits.*
+import sttp.client4.testing.{ResponseStub, StreamBackendStub}
+import sttp.model.StatusCode
 import sttp.tapir.*
 import sttp.tapir.json.circe.jsonBody
 
@@ -677,6 +685,144 @@ final class SttpServiceClientSuite extends CatsEffectSuite {
         refusedResult.left.exists(_.isInstanceOf[InfrastructureError]),
         s"expected InfrastructureError on connection refusal, got $refusedResult"
       )
+    }
+  }
+
+  test(
+    "streamBytes in resource mode sets readTimeout, times out header open as UpstreamRejection, and maps TimeoutException"
+  ) {
+    val endpoint = AlertsStreamEndpoint.endpoint[IO]
+    val openTimeout = 200.millis
+
+    val program = for {
+      capturedTimeout <- Ref.of[IO, Option[Duration]](None)
+      slowHeaders = StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF { request =>
+          capturedTimeout.set(Some(request.options.readTimeout)) *>
+            IO.sleep(10.seconds).as(ResponseStub.adjust(Stream.empty.covary[IO], StatusCode.Ok))
+        }
+      timedOut <- kui.testkit.fakes.FakeStructuredLogger[IO].flatMap { logger =>
+        SttpServiceClient
+          .resource[IO](
+            Fixture.Cluster,
+            Fixture.config(timeout = openTimeout),
+            PrincipalCodec.inProcess[IO],
+            Telemetry.noop[IO],
+            logger,
+            slowHeaders
+          )
+          .use(_.streamBytes(endpoint, cluster)(Fixture.context(Some(cluster))).compile.drain.attempt)
+      }
+      transportTimeout = StreamBackendStub[IO, Fs2Streams[IO]](
+        summon[sttp.monad.MonadError[IO]]
+      ).whenAnyRequest
+        .thenRespondF(_ => IO.raiseError(new TimeoutException("socket read timed out")))
+      mapped <- kui.testkit.fakes.FakeStructuredLogger[IO].flatMap { logger =>
+        SttpServiceClient
+          .resource[IO](
+            Fixture.Cluster,
+            Fixture.config(timeout = openTimeout),
+            PrincipalCodec.inProcess[IO],
+            Telemetry.noop[IO],
+            logger,
+            transportTimeout
+          )
+          .use(_.streamBytes(endpoint, cluster)(Fixture.context(Some(cluster))).compile.drain.attempt)
+      }
+      seenTimeout <- capturedTimeout.get
+    } yield (seenTimeout, timedOut, mapped)
+
+    TestControl.executeEmbed(program).map { case (seenTimeout, timedOut, mapped) =>
+      val expected = InfrastructureError.Timeout(Fixture.Cluster.value, openTimeout.toMillis)
+      assertEquals(seenTimeout, Some(openTimeout: Duration))
+      assertEquals(timedOut, Left(SttpServiceClient.UpstreamRejection(expected)))
+      assertEquals(mapped, Left(SttpServiceClient.UpstreamRejection(expected)))
+      assertEquals(
+        kui.gateway.api.StreamRelay.terminalErrorOf(timedOut.left.toOption, Fixture.Cluster.value),
+        expected
+      )
+    }
+  }
+
+  test("streamBytes in over mode enforces callTimeout on response-header acquisition") {
+    val endpoint = AlertsStreamEndpoint.endpoint[IO]
+    val openTimeout = 200.millis
+
+    val program = {
+      val slowHeaders =
+        StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+          .thenRespondF(_ =>
+            IO.sleep(10.seconds).as(ResponseStub.adjust(Stream.empty.covary[IO], StatusCode.Ok))
+          )
+      val client = SttpServiceClient.over[IO](
+        Fixture.Cluster,
+        "http://cluster.in-process",
+        PrincipalCodec.inProcess[IO],
+        slowHeaders,
+        callTimeout = openTimeout
+      )
+      client.streamBytes(endpoint, cluster)(Fixture.context(Some(cluster))).compile.drain.attempt
+    }
+
+    TestControl.executeEmbed(program).map { result =>
+      assertEquals(
+        result,
+        Left(
+          SttpServiceClient.UpstreamRejection(
+            InfrastructureError.Timeout(Fixture.Cluster.value, openTimeout.toMillis)
+          )
+        )
+      )
+    }
+  }
+
+  test(
+    "streamBytes in both resource and over modes leaves body streaming unbounded past the header timeout"
+  ) {
+    val endpoint = AlertsStreamEndpoint.endpoint[IO]
+    val openTimeout = 200.millis
+    val payload = "event: done\ndata: {\"reason\":\"exhausted\",\"cursor\":null}\n\n"
+
+    val slowBodyBackend =
+      StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF { _ =>
+          // Headers arrive immediately; body takes 5 minutes (far past the 200ms header open timeout).
+          val body: Stream[IO, Byte] =
+            Stream.sleep[IO](5.minutes) >> Stream.emits(payload.getBytes(StandardCharsets.UTF_8).toList)
+          IO.pure(ResponseStub.adjust(body, StatusCode.Ok))
+        }
+
+    val program = for {
+      logger <- kui.testkit.fakes.FakeStructuredLogger[IO]
+      fromResource <- SttpServiceClient
+        .resource[IO](
+          Fixture.Cluster,
+          Fixture.config(timeout = openTimeout),
+          PrincipalCodec.inProcess[IO],
+          Telemetry.noop[IO],
+          logger,
+          slowBodyBackend
+        )
+        .use(_.streamBytes(endpoint, cluster)(Fixture.context(Some(cluster))).compile.to(Array))
+      overClient = SttpServiceClient.over[IO](
+        Fixture.Cluster,
+        "http://cluster.in-process",
+        PrincipalCodec.inProcess[IO],
+        slowBodyBackend,
+        callTimeout = openTimeout
+      )
+      fromOver <- overClient
+        .streamBytes(endpoint, cluster)(Fixture.context(Some(cluster)))
+        .compile
+        .to(Array)
+    } yield (
+      new String(fromResource, StandardCharsets.UTF_8),
+      new String(fromOver, StandardCharsets.UTF_8)
+    )
+
+    TestControl.executeEmbed(program).map { case (fromResource, fromOver) =>
+      assertEquals(fromResource, payload)
+      assertEquals(fromOver, payload)
     }
   }
 }

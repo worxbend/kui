@@ -114,6 +114,7 @@ final class DynamicAlertsWiringSuite extends KuiIOSuite {
       entries <- logger.entries
     } yield {
       assertEquals(meters.count(_ == "kui.kafka"), 1, clue = meters)
+      assertEquals(meters.count(_ == "kui.stream"), 1, clue = meters)
       assertEquals(
         entries.count(e => e.level == "info" && e.message.contains("no cluster is configured")),
         1,

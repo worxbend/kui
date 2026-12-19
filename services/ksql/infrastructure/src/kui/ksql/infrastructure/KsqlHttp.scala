@@ -3,10 +3,12 @@ package kui.ksql.infrastructure
 import java.nio.charset.StandardCharsets
 
 import scala.annotation.tailrec
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.{Duration, FiniteDuration}
 
-import cats.effect.kernel.Async
+import cats.effect.kernel.{Async, Resource}
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
+import fs2.concurrent.Channel
 import fs2.{Chunk, Pipe, Pull, Stream}
 import io.circe.{parser, Json}
 import sttp.capabilities.fs2.Fs2Streams
@@ -123,45 +125,76 @@ final class KsqlHttp[F[_]: Async](
     */
   def rows(statement: KsqlStatement): Stream[F, Either[KuiError, QueryFrame]] =
     Stream
-      .eval(
-        credentials.authenticateStream(
-          basicRequest
-            .post(streamRoot.addPath(QueryPath))
-            .body(payloadFor(statement.canonical))
-            .contentType(MediaType)
-            .header("Accept", MediaType)
-            .response(asStreamAlwaysUnsafe(Fs2Streams[F]))
-        )
-      )
-      .flatMap {
-        case Left(error) => Stream.emit(error.asLeft[QueryFrame])
-        case Right(request) =>
-          Stream
-            .eval(request.send(streaming))
-            .flatMap { response =>
-              if response.code.isSuccess then
-                response.body
-                  .through(boundedLines(MaxStreamFrameBytes))
-                  .map {
-                    case Left(error) => Some(Left(error))
-                    case Right(line) => frameOf(line)
-                  }
-                  .unNone
-              else
-                // A failure status on a stream arrives before any frame, so it is the whole answer.
-                // `asStreamAlwaysUnsafe` has already handed the body over as a stream, so it is drained
-                // under a strict byte ceiling in order to recover ksqlDB's own sentence about what was wrong.
-                Stream
-                  .eval(
-                    response.body
-                      .take(MaxErrorResponseBytes)
-                      .through(fs2.text.utf8.decode)
-                      .compile
-                      .string
-                  )
-                  .map(body => errorFrom(response.code, body).asLeft[QueryFrame])
+      .eval(Channel.bounded[F, Either[KuiError, QueryFrame]](StreamChannelCapacity))
+      .flatMap { channel =>
+        val responseAs = fromMetadata(
+          ignore.map(_ => none[String]),
+          ConditionalResponseAs(
+            _.isSuccess,
+            asStreamAlways(Fs2Streams[F]) { body =>
+              body
+                .through(boundedLines(MaxStreamFrameBytes))
+                .map {
+                  case Left(error) => Some(Left(error))
+                  case Right(line) => frameOf(line)
+                }
+                .unNone
+                .takeThrough(_.isRight)
+                .evalMap(frame => channel.send(frame).void)
+                .compile
+                .drain
+                .as(none[String])
             }
-            .interruptAfter(streamTimeout)
+          ),
+          ConditionalResponseAs(
+            _ => true,
+            asStreamAlways(Fs2Streams[F]) { body =>
+              // A failure status on a stream arrives before any frame, so it is the whole answer.
+              // Drain under a strict byte ceiling inside the managed response scope to recover ksqlDB's
+              // own sentence about what was wrong.
+              body
+                .take(MaxErrorResponseBytes)
+                .through(fs2.text.utf8.decode)
+                .compile
+                .string
+                .map(Some(_))
+            }
+          )
+        )
+
+        Stream
+          .eval(
+            credentials.authenticateStream(
+              basicRequest
+                .post(streamRoot.addPath(QueryPath))
+                .body(payloadFor(statement.canonical))
+                .contentType(MediaType)
+                .header("Accept", MediaType)
+                .readTimeout(Duration.Inf)
+                .response(responseAs)
+            )
+          )
+          .flatMap {
+            case Left(error) => Stream.emit(error.asLeft[QueryFrame])
+            case Right(request) =>
+              val pump: F[Unit] =
+                request
+                  .send(streaming)
+                  .flatMap { response =>
+                    response.body.traverse_(errorBody =>
+                      channel.send(errorFrom(response.code, errorBody).asLeft[QueryFrame]).void
+                    )
+                  }
+                  .handleErrorWith(failure => channel.send(thrown(failure).asLeft[QueryFrame]).void)
+                  .guarantee(channel.close.void)
+
+              Stream
+                .resource(
+                  Resource.make(Async[F].unit)(_ => channel.close.void) *> pump.background
+                )
+                .flatMap(_ => channel.stream)
+                .interruptAfter(streamTimeout)
+          }
       }
       .handleErrorWith(failure => Stream.emit(thrown(failure).asLeft[QueryFrame]))
 
@@ -379,6 +412,9 @@ object KsqlHttp {
   /** The most bytes buffered for a single newline-delimited push-query frame before terminating the stream.
     */
   val MaxStreamFrameBytes: Int = 1024 * 1024
+
+  /** Bounded hand-off capacity between the HTTP response pump and downstream SSE subscribers. */
+  private val StreamChannelCapacity: Int = 16
 
   /** Splits an upstream byte stream into UTF-8 lines while enforcing a strict per-line byte ceiling so a
     * hostile or newline-free upstream cannot exhaust JVM heap.

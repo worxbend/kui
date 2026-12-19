@@ -188,10 +188,18 @@ object ResendRequest {
   */
 final case class ResendFailure(sourceOffset: Offset, error: KuiError)
 
+object ResendFailure {
+  given CanEqual[ResendFailure, ResendFailure] = CanEqual.derived
+}
+
 /** How far a resend got. `read` and `produced` are separate numbers because they differ whenever retention
   * removed part of the source under the copy, and reporting only one of them hides that.
   */
 final case class ResendResult(read: Long, produced: Long, failures: List[ResendFailure])
+
+object ResendResult {
+  given CanEqual[ResendResult, ResendResult] = CanEqual.derived
+}
 
 /** Empty a topic's partitions up to their current end (MS-008).
   *

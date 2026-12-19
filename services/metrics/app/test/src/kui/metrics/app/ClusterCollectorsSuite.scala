@@ -91,4 +91,76 @@ final class ClusterCollectorsSuite extends KuiIOSuite {
       assertEquals(listening, false)
     }
   }
+
+  test("duplicate ClusterIds in reconcile profiles acquire once and leak no resources") {
+    for {
+      opened <- Ref.of[IO, List[String]](Nil)
+      closed <- Ref.of[IO, List[String]](Nil)
+      build = (c: ClusterConfig) =>
+        Resource.make(opened.update(_ :+ c.name).as(c.name))(name => closed.update(_ :+ name))
+      _ <- ClusterCollectors.resource[IO, String](Nil)(build).use { live =>
+        for {
+          _ <- live.reconcile(List(config("a").copy(name = "first"), config("a").copy(name = "second")))
+          snapshot <- live.current
+          _ = assertEquals(snapshot.values.map(_._2).toList, List("second"))
+        } yield ()
+      }
+      wasOpened <- opened.get
+      wasClosed <- closed.get
+    } yield {
+      assertEquals(wasOpened, List("second"))
+      assertEquals(wasClosed, List("second"))
+    }
+  }
+
+  test("a failing stale release still closes remaining stale collectors and creates healthy replacements") {
+    val boom = new IllegalStateException("release failed")
+    for {
+      closed <- Ref.of[IO, Set[String]](Set.empty)
+      build = (c: ClusterConfig) =>
+        Resource.make(IO.pure(c.name)) { name =>
+          closed.update(_ + name) *>
+            IO.whenA(name == "a")(IO.raiseError(boom))
+        }
+      _ <- ClusterCollectors.resource[IO, String](List(config("a"), config("b")))(build).use { live =>
+        for {
+          outcome <- live
+            .reconcile(List(config("a").copy(name = "a-next"), config("c")))
+            .attempt
+          snapshot <- live.current
+          released <- closed.get
+        } yield {
+          assert(outcome.left.exists(_ eq boom), clue = outcome)
+          assertEquals(released, Set("a", "b"))
+          assertEquals(snapshot.values.map(_._2).toSet, Set("a-next", "c"))
+        }
+      }
+      finalReleased <- closed.get
+    } yield assertEquals(finalReleased, Set("a", "b", "a-next", "c"))
+  }
+
+  test("cancelling reconcile right as acquisition completes never leaks the acquired resource") {
+    for {
+      acquired <- Ref.of[IO, Int](0)
+      released <- Ref.of[IO, Int](0)
+      _ <- (1 to 25).toList.traverse_ { idx =>
+        for {
+          justAcquired <- Deferred[IO, Unit]
+          build = (_: ClusterConfig) =>
+            Resource.make(acquired.update(_ + 1) *> justAcquired.complete(()).as(s"v-$idx"))(_ =>
+              released.update(_ + 1)
+            )
+          _ <- ClusterCollectors.resource[IO, String](Nil)(build).use { live =>
+            for {
+              fiber <- live.reconcile(List(config("a"))).start
+              _ <- justAcquired.get
+              _ <- fiber.cancel
+            } yield ()
+          }
+        } yield ()
+      }
+      totalAcquired <- acquired.get
+      totalReleased <- released.get
+    } yield assertEquals(totalReleased, totalAcquired)
+  }
 }
