@@ -9,19 +9,12 @@ import kui.cluster.application.fakes.FakeClusterConfigStore
 import kui.cluster.domain.*
 import kui.kernel.ClusterId
 import kui.kernel.cluster.ClusterSecurity
-import kui.kernel.error.ErrorCode
+import kui.kernel.error.{ErrorCode, InfrastructureError}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 
-/** Removing a cluster, and the one removal the deployment's own configuration file forbids.
-  *
-  * `ClusterWriteUseCase.delete`'s own comment states it — "a cluster this deployment also declares in its
-  * *static* configuration cannot be removed at all: the store record would go, the next resolve would put the
-  * configured profile straight back, and the operator would watch a row they deleted reappear" — and nothing
-  * asserted it. Inverting the guard left `./mill services.cluster.__.test` at 509/509 green.
-  *
-  * The other half is asserted beside it, because a refusal-only case would pass just as well against a use
-  * case that refused everything: a stored cluster is removed, and the registry no longer resolves it.
+/** Writing and removing clusters through `ClusterWriteUseCase`: create, update, delete, optimistic
+  * concurrency conflicts, store outages, and the static-configuration delete guard.
   */
 final class ClusterWriteUseCaseSuite extends KuiIOSuite {
 
@@ -29,10 +22,22 @@ final class ClusterWriteUseCaseSuite extends KuiIOSuite {
 
   private val at: Instant = Instant.parse("2026-09-06T10:00:00Z")
 
-  private def profile(id: String, version: ProfileVersion, origin: ProfileOrigin): ClusterProfile =
+  final private case class Rig(
+      registry: ClusterRegistry[IO],
+      store: FakeClusterConfigStore[IO],
+      writes: ClusterWriteUseCase[IO],
+      logger: FakeStructuredLogger[IO]
+  )
+
+  private def profile(
+      id: String,
+      version: ProfileVersion,
+      origin: ProfileOrigin,
+      name: Option[String] = None
+  ): ClusterProfile =
     ClusterProfileFixtures.build(
       id = id,
-      name = s"Cluster $id",
+      name = name.getOrElse(s"Cluster $id"),
       security = ClusterSecurity.Plaintext,
       version = version,
       origin = origin
@@ -43,20 +48,132 @@ final class ClusterWriteUseCaseSuite extends KuiIOSuite {
   private def rig(
       static: List[ClusterProfile],
       stored: List[ClusterProfile]
-  ): Resource[IO, (ClusterRegistry[IO], ClusterWriteUseCase[IO])] =
+  ): Resource[IO, Rig] =
     for {
       logger <- Resource.eval(FakeStructuredLogger[IO])
       store <- Resource.eval(FakeClusterConfigStore.make[IO](stored))
       registry <- ClusterRegistry.make[IO](static, store, clock, logger)
-    } yield (registry, ClusterWriteUseCase.make[IO](registry, store, logger))
+    } yield Rig(registry, store, ClusterWriteUseCase.make[IO](registry, store, logger), logger)
+
+  test("put creates a new cluster at ProfileVersion.Static and reloads the registry before returning") {
+    val candidate = profile("prod", ProfileVersion.Static, ProfileOrigin.Stored, name = Some("Prod EU"))
+
+    rig(static = Nil, stored = Nil).use { env =>
+      for {
+        _ <- env.logger.reset
+        outcome <- env.writes.put(candidate, ProfileVersion.Static)
+        resolved <- env.registry.resolve(Prod)
+        entries <- env.logger.entries
+      } yield {
+        val written = outcome.fold(error => fail(s"expected create to succeed, got $error"), identity)
+        assertEquals(written.version, ProfileVersion.unsafe(1L))
+        assertEquals(written.origin, ProfileOrigin.Stored)
+        assertEquals(written.displayName, "Prod EU")
+        assertEquals(resolved, Right(written))
+
+        val writeLogs = entries.filter(_.message == "a cluster was written")
+        assertEquals(writeLogs.size, 1, entries.toString)
+        assertEquals(writeLogs.head.level, "info")
+        assertEquals(
+          writeLogs.head.context,
+          Map(
+            "service.name" -> ClusterService.Id.value,
+            "operation" -> ClusterWriteUseCase.Operation,
+            "cluster.id" -> "prod",
+            "version.from" -> "0",
+            "version.to" -> "1"
+          )
+        )
+      }
+    }
+  }
+
+  test("put updates an existing cluster at its matching version and reloads the registry") {
+    val existing = profile("prod", ProfileVersion.unsafe(1L), ProfileOrigin.Stored, name = Some("Prod v1"))
+    val updated = profile("prod", ProfileVersion.unsafe(1L), ProfileOrigin.Stored, name = Some("Prod v2"))
+
+    rig(static = Nil, stored = List(existing)).use { env =>
+      for {
+        _ <- env.logger.reset
+        outcome <- env.writes.put(updated, ProfileVersion.unsafe(1L))
+        resolved <- env.registry.resolve(Prod)
+        entries <- env.logger.entries
+      } yield {
+        val written = outcome.fold(error => fail(s"expected update to succeed, got $error"), identity)
+        assertEquals(written.version, ProfileVersion.unsafe(2L))
+        assertEquals(written.origin, ProfileOrigin.Stored)
+        assertEquals(written.displayName, "Prod v2")
+        assertEquals(resolved, Right(written))
+
+        val writeLogs = entries.filter(_.message == "a cluster was written")
+        assertEquals(writeLogs.size, 1, entries.toString)
+        assertEquals(writeLogs.head.context.get("version.from"), Some("1"))
+        assertEquals(writeLogs.head.context.get("version.to"), Some("2"))
+      }
+    }
+  }
+
+  test("put propagates ConfigVersionConflict, logs a warning, and leaves the registry snapshot unchanged") {
+    val existing = profile("prod", ProfileVersion.unsafe(2L), ProfileOrigin.Stored, name = Some("Prod v2"))
+    val stale = profile("prod", ProfileVersion.unsafe(1L), ProfileOrigin.Stored, name = Some("Stale Edit"))
+
+    rig(static = Nil, stored = List(existing)).use { env =>
+      for {
+        before <- env.registry.snapshot
+        _ <- env.logger.reset
+        outcome <- env.writes.put(stale, ProfileVersion.unsafe(1L))
+        after <- env.registry.snapshot
+        entries <- env.logger.entries
+      } yield {
+        assertEquals(outcome.left.map(_.code), Left(ErrorCode.ConfigVersionConflict))
+        assertEquals(after, before)
+
+        val warnings = entries.filter(_.level == "warn")
+        assertEquals(warnings.size, 1, entries.toString)
+        assert(warnings.head.message.contains("the cluster could not be written"), warnings.head.message)
+        assertEquals(
+          warnings.head.context,
+          Map(
+            "service.name" -> ClusterService.Id.value,
+            "operation" -> ClusterWriteUseCase.Operation,
+            "cluster.id" -> "prod"
+          )
+        )
+      }
+    }
+  }
+
+  test("put propagates store-unreachable errors, logs a warning, and leaves the registry unchanged") {
+    val existing = profile("prod", ProfileVersion.unsafe(1L), ProfileOrigin.Stored)
+    val edited = profile("prod", ProfileVersion.unsafe(1L), ProfileOrigin.Stored, name = Some("Edited"))
+
+    rig(static = Nil, stored = List(existing)).use { env =>
+      for {
+        before <- env.registry.snapshot
+        _ <- env.store.fail(InfrastructureError.Unreachable("kui-store", "TimeoutException"))
+        _ <- env.logger.reset
+        outcome <- env.writes.put(edited, ProfileVersion.unsafe(1L))
+        after <- env.registry.snapshot
+        entries <- env.logger.entries
+      } yield {
+        assertEquals(outcome.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+        assertEquals(after, before)
+
+        val warnings = entries.filter(_.level == "warn")
+        assertEquals(warnings.size, 1, entries.toString)
+        assert(warnings.head.message.contains("the cluster could not be written"), warnings.head.message)
+        assertEquals(warnings.head.context.get("cluster.id"), Some("prod"))
+      }
+    }
+  }
 
   test("a cluster the configuration file declares is refused, and stays resolvable afterwards") {
     val declared = profile("prod", ProfileVersion.Static, ProfileOrigin.Static)
 
-    rig(static = List(declared), stored = Nil).use { (registry, writes) =>
+    rig(static = List(declared), stored = Nil).use { env =>
       for {
-        outcome <- writes.delete(Prod, ProfileVersion.Static)
-        still <- registry.resolve(Prod)
+        outcome <- env.writes.delete(Prod, ProfileVersion.Static)
+        still <- env.registry.resolve(Prod)
       } yield {
         assertEquals(outcome.left.map(_.code), Left(ErrorCode.InvalidState))
         // The message names the file the operator has to change, because a refusal that does not say
@@ -73,17 +190,84 @@ final class ClusterWriteUseCaseSuite extends KuiIOSuite {
   test("a cluster only the store declares is removed, and the registry stops resolving it") {
     val storedOnly = profile("prod", ProfileVersion.unsafe(1L), ProfileOrigin.Stored)
 
-    rig(static = Nil, stored = List(storedOnly)).use { (registry, writes) =>
+    rig(static = Nil, stored = List(storedOnly)).use { env =>
       for {
-        before <- registry.resolve(Prod)
-        outcome <- writes.delete(Prod, ProfileVersion.unsafe(1L))
-        after <- registry.resolve(Prod)
+        before <- env.registry.resolve(Prod)
+        _ <- env.logger.reset
+        outcome <- env.writes.delete(Prod, ProfileVersion.unsafe(1L))
+        after <- env.registry.resolve(Prod)
+        entries <- env.logger.entries
       } yield {
         assert(before.isRight, "the fixture must start with the cluster present")
         assertEquals(outcome, Right(()))
         // Reloaded before answering: a caller that removed a cluster and could still read it back would
         // reasonably retry the delete.
         assertEquals(after.left.map(_.code), Left(ErrorCode.ClusterNotFound))
+
+        val removedLogs = entries.filter(_.message == "a cluster was removed")
+        assertEquals(removedLogs.size, 1, entries.toString)
+        assertEquals(removedLogs.head.level, "info")
+        assertEquals(
+          removedLogs.head.context,
+          Map(
+            "service.name" -> ClusterService.Id.value,
+            "operation" -> ClusterWriteUseCase.Operation,
+            "cluster.id" -> "prod",
+            "version.from" -> "1"
+          )
+        )
+      }
+    }
+  }
+
+  test("delete propagates store version conflict, logs a warning, and leaves the registry unchanged") {
+    val storedOnly = profile("prod", ProfileVersion.unsafe(2L), ProfileOrigin.Stored)
+
+    rig(static = Nil, stored = List(storedOnly)).use { env =>
+      for {
+        before <- env.registry.snapshot
+        _ <- env.logger.reset
+        outcome <- env.writes.delete(Prod, ProfileVersion.unsafe(1L))
+        after <- env.registry.snapshot
+        entries <- env.logger.entries
+      } yield {
+        assertEquals(outcome.left.map(_.code), Left(ErrorCode.ConfigVersionConflict))
+        assertEquals(after, before)
+
+        val warnings = entries.filter(_.level == "warn")
+        assertEquals(warnings.size, 1, entries.toString)
+        assert(warnings.head.message.contains("the cluster could not be removed"), warnings.head.message)
+        assertEquals(
+          warnings.head.context,
+          Map(
+            "service.name" -> ClusterService.Id.value,
+            "operation" -> ClusterWriteUseCase.Operation,
+            "cluster.id" -> "prod"
+          )
+        )
+      }
+    }
+  }
+
+  test("delete propagates store-unreachable errors, logs a warning, and leaves the registry unchanged") {
+    val storedOnly = profile("prod", ProfileVersion.unsafe(2L), ProfileOrigin.Stored)
+
+    rig(static = Nil, stored = List(storedOnly)).use { env =>
+      for {
+        before <- env.registry.snapshot
+        _ <- env.store.fail(InfrastructureError.Unreachable("kui-store", "TimeoutException"))
+        _ <- env.logger.reset
+        outcome <- env.writes.delete(Prod, ProfileVersion.unsafe(2L))
+        after <- env.registry.snapshot
+        entries <- env.logger.entries
+      } yield {
+        assertEquals(outcome.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+        assertEquals(after, before)
+
+        val warnings = entries.filter(_.level == "warn")
+        assertEquals(warnings.size, 1, entries.toString)
+        assert(warnings.head.message.contains("the cluster could not be removed"), warnings.head.message)
+        assertEquals(warnings.head.context.get("cluster.id"), Some("prod"))
       }
     }
   }
@@ -92,16 +276,16 @@ final class ClusterWriteUseCaseSuite extends KuiIOSuite {
     val overlaid = profile("prod", ProfileVersion.unsafe(2L), ProfileOrigin.StaticThenStored)
 
     rig(static = List(profile("prod", ProfileVersion.Static, ProfileOrigin.Static)), stored = List(overlaid))
-      .use { (_, writes) =>
-        writes
+      .use { env =>
+        env.writes
           .delete(Prod, ProfileVersion.unsafe(2L))
           .map(outcome => assertEquals(outcome.left.map(_.code), Left(ErrorCode.InvalidState)))
       }
   }
 
   test("a cluster nothing declares is a 404 and not a silent success") {
-    rig(static = Nil, stored = Nil).use { (_, writes) =>
-      writes
+    rig(static = Nil, stored = Nil).use { env =>
+      env.writes
         .delete(Prod, ProfileVersion.Static)
         .map(outcome => assertEquals(outcome.left.map(_.code), Left(ErrorCode.ClusterNotFound)))
     }

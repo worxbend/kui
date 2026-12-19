@@ -129,11 +129,13 @@ object CircuitBreaker {
       state: CircuitState,
       consecutiveFailures: Int,
       openedAt: Option[Instant],
+      openedAtMonotonic: Option[FiniteDuration],
       probeInFlight: Boolean,
       lastError: Option[String]
   )
 
-  private val initial: Memory = Memory(CircuitState.Closed, 0, None, probeInFlight = false, None)
+  private val initial: Memory =
+    Memory(CircuitState.Closed, 0, None, None, probeInFlight = false, None)
 
   private val AdmittedNonProbe: Either[Instant, Boolean] = Right(false)
 
@@ -207,34 +209,35 @@ object CircuitBreaker {
       memory.get.flatMap { current =>
         if current.state == CircuitState.Closed then Temporal[F].pure(AdmittedNonProbe)
         else
-          Clock[F].realTimeInstant.flatMap { now =>
-            memory
-              .modify { state =>
-                state.state match {
-                  case CircuitState.Closed => (state, AdmittedNonProbe)
+          for {
+            nowMono <- Clock[F].monotonic
+            nowWall <- Clock[F].realTimeInstant
+            decision <- memory.modify { state =>
+              state.state match {
+                case CircuitState.Closed => (state, AdmittedNonProbe)
 
-                  case CircuitState.Open =>
-                    val since = state.openedAt.getOrElse(now)
-                    if now.toEpochMilli - since.toEpochMilli >= resetTimeout.toMillis then
-                      (state.copy(state = CircuitState.HalfOpen, probeInFlight = true), Right(true))
-                    else (state, Left(since))
+                case CircuitState.Open =>
+                  val since = state.openedAt.getOrElse(nowWall)
+                  val elapsed =
+                    state.openedAtMonotonic.map(opened => nowMono - opened).getOrElse(resetTimeout)
+                  if elapsed >= resetTimeout then
+                    (state.copy(state = CircuitState.HalfOpen, probeInFlight = true), Right(true))
+                  else (state, Left(since))
 
-                  case CircuitState.HalfOpen =>
-                    if state.probeInFlight then (state, Left(state.openedAt.getOrElse(now)))
-                    else (state.copy(probeInFlight = true), Right(true))
-                }
+                case CircuitState.HalfOpen =>
+                  if state.probeInFlight then (state, Left(state.openedAt.getOrElse(nowWall)))
+                  else (state.copy(probeInFlight = true), Right(true))
               }
-              .flatMap { decision =>
-                // The transition into half-open is a transition like any other, and the registry needs it.
-                decision match {
-                  case Right(true) =>
-                    publish(CircuitState.HalfOpen, now, None)
-                      .onError(_ => onCancelled(isProbe = true).attempt.void)
-                      .as(decision)
-                  case _ => Temporal[F].pure(decision)
-                }
-              }
-          }
+            }
+            // The transition into half-open is a transition like any other, and the registry needs it.
+            result <- decision match {
+              case Right(true) =>
+                publish(CircuitState.HalfOpen, nowWall, None)
+                  .onError(_ => onCancelled(isProbe = true).attempt.void)
+                  .as(decision)
+              case _ => Temporal[F].pure(decision)
+            }
+          } yield result
       }
 
     /** A success clears everything: the failure run, the probe claim and the open timer.
@@ -259,31 +262,58 @@ object CircuitBreaker {
       }
 
     private def onFailure(isProbe: Boolean, error: Throwable): F[Unit] =
-      Clock[F].realTimeInstant.flatMap { now =>
-        val reason = failureCategory(error)
+      for {
+        nowMono <- Clock[F].monotonic
+        nowWall <- Clock[F].realTimeInstant
+        reason = failureCategory(error)
+        transition <- memory.modify { current =>
+          (current.state, isProbe) match {
+            case (CircuitState.Closed, _) =>
+              val failures = current.consecutiveFailures + 1
+              if failures >= failureThreshold then
+                (
+                  Memory(
+                    CircuitState.Open,
+                    failures,
+                    Some(nowWall),
+                    Some(nowMono),
+                    probeInFlight = false,
+                    Some(reason)
+                  ),
+                  Some(CircuitState.Open)
+                )
+              else
+                (
+                  current.copy(consecutiveFailures = failures, lastError = Some(reason)),
+                  None
+                )
 
-        memory
-          .modify { current =>
-            val failures = current.consecutiveFailures + 1
-
-            if isProbe || failures >= failureThreshold then
+            case (CircuitState.HalfOpen, true) =>
               // A failed probe reopens with a *fresh* timer: the upstream had its chance and is
               // still unwell, so the next probe should be another full reset away, not immediate.
               (
-                Memory(CircuitState.Open, failures, Some(now), probeInFlight = false, Some(reason)),
+                Memory(
+                  CircuitState.Open,
+                  current.consecutiveFailures + 1,
+                  Some(nowWall),
+                  Some(nowMono),
+                  probeInFlight = false,
+                  Some(reason)
+                ),
                 Some(CircuitState.Open)
               )
-            else
-              (
-                current.copy(consecutiveFailures = failures, lastError = Some(reason)),
-                Option.when(current.state != CircuitState.Closed)(CircuitState.Closed)
-              )
+
+            case (CircuitState.Open, _) | (CircuitState.HalfOpen, false) =>
+              // Late failures from concurrent closed-state calls must not reset the open timer,
+              // publish duplicate Open transitions, or clobber an active half-open probe.
+              (current, None)
           }
-          .flatMap {
-            case Some(next) => publish(next, now, Some(reason))
-            case None => Temporal[F].unit
-          }
-      }
+        }
+        _ <- transition match {
+          case Some(next) => publish(next, nowWall, Some(reason))
+          case None => Temporal[F].unit
+        }
+      } yield ()
 
     /** A bounded diagnostic category, never an exception message.
       *
@@ -293,16 +323,19 @@ object CircuitBreaker {
       */
     private def failureCategory(error: Throwable): String =
       if error eq UnsuccessfulResponse then UnsuccessfulResponseCategory
-      else
-        error match {
-          case _: javax.net.ssl.SSLException => TlsFailure
-          case _: java.net.UnknownHostException | _: java.nio.channels.UnresolvedAddressException =>
-            DnsFailure
-          case _: java.net.SocketTimeoutException | _: java.util.concurrent.TimeoutException =>
-            TimeoutFailure
-          case _ if Failover.isConnectionFailure(error) => ConnectionFailure
-          case _ => TransportFailure
+      else if Failover.hasCause(error) {
+          case _: javax.net.ssl.SSLException => true
+          case _ => false
         }
+      then TlsFailure
+      else if Failover.hasCause(error) {
+          case _: java.net.UnknownHostException | _: java.nio.channels.UnresolvedAddressException => true
+          case _ => false
+        }
+      then DnsFailure
+      else if Failover.isTimeoutCause(error) then TimeoutFailure
+      else if Failover.isConnectionFailure(error) then ConnectionFailure
+      else TransportFailure
 
     /** Leaves a closed circuit's failure streak untouched for a terminal local contract failure.
       *
@@ -312,20 +345,27 @@ object CircuitBreaker {
       */
     private def onIgnoredFailure(isProbe: Boolean): F[Unit] =
       Temporal[F].whenA(isProbe) {
-        Clock[F].realTimeInstant.flatMap { now =>
-          memory
-            .modify { current =>
+        for {
+          nowMono <- Clock[F].monotonic
+          nowWall <- Clock[F].realTimeInstant
+          transition <- memory.modify { current =>
+            if current.state == CircuitState.HalfOpen then
               (
                 current.copy(
                   state = CircuitState.Open,
-                  openedAt = Some(now),
+                  openedAt = Some(nowWall),
+                  openedAtMonotonic = Some(nowMono),
                   probeInFlight = false
                 ),
-                current.lastError
+                Some(current.lastError)
               )
-            }
-            .flatMap(lastError => publish(CircuitState.Open, now, lastError))
-        }
+            else (current, None)
+          }
+          _ <- transition match {
+            case Some(lastError) => publish(CircuitState.Open, nowWall, lastError)
+            case None => Temporal[F].unit
+          }
+        } yield ()
       }
 
     /** Releases a probe claim whose call was cancelled before it could answer.
@@ -340,16 +380,25 @@ object CircuitBreaker {
       */
     private def onCancelled(isProbe: Boolean): F[Unit] =
       Temporal[F].whenA(isProbe) {
-        Clock[F].realTimeInstant.flatMap { now =>
-          memory.update(current =>
-            current.copy(
-              state = CircuitState.Open,
-              openedAt = Some(now),
-              probeInFlight = false,
-              lastError = Some(ProbeCancelled)
-            )
-          ) *> publish(CircuitState.Open, now, Some(ProbeCancelled))
-        }
+        for {
+          nowMono <- Clock[F].monotonic
+          nowWall <- Clock[F].realTimeInstant
+          transition <- memory.modify { current =>
+            if current.state == CircuitState.HalfOpen then
+              (
+                current.copy(
+                  state = CircuitState.Open,
+                  openedAt = Some(nowWall),
+                  openedAtMonotonic = Some(nowMono),
+                  probeInFlight = false,
+                  lastError = Some(ProbeCancelled)
+                ),
+                true
+              )
+            else (current, false)
+          }
+          _ <- Temporal[F].whenA(transition)(publish(CircuitState.Open, nowWall, Some(ProbeCancelled)))
+        } yield ()
       }
 
     /** Hands a transition to the subscribers without ever making the caller wait for them.

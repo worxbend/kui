@@ -7,8 +7,10 @@ import sttp.tapir.AnyEndpoint
 import kui.connect.contract.ConnectEndpoints
 import kui.connect.domain.ConnectorOperation
 import kui.contracts.KuiEndpoint
-import kui.contracts.rbac.{EndpointAuthorization, NameSource}
-import kui.security.rbac.{Action, Resource}
+import kui.contracts.rbac.{EndpointAuthorization, EndpointDecision, NameSource}
+import kui.kernel.{ClusterId, RoleName, UserName}
+import kui.security.rbac.*
+import kui.security.{Principal, PrincipalKind}
 
 /** The properties every endpoint of this service has to have, enumerated rather than spot-checked.
   *
@@ -25,20 +27,92 @@ final class ConnectContractSuite extends FunSuite {
     assertEquals(undeclared.flatMap(_.info.name), Nil)
   }
 
-  test("the three writes need CONNECT:OPERATE on the Connect cluster named in the path") {
-    // Named by the path parameter and not unnamed: `Resource.Connect.isNamed` is true, so every grant
-    // carries a pattern, and `Permission.covers` matches a pattern only against a name. An unnamed
-    // requirement here would be a permission no role file could ever satisfy.
+  test("the three writes need CONNECTOR:OPERATE via ConnectorPath, with parent CONNECT:OPERATE fallback") {
     val writes = ConnectEndpoints.writes.flatMap(_.attribute(EndpointAuthorization.Key).toList)
 
     assertEquals(writes.size, 3)
+    assert(Resource.Connector.isNamed)
     assert(Resource.Connect.isNamed)
     writes.foreach { declared =>
-      assertEquals(declared.requirements.map(_.resource), List(Resource.Connect))
-      assertEquals(declared.requirements.flatMap(_.actions).toSet, Set(Action.ConnectOperate))
+      assertEquals(declared.requirements.map(_.resource), List(Resource.Connector))
+      assertEquals(declared.requirements.flatMap(_.actions).toSet, Set(Action.ConnectorOperate))
       assertEquals(
         declared.requirements.map(_.name),
-        List(NameSource.PathParam(ConnectEndpoints.ConnectNameParam))
+        List(
+          NameSource.ConnectorPath(ConnectEndpoints.ConnectNameParam, ConnectEndpoints.ConnectorNameParam)
+        )
+      )
+    }
+
+    val cluster = ClusterId.unsafe("local")
+    val role = RoleName.unsafe("ops")
+    val caller = Principal(UserName.unsafe("ada"), Set(role), PrincipalKind.Session)
+    val segments =
+      List(
+        "internal",
+        "v1",
+        "clusters",
+        "local",
+        "connect",
+        "payments",
+        "connectors",
+        "orders-sink",
+        "restart"
+      )
+
+    def policyFor(resource: Resource, pattern: String, action: Action): RbacPolicy =
+      RbacPolicy(
+        roles = List(
+          Role(
+            name = role,
+            clusters = Set(cluster),
+            subjects = Nil,
+            permissions = List(
+              RbacPolicy.permission(
+                resource,
+                Some(ResourcePattern.compile(pattern).getOrElse(fail(s"bad pattern $pattern"))),
+                Set(action)
+              )
+            )
+          )
+        ),
+        defaultRole = None
+      )
+
+    ConnectEndpoints.writes.foreach { ep =>
+      assertEquals(
+        EndpointDecision.decide(
+          policyFor(Resource.Connector, "payments/orders-sink", Action.ConnectorOperate),
+          caller,
+          ClusterFlags.Writable,
+          ep,
+          Some(cluster),
+          segments
+        ),
+        Right(Decision.Allowed)
+      )
+      assertEquals(
+        EndpointDecision.decide(
+          policyFor(Resource.Connect, "payments", Action.ConnectOperate),
+          caller,
+          ClusterFlags.Writable,
+          ep,
+          Some(cluster),
+          segments
+        ),
+        Right(Decision.Allowed)
+      )
+      assert(
+        EndpointDecision
+          .decide(
+            policyFor(Resource.Connector, "payments/other-sink", Action.ConnectorOperate),
+            caller,
+            ClusterFlags.Writable,
+            ep,
+            Some(cluster),
+            segments
+          )
+          .exists(!_.isAllowed)
       )
     }
   }

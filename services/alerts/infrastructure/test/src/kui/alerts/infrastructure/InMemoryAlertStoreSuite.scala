@@ -69,8 +69,14 @@ final class InMemoryAlertStoreSuite extends CatsEffectSuite {
   private def framesFor(held: InMemoryAlertStore[IO])(writes: IO[Unit]): IO[List[ClusterId]] =
     for {
       seen <- Ref.of[IO, List[ClusterId]](Nil)
+      warmUpTick <- Ref.of[IO, Long](0L)
       watching <- held.changes.evalMap(id => seen.update(_ :+ id)).compile.drain.start
-      _ <- (held.record(warmUp, opening(List(event("warm-up:/probe", at))), at) >> IO.sleep(20.millis))
+      _ <- (warmUpTick
+        .getAndUpdate(_ + 1L)
+        .flatMap(tick =>
+          held
+            .record(warmUp, opening(List(event("warm-up:/probe", at.plusMillis(tick)))), at.plusMillis(tick))
+        ) >> IO.sleep(20.millis))
         .untilM_(seen.get.map(_.contains(warmUp)))
       _ <- writes
       _ <- held.record(sentinel, opening(List(event("sentinel:/probe", at))), at)
@@ -414,7 +420,7 @@ final class InMemoryAlertStoreSuite extends CatsEffectSuite {
     store.use { held =>
       framesFor(held)(
         held.record(cluster, Evaluation(Nil, Nil, Nil, AlertRuleState.empty, Nil), at) >>
-          held.record(cluster, opening(List(event("broker-1:/var", at))), at)
+          held.record(cluster, opening(List(event("broker-1:/var", at.plusSeconds(1)))), at.plusSeconds(1))
       ).map(frames => assertEquals(frames, List(cluster)))
     }
   }

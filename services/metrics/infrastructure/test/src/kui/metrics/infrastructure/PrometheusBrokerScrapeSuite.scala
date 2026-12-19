@@ -2,7 +2,8 @@ package kui.metrics.infrastructure
 
 import java.time.Instant
 
-import cats.effect.IO
+import cats.effect.{IO, Ref}
+import sttp.capabilities.StreamMaxLengthExceededException
 import sttp.client4.httpclient.fs2.HttpClientFs2Backend
 import sttp.client4.impl.cats.implicits.*
 import sttp.client4.testing.{BackendStub, ResponseStub, StubBody}
@@ -10,7 +11,8 @@ import sttp.client4.{Backend, Response}
 import sttp.model.StatusCode
 
 import kui.config.SafeUrl
-import kui.kernel.error.ErrorCode
+import kui.http.upstream.BoundedResponse
+import kui.kernel.error.{ErrorCode, InfrastructureError}
 import kui.metrics.infrastructure.prometheus.{PrometheusTestResponse, PrometheusTestServer}
 import kui.testkit.KuiIOSuite
 
@@ -126,8 +128,72 @@ final class PrometheusBrokerScrapeSuite extends KuiIOSuite {
 
           scrape
             .sample(at)
-            .map(result => assertEquals(result.left.map(_.code), Left(ErrorCode.UpstreamUnavailable)))
+            .map {
+              case Left(InfrastructureError.Remote(code, message, Nil)) =>
+                assertEquals(code, ErrorCode.UpstreamUnavailable)
+                assert(message.contains("could not be understood"), message)
+                assert(message.contains(s"$limit-byte limit"), message)
+              case other => fail(s"expected malformed size-limit Remote failure, got $other")
+            }
         }
       }
+  }
+
+  test("stub responses exceeding the UTF-8 byte ceiling are rejected as malformed and limit is clamped") {
+    val limit = 16L
+    // 10 Euro signs = 10 UTF-16 code units (<= 16), 30 UTF-8 bytes (> 16).
+    val multibyteBody = "#" + ("\u20ac" * 10)
+    val stubBackend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ => IO.pure(ResponseStub.adjust(multibyteBody, StatusCode.Ok): Response[StubBody]))
+
+    for {
+      seenMax <- Ref.of[IO, Option[Long]](None)
+      clampedBackend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF { request =>
+          seenMax
+            .set(request.options.maxResponseBodyLength)
+            .as(ResponseStub.adjust("ab", StatusCode.Ok): Response[StubBody])
+        }
+      fromMultibyte <- new PrometheusBrokerScrape[IO](stubBackend, url, limit).sample(at)
+      fromClamped <- new PrometheusBrokerScrape[IO](clampedBackend, url, 0L).sample(at)
+      configuredMax <- seenMax.get
+    } yield {
+      fromMultibyte match {
+        case Left(InfrastructureError.Remote(code, message, Nil)) =>
+          assertEquals(code, ErrorCode.UpstreamUnavailable)
+          assert(message.contains(s"$limit-byte limit"), message)
+        case other => fail(s"expected malformed Remote failure for UTF-8 overflow, got $other")
+      }
+      assertEquals(configuredMax, Some(1L))
+      fromClamped match {
+        case Left(InfrastructureError.Remote(code, message, Nil)) =>
+          assertEquals(code, ErrorCode.UpstreamUnavailable)
+          assert(message.contains("1-byte limit"), message)
+        case other => fail(s"expected malformed Remote failure for clamped limit, got $other")
+      }
+    }
+  }
+
+  test("BoundedResponse.LimitExceeded and StreamMaxLengthExceededException classify as malformed") {
+    val limit = 64L
+
+    def failingWith(cause: Throwable): PrometheusBrokerScrape[IO] = {
+      val backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ => IO.raiseError(cause))
+      new PrometheusBrokerScrape[IO](backend, url, limit)
+    }
+
+    for {
+      fromBounded <- failingWith(new RuntimeException("outer", BoundedResponse.LimitExceeded(limit)))
+        .sample(at)
+      fromSttp <- failingWith(new RuntimeException("outer", StreamMaxLengthExceededException(limit)))
+        .sample(at)
+    } yield List(fromBounded, fromSttp).foreach {
+      case Left(InfrastructureError.Remote(code, message, Nil)) =>
+        assertEquals(code, ErrorCode.UpstreamUnavailable)
+        assert(message.contains("could not be understood"), message)
+        assert(message.contains(s"$limit-byte limit"), message)
+      case other => fail(s"expected malformed size-limit Remote failure, got $other")
+    }
   }
 }

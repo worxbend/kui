@@ -6,6 +6,7 @@ import cats.data.NonEmptySet
 import munit.FunSuite
 import sttp.tapir.DecodeResult
 
+import kui.contracts.KernelDecodeFailure
 import kui.kernel.browse.{Direction, IsolationLevel, SeekMode}
 import kui.kernel.{Offset, PartitionId}
 import kui.message.contract.BrowseParams.given
@@ -182,17 +183,27 @@ final class BrowseParamsSuite extends FunSuite {
     Direction.All.foreach { direction =>
       assertEquals(BrowseParams.directionCodec.decode(direction.wire), DecodeResult.Value(direction))
       assertEquals(
-        BrowseParams.directionCodec.decode(direction.wire.toLowerCase),
+        BrowseParams.directionCodec.decode(s" ${direction.wire.toLowerCase} "),
         DecodeResult.Value(direction)
       )
       assertEquals(BrowseParams.directionCodec.encode(direction), direction.wire)
     }
     IsolationLevel.All.foreach { level =>
       assertEquals(BrowseParams.isolationCodec.decode(level.wire), DecodeResult.Value(level))
+      assertEquals(
+        BrowseParams.isolationCodec.decode(s" ${level.wire.toLowerCase} "),
+        DecodeResult.Value(level)
+      )
       assertEquals(BrowseParams.isolationCodec.encode(level), level.wire)
     }
-    assert(BrowseParams.directionCodec.decode("sideways").isInstanceOf[DecodeResult.Failure])
-    assert(BrowseParams.isolationCodec.decode("read_whatever").isInstanceOf[DecodeResult.Failure])
+    BrowseParams.directionCodec.decode("sideways") match {
+      case DecodeResult.Error(_, KernelDecodeFailure(error)) => assertEquals(error.fieldName, "direction")
+      case other => fail(s"expected KernelDecodeFailure for direction, got $other")
+    }
+    BrowseParams.isolationCodec.decode("read_whatever") match {
+      case DecodeResult.Error(_, KernelDecodeFailure(error)) => assertEquals(error.fieldName, "isolation")
+      case other => fail(s"expected KernelDecodeFailure for isolation, got $other")
+    }
   }
 
   test("browse vocabulary is decoded independently of the host locale") {

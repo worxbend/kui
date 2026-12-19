@@ -14,7 +14,7 @@ import sttp.client4.testing.{BackendStub, ResponseStub, StubBody}
 import sttp.model.StatusCode
 
 import kui.config.{HttpTlsConfig, SafeUrl, UrlPolicy}
-import kui.http.upstream.{CircuitState, HttpTls, UpstreamClient, UpstreamConfig}
+import kui.http.upstream.{BoundedResponse, CircuitState, HttpTls, UpstreamClient, UpstreamConfig}
 import kui.kernel.error.{ErrorCode, InfrastructureError}
 import kui.kernel.{ServiceId, Subject}
 import kui.observability.Telemetry
@@ -744,6 +744,44 @@ final class RegistryHttpSuite extends KuiIOSuite {
         // Oversized responses must neither be retried (1 normal + 1 oversized = 2 calls) nor trip the circuit.
         assertEquals(requests.get(), 2)
         assertEquals(outcome._3, CircuitState.Closed)
+      }
+    }
+  }
+
+  test("BoundedResponse.LimitExceeded causes and multi-byte UTF-8 overflow map to responseTooLarge") {
+    val limit = 16L
+    val wrappedLimit: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ => IO.raiseError(new RuntimeException("wrapped", BoundedResponse.LimitExceeded(limit))))
+    // 10 multi-byte UTF-8 characters = 10 UTF-16 units (<= 16), 30 UTF-8 bytes (> 16).
+    val multibyteBody = "[\"" + ("\u20ac" * 10) + "\"]"
+    val multibyteBackend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ => IO.pure(ResponseStub.adjust(multibyteBody, StatusCode.Ok)))
+
+    for {
+      fromCause <- new RegistryHttp[IO](
+        wrappedLimit,
+        base,
+        RegistryCredentials.anonymous[IO],
+        maxResponseBytes = limit
+      ).subjects
+      fromUtf8 <- new RegistryHttp[IO](
+        multibyteBackend,
+        base,
+        RegistryCredentials.anonymous[IO],
+        maxResponseBytes = limit
+      ).subjects
+    } yield {
+      fromCause match {
+        case Left(InfrastructureError.Remote(code, message, Nil)) =>
+          assertEquals(code, ErrorCode.UpstreamUnavailable)
+          assert(message.contains(s"$limit-byte limit"), message)
+        case other => fail(s"expected responseTooLarge Remote error, got $other")
+      }
+      fromUtf8 match {
+        case Left(InfrastructureError.Remote(code, message, Nil)) =>
+          assertEquals(code, ErrorCode.UpstreamUnavailable)
+          assert(message.contains(s"$limit-byte limit"), message)
+        case other => fail(s"expected responseTooLarge Remote error for UTF-8 body, got $other")
       }
     }
   }

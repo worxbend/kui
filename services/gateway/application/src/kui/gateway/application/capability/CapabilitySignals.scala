@@ -5,7 +5,7 @@ import cats.syntax.all.*
 
 import kui.contracts.capability.{CapabilityKey, ReasonCode}
 import kui.kernel.ServiceId
-import kui.kernel.error.{InfrastructureError, KuiError}
+import kui.kernel.error.{ApplicationError, DomainError, InfrastructureError, KuiError}
 
 /** Where the four raw inputs of the fold are kept between observations.
   *
@@ -106,13 +106,26 @@ final class CapabilitySignals[F[_]: Async] private (
 object CapabilitySignals {
 
   /** Maps a transport failure to the capability [[ReasonCode]] shown to operators, classified by failure case
-    * rather than by HTTP status or error code.
+    * rather than by HTTP status or error code, while preserving upstream timeout and auth reasons carried in
+    * [[InfrastructureError.Remote]].
+    *
+    * Exhaustive over the sealed [[KuiError]] hierarchy with no wildcard so adding a new error case is checked
+    * at compile time (`-Werror`).
     */
   def reasonOf(error: KuiError): ReasonCode = error match {
     case InfrastructureError.CircuitOpen(_, _) => ReasonCode.CircuitOpen
     case InfrastructureError.Timeout(_, _) => ReasonCode.UpstreamTimeout
     case InfrastructureError.AuthFailed(_) => ReasonCode.UpstreamAuth
-    case _ => ReasonCode.UpstreamUnavailable
+    case InfrastructureError.Remote(code, _, _) =>
+      ReasonCode.ofCode(code) match {
+        case ReasonCode.Unknown => ReasonCode.UpstreamUnavailable
+        case known => known
+      }
+    case InfrastructureError.Unreachable(_, _) | InfrastructureError.Upstream(_, _) |
+        InfrastructureError.SerdeUnavailable(_, _) =>
+      ReasonCode.UpstreamUnavailable
+    case _: DomainError | _: ApplicationError =>
+      ReasonCode.UpstreamUnavailable
   }
 
   def make[F[_]: Async](

@@ -17,6 +17,7 @@ import kui.gateway.contract.dto.AuthMeResponse
 import kui.identity.contract.dto.{AuthSettingsDto, IdentityPrincipalDto, LoginResponse}
 import kui.kernel.error.ErrorCode
 import kui.kernel.{Secret, ServiceId}
+import kui.observability.Correlation
 import kui.testkit.KuiIOSuite
 
 /** `/auth/login`, `/auth/password` and the OpenID Connect pair, driven through a real gateway.
@@ -113,6 +114,38 @@ final class SignInRoutesSuite extends KuiIOSuite {
       } yield {
         assertEquals(callbacks.last.code.code, 429, callbacks.last.body)
         assertEquals(start.code.code, 200, start.body)
+      }
+    }
+  }
+
+  test("oidcStart returns 429 KUI-AUTH-RATE-LIMITED retryable=true when pending BrowserOidcState is full") {
+    identityAnswering(oidcStarted).use { identity =>
+      BrowserOidcState.make[IO](maxEntries = 1).flatMap { states =>
+        GatewayTestServer.resource(identity = Some(identity), oidcStates = Some(states)).use { server =>
+          def freshSessionHeaders: IO[Map[String, String]] =
+            server.get(s"$api/auth/me").map { me =>
+              Map(
+                "Cookie" -> me.header("Set-Cookie").get.takeWhile(_ != ';'),
+                SessionMiddleware.CsrfHeaderName -> decode[AuthMeResponse](me.body).toOption.get.csrfToken
+              )
+            }
+
+          for {
+            firstHeaders <- freshSessionHeaders
+            secondHeaders <- freshSessionHeaders
+            firstStart <- server.post(s"$api/auth/oidc/start", firstHeaders)
+            secondStart <- server.post(s"$api/auth/oidc/start", secondHeaders)
+          } yield {
+            assertEquals(firstStart.code.code, 200, firstStart.body)
+            assertEquals(secondStart.code.code, 429, secondStart.body)
+            val problem = envelope(secondStart.body)
+            assertEquals(problem.code, SessionMiddleware.AuthRateLimitedCode)
+            assertEquals(problem.retryable, true)
+            assertEquals(problem.message, "too many pending sign-ins; try again later")
+            assert(problem.correlationId.nonEmpty, problem.toString)
+            assertEquals(secondStart.header(Correlation.HeaderName), Some(problem.correlationId))
+          }
+        }
       }
     }
   }

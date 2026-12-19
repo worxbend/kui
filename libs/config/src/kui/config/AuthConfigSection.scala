@@ -78,7 +78,11 @@ object AuthConfigSection {
   )
 
   /** Reads the section, reporting every problem in it. */
-  def decode(lookup: Lookup, indices: Indices): Problems[Draft] = {
+  def decode(lookup: Lookup, indices: Indices): Problems[Draft] =
+    decode(lookup, indices, UrlPolicy.Strict)
+
+  /** Reads the section under `policy` for outbound OIDC issuer URLs, reporting every problem in it. */
+  def decode(lookup: Lookup, indices: Indices, policy: UrlPolicy): Problems[Draft] = {
     val userIndices = indices(UsersPrefix)
 
     val raw: String = ConfigReader.withDefault(lookup, s"$Prefix.type", AuthType.Disabled.wire)
@@ -126,7 +130,7 @@ object AuthConfigSection {
         }
       })
       .map(_.toSet)
-    (authType, users, oidc(lookup), trusted)
+    (authType, users, oidc(lookup, policy), trusted)
       .mapN(Draft.apply)
       .andThen(draft => checkTypeIsUsable(lookup, draft))
   }
@@ -185,11 +189,12 @@ object AuthConfigSection {
     * written by accident. A block with an issuer and no client id is a half-finished edit and is reported as
     * such, rather than being ignored because one field was missing.
     */
-  private def oidc(lookup: Lookup): Problems[Option[OidcDraft]] =
+  private def oidc(lookup: Lookup, policy: UrlPolicy): Problems[Option[OidcDraft]] =
     ConfigReader.optional(lookup, s"$OidcPrefix.issuer") match {
       case None => none[OidcDraft].validNel
-      case Some(issuer) =>
+      case Some(rawIssuer) =>
         (
+          validateIssuer(lookup, rawIssuer, policy),
           ConfigReader.required(
             lookup,
             s"$OidcPrefix.clientId",
@@ -202,12 +207,14 @@ object AuthConfigSection {
               "the client secret, normally as env:NAME or file:PATH"
             )
             .map(SecretRef.parse),
-          ConfigReader.required(
-            lookup,
-            s"$OidcPrefix.redirectUri",
-            "the address this deployment serves the callback on, registered with the provider"
-          )
-        ).mapN { (clientId, clientSecret, redirectUri) =>
+          ConfigReader
+            .required(
+              lookup,
+              s"$OidcPrefix.redirectUri",
+              "the address this deployment serves the callback on, registered with the provider"
+            )
+            .andThen(validateRedirectUri(lookup, _))
+        ).mapN { (issuer, clientId, clientSecret, redirectUri) =>
           val configured = ConfigReader.list(lookup, s"$OidcPrefix.scopes") match {
             case Nil => OidcConfig.DefaultScopes
             case listed => listed
@@ -229,6 +236,22 @@ object AuthConfigSection {
             label = ConfigReader.withDefault(lookup, s"$OidcPrefix.label", "your identity provider")
           )
         }.map(_.some)
+    }
+
+  private def validateIssuer(lookup: Lookup, raw: String, policy: UrlPolicy): Problems[String] =
+    SafeUrl.from(raw, policy) match {
+      case Right(safe) => safe.value.validNel
+      case Left(error) => ConfigReader.problem(lookup, s"$OidcPrefix.issuer", error.message).invalidNel
+    }
+
+  /** Redirect URIs target KUI's own browser-facing callback URL (which may legitimately be localhost or a
+    * private cluster address), so loopback/private hosts are allowed while non-HTTP(S) schemes, missing
+    * hosts, and embedded credentials are refused.
+    */
+  private def validateRedirectUri(lookup: Lookup, raw: String): Problems[String] =
+    SafeUrl.from(raw, UrlPolicy.Dev) match {
+      case Right(safe) => safe.value.validNel
+      case Left(error) => ConfigReader.problem(lookup, s"$OidcPrefix.redirectUri", error.message).invalidNel
     }
 
   /** Follows the `env:` and `file:` references the draft carries.

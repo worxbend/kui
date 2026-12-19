@@ -264,4 +264,62 @@ final class LagPollUseCaseSuite extends KuiIOSuite {
       assertEquals(viewOf(result).nextPollMs, 5000L)
     )
   }
+
+  test("make: absent previous snapshot falls back to full = true even when token matches current - 1") {
+    val firstPass = snapshot(1L, List("a" -> 90L, "b" -> 80L))
+    val useCase = LagPollUseCase.make[IO](snapshotsOf(firstPass, None), Interval, IO.pure(None))
+
+    useCase
+      .poll(ConsumerRig.Cluster, Set.empty, Some(LagToken.of(ConsumerRig.Cluster, 0L).value))
+      .map { result =>
+        val view = viewOf(result)
+        assertEquals(view.full, true)
+        assertEquals(view.changed.map(_.groupId.value), List("a", "b"))
+        assertEquals(view.gone, Nil)
+        assertEquals(view.token, LagToken.of(ConsumerRig.Cluster, 1L))
+      }
+  }
+
+  test(
+    "make: concurrently shifted previous (previous.version == current.version) falls back to full resync"
+  ) {
+    // Simulates a refresh advancing `previous` to `currentPass` between `cell.get` and `previousOf`.
+    // Without verifying `previous.version == current.version - 1L`, `diff(Some(v2), v2, ...)` would emit
+    // an empty delta (`changed = Nil, full = false`) while advancing the client's token to v2.
+    val useCase =
+      LagPollUseCase.make[IO](snapshotsOf(currentPass, Some(currentPass)), Interval, IO.pure(None))
+
+    useCase
+      .poll(
+        ConsumerRig.Cluster,
+        Set.empty,
+        Some(LagToken.of(ConsumerRig.Cluster, previousPass.version).value)
+      )
+      .map { result =>
+        val view = viewOf(result)
+        assertEquals(view.full, true)
+        assertEquals(view.changed.map(_.groupId.value), List("a"))
+        assertEquals(view.changed.map(_.totalLag), List(Some(5L)))
+        assertEquals(view.gone, Nil)
+        assertEquals(view.token, currentToken)
+      }
+  }
+
+  test(
+    "make: lagging previous snapshot (previous.version < current.version - 1L) falls back to full resync"
+  ) {
+    val thirdPass = snapshot(3L, List("a" -> 99L))
+    val useCase =
+      LagPollUseCase.make[IO](snapshotsOf(thirdPass, Some(previousPass)), Interval, IO.pure(None))
+
+    useCase
+      .poll(ConsumerRig.Cluster, Set.empty, Some(LagToken.of(ConsumerRig.Cluster, 2L).value))
+      .map { result =>
+        val view = viewOf(result)
+        assertEquals(view.full, true)
+        assertEquals(view.changed.map(_.groupId.value), List("a"))
+        assertEquals(view.gone, Nil)
+        assertEquals(view.token, LagToken.of(ConsumerRig.Cluster, 3L))
+      }
+  }
 }

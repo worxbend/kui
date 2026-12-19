@@ -1,5 +1,6 @@
 package kui.topic.infrastructure
 
+import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
 
 import cats.effect.kernel.Async
@@ -10,6 +11,7 @@ import org.apache.kafka.clients.admin.{
   DescribeConfigsOptions,
   DescribeLogDirsOptions,
   ListTopicsOptions,
+  LogDirDescription,
   OffsetSpec,
   TopicDescription
 }
@@ -22,7 +24,7 @@ import org.apache.kafka.common.errors.{
 import org.apache.kafka.common.{Node, TopicCollection, TopicPartition, TopicPartitionInfo}
 import org.typelevel.log4cats.StructuredLogger
 
-import kui.kafka.admin.{AdminConversions, LogDir}
+import kui.kafka.admin.LogDir
 import kui.kafka.{
   AdminBatch,
   AdminClientPool,
@@ -88,19 +90,22 @@ final class KafkaTopicAdmin[F[_]: Async](
         // cannot answer a `listOffsets`, and `PartitionView.from` rejects a leaderless partition that
         // carries offsets anyway — an invariant that exists precisely so that a number nobody could
         // have measured never reaches a screen.
-        offsets <- listOffsets(connection, described.values.toList.flatMap(leadPartitions))
+        offsets <- listOffsets(connection, collectLeadPartitions(described.values))
         // The one call that can answer "how much disk is this topic using". It is a per-broker call and
         // it is made once per scrape, not once per page view, which is what makes it affordable here and
         // not on the topic detail page.
-        sizes <- replicaSizes(connection, described.values.toList)
+        sizes <- replicaSizes(connection, described.values)
         // The list's cleanup column, in as few round trips as the batch size allows. One
         // `describeConfigs` per row is what made this field expensive enough that nobody added it: on ten
         // thousand topics that is ten thousand calls for one string each. Batched at `ConfigBatch` = 200, it
         // is fifty.
         policies <- cleanupPolicies(connection, described.keys.toList)
-        rows <- described.toList.traverse { case (name, description) =>
-          partitionViews(cluster, name, description.partitions.asScala.toList, offsets, sizes).map {
-            partitions =>
+        result <- {
+          val warnings = List.newBuilder[MalformedPartition]
+          val rows = List.newBuilder[dom.TopicSummary]
+          described.iterator.foreach { case (name, description) =>
+            val partitions = collectPartitionViews(name, description.partitions, offsets, sizes, warnings)
+            val _ = rows.addOne(
               dom.TopicSummary.of(
                 name = name,
                 isInternal = InternalTopics
@@ -108,10 +113,15 @@ final class KafkaTopicAdmin[F[_]: Async](
                 partitions = partitions,
                 cleanupPolicy = policies.get(name)
               )
+            )
           }
+          val incomplete = listings.keySet.diff(described.keySet).map(_ -> UnreadableTopic).toMap
+          val scrapeResult = ScrapeResult(rows.result().sortBy(_.name.value), incomplete)
+          val dropped = warnings.result()
+          if dropped.isEmpty then scrapeResult.pure[F]
+          else warnMalformed(cluster, dropped).as(scrapeResult)
         }
-        incomplete = listings.keySet.diff(described.keySet).map(_ -> UnreadableTopic).toMap
-      } yield ScrapeResult(rows.sortBy(_.name.value), incomplete)
+      } yield result
     }
 
   // ---------------------------------------------------------------------------------- detail
@@ -126,7 +136,7 @@ final class KafkaTopicAdmin[F[_]: Async](
         // another tab. A configuration KUI may not read costs the header that one field and nothing
         // else, which is why this is an `attempt`-shaped read rather than a second failure mode.
         policy <- cleanupPolicy(connection, topic)
-        partitions <- partitionViews(cluster, topic, described.partitions.asScala.toList, offsets)
+        partitions <- partitionViews(cluster, topic, described.partitions, offsets)
       } yield dom.TopicDetail.of(
         name = topic,
         isInternal = InternalTopics.isInternal(topic, described.isInternal, internalPrefix),
@@ -162,7 +172,7 @@ final class KafkaTopicAdmin[F[_]: Async](
     pool.run(connection, "listTopics") { admin =>
       KafkaFutures
         .fromFuture(Async[F].delay(admin.listTopics(new ListTopicsOptions().listInternal(true)).listings()))
-        .map(_.asScala.toList.map(listing => TopicName.unsafe(listing.name) -> listing.isInternal).toMap)
+        .map(_.asScala.iterator.map(listing => TopicName.unsafe(listing.name) -> listing.isInternal).toMap)
     }
 
   /** Every topic, one future each, so that a topic KUI may not describe becomes a row in `incomplete` rather
@@ -245,8 +255,17 @@ final class KafkaTopicAdmin[F[_]: Async](
       runBatch = batch =>
         pool.run(connection, operation) { admin =>
           KafkaFutures
-            .fromFuture(Async[F].delay(admin.listOffsets(batch.map(_ -> spec).toMap.asJava).all()))
-            .map(_.asScala.toList.map((partition, info) => partition -> info.offset))
+            .fromFuture(
+              Async[F].delay {
+                val request =
+                  new java.util.HashMap[TopicPartition, OffsetSpec](math.max(16, (batch.size * 4) / 3 + 1))
+                batch.foreach { partition =>
+                  val _ = request.put(partition, spec)
+                }
+                admin.listOffsets(request).all()
+              }
+            )
+            .map(_.asScala.iterator.map { case (partition, info) => partition -> info.offset }.toList)
         },
       onAbort = (unwrapped, remaining) =>
         logger.warn(unwrapped)(
@@ -278,20 +297,25 @@ final class KafkaTopicAdmin[F[_]: Async](
     */
   private def replicaSizes(
       connection: ClusterConnection,
-      descriptions: List[TopicDescription]
+      descriptions: Iterable[TopicDescription]
   ): F[ReplicaSizes] = {
-    val brokers = descriptions
-      .flatMap(_.partitions.asScala.toList.flatMap(_.replicas.asScala.toList))
-      .map(_.id)
-      .filter(_ >= 0)
-      .distinct
-      .sorted
-      .map(BrokerId.unsafe)
+    val brokerIds = Set.newBuilder[Int]
+    descriptions.iterator.foreach { description =>
+      description.partitions.asScala.iterator.foreach { info =>
+        info.replicas.asScala.iterator.foreach { node =>
+          val id = node.id
+          if id >= 0 then {
+            val _ = brokerIds.addOne(id)
+          }
+        }
+      }
+    }
+    val brokers = brokerIds.result().toList.sorted.map(BrokerId.unsafe)
 
     if brokers.isEmpty then ReplicaSizes.unavailable.pure[F]
     else
       AdminBatch
-        .perBroker[F, BrokerId, List[LogDir]](
+        .perBroker[F, BrokerId, Map[TopicPartition, Long]](
           brokers,
           connection.admin.parallelism,
           "describeLogDirs"
@@ -308,14 +332,14 @@ final class KafkaTopicAdmin[F[_]: Async](
                   "will report no size"
               )
 
-          warn.as(ReplicaSizes(sizesOf(result.values.values.toList.flatten), unreadable))
+          warn.as(ReplicaSizes(mergeSizes(result.values.values), unreadable))
         }
   }
 
-  /** One broker's log directories. `descriptions()` and not `allDescriptions()`, so that a broker answering
-    * for itself is not lost to another broker's failure.
+  /** One broker's non-future replica sizes across all its log directories. `descriptions()` and not
+    * `allDescriptions()`, so that a broker answering for itself is not lost to another broker's failure.
     */
-  private def logDirsOf(connection: ClusterConnection, broker: BrokerId): F[List[LogDir]] =
+  private def logDirsOf(connection: ClusterConnection, broker: BrokerId): F[Map[TopicPartition, Long]] =
     pool.run(connection, "describeLogDirs") { admin =>
       Async[F].uncancelable { poll =>
         Async[F]
@@ -333,8 +357,8 @@ final class KafkaTopicAdmin[F[_]: Async](
                     val _ = future.cancel(true)
                   }
                 })
-                .map(AdminConversions.logDirs)
-            case None => Async[F].pure(List.empty[LogDir])
+                .map(replicaSizesFromLogDirs)
+            case None => Async[F].pure(Map.empty[TopicPartition, Long])
           }
       }
     }
@@ -427,27 +451,27 @@ final class KafkaTopicAdmin[F[_]: Async](
   private def partitionViews(
       cluster: ClusterId,
       topic: TopicName,
-      infos: List[TopicPartitionInfo],
+      infos: java.util.List[TopicPartitionInfo],
       offsets: OffsetBounds,
       sizes: ReplicaSizes = ReplicaSizes.unavailable
-  ): F[List[dom.PartitionView]] =
-    infos
-      .traverse { info =>
-        partitionViewEither(topic, info, offsets, sizes) match {
-          case Right(view) => Some(view).pure[F]
-          case Left(error) =>
-            logger
-              .warn(
-                Map(
-                  "cluster.id" -> cluster.value,
-                  "topic" -> topic.value,
-                  "partition" -> info.partition.toString
-                )
-              )(s"dropping malformed partition metadata reported by broker: ${error.message}")
-              .as(Option.empty[dom.PartitionView])
-        }
-      }
-      .map(_.flatten)
+  ): F[List[dom.PartitionView]] = {
+    val warnings = List.newBuilder[MalformedPartition]
+    val views = collectPartitionViews(topic, infos, offsets, sizes, warnings)
+    val dropped = warnings.result()
+    if dropped.isEmpty then views.pure[F]
+    else warnMalformed(cluster, dropped).as(views)
+  }
+
+  private def warnMalformed(cluster: ClusterId, warnings: List[MalformedPartition]): F[Unit] =
+    warnings.traverse_ { warning =>
+      logger.warn(
+        Map(
+          "cluster.id" -> cluster.value,
+          "topic" -> warning.topic.value,
+          "partition" -> warning.partitionId.toString
+        )
+      )(s"dropping malformed partition metadata reported by broker: ${warning.error.message}")
+    }
 
   /** Resolves the cluster, runs the call, logs the original exception with its stack trace, and turns
     * anything thrown into a `TopicError`.
@@ -557,26 +581,132 @@ object KafkaTopicAdmin {
     val unavailable: ReplicaSizes = ReplicaSizes(Map.empty, Set.empty)
   }
 
+  final private case class MalformedPartition(
+      topic: TopicName,
+      partitionId: Int,
+      error: ValidationError
+  )
+
+  private def collectPartitionViews(
+      topic: TopicName,
+      infos: java.util.List[TopicPartitionInfo],
+      offsets: OffsetBounds,
+      sizes: ReplicaSizes,
+      warnings: mutable.Builder[MalformedPartition, List[MalformedPartition]]
+  ): List[dom.PartitionView] = {
+    val views = List.newBuilder[dom.PartitionView]
+    val iter = infos.iterator
+    while iter.hasNext do {
+      val info = iter.next()
+      partitionViewEither(topic, info, offsets, sizes) match {
+        case Right(view) =>
+          val _ = views.addOne(view)
+        case Left(error) =>
+          val _ = warnings.addOne(MalformedPartition(topic, info.partition, error))
+      }
+    }
+    views.result()
+  }
+
+  private def replicaSizesFromLogDirs(
+      raw: java.util.Map[String, LogDirDescription]
+  ): Map[TopicPartition, Long] = {
+    val totals = mutable.HashMap.empty[TopicPartition, Long]
+    Option(raw).foreach { dirs =>
+      val dirIter = dirs.values.iterator
+      while dirIter.hasNext do {
+        val description = dirIter.next()
+        Option(description).flatMap(d => Option(d.replicaInfos)).foreach { replicas =>
+          val repIter = replicas.entrySet.iterator
+          while repIter.hasNext do {
+            val entry = repIter.next()
+            val info = entry.getValue
+            if !info.isFuture then {
+              val partition = entry.getKey
+              val current = totals.get(partition) match {
+                case Some(existing) => existing
+                case None => 0L
+              }
+              totals(partition) = current + info.size
+            }
+          }
+        }
+      }
+    }
+    totals.toMap
+  }
+
+  private def mergeSizes(
+      perBroker: Iterable[Map[TopicPartition, Long]]
+  ): Map[TopicPartition, Long] = {
+    val iter = perBroker.iterator
+    if !iter.hasNext then Map.empty
+    else {
+      val first = iter.next()
+      if !iter.hasNext then first
+      else {
+        val totals = mutable.HashMap.empty[TopicPartition, Long]
+        totals.sizeHint(first.size)
+        first.foreach { case (partition, bytes) =>
+          totals(partition) = bytes
+        }
+        while iter.hasNext do
+          iter.next().foreach { case (partition, bytes) =>
+            val current = totals.get(partition) match {
+              case Some(existing) => existing
+              case None => 0L
+            }
+            totals(partition) = current + bytes
+          }
+        totals.toMap
+      }
+    }
+  }
+
   /** Sums the replica entries of every directory by topic-partition.
     *
     * Future replicas are excluded. A `isFuture` entry is a second copy being written by an in-progress
     * `alterReplicaLogDirs` move, and counting it would report a partition as twice its size for as long as
     * the move runs.
     */
-  private[infrastructure] def sizesOf(dirs: List[LogDir]): Map[TopicPartition, Long] =
-    dirs
-      .flatMap(_.replicas)
-      .filterNot(_.isFuture)
-      .foldLeft(Map.empty[TopicPartition, Long]) { (totals, replica) =>
-        val key = new TopicPartition(replica.topic.value, replica.partition.value)
-        totals.updated(key, totals.getOrElse(key, 0L) + replica.sizeBytes)
+  private[infrastructure] def sizesOf(dirs: List[LogDir]): Map[TopicPartition, Long] = {
+    val totals = mutable.HashMap.empty[TopicPartition, Long]
+    dirs.iterator.foreach { dir =>
+      dir.replicas.iterator.foreach { replica =>
+        if !replica.isFuture then {
+          val key = new TopicPartition(replica.topic.value, replica.partition.value)
+          val current = totals.get(key) match {
+            case Some(existing) => existing
+            case None => 0L
+          }
+          totals(key) = current + replica.sizeBytes
+        }
       }
+    }
+    totals.toMap
+  }
 
   /** The partitions of a topic that have a leader, as Kafka's own key type. */
   private[infrastructure] def leadPartitions(description: TopicDescription): List[TopicPartition] =
-    description.partitions.asScala.toList
+    description.partitions.asScala.iterator
       .filter(info => leaderOf(info).isDefined)
       .map(info => new TopicPartition(description.name, info.partition))
+      .toList
+
+  private def collectLeadPartitions(descriptions: Iterable[TopicDescription]): List[TopicPartition] = {
+    val out = List.newBuilder[TopicPartition]
+    descriptions.iterator.foreach { description =>
+      val topic = description.name
+      val iter = description.partitions.iterator
+      while iter.hasNext do {
+        val info = iter.next()
+        if leaderOf(info).isDefined then {
+          val _ = out.addOne(new TopicPartition(topic, info.partition))
+        }
+      }
+    }
+    out.result()
+  }
 
   /** A partition's leader, with Kafka's two ways of saying "there isn't one" folded into `None`.
     *

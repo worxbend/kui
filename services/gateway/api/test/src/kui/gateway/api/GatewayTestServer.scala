@@ -11,7 +11,7 @@ import sttp.model.Uri
 import sttp.tapir.server.ServerEndpoint
 
 import kui.config.{AuthConfig, GatewayConfig, ServerConfig}
-import kui.gateway.api.auth.SessionMiddleware
+import kui.gateway.api.auth.{BrowserOidcState, SessionMiddleware}
 import kui.gateway.application.client.ServiceClient
 import kui.gateway.application.session.{InMemorySessionStore, SessionConfig, SessionStore}
 import kui.http.health.ReadinessCheck
@@ -120,14 +120,22 @@ object GatewayTestServer {
       // replaced by `Sync[F].pure(Instant.EPOCH)` — `./mill --no-daemon services.gateway.api.test` was
       // 1270/1270 SUCCESS over all 303 cases. A captured cookie would then be valid for the life of the
       // process and ADR-019's session lifetime would be configuration nothing measures.
-      sessionConfig: SessionConfig = SessionConfig.Default
+      sessionConfig: SessionConfig = SessionConfig.Default,
+      oidcStates: Option[BrowserOidcState[IO]] = None
   ): Resource[IO, Running] =
     for {
       logger <- Resource.eval(FakeStructuredLogger[IO])
       sessions <- InMemorySessionStore.resource[IO](sessionConfig)
       readiness = List(ReadinessCheck.always[IO]("process"))
       routes =
-        GatewayApi.routes[IO](configView(basePath, auth, rbac), readiness, sessions, extraRoutes, identity)
+        GatewayApi.routes[IO](
+          configView(basePath, auth, rbac),
+          readiness,
+          sessions,
+          extraRoutes,
+          identity,
+          oidcStates = oidcStates
+        )
       interceptors = EdgeHeaders.interceptors[IO] ++
         SessionMiddleware.interceptors[IO](
           sessions,

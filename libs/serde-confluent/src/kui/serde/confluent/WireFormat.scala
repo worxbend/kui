@@ -1,6 +1,9 @@
 package kui.serde.confluent
 
 import java.nio.ByteBuffer
+import java.util.Arrays
+
+import scala.annotation.nowarn
 
 /** The five bytes Confluent puts in front of every payload it writes, and how to read them back.
   *
@@ -83,4 +86,22 @@ object WireFormat {
 }
 
 /** One payload, unframed: which schema wrote it, and the bytes it wrote. */
-final case class Framed(schemaId: Int, body: Array[Byte])
+final case class Framed(schemaId: Int, body: Array[Byte]) {
+
+  @nowarn("msg=unmatchable type Any")
+  override def equals(other: Any): Boolean = other match {
+    case that: Framed =>
+      schemaId == that.schemaId && Arrays.equals(body, that.body)
+    case _ => false
+  }
+
+  override def hashCode(): Int =
+    31 * schemaId + Arrays.hashCode(body)
+
+  override def toString: String =
+    s"Framed($schemaId, ${body.length} bytes)"
+}
+
+object Framed {
+  given CanEqual[Framed, Framed] = CanEqual.derived
+}

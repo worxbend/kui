@@ -36,7 +36,6 @@ import kui.gateway.application.session.{Session, SessionId, SessionRef, SessionS
 import kui.gateway.contract.GatewayEndpoints
 import kui.http.{BasePath, ErrorInterceptor}
 import kui.kernel.error.ErrorCode
-import kui.observability.Correlation
 import kui.security.{Principal, PrincipalKind}
 
 /** The session and CSRF boundary every request passes through (ADR-019).
@@ -80,6 +79,9 @@ object SessionMiddleware {
 
   /** The cookie name ADR-019 fixes. */
   val CookieName: String = "kui_session"
+
+  /** Wire error code emitted when gateway authentication or session creation is rate-limited (HTTP 429). */
+  private[auth] val AuthRateLimitedCode: String = "KUI-AUTH-RATE-LIMITED"
 
   /** The header a non-`GET` cookie-authenticated request must echo the session's CSRF secret in.
     *
@@ -363,8 +365,9 @@ object SessionMiddleware {
             responder,
             request,
             StatusCode.Unauthorized,
-            "KUI-UNAUTHENTICATED",
-            "this session was replaced; retry with the current session"
+            ErrorCode.Unauthenticated.wire,
+            "this session was replaced; retry with the current session",
+            retryable = ErrorCode.Unauthenticated.retryable
           )
         )
       else if session.isEmpty && apiSession then
@@ -373,8 +376,9 @@ object SessionMiddleware {
             responder,
             request,
             StatusCode.TooManyRequests,
-            "KUI-AUTH-RATE-LIMITED",
-            "too many new sessions; try again later"
+            AuthRateLimitedCode,
+            "too many new sessions; try again later",
+            retryable = true
           )
         )
       else if signInRequired && session.forall(_.principal.kind == PrincipalKind.Anonymous) then
@@ -383,8 +387,9 @@ object SessionMiddleware {
             responder,
             request,
             StatusCode.Unauthorized,
-            "KUI-UNAUTHENTICATED",
-            "sign in to access this resource"
+            ErrorCode.Unauthenticated.wire,
+            "sign in to access this resource",
+            retryable = ErrorCode.Unauthenticated.retryable
           )
         )
       else
@@ -469,7 +474,14 @@ object SessionMiddleware {
             "session.ref" -> session.fold("-")(active => SessionRef.of(active.id).value)
           )
         )(s"CSRF rejected: $reason")
-        response <- respond[F, B](responder, request, StatusCode.Forbidden, ErrorCode.Forbidden.wire, reason)
+        response <- respond[F, B](
+          responder,
+          request,
+          StatusCode.Forbidden,
+          ErrorCode.Forbidden.wire,
+          reason,
+          retryable = ErrorCode.Forbidden.retryable
+        )
       } yield response
 
     def respond[F[_]: Sync, B](
@@ -477,12 +489,13 @@ object SessionMiddleware {
         request: ServerRequest,
         status: StatusCode,
         code: String,
-        message: String
+        message: String,
+        retryable: Boolean
     ): F[ServerResponse[B]] =
       for {
-        correlationId <- request.header(Correlation.HeaderName).getOrElse("").pure[F]
+        correlationId <- ErrorInterceptor.correlationIdOf[F](request)
         at <- Clock[F].realTimeInstant
-        body = ErrorEnvelope(code, message, Nil, correlationId, at, retryable = false)
+        body = ErrorEnvelope(code, message, Nil, correlationId.value, at, retryable = retryable)
         response <- responder.apply(request, ValuedEndpointOutput(forbiddenOutput, (status, body)))
       } yield response
   }

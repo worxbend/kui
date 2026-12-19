@@ -437,6 +437,22 @@ final class UpstreamClientSuite extends CatsEffectSuite {
       Some(InfrastructureError.Timeout("schema-registry", config.callTimeout.toMillis))
     )
 
+    val req = request(Method.GET)
+    assertEquals(
+      errorFor(Left(new SttpClientException.TimeoutException(req, new RuntimeException("sttp timeout")))),
+      Some(InfrastructureError.Timeout("schema-registry", config.callTimeout.toMillis))
+    )
+    assertEquals(
+      errorFor(
+        Left(new SttpClientException.ReadException(req, new java.net.SocketTimeoutException("read timeout")))
+      ),
+      Some(InfrastructureError.Timeout("schema-registry", config.callTimeout.toMillis))
+    )
+    assertEquals(
+      errorFor(Left(new RuntimeException("outer", new java.net.http.HttpTimeoutException("http timeout")))),
+      Some(InfrastructureError.Timeout("schema-registry", config.callTimeout.toMillis))
+    )
+
     assertEquals(
       errorFor(Left(BulkheadFullException("schema-registry"))),
       Some(InfrastructureError.Timeout("schema-registry (bulkhead full)", 0))

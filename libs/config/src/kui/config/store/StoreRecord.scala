@@ -21,7 +21,11 @@ final case class StoreRecord(
     updatedBy: String,
     deleted: Boolean,
     payload: Json
-)
+) {
+  override def toString: String =
+    s"StoreRecord(envelopeVersion=$envelopeVersion, key=${key.render}, version=$version, " +
+      s"updatedAt=$updatedAt, updatedBy=$updatedBy, deleted=$deleted, payload=<redacted>)"
+}
 
 object StoreRecord {
 

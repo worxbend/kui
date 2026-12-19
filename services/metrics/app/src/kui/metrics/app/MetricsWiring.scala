@@ -46,10 +46,11 @@ final case class MetricsServer[F[_]](
   *
   * ==What it contacts, and when==
   *
-  * Exposition sources share one HTTP connection pool and start one scrape fibre per source. Each Prometheus
-  * API source instead owns an on-demand TLS-configured transport and query client, with no scrape fibre or
-  * exposition buffer. Constructing either transport dials nothing, so an unavailable remote source delays no
-  * start-up and fails no start-up.
+  * Each cluster with an exposition source owns its own HTTP connection pool, retention window and scrape
+  * fibre so live profile reconciliation can replace or release one cluster without disrupting others, while
+  * sharing pre-allocated OTel metric instruments. Each Prometheus API source likewise owns an on-demand
+  * TLS-configured transport and query client, with no scrape fibre or exposition buffer. Constructing either
+  * transport dials nothing, so an unavailable remote source delays no start-up and fails no start-up.
   *
   * A deployment where no cluster names a source builds **no** pool, no breaker and no fibre — the same
   * argument the schema service makes for a cluster with no registry. An idle upstream publishes a permanently
@@ -199,10 +200,13 @@ object MetricsWiring {
       querySourceIds = ConfiguredClusterSources.queryable(clusters, metrics).map(_._1).toSet
       _ <- Resource.eval(startupLog[F](profiles, querySourceIds, logger))
 
+      cacheMetrics <- Resource.eval(CacheMetrics.otel4s[F](meter))
+      queryMetrics <- Resource.eval(PrometheusQueryMetrics.otel4s[F](meter))
+
       live <- ClusterCollectors.resource[F, ConfiguredClusterSources[F]](clusters) { cluster =>
         for {
-          buffers <- collectors[F](List(cluster), metrics, policy, telemetry, meter, logger)
-          queries <- queryClients[F](List(cluster), metrics, policy, telemetry, meter, logger)
+          buffers <- collectorsWith[F](List(cluster), metrics, policy, telemetry, cacheMetrics, logger)
+          queries <- queryClientsWith[F](List(cluster), metrics, policy, telemetry, queryMetrics, logger)
         } yield new ConfiguredClusterSources[F](
           ConfiguredClusterSources.profilesOf(List(cluster), metrics),
           buffers.toMap[ClusterId, MetricsSourcePort[F]],
@@ -273,10 +277,10 @@ object MetricsWiring {
 
   /** One collector per cluster that names a readable source, or nothing at all.
     *
-    * The `Resource` returned owns everything the collectors need: the process's one connection pool, one
+    * The `Resource` returned owns everything the collectors need for this group: an HTTP transport, one
     * circuit breaker per exporter, one retention window per cluster and one scrape fibre per cluster. All of
-    * it ends when the process does, which is why a scrape in flight at shutdown is cancelled rather than left
-    * holding a socket.
+    * it ends when the owning resource closes, which is why a scrape in flight at shutdown or during live
+    * profile replacement is cancelled rather than left holding a socket.
     *
     * It hands back the buffers rather than the ports it widens them into, because the four numbers this
     * method decides — the bucket step, the retention, the sample ceiling and which clusters get a collector
@@ -296,9 +300,27 @@ object MetricsWiring {
 
     if readable.isEmpty then Resource.pure[F, Map[ClusterId, MetricsBuffer[F]]](Map.empty)
     else
+      Resource
+        .eval(CacheMetrics.otel4s[F](meter))
+        .flatMap(cacheMetrics =>
+          collectorsWith[F](clusters, metrics, policy, telemetry, cacheMetrics, logger)
+        )
+  }
+
+  private def collectorsWith[F[_]: Async](
+      clusters: List[ClusterConfig],
+      metrics: MetricsConfig,
+      policy: UrlPolicy,
+      telemetry: Telemetry[F],
+      cacheMetrics: CacheMetrics[F],
+      logger: StructuredLogger[F]
+  ): Resource[F, Map[ClusterId, MetricsBuffer[F]]] = {
+    val readable = ConfiguredClusterSources.scrapable(clusters, metrics)
+
+    if readable.isEmpty then Resource.pure[F, Map[ClusterId, MetricsBuffer[F]]](Map.empty)
+    else
       for {
         transport <- HttpTls.resource[F](HttpTlsConfig.Default, policy)
-        cacheMetrics <- Resource.eval(CacheMetrics.otel4s[F](meter))
         // One instant for every window, taken before any of them collects, so that two clusters
         // configured together report the same coverage rather than one of them looking a scrape younger.
         startedAt <- Resource.eval(Async[F].realTimeInstant)
@@ -382,11 +404,21 @@ object MetricsWiring {
       Resource
         .eval(PrometheusQueryMetrics.otel4s[F](meter))
         .flatMap(queryMetrics =>
-          queryClientsFrom[F](clusters, metrics)((cluster, settings) =>
-            queryClientFor[F](cluster, settings, policy, telemetry, queryMetrics, logger)
-          )
+          queryClientsWith[F](clusters, metrics, policy, telemetry, queryMetrics, logger)
         )
   }
+
+  private def queryClientsWith[F[_]: Async](
+      clusters: List[ClusterConfig],
+      metrics: MetricsConfig,
+      policy: UrlPolicy,
+      telemetry: Telemetry[F],
+      queryMetrics: PrometheusQueryMetrics[F],
+      logger: StructuredLogger[F]
+  ): Resource[F, Map[ClusterId, PrometheusQueryClient[F]]] =
+    queryClientsFrom[F](clusters, metrics)((cluster, settings) =>
+      queryClientFor[F](cluster, settings, policy, telemetry, queryMetrics, logger)
+    )
 
   /** Resource traversal isolated from HTTP construction so selection and release are deterministic tests. */
   private[app] def queryClientsFrom[F[_]: Async](

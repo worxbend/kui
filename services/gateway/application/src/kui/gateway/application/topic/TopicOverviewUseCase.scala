@@ -151,7 +151,9 @@ object TopicOverviewUseCase {
         topicSection <- answer match {
           case Right(response) => Async[F].pure(response.topic)
           case Left(error) =>
-            signals.reportTransportFailure(topics.service, error).as(unavailable[TopicDetailDto](error, now))
+            signals
+              .reportTransportFailure(topics.service, error)
+              .as(sectionOfError[TopicDetailDto](error, now))
         }
         sections <- par4(
           sectionOf(TopicOverviewDto.ConsumerGroupsSection, cluster, topic, context, now),
@@ -193,7 +195,7 @@ object TopicOverviewUseCase {
             case Left(error) =>
               source.service
                 .traverse_(signals.reportTransportFailure(_, error))
-                .as(unavailable[List[Json]](error, now))
+                .as(sectionOfError[List[Json]](error, now))
           }
       }
 
@@ -209,8 +211,12 @@ object TopicOverviewUseCase {
       case Section.NotConfigured => Section.NotConfigured
     }
 
-    private def unavailable[A](error: KuiError, now: Instant): Section[A] =
-      Section.Unavailable(reasonOf(error), error.message, Some(now))
+    private def sectionOfError[A](error: KuiError, now: Instant): Section[A] =
+      Section.fromEither[A](Left(error), now) match {
+        case Section.Unavailable(ReasonCode.Unknown, message, since) =>
+          Section.Unavailable(ReasonCode.UpstreamUnavailable, message, since)
+        case other => other
+      }
 
     private def isTransport(error: KuiError): Boolean = error match {
       case _: InfrastructureError => true

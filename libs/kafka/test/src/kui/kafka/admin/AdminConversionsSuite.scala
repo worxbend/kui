@@ -5,7 +5,11 @@ import scala.jdk.CollectionConverters.*
 import org.apache.kafka.clients.admin as jadmin
 import org.apache.kafka.clients.admin.KuiTestSynonyms
 import org.apache.kafka.common.acl.AclOperation
-import org.apache.kafka.common.errors.KafkaStorageException
+import org.apache.kafka.common.errors.{
+  BrokerNotAvailableException,
+  InvalidConfigurationException,
+  KafkaStorageException
+}
 import org.apache.kafka.common.{Node, TopicPartition}
 import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
@@ -194,6 +198,37 @@ final class AdminConversionsSuite extends KuiSuite {
 
   test("aHealthyDirectoryHasNoError") {
     assertEquals(AdminConversions.logDir("/data", description(null, 10L, 5L)).error, None)
+  }
+
+  test("aNonSuppressibleDirectoryErrorKeepsNonEmptyRedactedDetail") {
+    val brokerDown = AdminConversions.logDir(
+      "/var/lib/kafka/unavail",
+      description(new BrokerNotAvailableException("secret-broker-host:9092"), 100L, 50L)
+    )
+
+    brokerDown.error match {
+      case Some(reason @ SkipReason.Failed(code, detail)) =>
+        assertEquals(code, kui.kernel.error.ErrorCode.UpstreamUnavailable)
+        assert(detail.nonEmpty, "expected non-empty redacted detail")
+        assert(!detail.contains("secret-broker-host"), s"raw broker detail leaked: $detail")
+        assertEquals(reason.message, s"${code.wire}: $detail")
+        assert(!reason.message.endsWith(": "), reason.message)
+      case other => fail(s"expected SkipReason.Failed, got $other")
+    }
+
+    val invalidCfg = AdminConversions.logDir(
+      "/var/lib/kafka/badcfg",
+      description(new InvalidConfigurationException("password=hunter2"), 100L, 50L)
+    )
+
+    invalidCfg.error match {
+      case Some(reason @ SkipReason.Failed(code, detail)) =>
+        assertEquals(code, kui.kernel.error.ErrorCode.Validation)
+        assert(detail.nonEmpty, "expected non-empty redacted detail")
+        assert(!detail.contains("hunter2"), s"sensitive config text leaked: $detail")
+        assertEquals(reason.message, s"${code.wire}: $detail")
+      case other => fail(s"expected SkipReason.Failed, got $other")
+    }
   }
 
   test("emptyOptionalTotalsAreNoneAndSoAreMinusOneTotals") {

@@ -3,10 +3,11 @@ package kui.metrics.app
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.time.Instant
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.{ConcurrentLinkedQueue, Executors}
 
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.jdk.CollectionConverters.*
 
 import cats.data.NonEmptyList
 import cats.effect.kernel.Resource
@@ -16,7 +17,16 @@ import com.sun.net.httpserver.{HttpExchange, HttpServer}
 import fs2.Stream
 import io.circe.Json
 import io.circe.parser.parse
+import io.opentelemetry.api.OpenTelemetry
+import io.opentelemetry.api.metrics.{
+  Meter as JMeter,
+  MeterBuilder as JMeterBuilder,
+  MeterProvider as JMeterProvider
+}
+import io.opentelemetry.api.trace.TracerProvider as JTracerProvider
+import io.opentelemetry.context.propagation.ContextPropagators
 import org.typelevel.otel4s.metrics.MeterProvider
+import org.typelevel.otel4s.oteljava.OtelJava
 import sttp.client4.*
 import sttp.client4.impl.cats.implicits.*
 import sttp.client4.testing.BackendStub
@@ -843,6 +853,94 @@ final class MetricsWiringSuite extends KuiIOSuite {
           }
         }
     }
+  }
+
+  test("MetricsWiring allocates shared OTel instruments once across multiple clusters and reconciles") {
+    val alpha = ClusterId.unsafe("alpha")
+    val beta = ClusterId.unsafe("beta")
+    val gamma = ClusterId.unsafe("gamma")
+    val metrics = MetricsConfig.Default.copy(
+      sources = Map(
+        alpha -> MetricsSourceSettings(
+          SafeUrl.unsafe("http://127.0.0.1:1/metrics"),
+          MetricsSourceKind.Prometheus,
+          callTimeout = 1.second
+        ),
+        beta -> querySettings(SafeUrl.unsafe("http://127.0.0.1:1/prometheus")),
+        gamma -> querySettings(SafeUrl.unsafe("http://127.0.0.1:1/prometheus-2"))
+      )
+    )
+
+    for {
+      reconciled <- Deferred[IO, Unit]
+      instruments = new ConcurrentLinkedQueue[String]()
+      noop = OpenTelemetry.noop()
+      recordingMeter = new RecordingJavaMeter(noop.getMeter(MetricsWiring.Instrumentation), instruments)
+      jOtel = new OpenTelemetry {
+        def getTracerProvider: JTracerProvider = noop.getTracerProvider
+        def getPropagators: ContextPropagators = noop.getPropagators
+        override def getMeterProvider: JMeterProvider = new JMeterProvider {
+          def meterBuilder(instrumentationScopeName: String): JMeterBuilder =
+            if instrumentationScopeName == MetricsWiring.Instrumentation then
+              new JMeterBuilder {
+                def setSchemaUrl(schemaUrl: String): JMeterBuilder = this
+                def setInstrumentationVersion(instrumentationScopeVersion: String): JMeterBuilder = this
+                def build(): JMeter = recordingMeter
+              }
+            else noop.getMeterProvider.meterBuilder(instrumentationScopeName)
+        }
+      }
+      otel <- OtelJava.fromJOpenTelemetry[IO](jOtel)
+      telemetry = Telemetry.fromProviders(otel.tracerProvider, otel.meterProvider)
+      logger <- FakeStructuredLogger[IO]
+      initial = List(cluster(alpha), cluster(beta), cluster(gamma))
+      changes = Stream.emit(
+        List(cluster(alpha).copy(name = "Alpha 2"), cluster(beta).copy(name = "Beta 2"), cluster(gamma))
+      ) ++
+        Stream.exec(reconciled.complete(()).void) ++ Stream.never[IO]
+      _ <- MetricsWiring
+        .makeWith[IO](
+          initial,
+          metrics,
+          UrlPolicy.Dev,
+          telemetry,
+          codec,
+          logger,
+          Some(changes)
+        )
+        .use(_ => reconciled.get)
+    } yield {
+      val created = instruments.asScala.toList
+      assert(created.nonEmpty, "expected metrics instruments to be registered")
+      val duplicates = created.groupBy(identity).filter(_._2.size > 1)
+      assertEquals(
+        duplicates,
+        Map.empty[String, List[String]],
+        s"instruments registered per cluster/reconcile: $created"
+      )
+    }
+  }
+}
+
+final private class RecordingJavaMeter(
+    delegate: JMeter,
+    names: ConcurrentLinkedQueue[String]
+) extends JMeter {
+  def counterBuilder(name: String) = {
+    val _ = names.add(name)
+    delegate.counterBuilder(name)
+  }
+  def upDownCounterBuilder(name: String) = {
+    val _ = names.add(name)
+    delegate.upDownCounterBuilder(name)
+  }
+  def histogramBuilder(name: String) = {
+    val _ = names.add(name)
+    delegate.histogramBuilder(name)
+  }
+  def gaugeBuilder(name: String) = {
+    val _ = names.add(name)
+    delegate.gaugeBuilder(name)
   }
 }
 

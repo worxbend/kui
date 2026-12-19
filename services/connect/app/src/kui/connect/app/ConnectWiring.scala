@@ -60,9 +60,12 @@ final case class ConnectServer[F[_]](
   * which is the fact the browser needs in order to hide the row rather than break on it.
   *
   * Each configured Connect cluster gets its **own** upstream client, named after the cluster and the Connect
-  * cluster. One shared breaker would mean one broken Connect cluster pausing KUI's calls to the healthy ones,
-  * which is precisely the coupling the breaker exists to prevent — and this service is the first where two of
-  * them routinely belong to *one* Kafka cluster, so the name carries both.
+  * cluster, over its **own** connection pool. One shared breaker would mean one broken Connect cluster
+  * pausing KUI's calls to the healthy ones, which is precisely the coupling the breaker exists to prevent —
+  * and one shared pool is the same coupling one layer down. The process-wide pool this replaced had ten
+  * connections for every Connect worker and OAuth issuer together, so two stalled workers could hold all ten
+  * and starve healthy workers until their breakers opened. And this service is the first where two of them
+  * routinely belong to *one* Kafka cluster, so the name carries both.
   */
 object ConnectWiring {
 
@@ -87,6 +90,27 @@ object ConnectWiring {
     * it is the reason a failover list is safe to give a service that has three mutations in it.
     */
   val MaxRetries: Int = 2
+
+  /** How many requests may wait for one of a worker's connections before the transport refuses.
+    *
+    * Small, because almost nothing waits: the bulkhead admits no more calls than the pool has connections
+    * (see [[TransportCapacity]]), so the queue only ever holds the occasional OAuth token refresh, which is
+    * single-flight.
+    */
+  val MaxQueuedPerWorker: Int = 4
+
+  /** The capacity of the connection pool each configured Connect worker gets.
+    *
+    * The finite pool is exactly [[MaxConcurrentPerWorker]], so the bulkhead and the pool agree about how many
+    * calls one Connect cluster may have in flight. The streaming pool is a single connection because nothing
+    * this service sends a worker is read as a stream; `HttpTls` requires it to exist, not to be used.
+    */
+  val TransportCapacity: HttpTls.Capacity =
+    HttpTls.Capacity(
+      finite = MaxConcurrentPerWorker.value,
+      streaming = 1,
+      queuedPerPool = MaxQueuedPerWorker
+    )
 
   /** Builds everything except the listener.
     *
@@ -113,9 +137,8 @@ object ConnectWiring {
       rejections <- Resource.eval(PrincipalVerification.rejectionCounter[F](meter))
       interceptors <- Resource.eval(ConnectApi.interceptors[F](telemetry, rejections, logger))
 
-      // One connection pool for the process, and none at all when no cluster configures Kafka Connect.
-      backend <- httpBackend[F](clusters, policy)
-      workers <- workersFor[F](clusters, backend, policy, telemetry, logger)
+      // One connection pool per configured Connect worker, and none at all when no cluster configures Connect.
+      workers <- workersFor[F](clusters, policy, telemetry, logger)
       _ <- Resource.eval(startupLog[F](clusters, logger))
 
       sources = new ConfiguredConnectSource[F](clusters, workers)
@@ -157,44 +180,34 @@ object ConnectWiring {
       capabilities = ConnectApi.capabilityDocument[F](capabilities, logger)
     )
 
-  /** The process's one HTTP connection pool, or none at all. */
-  private def httpBackend[F[_]: Async](
-      clusters: List[ClusterConfig],
-      policy: UrlPolicy
-  ): Resource[F, Option[Backend[F]]] =
-    if clusters.exists(_.connect.nonEmpty) then
-      HttpTls.resource[F](HttpTlsConfig.Default, policy).map(backend => Some(backend: Backend[F]))
-    else Resource.pure[F, Option[Backend[F]]](None)
-
-  /** One client per configured Connect cluster, each with its own breaker, bulkhead and failover list. */
+  /** One client per configured Connect cluster, each with its own pool, breaker, bulkhead and failover list.
+    *
+    * A cluster with no `connect` block contributes nothing, so a deployment that configures no Connect
+    * cluster opens no pool at all.
+    */
   private def workersFor[F[_]: Async](
       clusters: List[ClusterConfig],
-      backend: Option[Backend[F]],
       policy: UrlPolicy,
       telemetry: Telemetry[F],
       logger: StructuredLogger[F]
   ): Resource[F, Map[(ClusterId, ConnectName), ConnectWorkerPort[F]]] =
-    backend match {
-      case None => Resource.pure(Map.empty)
-      case Some(transport) =>
-        clusters
-          .flatMap(cluster => cluster.connect.map(cluster.id -> _))
-          .traverse((cluster, settings) =>
-            workerFor[F](cluster, settings, transport, policy, telemetry, logger)
-              .map((cluster, settings.name) -> _)
-          )
-          .map(_.toMap)
-    }
+    clusters
+      .flatMap(cluster => cluster.connect.map(cluster.id -> _))
+      .traverse((cluster, settings) =>
+        workerFor[F](cluster, settings, policy, telemetry, logger).map((cluster, settings.name) -> _)
+      )
+      .map(_.toMap)
 
   private def workerFor[F[_]: Async](
       cluster: ClusterId,
       settings: ConnectClusterSettings,
-      transport: Backend[F],
       policy: UrlPolicy,
       telemetry: Telemetry[F],
       logger: StructuredLogger[F]
   ): Resource[F, ConnectWorkerPort[F]] =
     for {
+      // This Connect cluster's own pool, released with its client.
+      transport <- HttpTls.resource[F](HttpTlsConfig.Default, policy, TransportCapacity)
       upstream <- UpstreamClient.resource[F](
         upstreamConfig(cluster, settings, policy),
         transport,

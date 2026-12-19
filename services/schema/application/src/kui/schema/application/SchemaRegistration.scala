@@ -5,11 +5,11 @@ import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
 
-import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
+import kui.kernel.error.{ErrorCode, KuiError}
 import kui.kernel.{ClusterId, Subject}
 import kui.schema.domain.*
 import kui.security.Principal
-import kui.security.audit.{AuditSink, MutationKind, MutationOutcome, MutationRecord}
+import kui.security.audit.{AuditSink, MutationAuditPolicy, MutationKind, MutationOutcome, MutationRecord}
 
 /** Registering a schema under a subject: the only thing KUI does that adds to a registry's contents.
   *
@@ -87,12 +87,18 @@ object RegisterSchemaUseCase {
                   s"schemaId=${registered.id.value};version=${registered.version.fold("unknown")(_.value.toString)}"
                 record(principal, cluster, subject, MutationOutcome.Succeeded, Some(after), None)
               case Left(error) =>
-                val outcome =
-                  if error.code.httpStatus < 500 then MutationOutcome.Refused else MutationOutcome.Failed
+                val outcome = MutationAuditPolicy.outcomeFor(error)
                 record(principal, cluster, subject, outcome, None, Some(error.code.wire))
             }
-          case Outcome.Errored(_) =>
-            record(principal, cluster, subject, MutationOutcome.Failed, None, Some(ErrorCode.Internal.wire))
+          case Outcome.Errored(failure) =>
+            record(
+              principal,
+              cluster,
+              subject,
+              MutationOutcome.Failed,
+              None,
+              Some(s"${ErrorCode.Internal.wire}: ${MutationAuditPolicy.describeThrowable(failure)}")
+            )
           case Outcome.Canceled() =>
             record(
               principal,
@@ -128,10 +134,10 @@ object RegisterSchemaUseCase {
               )
             )
           }
-          .handleErrorWith(_ =>
+          .handleErrorWith(failure =>
             logger
               .error(context(cluster, subject, principal))(
-                "the registration audit record could not be written"
+                s"the registration audit record could not be written (${MutationAuditPolicy.describeThrowable(failure)})"
               )
               .handleError(_ => ())
           )
@@ -150,11 +156,7 @@ object RegisterSchemaUseCase {
           // deployment that opened a connection to say no would still have said no in the registry's
           // access log, which is the thing an operator then has to explain.
           case Some(profile) if profile.readOnly =>
-            val refusal = ApplicationError.Refused(
-              ErrorCode.ReadOnly,
-              s"cluster ${profile.displayName} is configured read-only, so " +
-                s"$Operation is not accepted"
-            )
+            val refusal = MutationAuditPolicy.readOnlyRefusal(profile.displayName, Operation)
             logger
               .info(context(cluster, subject, principal))("refused: the cluster is read-only")
               .as(refusal.asLeft[RegisteredVersion])
@@ -162,7 +164,7 @@ object RegisterSchemaUseCase {
           // The document is checked once the cluster is known to be one this deployment writes to, so
           // that the answer to a bad link is "no such cluster" rather than a complaint about the body.
           case Some(_) =>
-            validate(proposed) match {
+            CompatibilityCheckUseCase.validateDefinition(proposed, "the schema", "register") match {
               case Some(error) => error.asLeft[RegisteredVersion].pure[F]
               case None =>
                 registries.registry(cluster).flatMap {
@@ -198,31 +200,6 @@ object RegisterSchemaUseCase {
               s"the registration was refused: ${error.code.wire}: ${error.message}"
             )
         }
-
-      /** Two refusals KUI makes itself, before anything leaves the process.
-        *
-        * An empty document is refused rather than forwarded because the registry's own answer to it is a 500
-        * on several implementations, and "the registry is broken" is the wrong sentence for "you did not
-        * paste anything". The size bound is the one every endpoint that forwards operator text to an upstream
-        * needs.
-        */
-      private def validate(proposed: ProposedSchema): Option[KuiError] =
-        if proposed.definition.trim.isEmpty then
-          Some(
-            ApplicationError.Invalid(
-              "the schema is empty; paste the schema text to register it",
-              Nil
-            )
-          )
-        else if proposed.definition.length > MaxDefinitionBytes then
-          Some(
-            ApplicationError.Invalid(
-              s"the schema is ${proposed.definition.length} characters, and the limit is " +
-                s"$MaxDefinitionBytes",
-              Nil
-            )
-          )
-        else None
 
       private def context(
           cluster: ClusterId,

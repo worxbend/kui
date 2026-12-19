@@ -1,12 +1,12 @@
 package kui.http.upstream
 
-import java.time.Instant
-
+import scala.annotation.tailrec
 import scala.concurrent.duration.FiniteDuration
 
 import cats.data.NonEmptyList
 import cats.effect.kernel.{Clock, Ref, Temporal}
 import cats.syntax.all.*
+import sttp.client4.SttpClientException
 import sttp.model.Uri
 
 import kui.config.SafeUrl
@@ -44,31 +44,31 @@ trait Failover[F[_]] {
 object Failover {
 
   def make[F[_]: Temporal](urls: NonEmptyList[SafeUrl], grace: FiniteDuration): F[Failover[F]] =
-    Ref.of[F, Map[SafeUrl, Instant]](Map.empty).map { state =>
+    Ref.of[F, Map[SafeUrl, FiniteDuration]](Map.empty).map { state =>
       new Failover[F] {
 
         def candidates: F[NonEmptyList[SafeUrl]] =
           for {
-            now <- Clock[F].realTimeInstant
+            now <- Clock[F].monotonic
             setAside <- state.get
           } yield {
-            val stillFailed = setAside.filter((_, until) => until.isAfter(now)).keySet
+            val stillFailed = setAside.filter((_, until) => until > now).keySet
             val healthy = urls.filterNot(stillFailed.contains)
 
             NonEmptyList.fromList(healthy).getOrElse(urls)
           }
 
         def markFailed(url: SafeUrl): F[Unit] =
-          Clock[F].realTimeInstant
-            .flatMap(now => state.update(_.updated(url, now.plusMillis(grace.toMillis))))
+          Clock[F].monotonic
+            .flatMap(now => state.update(_.updated(url, now + grace)))
 
         def markHealthy(url: SafeUrl): F[Unit] = state.update(_ - url)
 
         def failed: F[Set[SafeUrl]] =
           for {
-            now <- Clock[F].realTimeInstant
+            now <- Clock[F].monotonic
             setAside <- state.get
-          } yield setAside.filter((_, until) => until.isAfter(now)).keySet
+          } yield setAside.filter((_, until) => until > now).keySet
       }
     }
 
@@ -91,33 +91,55 @@ object Failover {
           .withPath(prefix ++ uri.path.filter(_.nonEmpty))
     }
 
-  /** These failures occur during address resolution or connection establishment, before HTTP transmission. A
-    * generic SocketException is deliberately excluded: it can be a reset after a committed mutation.
+  private[upstream] val DefaultMaxCauseDepth: Int = 16
+
+  /** Walks `error` and up to `maxDepth` nested causes with a cycle guard, returning `true` on the first
+    * match.
     */
-  def isBeforeTransmission(error: Throwable): Boolean = {
-    @annotation.tailrec
-    def loop(current: Throwable, remaining: Int): Boolean = current match {
-      case _: java.net.ConnectException | _: java.net.UnknownHostException |
-          _: java.net.NoRouteToHostException | _: java.nio.channels.UnresolvedAddressException =>
-        true
-      case _ if remaining > 0 =>
+  private[upstream] def hasCause(
+      error: Throwable,
+      maxDepth: Int = DefaultMaxCauseDepth
+  )(predicate: Throwable => Boolean): Boolean = {
+    @tailrec
+    def loop(current: Throwable, remaining: Int): Boolean =
+      if predicate(current) then true
+      else if remaining <= 0 then false
+      else
         Option(current.getCause) match {
           case Some(cause) if cause ne current => loop(cause, remaining - 1)
           case _ => false
         }
+
+    loop(error, math.max(0, maxDepth))
+  }
+
+  /** Whether `error`, or anything in its bounded cause chain, represents a transport or deadline timeout. */
+  private[upstream] def isTimeoutCause(error: Throwable): Boolean =
+    hasCause(error) {
+      case _: java.util.concurrent.TimeoutException | _: java.net.SocketTimeoutException |
+          _: java.net.http.HttpTimeoutException | _: SttpClientException.TimeoutException =>
+        true
       case _ => false
     }
-    loop(error, 16)
-  }
+
+  /** These failures occur during address resolution or connection establishment, before HTTP transmission. A
+    * generic SocketException is deliberately excluded: it can be a reset after a committed mutation.
+    */
+  def isBeforeTransmission(error: Throwable): Boolean =
+    hasCause(error) {
+      case _: java.net.ConnectException | _: java.net.UnknownHostException |
+          _: java.net.NoRouteToHostException | _: java.nio.channels.UnresolvedAddressException =>
+        true
+      case _ => false
+    }
 
   /** Connectivity failures mark a destination unhealthy; only replay-safe calls may repeat after a reset. */
   def isConnectionFailure(error: Throwable): Boolean =
-    error match {
-      case _: java.net.ConnectException => true
-      case _: java.net.UnknownHostException => true
-      case _: java.net.NoRouteToHostException => true
-      case _: java.net.SocketException => true
-      case _: java.nio.channels.UnresolvedAddressException => true
-      case _ => Option(error.getCause).exists(isConnectionFailure)
+    hasCause(error) {
+      case _: java.net.ConnectException | _: java.net.UnknownHostException |
+          _: java.net.NoRouteToHostException | _: java.net.SocketException |
+          _: java.nio.channels.UnresolvedAddressException =>
+        true
+      case _ => false
     }
 }

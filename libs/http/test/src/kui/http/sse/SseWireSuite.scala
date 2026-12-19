@@ -2,7 +2,7 @@ package kui.http.sse
 
 import java.nio.charset.StandardCharsets
 
-import fs2.{Chunk, Pure, Stream}
+import fs2.{Chunk, Fallible, Pure, Stream}
 import io.circe.Json
 import munit.ScalaCheckSuite
 import org.scalacheck.Gen
@@ -260,6 +260,69 @@ final class SseWireSuite extends ScalaCheckSuite {
     assertEquals(
       parsed,
       List(SseEvent("row", Json.obj("ok" -> Json.fromBoolean(true)), None))
+    )
+  }
+
+  test("SseWire.parse handles long lines across many 1-byte chunks linearly") {
+    val payload = "x" * 20000
+    val wire = s"data: $payload\n\n".getBytes(StandardCharsets.UTF_8)
+    val parsed = splitIntoChunks(wire, List(1)).through(SseWire.parse).compile.toList
+
+    assertEquals(parsed, List(SseEvent("message", Json.fromString(payload), None)))
+  }
+
+  test("SseWire.parseBounded fails fast with FrameLimitExceeded on an oversized unterminated line") {
+    val bytes = ("data: " + ("a" * 64)).getBytes(StandardCharsets.UTF_8)
+    val result = splitIntoChunks(bytes, List(1))
+      .covary[Fallible]
+      .through(SseWire.parseBounded[Fallible](maxFrameChars = 32))
+      .compile
+      .toList
+
+    assertEquals(result, Left(SseWire.FrameLimitExceeded(32)))
+  }
+
+  test("SseWire.parseBounded fails fast when multiple lines in one frame exceed maxFrameChars") {
+    val bytes = ("data: 12345678\n" * 6 + "\n").getBytes(StandardCharsets.UTF_8)
+    val result = splitIntoChunks(bytes, List(3))
+      .covary[Fallible]
+      .through(SseWire.parseBounded[Fallible](maxFrameChars = 40))
+      .compile
+      .toList
+
+    assertEquals(result, Left(SseWire.FrameLimitExceeded(40)))
+  }
+
+  test("SseWire.parseBounded resets its buffer accounting after every completed frame") {
+    val singleFrame = "event: row\ndata: 1234567890\n\n" // 26 chars excluding newlines
+    val wire = (singleFrame * 20).getBytes(StandardCharsets.UTF_8)
+    val parsed = splitIntoChunks(wire, List(2))
+      .covary[Fallible]
+      .through(SseWire.parseBounded[Fallible](maxFrameChars = 32))
+      .compile
+      .toList
+
+    assertEquals(parsed, Right(List.fill(20)(SseEvent("row", Json.fromInt(1234567890), None))))
+  }
+
+  test("SseWire.parseBounded emits completed events preceding an oversized frame before failing") {
+    val wire = ("event: ok\ndata: 1\n\ndata: " + ("z" * 64)).getBytes(StandardCharsets.UTF_8)
+    val result = Stream
+      .emits(wire)
+      .covary[Fallible]
+      .through(SseWire.parseBounded[Fallible](maxFrameChars = 32))
+      .attempt
+      .compile
+      .toList
+
+    assertEquals(
+      result,
+      Right(
+        List(
+          Right(SseEvent("ok", Json.fromInt(1), None)),
+          Left(SseWire.FrameLimitExceeded(32))
+        )
+      )
     )
   }
 }

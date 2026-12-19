@@ -124,10 +124,114 @@ final class UrlPolicySuite extends KuiSuite {
     // The disguise check must not swallow ordinary public addresses, in any spelling.
     assert(accepted("https://93.184.216.34/", UrlPolicy.Strict))
     assert(accepted("https://[2606:2800:220:1:248:1893:25c8:1946]/", UrlPolicy.Strict))
+    assert(accepted("https://[2001:4860:4860::8888]/", UrlPolicy.Strict))
     // 93.184.216.34 again, padded: dropping the padding must not turn a public address into a refusal.
     assert(accepted("https://0x000000000000005db8d822/", UrlPolicy.Strict))
     assert(accepted("https://00000000000135556154042/", UrlPolicy.Strict))
     assert(accepted("https://example.com./", UrlPolicy.Strict))
+  }
+
+  private val rfc6890SpecialAddresses = List(
+    "http://0.0.0.1/", // 0.0.0.0/8 this network
+    "http://192.0.0.1/", // 192.0.0.0/24 IETF protocol assignments
+    "http://192.0.2.1/", // 192.0.2.0/24 TEST-NET-1
+    "http://198.18.0.1/", // 198.18.0.0/15 benchmarking
+    "http://198.19.255.254/", // 198.18.0.0/15 benchmarking
+    "http://198.51.100.1/", // 198.51.100.0/24 TEST-NET-2
+    "http://203.0.113.1/", // 203.0.113.0/24 TEST-NET-3
+    "http://240.0.0.1/", // 240.0.0.0/4 reserved
+    "http://255.255.255.255/", // broadcast
+    "http://[64:ff9b::169.254.169.254]/latest/meta-data/", // NAT64 well-known
+    "http://[64:ff9b:1::1]/", // NAT64 local-use
+    "http://[::169.254.169.254]/", // IPv4-compatible ::/96
+    "http://[::ffff:0:169.254.169.254]/", // IPv4-translated ::ffff:0:0:0/96
+    "http://[2002:a9fe:a9fe::1]/", // 6to4 2002::/16
+    "http://[2001::1]/", // Teredo 2001::/32
+    "http://[100::1]/", // Discard 100::/64
+    "http://[2001:db8::1]/", // Documentation 2001:db8::/32
+    "http://0.example.test/", // textual 0. prefix
+    "http://240.example.test/", // textual 240.-255. prefix
+    "http://255.example.test/"
+  )
+
+  rfc6890SpecialAddresses.foreach { url =>
+    test(s"Strict refuses RFC 6890 non-globally-reachable $url and Dev accepts it") {
+      assert(!accepted(url, UrlPolicy.Strict), s"$url was accepted under Strict")
+      assert(accepted(url, UrlPolicy.Dev), s"$url was refused under Dev")
+    }
+  }
+
+  test("allowsAddress requires allowLoopback for 0.0.0.0/8 and IPv4-embedding IPv6 loopback addresses") {
+    val loopbackOnly = UrlPolicy.Strict.copy(allowLoopback = true)
+    val privateOnly = UrlPolicy.Strict.copy(allowPrivate = true)
+    val loopbackEmbedded = List(
+      InetAddress.getByName("0.0.0.1"),
+      InetAddress.getByName("::127.0.0.1"),
+      InetAddress.getByName("::0.0.0.2"),
+      InetAddress.getByName("::ffff:0:127.0.0.1"),
+      InetAddress.getByName("::ffff:0:0.0.0.1"),
+      InetAddress.getByName("64:ff9b::127.0.0.1"),
+      InetAddress.getByName("64:ff9b::0.0.0.1"),
+      InetAddress.getByName("2002:7f00:0001::1"),
+      InetAddress.getByName("2002:0000:0001::1")
+    )
+
+    loopbackEmbedded.foreach { address =>
+      assert(!UrlPolicy.allowsAddress(address, UrlPolicy.Strict), s"Strict allowed $address")
+      assert(!UrlPolicy.allowsAddress(address, privateOnly), s"allowPrivate alone allowed $address")
+      assert(UrlPolicy.allowsAddress(address, loopbackOnly), s"allowLoopback refused $address")
+      assert(UrlPolicy.allowsAddress(address, UrlPolicy.Dev), s"Dev refused $address")
+    }
+
+    val nonPublicNonLoopback = List(
+      InetAddress.getByName("192.0.0.1"),
+      InetAddress.getByName("198.18.0.1"),
+      InetAddress.getByName("240.0.0.1"),
+      InetAddress.getByName("255.255.255.255"),
+      InetAddress.getByName("64:ff9b::169.254.169.254"),
+      InetAddress.getByName("64:ff9b:1::1"),
+      InetAddress.getByName("::169.254.169.254"),
+      InetAddress.getByName("::ffff:0:169.254.169.254"),
+      InetAddress.getByName("2002:a9fe:a9fe::1"),
+      InetAddress.getByName("2001::1"),
+      InetAddress.getByName("100::1"),
+      InetAddress.getByName("2001:db8::1")
+    )
+
+    nonPublicNonLoopback.foreach { address =>
+      assert(!UrlPolicy.allowsAddress(address, UrlPolicy.Strict), s"Strict allowed $address")
+      assert(!UrlPolicy.allowsAddress(address, loopbackOnly), s"allowLoopback alone allowed $address")
+      assert(UrlPolicy.allowsAddress(address, privateOnly), s"allowPrivate refused $address")
+    }
+
+    assert(UrlPolicy.allowsAddress(InetAddress.getByName("93.184.216.34"), UrlPolicy.Strict))
+    assert(UrlPolicy.allowsAddress(InetAddress.getByName("2001:4860:4860::8888"), UrlPolicy.Strict))
+  }
+
+  test("SafeUrl errors and redactUserInfo never echo URL credentials") {
+    val secret = "s3cret-p@ss-99"
+    val urlsWithCredentials = List(
+      s"ftp://alice:$secret@example.com/file",
+      s"http://alice:$secret@bad host/path",
+      s"http://alice:$secret@:8080/path",
+      s"http://alice:$secret@127.0.0.1:8080/path",
+      s"https://alice:$secret@example.com/path"
+    )
+    urlsWithCredentials.foreach { raw =>
+      val redacted = SafeUrl.redactUserInfo(raw)
+      assert(!redacted.contains(secret), s"redactUserInfo leaked secret: $redacted")
+      assert(redacted.contains("://***@"), s"expected redacted marker in $redacted")
+      SafeUrl.from(raw, UrlPolicy.Strict) match {
+        case Right(_) => fail(s"accepted URL with credentials: $raw")
+        case Left(error) =>
+          assert(!error.message.contains(secret), s"SafeUrl error leaked secret: ${error.message}")
+      }
+    }
+    assertEquals(
+      SafeUrl.redactUserInfo("https://example.com/a@b?x=1@2#c@d"),
+      "https://example.com/a@b?x=1@2#c@d"
+    )
+    assertEquals(SafeUrl.redactUserInfo("alice@example.com"), "alice@example.com")
   }
 
   test("a host name that merely starts with a private prefix is not mistaken for one") {
@@ -237,20 +341,24 @@ final class UrlPolicySuite extends KuiSuite {
   /** One address from every IPv4 range the strict policy must refuse, as its four bytes. */
   private val nonPublicIpv4: Gen[List[Int]] =
     Gen.oneOf(
+      Gen.listOfN(3, octet).map(0 :: _), // this network, 0.0.0.0/8
       Gen.listOfN(3, octet).map(127 :: _), // loopback, 127.0.0.0/8
       Gen.listOfN(3, octet).map(10 :: _), // RFC 1918, 10.0.0.0/8
       Gen.zip(Gen.choose(16, 31), octet, octet).map((b, c, d) => List(172, b, c, d)), // RFC 1918, /12
       Gen.listOfN(2, octet).map(192 :: 168 :: _), // RFC 1918, 192.168.0.0/16
+      octet.map(d => List(192, 0, 0, d)), // IETF protocol assignments, 192.0.0.0/24
+      Gen.zip(Gen.choose(18, 19), octet, octet).map((b, c, d) => List(198, b, c, d)), // benchmarking, /15
       Gen.listOfN(2, octet).map(169 :: 254 :: _), // link-local and cloud metadata, 169.254.0.0/16
-      Gen.zip(Gen.choose(64, 127), octet, octet).map((b, c, d) => List(100, b, c, d)) // CGNAT, 100.64/10
+      Gen.zip(Gen.choose(64, 127), octet, octet).map((b, c, d) => List(100, b, c, d)), // CGNAT, 100.64/10
+      Gen.zip(Gen.choose(240, 255), octet, octet, octet).map((a, b, c, d) => List(a, b, c, d)) // reserved /4
     )
 
   /** One address no range check covers: every first octet that is not loopback, private, link-local,
-    * carrier-grade NAT, multicast or reserved.
+    * carrier-grade NAT, benchmarking, documentation, multicast or reserved.
     */
   private val publicIpv4: Gen[List[Int]] =
     Gen
-      .oneOf((1 to 223).filterNot(Set(10, 100, 127, 169, 172, 192)))
+      .oneOf((1 to 223).filterNot(Set(10, 100, 127, 169, 172, 192, 198, 203)))
       .flatMap(first => Gen.listOfN(3, octet).map(first :: _))
 
   private def sequence[A](gens: List[Gen[A]]): Gen[List[A]] =
@@ -343,6 +451,27 @@ final class UrlPolicySuite extends KuiSuite {
       forAllNoShrink(Gen.oneOf(inetAton(bytes), mappedIpv6(bytes))) { host =>
         assertEquals(SafeUrl.literalAddress(host), expected, host)
       }
+    }
+  }
+
+  property("the strict policy refuses NAT64, 6to4, IPv4-compatible and IPv4-translated IPv6 for any IPv4") {
+    val embeddedIpv6: Gen[String] =
+      Gen.oneOf(nonPublicIpv4, publicIpv4).flatMap { bytes =>
+        val dotted = bytes.mkString(".")
+        val hexHigh = f"${(bytes(0) << 8) | bytes(1)}%04x"
+        val hexLow = f"${(bytes(2) << 8) | bytes(3)}%04x"
+        Gen.oneOf(
+          s"[64:ff9b::$dotted]",
+          s"[::$dotted]",
+          s"[::ffff:0:$dotted]",
+          s"[2002:$hexHigh:$hexLow::1]"
+        )
+      }
+
+    forAllNoShrink(embeddedIpv6) { host =>
+      val raw = s"http://$host/"
+      assert(!accepted(raw, UrlPolicy.Strict), s"$raw was accepted under Strict")
+      assert(accepted(raw, UrlPolicy.Dev), s"$raw was refused under Dev")
     }
   }
 

@@ -21,6 +21,12 @@ enum NameSource {
   /** The name is the value of this path parameter, spelled exactly as the endpoint declared it. */
   case PathParam(param: String)
 
+  /** A connector addressed by two path parameters — its parent Connect cluster and its own connector name —
+    * resolved as `"<connect>/<connector>"` with parent fallback to `Resource.Connect` via
+    * [[ResourceAccess.connector]].
+    */
+  case ConnectorPath(connectParam: String, connectorParam: String)
+
   /** The name is fixed by the endpoint itself, whatever the request says. */
   case Fixed(value: String)
 
@@ -56,6 +62,14 @@ object ResourceRequirement {
 
   def named(resource: Resource, param: String, actions: Action*): ResourceRequirement =
     ResourceRequirement(resource, NameSource.PathParam(param), actions.toSet)
+
+  /** A connector inside a named Connect cluster, with parent fallback to `Resource.Connect`. */
+  def connector(connectParam: String, connectorParam: String, actions: Action*): ResourceRequirement =
+    ResourceRequirement(
+      Resource.Connector,
+      NameSource.ConnectorPath(connectParam, connectorParam),
+      actions.toSet
+    )
 
   def unnamed(resource: Resource, actions: Action*): ResourceRequirement =
     ResourceRequirement(resource, NameSource.Unnamed, actions.toSet)
@@ -236,7 +250,17 @@ object EndpointAuthorization {
       requestSegments: List[String]
   ): Either[String, ResolvedAuthorization] =
     buildRequest(endpoint, cluster)(requirement =>
-      access(endpoint, requirement, requestSegments).map(_.toList)
+      access(endpoint, requirement, requestSegments).map(List(_))
+    )
+
+  private[rbac] def resolveForDecisionWithBody(
+      endpoint: AnyEndpoint,
+      cluster: Option[ClusterId],
+      requestSegments: List[String],
+      bodyResources: Map[String, List[String]]
+  ): Either[String, ResolvedAuthorization] =
+    buildRequest(endpoint, cluster)(requirement =>
+      accessWithBody(endpoint, requirement, requestSegments, bodyResources)
     )
 
   /** The authorization question this request asks, ready for `Rbac.decide`.
@@ -264,9 +288,7 @@ object EndpointAuthorization {
       requestSegments: List[String],
       bodyResources: Map[String, List[String]]
   ): Either[String, AccessRequest] =
-    buildRequest(endpoint, cluster)(requirement =>
-      accessWithBody(endpoint, requirement, requestSegments, bodyResources)
-    ).map(_.request)
+    resolveForDecisionWithBody(endpoint, cluster, requestSegments, bodyResources).map(_.request)
 
   private def accessWithBody(
       endpoint: AnyEndpoint,
@@ -289,33 +311,54 @@ object EndpointAuthorization {
         }
 
       case _ =>
-        access(endpoint, requirement, requestSegments).map(_.toList)
+        access(endpoint, requirement, requestSegments).map(List(_))
     }
 
   private def access(
       endpoint: AnyEndpoint,
       requirement: ResourceRequirement,
       requestSegments: List[String]
-  ): Either[String, Option[ResourceAccess]] =
+  ): Either[String, ResourceAccess] =
     requirement.name match {
       case NameSource.Unnamed =>
-        Right(Some(ResourceAccess(requirement.resource, None, requirement.actions, None)))
+        Right(ResourceAccess(requirement.resource, None, requirement.actions, None))
 
       case NameSource.Fixed(value) =>
-        Right(Some(ResourceAccess(requirement.resource, Some(value), requirement.actions, None)))
+        Right(ResourceAccess(requirement.resource, Some(value), requirement.actions, None))
 
-      // Not checkable here, by construction: the gateway has no decoded body. Dropping it from the request
-      // leaves the cluster and read-only gates in force and hands the name check to the service.
-      case NameSource.RequestBody(_) => Right(None)
+      // The gateway has no decoded body, so emit a coarse any-named access. That keeps the cluster gate,
+      // the read-only gate (preserving altering actions) and the coarse resource gate inside one `Rbac`
+      // engine while leaving exact name matching to the owning service.
+      case NameSource.RequestBody(_) =>
+        Right(ResourceAccess.anyNamed(requirement.resource, requirement.actions.toSeq*))
 
       case NameSource.PathParam(param) =>
         pathValue(endpoint, param, requestSegments) match {
           case Some(value) =>
-            Right(Some(ResourceAccess(requirement.resource, Some(value), requirement.actions, None)))
+            Right(ResourceAccess(requirement.resource, Some(value), requirement.actions, None))
           case None =>
             Left(
               s"${endpoint.info.name.getOrElse(endpoint.showShort)} names its resource with the path " +
                 s"parameter '$param', which this request's path does not carry"
+            )
+        }
+
+      case NameSource.ConnectorPath(connectParam, connectorParam) =>
+        (
+          pathValue(endpoint, connectParam, requestSegments),
+          pathValue(endpoint, connectorParam, requestSegments)
+        ) match {
+          case (Some(connect), Some(connector)) =>
+            Right(ResourceAccess.connector(connect, connector, requirement.actions.toSeq*))
+          case (None, _) =>
+            Left(
+              s"${endpoint.info.name.getOrElse(endpoint.showShort)} names its connect cluster with the " +
+                s"path parameter '$connectParam', which this request's path does not carry"
+            )
+          case (_, None) =>
+            Left(
+              s"${endpoint.info.name.getOrElse(endpoint.showShort)} names its connector with the path " +
+                s"parameter '$connectorParam', which this request's path does not carry"
             )
         }
     }

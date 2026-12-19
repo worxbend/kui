@@ -226,4 +226,37 @@ final class ListTopicsSuite extends KuiSuite {
       assert(ListTopics(snapshot, query(q = Some("a"))).items.forall(row => snapshot.get(row.name).isDefined))
     }
   }
+
+  test("searchEvaluatesVisibilityOnlyOnIndexHits") {
+    val snapshot = snapshotOf(row("alpha"), row("beta"), row("gamma"), row("orders.v1"), row("orders.v2"))
+    val checked = scala.collection.mutable.ListBuffer.empty[String]
+    val visible: TopicName => Boolean = { name =>
+      val _ = checked.addOne(name.value)
+      name.value != "orders.v2"
+    }
+
+    val page = ListTopics(snapshot, query(q = Some("orders"), visible = visible))
+
+    assertEquals(page.items.map(_.name.value), List("orders.v1"))
+    assertEquals(page.totalItems, Some(1L))
+    assertEquals(checked.toSet, Set("orders.v1", "orders.v2"))
+  }
+
+  test("unsortedSnapshotStillSortsByNameWhenNoSortSpecified") {
+    val snapshot = snapshotOf(row("zeta"), row("alpha"), row("mid"))
+
+    val page = ListTopics(snapshot, query())
+
+    assertEquals(page.items.map(_.name.value), List("alpha", "mid", "zeta"))
+    assertEquals(page.totalItems, Some(3L))
+  }
+
+  test("absurdlyHighPageNumberDoesNotOverflowSliceEnd") {
+    val snapshot = snapshotOf(row("alpha"), row("beta"))
+
+    val page = ListTopics(snapshot, query(page = 100_000_000, pageSize = 500))
+
+    assertEquals(page.items, Nil)
+    assertEquals(page.totalItems, Some(2L))
+  }
 }

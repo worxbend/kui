@@ -9,7 +9,6 @@ import cats.effect.kernel.Async
 import cats.syntax.all.*
 import fs2.{Chunk, Pipe, Pull, Stream}
 import io.circe.{parser, Json}
-import sttp.capabilities.StreamMaxLengthExceededException
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.*
 import sttp.model.{StatusCode, Uri}
@@ -162,9 +161,9 @@ final class KsqlHttp[F[_]: Async](
                   )
                   .map(body => errorFrom(response.code, body).asLeft[QueryFrame])
             }
-            .handleErrorWith(failure => Stream.emit(thrown(failure).asLeft[QueryFrame]))
             .interruptAfter(streamTimeout)
       }
+      .handleErrorWith(failure => Stream.emit(thrown(failure).asLeft[QueryFrame]))
 
   // -----------------------------------------------------------------------------------------------
   // POST /ksql
@@ -236,7 +235,7 @@ final class KsqlHttp[F[_]: Async](
             .map { response =>
               // Http4sBackend enforces `maxResponseBodyLength` stream-wise before materialization;
               // keep a defensive UTF-8 byte check for BackendStub and non-streaming transports.
-              if response.body.getBytes(StandardCharsets.UTF_8).length.toLong > maxResponseBytes then
+              if UpstreamClient.exceedsUtf8ByteLimit(response.body, maxResponseBytes) then
                 Left(
                   malformed(
                     s"its answer was larger than the $maxResponseBytes-byte limit KUI enforces on this call"
@@ -254,7 +253,7 @@ final class KsqlHttp[F[_]: Async](
                     s"its answer was larger than the $maxResponseBytes-byte limit KUI enforces on this call"
                   )
                 )
-              case failure if isResponseLimitCause(failure) =>
+              case failure if UpstreamClient.isResponseLimitCause(failure) =>
                 Left(
                   malformed(
                     s"its answer was larger than the $maxResponseBytes-byte limit KUI enforces on this call"
@@ -448,22 +447,6 @@ object KsqlHttp {
       }
 
     in => go(in, Vector.empty, 0).stream
-  }
-
-  private def isResponseLimitCause(error: Throwable): Boolean = {
-    @tailrec
-    def loop(current: Throwable, remaining: Int): Boolean =
-      current match {
-        case _: StreamMaxLengthExceededException => true
-        case _ if remaining <= 0 => false
-        case _ =>
-          Option(current.getCause) match {
-            case Some(cause) if cause ne current => loop(cause, remaining - 1)
-            case _ => false
-          }
-      }
-
-    loop(error, 16)
   }
 
   /** ksqlDB's own media type, sent and accepted.

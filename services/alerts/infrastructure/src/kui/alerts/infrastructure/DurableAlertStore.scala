@@ -38,6 +38,7 @@ final class DurableAlertStore[F[_]: Async] private (
 ) extends AlertStore[F] {
 
   import DurableAlertStore.*
+  import DurableAlertStore.given
 
   private val users = UserStateStore[F](store)
 
@@ -77,20 +78,7 @@ final class DurableAlertStore[F[_]: Async] private (
         case None => EitherT.rightT[F, KuiError](user.alertsReadAt)
         case Some(at) => EitherT(users.markAlertsRead(cluster, principal, at)).map(Option(_))
       }
-    } yield {
-      val ordered = held.events.sorted
-      val unread = ordered.count(event => effectiveMarker.forall(event.openedAt.isAfter))
-      AlertFeed(
-        events = ordered.take(limit.max(0)).toList,
-        total = ordered.size,
-        openCount = ordered.count(_.isOpen),
-        openByRule = ordered.filter(_.isOpen).groupBy(_.key.rule).view.mapValues(_.size).toMap,
-        unreadCount = unread,
-        lastReadAt = effectiveMarker,
-        evaluatedAt = held.evaluatedAt,
-        reports = held.reports
-      )
-    }).value
+    } yield held.toFeed(limit, effectiveMarker)).value
 
   def acknowledge(
       cluster: ClusterId,
@@ -102,16 +90,9 @@ final class DurableAlertStore[F[_]: Async] private (
       readVersioned(cluster).flatMap {
         case Left(error) => error.asLeft[AlertEvent].pure[F]
         case Right((version, held)) =>
-          held.events.indexWhere(_.id == event) match {
-            case -1 => InMemoryAlertStore.notOpen(event).asLeft[AlertEvent].pure[F]
-            case index if !held.events(index).isOpen =>
-              InMemoryAlertStore.alreadyClosed(event).asLeft[AlertEvent].pure[F]
-            case index =>
-              val closed = held
-                .events(index)
-                .acknowledged(at, by.take(MaxActorLength))
-              val next = held.copy(events = held.events.updated(index, closed))
-
+          held.acknowledge(event, at, by) match {
+            case Left(error) => error.asLeft[AlertEvent].pure[F]
+            case Right((next, closed)) =>
               put(cluster, next, version).flatMap {
                 case Right(_) => closed.asRight[KuiError].pure[F]
                 case Left(error) if error.code == ErrorCode.ConfigVersionConflict && remaining > 1 =>
@@ -128,44 +109,16 @@ final class DurableAlertStore[F[_]: Async] private (
     def attempt(remaining: Int): F[Either[KuiError, Unit]] =
       readVersioned(cluster).flatMap {
         case Left(error) => error.asLeft[Unit].pure[F]
-        case Right((_, held)) if held.evaluatedAt.exists(current => !current.isBefore(at)) =>
-          // More than one alerts replica may evaluate the same cluster. A delayed pass must not move the
-          // projection's clock or an event's last-seen time backwards after a newer replica has committed.
-          ().asRight[KuiError].pure[F]
         case Right((version, held)) =>
-          val resolved = evaluation.resolved.toSet
-          val refreshed = evaluation.refreshed.map(event => event.id -> event).toMap
-          val updated = held.events.map { event =>
-            if !event.isOpen then event
-            else if resolved.contains(event.id) then event.cleared(at)
-            else
-              refreshed
-                .get(event.id)
-                .fold(event)(latest =>
-                  event.copy(
-                    severity = latest.severity,
-                    title = latest.title,
-                    detail = latest.detail,
-                    lastSeenAt = at
-                  )
-                )
-          }
-          // Two replicas can both decide that one condition is new before either write becomes visible. Their
-          // opening instants (and therefore ids) differ, so id-only deduplication would leave two open rows.
-          // Keep the earliest event identity and the latest observation for each still-open condition.
-          val byId = coalesceOpenEvents(updated ++ evaluation.opened).map(event => event.id -> event).toMap
-          val next = AlertProjection(
-            events = bounded(byId.values.toVector, at),
-            ruleState = boundRuleState(evaluation.state),
-            evaluatedAt = Some(at),
-            reports = evaluation.reports.take(AlertRule.All.size)
-          )
-
-          put(cluster, next, version).flatMap {
-            case Right(_) => ().asRight[KuiError].pure[F]
-            case Left(error) if error.code == ErrorCode.ConfigVersionConflict && remaining > 1 =>
-              attempt(remaining - 1)
-            case Left(error) => error.asLeft[Unit].pure[F]
+          held.applyEvaluation(evaluation, at, retention) match {
+            case None => ().asRight[KuiError].pure[F]
+            case Some(next) =>
+              put(cluster, next, version).flatMap {
+                case Right(_) => ().asRight[KuiError].pure[F]
+                case Left(error) if error.code == ErrorCode.ConfigVersionConflict && remaining > 1 =>
+                  attempt(remaining - 1)
+                case Left(error) => error.asLeft[Unit].pure[F]
+              }
           }
       }
 
@@ -222,22 +175,17 @@ final class DurableAlertStore[F[_]: Async] private (
         logger.error(s"${error.code.wire}: durable alert metadata operation failed: ${error.message}") *>
           Async[F].raiseError[A](DurableAlertStoreFailure(error))
     }
-
-  private def bounded(events: Vector[AlertEvent], at: Instant): Vector[AlertEvent] = {
-    val cutoff = at.minusMillis(retention.toMillis)
-    events.filterNot(_.openedAt.isBefore(cutoff)).sorted.take(InMemoryAlertStore.MaxEventsPerCluster)
-  }
 }
 
 object DurableAlertStore {
   val CurrentFormatVersion: Int = 1
   val MaxWriteAttempts: Int = 4
-  val MaxRebalancingGroups: Int = 2000
+  val MaxRebalancingGroups: Int = AlertProjection.MaxRebalancingGroups
 
   private val MaxSubjectLength = 2048
   private val MaxTitleLength = 1024
   private val MaxDetailLength = 4096
-  private val MaxActorLength = 512
+  private val MaxActorLength = AlertProjection.MaxActorLength
   private val MaxErrorMessageLength = 2048
 
   def apply[F[_]: Async](
@@ -245,53 +193,6 @@ object DurableAlertStore {
       retention: FiniteDuration,
       logger: StructuredLogger[F]
   ): DurableAlertStore[F] = new DurableAlertStore(store, retention, logger)
-
-  final private case class AlertProjection(
-      events: Vector[AlertEvent],
-      ruleState: AlertRuleState,
-      evaluatedAt: Option[Instant],
-      reports: List[RuleReport]
-  )
-
-  private object AlertProjection {
-    val empty: AlertProjection = AlertProjection(Vector.empty, AlertRuleState.empty, None, Nil)
-
-    given Codec[AlertProjection] = Codec.from(
-      Decoder.instance { cursor =>
-        for {
-          version <- cursor.get[Int]("formatVersion")
-          _ <- ensure(
-            version == CurrentFormatVersion,
-            cursor,
-            s"unsupported alert formatVersion $version (expected $CurrentFormatVersion)"
-          )
-          events <- cursor.get[Vector[AlertEvent]]("events")
-          _ <- ensure(
-            events.size <= InMemoryAlertStore.MaxEventsPerCluster,
-            cursor,
-            s"events contains ${events.size} entries; maximum is ${InMemoryAlertStore.MaxEventsPerCluster}"
-          )
-          state <- cursor.get[AlertRuleState]("ruleState")
-          evaluatedAt <- cursor.get[Option[Instant]]("evaluatedAt")
-          reports <- cursor.get[List[RuleReport]]("reports")
-          _ <- ensure(
-            reports.size <= AlertRule.All.size,
-            cursor,
-            s"reports contains ${reports.size} entries; maximum is ${AlertRule.All.size}"
-          )
-        } yield AlertProjection(events, state, evaluatedAt, reports)
-      },
-      Encoder.instance { projection =>
-        Json.obj(
-          "formatVersion" -> Json.fromInt(CurrentFormatVersion),
-          "events" -> projection.events.asJson,
-          "ruleState" -> projection.ruleState.asJson,
-          "evaluatedAt" -> projection.evaluatedAt.asJson,
-          "reports" -> projection.reports.asJson
-        )
-      }
-    )
-  }
 
   given Codec[AlertEvent] = Codec.from(
     Decoder.instance { cursor =>
@@ -430,6 +331,42 @@ object DurableAlertStore {
     }
   )
 
+  private given alertProjectionCodec: Codec[AlertProjection] = Codec.from(
+    Decoder.instance { cursor =>
+      for {
+        version <- cursor.get[Int]("formatVersion")
+        _ <- ensure(
+          version == CurrentFormatVersion,
+          cursor,
+          s"unsupported alert formatVersion $version (expected $CurrentFormatVersion)"
+        )
+        events <- cursor.get[Vector[AlertEvent]]("events")
+        _ <- ensure(
+          events.size <= InMemoryAlertStore.MaxEventsPerCluster,
+          cursor,
+          s"events contains ${events.size} entries; maximum is ${InMemoryAlertStore.MaxEventsPerCluster}"
+        )
+        state <- cursor.get[AlertRuleState]("ruleState")
+        evaluatedAt <- cursor.get[Option[Instant]]("evaluatedAt")
+        reports <- cursor.get[List[RuleReport]]("reports")
+        _ <- ensure(
+          reports.size <= AlertRule.All.size,
+          cursor,
+          s"reports contains ${reports.size} entries; maximum is ${AlertRule.All.size}"
+        )
+      } yield AlertProjection(events, state, evaluatedAt, reports)
+    },
+    Encoder.instance { projection =>
+      Json.obj(
+        "formatVersion" -> Json.fromInt(CurrentFormatVersion),
+        "events" -> projection.events.asJson,
+        "ruleState" -> projection.ruleState.asJson,
+        "evaluatedAt" -> projection.evaluatedAt.asJson,
+        "reports" -> projection.reports.asJson
+      )
+    }
+  )
+
   private def keyOf(cluster: ClusterId): StoreKey = StoreKey(StoreSection.Alerts, cluster.value)
 
   private def clusterFrom(key: StoreKey): Option[ClusterId] =
@@ -437,32 +374,6 @@ object DurableAlertStore {
 
   private def malformed(key: StoreKey, why: String): KuiError =
     StoreError.toKuiError(StoreError.MalformedRecord(key.render, s"alert payload: $why"))
-
-  private def boundRuleState(state: AlertRuleState): AlertRuleState =
-    AlertRuleState(state.rebalancingSince.toList.sortBy(_._1).take(MaxRebalancingGroups).toMap)
-
-  private def coalesceOpenEvents(events: Vector[AlertEvent]): Vector[AlertEvent] = {
-    val (open, closed) = events.partition(_.isOpen)
-    val onePerCondition = open.groupBy(_.key).valuesIterator.map { duplicates =>
-      val earliest = duplicates.reduceLeft { (left, right) =>
-        if left.openedAt.isBefore(right.openedAt) ||
-          (left.openedAt == right.openedAt && left.id.value <= right.id.value)
-        then left
-        else right
-      }
-      val latest = duplicates.reduceLeft { (left, right) =>
-        if left.lastSeenAt.isAfter(right.lastSeenAt) then left else right
-      }
-      earliest.copy(
-        lastSeenAt = latest.lastSeenAt,
-        severity = latest.severity,
-        title = latest.title,
-        detail = latest.detail
-      )
-    }
-
-    closed ++ onePerCondition
-  }
 
   private def boundedString(
       cursor: HCursor,

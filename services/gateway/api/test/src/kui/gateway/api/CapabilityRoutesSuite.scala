@@ -342,6 +342,11 @@ final class CapabilityRoutesSuite extends CatsEffectSuite {
         // 400, not the 404 the task sketch named: `ErrorEnvelope.statusOf` is the one code-to-status
         // table in the system and maps KUI-VALIDATION to 400. The code is what the UI branches on.
         assertEquals(response.code.code, 400)
+        assert(envelope.correlationId.nonEmpty, envelope.toString)
+        assertEquals(
+          Some(envelope.correlationId),
+          response.header(kui.observability.Correlation.HeaderName)
+        )
         assertEquals(asked, Nil, "an unknown service must not cause a poll")
       }
     }

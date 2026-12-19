@@ -7,11 +7,11 @@ import cats.effect.kernel.{Deferred, Ref}
 import cats.effect.testkit.TestControl
 import munit.CatsEffectSuite
 
-import kui.kernel.error.{ErrorCode, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, Subject}
 import kui.schema.domain.*
 import kui.security.Principal
-import kui.security.audit.{AuditSink, MutationOutcome, MutationRecord}
+import kui.security.audit.{AuditSink, MutationAuditPolicy, MutationOutcome, MutationRecord}
 import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** The compatibility write's finalization contract.
@@ -140,5 +140,53 @@ final class CompatibilityAuditSuite extends CatsEffectSuite {
       assertEquals(succeeded, Right(CompatibilityLevel.Full))
       assert(raised.left.exists(_ eq failure), s"the original throwable was replaced: $raised")
     }
+  }
+
+  test("a registry timeout is audited as Unknown rather than Failed") {
+    val timeout = InfrastructureError.Timeout("schema-registry", 5000L)
+    for {
+      registry <- SchemaRig.registry(globalLevel = CompatibilityLevel.Backward)
+      audit <- Ref.of[IO, List[MutationRecord]](Nil).map(new RecordingAudit(_))
+      logger <- FakeStructuredLogger[IO]
+      port = new WritePort(registry, IO.pure(Left(timeout)))
+      useCase = SetCompatibilityUseCase.make[IO](registriesWith(port), audit, logger)
+      result <- useCase.setGlobal(Caller, SchemaRig.WithRegistry, CompatibilityLevel.Full)
+      written <- audit.records.get
+    } yield {
+      assertEquals(result, Left(timeout))
+      assertEquals(written.map(_.outcome), List(MutationOutcome.Unknown))
+      assertEquals(written.flatMap(_.before), List("BACKWARD"))
+      assert(written.flatMap(_.detail.get("reason")).exists(_.startsWith(ErrorCode.Timeout.wire)))
+    }
+  }
+
+  test("a 4xx registry refusal is audited as Refused rather than Failed") {
+    val invalid = ApplicationError.Invalid("unsupported compatibility level", Nil)
+    for {
+      registry <- SchemaRig.registry(globalLevel = CompatibilityLevel.Full)
+      audit <- Ref.of[IO, List[MutationRecord]](Nil).map(new RecordingAudit(_))
+      logger <- FakeStructuredLogger[IO]
+      port = new WritePort(registry, IO.pure(Left(invalid)))
+      useCase = SetCompatibilityUseCase.make[IO](registriesWith(port), audit, logger)
+      result <- useCase.setGlobal(Caller, SchemaRig.WithRegistry, CompatibilityLevel.None)
+      written <- audit.records.get
+    } yield {
+      assertEquals(result, Left(invalid))
+      assertEquals(written.map(_.outcome), List(MutationOutcome.Refused))
+      assertEquals(written.flatMap(_.before), List("FULL"))
+    }
+  }
+
+  test("read-only refusal delegates to MutationAuditPolicy.readOnlyRefusal") {
+    for {
+      registry <- SchemaRig.registry()
+      audit <- Ref.of[IO, List[MutationRecord]](Nil).map(new RecordingAudit(_))
+      logger <- FakeStructuredLogger[IO]
+      useCase = SetCompatibilityUseCase.make[IO](SchemaRig.registries(registry), audit, logger)
+      result <- useCase.setGlobal(Caller, SchemaRig.ReadOnly, CompatibilityLevel.Full)
+    } yield assertEquals(
+      result,
+      Left(MutationAuditPolicy.readOnlyRefusal("Read only", "schema.compatibility.global.set"))
+    )
   }
 }

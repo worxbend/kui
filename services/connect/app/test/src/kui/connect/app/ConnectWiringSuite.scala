@@ -3,10 +3,10 @@ package kui.connect.app
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.time.Instant
-import java.util.concurrent.atomic.AtomicReference
-import java.util.concurrent.{ExecutorService, Executors}
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
+import java.util.concurrent.{CountDownLatch, ExecutorService, Executors, TimeUnit}
 
-import scala.concurrent.duration.DurationInt
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 import cats.data.NonEmptyList
 import cats.effect.IO
@@ -416,4 +416,117 @@ final class ConnectWiringSuite extends KuiIOSuite {
       }
     }
   }
+
+  // -----------------------------------------------------------------------------------------------
+  // One pool per Connect worker
+  // -----------------------------------------------------------------------------------------------
+
+  test("the pool each Connect worker gets matches its bulkhead capacity") {
+    assertEquals(ConnectWiring.TransportCapacity.finite, 8)
+    assertEquals(ConnectWiring.TransportCapacity.streaming, 1)
+    assertEquals(ConnectWiring.TransportCapacity.queuedPerPool, 4)
+    assertEquals(ConnectWiring.MaxQueuedPerWorker, 4)
+    assertEquals(ConnectWiring.TransportCapacity.finite, ConnectWiring.MaxConcurrentPerWorker.value)
+  }
+
+  test("stalled Connect workers hold only their own pools, so a healthy worker still answers") {
+    val stalledClusterA = ClusterId.unsafe("stalled-a")
+    val stalledClusterB = ClusterId.unsafe("stalled-b")
+    val healthyCluster = ClusterId.unsafe("healthy")
+    val sharedPool = kui.http.upstream.HttpTls.Capacity().finite
+    val perStalledWorker = (sharedPool / 2) + 1 // 6 per stalled worker -> 12 > 10 shared slots, <= 8 bulkhead
+
+    (stalledWorker(), stalledWorker(), worker("healthy")).tupled.use { (stalledA, stalledB, healthy) =>
+      val stalledSettingsA = ConnectClusterSettings(
+        name = payments,
+        urls = NonEmptyList.one(stalledA.url),
+        auth = UpstreamAuthConfig.Anonymous,
+        callTimeout = 30.seconds
+      )
+      val stalledSettingsB = ConnectClusterSettings(
+        name = analytics,
+        urls = NonEmptyList.one(stalledB.url),
+        auth = UpstreamAuthConfig.Anonymous,
+        callTimeout = 30.seconds
+      )
+      val healthySettings = ConnectClusterSettings(
+        name = payments,
+        urls = NonEmptyList.one(healthy.url),
+        auth = UpstreamAuthConfig.Anonymous,
+        callTimeout = 3.seconds
+      )
+      val clusters = List(
+        clusterConfig(List(stalledSettingsA), id = stalledClusterA),
+        clusterConfig(List(stalledSettingsB), id = stalledClusterB),
+        clusterConfig(List(healthySettings), id = healthyCluster)
+      )
+      val healthyUpstream = ConnectWiring.upstreamConfig(healthyCluster, healthySettings, UrlPolicy.Dev).name
+
+      FakeStructuredLogger[IO].flatMap { logger =>
+        wiring(clusters, logger).use { server =>
+          for {
+            hungA <- List
+              .fill(perStalledWorker)(ask(server, "GET", connectorsPath(stalledClusterA)))
+              .parSequence_
+              .start
+            hungB <- List
+              .fill(perStalledWorker)(ask(server, "GET", connectorsPath(stalledClusterB)))
+              .parSequence_
+              .start
+            _ <- eventually(IO(stalledA.arrived.get + stalledB.arrived.get))(_ >= sharedPool)
+            concurrent <- List.fill(4)(ask(server, "GET", connectorsPath(healthyCluster))).parSequence
+            sequential <- List.fill(6)(ask(server, "GET", connectorsPath(healthyCluster))).sequence
+            _ <- hungA.cancel
+            _ <- hungB.cancel
+            entries <- logger.entries
+          } yield {
+            (concurrent ++ sequential).foreach { response =>
+              assertEquals(response.code.code, 200, response.body)
+              assert(response.body.contains("healthy-sink"), response.body)
+            }
+            assert(
+              !entries.exists(_.message == s"circuit for $healthyUpstream is now open"),
+              clue = entries.map(_.message)
+            )
+          }
+        }
+      }
+    }
+  }
+
+  final private class StalledWorker(val url: SafeUrl, val arrived: AtomicInteger)
+
+  private def stalledWorker(): Resource[IO, StalledWorker] =
+    for {
+      pool <- Resource.make(IO.delay(Executors.newCachedThreadPool()))(pool =>
+        IO.blocking(pool.shutdownNow()).void
+      )
+      release <- Resource.eval(IO.delay(new CountDownLatch(1)))
+      arrived <- Resource.eval(IO.delay(new AtomicInteger(0)))
+      server <- Resource.make(
+        IO.blocking {
+          val running = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+          running.setExecutor(pool)
+          running.createContext(
+            "/",
+            (exchange: HttpExchange) => {
+              val _ = exchange.getRequestBody.readAllBytes()
+              val _ = arrived.incrementAndGet()
+              val _ = release.await(60L, TimeUnit.SECONDS)
+              exchange.close()
+            }
+          )
+          running.start()
+          running
+        }
+      )(running => IO.blocking(running.stop(0)))
+      _ <- Resource.onFinalize(IO.delay(release.countDown()))
+    } yield new StalledWorker(SafeUrl.unsafe(s"http://127.0.0.1:${server.getAddress.getPort}"), arrived)
+
+  private def eventually[A](read: IO[A], interval: FiniteDuration = 10.millis)(holds: A => Boolean): IO[A] =
+    read
+      .flatMap(value =>
+        if holds(value) then IO.pure(value) else IO.sleep(interval) >> eventually(read, interval)(holds)
+      )
+      .timeout(10.seconds)
 }

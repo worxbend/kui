@@ -76,6 +76,14 @@ final class EndpointAuthorizationSuite extends FunSuite {
               Option.when(EndpointAuthorization.pathValue(endpoint, param, sample).isEmpty)(
                 s"${endpoint.info.name.getOrElse(endpoint.showShort)} names '$param'"
               )
+            case NameSource.ConnectorPath(connectParam, connectorParam) =>
+              val sample = List.fill(EndpointAuthorization.pathLength(endpoint))("x")
+              val missing = List(connectParam, connectorParam)
+                .filter(param => EndpointAuthorization.pathValue(endpoint, param, sample).isEmpty)
+              Option.when(missing.nonEmpty)(
+                s"${endpoint.info.name.getOrElse(endpoint.showShort)} names " +
+                  missing.map(p => s"'$p'").mkString(", ")
+              )
             case _ => None
           }
         }

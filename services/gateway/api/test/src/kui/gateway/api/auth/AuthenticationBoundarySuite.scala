@@ -20,6 +20,7 @@ import kui.http.sse.SseEvent
 import kui.http.upstream.CircuitEvent
 import kui.kernel.error.KuiError
 import kui.kernel.{ServiceId, UserName}
+import kui.observability.Correlation
 import kui.security.{Principal, PrincipalKind, SignedPrincipal}
 import kui.testkit.KuiIOSuite
 
@@ -43,6 +44,12 @@ final class AuthenticationBoundarySuite extends KuiIOSuite {
       } yield {
         assertEquals(flood.last.code.code, 429)
         assertEquals(flood.last.header("Set-Cookie"), None)
+        val throttled = decode[ErrorEnvelope](flood.last.body)
+          .fold(err => fail(s"${flood.last.body} (${err.getMessage})"), identity)
+        assertEquals(throttled.code, SessionMiddleware.AuthRateLimitedCode)
+        assertEquals(throttled.retryable, true)
+        assert(throttled.correlationId.nonEmpty, throttled.toString)
+        assertEquals(flood.last.header(Correlation.HeaderName), Some(throttled.correlationId))
         assertEquals(retained.code.code, 200)
       }
     }

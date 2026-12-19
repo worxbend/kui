@@ -182,6 +182,112 @@ final class AuthAndRbacConfigSuite extends KuiSuite {
     assertEquals(problems("kui:\n  auth:\n    type: oidc\n").map(_.key), List("kui.auth.oidc"))
   }
 
+  test("oidc issuer obeys UrlPolicy while redirectUri allows loopback/private callback URLs") {
+    def oidcYaml(issuer: String, redirectUri: String): String =
+      s"""kui:
+         |  auth:
+         |    type: oidc
+         |    oidc:
+         |      issuer: $issuer
+         |      clientId: kui
+         |      clientSecret: "env:KUI_OIDC_SECRET"
+         |      redirectUri: $redirectUri
+         |""".stripMargin
+
+    val env = Map("KUI_OIDC_SECRET" -> "s3cret")
+
+    // Under Strict, a public issuer with a localhost or private redirectUri is valid.
+    val strictOk = KuiConfigSource
+      .loadFrom[IO](
+        Nil,
+        List[Path](
+          ConfigFixtures.yaml(
+            oidcYaml("https://accounts.example.com", "http://localhost:8080/api/v1/auth/oidc/callback")
+          )
+        ),
+        env,
+        UrlPolicy.Strict
+      )
+      .unsafeRunSync()
+    assert(strictOk.isRight, strictOk.left.map(_.render).merge.toString)
+
+    // Under Strict, a private/metadata/loopback issuer is refused; under Dev, it is accepted.
+    List("http://169.254.169.254/", "http://127.0.0.1:8080/realms/kui", "http://10.0.0.2/oidc").foreach {
+      issuer =>
+        val strictResult = KuiConfigSource
+          .loadFrom[IO](
+            Nil,
+            List[Path](
+              ConfigFixtures.yaml(oidcYaml(issuer, "https://kui.example.com/api/v1/auth/oidc/callback"))
+            ),
+            env,
+            UrlPolicy.Strict
+          )
+          .unsafeRunSync()
+        strictResult match {
+          case Left(errors) =>
+            assertEquals(errors.problems.toList.map(_.key), List("kui.auth.oidc.issuer"))
+          case Right(_) => fail(s"Strict should have refused issuer $issuer")
+        }
+
+        val devResult = KuiConfigSource
+          .loadFrom[IO](
+            Nil,
+            List[Path](
+              ConfigFixtures.yaml(oidcYaml(issuer, "https://kui.example.com/api/v1/auth/oidc/callback"))
+            ),
+            env,
+            UrlPolicy.Dev
+          )
+          .unsafeRunSync()
+        assert(devResult.isRight, s"Dev should have accepted issuer $issuer")
+    }
+
+    // Invalid redirectUri schemes, missing hosts, relative URIs, and credentials are refused under Dev too,
+    // and embedded credentials are never leaked in error output.
+    val secret = "oidc-redirect-secret-77"
+    List(
+      "javascript:alert(1)",
+      "file:///etc/passwd",
+      "/api/v1/auth/oidc/callback",
+      "https:///callback",
+      s"https://u:$secret@kui.example.com/callback",
+      s"ftp://u:$secret@kui.example.com/callback"
+    ).foreach { badRedirect =>
+      load(oidcYaml("https://accounts.example.com", badRedirect), env) match {
+        case Left(errors) =>
+          assertEquals(errors.problems.toList.map(_.key), List("kui.auth.oidc.redirectUri"))
+          assert(!errors.render.contains(secret), errors.render)
+        case Right(_) => fail(s"should have refused redirectUri $badRedirect")
+      }
+    }
+
+    // Credentials in issuer are refused and redacted too.
+    val issuerSecret = "oidc-issuer-secret-88"
+    load(
+      oidcYaml(s"ftp://u:$issuerSecret@accounts.example.com", "https://kui.example.com/callback"),
+      env
+    ) match {
+      case Left(errors) =>
+        assertEquals(errors.problems.toList.map(_.key), List("kui.auth.oidc.issuer"))
+        assert(!errors.render.contains(issuerSecret), errors.render)
+      case Right(_) => fail("should have refused issuer with credentials")
+    }
+
+    // Two-arg AuthConfigSection.decode defaults to UrlPolicy.Strict.
+    val map = Map(
+      "kui.auth.type" -> (ConfigSourceName.Default -> "oidc"),
+      "kui.auth.oidc.issuer" -> (ConfigSourceName.Default -> "http://169.254.169.254/"),
+      "kui.auth.oidc.clientId" -> (ConfigSourceName.Default -> "kui"),
+      "kui.auth.oidc.clientSecret" -> (ConfigSourceName.Default -> "env:KUI_OIDC_SECRET"),
+      "kui.auth.oidc.redirectUri" -> (ConfigSourceName.Default -> "http://localhost:8080/callback")
+    )
+    AuthConfigSection.decode(map.get, _ => Nil).toEither match {
+      case Left(errs) => assertEquals(errs.toList.map(_.key), List("kui.auth.oidc.issuer"))
+      case Right(_) => fail("2-arg AuthConfigSection.decode should default to UrlPolicy.Strict")
+    }
+  }
+
   // -----------------------------------------------------------------------------------------------
   // kui.rbac
   // -----------------------------------------------------------------------------------------------

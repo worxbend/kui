@@ -133,13 +133,30 @@ final class HttpClusterProfilesSuite extends CatsEffectSuite {
   test("theSignedTokenIsMintedPerRequest") {
     // ADR-020 binds a token to one method and one path, so a client holding a single pre-minted
     // principal would be authorised for its first fetch and refused for every fetch after it. Asserted
-    // by observing that two different paths carried two different tokens.
+    // by checking every recorded request carried its own token whose requestDigest matches method + path.
     TestControl.executeEmbed(
       for {
         fake <- fake(Behaviour.of(profile(Prod, 1L)))
         _ <- client(fake, fastConfig).use((_, _) => IO.unit)
         calls <- fake.recorded
-      } yield assert(calls.map(_.path).distinct.sizeIs >= 2, calls.toString)
+        tokens <- fake.tokens
+      } yield {
+        assert(calls.map(_.path).distinct.sizeIs >= 2, calls.toString)
+        assertEquals(tokens.size, calls.size, s"every request must carry a signed token: $calls")
+        assert(tokens.distinct.sizeIs >= 2, s"distinct paths must mint distinct tokens: $tokens")
+
+        calls.zip(tokens).foreach { case (call, token) =>
+          val claims = io.circe.parser
+            .decode[kui.security.PrincipalClaims](token)
+            .fold(error => fail(s"not a principal: ${error.getMessage}"), identity)
+
+          assertEquals(
+            claims.requestDigest,
+            kui.security.RequestDigest.ofRequestLine(call.method, call.path),
+            s"token requestDigest must match ${call.method} ${call.path}"
+          )
+        }
+      }
     )
   }
 

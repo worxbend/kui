@@ -1,6 +1,6 @@
 package kui.identity.infrastructure
 
-import java.net.URLEncoder
+import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.security.{MessageDigest, SecureRandom}
 import java.time.Instant
@@ -161,8 +161,9 @@ object OidcRelyingParty {
             verifier <- randomValue
           } yield {
             val challenge = codeChallenge(verifier)
-            val url = authorizationUrl(provider, state, nonce, challenge)
-            (url, PendingLogin(nonce, Secret(verifier))).asRight[KuiError]
+            authorizationUrl(provider, state, nonce, challenge).map(url =>
+              (url, PendingLogin(nonce, Secret(verifier)))
+            )
           }
       }
 
@@ -215,6 +216,9 @@ object OidcRelyingParty {
         case other => other.pure[F]
       }
 
+    private val allowHttpEndpoints: Boolean =
+      Uri.parse(config.issuer).toOption.flatMap(_.scheme).exists(_.equalsIgnoreCase("http"))
+
     private def parseDiscovery: F[Either[KuiError, Discovered]] =
       get(
         s"${config.issuer.stripSuffix("/")}$DiscoveryPath",
@@ -233,7 +237,32 @@ object OidcRelyingParty {
               cursor.get[String]("jwks_uri").toOption
             ) match {
               case (Some(issuer), Some(authorization), Some(token), Some(jwks)) =>
-                Discovered(issuer, authorization, token, jwks).asRight[KuiError]
+                for {
+                  _ <- OidcRelyingParty
+                    .validateDiscoveryEndpoint(
+                      "authorization_endpoint",
+                      authorization,
+                      allowHttp = allowHttpEndpoints,
+                      allowFragment = false
+                    )
+                    .leftMap(malformed)
+                  _ <- OidcRelyingParty
+                    .validateDiscoveryEndpoint(
+                      "token_endpoint",
+                      token,
+                      allowHttp = allowHttpEndpoints,
+                      allowFragment = false
+                    )
+                    .leftMap(malformed)
+                  _ <- OidcRelyingParty
+                    .validateDiscoveryEndpoint(
+                      "jwks_uri",
+                      jwks,
+                      allowHttp = allowHttpEndpoints,
+                      allowFragment = false
+                    )
+                    .leftMap(malformed)
+                } yield Discovered(issuer, authorization, token, jwks)
               case _ =>
                 malformed(
                   "the discovery document is missing one of issuer, authorization_endpoint, " +
@@ -252,7 +281,7 @@ object OidcRelyingParty {
         state: String,
         nonce: String,
         challenge: String
-    ): String = {
+    ): Either[KuiError, String] = {
       val parameters = List(
         "response_type" -> "code",
         "client_id" -> config.clientId,
@@ -264,10 +293,10 @@ object OidcRelyingParty {
         "code_challenge_method" -> "S256"
       )
 
-      val query = parameters.map((name, value) => s"$name=${encode(value)}").mkString("&")
-      val separator = if provider.authorizationEndpoint.contains("?") then "&" else "?"
-
-      s"${provider.authorizationEndpoint}$separator$query"
+      Uri
+        .parse(provider.authorizationEndpoint)
+        .leftMap(_ => malformed("the discovery document's authorization_endpoint is not a valid URL"))
+        .map(_.addParams(parameters*).toString)
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -634,6 +663,47 @@ object OidcRelyingParty {
         MessageDigest.getInstance("SHA-256").digest(verifier.getBytes(StandardCharsets.UTF_8))
       )
 
+  /** Validates a URL published in an OIDC discovery document before it is cached or handed to a browser or
+    * HTTP client.
+    */
+  private[infrastructure] def validateDiscoveryEndpoint(
+      field: String,
+      raw: String,
+      allowHttp: Boolean,
+      allowFragment: Boolean
+  ): Either[String, Uri] =
+    if raw.trim.isEmpty then Left(s"the discovery document's $field is blank")
+    else if raw.exists(ch => ch <= 0x1f || ch == 0x7f || ch.isWhitespace) then
+      Left(s"the discovery document's $field contains control or whitespace characters")
+    else if !allowFragment && raw.contains('#') then
+      Left(s"the discovery document's $field must not contain a fragment")
+    else
+      for {
+        _ <- Either
+          .catchNonFatal(new URI(raw))
+          .leftMap(_ => s"the discovery document's $field is not a valid URL")
+        uri <- Uri.parse(raw).leftMap(_ => s"the discovery document's $field is not a valid URL")
+        _ <- Either.cond(
+          uri.scheme.map(_.toLowerCase(Locale.ROOT)).exists {
+            case "https" => true
+            case "http" => allowHttp
+            case _ => false
+          },
+          (),
+          s"the discovery document's $field uses a disallowed URL scheme"
+        )
+        _ <- Either.cond(
+          uri.authority.exists(auth => auth.host.trim.nonEmpty && auth.userInfo.isEmpty),
+          (),
+          s"the discovery document's $field must have a non-empty host and no userinfo"
+        )
+        _ <- Either.cond(
+          allowFragment || uri.fragmentSegment.isEmpty,
+          (),
+          s"the discovery document's $field must not contain a fragment"
+        )
+      } yield uri
+
   private def exceedsLimit(body: String, maxBytes: Long): Boolean =
     if body.length.toLong > maxBytes then true
     else if body.length.toLong * 3L <= maxBytes then false
@@ -654,8 +724,6 @@ object OidcRelyingParty {
 
     loop(error, 16)
   }
-
-  private def encode(value: String): String = URLEncoder.encode(value, StandardCharsets.UTF_8)
 }
 
 /** The port a deployment with no provider configured gets.

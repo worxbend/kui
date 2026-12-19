@@ -3,7 +3,7 @@ package kui.message.application
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.{Duration, FiniteDuration}
 
 import cats.data.NonEmptySet
 import cats.effect.kernel.{Clock, Concurrent, Ref}
@@ -363,7 +363,15 @@ object BrowseUseCase {
                   budget
                 )
               ) ++ Stream
-                .eval(cursorFor(request, finalState, reason, deadlinePassed(finalState, elapsed, budget)))
+                .eval(
+                  cursorFor(
+                    request,
+                    finalState,
+                    reason,
+                    deadlinePassed(finalState, elapsed, budget),
+                    remaining.timeLeft
+                  )
+                )
                 .map(BrowseEvent.Finished(reason, _))
           }
         }
@@ -379,7 +387,8 @@ object BrowseUseCase {
           request: BrowseRequest,
           state: State,
           reason: BrowseEnd,
-          deadlinePassed: Boolean
+          deadlinePassed: Boolean,
+          remaining: FiniteDuration
       ): F[Option[String]] =
         if (reason != BrowseEnd.Limit && reason != BrowseEnd.Budget) || state.read == 0L then
           Option.empty[String].pure[F]
@@ -389,7 +398,7 @@ object BrowseUseCase {
               case Direction.Forward => BrowseCursor.afterForward(request, state.last, now, CursorTtl)
               case Direction.Backward => BrowseCursor.beforeBackward(request, state.last, now, CursorTtl)
             }
-            withUnseenPartitions(request, base.perPartitionNext, deadlinePassed)
+            withUnseenPartitions(request, base.perPartitionNext, deadlinePassed, remaining)
               .flatMap(next => cursors.encode(base.copy(perPartitionNext = next)))
               .map(_.toOption)
           }
@@ -400,19 +409,25 @@ object BrowseUseCase {
         * is silently missing from `seen` and then from every `perPartitionNext` built from it, which drops it
         * from every subsequent page (`partitions = Some(cursor.perPartitionNext.keySet)` in `requestOf`).
         * Only the gap is filled — a partition already in `seen` keeps the boundary it actually observed.
+        *
+        * When `request.partitions` names an explicit subset and every partition in that subset is already in
+        * `seen`, there is no gap to fill, so this returns `seen` immediately without opening a consumer.
         */
       private def withUnseenPartitions(
           request: BrowseRequest,
           seen: Map[PartitionId, Offset],
-          deadlinePassed: Boolean
+          deadlinePassed: Boolean,
+          remaining: FiniteDuration
       ): F[Map[PartitionId, Offset]] =
-        resolvedStarts(request, deadlinePassed).map {
-          case None => seen
-          case Some(starts) =>
-            starts.foldLeft(seen) { case (acc, (partition, start)) =>
-              if acc.contains(partition) then acc else acc.updated(partition, start)
-            }
-        }
+        if request.partitions.exists(_.toSortedSet.subsetOf(seen.keySet)) then seen.pure[F]
+        else
+          resolvedStarts(request, deadlinePassed, remaining).map {
+            case None => seen
+            case Some(starts) =>
+              starts.foldLeft(seen) { case (acc, (partition, start)) =>
+                if acc.contains(partition) then acc else acc.updated(partition, start)
+              }
+          }
 
       /** The offset every assigned partition actually starts from.
         *
@@ -420,23 +435,24 @@ object BrowseUseCase {
         * with no I/O. `Beginning`, `Latest` and `AtTimestamp` resolve to a per-partition offset only once a
         * broker is asked — and so does a request that names its own `partitions` under one of those modes,
         * since which offset each of them starts at is still unknown above [[RecordSource]] — so both fall
-        * back to [[RecordSource.assignedStarts]], the same resolution `browse` itself would seek to. A
-        * failure there is treated the same as "unknown": the page already shown is correct, and the honest
+        * back to [[RecordSource.assignedStartsWithin]], bounded by the browse's remaining deadline. A failure
+        * or timeout there is treated the same as "unknown": the page already shown is correct, and the honest
         * consequence of not being able to ask is a starved partition staying omitted, not a guessed offset.
         *
-        * Once the browse's deadline has passed the broker is **not** asked. That call opens a fresh consumer
-        * outside the scan's own deadline, and a broker that stalled the scan would stall it too — holding the
-        * terminal `done` frame back for up to another full `default.api.timeout.ms`. What is resolvable
-        * locally still is; otherwise the cursor carries the partitions actually seen.
+        * Once the browse's deadline has passed (`deadlinePassed || remaining <= Duration.Zero`) the broker is
+        * **not** asked. What is resolvable locally still is; otherwise the cursor carries the partitions
+        * actually seen.
         */
       private def resolvedStarts(
           request: BrowseRequest,
-          deadlinePassed: Boolean
+          deadlinePassed: Boolean,
+          remaining: FiniteDuration
       ): F[Option[Map[PartitionId, Offset]]] =
         request.partitions.flatMap(startOffsets(request.seek, _)) match {
           case resolved @ Some(_) => resolved.pure[F]
-          case None if deadlinePassed => Option.empty[Map[PartitionId, Offset]].pure[F]
-          case None => source.assignedStarts(request).map(_.toOption)
+          case None if deadlinePassed || remaining <= Duration.Zero =>
+            Option.empty[Map[PartitionId, Offset]].pure[F]
+          case None => source.assignedStartsWithin(request, remaining).map(_.toOption)
         }
 
       /** The offset each named partition actually starts from, without asking anything — only possible when

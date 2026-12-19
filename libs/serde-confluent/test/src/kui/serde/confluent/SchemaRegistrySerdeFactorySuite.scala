@@ -2,7 +2,7 @@ package kui.serde.confluent
 
 import cats.data.NonEmptyList
 import cats.effect.testkit.TestControl
-import cats.effect.{IO, Ref}
+import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
 import io.circe.Json
 import sttp.client4.Backend
@@ -10,8 +10,9 @@ import sttp.client4.impl.cats.implicits.*
 import sttp.client4.testing.{BackendStub, ResponseStub, StubBody}
 import sttp.model.StatusCode
 
-import kui.cache.CacheMetrics
+import kui.cache.{BoundedCache, CacheMetrics}
 import kui.config.{SafeUrl, UrlPolicy}
+import kui.kernel.error.{InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, ServiceId, TopicName}
 import kui.observability.Telemetry
 import kui.serde.SerdeResolution.{PatternRule, Rules}
@@ -195,6 +196,124 @@ final class SchemaRegistrySerdeFactorySuite extends KuiIOSuite {
           assertEquals(result.kind, kui.serde.PayloadKind.Json)
         case Left(error) => fail(s"the recovered registry serde was refused: ${error.message}")
       }
+    }
+  }
+
+  // ------------------------------------------------------------------ resource ownership on probe failure
+
+  private def stubRegistry(probeResult: IO[Either[KuiError, Option[RegistrySchema]]]): SchemaRegistry[IO] =
+    new SchemaRegistry[IO] {
+      def schemaById(id: Int): IO[Either[KuiError, RegistrySchema]] =
+        IO.pure(Left(InfrastructureError.Unreachable("schema-registry", "unused in test")))
+      def latestForSubject(subject: String): IO[Either[KuiError, Option[RegistrySchema]]] =
+        probeResult
+    }
+
+  test("a failed probe releases registry resources immediately and never allocates the parsed cache") {
+    for {
+      events <- Ref.of[IO, List[String]](Nil)
+      acquireRegistry = Resource.make(
+        events
+          .update(_ :+ "registry:acquire")
+          .as(
+            stubRegistry(
+              IO.pure(Left(InfrastructureError.Unreachable("schema-registry", "connection refused")))
+            )
+          )
+      )(_ => events.update(_ :+ "registry:release"))
+      acquireParsed = Resource
+        .make(events.update(_ :+ "parsed:acquire"))(_ => events.update(_ :+ "parsed:release"))
+        .flatMap(_ =>
+          BoundedCache.make[IO, java.lang.Integer, ParsedSchema](
+            "serde.registry.parsed",
+            cluster,
+            16L,
+            ttl = None,
+            CacheMetrics.noop[IO]
+          )
+        )
+      allocated <- SchemaRegistrySerdeFactory.assemble[IO](acquireRegistry, acquireParsed).allocated
+      outcome = allocated._1
+      releaseOuter = allocated._2
+      beforeOuterRelease <- events.get
+      _ <- releaseOuter
+      afterOuterRelease <- events.get
+    } yield {
+      assert(outcome.isLeft, s"expected Left on failed probe, got $outcome")
+      assertEquals(
+        beforeOuterRelease,
+        List("registry:acquire", "registry:release"),
+        "registry client and caches must be released immediately on probe Left, before outer Resource closes"
+      )
+      assertEquals(
+        afterOuterRelease,
+        List("registry:acquire", "registry:release"),
+        "outer release on a probe Left must be a no-op and must not double-release"
+      )
+    }
+  }
+
+  test(
+    "cancelling a probe in flight releases registry resources immediately without allocating parsed cache"
+  ) {
+    for {
+      events <- Ref.of[IO, List[String]](Nil)
+      probeStarted <- Deferred[IO, Unit]
+      acquireRegistry = Resource.make(
+        events
+          .update(_ :+ "registry:acquire")
+          .as(
+            stubRegistry(probeStarted.complete(()) >> IO.never)
+          )
+      )(_ => events.update(_ :+ "registry:release"))
+      acquireParsed = Resource
+        .make(events.update(_ :+ "parsed:acquire"))(_ => events.update(_ :+ "parsed:release"))
+        .flatMap(_ =>
+          BoundedCache.make[IO, java.lang.Integer, ParsedSchema](
+            "serde.registry.parsed",
+            cluster,
+            16L,
+            ttl = None,
+            CacheMetrics.noop[IO]
+          )
+        )
+      fiber <- SchemaRegistrySerdeFactory.assemble[IO](acquireRegistry, acquireParsed).allocated.start
+      _ <- probeStarted.get
+      _ <- fiber.cancel
+      recorded <- events.get
+    } yield assertEquals(recorded, List("registry:acquire", "registry:release"))
+  }
+
+  test("a healthy probe keeps both resources alive until release and closes them in LIFO order") {
+    for {
+      events <- Ref.of[IO, List[String]](Nil)
+      acquireRegistry = Resource.make(
+        events.update(_ :+ "registry:acquire").as(stubRegistry(IO.pure(Right(None))))
+      )(_ => events.update(_ :+ "registry:release"))
+      acquireParsed = Resource
+        .make(events.update(_ :+ "parsed:acquire"))(_ => events.update(_ :+ "parsed:release"))
+        .flatMap(_ =>
+          BoundedCache.make[IO, java.lang.Integer, ParsedSchema](
+            "serde.registry.parsed",
+            cluster,
+            16L,
+            ttl = None,
+            CacheMetrics.noop[IO]
+          )
+        )
+      allocated <- SchemaRegistrySerdeFactory.assemble[IO](acquireRegistry, acquireParsed).allocated
+      outcome = allocated._1
+      releaseOuter = allocated._2
+      whileOpen <- events.get
+      _ <- releaseOuter
+      afterRelease <- events.get
+    } yield {
+      assert(outcome.isRight, s"expected Right on healthy probe, got $outcome")
+      assertEquals(whileOpen, List("registry:acquire", "parsed:acquire"))
+      assertEquals(
+        afterRelease,
+        List("registry:acquire", "parsed:acquire", "parsed:release", "registry:release")
+      )
     }
   }
 }

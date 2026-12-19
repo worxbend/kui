@@ -1,6 +1,6 @@
 package kui.config.store
 
-import io.circe.{Decoder, Encoder, Json, JsonNumber, JsonObject}
+import io.circe.{Decoder, DecodingFailure, Encoder, Json, JsonNumber, JsonObject}
 
 import kui.kernel.Secret
 
@@ -24,7 +24,17 @@ object SecretJson {
     Encoder.instance(secret => Json.obj(PlaintextField -> Json.fromString(secret.value)))
 
   def decoder: Decoder[Secret[String]] =
-    Decoder.instance(cursor => cursor.downField(PlaintextField).as[String].map(Secret.apply))
+    Decoder.instance { cursor =>
+      if isMarker(cursor.value, PlaintextField) then
+        cursor.downField(PlaintextField).as[String].map(Secret.apply)
+      else
+        Left(
+          DecodingFailure(
+            s"expected a secret marker object containing only '$PlaintextField'",
+            cursor.history
+          )
+        )
+    }
 
   /** Every JSON path in `payload` holding a plaintext secret marker, in document order.
     *

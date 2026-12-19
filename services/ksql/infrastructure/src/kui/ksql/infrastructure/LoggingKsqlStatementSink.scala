@@ -48,6 +48,8 @@ object LoggingKsqlStatementSink {
     new KsqlStatementSink[F] {
 
       def record(entry: KsqlStatementRecord): F[Unit] = {
+        val resource = LoggingAuditSink.sanitize(entry.resource)
+        val principal = LoggingAuditSink.sanitize(AuditPrincipal.render(entry.principal))
         val details =
           Map(
             StatementDetail -> entry.statement,
@@ -59,14 +61,17 @@ object LoggingKsqlStatementSink {
           Map(
             LoggingAuditSink.Field.Operation -> entry.operation,
             LoggingAuditSink.Field.Cluster -> entry.cluster.value,
-            LoggingAuditSink.Field.Resource -> entry.resource,
-            LoggingAuditSink.Field.Principal -> AuditPrincipal.render(entry.principal),
+            LoggingAuditSink.Field.Resource -> resource,
+            LoggingAuditSink.Field.Principal -> principal,
             LoggingAuditSink.Field.PrincipalKind -> AuditPrincipal.kindOf(entry.principal),
             LoggingAuditSink.Field.Outcome -> entry.outcome.label
-          ) ++ details.map((key, value) => s"${LoggingAuditSink.DetailPrefix}$key" -> value)
+          ) ++ details.map((key, value) =>
+            s"${LoggingAuditSink.DetailPrefix}${LoggingAuditSink.sanitize(key)}" ->
+              LoggingAuditSink.sanitize(value)
+          )
 
         logger
-          .info(fields)(s"${entry.operation} on ${entry.resource}: ${entry.outcome.label}")
+          .info(fields)(s"${entry.operation} on $resource: ${entry.outcome.label}")
           .handleError(_ => ())
       }
     }

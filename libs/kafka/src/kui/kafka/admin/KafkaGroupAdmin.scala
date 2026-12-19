@@ -54,20 +54,25 @@ object KafkaGroupAdmin {
     def listGroups(
         conn: ClusterConnection,
         states: Set[GroupState]
-    ): F[Either[KuiError, GroupListingResult]] =
-      listWith(conn, states, filterAtBroker = states.nonEmpty)
+    ): F[Either[KuiError, GroupListingResult]] = {
+      val brokerStates = states.flatMap(kafkaState)
+      val filterAtBroker =
+        states.nonEmpty && !states.contains(GroupState.Unknown) && brokerStates.nonEmpty
+      val requestedStates = Option.when(filterAtBroker)(brokerStates + KafkaGroupState.UNKNOWN)
+
+      listWith(conn, states, requestedStates)
         .recoverWith {
           // The broker does not know the state filter — before Kafka 2.6, or a managed service that
-          // rejects the option with `InvalidRequestException` instead. This is a capability
-          // downgrade, not a retry: the second call asks a smaller question, and the states are then
-          // applied in memory so that the caller cannot tell which path answered it.
-          case failure if isFilterUnsupported(failure) =>
+          // rejects the option (or `UNKNOWN` in it) with `InvalidRequestException` instead. This is a
+          // capability downgrade, not a retry: the second call asks a smaller question, and the states are
+          // then applied in memory so that the caller cannot tell which path answered it.
+          case failure if filterAtBroker && isFilterUnsupported(failure) =>
             logged(
               _.debug(
                 s"cluster ${conn.id.value} does not support the group state filter; " +
                   "listing every group and filtering in memory"
               )
-            ) >> listWith(conn, states, filterAtBroker = false)
+            ) >> listWith(conn, states, brokerFilter = None)
         }
         .attempt
         .map {
@@ -75,19 +80,19 @@ object KafkaGroupAdmin {
           case Left(failure) =>
             Left(KafkaErrorMapper.map(GroupAdmin.Operation.List, failure, apiTimeout(conn)))
         }
+    }
 
     private def listWith(
         conn: ClusterConnection,
         states: Set[GroupState],
-        filterAtBroker: Boolean
+        brokerFilter: Option[Set[KafkaGroupState]]
     ): F[GroupListingResult] =
       pool.run(conn, GroupAdmin.Operation.List) { admin =>
         val options = new ListGroupsOptions()
-        if filterAtBroker then options.inGroupStates(states.flatMap(kafkaState).asJava): Unit
-
-        val result = admin.listGroups(options)
+        brokerFilter.foreach(requested => options.inGroupStates(requested.asJava): Unit)
 
         for {
+          result <- Async[F].delay(admin.listGroups(options))
           listings <- KafkaFutures.fromFuture(Async[F].delay(result.valid()))
           failures <- KafkaFutures.fromFuture(Async[F].delay(result.errors()))
           seen = listings.asScala.toList

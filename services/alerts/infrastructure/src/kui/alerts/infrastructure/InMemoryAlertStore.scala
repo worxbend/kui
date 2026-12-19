@@ -17,18 +17,6 @@ import kui.kernel.error.{ApplicationError, KuiError}
 import kui.security.Principal
 import kui.security.audit.AuditPrincipal
 
-/** One cluster's events, its rule state and when it was last evaluated. */
-final private case class ClusterAlerts(
-    events: Vector[AlertEvent],
-    ruleState: AlertRuleState,
-    evaluatedAt: Option[Instant],
-    reports: List[RuleReport]
-)
-
-private object ClusterAlerts {
-  val empty: ClusterAlerts = ClusterAlerts(Vector.empty, AlertRuleState.empty, None, Nil)
-}
-
 /** The event store, in this process's memory.
   *
   * ==Two bounds, and neither of them is optional==
@@ -53,7 +41,7 @@ private object ClusterAlerts {
   * cleared last week light up again, which is worse than forgetting the least recently used one.
   */
 final class InMemoryAlertStore[F[_]: Async] private (
-    state: Ref[F, Map[ClusterId, ClusterAlerts]],
+    state: Ref[F, Map[ClusterId, AlertProjection]],
     markers: BoundedCache[F, String, Instant],
     updates: Topic[F, ClusterId],
     retention: FiniteDuration
@@ -70,27 +58,14 @@ final class InMemoryAlertStore[F[_]: Async] private (
     val key = markerKey(cluster, principal)
 
     for {
-      held <- state.get.map(_.getOrElse(cluster, ClusterAlerts.empty))
+      held <- state.get.map(_.getOrElse(cluster, AlertProjection.empty))
       marker <- markers.get(key)
-      ordered = held.events.sorted
       _ <- markRead.traverse_(at => markers.put(key, at))
-      effectiveMarker = markRead.orElse(marker)
       // `markRead` is a state-changing read whose response becomes the browser's new source of truth. It
       // must describe the state after the write; returning the previous count leaves the bell lit until an
       // unrelated later fetch even though the marker has already moved.
-      unread = ordered.count(event => effectiveMarker.forall(event.openedAt.isAfter))
-    } yield AlertFeed(
-      events = ordered.take(limit).toList,
-      total = ordered.size,
-      openCount = ordered.count(_.isOpen),
-      // Counted over the whole store rather than over the page, for the reason `openCount` is: a rule's
-      // own row saying `2 open` must not change when a caller asks for fewer rows.
-      openByRule = ordered.filter(_.isOpen).groupBy(_.key.rule).view.mapValues(_.size).toMap,
-      unreadCount = unread,
-      lastReadAt = effectiveMarker,
-      evaluatedAt = held.evaluatedAt,
-      reports = held.reports
-    )
+      effectiveMarker = markRead.orElse(marker)
+    } yield held.toFeed(limit, effectiveMarker)
   }
 
   def acknowledge(
@@ -101,82 +76,34 @@ final class InMemoryAlertStore[F[_]: Async] private (
   ): F[Either[KuiError, AlertEvent]] =
     state
       .modify { clusters =>
-        val held = clusters.getOrElse(cluster, ClusterAlerts.empty)
-
-        held.events.indexWhere(_.id == event) match {
-          case -1 => (clusters, notOpen(event).asLeft[AlertEvent])
-          case index if !held.events(index).isOpen =>
-            (clusters, alreadyClosed(event).asLeft[AlertEvent])
-          case index =>
-            val closed = held.events(index).acknowledged(at, by)
-
-            (
-              clusters.updated(cluster, held.copy(events = held.events.updated(index, closed))),
-              closed.asRight[KuiError]
-            )
+        val held = clusters.getOrElse(cluster, AlertProjection.empty)
+        held.acknowledge(event, at, by) match {
+          case Left(error) => (clusters, error.asLeft[AlertEvent])
+          case Right((next, closed)) => (clusters.updated(cluster, next), closed.asRight[KuiError])
         }
       }
       .flatTap(_.traverse_(_ => updates.publish1(cluster).void))
 
   def record(cluster: ClusterId, evaluation: Evaluation, at: Instant): F[Unit] = {
-    val resolved = evaluation.resolved.toSet
-    val refreshed = evaluation.refreshed.map(event => event.id -> event).toMap
+    val hasChanges =
+      evaluation.opened.nonEmpty || evaluation.resolved.nonEmpty || evaluation.refreshed.nonEmpty
 
     state
-      .update { clusters =>
-        val held = clusters.getOrElse(cluster, ClusterAlerts.empty)
-
-        val updated = held.events.map { event =>
-          if !event.isOpen then event
-          else if resolved.contains(event.id) then event.cleared(at)
-          else
-            refreshed
-              .get(event.id)
-              .fold(event)(latest =>
-                event.copy(
-                  severity = latest.severity,
-                  title = latest.title,
-                  detail = latest.detail,
-                  lastSeenAt = at
-                )
-              )
+      .modify { clusters =>
+        val held = clusters.getOrElse(cluster, AlertProjection.empty)
+        held.applyEvaluation(evaluation, at, retention) match {
+          case None => (clusters, false)
+          case Some(next) => (clusters.updated(cluster, next), hasChanges)
         }
-
-        clusters.updated(
-          cluster,
-          ClusterAlerts(
-            events = bounded(updated ++ evaluation.opened, at),
-            ruleState = evaluation.state,
-            evaluatedAt = Some(at),
-            reports = evaluation.reports
-          )
-        )
       }
-      .flatTap(_ =>
-        updates
-          .publish1(cluster)
-          .void
-          .whenA(evaluation.opened.nonEmpty || evaluation.resolved.nonEmpty || evaluation.refreshed.nonEmpty)
-      )
+      .flatTap(publish => updates.publish1(cluster).void.whenA(publish))
+      .void
   }
 
   def ruleState(cluster: ClusterId): F[AlertRuleState] =
     state.get.map(_.get(cluster).fold(AlertRuleState.empty)(_.ruleState))
 
   def changes: Stream[F, ClusterId] = updates.subscribeUnbounded
-
-  /** Retention first, then the ceiling.
-    *
-    * An event is kept for `retention` **after it opened**, resolved or not, which is the window
-    * `AlertsConfig.retention` documents. Not after it resolved: an incident review reads a week of events,
-    * and a store that kept a resolved one for a further seven days would be answering a different question
-    * from the one the operator configured.
-    */
-  private def bounded(events: Vector[AlertEvent], at: Instant): Vector[AlertEvent] = {
-    val cutoff = at.minusMillis(retention.toMillis)
-
-    events.filterNot(_.openedAt.isBefore(cutoff)).sorted.take(MaxEventsPerCluster)
-  }
 }
 
 object InMemoryAlertStore {
@@ -189,7 +116,7 @@ object InMemoryAlertStore {
     * would be choosing how much of this process's heap the alerts feed may take, with no screen telling them
     * what they had chosen.
     */
-  val MaxEventsPerCluster: Int = 500
+  val MaxEventsPerCluster: Int = AlertProjection.MaxEventsPerCluster
 
   /** How many read markers this process remembers, across every cluster.
     *
@@ -216,7 +143,7 @@ object InMemoryAlertStore {
       metrics: CacheMetrics[F]
   ): Resource[F, InMemoryAlertStore[F]] =
     for {
-      state <- Resource.eval(Ref.of[F, Map[ClusterId, ClusterAlerts]](Map.empty))
+      state <- Resource.eval(Ref.of[F, Map[ClusterId, AlertProjection]](Map.empty))
       markers <- BoundedCache.make[F, String, Instant](
         MarkerCacheName,
         MarkerCacheScope,

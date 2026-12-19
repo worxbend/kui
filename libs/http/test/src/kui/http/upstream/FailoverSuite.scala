@@ -1,10 +1,11 @@
 package kui.http.upstream
 
-import scala.concurrent.duration.DurationInt
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 import cats.data.NonEmptyList
-import cats.effect.IO
+import cats.effect.kernel.{Deferred, Ref, Temporal}
 import cats.effect.testkit.TestControl
+import cats.effect.{Fiber, IO, Outcome, Poll, Unique}
 import cats.syntax.all.*
 import munit.CatsEffectSuite
 import sttp.client4.*
@@ -113,4 +114,79 @@ final class FailoverSuite extends CatsEffectSuite {
     assert(!Failover.isConnectionFailure(new java.util.concurrent.TimeoutException("too slow")))
     assert(!Failover.isConnectionFailure(new RuntimeException("500 from upstream")))
   }
+
+  test("isConnectionFailure guards cyclic and overly deep cause chains against StackOverflowError") {
+    val selfCycle = new RuntimeException("self") {
+      override def getCause: Throwable = this
+    }
+    assert(!Failover.isConnectionFailure(selfCycle))
+
+    val cycleA = new RuntimeException("cycle-a")
+    val cycleB = new RuntimeException("cycle-b", cycleA)
+    val _ = cycleA.initCause(cycleB)
+    assert(!Failover.isConnectionFailure(cycleA))
+
+    val atLimit = (1 to 16).foldLeft[Throwable](new java.net.ConnectException("deep"))((cause, i) =>
+      new RuntimeException(s"wrap-$i", cause)
+    )
+    val beyondLimit = new RuntimeException("wrap-17", atLimit)
+    assert(Failover.isConnectionFailure(atLimit))
+    assert(!Failover.isConnectionFailure(beyondLimit))
+  }
+
+  test("grace period uses the monotonic clock and ignores backward or forward wall-clock steps") {
+    val program = for {
+      wallOffset <- Ref.of[IO, FiniteDuration](1.hour)
+      given Temporal[IO] = offsetWallClockTemporal(Temporal[IO], wallOffset)
+      f <- Failover.make[IO](NonEmptyList.of(a, b, c), grace)
+      _ <- f.markFailed(a)
+      // Wall clock jumps forward by 10 hours (e.g. NTP step): must not expire the grace period early.
+      _ <- wallOffset.set(11.hours)
+      afterForwardStep <- f.candidates
+      // Wall clock jumps backward by 1 hour while monotonic advances past grace: must still expire on time.
+      _ <- wallOffset.set(0.seconds)
+      _ <- IO.sleep(grace + 1.second)
+      afterMonotonicExpiry <- f.candidates
+      stillFailed <- f.failed
+    } yield (afterForwardStep.toList, afterMonotonicExpiry.toList, stillFailed)
+
+    TestControl.executeEmbed(program).map { (afterForwardStep, afterMonotonicExpiry, stillFailed) =>
+      assertEquals(afterForwardStep, List(b, c))
+      assertEquals(afterMonotonicExpiry, List(a, b, c))
+      assertEquals(stillFailed, Set.empty[SafeUrl])
+    }
+  }
+
+  private def offsetWallClockTemporal(
+      base: Temporal[IO],
+      wallOffset: Ref[IO, FiniteDuration]
+  ): Temporal[IO] =
+    new Temporal[IO] {
+      def pure[A](x: A): IO[A] = base.pure(x)
+      def flatMap[A, B](fa: IO[A])(f: A => IO[B]): IO[B] = base.flatMap(fa)(f)
+      def tailRecM[A, B](a: A)(f: A => IO[Either[A, B]]): IO[B] = base.tailRecM(a)(f)
+      def raiseError[A](e: Throwable): IO[A] = base.raiseError(e)
+      def handleErrorWith[A](fa: IO[A])(f: Throwable => IO[A]): IO[A] = base.handleErrorWith(fa)(f)
+      def forceR[A, B](fa: IO[A])(fb: IO[B]): IO[B] = base.forceR(fa)(fb)
+      def uncancelable[A](body: Poll[IO] => IO[A]): IO[A] = base.uncancelable(body)
+      def canceled: IO[Unit] = base.canceled
+      def onCancel[A](fa: IO[A], fin: IO[Unit]): IO[A] = base.onCancel(fa, fin)
+      def unique: IO[Unique.Token] = base.unique
+      def start[A](fa: IO[A]): IO[Fiber[IO, Throwable, A]] = base.start(fa)
+      def never[A]: IO[A] = base.never
+      def cede: IO[Unit] = base.cede
+      override def racePair[A, B](
+          fa: IO[A],
+          fb: IO[B]
+      ): IO[Either[
+        (Outcome[IO, Throwable, A], Fiber[IO, Throwable, B]),
+        (Fiber[IO, Throwable, A], Outcome[IO, Throwable, B])
+      ]] =
+        base.racePair(fa, fb)
+      def ref[A](a: A): IO[Ref[IO, A]] = base.ref(a)
+      def deferred[A]: IO[Deferred[IO, A]] = base.deferred
+      def monotonic: IO[FiniteDuration] = base.monotonic
+      def realTime: IO[FiniteDuration] = (base.realTime, wallOffset.get).mapN(_ + _)
+      def sleep(time: FiniteDuration): IO[Unit] = base.sleep(time)
+    }
 }

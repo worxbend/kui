@@ -7,7 +7,6 @@ import fs2.io.file.Files
 import org.typelevel.log4cats.StructuredLogger
 import org.typelevel.otel4s.metrics.Meter
 import sttp.capabilities.fs2.Fs2Streams
-import sttp.client4.Backend
 import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.interceptor.Interceptor
 
@@ -17,6 +16,7 @@ import kui.contracts.capability.ServiceCapabilities
 import kui.filter.{CelFilterEngine, FilterLimits, FilterMetrics, MessageFilterPort}
 import kui.http.health.ReadinessCheck
 import kui.http.principal.{PrincipalVerification, RbacGuard}
+import kui.http.sse.Sse
 import kui.http.upstream.HttpTls
 import kui.kafka.{AdminClientPool, AdminMetrics}
 import kui.kernel.{ClusterId, Secret}
@@ -81,6 +81,26 @@ object MessageWiring {
   /** The instrumentation scope this service's tracer and meter are named after. */
   val Instrumentation: String = "kui.message"
 
+  /** How many requests may wait for one of a registry's connections before the transport refuses.
+    *
+    * Matches `SchemaWiring.MaxQueuedPerRegistry`: `SchemaRegistryConfig.upstream`'s bulkhead admits at most
+    * 16 concurrent calls, which equals [[TransportCapacity]]'s finite pool size, so requests rarely queue.
+    */
+  val MaxQueuedPerRegistry: Int = 4
+
+  /** The capacity of the dedicated connection pool each cluster's configured schema registry receives.
+    *
+    * Matches `SchemaWiring.TransportCapacity`: the finite pool matches `SchemaRegistryConfig.upstream`'s
+    * `maxConcurrent = 16`, so one stalled registry cannot exhaust shared connections or starve healthy
+    * clusters into tripping their circuit breakers.
+    */
+  val TransportCapacity: HttpTls.Capacity =
+    HttpTls.Capacity(
+      finite = 16,
+      streaming = 1,
+      queuedPerPool = MaxQueuedPerRegistry
+    )
+
   /** Builds everything except the listener.
     *
     * @param clusters
@@ -106,10 +126,12 @@ object MessageWiring {
     for {
       meter <- Resource.eval(telemetry.meter(Instrumentation))
       rejections <- Resource.eval(PrincipalVerification.rejectionCounter[F](meter))
+      browseInstruments <- Resource.eval(Sse.instruments[F](telemetry, MessageRoutes.StreamName))
       interceptors <- Resource.eval(MessageApi.interceptors[F](telemetry, rejections, logger))
       profiles = ConfiguredClusterProfiles.of[F](clusters)
       cacheMetrics <- Resource.eval(CacheMetrics.otel4s[F](meter))
-      serdes <- serdesFor[F](clusters, telemetry, logger, cacheMetrics)
+      policy <- Resource.eval(Async[F].delay(UrlPolicy.fromEnv(sys.env)))
+      serdes <- serdesFor[F](clusters, policy, telemetry, logger, cacheMetrics)
       signingKey <- Resource.eval(cursorKeyFor[F](cursorKey, logger))
       // One CEL engine per cluster (MS-007). It is a `Resource` because it owns a bounded, TTL'd cache of
       // compiled programs, and it is built here rather than on the first filtered browse because CEL's
@@ -203,7 +225,7 @@ object MessageWiring {
         principals,
         rejections,
         logger,
-        telemetry,
+        browseInstruments,
         permissions
       ),
       interceptors = interceptors,
@@ -304,7 +326,7 @@ object MessageWiring {
     * `make` would need a Kafka client and a registry; this module had no test source at all until then.
     */
   private[app] def newCursorKey[F[_]: Async]: F[Secret[Array[Byte]]] =
-    Async[F].delay {
+    Async[F].blocking {
       val bytes = new Array[Byte](CursorKeyBytes)
       new java.security.SecureRandom().nextBytes(bytes)
       Secret(bytes)
@@ -328,67 +350,69 @@ object MessageWiring {
     *
     * ==The HTTP client==
     *
-    * Opened once for the process and shared by every cluster's registry, and only when some cluster has one.
-    * Each cluster still gets its own `UpstreamClient` on top of it — its own bulkhead, its own circuit
-    * breaker, its own failover list — so one registry being down cannot take another cluster's decoding with
-    * it. What is shared is the connection pool, which is what a pool is for.
+    * Each cluster with a configured `schemaRegistry` gets its own dedicated `HttpTls` connection pool sized
+    * by [[TransportCapacity]] alongside its own `UpstreamClient` (bulkhead, circuit breaker, failover list),
+    * matching `SchemaWiring`. A single stalled registry can only hold its own connections and cannot starve a
+    * healthy cluster's registry into timing out and opening its circuit breaker. Clusters with no
+    * `schemaRegistry` open no pool at all.
     *
     * A registry that cannot be reached does not fail this step. The factory probes it, and a failure becomes
     * a disabled `SchemaRegistry` row in the picker carrying the reason (ADR-032), while the rest of the
     * cluster's serdes work normally. The row is not permanent: `ClusterSerdes` probes again once per cooldown
     * while serdes are being asked for, and swaps the serde in once the registry answers.
     */
-  private def serdesFor[F[_]: Async](
+  private[app] def serdesFor[F[_]: Async](
       clusters: List[ClusterConfig],
+      policy: UrlPolicy,
       telemetry: Telemetry[F],
       logger: StructuredLogger[F],
       metrics: CacheMetrics[F]
   ): Resource[F, Map[ClusterId, ClusterSerdes[F]]] =
     for {
-      policy <- Resource.eval(Async[F].delay(UrlPolicy.fromEnv(sys.env)))
-      backend <- registryBackend[F](clusters, policy)
       _ <- Resource.eval(clusters.traverse_(describe[F](_, logger)))
       built <- clusters.traverse(cluster =>
-        ClusterSerdes
-          .resource[F](
-            SerdeProfile(
-              cluster.id,
-              ProfileVersion,
-              ClusterSerdeFactories.rules(cluster),
-              Map.empty[String, String]
-            ),
-            factoriesFor[F](cluster, backend, telemetry, logger, metrics, policy)
-          )
-          .map(cluster.id -> _)
+        clusterSerdesFor[F](cluster, policy, telemetry, logger, metrics).map(cluster.id -> _)
       )
     } yield built.toMap
 
-  /** The process's one HTTP connection pool, or none at all.
-    *
-    * A deployment where no cluster configures a registry opens no client and registers no upstream
-    * instruments. That is not a micro-optimisation: an idle upstream publishes a permanently zero series on
-    * every dashboard that charts it, and a name in a metric that nothing can ever make non-zero is a name an
-    * operator learns to ignore.
-    */
-  private def registryBackend[F[_]: Async](
-      clusters: List[ClusterConfig],
-      policy: UrlPolicy
-  ): Resource[F, Option[Backend[F]]] =
-    if ClusterSerdeFactories.anyRegistryConfigured(clusters) then
-      HttpTls.resource[F](HttpTlsConfig.Default, policy).map(backend => Some(backend: Backend[F]))
-    else Resource.pure[F, Option[Backend[F]]](None)
-
-  private def factoriesFor[F[_]: Async](
+  private def clusterSerdesFor[F[_]: Async](
       cluster: ClusterConfig,
-      backend: Option[Backend[F]],
+      policy: UrlPolicy,
       telemetry: Telemetry[F],
       logger: StructuredLogger[F],
-      metrics: CacheMetrics[F],
-      policy: UrlPolicy
-  ): List[SerdeFactory[F]] =
-    backend.toList.flatMap(client =>
-      ClusterSerdeFactories.forCluster[F](cluster, client, telemetry, logger, metrics, policy)
-    )
+      metrics: CacheMetrics[F]
+  ): Resource[F, ClusterSerdes[F]] =
+    for {
+      factories <- factoriesFor[F](cluster, policy, telemetry, logger, metrics)
+      serdes <- ClusterSerdes.resource[F](
+        SerdeProfile(
+          cluster.id,
+          ProfileVersion,
+          ClusterSerdeFactories.rules(cluster),
+          Map.empty[String, String]
+        ),
+        factories
+      )
+    } yield serdes
+
+  /** One dedicated HTTP connection pool for this cluster's registry, or none at all when absent.
+    *
+    * A cluster with no `schemaRegistry` opens no client and registers no upstream instruments.
+    */
+  private def factoriesFor[F[_]: Async](
+      cluster: ClusterConfig,
+      policy: UrlPolicy,
+      telemetry: Telemetry[F],
+      logger: StructuredLogger[F],
+      metrics: CacheMetrics[F]
+  ): Resource[F, List[SerdeFactory[F]]] =
+    if cluster.schemaRegistry.isDefined then
+      HttpTls
+        .resource[F](HttpTlsConfig.Default, policy, TransportCapacity)
+        .map(backend =>
+          ClusterSerdeFactories.forCluster[F](cluster, backend, telemetry, logger, metrics, policy)
+        )
+    else Resource.pure[F, List[SerdeFactory[F]]](Nil)
 
   /** One INFO line per cluster that configures masking, saying how many rules are in force.
     *

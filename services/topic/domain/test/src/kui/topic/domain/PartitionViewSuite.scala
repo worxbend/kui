@@ -101,4 +101,35 @@ final class PartitionViewSuite extends KuiSuite {
     assertEquals(lagging.outOfSyncReplicas, 2)
     assertEquals(lagging.inSyncReplicas.map(_.broker.value), List(1))
   }
+
+  test("negativeOffsetsAndNegativeSizeAreRefusedWithExactMessages") {
+    val negEarliest =
+      partitionOf(2, Some(1), List(1), List(1), earliest = Some(-1L), latest = Some(-2L), size = Some(-5L))
+    val negLatest =
+      partitionOf(3, Some(1), List(1), List(1), earliest = Some(0L), latest = Some(-2L), size = Some(-5L))
+    val negLatestNoEarliest =
+      partitionOf(4, Some(1), List(1), List(1), earliest = None, latest = Some(-1L))
+    val backwards =
+      partitionOf(5, Some(1), List(1), List(1), earliest = Some(9L), latest = Some(4L), size = Some(-5L))
+    val negSize =
+      partitionOf(6, Some(1), List(1), List(1), earliest = Some(0L), latest = Some(4L), size = Some(-1L))
+    val leaderlessLatest =
+      partitionOf(7, None, List(1), Nil, earliest = None, latest = Some(1L))
+
+    assertEquals(
+      negEarliest,
+      Left(ValidationError.Invariant("partition[2]", "the earliest offset is negative"))
+    )
+    assertEquals(negLatest, Left(ValidationError.Invariant("partition[3]", "the latest offset is negative")))
+    assertEquals(
+      negLatestNoEarliest,
+      Left(ValidationError.Invariant("partition[4]", "the latest offset is negative"))
+    )
+    assertEquals(
+      backwards,
+      Left(ValidationError.Invariant("partition[5]", "the earliest offset (9) is after the latest (4)"))
+    )
+    assertEquals(negSize, Left(ValidationError.Invariant("partition[6]", "the size in bytes is negative")))
+    assertEquals(leaderlessLatest.left.toOption.map(_.fieldName), Some("partition[7]"))
+  }
 }

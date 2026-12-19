@@ -3,6 +3,9 @@ package kui.contracts
 import io.circe.{Codec, Decoder, Encoder}
 
 import kui.kernel.*
+import kui.kernel.browse.{Direction, IsolationLevel}
+import kui.kernel.search.SearchMode
+import kui.kernel.serde.SerdeName
 
 /** The wire form of every kernel identifier and value object.
   *
@@ -132,6 +135,26 @@ object KernelCodecs {
   given Codec[PageToken] = Codec.from(
     Decoder[String].emap(PageToken.from(_).left.map(_.message)),
     Encoder[String].contramap(_.value)
+  )
+
+  given Codec[SerdeName] = Codec.from(
+    Decoder[String].emap(SerdeName.from(_).left.map(_.message)),
+    Encoder[String].contramap(_.value)
+  )
+
+  given Codec[SearchMode] = Codec.from(
+    Decoder[String].emap(raw => SearchMode.fromWire(raw).toRight(s"'$raw' is not a search mode")),
+    Encoder[String].contramap(_.wire)
+  )
+
+  given Codec[Direction] = Codec.from(
+    Decoder[String].emap(Direction.from(_).left.map(_.message)),
+    Encoder[String].contramap(_.wire)
+  )
+
+  given Codec[IsolationLevel] = Codec.from(
+    Decoder[String].emap(IsolationLevel.from(_).left.map(_.message)),
+    Encoder[String].contramap(_.wire)
   )
 
   /** Lowercase on the wire — `asc`, `desc` — never the ordinal and never the case name. An ordinal is

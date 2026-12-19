@@ -343,6 +343,48 @@ final class CelFilterEngineSuite extends KuiIOSuite {
     }
   }
 
+  test("nested comprehensions exceeding the iteration budget fail fast as Runtime errors") {
+    assert(CelEnvironment.DefaultMaxComprehensionIterations > 0)
+    // 10^5 = 100,000 iterations (> DefaultMaxComprehensionIterations = 10,000) in ~150 bytes.
+    val bomb =
+      "[1,2,3,4,5,6,7,8,9,10].all(a, [1,2,3,4,5,6,7,8,9,10].all(b, [1,2,3,4,5,6,7,8,9,10].all(c, " +
+        "[1,2,3,4,5,6,7,8,9,10].all(d, [1,2,3,4,5,6,7,8,9,10].all(e, true)))))"
+
+    for {
+      before <- IO.monotonic
+      result <- evaluate(bomb)
+      after <- IO.monotonic
+      normal <- evaluate("[1,2,3,4,5].exists(x, x == 3)")
+    } yield {
+      result match {
+        case Left(FilterError.Runtime(_)) => ()
+        case other => fail(s"expected fast FilterError.Runtime for comprehension bomb, got $other")
+      }
+      assert(after - before < 5.seconds, s"comprehension bomb took ${after - before}")
+      assertEquals(normal, Right(true))
+    }
+  }
+
+  test("oversized regex programs fail fast as Runtime errors while normal regexes still match") {
+    assert(CelEnvironment.DefaultMaxRegexProgramSize > 0)
+    // RE2J expands bounded repetitions into linear-size instructions; (a{100}){20} exceeds 1024 instructions.
+    val oversized = "record.valueAsText.matches('(a{100}){20}')"
+
+    for {
+      before <- IO.monotonic
+      result <- evaluate(oversized)
+      after <- IO.monotonic
+      normal <- evaluate("""record.valueAsText.matches('.*"status":"FAILED".*')""")
+    } yield {
+      result match {
+        case Left(FilterError.Runtime(_)) => ()
+        case other => fail(s"expected fast FilterError.Runtime for oversized regex, got $other")
+      }
+      assert(after - before < 5.seconds, s"oversized regex took ${after - before}")
+      assertEquals(normal, Right(true))
+    }
+  }
+
   test("a runtime error names its kind, which is the metric attribute and the stream event's field") {
     assertEquals(FilterError.Runtime("x").kind, "runtime")
     assertEquals(FilterError.Timeout(10L).kind, "timeout")

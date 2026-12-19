@@ -65,10 +65,13 @@ trait FieldCrypto[F[_]] {
     */
   def encryptPayload(key: StoreKey, payload: Json): F[Json]
 
-  /** The inverse. A payload with no `$enc` node is returned unchanged.
+  /** The inverse. A payload with no `$enc` node is returned unchanged, unless it contains a pre-existing
+    * plaintext `$secret` marker (which is refused as `StoreError.MalformedRecord` so a tampered record cannot
+    * downgrade authenticated ciphertext to plaintext).
     *
-    * Fails as a value with `StoreError.UnknownKeyId` or `StoreError.DecryptionFailed`, and never returns a
-    * partially decrypted payload: a caller handed one would have no way to tell which fields it could trust.
+    * Fails as a value with `StoreError.UnknownKeyId`, `StoreError.DecryptionFailed`, or
+    * `StoreError.MalformedRecord`, and never returns a partially decrypted payload: a caller handed one would
+    * have no way to tell which fields it could trust.
     */
   def decryptPayload(key: StoreKey, payload: Json): F[Either[StoreError, Json]]
 
@@ -187,7 +190,16 @@ object FieldCrypto {
         } yield checked
 
     def decryptPayload(key: StoreKey, payload: Json): F[Either[StoreError, Json]] =
-      if !SecretJson.hasMarker(payload, SecretJson.CipherField) then Sync[F].pure(Right(payload))
+      if SecretJson.hasMarker(payload, SecretJson.PlaintextField) then
+        Sync[F].pure(
+          Left(
+            StoreError.MalformedRecord(
+              key.render,
+              s"unencrypted secret marker at ${SecretJson.plaintextPaths(payload).mkString(", ")}"
+            )
+          )
+        )
+      else if !SecretJson.hasMarker(payload, SecretJson.CipherField) then Sync[F].pure(Right(payload))
       else
         rewrite(payload, "", SecretJson.CipherField) { (path, node) =>
           node.hcursor.get[CipherBlob](SecretJson.CipherField) match {

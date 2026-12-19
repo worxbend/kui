@@ -4,6 +4,7 @@ import munit.ScalaCheckSuite
 import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
 
+import kui.kernel.serde.SerdeName
 import kui.testkit.Generators
 
 /** What the identifiers of KERN-001 promise, checked rather than described.
@@ -144,5 +145,23 @@ final class IdsSuite extends ScalaCheckSuite {
   test("identifiers sort by their underlying value") {
     val ids = List(ClusterId.unsafe("prod-us"), ClusterId.unsafe("dev"), ClusterId.unsafe("prod-eu"))
     assertEquals(ids.sorted.map(_.value), List("dev", "prod-eu", "prod-us"))
+  }
+
+  test("SerdeName.from validates with a structured ValidationError and fromString delegates to it") {
+    List("String", "Int64", "SchemaRegistry", "my_custom.serde-1", "A" + "x" * 63).foreach { raw =>
+      assertEquals(SerdeName.from(raw).map(_.value), Right(raw), clue = raw)
+      assertEquals(SerdeName.fromString(raw).map(_.value), Right(raw), clue = raw)
+    }
+
+    List("", "1bad", "_bad", "bad name", "bad/name", "a" * 65).foreach { raw =>
+      val error = SerdeName.from(raw)
+      error match {
+        case Left(err @ ValidationError.Format(field, _, got)) =>
+          assertEquals(field, "serdeName")
+          assertEquals(got, raw)
+          assertEquals(SerdeName.fromString(raw), Left(err.message))
+        case other => fail(s"expected Format error for '$raw', got $other")
+      }
+    }
   }
 }

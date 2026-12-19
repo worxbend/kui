@@ -393,6 +393,55 @@ final class KafkaRecordDeleterSuite extends KuiIOSuite {
     }
   }
 
+  test("cancelling watermarks cancels pending underlying listOffsets partition futures") {
+    val pending0 = new KafkaFutureImpl[ListOffsetsResult.ListOffsetsResultInfo]()
+    val pending1 = new KafkaFutureImpl[ListOffsetsResult.ListOffsetsResultInfo]()
+    val entered = new CompletableFuture[Unit]()
+
+    val admin = StubAdmin {
+      case ("describeTopics", (_: TopicCollection.TopicNameCollection) :: _) =>
+        described(List(partition(0, broker), partition(1, broker)))
+      case ("listOffsets", _) =>
+        val _ = entered.complete(())
+        new ListOffsetsResult(
+          Map[TopicPartition, KafkaFuture[ListOffsetsResult.ListOffsetsResultInfo]](
+            new TopicPartition(orders.value, 0) -> pending0,
+            new TopicPartition(orders.value, 1) -> pending1
+          ).asJava
+        )
+    }
+
+    for {
+      deleter <- deleterOver(admin)
+      fiber <- deleter.watermarks(cluster, orders).start
+      _ <- IO.fromCompletableFuture(IO.pure(entered))
+      _ <- fiber.cancel
+    } yield {
+      assert(pending0.isCancelled, "expected partition 0 listOffsets future to be cancelled")
+      assert(pending1.isCancelled, "expected partition 1 listOffsets future to be cancelled")
+    }
+  }
+
+  test("cancelling cleanupPolicy cancels pending underlying describeConfigs resource future") {
+    val resource = new ConfigResource(ConfigResource.Type.TOPIC, orders.value)
+    val pending = new KafkaFutureImpl[Config]()
+    val entered = new CompletableFuture[Unit]()
+
+    val admin = StubAdmin { case ("describeConfigs", _) =>
+      val _ = entered.complete(())
+      KuiMessageAdminResults.describeConfigs(
+        Map[ConfigResource, KafkaFuture[Config]](resource -> pending).asJava
+      )
+    }
+
+    for {
+      deleter <- deleterOver(admin)
+      fiber <- deleter.cleanupPolicy(cluster, orders).start
+      _ <- IO.fromCompletableFuture(IO.pure(entered))
+      _ <- fiber.cancel
+    } yield assert(pending.isCancelled, "expected describeConfigs resource future to be cancelled")
+  }
+
   // ------------------------------------------------------------------- reconnect-class partition failures
 
   /** A direct pool that remembers which clusters it was asked to invalidate. */

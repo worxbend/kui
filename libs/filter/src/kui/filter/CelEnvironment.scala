@@ -93,13 +93,29 @@ object CelEnvironment {
     */
   private val RecordType = MapType.create(SimpleType.STRING, SimpleType.DYN)
 
+  /** Maximum iterations a CEL comprehension (`all`, `exists`, `map`, `filter`) may execute in a single
+    * evaluation before failing fast, bounding CPU time even when `Thread.interrupt()` is not checked by
+    * `dev.cel`'s interpreter.
+    */
+  val DefaultMaxComprehensionIterations: Int = 10000
+
+  /** Maximum compiled RE2J regex program size permitted in a CEL `matches` call, preventing pathological
+    * repetition patterns from exhausting CPU or memory.
+    */
+  val DefaultMaxRegexProgramSize: Int = 1024
+
   /** A compiler with the standard macros (`has`, `all`, `exists`, `map`, `filter`) and one variable.
     *
     * The standard macros are the ones the help modal shows examples of, so leaving them out would make the
     * documented examples fail to compile.
     */
   private val options: dev.cel.common.CelOptions =
-    dev.cel.common.CelOptions.current().enableHeterogeneousNumericComparisons(true).build()
+    dev.cel.common.CelOptions
+      .current()
+      .enableHeterogeneousNumericComparisons(true)
+      .comprehensionMaxIterations(DefaultMaxComprehensionIterations)
+      .maxRegexProgramSize(DefaultMaxRegexProgramSize)
+      .build()
 
   /** Lazily initialized stateless flyweights shared across all clusters in the JVM. Both `CelCompiler` and
     * `CelRuntime` are immutable and thread-safe once built.

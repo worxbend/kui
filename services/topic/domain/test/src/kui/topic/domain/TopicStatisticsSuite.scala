@@ -187,6 +187,61 @@ final class TopicStatisticsSuite extends KuiSuite {
     assertEquals(TopicStatistics.of(snapshot, _ => true), TopicStatistics.of(snapshot))
   }
 
+  test("visibilityPredicateIsEvaluatedOncePerTopicWhenSnapshotHasNoIncompleteTopics") {
+    val snapshot = TopicSnapshot.of(
+      Vector(
+        row("payments.orders", 4, Some(10L)),
+        row("payments.refunds", 2, Some(5L)),
+        row("secrets", 12, Some(1_000L))
+      ),
+      at
+    )
+    val calls = scala.collection.mutable.HashMap.empty[TopicName, Int]
+    val visible: TopicName => Boolean = { name =>
+      calls.update(name, calls.getOrElse(name, 0) + 1)
+      payments(name)
+    }
+
+    val statistics = TopicStatistics.of(snapshot, visible)
+
+    assertEquals(
+      statistics,
+      TopicStatistics(topicCount = 2, partitionCount = Some(6L), sizeBytes = Some(50L), incompleteTopics = 0)
+    )
+    assertEquals(calls.values.toSet, Set(1))
+    assertEquals(calls.size, 3)
+  }
+
+  property("restrictedFoldMatchesReferenceEvenWithDisjointAndOverlappingIncompleteTopics") {
+    val snapshotWithIncomplete: Gen[TopicSnapshot] =
+      for {
+        base <- TopicGenerators.snapshot
+        extraNames <- Gen.listOfN(3, TopicGenerators.topicName)
+        overlapCount <- Gen.choose(0, math.min(2, base.topics.size))
+      } yield {
+        val overlapping = base.topics.take(overlapCount).map(_.name)
+        val incomplete = (extraNames ++ overlapping).map(_ -> "unreadable").toMap
+        TopicSnapshot.of(base.topics, base.scrapedAt, incomplete)
+      }
+
+    forAll(snapshotWithIncomplete, Gen.choose(1, 4)) { (snapshot, modulus) =>
+      val visible: TopicName => Boolean = name => math.floorMod(name.value.hashCode, modulus) == 0
+      val statistics = TopicStatistics.of(snapshot, visible)
+
+      val expectedTopics = snapshot.topics.filter(row => visible(row.name))
+      val expectedIncomplete = snapshot.incomplete.keys.count(visible)
+      val described = expectedIncomplete == 0
+      val expected = TopicStatistics(
+        topicCount = snapshot.names.count(visible),
+        partitionCount = Option.when(described)(expectedTopics.map(_.partitionCount.toLong).sum),
+        sizeBytes = if described then Aggregate.sumOrRefuse(expectedTopics.map(_.sizeBytes)) else None,
+        incompleteTopics = expectedIncomplete
+      )
+
+      assertEquals(statistics, expected)
+    }
+  }
+
   private def partition(id: Int, size: Option[Long]): PartitionView =
     PartitionView
       .from(

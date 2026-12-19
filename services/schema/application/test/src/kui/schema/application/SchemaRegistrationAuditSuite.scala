@@ -3,11 +3,12 @@ package kui.schema.application
 import cats.effect.{Deferred, IO, Ref}
 
 import kui.kernel.Subject
-import kui.kernel.error.KuiError
+import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
 import kui.schema.domain.*
 import kui.security.Principal
-import kui.security.audit.{MutationOutcome, MutationRecord}
+import kui.security.audit.{AuditSink, MutationOutcome, MutationRecord}
 import kui.testkit.KuiIOSuite
+import kui.testkit.fakes.FakeStructuredLogger
 
 final class SchemaRegistrationAuditSuite extends KuiIOSuite {
   private val subject = Subject.unsafe("orders-value")
@@ -81,15 +82,56 @@ final class SchemaRegistrationAuditSuite extends KuiIOSuite {
     }
   }
 
-  test("a raised registration failure is audited once and preserved") {
-    rig(Some(IO.raiseError(new RuntimeException("registry failed")))).flatMap { case (useCase, records) =>
+  test("a raised registration failure is audited once with sanitized class name and preserved") {
+    val secretCanary = "https://user:reg-secret@registry-internal:8081"
+    val failure = new IllegalStateException(secretCanary)
+    rig(Some(IO.raiseError(failure))).flatMap { case (useCase, records) =>
       for {
         result <- useCase.register(Principal.Anonymous, SchemaRig.WithRegistry, subject, proposed).attempt
         written <- records.get
       } yield {
-        assert(result.isLeft)
+        assert(result.left.exists(_ eq failure))
         assertEquals(written.map(_.outcome), List(MutationOutcome.Failed))
+        assertEquals(
+          written.flatMap(_.detail.get("reason")),
+          List(s"${ErrorCode.Internal.wire}: IllegalStateException")
+        )
+        assert(!written.toString.contains(secretCanary))
       }
+    }
+  }
+
+  test("a registry timeout is audited as Unknown rather than Failed") {
+    val timeout = InfrastructureError.Timeout("schema-registry", 5000L)
+    rig(Some(IO.pure(Left(timeout)))).flatMap { case (useCase, records) =>
+      for {
+        result <- useCase.register(Principal.Anonymous, SchemaRig.WithRegistry, subject, proposed)
+        written <- records.get
+      } yield {
+        assertEquals(result, Left(timeout))
+        assertEquals(written.map(_.outcome), List(MutationOutcome.Unknown))
+        assertEquals(written.flatMap(_.detail.get("reason")), List(ErrorCode.Timeout.wire))
+      }
+    }
+  }
+
+  test("a failing audit sink logs the sanitized throwable class name without failing registration") {
+    val sinkCanary = "https://user:audit-secret@sink-internal"
+    val broken = new AuditSink[IO] {
+      def record(entry: MutationRecord): IO[Unit] = IO.raiseError(new IllegalStateException(sinkCanary))
+    }
+
+    for {
+      registry <- SchemaRig.registry()
+      logger <- FakeStructuredLogger[IO]
+      useCase = RegisterSchemaUseCase.make[IO](SchemaRig.registries(registry), broken, logger)
+      result <- useCase.register(Principal.Anonymous, SchemaRig.WithRegistry, subject, proposed)
+      entries <- logger.entries
+    } yield {
+      assert(result.isRight)
+      val errorLogs = entries.filter(_.level == "error").map(_.message)
+      assert(errorLogs.exists(_.contains("IllegalStateException")), errorLogs.toString)
+      assert(!errorLogs.exists(_.contains(sinkCanary)), errorLogs.toString)
     }
   }
 

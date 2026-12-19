@@ -161,6 +161,24 @@ final class HealthEndpointsSuite extends CatsEffectSuite {
     }
   }
 
+  test("total budget expiration preserves completed passing and failing sibling check results") {
+    val absurd = ReadinessCheck[IO]("absurd", IO.never).withTimeout(1.hour)
+    val checks = List(passing, failing, absurd)
+
+    TestControl.executeEmbed(HealthEndpoints.report[IO](checks).timed).map { (elapsed, report) =>
+      assertEquals(elapsed, ReadinessCheck.TotalBudget)
+      assertEquals(report.ready, false)
+      assertEquals(
+        report.checks,
+        List(
+          CheckResult.healthy("config"),
+          CheckResult.failed("schema-registry", "connection refused"),
+          CheckResult.timedOut("absurd")
+        )
+      )
+    }
+  }
+
   // ---------------------------------------------------------------------------------------------
   // Capabilities
   // ---------------------------------------------------------------------------------------------

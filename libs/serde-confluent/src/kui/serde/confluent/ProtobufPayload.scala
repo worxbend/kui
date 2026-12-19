@@ -190,14 +190,24 @@ object ProtobufPayload {
     */
   private def render(file: ProtoFile, field: ProtoField, values: List[Json]): Json =
     field.mapEntry match {
-      case Some(_) =>
+      case Some(entrySchema) =>
+        val defaultKey = entrySchema.byNumber.get(1).map(keyField => defaultValue(file, keyField.fieldType))
+        val defaultVal =
+          entrySchema.byNumber.get(2).map(valueField => defaultValue(file, valueField.fieldType))
         Json.obj(
           values.flatMap { entry =>
             val cursor = entry.hcursor
             cursor
               .get[Json]("key")
               .toOption
-              .map(key => keyText(key) -> cursor.get[Json]("value").toOption.getOrElse(Json.Null))
+              .orElse(defaultKey)
+              .map(key =>
+                keyText(key) -> cursor
+                  .get[Json]("value")
+                  .toOption
+                  .orElse(defaultVal)
+                  .getOrElse(Json.Null)
+              )
           }*
         )
       case None =>
@@ -211,6 +221,24 @@ object ProtobufPayload {
           case _ => values.lastOption.getOrElse(Json.Null)
         }
     }
+
+  /** The proto3 wire default for a field whose tag was omitted on the wire, formatted identically to the
+    * explicit wire decoder (`varintAs`, `fixed32As`, `fixed64As`, and `lengthDelimited`).
+    */
+  private def defaultValue(file: ProtoFile, fieldType: ProtoType): Json = fieldType match {
+    case ProtoType.Bool => Json.fromBoolean(false)
+    case ProtoType.Int32 | ProtoType.SFixed32 => Json.fromInt(0)
+    case ProtoType.UInt32 | ProtoType.Fixed32 => Json.fromLong(0L)
+    case ProtoType.SInt32 | ProtoType.SInt64 | ProtoType.Int64 | ProtoType.SFixed64 => longJson(0L)
+    case ProtoType.UInt64 | ProtoType.Fixed64 => unsignedJson(0L)
+    case ProtoType.Float | ProtoType.Double => doubleJson(0.0)
+    case ProtoType.Str | ProtoType.Bytes => Json.fromString("")
+    case ProtoType.Named(reference) =>
+      enumType(file, reference) match {
+        case Some(declared) => declared.values.get(0).map(Json.fromString).getOrElse(longJson(0L))
+        case None => Json.obj()
+      }
+  }
 
   /** A map key as an object member name. JSON objects are keyed by strings, and the canonical mapping says an
     * integer or boolean key is written as its own text.

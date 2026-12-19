@@ -563,7 +563,7 @@ object HttpClusterProfiles {
                       }
                     )(_ => subscribed(false))
                     .flatMap { _ =>
-                      Stream.eval(bodyEntered.set(true)) >> response.body.through(SseWire.parse)
+                      Stream.eval(bodyEntered.set(true)) >> response.body.through(SseWire.parseBounded())
                     }
                 else
                   Stream.eval(

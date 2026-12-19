@@ -6,6 +6,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 import cats.data.NonEmptyList
 import cats.effect.{IO, Ref, Resource}
+import cats.syntax.all.*
 import com.sun.net.httpserver.HttpServer
 import sttp.capabilities.StreamMaxLengthExceededException
 import sttp.client4.Backend
@@ -16,7 +17,7 @@ import sttp.model.{Method, StatusCode}
 import kui.config.{HttpTlsConfig, SafeUrl, UrlPolicy}
 import kui.connect.domain.*
 import kui.http.upstream.{CircuitState, HttpTls, UpstreamClient, UpstreamConfig}
-import kui.kernel.error.{ErrorCode, InfrastructureError}
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError}
 import kui.kernel.{ConnectName, ConnectorName, ServiceId}
 import kui.observability.Telemetry
 import kui.testkit.KuiIOSuite
@@ -372,9 +373,136 @@ final class ConnectHttpSuite extends KuiIOSuite {
     worker { case "/never" => (StatusCode.Ok, "") }.connectors.map {
       case Left(error) =>
         assertEquals(error.code, ErrorCode.UpstreamUnavailable)
+        assert(clue(error.message).contains("GET /connectors"))
         assert(clue(error.message).contains("does not look like a Kafka Connect worker"))
       case Right(facts) => fail(s"expected a failure, got $facts")
     }
+  }
+
+  test("a 404 on the root version probe during restart names GET / rather than GET /connectors") {
+    worker { case "/never" => (StatusCode.Ok, "") }
+      .operate(elastic, ConnectorOperation.Restart)
+      .map {
+        case Left(error) =>
+          assertEquals(error.code, ErrorCode.UpstreamUnavailable)
+          assert(clue(error.message).contains("GET /"))
+          assert(!clue(error.message).contains("GET /connectors"))
+        case Right(_) => fail("expected a failure")
+      }
+  }
+
+  test("pre-3.0 legacy restart on a missing connector returns 409 Conflict instead of 503") {
+    Ref.of[IO, List[String]](Nil).flatMap { asked =>
+      val backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF { request =>
+          val path = "/" + request.uri.path.mkString("/")
+          val response = path match {
+            case "/" => (StatusCode.Ok, """{"version":"2.8.0"}""")
+            case "/connectors/elastic-sink/status" =>
+              (StatusCode.NotFound, """{"error_code":404,"message":"Connector elastic-sink not found"}""")
+            case _ => (StatusCode.Ok, "")
+          }
+          asked
+            .update(_ :+ s"${request.method.method} $path")
+            .as(ResponseStub.adjust(response._2, response._1): sttp.client4.Response[StubBody])
+        }
+
+      for {
+        result <- new ConnectHttp[IO](backend, base, payments, ConnectCredentials.anonymous[IO])
+          .operate(elastic, ConnectorOperation.Restart)
+        calls <- asked.get
+      } yield {
+        result match {
+          case Left(error: ApplicationError.Conflict) =>
+            assertEquals(error.code, ErrorCode.InvalidState)
+            assert(clue(error.message).contains("elastic-sink"))
+            assert(clue(error.message).contains("payments"))
+          case other => fail(s"expected ApplicationError.Conflict, got $other")
+        }
+        assertEquals(calls, List("GET /", "GET /connectors/elastic-sink/status"))
+      }
+    }
+  }
+
+  test("dot-segment, delimiter, blank, and control-char connector names are refused with zero HTTP calls") {
+    val badNames = List(
+      ".",
+      "..",
+      " . ",
+      " .. ",
+      "../admin",
+      "orders/sink",
+      "orders\\sink",
+      "orders?expand=status",
+      "orders#frag",
+      "orders\u0000sink",
+      "orders\nsink",
+      "orders\u007fsink",
+      "   "
+    )
+
+    for {
+      calls <- Ref.of[IO, Int](0)
+      backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ =>
+          calls.update(_ + 1).as(ResponseStub.adjust("{}", StatusCode.Ok): sttp.client4.Response[StubBody])
+        )
+      client = new ConnectHttp[IO](backend, base, payments, ConnectCredentials.anonymous[IO])
+      _ <- badNames.traverse_ { raw =>
+        val connector = ConnectorName.unsafe(raw)
+        List(ConnectorOperation.Pause, ConnectorOperation.Resume, ConnectorOperation.Restart).traverse_ { op =>
+          client.operate(connector, op).map {
+            case Left(error: ApplicationError.Invalid) =>
+              assertEquals(error.code, ErrorCode.Validation, clue = s"$raw / $op")
+              assertEquals(error.details.flatMap(_.field), List("connectorName"), clue = s"$raw / $op")
+            case other => fail(s"expected ApplicationError.Invalid for '$raw' / $op, got $other")
+          }
+        }
+      }
+      totalCalls <- calls.get
+    } yield assertEquals(totalCalls, 0)
+  }
+
+  test("pre-2.3 perConnector classifies invalid worker-reported names as unreadable without sending GET") {
+    val badNames = List(".", "..", "../admin", "a/b", "a\\b", "a?x=1", "a#frag", "a\u0000b", "   ")
+    val goodName = "orders.v1-sink"
+    val jsonArray = io.circe.Json
+      .arr((goodName :: badNames).map(io.circe.Json.fromString)*)
+      .noSpaces
+
+    for {
+      requested <- Ref.of[IO, List[String]](Nil)
+      backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF { request =>
+          val path = "/" + request.uri.path.mkString("/")
+          val response = path match {
+            case "/connectors" => (StatusCode.Ok, jsonArray)
+            case "/connectors/orders.v1-sink/status" =>
+              (StatusCode.Ok, """{"name":"orders.v1-sink","connector":{"state":"RUNNING"},"tasks":[]}""")
+            case _ => (StatusCode.NotFound, "")
+          }
+          requested
+            .update(_ :+ path)
+            .as(ResponseStub.adjust(response._2, response._1): sttp.client4.Response[StubBody])
+        }
+      result <- new ConnectHttp[IO](backend, base, payments, ConnectCredentials.anonymous[IO]).connectors
+      paths <- requested.get
+    } yield {
+      result match {
+        case Right(facts) =>
+          assertEquals(facts.connectors.map(_.name.value), List(goodName))
+          assertEquals(facts.unreadable, badNames.sorted)
+        case Left(error) => fail(s"expected ConnectorFacts, got $error")
+      }
+      assertEquals(paths, List("/connectors", s"/connectors/$goodName/status"))
+    }
+  }
+
+  test("legitimate dotted connector names like orders.v1-sink are accepted for operate") {
+    val dotted = ConnectorName.unsafe("orders.v1-sink")
+    worker { case "/connectors/orders.v1-sink/pause" => (StatusCode.Accepted, "") }
+      .operate(dotted, ConnectorOperation.Pause)
+      .assertEquals(Right(()))
   }
 
   test("credentials that are rejected are KUI's problem and say so") {

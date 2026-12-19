@@ -415,4 +415,112 @@ final class ClusterSecuritySuite extends KuiSuite {
       clue = s"the problem should name the variable: ${problems.head.problem}"
     )
   }
+
+  // -------------------------------------------------------------------------------------------
+  // OAUTHBEARER and AZURE_ENTRA tokenEndpoint UrlPolicy enforcement
+  // -------------------------------------------------------------------------------------------
+
+  private def loadWithPolicy(
+      yaml: String,
+      policy: UrlPolicy,
+      env: Map[String, String] = Map.empty
+  ): Either[ConfigErrors, KuiConfig] =
+    KuiConfigSource
+      .loadFrom[IO](Nil, List(ConfigFixtures.yaml(yaml)), env, policy)
+      .unsafeRunSync()
+
+  test("oauthBearerTokenEndpointIsValidatedAgainstUrlPolicyAndRedactsCredentials") {
+    def oauthYaml(endpoint: String): String =
+      cluster(s"""        protocol: SASL_SSL
+                 |        mechanism: OAUTHBEARER
+                 |        tokenEndpoint: $endpoint
+                 |        clientId: kui
+                 |        clientSecret: env:OAUTH""".stripMargin)
+
+    val env = Map("OAUTH" -> "oauth-secret")
+
+    // Strict rejects metadata/loopback/private URLs; Dev accepts them.
+    List("http://169.254.169.254/token", "http://127.0.0.1:8080/token", "http://10.0.0.5/token").foreach {
+      endpoint =>
+        loadWithPolicy(oauthYaml(endpoint), UrlPolicy.Strict, env) match {
+          case Left(errors) =>
+            assertEquals(errors.problems.toList.map(_.key), List("kui.clusters.0.security.tokenEndpoint"))
+          case Right(_) => fail(s"Strict should have refused $endpoint")
+        }
+        assert(
+          loadWithPolicy(oauthYaml(endpoint), UrlPolicy.Dev, env).isRight,
+          s"Dev should have accepted $endpoint"
+        )
+    }
+
+    // Non-HTTP(S) schemes and embedded credentials are refused even under Dev, and secrets are redacted.
+    val secret = "oauth-url-secret-42"
+    List(
+      s"file:///etc/passwd",
+      s"ftp://u:$secret@login.example.com/token",
+      s"https://u:$secret@login.example.com/token"
+    )
+      .foreach { endpoint =>
+        loadWithPolicy(oauthYaml(endpoint), UrlPolicy.Dev, env) match {
+          case Left(errors) =>
+            assertEquals(errors.problems.toList.map(_.key), List("kui.clusters.0.security.tokenEndpoint"))
+            assert(!errors.render.contains(secret), errors.render)
+          case Right(_) => fail(s"Dev should have refused $endpoint")
+        }
+      }
+  }
+
+  test("azureEntraOptionalTokenEndpointIsValidatedAgainstUrlPolicy") {
+    def azureYaml(endpoint: String): String =
+      cluster(s"""        protocol: SASL_SSL
+                 |        mechanism: AZURE_ENTRA
+                 |        namespace: kui-namespace
+                 |        tokenEndpoint: $endpoint""".stripMargin)
+
+    assert(
+      loadWithPolicy(
+        azureYaml("https://login.microsoftonline.com/tenant/oauth2/v2.0/token"),
+        UrlPolicy.Strict
+      ).isRight
+    )
+    loadWithPolicy(
+      azureYaml("http://169.254.169.254/metadata/identity/oauth2/token"),
+      UrlPolicy.Strict
+    ) match {
+      case Left(errors) =>
+        assertEquals(errors.problems.toList.map(_.key), List("kui.clusters.0.security.tokenEndpoint"))
+      case Right(_) => fail("Strict should have refused metadata endpoint")
+    }
+    assert(
+      loadWithPolicy(
+        azureYaml("http://169.254.169.254/metadata/identity/oauth2/token"),
+        UrlPolicy.Dev
+      ).isRight
+    )
+  }
+
+  test("storeKafkaSecurityThreadsUrlPolicyForOAuthTokenEndpoint") {
+    val yaml =
+      """kui:
+        |  store:
+        |    kafka:
+        |      bootstrapServers:
+        |        - "kafka-store:9092"
+        |      security:
+        |        protocol: SASL_SSL
+        |        mechanism: OAUTHBEARER
+        |        tokenEndpoint: http://169.254.169.254/token
+        |        clientId: kui
+        |        clientSecret: env:OAUTH
+        |    encryptionKey: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+        |""".stripMargin
+    val env = Map("OAUTH" -> "oauth-secret")
+
+    loadWithPolicy(yaml, UrlPolicy.Strict, env) match {
+      case Left(errors) =>
+        assertEquals(errors.problems.toList.map(_.key), List("kui.store.kafka.security.tokenEndpoint"))
+      case Right(_) => fail("Strict should have refused metadata tokenEndpoint on store kafka")
+    }
+    assert(loadWithPolicy(yaml, UrlPolicy.Dev, env).isRight)
+  }
 }

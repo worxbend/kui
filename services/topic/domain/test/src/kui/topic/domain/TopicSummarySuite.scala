@@ -71,4 +71,35 @@ final class TopicSummarySuite extends KuiSuite {
     assert(!TopicSummary.of(underscored, isInternal = false, Nil).isInternal)
     assert(TopicSummary.of(TopicName.unsafe("orders"), isInternal = true, Nil).isInternal)
   }
+
+  property("singlePassTopicSummaryMatchesEveryAggregateHelper") {
+    forAll(partitions) { parts =>
+      val summary = TopicSummary.of(name, isInternal = false, parts, cleanupPolicy = Some("compact"))
+
+      assertEquals(summary.partitionCount, parts.size)
+      assertEquals(summary.replicationFactor, Aggregate.replicationFactor(parts))
+      assertEquals(summary.outOfSyncReplicas, Aggregate.outOfSyncReplicas(parts))
+      assertEquals(summary.offlinePartitions, Aggregate.offlinePartitions(parts))
+      assertEquals(summary.messageCount, Aggregate.messageCount(parts))
+      assertEquals(summary.sizeBytes, Aggregate.sizeBytes(parts))
+      assertEquals(summary.endOffsetTotal, Aggregate.endOffsetTotal(parts))
+      assertEquals(summary.cleanupPolicy, Some("compact"))
+    }
+  }
+
+  test("sumOrRefuseShortCircuitsOnFirstNone") {
+    var visited = 0
+    val values = new Iterable[Option[Long]] {
+      def iterator: Iterator[Option[Long]] =
+        List(Some(10L), None, Some(20L)).iterator.map { item =>
+          visited += 1
+          item
+        }
+    }
+
+    assertEquals(Aggregate.sumOrRefuse(Nil), Some(0L))
+    assertEquals(Aggregate.sumOrRefuse(List(Some(3L), Some(7L))), Some(10L))
+    assertEquals(Aggregate.sumOrRefuse(values), None)
+    assertEquals(visited, 2, "sumOrRefuse should stop iterating at the first None")
+  }
 }

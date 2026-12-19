@@ -36,20 +36,25 @@ object LoggingAcknowledgementSink {
     new AcknowledgementSink[F] {
 
       def record(entry: AcknowledgementRecord): F[Unit] = {
+        val resource = LoggingAuditSink.sanitize(entry.resource)
+        val principal = LoggingAuditSink.sanitize(AuditPrincipal.render(entry.principal))
         val fields =
           Map(
             LoggingAuditSink.Field.Operation -> AcknowledgementRecord.Operation,
             LoggingAuditSink.Field.Cluster -> entry.cluster.value,
-            LoggingAuditSink.Field.Resource -> entry.resource,
-            LoggingAuditSink.Field.Principal -> AuditPrincipal.render(entry.principal),
+            LoggingAuditSink.Field.Resource -> resource,
+            LoggingAuditSink.Field.Principal -> principal,
             LoggingAuditSink.Field.PrincipalKind -> AuditPrincipal.kindOf(entry.principal),
             LoggingAuditSink.Field.Outcome -> entry.outcome.label
           ) ++
-            entry.detail.map((key, value) => s"${LoggingAuditSink.DetailPrefix}$key" -> value)
+            entry.detail.map((key, value) =>
+              s"${LoggingAuditSink.DetailPrefix}${LoggingAuditSink.sanitize(key)}" ->
+                LoggingAuditSink.sanitize(value)
+            )
 
         logger
           .info(fields)(
-            s"${AcknowledgementRecord.Operation} on ${entry.resource}: ${entry.outcome.label}"
+            s"${AcknowledgementRecord.Operation} on $resource: ${entry.outcome.label}"
           )
           .handleError(_ => ())
       }

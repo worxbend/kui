@@ -93,4 +93,40 @@ final class LoggingAcknowledgementSinkSuite extends CatsEffectSuite {
       assertEquals(fields.get(LoggingAuditSink.Field.PrincipalKind), Some("anonymous"))
     }
   }
+
+  test("sanitizes CR/LF, control characters, and ANSI escapes in resource, principal, details, and message") {
+    val dirtyResource = "disk-usage\r\nforged\u001b[31m\u2028"
+    val dirtyPrincipal = Principal(UserName.unsafe("ada\nadmin\u001b[0m"), Set.empty, PrincipalKind.Session)
+    val dirtyKey = "reason\r\nforged"
+    val dirtyValue = "line1\nline2\u001b[2J\u007f"
+    val dirtyEntry = record.copy(
+      resource = dirtyResource,
+      principal = dirtyPrincipal,
+      detail = Map(dirtyKey -> dirtyValue)
+    )
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      _ <- LoggingAcknowledgementSink.make[IO](logger).record(dirtyEntry)
+      entries <- logger.entries
+    } yield {
+      val entry = entries.head
+      val fields = entry.context
+      val expectedResource = LoggingAuditSink.sanitize(dirtyResource)
+      val expectedPrincipal = LoggingAuditSink.sanitize("ada\nadmin\u001b[0m")
+      val expectedKey = s"${LoggingAuditSink.DetailPrefix}${LoggingAuditSink.sanitize(dirtyKey)}"
+      val expectedValue = LoggingAuditSink.sanitize(dirtyValue)
+
+      assertEquals(fields.get(LoggingAuditSink.Field.Resource), Some(expectedResource))
+      assertEquals(fields.get(LoggingAuditSink.Field.Principal), Some(expectedPrincipal))
+      assertEquals(fields.get(expectedKey), Some(expectedValue))
+      assertEquals(
+        entry.message,
+        s"${AcknowledgementRecord.Operation} on $expectedResource: succeeded"
+      )
+      assert(
+        !entry.message.contains('\n') && !entry.message.contains('\r') && !entry.message.contains('\u001b')
+      )
+    }
+  }
 }

@@ -2,14 +2,15 @@ package kui.message.infrastructure
 
 import java.time.Instant
 
-import scala.concurrent.duration.DurationInt
+import scala.concurrent.duration.{Duration, DurationInt, FiniteDuration}
 
 import cats.effect.IO
 import cats.effect.kernel.{Deferred, Ref, Resource}
+import cats.effect.testkit.TestControl
 import cats.syntax.all.*
 
 import kui.kernel.browse.{Direction, PollBudget, SeekMode}
-import kui.kernel.error.KuiError
+import kui.kernel.error.{InfrastructureError, KuiError}
 import kui.kernel.{Offset, PartitionId, TopicName}
 import kui.message.application.{RawRecord, ScanCompletion, ScanEvent}
 import kui.message.domain.BrowseRequest
@@ -964,5 +965,84 @@ final class KafkaRecordSourceSuite extends KuiIOSuite {
         .drain
       wasClosed <- closed.get
     } yield assert(wasClosed, "the consumer was left open by a browse that ended normally")
+  }
+
+  // --------------------------------------------------------------------------- assignedStartsWithin
+
+  test("assignedStartsWithin fails fast without opening a consumer when timeout is zero or negative") {
+    val program = for {
+      opened <- Ref.of[IO, Int](0)
+      source = new KafkaRecordSource[IO]((_, _) =>
+        Resource.eval(opened.update(_ + 1)).as(Left(InfrastructureError.Timeout("unexpected", 0L)))
+      )
+      req = request(SeekMode.Beginning, Direction.Forward, limit = 10)
+      atZero <- source.assignedStartsWithin(req, Duration.Zero)
+      negative <- source.assignedStartsWithin(req, FiniteDuration(-1L, "seconds"))
+      openCalls <- opened.get
+    } yield (atZero, negative, openCalls)
+
+    TestControl.executeEmbed(program).map { case (atZero, negative, openCalls) =>
+      assertEquals(atZero, Left(InfrastructureError.Timeout("assignedStarts", 0L)))
+      assertEquals(negative, Left(InfrastructureError.Timeout("assignedStarts", 0L)))
+      assertEquals(openCalls, 0)
+    }
+  }
+
+  test("assignedStartsWithin cancels a stalled broker RPC at the timeout and closes the consumer") {
+    val program = for {
+      closed <- Ref.of[IO, Boolean](false)
+      rpcCanceled <- Ref.of[IO, Boolean](false)
+      stalledConsumer = new BrowseConsumer[IO] {
+        def partitions(topic: TopicName): IO[Either[KuiError, List[PartitionId]]] =
+          IO.never[Either[KuiError, List[PartitionId]]].onCancel(rpcCanceled.set(true))
+        def beginningOffsets(topic: TopicName, ids: List[PartitionId]) = IO.never
+        def endOffsets(topic: TopicName, ids: List[PartitionId]) = IO.never
+        def offsetsForTimes(topic: TopicName, ids: List[PartitionId], millis: Long) = IO.never
+        def assign(topic: TopicName, ids: List[PartitionId]) = IO.never
+        def seek(topic: TopicName, partition: PartitionId, offset: Long) = IO.never
+        def poll(timeout: FiniteDuration) = IO.never
+        def positions = IO.never
+      }
+      source = new KafkaRecordSource[IO]((_, _) =>
+        Resource.make(IO.pure(Right(stalledConsumer): Either[KuiError, BrowseConsumer[IO]]))(_ =>
+          closed.set(true)
+        )
+      )
+      start <- IO.monotonic
+      result <- source.assignedStartsWithin(
+        request(SeekMode.Beginning, Direction.Forward, limit = 10),
+        3.seconds
+      )
+      finish <- IO.monotonic
+      wasCanceled <- rpcCanceled.get
+      wasClosed <- closed.get
+    } yield (result, finish - start, wasCanceled, wasClosed)
+
+    TestControl.executeEmbed(program).map { case (result, elapsed, wasCanceled, wasClosed) =>
+      assertEquals(result, Left(InfrastructureError.Timeout("assignedStarts", 3000L)))
+      assertEquals(elapsed, 3.seconds)
+      assert(wasCanceled, "expected the stalled consumer RPC to be cancelled on timeout")
+      assert(wasClosed, "expected the consumer resource to be closed on timeout")
+    }
+  }
+
+  test("assignedStartsWithin returns resolved starts and closes the consumer when broker answers in time") {
+    val log = Map(FakeBrowseConsumer.partition(0, 5), FakeBrowseConsumer.partition(1, 3))
+    val program = for {
+      closed <- Ref.of[IO, Boolean](false)
+      result <- sourceOver(log, closed).assignedStartsWithin(
+        request(SeekMode.Latest, Direction.Backward, limit = 10),
+        5.seconds
+      )
+      wasClosed <- closed.get
+    } yield (result, wasClosed)
+
+    TestControl.executeEmbed(program).map { case (result, wasClosed) =>
+      assertEquals(
+        result,
+        Right(Map(PartitionId.unsafe(0) -> Offset.unsafe(5L), PartitionId.unsafe(1) -> Offset.unsafe(3L)))
+      )
+      assert(wasClosed, "expected the consumer resource to be closed after assignedStartsWithin")
+    }
   }
 }

@@ -11,7 +11,7 @@ import kui.contracts.rbac.{EndpointAuthorization, ResourceRequirement}
 import kui.contracts.{ErrorEnvelope, KuiEndpoint}
 import kui.kernel.ClusterId
 import kui.security.SignedPrincipal
-import kui.security.rbac.{Action, Resource}
+import kui.security.rbac.Action
 
 /** Everything `kui-connect-service` serves, described once.
   *
@@ -200,22 +200,14 @@ object ConnectEndpoints {
 
   /** The permission all three writes need, declared once.
     *
-    * `CONNECT:OPERATE` on the Connect cluster named in the path — which is the action an operator's file
-    * spells `RESTART`, the alias `Action.fromWire` maps for `Resource.Connect` and the reason that alias was
-    * shipped in wave 1. Named by the `connectName` path parameter, so a grant written over `payments` covers
-    * the Connect cluster called `payments` and no other.
-    *
-    * It is deliberately **not** a `Resource.Connector` requirement, and the gap is stated rather than
-    * discovered: `ResourceAccess.connector` builds the connector-with-fallback-to-its-parent access the RBAC
-    * model was designed around, and `EndpointAuthorization.access` has no `NameSource` that can build one —
-    * it makes a `ResourceAccess` from a single path parameter with no fallback. Declaring
-    * `Resource.Connector` here would therefore ask for a permission on a name spelled `orders-sink` while
-    * every grant in the model is spelled `payments/orders-sink`, and it would refuse holders of the parent
-    * grant the model says are covered. ADR-054 §3 carries this, with the one seam that would close it.
+    * `CONNECTOR:OPERATE` on `"<connectName>/<connectorName>"`, falling back to `CONNECT:OPERATE` (which an
+    * operator's file may also spell `RESTART`) on the parent Connect cluster via [[Action.onParentConnect]].
+    * That accepts both connector-scoped grants (`payments/orders-sink`) and parent Connect-cluster grants
+    * (`payments`) without duplicating the fallback logic outside `Rbac`.
     */
   private def operating(operation: String): EndpointAuthorization =
     EndpointAuthorization.one(
       operation,
-      ResourceRequirement.named(Resource.Connect, ConnectNameParam, Action.ConnectOperate)
+      ResourceRequirement.connector(ConnectNameParam, ConnectorNameParam, Action.ConnectorOperate)
     )
 }

@@ -15,9 +15,16 @@ import sttp.client4.{Backend, StreamBackend}
 import sttp.model.StatusCode
 
 import kui.config.{HttpTlsConfig, SafeUrl, UrlPolicy}
-import kui.http.upstream.{CircuitState, HttpTls, UpstreamClient, UpstreamConfig}
+import kui.http.upstream.{
+  BoundedResponse,
+  CircuitState,
+  HttpTls,
+  UpstreamClient,
+  UpstreamConfig,
+  UpstreamFailure
+}
 import kui.kernel.ServiceId
-import kui.kernel.error.{ErrorCode, InfrastructureError}
+import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
 import kui.ksql.domain.*
 import kui.observability.Telemetry
 import kui.testkit.KuiIOSuite
@@ -830,6 +837,107 @@ final class KsqlHttpSuite extends KuiIOSuite {
         assertEquals(queryCalls.get(), 2)
         assertEquals(outcome._5, CircuitState.Closed)
       }
+    }
+  }
+
+  test("BoundedResponse.LimitExceeded and multi-byte UTF-8 overflow map to UpstreamKsql") {
+    val limit = 16L
+    val wrappedLimitCalls: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ => IO.raiseError(new RuntimeException("wrapped", BoundedResponse.LimitExceeded(limit))))
+    // 10 Euro signs = 10 UTF-16 code units (<= 16), 30 UTF-8 bytes (> 16).
+    val multibyteBody = "[\"" + ("\u20ac" * 10) + "\"]"
+    val multibyteCalls: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ => IO.pure(ResponseStub.adjust(multibyteBody, StatusCode.Ok)))
+    val streaming: StreamBackend[IO, Fs2Streams[IO]] =
+      StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ => IO.pure(ResponseStub.adjust(Stream.empty.covaryAll[IO, Byte], StatusCode.Ok)))
+
+    val fromCauseClient = new KsqlHttp[IO](
+      wrappedLimitCalls,
+      streaming,
+      base,
+      scala.concurrent.duration.Duration(30, "seconds"),
+      KsqlCredentials.anonymous[IO],
+      maxStatementResponseBytes = limit,
+      maxPullQueryResponseBytes = limit
+    )
+    val fromUtf8Client = new KsqlHttp[IO](
+      multibyteCalls,
+      streaming,
+      base,
+      scala.concurrent.duration.Duration(30, "seconds"),
+      KsqlCredentials.anonymous[IO],
+      maxStatementResponseBytes = limit,
+      maxPullQueryResponseBytes = limit
+    )
+
+    for {
+      fromCause <- fromCauseClient.objects
+      fromUtf8 <- fromUtf8Client.objects
+    } yield {
+      fromCause match {
+        case Left(InfrastructureError.Remote(code, message, Nil)) =>
+          assertEquals(code, ErrorCode.UpstreamKsql)
+          assert(message.contains(s"$limit-byte limit"), message)
+        case other => fail(s"expected UpstreamKsql size-limit error, got $other")
+      }
+      fromUtf8 match {
+        case Left(InfrastructureError.Remote(code, message, Nil)) =>
+          assertEquals(code, ErrorCode.UpstreamKsql)
+          assert(message.contains(s"$limit-byte limit"), message)
+        case other => fail(s"expected UpstreamKsql size-limit error for UTF-8 body, got $other")
+      }
+    }
+  }
+
+  test("rows turns exceptions raised during authenticateStream into typed Left frames") {
+    val calls: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ => IO.pure(ResponseStub.adjust("[]", StatusCode.Ok): sttp.client4.Response[StubBody]))
+    val streaming: StreamBackend[IO, Fs2Streams[IO]] =
+      StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ => IO.pure(ResponseStub.adjust(Stream.empty.covaryAll[IO, Byte], StatusCode.Ok)))
+
+    def failingCreds(error: Throwable): KsqlCredentials[IO] = new KsqlCredentials[IO] {
+      def authenticate(
+          request: sttp.client4.Request[String]
+      ): IO[Either[KuiError, sttp.client4.Request[String]]] =
+        IO.raiseError(error)
+      def authenticateStream[T, S](
+          request: sttp.client4.StreamRequest[T, S]
+      ): IO[Either[KuiError, sttp.client4.StreamRequest[T, S]]] =
+        IO.raiseError(error)
+    }
+
+    val statement = KsqlStatement.parse("SELECT * FROM ORDERS EMIT CHANGES;").toOption.get
+    val timeoutError = InfrastructureError.Timeout("ksqldb-oauth", 2000L)
+
+    val fromRuntime = new KsqlHttp[IO](
+      calls,
+      streaming,
+      base,
+      scala.concurrent.duration.Duration(30, "seconds"),
+      failingCreds(new IllegalStateException("token-secret=hunter2"))
+    )
+    val fromUpstream = new KsqlHttp[IO](
+      calls,
+      streaming,
+      base,
+      scala.concurrent.duration.Duration(30, "seconds"),
+      failingCreds(UpstreamFailure(timeoutError))
+    )
+
+    for {
+      runtimeFrames <- fromRuntime.rows(statement).compile.toList
+      upstreamFrames <- fromUpstream.rows(statement).compile.toList
+    } yield {
+      runtimeFrames match {
+        case List(Left(InfrastructureError.Unreachable(upstream, cause))) =>
+          assertEquals(upstream, KsqlHttp.UpstreamName)
+          assertEquals(cause, "IllegalStateException")
+          assert(!cause.contains("hunter2"), cause)
+        case other => fail(s"expected single Unreachable frame, got $other")
+      }
+      assertEquals(upstreamFrames, List(Left(timeoutError)))
     }
   }
 }

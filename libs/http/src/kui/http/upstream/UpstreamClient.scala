@@ -201,10 +201,10 @@ object UpstreamClient {
         // caller is being told the same thing a timeout tells it — this did not happen in time.
         Some(InfrastructureError.Timeout(s"$upstream (bulkhead full)", 0))
 
-      case Left(_: TimeoutException) =>
-        Some(InfrastructureError.Timeout(config.name, config.callTimeout.toMillis))
-
       case Left(UpstreamFailure(error)) => Some(error)
+
+      case Left(error) if Failover.isTimeoutCause(error) =>
+        Some(InfrastructureError.Timeout(config.name, config.callTimeout.toMillis))
 
       case Left(error) if isResponseLimitCause(error) =>
         Some(responseLimitFailure(config.name))
@@ -231,21 +231,11 @@ object UpstreamClient {
     * ceiling or `BoundedResponse`'s own. Shared with every client that bounds a response body itself, so a
     * new kind of refusal is recognised everywhere at once rather than in whichever copy remembered it.
     */
-  private[kui] def isResponseLimitCause(error: Throwable): Boolean = {
-    @annotation.tailrec
-    def loop(current: Throwable, remaining: Int): Boolean =
-      if current.isInstanceOf[StreamMaxLengthExceededException] ||
-        current.isInstanceOf[BoundedResponse.LimitExceeded]
-      then true
-      else if remaining <= 0 then false
-      else
-        Option(current.getCause) match {
-          case Some(cause) if cause ne current => loop(cause, remaining - 1)
-          case _ => false
-        }
-
-    loop(error, 16)
-  }
+  private[kui] def isResponseLimitCause(error: Throwable): Boolean =
+    Failover.hasCause(error) {
+      case _: StreamMaxLengthExceededException | _: BoundedResponse.LimitExceeded => true
+      case _ => false
+    }
 
   /** Whether `body` encodes to more than `maxBytes` bytes of UTF-8, without encoding it when that is already
     * decided.
@@ -266,19 +256,11 @@ object UpstreamClient {
     * resolved-address check (`HttpTls.AddressRejected`) — must fail immediately without retry backoff or
     * failover to another address.
     */
-  private[upstream] def isPolicyRefusalCause(error: Throwable): Boolean = {
-    @annotation.tailrec
-    def loop(current: Throwable, remaining: Int): Boolean =
-      if current.isInstanceOf[UpstreamFailure] || current.isInstanceOf[HttpTls.AddressRejected] then true
-      else if remaining <= 0 then false
-      else
-        Option(current.getCause) match {
-          case Some(cause) if cause ne current => loop(cause, remaining - 1)
-          case _ => false
-        }
-
-    loop(error, 16)
-  }
+  private[upstream] def isPolicyRefusalCause(error: Throwable): Boolean =
+    Failover.hasCause(error) {
+      case _: UpstreamFailure | _: HttpTls.AddressRejected => true
+      case _ => false
+    }
 
   /** Stable classification for a streamed response that crossed its configured byte ceiling.
     *

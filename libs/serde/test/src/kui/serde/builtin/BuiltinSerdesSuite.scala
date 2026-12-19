@@ -158,10 +158,40 @@ final class BuiltinSerdesSuite extends KuiSuite {
   }
 
   test("the nil UUID is admitted explicitly: it is legal and fails both structural checks") {
-    assertEquals(
-      decode(UuidSerde[IO], Array.fill(16)(0.toByte)).map(_.text),
-      Right("00000000-0000-0000-0000-000000000000")
+    val nilText = "00000000-0000-0000-0000-000000000000"
+    val nilBytes = Array.fill(16)(0.toByte)
+    assertEquals(decode(UuidSerde[IO], nilBytes).map(_.text), Right(nilText))
+    assertEquals(encode(UuidSerde[IO], nilText).map(_.toSeq), Right(nilBytes.toSeq))
+    assertEquals(roundTrip(UuidSerde[IO], nilText), Right(nilText))
+  }
+
+  test("the RFC 9562 Max UUID is admitted alongside the nil UUID and round-trips") {
+    val maxText = "ffffffff-ffff-ffff-ffff-ffffffffffff"
+    val maxBytes = Array.fill(16)(0xff.toByte)
+    assertEquals(decode(UuidSerde[IO], maxBytes).map(_.text), Right(maxText))
+    assertEquals(encode(UuidSerde[IO], maxText).map(_.toSeq), Right(maxBytes.toSeq))
+    assertEquals(roundTrip(UuidSerde[IO], maxText), Right(maxText))
+  }
+
+  test("UUID encode refuses non-canonical shorthand and non-RFC-4122/9562 variants") {
+    assert(encode(UuidSerde[IO], "1-2-3-4-5").isLeft, "shorthand must be rejected")
+    assert(
+      encode(UuidSerde[IO], "7f7f7f7f-7f7f-7f7f-7f7f-7f7f7f7f7f7f").isLeft,
+      "variant 01 is not RFC 4122 / RFC 9562"
     )
+    assert(
+      encode(UuidSerde[IO], "00000000-0000-4000-0000-000000000001").isLeft,
+      "variant 00 (NCS) is not RFC 4122 / RFC 9562"
+    )
+    assert(
+      encode(UuidSerde[IO], "00000000-0000-0000-8000-000000000001").isLeft,
+      "version 0 non-nil UUID is not RFC 4122 / RFC 9562"
+    )
+  }
+
+  test("UUID encode accepts uppercase canonical hex and decodes to lowercase canonical form") {
+    val upper = "550E8400-E29B-41D4-A716-446655440000"
+    assertEquals(roundTrip(UuidSerde[IO], upper), Right(upper.toLowerCase(java.util.Locale.ROOT)))
   }
 
   property("every random UUID decodes to its own canonical form") {
@@ -172,6 +202,49 @@ final class BuiltinSerdesSuite extends KuiSuite {
         .putLong(uuid.getLeastSignificantBits)
         .array()
       decode(UuidSerde[IO], bytes).map(_.text) == Right(uuid.toString)
+    }
+  }
+
+  property("every string UuidSerde encodes round-trips through decode") {
+    val anyHexUuid = Gen
+      .listOfN(16, Arbitrary.arbitrary[Byte])
+      .map { bs =>
+        val buf = ByteBuffer.wrap(bs.toArray)
+        new UUID(buf.getLong, buf.getLong).toString
+      }
+    val candidates = Gen.oneOf(
+      Gen.uuid.map(_.toString),
+      Gen.const("00000000-0000-0000-0000-000000000000"),
+      Gen.const("ffffffff-ffff-ffff-ffff-ffffffffffff"),
+      Gen.const("1-2-3-4-5"),
+      anyHexUuid,
+      Arbitrary.arbitrary[String]
+    )
+
+    forAll(candidates) { input =>
+      encode(UuidSerde[IO], input) match {
+        case Left(_) => true
+        case Right(bytes) =>
+          decode(UuidSerde[IO], bytes).map(_.text) == Right(input.trim.toLowerCase(java.util.Locale.ROOT))
+      }
+    }
+  }
+
+  property("every 16-byte array UuidSerde decodes re-encodes to the exact same bytes") {
+    val sixteenBytes = Gen.oneOf(
+      Gen.const(Array.fill(16)(0.toByte)),
+      Gen.const(Array.fill(16)(0xff.toByte)),
+      Gen.uuid.map(u =>
+        ByteBuffer.allocate(16).putLong(u.getMostSignificantBits).putLong(u.getLeastSignificantBits).array()
+      ),
+      Gen.listOfN(16, Arbitrary.arbitrary[Byte]).map(_.toArray)
+    )
+
+    forAll(sixteenBytes) { bytes =>
+      decode(UuidSerde[IO], bytes) match {
+        case Left(_) => true
+        case Right(result) => encode(UuidSerde[IO], result.text).map(_.toSeq) == Right(bytes.toSeq)
+      }
     }
   }
 

@@ -9,10 +9,11 @@ import kui.security.Principal
   *
   * `opaque type` rather than a `case class` field: a session id is 32 random bytes, base64url-encoded
   * (ADR-019), and the one rule that matters about it is that it must never appear in a log line. Making it
-  * opaque means every place that would otherwise interpolate a bare `String` into a log message has to go
-  * through `SessionId.value` to do it, which is a single grep away from finding the mistake in review — the
-  * same reasoning `Secret` uses, applied to a value that is not exactly a secret but is exactly as dangerous
-  * to leak (whoever holds it can act as the session).
+  * opaque gives type-level separation and O(1) `Map`-key performance without extra allocation, so callers
+  * must unwrap it via `SessionId.value` at HTTP cookie boundaries. Because an opaque type over `String`
+  * erases to `String` and inherits `String.toString`, interpolating a bare `SessionId` directly would still
+  * print the raw token — callers must always log [[SessionRef.of]] instead, and [[Session.toString]] redacts
+  * `id` so dumping a `Session` never leaks the bearer token.
   */
 opaque type SessionId = String
 
@@ -79,6 +80,12 @@ final case class Session(
     */
   def isExpired(now: Instant, idleTimeout: java.time.Duration): Boolean =
     now.isAfter(absoluteExpiry) || now.isAfter(lastSeenAt.plus(idleTimeout))
+
+  /** Redacts `id` because `opaque type SessionId = String` inherits `String.toString` and would otherwise
+    * print the raw bearer cookie value beside `csrfSecret = Secret(***)`.
+    */
+  override def toString: String =
+    s"Session(SessionId(***), $principal, $csrfSecret, $createdAt, $lastSeenAt, $absoluteExpiry)"
 }
 
 object Session {

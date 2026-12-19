@@ -1,6 +1,7 @@
 package kui.connect.api
 
 import cats.effect.IO
+import cats.syntax.all.*
 import munit.CatsEffectSuite
 import org.typelevel.otel4s.metrics.MeterProvider
 
@@ -187,6 +188,40 @@ final class ConnectRoutesSuite extends CatsEffectSuite {
     }
   }
 
+  test(
+    "a CONNECTOR:OPERATE grant on <connect>/<connector> allows operating that connector and refuses others"
+  ) {
+    val connectorPolicy = RbacPolicy(
+      roles = List(
+        Role(
+          name = operator,
+          clusters = Set(cluster, readOnly),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(
+              Resource.Connector,
+              Some(ResourcePattern.compile("payments/elastic-sink").getOrElse(ResourcePattern.Everything)),
+              Set(Action.ConnectorOperate)
+            )
+          )
+        )
+      ),
+      defaultRole = None
+    )
+
+    resource(rbac = connectorPolicy).use { rig =>
+      for {
+        allowed <- post(rig, operationPath(cluster, "payments", "elastic-sink", "restart"), Set(operator))
+        denied <- post(rig, operationPath(cluster, "payments", "other-sink", "restart"), Set(operator))
+        asked <- rig.worker.asked.get
+      } yield {
+        assertEquals(allowed.code.code, 200, allowed.body)
+        assertEquals(denied.code.code, 403, denied.body)
+        assertEquals(asked, List((elastic, ConnectorOperation.Restart)))
+      }
+    }
+  }
+
   test("a pause on a read-only cluster is refused at the guard and the worker is never called") {
     // Two layers refuse this and the outer one wins. `RbacGuard.fromPolicy` is given the deployment's
     // read-only flags and refuses an *altering* action on a read-only cluster before the route's logic runs
@@ -215,6 +250,50 @@ final class ConnectRoutesSuite extends CatsEffectSuite {
         assertEquals(response.code.code, 400, response.body)
         assert(response.body.contains(ConnectEndpoints.ConnectNameParam), response.body)
         assertEquals(asked, Nil)
+      }
+    }
+  }
+
+  test("dot-segment, delimiter, blank, and control-char connector names fail with 400 before the worker") {
+    val encodedBadConnectors = List(
+      "%2e",
+      "%2e%2e",
+      "a%2fb",
+      "a%5cb",
+      "a%3fb",
+      "a%23b",
+      "a%00b",
+      "a%0ab",
+      "%20%20"
+    )
+
+    resource().use { rig =>
+      for {
+        _ <- encodedBadConnectors.traverse_ { encoded =>
+          List("pause", "resume", "restart").traverse_ { verb =>
+            post(rig, operationPath(cluster, "payments", encoded, verb)).map { response =>
+              assertEquals(response.code.code, 400, s"$encoded/$verb: ${response.body}")
+              assertEquals(body(response).hcursor.get[String]("code"), Right("KUI-VALIDATION"))
+              assert(response.body.contains(ConnectEndpoints.ConnectorNameParam), response.body)
+            }
+          }
+        }
+        asked <- rig.worker.asked.get
+      } yield assertEquals(asked, Nil)
+    }
+  }
+
+  test("a legitimate dotted connector name like orders.v1-sink is accepted by operation routes") {
+    resource().use { rig =>
+      for {
+        response <- post(rig, operationPath(cluster, "payments", "orders.v1-sink", "pause"))
+        asked <- rig.worker.asked.get
+      } yield {
+        assertEquals(response.code.code, 200, response.body)
+        assertEquals(
+          asked,
+          List((kui.kernel.ConnectorName.unsafe("orders.v1-sink"), ConnectorOperation.Pause))
+        )
       }
     }
   }

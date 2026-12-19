@@ -144,8 +144,8 @@ trait RbacGuard[F[_]] {
     *
     * List endpoints filter rather than refusing with 403 (ADR-021): a denial would leak the existence of
     * unauthorized resources. Defaults to `_ => true` for compatibility with custom implementations, which
-    * **shows everything**; [[RbacGuard.fromPolicy]] and [[RbacGuard.live]] override it to evaluate
-    * `Rbac.decide` against each named resource.
+    * **shows everything**; [[RbacGuard.fromPolicy]] and [[RbacGuard.live]] override it to compile the
+    * predicate once via [[Rbac.visibilityPredicate]].
     */
   def visibilityFilter(
       @unused principal: Principal,
@@ -286,23 +286,7 @@ object RbacGuard {
           action: Action
       ): String => Boolean =
         if !policy.enabled then _ => true
-        else {
-          val flags = flagsFor(cluster)
-          val operation = OperationName(s"list:${resource.wire}")
-          name =>
-            Rbac
-              .decide(
-                policy,
-                principal,
-                flags,
-                AccessRequest(
-                  Some(cluster),
-                  List(ResourceAccess.named(resource, name, action)),
-                  operation
-                )
-              )
-              .isAllowed
-        }
+        else Rbac.visibilityPredicate(policy, principal, flagsFor(cluster), Some(cluster), resource, action)
 
       private def pathSegments(requestPath: String): List[String] =
         requestPath.split('/').iterator.filter(_.nonEmpty).toList

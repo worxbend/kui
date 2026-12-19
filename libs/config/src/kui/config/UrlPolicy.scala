@@ -72,7 +72,7 @@ object UrlPolicy {
     * name validation is not an SSRF boundary: DNS can change after it.
     */
   def allowsAddress(address: InetAddress, policy: UrlPolicy): Boolean =
-    if address.isLoopbackAddress || address.isAnyLocalAddress then policy.allowLoopback
+    if SafeUrl.isLoopbackAddress(address) then policy.allowLoopback
     else !SafeUrl.addressIsNotPubliclyRoutable(address) || policy.allowPrivate
 
   given CanEqual[UrlPolicy, UrlPolicy] = CanEqual.derived
@@ -134,9 +134,22 @@ object SafeUrl {
   given Ordering[SafeUrl] = Ordering.String
   given CanEqual[SafeUrl, SafeUrl] = CanEqual.derived
 
+  /** Matches authority userinfo (`user@` or `user:pass@`, including passwords containing `@`) between `://`
+    * and the end of the authority component (`/`, `?`, `#`, or end of string). Because `/` is excluded, this
+    * cannot span across schemes or backtrack quadratically.
+    */
+  private val AuthorityUserInfo = "://[^/?#]+@".r
+
+  /** Redacts any URL authority userinfo segment (`user:pass@` right after `://`) with `***@` so misconfigured
+    * URLs carrying credentials never leak plaintext passwords into startup diagnostics, logs, or API error
+    * responses. Ordinary strings without authority userinfo are returned unchanged.
+    */
+  private[config] def redactUserInfo(raw: String): String =
+    AuthorityUserInfo.replaceAllIn(raw, "://***@")
+
   private def parse(raw: String): Either[ValidationError, URI] =
     Try(new URI(raw)).toEither.left.map(_ =>
-      ValidationError.Format(Field, "an absolute http or https URL", raw)
+      ValidationError.Format(Field, "an absolute http or https URL", redactUserInfo(raw))
     )
 
   private def schemeIsAllowed(
@@ -148,7 +161,7 @@ object SafeUrl {
       case Some(scheme) if policy.allowedSchemes.contains(scheme) => Right(())
       case _ =>
         val expected = policy.allowedSchemes.toList.sorted.mkString(" or ")
-        Left(ValidationError.Format(Field, expected, raw))
+        Left(ValidationError.Format(Field, expected, redactUserInfo(raw)))
     }
 
   private def noUserInfo(uri: URI): Either[ValidationError, Unit] =
@@ -165,32 +178,34 @@ object SafeUrl {
   private def hostOf(uri: URI, raw: String): Either[ValidationError, String] =
     Option(uri.getHost).filter(_.nonEmpty) match {
       case Some(host) => Right(host.toLowerCase(Locale.ROOT))
-      case None => Left(ValidationError.Format(Field, "a URL with a host name", raw))
+      case None => Left(ValidationError.Format(Field, "a URL with a host name", redactUserInfo(raw)))
     }
 
   private def hostIsAllowed(
       host: String,
       raw: String,
       policy: UrlPolicy
-  ): Either[ValidationError, Unit] =
+  ): Either[ValidationError, Unit] = {
+    val safe = redactUserInfo(raw)
     classify(host) match {
       case HostClass.Loopback if !policy.allowLoopback =>
         Left(
           ValidationError.Invariant(
             Field,
-            s"'$raw' points at this machine; a loopback address is only allowed in development"
+            s"'$safe' points at this machine; a loopback address is only allowed in development"
           )
         )
       case HostClass.NotPubliclyRoutable if !policy.allowPrivate =>
         Left(
           ValidationError.Invariant(
             Field,
-            s"'$raw' is a private, link-local or cloud-metadata address; those are refused so that " +
+            s"'$safe' is a private, link-local or cloud-metadata address; those are refused so that " +
               "a mistyped or hostile URL cannot make KUI read a network's internal endpoints"
           )
         )
       case _ => Right(())
     }
+  }
 
   /** Where a URL's host leads, decided without DNS and without consulting this machine's interfaces. */
   private enum HostClass derives CanEqual {
@@ -260,33 +275,120 @@ object SafeUrl {
         else HostClass.Public
     }
 
-  private def isLoopbackAddress(address: InetAddress): Boolean =
-    address.isLoopbackAddress || address.isAnyLocalAddress
+  private[config] def isLoopbackAddress(address: InetAddress): Boolean = {
+    val bytes = address.getAddress
+    val ipv4LoopbackOrThisNet = bytes.length == 4 && isLoopbackOrAnyLocalIpv4(bytes(0) & 0xff)
+    val embeddedIpv4Loopback =
+      bytes.length == 16 && embeddedIpv4FirstOctet(bytes).exists(isLoopbackOrAnyLocalIpv4)
+    address.isLoopbackAddress ||
+    address.isAnyLocalAddress ||
+    ipv4LoopbackOrThisNet ||
+    embeddedIpv4Loopback
+  }
+
+  private def isLoopbackOrAnyLocalIpv4(firstOctet: Int): Boolean =
+    firstOctet == 127 || firstOctet == 0
 
   private def isLoopbackName(name: String): Boolean =
     LoopbackNames.contains(name) || name.startsWith("127.") || name.endsWith(LoopbackDomainSuffix)
 
-  /** A name spelled like a private, link-local or carrier-grade NAT address, whether or not it is a literal.
+  /** A name spelled like a private, link-local, reserved or carrier-grade NAT address, whether or not it is a
+    * literal.
     */
   private def isPrivatelySpelled(name: String): Boolean =
-    name.startsWith("10.") ||
+    name.startsWith("0.") ||
+      name.startsWith("10.") ||
       name.startsWith("192.168.") ||
       name.startsWith("169.254.") ||
+      isReservedFirstOctet(name) ||
       isCarrierGradeOrPrivate172(name)
 
   private[config] def addressIsNotPubliclyRoutable(address: InetAddress): Boolean = {
     val bytes = address.getAddress
-    val carrierGrade =
-      bytes.length == 4 && (bytes(0) & 0xff) == 100 && (bytes(1) & 0xff) >= 64 && (bytes(1) & 0xff) <= 127
-    val uniqueLocalIpv6 = bytes.length == 16 && (bytes(0) & 0xfe) == 0xfc
+    val nonPublicIpv4 = bytes.length == 4 && isNonPublicIpv4(bytes)
+    val nonPublicIpv6 = bytes.length == 16 && isNonPublicIpv6(bytes)
     address.isLoopbackAddress ||
     address.isAnyLocalAddress ||
     address.isMulticastAddress ||
     address.isLinkLocalAddress ||
     address.isSiteLocalAddress ||
-    carrierGrade ||
-    uniqueLocalIpv6
+    nonPublicIpv4 ||
+    nonPublicIpv6
   }
+
+  /** RFC 6890 non-globally-reachable IPv4 ranges not already flagged by JDK's `InetAddress` predicates:
+    * `0.0.0.0/8` (this network), `100.64.0.0/10` (CGNAT), `192.0.0.0/24` (IETF protocol assignments),
+    * `192.0.2.0/24` / `198.51.100.0/24` / `203.0.113.0/24` (documentation), `198.18.0.0/15` (benchmarking),
+    * and `240.0.0.0/4` (reserved, including broadcast `255.255.255.255`).
+    */
+  private def isNonPublicIpv4(bytes: Array[Byte]): Boolean = {
+    val b0 = bytes(0) & 0xff
+    val b1 = bytes(1) & 0xff
+    val b2 = bytes(2) & 0xff
+    b0 == 0 ||
+    (b0 == 100 && b1 >= 64 && b1 <= 127) ||
+    (b0 == 192 && b1 == 0 && (b2 == 0 || b2 == 2)) ||
+    (b0 == 198 && (b1 == 18 || b1 == 19 || (b1 == 51 && b2 == 100))) ||
+    (b0 == 203 && b1 == 0 && b2 == 113) ||
+    b0 >= 240
+  }
+
+  /** RFC 6890 non-globally-reachable IPv6 ranges not already flagged by JDK's `InetAddress` predicates:
+    * `fc00::/7` (ULA), `::/96` (IPv4-compatible), `::ffff:0:0/96` (IPv4-mapped), `::ffff:0:0:0/96`
+    * (IPv4-translated), `64:ff9b::/96` (NAT64 well-known), `64:ff9b:1::/48` (NAT64 local-use), `100::/64`
+    * (discard), `2001::/32` (Teredo), `2001:db8::/32` (documentation), and `2002::/16` (6to4).
+    */
+  private def isNonPublicIpv6(bytes: Array[Byte]): Boolean = {
+    val b0 = bytes(0) & 0xff
+    val b1 = bytes(1) & 0xff
+    val b2 = bytes(2) & 0xff
+    val b3 = bytes(3) & 0xff
+    val b4 = bytes(4) & 0xff
+    val b5 = bytes(5) & 0xff
+    val uniqueLocal = (b0 & 0xfe) == 0xfc
+    val nat64Local = b0 == 0x00 && b1 == 0x64 && b2 == 0xff && b3 == 0x9b && b4 == 0x00 && b5 == 0x01
+    val discard = b0 == 0x01 && b1 == 0x00 && isZeroRange(bytes, 2, 8)
+    val teredo = b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00
+    val documentation = b0 == 0x20 && b1 == 0x01 && b2 == 0x0d && b3 == 0xb8
+    uniqueLocal ||
+    embeddedIpv4FirstOctet(bytes).isDefined ||
+    nat64Local ||
+    discard ||
+    teredo ||
+    documentation
+  }
+
+  /** Extracts the first octet of the embedded IPv4 address for IPv4-embedding IPv6 prefixes (`::/96`,
+    * `::ffff:0:0/96`, `::ffff:0:0:0/96`, `64:ff9b::/96`, `2002::/16`).
+    */
+  private def embeddedIpv4FirstOctet(bytes: Array[Byte]): Option[Int] = {
+    val b0 = bytes(0) & 0xff
+    val b1 = bytes(1) & 0xff
+    val b2 = bytes(2) & 0xff
+    val b3 = bytes(3) & 0xff
+    val ipv4Compatible = isZeroRange(bytes, 0, 12)
+    val ipv4Mapped = isZeroRange(bytes, 0, 10) && (bytes(10) & 0xff) == 0xff && (bytes(11) & 0xff) == 0xff
+    val ipv4Translated =
+      isZeroRange(bytes, 0, 8) &&
+        (bytes(8) & 0xff) == 0xff && (bytes(9) & 0xff) == 0xff &&
+        bytes(10) == 0 && bytes(11) == 0
+    val nat64WellKnown =
+      b0 == 0x00 && b1 == 0x64 && b2 == 0xff && b3 == 0x9b && isZeroRange(bytes, 4, 12)
+    val sixToFour = b0 == 0x20 && b1 == 0x02
+
+    if ipv4Compatible || ipv4Mapped || ipv4Translated || nat64WellKnown then Some(bytes(12) & 0xff)
+    else if sixToFour then Some(b2)
+    else None
+  }
+
+  private def isZeroRange(bytes: Array[Byte], start: Int, endExclusive: Int): Boolean =
+    (start until endExclusive).forall(i => bytes(i) == 0)
+
+  private def isReservedFirstOctet(host: String): Boolean =
+    host.indexOf('.') match {
+      case dot if dot > 0 => host.substring(0, dot).toIntOption.exists(octet => octet >= 240 && octet <= 255)
+      case _ => false
+    }
 
   private def isCarrierGradeOrPrivate172(host: String): Boolean =
     host.split('.').toList match {

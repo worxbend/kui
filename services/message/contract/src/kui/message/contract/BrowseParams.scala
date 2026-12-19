@@ -7,6 +7,7 @@ import cats.data.NonEmptySet
 import sttp.tapir.CodecFormat.TextPlain
 import sttp.tapir.{Codec, DecodeResult, Schema}
 
+import kui.contracts.KernelSchemas
 import kui.kernel.browse.{Direction, IsolationLevel, SeekMode}
 import kui.kernel.{Offset, PartitionId}
 
@@ -97,21 +98,11 @@ object BrowseParams {
 
   /** `FORWARD` or `BACKWARD`, case-insensitively, because a hand-written URL should not fail on capitals. */
   given directionCodec: Codec[String, Direction, TextPlain] =
-    Codec.string.mapDecode(raw =>
-      Direction.from(raw.trim.toUpperCase(Locale.ROOT)) match {
-        case Right(direction) => DecodeResult.Value(direction)
-        case Left(error) => DecodeResult.Error(raw, new IllegalArgumentException(error.message))
-      }
-    )(_.wire)
+    KernelSchemas.directionCodec
 
   /** `READ_UNCOMMITTED` or `READ_COMMITTED`. */
   given isolationCodec: Codec[String, IsolationLevel, TextPlain] =
-    Codec.string.mapDecode(raw =>
-      IsolationLevel.from(raw.trim.toUpperCase(Locale.ROOT)) match {
-        case Right(level) => DecodeResult.Value(level)
-        case Left(error) => DecodeResult.Error(raw, new IllegalArgumentException(error.message))
-      }
-    )(_.wire)
+    KernelSchemas.isolationLevelCodec
 
   // -----------------------------------------------------------------------------------------------
 

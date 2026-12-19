@@ -1,6 +1,8 @@
 package kui.cluster.app
 
-import cats.effect.IO
+import java.nio.file.Files
+
+import cats.effect.{IO, Resource}
 import munit.CatsEffectSuite
 
 import kui.config.LogFormat
@@ -16,49 +18,59 @@ import kui.config.LogFormat
   */
 final class MainConfigFailureSuite extends CatsEffectSuite {
 
-  /** The file `libs/config`'s own suite uses: three independent mistakes, so a load that stopped at the first
+  /** Tracked classpath fixture containing three independent mistakes so a load that stopped at the first
     * would be visible.
     */
-  private val multipleErrors: String =
-    workspaceRoot.resolve("libs/config/test/resources/config/multiple-errors.yaml").toString
+  private val multipleErrorsResource: String = "/config/multiple-errors.yaml"
 
-  /** The repository root, found by walking up from wherever the test runner started us.
-    *
-    * A suite's working directory is the build tool's business and not something to assume: Mill forks test
-    * JVMs with their own, and a relative path that happens to work from a shell would then quietly resolve to
-    * nothing and turn "three problems were reported" into "the file could not be read" — a passing-looking
-    * failure test that proves nothing.
+  /** Materializes the tracked classpath fixture into a temporary file for `--config` so this suite never
+    * walks outside its own Mill test sandbox.
     */
-  private lazy val workspaceRoot: java.nio.file.Path = {
-    def ascend(from: java.nio.file.Path): java.nio.file.Path =
-      if java.nio.file.Files.exists(from.resolve("build.mill")) then from
-      else Option(from.getParent).map(ascend).getOrElse(fail("no build.mill above the working directory"))
-
-    ascend(java.nio.file.Path.of("").toAbsolutePath)
-  }
+  private def multipleErrorsFile: Resource[IO, String] =
+    Resource
+      .make(
+        IO.blocking(Option(getClass.getResourceAsStream(multipleErrorsResource)))
+          .flatMap(maybe =>
+            IO.fromOption(maybe)(
+              new IllegalStateException(s"missing test resource: $multipleErrorsResource")
+            )
+          )
+          .bracket(stream =>
+            IO.blocking {
+              val bytes = stream.readAllBytes()
+              val path = Files.createTempFile("kui-cluster-multiple-errors-", ".yaml")
+              Files.write(path, bytes)
+            }
+          )(stream => IO.blocking(stream.close()))
+      )(path => IO.blocking(Files.deleteIfExists(path)).void)
+      .map(_.toString)
 
   test("invalidConfigExitsWithCodeOneAndPrintsEveryProblem") {
-    Main
-      .run(List("--config", multipleErrors))
-      .map(exit =>
-        // Non-zero, so an orchestrator and a CI job both notice. The three problems themselves go
-        // to standard error, which is asserted below through the loader that produces them —
-        // `Main` prints exactly `ConfigErrors.render` and adds nothing.
-        assertEquals(exit.code, 1)
-      )
+    multipleErrorsFile.use { configPath =>
+      Main
+        .run(List("--config", configPath))
+        .map(exit =>
+          // Non-zero, so an orchestrator and a CI job both notice. The three problems themselves go
+          // to standard error, which is asserted below through the loader that produces them —
+          // `Main` prints exactly `ConfigErrors.render` and adds nothing.
+          assertEquals(exit.code, 1)
+        )
+    }
   }
 
   test("everyProblemIsReportedRatherThanOnlyTheFirst") {
-    kui.config.KuiConfigSource
-      .load[IO](List("--config", multipleErrors), files = Nil)
-      .map {
-        case Right(config) => fail(s"the file should not have loaded: $config")
-        case Left(errors) =>
-          // Fixing configuration one message per restart is miserable, so all three are reported.
-          assertEquals(errors.problems.length, 3, errors.render)
-          assert(errors.render.contains("kui.server.port"), errors.render)
-          assert(errors.render.contains("kui.telemetry.logFormat"), errors.render)
-      }
+    multipleErrorsFile.use { configPath =>
+      kui.config.KuiConfigSource
+        .load[IO](List("--config", configPath), files = Nil)
+        .map {
+          case Right(config) => fail(s"the file should not have loaded: $config")
+          case Left(errors) =>
+            // Fixing configuration one message per restart is miserable, so all three are reported.
+            assertEquals(errors.problems.length, 3, errors.render)
+            assert(errors.render.contains("kui.server.port"), errors.render)
+            assert(errors.render.contains("kui.telemetry.logFormat"), errors.render)
+        }
+    }
   }
 
   test("logbackSelectionOnlyOverridesForText") {

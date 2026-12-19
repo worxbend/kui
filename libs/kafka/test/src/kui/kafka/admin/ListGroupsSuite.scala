@@ -1,10 +1,22 @@
 package kui.kafka.admin
 
+import java.lang.reflect.{InvocationHandler, Method, Proxy}
+import java.util.concurrent.ConcurrentLinkedQueue
+
 import scala.jdk.CollectionConverters.*
 
 import cats.effect.IO
-import org.apache.kafka.clients.admin.{GroupListing as KafkaGroupListing, ListGroupsResult}
-import org.apache.kafka.common.errors.{CoordinatorNotAvailableException, UnsupportedVersionException}
+import org.apache.kafka.clients.admin.{
+  Admin,
+  GroupListing as KafkaGroupListing,
+  ListGroupsOptions,
+  ListGroupsResult
+}
+import org.apache.kafka.common.errors.{
+  CoordinatorNotAvailableException,
+  InvalidRequestException,
+  UnsupportedVersionException
+}
 import org.apache.kafka.common.{GroupState as KafkaGroupState, GroupType, KafkaFuture}
 
 import kui.kernel.cluster.{
@@ -55,6 +67,28 @@ final class ListGroupsSuite extends KuiIOSuite {
 
   private def admin(entries: List[AnyRef]) =
     StubAdmin { case "listGroups" => result(entries) }
+
+  private def capturingAdmin(
+      seenOptions: ConcurrentLinkedQueue[Set[KafkaGroupState]],
+      onCall: ListGroupsOptions => ListGroupsResult
+  ): Admin =
+    Proxy
+      .newProxyInstance(
+        getClass.getClassLoader,
+        Array(classOf[Admin]),
+        new InvocationHandler {
+          def invoke(proxy: Any, method: Method, args: Array[AnyRef] | Null): AnyRef =
+            if method.getName == "listGroups" then {
+              val options = args match {
+                case nonNull: Array[AnyRef] if nonNull.nonEmpty => nonNull(0).asInstanceOf[ListGroupsOptions]
+                case _ => new ListGroupsOptions()
+              }
+              seenOptions.add(options.groupStates().asScala.toSet)
+              onCall(options)
+            } else throw new AssertionError(s"this test's Admin does not answer ${method.getName}")
+        }
+      )
+      .asInstanceOf[Admin]
 
   private def port(entries: List[AnyRef]) =
     KafkaGroupAdmin[IO](StubAdmin.pool(admin(entries)))
@@ -164,6 +198,83 @@ final class ListGroupsSuite extends KuiIOSuite {
     port(entries).listGroups(connection, Set.empty).map {
       case Right(listed) => fail(s"expected a failure, got ${listed.groups.size} groups")
       case Left(error) => assertEquals(error.code, ErrorCode.UpstreamUnavailable)
+    }
+  }
+
+  test("filtering by Set(GroupState.Unknown) omits broker state filter and filters in memory") {
+    val unknown = listing("mystery", KafkaGroupState.UNKNOWN, GroupType.CLASSIC)
+    val seen = new ConcurrentLinkedQueue[Set[KafkaGroupState]]()
+    val stub = capturingAdmin(seen, _ => result(List(stable, empty, unknown)))
+
+    KafkaGroupAdmin[IO](StubAdmin.pool(stub)).listGroups(connection, Set(GroupState.Unknown)).map {
+      case Right(listed) =>
+        assertEquals(seen.asScala.toList, List(Set.empty[KafkaGroupState]))
+        assertEquals(listed.groups.map(_.groupId.value), List("mystery"))
+      case Left(error) => fail(s"expected a listing, got $error")
+    }
+  }
+
+  test("filtering by Set(GroupState.Empty) includes KafkaGroupState.UNKNOWN in broker options") {
+    val unknown = listing("mystery", KafkaGroupState.UNKNOWN, GroupType.CLASSIC)
+    val seen = new ConcurrentLinkedQueue[Set[KafkaGroupState]]()
+    val stub = capturingAdmin(
+      seen,
+      options => {
+        val requested = options.groupStates().asScala.toSet
+        val matched = List(stable, empty, unknown).filter(g =>
+          requested.isEmpty || g.groupState.map(requested.contains).orElse(false)
+        )
+        result(matched)
+      }
+    )
+
+    KafkaGroupAdmin[IO](StubAdmin.pool(stub)).listGroups(connection, Set(GroupState.Empty)).map {
+      case Right(listed) =>
+        assertEquals(
+          seen.asScala.toList,
+          List(Set(KafkaGroupState.EMPTY, KafkaGroupState.UNKNOWN))
+        )
+        assertEquals(listed.groups.map(_.groupId.value), List("audit", "mystery"))
+      case Left(error) => fail(s"expected a listing, got $error")
+    }
+  }
+
+  test("filtering by Set(GroupState.Stable, GroupState.Unknown) omits broker state filter") {
+    val unknown = listing("mystery", KafkaGroupState.UNKNOWN, GroupType.CLASSIC)
+    val seen = new ConcurrentLinkedQueue[Set[KafkaGroupState]]()
+    val stub = capturingAdmin(seen, _ => result(List(stable, empty, unknown)))
+
+    KafkaGroupAdmin[IO](StubAdmin.pool(stub))
+      .listGroups(connection, Set(GroupState.Stable, GroupState.Unknown))
+      .map {
+        case Right(listed) =>
+          assertEquals(seen.asScala.toList, List(Set.empty[KafkaGroupState]))
+          assertEquals(listed.groups.map(_.groupId.value), List("mystery", "orders"))
+        case Left(error) => fail(s"expected a listing, got $error")
+      }
+  }
+
+  test("a broker rejecting UNKNOWN in groupStates cleanly downgrades to unfiltered in-memory filtering") {
+    val unknown = listing("mystery", KafkaGroupState.UNKNOWN, GroupType.CLASSIC)
+    val seen = new ConcurrentLinkedQueue[Set[KafkaGroupState]]()
+    val stub = capturingAdmin(
+      seen,
+      options => {
+        val requested = options.groupStates().asScala.toSet
+        if requested.contains(KafkaGroupState.UNKNOWN) then
+          result(List(new InvalidRequestException("UNKNOWN is not a valid group state filter")))
+        else result(List(stable, empty, unknown))
+      }
+    )
+
+    KafkaGroupAdmin[IO](StubAdmin.pool(stub)).listGroups(connection, Set(GroupState.Empty)).map {
+      case Right(listed) =>
+        assertEquals(
+          seen.asScala.toList,
+          List(Set(KafkaGroupState.EMPTY, KafkaGroupState.UNKNOWN), Set.empty[KafkaGroupState])
+        )
+        assertEquals(listed.groups.map(_.groupId.value), List("audit", "mystery"))
+      case Left(error) => fail(s"expected downgraded listing, got $error")
     }
   }
 }

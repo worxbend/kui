@@ -8,7 +8,7 @@ import kui.connect.contract.dto.*
 import kui.connect.domain.*
 import kui.contracts.Section
 import kui.contracts.capability.ReasonCode
-import kui.kernel.error.{DomainError, ErrorCode, KuiError}
+import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, FieldError, KuiError}
 import kui.kernel.{ConnectName, ConnectorName, ValidationError}
 
 /** Application types to wire types, and the one place the two vocabularies are allowed to meet (ADR-033).
@@ -150,4 +150,43 @@ object ConnectMapping {
           )
         )
       )
+      .flatMap(validateConnectorSegment)
+
+  /** Validates that a connector path parameter cannot traverse upstream Kafka Connect paths or inject
+    * delimiters or control characters.
+    */
+  private def validateConnectorSegment(connector: ConnectorName): Either[KuiError, ConnectorName] = {
+    val raw = connector.value
+    val trimmed = raw.trim
+
+    if trimmed.isEmpty then
+      Left(
+        ApplicationError.Invalid(
+          "connector name must not be blank",
+          List(FieldError.of(ConnectEndpoints.ConnectorNameParam, "must not be blank"))
+        )
+      )
+    else if raw == "." || raw == ".." || trimmed == "." || trimmed == ".." then
+      Left(
+        ApplicationError.Invalid(
+          "connector name must not be a dot path segment",
+          List(FieldError.of(ConnectEndpoints.ConnectorNameParam, "must not be '.' or '..'"))
+        )
+      )
+    else if raw.exists(ch => ch == '/' || ch == '\\' || ch == '?' || ch == '#') then
+      Left(
+        ApplicationError.Invalid(
+          "connector name must not contain '/', '\\', '?' or '#'",
+          List(FieldError.of(ConnectEndpoints.ConnectorNameParam, "must not contain '/', '\\', '?' or '#'"))
+        )
+      )
+    else if raw.exists(ch => ch <= 0x1f || ch == 0x7f) then
+      Left(
+        ApplicationError.Invalid(
+          "connector name must not contain control characters",
+          List(FieldError.of(ConnectEndpoints.ConnectorNameParam, "must not contain control characters"))
+        )
+      )
+    else Right(connector)
+  }
 }

@@ -246,6 +246,54 @@ final class TopicOverviewSuite extends CatsEffectSuite {
     }
   }
 
+  test("secondary sections preserve Forbidden, NotConfigured, and CircuitOpen since timestamp") {
+    val openedAt = java.time.Instant.parse("2026-09-03T09:00:00Z")
+
+    def failingSource(error: KuiError): TopicOverviewUseCase.SectionSource[IO] =
+      new TopicOverviewUseCase.SectionSource[IO] {
+        def fetch(
+            cluster: ClusterId,
+            topic: TopicName,
+            context: CallContext
+        ): IO[Either[KuiError, List[Json]]] = IO.pure(Left(error))
+      }
+
+    val sources = Map(
+      TopicOverviewDto.ConsumerGroupsSection -> failingSource(ApplicationError.Forbidden("denied")),
+      TopicOverviewDto.ConnectorsSection -> failingSource(
+        ApplicationError.Remote(ErrorCode.Forbidden, "connect forbidden", Nil)
+      ),
+      TopicOverviewDto.AclsSection -> failingSource(
+        ApplicationError.Remote(ErrorCode.Unsupported, "acls unsupported", Nil)
+      ),
+      TopicOverviewDto.SchemasSection -> failingSource(InfrastructureError.CircuitOpen("schema", openedAt))
+    )
+
+    for {
+      secondary <- ask(Right(detailResponse), sources)
+      circuit <- ask(Left(InfrastructureError.CircuitOpen("topic", openedAt)))
+    } yield {
+      val doc = secondary.fold(err => fail(err.message), identity)
+      assertEquals(doc.consumerGroups, kui.contracts.Section.Forbidden)
+      assertEquals(doc.connectors, kui.contracts.Section.Forbidden)
+      assertEquals(doc.acls, kui.contracts.Section.NotConfigured)
+      doc.schemas match {
+        case kui.contracts.Section.Unavailable(reason, _, since) =>
+          assertEquals(reason, ReasonCode.CircuitOpen)
+          assertEquals(since, Some(openedAt))
+        case other => fail(s"expected schemas Unavailable(CircuitOpen, _, Some($openedAt)), got $other")
+      }
+
+      val topicCircuit = circuit.fold(err => fail(err.message), identity)
+      topicCircuit.topic match {
+        case kui.contracts.Section.Unavailable(reason, _, since) =>
+          assertEquals(reason, ReasonCode.CircuitOpen)
+          assertEquals(since, Some(openedAt))
+        case other => fail(s"expected topic Unavailable(CircuitOpen, _, Some($openedAt)), got $other")
+      }
+    }
+  }
+
   test("fillable says what this build can actually fill, read from what is wired") {
     // A hard-coded set would be a set that drifts from the sources actually registered.
     assertEquals(

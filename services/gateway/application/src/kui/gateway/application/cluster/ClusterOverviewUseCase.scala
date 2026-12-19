@@ -203,7 +203,7 @@ object ClusterOverviewUseCase {
       } yield cached match {
         case Some((rows, fetchedAt)) =>
           Section.Stale(filterVisible(rows, principal), fetchedAt, reasonOf(error))
-        case None => Section.Unavailable(reasonOf(error), error.message, Some(now))
+        case None => sectionOfError[List[ClusterRowDto]](error, now)
       }
 
     private def filterVisible(rows: List[ClusterRowDto], principal: Principal): List[ClusterRowDto] =
@@ -302,7 +302,7 @@ object ClusterOverviewUseCase {
             case Left(error) =>
               signals
                 .reportTransportFailure(client.service, error)
-                .as(unavailable[TopicTotalsDto](error, now))
+                .as(sectionOfError[TopicTotalsDto](error, now))
             // The topic service answers with its own `Section` inside a 200 when it is serving a stale or
             // failed snapshot, and that inner state is the truth about this cluster. It is carried through
             // rather than flattened to `Ok`: a dashboard that relabelled a stale topic count as current
@@ -360,7 +360,7 @@ object ClusterOverviewUseCase {
             case Left(error) =>
               signals
                 .reportTransportFailure(client.service, error)
-                .as(unavailable[GroupTotalsDto](error, now))
+                .as(sectionOfError[GroupTotalsDto](error, now))
             // The consumer service's own freshness is carried through rather than replaced with `now`.
             // These totals are computed from rows that service may already have marked as coming from
             // before the cluster stopped answering, and a total derived from stale rows is stale — the
@@ -385,7 +385,11 @@ object ClusterOverviewUseCase {
         page.page.totalItems.getOrElse(page.items.size.toLong)
       )
 
-    private def unavailable[A](error: KuiError, now: Instant): Section[A] =
-      Section.Unavailable(reasonOf(error), error.message, Some(now))
+    private def sectionOfError[A](error: KuiError, now: Instant): Section[A] =
+      Section.fromEither[A](Left(error), now) match {
+        case Section.Unavailable(ReasonCode.Unknown, message, since) =>
+          Section.Unavailable(ReasonCode.UpstreamUnavailable, message, since)
+        case other => other
+      }
   }
 }

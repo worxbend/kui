@@ -1,8 +1,10 @@
 package kui.observability
 
-import java.net.ConnectException
+import java.net.http.HttpTimeoutException
+import java.net.{ConnectException, SocketTimeoutException}
 import java.util.concurrent.TimeoutException
 
+import scala.concurrent.duration.DurationInt
 import scala.jdk.CollectionConverters.*
 
 import cats.effect.{Deferred, IO, Ref}
@@ -14,7 +16,7 @@ import sttp.capabilities.Effect
 import sttp.client4.impl.cats.implicits.*
 import sttp.client4.testing.{BackendStub, ResponseStub, StubBody}
 import sttp.client4.wrappers.DelegateBackend
-import sttp.client4.{basicRequest, Backend, GenericRequest, Response}
+import sttp.client4.{basicRequest, Backend, GenericRequest, Response, SttpClientException}
 import sttp.model.{StatusCode, Uri}
 
 /** Direct unit coverage of [[UpstreamInstrumentation]] inside `libs/observability`.
@@ -79,6 +81,50 @@ final class UpstreamInstrumentationSuite extends CatsEffectSuite {
       UpstreamInstrumentation.outcomeOf(Left(new ConnectException("refused"))),
       UpstreamOutcome.Unreachable
     )
+  }
+
+  test("outcomeOf classifies sttp-wrapped, socket, and HTTP timeouts and guards cyclic/deep causes") {
+    val req = basicRequest.get(target)
+    assertEquals(
+      UpstreamInstrumentation.outcomeOf(
+        Left(new SttpClientException.TimeoutException(req, new RuntimeException("timed out")))
+      ),
+      UpstreamOutcome.Timeout
+    )
+    assertEquals(
+      UpstreamInstrumentation.outcomeOf(
+        Left(new SttpClientException.ReadException(req, new SocketTimeoutException("read timed out")))
+      ),
+      UpstreamOutcome.Timeout
+    )
+    assertEquals(
+      UpstreamInstrumentation.outcomeOf(
+        Left(new RuntimeException("outer", new HttpTimeoutException("request timed out")))
+      ),
+      UpstreamOutcome.Timeout
+    )
+
+    val selfCycle = new RuntimeException("self") {
+      override def getCause: Throwable = this
+    }
+    assertEquals(UpstreamInstrumentation.outcomeOf(Left(selfCycle)), UpstreamOutcome.Unreachable)
+
+    val cycleA = new RuntimeException("cycle-a")
+    val cycleB = new RuntimeException("cycle-b", cycleA)
+    val _ = cycleA.initCause(cycleB)
+    assertEquals(UpstreamInstrumentation.outcomeOf(Left(cycleA)), UpstreamOutcome.Unreachable)
+
+    val atLimit = (1 to 16).foldLeft[Throwable](new SocketTimeoutException("deep"))((cause, i) =>
+      new RuntimeException(s"wrap-$i", cause)
+    )
+    val beyondLimit = new RuntimeException("wrap-17", atLimit)
+    assertEquals(UpstreamInstrumentation.outcomeOf(Left(atLimit)), UpstreamOutcome.Timeout)
+    assertEquals(UpstreamInstrumentation.outcomeOf(Left(beyondLimit)), UpstreamOutcome.Unreachable)
+  }
+
+  test("elapsedSeconds clamps negative monotonic deltas to zero") {
+    assertEquals(UpstreamInstrumentation.elapsedSeconds(10.seconds, 5.seconds), 0.0)
+    assertEquals(UpstreamInstrumentation.elapsedSeconds(1.second, 1500.millis), 0.5)
   }
 
   // -----------------------------------------------------------------------------------------------

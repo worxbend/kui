@@ -294,6 +294,36 @@ final class FieldCryptoSuite extends KuiSuite {
     )
   }
 
+  test("decryptPayloadRejectsPreExistingPlaintextSecretDowngrade") {
+    val downgraded = payloadWith("attacker-password", "attacker-truststore")
+    crypto.decryptPayload(recordKey, downgraded).unsafeRunSync() match {
+      case Left(StoreError.MalformedRecord(key, reason)) =>
+        assertEquals(key, recordKey.render)
+        assert(reason.contains("security.password"), reason)
+        assert(reason.contains("security.truststorePassword"), reason)
+        assert(!reason.contains("attacker-password"), reason)
+      case other => fail(s"expected MalformedRecord for plaintext downgrade, got $other")
+    }
+  }
+
+  test("decryptPayloadRejectsMixedEncryptedAndPlaintextSecrets") {
+    val encrypted = crypto.encryptPayload(recordKey, payloadWith("hunter2", "trustme")).unsafeRunSync()
+    val partiallyDowngraded = encrypted.hcursor
+      .downField("security")
+      .downField("truststorePassword")
+      .set(marker("attacker-truststore"))
+      .top
+      .getOrElse(fail("could not downgrade truststorePassword"))
+
+    crypto.decryptPayload(recordKey, partiallyDowngraded).unsafeRunSync() match {
+      case Left(StoreError.MalformedRecord(key, reason)) =>
+        assertEquals(key, recordKey.render)
+        assert(reason.contains("security.truststorePassword"), reason)
+        assert(!reason.contains("attacker-truststore"), reason)
+      case other => fail(s"expected MalformedRecord for mixed downgrade, got $other")
+    }
+  }
+
   property("nothingLeaksThroughToString") {
     Prop.forAll(nastyStrings) { plaintext =>
       val payload = Json.obj("password" -> marker(plaintext))

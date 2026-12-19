@@ -1,6 +1,7 @@
 package kui.serde.confluent
 
-import cats.effect.{Async, Resource}
+import cats.effect.syntax.all.*
+import cats.effect.{Async, Outcome, Resource}
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
 import sttp.client4.Backend
@@ -76,38 +77,71 @@ object SchemaRegistrySerdeFactory {
     val describe: SerdeDescription = SerdeDescription(name, Description, coveredByIntegrationTest = false)
 
     def create(profile: SerdeProfile): Resource[F, Either[String, Serde[F]]] =
-      for {
-        upstream <- UpstreamClient.resource[F](config.upstream, underlying, telemetry, service, logger)
-        // The first URL only decides how the path is joined; which host a request actually goes to is the
-        // resilient backend's decision, because failover may send it to the second address (CL-008).
-        direct = SchemaRegistry.http[F](upstream.backend, config.urls.head, config.auth)
-        cached <- CachingSchemaRegistry.resource[F](direct, config, profile.cluster, metrics)
-        parsed <- BoundedCache.make[F, java.lang.Integer, ParsedSchema](
+      assemble(
+        acquireRegistry = for {
+          upstream <- UpstreamClient.resource[F](config.upstream, underlying, telemetry, service, logger)
+          // The first URL only decides how the path is joined; which host a request actually goes to is the
+          // resilient backend's decision, because failover may send it to the second address (CL-008).
+          direct = SchemaRegistry.http[F](upstream.backend, config.urls.head, config.auth)
+          cached <- CachingSchemaRegistry.resource[F](direct, config, profile.cluster, metrics)
+        } yield cached,
+        acquireParsed = BoundedCache.make[F, java.lang.Integer, ParsedSchema](
           "serde.registry.parsed",
           profile.cluster,
           config.schemaCacheSize,
           ttl = None,
           metrics
         )
-        reachable <- Resource.eval(probe(cached))
-      } yield reachable.as(SchemaRegistrySerde[F](cached, parsed))
-
-    /** `Right` when the registry answered anything at all, `Left` with a sentence when it did not.
-      *
-      * A 404 for a subject nobody registered is an answer and therefore a success — `latestForSubject`
-      * returns `Right(None)` for it. Only a transport failure, a timeout, an authentication rejection or a
-      * 5xx becomes a `Left`, and the sentence is the `KuiError`'s own display message, which is already
-      * written for a person and already free of credentials and stack traces.
-      *
-      * It is used *unadorned*. This used to prefix it with "the schema registry could not be reached: ",
-      * which produced "the schema registry could not be reached: schema-registry could not be reached" on the
-      * two screens that show it, and would have been wrong outright for the failures that are not
-      * unreachability. Both call sites — the picker's disabled row and the note on a record — already say
-      * which serde this is about, so the reason only has to say what went wrong.
-      */
-    private def probe(registry: SchemaRegistry[F]): F[Either[String, Unit]] =
-      registry
-        .latestForSubject(ProbeSubject)
-        .map(_.void.leftMap(_.message))
+      )
   }
+
+  /** Probes the registry before allocating the parsed-schema cache, releasing the upstream client and
+    * registry caches immediately when the probe returns `Left`, errors, or is cancelled so a failed startup
+    * build never leaks resources for the lifetime of `ClusterSerdes`.
+    */
+  private[confluent] def assemble[F[_]: Async](
+      acquireRegistry: Resource[F, SchemaRegistry[F]],
+      acquireParsed: Resource[F, BoundedCache[F, java.lang.Integer, ParsedSchema]]
+  ): Resource[F, Either[String, Serde[F]]] =
+    Resource.applyFull[F, Either[String, Serde[F]]] { poll =>
+      acquireRegistry.allocatedCase.flatMap { (cached, releaseRegistry) =>
+        poll(probe(cached))
+          .guaranteeCase {
+            case Outcome.Succeeded(_) => Async[F].unit
+            case Outcome.Errored(error) => releaseRegistry(Resource.ExitCase.Errored(error))
+            case Outcome.Canceled() => releaseRegistry(Resource.ExitCase.Canceled)
+          }
+          .flatMap {
+            case Left(reason) =>
+              releaseRegistry(Resource.ExitCase.Succeeded)
+                .as((Left(reason), (_: Resource.ExitCase) => Async[F].unit))
+            case Right(()) =>
+              acquireParsed.allocatedCase
+                .onError(error => releaseRegistry(Resource.ExitCase.Errored(error)))
+                .map { (parsed, releaseParsed) =>
+                  val releaseAll: Resource.ExitCase => F[Unit] =
+                    exitCase => releaseParsed(exitCase).guarantee(releaseRegistry(exitCase))
+                  (Right(SchemaRegistrySerde[F](cached, parsed)), releaseAll)
+                }
+          }
+      }
+    }
+
+  /** `Right` when the registry answered anything at all, `Left` with a sentence when it did not.
+    *
+    * A 404 for a subject nobody registered is an answer and therefore a success — `latestForSubject` returns
+    * `Right(None)` for it. Only a transport failure, a timeout, an authentication rejection or a 5xx becomes
+    * a `Left`, and the sentence is the `KuiError`'s own display message, which is already written for a
+    * person and already free of credentials and stack traces.
+    *
+    * It is used *unadorned*. This used to prefix it with "the schema registry could not be reached: ", which
+    * produced "the schema registry could not be reached: schema-registry could not be reached" on the two
+    * screens that show it, and would have been wrong outright for the failures that are not unreachability.
+    * Both call sites — the picker's disabled row and the note on a record — already say which serde this is
+    * about, so the reason only has to say what went wrong.
+    */
+  private def probe[F[_]: Async](registry: SchemaRegistry[F]): F[Either[String, Unit]] =
+    registry
+      .latestForSubject(ProbeSubject)
+      .map(_.void.leftMap(_.message))
 }

@@ -85,57 +85,65 @@ object PartitionView {
       latestOffset: Option[Long],
       sizeBytes: Option[Long]
   ): Either[ValidationError, PartitionView] = {
-    val field = s"partition[${partition.value}]"
-
     def invariant(rule: String): Either[ValidationError, Nothing] =
-      Left(ValidationError.Invariant(field, rule))
+      Left(ValidationError.Invariant(s"partition[${partition.value}]", rule))
 
     val replicaSet = replicas.toSet
     val inSyncSet = inSync.toSet
 
-    for {
-      _ <-
-        if replicas.distinct.sizeIs == replicas.size then Right(())
-        else invariant("a broker appears twice in the replica set")
-      _ <-
-        if inSyncSet.subsetOf(replicaSet) then Right(())
-        else
-          invariant(
-            "the in-sync replica set contains a broker that is not a replica, which would render as " +
-              "'more replicas in sync than exist'"
-          )
-      _ <- leader match {
-        case Some(id) if !replicaSet.contains(id) =>
-          invariant("the leader is not one of the partition's replicas")
-        case _ => Right(())
+    if replicas.sizeIs != replicaSet.size then invariant("a broker appears twice in the replica set")
+    else if !inSyncSet.subsetOf(replicaSet) then
+      invariant(
+        "the in-sync replica set contains a broker that is not a replica, which would render as " +
+          "'more replicas in sync than exist'"
+      )
+    else if leader match {
+        case Some(id) => !replicaSet.contains(id)
+        case None => false
       }
-      _ <- (leader, earliestOffset.orElse(latestOffset)) match {
-        case (None, Some(_)) =>
-          invariant(
-            "a leaderless partition carries offsets; KUI never asks a leaderless partition for its " +
-              "offsets, so a value here means something invented one"
-          )
-        case _ => Right(())
+    then invariant("the leader is not one of the partition's replicas")
+    else if leader.isEmpty && (earliestOffset.isDefined || latestOffset.isDefined) then
+      invariant(
+        "a leaderless partition carries offsets; KUI never asks a leaderless partition for its " +
+          "offsets, so a value here means something invented one"
+      )
+    else {
+      val offsetError: Option[String] = earliestOffset match {
+        case Some(earliest) if earliest < 0L => Some("the earliest offset is negative")
+        case Some(earliest) =>
+          latestOffset match {
+            case Some(latest) if latest < 0L => Some("the latest offset is negative")
+            case Some(latest) if earliest > latest =>
+              Some(s"the earliest offset ($earliest) is after the latest ($latest)")
+            case _ => None
+          }
+        case None =>
+          latestOffset match {
+            case Some(latest) if latest < 0L => Some("the latest offset is negative")
+            case _ => None
+          }
       }
-      _ <- (earliestOffset, latestOffset) match {
-        case (Some(earliest), _) if earliest < 0L => invariant("the earliest offset is negative")
-        case (_, Some(latest)) if latest < 0L => invariant("the latest offset is negative")
-        case (Some(earliest), Some(latest)) if earliest > latest =>
-          invariant(s"the earliest offset ($earliest) is after the latest ($latest)")
-        case _ => Right(())
+
+      offsetError match {
+        case Some(rule) => invariant(rule)
+        case None =>
+          sizeBytes match {
+            case Some(size) if size < 0L => invariant("the size in bytes is negative")
+            case _ =>
+              Right(
+                new PartitionView(
+                  partition = partition,
+                  leader = leader,
+                  replicas =
+                    replicas.map(id => Replica(id, isLeader = leader.contains(id), isInSync = inSyncSet(id))),
+                  earliestOffset = earliestOffset,
+                  latestOffset = latestOffset,
+                  sizeBytes = sizeBytes
+                )
+              )
+          }
       }
-      _ <- sizeBytes match {
-        case Some(size) if size < 0L => invariant("the size in bytes is negative")
-        case _ => Right(())
-      }
-    } yield new PartitionView(
-      partition = partition,
-      leader = leader,
-      replicas = replicas.map(id => Replica(id, isLeader = leader.contains(id), isInSync = inSyncSet(id))),
-      earliestOffset = earliestOffset,
-      latestOffset = latestOffset,
-      sizeBytes = sizeBytes
-    )
+    }
   }
 
   given Ordering[PartitionView] = Ordering.by((view: PartitionView) => view.partition.value)

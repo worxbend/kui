@@ -26,14 +26,12 @@ import kui.schema.contract.dto.*
   *
   * ==Read-only and audit are not decided here==
   *
-  * `SetCompatibilityUseCase` owns both, and `RegisterSchemaUseCase` owns the read-only half for the
-  * registration. Each resolves the cluster and refuses a read-only one with `KUI-READ-ONLY` **before
-  * contacting the registry**, and the compatibility one records the attempt either way with the level that
-  * was in force before the change. A read-only check written out in this file would be a second copy of the
-  * rule, and the copy that can disagree.
-  *
-  * Registration writes no audit record, and `RegisterSchemaUseCase`'s header says why: `MutationKind` has no
-  * case for it. That is a gap in this build rather than a decision this file gets to make.
+  * `SetCompatibilityUseCase` and `RegisterSchemaUseCase` both own read-only enforcement and structured audit
+  * recording (`MutationKind.SetGlobalCompatibility`, `MutationKind.SetSubjectCompatibility`, and
+  * `MutationKind.RegisterSchema`). Each resolves the cluster and refuses a read-only one with `KUI-READ-ONLY`
+  * **before contacting the registry**, and records every attempt through `AuditSink` regardless of outcome
+  * (with the compatibility writes also recording the level that was in force before the change). A read-only
+  * check written out in this file would be a second copy of the rule, and the copy that can disagree.
   *
   * The check route is not guarded and is not audited, deliberately: it registers nothing, and refusing a
   * read-only operator an answer to "would this schema be accepted" would send them to ask the registry
@@ -54,8 +52,8 @@ object SchemaMutationRoutes {
       checkCompatibility(check, secured)
     )
 
-  /** The registration. The principal reaches the use case, unlike the check's, because it is a mutation and
-    * the log line that stands in for its audit record names who asked for it.
+  /** The registration. The principal reaches the use case, unlike the check's, because it is an audited
+    * mutation and both its structured audit record and its operational log line name who asked for it.
     */
   private def registerVersion[F[_]: Async](
       register: RegisterSchemaUseCase[F],

@@ -261,29 +261,35 @@ object ConnectTestServer {
           issuedAt = now,
           expiresAt = now.plusSeconds(validFor.toSeconds),
           audience = ConnectApi.Id,
-          requestDigest = RequestDigest.ofRequestLine(method, path.takeWhile(_ != '?'))
+          requestDigest = RequestDigest.ofRequestLine(method, path)
         )
       )
     )
 
-  def get(rig: Rig, path: String, roles: Set[RoleName] = Set.empty): IO[Response[String]] =
-    token("GET", path, roles).flatMap(signed =>
+  def get(rig: Rig, path: String, roles: Set[RoleName] = Set.empty): IO[Response[String]] = {
+    val uri = address(path)
+    val digestPath = uri.path.mkString("/", "/", "")
+    token("GET", digestPath, roles).flatMap(signed =>
       basicRequest
-        .get(address(path))
+        .get(uri)
         .header(KuiEndpoint.PrincipalHeader, signed.value)
         .response(asStringAlways)
         .send(rig.backend)
     )
+  }
 
-  def post(rig: Rig, path: String, roles: Set[RoleName] = Set.empty): IO[Response[String]] =
-    token("POST", path, roles).flatMap(signed =>
+  def post(rig: Rig, path: String, roles: Set[RoleName] = Set.empty): IO[Response[String]] = {
+    val uri = address(path)
+    val digestPath = uri.path.mkString("/", "/", "")
+    token("POST", digestPath, roles).flatMap(signed =>
       basicRequest
-        .post(address(path))
+        .post(uri)
         .header(KuiEndpoint.PrincipalHeader, signed.value)
         .header(kui.contracts.HttpHeaders.Csrf, "test-csrf")
         .response(asStringAlways)
         .send(rig.backend)
     )
+  }
 
   def body(response: Response[String]): Json =
     parse(response.body).fold(

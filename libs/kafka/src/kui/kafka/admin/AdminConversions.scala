@@ -152,11 +152,14 @@ object AdminConversions {
     */
   def logDir(path: String, raw: jadmin.LogDirDescription): LogDir = LogDir(
     path = path,
-    error = Option(raw.error).flatMap(failure =>
+    error = Option(raw.error).map { failure =>
       KafkaErrorMapper
         .suppressible(failure)
-        .orElse(Some(SkipReason.Failed(KafkaErrorMapper.map("describeLogDirs", failure).code, "")))
-    ),
+        .getOrElse {
+          val mapped = KafkaErrorMapper.map("describeLogDirs", failure)
+          SkipReason.Failed(mapped.code, mapped.message)
+        }
+    },
     totalBytes = reportedSize(raw.totalBytes),
     usableBytes = reportedSize(raw.usableBytes),
     replicas = raw.replicaInfos.asScala.toList

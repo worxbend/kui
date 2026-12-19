@@ -1,6 +1,6 @@
 package kui.message.infrastructure
 
-import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.concurrent.duration.{Duration, DurationInt, FiniteDuration}
 
 import cats.data.EitherT
 import cats.effect.kernel.{Ref, Resource, Temporal}
@@ -8,7 +8,7 @@ import cats.syntax.all.*
 import fs2.Stream
 
 import kui.kernel.browse.{Direction, IsolationLevel, PollBudget, SeekMode}
-import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, Offset, PartitionId, TopicName}
 import kui.message.application.{RawRecord, RecordSource, ScanCompletion, ScanEvent}
 import kui.message.domain.BrowseRequest
@@ -134,6 +134,22 @@ final class KafkaRecordSource[F[_]: Temporal](
         resolveStarts(consumer, request).value
           .map(_.map(starts => starts.map((partition, offset) => partition -> Offset.unsafe(offset))))
     }
+
+  override def assignedStartsWithin(
+      request: BrowseRequest,
+      timeout: FiniteDuration
+  ): F[Either[KuiError, Map[PartitionId, Offset]]] =
+    if timeout <= Duration.Zero then
+      InfrastructureError.Timeout("assignedStarts", 0L).asLeft[Map[PartitionId, Offset]].pure[F]
+    else
+      Temporal[F].timeoutTo(
+        assignedStarts(request),
+        timeout,
+        InfrastructureError
+          .Timeout("assignedStarts", timeout.toMillis)
+          .asLeft[Map[PartitionId, Offset]]
+          .pure[F]
+      )
 
   // ------------------------------------------------------------------------------------ planning
 

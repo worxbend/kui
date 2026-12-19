@@ -2,12 +2,14 @@ package kui.message.infrastructure
 
 import java.time.Instant
 
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
+
 import cats.Parallel
 import cats.effect.kernel.{Async, Resource}
 import cats.syntax.all.*
 import fs2.Chunk
 import fs2.io.file.Files
-import fs2.kafka.{Header, HeaderSerializer, Headers, KafkaProducer, ProducerRecord}
+import fs2.kafka.{Header, HeaderSerializer, Headers, KafkaProducer, ProducerRecord, ProducerSettings}
 import org.apache.kafka.clients.producer.RecordMetadata
 import org.typelevel.log4cats.StructuredLogger
 
@@ -137,6 +139,46 @@ final class KafkaRecordProducer[F[_]: Async] private (
 
 object KafkaRecordProducer {
 
+  /** How long closing a per-request producer may wait for the broker before the finaliser stops blocking.
+    *
+    * Matches [[KafkaBrowseConsumer.CloseTimeout]]. fs2-kafka defaults `closeTimeout` to 60 seconds, which
+    * would pin a blocking-pool thread for a full minute on cancellation or broker outage and delay
+    * `MutationGuard`'s `Unknown` audit and TLS keystore cleanup.
+    */
+  val CloseTimeout: FiniteDuration = 5.seconds
+
+  /** Applies the per-request producer's bounded close timeout on top of [[ProducerFactory.settings]]. */
+  private[infrastructure] def configure[F[_]](
+      settings: ProducerSettings[F, Array[Byte], Array[Byte]]
+  ): ProducerSettings[F, Array[Byte], Array[Byte]] =
+    settings.withCloseTimeout(CloseTimeout)
+
+  /** Acquires `acquire` as an `Either` and swallows teardown failures best-effort with a warning.
+    *
+    * A producer whose broker has gone away can throw during `close`, and letting that exception escape
+    * `Resource.use` would discard an already-committed `ProducedAt` or `ResendResult` receipt and mis-audit
+    * the mutation as `Failed`.
+    */
+  private[infrastructure] def openSafely[F[_]: Async, A](
+      acquire: Resource[F, A],
+      logger: StructuredLogger[F]
+  ): Resource[F, Either[Throwable, A]] =
+    Resource
+      .makeCase(acquire.allocatedCase.attempt) {
+        case (Left(_), _) => Async[F].unit
+        case (Right((_, release)), exitCase) =>
+          release(exitCase).handleErrorWith(cause =>
+            Async[F]
+              .defer(
+                logger.warn(cause)(
+                  "closing the Kafka producer failed; the produce operation itself finished"
+                )
+              )
+              .handleError(_ => ())
+          )
+      }
+      .map(_.map(_._1))
+
   /** Dispatch errors belong to that record, not to the entire already-dispatched batch.
     *
     * Unless `stopDispatchOn` says the failure is about the connection rather than the record. Each dispatch
@@ -209,9 +251,7 @@ object KafkaRecordProducer {
                 // building a client resolves `bootstrap.servers` eagerly and throws when no address
                 // resolves, which is what a stopped broker looks like from inside a container. Uncaught,
                 // that escapes as `KUI-INTERNAL` while every other screen says the broker is unavailable.
-                KafkaProducer
-                  .resource(settings)
-                  .attempt
+                openSafely(KafkaProducer.resource(configure(settings)), logger)
                   .map(
                     _.bimap(
                       KafkaErrorMapper.map("openProducer", _, connection.admin.apiTimeout.toMillis),

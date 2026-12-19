@@ -15,7 +15,7 @@ import sttp.model.{StatusCode, Uri}
 import kui.config.SafeUrl
 import kui.connect.domain.*
 import kui.http.upstream.{UpstreamClient, UpstreamFailure}
-import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, InfrastructureError, KuiError}
 import kui.kernel.{ConnectName, ConnectorName, TaskId}
 
 /** The Kafka Connect REST API, as KUI's own client.
@@ -114,44 +114,47 @@ final class ConnectHttp[F[_]: Async](
         }
     }
 
-  def operate(connector: ConnectorName, operation: ConnectorOperation): F[Either[KuiError, Unit]] = {
-    val base = root.addPath(ConnectorsPath, connector.value)
+  def operate(connector: ConnectorName, operation: ConnectorOperation): F[Either[KuiError, Unit]] =
+    validateConnectorName(connector.value) match {
+      case Left(error) => error.asLeft[Unit].pure[F]
+      case Right(valid) =>
+        val base = root.addPath(ConnectorsPath, valid)
 
-    operation match {
-      // PUT, and empty-bodied, which is what the API documents for both. `basicRequest` sends no body
-      // unless one is set, and a Connect worker rejects a `Content-Type` with no content.
-      case ConnectorOperation.Pause =>
-        send(basicRequest.put(base.addPath("pause")), Some(connector)).map(_.void)
-      case ConnectorOperation.Resume =>
-        send(basicRequest.put(base.addPath("resume")), Some(connector)).map(_.void)
-      case ConnectorOperation.Restart =>
-        get(root).flatMap {
-          case Left(error) => error.asLeft[Unit].pure[F]
-          case Right(body) =>
-            // KIP-745 (Kafka 3.0), not KIP-465's 2.3 expanded listing. Older workers silently ignore
-            // includeTasks, so HTTP success alone cannot negotiate this capability.
-            val major = parser
-              .parse(body)
-              .toOption
-              .flatMap(_.hcursor.get[String]("version").toOption)
-              .flatMap(_.takeWhile(_.isDigit).toIntOption)
-            if major.exists(_ >= 3) then
-              send(
-                basicRequest.post(
-                  base
-                    .addPath("restart")
-                    .addParam("includeTasks", "true")
-                    .addParam("onlyFailed", "false")
-                ),
-                Some(connector)
-              ).map(_.void)
-            else restartLegacy(connector, base)
+        operation match {
+          // PUT, and empty-bodied, which is what the API documents for both. `basicRequest` sends no body
+          // unless one is set, and a Connect worker rejects a `Content-Type` with no content.
+          case ConnectorOperation.Pause =>
+            send(basicRequest.put(base.addPath("pause")), Some(connector)).map(_.void)
+          case ConnectorOperation.Resume =>
+            send(basicRequest.put(base.addPath("resume")), Some(connector)).map(_.void)
+          case ConnectorOperation.Restart =>
+            get(root).flatMap {
+              case Left(error) => error.asLeft[Unit].pure[F]
+              case Right(body) =>
+                // KIP-745 (Kafka 3.0), not KIP-465's 2.3 expanded listing. Older workers silently ignore
+                // includeTasks, so HTTP success alone cannot negotiate this capability.
+                val major = parser
+                  .parse(body)
+                  .toOption
+                  .flatMap(_.hcursor.get[String]("version").toOption)
+                  .flatMap(_.takeWhile(_.isDigit).toIntOption)
+                if major.exists(_ >= 3) then
+                  send(
+                    basicRequest.post(
+                      base
+                        .addPath("restart")
+                        .addParam("includeTasks", "true")
+                        .addParam("onlyFailed", "false")
+                    ),
+                    Some(connector)
+                  ).map(_.void)
+                else restartLegacy(connector, base)
+            }
         }
     }
-  }
 
   private def restartLegacy(connector: ConnectorName, base: Uri): F[Either[KuiError, Unit]] =
-    get(base.addPath("status")).flatMap {
+    get(base.addPath("status"), Some(connector)).flatMap {
       case Left(error) => error.asLeft[Unit].pure[F]
       case Right(body) =>
         val ids = for {
@@ -209,13 +212,21 @@ final class ConnectHttp[F[_]: Async](
     */
   private def perConnector(names: List[String]): F[Either[KuiError, ConnectorFacts]] =
     names.sorted
-      .parTraverseN(MaxConcurrentPerConnector)(name =>
-        get(root.addPath(ConnectorsPath, name, "status")).map {
-          case Left(_) => name.asLeft[Connector]
-          case Right(body) =>
-            parser.parse(body).toOption.flatMap(json => connectorFrom(name, Some(json), None)).toRight(name)
+      .parTraverseN(MaxConcurrentPerConnector) { name =>
+        validateConnectorName(name) match {
+          case Left(_) => name.asLeft[Connector].pure[F]
+          case Right(valid) =>
+            get(root.addPath(ConnectorsPath, valid, "status")).map {
+              case Left(_) => name.asLeft[Connector]
+              case Right(body) =>
+                parser
+                  .parse(body)
+                  .toOption
+                  .flatMap(json => connectorFrom(name, Some(json), None))
+                  .toRight(name)
+            }
         }
-      )
+      }
       .map(read =>
         ConnectorFacts(
           connectors = read.collect { case Right(connector) => connector },
@@ -292,8 +303,8 @@ final class ConnectHttp[F[_]: Async](
     */
   private def text(raw: Option[String]): Option[String] = raw.map(_.trim).filter(_.nonEmpty)
 
-  private def get(uri: Uri): F[Either[KuiError, String]] =
-    send(basicRequest.get(uri), None)
+  private def get(uri: Uri, connector: Option[ConnectorName] = None): F[Either[KuiError, String]] =
+    send(basicRequest.get(uri), connector)
 
   /** Authenticate, send, and turn everything that is not a usable response into a typed error.
     *
@@ -305,7 +316,10 @@ final class ConnectHttp[F[_]: Async](
   private def send(
       request: Request[Either[String, String]],
       connector: Option[ConnectorName]
-  ): F[Either[KuiError, String]] =
+  ): F[Either[KuiError, String]] = {
+    val requestPath = "/" + request.uri.path.filter(_.nonEmpty).mkString("/")
+    val requestLine = s"${request.method.method} $requestPath"
+
     credentials
       .authenticate(
         request
@@ -321,7 +335,7 @@ final class ConnectHttp[F[_]: Async](
             .map { response =>
               if exceedsLimit(response.body, responseLimit) then Left(responseTooLarge)
               else if response.code.isSuccess then Right(response.body)
-              else Left(errorFrom(response.code, response.body, connector))
+              else Left(errorFrom(response.code, response.body, connector, requestLine))
             }
             .recover {
               case failure: UpstreamFailure if UpstreamClient.isResponseLimitFailure(failure) =>
@@ -336,6 +350,7 @@ final class ConnectHttp[F[_]: Async](
                 Left(InfrastructureError.Unreachable(upstreamName, UpstreamClient.safeFailureCause(failure)))
             }
       }
+  }
 
   /** A failure status, classified.
     *
@@ -344,7 +359,12 @@ final class ConnectHttp[F[_]: Async](
     * it cannot dim a capability. The others are the ordinary fold: credentials rejected, connector gone,
     * anything else an upstream failure carrying the worker's own sentence.
     */
-  private def errorFrom(status: StatusCode, body: String, connector: Option[ConnectorName]): KuiError = {
+  private def errorFrom(
+      status: StatusCode,
+      body: String,
+      connector: Option[ConnectorName],
+      requestLine: String
+  ): KuiError = {
     val detail = parser
       .parse(body)
       .toOption
@@ -370,14 +390,14 @@ final class ConnectHttp[F[_]: Async](
           ApplicationError.Conflict(
             s"connector '${name.value}' does not exist on the Kafka Connect cluster '${connect.value}'"
           )
-        // A 404 on a *list* is not an absence: `/connectors` exists on every Connect worker there has ever
-        // been. It is an address that is not a Connect worker — most often a proxy or an ingress pointed
-        // at the wrong service — and saying so is what an operator can act on.
+        // A 404 on a worker-level endpoint is not an absence: `/` and `/connectors` exist on every Connect
+        // worker there has ever been. It is an address that is not a Connect worker — most often a proxy or
+        // an ingress pointed at the wrong service — and saying so is what an operator can act on.
         case None =>
           InfrastructureError.Remote(
             ErrorCode.UpstreamUnavailable,
             s"the address configured for the Kafka Connect cluster '${connect.value}' answered 404 for " +
-              "GET /connectors, so it does not look like a Kafka Connect worker",
+              s"$requestLine, so it does not look like a Kafka Connect worker",
             Nil
           )
       }
@@ -426,6 +446,43 @@ object ConnectHttp {
 
   /** `kafka-connect.payments`, which is what appears in a metric label and in an error a screen may show. */
   def upstreamName(connect: ConnectName): String = s"$UpstreamName.${connect.value}"
+
+  /** Validates that a connector name cannot alter upstream Kafka Connect path resolution or inject query,
+    * fragment, or control characters when interpolated as a single path segment.
+    */
+  private[infrastructure] def validateConnectorName(raw: String): Either[KuiError, String] = {
+    val trimmed = raw.trim
+
+    if trimmed.isEmpty then
+      Left(
+        ApplicationError.Invalid(
+          "connector name must not be blank",
+          List(FieldError.of("connectorName", "must not be blank"))
+        )
+      )
+    else if raw == "." || raw == ".." || trimmed == "." || trimmed == ".." then
+      Left(
+        ApplicationError.Invalid(
+          "connector name must not be a dot path segment",
+          List(FieldError.of("connectorName", "must not be '.' or '..'"))
+        )
+      )
+    else if raw.exists(ch => ch == '/' || ch == '\\' || ch == '?' || ch == '#') then
+      Left(
+        ApplicationError.Invalid(
+          "connector name must not contain '/', '\\', '?' or '#'",
+          List(FieldError.of("connectorName", "must not contain '/', '\\', '?' or '#'"))
+        )
+      )
+    else if raw.exists(ch => ch <= 0x1f || ch == 0x7f) then
+      Left(
+        ApplicationError.Invalid(
+          "connector name must not contain control characters",
+          List(FieldError.of("connectorName", "must not contain control characters"))
+        )
+      )
+    else Right(raw)
+  }
 
   private def exceedsLimit(body: String, maxBytes: Long): Boolean =
     if body.length.toLong > maxBytes then true

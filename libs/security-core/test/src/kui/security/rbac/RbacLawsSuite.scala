@@ -593,6 +593,125 @@ final class RbacLawsSuite extends ScalaCheckSuite {
     )
   }
 
+  property("visibilityPredicateMatchesVisibleAndDecideAcrossFlagsClustersResourcesAndActions") {
+    val setup = for {
+      policy <- Gen.oneOf(Gen.const(RbacPolicy.Disabled), enabledPolicy)
+      principal <- principalIn(policy)
+      flags <- Gen.oneOf(Writable, ReadOnly)
+      cluster <- Gen.oneOf(None, Some(Cluster), Some(ClusterId.unsafe("nowhere")))
+      target <- resource
+      action <- Gen.oneOf(target.allActions.toList)
+    } yield (policy, principal, flags, cluster, target, action)
+
+    forAll(setup) { case (policy, principal, flags, cluster, target, action) =>
+      val predicate = Rbac.visibilityPredicate(policy, principal, flags, cluster, target, action)
+      val viaPredicate = resourceNames.filter(predicate)
+      val viaVisible =
+        Rbac.visible(policy, principal, flags, cluster, target, action)(resourceNames)(identity)
+      viaPredicate == viaVisible
+    }
+  }
+
+  // -- Coarse any-named accesses (RequestBody edge checks) ------------------------------------------
+
+  test("anyNamed matches any named permission, ignores unnamed ones, and enforces read-only") {
+    val namedTopicPolicy = RbacPolicy(
+      List(
+        Role(
+          RoleName.unsafe("creators"),
+          Set(Cluster),
+          Nil,
+          List(RbacPolicy.permission(Resource.Topic, Some(compile("payments\\..*")), Set(Action.TopicCreate)))
+        )
+      ),
+      None
+    )
+    val unnamedTopicPolicy = RbacPolicy(
+      List(
+        Role(
+          RoleName.unsafe("creators"),
+          Set(Cluster),
+          Nil,
+          List(RbacPolicy.permission(Resource.Topic, None, Set(Action.TopicCreate)))
+        )
+      ),
+      None
+    )
+
+    val createReq = AccessRequest(
+      Cluster,
+      "createTopic",
+      ResourceAccess.anyNamed(Resource.Topic, Action.TopicCreate)
+    )
+
+    assertEquals(
+      Rbac.decide(namedTopicPolicy, user(RoleName.unsafe("creators")), Writable, createReq),
+      Decision.Allowed
+    )
+    assertEquals(
+      Rbac.decide(unnamedTopicPolicy, user(RoleName.unsafe("creators")), Writable, createReq),
+      Decision.Denied(DenialReason.MissingActions(Resource.Topic, None, Set(Action.TopicCreate)))
+    )
+    assertEquals(
+      Rbac.decide(namedTopicPolicy, user(RoleName.unsafe("creators")), ReadOnly, createReq),
+      Decision.Denied(DenialReason.ReadOnlyCluster(Cluster, Set(Action.TopicCreate)))
+    )
+    assertEquals(
+      Rbac.decide(RbacPolicy.Disabled, user(), ReadOnly, createReq),
+      Decision.Denied(DenialReason.ReadOnlyCluster(Cluster, Set(Action.TopicCreate)))
+    )
+  }
+
+  test("anyNamed for Connector falls back to parent Connect via onParentConnect") {
+    val connectPolicy = RbacPolicy(
+      List(
+        Role(
+          RoleName.unsafe("connect-ops"),
+          Set(Cluster),
+          Nil,
+          List(RbacPolicy.permission(Resource.Connect, Some(compile("payments")), Set(Action.ConnectOperate)))
+        )
+      ),
+      None
+    )
+    val connectorPolicy = RbacPolicy(
+      List(
+        Role(
+          RoleName.unsafe("connector-ops"),
+          Set(Cluster),
+          Nil,
+          List(
+            RbacPolicy.permission(
+              Resource.Connector,
+              Some(compile("payments/orders-sink")),
+              Set(Action.ConnectorOperate)
+            )
+          )
+        )
+      ),
+      None
+    )
+
+    val operateReq = AccessRequest(
+      Cluster,
+      "operateConnector",
+      ResourceAccess.anyNamed(Resource.Connector, Action.ConnectorOperate)
+    )
+
+    assertEquals(
+      Rbac.decide(connectPolicy, user(RoleName.unsafe("connect-ops")), Writable, operateReq),
+      Decision.Allowed
+    )
+    assertEquals(
+      Rbac.decide(connectorPolicy, user(RoleName.unsafe("connector-ops")), Writable, operateReq),
+      Decision.Allowed
+    )
+    assertEquals(
+      Rbac.decide(connectPolicy, user(RoleName.unsafe("connect-ops")), ReadOnly, operateReq),
+      Decision.Denied(DenialReason.ReadOnlyCluster(Cluster, Set(Action.ConnectorOperate)))
+    )
+  }
+
   // -- Role resolution ------------------------------------------------------------------------------
 
   test("aSubjectMatchesItsOwnProviderOnly") {

@@ -65,7 +65,61 @@ object MessageRoutes {
       limits: BrowseLimits = BrowseLimits.Default,
       budget: PollBudget = DefaultBudget,
       sse: SseConfig = SseConfig.default
-  ): List[ServerEndpoint[Fs2Streams[F], F]] = {
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    make[F](browse, principals, rejections, logger, guard, limits, budget)(source =>
+      Sse.stream(source, sse, StreamName, telemetry, logger)
+    )
+
+  /** Same as [[apply]], reusing pre-allocated [[Sse.Instruments]] across browse connections instead of
+    * re-registering OpenTelemetry instruments on every request.
+    */
+  def apply[F[_]: Async](
+      browse: BrowseUseCase[F],
+      principals: PrincipalCodec[F],
+      rejections: Counter[F, Long],
+      logger: StructuredLogger[F],
+      instruments: Sse.Instruments[F],
+      guard: RbacGuard[F]
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    apply[F](
+      browse,
+      principals,
+      rejections,
+      logger,
+      instruments,
+      guard,
+      BrowseLimits.Default,
+      DefaultBudget,
+      SseConfig.default
+    )
+
+  /** Same as [[apply]], reusing pre-allocated [[Sse.Instruments]] with explicit limits, budget and SSE
+    * configuration.
+    */
+  def apply[F[_]: Async](
+      browse: BrowseUseCase[F],
+      principals: PrincipalCodec[F],
+      rejections: Counter[F, Long],
+      logger: StructuredLogger[F],
+      instruments: Sse.Instruments[F],
+      guard: RbacGuard[F],
+      limits: BrowseLimits,
+      budget: PollBudget,
+      sse: SseConfig
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    make[F](browse, principals, rejections, logger, guard, limits, budget)(source =>
+      Sse.stream(source, sse, StreamName, instruments, logger)
+    )
+
+  private def make[F[_]: Async](
+      browse: BrowseUseCase[F],
+      principals: PrincipalCodec[F],
+      rejections: Counter[F, Long],
+      logger: StructuredLogger[F],
+      guard: RbacGuard[F],
+      limits: BrowseLimits,
+      budget: PollBudget
+  )(wrap: Stream[F, SseEvent] => Stream[F, SseEvent]): List[ServerEndpoint[Fs2Streams[F], F]] = {
     val secured = MessageApi.Securing[F](principals, rejections, logger, guard)
 
     List(
@@ -83,15 +137,7 @@ object MessageRoutes {
                 val source = events(browse, request, budget, correlationId)
 
                 Sse
-                  .encode(
-                    Sse.stream(
-                      Sse.withErrorEvent(source, correlationId, logger, StreamName),
-                      sse,
-                      StreamName,
-                      telemetry,
-                      logger
-                    )
-                  )
+                  .encode(wrap(Sse.withErrorEvent(source, correlationId, logger, StreamName)))
                   .asRight[KuiError]
               }
         }

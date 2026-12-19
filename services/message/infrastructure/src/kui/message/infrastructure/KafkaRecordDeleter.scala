@@ -1,12 +1,13 @@
 package kui.message.infrastructure
 
 import scala.jdk.CollectionConverters.*
+import scala.util.Try
 
 import cats.effect.kernel.{Async, Outcome}
 import cats.syntax.all.*
 import org.apache.kafka.clients.admin.{DescribeConfigsOptions, OffsetSpec, RecordsToDelete}
 import org.apache.kafka.common.config.ConfigResource
-import org.apache.kafka.common.{TopicPartition, Uuid}
+import org.apache.kafka.common.{KafkaFuture, TopicPartition, Uuid}
 import org.typelevel.log4cats.StructuredLogger
 
 import kui.kafka.{AdminClientPool, KafkaErrorMapper, KafkaFutures}
@@ -142,17 +143,24 @@ final class KafkaRecordDeleter[F[_]: Async](
           .run(connection, "describeConfigs.cleanupPolicy") { admin =>
             val resource = new ConfigResource(ConfigResource.Type.TOPIC, topic.value)
 
-            KafkaFutures
-              .fromFuture(
-                Async[F]
-                  .delay(admin.describeConfigs(List(resource).asJava, new DescribeConfigsOptions()).all())
-              )
-              .map(
-                _.asScala
-                  .get(resource)
-                  .flatMap(config => Option(config.get(CleanupPolicy)))
-                  .flatMap(entry => Option(entry.value))
-              )
+            Async[F].bracketCase(
+              Async[F].delay(admin.describeConfigs(List(resource).asJava, new DescribeConfigsOptions()))
+            ) { result =>
+              KafkaFutures
+                .fromFuture(Async[F].delay(result.all()))
+                .map(
+                  _.asScala
+                    .get(resource)
+                    .flatMap(config => Option(config.get(CleanupPolicy)))
+                    .flatMap(entry => Option(entry.value))
+                )
+            } {
+              case (_, Outcome.Succeeded(_)) => Async[F].unit
+              case (result, _) =>
+                Async[F].delay {
+                  Option(result.values).foreach(_.values.asScala.foreach(cancelIfPending))
+                }
+            }
           }
           // A failure here costs the *warning* and never the plan. A purge an operator is entitled to
           // make must not be refused because KUI could not read a setting it only wanted in order to
@@ -229,13 +237,7 @@ final class KafkaRecordDeleter[F[_]: Async](
               case (_, Outcome.Succeeded(_)) => Async[F].unit
               case (result, _) =>
                 Async[F].delay {
-                  Option(result.lowWatermarks).foreach { map =>
-                    map.values.asScala.foreach { future =>
-                      if !future.isDone then {
-                        val _ = future.cancel(true)
-                      }
-                    }
-                  }
+                  Option(result.lowWatermarks).foreach(_.values.asScala.foreach(cancelIfPending))
                 }
             }
           }
@@ -270,9 +272,21 @@ final class KafkaRecordDeleter[F[_]: Async](
   ): F[Map[TopicPartition, Long]] =
     if partitions.isEmpty then Map.empty[TopicPartition, Long].pure[F]
     else
-      KafkaFutures
-        .fromFuture(Async[F].delay(admin.listOffsets(partitions.map(_ -> spec).toMap.asJava).all()))
-        .map(_.asScala.toList.map((partition, info) => partition -> info.offset).toMap)
+      Async[F].bracketCase(
+        Async[F].delay(admin.listOffsets(partitions.map(_ -> spec).toMap.asJava))
+      ) { result =>
+        KafkaFutures
+          .fromFuture(Async[F].delay(result.all()))
+          .map(_.asScala.toList.map((partition, info) => partition -> info.offset).toMap)
+      } {
+        case (_, Outcome.Succeeded(_)) => Async[F].unit
+        case (result, _) =>
+          Async[F].delay {
+            partitions.foreach { partition =>
+              val _ = Try(result.partitionResult(partition)).foreach(cancelIfPending)
+            }
+          }
+      }
 
   private def clusterNotFound(cluster: ClusterId): KuiError =
     kui.kernel.error.ApplicationError
@@ -282,6 +296,13 @@ final class KafkaRecordDeleter[F[_]: Async](
 object KafkaRecordDeleter {
 
   private val CleanupPolicy: String = "cleanup.policy"
+
+  private def cancelIfPending(future: KafkaFuture[?]): Unit =
+    Option(future).foreach { pending =>
+      if !pending.isDone then {
+        val _ = pending.cancel(true)
+      }
+    }
 
   private[infrastructure] enum PartitionDeleteOutcome {
     case Purged(partition: PartitionId, lowWatermark: Offset)

@@ -577,14 +577,91 @@ final class ClusterOverviewUseCaseSuite extends CatsEffectSuite {
       groups = Some(answering[GroupsResponse](consumerService, Left(ApplicationError.Forbidden("no"))))
     ) { (overview, _, signals) =>
       for {
-        _ <- overview.overview(caller, correlationId)
+        dto <- overview.overview(caller, correlationId)
         topicInputs <- signals.inputs(CapabilityKey(topicService, None))
         consumerInputs <- signals.inputs(CapabilityKey(consumerService, None))
       } yield {
+        val rows = dto.clusters.toOption.getOrElse(fail("outer section should be ok"))
+        assertEquals(rows.map(_.topics).distinct, List(Section.Forbidden))
+        assertEquals(rows.map(_.consumerGroups).distinct, List(Section.Forbidden))
         assertEquals(topicInputs.readiness, Some(ReadinessSignal.Unknown))
         assertEquals(consumerInputs.readiness, Some(ReadinessSignal.Unknown))
       }
     }
+  }
+
+  test(
+    "secondary sections preserve Forbidden, NotConfigured, CircuitOpen since, and Remote timeout reasons"
+  ) {
+    val topicService = ServiceId.unsafe("topic")
+    val consumerService = ServiceId.unsafe("consumer")
+    val openedAt = Instant.parse("2026-09-03T09:00:00Z")
+
+    for {
+      _ <- using(
+        client(Right(threeClusters)),
+        topics = Some(
+          answering[TopicsResponse](
+            topicService,
+            Left(ApplicationError.Remote(ErrorCode.Forbidden, "TOPIC:VIEW denied", Nil))
+          )
+        ),
+        groups = Some(
+          answering[GroupsResponse](
+            consumerService,
+            Left(ApplicationError.Remote(ErrorCode.Unsupported, "consumer groups disabled", Nil))
+          )
+        )
+      ) { (overview, _) =>
+        overview.overview(caller, correlationId).map { dto =>
+          val rows = dto.clusters.toOption.getOrElse(fail("outer section should be ok"))
+          assertEquals(rows.map(_.topics).distinct, List(Section.Forbidden))
+          assertEquals(rows.map(_.consumerGroups).distinct, List(Section.NotConfigured))
+        }
+      }
+      _ <- using(
+        client(Left(InfrastructureError.CircuitOpen("cluster", openedAt)))
+      ) { (overview, _) =>
+        overview.overview(caller, correlationId).map { dto =>
+          dto.clusters match {
+            case Section.Unavailable(reason, _, since) =>
+              assertEquals(reason, ReasonCode.CircuitOpen)
+              assertEquals(since, Some(openedAt))
+            case other => fail(s"expected Unavailable(CircuitOpen, _, Some($openedAt)), got $other")
+          }
+        }
+      }
+      _ <- using(
+        client(Right(threeClusters)),
+        topics = Some(
+          answering[TopicsResponse](
+            topicService,
+            Left(InfrastructureError.CircuitOpen("topic", openedAt))
+          )
+        ),
+        groups = Some(
+          answering[GroupsResponse](
+            consumerService,
+            Left(InfrastructureError.Remote(ErrorCode.Timeout, "consumer timed out", Nil))
+          )
+        )
+      ) { (overview, _) =>
+        overview.overview(caller, correlationId).map { dto =>
+          val rows = dto.clusters.toOption.getOrElse(fail("outer section should be ok"))
+          rows.head.topics match {
+            case Section.Unavailable(reason, _, since) =>
+              assertEquals(reason, ReasonCode.CircuitOpen)
+              assertEquals(since, Some(openedAt))
+            case other => fail(s"expected topic Unavailable(CircuitOpen, _, Some($openedAt)), got $other")
+          }
+          rows.head.consumerGroups match {
+            case Section.Unavailable(reason, _, _) =>
+              assertEquals(reason, ReasonCode.UpstreamTimeout)
+            case other => fail(s"expected consumer Unavailable(UpstreamTimeout), got $other")
+          }
+        }
+      }
+    } yield ()
   }
 
   // --- Multi-principal fallback cache isolation & Forbidden handling ---------------------------

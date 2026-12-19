@@ -20,7 +20,6 @@ import kui.identity.contract.IdentityEndpoints
 import kui.identity.contract.dto.*
 import kui.kernel.error.{ApplicationError, KuiError}
 import kui.kernel.{CorrelationId, RoleName, UserName}
-import kui.observability.Correlation
 import kui.security.rbac.{ClusterPermission, ClusterScope, Rbac, RbacPolicy}
 import kui.security.{Principal, PrincipalKind}
 
@@ -239,17 +238,15 @@ object AuthRoutes {
           List(s"oidc:start:ip:${ClientAddress.bucketOf(req, trustedProxies)}" -> MaxOidcStartsPerIp)
         ) {
           answering[F, OidcStartResponse](req) {
-            withIdentity(identity) { client =>
-              call(client, req)(IdentityEndpoints.oidcStart, ()).flatMap {
-                case Left(error) => error.asLeft[OidcStartResponse].pure[F]
-                case Right(started) =>
-                  sessionOf[F](req).flatMap(session => states.bind(session.id, started.state)).map {
-                    case true => Right(started)
-                    case false =>
-                      Left(ApplicationError.Unauthenticated("too many pending sign-ins; try again later"))
-                  }
+            withIdentity(identity)(client => call(client, req)(IdentityEndpoints.oidcStart, ()))
+          }.flatMap {
+            case Left(errorResponse) => errorResponse.asLeft[OidcStartResponse].pure[F]
+            case Right(started) =>
+              sessionOf[F](req).flatMap(session => states.bind(session.id, started.state)).flatMap {
+                case true => started.asRight[(ErrorEnvelope, StatusCode)].pure[F]
+                case false =>
+                  tooManyRequests[F, OidcStartResponse](req, "too many pending sign-ins; try again later")
               }
-            }
           }
         }
       }
@@ -376,14 +373,19 @@ object AuthRoutes {
         case false => tooManyRequests[F, A](req)
       }
 
-  private def tooManyRequests[F[_]: Sync, A](req: ServerRequest): F[Either[(ErrorEnvelope, StatusCode), A]] =
+  private val DefaultRateLimitMessage: String = "too many attempts; wait before trying again"
+
+  private def tooManyRequests[F[_]: Sync, A](
+      req: ServerRequest,
+      message: String = DefaultRateLimitMessage
+  ): F[Either[(ErrorEnvelope, StatusCode), A]] =
     for {
       correlationId <- correlationOf[F](req)
       now <- Clock[F].realTimeInstant
     } yield (
       ErrorEnvelope(
-        code = "KUI-AUTH-RATE-LIMITED",
-        message = "too many attempts; wait before trying again",
+        code = SessionMiddleware.AuthRateLimitedCode,
+        message = message,
         details = Nil,
         correlationId = correlationId.value,
         timestamp = now,
@@ -455,10 +457,7 @@ object AuthRoutes {
     } yield result
 
   private def correlationOf[F[_]: Sync](req: ServerRequest): F[CorrelationId] =
-    req.header(Correlation.HeaderName).flatMap(Correlation.accept) match {
-      case Some(id) => id.pure[F]
-      case None => Correlation.newRandom[F]
-    }
+    ErrorInterceptor.correlationIdOf[F](req)
 
   /** What every sign-in route answers when this deployment has no identity service configured.
     *

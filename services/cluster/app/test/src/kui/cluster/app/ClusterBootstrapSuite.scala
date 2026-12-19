@@ -1,14 +1,17 @@
 package kui.cluster.app
 
+import scala.concurrent.duration.*
+
 import cats.effect.IO
-import cats.effect.kernel.Ref
-import cats.syntax.all.*
+import cats.effect.kernel.{Deferred, Ref}
 import munit.CatsEffectSuite
 
+import kui.cluster.application.RegistrySnapshot
 import kui.config.{ClusterConfig, StoreConfig}
 import kui.http.health.HealthEndpoints
 import kui.kernel.ClusterId
 import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, ClusterSecurity}
+import kui.kernel.error.ErrorCode
 import kui.observability.Telemetry
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -33,12 +36,18 @@ final class ClusterBootstrapSuite extends CatsEffectSuite {
       admin = AdminTuning.default
     )
 
-  private def bootstrapped(clusters: List[ClusterConfig], store: StoreConfig = StoreConfig.Default) =
-    FakeStructuredLogger[IO].toResource.flatMap { logger =>
-      given org.typelevel.log4cats.LoggerFactory[IO] = kui.http.ProcessLoggerFactory.of(logger)
+  private def bootstrappedWith(
+      clusters: List[ClusterConfig],
+      logger: FakeStructuredLogger[IO],
+      store: StoreConfig = StoreConfig.Default
+  ) = {
+    given org.typelevel.log4cats.LoggerFactory[IO] = kui.http.ProcessLoggerFactory.of(logger)
 
-      ClusterBootstrap.resource[IO](clusters, store, Telemetry.noop[IO], logger)
-    }
+    ClusterBootstrap.resource[IO](clusters, store, Telemetry.noop[IO], logger)
+  }
+
+  private def bootstrapped(clusters: List[ClusterConfig], store: StoreConfig = StoreConfig.Default) =
+    FakeStructuredLogger[IO].toResource.flatMap(logger => bootstrappedWith(clusters, logger, store))
 
   test("withNoStoreConfiguredTheFileAdapterIsNotNeededAndTheServiceStarts") {
     // A KUI with clusters in its configuration file and no metadata store is a supported deployment, not a
@@ -132,27 +141,60 @@ final class ClusterBootstrapSuite extends CatsEffectSuite {
   }
 
   test("releasingTheResourceStopsEveryFiberAndClosesEveryClient") {
-    // Allocated and released twice over. A refresh loop that outlived its resource would keep
-    // authenticating to a cluster every thirty seconds after the process had been told to stop; a leaked
-    // fiber shows up here as the second allocation seeing the first one's work.
-    val once = bootstrapped(List(cluster("local", "localhost:9092"))).use(started =>
-      started.registry.snapshot.map(_.size)
-    )
-
-    (once, once).tupled.map((first, second) => assertEquals((first, second), (1, 1)))
+    // Observe the live `Bootstrapped` handle across `allocated` -> `release`: `registry.changes` must stay
+    // open while acquired and terminate cleanly on release, snapshot cells must be torn down so no further
+    // refresh work can run, and no trailing logs may appear from leaked fibers.
+    for {
+      logger <- FakeStructuredLogger[IO]
+      allocated <- bootstrappedWith(List(cluster("local", "localhost:9092")), logger).allocated
+      started = allocated._1
+      release = allocated._2
+      firstSeen <- Deferred[IO, RegistrySnapshot]
+      streamEnded <- Deferred[IO, Unit]
+      watcher <- started.registry.changes
+        .evalTap(snapshot => firstSeen.complete(snapshot).void)
+        .compile
+        .drain
+        .guarantee(streamEnded.complete(()).void)
+        .start
+      initial <- firstSeen.get.timeout(5.seconds)
+      endedBeforeRelease <- streamEnded.tryGet
+      _ <- release
+      _ <- watcher.joinWithNever.timeout(5.seconds)
+      endedAfterRelease <- streamEnded.tryGet
+      postReleaseChanges <- started.registry.changes.compile.toList.timeout(5.seconds)
+      postReleaseRefresh <- started.topology.forceRefresh(ClusterId.unsafe("local"))
+      _ <- logger.reset
+      _ <- IO.cede.replicateA_(20)
+      logsAfterRelease <- logger.entries
+    } yield {
+      assertEquals(initial.size, 1)
+      assertEquals(endedBeforeRelease, None, "registry.changes must stay open while acquired")
+      assertEquals(endedAfterRelease, Some(()), "registry.changes must terminate on release")
+      assertEquals(postReleaseChanges, Nil)
+      assertEquals(postReleaseRefresh.left.map(_.code), Left(ErrorCode.InvalidState))
+      assertEquals(logsAfterRelease, Nil, s"no background work may log after release: $logsAfterRelease")
+    }
   }
 
   test("cancellingTheAllocationLeavesNothingRunning") {
     // The cancellation path, not the failure path: a start that is interrupted - a SIGTERM during a slow
     // replay - must release whatever it had acquired rather than leave a consumer or a fiber behind.
     for {
+      acquired <- Deferred[IO, ClusterBootstrap.Bootstrapped[IO]]
       released <- Ref.of[IO, Boolean](false)
       resource = bootstrapped(List(cluster("local", "localhost:9092")))
         .onFinalize(released.set(true))
-      fiber <- resource.use(_ => IO.never).start
-      _ <- IO.cede.replicateA_(50)
+      fiber <- resource.use(started => acquired.complete(started) *> IO.never).start
+      started <- acquired.get.timeout(5.seconds)
       _ <- fiber.cancel
       done <- released.get
-    } yield assertEquals(done, true)
+      afterCancelChanges <- started.registry.changes.compile.toList.timeout(5.seconds)
+      afterCancelRefresh <- started.topology.forceRefresh(ClusterId.unsafe("local"))
+    } yield {
+      assertEquals(done, true)
+      assertEquals(afterCancelChanges, Nil)
+      assertEquals(afterCancelRefresh.left.map(_.code), Left(ErrorCode.InvalidState))
+    }
   }
 }

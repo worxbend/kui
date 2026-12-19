@@ -827,4 +827,32 @@ final class RbacGuardSuite extends CatsEffectSuite {
       assertEquals(count, 0, "a synchronous filter cannot have evaluated the effectful flags")
     }
   }
+
+  test(
+    "visibilityFilter compiles once per call, respects read-only for altering actions, and avoids per-row lookups"
+  ) {
+    val rbac = patternPolicy("payments\\..*", Action.TopicEdit)
+    val flagCalls = new java.util.concurrent.atomic.AtomicInteger(0)
+
+    FakeStructuredLogger[IO].map { logger =>
+      val writable = RbacGuard.fromPolicy[IO](
+        rbac,
+        _ => {
+          val _ = flagCalls.incrementAndGet()
+          ClusterFlags.Writable
+        },
+        logger
+      )
+      val readOnly = RbacGuard.fromPolicy[IO](rbac, _ => ClusterFlags(readOnly = true), logger)
+
+      val predicate = writable.visibilityFilter(principal(reader), Cluster, Resource.Topic, Action.TopicEdit)
+      val names = List("payments.a", "payments.b", "payments.c", "secrets.a", "secrets.b")
+      assertEquals(names.filter(predicate), List("payments.a", "payments.b", "payments.c"))
+      assertEquals(flagCalls.get(), 1, "flagsFor must be evaluated once when compiling the predicate")
+
+      val readOnlyPredicate =
+        readOnly.visibilityFilter(principal(reader), Cluster, Resource.Topic, Action.TopicEdit)
+      assertEquals(names.filter(readOnlyPredicate), Nil)
+    }
+  }
 }

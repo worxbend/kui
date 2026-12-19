@@ -44,6 +44,33 @@ object CompatibilityCheckUseCase {
     */
   val MaxDefinitionBytes: Int = 1024 * 1024
 
+  /** Validates a schema definition before forwarding it to a registry.
+    *
+    * Shared between compatibility checks and schema registrations so both enforce the exact same empty-text
+    * and [[MaxDefinitionBytes]] rules.
+    */
+  private[application] def validateDefinition(
+      proposed: ProposedSchema,
+      subjectLabel: String,
+      actionVerb: String
+  ): Option[KuiError] =
+    if proposed.definition.trim.isEmpty then
+      Some(
+        ApplicationError.Invalid(
+          s"$subjectLabel is empty; paste the schema text to $actionVerb it",
+          Nil
+        )
+      )
+    else if proposed.definition.length > MaxDefinitionBytes then
+      Some(
+        ApplicationError.Invalid(
+          s"$subjectLabel is ${proposed.definition.length} characters, and the limit is " +
+            s"$MaxDefinitionBytes",
+          Nil
+        )
+      )
+    else None
+
   def make[F[_]: Temporal](registries: ClusterRegistries[F]): CompatibilityCheckUseCase[F] =
     new CompatibilityCheckUseCase[F] {
 
@@ -53,27 +80,14 @@ object CompatibilityCheckUseCase {
           version: VersionSelector,
           proposed: ProposedSchema
       ): F[Either[KuiError, CompatibilityVerdict]] =
-        if proposed.definition.trim.isEmpty then
-          ApplicationError
-            .Invalid("the proposed schema is empty; paste the schema text to check it", Nil)
-            .asLeft[CompatibilityVerdict]
-            .pure[F]
-            .widen
-        else if proposed.definition.length > MaxDefinitionBytes then
-          ApplicationError
-            .Invalid(
-              s"the proposed schema is ${proposed.definition.length} characters, and the limit is " +
-                s"$MaxDefinitionBytes",
-              Nil
+        validateDefinition(proposed, "the proposed schema", "check") match {
+          case Some(error) => error.asLeft[CompatibilityVerdict].pure[F]
+          case None =>
+            RegistryQuery.on(registries, cluster)(
+              _.checkCompatibility(subject, version, proposed)
+                .map(_.flatMap(RegistryQuery.orNotFound("subject", subject.value)))
             )
-            .asLeft[CompatibilityVerdict]
-            .pure[F]
-            .widen
-        else
-          RegistryQuery.on(registries, cluster)(
-            _.checkCompatibility(subject, version, proposed)
-              .map(_.flatMap(RegistryQuery.orNotFound("subject", subject.value)))
-          )
+        }
     }
 }
 
@@ -217,10 +231,7 @@ object SetCompatibilityUseCase {
               .as(error.asLeft[A])
 
           case Some(profile) if profile.readOnly =>
-            val refusal = ApplicationError.Refused(
-              ErrorCode.ReadOnly,
-              s"cluster ${profile.displayName} is configured read-only, so ${kind.operation} is not accepted"
-            )
+            val refusal = MutationAuditPolicy.readOnlyRefusal(profile.displayName, kind.operation)
             logger.info(context)("refused: the cluster is read-only") >>
               write(MutationOutcome.Refused, None, Some(s"${refusal.code.wire}: ${refusal.message}"))
                 .as(refusal.asLeft[A])
@@ -262,7 +273,7 @@ object SetCompatibilityUseCase {
                           .as(value.asRight[KuiError])
                       case Right((before, Left(error))) =>
                         write(
-                          MutationOutcome.Failed,
+                          MutationAuditPolicy.outcomeFor(error),
                           before.orElse(Some(UnknownBefore)),
                           Some(s"${error.code.wire}: ${error.message}")
                         ).as(error.asLeft[A])

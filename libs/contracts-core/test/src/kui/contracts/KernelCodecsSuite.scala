@@ -11,6 +11,9 @@ import sttp.tapir.DecodeResult
 import kui.contracts.KernelCodecs.given
 import kui.contracts.KernelSchemas.given
 import kui.kernel.*
+import kui.kernel.browse.{Direction, IsolationLevel}
+import kui.kernel.search.SearchMode
+import kui.kernel.serde.SerdeName
 
 /** That a kernel type survives the wire, and that an invalid one does not get on it.
   *
@@ -226,5 +229,63 @@ final class KernelCodecsSuite extends ScalaCheckSuite {
     val codec = summon[sttp.tapir.Codec[String, SortOrder, sttp.tapir.CodecFormat.TextPlain]]
     assertEquals(codec.decode("asc"), DecodeResult.Value(SortOrder.Asc))
     assert(!codec.decode("ascending").isInstanceOf[DecodeResult.Value[?]])
+  }
+
+  test(
+    "SerdeName, SearchMode, Direction, IsolationLevel, and PageToken Tapir codecs emit KernelDecodeFailure"
+  ) {
+    val serdeCodec = summon[sttp.tapir.Codec[String, SerdeName, sttp.tapir.CodecFormat.TextPlain]]
+    assertEquals(serdeCodec.decode("String"), DecodeResult.Value(SerdeName.String))
+    assertEquals(serdeCodec.encode(SerdeName.Json), "Json")
+    serdeCodec.decode("1invalid") match {
+      case DecodeResult.Error(_, KernelDecodeFailure(error)) => assertEquals(error.fieldName, "serdeName")
+      case other => fail(s"expected KernelDecodeFailure for SerdeName, got $other")
+    }
+
+    val modeCodec = summon[sttp.tapir.Codec[String, SearchMode, sttp.tapir.CodecFormat.TextPlain]]
+    assertEquals(modeCodec.decode("plain"), DecodeResult.Value(SearchMode.Plain))
+    assertEquals(modeCodec.decode("fts"), DecodeResult.Value(SearchMode.Fts))
+    assertEquals(modeCodec.encode(SearchMode.Fts), "fts")
+    modeCodec.decode("FTS") match {
+      case DecodeResult.Error(_, KernelDecodeFailure(error)) => assertEquals(error.fieldName, "mode")
+      case other => fail(s"expected KernelDecodeFailure for SearchMode, got $other")
+    }
+
+    val dirCodec = summon[sttp.tapir.Codec[String, Direction, sttp.tapir.CodecFormat.TextPlain]]
+    assertEquals(dirCodec.decode("  backward  "), DecodeResult.Value(Direction.Backward))
+    assertEquals(dirCodec.encode(Direction.Forward), "FORWARD")
+    dirCodec.decode("sideways") match {
+      case DecodeResult.Error(_, KernelDecodeFailure(error)) => assertEquals(error.fieldName, "direction")
+      case other => fail(s"expected KernelDecodeFailure for Direction, got $other")
+    }
+
+    val isoCodec = summon[sttp.tapir.Codec[String, IsolationLevel, sttp.tapir.CodecFormat.TextPlain]]
+    assertEquals(isoCodec.decode(" read_committed "), DecodeResult.Value(IsolationLevel.ReadCommitted))
+    assertEquals(isoCodec.encode(IsolationLevel.ReadUncommitted), "READ_UNCOMMITTED")
+    isoCodec.decode("read_all") match {
+      case DecodeResult.Error(_, KernelDecodeFailure(error)) => assertEquals(error.fieldName, "isolation")
+      case other => fail(s"expected KernelDecodeFailure for IsolationLevel, got $other")
+    }
+
+    val tokenCodec = summon[sttp.tapir.Codec[String, PageToken, sttp.tapir.CodecFormat.TextPlain]]
+    assertEquals(tokenCodec.decode("cursor-1").map(_.value), DecodeResult.Value("cursor-1"))
+    assertEquals(tokenCodec.encode(PageToken.unsafe("cursor-1")), "cursor-1")
+    tokenCodec.decode("") match {
+      case DecodeResult.Error(_, KernelDecodeFailure(error)) => assertEquals(error.fieldName, "pageToken")
+      case other => fail(s"expected KernelDecodeFailure for PageToken, got $other")
+    }
+  }
+
+  test(
+    "SerdeName, SearchMode, Direction, and IsolationLevel Circe codecs round-trip and reject invalid input"
+  ) {
+    roundTrips(SerdeName.SchemaRegistry)
+    roundTrips(SearchMode.Fts)
+    roundTrips(Direction.Backward)
+    roundTrips(IsolationLevel.ReadCommitted)
+    assert(decode[SerdeName](""""1bad"""").isLeft)
+    assert(decode[SearchMode](""""FTS"""").isLeft)
+    assert(decode[Direction](""""sideways"""").isLeft)
+    assert(decode[IsolationLevel](""""read_all"""").isLeft)
   }
 }

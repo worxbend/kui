@@ -848,4 +848,156 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
       assertEquals(preferred, Nil)
     }
   }
+
+  // -----------------------------------------------------------------------------------------------
+  // Discovery endpoint URL validation (no XSS schemes, fragments, userinfo, missing hosts, or caching)
+  // -----------------------------------------------------------------------------------------------
+
+  private def discoveryWith(
+      issuerValue: String = issuer,
+      authorization: String = s"$issuer/authorize",
+      token: String = s"$issuer/token",
+      jwksEndpoint: String = "https://keys.example.com/jwks"
+  ): String =
+    io.circe.Json
+      .obj(
+        "issuer" -> io.circe.Json.fromString(issuerValue),
+        "authorization_endpoint" -> io.circe.Json.fromString(authorization),
+        "token_endpoint" -> io.circe.Json.fromString(token),
+        "jwks_uri" -> io.circe.Json.fromString(jwksEndpoint)
+      )
+      .noSpaces
+
+  test("invalid authorization_endpoint URLs are rejected as Unreachable and never cached") {
+    val badAuthEndpoints = List(
+      "javascript:alert(1)",
+      "JAVASCRIPT:alert(1)",
+      "data:text/html,<script>alert(1)</script>",
+      "/relative/authorize",
+      "//evil.example.com/authorize",
+      "http://accounts.example.com/authorize",
+      s"$issuer/authorize#fragment",
+      s"$issuer/authorize#",
+      "https:///no-host",
+      "https://user:pass@accounts.example.com/authorize",
+      "https://bad host/authorize",
+      "https://accounts.example.com:notaport/authorize",
+      s"$issuer/authorize\nfoo",
+      "   "
+    )
+
+    badAuthEndpoints.traverse_ { badUrl =>
+      for {
+        attempt <- IO.ref(0)
+        backend = BackendStub[IO](summon)
+          .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+          .thenRespondF(
+            attempt.getAndUpdate(_ + 1).map {
+              case 0 => ResponseStub.adjust(discoveryWith(authorization = badUrl))
+              case _ => ResponseStub.adjust(discovery)
+            }
+          )
+        results <- party(backend).use(relyingParty =>
+          (relyingParty.start("state-1"), relyingParty.start("state-2")).tupled
+        )
+      } yield {
+        val first = results._1
+        val second = results._2
+        first match {
+          case Left(InfrastructureError.Unreachable(label, message)) =>
+            assertEquals(label, config.label, clue = badUrl)
+            assert(message.contains("authorization_endpoint"), clue = s"$badUrl -> $message")
+            assert(!message.contains("alert(1)"), clue = s"$badUrl leaked into $message")
+            assert(!message.contains("pass"), clue = s"$badUrl leaked into $message")
+          case other =>
+            fail(s"expected Unreachable for authorization_endpoint '$badUrl', got $other")
+        }
+        assert(second.isRight, s"bad discovery for '$badUrl' was cached and broke retry: $second")
+      }
+    }
+  }
+
+  test("invalid token_endpoint and jwks_uri URLs are rejected as Unreachable and never cached") {
+    val badUrls = List(
+      "javascript:alert(1)",
+      "data:text/plain,hello",
+      "http://accounts.example.com/token",
+      "https:///missing-host",
+      "https://user:secret@accounts.example.com/token",
+      "https://accounts.example.com/token#frag",
+      "not a url"
+    )
+
+    val cases = badUrls.flatMap(bad =>
+      List(
+        ("token_endpoint", discoveryWith(token = bad)),
+        ("jwks_uri", discoveryWith(jwksEndpoint = bad))
+      )
+    )
+
+    cases.traverse_ { (field, badDoc) =>
+      for {
+        attempt <- IO.ref(0)
+        backend = BackendStub[IO](summon)
+          .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+          .thenRespondF(
+            attempt.getAndUpdate(_ + 1).map {
+              case 0 => ResponseStub.adjust(badDoc)
+              case _ => ResponseStub.adjust(discovery)
+            }
+          )
+        results <- party(backend).use(relyingParty =>
+          (relyingParty.start("s1"), relyingParty.start("s2")).tupled
+        )
+      } yield {
+        results._1 match {
+          case Left(InfrastructureError.Unreachable(label, message)) =>
+            assertEquals(label, config.label, clue = field)
+            assert(message.contains(field), clue = s"$field -> $message")
+          case other =>
+            fail(s"expected Unreachable for $field, got $other")
+        }
+        assert(results._2.isRight, s"bad $field discovery was cached: ${results._2}")
+      }
+    }
+  }
+
+  test("an http issuer allows http endpoints for local providers while still refusing non-http schemes") {
+    val localIssuer = "http://localhost:8080/realms/kui"
+    val localConfig = config.copy(issuer = localIssuer)
+    val validLocalDoc = discoveryWith(
+      issuerValue = localIssuer,
+      authorization = s"$localIssuer/protocol/openid-connect/auth",
+      token = s"$localIssuer/protocol/openid-connect/token",
+      jwksEndpoint = s"$localIssuer/protocol/openid-connect/certs"
+    )
+    val badSchemeDoc = discoveryWith(
+      issuerValue = localIssuer,
+      authorization = "javascript:alert(1)",
+      token = s"$localIssuer/protocol/openid-connect/token",
+      jwksEndpoint = s"$localIssuer/protocol/openid-connect/certs"
+    )
+
+    for {
+      allowed <- party(provider(idToken(tokenIssuer = localIssuer), validLocalDoc), localConfig)
+        .use(_.start("local-state"))
+      refused <- party(provider(idToken(tokenIssuer = localIssuer), badSchemeDoc), localConfig)
+        .use(_.start("local-state"))
+    } yield {
+      assert(allowed.toOption.exists(_._1.startsWith(s"$localIssuer/protocol/openid-connect/auth?")))
+      assert(refused.left.toOption.exists(_.isInstanceOf[InfrastructureError.Unreachable]))
+    }
+  }
+
+  test("authorization_endpoint with existing query parameters preserves them via Uri.addParams") {
+    val docWithQuery = discoveryWith(authorization = s"$issuer/authorize?tenant=acme")
+
+    party(provider(idToken(), docWithQuery)).use(_.start("the-state")).map {
+      case Left(error) => fail(error.message)
+      case Right((url, _)) =>
+        assert(url.startsWith(s"$issuer/authorize?tenant=acme&"), url)
+        assert(url.contains("response_type=code"), url)
+        assert(url.contains("state=the-state"), url)
+    }
+  }
 }

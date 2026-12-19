@@ -55,6 +55,8 @@ final class PrometheusBrokerScrape[F[_]: Async](
 
   import PrometheusBrokerScrape.*
 
+  private val responseLimit: Long = math.max(1L, maxResponseBytes)
+
   private val root: Uri =
     Uri.parse(url.value).getOrElse(uri"http://metrics-exporter.invalid").withWholePath("")
 
@@ -64,11 +66,14 @@ final class PrometheusBrokerScrape[F[_]: Async](
       .header("Accept", AcceptHeader)
       // HttpClientFs2Backend enforces this while receiving the body, including chunked responses whose
       // length was not declared, before `asStringAlways` can materialise an unbounded string.
-      .maxResponseBodyLength(maxResponseBytes)
+      .maxResponseBodyLength(responseLimit)
       .response(asStringAlways)
       .send(backend)
       .map { response =>
-        if !response.code.isSuccess then Left(statusFailure(response.code))
+        // Keep a defensive UTF-8 byte check for BackendStub and non-streaming transports.
+        if UpstreamClient.exceedsUtf8ByteLimit(response.body, responseLimit) then
+          Left(responseTooLarge(responseLimit))
+        else if !response.code.isSuccess then Left(statusFailure(response.code))
         else
           PrometheusExposition
             .brokerSampleAt(at, response.body)
@@ -76,6 +81,10 @@ final class PrometheusBrokerScrape[F[_]: Async](
             .map(why => malformed(why))
       }
       .recover {
+        case failure: UpstreamFailure if UpstreamClient.isResponseLimitFailure(failure) =>
+          Left(responseTooLarge(responseLimit))
+        case failure if UpstreamClient.isResponseLimitCause(failure) =>
+          Left(responseTooLarge(responseLimit))
         // The resilient backend carries its typed error — a timeout, an open circuit, a refused address —
         // inside this one exception rather than losing it in a message.
         case UpstreamFailure(error) => Left(error)
@@ -110,4 +119,7 @@ object PrometheusBrokerScrape {
       s"the metrics exporter's answer could not be understood: $why",
       Nil
     )
+
+  private def responseTooLarge(limit: Long): KuiError =
+    malformed(s"it exceeded the $limit-byte limit KUI enforces")
 }

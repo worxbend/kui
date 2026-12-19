@@ -1,0 +1,411 @@
+package kui.cluster.api
+
+import scala.concurrent.duration.*
+
+import munit.ScalaCheckSuite
+import org.scalacheck.Gen
+import org.scalacheck.Prop.forAll
+
+import kui.cluster.contract.dto.{
+  AdminTuningWrite,
+  ClusterSecurityWrite,
+  ClusterWriteRequest,
+  StoreMaterialWrite
+}
+import kui.cluster.domain.{ProfileOrigin, ProfileVersion}
+import kui.kernel.cluster.*
+import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, KuiError}
+import kui.kernel.{ClusterId, Secret}
+
+/** Direct unit and property coverage for `ClusterWriteMapping`: every security protocol and SASL mechanism
+  * branch, inline TLS material, `If-Match` version parsing, `AdminTuning` timeout capping and bounds, slug
+  * matching, and field-error accumulation.
+  */
+final class ClusterWriteMappingSuite extends ScalaCheckSuite {
+
+  private val ProdId: ClusterId = ClusterId.unsafe("prod-eu")
+
+  private val plainSecurity: ClusterSecurityWrite =
+    ClusterSecurityWrite(
+      protocol = "PLAINTEXT",
+      mechanism = None,
+      username = None,
+      password = None,
+      truststore = None,
+      keystore = None,
+      verifyHostname = true
+    )
+
+  private def validRequest(
+      name: String = "Prod EU",
+      readOnly: Boolean = false,
+      bootstrapServers: String = "broker-1.example.com:9092",
+      security: ClusterSecurityWrite = plainSecurity,
+      properties: Map[String, String] = Map.empty,
+      admin: AdminTuningWrite = AdminTuningWrite(timeoutMs = 15000L, batchSize = 200, parallelism = 4)
+  ): ClusterWriteRequest =
+    ClusterWriteRequest(
+      name = name,
+      readOnly = readOnly,
+      bootstrapServers = bootstrapServers,
+      security = security,
+      properties = properties,
+      admin = admin
+    )
+
+  private def invalidFields(result: Either[KuiError, ?]): List[FieldError] =
+    result match {
+      case Right(value) => fail(s"expected validation failure, got Right($value)")
+      case Left(invalid: ApplicationError.Invalid) =>
+        assertEquals(invalid.code, ErrorCode.Validation)
+        invalid.details
+      case Left(other) => fail(s"expected ApplicationError.Invalid, got $other")
+    }
+
+  // ---------------------------------------------------------------------------------------------
+  // securityOf & mechanismOf
+  // ---------------------------------------------------------------------------------------------
+
+  test("securityOf accepts PLAINTEXT case-insensitively and marks the profile as Stored") {
+    List("PLAINTEXT", "plaintext", "PlainText").foreach { protocol =>
+      val req = validRequest(security = plainSecurity.copy(protocol = protocol))
+      val profile = ClusterWriteMapping
+        .profileOf(ProdId, ProfileVersion.unsafe(3L), req)
+        .fold(error => fail(s"expected valid profile for $protocol, got $error"), identity)
+
+      assertEquals(profile.security, ClusterSecurity.Plaintext)
+      assertEquals(profile.origin, ProfileOrigin.Stored)
+      assertEquals(profile.version, ProfileVersion.unsafe(3L))
+      assertEquals(profile.displayName, "Prod EU")
+    }
+  }
+
+  test("securityOf builds SSL with inline truststore, keystore, and verifyHostname flag") {
+    val trust = StoreMaterialWrite(Secret("dHJ1c3Q="), Some(Secret("trust-pw")))
+    val key = StoreMaterialWrite(Secret("a2V5"), Some(Secret("key-pw")))
+
+    List("SSL", "ssl", "sSl").foreach { protocol =>
+      val req = validRequest(
+        security = ClusterSecurityWrite(
+          protocol = protocol,
+          mechanism = None,
+          username = None,
+          password = None,
+          truststore = Some(trust),
+          keystore = Some(key),
+          verifyHostname = false
+        )
+      )
+      val profile = ClusterWriteMapping
+        .profileOf(ProdId, ProfileVersion.Static, req)
+        .fold(error => fail(s"expected valid SSL profile for $protocol, got $error"), identity)
+
+      assertEquals(
+        profile.security,
+        ClusterSecurity.Ssl(
+          TlsConfig(
+            truststore = Some(TrustStoreRef(StoreSource.Inline(trust.base64), trust.password, StoreType.Jks)),
+            keystore = Some(KeyStoreRef(StoreSource.Inline(key.base64), key.password, None, StoreType.Jks)),
+            verifyHostname = false,
+            enabledProtocols = None,
+            cipherSuites = None
+          )
+        )
+      )
+    }
+  }
+
+  test("securityOf builds SASL_PLAINTEXT without TLS for all supported mechanisms case-insensitively") {
+    val cases = List(
+      ("PLAIN", SaslMechanism.Plain("alice", Secret("pw"))),
+      ("plain", SaslMechanism.Plain("alice", Secret("pw"))),
+      ("SCRAM-SHA-256", SaslMechanism.ScramSha256("alice", Secret("pw"))),
+      ("scram-sha-256", SaslMechanism.ScramSha256("alice", Secret("pw"))),
+      ("SCRAM-SHA-512", SaslMechanism.ScramSha512("alice", Secret("pw"))),
+      ("scram-sha-512", SaslMechanism.ScramSha512("alice", Secret("pw")))
+    )
+
+    cases.foreach { case (mechanism, expected) =>
+      val req = validRequest(
+        security = ClusterSecurityWrite(
+          protocol = "sasl_plaintext",
+          mechanism = Some(mechanism),
+          username = Some("alice"),
+          password = Some(Secret("pw")),
+          truststore = Some(StoreMaterialWrite(Secret("ignored"), None)),
+          keystore = None,
+          verifyHostname = true
+        )
+      )
+      val profile = ClusterWriteMapping
+        .profileOf(ProdId, ProfileVersion.Static, req)
+        .fold(error => fail(s"expected valid SASL_PLAINTEXT for $mechanism, got $error"), identity)
+
+      assertEquals(profile.security, ClusterSecurity.Sasl(SaslProtocol.SaslPlaintext, expected, None))
+    }
+  }
+
+  test("securityOf builds SASL_SSL with inline TLS and supported mechanisms") {
+    val trust = StoreMaterialWrite(Secret("Y2E="), None)
+    val req = validRequest(
+      security = ClusterSecurityWrite(
+        protocol = "sasl_ssl",
+        mechanism = Some("SCRAM-SHA-256"),
+        username = Some("svc"),
+        password = Some(Secret("secret")),
+        truststore = Some(trust),
+        keystore = None,
+        verifyHostname = true
+      )
+    )
+
+    val profile = ClusterWriteMapping
+      .profileOf(ProdId, ProfileVersion.Static, req)
+      .fold(error => fail(s"expected valid SASL_SSL profile, got $error"), identity)
+
+    assertEquals(
+      profile.security,
+      ClusterSecurity.Sasl(
+        SaslProtocol.SaslSsl,
+        SaslMechanism.ScramSha256("svc", Secret("secret")),
+        Some(
+          TlsConfig(
+            truststore = Some(TrustStoreRef(StoreSource.Inline(trust.base64), None, StoreType.Jks)),
+            keystore = None,
+            verifyHostname = true,
+            enabledProtocols = None,
+            cipherSuites = None
+          )
+        )
+      )
+    )
+  }
+
+  test("securityOf rejects unknown security protocols with security.protocol field error") {
+    val fields = invalidFields(
+      ClusterWriteMapping.profileOf(
+        ProdId,
+        ProfileVersion.Static,
+        validRequest(security = plainSecurity.copy(protocol = "kerberos"))
+      )
+    )
+
+    assertEquals(fields.flatMap(_.field), List("security.protocol"))
+    assert(fields.head.restrictions.exists(_.contains("PLAINTEXT")), fields.toString)
+  }
+
+  test(
+    "mechanismOf rejects missing username, missing password, missing mechanism, and unsupported OAUTHBEARER"
+  ) {
+    val missingUsername = invalidFields(
+      ClusterWriteMapping.profileOf(
+        ProdId,
+        ProfileVersion.Static,
+        validRequest(
+          security = plainSecurity.copy(
+            protocol = "SASL_PLAINTEXT",
+            mechanism = Some("PLAIN"),
+            username = None,
+            password = Some(Secret("pw"))
+          )
+        )
+      )
+    )
+    assertEquals(missingUsername.flatMap(_.field), List("security.username"))
+
+    val missingPassword = invalidFields(
+      ClusterWriteMapping.profileOf(
+        ProdId,
+        ProfileVersion.Static,
+        validRequest(
+          security = plainSecurity.copy(
+            protocol = "SASL_SSL",
+            mechanism = Some("SCRAM-SHA-256"),
+            username = Some("alice"),
+            password = None
+          )
+        )
+      )
+    )
+    assertEquals(missingPassword.flatMap(_.field), List("security.username"))
+
+    val missingMechanism = invalidFields(
+      ClusterWriteMapping.profileOf(
+        ProdId,
+        ProfileVersion.Static,
+        validRequest(
+          security = plainSecurity.copy(
+            protocol = "SASL_PLAINTEXT",
+            mechanism = None,
+            username = Some("alice"),
+            password = Some(Secret("pw"))
+          )
+        )
+      )
+    )
+    assertEquals(missingMechanism.flatMap(_.field), List("security.mechanism"))
+
+    val unsupportedMechanism = invalidFields(
+      ClusterWriteMapping.profileOf(
+        ProdId,
+        ProfileVersion.Static,
+        validRequest(
+          security = plainSecurity.copy(
+            protocol = "SASL_SSL",
+            mechanism = Some("OAUTHBEARER"),
+            username = Some("alice"),
+            password = Some(Secret("pw"))
+          )
+        )
+      )
+    )
+    assertEquals(unsupportedMechanism.flatMap(_.field), List("security.mechanism"))
+    assert(
+      unsupportedMechanism.head.restrictions.exists(_.contains("OAUTHBEARER")),
+      unsupportedMechanism.toString
+    )
+
+    // Accumulates both missing credentials and missing mechanism in one failure.
+    val bothMissing = invalidFields(
+      ClusterWriteMapping.profileOf(
+        ProdId,
+        ProfileVersion.Static,
+        validRequest(security = plainSecurity.copy(protocol = "SASL_PLAINTEXT"))
+      )
+    )
+    assertEquals(bothMissing.flatMap(_.field).toSet, Set("security.username", "security.mechanism"))
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // versionOf
+  // ---------------------------------------------------------------------------------------------
+
+  test("versionOf accepts quoted, unquoted, weak, and whitespace-padded If-Match values") {
+    assertEquals(ClusterWriteMapping.versionOf("\"0\""), Right(ProfileVersion.Static))
+    assertEquals(ClusterWriteMapping.versionOf("0"), Right(ProfileVersion.Static))
+    assertEquals(ClusterWriteMapping.versionOf("\"7\""), Right(ProfileVersion.unsafe(7L)))
+    assertEquals(ClusterWriteMapping.versionOf("42"), Right(ProfileVersion.unsafe(42L)))
+    assertEquals(ClusterWriteMapping.versionOf("W/\"9\""), Right(ProfileVersion.unsafe(9L)))
+    assertEquals(ClusterWriteMapping.versionOf("W/9"), Right(ProfileVersion.unsafe(9L)))
+    assertEquals(ClusterWriteMapping.versionOf("  W/\"12\"  "), Right(ProfileVersion.unsafe(12L)))
+  }
+
+  test("versionOf rejects negative and malformed If-Match values") {
+    List("-1", "\"-1\"", "W/\"-5\"", "", "   ", "*", "abc", "\"1.5\"", "W/\"\"").foreach { raw =>
+      ClusterWriteMapping.versionOf(raw) match {
+        case Right(version) => fail(s"expected '$raw' to be rejected, got $version")
+        case Left(invalid: ApplicationError.Invalid) =>
+          assertEquals(invalid.code, ErrorCode.Validation)
+        case Left(other) => fail(s"expected ApplicationError.Invalid for '$raw', got $other")
+      }
+    }
+  }
+
+  property("versionOf round-trips every non-negative Long across quoted, unquoted, and weak ETag forms") {
+    forAll(Gen.chooseNum(0L, Long.MaxValue)) { (n: Long) =>
+      val expected = Right(ProfileVersion.unsafe(n))
+      assertEquals(ClusterWriteMapping.versionOf(s"\"$n\""), expected)
+      assertEquals(ClusterWriteMapping.versionOf(n.toString), expected)
+      assertEquals(ClusterWriteMapping.versionOf(s"W/\"$n\""), expected)
+      assertEquals(ClusterWriteMapping.versionOf(s"W/$n"), expected)
+    }
+  }
+
+  property("versionOf rejects every negative Long") {
+    forAll(Gen.chooseNum(Long.MinValue, -1L)) { (n: Long) =>
+      assert(ClusterWriteMapping.versionOf(s"\"$n\"").isLeft, s"negative version $n must fail")
+      assert(ClusterWriteMapping.versionOf(s"W/\"$n\"").isLeft, s"weak negative version $n must fail")
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // tuningOf & idMatches & accumulation
+  // ---------------------------------------------------------------------------------------------
+
+  test("tuningOf caps requestTimeout to apiTimeout when timeoutMs is below default requestTimeout") {
+    val shortTimeout = ClusterWriteMapping
+      .profileOf(
+        ProdId,
+        ProfileVersion.Static,
+        validRequest(admin = AdminTuningWrite(timeoutMs = 5000L, batchSize = 100, parallelism = 2))
+      )
+      .fold(error => fail(s"expected valid tuning, got $error"), identity)
+
+    assertEquals(shortTimeout.admin.apiTimeout, 5.seconds)
+    assertEquals(shortTimeout.admin.requestTimeout, 5.seconds)
+    assertEquals(shortTimeout.admin.topicChunkSize, 100)
+    assertEquals(shortTimeout.admin.parallelism, 2)
+
+    val longTimeout = ClusterWriteMapping
+      .profileOf(
+        ProdId,
+        ProfileVersion.Static,
+        validRequest(admin = AdminTuningWrite(timeoutMs = 45000L, batchSize = 200, parallelism = 4))
+      )
+      .fold(error => fail(s"expected valid tuning, got $error"), identity)
+
+    assertEquals(longTimeout.admin.apiTimeout, 45.seconds)
+    assertEquals(longTimeout.admin.requestTimeout, AdminTuning.default.requestTimeout)
+  }
+
+  test(
+    "tuningOf rejects zero, negative, and out-of-range timeoutMs and non-positive batchSize or parallelism"
+  ) {
+    List(0L, -10L, Int.MaxValue.toLong + 1L).foreach { badTimeout =>
+      val fields = invalidFields(
+        ClusterWriteMapping.profileOf(
+          ProdId,
+          ProfileVersion.Static,
+          validRequest(admin = AdminTuningWrite(timeoutMs = badTimeout, batchSize = 200, parallelism = 4))
+        )
+      )
+      assertEquals(fields.flatMap(_.field), List("admin.timeoutMs"))
+    }
+
+    val badCounts = invalidFields(
+      ClusterWriteMapping.profileOf(
+        ProdId,
+        ProfileVersion.Static,
+        validRequest(admin = AdminTuningWrite(timeoutMs = 15000L, batchSize = 0, parallelism = -1))
+      )
+    )
+    assert(badCounts.nonEmpty && badCounts.forall(_.field.contains("admin")), badCounts.toString)
+  }
+
+  test("idMatches rejects names that slug to a different id or cannot be slugged at all") {
+    val mismatched = invalidFields(
+      ClusterWriteMapping.profileOf(ProdId, ProfileVersion.Static, validRequest(name = "Staging US"))
+    )
+    assertEquals(mismatched.flatMap(_.field), List("name"))
+    assert(mismatched.head.restrictions.exists(_.contains("staging-us")), mismatched.toString)
+
+    List("", "   ", "!!!", "***").foreach { unsluggable =>
+      val fields = invalidFields(
+        ClusterWriteMapping.profileOf(ProdId, ProfileVersion.Static, validRequest(name = unsluggable))
+      )
+      assertEquals(fields.flatMap(_.field), List("name"))
+    }
+  }
+
+  test("profileOf accumulates bootstrap, security, admin, and name errors in a single response") {
+    val fields = invalidFields(
+      ClusterWriteMapping.profileOf(
+        ProdId,
+        ProfileVersion.Static,
+        validRequest(
+          name = "!!!",
+          bootstrapServers = "not-a-host",
+          security = plainSecurity.copy(protocol = "INVALID"),
+          admin = AdminTuningWrite(timeoutMs = 0L, batchSize = 0, parallelism = 0)
+        )
+      )
+    )
+
+    val fieldNames = fields.flatMap(_.field).toSet
+    assert(fieldNames.contains("bootstrapServers"), fields.toString)
+    assert(fieldNames.contains("security.protocol"), fields.toString)
+    assert(fieldNames.contains("admin.timeoutMs"), fields.toString)
+    assert(fieldNames.contains("admin"), fields.toString)
+    assert(fieldNames.contains("name"), fields.toString)
+  }
+}

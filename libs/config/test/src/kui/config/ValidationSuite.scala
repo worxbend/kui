@@ -216,6 +216,39 @@ final class ValidationSuite extends KuiSuite {
     assert(rendered.contains("***"), rendered)
   }
 
+  test("urlCredentialsInConfigDiagnosticsAreRedactedAcrossUrlFields") {
+    val secret1 = "gw-url-secret-111"
+    val secret2 = "otlp-url-secret-222"
+    val secret3 = "sr-url-secret-333"
+    val file = ConfigFixtures.yaml(
+      s"""kui:
+         |  gateway:
+         |    services:
+         |      cluster:
+         |        url: "http://alice:$secret1@cluster.example.com:8080"
+         |  telemetry:
+         |    otlpEndpoint: "ftp://bob:$secret2@otel.example.com:4317"
+         |  clusters:
+         |    - name: prod
+         |      bootstrapServers: "kafka:9092"
+         |      schemaRegistry:
+         |        url: "https://carol:$secret3@registry.example.com:8081"
+         |""".stripMargin
+    )
+
+    val rendered = problems(load(List(file), policy = UrlPolicy.Strict)).map(_.render).mkString("\n")
+
+    assert(!rendered.contains(secret1), rendered)
+    assert(!rendered.contains(secret2), rendered)
+    assert(!rendered.contains(secret3), rendered)
+    assert(!rendered.contains("alice:"), rendered)
+    assert(!rendered.contains("bob:"), rendered)
+    assert(!rendered.contains("carol:"), rendered)
+    assert(rendered.contains("://***@cluster.example.com:8080"), rendered)
+    assert(rendered.contains("://***@otel.example.com:4317"), rendered)
+    assert(rendered.contains("://***@registry.example.com:8081"), rendered)
+  }
+
   test("a file: secret reference that cannot be read never prints the file's contents") {
     val secretFile = ConfigFixtures.yaml("hunter2-DO-NOT-LEAK")
     val file = ConfigFixtures.yaml(

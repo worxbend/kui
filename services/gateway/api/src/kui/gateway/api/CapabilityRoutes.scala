@@ -1,7 +1,5 @@
 package kui.gateway.api
 
-import java.time.Instant
-
 import cats.effect.kernel.{Async, Clock}
 import cats.syntax.all.*
 import fs2.Stream
@@ -21,8 +19,8 @@ import kui.gateway.application.capability.{CapabilityRegistry, Trigger}
 import kui.gateway.contract.{CapabilityEndpoints, GatewayEndpoints}
 import kui.http.ErrorInterceptor
 import kui.http.sse.{Sse, SseConfig, SseEvent}
-import kui.kernel.error.{ApplicationError, ErrorCode}
-import kui.kernel.{CorrelationId, ServiceId}
+import kui.kernel.ServiceId
+import kui.kernel.error.{ApplicationError, KuiError}
 import kui.observability.{Correlation, Telemetry}
 import kui.security.Principal
 import kui.security.rbac.{AccessRequest, ClusterFlags, Rbac, RbacPolicy}
@@ -174,8 +172,11 @@ object CapabilityRoutes {
       .errorOut(statusCode)
       .serverLogic[F] { (raw, request) =>
         if mayProbe(rbac, principalOf(request)) then
-          probeOne(registry, trigger, raw).map(_.leftMap(envelope => (envelope, statusOf(envelope))))
-        else forbidden[F](request)
+          probeTyped(registry, trigger, raw).flatMap {
+            case Right(entry) => Async[F].pure(Right(entry))
+            case Left(error) => renderError[F](request, error)
+          }
+        else renderError[F](request, ApplicationError.Forbidden("You do not have permission to do that"))
       }
 
   /** Whether a principal may make the gateway re-check a service on its behalf.
@@ -192,17 +193,17 @@ object CapabilityRoutes {
   private def principalOf(request: ServerRequest): Principal =
     request.attribute(SessionMiddleware.Attribute).map(_.principal).getOrElse(Principal.Anonymous)
 
-  private def statusOf(envelope: ErrorEnvelope): StatusCode =
-    StatusCode(ErrorCode.fromWire(envelope.code).getOrElse(ErrorCode.Validation).httpStatus)
-
-  /** The same one sentence every other refusal in the gateway gives, naming neither the role nor the service.
+  /** Renders a typed [[KuiError]] with the inbound request's correlation id and the single code-to-status
+    * table (`ErrorInterceptor.render`), keeping the JSON envelope aligned with the echoed response header.
     */
-  private def forbidden[F[_]: Async](
-      request: ServerRequest
+  private def renderError[F[_]: Async](
+      request: ServerRequest,
+      error: KuiError
   ): F[Either[(ErrorEnvelope, StatusCode), CapabilityEntry]] =
     (ErrorInterceptor.correlationIdOf[F](request), Clock[F].realTimeInstant).mapN { (correlationId, now) =>
-      val refusal = ApplicationError.Forbidden("You do not have permission to do that")
-      Left((ErrorEnvelope.of(refusal, correlationId, now), StatusCode(ErrorEnvelope.statusOf(refusal))))
+      ErrorInterceptor.render(error, correlationId, now) match {
+        case (status, envelope) => Left((envelope, StatusCode(status)))
+      }
     }
 
   /** Re-checks one service and answers with its recomputed state.
@@ -216,12 +217,24 @@ object CapabilityRoutes {
       trigger: Trigger[F],
       raw: String
   ): F[Either[ErrorEnvelope, CapabilityEntry]] =
+    probeTyped(registry, trigger, raw).flatMap {
+      case Right(entry) => Async[F].pure(Right(entry))
+      case Left(error) =>
+        (Correlation.newRandom[F], Clock[F].realTimeInstant).mapN { (correlationId, now) =>
+          Left(ErrorEnvelope.of(error, correlationId, now))
+        }
+    }
+
+  private def probeTyped[F[_]: Async](
+      registry: CapabilityRegistry[F],
+      trigger: Trigger[F],
+      raw: String
+  ): F[Either[KuiError, CapabilityEntry]] =
     for {
-      correlationId <- Correlation.newRandom[F]
       now <- Clock[F].realTimeInstant
       known <- registry.snapshot.map(_.keySet.map(_.service))
       result <- ServiceId.from(raw).toOption.filter(known.contains) match {
-        case None => Async[F].pure(Left(unknownService(raw, correlationId, now)))
+        case None => Async[F].pure(Left(unknownServiceError(raw)))
         case Some(service) =>
           val key = CapabilityKey(service, None)
           trigger.probe(service) *>
@@ -244,14 +257,10 @@ object CapabilityRoutes {
     * differently is exactly what that rule exists to prevent. The code the client reads is the one the sketch
     * named, and it is the code the UI branches on.
     */
-  private def unknownService(raw: String, correlationId: CorrelationId, at: Instant): ErrorEnvelope =
-    ErrorEnvelope.of(
-      ApplicationError.Invalid(
-        s"'$raw' is not a service this deployment is configured with",
-        List(kui.kernel.error.FieldError.of("service", "one of the configured service ids"))
-      ),
-      correlationId,
-      at
+  private def unknownServiceError(raw: String): KuiError =
+    ApplicationError.Invalid(
+      s"'$raw' is not a service this deployment is configured with",
+      List(kui.kernel.error.FieldError.of("service", "one of the configured service ids"))
     )
 
   /** One capability frame. Both the opening snapshot and each change use the same event name. */

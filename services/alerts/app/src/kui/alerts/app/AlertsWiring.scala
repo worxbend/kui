@@ -140,10 +140,20 @@ object AlertsWiring {
       interceptors <- Resource.eval(AlertsApi.interceptors[F](telemetry, rejections, logger))
 
       cacheMetrics <- Resource.eval(CacheMetrics.otel4s[F](meter))
+      adminMetrics <- Resource.eval(AdminMetrics.otel[F](telemetry))
       store <- alertStore[F](storeConfig, alerts, cacheMetrics, logger)
 
+      _ <- Resource.eval(
+        logger
+          .info(
+            "no cluster is configured, so the alerts service evaluates nothing and every feed it serves " +
+              "is empty; this is a deployment with no clusters rather than a cluster with no alerts"
+          )
+          .whenA(clusters.isEmpty)
+      )
+
       collectors <- ClusterCollectors.resource[F, Unit](clusters)(cluster =>
-        evaluators[F](List(cluster), alerts, store, telemetry, logger)
+        evaluatorFor[F](cluster, alerts, store, adminMetrics, logger)
       )
       _ <- collectors.watch(clusterChanges.getOrElse(Stream.empty), logger)
       currentClusters = collectors.current.map(_.values.toList.map(_._1))
@@ -241,45 +251,34 @@ object AlertsWiring {
         ) *> InMemoryAlertStore.resource[F](alerts.retention, cacheMetrics)
     }
 
-  /** One evaluation fibre per configured cluster, over one shared admin pool.
+  /** One evaluation fibre and its own admin pool for a single configured cluster.
     *
-    * The pool, the two admin ports and every fibre live for the life of the returned `Resource`, which is
-    * what stops a pass in flight at shutdown from outliving the process. A deployment with no clusters gets
-    * no pool at all.
+    * The pool, the two admin ports and the evaluation fibre live for the life of the returned `Resource`,
+    * letting `ClusterCollectors` rebuild or release one cluster during live profile reconciliation without
+    * affecting other clusters or letting an in-flight pass outlive shutdown. Shared `AdminMetrics`
+    * instruments are allocated once in [[make]].
     */
-  private def evaluators[F[_]: {Async, Files}](
-      clusters: List[ClusterConfig],
+  private def evaluatorFor[F[_]: {Async, Files}](
+      cluster: ClusterConfig,
       alerts: AlertsConfig,
       store: AlertStore[F],
-      telemetry: Telemetry[F],
+      adminMetrics: AdminMetrics[F],
       logger: StructuredLogger[F]
   ): Resource[F, Unit] =
-    if clusters.isEmpty then
-      Resource.eval(
-        logger.info(
-          "no cluster is configured, so the alerts service evaluates nothing and every feed it serves " +
-            "is empty; this is a deployment with no clusters rather than a cluster with no alerts"
-        )
+    for {
+      pool <- AdminClientPool.resource[F](adminMetrics, Some(logger))
+      clusterAdmin = KafkaClusterAdmin[F](pool, Some(logger))
+      groupAdmin = KafkaGroupAdmin[F](pool, Some(logger))
+      limits = limitsOf(alerts.thresholds)
+      facts: ClusterFactsPort[F] =
+        new KafkaClusterFacts[F](cluster.id, cluster.connection, clusterAdmin, groupAdmin, pool, logger)
+      _ <- AlertEvaluationLoop.resource[F](
+        cluster.id,
+        EvaluateAlerts.make[F](facts, store, limits),
+        alerts.evaluationInterval,
+        logger
       )
-    else
-      for {
-        adminMetrics <- Resource.eval(AdminMetrics.otel[F](telemetry))
-        pool <- AdminClientPool.resource[F](adminMetrics, Some(logger))
-        clusterAdmin = KafkaClusterAdmin[F](pool, Some(logger))
-        groupAdmin = KafkaGroupAdmin[F](pool, Some(logger))
-        limits = limitsOf(alerts.thresholds)
-        _ <- clusters.traverse_ { cluster =>
-          val facts: ClusterFactsPort[F] =
-            new KafkaClusterFacts[F](cluster.id, cluster.connection, clusterAdmin, groupAdmin, pool, logger)
-
-          AlertEvaluationLoop.resource[F](
-            cluster.id,
-            EvaluateAlerts.make[F](facts, store, limits),
-            alerts.evaluationInterval,
-            logger
-          )
-        }
-      } yield ()
+    } yield ()
 
   /** The operator's thresholds, as the rules see them.
     *

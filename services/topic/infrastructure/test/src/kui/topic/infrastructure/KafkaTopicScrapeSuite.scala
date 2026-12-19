@@ -829,4 +829,146 @@ final class KafkaTopicScrapeSuite extends KuiIOSuite {
       assert(remaining.forall(_.isCancelled), s"expected remaining config futures cancelled: $remaining")
     }
   }
+
+  test(
+    "scrape sums non-future replica sizes across brokers and log dirs and withholds unreadable broker topics"
+  ) {
+    val broker2 = new Node(2, "broker-2.example", 9092)
+    val broker3 = new Node(3, "broker-3.example", 9092)
+    val ordersTp0 = new TopicPartition("orders", 0)
+    val ordersTp1 = new TopicPartition("orders", 1)
+    val paymentsTp0 = new TopicPartition("payments", 0)
+
+    val ordersDesc = new TopicDescription(
+      "orders",
+      false,
+      List(
+        new org.apache.kafka.common.TopicPartitionInfo(
+          0,
+          broker,
+          List(broker, broker2).asJava,
+          List(broker, broker2).asJava
+        ),
+        new org.apache.kafka.common.TopicPartitionInfo(
+          1,
+          broker2,
+          List(broker2).asJava,
+          List(broker2).asJava
+        )
+      ).asJava
+    )
+    val paymentsDesc = new TopicDescription(
+      "payments",
+      false,
+      List(
+        new org.apache.kafka.common.TopicPartitionInfo(
+          0,
+          broker,
+          List(broker, broker3).asJava,
+          List(broker, broker3).asJava
+        )
+      ).asJava
+    )
+
+    val client = StubAdmin {
+      case ("listTopics", _) =>
+        KuiTopicAdminResults.listTopics(
+          Map(
+            "orders" -> new TopicListing("orders", Uuid.randomUuid(), false),
+            "payments" -> new TopicListing("payments", Uuid.randomUuid(), false)
+          ).asJava
+        )
+      case ("describeTopics", _) =>
+        KuiTopicAdminResults.describeTopics(
+          Map(
+            "orders" -> KafkaFuture.completedFuture(ordersDesc),
+            "payments" -> KafkaFuture.completedFuture(paymentsDesc)
+          ).asJava
+        )
+      case ("listOffsets", (asked: java.util.Map[?, ?]) :: _) =>
+        new ListOffsetsResult(
+          asked.keySet.asScala.toList
+            .collect { case partition: TopicPartition => partition }
+            .map(partition =>
+              partition -> KafkaFuture.completedFuture(
+                new ListOffsetsResult.ListOffsetsResultInfo(0L, 0L, java.util.Optional.empty[Integer])
+              )
+            )
+            .toMap
+            .asJava
+        )
+      case ("describeLogDirs", (asked: java.util.Collection[?]) :: _) =>
+        KuiTopicAdminResults.describeLogDirs(
+          asked.asScala.toList
+            .collect { case id: Integer => id }
+            .map { id =>
+              val future = id.intValue match {
+                case 1 =>
+                  KafkaFuture.completedFuture(
+                    Map(
+                      "/data/1a" -> new LogDirDescription(
+                        null,
+                        Map(
+                          ordersTp0 -> new ReplicaInfo(1000L, 0L, false),
+                          paymentsTp0 -> new ReplicaInfo(500L, 0L, false)
+                        ).asJava,
+                        10_000L,
+                        9_000L
+                      ),
+                      "/data/1b" -> new LogDirDescription(
+                        null,
+                        Map(
+                          ordersTp0 -> new ReplicaInfo(9999L, 0L, true)
+                        ).asJava,
+                        10_000L,
+                        9_000L
+                      )
+                    ).asJava
+                  )
+                case 2 =>
+                  KafkaFuture.completedFuture(
+                    Map(
+                      "/data/2" -> new LogDirDescription(
+                        null,
+                        Map(
+                          ordersTp0 -> new ReplicaInfo(1200L, 0L, false),
+                          ordersTp1 -> new ReplicaInfo(300L, 0L, false)
+                        ).asJava,
+                        10_000L,
+                        9_000L
+                      )
+                    ).asJava
+                  )
+                case _ =>
+                  KuiTopicAdminResults.failed[java.util.Map[String, LogDirDescription]](
+                    new TimeoutException("broker 3 disk stalled")
+                  )
+              }
+              id -> future
+            }
+            .toMap
+            .asJava
+        )
+      case ("describeConfigs", (asked: java.util.Collection[?]) :: _) =>
+        KuiTopicAdminResults.describeConfigs(
+          asked.asScala.toList
+            .collect { case resource: ConfigResource => resource }
+            .map(resource => resource -> KafkaFuture.completedFuture(policyConfig("delete")))
+            .toMap
+            .asJava
+        )
+    }
+
+    for {
+      (admin, _) <- adminOver(client)
+      scraped <- admin.scrape(cluster)
+    } yield {
+      val result = scraped.toOption.getOrElse(fail(s"scrape failed: $scraped"))
+      val sizesByName = result.topics.map(row => row.name.value -> row.sizeBytes).toMap
+      // orders: tp0 = 1000 (broker1, future 9999 excluded) + 1200 (broker2) = 2200; tp1 = 300 (broker2); total = 2500
+      assertEquals(sizesByName.get("orders"), Some(Some(2500L)))
+      // payments: replica on broker 3 timed out, so size must be withheld as None
+      assertEquals(sizesByName.get("payments"), Some(None))
+    }
+  }
 }

@@ -213,16 +213,14 @@ final class InMemorySessionStoreSuite extends CatsEffectSuite {
 
     InMemorySessionStore.resource[IO](shortConfig).use { sessions =>
       sessions.create(Principal.Anonymous, now).map { session =>
-        // `Session` is a case class, so its default `toString` prints every field including `id` — this
-        // is the property that would fail if `SessionId` were a bare `String` instead of the opaque type
-        // it is: nothing here special-cases logging, the type itself is what would have to leak.
         val rendered = session.toString
-        // The id itself is never asserted absent from `rendered` directly — `Session`'s own `toString`
-        // does print it, which is exactly why `SessionRef.of` exists: callers log the reference, never
-        // the session. What this test proves is that the *reference* does not reveal the id either.
         val reference = SessionRef.of(session.id)
+        assert(!rendered.contains(session.id.value), s"Session.toString leaked the raw session id: $rendered")
+        assert(
+          !rendered.contains(session.csrfSecret.value),
+          s"Session.toString leaked the raw csrfSecret: $rendered"
+        )
         assert(!reference.value.contains(session.id.value), "a one-way hash must not contain its input")
-        val _ = rendered
       }
     }
   }

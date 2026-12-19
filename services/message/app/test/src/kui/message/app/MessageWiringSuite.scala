@@ -1,12 +1,20 @@
 package kui.message.app
 
+import java.net.InetSocketAddress
+import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
-import java.util.concurrent.atomic.AtomicReference
+import java.time.Instant
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
+import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
 
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import scala.jdk.CollectionConverters.*
 
 import cats.data.NonEmptyList
-import cats.effect.IO
+import cats.effect.kernel.Resource
+import cats.effect.{IO, Ref}
+import cats.syntax.all.*
+import com.sun.net.httpserver.{HttpExchange, HttpServer}
 import io.opentelemetry.sdk.OpenTelemetrySdk
 import io.opentelemetry.sdk.common.CompletableResultCode
 // `export` is a Scala 3 keyword, so the package that holds the SDK's reader interfaces needs backticks.
@@ -17,15 +25,28 @@ import io.opentelemetry.sdk.metrics.`export`.{
 }
 import io.opentelemetry.sdk.metrics.data.{AggregationTemporality, MetricData}
 import io.opentelemetry.sdk.metrics.{InstrumentType, SdkMeterProvider}
+import org.typelevel.otel4s.metrics.{Meter, MeterProvider}
 import org.typelevel.otel4s.oteljava.metrics.Metrics
+import org.typelevel.otel4s.trace.{Tracer, TracerProvider}
 
-import kui.config.{ClusterConfig, MaskingConfig}
+import kui.cache.CacheMetrics
+import kui.config.{
+  ClusterConfig,
+  MaskingConfig,
+  RegistryAuthConfig,
+  SafeUrl,
+  SchemaRegistrySettings,
+  UrlPolicy
+}
 import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, ClusterSecurity}
-import kui.kernel.serde.Target
-import kui.kernel.{ClusterId, TopicName}
-import kui.observability.MetricNames
+import kui.kernel.serde.{SerdeName, Target}
+import kui.kernel.{ClusterId, Secret, TopicName}
+import kui.observability.{MetricNames, Telemetry}
 import kui.security.masking.{KeepEnds, MaskingKind, MaskingRule}
-import kui.security.rbac.ClusterFlags
+import kui.security.rbac.{ClusterFlags, RbacPolicy}
+import kui.security.{JwsPrincipalCodec, PrincipalCodec, SigningKey}
+import kui.serde.DeserializeResult
+import kui.serde.confluent.{AvroPayload, SchemaRegistry, SchemaRegistrySerdeFactory, WireFormat}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -265,6 +286,195 @@ final class MessageWiringSuite extends KuiIOSuite {
   test("the permission check is wired through the fail-closed flags") {
     assert(wiringSource.contains("clusterFlagsFor(clusters)"), "RbacGuard is not wired via clusterFlagsFor")
   }
+
+  // ----------------------------------------------------------------- per-cluster registry pool isolation
+
+  test("the pool each registry gets matches SchemaWiring.TransportCapacity and the 16-slot bulkhead") {
+    assertEquals(MessageWiring.TransportCapacity.finite, 16)
+    assertEquals(MessageWiring.TransportCapacity.streaming, 1)
+    assertEquals(MessageWiring.TransportCapacity.queuedPerPool, 4)
+    assertEquals(MessageWiring.MaxQueuedPerRegistry, 4)
+  }
+
+  test(
+    "a stalled Schema Registry on one cluster holds only its own pool, so a healthy cluster keeps decoding"
+  ) {
+    // Regression for a single shared HttpTls pool of 10 connections behind every cluster's
+    // SchemaRegistrySerdeFactory: exhausting all 10 slots on Cluster A starved Cluster B until Cluster B
+    // timed out and opened its own circuit breaker.
+    val stalledId = ClusterId.unsafe("stalled")
+    val healthyId = ClusterId.unsafe("healthy")
+    val bareId = ClusterId.unsafe("bare")
+    val topic = TopicName.unsafe("orders")
+    val sharedPool = kui.http.upstream.HttpTls.Capacity().finite
+    val stringSchema = AvroPayload.parse("\"string\"").fold(why => fail(why), identity)
+    val encodedHello = AvroPayload.encode(stringSchema, "\"hello\"").fold(why => fail(why), identity)
+
+    def framedPayload(schemaId: Int): Array[Byte] = WireFormat.frame(schemaId, encodedHello)
+
+    (loopbackRegistry(stallLookups = true), loopbackRegistry(stallLookups = false)).tupled.use {
+      (stalled, healthy) =>
+        val clusters = List(
+          registryCluster(stalledId.value, Some(loopbackSettings(stalled, 30.seconds))),
+          registryCluster(healthyId.value, Some(loopbackSettings(healthy, 3.seconds))),
+          registryCluster(bareId.value, None)
+        )
+
+        FakeStructuredLogger[IO].flatMap { logger =>
+          MessageWiring
+            .serdesFor[IO](clusters, UrlPolicy.Dev, Telemetry.noop[IO], logger, CacheMetrics.noop[IO])
+            .use { serdesByCluster =>
+              val stalledSerdes = serdesByCluster(stalledId)
+              val healthySerdes = serdesByCluster(healthyId)
+              val bareSerdes = serdesByCluster(bareId)
+
+              for {
+                stalledSerde <- stalledSerdes
+                  .resolve(topic, Target.Value, Some(SerdeName.SchemaRegistry))
+                  .map(_.fold(err => fail(s"stalled cluster serde unavailable: $err"), identity))
+                stalledDecoder <- stalledSerde.deserializer(topic, Target.Value)
+                healthySerde <- healthySerdes
+                  .resolve(topic, Target.Value, Some(SerdeName.SchemaRegistry))
+                  .map(_.fold(err => fail(s"healthy cluster serde unavailable: $err"), identity))
+                healthyDecoder <- healthySerde.deserializer(topic, Target.Value)
+                bareResolved <- bareSerdes.resolve(topic, Target.Value, None)
+                // Hold more requests in flight against the stalled registry than the old shared pool had.
+                hung <- (1 to (sharedPool + 2)).toList
+                  .parTraverse_(id => stalledDecoder.deserialize(Nil, framedPayload(id)).void)
+                  .start
+                _ <- eventually(IO(stalled.arrived.get))(_ >= sharedPool)
+                concurrent <- (1 to 4).toList
+                  .parTraverse(id => healthyDecoder.deserialize(Nil, framedPayload(id)))
+                // Sequential burst afterwards: a breaker opened by pool starvation would refuse these.
+                sequential <- (5 to 10).toList
+                  .traverse(id => healthyDecoder.deserialize(Nil, framedPayload(id)))
+                _ <- hung.cancel
+                entries <- logger.entries
+              } yield {
+                assert(bareResolved.isRight, s"bare cluster should keep built-in serdes: $bareResolved")
+                (concurrent ++ sequential).foreach {
+                  case Right(DeserializeResult(value, _, _)) => assertEquals(value, "\"hello\"")
+                  case other => fail(s"healthy cluster decode failed under sibling stall: $other")
+                }
+                assert(
+                  !entries.exists(_.message == s"circuit for ${SchemaRegistry.UpstreamName} is now open"),
+                  clue = entries.map(_.message)
+                )
+              }
+            }
+        }
+    }
+  }
+
+  test("MessageWiring.make allocates SSE browse instruments once at startup") {
+    val codec: PrincipalCodec[IO] =
+      JwsPrincipalCodec
+        .make[IO](
+          NonEmptyList.of(
+            SigningKey("test-1", Secret(Array.fill[Byte](32)(7)), Instant.parse("2020-01-01T00:00:00Z"))
+          ),
+          "kui-gateway"
+        )
+        .getOrElse(fail("test key too short"))
+
+    for {
+      streamMeterLookups <- Ref.of[IO, Int](0)
+      telemetry = new Telemetry[IO] {
+        def tracer(name: String): IO[Tracer[IO]] = TracerProvider.noop[IO].get(name)
+        def meter(name: String): IO[Meter[IO]] =
+          IO.whenA(name == "kui.stream")(streamMeterLookups.update(_ + 1)) *>
+            MeterProvider.noop[IO].get(name)
+      }
+      logger <- FakeStructuredLogger[IO]
+      _ <- MessageWiring
+        .make[IO](
+          clusters = List(registryCluster("bare", None)),
+          rbac = RbacPolicy.Disabled,
+          cursorKey = None,
+          telemetry = telemetry,
+          principals = codec,
+          logger = logger
+        )
+        .use(_ => IO.unit)
+      lookups <- streamMeterLookups.get
+    } yield assertEquals(lookups, 1)
+  }
+
+  private def registryCluster(id: String, registry: Option[SchemaRegistrySettings]): ClusterConfig =
+    ClusterConfig(
+      id = ClusterId.unsafe(id),
+      name = id,
+      bootstrapServers = BootstrapServers.unsafe("broker:9092"),
+      security = ClusterSecurity.Plaintext,
+      properties = ClientProperties.empty,
+      readOnly = false,
+      admin = AdminTuning.default,
+      schemaRegistry = registry
+    )
+
+  private def loopbackSettings(at: LoopbackRegistry, callTimeout: FiniteDuration): SchemaRegistrySettings =
+    SchemaRegistrySettings(
+      urls = NonEmptyList.one(at.url),
+      auth = RegistryAuthConfig.Anonymous,
+      callTimeout = callTimeout
+    )
+
+  /** A loopback Schema Registry: always answers the startup probe subject with 404 so the serde builds, and
+    * on `/schemas/ids/<id>` either stalls forever (holding a connection) or answers with Avro `"string"`.
+    */
+  final private class LoopbackRegistry(val url: SafeUrl, val arrived: AtomicInteger)
+
+  private def loopbackRegistry(stallLookups: Boolean): Resource[IO, LoopbackRegistry] =
+    for {
+      pool <- Resource.make(IO.delay(Executors.newCachedThreadPool()))(pool =>
+        IO.blocking(pool.shutdownNow()).void
+      )
+      release <- Resource.eval(IO.delay(new CountDownLatch(1)))
+      arrived <- Resource.eval(IO.delay(new AtomicInteger(0)))
+      server <- Resource.make(
+        IO.blocking {
+          val server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+          server.setExecutor(pool)
+          server.createContext(
+            "/",
+            (exchange: HttpExchange) => {
+              val _ = exchange.getRequestBody.readAllBytes()
+              val path = exchange.getRequestURI.getPath
+              if path.contains(SchemaRegistrySerdeFactory.ProbeSubject) then {
+                val body = """{"error_code":40401,"message":"Subject not found"}""".getBytes(
+                  StandardCharsets.UTF_8
+                )
+                exchange.getResponseHeaders.add("Content-Type", "application/vnd.schemaregistry.v1+json")
+                exchange.sendResponseHeaders(404, body.length.toLong)
+                exchange.getResponseBody.write(body)
+                exchange.close()
+              } else if stallLookups then {
+                val _ = arrived.incrementAndGet()
+                val _ = release.await(60L, TimeUnit.SECONDS)
+                exchange.close()
+              } else {
+                val _ = arrived.incrementAndGet()
+                val body = """{"schema":"\"string\"","schemaType":"AVRO"}""".getBytes(StandardCharsets.UTF_8)
+                exchange.getResponseHeaders.add("Content-Type", "application/vnd.schemaregistry.v1+json")
+                exchange.sendResponseHeaders(200, body.length.toLong)
+                exchange.getResponseBody.write(body)
+                exchange.close()
+              }
+            }
+          )
+          server.start()
+          server
+        }
+      )(server => IO.blocking(server.stop(0)))
+      _ <- Resource.onFinalize(IO.delay(release.countDown()))
+    } yield new LoopbackRegistry(SafeUrl.unsafe(s"http://127.0.0.1:${server.getAddress.getPort}"), arrived)
+
+  private def eventually[A](read: IO[A])(holds: A => Boolean): IO[A] =
+    read
+      .flatMap(value =>
+        if holds(value) then IO.pure(value) else IO.sleep(10.millis) >> eventually(read)(holds)
+      )
+      .timeout(10.seconds)
 
   /** An otel4s meter over an SDK that keeps its points in memory, for `reader` to hand back.
     *

@@ -1,11 +1,23 @@
 package kui.ksql.api
 
-import cats.effect.IO
+import cats.effect.{IO, Ref}
+import fs2.Stream
 import munit.CatsEffectSuite
+import org.typelevel.otel4s.metrics.MeterProvider
+import sttp.capabilities.fs2.Fs2Streams
+import sttp.client4.impl.cats.implicits.*
+import sttp.client4.testing.StreamBackendStub
+import sttp.tapir.server.stub4.TapirStreamStubInterpreter
 
-import kui.kernel.RoleName
+import kui.http.principal.{PrincipalVerification, RbacGuard}
+import kui.kernel.error.KuiError
+import kui.kernel.{RoleName, Secret}
+import kui.ksql.application.*
 import kui.ksql.contract.KsqlEndpoints
+import kui.ksql.domain.*
+import kui.observability.{ContextKeys, MetricNames, Telemetry}
 import kui.security.rbac.{Action, RbacPolicy, Resource, Role}
+import kui.testkit.fakes.FakeStructuredLogger
 
 /** The routes, through the real interceptor chain and the real permission guard.
   *
@@ -384,5 +396,64 @@ final class KsqlRoutesSuite extends CatsEffectSuite {
       "/internal/v1/clusters/{clusterId}/ksql/stream?statement={statement}"
     )
     assertEquals(KsqlEndpoints.objects.showPathTemplate(), "/internal/v1/clusters/{clusterId}/ksql/objects")
+  }
+
+  test(
+    "an unhandled exception in the push-query stream emits a terminal error event and logs correlated error"
+  ) {
+    val secretCanary = "ksql-internal-secret-token"
+    val failingClient: KsqlClient[IO] = new KsqlClient[IO] {
+      def objects: IO[Either[KuiError, KsqlObjects]] = IO.pure(Right(listing))
+      def execute(statement: KsqlStatement): IO[Either[KuiError, StatementOutcome]] =
+        IO.pure(Right(StatementOutcome.Status("ok", None)))
+      def rows(statement: KsqlStatement): Stream[IO, Either[KuiError, QueryFrame]] =
+        Stream.emit(Right(QueryFrame.Header(List("ID")))) ++
+          Stream.raiseError[IO](new IllegalStateException(secretCanary))
+    }
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      meter <- MeterProvider.noop[IO].get("kui.ksql")
+      rejections <- PrincipalVerification.rejectionCounter[IO](meter)
+      interceptors <- KsqlApi.interceptors[IO](Telemetry.noop[IO], rejections, logger)
+      sources = new Source(Map(cluster -> failingClient))
+      tokens = KsqlPlanToken.make[IO](Secret(Array.fill[Byte](32)(3)))
+      guard = MutationGuard.make[IO](sources, KsqlStatementSink.noop[IO], logger)
+      useCases = KsqlUseCases.make[IO](sources, tokens, guard)
+      routes = KsqlApi.routes[IO](
+        useCases,
+        Nil,
+        KsqlCapabilities.make[IO](sources, logger),
+        codec,
+        rejections,
+        logger,
+        RbacGuard.allowAll[IO],
+        Telemetry.noop[IO]
+      )
+      backend = TapirStreamStubInterpreter(interceptors, StreamBackendStub[IO, Fs2Streams[IO]](summon))
+        .whenServerEndpointsRunLogic(routes)
+        .backend()
+      executed <- Ref.of[IO, List[String]](Nil)
+      reads <- Ref.of[IO, Int](0)
+      opened <- Ref.of[IO, List[String]](Nil)
+      rig = Rig(backend, new CountingServer(executed, reads, opened))
+      answer <- stream(rig, s"${streamPath(cluster)}?statement=$pushQuery")
+      entries <- logger.entries
+    } yield {
+      val status = answer._1
+      val frames = answer._2
+      assertEquals(status, 200)
+      assert(clue(frames).contains("event: phase"))
+      assert(clue(frames).contains("event: error"))
+      assert(clue(frames).contains("KUI-INTERNAL"))
+      assert(!frames.contains(secretCanary), "raw exception message must never reach SSE wire")
+      assertEquals(frames.linesIterator.count(_.startsWith("event: done")), 0)
+
+      val errorLogs = entries.filter(_.level == "error")
+      assertEquals(errorLogs.size, 1)
+      assertEquals(errorLogs.head.context.get(MetricNames.Attr.Stream), Some(KsqlApi.StreamName))
+      assertEquals(errorLogs.head.context.get("error.code"), Some("KUI-INTERNAL"))
+      assert(errorLogs.head.context.get(ContextKeys.CorrelationId).exists(_.nonEmpty))
+    }
   }
 }

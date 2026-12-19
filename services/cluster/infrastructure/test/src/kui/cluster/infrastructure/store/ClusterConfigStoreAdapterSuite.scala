@@ -2,7 +2,8 @@ package kui.cluster.infrastructure.store
 
 import scala.concurrent.duration.*
 
-import cats.effect.{IO, Ref}
+import cats.effect.testkit.TestControl
+import cats.effect.{Deferred, IO, Ref}
 import io.circe.Json
 
 import kui.cluster.domain.{ClusterConfigStore, ClusterProfile, ProfileOrigin, ProfileVersion, StoreHealth}
@@ -260,92 +261,118 @@ final class ClusterConfigStoreAdapterSuite extends KuiIOSuite {
   test("aHandlerSeesTheWholeListOnEveryClusterChange") {
     // Whole lists rather than deltas: a subscriber never has to reconcile against a separate `list` call,
     // and a change missed during an outage is picked up by the next emission rather than lost for ever.
-    adapter { (a, store) =>
-      for {
-        seen <- Ref.of[IO, List[List[String]]](Nil)
-        _ <- a.onChange(profiles => seen.update(profiles.map(_.id.value) :: _))
-        _ <- store.hold(recordFor(TestProfiles.profile(id = "prod"), 1L))
-        _ <- store.push(StoreChange.Upserted(recordFor(TestProfiles.profile(id = "prod"), 1L)))
-        _ <- eventually(seen.get)(_.size == 1)
-        _ <- store.hold(recordFor(TestProfiles.profile(id = "staging"), 1L))
-        _ <- store.push(StoreChange.Upserted(recordFor(TestProfiles.profile(id = "staging"), 1L)))
-        _ <- eventually(seen.get)(_.size == 2)
-        emissions <- seen.get
-      } yield assertEquals(emissions.reverse, List(List("prod"), List("prod", "staging")))
-    }
+    TestControl.executeEmbed(
+      adapter { (a, store) =>
+        for {
+          seen <- Ref.of[IO, List[List[String]]](Nil)
+          _ <- a.onChange(profiles => seen.update(profiles.map(_.id.value) :: _))
+          _ <- store.hold(recordFor(TestProfiles.profile(id = "prod"), 1L))
+          _ <- store.push(StoreChange.Upserted(recordFor(TestProfiles.profile(id = "prod"), 1L)))
+          _ <- eventually(seen.get)(_.size == 1)
+          _ <- store.hold(recordFor(TestProfiles.profile(id = "staging"), 1L))
+          _ <- store.push(StoreChange.Upserted(recordFor(TestProfiles.profile(id = "staging"), 1L)))
+          _ <- eventually(seen.get)(_.size == 2)
+          emissions <- seen.get
+        } yield assertEquals(emissions.reverse, List(List("prod"), List("prod", "staging")))
+      }
+    )
   }
 
   test("aChangeToAnotherSectionWakesNobody") {
     // A settings or role write is not this adapter's business. Waking every cluster subscriber for one would
     // make an unrelated section's write rate the cluster registry's problem.
-    adapter { (a, store) =>
-      for {
-        seen <- Ref.of[IO, Int](0)
-        _ <- a.onChange(_ => seen.update(_ + 1))
-        _ <- store.push(
-          StoreChange.Upserted(
-            StoreRecord(1, StoreKey.SettingsGlobal, 1L, StubConfigStore.At, "someone", false, Json.obj())
+    TestControl.executeEmbed(
+      adapter { (a, store) =>
+        for {
+          seen <- Ref.of[IO, Int](0)
+          _ <- a.onChange(_ => seen.update(_ + 1))
+          _ <- store.push(
+            StoreChange.Upserted(
+              StoreRecord(1, StoreKey.SettingsGlobal, 1L, StubConfigStore.At, "someone", false, Json.obj())
+            )
           )
-        )
-        _ <- store.push(StoreChange.Upserted(recordFor(TestProfiles.profile(id = "prod"), 1L)))
-        _ <- eventually(seen.get)(_ == 1)
-        count <- seen.get
-      } yield assertEquals(count, 1)
-    }
+          _ <- store.push(StoreChange.Upserted(recordFor(TestProfiles.profile(id = "prod"), 1L)))
+          _ <- eventually(seen.get)(_ == 1)
+          count <- seen.get
+        } yield assertEquals(count, 1)
+      }
+    )
   }
 
   test("aDesynchronizedSubscriberAlwaysRereads") {
     // "You fell behind and lost changes" always concerns us: the view may be missing a removal, and only a
     // full re-read can tell. A subscriber that ignored it would show a cluster that is gone for the life of
     // the process.
-    adapter { (a, store) =>
-      for {
-        seen <- Ref.of[IO, Int](0)
-        _ <- a.onChange(_ => seen.update(_ + 1))
-        _ <- store.push(StoreChange.Desynchronized(12L))
-        _ <- eventually(seen.get)(_ == 1)
-        count <- seen.get
-      } yield assertEquals(count, 1)
-    }
+    TestControl.executeEmbed(
+      adapter { (a, store) =>
+        for {
+          seen <- Ref.of[IO, Int](0)
+          _ <- a.onChange(_ => seen.update(_ + 1))
+          _ <- store.push(StoreChange.Desynchronized(12L))
+          _ <- eventually(seen.get)(_ == 1)
+          count <- seen.get
+        } yield assertEquals(count, 1)
+      }
+    )
   }
 
   test("aDeregisteredHandlerStopsBeingCalledAndDeregisteringTwiceIsFine") {
     // Releasing a resource twice is ordinary; a deregistration that failed the second time would turn a
     // clean shutdown into a crash.
-    adapter { (a, store) =>
-      for {
-        seen <- Ref.of[IO, Int](0)
-        stop <- a.onChange(_ => seen.update(_ + 1))
-        _ <- store.push(StoreChange.Upserted(recordFor(TestProfiles.profile(id = "prod"), 1L)))
-        _ <- eventually(seen.get)(_ == 1)
-        _ <- stop
-        _ <- stop
-        _ <- store.push(StoreChange.Upserted(recordFor(TestProfiles.profile(id = "staging"), 1L)))
-        _ <- IO.sleep(150.millis)
-        count <- seen.get
-      } yield assertEquals(count, 1)
-    }
+    TestControl.executeEmbed(
+      adapter { (a, store) =>
+        for {
+          seen <- Ref.of[IO, Int](0)
+          stagingDispatched <- Deferred[IO, Unit]
+          stop <- a.onChange(_ => seen.update(_ + 1))
+          _ <- store.push(StoreChange.Upserted(recordFor(TestProfiles.profile(id = "prod"), 1L)))
+          _ <- eventually(seen.get)(_ == 1)
+          _ <- stop
+          _ <- stop
+          _ <- a.onChange(_ => stagingDispatched.complete(()).void)
+          _ <- store.push(StoreChange.Upserted(recordFor(TestProfiles.profile(id = "staging"), 1L)))
+          _ <- stagingDispatched.get
+          _ <- IO.sleep(5.seconds)
+          count <- seen.get
+        } yield assertEquals(count, 1)
+      }
+    )
   }
 
   test("aHandlerThatThrowsDoesNotTakeTheChangeFeedDown") {
-    adapter { (a, store) =>
-      for {
-        seen <- Ref.of[IO, Int](0)
-        _ <- a.onChange(_ => IO.raiseError(new RuntimeException("the handler exploded")))
-        _ <- a.onChange(_ => seen.update(_ + 1))
-        _ <- store.push(StoreChange.Upserted(recordFor(TestProfiles.profile(id = "prod"), 1L)))
-        _ <- store.push(StoreChange.Upserted(recordFor(TestProfiles.profile(id = "staging"), 1L)))
-        _ <- eventually(seen.get)(_ == 2)
-        count <- seen.get
-      } yield assertEquals(count, 2)
-    }
+    TestControl.executeEmbed(
+      adapter { (a, store) =>
+        for {
+          seen <- Ref.of[IO, Int](0)
+          _ <- a.onChange(_ => IO.raiseError(new RuntimeException("the handler exploded")))
+          _ <- a.onChange(_ => seen.update(_ + 1))
+          _ <- store.push(StoreChange.Upserted(recordFor(TestProfiles.profile(id = "prod"), 1L)))
+          _ <- store.push(StoreChange.Upserted(recordFor(TestProfiles.profile(id = "staging"), 1L)))
+          _ <- eventually(seen.get)(_ == 2)
+          count <- seen.get
+        } yield assertEquals(count, 2)
+      }
+    )
   }
 
-  /** Polls until the condition holds, so a test never depends on a fixed sleep being long enough. */
-  private def eventually[A](read: IO[A])(holds: A => Boolean): IO[A] =
-    read
-      .flatMap(value =>
-        if holds(value) then IO.pure(value) else IO.sleep(10.millis) *> eventually(read)(holds)
-      )
-      .timeout(5.seconds)
+  private val maxVirtualSteps: Int = 500
+
+  /** Polls under virtual time until the condition holds, bounded so a broken invariant fails
+    * deterministically.
+    */
+  private def eventually[A](read: IO[A])(holds: A => Boolean): IO[A] = {
+    def loop(remaining: Int): IO[A] =
+      read.flatMap { value =>
+        if holds(value) then IO.pure(value)
+        else if remaining <= 0 then
+          IO.raiseError(
+            new AssertionError(
+              s"condition did not hold within $maxVirtualSteps virtual-time steps; last value: $value"
+            )
+          )
+        else IO.sleep(10.millis) *> loop(remaining - 1)
+      }
+
+    loop(maxVirtualSteps)
+  }
 }

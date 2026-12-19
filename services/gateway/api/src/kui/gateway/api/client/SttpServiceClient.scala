@@ -299,7 +299,7 @@ object SttpServiceClient {
         endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, Stream[F, Byte], Fs2Streams[F]],
         input: I
     )(ctx: CallContext): Stream[F, SseEvent] =
-      streamBytes(endpoint, input)(ctx).through(SseWire.parse)
+      streamBytes(endpoint, input)(ctx).through(SseWire.parseBounded())
 
     override def streamBytes[I](
         endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, Stream[F, Byte], Fs2Streams[F]],

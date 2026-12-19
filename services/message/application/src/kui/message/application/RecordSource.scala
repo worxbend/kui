@@ -2,6 +2,9 @@ package kui.message.application
 
 import java.time.Instant
 
+import scala.annotation.unused
+import scala.concurrent.duration.FiniteDuration
+
 import fs2.Stream
 
 import kui.kernel.browse.PollBudget
@@ -96,6 +99,20 @@ trait RecordSource[F[_]] {
     * per record.
     */
   def assignedStarts(request: BrowseRequest): F[Either[KuiError, Map[PartitionId, Offset]]]
+
+  /** Like [[assignedStarts]], bounded by `timeout` so cursor minting cannot stall past the caller's remaining
+    * browse deadline.
+    *
+    * Implementations that contact a broker should override this to fail fast when `timeout <= Duration.Zero`
+    * and bound the broker RPCs with cancellation so the consumer is woken and closed promptly. The default
+    * delegates to [[assignedStarts]] for source and binary compatibility with existing adapters and test
+    * doubles.
+    */
+  def assignedStartsWithin(
+      request: BrowseRequest,
+      @unused timeout: FiniteDuration
+  ): F[Either[KuiError, Map[PartitionId, Offset]]] =
+    assignedStarts(request)
 }
 
 enum ScanCompletion {

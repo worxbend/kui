@@ -109,8 +109,11 @@ object ClusterSecurityConfig {
     * reported with its own key, so the operator sees every field they still have to fill in rather than one
     * per restart.
     */
-  def decode(prefix: String, lookup: Lookup): Problems[ClusterSecurityDraft] = {
-    val reader = Reader(prefix, lookup)
+  def decode(prefix: String, lookup: Lookup): Problems[ClusterSecurityDraft] =
+    decode(prefix, lookup, UrlPolicy.Strict)
+
+  def decode(prefix: String, lookup: Lookup, policy: UrlPolicy): Problems[ClusterSecurityDraft] = {
+    val reader = Reader(prefix, lookup, policy)
     reader.enumerated("protocol", Protocols, "PLAINTEXT").andThen {
       case "PLAINTEXT" =>
         (rejectMechanism(reader, "PLAINTEXT"), draft(Map.empty, _ => ClusterSecurity.Plaintext).validNel)
@@ -239,7 +242,7 @@ object ClusterSecurityConfig {
 
       case "OAUTHBEARER" =>
         (
-          reader.text("tokenEndpoint"),
+          reader.url("tokenEndpoint"),
           reader.text("clientId"),
           reader.secret("clientSecret"),
           reader.optionalText("scope")
@@ -261,7 +264,7 @@ object ClusterSecurityConfig {
           }
 
       case "AZURE_ENTRA" =>
-        (reader.text("namespace"), reader.optionalText("tokenEndpoint")).mapN { (namespace, endpoint) =>
+        (reader.text("namespace"), reader.optionalUrl("tokenEndpoint")).mapN { (namespace, endpoint) =>
           (
             Map.empty[String, SecretRef],
             (_: Map[String, Secret[String]]) => SaslMechanism.AzureEntra(namespace, endpoint)
@@ -294,7 +297,7 @@ object ClusterSecurityConfig {
   // -----------------------------------------------------------------------------------------------
 
   /** Reads leaves under one prefix and builds problems that name the full dotted key. */
-  final private case class Reader(prefix: String, lookup: Lookup) {
+  final private case class Reader(prefix: String, lookup: Lookup, policy: UrlPolicy) {
 
     def key(leaf: String): String = s"$prefix.$leaf"
 
@@ -314,6 +317,24 @@ object ClusterSecurityConfig {
 
     def optionalText(leaf: String): Problems[Option[String]] =
       raw(leaf).map(_.trim).filter(_.nonEmpty).validNel
+
+    def url(leaf: String): Problems[String] =
+      text(leaf).andThen { value =>
+        SafeUrl.from(value, policy) match {
+          case Right(safe) => safe.value.validNel
+          case Left(error) => problem(leaf, error.message).invalidNel
+        }
+      }
+
+    def optionalUrl(leaf: String): Problems[Option[String]] =
+      raw(leaf).map(_.trim).filter(_.nonEmpty) match {
+        case None => None.validNel
+        case Some(value) =>
+          SafeUrl.from(value, policy) match {
+            case Right(safe) => Some(safe.value).validNel
+            case Left(error) => problem(leaf, error.message).invalidNel
+          }
+      }
 
     /** A secret leaf: the dotted key it lives at, and the reference found there, still unresolved. */
     def secret(leaf: String): Problems[(String, SecretRef)] =

@@ -1,8 +1,9 @@
 package kui.http.sse
 
 import scala.annotation.tailrec
+import scala.util.control.NoStackTrace
 
-import fs2.{Chunk, Pipe, Pull, Stream}
+import fs2.{Chunk, Pipe, Pull, RaiseThrowable, Stream}
 import io.circe.Json
 import io.circe.parser.parse as parseJson
 
@@ -38,6 +39,15 @@ object SseWire {
   private val DefaultEventName: String = "message"
   private val Utf8Bom: Char = '\uFEFF'
 
+  /** Default ceiling on buffered characters for a single incomplete SSE line or frame (1 MiB of chars). */
+  val DefaultMaxFrameChars: Int = 1024 * 1024
+
+  /** Raised by [[parseBounded]] when an upstream omits line or frame terminators past the configured limit.
+    */
+  final case class FrameLimitExceeded(limitChars: Int)
+      extends RuntimeException(s"SSE frame exceeded maximum buffered size of $limitChars characters")
+      with NoStackTrace
+
   /** Splits the byte stream into events on the blank line that terminates each one. */
   def parse[F[_]]: Pipe[F, Byte, SseEvent] =
     bytes =>
@@ -47,82 +57,259 @@ object SseWire {
         .map(parseFrame)
         .unNone
 
+  /** Splits the byte stream into events while bounding the buffered size of any single incomplete line or
+    * frame. Fails the stream with [[FrameLimitExceeded]] once buffered characters exceed `maxFrameChars`.
+    */
+  def parseBounded[F[_]: RaiseThrowable](
+      maxFrameChars: Int = DefaultMaxFrameChars
+  ): Pipe[F, Byte, SseEvent] =
+    bytes =>
+      bytes
+        .through(fs2.text.utf8.decode)
+        .through(framesBounded(maxFrameChars))
+        .map(parseFrame)
+        .unNone
+
   final private case class FrameState(
       isFirstChar: Boolean,
       skipNextLf: Boolean,
-      pendingLine: String,
-      acc: List[String]
+      pendingLineParts: List[String],
+      pendingLineChars: Int,
+      acc: List[String],
+      frameChars: Int
   )
 
+  private enum StepResult {
+    case Done(state: FrameState, emitted: List[List[String]])
+    case Exceeded(emitted: List[List[String]], limitChars: Int)
+  }
+
+  private enum ChunkOutcome {
+    case Continue(state: FrameState, emitted: List[List[String]])
+    case Exceeded(emitted: List[List[String]], limitChars: Int)
+  }
+
   private val InitialFrameState: FrameState =
-    FrameState(isFirstChar = true, skipNextLf = false, pendingLine = "", acc = Nil)
+    FrameState(
+      isFirstChar = true,
+      skipNextLf = false,
+      pendingLineParts = Nil,
+      pendingLineChars = 0,
+      acc = Nil,
+      frameChars = 0
+    )
+
+  private def assembleLine(
+      reversedParts: List[String],
+      tailPart: String,
+      totalChars: Int
+  ): String =
+    if reversedParts.isEmpty then tailPart
+    else {
+      val parts =
+        if tailPart.isEmpty then reversedParts.reverse
+        else (tailPart :: reversedParts).reverse
+      val sb = new java.lang.StringBuilder(totalChars)
+      parts.foreach { part =>
+        val _ = sb.append(part)
+      }
+      sb.toString
+    }
+
+  @tailrec
+  private def processString(
+      s: String,
+      idx: Int,
+      segStart: Int,
+      isFirstChar: Boolean,
+      skipNextLf: Boolean,
+      pendingLineParts: List[String],
+      pendingLineChars: Int,
+      acc: List[String],
+      frameChars: Int,
+      emitted: List[List[String]],
+      maxFrameChars: Option[Int]
+  ): StepResult =
+    if idx >= s.length then {
+      val tailLen = s.length - segStart
+      val nextState =
+        if tailLen == 0 then
+          FrameState(isFirstChar, skipNextLf, pendingLineParts, pendingLineChars, acc, frameChars)
+        else {
+          val fragment = if segStart == 0 then s else s.substring(segStart)
+          FrameState(
+            isFirstChar,
+            skipNextLf,
+            fragment :: pendingLineParts,
+            pendingLineChars + tailLen,
+            acc,
+            frameChars
+          )
+        }
+      StepResult.Done(nextState, emitted)
+    } else {
+      val c = s.charAt(idx)
+      if isFirstChar && c == Utf8Bom then
+        processString(
+          s,
+          idx + 1,
+          idx + 1,
+          isFirstChar = false,
+          skipNextLf = false,
+          pendingLineParts,
+          pendingLineChars,
+          acc,
+          frameChars,
+          emitted,
+          maxFrameChars
+        )
+      else if skipNextLf && c == '\n' then
+        processString(
+          s,
+          idx + 1,
+          idx + 1,
+          isFirstChar = false,
+          skipNextLf = false,
+          pendingLineParts,
+          pendingLineChars,
+          acc,
+          frameChars,
+          emitted,
+          maxFrameChars
+        )
+      else if c == '\n' || c == '\r' then {
+        val nextSkipLf = c == '\r'
+        val segLen = idx - segStart
+        val lineChars = pendingLineChars + segLen
+        if lineChars == 0 then {
+          val nextEmitted = if acc.nonEmpty then acc.reverse :: emitted else emitted
+          processString(
+            s,
+            idx + 1,
+            idx + 1,
+            isFirstChar = false,
+            nextSkipLf,
+            Nil,
+            0,
+            Nil,
+            0,
+            nextEmitted,
+            maxFrameChars
+          )
+        } else {
+          val tailPart = if segLen == 0 then "" else s.substring(segStart, idx)
+          val line = assembleLine(pendingLineParts, tailPart, lineChars)
+          processString(
+            s,
+            idx + 1,
+            idx + 1,
+            isFirstChar = false,
+            nextSkipLf,
+            Nil,
+            0,
+            line :: acc,
+            frameChars + lineChars,
+            emitted,
+            maxFrameChars
+          )
+        }
+      } else
+        maxFrameChars match {
+          case Some(limit)
+              if frameChars.toLong + pendingLineChars.toLong + (idx - segStart).toLong + 1L > limit.toLong =>
+            StepResult.Exceeded(emitted, limit)
+          case _ =>
+            processString(
+              s,
+              idx + 1,
+              segStart,
+              isFirstChar = false,
+              skipNextLf = false,
+              pendingLineParts,
+              pendingLineChars,
+              acc,
+              frameChars,
+              emitted,
+              maxFrameChars
+            )
+        }
+    }
+
+  private def stepChunk(
+      chunk: Chunk[String],
+      initialState: FrameState,
+      maxFrameChars: Option[Int]
+  ): ChunkOutcome = {
+    @tailrec
+    def processChunk(
+        chunkIdx: Int,
+        state: FrameState,
+        emitted: List[List[String]]
+    ): ChunkOutcome =
+      if chunkIdx >= chunk.size then ChunkOutcome.Continue(state, emitted.reverse)
+      else {
+        val s = chunk(chunkIdx)
+        if s.isEmpty then processChunk(chunkIdx + 1, state, emitted)
+        else
+          processString(
+            s,
+            idx = 0,
+            segStart = 0,
+            state.isFirstChar,
+            state.skipNextLf,
+            state.pendingLineParts,
+            state.pendingLineChars,
+            state.acc,
+            state.frameChars,
+            emitted,
+            maxFrameChars
+          ) match {
+            case StepResult.Done(nextState, nextEmitted) =>
+              processChunk(chunkIdx + 1, nextState, nextEmitted)
+            case StepResult.Exceeded(emittedSoFar, limit) =>
+              ChunkOutcome.Exceeded(emittedSoFar.reverse, limit)
+          }
+      }
+
+    processChunk(0, initialState, Nil)
+  }
 
   /** Splits decoded text into frames terminated by an empty line (`\n`, `\r\n`, or `\r`), discarding any
     * incomplete trailing line or frame at EOF and stripping a single optional leading UTF-8 BOM (WHATWG SSE
     * §9.2.6).
     */
   private def frames[F[_]]: Pipe[F, String, List[String]] = {
-    @tailrec
-    def processString(
-        s: String,
-        idx: Int,
-        isFirstChar: Boolean,
-        skipNextLf: Boolean,
-        lineBuf: java.lang.StringBuilder,
-        acc: List[String],
-        emitted: List[List[String]]
-    ): (FrameState, List[List[String]]) =
-      if idx >= s.length then (FrameState(isFirstChar, skipNextLf, lineBuf.toString, acc), emitted)
-      else {
-        val c = s.charAt(idx)
-        if isFirstChar && c == Utf8Bom then
-          processString(s, idx + 1, isFirstChar = false, skipNextLf = false, lineBuf, acc, emitted)
-        else if skipNextLf && c == '\n' then
-          processString(s, idx + 1, isFirstChar = false, skipNextLf = false, lineBuf, acc, emitted)
-        else if c == '\n' || c == '\r' then {
-          val nextSkipLf = c == '\r'
-          if lineBuf.length == 0 then {
-            val nextEmitted = if acc.nonEmpty then acc.reverse :: emitted else emitted
-            processString(s, idx + 1, isFirstChar = false, nextSkipLf, lineBuf, Nil, nextEmitted)
-          } else {
-            val line = lineBuf.toString
-            lineBuf.setLength(0)
-            processString(s, idx + 1, isFirstChar = false, nextSkipLf, lineBuf, line :: acc, emitted)
-          }
-        } else {
-          val _ = lineBuf.append(c)
-          processString(s, idx + 1, isFirstChar = false, skipNextLf = false, lineBuf, acc, emitted)
-        }
-      }
-
-    @tailrec
-    def processChunk(
-        chunk: Chunk[String],
-        chunkIdx: Int,
-        state: FrameState,
-        emitted: List[List[String]]
-    ): (FrameState, List[List[String]]) =
-      if chunkIdx >= chunk.size then (state, emitted.reverse)
-      else {
-        val s = chunk(chunkIdx)
-        if s.isEmpty then processChunk(chunk, chunkIdx + 1, state, emitted)
-        else {
-          val lineBuf = new java.lang.StringBuilder(state.pendingLine)
-          val step =
-            processString(s, 0, state.isFirstChar, state.skipNextLf, lineBuf, state.acc, emitted)
-          processChunk(chunk, chunkIdx + 1, step._1, step._2)
-        }
-      }
-
     def go(remaining: Stream[F, String], state: FrameState): Pull[F, List[String], Unit] =
       remaining.pull.uncons.flatMap {
         case None => Pull.done
         case Some((chunk, rest)) =>
-          val result = processChunk(chunk, 0, state, Nil)
-          val nextState = result._1
-          val completed = result._2
-          if completed.isEmpty then go(rest, nextState)
-          else Pull.output(Chunk.from(completed)) >> go(rest, nextState)
+          stepChunk(chunk, state, maxFrameChars = None) match {
+            case ChunkOutcome.Continue(nextState, completed) =>
+              if completed.isEmpty then go(rest, nextState)
+              else Pull.output(Chunk.from(completed)) >> go(rest, nextState)
+            case ChunkOutcome.Exceeded(completed, _) =>
+              if completed.isEmpty then Pull.done
+              else Pull.output(Chunk.from(completed))
+          }
+      }
+
+    text => go(text, InitialFrameState).stream
+  }
+
+  private def framesBounded[F[_]: RaiseThrowable](maxFrameChars: Int): Pipe[F, String, List[String]] = {
+    def go(remaining: Stream[F, String], state: FrameState): Pull[F, List[String], Unit] =
+      remaining.pull.uncons.flatMap {
+        case None => Pull.done
+        case Some((chunk, rest)) =>
+          stepChunk(chunk, state, maxFrameChars = Some(maxFrameChars)) match {
+            case ChunkOutcome.Continue(nextState, completed) =>
+              if completed.isEmpty then go(rest, nextState)
+              else Pull.output(Chunk.from(completed)) >> go(rest, nextState)
+            case ChunkOutcome.Exceeded(completed, limit) =>
+              val fail = Pull.raiseError[F](FrameLimitExceeded(limit))
+              if completed.isEmpty then fail
+              else Pull.output(Chunk.from(completed)) >> fail
+          }
       }
 
     text => go(text, InitialFrameState).stream

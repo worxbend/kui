@@ -4,13 +4,16 @@ import java.nio.charset.StandardCharsets
 import java.time.Instant
 
 import scala.concurrent.duration.DurationInt
+import scala.jdk.CollectionConverters.*
 
 import cats.data.NonEmptyList
-import cats.effect.IO
+import cats.effect.{IO, Ref}
 import cats.syntax.all.*
 import fs2.Stream
 import io.circe.parser.decode
-import org.typelevel.otel4s.metrics.MeterProvider
+import org.typelevel.otel4s.metrics.{Meter, MeterProvider}
+import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
+import org.typelevel.otel4s.trace.Tracer
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.*
 import sttp.client4.impl.cats.implicits.*
@@ -18,14 +21,16 @@ import sttp.client4.testing.StreamBackendStub
 import sttp.tapir.server.stub4.TapirStreamStubInterpreter
 
 import kui.contracts.message.DecodedPayloadDto
+import kui.contracts.sse.SseEventName
 import kui.contracts.{ErrorEnvelope, KuiEndpoint}
 import kui.http.principal.{PrincipalVerification, RbacGuard}
+import kui.http.sse.Sse
 import kui.kernel.browse.{Direction, PollBudget, SeekMode}
 import kui.kernel.error.{ErrorCode, KuiError}
 import kui.kernel.serde.{PayloadKind, SerdeName, SerdeUse, Target}
 import kui.kernel.{ClusterId, Offset, PartitionId, Secret, TopicName, UserName}
 import kui.message.application.cursor.CursorCodec
-import kui.message.application.{BrowseEvent, BrowseUseCase, RawRecord, RecordMasking, RecordSource}
+import kui.message.application.{BrowseEnd, BrowseEvent, BrowseUseCase, RawRecord, RecordMasking, RecordSource}
 import kui.message.domain.ports.{BrowseCluster, ClusterProfileSource, FilterSource, SerdeChoice, SerdeSource}
 import kui.message.domain.{BrowseLimits, BrowseRequest, Decoded, TimestampType}
 import kui.observability.{ContextKeys, Correlation, MetricNames, Telemetry}
@@ -314,5 +319,83 @@ final class MessageRoutesSuite extends KuiIOSuite {
         assertEquals(dtos(1).value.text, "")
         assertEquals(dtos(1).valueSize, 0)
       }
+  }
+
+  test("MessageRoutes reuses pre-allocated Sse.Instruments across multiple browse requests") {
+    val quickBrowse: BrowseUseCase[IO] = new BrowseUseCase[IO] {
+      def browse(request: BrowseRequest, budget: PollBudget): Stream[IO, BrowseEvent] =
+        Stream.emits(
+          List(
+            BrowseEvent.Phase("reading"),
+            BrowseEvent.Finished(BrowseEnd.Exhausted, None)
+          )
+        )
+
+      def resume(
+          cluster: ClusterId,
+          topic: TopicName,
+          cursor: String,
+          stringFilter: Option[String],
+          limits: BrowseLimits,
+          filterSource: Option[String]
+      ): IO[Either[KuiError, BrowseRequest]] =
+        IO.raiseError(new AssertionError("resume should not be invoked"))
+    }
+
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      for {
+        streamMeterLookups <- Ref.of[IO, Int](0)
+        telemetry = new Telemetry[IO] {
+          def tracer(name: String): IO[Tracer[IO]] = testkit.tracerProvider.get(name)
+          def meter(name: String): IO[Meter[IO]] =
+            IO.whenA(name == "kui.stream")(streamMeterLookups.update(_ + 1)) *>
+              testkit.meterProvider.get(name)
+        }
+        logger <- FakeStructuredLogger[IO]
+        meter <- telemetry.meter(MessageRoutes.StreamName)
+        rejections <- PrincipalVerification.rejectionCounter[IO](meter)
+        interceptors <- MessageApi.interceptors[IO](telemetry, rejections, logger)
+        instruments <- Sse.instruments[IO](telemetry, MessageRoutes.StreamName)
+        routes = MessageRoutes[IO](
+          browse = quickBrowse,
+          principals = codec,
+          rejections = rejections,
+          logger = logger,
+          instruments = instruments,
+          guard = RbacGuard.allowAll[IO]
+        )
+        backend = TapirStreamStubInterpreter(interceptors, StreamBackendStub[IO, Fs2Streams[IO]](summon))
+          .whenServerEndpointsRunLogic(routes)
+          .backend()
+        principal <- principalFor(basePath)
+        runOnce = basicRequest
+          .get(uri"${s"http://message$basePath"}")
+          .header(KuiEndpoint.PrincipalHeader, principal)
+          .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+          .send(backend)
+          .flatMap(_.body.through(fs2.text.utf8.decode).compile.string)
+        first <- runOnce
+        second <- runOnce
+        third <- runOnce
+        lookups <- streamMeterLookups.get
+        metrics <- testkit.collectMetrics
+      } yield {
+        assertEquals(lookups, 1, clue = "kui.stream meter must be fetched once at startup, not per request")
+        List(first, second, third).foreach { wire =>
+          assert(wire.contains(s"event: ${SseEventName.Phase}\n"), wire)
+          assert(wire.contains(s"event: ${SseEventName.Done}\n"), wire)
+        }
+        val eventCounts = metrics
+          .filter(_.getName == MetricNames.StreamEvents)
+          .flatMap(_.getLongSumData.getPoints.asScala.toList)
+          .map { point =>
+            val attrs = point.getAttributes.asMap.asScala.map((k, v) => k.getKey -> v.toString).toMap
+            attrs.getOrElse(MetricNames.Attr.Event, "") -> point.getValue
+          }
+          .toMap
+        assertEquals(eventCounts.get(SseEventName.Phase), Some(3L))
+        assertEquals(eventCounts.get(SseEventName.Done), Some(3L))
+      }
+    }
   }
 }

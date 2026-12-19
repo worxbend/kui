@@ -197,6 +197,85 @@ final class ProtobufPayloadSuite extends FunSuite {
     assertEquals(json.hcursor.downField("labels").get[String]("tier"), Right("gold"))
   }
 
+  test("protobuf map entries with omitted proto3 default keys and values are preserved with typed defaults") {
+    val schema = ProtoSchema
+      .parse("""syntax = "proto3";
+        |package shop.maps;
+        |
+        |message MapDefaults {
+        |  enum Status {
+        |    UNKNOWN = 0;
+        |    ACTIVE = 1;
+        |  }
+        |
+        |  enum NonZeroOnly {
+        |    ONE = 1;
+        |  }
+        |
+        |  message Detail {
+        |    string note = 1;
+        |  }
+        |
+        |  map<int32, int32> int_to_int = 1;
+        |  map<bool, bool> bool_to_bool = 2;
+        |  map<string, string> str_to_str = 3;
+        |  map<int64, int64> i64_to_i64 = 4;
+        |  map<string, Status> str_to_enum = 5;
+        |  map<string, Detail> str_to_msg = 6;
+        |  map<string, bytes> str_to_bytes = 7;
+        |  map<string, double> str_to_double = 8;
+        |  map<string, NonZeroOnly> str_to_nonzero_enum = 9;
+        |}
+        |""".stripMargin)
+      .fold(why => fail(why), identity)
+
+    val body = framed(
+      Nil,
+      Encoder()
+        // Default key 0 (omitted) with explicit value 7, plus explicit key 42 with default value 0 (omitted)
+        .message(1, Encoder().varint(2, 7).result())
+        .message(1, Encoder().varint(1, 42).result())
+        // Default key false (omitted) with explicit value true, plus explicit key true with default value false
+        .message(2, Encoder().varint(2, 1).result())
+        .message(2, Encoder().varint(1, 1).result())
+        // Default key "" with default value "" (completely empty entry message)
+        .message(3, Array.emptyByteArray)
+        // Explicit key "k" with default value "" (omitted)
+        .message(3, Encoder().string(1, "k").result())
+        // Default int64 key 0 with default int64 value 0 (64-bit string formatting)
+        .message(4, Array.emptyByteArray)
+        // Explicit key "s" with default enum value 0 (omitted) -> "UNKNOWN"
+        .message(5, Encoder().string(1, "s").result())
+        // Explicit key "m" with omitted nested message value -> {}
+        .message(6, Encoder().string(1, "m").result())
+        // Explicit key "b" with omitted bytes value -> ""
+        .message(7, Encoder().string(1, "b").result())
+        // Explicit key "d" with omitted double value -> 0.0
+        .message(8, Encoder().string(1, "d").result())
+        // Explicit key "nz" with omitted enum value where 0 is undeclared -> "0"
+        .message(9, Encoder().string(1, "nz").result())
+        .result()
+    )
+
+    val json = ProtobufPayload
+      .decode(schema, body)
+      .flatMap(text => parser.parse(text).left.map(_.getMessage))
+      .fold(why => fail(why), identity)
+
+    assertEquals(json.hcursor.downField("int_to_int").get[Int]("0"), Right(7))
+    assertEquals(json.hcursor.downField("int_to_int").get[Int]("42"), Right(0))
+    assertEquals(json.hcursor.downField("bool_to_bool").get[Boolean]("false"), Right(true))
+    assertEquals(json.hcursor.downField("bool_to_bool").get[Boolean]("true"), Right(false))
+    assertEquals(json.hcursor.downField("str_to_str").get[String](""), Right(""))
+    assertEquals(json.hcursor.downField("str_to_str").get[String]("k"), Right(""))
+    assertEquals(json.hcursor.downField("i64_to_i64").get[String]("0"), Right("0"))
+    assertEquals(json.hcursor.downField("str_to_enum").get[String]("s"), Right("UNKNOWN"))
+    assertEquals(json.hcursor.downField("str_to_msg").get[io.circe.Json]("m"), Right(io.circe.Json.obj()))
+    assertEquals(json.hcursor.downField("str_to_bytes").get[String]("b"), Right(""))
+    assertEquals(json.hcursor.downField("str_to_double").get[Double]("d"), Right(0.0))
+    assertEquals(json.hcursor.downField("str_to_nonzero_enum").get[String]("nz"), Right("0"))
+  }
+
   test("an enum number the schema does not declare renders as the number rather than as nothing") {
     val json = decoded(framed(Nil, Encoder().varint(5, 99).result()))
     assertEquals(json.hcursor.get[String]("status"), Right("99"))

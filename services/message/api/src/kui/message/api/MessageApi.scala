@@ -13,6 +13,7 @@ import kui.contracts.capability.{CapabilityState, ClusterCapability, ServiceCapa
 import kui.http.ErrorInterceptor
 import kui.http.health.{HealthEndpoints, ReadinessCheck}
 import kui.http.principal.{PrincipalInterceptor, RbacGuard, RequestContext, SecuredRoutes}
+import kui.http.sse.Sse
 import kui.kernel.{ClusterId, ServiceId}
 import kui.message.application.produce.{ProduceUseCase, ResendUseCase}
 import kui.message.application.purge.PurgeUseCase
@@ -60,11 +61,71 @@ object MessageApi {
       logger: StructuredLogger[F],
       telemetry: Telemetry[F],
       guard: RbacGuard[F]
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    assembleRoutes[F](
+      browseRoutes = MessageRoutes[F](browse, principals, rejections, logger, telemetry, guard),
+      filters = filters,
+      track = track,
+      produce = produce,
+      resend = resend,
+      purge = purge,
+      clusters = clusters,
+      readiness = readiness,
+      principals = principals,
+      rejections = rejections,
+      logger = logger,
+      guard = guard
+    )
+
+  /** The routes, reusing pre-allocated SSE [[Sse.Instruments]] for browse streams across connections. */
+  def routes[F[_]: {Async, Parallel}](
+      browse: BrowseUseCase[F],
+      filters: FilterUseCase[F],
+      track: TrackUseCase[F],
+      produce: ProduceUseCase[F],
+      resend: ResendUseCase[F],
+      purge: PurgeUseCase[F],
+      clusters: List[ClusterId],
+      readiness: List[ReadinessCheck[F]],
+      principals: PrincipalCodec[F],
+      rejections: Counter[F, Long],
+      logger: StructuredLogger[F],
+      browseInstruments: Sse.Instruments[F],
+      guard: RbacGuard[F]
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    assembleRoutes[F](
+      browseRoutes = MessageRoutes[F](browse, principals, rejections, logger, browseInstruments, guard),
+      filters = filters,
+      track = track,
+      produce = produce,
+      resend = resend,
+      purge = purge,
+      clusters = clusters,
+      readiness = readiness,
+      principals = principals,
+      rejections = rejections,
+      logger = logger,
+      guard = guard
+    )
+
+  private def assembleRoutes[F[_]: {Async, Parallel}](
+      browseRoutes: List[ServerEndpoint[Fs2Streams[F], F]],
+      filters: FilterUseCase[F],
+      track: TrackUseCase[F],
+      produce: ProduceUseCase[F],
+      resend: ResendUseCase[F],
+      purge: PurgeUseCase[F],
+      clusters: List[ClusterId],
+      readiness: List[ReadinessCheck[F]],
+      principals: PrincipalCodec[F],
+      rejections: Counter[F, Long],
+      logger: StructuredLogger[F],
+      guard: RbacGuard[F]
   ): List[ServerEndpoint[Fs2Streams[F], F]] = {
     val secured = Securing[F](principals, rejections, logger, guard)
 
     HealthEndpoints.make[F](readiness, capabilityDocument[F](clusters)) ++
-      MessageRoutes[F](browse, principals, rejections, logger, telemetry, guard) ++
+      browseRoutes ++
       // The writes, and the purge plan that precedes the one destructive one. They are
       // `ServerEndpoint[Any, F]` — no stream capability — and widen into this list because Tapir's
       // capability parameter is contravariant: a route that needs nothing of the interpreter runs on

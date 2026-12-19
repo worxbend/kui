@@ -3,7 +3,7 @@ package kui.topic.contract
 import sttp.tapir.CodecFormat.TextPlain
 import sttp.tapir.{query, Codec as TapirCodec, DecodeResult, EndpointInput}
 
-import kui.contracts.KernelDecodeFailure
+import kui.contracts.{KernelDecodeFailure, KernelSchemas}
 import kui.kernel.search.SearchMode
 import kui.kernel.{PageRequest, PageSize, PositiveInt, Sort, SortOrder, ValidationError}
 
@@ -113,12 +113,7 @@ object TopicQueryCodecs {
     DecodeResult.Error(raw, KernelDecodeFailure(error))
 
   given searchModeCodec: TapirCodec[String, SearchMode, TextPlain] =
-    TapirCodec.string.mapDecode(raw =>
-      SearchMode.fromWire(raw) match {
-        case Some(mode) => DecodeResult.Value(mode)
-        case None => refuse(raw, ValidationError.Format(ModeParam, "'plain' or 'fts'", raw))
-      }
-    )(_.wire)
+    KernelSchemas.searchModeCodec
 
   private val sortExpected: String =
     s"<field>${SortSeparator}<asc|desc>, with field one of ${TopicSortField.all.map(_.wire).mkString(", ")}"

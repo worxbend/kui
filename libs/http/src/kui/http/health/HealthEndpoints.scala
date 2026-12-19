@@ -1,7 +1,7 @@
 package kui.http.health
 
 import cats.Parallel
-import cats.effect.kernel.{Clock, Temporal}
+import cats.effect.kernel.{Clock, Ref, Temporal}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import sttp.model.StatusCode
@@ -137,9 +137,20 @@ object HealthEndpoints {
     */
   def report[F[_]: {Temporal, Parallel}](checks: List[ReadinessCheck[F]]): F[ReadinessReport] =
     for {
-      results <- checks
-        .parTraverse(_.bounded)
-        .timeoutTo(ReadinessCheck.TotalBudget, checks.map(check => CheckResult.timedOut(check.name)).pure[F])
+      completed <- Ref.of[F, Map[Int, CheckResult]](Map.empty)
+      indexed = checks.zipWithIndex
+      _ <- indexed
+        .parTraverse_ { (check, index) =>
+          val effective = check.withTimeout(check.timeout.min(ReadinessCheck.TotalBudget))
+          Temporal[F].uncancelable { poll =>
+            poll(effective.bounded).flatMap(result => completed.update(_.updated(index, result)))
+          }
+        }
+        .timeoutTo(ReadinessCheck.TotalBudget, Temporal[F].unit)
+      finished <- completed.get
+      results = indexed.map { (check, index) =>
+        finished.getOrElse(index, CheckResult.timedOut(check.name))
+      }
       now <- Clock[F].realTimeInstant
     } yield ReadinessReport.of(results, now)
 

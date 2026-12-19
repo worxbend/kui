@@ -92,28 +92,6 @@ object MessageEndpoints {
     CursorParam
   }
 
-  /** `FORWARD`/`BACKWARD` and `READ_COMMITTED`/`READ_UNCOMMITTED`, parsed by the contract's own codecs so
-    * that this endpoint and the page endpoint cannot disagree about what a direction is.
-    */
-  private given sttp.tapir.Codec[String, Direction, sttp.tapir.CodecFormat.TextPlain] =
-    BrowseParams.directionCodec
-
-  private given sttp.tapir.Codec[String, IsolationLevel, sttp.tapir.CodecFormat.TextPlain] =
-    BrowseParams.isolationCodec
-
-  /** A serde name, validated at the edge.
-    *
-    * A name that could never have been minted is refused here, with the parameter named, rather than
-    * travelling three layers down to become a "serde not configured" that reads like a deployment problem.
-    */
-  private given sttp.tapir.Codec[String, SerdeName, sttp.tapir.CodecFormat.TextPlain] =
-    sttp.tapir.Codec.string.mapDecode(raw =>
-      SerdeName.fromString(raw) match {
-        case Right(name) => sttp.tapir.DecodeResult.Value(name)
-        case Left(why) => sttp.tapir.DecodeResult.Error(raw, new IllegalArgumentException(why))
-      }
-    )(_.value)
-
   private val base = "internal" / "v1" / ClustersSegment
 
   private val clusterIdPath: EndpointInput[ClusterId] =

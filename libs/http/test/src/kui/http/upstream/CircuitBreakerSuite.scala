@@ -8,6 +8,8 @@ import cats.effect.{Fiber, IO, Outcome, Poll, Unique}
 import cats.syntax.all.*
 import munit.CatsEffectSuite
 import sttp.capabilities.StreamMaxLengthExceededException
+import sttp.client4.{basicRequest, SttpClientException}
+import sttp.model.Uri
 
 import kui.kernel.PositiveInt
 
@@ -362,6 +364,148 @@ final class CircuitBreakerSuite extends CatsEffectSuite {
     assertEquals(CircuitState.HalfOpen.code, 2L)
   }
 
+  test("concurrent closed-state failures after Open do not reset openedAt or emit duplicate Open events") {
+    val program = for {
+      b <- CircuitBreaker.make[IO](upstream, PositiveInt.unsafe(2), reset)
+      eventsRef <- Ref.of[IO, List[CircuitEvent]](Nil)
+      lateStarted <- Deferred[IO, Unit]
+      releaseLate <- Deferred[IO, Unit]
+      result <- b.subscribed.use { stream =>
+        for {
+          collector <- stream.evalMap(ev => eventsRef.update(_ :+ ev)).compile.drain.start
+          late1 <- b
+            .protect(lateStarted.complete(()) *> releaseLate.get *> IO.raiseError[Unit](boom))
+            .attempt
+            .start
+          late2 <- b
+            .protect(releaseLate.get *> IO.raiseError[Unit](boom))
+            .attempt
+            .start
+          _ <- lateStarted.get
+          // Two failures open the circuit while late1 and late2 are already admitted in Closed.
+          _ <- fail(b) *> fail(b)
+          _ <- IO.sleep(10.seconds)
+          // Now release the two concurrent late failures while the circuit is already Open.
+          _ <- releaseLate.complete(())
+          _ <- late1.joinWithNever
+          _ <- late2.joinWithNever
+          _ <- IO.sleep(1.second)
+          eventsAfterLate <- eventsRef.get
+          // Because the late failures did not reset the open timer, only 19s remain (not 30s).
+          _ <- IO.sleep(reset - 10.seconds)
+          probeOutcome <- b.protect(IO.pure("recovered")).attempt
+          finalState <- b.state
+          _ <- collector.cancel
+        } yield (eventsAfterLate, probeOutcome, finalState)
+      }
+    } yield result
+
+    TestControl.executeEmbed(program).map { case (eventsAfterLate, probeOutcome, finalState) =>
+      assertEquals(eventsAfterLate.map(_.state), List(CircuitState.Open))
+      assertEquals(probeOutcome, Right("recovered"))
+      assertEquals(finalState, CircuitState.Closed)
+    }
+  }
+
+  test("a late non-probe failure during HalfOpen does not clobber an active probe") {
+    val program = for {
+      b <- CircuitBreaker.make[IO](upstream, PositiveInt.unsafe(2), reset)
+      lateStarted <- Deferred[IO, Unit]
+      releaseLate <- Deferred[IO, Unit]
+      probeStarted <- Deferred[IO, Unit]
+      releaseProbe <- Deferred[IO, Unit]
+      lateCall <- b
+        .protect(lateStarted.complete(()) *> releaseLate.get *> IO.raiseError[Unit](boom))
+        .attempt
+        .start
+      _ <- lateStarted.get
+      // Open the circuit and advance past resetTimeout so a half-open probe can be admitted.
+      _ <- fail(b) *> fail(b)
+      _ <- IO.sleep(reset + 1.second)
+      probe <- b.protect(probeStarted.complete(()) *> releaseProbe.get.as("probe-ok")).attempt.start
+      _ <- probeStarted.get
+      // Late non-probe failure finishes while probe is actively running in HalfOpen.
+      _ <- releaseLate.complete(())
+      _ <- lateCall.joinWithNever
+      stateWhileProbeActive <- b.state
+      // Because probeInFlight was preserved, another caller is still rejected.
+      concurrentCaller <- b.protect(IO.pure("should-not-run")).attempt
+      _ <- releaseProbe.complete(())
+      probeResult <- probe.joinWithNever
+      finalState <- b.state
+    } yield (stateWhileProbeActive, concurrentCaller, probeResult, finalState)
+
+    TestControl.executeEmbed(program).map {
+      case (stateWhileProbeActive, concurrentCaller, probeResult, finalState) =>
+        assertEquals(stateWhileProbeActive, CircuitState.HalfOpen)
+        assert(concurrentCaller.left.toOption.exists(_.isInstanceOf[CircuitOpenException]))
+        assertEquals(probeResult, Right("probe-ok"))
+        assertEquals(finalState, CircuitState.Closed)
+    }
+  }
+
+  test("resetTimeout uses the monotonic clock and is unaffected by wall-clock NTP steps") {
+    val program = for {
+      wallOffset <- Ref.of[IO, FiniteDuration](1.hour)
+      given Temporal[IO] = offsetWallClockTemporal(Temporal[IO], wallOffset)
+      b <- CircuitBreaker.make[IO](upstream, PositiveInt.unsafe(2), reset)
+      _ <- fail(b) *> fail(b)
+      // Jump wall clock forward 2 hours: must NOT prematurely trigger half-open probe.
+      _ <- wallOffset.set(3.hours)
+      beforeMonotonicReset <- b.protect(IO.unit).attempt
+      // Jump wall clock backward 1 hour while monotonic advances past resetTimeout: MUST admit probe.
+      _ <- wallOffset.set(0.seconds)
+      _ <- IO.sleep(reset + 1.second)
+      afterMonotonicReset <- b.protect(IO.pure("ok")).attempt
+      finalState <- b.state
+    } yield (beforeMonotonicReset, afterMonotonicReset, finalState)
+
+    TestControl.executeEmbed(program).map { case (beforeMonotonicReset, afterMonotonicReset, finalState) =>
+      assert(beforeMonotonicReset.left.toOption.exists(_.isInstanceOf[CircuitOpenException]))
+      assertEquals(afterMonotonicReset, Right("ok"))
+      assertEquals(finalState, CircuitState.Closed)
+    }
+  }
+
+  test("failureCategory classifies sttp-wrapped TLS, DNS, timeout, and connection failures") {
+    val req = basicRequest.get(Uri.unsafeParse("https://registry:8081/subjects"))
+    val cases: List[(Throwable, String)] = List(
+      new SttpClientException.ConnectException(req, new javax.net.ssl.SSLHandshakeException("cert")) -> "tls",
+      new SttpClientException.ConnectException(req, new java.net.UnknownHostException("registry")) -> "dns",
+      new SttpClientException.ConnectException(
+        req,
+        new java.nio.channels.UnresolvedAddressException()
+      ) -> "dns",
+      new SttpClientException.TimeoutException(req, new RuntimeException("deadline")) -> "timeout",
+      new SttpClientException.ReadException(
+        req,
+        new java.net.SocketTimeoutException("read timeout")
+      ) -> "timeout",
+      new RuntimeException("wrapped", new java.net.http.HttpTimeoutException("http timeout")) -> "timeout",
+      new SttpClientException.ConnectException(
+        req,
+        new java.net.ConnectException("refused")
+      ) -> "connection"
+    )
+
+    cases.traverse_ { (error, expectedCategory) =>
+      val program = for {
+        b <- CircuitBreaker.make[IO](upstream, PositiveInt.unsafe(1), reset)
+        events <- b.subscribed.use { stream =>
+          for {
+            collected <- stream.take(1).compile.toList.start
+            _ <- b.protect(IO.raiseError[Unit](error)).attempt
+            ev <- collected.joinWithNever
+          } yield ev
+        }
+      } yield events
+
+      TestControl.executeEmbed(program).map { events =>
+        assertEquals(events.map(_.lastError), List(Some(expectedCategory)), clue = error.toString)
+      }
+    }
+  }
+
   test("healthy closed calls take the lock-free fast path without reading the wall clock") {
     val program = for {
       realTimeReads <- Ref.of[IO, Int](0)
@@ -426,6 +570,39 @@ final class CircuitBreakerSuite extends CatsEffectSuite {
       def deferred[A]: IO[Deferred[IO, A]] = base.deferred
       def monotonic: IO[FiniteDuration] = base.monotonic
       def realTime: IO[FiniteDuration] = realTimeReads.update(_ + 1) *> base.realTime
+      def sleep(time: FiniteDuration): IO[Unit] = base.sleep(time)
+    }
+
+  private def offsetWallClockTemporal(
+      base: Temporal[IO],
+      wallOffset: Ref[IO, FiniteDuration]
+  ): Temporal[IO] =
+    new Temporal[IO] {
+      def pure[A](x: A): IO[A] = base.pure(x)
+      def flatMap[A, B](fa: IO[A])(f: A => IO[B]): IO[B] = base.flatMap(fa)(f)
+      def tailRecM[A, B](a: A)(f: A => IO[Either[A, B]]): IO[B] = base.tailRecM(a)(f)
+      def raiseError[A](e: Throwable): IO[A] = base.raiseError(e)
+      def handleErrorWith[A](fa: IO[A])(f: Throwable => IO[A]): IO[A] = base.handleErrorWith(fa)(f)
+      def forceR[A, B](fa: IO[A])(fb: IO[B]): IO[B] = base.forceR(fa)(fb)
+      def uncancelable[A](body: Poll[IO] => IO[A]): IO[A] = base.uncancelable(body)
+      def canceled: IO[Unit] = base.canceled
+      def onCancel[A](fa: IO[A], fin: IO[Unit]): IO[A] = base.onCancel(fa, fin)
+      def unique: IO[Unique.Token] = base.unique
+      def start[A](fa: IO[A]): IO[Fiber[IO, Throwable, A]] = base.start(fa)
+      def never[A]: IO[A] = base.never
+      def cede: IO[Unit] = base.cede
+      override def racePair[A, B](
+          fa: IO[A],
+          fb: IO[B]
+      ): IO[Either[
+        (Outcome[IO, Throwable, A], Fiber[IO, Throwable, B]),
+        (Fiber[IO, Throwable, A], Outcome[IO, Throwable, B])
+      ]] =
+        base.racePair(fa, fb)
+      def ref[A](a: A): IO[Ref[IO, A]] = base.ref(a)
+      def deferred[A]: IO[Deferred[IO, A]] = base.deferred
+      def monotonic: IO[FiniteDuration] = base.monotonic
+      def realTime: IO[FiniteDuration] = (base.realTime, wallOffset.get).mapN(_ + _)
       def sleep(time: FiniteDuration): IO[Unit] = base.sleep(time)
     }
 

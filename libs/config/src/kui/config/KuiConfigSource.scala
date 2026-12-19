@@ -486,8 +486,8 @@ object KuiConfigSource {
   private def problemFor[A](field: Field[A], layers: Layers): ConfigProblem =
     layers.first(field.key) match {
       case Some((source, raw)) =>
-        val shown = if field.secret then Secret.Redacted else s"'$raw'"
-        val detail = field.read(raw).fold(identity, _ => "could not be read")
+        val shown = if field.secret then Secret.Redacted else s"'${SafeUrl.redactUserInfo(raw)}'"
+        val detail = SafeUrl.redactUserInfo(field.read(raw).fold(identity, _ => "could not be read"))
         ConfigProblem(field.key, s"expected ${field.expectation}; $detail (found $shown)", source)
       case None =>
         ConfigProblem(
@@ -507,7 +507,7 @@ object KuiConfigSource {
       server <- decodeServer[F](layers)
       gateway <- decodeGateway[F](layers, policy)
       telemetry <- decodeTelemetry[F](layers, policy)
-      store <- decodeStore[F](layers)
+      store <- decodeStore[F](layers, policy)
       topics <- decodeTopics[F](layers, policy)
       consumers <- decodeConsumers[F](layers)
       streaming <- decodeStreaming[F](layers)
@@ -520,7 +520,7 @@ object KuiConfigSource {
       // two questions `ConfigReader` declares — what is at this key, and which indices exist under this
       // prefix — and see nothing else of the precedence chain.
       auth <- AuthConfigSection
-        .decode(layers.first, layers.indicesOf)
+        .decode(layers.first, layers.indicesOf, policy)
         .traverse(draft => AuthConfigSection.resolve[F](draft, layers.env, layers.first))
         .map(_.andThen(identity))
       rbac <- Async[F].pure(RbacConfigSection.decode(layers.first, layers.indicesOf))
@@ -821,7 +821,7 @@ object KuiConfigSource {
     * cross-field rules that no single field can check on its own and which are therefore checked here, each
     * producing its own problem so that an operator sees all of them at once.
     */
-  private def decodeStore[F[_]: Async](layers: Layers): F[Problems[StoreConfig]] =
+  private def decodeStore[F[_]: Async](layers: Layers, policy: UrlPolicy): F[Problems[StoreConfig]] =
     for {
       prefix <- read[F, String](
         field(
@@ -881,7 +881,7 @@ object KuiConfigSource {
         field("kui.store.dir", "a directory path", raw => readNonEmpty(raw).map(Path.of(_))),
         layers
       )
-      kafka <- decodeStoreKafka[F](layers)
+      kafka <- decodeStoreKafka[F](layers, policy)
       encryption <- decodeStoreEncryption[F](layers)
       fields = (prefix, replication, minIsr, maxFile, replay, write, dir, kafka, encryption)
         .mapN(StoreConfig.apply)
@@ -913,7 +913,10 @@ object KuiConfigSource {
       }
 
   /** The store cluster's connection, or `None` when no bootstrap servers are configured. */
-  private def decodeStoreKafka[F[_]: Async](layers: Layers): F[Problems[Option[StoreKafkaConfig]]] = {
+  private def decodeStoreKafka[F[_]: Async](
+      layers: Layers,
+      policy: UrlPolicy
+  ): F[Problems[Option[StoreKafkaConfig]]] = {
     val key = "kui.store.kafka.bootstrapServers"
     if layers.first(key).isEmpty then Async[F].pure(none[StoreKafkaConfig].validNel)
     else
@@ -923,7 +926,7 @@ object KuiConfigSource {
           layers
         )
         security <- ClusterSecurityConfig
-          .decode("kui.store.kafka.security", layers.first)
+          .decode("kui.store.kafka.security", layers.first, policy)
           .traverse(draft => ClusterSecurityConfig.resolve[F](draft, layers.env, layers.first))
           .map(_.andThen(identity))
         properties = propertiesUnder(layers, "kui.store.kafka.properties")
@@ -2289,7 +2292,7 @@ object KuiConfigSource {
       )
       readOnly <- read[F, Boolean](field(s"$prefix.readOnly", "true or false", readBoolean, false), layers)
       security <- ClusterSecurityConfig
-        .decode(s"$prefix.security", layers.first)
+        .decode(s"$prefix.security", layers.first, policy)
         .traverse(draft => ClusterSecurityConfig.resolve[F](draft, layers.env, layers.first))
         .map(_.andThen(identity))
       admin <- decodeAdminTuning[F](layers, index)

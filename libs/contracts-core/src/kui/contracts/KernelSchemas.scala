@@ -1,9 +1,14 @@
 package kui.contracts
 
+import java.util.Locale
+
 import sttp.tapir.CodecFormat.TextPlain
 import sttp.tapir.{Codec as TapirCodec, DecodeResult, Schema}
 
 import kui.kernel.*
+import kui.kernel.browse.{Direction, IsolationLevel}
+import kui.kernel.search.SearchMode
+import kui.kernel.serde.SerdeName
 
 /** The Tapir half of the kernel's wire form: what an identifier looks like in generated documentation, and
   * how it is read out of a path or a query string.
@@ -190,6 +195,43 @@ object KernelSchemas {
     TapirCodec.long.mapDecode(raw => decoded(raw.toString, ByteSize.from(raw)))(_.value)
 
   given Schema[PageToken] = Schema.string[PageToken].description("An opaque continuation token")
+
+  given pageTokenCodec: TapirCodec[String, PageToken, TextPlain] =
+    TapirCodec.string.mapDecode(raw => decoded(raw, PageToken.from(raw)))(_.value)
+
+  given Schema[SerdeName] =
+    Schema.string[SerdeName].description("a serde name: ^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
+
+  given serdeNameCodec: TapirCodec[String, SerdeName, TextPlain] =
+    TapirCodec.string.mapDecode(raw => decoded(raw, SerdeName.from(raw)))(_.value)
+
+  given Schema[SearchMode] = Schema.string[SearchMode].description("plain or fts")
+
+  given searchModeCodec: TapirCodec[String, SearchMode, TextPlain] = TapirCodec.string.mapDecode(raw =>
+    decoded(
+      raw,
+      SearchMode
+        .fromWire(raw)
+        .toRight(ValidationError.Format("mode", "'plain' or 'fts'", raw))
+    )
+  )(_.wire)
+
+  given Schema[Direction] = Schema.string[Direction].description("FORWARD or BACKWARD")
+
+  /** `FORWARD` or `BACKWARD`, case-insensitively and trimmed, because a hand-written URL should not fail on
+    * capitals.
+    */
+  given directionCodec: TapirCodec[String, Direction, TextPlain] = TapirCodec.string.mapDecode(raw =>
+    decoded(raw, Direction.from(raw.trim.toUpperCase(Locale.ROOT)))
+  )(_.wire)
+
+  given Schema[IsolationLevel] =
+    Schema.string[IsolationLevel].description("READ_UNCOMMITTED or READ_COMMITTED")
+
+  /** `READ_UNCOMMITTED` or `READ_COMMITTED`, case-insensitively and trimmed. */
+  given isolationLevelCodec: TapirCodec[String, IsolationLevel, TextPlain] =
+    TapirCodec.string
+      .mapDecode(raw => decoded(raw, IsolationLevel.from(raw.trim.toUpperCase(Locale.ROOT))))(_.wire)
 
   given Schema[SortOrder] = Schema.string[SortOrder].description("asc or desc")
 

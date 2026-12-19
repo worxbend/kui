@@ -131,10 +131,13 @@ object LagPollUseCase {
               hint <- degradedHint
               current = snapshot.value.getOrElse(GroupSnapshot.empty(java.time.Instant.EPOCH))
               parsed = since.flatMap(LagToken.parse)
-              // A token from another cluster, or one more than a pass old, is answered in full: the
-              // one previous snapshot is all that is kept, and a client that has been away longer is
-              // better served by everything than by a delta computed against a gap.
-              usable = parsed.exists((id, version) => id == cluster && version == current.version - 1L)
+              // A token from another cluster, one more than a pass old, or one whose matching previous
+              // snapshot is absent or concurrently shifted by a newer refresh is answered in full: the
+              // one previous snapshot is all that is kept, and a client that has been away longer (or raced
+              // a refresh) is better served by everything than by a delta computed against the wrong pass.
+              usable =
+                parsed.exists((id, version) => id == cluster && version == current.version - 1L) &&
+                  previous.exists(_.version == current.version - 1L)
               caughtUp = parsed.exists((id, version) => id == cluster && version == current.version)
               (changed, gone) =
                 if caughtUp then (Nil, Nil)

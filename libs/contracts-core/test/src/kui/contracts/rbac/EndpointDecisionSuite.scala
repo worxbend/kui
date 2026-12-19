@@ -622,4 +622,206 @@ final class EndpointDecisionSuite extends FunSuite {
       )
     )
   }
+
+  // -- accessRequest preserves RequestBody altering actions for Rbac.decide -------------------------
+
+  test("accessRequest preserves RequestBody altering actions so Rbac.decide enforces readOnlyGate") {
+    val request = EndpointAuthorization
+      .accessRequest(
+        createTopic,
+        Some(cluster),
+        List("api", "v1", "clusters", "local", "topics")
+      )
+      .getOrElse(fail("accessRequest should succeed for createTopic"))
+
+    assertEquals(
+      Rbac.decide(RbacPolicy.Disabled, Principal.Anonymous, ClusterFlags(readOnly = true), request),
+      Decision.Denied(DenialReason.ReadOnlyCluster(cluster, Set(Action.TopicCreate)))
+    )
+    assertEquals(
+      Rbac.decide(
+        policyGranting("payments\\..*", Action.TopicCreate),
+        principal("reader"),
+        ClusterFlags(readOnly = true),
+        request
+      ),
+      Decision.Denied(DenialReason.ReadOnlyCluster(cluster, Set(Action.TopicCreate)))
+    )
+    assertEquals(
+      Rbac.decide(
+        policyGranting("payments\\..*", Action.TopicCreate),
+        principal("reader"),
+        ClusterFlags.Writable,
+        request
+      ),
+      Decision.Allowed
+    )
+    assertEquals(
+      Rbac.decide(
+        policyGranting("payments\\..*", Action.TopicView),
+        principal("reader"),
+        ClusterFlags.Writable,
+        request
+      ),
+      Decision.Denied(DenialReason.MissingActions(Resource.Topic, None, Set(Action.TopicCreate)))
+    )
+  }
+
+  test("a body-named Connector requirement falls back to parent Connect grants via onParentConnect") {
+    val createConnector: Endpoint[?, ?, ErrorEnvelope, ?, Any] =
+      KuiEndpoint.internal.post
+        .in("internal" / "v1" / "clusters" / path[String]("clusterId") / "connectors")
+        .name("connector.create")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization.one(
+            "connector.create",
+            ResourceRequirement.inBody(Resource.Connector, "name", Action.ConnectorCreate)
+          )
+        )
+
+    val parentConnectPolicy = policyGranting("payments", Action.ConnectCreate)
+    val segments = List("api", "v1", "clusters", "local", "connectors")
+
+    assertEquals(
+      EndpointDecision.decide(
+        parentConnectPolicy,
+        principal("reader"),
+        ClusterFlags.Writable,
+        createConnector,
+        Some(cluster),
+        segments
+      ),
+      Right(Decision.Allowed)
+    )
+  }
+
+  // -- ConnectorPath composite seam with parent Connect fallback ------------------------------------
+
+  private val operateConnector: Endpoint[?, ?, ErrorEnvelope, ?, Any] =
+    KuiEndpoint.internal.post
+      .in(
+        "internal" / "v1" / "clusters" / path[String]("clusterId") / "connect" /
+          path[String]("connectName") / "connectors" / path[String]("connectorName") / "restart"
+      )
+      .name("connect.connector.restart")
+      .attribute(
+        EndpointAuthorization.Key,
+        EndpointAuthorization.one(
+          "connect.connector.restart",
+          ResourceRequirement.connector("connectName", "connectorName", Action.ConnectorOperate)
+        )
+      )
+
+  test("ConnectorPath accepts CONNECTOR grants matching <connect>/<connector> and parent CONNECT grants") {
+    val segments =
+      List("api", "v1", "clusters", "local", "connect", "payments", "connectors", "orders-sink", "restart")
+    val connectorGrant = policyGranting("payments/orders-sink", Action.ConnectorOperate)
+    val otherConnectorGrant = policyGranting("payments/other-sink", Action.ConnectorOperate)
+    val parentConnectGrant = policyGranting("payments", Action.ConnectOperate)
+    val otherConnectGrant = policyGranting("analytics", Action.ConnectOperate)
+
+    assertEquals(
+      EndpointDecision.decide(
+        connectorGrant,
+        principal("reader"),
+        ClusterFlags.Writable,
+        operateConnector,
+        Some(cluster),
+        segments
+      ),
+      Right(Decision.Allowed)
+    )
+    assertEquals(
+      EndpointDecision.decide(
+        parentConnectGrant,
+        principal("reader"),
+        ClusterFlags.Writable,
+        operateConnector,
+        Some(cluster),
+        segments
+      ),
+      Right(Decision.Allowed)
+    )
+    assert(
+      EndpointDecision
+        .decide(
+          otherConnectorGrant,
+          principal("reader"),
+          ClusterFlags.Writable,
+          operateConnector,
+          Some(cluster),
+          segments
+        )
+        .exists(!_.isAllowed)
+    )
+    assert(
+      EndpointDecision
+        .decide(
+          otherConnectGrant,
+          principal("reader"),
+          ClusterFlags.Writable,
+          operateConnector,
+          Some(cluster),
+          segments
+        )
+        .exists(!_.isAllowed)
+    )
+  }
+
+  test("ConnectorPath fails closed when either path parameter is missing from endpoint or request") {
+    val missingConnectParam: Endpoint[?, ?, ErrorEnvelope, ?, Any] =
+      KuiEndpoint.internal.post
+        .in(
+          "internal" / "v1" / "clusters" / path[String]("clusterId") / "connectors" / path[String](
+            "connectorName"
+          )
+        )
+        .name("connector.bad1")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization.one(
+            "connector.bad1",
+            ResourceRequirement.connector("connectName", "connectorName", Action.ConnectorOperate)
+          )
+        )
+
+    val missingConnectorParam: Endpoint[?, ?, ErrorEnvelope, ?, Any] =
+      KuiEndpoint.internal.post
+        .in(
+          "internal" / "v1" / "clusters" / path[String]("clusterId") / "connect" / path[String]("connectName")
+        )
+        .name("connector.bad2")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization.one(
+            "connector.bad2",
+            ResourceRequirement.connector("connectName", "connectorName", Action.ConnectorOperate)
+          )
+        )
+
+    assert(
+      EndpointAuthorization
+        .accessRequest(
+          missingConnectParam,
+          Some(cluster),
+          List("api", "v1", "clusters", "local", "connectors", "orders-sink")
+        )
+        .isLeft
+    )
+    assert(
+      EndpointAuthorization
+        .accessRequest(
+          missingConnectorParam,
+          Some(cluster),
+          List("api", "v1", "clusters", "local", "connect", "payments")
+        )
+        .isLeft
+    )
+    assert(
+      EndpointAuthorization
+        .accessRequest(operateConnector, Some(cluster), List("payments", "orders-sink"))
+        .isLeft
+    )
+  }
 }

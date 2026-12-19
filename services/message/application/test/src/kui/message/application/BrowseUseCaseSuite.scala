@@ -7,6 +7,7 @@ import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 import cats.Applicative
 import cats.effect.kernel.{Clock, Concurrent}
+import cats.effect.testkit.TestControl
 import cats.effect.{IO, Ref}
 import cats.syntax.all.*
 import fs2.Stream
@@ -1091,5 +1092,182 @@ final class BrowseUseCaseSuite extends KuiIOSuite {
       )
       resolved <- resolutions.get
     } yield assertEquals(resolved, 0)
+  }
+
+  // ----------------------------------------------------------------- bounded assignedStarts on ending
+
+  test("withUnseenPartitions passes the remaining deadline to assignedStartsWithin and finishes promptly") {
+    val seen = PartitionId.unsafe(0)
+    val scanBudget = PollBudget.unsafe(100, 1L << 20, 10.seconds)
+
+    val program = for {
+      observedTimeouts <- Ref.of[IO, List[FiniteDuration]](Nil)
+      slowSource = new RecordSource[IO] {
+        override def scan(
+            request: BrowseRequest,
+            budget: PollBudget,
+            upperOffsets: Map[PartitionId, Offset]
+        ): Stream[IO, ScanEvent] =
+          Stream.exec(IO.sleep(4.seconds)) ++
+            Stream.emit(ScanEvent.Record(raw(0, "one"))) ++
+            Stream.emit(ScanEvent.Completed(ScanCompletion.RecordBudget))
+
+        def browse(request: BrowseRequest, budget: PollBudget): Stream[IO, Either[KuiError, RawRecord]] =
+          Stream.raiseError[IO](new AssertionError("BrowseUseCase must consume scan, not browse"))
+
+        def assignedStarts(request: BrowseRequest): IO[Either[KuiError, Map[PartitionId, Offset]]] =
+          IO.raiseError(
+            new AssertionError("BrowseUseCase must call assignedStartsWithin, not assignedStarts")
+          )
+
+        override def assignedStartsWithin(
+            request: BrowseRequest,
+            timeout: FiniteDuration
+        ): IO[Either[KuiError, Map[PartitionId, Offset]]] =
+          observedTimeouts.update(_ :+ timeout) *>
+            IO.never[Either[KuiError, Map[PartitionId, Offset]]]
+              .timeoutTo(
+                timeout,
+                IO.pure(
+                  Left(kui.kernel.error.InfrastructureError.Timeout("assignedStarts", timeout.toMillis))
+                )
+              )
+      }
+      browse = BrowseUseCase.make[IO](
+        clusters,
+        serdes("<nothing fails>"),
+        slowSource,
+        CursorCodec.hmacSha256[IO](key),
+        FilterSource.unsupported[IO],
+        RecordMasking.none[IO]
+      )
+      start <- IO.monotonic
+      produced <- browse.browse(request(limit = 1), scanBudget).compile.toList
+      finish <- IO.monotonic
+      timeouts <- observedTimeouts.get
+      token = produced.lastOption match {
+        case Some(BrowseEvent.Finished(BrowseEnd.Limit, Some(cursor))) => cursor
+        case other => fail(s"expected Finished(Limit, Some(cursor)), got $other")
+      }
+      decoded <- CursorCodec.hmacSha256[IO](key).decode(token, (cluster, topic), Instant.EPOCH)
+    } yield (timeouts, finish - start, decoded.map(_.perPartitionNext))
+
+    TestControl.executeEmbed(program).map { case (timeouts, totalElapsed, perPartitionNext) =>
+      assertEquals(timeouts, List(6.seconds))
+      assertEquals(totalElapsed, 10.seconds)
+      assertEquals(perPartitionNext, Right(Map(seen -> Offset.unsafe(1L))))
+    }
+  }
+
+  test("withUnseenPartitions short-circuits without I/O when all requested partitions were already seen") {
+    val p0 = PartitionId.unsafe(0)
+    val p1 = PartitionId.unsafe(1)
+    val explicitRequest = BrowseRequest
+      .of(
+        cluster = cluster,
+        topic = topic,
+        seek = SeekMode.Beginning,
+        direction = Some(Direction.Forward),
+        partitions = Some(Set(p0, p1)),
+        limit = Some(2),
+        isolation = None,
+        keySerde = None,
+        valueSerde = None,
+        stringFilter = None,
+        filter = None,
+        live = false
+      )
+      .getOrElse(fail("valid browse request"))
+
+    val twoSeen = List(
+      raw(0, "p0-0").copy(partition = p0),
+      raw(0, "p1-0").copy(partition = p1)
+    )
+
+    for {
+      calls <- Ref.of[IO, Int](0)
+      countingSource = new RecordSource[IO] {
+        def browse(request: BrowseRequest, budget: PollBudget): Stream[IO, Either[KuiError, RawRecord]] =
+          Stream.emits(twoSeen.map(_.asRight[KuiError]))
+
+        def assignedStarts(request: BrowseRequest): IO[Either[KuiError, Map[PartitionId, Offset]]] =
+          calls.update(_ + 1).as(Right(Map(p0 -> Offset.unsafe(0L), p1 -> Offset.unsafe(0L))))
+
+        override def assignedStartsWithin(
+            request: BrowseRequest,
+            timeout: FiniteDuration
+        ): IO[Either[KuiError, Map[PartitionId, Offset]]] =
+          calls.update(_ + 1).as(Right(Map(p0 -> Offset.unsafe(0L), p1 -> Offset.unsafe(0L))))
+      }
+      browse = BrowseUseCase.make[IO](
+        clusters,
+        serdes("<nothing fails>"),
+        countingSource,
+        CursorCodec.hmacSha256[IO](key),
+        FilterSource.unsupported[IO],
+        RecordMasking.none[IO]
+      )
+      produced <- events(browse, explicitRequest)
+      asked <- calls.get
+      token = produced.lastOption match {
+        case Some(BrowseEvent.Finished(BrowseEnd.Limit, Some(cursor))) => cursor
+        case other => fail(s"expected Finished(Limit, Some(cursor)), got $other")
+      }
+      decoded <- CursorCodec.hmacSha256[IO](key).decode(token, (cluster, topic), Instant.EPOCH)
+    } yield {
+      assertEquals(asked, 0, clue = "all explicitly requested partitions were already seen")
+      assertEquals(
+        decoded.map(_.perPartitionNext),
+        Right(Map(p0 -> Offset.unsafe(1L), p1 -> Offset.unsafe(1L)))
+      )
+    }
+  }
+
+  test("withUnseenPartitions skips assignedStartsWithin when elapsed has reached the budget deadline") {
+    val scanBudget = PollBudget.unsafe(100, 1L << 20, 5.seconds)
+
+    val program = for {
+      calls <- Ref.of[IO, Int](0)
+      slowSource = new RecordSource[IO] {
+        override def scan(
+            request: BrowseRequest,
+            budget: PollBudget,
+            upperOffsets: Map[PartitionId, Offset]
+        ): Stream[IO, ScanEvent] =
+          Stream.exec(IO.sleep(5.seconds)) ++
+            Stream.emit(ScanEvent.Record(raw(0, "one"))) ++
+            Stream.emit(ScanEvent.Completed(ScanCompletion.RecordBudget))
+
+        def browse(request: BrowseRequest, budget: PollBudget): Stream[IO, Either[KuiError, RawRecord]] =
+          Stream.raiseError[IO](new AssertionError("BrowseUseCase must consume scan, not browse"))
+
+        def assignedStarts(request: BrowseRequest): IO[Either[KuiError, Map[PartitionId, Offset]]] =
+          calls.update(_ + 1).as(Right(Map.empty))
+
+        override def assignedStartsWithin(
+            request: BrowseRequest,
+            timeout: FiniteDuration
+        ): IO[Either[KuiError, Map[PartitionId, Offset]]] =
+          calls.update(_ + 1).as(Right(Map.empty))
+      }
+      browse = BrowseUseCase.make[IO](
+        clusters,
+        serdes("<nothing fails>"),
+        slowSource,
+        CursorCodec.hmacSha256[IO](key),
+        FilterSource.unsupported[IO],
+        RecordMasking.none[IO]
+      )
+      produced <- browse.browse(request(limit = 1), scanBudget).compile.toList
+      asked <- calls.get
+    } yield (asked, produced.lastOption)
+
+    TestControl.executeEmbed(program).map { case (asked, last) =>
+      assertEquals(asked, 0)
+      assert(last match {
+        case Some(BrowseEvent.Finished(BrowseEnd.Limit, Some(_))) => true
+        case _ => false
+      })
+    }
   }
 }

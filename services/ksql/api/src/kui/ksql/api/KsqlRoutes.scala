@@ -108,7 +108,18 @@ object KsqlRoutes {
           answer <- ksql.stream(principal, cluster, statement)
         } yield answer.map { rows =>
           Sse.encode(
-            Sse.stream(frames(rows, correlationId), config, KsqlApi.StreamName, telemetry, logger)
+            Sse.stream(
+              Sse.withErrorEvent(
+                frames(rows, correlationId),
+                correlationId,
+                logger,
+                KsqlApi.StreamName
+              ),
+              config,
+              KsqlApi.StreamName,
+              telemetry,
+              logger
+            )
           )
         }
       }

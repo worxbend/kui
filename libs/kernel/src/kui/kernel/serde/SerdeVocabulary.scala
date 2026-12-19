@@ -13,6 +13,10 @@
   */
 package kui.kernel.serde
 
+import scala.util.matching.Regex
+
+import kui.kernel.{Checks, ValidationError}
+
 /** The name a serde is known by: in configuration, in the picker, in the `serde` attribute of a metric, and
   * in the marker the browser draws on a row whose decode fell back.
   *
@@ -27,7 +31,10 @@ opaque type SerdeName = String
 
 object SerdeName {
 
-  private val Pattern: String = "^[A-Za-z][A-Za-z0-9_.-]{0,63}$"
+  private val Field: Predef.String = "serdeName"
+  private val Pattern: Regex = "^[A-Za-z][A-Za-z0-9_.-]{0,63}$".r
+  private val Expected: Predef.String =
+    "1 to 64 characters, starting with a letter, then letters, digits, '_', '.' or '-'"
 
   /** The terminal case of resolution: the serde that cannot fail. Named as Kafbat names it. */
   val Fallback: SerdeName = "Fallback"
@@ -50,13 +57,11 @@ object SerdeName {
     */
   val SchemaRegistry: SerdeName = "SchemaRegistry"
 
+  def from(raw: Predef.String): Either[ValidationError, SerdeName] =
+    Checks.matching(Field, Pattern, Expected)(raw)
+
   def fromString(raw: Predef.String): Either[Predef.String, SerdeName] =
-    if raw.matches(Pattern) then Right(raw)
-    else
-      Left(
-        s"'$raw' is not a serde name: 1 to 64 characters, starting with a letter, then letters, " +
-          "digits, '_', '.' or '-'"
-      )
+    from(raw).left.map(_.message)
 
   /** Wraps a name that is already known to be well formed — a literal in this file or in a test. */
   def unsafe(raw: Predef.String): SerdeName = raw

@@ -1,5 +1,7 @@
 package kui.topic.domain
 
+import scala.annotation.tailrec
+
 import kui.kernel.TopicName
 
 /** The cluster-wide totals the topics list draws above its table.
@@ -62,16 +64,107 @@ object TopicStatistics {
     * refusal rules are otherwise exactly the single-argument `of`'s, applied to the visible subset.
     */
   def of(snapshot: TopicSnapshot, visible: TopicName => Boolean): TopicStatistics = {
-    val topics = snapshot.topics.filter(row => visible(row.name))
-    val incomplete = snapshot.incomplete.keys.count(visible)
-    val described = incomplete == 0
+    val topics = snapshot.topics
+    val topicLen = topics.length
 
-    TopicStatistics(
-      topicCount = snapshot.names.count(visible),
-      partitionCount = Option.when(described)(topics.map(_.partitionCount.toLong).sum),
-      sizeBytes = if described then Aggregate.sumOrRefuse(topics.map(_.sizeBytes)) else None,
-      incompleteTopics = incomplete
-    )
+    @tailrec
+    def scanTopics(
+        index: Int,
+        visibleTopics: Int,
+        partitionSum: Long,
+        sizeSum: Long,
+        allSizesPresent: Boolean,
+        visibleIncomplete: Int,
+        extraVisibleIncomplete: Int
+    ): TopicStatistics =
+      if index >= topicLen then {
+        val described = visibleIncomplete == 0
+        TopicStatistics(
+          topicCount = visibleTopics + extraVisibleIncomplete,
+          partitionCount = Option.when(described)(partitionSum),
+          sizeBytes = Option.when(described && allSizesPresent)(sizeSum),
+          incompleteTopics = visibleIncomplete
+        )
+      } else {
+        val row = topics(index)
+        if visible(row.name) then {
+          if visibleIncomplete == 0 then {
+            val nextAllSizes = allSizesPresent && row.sizeBytes.isDefined
+            val nextSizeSum =
+              if !allSizesPresent then 0L
+              else
+                row.sizeBytes match {
+                  case Some(bytes) => sizeSum + bytes
+                  case None => 0L
+                }
+            scanTopics(
+              index = index + 1,
+              visibleTopics = visibleTopics + 1,
+              partitionSum = partitionSum + row.partitionCount.toLong,
+              sizeSum = nextSizeSum,
+              allSizesPresent = nextAllSizes,
+              visibleIncomplete = visibleIncomplete,
+              extraVisibleIncomplete = extraVisibleIncomplete
+            )
+          } else
+            scanTopics(
+              index = index + 1,
+              visibleTopics = visibleTopics + 1,
+              partitionSum = 0L,
+              sizeSum = 0L,
+              allSizesPresent = false,
+              visibleIncomplete = visibleIncomplete,
+              extraVisibleIncomplete = extraVisibleIncomplete
+            )
+        } else
+          scanTopics(
+            index = index + 1,
+            visibleTopics = visibleTopics,
+            partitionSum = partitionSum,
+            sizeSum = sizeSum,
+            allSizesPresent = allSizesPresent,
+            visibleIncomplete = visibleIncomplete,
+            extraVisibleIncomplete = extraVisibleIncomplete
+          )
+      }
+
+    if snapshot.incomplete.isEmpty then
+      scanTopics(
+        index = 0,
+        visibleTopics = 0,
+        partitionSum = 0L,
+        sizeSum = 0L,
+        allSizesPresent = true,
+        visibleIncomplete = 0,
+        extraVisibleIncomplete = 0
+      )
+    else {
+      val incompleteKeys = snapshot.incomplete.keysIterator
+
+      @tailrec
+      def scanIncomplete(visibleIncomplete: Int, extraVisibleIncomplete: Int): TopicStatistics =
+        if !incompleteKeys.hasNext then
+          scanTopics(
+            index = 0,
+            visibleTopics = 0,
+            partitionSum = 0L,
+            sizeSum = 0L,
+            allSizesPresent = true,
+            visibleIncomplete = visibleIncomplete,
+            extraVisibleIncomplete = extraVisibleIncomplete
+          )
+        else {
+          val name = incompleteKeys.next()
+          if visible(name) then {
+            val extra =
+              if snapshot.byName.contains(name) then extraVisibleIncomplete
+              else extraVisibleIncomplete + 1
+            scanIncomplete(visibleIncomplete + 1, extra)
+          } else scanIncomplete(visibleIncomplete, extraVisibleIncomplete)
+        }
+
+      scanIncomplete(0, 0)
+    }
   }
 
   given CanEqual[TopicStatistics, TopicStatistics] = CanEqual.derived

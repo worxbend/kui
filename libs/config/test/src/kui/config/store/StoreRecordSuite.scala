@@ -98,6 +98,42 @@ final class StoreRecordSuite extends KuiSuite {
     assertEquals(SecretJson.encoder(secret), marker)
   }
 
+  test("secretDecoderRejectsSiblingKeysAndBareStrings") {
+    val withSibling = Json.obj(
+      SecretJson.PlaintextField -> Json.fromString("hunter2"),
+      "extra" -> Json.fromInt(1)
+    )
+    assert(SecretJson.decoder.decodeJson(withSibling).isLeft, "sibling keys must not decode as Secret")
+    assert(SecretJson.decoder.decodeJson(Json.fromString("hunter2")).isLeft, "bare string must not decode")
+    assert(SecretJson.decoder.decodeJson(Json.obj()).isLeft, "empty object must not decode")
+  }
+
+  test("storeRecordAndStoreChangeUpsertedRedactPayloadInToString") {
+    val canary = "super-secret-plaintext-canary-98765"
+    val record = StoreRecord.create(
+      StoreKey(StoreSection.Cluster, "prod-eu"),
+      Json.obj(
+        "security" -> Json.obj(
+          "password" -> Json.obj(SecretJson.PlaintextField -> Json.fromString(canary))
+        )
+      ),
+      "kui-test/1",
+      Instant.parse("2026-09-03T10:15:30Z")
+    )
+    val recordRendered = record.toString
+    val changeRendered = StoreChange.Upserted(record).toString
+
+    assert(recordRendered.contains("cluster/prod-eu"), recordRendered)
+    assert(recordRendered.contains("payload=<redacted>"), recordRendered)
+    assert(!recordRendered.contains(canary), recordRendered)
+    assert(!recordRendered.contains(SecretJson.PlaintextField), recordRendered)
+
+    assert(changeRendered.contains("cluster/prod-eu"), changeRendered)
+    assert(changeRendered.contains("payload=<redacted>"), changeRendered)
+    assert(!changeRendered.contains(canary), changeRendered)
+    assert(!changeRendered.contains(SecretJson.PlaintextField), changeRendered)
+  }
+
   test("plaintextPathsFindsEveryMarker") {
     val marker = (value: String) => Json.obj(SecretJson.PlaintextField -> Json.fromString(value))
     val payload = Json.obj(

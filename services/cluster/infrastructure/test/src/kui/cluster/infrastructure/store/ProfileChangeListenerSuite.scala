@@ -91,14 +91,14 @@ final class ProfileChangeListenerSuite extends KuiIOSuite {
   private def listening[A](
       reconcile: List[ClusterProfile] => IO[Unit],
       initial: Map[ClusterId, ProfileVersion] = Map.empty
-  )(use: (ProfileChangeListener[IO], StubConfigStore, ClusterConfigStoreAdapter.type) => IO[A]): IO[A] =
+  )(use: (ProfileChangeListener[IO], StubConfigStore) => IO[A]): IO[A] =
     for {
       store <- StubConfigStore()
       logger <- FakeStructuredLogger[IO]
       result <- ClusterConfigStoreAdapter
         .resource[IO](store, logger)
         .flatMap(adapter => ProfileChangeListener.resource[IO](adapter, reconcile, logger, initial))
-        .use(listener => use(listener, store, ClusterConfigStoreAdapter))
+        .use(listener => use(listener, store))
     } yield result
 
   private def recordFor(p: ClusterProfile, version: Long): StoreRecord =
@@ -113,25 +113,26 @@ final class ProfileChangeListenerSuite extends KuiIOSuite {
     )
 
   test("aStoreChangeReachesTheRegistryOnceAndIsPublished") {
-    for {
-      reconciles <- Ref.of[IO, Int](0)
-      seen <- listening(_ => reconciles.update(_ + 1)) { (listener, store, adapter) =>
-        for {
-          _ <- store.hold(recordFor(profile("prod", 1L), 1L))
-          _ <- store.push(StoreChange.Upserted(recordFor(profile("prod", 1L), 1L)))
-          _ <- eventually(listener.known)(_.nonEmpty)
-          // The same record again: the read-your-writes echo. It must change nothing.
-          _ <- store.push(StoreChange.Upserted(recordFor(profile("prod", 1L), 1L)))
-          _ <- IO.sleep(100.millis)
-          known <- listener.known
-          _ = assert(adapter.keyFor(ClusterId.unsafe("prod")).isRight)
-        } yield known
+    TestControl.executeEmbed(
+      for {
+        reconciles <- Ref.of[IO, Int](0)
+        seen <- listening(_ => reconciles.update(_ + 1)) { (listener, store) =>
+          for {
+            _ <- store.hold(recordFor(profile("prod", 1L), 1L))
+            _ <- store.push(StoreChange.Upserted(recordFor(profile("prod", 1L), 1L)))
+            _ <- eventually(listener.known)(_.nonEmpty)
+            // The same record again: the read-your-writes echo. It must change nothing.
+            _ <- store.push(StoreChange.Upserted(recordFor(profile("prod", 1L), 1L)))
+            _ <- IO.sleep(10.seconds)
+            known <- listener.known
+          } yield known
+        }
+        count <- reconciles.get
+      } yield {
+        assertEquals(seen.get(ClusterId.unsafe("prod")).map(_.value), Some(1L))
+        assertEquals(count, 1)
       }
-      count <- reconciles.get
-    } yield {
-      assertEquals(seen.get(ClusterId.unsafe("prod")).map(_.value), Some(1L))
-      assertEquals(count, 1)
-    }
+    )
   }
 
   test("deletingTheOnlyStoredClusterKnownAtStartupReconcilesImmediately") {
@@ -139,32 +140,40 @@ final class ProfileChangeListenerSuite extends KuiIOSuite {
     // empty list, found nothing, skipped the reconcile, and left the deleted cluster live until a restart.
     val prod = profile("prod", 1L)
 
-    for {
-      reconciled <- Ref.of[IO, List[List[ClusterProfile]]](Nil)
-      known <- listening(
-        profiles => reconciled.update(_ :+ profiles),
-        initial = Map(prod.id -> prod.version)
-      ) { (listener, store, adapter) =>
-        for {
-          _ <- store.push(StoreChange.Deleted(adapter.keyFor(prod.id).toOption.get, 2L, StubConfigStore.At))
-          _ <- eventually(reconciled.get)(_.nonEmpty)
-          // The versions are committed only after the reconcile succeeded, so wait for the commit too.
-          result <- eventually(listener.known)(_.isEmpty)
-        } yield result
+    TestControl.executeEmbed(
+      for {
+        reconciled <- Ref.of[IO, List[List[ClusterProfile]]](Nil)
+        known <- listening(
+          profiles => reconciled.update(_ :+ profiles),
+          initial = Map(prod.id -> prod.version)
+        ) { (listener, store) =>
+          for {
+            _ <- store.push(
+              StoreChange.Deleted(
+                ClusterConfigStoreAdapter.keyFor(prod.id).toOption.get,
+                2L,
+                StubConfigStore.At
+              )
+            )
+            _ <- eventually(reconciled.get)(_.nonEmpty)
+            // The versions are committed only after the reconcile succeeded, so wait for the commit too.
+            result <- eventually(listener.known)(_.isEmpty)
+          } yield result
+        }
+        calls <- reconciled.get
+      } yield {
+        assertEquals(calls, List(Nil))
+        assertEquals(known, Map.empty[ClusterId, ProfileVersion])
+        // The pure half names it: a removal, not silence.
+        assertEquals(
+          ProfileChangeListener
+            .diff(Map(prod.id -> prod.version), Nil, at)
+            ._2
+            .map(e => (e.clusterId.value, e.kind)),
+          List(("prod", ProfileChanged.Kind.Removed))
+        )
       }
-      calls <- reconciled.get
-    } yield {
-      assertEquals(calls, List(Nil))
-      assertEquals(known, Map.empty[ClusterId, ProfileVersion])
-      // The pure half names it: a removal, not silence.
-      assertEquals(
-        ProfileChangeListener
-          .diff(Map(prod.id -> prod.version), Nil, at)
-          ._2
-          .map(e => (e.clusterId.value, e.kind)),
-        List(("prod", ProfileChanged.Kind.Removed))
-      )
-    }
+    )
   }
 
   test("aSeededListenerDoesNotAnnounceStartupClustersAsAdded") {
@@ -173,171 +182,191 @@ final class ProfileChangeListenerSuite extends KuiIOSuite {
     val prod = profile("prod", 1L)
     val staging = profile("staging", 1L)
 
-    for {
-      reconciled <- Ref.of[IO, List[List[ClusterProfile]]](Nil)
-      known <- listening(
-        profiles => reconciled.update(_ :+ profiles),
-        initial = Map(prod.id -> prod.version)
-      ) { (listener, store, _) =>
-        for {
-          _ <- store.hold(recordFor(prod, 1L))
-          _ <- store.hold(recordFor(staging, 1L))
-          _ <- store.push(StoreChange.Upserted(recordFor(staging, 1L)))
-          result <- eventually(listener.known)(_.contains(staging.id))
-        } yield result
+    TestControl.executeEmbed(
+      for {
+        reconciled <- Ref.of[IO, List[List[ClusterProfile]]](Nil)
+        known <- listening(
+          profiles => reconciled.update(_ :+ profiles),
+          initial = Map(prod.id -> prod.version)
+        ) { (listener, store) =>
+          for {
+            _ <- store.hold(recordFor(prod, 1L))
+            _ <- store.hold(recordFor(staging, 1L))
+            _ <- store.push(StoreChange.Upserted(recordFor(staging, 1L)))
+            result <- eventually(listener.known)(_.contains(staging.id))
+          } yield result
+        }
+        calls <- reconciled.get
+      } yield {
+        assertEquals(calls.size, 1)
+        assertEquals(known.keySet.map(_.value), Set("prod", "staging"))
+        assertEquals(
+          ProfileChangeListener
+            .diff(Map(prod.id -> prod.version), List(prod, staging), at)
+            ._2
+            .map(e => (e.clusterId.value, e.kind)),
+          List(("staging", ProfileChanged.Kind.Added))
+        )
       }
-      calls <- reconciled.get
-    } yield {
-      assertEquals(calls.size, 1)
-      assertEquals(known.keySet.map(_.value), Set("prod", "staging"))
-      assertEquals(
-        ProfileChangeListener
-          .diff(Map(prod.id -> prod.version), List(prod, staging), at)
-          ._2
-          .map(e => (e.clusterId.value, e.kind)),
-        List(("staging", ProfileChanged.Kind.Added))
-      )
-    }
+    )
   }
 
   test("aReconcileThatFailsIsRetriedAndTheEmissionIsNotLost") {
     // A store outage must degrade, not kill. A listener that gave up on the first failure would leave this
     // replica permanently behind, with no error anywhere after the first line.
-    for {
-      attempts <- Ref.of[IO, Int](0)
-      reconcile = (_: List[ClusterProfile]) =>
-        attempts.updateAndGet(_ + 1).flatMap { n =>
-          if n < 2 then IO.raiseError(new RuntimeException("the registry was busy")) else IO.unit
+    TestControl.executeEmbed(
+      for {
+        attempts <- Ref.of[IO, Int](0)
+        succeeded <- Deferred[IO, Unit]
+        reconcile = (_: List[ClusterProfile]) =>
+          attempts.updateAndGet(_ + 1).flatMap { n =>
+            if n < 2 then IO.raiseError(new RuntimeException("the registry was busy"))
+            else succeeded.complete(()).void
+          }
+        known <- listening(reconcile) { (listener, store) =>
+          for {
+            _ <- store.hold(recordFor(profile("prod", 1L), 1L))
+            _ <- store.push(StoreChange.Upserted(recordFor(profile("prod", 1L), 1L)))
+            _ <- succeeded.get
+            result <- eventually(listener.known)(_.nonEmpty)
+          } yield result
         }
-      known <- listening(reconcile) { (listener, store, _) =>
-        for {
-          _ <- store.hold(recordFor(profile("prod", 1L), 1L))
-          _ <- store.push(StoreChange.Upserted(recordFor(profile("prod", 1L), 1L)))
-          result <- eventually(listener.known)(_.nonEmpty)
-          _ <- eventually(attempts.get)(_ >= 2)
-        } yield result
+        tries <- attempts.get
+      } yield {
+        assertEquals(known.get(ClusterId.unsafe("prod")).map(_.value), Some(1L))
+        assert(tries >= 2, s"the failed reconcile was retried, got $tries attempts")
       }
-      tries <- attempts.get
-    } yield {
-      assertEquals(known.get(ClusterId.unsafe("prod")).map(_.value), Some(1L))
-      assert(tries >= 2, s"the failed reconcile was retried, got $tries attempts")
-    }
+    )
   }
 
   test("theListenerSurvivesAChangeItCannotDecode") {
     // The undecodable record is dropped by the store adapter, so the listener simply sees a list without it.
     // What must not happen is the feed stopping.
-    for {
-      reconciles <- Ref.of[IO, Int](0)
-      known <- listening(_ => reconciles.update(_ + 1)) { (listener, store, _) =>
-        val broken = recordFor(profile("broken", 1L), 1L).copy(payload = io.circe.Json.obj())
+    TestControl.executeEmbed(
+      for {
+        reconciles <- Ref.of[IO, Int](0)
+        known <- listening(_ => reconciles.update(_ + 1)) { (listener, store) =>
+          val broken = recordFor(profile("broken", 1L), 1L).copy(payload = io.circe.Json.obj())
 
-        for {
-          _ <- store.hold(broken)
-          _ <- store.push(StoreChange.Upserted(broken))
-          _ <- IO.sleep(100.millis)
-          _ <- store.hold(recordFor(profile("prod", 1L), 1L))
-          _ <- store.push(StoreChange.Upserted(recordFor(profile("prod", 1L), 1L)))
-          result <- eventually(listener.known)(_.nonEmpty)
-        } yield result
-      }
-    } yield assertEquals(known.keySet.map(_.value), Set("prod"))
+          for {
+            _ <- store.hold(broken)
+            _ <- store.push(StoreChange.Upserted(broken))
+            _ <- IO.sleep(1.second)
+            _ <- store.hold(recordFor(profile("prod", 1L), 1L))
+            _ <- store.push(StoreChange.Upserted(recordFor(profile("prod", 1L), 1L)))
+            result <- eventually(listener.known)(_.nonEmpty)
+          } yield result
+        }
+      } yield assertEquals(known.keySet.map(_.value), Set("prod"))
+    )
   }
 
   test("subscribersReceiveTheChangeAndNeverTheProfile") {
     // The event carries an id and a version and nothing else. A whole profile on this stream would carry
     // secrets to a subscriber entitled only to a redacted view.
-    listening(_ => IO.unit) { (listener, store, _) =>
-      for {
-        seen <- Ref.of[IO, List[ProfileChanged]](Nil)
-        watching <- listener.changes.evalMap(event => seen.update(event :: _)).compile.drain.start
-        /*
-         * Subscribing is not ordered with respect to pushing, and this test used to bridge the two with
-         * `IO.sleep(50.millis)`. `changes` is `topic.subscribe(...)`, so the fibre above may still be
-         * starting when the listener publishes, and a publication with no subscriber is dropped: the test
-         * then waits out its five-second timeout on an event that was never delivered. That is the shape
-         * that failed once under sixteen-way parallel load, and with the sleep at zero it fails three times
-         * out of three on an idle machine. A budget is not an ordering. Pushing fresh clusters until one
-         * arrives makes the subscription *observably* live before the change under test is pushed.
-         */
-        _ <- warmUntilSubscribed(store, seen)
-        _ <- store.hold(recordFor(profile("prod", 1L), 1L))
-        _ <- store.push(StoreChange.Upserted(recordFor(profile("prod", 1L), 1L)))
-        _ <- eventually(seen.get)(_.exists(_.clusterId.value == "prod"))
-        events <- seen.get.map(_.reverse.filter(_.clusterId.value == "prod"))
-        _ <- watching.cancel
-      } yield {
-        assertEquals(events.map(_.clusterId.value), List("prod"))
-        assertEquals(events.map(_.kind), List(ProfileChanged.Kind.Added))
+    TestControl.executeEmbed(
+      listening(_ => IO.unit) { (listener, store) =>
+        for {
+          seen <- Ref.of[IO, List[ProfileChanged]](Nil)
+          watching <- listener.changes.evalMap(event => seen.update(event :: _)).compile.drain.start
+          /*
+           * Subscribing is not ordered with respect to pushing. `changes` is `topic.subscribe(...)`, so the
+           * fibre above may still be starting when the listener publishes, and a publication with no
+           * subscriber is dropped. Pushing fresh clusters until one arrives makes the subscription
+           * *observably* live before the change under test is pushed.
+           */
+          _ <- warmUntilSubscribed(store, seen)
+          _ <- store.hold(recordFor(profile("prod", 1L), 1L))
+          _ <- store.push(StoreChange.Upserted(recordFor(profile("prod", 1L), 1L)))
+          _ <- eventually(seen.get)(_.exists(_.clusterId.value == "prod"))
+          events <- seen.get.map(_.reverse.filter(_.clusterId.value == "prod"))
+          _ <- watching.cancel
+        } yield {
+          assertEquals(events.map(_.clusterId.value), List("prod"))
+          assertEquals(events.map(_.kind), List(ProfileChanged.Kind.Added))
+        }
       }
-    }
+    )
   }
 
   test("theStoreGoingAwayAndComingBackIsLoggedOnceInEachDirection") {
-    for {
-      store <- StubConfigStore()
-      logger <- FakeStructuredLogger[IO]
-      _ <- ClusterConfigStoreAdapter
-        .resource[IO](store, logger)
-        .flatMap(adapter => ProfileChangeListener.resource[IO](adapter, _ => IO.unit, logger))
-        .use { listener =>
-          for {
-            _ <- store.hold(recordFor(profile("prod", 1L), 1L))
-            _ <- store.push(StoreChange.Upserted(recordFor(profile("prod", 1L), 1L)))
-            _ <- eventually(listener.known)(_.nonEmpty)
-            _ <- store.setHealth(ConfigHealth.Degraded("unreachable", StubConfigStore.At, 1L, Nil))
-            _ <- store.hold(recordFor(profile("staging", 1L), 1L))
-            _ <- store.push(StoreChange.Upserted(recordFor(profile("staging", 1L), 1L)))
-            _ <- eventually(listener.known)(_.size == 2)
-            _ <- store.setHealth(ConfigHealth.Healthy(2L, StubConfigStore.At, Nil))
-            _ <- store.hold(recordFor(profile("third", 1L), 1L))
-            _ <- store.push(StoreChange.Upserted(recordFor(profile("third", 1L), 1L)))
-            _ <- eventually(listener.known)(_.size == 3)
-          } yield ()
-        }
-      entries <- logger.entries
-      messages = entries.map(_.message)
-    } yield {
-      // Once each, not once per emission: a line per change would bury the two transitions an operator is
-      // actually looking for.
-      assertEquals(messages.count(_.contains("has been degraded since")), 1, messages.toString)
-      assertEquals(messages.count(_.contains("is available again")), 1, messages.toString)
-    }
+    TestControl.executeEmbed(
+      for {
+        store <- StubConfigStore()
+        logger <- FakeStructuredLogger[IO]
+        _ <- ClusterConfigStoreAdapter
+          .resource[IO](store, logger)
+          .flatMap(adapter => ProfileChangeListener.resource[IO](adapter, _ => IO.unit, logger))
+          .use { listener =>
+            for {
+              _ <- store.hold(recordFor(profile("prod", 1L), 1L))
+              _ <- store.push(StoreChange.Upserted(recordFor(profile("prod", 1L), 1L)))
+              _ <- eventually(listener.known)(_.nonEmpty)
+              _ <- store.setHealth(ConfigHealth.Degraded("unreachable", StubConfigStore.At, 1L, Nil))
+              _ <- store.hold(recordFor(profile("staging", 1L), 1L))
+              _ <- store.push(StoreChange.Upserted(recordFor(profile("staging", 1L), 1L)))
+              _ <- eventually(listener.known)(_.size == 2)
+              _ <- store.setHealth(ConfigHealth.Healthy(2L, StubConfigStore.At, Nil))
+              _ <- store.hold(recordFor(profile("third", 1L), 1L))
+              _ <- store.push(StoreChange.Upserted(recordFor(profile("third", 1L), 1L)))
+              _ <- eventually(listener.known)(_.size == 3)
+            } yield ()
+          }
+        entries <- logger.entries
+        messages = entries.map(_.message)
+      } yield {
+        // Once each, not once per emission: a line per change would bury the two transitions an operator is
+        // actually looking for.
+        assertEquals(messages.count(_.contains("has been degraded since")), 1, messages.toString)
+        assertEquals(messages.count(_.contains("is available again")), 1, messages.toString)
+      }
+    )
   }
 
   test("releasingTheResourceDeregistersTheHandler") {
     // A handler left registered on a store that outlives this resource would keep calling a reconcile whose
     // owner is gone — and, in a test, would keep a fiber alive after the suite finished.
-    for {
-      store <- StubConfigStore()
-      logger <- FakeStructuredLogger[IO]
-      reconciles <- Ref.of[IO, Int](0)
-      adapterResource = ClusterConfigStoreAdapter.resource[IO](store, logger)
-      _ <- adapterResource.use { adapter =>
-        ProfileChangeListener
-          .resource[IO](adapter, _ => reconciles.update(_ + 1), logger)
-          .use { listener =>
-            store.hold(recordFor(profile("prod", 1L), 1L)) *>
-              store.push(StoreChange.Upserted(recordFor(profile("prod", 1L), 1L))) *>
-              eventually(listener.known)(_.nonEmpty).void
-          } *>
-          // The listener is gone; the adapter is not. A further change must reach nobody.
-          store.hold(recordFor(profile("staging", 1L), 1L)) *>
-          store.push(StoreChange.Upserted(recordFor(profile("staging", 1L), 1L))) *>
-          IO.sleep(150.millis)
-      }
-      count <- reconciles.get
-    } yield assertEquals(count, 1)
+    TestControl.executeEmbed(
+      for {
+        store <- StubConfigStore()
+        logger <- FakeStructuredLogger[IO]
+        reconciles <- Ref.of[IO, Int](0)
+        stagingDispatched <- Deferred[IO, Unit]
+        adapterResource = ClusterConfigStoreAdapter.resource[IO](store, logger)
+        _ <- adapterResource.use { adapter =>
+          ProfileChangeListener
+            .resource[IO](adapter, _ => reconciles.update(_ + 1), logger)
+            .use { listener =>
+              store.hold(recordFor(profile("prod", 1L), 1L)) *>
+                store.push(StoreChange.Upserted(recordFor(profile("prod", 1L), 1L))) *>
+                eventually(listener.known)(_.nonEmpty).void
+            } *>
+            // The listener is gone; the adapter is not. Confirm the change is dispatched through the
+            // adapter while never reaching the released listener.
+            adapter.onChange { profiles =>
+              if profiles.exists(_.id.value == "staging") then stagingDispatched.complete(()).void
+              else IO.unit
+            } *>
+            store.hold(recordFor(profile("staging", 1L), 1L)) *>
+            store.push(StoreChange.Upserted(recordFor(profile("staging", 1L), 1L))) *>
+            stagingDispatched.get *>
+            IO.sleep(5.seconds)
+        }
+        count <- reconciles.get
+      } yield assertEquals(count, 1)
+    )
   }
 
   test("theHealthProjectionTheListenerReadsIsTheDomainsOwn") {
-    for {
-      store <- StubConfigStore()
-      logger <- FakeStructuredLogger[IO]
-      health <- ClusterConfigStoreAdapter.resource[IO](store, logger).use { adapter =>
-        store.setHealth(ConfigHealth.ReadOnly("running from files", Nil)) *> adapter.health
-      }
-    } yield assertEquals(health, DomainHealth.NotConfigured)
+    TestControl.executeEmbed(
+      for {
+        store <- StubConfigStore()
+        logger <- FakeStructuredLogger[IO]
+        health <- ClusterConfigStoreAdapter.resource[IO](store, logger).use { adapter =>
+          store.setHealth(ConfigHealth.ReadOnly("running from files", Nil)) *> adapter.health
+        }
+      } yield assertEquals(health, DomainHealth.NotConfigured)
+    )
   }
 
   test("releaseCancelsSleepingRetriesImmediatelyAndLeavesStoreFeedUnblocked") {
@@ -390,19 +419,35 @@ final class ProfileChangeListenerSuite extends KuiIOSuite {
     * retrying the change under test would not have worked.
     */
   private def warmUntilSubscribed(store: StubConfigStore, seen: Ref[IO, List[ProfileChanged]]): IO[Unit] = {
-    def attempt(n: Int): IO[Unit] = {
-      val record = recordFor(profile(s"warm-$n", 1L), 1L)
-      store.hold(record) *> store.push(StoreChange.Upserted(record)) *> IO.sleep(10.millis) *>
-        seen.get.flatMap(observed => if observed.nonEmpty then IO.unit else attempt(n + 1))
-    }
+    def attempt(n: Int, remaining: Int): IO[Unit] =
+      if remaining <= 0 then
+        IO.raiseError(
+          new AssertionError("subscription did not become observable within bounded virtual steps")
+        )
+      else {
+        val record = recordFor(profile(s"warm-$n", 1L), 1L)
+        store.hold(record) *> store.push(StoreChange.Upserted(record)) *> IO.sleep(10.millis) *>
+          seen.get.flatMap(observed => if observed.nonEmpty then IO.unit else attempt(n + 1, remaining - 1))
+      }
 
-    attempt(1).timeout(5.seconds)
+    attempt(1, maxVirtualSteps)
   }
 
-  private def eventually[A](read: IO[A])(holds: A => Boolean): IO[A] =
-    read
-      .flatMap(value =>
-        if holds(value) then IO.pure(value) else IO.sleep(10.millis) *> eventually(read)(holds)
-      )
-      .timeout(5.seconds)
+  private val maxVirtualSteps: Int = 500
+
+  private def eventually[A](read: IO[A])(holds: A => Boolean): IO[A] = {
+    def loop(remaining: Int): IO[A] =
+      read.flatMap { value =>
+        if holds(value) then IO.pure(value)
+        else if remaining <= 0 then
+          IO.raiseError(
+            new AssertionError(
+              s"condition did not hold within $maxVirtualSteps virtual-time steps; last value: $value"
+            )
+          )
+        else IO.sleep(10.millis) *> loop(remaining - 1)
+      }
+
+    loop(maxVirtualSteps)
+  }
 }

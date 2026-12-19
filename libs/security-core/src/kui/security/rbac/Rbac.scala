@@ -21,18 +21,24 @@ object OperationName {
   *
   * @param name
   *   the resource's name, where it has one: a topic name, a group id, `payments/sink`. `None` for the
-  *   resources that are singletons — the audit trail, the ACL list, ksqlDB.
+  *   resources that are singletons — the audit trail, the ACL list, ksqlDB — or when `anyNamed` is set for a
+  *   coarse edge check whose concrete name lives in a request body.
   * @param fallback
   *   a second access to try when this one is denied. Exactly one thing uses it: a connector access falls back
   *   to the same action on its parent connect cluster, so that granting `EDIT` on the connect cluster
   *   `payments` does not have to be repeated for each of its forty connectors. [[ResourceAccess.connector]]
-  *   builds the pair; nothing else should build a fallback by hand.
+  *   and [[ResourceAccess.anyNamed]] build the pair; nothing else should build a fallback by hand.
+  * @param anyNamed
+  *   when `true`, this access asks whether the principal holds each required action on *some* named pattern
+  *   of `resource` (`permission.value.isDefined`). Used at the edge gateway for body-named resources before
+  *   the owning service runs the exact name check.
   */
 final case class ResourceAccess(
     resource: Resource,
     name: Option[String],
     actions: Set[Action],
-    fallback: Option[ResourceAccess]
+    fallback: Option[ResourceAccess],
+    anyNamed: Boolean = false
 )
 
 object ResourceAccess {
@@ -44,6 +50,26 @@ object ResourceAccess {
   /** An access to a resource that has no name: the audit trail, ksqlDB, the ACL list. */
   def unnamed(resource: Resource, actions: Action*): ResourceAccess =
     ResourceAccess(resource, None, actions.toSet, None)
+
+  /** A coarse access to *some* named instance of `resource`, used when the resource name is carried in a
+    * request body that an edge gateway does not decode.
+    *
+    * Any permission for `resource` with a pattern (`value.isDefined`) contributes its actions; for
+    * [[Resource.Connector]], missing actions fall back to the matching parent [[Resource.Connect]] action via
+    * [[Action.onParentConnect]], keeping connector/connect inheritance consistent with [[connector]].
+    */
+  def anyNamed(resource: Resource, actions: Action*): ResourceAccess = {
+    val actionSet = actions.toSet
+    val fallback =
+      if resource == Resource.Connector then {
+        val onConnect = actionSet.flatMap(_.onParentConnect)
+        Option.when(onConnect.nonEmpty)(
+          ResourceAccess(Resource.Connect, None, onConnect, None, anyNamed = true)
+        )
+      } else None
+
+    ResourceAccess(resource, None, actionSet, fallback, anyNamed = true)
+  }
 
   /** A connector access, with the fallback to its parent connect cluster attached.
     *
@@ -264,6 +290,28 @@ object Rbac {
         }
     }
 
+  /** A compiled visibility predicate for a list endpoint.
+    *
+    * Evaluates `heldRoles`, the cluster gate, the read-only gate and the matching [[ResourcePattern]]s once
+    * up front so callers filtering many rows avoid re-running full [[decide]] per row.
+    *
+    * @param action
+    *   the action that constitutes "seeing" this kind of thing — normally the resource's `VIEW`.
+    */
+  def visibilityPredicate(
+      policy: RbacPolicy,
+      principal: Principal,
+      flags: ClusterFlags,
+      cluster: Option[ClusterId],
+      resource: Resource,
+      action: Action
+  ): String => Boolean =
+    visibilityScope(policy, principal, flags, cluster, resource, action) match {
+      case VisibilityScope.AllowAll => _ => true
+      case VisibilityScope.DenyAll => _ => false
+      case VisibilityScope.Matching(patterns) => name => patterns.exists(_.matches(name))
+    }
+
   /** The subset of `items` the principal may see, for a list endpoint.
     *
     * List endpoints filter rather than refuse, which is Kafbat's rule and the right one: an operator who may
@@ -281,21 +329,14 @@ object Rbac {
       resource: Resource,
       action: Action
   )(items: List[A])(nameOf: A => String): List[A] =
-    if !policy.enabled then items
-    else if items.isEmpty then Nil
-    else {
-      val heldRoles = policy.held(principal.roles)
-
-      if clusterGateFor(policy, heldRoles, cluster).isDefined then Nil
-      else if cluster.isDefined && flags.readOnly && action.isAlter then Nil
-      else {
-        val patterns = effectivePermissionsFor(policy, heldRoles, cluster).collect {
-          case Permission(r, Some(pattern), actions) if r == resource && actions.contains(action) => pattern
-        }
-        if patterns.isEmpty then Nil
-        else items.filter(item => patterns.exists(_.matches(nameOf(item))))
+    if items.isEmpty then Nil
+    else
+      visibilityScope(policy, principal, flags, cluster, resource, action) match {
+        case VisibilityScope.AllowAll => items
+        case VisibilityScope.DenyAll => Nil
+        case VisibilityScope.Matching(patterns) =>
+          items.filter(item => patterns.exists(_.matches(nameOf(item))))
       }
-    }
 
   /** Everything this principal may do, across every cluster.
     *
@@ -334,6 +375,35 @@ object Rbac {
     }
 
   // -----------------------------------------------------------------------------------------------
+
+  private enum VisibilityScope {
+    case AllowAll
+    case DenyAll
+    case Matching(patterns: List[ResourcePattern])
+  }
+
+  private def visibilityScope(
+      policy: RbacPolicy,
+      principal: Principal,
+      flags: ClusterFlags,
+      cluster: Option[ClusterId],
+      resource: Resource,
+      action: Action
+  ): VisibilityScope =
+    if !policy.enabled then VisibilityScope.AllowAll
+    else {
+      val heldRoles = policy.held(principal.roles)
+
+      if clusterGateFor(policy, heldRoles, cluster).isDefined then VisibilityScope.DenyAll
+      else if cluster.isDefined && flags.readOnly && action.isAlter then VisibilityScope.DenyAll
+      else {
+        val patterns = effectivePermissionsFor(policy, heldRoles, cluster).collect {
+          case Permission(r, Some(pattern), actions) if r == resource && actions.contains(action) => pattern
+        }
+        if patterns.isEmpty then VisibilityScope.DenyAll
+        else VisibilityScope.Matching(patterns)
+      }
+    }
 
   private def effectivePermissionsFor(
       policy: RbacPolicy,
@@ -378,7 +448,10 @@ object Rbac {
   @tailrec
   private def resourceGate(granted: List[Permission], access: ResourceAccess): Decision = {
     val held = granted
-      .filter(_.covers(access.resource, access.name))
+      .filter(permission =>
+        if access.anyNamed then permission.resource == access.resource && permission.value.isDefined
+        else permission.covers(access.resource, access.name)
+      )
       .flatMap(_.actions)
       .toSet
 

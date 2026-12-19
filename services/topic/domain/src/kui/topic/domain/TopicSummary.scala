@@ -2,6 +2,8 @@ package kui.topic.domain
 
 import java.time.Instant
 
+import scala.annotation.tailrec
+
 import kui.kernel.TopicName
 
 /** One row of the topic list.
@@ -76,19 +78,99 @@ object TopicSummary {
       isInternal: Boolean,
       partitions: List[PartitionView],
       cleanupPolicy: Option[String] = None
-  ): TopicSummary =
-    TopicSummary(
-      name = name,
-      isInternal = isInternal,
-      partitionCount = partitions.size,
-      replicationFactor = Aggregate.replicationFactor(partitions),
-      outOfSyncReplicas = Aggregate.outOfSyncReplicas(partitions),
-      offlinePartitions = Aggregate.offlinePartitions(partitions),
-      messageCount = Aggregate.messageCount(partitions),
-      sizeBytes = Aggregate.sizeBytes(partitions),
-      cleanupPolicy = cleanupPolicy,
-      endOffsetTotal = Aggregate.endOffsetTotal(partitions)
+  ): TopicSummary = {
+    val replicationFactor = partitions.headOption.map(_.replicas.size)
+
+    @tailrec
+    def loop(
+        remaining: List[PartitionView],
+        count: Int,
+        outOfSync: Int,
+        offline: Int,
+        hasMessageCount: Boolean,
+        messageSum: Long,
+        hasSize: Boolean,
+        sizeSum: Long,
+        hasEndOffset: Boolean,
+        endOffsetSum: Long
+    ): TopicSummary =
+      remaining match {
+        case Nil =>
+          TopicSummary(
+            name = name,
+            isInternal = isInternal,
+            partitionCount = count,
+            replicationFactor = replicationFactor,
+            outOfSyncReplicas = outOfSync,
+            offlinePartitions = offline,
+            messageCount = if hasMessageCount then Some(messageSum) else None,
+            sizeBytes = if hasSize then Some(sizeSum) else None,
+            cleanupPolicy = cleanupPolicy,
+            endOffsetTotal = if hasEndOffset then Some(endOffsetSum) else None
+          )
+        case head :: tail =>
+          val nextOutOfSync = outOfSync + head.outOfSyncReplicas
+          val nextOffline = if head.isLeaderless then offline + 1 else offline
+
+          val nextHasMessageCount =
+            hasMessageCount && head.earliestOffset.isDefined && head.latestOffset.isDefined
+          val nextMessageSum =
+            if !hasMessageCount then 0L
+            else
+              head.earliestOffset match {
+                case Some(earliest) =>
+                  head.latestOffset match {
+                    case Some(latest) => messageSum + (latest - earliest)
+                    case None => 0L
+                  }
+                case None => 0L
+              }
+
+          val nextHasSize = hasSize && head.sizeBytes.isDefined
+          val nextSizeSum =
+            if !hasSize then 0L
+            else
+              head.sizeBytes match {
+                case Some(bytes) => sizeSum + bytes
+                case None => 0L
+              }
+
+          val nextHasEndOffset = hasEndOffset && head.latestOffset.isDefined
+          val nextEndOffsetSum =
+            if !hasEndOffset then 0L
+            else
+              head.latestOffset match {
+                case Some(latest) => endOffsetSum + latest
+                case None => 0L
+              }
+
+          loop(
+            remaining = tail,
+            count = count + 1,
+            outOfSync = nextOutOfSync,
+            offline = nextOffline,
+            hasMessageCount = nextHasMessageCount,
+            messageSum = nextMessageSum,
+            hasSize = nextHasSize,
+            sizeSum = nextSizeSum,
+            hasEndOffset = nextHasEndOffset,
+            endOffsetSum = nextEndOffsetSum
+          )
+      }
+
+    loop(
+      remaining = partitions,
+      count = 0,
+      outOfSync = 0,
+      offline = 0,
+      hasMessageCount = true,
+      messageSum = 0L,
+      hasSize = true,
+      sizeSum = 0L,
+      hasEndOffset = true,
+      endOffsetSum = 0L
     )
+  }
 
   given Ordering[TopicSummary] = Ordering.by((summary: TopicSummary) => summary.name.value)
   given CanEqual[TopicSummary, TopicSummary] = CanEqual.derived
@@ -107,14 +189,42 @@ object Aggregate {
     * The empty list is `Some(0)`: a topic with no partitions holds no records, which is a fact, not a
     * refusal.
     */
-  def messageCount(partitions: List[PartitionView]): Option[Long] =
-    sumOrRefuse(partitions.map(_.messageCount))
+  def messageCount(partitions: List[PartitionView]): Option[Long] = {
+    @tailrec
+    def loop(remaining: List[PartitionView], acc: Long): Option[Long] =
+      remaining match {
+        case Nil => Some(acc)
+        case head :: tail =>
+          head.earliestOffset match {
+            case Some(earliest) =>
+              head.latestOffset match {
+                case Some(latest) => loop(tail, acc + (latest - earliest))
+                case None => None
+              }
+            case None => None
+          }
+      }
+
+    loop(partitions, 0L)
+  }
 
   /** `None` if any partition's size is missing — the same refusal, for the same reason, and taken separately
     * so that a cluster which answers one call and refuses the other still shows the answer it gave.
     */
-  def sizeBytes(partitions: List[PartitionView]): Option[Long] =
-    sumOrRefuse(partitions.map(_.sizeBytes))
+  def sizeBytes(partitions: List[PartitionView]): Option[Long] = {
+    @tailrec
+    def loop(remaining: List[PartitionView], acc: Long): Option[Long] =
+      remaining match {
+        case Nil => Some(acc)
+        case head :: tail =>
+          head.sizeBytes match {
+            case Some(bytes) => loop(tail, acc + bytes)
+            case None => None
+          }
+      }
+
+    loop(partitions, 0L)
+  }
 
   /** How far this topic's logs have been written, summed over its partitions, or `None` if any partition's
     * end offset is missing.
@@ -123,11 +233,32 @@ object Aggregate {
     * differenced from and never a figure a screen shows on its own: an absolute offset sum is a number whose
     * magnitude depends on how long the cluster has existed, which is not a fact about the topic.
     */
-  def endOffsetTotal(partitions: List[PartitionView]): Option[Long] =
-    sumOrRefuse(partitions.map(_.latestOffset))
+  def endOffsetTotal(partitions: List[PartitionView]): Option[Long] = {
+    @tailrec
+    def loop(remaining: List[PartitionView], acc: Long): Option[Long] =
+      remaining match {
+        case Nil => Some(acc)
+        case head :: tail =>
+          head.latestOffset match {
+            case Some(latest) => loop(tail, acc + latest)
+            case None => None
+          }
+      }
+
+    loop(partitions, 0L)
+  }
 
   /** Replicas that are lagging, summed over every partition. Replicas, not partitions. */
-  def outOfSyncReplicas(partitions: List[PartitionView]): Int = partitions.map(_.outOfSyncReplicas).sum
+  def outOfSyncReplicas(partitions: List[PartitionView]): Int = {
+    @tailrec
+    def loop(remaining: List[PartitionView], acc: Int): Int =
+      remaining match {
+        case Nil => acc
+        case head :: tail => loop(tail, acc + head.outOfSyncReplicas)
+      }
+
+    loop(partitions, 0)
+  }
 
   def offlinePartitions(partitions: List[PartitionView]): Int = partitions.count(_.isLeaderless)
 
@@ -147,6 +278,18 @@ object Aggregate {
     * instead of over partitions, and the cluster-wide size total refusing for a different reason from the
     * per-topic one is exactly the drift this being one function prevents.
     */
-  private[domain] def sumOrRefuse(values: Iterable[Option[Long]]): Option[Long] =
-    if values.exists(_.isEmpty) then None else Some(values.flatten.sum)
+  private[domain] def sumOrRefuse(values: Iterable[Option[Long]]): Option[Long] = {
+    val iter = values.iterator
+
+    @tailrec
+    def loop(acc: Long): Option[Long] =
+      if !iter.hasNext then Some(acc)
+      else
+        iter.next() match {
+          case Some(value) => loop(acc + value)
+          case None => None
+        }
+
+    loop(0L)
+  }
 }

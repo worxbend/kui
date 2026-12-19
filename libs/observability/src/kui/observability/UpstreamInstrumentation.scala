@@ -1,6 +1,11 @@
 package kui.observability
 
+import java.net.SocketTimeoutException
+import java.net.http.HttpTimeoutException
 import java.util.concurrent.TimeoutException
+
+import scala.annotation.tailrec
+import scala.concurrent.duration.FiniteDuration
 
 import cats.effect.kernel.{Async, Outcome}
 import cats.effect.syntax.all.*
@@ -10,7 +15,7 @@ import org.typelevel.otel4s.metrics.Histogram
 import org.typelevel.otel4s.trace.{SpanKind, Tracer}
 import sttp.capabilities.Effect
 import sttp.client4.wrappers.DelegateBackend
-import sttp.client4.{Backend, GenericRequest, Response}
+import sttp.client4.{Backend, GenericRequest, Response, SttpClientException}
 
 /** The client-side half of the observability standard: one span and one measurement per call to another
   * system.
@@ -82,7 +87,7 @@ object UpstreamInstrumentation {
                       serviceName,
                       upstream,
                       outcome,
-                      (ended - started).toNanos.toDouble / 1e9
+                      elapsedSeconds(started, ended)
                     )
                   } yield ()
                 }
@@ -108,9 +113,32 @@ object UpstreamInstrumentation {
   def outcomeOf(result: Either[Throwable, Int]): UpstreamOutcome =
     result match {
       case Right(status) => UpstreamOutcome.ofStatus(status)
-      case Left(_: TimeoutException) => UpstreamOutcome.Timeout
+      case Left(error) if isTimeoutCause(error) => UpstreamOutcome.Timeout
       case Left(_) => UpstreamOutcome.Unreachable
     }
+
+  private val MaxCauseDepth: Int = 16
+
+  private def isTimeoutCause(error: Throwable): Boolean = {
+    @tailrec
+    def loop(current: Throwable, remaining: Int): Boolean =
+      current match {
+        case _: TimeoutException | _: SocketTimeoutException | _: HttpTimeoutException |
+            _: SttpClientException.TimeoutException =>
+          true
+        case _ if remaining > 0 =>
+          Option(current.getCause) match {
+            case Some(cause) if cause ne current => loop(cause, remaining - 1)
+            case _ => false
+          }
+        case _ => false
+      }
+
+    loop(error, MaxCauseDepth)
+  }
+
+  private[observability] def elapsedSeconds(started: FiniteDuration, ended: FiniteDuration): Double =
+    math.max(0L, (ended - started).toNanos).toDouble / 1e9
 
   /** Records one call's duration under its outcome. Callers that never reached the network — a circuit that
     * was open — use this directly, so an open circuit is visible in the same metric as a slow one rather than
@@ -162,7 +190,7 @@ object UpstreamInstrumentation {
                   serviceName,
                   upstream,
                   outcome,
-                  (endedAt - startedAt).toNanos.toDouble / 1e9
+                  elapsedSeconds(startedAt, endedAt)
                 )
                 _ <- span.addAttributes(
                   Attribute(MetricNames.Attr.Upstream, upstream),

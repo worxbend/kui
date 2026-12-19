@@ -55,4 +55,34 @@ final class WireFormatSuite extends FunSuite {
     assert(WireFormat.looksLikeRegistryPayload(WireFormat.frame(1, body)))
     assert(!WireFormat.looksLikeRegistryPayload("plain text".getBytes("UTF-8")))
   }
+
+  test("Framed uses structural equality, consistent hashCode, deterministic toString, and CanEqual") {
+    val framedBytes = WireFormat.frame(42, body)
+    val first = WireFormat.read(framedBytes)
+    val second = WireFormat.read(framedBytes)
+    assertEquals(first, second)
+
+    val a = Framed(42, Array[Byte](10, 20, 30))
+    val b = Framed(42, Array[Byte](10, 20, 30))
+    val c = Framed(42, Array[Byte](10, 20, 30))
+    val differentId = Framed(43, Array[Byte](10, 20, 30))
+    val differentBody = Framed(42, Array[Byte](10, 20, 31))
+
+    val _: CanEqual[Framed, Framed] = summon[CanEqual[Framed, Framed]]
+
+    // Reflexive, symmetric, transitive
+    assert(a == a)
+    assert(a == b && b == a)
+    assert(a == b && b == c && a == c)
+    assertEquals(a.hashCode, b.hashCode)
+
+    // Inequality across fields and non-Framed values
+    assert(a != differentId)
+    assert(a != differentBody)
+    assert(!a.equals("not a Framed"))
+
+    // Deterministic, human-readable toString without Java array identity hash
+    assertEquals(a.toString, "Framed(42, 3 bytes)")
+    assert(!a.toString.contains("[B@"), a.toString)
+  }
 }

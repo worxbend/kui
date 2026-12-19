@@ -143,5 +143,34 @@ final class ConnectMappingSuite extends FunSuite {
   test("a well-formed name is accepted as it was written") {
     assertEquals(ConnectMapping.connectName("payments").map(_.value), Right("payments"))
     assertEquals(ConnectMapping.connectorName("elastic-sink").map(_.value), Right("elastic-sink"))
+    assertEquals(ConnectMapping.connectorName("orders.v1-sink").map(_.value), Right("orders.v1-sink"))
+  }
+
+  test("dot-segment, delimiter, blank, and control-char connector names are rejected with KUI-VALIDATION") {
+    val badNames = List(
+      "",
+      "   ",
+      ".",
+      "..",
+      " . ",
+      " .. ",
+      "../admin",
+      "orders/sink",
+      "orders\\sink",
+      "orders?expand=status",
+      "orders#frag",
+      "orders\u0000sink",
+      "orders\nsink",
+      "orders\u007fsink"
+    )
+
+    badNames.foreach { raw =>
+      ConnectMapping.connectorName(raw) match {
+        case Left(error) =>
+          assertEquals(error.code, ErrorCode.Validation, clue = raw)
+          assertEquals(error.details.flatMap(_.field), List(ConnectEndpoints.ConnectorNameParam), clue = raw)
+        case Right(accepted) => fail(s"expected validation refusal for '$raw', got $accepted")
+      }
+    }
   }
 }
