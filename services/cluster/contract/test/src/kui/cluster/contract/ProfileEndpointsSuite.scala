@@ -8,7 +8,8 @@ import io.circe.syntax.*
 import munit.ScalaCheckSuite
 import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
-import sttp.tapir.{EndpointIO, EndpointInput, Schema, SchemaType}
+import sttp.model.Header
+import sttp.tapir.{EndpointIO, EndpointInput, EndpointOutput, Schema, SchemaType}
 
 import kui.cluster.contract.dto.*
 import kui.cluster.contract.dto.ClusterConnectionCodecs.given
@@ -202,6 +203,26 @@ final class ProfileEndpointsSuite extends ScalaCheckSuite {
     assertEquals(
       ProfileEndpoints.profile.showPathTemplate().takeWhile(_ != '?'),
       "/internal/v1/clusters/{clusterId}/profile"
+    )
+  }
+
+  test("theProfileOutputDeclaresCacheControlNoStore") {
+    def outputLeaves(output: EndpointOutput[?]): List[EndpointOutput[?]] =
+      output match {
+        case EndpointOutput.Pair(left, right, _, _) => outputLeaves(left) ++ outputLeaves(right)
+        case EndpointIO.Pair(left, right, _, _) => outputLeaves(left) ++ outputLeaves(right)
+        case EndpointOutput.MappedPair(wrapped, _) => outputLeaves(wrapped)
+        case EndpointIO.MappedPair(wrapped, _) => outputLeaves(wrapped)
+        case leaf => List(leaf)
+      }
+
+    val fixedHeaders = outputLeaves(ProfileEndpoints.profile.output).collect {
+      case EndpointIO.FixedHeader(header, _, _) => header
+    }
+
+    assert(
+      fixedHeaders.contains(Header("Cache-Control", "no-store")),
+      s"expected Cache-Control: no-store on profile output, got $fixedHeaders"
     )
   }
 

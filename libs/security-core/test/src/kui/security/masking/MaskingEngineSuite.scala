@@ -624,6 +624,18 @@ final class MaskingEngineSuite extends ScalaCheckSuite {
       ordersMask.maskPayload(Target.Value, kui.kernel.serde.PayloadKind.Json, """{"broken"""),
       MaskingEngine.maskPayload(rules, topic, Target.Value, kui.kernel.serde.PayloadKind.Json, """{"broken""")
     )
+    assertEquals(
+      ordersMask.maskPayload(Target.Value, kui.kernel.serde.PayloadKind.Text, "123456"),
+      MaskingEngine.maskPayload(rules, topic, Target.Value, kui.kernel.serde.PayloadKind.Text, "123456")
+    )
+    assertEquals(
+      ordersMask.maskPayload(Target.Key, kui.kernel.serde.PayloadKind.Text, "123456"),
+      MaskingEngine.maskPayload(rules, topic, Target.Key, kui.kernel.serde.PayloadKind.Text, "123456")
+    )
+    assertEquals(
+      unrelatedMask.maskPayload(Target.Value, kui.kernel.serde.PayloadKind.Text, "123456"),
+      "123456"
+    )
 
     val headers = Map("authorization" -> "Bearer 12", "x-drop" -> "secret", "trace" -> "ok")
     assertEquals(

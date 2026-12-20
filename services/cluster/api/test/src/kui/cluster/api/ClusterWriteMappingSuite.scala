@@ -261,7 +261,11 @@ final class ClusterWriteMappingSuite extends ScalaCheckSuite {
     )
     assertEquals(unsupportedMechanism.flatMap(_.field), List("security.mechanism"))
     assert(
-      unsupportedMechanism.head.restrictions.exists(_.contains("OAUTHBEARER")),
+      unsupportedMechanism.head.restrictions.exists(_.contains("SCRAM-SHA-512")),
+      unsupportedMechanism.toString
+    )
+    assert(
+      unsupportedMechanism.head.restrictions.forall(!_.contains("OAUTHBEARER")),
       unsupportedMechanism.toString
     )
 
@@ -286,7 +290,8 @@ final class ClusterWriteMappingSuite extends ScalaCheckSuite {
         )
       )
       assertEquals(rejected.flatMap(_.field), List("security.mechanism"), protocol)
-      assert(rejected.head.restrictions.exists(_.contains("SCRAM-SHA-512")), rejected.toString)
+      assert(rejected.head.restrictions.exists(_.contains(protocol)), rejected.toString)
+      assert(rejected.head.restrictions.forall(!_.contains("SCRAM-SHA-512")), rejected.toString)
 
       val blankAllowed = ClusterWriteMapping.profileOf(
         ProdId,
@@ -986,5 +991,126 @@ final class ClusterWriteMappingSuite extends ScalaCheckSuite {
         s"store password must never be echoed: $fields"
       )
     }
+  }
+
+  test("nameOf and probeNameOf reject reserved route segments stream and connection-test") {
+    val reservedCases = List(
+      (ClusterId.unsafe("stream"), "stream"),
+      (ClusterId.unsafe("stream"), "Stream"),
+      (ClusterId.unsafe("stream"), "  STREAM  "),
+      (ClusterId.unsafe("connection-test"), "connection-test"),
+      (ClusterId.unsafe("connection-test"), "Connection Test")
+    )
+
+    reservedCases.foreach { case (id, name) =>
+      val writeFields = invalidFields(
+        ClusterWriteMapping.profileOf(id, ProfileVersion.Static, validRequest(name = name))
+      )
+      assertEquals(writeFields.flatMap(_.field), List("name"), s"PUT reserved id '$id' / '$name'")
+      assert(
+        writeFields.head.restrictions.exists(_.contains("reserved")),
+        s"expected reserved segment message for '$name', got $writeFields"
+      )
+
+      val probeFields = invalidFields(
+        ClusterWriteMapping.profileForProbe(validRequest(name = name))
+      )
+      assertEquals(probeFields.flatMap(_.field), List("name"), s"probe reserved name '$name'")
+      assert(
+        probeFields.head.restrictions.exists(_.contains("reserved")),
+        s"expected reserved segment message on probe for '$name', got $probeFields"
+      )
+    }
+  }
+
+  test(
+    "validation errors never echo raw oversized or control-character name, protocol, or mechanism inputs"
+  ) {
+    val longTag = "X" * 512
+    val rawName = s"Other\r\nInjected-$longTag"
+    val rawUnsluggable = s"!!!\r\n\u0000-$longTag"
+    val rawProtocol = s"PROTO\r\nInjected-$longTag"
+    val rawMechanism = s"MECH\r\nInjected-$longTag"
+
+    val mismatchFields = invalidFields(
+      ClusterWriteMapping.profileOf(ProdId, ProfileVersion.Static, validRequest(name = rawName))
+    )
+    assertEquals(mismatchFields.flatMap(_.field), List("name"))
+    assert(
+      mismatchFields.forall(
+        _.restrictions.forall(r => !r.contains(longTag) && !r.contains("\r") && !r.contains("\n"))
+      ),
+      s"idMatches echoed raw name: $mismatchFields"
+    )
+
+    val unsluggableWriteFields = invalidFields(
+      ClusterWriteMapping.profileOf(ProdId, ProfileVersion.Static, validRequest(name = rawUnsluggable))
+    )
+    assertEquals(unsluggableWriteFields.flatMap(_.field), List("name"))
+    assert(
+      unsluggableWriteFields.forall(_.restrictions.forall(r => !r.contains("!!!") && !r.contains(longTag))),
+      s"unsluggable write echoed raw name: $unsluggableWriteFields"
+    )
+
+    val unsluggableProbeFields = invalidFields(
+      ClusterWriteMapping.profileForProbe(validRequest(name = rawUnsluggable))
+    )
+    assertEquals(unsluggableProbeFields.flatMap(_.field), List("name"))
+    assert(
+      unsluggableProbeFields.forall(_.restrictions.forall(r => !r.contains("!!!") && !r.contains(longTag))),
+      s"unsluggable probe echoed raw name: $unsluggableProbeFields"
+    )
+
+    val badProtocolFields = invalidFields(
+      ClusterWriteMapping.profileOf(
+        ProdId,
+        ProfileVersion.Static,
+        validRequest(security = plainSecurity.copy(protocol = rawProtocol))
+      )
+    )
+    assertEquals(badProtocolFields.flatMap(_.field), List("security.protocol"))
+    assert(
+      badProtocolFields.forall(
+        _.restrictions.forall(r => !r.contains(longTag) && !r.contains("\r") && !r.contains("\n"))
+      ),
+      s"securityOf echoed raw protocol: $badProtocolFields"
+    )
+
+    val plaintextMechFields = invalidFields(
+      ClusterWriteMapping.profileOf(
+        ProdId,
+        ProfileVersion.Static,
+        validRequest(security = plainSecurity.copy(protocol = "PLAINTEXT", mechanism = Some(rawMechanism)))
+      )
+    )
+    assertEquals(plaintextMechFields.flatMap(_.field), List("security.mechanism"))
+    assert(
+      plaintextMechFields.forall(
+        _.restrictions.forall(r => !r.contains(longTag) && !r.contains("\r") && !r.contains("\n"))
+      ),
+      s"rejectMechanism echoed raw mechanism: $plaintextMechFields"
+    )
+
+    val saslMechFields = invalidFields(
+      ClusterWriteMapping.profileOf(
+        ProdId,
+        ProfileVersion.Static,
+        validRequest(
+          security = plainSecurity.copy(
+            protocol = "SASL_SSL",
+            mechanism = Some(rawMechanism),
+            username = Some("alice"),
+            password = Some(Secret("pw"))
+          )
+        )
+      )
+    )
+    assertEquals(saslMechFields.flatMap(_.field), List("security.mechanism"))
+    assert(
+      saslMechFields.forall(
+        _.restrictions.forall(r => !r.contains(longTag) && !r.contains("\r") && !r.contains("\n"))
+      ),
+      s"mechanismName echoed raw mechanism: $saslMechFields"
+    )
   }
 }

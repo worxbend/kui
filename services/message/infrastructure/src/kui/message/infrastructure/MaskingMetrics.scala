@@ -1,7 +1,7 @@
 package kui.message.infrastructure
 
 import cats.Applicative
-import cats.effect.Async
+import cats.effect.{Async, Sync}
 import cats.syntax.all.*
 import org.typelevel.otel4s.Attribute
 import org.typelevel.otel4s.metrics.{Counter, Meter}
@@ -38,20 +38,35 @@ object MaskingMetrics {
   def noop[F[_]: Applicative]: MaskingMetrics[F] =
     (_, _, _) => Applicative[F].unit
 
+  /** Wraps a [[MaskingMetrics]] implementation so raised `F` errors and synchronous throws are isolated and
+    * never abort a browse or track read.
+    */
+  def bestEffort[F[_]: Sync](underlying: MaskingMetrics[F]): MaskingMetrics[F] =
+    (cluster, topic, target) => Sync[F].defer(underlying.applied(cluster, topic, target)).handleError(_ => ())
+
   def otel4s[F[_]: Async](meter: Meter[F]): F[MaskingMetrics[F]] =
     meter
       .counter[Long](MetricNames.MaskingApplied)
       .withDescription("Reads on which a masking rule was in force, by cluster, topic and target")
       .create
-      .map(new Otel[F](_))
+      .map(fromCounter[F])
 
-  final private class Otel[F[_]](applications: Counter[F, Long]) extends MaskingMetrics[F] {
+  private[infrastructure] def fromCounter[F[_]: Async](
+      applications: Counter[F, Long]
+  ): MaskingMetrics[F] =
+    new Otel[F](applications)
+
+  final private class Otel[F[_]: Async](applications: Counter[F, Long]) extends MaskingMetrics[F] {
 
     def applied(cluster: ClusterId, topic: TopicName, target: Target): F[Unit] =
-      applications.inc(
-        Attribute(MetricNames.Attr.Cluster, cluster.value),
-        Attribute(MetricNames.Attr.Topic, topic.value),
-        Attribute(MetricNames.Attr.Target, target.label)
-      )
+      Async[F]
+        .defer(
+          applications.inc(
+            Attribute(MetricNames.Attr.Cluster, cluster.value),
+            Attribute(MetricNames.Attr.Topic, topic.value),
+            Attribute(MetricNames.Attr.Target, target.label)
+          )
+        )
+        .handleError(_ => ())
   }
 }

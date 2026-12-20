@@ -95,6 +95,23 @@ final class SecretSuite extends ScalaCheckSuite {
     assertNotEquals[Any, Any](Secret("hunter2"), "hunter2")
   }
 
+  property("non-string, non-byte-array secrets compare by underlying value equality") {
+    forAll { (left: Int, right: Int) =>
+      assertEquals(Secret(left) == Secret(right), left == right)
+      assertEquals(Secret(left).toString, Secret.Redacted)
+      assertEquals(Secret(left).hashCode, Secret(0).hashCode)
+    }
+  }
+
+  test("generic Secret[Int] equality distinguishes values and unrelated wrapped types") {
+    assertEquals(Secret(42) == Secret(42), true)
+    assertEquals(Secret(42) == Secret(43), false)
+    assertEquals(Secret((1, true)) == Secret((1, true)), true)
+    assertEquals(Secret((1, true)) == Secret((1, false)), false)
+    assertNotEquals[Any, Any](Secret(42), Secret("42"))
+    assertNotEquals[Any, Any](Secret(42), 42)
+  }
+
   property("the hash code is the same for every secret, so it fingerprints nothing") {
     forAll { (raw: String) =>
       assertEquals(Secret(raw).hashCode, Secret("").hashCode)

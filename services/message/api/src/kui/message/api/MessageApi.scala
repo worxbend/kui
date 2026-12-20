@@ -1,8 +1,8 @@
 package kui.message.api
 
-import cats.Parallel
 import cats.effect.kernel.{Async, Sync}
 import cats.syntax.all.*
+import cats.{Functor, Parallel}
 import org.typelevel.log4cats.StructuredLogger
 import org.typelevel.otel4s.metrics.Counter
 import sttp.capabilities.fs2.Fs2Streams
@@ -85,7 +85,7 @@ object MessageApi {
       produce = produce,
       resend = resend,
       purge = purge,
-      clusters = clusters,
+      clusters = clusters.pure[F],
       readiness = readiness,
       principals = principals,
       rejections = rejections,
@@ -144,6 +144,77 @@ object MessageApi {
       guard: RbacGuard[F],
       limits: RouteLimits
   ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    routes[F](
+      browse = browse,
+      filters = filters,
+      track = track,
+      produce = produce,
+      resend = resend,
+      purge = purge,
+      liveClusters = clusters.pure[F],
+      readiness = readiness,
+      principals = principals,
+      rejections = rejections,
+      logger = logger,
+      browseInstruments = browseInstruments,
+      guard = guard,
+      limits = limits
+    )
+
+  /** The routes, reusing pre-allocated SSE [[Sse.Instruments]] and computing `GET /capabilities` dynamically
+    * from `liveClusters` on every request.
+    */
+  def routes[F[_]: {Async, Parallel}](
+      browse: BrowseUseCase[F],
+      filters: FilterUseCase[F],
+      track: TrackUseCase[F],
+      produce: ProduceUseCase[F],
+      resend: ResendUseCase[F],
+      purge: PurgeUseCase[F],
+      liveClusters: F[List[ClusterId]],
+      readiness: List[ReadinessCheck[F]],
+      principals: PrincipalCodec[F],
+      rejections: Counter[F, Long],
+      logger: StructuredLogger[F],
+      browseInstruments: Sse.Instruments[F],
+      guard: RbacGuard[F]
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    routes[F](
+      browse = browse,
+      filters = filters,
+      track = track,
+      produce = produce,
+      resend = resend,
+      purge = purge,
+      liveClusters = liveClusters,
+      readiness = readiness,
+      principals = principals,
+      rejections = rejections,
+      logger = logger,
+      browseInstruments = browseInstruments,
+      guard = guard,
+      limits = RouteLimits.Default
+    )
+
+  /** The routes, reusing pre-allocated SSE [[Sse.Instruments]], enforcing explicit [[RouteLimits]], and
+    * computing `GET /capabilities` dynamically from `liveClusters` on every request.
+    */
+  def routes[F[_]: {Async, Parallel}](
+      browse: BrowseUseCase[F],
+      filters: FilterUseCase[F],
+      track: TrackUseCase[F],
+      produce: ProduceUseCase[F],
+      resend: ResendUseCase[F],
+      purge: PurgeUseCase[F],
+      liveClusters: F[List[ClusterId]],
+      readiness: List[ReadinessCheck[F]],
+      principals: PrincipalCodec[F],
+      rejections: Counter[F, Long],
+      logger: StructuredLogger[F],
+      browseInstruments: Sse.Instruments[F],
+      guard: RbacGuard[F],
+      limits: RouteLimits
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
     assembleRoutes[F](
       browseRoutes = MessageRoutes[F](
         browse,
@@ -161,7 +232,7 @@ object MessageApi {
       produce = produce,
       resend = resend,
       purge = purge,
-      clusters = clusters,
+      clusters = liveClusters,
       readiness = readiness,
       principals = principals,
       rejections = rejections,
@@ -177,7 +248,7 @@ object MessageApi {
       produce: ProduceUseCase[F],
       resend: ResendUseCase[F],
       purge: PurgeUseCase[F],
-      clusters: List[ClusterId],
+      clusters: F[List[ClusterId]],
       readiness: List[ReadinessCheck[F]],
       principals: PrincipalCodec[F],
       rejections: Counter[F, Long],
@@ -249,10 +320,18 @@ object MessageApi {
     * cluster that turns out to be unreachable says so on the stream that tried to read it.
     */
   def capabilityDocument[F[_]: Sync](clusters: List[ClusterId]): F[ServiceCapabilities] =
-    ServiceCapabilities(
-      service = Id,
-      clusters = clusters.map(id => id -> available).toMap
-    ).pure[F]
+    capabilityDocument[F](clusters.pure[F])
+
+  /** Dynamic [[capabilityDocument]] recomputed per call from a live cluster id source so clusters removed at
+    * runtime disappear from `GET /capabilities` immediately.
+    */
+  def capabilityDocument[F[_]: Functor](clusters: F[List[ClusterId]]): F[ServiceCapabilities] =
+    clusters.map(ids =>
+      ServiceCapabilities(
+        service = Id,
+        clusters = ids.map(id => id -> available).toMap
+      )
+    )
 
   private val available: ClusterCapability =
     ClusterCapability(

@@ -157,7 +157,7 @@ object ServiceMain {
     for {
       _ <- LogbackSelection[IO](process.telemetry.logFormat)
       logger <- KuiLogger.make[IO](serviceName)
-      _ <- logPatternWarnings[IO](logger, loaded)
+      _ <- logPatternWarningsSafely(logger, loaded)
       exit <- ProcessPrincipalCodec.make[IO](process.principalKeys, environment, logger) match {
         case Left(problem) => refuseToStart(s"$serviceName cannot start; $problem")
         case Right(codec) =>
@@ -180,6 +180,12 @@ object ServiceMain {
     }
     (rbacWarnings ++ maskingWarnings).traverse_(logger.warn(_))
   }
+
+  private[http] def logPatternWarningsSafely(
+      logger: StructuredLogger[IO],
+      config: KuiConfig
+  ): IO[Unit] =
+    IO.defer(logPatternWarnings[IO](logger, config)).handleError(_ => ())
 
   private def server(
       serviceName: String,
@@ -307,9 +313,13 @@ object ServiceMain {
           _ <- release(exit)
           ended <- Clock[IO].monotonic
           drain = ended - began
-          _ <- logger.info(Map("drainMs" -> drain.toMillis.toString))(
-            s"$serviceName stopped after draining for ${drain.toMillis}ms"
-          )
+          _ <- IO
+            .defer(
+              logger.info(Map("drainMs" -> drain.toMillis.toString))(
+                s"$serviceName stopped after draining for ${drain.toMillis}ms"
+              )
+            )
+            .handleError(_ => ())
         } yield ()
       }
       .map(_._1)

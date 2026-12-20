@@ -9,6 +9,7 @@ import cats.effect.kernel.{Ref, Resource}
 import cats.effect.testkit.TestControl
 import fs2.Stream
 import munit.CatsEffectSuite
+import org.typelevel.log4cats.StructuredLogger
 
 import kui.contracts.capability.{
   CapabilityChange,
@@ -377,6 +378,118 @@ final class CircuitFeedSuite extends CatsEffectSuite {
         assertEquals(serviceClosed, CapabilityState.Available)
         assertEquals(prodClosed, CapabilityState.Available)
         assertEquals(retiredClosed, CapabilityState.NotConfigured)
+    }
+  }
+
+  test("a synchronously throwing logger in CircuitFeed cannot kill event processing or sibling feeds") {
+    val topic = ServiceId.unsafe("topic")
+    val topicKey = CapabilityKey(topic, None)
+    val throwingLogger = new StructuredLogger[IO] {
+      def trace(message: => String): IO[Unit] = IO.unit
+      def debug(message: => String): IO[Unit] = IO.unit
+      def info(message: => String): IO[Unit] = IO.unit
+      def warn(message: => String): IO[Unit] = IO.unit
+      def error(message: => String): IO[Unit] = IO.unit
+      def trace(t: Throwable)(message: => String): IO[Unit] = IO.unit
+      def debug(t: Throwable)(message: => String): IO[Unit] = IO.unit
+      def info(t: Throwable)(message: => String): IO[Unit] = IO.unit
+      def warn(t: Throwable)(message: => String): IO[Unit] = IO.unit
+      def error(t: Throwable)(message: => String): IO[Unit] = IO.unit
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+        throw new IllegalStateException("logger exploded synchronously")
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+    }
+
+    val failingStreamClient = new ServiceClient[IO] {
+      val service: ServiceId = cluster
+      def circuitStates: Stream[IO, CircuitEvent] =
+        Stream.raiseError[IO](new RuntimeException("cluster feed failed"))
+      def call[I, O](
+          endpoint: sttp.tapir.Endpoint[kui.security.SignedPrincipal, I, kui.contracts.ErrorEnvelope, O, Any],
+          input: I
+      )(ctx: CallContext): IO[Either[KuiError, O]] =
+        IO.raiseError(new UnsupportedOperationException("unused"))
+      def callPublic[I, O](
+          endpoint: sttp.tapir.PublicEndpoint[I, kui.contracts.ErrorEnvelope, O, Any],
+          input: I
+      )(ctx: CallContext): IO[Either[KuiError, O]] =
+        IO.raiseError(new UnsupportedOperationException("unused"))
+      def stream[I](
+          endpoint: sttp.tapir.Endpoint[
+            kui.security.SignedPrincipal,
+            I,
+            kui.contracts.ErrorEnvelope,
+            Stream[IO, Byte],
+            sttp.capabilities.fs2.Fs2Streams[IO]
+          ],
+          input: I
+      )(ctx: CallContext): Stream[IO, SseEvent] = Stream.empty
+    }
+
+    val program = StubServiceClient[IO](topic).flatMap { healthyTopic =>
+      for {
+        regLogger <- FakeStructuredLogger[IO]
+        failNext <- Ref.of[IO, Boolean](false)
+        topicState <- (for {
+          backing <- CapabilityRegistry.resource[IO](
+            RegistryConfig.Default.copy(debounce = 1.millisecond),
+            kui.observability.Telemetry.noop[IO],
+            regLogger
+          )
+          flaky = new CapabilityRegistry[IO] {
+            def snapshot: IO[Map[CapabilityKey, CapabilityState]] = backing.snapshot
+            def entries: IO[List[CapabilityEntry]] = backing.entries
+            def state(k: CapabilityKey): IO[CapabilityState] = backing.state(k)
+            def changes: Stream[IO, CapabilityChange] = backing.changes
+            def subscribe: Resource[IO, Stream[IO, CapabilityChange]] = backing.subscribe
+            def report(k: CapabilityKey, s: CapabilityState, name: Option[String]): IO[Unit] =
+              failNext.getAndSet(false).flatMap {
+                case true => IO.raiseError(new RuntimeException("transient event failure"))
+                case false => backing.report(k, s, name)
+              }
+            def probeNow(service: ServiceId): IO[Unit] = backing.probeNow(service)
+            def attachProbe(probe: ServiceId => IO[Unit]): IO[Unit] = backing.attachProbe(probe)
+          }
+          signals <- Resource.eval(
+            CapabilitySignals.make[IO](RegistryConfig.Default, flaky, List(cluster, topic))
+          )
+          _ <- CircuitFeed.resource[IO](
+            ServiceClients.of(List(failingStreamClient, healthyTopic)),
+            signals,
+            throwingLogger
+          )
+        } yield backing).use { registry =>
+          for {
+            // Allow failingStreamClient's stream error to invoke logStreamFailure with throwingLogger.
+            _ <- IO.sleep(100.millis)
+            // Trigger event error on healthyTopic to invoke logEventFailure with throwingLogger.
+            _ <- failNext.set(true)
+            _ <- healthyTopic.circuit(
+              CircuitEvent(topic.value, CircuitState.HalfOpen, Instant.EPOCH, Some("flaky"))
+            )
+            _ <- IO.sleep(100.millis)
+            // Subsequent Open event must still be applied.
+            _ <- healthyTopic.circuit(
+              CircuitEvent(topic.value, CircuitState.Open, Instant.EPOCH, Some("connection refused"))
+            )
+            _ <- IO.sleep(1.second)
+            state <- registry.state(topicKey)
+          } yield state
+        }
+      } yield topicState
+    }
+
+    TestControl.executeEmbed(program).map {
+      case CapabilityState.Unavailable(reason, _, _) => assertEquals(reason, ReasonCode.CircuitOpen)
+      case other => fail(s"expected surviving topic feed to report CircuitOpen, got $other")
     }
   }
 }

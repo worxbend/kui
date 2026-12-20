@@ -185,15 +185,30 @@ final class RbacLawsSuite extends ScalaCheckSuite {
   property("everyWriteImpliesTheMatchingRead") {
     // The rule behind the whole dependency table: nobody is granted a change to a thing they may not see.
     // A delete without a view is a screen that shows an empty list with a delete button on it.
+    // The sole documented exception is `Action.SchemaModifyGlobalCompatibility`, which changes the
+    // registry-wide compatibility default rather than any single subject (Vocabulary.scala).
     forAll(anyAction) { action =>
       val view = Action.values.find(other => other.resource == action.resource && other.wire == "VIEW")
 
       view match {
-        case Some(v) if action.isAlter && action.resource != Resource.Schema =>
+        case Some(v) if action.isAlter && action != Action.SchemaModifyGlobalCompatibility =>
           Prop(Action.closure(Set(action)).contains(v))
             .label(s"${action.resource.wire}.${action.wire} does not imply VIEW")
         case _ => Prop.passed
       }
+    }
+  }
+
+  test("SchemaModifyGlobalCompatibility is the sole Schema write that does not imply SchemaView") {
+    assertEquals(
+      Action.closure(Set(Action.SchemaModifyGlobalCompatibility)),
+      Set(Action.SchemaModifyGlobalCompatibility)
+    )
+    List(Action.SchemaCreate, Action.SchemaEdit, Action.SchemaDelete).foreach { write =>
+      assert(
+        Action.closure(Set(write)).contains(Action.SchemaView),
+        s"${write.wire} must imply SchemaView"
+      )
     }
   }
 
@@ -1369,6 +1384,225 @@ final class RbacLawsSuite extends ScalaCheckSuite {
     assert(pred("payments/sink"))
     assert(pred("payments/other"))
     assert(!pred("analytics/sink"))
+  }
+
+  test("effectivePermissions selects cluster roles, falls back to defaultRole, and handles global/disabled") {
+    val defaultPerm = RbacPolicy.permission(Resource.Topic, Some(orders), Set(Action.TopicView))
+    val defaultRole = DefaultRole(List(defaultPerm))
+    val emptyRole = Role(RoleName.unsafe("empty"), Set(Cluster), Nil, Nil)
+    val stagingRole = readers
+    val prodRole = editors
+    val policy = RbacPolicy(List(prodRole, stagingRole, emptyRole), Some(defaultRole))
+
+    // Matching cluster role with permissions suppresses defaultRole.
+    assertEquals(
+      Rbac.effectivePermissions(policy, user(RoleName.unsafe("editors")), Some(Cluster)),
+      prodRole.permissions
+    )
+
+    // Held role on cluster with zero permissions falls back to defaultRole.
+    assertEquals(
+      Rbac.effectivePermissions(policy, user(RoleName.unsafe("empty")), Some(Cluster)),
+      defaultRole.permissions
+    )
+
+    // Held role on another cluster only falls back to defaultRole.
+    assertEquals(
+      Rbac.effectivePermissions(policy, user(RoleName.unsafe("readers")), Some(Cluster)),
+      defaultRole.permissions
+    )
+
+    // cluster = None collects permissions across all held roles regardless of cluster.
+    assertEquals(
+      Rbac.effectivePermissions(
+        policy,
+        user(RoleName.unsafe("editors"), RoleName.unsafe("readers")),
+        None
+      ),
+      prodRole.permissions ++ stagingRole.permissions
+    )
+
+    // cluster = None with only empty/unheld roles falls back to defaultRole.
+    assertEquals(
+      Rbac.effectivePermissions(policy, user(RoleName.unsafe("empty")), None),
+      defaultRole.permissions
+    )
+    assertEquals(
+      Rbac.effectivePermissions(policy, user(), None),
+      defaultRole.permissions
+    )
+
+    // Policy without defaultRole yields Nil when no held role contributes permissions.
+    val noDefault = RbacPolicy(List(prodRole, stagingRole, emptyRole), None)
+    assertEquals(
+      Rbac.effectivePermissions(noDefault, user(RoleName.unsafe("empty")), Some(Cluster)),
+      Nil
+    )
+    assertEquals(
+      Rbac.effectivePermissions(noDefault, user(RoleName.unsafe("readers")), Some(Cluster)),
+      Nil
+    )
+
+    // Disabled policy has no roles and no defaultRole.
+    assertEquals(
+      Rbac.effectivePermissions(RbacPolicy.Disabled, user(RoleName.unsafe("editors")), Some(Cluster)),
+      Nil
+    )
+    assertEquals(Rbac.effectivePermissions(RbacPolicy.Disabled, user(), None), Nil)
+  }
+
+  property("effectivePermissions matches the permissions decide consults on every enabled policy") {
+    val setup = for {
+      policy <- enabledPolicy
+      principal <- principalIn(policy)
+      targetCluster <- Gen.oneOf(None, Some(Cluster), Some(ClusterId.unsafe("nowhere")))
+      target <- resource
+      action <- Gen.oneOf(target.allActions.toList)
+    } yield (policy, principal, targetCluster, target, action)
+
+    forAll(setup) { case (policy, principal, targetCluster, target, action) =>
+      val effective = Rbac.effectivePermissions(policy, principal, targetCluster)
+      val sampleName = Option.when(target.isNamed)("orders")
+      val accessReq = AccessRequest(
+        targetCluster,
+        List(ResourceAccess(target, sampleName, Set(action), None)),
+        OperationName("effective.law")
+      )
+      val decided = Rbac.decide(policy, principal, Writable, accessReq)
+
+      decided match {
+        case Decision.Denied(DenialReason.NoClusterAccess(_)) =>
+          targetCluster.isDefined && policy.defaultRole.isEmpty
+        case other =>
+          val expectedAllowed =
+            effective.exists(p => p.covers(target, sampleName) && p.actions.contains(action))
+          other.isAllowed == expectedAllowed
+      }
+    }
+  }
+
+  test("AccessRequest.global skips cluster and read-only gates and checks held roles across all clusters") {
+    val appConfigRole = Role(
+      RoleName.unsafe("global-admins"),
+      Set(ClusterId.unsafe("staging")),
+      Nil,
+      List(RbacPolicy.permission(Resource.ApplicationConfig, None, Set(Action.ApplicationConfigEdit)))
+    )
+    val policy = RbacPolicy(List(appConfigRole), None)
+    val globalReq = AccessRequest.global(
+      "updateConfig",
+      ResourceAccess.unnamed(Resource.ApplicationConfig, Action.ApplicationConfigEdit)
+    )
+
+    assertEquals(globalReq.cluster, None)
+    assertEquals(globalReq.operation, OperationName("updateConfig"))
+    assertEquals(
+      Rbac.decide(policy, user(RoleName.unsafe("global-admins")), ReadOnly, globalReq),
+      Decision.Allowed
+    )
+    assertEquals(
+      Rbac.decide(policy, user(), ReadOnly, globalReq),
+      Decision.Denied(
+        DenialReason.MissingActions(Resource.ApplicationConfig, None, Set(Action.ApplicationConfigEdit))
+      )
+    )
+  }
+
+  test("resourceGate evaluates non-Connector fallback chains and preserves primary denial attribution") {
+    val fallback2 = ResourceAccess.unnamed(Resource.ClusterConfig, Action.ClusterConfigEdit)
+    val fallback1 = ResourceAccess(
+      Resource.Audit,
+      None,
+      Set(Action.AuditView),
+      Some(fallback2)
+    )
+    val primary = ResourceAccess(
+      Resource.Topic,
+      Some("orders"),
+      Set(Action.TopicEdit, Action.TopicDelete),
+      Some(fallback1)
+    )
+    val req = AccessRequest(Cluster, "chainedFallback", primary)
+
+    // Allowed via first non-Connector fallback when primary is missing.
+    val auditOnlyPolicy = RbacPolicy(
+      List(
+        Role(
+          RoleName.unsafe("auditor"),
+          Set(Cluster),
+          Nil,
+          List(RbacPolicy.permission(Resource.Audit, None, Set(Action.AuditView)))
+        )
+      ),
+      None
+    )
+    assertEquals(
+      Rbac.decide(auditOnlyPolicy, user(RoleName.unsafe("auditor")), Writable, req),
+      Decision.Allowed
+    )
+
+    // Allowed via second chained fallback when primary and first fallback both miss.
+    val configOnlyPolicy = RbacPolicy(
+      List(
+        Role(
+          RoleName.unsafe("cfg"),
+          Set(Cluster),
+          Nil,
+          List(RbacPolicy.permission(Resource.ClusterConfig, None, Set(Action.ClusterConfigEdit)))
+        )
+      ),
+      None
+    )
+    assertEquals(Rbac.decide(configOnlyPolicy, user(RoleName.unsafe("cfg")), Writable, req), Decision.Allowed)
+
+    // When primary partially matches (TopicEdit granted, TopicDelete missing) and every fallback fails,
+    // denial attribution keeps the primary resource, name, and only the missing primary actions.
+    val partialPrimaryPolicy = RbacPolicy(
+      List(
+        Role(
+          RoleName.unsafe("partial"),
+          Set(Cluster),
+          Nil,
+          List(RbacPolicy.permission(Resource.Topic, Some(orders), Set(Action.TopicEdit)))
+        )
+      ),
+      None
+    )
+    assertEquals(
+      Rbac.decide(partialPrimaryPolicy, user(RoleName.unsafe("partial")), Writable, req),
+      Decision.Denied(DenialReason.MissingActions(Resource.Topic, Some("orders"), Set(Action.TopicDelete)))
+    )
+
+    // Connector fallback whose parent Connect access only covers a subset of missing actions reports the
+    // uncovered action on the original Connector resource.
+    val partialParentFallback = ResourceAccess(
+      resource = Resource.Connector,
+      name = Some("payments/sink"),
+      actions = Set(Action.ConnectorEdit, Action.ConnectorDelete),
+      fallback = Some(ResourceAccess.named(Resource.Connect, "payments", Action.ConnectEdit))
+    )
+    val connectEditPolicy = RbacPolicy(
+      List(
+        Role(
+          RoleName.unsafe("connect-editor"),
+          Set(Cluster),
+          Nil,
+          List(RbacPolicy.permission(Resource.Connect, Some(compile("payments")), Set(Action.ConnectEdit)))
+        )
+      ),
+      None
+    )
+    assertEquals(
+      Rbac.decide(
+        connectEditPolicy,
+        user(RoleName.unsafe("connect-editor")),
+        Writable,
+        AccessRequest(Cluster, "partialParentFallback", partialParentFallback)
+      ),
+      Decision.Denied(
+        DenialReason.MissingActions(Resource.Connector, Some("payments/sink"), Set(Action.ConnectorDelete))
+      )
+    )
   }
 
   // -- Fixtures -------------------------------------------------------------------------------------

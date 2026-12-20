@@ -7,6 +7,7 @@ import cats.effect.kernel.Async
 import cats.syntax.all.*
 
 import kui.config.ConfigLayers.*
+import kui.config.store.{EncryptionKey, StoreError}
 import kui.kernel.{PositiveInt, Secret}
 
 /** Decodes `kui.store.*` (ADR-042).
@@ -113,13 +114,20 @@ private[config] object StoreConfigSection {
       else Left(s"$value is outside 1..${Short.MaxValue}")
     }
 
-  /** The store cluster's connection, or `None` when no bootstrap servers are configured. */
+  private def hasStoreKafkaConfig(layers: Layers): Boolean =
+    layers.first("kui.store.kafka.bootstrapServers").isDefined ||
+      ClusterSecurityConfig.keysUnder("kui.store.kafka.security").exists(layers.first(_).isDefined) ||
+      layers.documents.exists(doc => Layers.leavesUnder(doc.json, "kui.store.kafka.properties").nonEmpty) ||
+      layers.envNamesUnder("kui.store.kafka.properties").nonEmpty ||
+      layers.cli.keySet.exists(_.startsWith("kui.store.kafka.properties."))
+
+  /** The store cluster's connection, or `None` when no `kui.store.kafka.*` keys are configured. */
   private def decodeStoreKafka[F[_]: Async](
       layers: Layers,
       policy: UrlPolicy
   ): F[Problems[Option[StoreKafkaConfig]]] = {
     val key = "kui.store.kafka.bootstrapServers"
-    if layers.first(key).isEmpty then Async[F].pure(none[StoreKafkaConfig].validNel)
+    if !hasStoreKafkaConfig(layers) then Async[F].pure(none[StoreKafkaConfig].validNel)
     else {
       val servers = readPure(
         field(key, "a comma-separated list of host:port entries", readBootstrapServers),
@@ -144,7 +152,6 @@ private[config] object StoreConfigSection {
     val single = layers.first("kui.store.encryptionKey")
     val many = layers.first("kui.store.encryptionKeys")
     val activeEntry = layers.first("kui.store.encryptionKeyId")
-    val activeId = activeEntry.map(_._2.trim).filter(_.nonEmpty)
     val activeSource = activeEntry.map(_._1)
 
     (single, many) match {
@@ -159,15 +166,37 @@ private[config] object StoreConfigSection {
         )
 
       case (Some((source, raw)), None) =>
-        val id = activeId.getOrElse(StoreConfig.DefaultKeyId)
-        resolveStoreKeyRefs[F](
-          Map(id -> SecretRef.parse(raw)),
-          "kui.store.encryptionKey",
-          source,
-          layers.env
-        ).map(_.map(resolved => Some(StoreEncryptionConfig(resolved, id))))
+        val id = activeEntry.map(_._2.trim).getOrElse(StoreConfig.DefaultKeyId)
+        val idValid = id.matches(EncryptionKey.IdPattern)
+        val idCheck: Problems[String] =
+          if idValid then id.validNel
+          else
+            ConfigProblem(
+              "kui.store.encryptionKeyId",
+              s"the key id does not match ${EncryptionKey.IdPattern}",
+              activeSource.getOrElse(source)
+            ).invalidNel
+        val materialCheck: F[Problems[Secret[String]]] =
+          SecretRef.resolve[F](SecretRef.parse(raw), layers.env).map {
+            case Left(problem) => ConfigProblem("kui.store.encryptionKey", problem, source).invalidNel
+            case Right(secret) =>
+              val checkId = if idValid then id else StoreConfig.DefaultKeyId
+              EncryptionKey.fromBase64(checkId, secret.value) match {
+                case Right(_) => secret.validNel
+                case Left(StoreError.InvalidKeyMaterial(_, why)) =>
+                  ConfigProblem("kui.store.encryptionKey", why, source).invalidNel
+                case Left(other) =>
+                  ConfigProblem("kui.store.encryptionKey", other.message, source).invalidNel
+              }
+          }
+        materialCheck.map { resolvedSecret =>
+          (resolvedSecret, idCheck).mapN((secret, validId) =>
+            Some(StoreEncryptionConfig(Map(validId -> secret), validId))
+          )
+        }
 
       case (None, Some((source, raw))) =>
+        val activeId = activeEntry.map(_._2.trim).filter(_.nonEmpty)
         parseKeyList(raw, source) match {
           case Validated.Invalid(problems) =>
             Async[F].pure(Validated.Invalid(problems))
@@ -178,7 +207,7 @@ private[config] object StoreConfigSection {
                   "kui.store.encryptionKeyId",
                   s"is required with kui.store.encryptionKeys; it names which of ${keys.keys.toList.sorted
                       .mkString(", ")} new writes use",
-                  ConfigSourceName.Default
+                  activeSource.getOrElse(ConfigSourceName.Default)
                 ).invalidNel
               case Some(id) if keys.contains(id) => id.validNel
               case Some(id) =>
@@ -195,7 +224,19 @@ private[config] object StoreConfigSection {
             }
         }
 
-      case (None, None) => Async[F].pure(none[StoreEncryptionConfig].validNel)
+      case (None, None) =>
+        activeEntry match {
+          case Some((source, _)) =>
+            Async[F].pure(
+              ConfigProblem(
+                "kui.store.encryptionKeyId",
+                "cannot be set without kui.store.encryptionKey or kui.store.encryptionKeys; " +
+                  "configure an encryption key or remove kui.store.encryptionKeyId",
+                source
+              ).invalidNel
+            )
+          case None => Async[F].pure(none[StoreEncryptionConfig].validNel)
+        }
     }
   }
 
@@ -209,8 +250,15 @@ private[config] object StoreConfigSection {
       .sortBy(_._1)
       .traverse { (id, ref) =>
         SecretRef.resolve[F](ref, env).map {
-          case Right(secret) => (id -> secret).validNel
           case Left(problem) => ConfigProblem(key, problem, source).invalidNel
+          case Right(secret) =>
+            EncryptionKey.fromBase64(id, secret.value) match {
+              case Right(_) => (id -> secret).validNel
+              case Left(StoreError.InvalidKeyMaterial(_, why)) =>
+                ConfigProblem(key, s"key '$id': $why", source).invalidNel
+              case Left(other) =>
+                ConfigProblem(key, other.message, source).invalidNel
+            }
         }
       }
       .map(_.sequence.map(_.toMap))
@@ -264,7 +312,7 @@ private[config] object StoreConfigSection {
     }
 
     val keyRule =
-      if layers.first("kui.store.kafka.bootstrapServers").isDefined &&
+      if hasStoreKafkaConfig(layers) &&
         layers.first("kui.store.encryptionKey").isEmpty &&
         layers.first("kui.store.encryptionKeys").isEmpty
       then

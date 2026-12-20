@@ -110,6 +110,7 @@ object ProfileRoutes {
                 ContextKeys.ClusterId -> id.value
               )
             )("refused non-system principal reading resolved cluster profile")
+            .attempt
             .as(
               (ApplicationError.Forbidden(
                 "reading resolved cluster profiles requires a system principal"
@@ -141,20 +142,35 @@ object ProfileRoutes {
   ): ServerEndpoint[Fs2Streams[F], F] =
     ClusterApi.Securing[F](principals, rejections, logger, guard).stream(ClusterStreamEndpoint.endpoint[F]) {
       principal => ctx => _ =>
-        ctx.correlationId
-          .fold(Correlation.newRandom[F])(_.pure[F])
-          .map { correlationId =>
-            // The logging form, under the same stream name as the stream's metrics, so a mid-stream failure
-            // emits one terminal `error` event carrying the correlation id and logs the cause once under
-            // that id without exposing it on the wire (ADR-034, ADR-035).
-            val source = Sse.withErrorEvent(
-              visibleChanges[F](registry, principal, guard),
-              correlationId,
-              logger,
-              ClusterStreamEndpoint.EventName
+        if principal.kind != PrincipalKind.System then
+          logger
+            .warn(
+              Map(
+                ContextKeys.UserId -> PrincipalVerification.hashedUserId(principal),
+                "principal.kind" -> principal.kind.wire
+              )
+            )("refused non-system principal subscribing to cluster change stream")
+            .attempt
+            .as(
+              (ApplicationError.Forbidden(
+                "subscribing to the cluster change stream requires a system principal"
+              ): KuiError).asLeft[Stream[F, Byte]]
             )
-            Sse.encode(wrap(source)).asRight[KuiError]
-          }
+        else
+          ctx.correlationId
+            .fold(Correlation.newRandom[F])(_.pure[F])
+            .map { correlationId =>
+              // The logging form, under the same stream name as the stream's metrics, so a mid-stream failure
+              // emits one terminal `error` event carrying the correlation id and logs the cause once under
+              // that id without exposing it on the wire (ADR-034, ADR-035).
+              val source = Sse.withErrorEvent(
+                visibleChanges[F](registry, principal, guard),
+                correlationId,
+                logger,
+                ClusterStreamEndpoint.EventName
+              )
+              Sse.encode(wrap(source)).asRight[KuiError]
+            }
     }
 
   private[api] def visibleChanges[F[_]: Async](

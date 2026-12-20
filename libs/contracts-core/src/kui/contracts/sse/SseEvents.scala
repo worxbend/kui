@@ -42,6 +42,23 @@ object SseEventName {
   /** Periodic consumption progress emitted by the message browse/tail stream. */
   val Consumed: String = "consumed"
 
+  /** Every SSE event name in canonical declaration order as `(identifier, wireName)`.
+    *
+    * `BrowserConstants` derives `SseEventNames` directly from this registry so adding a new event constant
+    * here cannot silently omit it from `frontend/packages/api/src/constants.generated.ts`.
+    */
+  val all: List[(String, String)] = List(
+    "Phase" -> Phase,
+    "Done" -> Done,
+    "Error" -> Error,
+    "Heartbeat" -> Heartbeat,
+    "Capabilities" -> Capabilities,
+    "Row" -> Row,
+    "Alerts" -> Alerts,
+    "Message" -> Message,
+    "Consumed" -> Consumed
+  )
+
   /** The names shared by every stream, for a test that asserts a stream emits nothing else. */
   val shared: List[String] = List(Phase, Done, Error, Heartbeat)
 }

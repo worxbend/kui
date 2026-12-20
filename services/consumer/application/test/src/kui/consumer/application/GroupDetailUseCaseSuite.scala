@@ -15,7 +15,7 @@ import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiEr
 import kui.kernel.group.{GroupProtocol, GroupState}
 import kui.kernel.{ClusterId, GroupId, Offset, TopicName, TopicPartition}
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** The detail page: a live describe per (cluster, group), coalesced, and the rebalance rule (DC-H10).
   *
@@ -471,6 +471,46 @@ final class GroupDetailUseCaseSuite extends KuiIOSuite {
         !loggedGroup.exists(c => Character.isISOControl(c) || c == '\u2028' || c == '\u2029'),
         loggedGroup
       )
+    }
+  }
+
+  test("a synchronously throwing admin lookup evicts inFlight and never deadlocks subsequent callers") {
+    val calls = new java.util.concurrent.atomic.AtomicInteger(0)
+    for {
+      healthyPort <- describing(settled)
+      seen <- lastSeen()
+      logger <- FakeStructuredLogger[IO]
+      flakyAdmin = (_: ClusterId) =>
+        if calls.getAndIncrement() == 0 then throw new IllegalStateException("sync admin lookup boom")
+        else healthyPort
+      useCase = GroupDetailUseCase.make[IO](snapshots, flakyAdmin, seen, logger)
+      first <- useCase.detail(ConsumerRig.Cluster, group).attempt
+      second <- useCase.detail(ConsumerRig.Cluster, group)
+    } yield {
+      assert(
+        first.left.exists(err =>
+          err.isInstanceOf[IllegalStateException] && err.getMessage == "sync admin lookup boom"
+        ),
+        s"expected sync boom, got $first"
+      )
+      assertEquals(second.map(_.group.groupId), Right(group))
+    }
+  }
+
+  test("a failing logger does not break rebalance last-seen assignment fallback") {
+    val seenAt = ConsumerRig.At.minusSeconds(60)
+    val seed = Map((ConsumerRig.Cluster, group) -> (settled.members, seenAt))
+    val failingLogger = new FailingStructuredLogger[IO](new IllegalStateException("logger down"))
+
+    for {
+      port <- describing(rebalancingEmpty)
+      seen <- lastSeen(seed)
+      useCase = GroupDetailUseCase.make[IO](snapshots, _ => port, seen, failingLogger)
+      result <- useCase.detail(ConsumerRig.Cluster, group)
+    } yield {
+      val view = result.getOrElse(fail(s"detail failed with failing logger: $result"))
+      assertEquals(view.assignments, AssignmentFreshness.LastSeen(seenAt))
+      assertEquals(view.group.members, settled.members)
     }
   }
 }

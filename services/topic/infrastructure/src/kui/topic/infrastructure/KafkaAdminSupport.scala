@@ -1,6 +1,8 @@
 package kui.topic.infrastructure
 
+import scala.annotation.tailrec
 import scala.collection.mutable
+import scala.util.matching.Regex
 
 import cats.effect.kernel.{Async, Outcome, Sync}
 import cats.effect.syntax.all.*
@@ -9,7 +11,9 @@ import org.apache.kafka.common.KafkaFuture
 import org.apache.kafka.common.config.ConfigException
 import org.apache.kafka.common.errors.{
   AuthenticationException,
+  AuthorizationException,
   ClusterAuthorizationException,
+  InvalidConfigurationException,
   UnsupportedVersionException
 }
 import org.typelevel.log4cats.StructuredLogger
@@ -78,8 +82,106 @@ private[infrastructure] object KafkaAdminSupport {
           logFailure(logger, operationKind, cluster, topic, mapped, unwrapped).as(Left(mapped))
       }
 
+  private val MaxCauseDepth: Int = 32
+
+  private val InvalidConfigValuePattern: Regex =
+    "(?s)^Invalid value .* for configuration ([A-Za-z0-9._-]+)(?:$|[:\\s].*)".r
+
+  private val SafeConfigMessages: Set[String] = Set(
+    "No resolvable bootstrap urls given in bootstrap.servers"
+  )
+
+  /** Detects Kafka configuration and authentication exceptions anywhere in the cause or suppressed chain
+    * (bounded to [[MaxCauseDepth]] nodes, failing closed on deeper chains) whose `getMessage()` routinely
+    * embeds rejected secret property values, JAAS configs, OAuth tokens, or inline PEMs.
+    */
+  def isCredentialBearing(failure: Throwable): Boolean = {
+    @tailrec
+    def loop(pending: List[Throwable], seen: List[Throwable], remaining: Int): Boolean =
+      pending match {
+        case Nil => false
+        case _ if remaining <= 0 => true
+        case current :: rest =>
+          if seen.exists(_ eq current) then loop(rest, seen, remaining)
+          else if isDirectCredentialBearing(current) then true
+          else {
+            val cause = Option(current.getCause).toList
+            val suppressed =
+              Option(current.getSuppressed).fold(List.empty[Throwable])(_.iterator.flatMap(Option(_)).toList)
+            loop(cause ::: suppressed ::: rest, current :: seen, remaining - 1)
+          }
+      }
+
+    Option(failure).exists(root => loop(List(root), Nil, MaxCauseDepth))
+  }
+
+  private def isDirectCredentialBearing(failure: Throwable): Boolean =
+    failure match {
+      // `AuthorizationException`, `UnsupportedVersionException`, and `InvalidTopicException` extend
+      // `InvalidConfigurationException` in Kafka's hierarchy without carrying rejected credentials.
+      // Match `ConfigException`, `AuthenticationException` (and subclasses), `KafkaClientConfigurationFailure`,
+      // and `InvalidConfigurationException` itself (which carries rejected topic/broker config values).
+      case _: ConfigException | _: AuthenticationException | _: KafkaClientConfigurationFailure => true
+      case _: AuthorizationException => false
+      case e: InvalidConfigurationException => e.getClass == classOf[InvalidConfigurationException]
+      case _ => false
+    }
+
+  private[infrastructure] def sanitizeConfigMessage(config: ConfigException): String =
+    Option(config.getMessage).map(_.trim) match {
+      case Some(InvalidConfigValuePattern(key)) => s"invalid value for configuration $key"
+      case Some(message) if SafeConfigMessages.contains(message) => message
+      case _ => "the client configuration was rejected"
+    }
+
+  private def sanitizedContext(
+      base: Map[String, String],
+      unwrapped: Throwable
+  ): Map[String, String] = {
+    val detail = unwrapped match {
+      case config: ConfigException => sanitizeConfigMessage(config)
+      case other => describe(other)
+    }
+    base ++ Map(
+      "error.type" -> unwrapped.getClass.getName,
+      "error.detail" -> detail
+    )
+  }
+
   def safeLog[F[_]: Sync](write: => F[Unit]): F[Unit] =
     Sync[F].defer(write).handleError(_ => ())
+
+  /** Logs a warning safely, suppressing raw credential-bearing Kafka exceptions in favor of sanitized
+    * structured fields (`error.type`, `error.detail`) so rejected secrets never enter server logs.
+    */
+  def logWarn[F[_]: Sync](
+      logger: StructuredLogger[F],
+      failure: Throwable,
+      context: Map[String, String] = Map.empty
+  )(message: => String): F[Unit] = {
+    val unwrapped = KafkaFutures.unwrap(failure)
+    safeLog {
+      if isCredentialBearing(failure) then logger.warn(sanitizedContext(context, unwrapped))(message)
+      else if context.isEmpty then logger.warn(unwrapped)(message)
+      else logger.warn(context, unwrapped)(message)
+    }
+  }
+
+  /** Logs a debug entry safely, suppressing raw credential-bearing Kafka exceptions in favor of sanitized
+    * structured fields (`error.type`, `error.detail`) so rejected secrets never enter server logs.
+    */
+  def logDebug[F[_]: Sync](
+      logger: StructuredLogger[F],
+      failure: Throwable,
+      context: Map[String, String] = Map.empty
+  )(message: => String): F[Unit] = {
+    val unwrapped = KafkaFutures.unwrap(failure)
+    safeLog {
+      if isCredentialBearing(failure) then logger.debug(sanitizedContext(context, unwrapped))(message)
+      else if context.isEmpty then logger.debug(unwrapped)(message)
+      else logger.debug(context, unwrapped)(message)
+    }
+  }
 
   def logFailure[F[_]: Sync](
       logger: StructuredLogger[F],
@@ -93,11 +195,9 @@ private[infrastructure] object KafkaAdminSupport {
       s"topic '${name.value}' on cluster '${cluster.value}'"
     )
     val message = s"Kafka admin $operationKind failed for $target (${mapped.getClass.getSimpleName})"
-    safeLog {
-      mapped match {
-        case _: dom.TopicError.Unreachable => logger.warn(unwrapped)(message)
-        case _ => logger.debug(unwrapped)(message)
-      }
+    mapped match {
+      case _: dom.TopicError.Unreachable => logWarn(logger, unwrapped)(message)
+      case _ => logDebug(logger, unwrapped)(message)
     }
   }
 

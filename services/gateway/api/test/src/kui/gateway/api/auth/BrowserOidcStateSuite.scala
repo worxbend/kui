@@ -104,33 +104,12 @@ final class BrowserOidcStateSuite extends KuiIOSuite {
     import scala.concurrent.duration.FiniteDuration
     import cats.effect.kernel.{Ref, Sync}
 
-    def wallClockShiftedSync(wallShift: Ref[IO, FiniteDuration]): Sync[IO] =
-      new Sync[IO] {
-        private val base = IO.asyncForIO
-        export base.{
-          canceled,
-          flatMap,
-          forceR,
-          handleErrorWith,
-          monotonic,
-          onCancel,
-          pure,
-          raiseError,
-          rootCancelScope,
-          suspend,
-          tailRecM,
-          uncancelable
-        }
-        override def realTime: IO[FiniteDuration] =
-          (base.realTime, wallShift.get).mapN(_ + _)
-      }
-
     TestControl.executeEmbed {
       val s1 = SessionId.unsafe("s1")
       val s2 = SessionId.unsafe("s2")
       for {
         wallShift <- Ref.of[IO, FiniteDuration](0.seconds)
-        given Sync[IO] = wallClockShiftedSync(wallShift)
+        given Sync[IO] = AuthTestClock.wallClockShiftedSync(wallShift)
         states <- BrowserOidcState.make[IO](maxEntries = 4)
         bound1 <- states.bind(s1, "st1")
         // Wall clock jumps forward 1 hour -> s1 must still be valid for its 10m monotonic TTL.

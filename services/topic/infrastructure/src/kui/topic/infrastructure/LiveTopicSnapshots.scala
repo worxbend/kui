@@ -172,9 +172,9 @@ object LiveTopicSnapshots {
         profiles.all
           .flatMap(sync)
           .handleErrorWith(err =>
-            logger
-              .warn(err)("initial topic snapshot reconciliation failed; awaiting next profile update")
-              .handleError(_ => ())
+            KafkaAdminSupport.logWarn(logger, err)(
+              "initial topic snapshot reconciliation failed; awaiting next profile update"
+            )
           )
       )
       _ <- Stream
@@ -183,9 +183,9 @@ object LiveTopicSnapshots {
           profiles.all
             .flatMap(sync)
             .handleErrorWith(err =>
-              logger
-                .warn(err)("topic snapshot reconciliation failed; retaining current snapshots")
-                .handleError(_ => ())
+              KafkaAdminSupport.logWarn(logger, err)(
+                "topic snapshot reconciliation failed; retaining current snapshots"
+              )
             )
         )
         .compile
@@ -307,38 +307,34 @@ object LiveTopicSnapshots {
       logger: StructuredLogger[F]
   ): F[Unit] =
     onConnectionEvict(cluster).handleErrorWith(err =>
-      logger
-        .warn(Map("cluster.id" -> cluster.value), err)(
-          s"failed to evict topic admin client for ${cluster.value}"
-        )
-        .handleError(_ => ())
+      KafkaAdminSupport.logWarn(logger, err, Map("cluster.id" -> cluster.value))(
+        s"failed to evict topic admin client for ${cluster.value}"
+      )
     )
 
-  private def releaseQuietly[F[_]: Concurrent](
+  private def releaseQuietly[F[_]: Async](
       cluster: ClusterId,
       release: F[Unit],
       logger: StructuredLogger[F]
   ): F[Unit] =
     release.handleErrorWith(err =>
-      logger
-        .warn(Map("cluster.id" -> cluster.value), err)(
-          s"failed to release topic snapshot cell for ${cluster.value}"
-        )
-        .handleError(_ => ())
+      KafkaAdminSupport.logWarn(logger, err, Map("cluster.id" -> cluster.value))(
+        s"failed to release topic snapshot cell for ${cluster.value}"
+      )
     )
 
-  private def releaseConcurrently[F[_]: Concurrent](
+  private def releaseConcurrently[F[_]: Async](
       items: Vector[(ClusterId, F[Unit])],
       logger: StructuredLogger[F]
   ): F[Unit] =
     items.size match {
-      case 0 => Concurrent[F].unit
+      case 0 => Async[F].unit
       case 1 =>
         val head = items.head
         releaseQuietly(head._1, head._2, logger)
       case n =>
         val split = items.splitAt(n / 2)
-        Concurrent[F]
+        Async[F]
           .both(
             releaseConcurrently(split._1, logger),
             releaseConcurrently(split._2, logger)

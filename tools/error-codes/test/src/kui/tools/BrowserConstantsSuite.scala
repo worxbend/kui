@@ -7,6 +7,7 @@ import java.util.Locale
 
 import munit.FunSuite
 
+import kui.contracts.sse.SseEventName
 import kui.kernel.error.ErrorCode
 
 /** The generator's one refusal, and the fact that it is not refusing today.
@@ -194,12 +195,33 @@ final class BrowserConstantsSuite extends FunSuite {
     assertEquals(BrowserConstantsMain.exitStatus(refused), Some(1))
   }
 
-  test("generated SseEventNames includes data events while SharedSseEventNames omits them") {
+  test(
+    "generated SseEventNames derives directly from SseEventName.all while SharedSseEventNames omits data events"
+  ) {
     val rendered = BrowserConstants.render(ErrorCode.values.toList).fold(fail(_), identity)
-    assert(rendered.contains("""  Row: "row","""), rendered)
-    assert(rendered.contains("""  Alerts: "alerts","""), rendered)
-    assert(rendered.contains("""  Message: "message","""), rendered)
-    assert(rendered.contains("""  Consumed: "consumed","""), rendered)
+
+    val emittedSseEntries = rendered.linesIterator
+      .dropWhile(!_.startsWith("export const SseEventNames = {"))
+      .drop(1)
+      .takeWhile(_ != "} as const;")
+      .map { line =>
+        val trimmed = line.trim.stripSuffix(",")
+        val sep = trimmed.indexOf(": ")
+        assert(sep > 0, s"unexpected SseEventNames entry: $line")
+        val key = trimmed.substring(0, sep)
+        val value = trimmed.substring(sep + 2).stripPrefix("\"").stripSuffix("\"")
+        key -> value
+      }
+      .toList
+    assertEquals(emittedSseEntries, SseEventName.all)
+
+    // Passing a custom SSE event list to the render seam proves emission is driven by the parameter rather
+    // than a hardcoded list.
+    val customRendered = BrowserConstants
+      .render(ErrorCode.values.toList, BrowserConstants.declaredFallbacks, List("CustomEvent" -> "custom"))
+      .fold(fail(_), identity)
+    assert(customRendered.contains("""  CustomEvent: "custom","""), customRendered)
+    assert(!customRendered.contains("""  Capabilities: "capabilities","""), customRendered)
 
     val sharedBlock = rendered.linesIterator
       .dropWhile(!_.startsWith("export const SharedSseEventNames"))
@@ -207,6 +229,50 @@ final class BrowserConstantsSuite extends FunSuite {
       .mkString("\n")
     List("\"row\"", "\"alerts\"", "\"message\"", "\"consumed\"").foreach { event =>
       assert(!sharedBlock.contains(event), sharedBlock)
+    }
+  }
+
+  test(
+    "render and validateSseEvents reject duplicate wire names, invalid TS identifiers, and key collisions"
+  ) {
+    assertEquals(BrowserConstants.validateSseEvents(SseEventName.all), Right(()))
+
+    BrowserConstants.render(
+      ErrorCode.values.toList,
+      BrowserConstants.declaredFallbacks,
+      List("Phase" -> "phase", "Duplicate" -> "phase")
+    ) match {
+      case Left(message) =>
+        assert(message.contains("duplicate SSE event wire values"), message)
+        assert(message.contains("phase"), message)
+      case Right(_) => fail("duplicate SSE wire values must be rejected")
+    }
+
+    List("" -> "empty", "1Bad" -> "bad", "bad-name" -> "bad-name", "bad name" -> "space").foreach {
+      invalidEntry =>
+        BrowserConstants.render(
+          ErrorCode.values.toList,
+          BrowserConstants.declaredFallbacks,
+          List(invalidEntry)
+        ) match {
+          case Left(message) =>
+            assert(message.contains("invalid TypeScript SSE event identifiers"), message)
+            assert(message.contains(invalidEntry._2), message)
+          case Right(_) => fail(s"invalid SSE identifier $invalidEntry must be rejected")
+        }
+    }
+
+    BrowserConstants.render(
+      ErrorCode.values.toList,
+      BrowserConstants.declaredFallbacks,
+      List("Phase" -> "phase", "Phase" -> "stage")
+    ) match {
+      case Left(message) =>
+        assert(message.contains("colliding TypeScript SSE event identifiers"), message)
+        assert(message.contains("Phase"), message)
+        assert(message.contains("phase"), message)
+        assert(message.contains("stage"), message)
+      case Right(_) => fail("colliding SSE TypeScript identifiers must be rejected")
     }
   }
 

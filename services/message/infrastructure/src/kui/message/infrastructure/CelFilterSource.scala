@@ -5,7 +5,7 @@ import java.time.Instant
 import cats.Applicative
 import cats.syntax.all.*
 
-import kui.filter.{FilterId, FilterableRecord, MessageFilterPort, MessagePredicate}
+import kui.filter.{FilterId, FilterTestOutcome, FilterableRecord, MessageFilterPort, MessagePredicate}
 import kui.kernel.ClusterId
 import kui.kernel.error.{ApplicationError, KuiError}
 import kui.message.domain.ports.{CompiledFilter, FilterSample, FilterSource, FilterVerdict}
@@ -50,16 +50,13 @@ final class CelFilterSource[F[_]: Applicative](engines: Map[ClusterId, MessageFi
 
   def check(cluster: ClusterId, source: String, record: FilterSample): F[Either[KuiError, FilterVerdict]] =
     withEngine(cluster) { engine =>
-      engine.test(source, sample(record)).map {
-        case Right(matched) => Right(if matched then FilterVerdict.Matched else FilterVerdict.DidNotMatch)
-        // The engine reports a *runtime* failure on the test endpoint as a `Left` with `ErrorCode.Validation`
-        // and no field details (`details.isEmpty`), because there it is the answer. Compile-time validation
-        // rejections (such as `maxSourceBytes` or `maxAstNodes` guardrails) carry field details naming
-        // `filterSource` and must propagate as `Left` (HTTP 400 `KUI-VALIDATION`) rather than HTTP 200.
-        case Left(error) if error.code == kui.kernel.error.ErrorCode.Validation && error.details.isEmpty =>
-          Right(FilterVerdict.Failed(error.message))
-        case Left(error) => Left(error)
-      }
+      engine
+        .evaluate(source, sample(record))
+        .map(_.map {
+          case FilterTestOutcome.Matched => FilterVerdict.Matched
+          case FilterTestOutcome.DidNotMatch => FilterVerdict.DidNotMatch
+          case FilterTestOutcome.Failed(failure) => FilterVerdict.Failed(failure.describe)
+        })
     }
 
   private def withEngine[A](

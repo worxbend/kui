@@ -45,10 +45,12 @@ object BrowserConstants {
 
   /** Renders the whole file, or refuses with the invariant that would make the rendering invalid.
     *
-    * A `Left` is returned for either of two refusal conditions:
+    * A `Left` is returned for any of three refusal conditions:
     *   - Error code wire validation ([[validateCodeWires]]): duplicate wire values, wire values whose derived
     *     TypeScript identifier is not a legal non-empty identifier (`^[A-Za-z_$][A-Za-z0-9_$]*$`), or
     *     distinct wire values colliding onto the same TypeScript identifier.
+    *   - SSE event validation ([[validateSseEvents]]): duplicate wire values, invalid TypeScript identifiers,
+    *     or distinct wire values colliding onto the same TypeScript identifier.
     *   - RBAC fallback invariant ([[vocabulary]]): a connector action whose parent-connect fallback is
     *     spelled differently from the action itself.
     *
@@ -56,7 +58,7 @@ object BrowserConstants {
     * `BrowserConstantsMain` prints the `Left` and exits non-zero, so the build stops cleanly.
     */
   def render(codes: List[ErrorCode]): Either[String, String] =
-    render(codes, declaredFallbacks)
+    render(codes, declaredFallbacks, SseEventName.all)
 
   /** The same rendering, over the fallback pairs a caller hands it rather than the ones the enum declares.
     *
@@ -69,8 +71,17 @@ object BrowserConstants {
     * is spelled differently and watch the whole rendering be refused, which is the seam and not the function.
     */
   def render(codes: List[ErrorCode], fallbacks: List[(String, String)]): Either[String, String] =
+    render(codes, fallbacks, SseEventName.all)
+
+  /** Full rendering seam parameterized over both RBAC fallback pairs and the canonical SSE event registry. */
+  def render(
+      codes: List[ErrorCode],
+      fallbacks: List[(String, String)],
+      sseEvents: List[(String, String)]
+  ): Either[String, String] =
     for {
       _ <- validateCodeWires(codes.map(_.wire))
+      _ <- validateSseEvents(sseEvents)
       rbac <- vocabulary(fallbacks)
     } yield {
       val sorted = codes.sortBy(_.wire)
@@ -119,7 +130,8 @@ object BrowserConstants {
         ""
       )
 
-      (preamble ++ entries ++ closing ++ capabilitySection ++ streamEvents ++ rbac).mkString("\n") + "\n"
+      (preamble ++ entries ++ closing ++ capabilitySection ++ streamEvents(sseEvents) ++ rbac)
+        .mkString("\n") + "\n"
     }
 
   /** The capability vocabulary: the `status` discriminator, the reason codes, and their sentences.
@@ -216,33 +228,28 @@ object BrowserConstants {
     * response *bodies*, and a stream's event names appear in neither. A browser listening for `hearbeat`
     * would compile, run, and quietly treat every keep-alive as an unknown event.
     */
-  private def streamEvents: List[String] = List(
-    "",
-    "/**",
-    " * The event names every KUI stream uses (ADR-035).",
-    " *",
-    " * `error` is terminal and carries an error envelope, `done` is terminal and carries the continuation",
-    " * cursor on its `id:`, `heartbeat` exists only to stop a proxy from reaping an idle connection, and",
-    " * `phase` reports progress. A stream may add data events of its own; these four are shared by all of",
-    " * them, which is why a caller lists only its own and never these.",
-    " */",
-    "export const SseEventNames = {",
-    s"  Phase: ${quoted(SseEventName.Phase)},",
-    s"  Done: ${quoted(SseEventName.Done)},",
-    s"  Error: ${quoted(SseEventName.Error)},",
-    s"  Heartbeat: ${quoted(SseEventName.Heartbeat)},",
-    s"  Capabilities: ${quoted(SseEventName.Capabilities)},",
-    s"  Row: ${quoted(SseEventName.Row)},",
-    s"  Alerts: ${quoted(SseEventName.Alerts)},",
-    s"  Message: ${quoted(SseEventName.Message)},",
-    s"  Consumed: ${quoted(SseEventName.Consumed)},",
-    "} as const;",
-    "",
-    "/** The names every stream shares, which a caller must not list among its own data events. */",
-    "export const SharedSseEventNames: readonly string[] = [",
-    SseEventName.shared.map(name => s"  ${quoted(name)},").mkString("\n"),
-    "];"
-  )
+  private def streamEvents(events: List[(String, String)]): List[String] =
+    List(
+      "",
+      "/**",
+      " * The event names every KUI stream uses (ADR-035).",
+      " *",
+      " * `error` is terminal and carries an error envelope, `done` is terminal and carries the continuation",
+      " * cursor on its `id:`, `heartbeat` exists only to stop a proxy from reaping an idle connection, and",
+      " * `phase` reports progress. A stream may add data events of its own; these four are shared by all of",
+      " * them, which is why a caller lists only its own and never these.",
+      " */",
+      "export const SseEventNames = {"
+    ) ++
+      events.map((key, wire) => s"  $key: ${quoted(wire)},") ++
+      List(
+        "} as const;",
+        "",
+        "/** The names every stream shares, which a caller must not list among its own data events. */",
+        "export const SharedSseEventNames: readonly string[] = [",
+        SseEventName.shared.map(name => s"  ${quoted(name)},").mkString("\n"),
+        "];"
+      )
 
   /** The connector actions whose parent-connect fallback is spelled differently from the action itself.
     *
@@ -346,36 +353,43 @@ object BrowserConstants {
 
   private val ValidTsIdentifier = "^[A-Za-z_$][A-Za-z0-9_$]*$".r
 
-  private[tools] def validateCodeWires(wires: List[String]): Either[String, Unit] = {
-    val duplicateWires = wires
-      .groupBy(identity)
+  private[tools] def validateEntries(
+      label: String,
+      entries: List[(String, String)]
+  ): Either[String, Unit] = {
+    val duplicateWires = entries
+      .groupBy(_._2)
       .collect { case (wire, occurrences) if occurrences.size > 1 => wire }
       .toList
       .sorted
 
-    if duplicateWires.nonEmpty then
-      Left(s"duplicate error code wire values: ${duplicateWires.mkString(", ")}")
+    if duplicateWires.nonEmpty then Left(s"duplicate $label wire values: ${duplicateWires.mkString(", ")}")
     else {
-      val invalidIdentifiers = wires.flatMap { wire =>
-        val id = identifierForWire(wire)
+      val invalidIdentifiers = entries.flatMap { (id, wire) =>
         Option.when(!ValidTsIdentifier.matches(id))(s"$wire -> '$id'")
       }.sorted
 
       if invalidIdentifiers.nonEmpty then
-        Left(s"invalid TypeScript error code identifiers: ${invalidIdentifiers.mkString(", ")}")
+        Left(s"invalid TypeScript $label identifiers: ${invalidIdentifiers.mkString(", ")}")
       else {
-        val collisions = wires
-          .groupBy(identifierForWire)
-          .collect { case (id, group) if group.size > 1 => s"$id (${group.sorted.mkString(", ")})" }
+        val collisions = entries
+          .groupBy(_._1)
+          .collect { case (id, group) if group.size > 1 => s"$id (${group.map(_._2).sorted.mkString(", ")})" }
           .toList
           .sorted
 
         if collisions.nonEmpty then
-          Left(s"colliding TypeScript error code identifiers: ${collisions.mkString("; ")}")
+          Left(s"colliding TypeScript $label identifiers: ${collisions.mkString("; ")}")
         else Right(())
       }
     }
   }
+
+  private[tools] def validateCodeWires(wires: List[String]): Either[String, Unit] =
+    validateEntries("error code", wires.map(wire => identifierForWire(wire) -> wire))
+
+  private[tools] def validateSseEvents(events: List[(String, String)]): Either[String, Unit] =
+    validateEntries("SSE event", events)
 
   private[tools] def quoted(value: String): String = {
     val sb = new java.lang.StringBuilder(value.length + 2)

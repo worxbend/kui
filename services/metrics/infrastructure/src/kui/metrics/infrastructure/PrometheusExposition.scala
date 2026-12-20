@@ -214,13 +214,15 @@ object PrometheusExposition {
       bytesInPerSecond: Option[Double],
       hasBytesInFamily: Boolean,
       topicBytesInReversed: List[TopicProducer],
+      seenTopics: Set[String],
       bytesOutPerSecond: Option[Double],
       recordsPerSecond: Option[Double],
       produceP99Millis: Option[Double],
       fetchP99Millis: Option[Double],
       requestHandlerIdleRatio: Option[Double],
       networkProcessorIdleRatio: Option[Double],
-      purgatoryReversed: List[PurgatoryQueue]
+      purgatoryReversed: List[PurgatoryQueue],
+      seenPurgatoryOperations: Set[String]
   )
 
   private object BrokerAccumulator {
@@ -229,13 +231,15 @@ object PrometheusExposition {
       bytesInPerSecond = None,
       hasBytesInFamily = false,
       topicBytesInReversed = Nil,
+      seenTopics = Set.empty,
       bytesOutPerSecond = None,
       recordsPerSecond = None,
       produceP99Millis = None,
       fetchP99Millis = None,
       requestHandlerIdleRatio = None,
       networkProcessorIdleRatio = None,
-      purgatoryReversed = Nil
+      purgatoryReversed = Nil,
+      seenPurgatoryOperations = Set.empty
     )
   }
 
@@ -294,16 +298,18 @@ object PrometheusExposition {
           val counted = acc.copy(sampleCount = acc.sampleCount + 1)
           val nameLower = raw.name.toLowerCase(Locale.ROOT)
           if !isCandidateMetric(nameLower) then counted
-          else {
-            val labels = raw.rawLabels.fold(Map.empty[String, String])(labelsOf)
-            val parsed = ParsedMetricLine(
-              nameLower = nameLower,
-              labels = labels,
-              attrLabelLower = labelOf(labels, AttributeLabel).map(_.toLowerCase(Locale.ROOT)),
-              value = raw.value
-            )
-            accumulateCandidate(counted, parsed)
-          }
+          else
+            raw.rawLabels.fold(Option(Map.empty[String, String]))(labelsOfStrict) match {
+              case None => counted
+              case Some(labels) =>
+                val parsed = ParsedMetricLine(
+                  nameLower = nameLower,
+                  labels = labels,
+                  attrLabelLower = labelOf(labels, AttributeLabel).map(_.toLowerCase(Locale.ROOT)),
+                  value = raw.value
+                )
+                accumulateCandidate(counted, parsed)
+            }
       }
   }
 
@@ -348,15 +354,20 @@ object PrometheusExposition {
       val nextBytesIn =
         if acc.bytesInPerSecond.isEmpty && hasNoDimensions(line.labels) then Some(line.value)
         else acc.bytesInPerSecond
-      val nextTopics =
-        singleDimensionValue(line.labels, TopicLabel).fold(acc.topicBytesInReversed)(topic =>
-          TopicProducer(topic, line.value) :: acc.topicBytesInReversed
-        )
-      acc.copy(
-        bytesInPerSecond = nextBytesIn,
-        hasBytesInFamily = true,
-        topicBytesInReversed = nextTopics
-      )
+      singleDimensionValue(line.labels, TopicLabel) match {
+        case Some(topic) if !acc.seenTopics.contains(topic) =>
+          acc.copy(
+            bytesInPerSecond = nextBytesIn,
+            hasBytesInFamily = true,
+            topicBytesInReversed = TopicProducer(topic, line.value) :: acc.topicBytesInReversed,
+            seenTopics = acc.seenTopics + topic
+          )
+        case _ =>
+          acc.copy(
+            bytesInPerSecond = nextBytesIn,
+            hasBytesInFamily = true
+          )
+      }
     }
 
   private def accumulateRequestLatency(
@@ -408,11 +419,14 @@ object PrometheusExposition {
       !line.hasAttribute(PurgatorySizeToken, PurgatorySize)
     then acc
     else
-      singleDimensionValue(line.labels, DelayedOperationLabel).fold(acc)(operation =>
-        acc.copy(
-          purgatoryReversed = PurgatoryQueue(operation, Math.round(line.value)) :: acc.purgatoryReversed
-        )
-      )
+      singleDimensionValue(line.labels, DelayedOperationLabel) match {
+        case Some(operation) if !acc.seenPurgatoryOperations.contains(operation) =>
+          acc.copy(
+            purgatoryReversed = PurgatoryQueue(operation, Math.round(line.value)) :: acc.purgatoryReversed,
+            seenPurgatoryOperations = acc.seenPurgatoryOperations + operation
+          )
+        case _ => acc
+      }
 
   /** One label's value, whatever case the exporter spelled the key in.
     *
@@ -484,6 +498,25 @@ object PrometheusExposition {
         case Some(ScannedLabel(name, value, next)) => labelsFrom(next, read + (name -> unescape(value)))
         case None => read
       }
+
+    labelsFrom(0, Map.empty)
+  }
+
+  /** Strict counterpart of [[labelsOf]] for [[brokerSampleAt]]: rejects any label block that stops before
+    * consuming the entire brace body so a truncated/malformed dimension tail can never turn a sliced metric
+    * into a broker-wide aggregate.
+    */
+  private def labelsOfStrict(raw: String): Option[Map[String, String]] = {
+    @tailrec
+    def labelsFrom(at: Int, read: Map[String, String]): Option[Map[String, String]] = {
+      val pos = skipSeparators(raw, at)
+      if pos == raw.length then Some(read)
+      else
+        labelAt(raw, pos) match {
+          case Some(ScannedLabel(name, value, next)) => labelsFrom(next, read + (name -> unescape(value)))
+          case None => None
+        }
+    }
 
     labelsFrom(0, Map.empty)
   }

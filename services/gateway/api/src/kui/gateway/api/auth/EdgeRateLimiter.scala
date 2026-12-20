@@ -1,6 +1,5 @@
 package kui.gateway.api.auth
 
-import scala.collection.immutable.TreeMap
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 import cats.effect.kernel.{Clock, Ref, Sync}
@@ -14,7 +13,7 @@ import cats.syntax.all.*
   * caller's active rate-limit counter.
   */
 final class EdgeRateLimiter[F[_]: Sync] private (
-    state: Ref[F, EdgeRateLimiter.State],
+    state: Ref[F, ExpiringTable[String, Int]],
     val maxEntries: Int
 ) {
 
@@ -32,27 +31,15 @@ final class EdgeRateLimiter[F[_]: Sync] private (
     Clock[F].monotonic.flatMap { now =>
       state.modify { current =>
         val live = current.prune(now)
-        live.entries.get(key) match {
-          case Some(EdgeRateLimiter.Window(count, expiresAt, _)) if count >= maxAttempts =>
+        live.get(key) match {
+          case Some(ExpiringTable.Entry(count, expiresAt, _)) if count >= maxAttempts =>
             (live, Some(EdgeRateLimiter.remainingDuration(now, expiresAt)))
-          case Some(w @ EdgeRateLimiter.Window(count, _, _)) =>
-            (live.copy(entries = live.entries.updated(key, w.copy(count = count + 1))), None)
-          case None if live.entries.size >= maxEntries =>
-            val retryAfter = live.byExpiry.headOption
-              .map { case ((earliestExpiry, _), _) =>
-                EdgeRateLimiter.remainingDuration(now, earliestExpiry)
-              }
-              .getOrElse(EdgeRateLimiter.MinRetryAfter)
-            (live, Some(retryAfter))
+          case Some(ExpiringTable.Entry(count, _, _)) =>
+            (live.updateValue(key, count + 1), None)
+          case None if live.size >= maxEntries =>
+            (live, Some(live.earliestRetryAfter(now)))
           case None =>
-            val expiresAt = now + window
-            val seq = live.nextSeq
-            val next = EdgeRateLimiter.State(
-              entries = live.entries.updated(key, EdgeRateLimiter.Window(1, expiresAt, seq)),
-              byExpiry = live.byExpiry.updated((expiresAt, seq), key),
-              nextSeq = seq + 1L
-            )
-            (next, None)
+            (live.upsert(key, 1, now + window), None)
         }
       }
     }
@@ -66,8 +53,8 @@ final class EdgeRateLimiter[F[_]: Sync] private (
   ): F[Option[FiniteDuration]] =
     Clock[F].monotonic.flatMap { now =>
       state.get.map { current =>
-        current.entries.get(key) match {
-          case Some(EdgeRateLimiter.Window(count, expiresAt, _)) if now < expiresAt && count >= maxAttempts =>
+        current.get(key) match {
+          case Some(ExpiringTable.Entry(count, expiresAt, _)) if now < expiresAt && count >= maxAttempts =>
             Some(EdgeRateLimiter.remainingDuration(now, expiresAt))
           case _ => None
         }
@@ -81,7 +68,7 @@ final class EdgeRateLimiter[F[_]: Sync] private (
     tryAcquireWithRetryAfter(key, maxAttempts, window).map(_.isEmpty)
 
   /** Number of currently tracked keys, for deterministic tests. */
-  private[auth] def size: F[Int] = state.get.map(_.entries.size)
+  private[auth] def size: F[Int] = state.get.map(_.size)
 }
 
 object EdgeRateLimiter {
@@ -109,42 +96,15 @@ object EdgeRateLimiter {
     math.max(1L, seconds).toString
   }
 
-  final private case class Window(count: Int, expiresAt: FiniteDuration, seq: Long)
-
-  final private case class State(
-      entries: Map[String, Window],
-      byExpiry: TreeMap[(FiniteDuration, Long), String],
-      nextSeq: Long
-  ) {
-    def prune(now: FiniteDuration): State = {
-      @annotation.tailrec
-      def loop(
-          curEntries: Map[String, Window],
-          curExpiry: TreeMap[(FiniteDuration, Long), String],
-          changed: Boolean
-      ): State =
-        curExpiry.headOption match {
-          case Some((expiryKey @ (expiresAt, _), key)) if now >= expiresAt =>
-            loop(curEntries - key, curExpiry - expiryKey, changed = true)
-          case _ =>
-            if changed then State(curEntries, curExpiry, nextSeq) else this
-        }
-
-      loop(entries, byExpiry, changed = false)
-    }
-  }
-
-  private object State {
-    val Empty: State = State(Map.empty, TreeMap.empty[(FiniteDuration, Long), String], 0L)
-  }
-
   /** Allocates a fresh limiter suspended in `F`. Preferred in production wiring (ADR-010). */
   def make[F[_]: Sync](maxEntries: Int = DefaultMaxEntries): F[EdgeRateLimiter[F]] =
-    Ref.of[F, State](State.Empty).map(new EdgeRateLimiter[F](_, math.max(1, maxEntries)))
+    Ref
+      .of[F, ExpiringTable[String, Int]](ExpiringTable.empty[String, Int])
+      .map(new EdgeRateLimiter[F](_, math.max(1, maxEntries)))
 
   /** Backwards-compatible escape hatch for pure factory defaults (`AuthRoutes.apply`,
     * `SessionMiddleware.interceptors`, `GatewayApi.routes`). Production wiring uses [[make]].
     */
   private[api] def unsafe[F[_]: Sync](maxEntries: Int = DefaultMaxEntries): EdgeRateLimiter[F] =
-    new EdgeRateLimiter[F](Ref.unsafe(State.Empty), math.max(1, maxEntries))
+    new EdgeRateLimiter[F](Ref.unsafe(ExpiringTable.empty[String, Int]), math.max(1, maxEntries))
 }

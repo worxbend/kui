@@ -3,6 +3,7 @@ package kui.message.api
 import java.nio.charset.StandardCharsets
 import java.time.Instant
 
+import cats.Monad
 import cats.data.NonEmptyList
 import cats.effect.IO
 import cats.effect.kernel.Ref
@@ -20,7 +21,7 @@ import kui.http.sse.Sse
 import kui.kernel.browse.PollBudget
 import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, FieldError, InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, Offset, PartitionId, RoleName, Secret, TopicName, UserName}
-import kui.message.application.produce.{ProduceUseCase, ResendLimits, ResendUseCase}
+import kui.message.application.produce.{ProduceUseCase, ResendBatchResult, ResendLimits, ResendUseCase}
 import kui.message.application.purge.PurgeUseCase
 import kui.message.application.{BrowseEvent, BrowseUseCase, FilterUseCase, TrackEvent, TrackUseCase}
 import kui.message.contract.{OffsetRangeDto, ResendRequestDto, ResendResultDto}
@@ -630,6 +631,76 @@ final class ResendRoutesSuite extends KuiIOSuite {
       assertEquals(receipt.rangeFailures.map(_.range.partition.value), List(1, 2, 3))
       assertEquals(receipt.rangeFailures.map(_.code), List.fill(3)(outage.code.wire))
       assertEquals(receipt.rangeFailures.map(_.error), List.fill(3)(outage.message))
+    }
+  }
+
+  test("resendRoute delegates multi-range batches directly to ResendUseCase.resendBatch") {
+    val request = ResendRequestDto(
+      destination,
+      List(
+        OffsetRangeDto(PartitionId.unsafe(0), Offset.unsafe(10L), Offset.unsafe(12L)),
+        OffsetRangeDto(PartitionId.unsafe(1), Offset.unsafe(20L), Offset.unsafe(22L)),
+        OffsetRangeDto(PartitionId.unsafe(2), Offset.unsafe(30L), Offset.unsafe(32L))
+      )
+    )
+    for {
+      batchSizes <- Ref.of[IO, List[Int]](Nil)
+      logger <- FakeStructuredLogger[IO]
+      meter <- MeterProvider.noop[IO].get("kui.message")
+      rejections <- PrincipalVerification.rejectionCounter[IO](meter)
+      interceptors <- MessageApi.interceptors[IO](Telemetry.noop[IO], rejections, logger)
+      resend = new ResendUseCase[IO] {
+        def resend(principal: Principal, request: ResendRequest) =
+          IO.raiseError(new AssertionError("resendRoute must call resendBatch instead of single resend"))
+        override def resendBatch(
+            principal: Principal,
+            requests: NonEmptyList[ResendRequest]
+        )(using Monad[IO]): IO[Either[KuiError, ResendBatchResult]] =
+          batchSizes.update(_ :+ requests.size).as(Right(ResendBatchResult(6L, 6L, Nil, Nil)))
+      }
+      produce = new ProduceUseCase[IO] {
+        def produce(principal: Principal, request: ProduceRequest) =
+          IO.raiseError(new AssertionError("produce"))
+      }
+      purge = new PurgeUseCase[IO] {
+        def plan(cluster: ClusterId, topic: TopicName) = IO.raiseError(new AssertionError("plan"))
+        def apply(principal: Principal, cluster: ClusterId, topic: TopicName, token: String) =
+          IO.raiseError(new AssertionError("purge"))
+      }
+      secured = MessageApi.Securing[IO](codec, rejections, logger, RbacGuard.allowAll[IO])
+      routes = MessageMutationRoutes[IO](produce, resend, purge, secured)
+      backend = TapirStubInterpreter(interceptors, BackendStub[IO](summon))
+        .whenServerEndpointsRunLogic(routes)
+        .backend()
+      body = request.asJson.noSpaces
+      now <- IO.realTimeInstant
+      signed <- codec.sign(
+        PrincipalClaims(
+          subject = UserName.unsafe("alice"),
+          roles = Set.empty,
+          kind = PrincipalKind.Session,
+          sessionRef = None,
+          issuedAt = now,
+          expiresAt = now.plusSeconds(60),
+          audience = MessageApi.Id,
+          requestDigest = RequestDigests.of("POST", path, body.getBytes(StandardCharsets.UTF_8))
+        )
+      )
+      response <- basicRequest
+        .post(uri"${s"http://message$path"}")
+        .header(KuiEndpoint.PrincipalHeader, signed.value)
+        .header(HttpHeaders.Csrf, "test-csrf")
+        .contentType("application/json")
+        .body(body)
+        .response(asStringAlways)
+        .send(backend)
+      batches <- batchSizes.get
+    } yield {
+      assertEquals(response.code.code, 200, response.body)
+      assertEquals(batches, List(3))
+      val receipt = decode[ResendResultDto](response.body).toOption.get
+      assertEquals(receipt.read, 6L)
+      assertEquals(receipt.written, 6L)
     }
   }
 }

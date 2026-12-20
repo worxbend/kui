@@ -50,6 +50,27 @@ final class SseEventsSuite extends FunSuite {
     assertEquals(SseEventName.shared, List("phase", "done", "error", "heartbeat"))
   }
 
+  test("SseEventName.all lists every event name in canonical order with unique keys and wire values") {
+    assertEquals(
+      SseEventName.all,
+      List(
+        "Phase" -> "phase",
+        "Done" -> "done",
+        "Error" -> "error",
+        "Heartbeat" -> "heartbeat",
+        "Capabilities" -> "capabilities",
+        "Row" -> "row",
+        "Alerts" -> "alerts",
+        "Message" -> "message",
+        "Consumed" -> "consumed"
+      )
+    )
+    assertEquals(SseEventName.all.map(_._1).distinct.size, SseEventName.all.size)
+    assertEquals(SseEventName.all.map(_._2).distinct.size, SseEventName.all.size)
+    val allWire = SseEventName.all.map(_._2).toSet
+    SseEventName.shared.foreach(wire => assert(allWire.contains(wire), wire))
+  }
+
   test("a done event encodes to the golden document and round-trips") {
     val done = DoneEvent(DoneReason.Limit, Some("eyJ2IjoxfQ.c2ln"))
     assertEquals(prettyJson.print(done.asJson), GoldenDocuments.sseDone)

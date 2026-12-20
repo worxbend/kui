@@ -57,14 +57,19 @@ final private[infrastructure] class OidcSingleFlight[F[_]: Async, S, V] private 
       }
     }
 
+  private def isActiveGate(
+      current: OidcSingleFlight.State[F, S, V],
+      gate: Deferred[F, Either[KuiError, V]]
+  ): Boolean =
+    !current.closed && current.inFlight.exists(_ eq gate)
+
   private def startFetch(
       gate: Deferred[F, Either[KuiError, V]],
       fetch: F[Either[KuiError, V]],
       onComplete: Either[KuiError, V] => F[S => S]
   ): F[Unit] =
     state.get.flatMap { current =>
-      if current.closed || !current.inFlight.exists(_ eq gate) then
-        gate.complete(unreachableError.asLeft).void
+      if !isActiveGate(current, gate) then gate.complete(unreachableError.asLeft).void
       else
         supervisor
           .supervise(runFetch(gate, fetch, onComplete))
@@ -80,13 +85,19 @@ final private[infrastructure] class OidcSingleFlight[F[_]: Async, S, V] private 
       fetch: F[Either[KuiError, V]],
       onComplete: Either[KuiError, V] => F[S => S]
   ): F[Unit] =
-    fetch.guaranteeCase {
-      case Outcome.Succeeded(result) => result.flatMap(complete(gate, _, onComplete))
-      case Outcome.Errored(error) =>
-        logUnexpectedError(s"identity: OIDC $operationLabel failed unexpectedly", error) >>
-          complete(gate, unreachableError.asLeft, onComplete)
-      case Outcome.Canceled() => complete(gate, unreachableError.asLeft, onComplete)
-    }.void
+    Async[F].uncancelable { poll =>
+      state.get.flatMap { current =>
+        if !isActiveGate(current, gate) then gate.complete(unreachableError.asLeft).void
+        else
+          poll(Async[F].defer(fetch)).guaranteeCase {
+            case Outcome.Succeeded(result) => result.flatMap(complete(gate, _, onComplete))
+            case Outcome.Errored(error) =>
+              logUnexpectedError(s"identity: OIDC $operationLabel failed unexpectedly", error) >>
+                complete(gate, unreachableError.asLeft, onComplete)
+            case Outcome.Canceled() => complete(gate, unreachableError.asLeft, onComplete)
+          }.void
+      }
+    }
 
   private def complete(
       gate: Deferred[F, Either[KuiError, V]],
@@ -97,19 +108,19 @@ final private[infrastructure] class OidcSingleFlight[F[_]: Async, S, V] private 
       .flatMap {
         case Right(updateSnapshot) =>
           state.update { current =>
-            if current.closed || !current.inFlight.exists(_ eq gate) then current
+            if !isActiveGate(current, gate) then current
             else current.copy(snapshot = updateSnapshot(current.snapshot), inFlight = None)
           }
         case Left(_) =>
           state.update { current =>
-            if current.closed || !current.inFlight.exists(_ eq gate) then current
+            if !isActiveGate(current, gate) then current
             else current.copy(inFlight = None)
           }
       }
       .guarantee(gate.complete(result).void)
 
   private def logUnexpectedError(message: String, error: Throwable): F[Unit] =
-    logger.error(error)(message).handleError(_ => ())
+    Async[F].defer(logger.error(error)(message)).handleError(_ => ())
 }
 
 private[infrastructure] object OidcSingleFlight {

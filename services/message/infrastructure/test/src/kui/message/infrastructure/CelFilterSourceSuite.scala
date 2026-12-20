@@ -4,11 +4,22 @@ import java.time.Instant
 
 import scala.concurrent.duration.DurationInt
 
+import cats.Functor
 import cats.effect.{IO, Resource}
 
 import kui.cache.CacheMetrics
-import kui.filter.{CelFilterEngine, FilterLimits, FilterMetrics, MessageFilterPort}
-import kui.kernel.error.ErrorCode
+import kui.filter.{
+  CelFilterEngine,
+  FilterError,
+  FilterId,
+  FilterLimits,
+  FilterMetrics,
+  FilterTestOutcome,
+  FilterableRecord,
+  MessageFilterPort,
+  MessagePredicate
+}
+import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.serde.{PayloadKind, SerdeName}
 import kui.kernel.{ClusterId, Offset, PartitionId}
 import kui.message.domain.ports.{FilterSample, FilterVerdict}
@@ -236,6 +247,53 @@ final class CelFilterSourceSuite extends KuiIOSuite {
     } yield {
       assertEquals(minVerdict, FilterVerdict.Matched)
       assertEquals(maxVerdict, FilterVerdict.Matched)
+    }
+  }
+
+  test("check relies on typed FilterTestOutcome instead of error.details.isEmpty heuristics") {
+    val sample =
+      FilterSample(
+        partition = 0,
+        offset = 7L,
+        timestampMs = 1L,
+        keyAsText = "k",
+        valueAsText = """{"status":"PAID"}""",
+        headers = Map.empty
+      )
+    val validationWithoutDetails = ApplicationError.Invalid("validation failure without field details", Nil)
+
+    def sourceWith(result: Either[KuiError, FilterTestOutcome]): CelFilterSource[IO] =
+      new CelFilterSource[IO](
+        Map(
+          cluster -> new MessageFilterPort[IO] {
+            def register(source: String): IO[Either[KuiError, FilterId]] =
+              IO.raiseError(new AssertionError("unused"))
+            def predicate(
+                id: FilterId,
+                source: Option[String]
+            ): IO[Either[KuiError, MessagePredicate[IO]]] =
+              IO.raiseError(new AssertionError("unused"))
+            def test(source: String, sample: FilterableRecord): IO[Either[KuiError, Boolean]] =
+              IO.raiseError(new AssertionError("check must call evaluate rather than legacy test"))
+            override def evaluate(source: String, sample: FilterableRecord)(using
+                Functor[IO]
+            ): IO[Either[KuiError, FilterTestOutcome]] =
+              IO.pure(result)
+          }
+        )
+      )
+
+    for {
+      validationLeft <- sourceWith(Left(validationWithoutDetails)).check(cluster, "true", sample)
+      matched <- sourceWith(Right(FilterTestOutcome.Matched)).check(cluster, "true", sample)
+      unmatched <- sourceWith(Right(FilterTestOutcome.DidNotMatch)).check(cluster, "false", sample)
+      timeout <- sourceWith(Right(FilterTestOutcome.Failed(FilterError.Timeout(10L))))
+        .check(cluster, "slow", sample)
+    } yield {
+      assertEquals(validationLeft, Left(validationWithoutDetails))
+      assertEquals(matched, Right(FilterVerdict.Matched))
+      assertEquals(unmatched, Right(FilterVerdict.DidNotMatch))
+      assertEquals(timeout, Right(FilterVerdict.Failed("the filter did not finish within 10ms")))
     }
   }
 }

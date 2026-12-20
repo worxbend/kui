@@ -289,7 +289,7 @@ final class PrincipalCodecSuite extends FunSuite {
     ).map(_.metricLabel)
 
     assertEquals(reasons.distinct.size, reasons.size)
-    reasons.foreach(reason => assertEquals(reason, reason.toLowerCase))
+    reasons.foreach(reason => assertEquals(reason, reason.toLowerCase(Locale.ROOT)))
   }
 
   test("unsigned emits no stderr output and matches inProcess verification semantics") {

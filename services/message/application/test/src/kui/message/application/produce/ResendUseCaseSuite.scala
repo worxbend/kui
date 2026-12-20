@@ -2,15 +2,16 @@ package kui.message.application.produce
 
 import java.time.Instant
 
+import cats.data.NonEmptyList
 import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
 import fs2.Stream
 import munit.CatsEffectSuite
 
 import kui.kernel.browse.PollBudget
-import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, Offset, OffsetRange, PartitionId, TopicName}
-import kui.message.application.{RawHeader, RawRecord, RecordSource, ScanEvent}
+import kui.message.application.{RawHeader, RawRecord, RecordSource, ScanCompletion, ScanEvent}
 import kui.message.domain.{
   BrowseRequest,
   Destination,
@@ -523,5 +524,286 @@ final class ResendUseCaseSuite extends CatsEffectSuite {
       _ <- fiber.cancel
       entries <- audit.entries.get
     } yield assertEquals(entries.map(_.outcome), List(MutationOutcome.Unknown))
+  }
+
+  test("resendBatch validates destination partitionCount once across multi-partition ranges") {
+    val requests = NonEmptyList.of(
+      ResendRequest
+        .of(
+          cluster = Cluster,
+          source = SourceRange(
+            Topic,
+            PartitionId.unsafe(0),
+            OffsetRange.from(Offset.unsafe(10L), Offset.unsafe(12L)).getOrElse(fail("bad range"))
+          ),
+          destination = Destination(ReplayTopic, None),
+          keepHeaders = true
+        )
+        .getOrElse(fail("bad req 0")),
+      ResendRequest
+        .of(
+          cluster = Cluster,
+          source = SourceRange(
+            Topic,
+            PartitionId.unsafe(1),
+            OffsetRange.from(Offset.unsafe(20L), Offset.unsafe(22L)).getOrElse(fail("bad range"))
+          ),
+          destination = Destination(ReplayTopic, None),
+          keepHeaders = true
+        )
+        .getOrElse(fail("bad req 1")),
+      ResendRequest
+        .of(
+          cluster = Cluster,
+          source = SourceRange(
+            Topic,
+            PartitionId.unsafe(2),
+            OffsetRange.from(Offset.unsafe(30L), Offset.unsafe(32L)).getOrElse(fail("bad range"))
+          ),
+          destination = Destination(ReplayTopic, None),
+          keepHeaders = true
+        )
+        .getOrElse(fail("bad req 2"))
+    )
+
+    for {
+      opened <- Ref.of[IO, Int](0)
+      partitionCountCalls <- Ref.of[IO, Int](0)
+      sendCalls <- Ref.of[IO, Int](0)
+      activeProducers <- Ref.of[IO, Int](0)
+      producersHeldDuringScan <- Ref.of[IO, List[Int]](Nil)
+      producers = new RecordProducers[IO] {
+        def forCluster(cluster: ClusterId): Resource[IO, Either[KuiError, RecordProducer[IO]]] =
+          Resource
+            .make(opened.update(_ + 1) *> activeProducers.update(_ + 1))(_ => activeProducers.update(_ - 1))
+            .as(
+              Right(new RecordProducer[IO] {
+                def partitionCount(topic: TopicName): IO[Either[KuiError, Int]] =
+                  partitionCountCalls.update(_ + 1).as(Right(4))
+                def send(
+                    records: List[RawProducerRecord]
+                ): IO[Either[KuiError, List[Either[KuiError, ProducedAt]]]] =
+                  sendCalls
+                    .update(_ + 1)
+                    .as(
+                      Right(
+                        records.indices.toList.map(i =>
+                          Right(ProducedAt(PartitionId.unsafe(0), Offset.unsafe(100L + i), Instant.EPOCH))
+                        )
+                      )
+                    )
+              })
+            )
+      }
+      multiPartitionRecords = new RecordSource[IO] {
+        override def scan(
+            request: BrowseRequest,
+            budget: PollBudget,
+            upperOffsets: Map[PartitionId, Offset]
+        ): Stream[IO, ScanEvent] = {
+          val p = request.partitions.map(_.head).getOrElse(PartitionId.unsafe(0))
+          val base = (p.value + 1) * 10L
+          Stream.eval(activeProducers.get.flatMap(n => producersHeldDuringScan.update(_ :+ n))).drain ++
+            Stream.emits(
+              List(
+                ScanEvent.Record(record(base).copy(partition = p)),
+                ScanEvent.Record(record(base + 1L).copy(partition = p)),
+                ScanEvent.Completed(ScanCompletion.End)
+              )
+            )
+        }
+        def browse(request: BrowseRequest, budget: PollBudget): Stream[IO, Either[KuiError, RawRecord]] =
+          Stream.empty
+        def assignedStarts(request: BrowseRequest): IO[Either[KuiError, Map[PartitionId, Offset]]] =
+          IO.pure(Right(Map.empty))
+      }
+      audit <- RecordingAudit.make
+      guard <- guardFor(new Profiles(readOnly = false), audit)
+      resend = ResendUseCase.make[IO](producers, multiPartitionRecords, guard, budget)
+      answer <- resend.resendBatch(ProduceRig.Caller, requests)
+      totalOpened <- opened.get
+      metadataCalls <- partitionCountCalls.get
+      sends <- sendCalls.get
+      heldDuringScan <- producersHeldDuringScan.get
+      entries <- audit.entries.get
+    } yield {
+      assertEquals(answer, Right(ResendBatchResult(read = 6L, produced = 6L, Nil, Nil)))
+      assertEquals(metadataCalls, 1, "destination partitionCount must be queried once per batch")
+      assertEquals(sends, 3)
+      assertEquals(
+        totalOpened,
+        4,
+        "1 validation producer + 3 send producers instead of 2N = 6 producer lifecycles"
+      )
+      assertEquals(heldDuringScan, List(0, 0, 0), "no producer may be held open during any scan")
+      assertEquals(
+        entries.map(_.resource),
+        List(s"${Topic.value}:0", s"${Topic.value}:1", s"${Topic.value}:2")
+      )
+      assertEquals(entries.map(_.outcome), List.fill(3)(MutationOutcome.Succeeded))
+    }
+  }
+
+  test("resendBatch enforces aggregate ResendLimits before opening any producer or writing audit records") {
+    val twoOfTwo = NonEmptyList.of(
+      requestOf(from = 0L, until = 2L),
+      requestOf(from = 10L, until = 12L)
+    )
+    for {
+      (resend, producers, audit) <- rig(limits = ResendLimits(maxRecords = 3L))
+      answer <- resend.resendBatch(ProduceRig.Caller, twoOfTwo)
+      opened <- producers.opened.get
+      entries <- audit.entries.get
+    } yield {
+      assertEquals(answer.left.map(_.code), Left(ErrorCode.Validation))
+      assertEquals(opened, 0)
+      assertEquals(entries, Nil)
+    }
+  }
+
+  test("resendBatch short-circuits read-only cluster on first range with zero producers opened") {
+    val batch = NonEmptyList.of(
+      requestOf(from = 10L, until = 12L),
+      requestOf(from = 20L, until = 22L),
+      requestOf(from = 30L, until = 32L)
+    )
+    for {
+      (resend, producers, audit) <- rig(readOnly = true)
+      answer <- resend.resendBatch(ProduceRig.Caller, batch)
+      opened <- producers.opened.get
+      entries <- audit.entries.get
+    } yield {
+      assertEquals(answer.left.map(_.code), Left(ErrorCode.ReadOnly))
+      assertEquals(opened, 0)
+      assertEquals(entries.size, 1)
+      assertEquals(entries.map(_.outcome), List(MutationOutcome.Refused))
+    }
+  }
+
+  test("resendBatch short-circuits post-receipt outage and fans out synthetic range failures") {
+    val outage = InfrastructureError.Unreachable("kafka", "broker unreachable")
+    val batch = NonEmptyList.of(
+      requestOf(from = 10L, until = 12L),
+      requestOf(from = 20L, until = 22L),
+      requestOf(from = 30L, until = 32L)
+    )
+    for {
+      sendAttempt <- Ref.of[IO, Int](0)
+      scans <- Ref.of[IO, Int](0)
+      producers = new RecordProducers[IO] {
+        def forCluster(cluster: ClusterId): Resource[IO, Either[KuiError, RecordProducer[IO]]] =
+          Resource.pure(
+            Right(new RecordProducer[IO] {
+              def partitionCount(topic: TopicName): IO[Either[KuiError, Int]] = IO.pure(Right(4))
+              def send(
+                  records: List[RawProducerRecord]
+              ): IO[Either[KuiError, List[Either[KuiError, ProducedAt]]]] =
+                sendAttempt.getAndUpdate(_ + 1).map {
+                  case 0 =>
+                    Right(
+                      records.indices.toList.map(i =>
+                        Right(ProducedAt(PartitionId.unsafe(0), Offset.unsafe(100L + i), Instant.EPOCH))
+                      )
+                    )
+                  case _ => Left(outage)
+                }
+            })
+          )
+      }
+      source = new RecordSource[IO] {
+        override def scan(
+            request: BrowseRequest,
+            budget: PollBudget,
+            upperOffsets: Map[PartitionId, Offset]
+        ): Stream[IO, ScanEvent] =
+          Stream.eval(scans.getAndUpdate(_ + 1)).flatMap { idx =>
+            val base = (idx + 1) * 10L
+            Stream.emits(
+              List(ScanEvent.Record(record(base)), ScanEvent.Completed(ScanCompletion.End))
+            )
+          }
+        def browse(request: BrowseRequest, budget: PollBudget): Stream[IO, Either[KuiError, RawRecord]] =
+          Stream.empty
+        def assignedStarts(request: BrowseRequest): IO[Either[KuiError, Map[PartitionId, Offset]]] =
+          IO.pure(Right(Map.empty))
+      }
+      audit <- RecordingAudit.make
+      guard <- guardFor(new Profiles(readOnly = false), audit)
+      resend = ResendUseCase.make[IO](producers, source, guard, budget)
+      answer <- resend.resendBatch(ProduceRig.Caller, batch)
+      scanCount <- scans.get
+    } yield {
+      assertEquals(scanCount, 2, "third range must not be scanned after broker outage on second range")
+      answer match {
+        case Right(result) =>
+          assertEquals(result.read, 1L)
+          assertEquals(result.produced, 1L)
+          assertEquals(
+            result.rangeFailures.map(_.source),
+            List(batch.toList(1).source, batch.toList(2).source)
+          )
+          assertEquals(result.rangeFailures.map(_.error), List(outage, outage))
+        case Left(err) => fail(s"expected partial ResendBatchResult, got $err")
+      }
+    }
+  }
+
+  test("resendBatch reuses cached partitionCount to reject invalid destination partition on later range") {
+    val batch = NonEmptyList.of(
+      requestOf(from = 10L, until = 11L, destinationPartition = Some(PartitionId.unsafe(1))),
+      requestOf(from = 11L, until = 12L, destinationPartition = Some(PartitionId.unsafe(9)))
+    )
+    for {
+      partitionCountCalls <- Ref.of[IO, Int](0)
+      scans <- Ref.of[IO, Int](0)
+      producers = new RecordProducers[IO] {
+        def forCluster(cluster: ClusterId): Resource[IO, Either[KuiError, RecordProducer[IO]]] =
+          Resource.pure(
+            Right(new RecordProducer[IO] {
+              def partitionCount(topic: TopicName): IO[Either[KuiError, Int]] =
+                partitionCountCalls.update(_ + 1).as(Right(4))
+              def send(
+                  records: List[RawProducerRecord]
+              ): IO[Either[KuiError, List[Either[KuiError, ProducedAt]]]] =
+                IO.pure(
+                  Right(
+                    records.indices.toList.map(i =>
+                      Right(ProducedAt(PartitionId.unsafe(1), Offset.unsafe(100L + i), Instant.EPOCH))
+                    )
+                  )
+                )
+            })
+          )
+      }
+      source = new RecordSource[IO] {
+        override def scan(
+            request: BrowseRequest,
+            budget: PollBudget,
+            upperOffsets: Map[PartitionId, Offset]
+        ): Stream[IO, ScanEvent] =
+          Stream.eval(scans.update(_ + 1)).drain ++
+            Stream.emits(List(ScanEvent.Record(record(10L)), ScanEvent.Completed(ScanCompletion.End)))
+        def browse(request: BrowseRequest, budget: PollBudget): Stream[IO, Either[KuiError, RawRecord]] =
+          Stream.empty
+        def assignedStarts(request: BrowseRequest): IO[Either[KuiError, Map[PartitionId, Offset]]] =
+          IO.pure(Right(Map.empty))
+      }
+      audit <- RecordingAudit.make
+      guard <- guardFor(new Profiles(readOnly = false), audit)
+      resend = ResendUseCase.make[IO](producers, source, guard, budget)
+      answer <- resend.resendBatch(ProduceRig.Caller, batch)
+      metadataCalls <- partitionCountCalls.get
+      scanCount <- scans.get
+    } yield {
+      assertEquals(metadataCalls, 1)
+      assertEquals(scanCount, 1, "second range must fail validation before scanning")
+      answer match {
+        case Right(result) =>
+          assertEquals(result.read, 1L)
+          assertEquals(result.produced, 1L)
+          assertEquals(result.rangeFailures.map(_.error.code), List(ErrorCode.Validation))
+        case Left(err) => fail(s"expected partial ResendBatchResult, got $err")
+      }
+    }
   }
 }

@@ -51,6 +51,15 @@ final class GroupVocabularySuite extends ScalaCheckSuite {
     }
   }
 
+  test("Ordering[GroupState] preserves declaration order from Stable to Unknown") {
+    val reversed = GroupState.All.reverse
+    assertEquals(reversed.sorted, GroupState.All)
+    assertEquals(
+      List(GroupState.Unknown, GroupState.Dead, GroupState.Stable, GroupState.Empty).sorted,
+      List(GroupState.Stable, GroupState.Empty, GroupState.Dead, GroupState.Unknown)
+    )
+  }
+
   test("permitsOffsetChange is exactly Empty and Dead") {
     assertEquals(
       GroupState.All.filter(GroupState.permitsOffsetChange).toSet,
@@ -72,7 +81,15 @@ final class GroupVocabularySuite extends ScalaCheckSuite {
   }
 
   test("an unknown reset-target wire is a validation error") {
-    assert(ResetTarget.from("TO_EARLIEST").isLeft)
+    val expected = s"one of ${ResetTarget.All.map(_.wire).mkString(", ")}"
+    assertEquals(
+      ResetTarget.from("TO_EARLIEST"),
+      Left(ValidationError.Format("target", expected, "TO_EARLIEST"))
+    )
+    assertEquals(
+      ResetTarget.from("earliest"),
+      Left(ValidationError.Format("target", expected, "earliest"))
+    )
   }
 
   property("every lag anomaly round-trips through its wire string") {
@@ -89,7 +106,11 @@ final class GroupVocabularySuite extends ScalaCheckSuite {
   }
 
   test("an unknown lag-anomaly wire is a validation error") {
-    assert(LagAnomaly.from("NEGATIVE_LAG").isLeft)
+    val expected = s"one of ${LagAnomaly.All.map(_.wire).mkString(", ")}"
+    assertEquals(
+      LagAnomaly.from("NEGATIVE_LAG"),
+      Left(ValidationError.Format("anomaly", expected, "NEGATIVE_LAG"))
+    )
   }
 
   test("a lag-anomaly wire string is matched exactly, and not by a spelling that is merely close") {
@@ -98,14 +119,30 @@ final class GroupVocabularySuite extends ScalaCheckSuite {
     // green. A lenient decoder is how two producers of this wire end up disagreeing about what the
     // published set is, which the file header calls out as the reason each set is restated here as a
     // literal list rather than derived from the enum.
-    assert(LagAnomaly.from("no_commit").isLeft)
-    assert(LagAnomaly.from("No_Commit").isLeft)
-    assert(LagAnomaly.from(" NO_COMMIT").isLeft)
+    val expected = s"one of ${LagAnomaly.All.map(_.wire).mkString(", ")}"
+    List("no_commit", "No_Commit", " NO_COMMIT").foreach { bad =>
+      assertEquals(
+        LagAnomaly.from(bad),
+        Left(ValidationError.Format("anomaly", expected, bad)),
+        clue = bad
+      )
+    }
   }
 
   property("every group protocol round-trips through its wire string") {
     forAll(Gen.oneOf(GroupProtocol.All)) { protocol =>
       assertEquals(GroupProtocol.from(protocol.wire), Right(protocol))
+    }
+  }
+
+  test("an unknown group-protocol wire is a validation error naming the field") {
+    val expected = s"one of ${GroupProtocol.All.map(_.wire).mkString(", ")}"
+    List("LEGACY", "classic", " CONSUMER").foreach { bad =>
+      assertEquals(
+        GroupProtocol.from(bad),
+        Left(ValidationError.Format("protocol", expected, bad)),
+        clue = bad
+      )
     }
   }
 

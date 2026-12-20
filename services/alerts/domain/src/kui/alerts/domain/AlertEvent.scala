@@ -20,8 +20,49 @@ final case class AlertKey(rule: AlertRule, subject: String)
 
 object AlertKey {
 
+  /** Maximum persisted length of an alert subject across domain rules and durable storage. */
+  val MaxSubjectLength: Int = 4200
+
+  private val SubjectDigestSeparator: String = "#"
+  private val SubjectDigestBytes: Int = 32
+  private val SubjectDigestCharacters: Int = SubjectDigestBytes * 2
+  private val SubjectMaxPrefixLength: Int =
+    MaxSubjectLength - SubjectDigestSeparator.length - SubjectDigestCharacters
+  private val Hex: String = "0123456789abcdef"
+
   /** The key of a rule that speaks for the whole cluster. */
   def cluster(rule: AlertRule): AlertKey = AlertKey(rule, "")
+
+  /** Deterministically bounds an alert subject to at most [[MaxSubjectLength]] characters.
+    *
+    * Subjects already within the ceiling are returned unchanged so existing keys and event ids keep their
+    * wire spelling. Overlong subjects (for example, an untrusted broker `describeLogDirs` path) keep a
+    * readable prefix followed by `#` and the lowercase SHA-256 hex digest of the full UTF-8 subject,
+    * preserving idempotence and collision resistance while staying within durable store envelope limits.
+    */
+  def boundSubject(subject: String): String =
+    if subject.length <= MaxSubjectLength then subject
+    else {
+      val rawPrefix = subject.substring(0, SubjectMaxPrefixLength)
+      val prefix =
+        if rawPrefix.nonEmpty && Character.isHighSurrogate(rawPrefix.charAt(rawPrefix.length - 1)) then
+          rawPrefix.substring(0, rawPrefix.length - 1)
+        else rawPrefix
+      s"$prefix$SubjectDigestSeparator${sha256Hex(subject)}"
+    }
+
+  private def sha256Hex(raw: String): String = {
+    val digest = MessageDigest.getInstance("SHA-256").digest(raw.getBytes(StandardCharsets.UTF_8))
+    val encoded = new StringBuilder(SubjectDigestCharacters)
+
+    digest.foreach { byte =>
+      val unsigned = byte & 0xff
+      val _ = encoded.append(Hex.charAt(unsigned >>> 4))
+      val _ = encoded.append(Hex.charAt(unsigned & 0x0f))
+    }
+
+    encoded.result()
+  }
 
   given CanEqual[AlertKey, AlertKey] = CanEqual.derived
 }

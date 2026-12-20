@@ -1,7 +1,10 @@
 package kui.identity.infrastructure
 
+import java.net.SocketTimeoutException
+import java.net.http.HttpTimeoutException
 import java.time.Instant
 import java.util.Date
+import java.util.concurrent.TimeoutException
 
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
@@ -18,9 +21,9 @@ import com.nimbusds.jose.{JWSAlgorithm, JWSHeader}
 import com.nimbusds.jwt.{JWTClaimsSet, SignedJWT}
 import org.typelevel.log4cats.StructuredLogger
 import sttp.capabilities.StreamMaxLengthExceededException
-import sttp.client4.Backend
 import sttp.client4.impl.cats.implicits.*
 import sttp.client4.testing.{BackendStub, ResponseStub, StubBody}
+import sttp.client4.{Backend, SttpClientException}
 import sttp.model.StatusCode
 
 import kui.config.OidcConfig
@@ -1243,37 +1246,6 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
     }
   }
 
-  private def failingWarnLogger(
-      delegate: FakeStructuredLogger[IO],
-      failure: Throwable
-  ): StructuredLogger[IO] =
-    new StructuredLogger[IO] {
-      def trace(message: => String): IO[Unit] = delegate.trace(message)
-      def debug(message: => String): IO[Unit] = delegate.debug(message)
-      def info(message: => String): IO[Unit] = delegate.info(message)
-      def warn(message: => String): IO[Unit] = IO.raiseError(failure)
-      def error(message: => String): IO[Unit] = delegate.error(message)
-      def trace(t: Throwable)(message: => String): IO[Unit] = delegate.trace(t)(message)
-      def debug(t: Throwable)(message: => String): IO[Unit] = delegate.debug(t)(message)
-      def info(t: Throwable)(message: => String): IO[Unit] = delegate.info(t)(message)
-      def warn(t: Throwable)(message: => String): IO[Unit] = IO.raiseError(failure)
-      def error(t: Throwable)(message: => String): IO[Unit] = delegate.error(t)(message)
-      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.trace(ctx)(message)
-      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.debug(ctx)(message)
-      def info(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.info(ctx)(message)
-      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = IO.raiseError(failure)
-      def error(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.error(ctx)(message)
-      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
-        delegate.trace(ctx, t)(message)
-      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
-        delegate.debug(ctx, t)(message)
-      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
-        delegate.info(ctx, t)(message)
-      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.raiseError(failure)
-      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
-        delegate.error(ctx, t)(message)
-    }
-
   private def failingSupervisorOnCall(
       failOnCall: Int,
       failure: Throwable
@@ -1292,35 +1264,48 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
   test(
     "unexpected errors in supervised discovery and JWKS fetches are logged before completing unreachable"
   ) {
-    val subConfig = config.copy(usernameClaim = "sub")
-    val discoveryBoom = new RuntimeException("discovery warn sink failed")
-    val jwksBoom = new RuntimeException("jwks warn sink failed")
-
-    val badIssuerBackend = provider(idToken(), discoveryNaming("https://evil.example.com"))
-    val limitJwksBackend = BackendStub[IO](summon)
-      .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
-      .thenRespondAdjust(discovery)
-      .whenRequestMatches(_.uri.toString.endsWith("/token"))
-      .thenRespondAdjust(s"""{"access_token":"opaque","id_token":"${idToken()}"}""")
-      .whenRequestMatches(_.uri.toString.contains("jwks"))
-      .thenRespondF(_ =>
-        IO.raiseError[sttp.client4.Response[StubBody]](new StreamMaxLengthExceededException(1024L))
-      )
+    val discoveryBoom = new RuntimeException("discovery fetch raised unexpectedly")
+    val jwksBoom = new RuntimeException("jwks fetch raised unexpectedly")
+    val unreachableError = InfrastructureError.Unreachable(config.label, "the provider could not be reached")
 
     for {
-      discDelegate <- FakeStructuredLogger[IO]
-      discOutcome <- OidcRelyingParty
-        .resource[IO](subConfig, badIssuerBackend, failingWarnLogger(discDelegate, discoveryBoom))
-        .use(_.start("state-1"))
-      discEntries <- discDelegate.entries
+      discLogger <- FakeStructuredLogger[IO]
+      discOutcome <- Supervisor[IO]
+        .flatMap(sup =>
+          OidcSingleFlight.resource[IO, Option[String], String](
+            initial = None,
+            supervisor = sup,
+            operationLabel = "discovery fetch",
+            unreachableError = unreachableError,
+            logger = discLogger
+          )
+        )
+        .use(
+          _.resolve((_, _) => OidcSingleFlight.Plan.Coalesce())(IO.raiseError(discoveryBoom))(_ =>
+            IO.pure(identity[Option[String]])
+          )
+        )
+      discEntries <- discLogger.entries
 
-      jwksDelegate <- FakeStructuredLogger[IO]
-      jwksOutcome <- OidcRelyingParty
-        .resource[IO](subConfig, limitJwksBackend, failingWarnLogger(jwksDelegate, jwksBoom))
-        .use(_.complete("code-1", pending))
-      jwksEntries <- jwksDelegate.entries
+      jwksLogger <- FakeStructuredLogger[IO]
+      jwksOutcome <- Supervisor[IO]
+        .flatMap(sup =>
+          OidcSingleFlight.resource[IO, Option[String], String](
+            initial = None,
+            supervisor = sup,
+            operationLabel = "JWKS fetch",
+            unreachableError = unreachableError,
+            logger = jwksLogger
+          )
+        )
+        .use(
+          _.resolve((_, _) => OidcSingleFlight.Plan.Coalesce())(IO.raiseError(jwksBoom))(_ =>
+            IO.pure(identity[Option[String]])
+          )
+        )
+      jwksEntries <- jwksLogger.entries
     } yield {
-      assert(discOutcome.left.exists(_.isInstanceOf[InfrastructureError.Unreachable]), discOutcome.toString)
+      assertEquals(discOutcome, Left(unreachableError))
       assert(
         discEntries.exists(entry =>
           entry.level == "error" &&
@@ -1330,7 +1315,7 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
         clue = discEntries.map(e => s"${e.level} ${e.throwable}: ${e.message}").mkString("\n")
       )
 
-      assert(jwksOutcome.left.exists(_.isInstanceOf[InfrastructureError.Unreachable]), jwksOutcome.toString)
+      assertEquals(jwksOutcome, Left(unreachableError))
       assert(
         jwksEntries.exists(entry =>
           entry.level == "error" &&
@@ -1792,6 +1777,356 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
         recorded.map(_._2),
         List(Some("application/json"), Some("application/json"), Some("application/json"))
       )
+    }
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Post-close dispatch window, monotonic JWKS TTL/cooldown, timeout classification, guarded logs
+  // -----------------------------------------------------------------------------------------------
+
+  private def gatedSupervisorOnCall(
+      targetCall: Int,
+      dispatched: Deferred[IO, Unit],
+      allowRun: Deferred[IO, Unit],
+      runFinished: Deferred[IO, Unit]
+  ): Resource[IO, Supervisor[IO]] =
+    for {
+      delegate <- Supervisor[IO]
+      calls <- Resource.eval(IO.ref(0))
+      // Released AFTER OidcSingleFlight finalizers close state (LIFO), BEFORE delegate cancels fibers.
+      // This deterministically opens the dispatch-to-run window where runFetch runs after shutdown.
+      _ <- Resource.onFinalize(allowRun.complete(()) *> runFinished.get)
+    } yield new Supervisor[IO] {
+      def supervise[A](fa: IO[A]): IO[Fiber[IO, Throwable, A]] =
+        calls.updateAndGet(_ + 1).flatMap { n =>
+          if n == targetCall then
+            dispatched.complete(()) *>
+              delegate.supervise(allowRun.get *> fa.guarantee(runFinished.complete(()).void))
+          else delegate.supervise(fa)
+        }
+    }
+
+  test(
+    "closing OidcSingleFlight in the dispatch-to-run window starts zero outbound discovery or JWKS fetches"
+  ) {
+    TestControl.executeEmbed {
+      val discoveryCase = for {
+        fetches <- IO.ref(0)
+        dispatched <- Deferred[IO, Unit]
+        allowRun <- Deferred[IO, Unit]
+        runFinished <- Deferred[IO, Unit]
+        logger <- FakeStructuredLogger[IO]
+        backend = BackendStub[IO](summon)
+          .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+          .thenRespondF(fetches.update(_ + 1).as(ResponseStub.adjust(discovery)))
+        allocated <- OidcRelyingParty
+          .resourceWithSupervisor[IO](
+            config,
+            backend,
+            Clock[IO],
+            gatedSupervisorOnCall(1, dispatched, allowRun, runFinished),
+            logger
+          )
+          .allocated
+        rp = allocated._1
+        release = allocated._2
+        fiber <- rp.start("state-1").start
+        _ <- dispatched.get
+        _ <- release
+        outcome <- fiber.joinWithNever
+        totalFetches <- fetches.get
+      } yield (outcome, totalFetches)
+
+      val jwksCase = for {
+        now <- IO.realTimeInstant
+        jwksFetches <- IO.ref(0)
+        dispatched <- Deferred[IO, Unit]
+        allowRun <- Deferred[IO, Unit]
+        runFinished <- Deferred[IO, Unit]
+        logger <- FakeStructuredLogger[IO]
+        token = idToken(expiresAt = now.plusSeconds(3600))
+        backend = BackendStub[IO](summon)
+          .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+          .thenRespondAdjust(discovery)
+          .whenRequestMatches(_.uri.toString.endsWith("/token"))
+          .thenRespondAdjust(s"""{"access_token":"opaque","id_token":"$token"}""")
+          .whenRequestMatches(_.uri.toString.contains("jwks"))
+          .thenRespondF(jwksFetches.update(_ + 1).as(ResponseStub.adjust(jwks)))
+        allocated <- OidcRelyingParty
+          .resourceWithSupervisor[IO](
+            config,
+            backend,
+            Clock[IO],
+            gatedSupervisorOnCall(2, dispatched, allowRun, runFinished),
+            logger
+          )
+          .allocated
+        rp = allocated._1
+        release = allocated._2
+        fiber <- rp.complete("code-1", pending).start
+        _ <- dispatched.get
+        _ <- release
+        outcome <- fiber.joinWithNever
+        totalFetches <- jwksFetches.get
+      } yield (outcome, totalFetches)
+
+      for {
+        disc <- discoveryCase
+        jwksRes <- jwksCase
+      } yield {
+        assert(disc._1.left.exists(_.isInstanceOf[InfrastructureError.Unreachable]), disc._1.toString)
+        assertEquals(disc._2, 0, "outbound discovery HTTP fetch started after close")
+        assert(jwksRes._1.left.exists(_.isInstanceOf[InfrastructureError.Unreachable]), jwksRes._1.toString)
+        assertEquals(jwksRes._2, 0, "outbound JWKS HTTP fetch started after close")
+      }
+    }
+  }
+
+  test("JWKS TTL and force-refresh cooldown follow Clock.monotonic independently of wall-clock NTP steps") {
+    val t0 = Instant.parse("2026-09-10T10:00:00Z")
+    val rotatedKey = new RSAKeyGenerator(2048).keyID("rotated-mono-key").generate()
+    val rotatedJwks = new JWKSet(rotatedKey.toPublicJWK).toString
+
+    def splitClock(
+        monoRef: cats.effect.Ref[IO, FiniteDuration],
+        realRef: cats.effect.Ref[IO, Instant]
+    ): Clock[IO] =
+      new Clock[IO] {
+        def applicative: cats.Applicative[IO] = cats.Applicative[IO]
+        def monotonic: IO[FiniteDuration] = monoRef.get
+        def realTime: IO[FiniteDuration] =
+          realRef.get.map(now => FiniteDuration(now.toEpochMilli, java.util.concurrent.TimeUnit.MILLISECONDS))
+      }
+
+    for {
+      monoRef <- IO.ref[FiniteDuration](0.seconds)
+      realRef <- IO.ref(t0)
+      jwksFetches <- IO.ref(0)
+      currentJwks <- IO.ref(jwks)
+      currentToken <- IO.ref(idToken(signingKey = key, expiresAt = t0.plusSeconds(7200)))
+      backend = BackendStub[IO](summon)
+        .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+        .thenRespondAdjust(discovery)
+        .whenRequestMatches(_.uri.toString.endsWith("/token"))
+        .thenRespondF(
+          currentToken.get.map(tok => ResponseStub.adjust(s"""{"access_token":"opaque","id_token":"$tok"}"""))
+        )
+        .whenRequestMatches(_.uri.toString.contains("jwks"))
+        .thenRespondF(jwksFetches.update(_ + 1) *> currentJwks.get.map(body => ResponseStub.adjust(body)))
+      logger <- FakeStructuredLogger[IO]
+      result <- OidcRelyingParty
+        .resourceWithClock[IO](config, backend, splitClock(monoRef, realRef), logger)
+        .use { rp =>
+          for {
+            // Warm cache at mono=0s, real=t0.
+            warm <- rp.complete("c1", pending)
+            afterWarm <- jwksFetches.get
+
+            // Forward NTP jump (+20m > 15m TTL) with monotonic only at 10s must NOT expire warm JWKS.
+            _ <- realRef.set(t0.plusSeconds(20 * 60))
+            _ <- monoRef.set(10.seconds)
+            afterForwardNtp <- rp.complete("c2", pending)
+            fetchesAfterForwardNtp <- jwksFetches.get
+
+            // Invalid signature at mono=10s triggers one force refresh.
+            _ <- currentToken.set(idToken(signingKey = otherKey, expiresAt = t0.plusSeconds(7200)))
+            firstBad <- rp.complete("bad-1", pending)
+            fetchesAfterFirstBad <- jwksFetches.get
+
+            // Backward NTP jump (-5m) with monotonic at 15s must NOT bypass the 30s cooldown.
+            _ <- realRef.set(t0.plusSeconds(15 * 60))
+            _ <- monoRef.set(15.seconds)
+            badAfterBackwardNtp <- rp.complete("bad-2", pending)
+            fetchesAfterBackwardNtp <- jwksFetches.get
+
+            // Forward NTP jump (+2m > 30s cooldown) with monotonic at 20s must NOT cancel cooldown.
+            _ <- realRef.set(t0.plusSeconds(17 * 60))
+            _ <- monoRef.set(20.seconds)
+            badAfterForwardCooldownJump <- rp.complete("bad-3", pending)
+            fetchesAfterForwardCooldownJump <- jwksFetches.get
+
+            // Advancing monotonic to 40s (30s past mono=10s) expires cooldown and allows key rotation.
+            _ <- monoRef.set(40.seconds)
+            _ <- currentJwks.set(rotatedJwks)
+            _ <- currentToken.set(idToken(signingKey = rotatedKey, expiresAt = t0.plusSeconds(7200)))
+            rotated <- rp.complete("rotated", pending)
+            fetchesAfterRotation <- jwksFetches.get
+
+            // Advancing monotonic past 15m TTL from rotation (40s + 15m = 940s) refreshes JWKS.
+            _ <- monoRef.set(40.seconds + OidcRelyingParty.JwksCacheTtl)
+            afterMonoTtl <- rp.complete("after-ttl", pending)
+            fetchesAfterMonoTtl <- jwksFetches.get
+
+            // JWT exp validation still uses wall-clock realTime even when monotonic barely moves.
+            _ <- realRef.set(t0.plusSeconds(7201))
+            expiredByRealTime <- rp.complete("expired", pending)
+          } yield (
+            warm,
+            afterWarm,
+            afterForwardNtp,
+            fetchesAfterForwardNtp,
+            firstBad,
+            fetchesAfterFirstBad,
+            badAfterBackwardNtp,
+            fetchesAfterBackwardNtp,
+            badAfterForwardCooldownJump,
+            fetchesAfterForwardCooldownJump,
+            rotated,
+            fetchesAfterRotation,
+            afterMonoTtl,
+            fetchesAfterMonoTtl,
+            expiredByRealTime
+          )
+        }
+    } yield {
+      assertEquals(result._1.map(_.name.value), Right("ada@example.com"))
+      assertEquals(result._2, 1)
+      assertEquals(result._3.map(_.name.value), Right("ada@example.com"))
+      assertEquals(result._4, 1)
+      assertEquals(result._5, Left(OidcRelyingParty.Invalid))
+      assertEquals(result._6, 2)
+      assertEquals(result._7, Left(OidcRelyingParty.Invalid))
+      assertEquals(result._8, 2)
+      assertEquals(result._9, Left(OidcRelyingParty.Invalid))
+      assertEquals(result._10, 2)
+      assertEquals(result._11.map(_.name.value), Right("ada@example.com"))
+      assertEquals(result._12, 3)
+      assertEquals(result._13.map(_.name.value), Right("ada@example.com"))
+      assertEquals(result._14, 4)
+      assertEquals(result._15, Left(OidcRelyingParty.Invalid))
+    }
+  }
+
+  test("inner TimeoutException and wrapped timeout causes log timeoutLog at WARN with zero ERROR logs") {
+    val timeoutErrors: List[(String, Throwable)] = List(
+      "direct TimeoutException" -> new TimeoutException("inner timer fired"),
+      "wrapped TimeoutException" -> new RuntimeException("transport", new TimeoutException("read timed out")),
+      "SocketTimeoutException" -> new SocketTimeoutException("connect timed out"),
+      "HttpTimeoutException" -> new HttpTimeoutException("request timed out"),
+      "SttpClientException.TimeoutException" ->
+        new SttpClientException.TimeoutException(
+          sttp.client4.basicRequest.get(sttp.model.Uri.unsafeParse("https://accounts.example.com/token")),
+          new TimeoutException("sttp timeout")
+        )
+    )
+
+    timeoutErrors.traverse_ { (label, failure) =>
+      val failingTokenBackend = BackendStub[IO](summon)
+        .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+        .thenRespondAdjust(discovery)
+        .whenRequestMatches(_.uri.toString.endsWith("/token"))
+        .thenRespondF(_ => IO.raiseError[sttp.client4.Response[StubBody]](failure))
+
+      for {
+        logger <- FakeStructuredLogger[IO]
+        outcome <- OidcRelyingParty
+          .resource[IO](config.copy(usernameClaim = "sub"), failingTokenBackend, logger)
+          .use(_.complete("code", pending))
+        entries <- logger.entries
+      } yield {
+        assert(
+          outcome.left.exists(_.isInstanceOf[InfrastructureError.Unreachable]),
+          s"$label -> $outcome"
+        )
+        assertEquals(entries.filter(_.level == "error"), Nil, s"$label logged ERROR: $entries")
+        val warns = entries.filter(_.level == "warn")
+        assertEquals(warns.size, 1, s"$label expected 1 WARN, got $entries")
+        assertEquals(warns.head.message, "identity: the OIDC token exchange timed out", label)
+        assertEquals(warns.head.context.get("timeout"), Some(OidcRelyingParty.CallTimeout.toString), label)
+      }
+    }
+  }
+
+  test(
+    "failing warn/error loggers in OidcHttpClient and discovery issuer mismatch never escape as raised errors"
+  ) {
+    def alwaysFailingLogger(throwSync: Boolean): StructuredLogger[IO] = {
+      val failOp: () => IO[Unit] =
+        if throwSync then () => throw new RuntimeException("sync log sink failure")
+        else () => IO.raiseError(new RuntimeException("async log sink failure"))
+      new StructuredLogger[IO] {
+        def trace(message: => String): IO[Unit] = IO.unit
+        def debug(message: => String): IO[Unit] = IO.unit
+        def info(message: => String): IO[Unit] = IO.unit
+        def warn(message: => String): IO[Unit] = failOp()
+        def error(message: => String): IO[Unit] = failOp()
+        def trace(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def debug(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def info(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def warn(t: Throwable)(message: => String): IO[Unit] = failOp()
+        def error(t: Throwable)(message: => String): IO[Unit] = failOp()
+        def trace(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+        def debug(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+        def info(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+        def warn(ctx: Map[String, String])(message: => String): IO[Unit] = failOp()
+        def error(ctx: Map[String, String])(message: => String): IO[Unit] = failOp()
+        def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = failOp()
+        def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = failOp()
+      }
+    }
+
+    val subConfig = config.copy(usernameClaim = "sub")
+    val badIssuerBackend = provider(idToken(), discoveryNaming("https://evil.example.com"))
+    val limitTokenBackend = BackendStub[IO](summon)
+      .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+      .thenRespondAdjust(discovery)
+      .whenRequestMatches(_.uri.toString.endsWith("/token"))
+      .thenRespondF(_ =>
+        IO.raiseError[sttp.client4.Response[StubBody]](new StreamMaxLengthExceededException(1024L))
+      )
+    val timeoutTokenBackend = BackendStub[IO](summon)
+      .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+      .thenRespondAdjust(discovery)
+      .whenRequestMatches(_.uri.toString.endsWith("/token"))
+      .thenRespondF(_ => IO.raiseError[sttp.client4.Response[StubBody]](new TimeoutException("timed out")))
+    val transportTokenBackend = BackendStub[IO](summon)
+      .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+      .thenRespondAdjust(discovery)
+      .whenRequestMatches(_.uri.toString.endsWith("/token"))
+      .thenRespondF(_ =>
+        IO.raiseError[sttp.client4.Response[StubBody]](new java.net.ConnectException("refused"))
+      )
+
+    List(false, true).traverse_ { throwSync =>
+      val brokenLogger = alwaysFailingLogger(throwSync)
+      for {
+        issuerRes <- OidcRelyingParty
+          .resource[IO](subConfig, badIssuerBackend, brokenLogger)
+          .use(_.start("s"))
+          .attempt
+        limitRes <- OidcRelyingParty
+          .resource[IO](subConfig, limitTokenBackend, brokenLogger)
+          .use(_.complete("c", pending))
+          .attempt
+        timeoutRes <- OidcRelyingParty
+          .resource[IO](subConfig, timeoutTokenBackend, brokenLogger)
+          .use(_.complete("c", pending))
+          .attempt
+        transportRes <- OidcRelyingParty
+          .resource[IO](subConfig, transportTokenBackend, brokenLogger)
+          .use(_.complete("c", pending))
+          .attempt
+      } yield {
+        assertEquals(issuerRes, Right(Left(foreignIssuer)), s"throwSync=$throwSync")
+        assert(
+          limitRes.toOption.exists(_.left.exists {
+            case InfrastructureError.Unreachable(_, msg) => msg.contains("limit")
+            case _ => false
+          }),
+          s"throwSync=$throwSync limitRes=$limitRes"
+        )
+        assert(
+          timeoutRes.toOption.exists(_.left.exists(_.isInstanceOf[InfrastructureError.Unreachable])),
+          s"throwSync=$throwSync timeoutRes=$timeoutRes"
+        )
+        assert(
+          transportRes.toOption.exists(_.left.exists(_.isInstanceOf[InfrastructureError.Unreachable])),
+          s"throwSync=$throwSync transportRes=$transportRes"
+        )
+      }
     }
   }
 }

@@ -514,7 +514,17 @@ final class KafkaTopicScrapeSuite extends KuiIOSuite {
       assertEquals(missing, Left(TopicError.NotFound(TopicName.unsafe("missing"))))
       assertEquals(authFailed, Left(TopicError.Unreachable("SaslAuthentication", retryable = false)))
       assert(entries.exists(e => e.level == "debug" && e.throwable.contains(notFoundErr)))
-      assert(entries.exists(e => e.level == "warn" && e.throwable.contains(authErr)))
+      assert(
+        entries.exists(e =>
+          e.level == "warn" &&
+            e.throwable.isEmpty &&
+            e.context.get("error.type").contains(classOf[SaslAuthenticationException].getName) &&
+            e.context.get("error.detail").contains("SaslAuthentication") &&
+            !e.message.contains("bad secret") &&
+            !e.context.values.exists(_.contains("bad secret"))
+        ),
+        s"expected sanitized warn log for SaslAuthenticationException, got $entries"
+      )
     }
   }
 
@@ -1901,5 +1911,79 @@ final class KafkaTopicScrapeSuite extends KuiIOSuite {
       assertEquals(got2.map(_.readOnly), Some(true))
       assertEquals(gotMissing, None)
     }
+  }
+
+  test("credential-bearing Kafka exceptions are never logged with raw messages or throwables during scrape") {
+    val sentinel = "SENTINEL-kafka-secret-991"
+    val cases: List[(String, Throwable)] = List(
+      "ConfigException" -> new ConfigException(
+        s"Invalid value $sentinel for configuration ssl.key.password: malformed"
+      ),
+      "InvalidConfigurationException" -> new org.apache.kafka.common.errors.InvalidConfigurationException(
+        s"Invalid value $sentinel for configuration sasl.jaas.config"
+      ),
+      "SaslAuthenticationException" -> new SaslAuthenticationException(
+        s"Authentication failed for bearer token $sentinel"
+      ),
+      "KafkaClientConfigurationFailure" -> KafkaClientConfigurationFailure(
+        InfrastructureError.Unreachable("kafka", s"bad inline PEM $sentinel")
+      ),
+      "wrapped cause" -> new RuntimeException(
+        s"outer wrapper with $sentinel",
+        new ConfigException(s"Invalid value $sentinel for configuration ssl.truststore.password")
+      )
+    )
+
+    cases.foldLeft(IO.unit) { case (acc, (label, failure)) =>
+      acc *> {
+        val failingClient = StubAdmin { case _ => throw failure }
+        for {
+          tuple <- adminAndLoggerOver(failingClient)
+          (admin, _, logger) = tuple
+          result <- admin.scrape(cluster)
+          entries <- logger.entries
+        } yield {
+          assert(result.isLeft, s"$label: expected scrape failure, got $result")
+          assert(entries.nonEmpty, s"$label: expected at least one log entry")
+          entries.foreach { entry =>
+            assertEquals(entry.throwable, None, s"$label: raw credential-bearing throwable was logged")
+            assert(entry.context.contains("error.type"), s"$label: missing error.type in ${entry.context}")
+            assert(!entry.message.contains(sentinel), s"$label: message leaked sentinel: ${entry.message}")
+            assert(
+              !entry.context.values.exists(_.contains(sentinel)),
+              s"$label: context leaked sentinel: ${entry.context}"
+            )
+          }
+          if label == "ConfigException" then
+            assertEquals(
+              entries.head.context.get("error.detail"),
+              Some("invalid value for configuration ssl.key.password")
+            )
+        }
+      }
+    }
+  }
+
+  test("KafkaAdminSupport.isCredentialBearing detects cause chains, suppressed exceptions, and deep chains") {
+    val configErr = new ConfigException("Invalid value secret for configuration ssl.key.password")
+    val wrapped = new RuntimeException("outer", new IllegalStateException("middle", configErr))
+    val withSuppressed = new RuntimeException("outer")
+    withSuppressed.addSuppressed(new SaslAuthenticationException("bad secret"))
+    val ordinary = new TimeoutException("timed out")
+    val deepChain = (1 to 40).foldLeft[Throwable](new RuntimeException("leaf")) { (cause, i) =>
+      new RuntimeException(s"level-$i", cause)
+    }
+
+    assert(KafkaAdminSupport.isCredentialBearing(configErr))
+    assert(KafkaAdminSupport.isCredentialBearing(wrapped))
+    assert(KafkaAdminSupport.isCredentialBearing(withSuppressed))
+    assert(KafkaAdminSupport.isCredentialBearing(deepChain))
+    assert(
+      KafkaAdminSupport.isCredentialBearing(
+        new org.apache.kafka.common.errors.InvalidConfigurationException("bad config value")
+      )
+    )
+    assert(!KafkaAdminSupport.isCredentialBearing(new TopicAuthorizationException("no acl")))
+    assert(!KafkaAdminSupport.isCredentialBearing(ordinary))
   }
 }

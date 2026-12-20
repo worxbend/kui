@@ -6,6 +6,7 @@ import java.security.MessageDigest
 import scala.concurrent.duration.FiniteDuration
 import scala.jdk.CollectionConverters.*
 
+import cats.Functor
 import cats.effect.syntax.all.*
 import cats.effect.{Async, Resource, Sync}
 import cats.syntax.all.*
@@ -96,6 +97,17 @@ object FilterLimits {
   given CanEqual[FilterLimits, FilterLimits] = CanEqual.derived
 }
 
+/** The outcome of evaluating a compiled filter against one sample record.
+  *
+  * Kept distinct from [[KuiError]] so callers never have to guess whether a failure came from compilation or
+  * validation guardrails (`Left(KuiError)`) versus per-record runtime evaluation (`Right(Failed(error))`).
+  */
+enum FilterTestOutcome derives CanEqual {
+  case Matched
+  case DidNotMatch
+  case Failed(error: FilterError)
+}
+
 /** Compile a filter, cache it, evaluate it. */
 trait MessageFilterPort[F[_]] {
 
@@ -117,6 +129,24 @@ trait MessageFilterPort[F[_]] {
     * browse that returns nothing.
     */
   def test(source: String, sample: FilterableRecord): F[Either[KuiError, Boolean]]
+
+  /** Compiles `source` and evaluates it against `sample`, keeping compile and validation failures (`Left`)
+    * distinct from per-record runtime evaluation failures (`Right(FilterTestOutcome.Failed)`).
+    *
+    * Defaults to delegating through [[test]] for source and binary compatibility with custom implementations;
+    * [[CelFilterEngine]] overrides this directly without collapsing runtime [[FilterError]] values into
+    * [[KuiError]].
+    */
+  def evaluate(source: String, sample: FilterableRecord)(using
+      Functor[F]
+  ): F[Either[KuiError, FilterTestOutcome]] =
+    test(source, sample).map {
+      case Right(true) => Right(FilterTestOutcome.Matched)
+      case Right(false) => Right(FilterTestOutcome.DidNotMatch)
+      case Left(error) if error.code == ErrorCode.Validation && error.details.isEmpty =>
+        Right(FilterTestOutcome.Failed(FilterError.Runtime(error.message)))
+      case Left(error) => Left(error)
+    }
 }
 
 /** CEL, behind `MessageFilterPort`.
@@ -365,16 +395,28 @@ object CelFilterEngine {
           }
       }
 
-    def test(source: String, sample: FilterableRecord): F[Either[KuiError, Boolean]] =
+    override def evaluate(source: String, sample: FilterableRecord)(using
+        F: Functor[F]
+    ): F[Either[KuiError, FilterTestOutcome]] =
       compiled(source).flatMap {
         case Left(error) => Sync[F].pure(Left(error))
         case Right(preparedProgram) =>
-          program(preparedProgram).test(sample).map {
-            case Right(matched) => Right(matched)
-            // On the test endpoint a runtime error *is* the answer the user needs, so it is reported rather
-            // than counted and swallowed the way it is during a browse.
-            case Left(failure) => Left(ApplicationError.Invalid(failure.describe, Nil))
+          F.map(program(preparedProgram).test(sample)) {
+            case Right(true) => Right(FilterTestOutcome.Matched)
+            case Right(false) => Right(FilterTestOutcome.DidNotMatch)
+            // On the test endpoint a runtime error *is* the answer the user needs, so it is reported in the
+            // typed outcome rather than collapsed into `KuiError`.
+            case Left(failure) => Right(FilterTestOutcome.Failed(failure))
           }
+      }
+
+    def test(source: String, sample: FilterableRecord): F[Either[KuiError, Boolean]] =
+      evaluate(source, sample).map {
+        case Left(error) => Left(error)
+        case Right(FilterTestOutcome.Matched) => Right(true)
+        case Right(FilterTestOutcome.DidNotMatch) => Right(false)
+        // Legacy test contract encodes runtime evaluation failures as a detail-less validation error.
+        case Right(FilterTestOutcome.Failed(failure)) => Left(ApplicationError.Invalid(failure.describe, Nil))
       }
 
     /** The prepared program for a source, enforcing `maxSourceBytes` before hashing or locking the cache,

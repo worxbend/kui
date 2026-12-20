@@ -1,6 +1,6 @@
 package kui.cluster.contract
 
-import sttp.model.StatusCode
+import sttp.model.{Header, StatusCode}
 import sttp.tapir.*
 import sttp.tapir.json.circe.jsonBody
 
@@ -79,6 +79,7 @@ object ProfileEndpoints {
           )
         )
       )
+      .out(header(Header("Cache-Control", "no-store")))
       .name("cluster.profile")
       .attribute(EndpointAuthorization.Key, EndpointAuthorization.clusterScoped("cluster.profile"))
       .summary("A cluster's resolved connection settings, for another KUI service")

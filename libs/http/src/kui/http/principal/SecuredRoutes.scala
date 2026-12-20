@@ -106,7 +106,9 @@ final class SecuredRoutes[F[_]: Async](
       .errorOut(header[String](Correlation.HeaderName))
       .serverSecurityLogic[(Principal, RequestInfo), F] { case (token, info) =>
         PrincipalVerification
-          .secured[F, WiredFailure](principals, service, logger, rejections)(SecuredRoutes.renderFailure[F])(
+          .securedResilient[F, WiredFailure](principals, service, logger, rejections)(
+            SecuredRoutes.renderFailure[F]
+          )(
             token,
             info.context
           )
@@ -141,7 +143,9 @@ final class SecuredRoutes[F[_]: Async](
       .errorOut(header[String](Correlation.HeaderName))
       .serverSecurityLogic[(Principal, RequestInfo), F] { case (token, info) =>
         PrincipalVerification
-          .secured[F, WiredFailure](principals, service, logger, rejections)(SecuredRoutes.renderFailure[F])(
+          .securedResilient[F, WiredFailure](principals, service, logger, rejections)(
+            SecuredRoutes.renderFailure[F]
+          )(
             token,
             info.context
           )
@@ -246,19 +250,21 @@ final class SecuredRoutes[F[_]: Async](
             digest = RequestDigests.of(ctx.digest.method, ctx.digest.path, bodyOf(input))
           )
 
-          PrincipalVerification.verify[F](principals, service, logger, rejections)(token, bound).flatMap {
-            case Left(error) => SecuredRoutes.renderFailure[F](error, bound).map(_.asLeft[O])
-            case Right(principal) =>
-              authorizeCall(principal, bound, info.pathSegments, input)
-                .flatMap {
-                  case Right(_) => logic(principal)(input)
-                  case Left(refusal) => refusal.asLeft[O].pure[F]
-                }
-                .flatMap {
-                  case Right(value) => value.asRight[WiredFailure].pure[F]
-                  case Left(error) => SecuredRoutes.renderFailure[F](error, bound).map(_.asLeft[O])
-                }
-          }
+          PrincipalVerification
+            .verifyResilient[F](principals, service, logger, rejections)(token, bound)
+            .flatMap {
+              case Left(error) => SecuredRoutes.renderFailure[F](error, bound).map(_.asLeft[O])
+              case Right(principal) =>
+                authorizeCall(principal, bound, info.pathSegments, input)
+                  .flatMap {
+                    case Right(_) => logic(principal)(input)
+                    case Left(refusal) => refusal.asLeft[O].pure[F]
+                  }
+                  .flatMap {
+                    case Right(value) => value.asRight[WiredFailure].pure[F]
+                    case Left(error) => SecuredRoutes.renderFailure[F](error, bound).map(_.asLeft[O])
+                  }
+            }
       }
 
   /** The permission check, run between "who is this" and "do the work".

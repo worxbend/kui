@@ -70,31 +70,35 @@ object CircuitFeed {
       event: CircuitEvent,
       error: Throwable
   ): F[Unit] =
-    logger
-      .traverse_(
-        _.warn(
-          Map(
-            MetricNames.Attr.Service -> event.upstream,
-            MetricNames.Attr.State -> event.state.toString.toLowerCase(Locale.ROOT)
-          ),
-          error
-        )(s"failed to apply circuit transition for ${event.upstream}")
+    Async[F]
+      .defer(
+        logger.traverse_(
+          _.warn(
+            Map(
+              MetricNames.Attr.Service -> event.upstream,
+              MetricNames.Attr.State -> event.state.toString.toLowerCase(Locale.ROOT)
+            ),
+            error
+          )(s"failed to apply circuit transition for ${event.upstream}")
+        )
       )
-      .handleError(_ => ())
+      .recover { case NonFatal(_) => () }
 
   private def logStreamFailure[F[_]: Async](
       logger: Option[StructuredLogger[F]],
       service: ServiceId,
       error: Throwable
   ): F[Unit] =
-    logger
-      .traverse_(
-        _.warn(
-          Map(MetricNames.Attr.Service -> service.value),
-          error
-        )(s"circuit state feed for ${service.value} terminated with an error")
+    Async[F]
+      .defer(
+        logger.traverse_(
+          _.warn(
+            Map(MetricNames.Attr.Service -> service.value),
+            error
+          )(s"circuit state feed for ${service.value} terminated with an error")
+        )
       )
-      .handleError(_ => ())
+      .recover { case NonFatal(_) => () }
 
   /** The breaker names its upstream by the service id, which is how `SttpServiceClient` configures it. An
     * event for a name that is not a service id is dropped rather than guessed at.

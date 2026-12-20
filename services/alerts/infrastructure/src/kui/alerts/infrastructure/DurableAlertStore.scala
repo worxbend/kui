@@ -200,7 +200,7 @@ object DurableAlertStore {
   val MaxWriteAttempts: Int = 4
   val MaxRebalancingGroups: Int = AlertProjection.MaxRebalancingGroups
 
-  private val MaxSubjectLength = 4200
+  private val MaxSubjectLength = AlertProjection.MaxSubjectLength
   private val MaxTitleLength = AlertProjection.MaxTitleLength
   private val MaxDetailLength = AlertProjection.MaxDetailLength
   private val MaxActorLength = AlertProjection.MaxActorLength
@@ -244,16 +244,17 @@ object DurableAlertStore {
       } yield AlertEvent(id, key, severity, openedAt, lastSeenAt, title, detail, resolution)
     },
     Encoder.instance { (event: AlertEvent) =>
+      val bounded = AlertProjection.boundEvent(event)
       Json.obj(
-        "id" -> Json.fromString(event.id.value),
-        "rule" -> Json.fromString(event.key.rule.wire),
-        "subject" -> Json.fromString(event.key.subject),
-        "severity" -> Json.fromString(event.severity.wire),
-        "openedAt" -> event.openedAt.asJson,
-        "lastSeenAt" -> event.lastSeenAt.asJson,
-        "title" -> Json.fromString(AlertProjection.boundTitle(event.title, event.key.rule)),
-        "detail" -> Json.fromString(AlertProjection.boundDetail(event.detail)),
-        "resolution" -> Encoder.encodeOption(using alertResolutionCodec).apply(event.resolution)
+        "id" -> Json.fromString(bounded.id.value),
+        "rule" -> Json.fromString(bounded.key.rule.wire),
+        "subject" -> Json.fromString(bounded.key.subject),
+        "severity" -> Json.fromString(bounded.severity.wire),
+        "openedAt" -> bounded.openedAt.asJson,
+        "lastSeenAt" -> bounded.lastSeenAt.asJson,
+        "title" -> Json.fromString(bounded.title),
+        "detail" -> Json.fromString(bounded.detail),
+        "resolution" -> Encoder.encodeOption(using alertResolutionCodec).apply(bounded.resolution)
       )
     }
   )

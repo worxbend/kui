@@ -7,7 +7,7 @@ import scala.concurrent.duration.DurationInt
 import cats.effect.{IO, Ref, Resource}
 import cats.syntax.all.*
 import munit.CatsEffectSuite
-import org.typelevel.log4cats.SelfAwareStructuredLogger
+import org.typelevel.log4cats.{SelfAwareStructuredLogger, StructuredLogger}
 import org.typelevel.otel4s.metrics.MeterProvider
 import org.typelevel.otel4s.oteljava.testkit.trace.TracesTestkit
 import sttp.client4.httpclient.fs2.HttpClientFs2Backend
@@ -19,6 +19,7 @@ import kui.config.{ConfigErrors, ConfigProblem, ConfigSourceName, KuiConfig, Pri
 import kui.kernel.{Host, Port, Secret}
 import kui.observability.{ContextKeys, KuiInterceptors, Telemetry}
 import kui.security.PrincipalCodec
+import kui.testkit.fakes.FailingStructuredLogger
 
 /** The slice of a loaded configuration the process shell reads, and the one field in it that is a
   * deployment-wide contract rather than a local setting.
@@ -300,6 +301,76 @@ final class ServiceMainConfigSuite extends CatsEffectSuite {
       }
     }
   }
+
+  test("drainLogged completes clean shutdown when logger fails or throws synchronously") {
+    val failingLogger: StructuredLogger[IO] =
+      new FailingStructuredLogger[IO](new IllegalStateException("shutdown log failed"))
+    val throwingLogger: StructuredLogger[IO] = syncThrowingLogger
+
+    List("failing" -> failingLogger, "throwing" -> throwingLogger).traverse_ { case (label, badLogger) =>
+      for {
+        released <- Ref.of[IO, Boolean](false)
+        serverRes = Resource.make(
+          IO.pure(KuiServer.ServerBinding("127.0.0.1", 0, "/"))
+        )(_ => released.set(true))
+        _ <- ServiceMain.drainLogged("kui-test", serverRes, badLogger).use(_ => IO.unit)
+        wasReleased <- released.get
+      } yield assert(wasReleased, s"server resource was not released with $label logger")
+    }
+  }
+
+  test("logPatternWarningsSafely absorbs failing or synchronously throwing logger during startup") {
+    import kui.security.rbac.{Action, RbacPolicy, Resource as RbacResource, ResourcePattern, Role}
+    import kui.kernel.{ClusterId, RoleName}
+
+    val prod = ClusterId.unsafe("prod-eu")
+    val riskyTopic = ResourcePattern.compile("(orders+)+").fold(err => fail(err), identity)
+    val rbac = RbacPolicy(
+      roles = List(
+        Role(
+          name = RoleName.unsafe("ops"),
+          clusters = Set(prod),
+          subjects = Nil,
+          permissions =
+            List(RbacPolicy.permission(RbacResource.Topic, Some(riskyTopic), Set(Action.TopicView)))
+        )
+      ),
+      defaultRole = None
+    )
+    val loaded = KuiConfig.Default.copy(rbac = rbac)
+    val failingLogger: StructuredLogger[IO] =
+      new FailingStructuredLogger[IO](new IllegalStateException("warn log failed"))
+
+    for {
+      _ <- ServiceMain.logPatternWarningsSafely(failingLogger, loaded)
+      _ <- ServiceMain.logPatternWarningsSafely(syncThrowingLogger, loaded)
+    } yield ()
+  }
+
+  private def syncThrowingLogger: StructuredLogger[IO] =
+    new StructuredLogger[IO] {
+      private def boom: IO[Unit] = throw new IllegalStateException("sync logger throw")
+      def trace(ctx: Map[String, String])(msg: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String])(msg: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String])(msg: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String])(msg: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String])(msg: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = boom
+      def trace(msg: => String): IO[Unit] = boom
+      def debug(msg: => String): IO[Unit] = boom
+      def info(msg: => String): IO[Unit] = boom
+      def warn(msg: => String): IO[Unit] = boom
+      def error(msg: => String): IO[Unit] = boom
+      def trace(t: Throwable)(msg: => String): IO[Unit] = boom
+      def debug(t: Throwable)(msg: => String): IO[Unit] = boom
+      def info(t: Throwable)(msg: => String): IO[Unit] = boom
+      def warn(t: Throwable)(msg: => String): IO[Unit] = boom
+      def error(t: Throwable)(msg: => String): IO[Unit] = boom
+    }
 
   private def recordingSelfAwareLogger(
       recorded: Ref[IO, List[(String, Map[String, String], String)]]

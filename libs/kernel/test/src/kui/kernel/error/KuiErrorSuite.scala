@@ -37,6 +37,19 @@ final class KuiErrorSuite extends FunSuite {
     ("an unsupported feature", ApplicationError.Unsupported("quotas"), ErrorCode.Unsupported),
     ("a wrong state", ApplicationError.InvalidState("connector is paused"), ErrorCode.InvalidState),
     (
+      "a coded refusal",
+      ApplicationError.Refused(ErrorCode.GroupNotEmpty, "group still has active members"),
+      ErrorCode.GroupNotEmpty
+    ),
+    (
+      "a filter compile failure",
+      ApplicationError.FilterCompile(
+        "filter expression could not be compiled",
+        List(FieldError.of("expression", "line 1, col 5: unexpected token"))
+      ),
+      ErrorCode.FilterCompile
+    ),
+    (
       "a malformed request",
       ApplicationError.Invalid("Request is not valid", List(FieldError.of("partitions", "must be > 0"))),
       ErrorCode.Validation
@@ -62,6 +75,11 @@ final class KuiErrorSuite extends FunSuite {
       "an open circuit",
       InfrastructureError.CircuitOpen("ksql", at),
       ErrorCode.UpstreamUnavailable
+    ),
+    (
+      "an unavailable serde",
+      InfrastructureError.SerdeUnavailable("SchemaRegistry", "registry unreachable"),
+      ErrorCode.SerdeUnavailable
     )
   )
 
@@ -105,13 +123,46 @@ final class KuiErrorSuite extends FunSuite {
     assertEquals(error.message, "schema-registry could not be reached")
   }
 
-  test("only validation failures carry details") {
+  test("only validation, filter-compile, and remote failures carry details") {
     assertEquals(InfrastructureError.Timeout("describeTopics", 1L).details, Nil)
+    assertEquals(ApplicationError.Refused(ErrorCode.GroupNotEmpty, "group has members").details, Nil)
+    assertEquals(InfrastructureError.SerdeUnavailable("SchemaRegistry", "unreachable").details, Nil)
     assertEquals(
-      ApplicationError
-        .Invalid("Request is not valid", List(FieldError.of("partitions", "must be > 0")))
-        .details,
-      List(FieldError(Some("partitions"), List("must be > 0")))
+      InfrastructureError.SerdeUnavailable("SchemaRegistry", "unreachable").message,
+      "the serde 'SchemaRegistry' cannot be used right now: unreachable"
+    )
+    assertEquals(DomainError.InvariantViolation("from must not exceed until").details, Nil)
+
+    val fieldError = FieldError.of("partitions", "must be > 0")
+    val expected = List(FieldError(Some("partitions"), List("must be > 0")))
+
+    assertEquals(
+      ApplicationError.Invalid("Request is not valid", List(fieldError)).details,
+      expected
+    )
+    assertEquals(
+      ApplicationError.FilterCompile("syntax error", List(fieldError)).details,
+      expected
+    )
+    assertEquals(
+      DomainError.InvariantViolation("from must not exceed until", List(fieldError)).details,
+      expected
+    )
+    assertEquals(
+      ApplicationError.Remote(ErrorCode.Validation, "remote validation failed", List(fieldError)).details,
+      expected
+    )
+    assertEquals(
+      InfrastructureError.Remote(ErrorCode.UpstreamUnavailable, "remote down", List(fieldError)).details,
+      expected
+    )
+    assertEquals(
+      KuiError.remote(ErrorCode.Validation, "remote validation failed", List(fieldError)).details,
+      expected
+    )
+    assertEquals(
+      KuiError.remote(ErrorCode.UpstreamUnavailable, "remote down", List(fieldError)).details,
+      expected
     )
   }
 

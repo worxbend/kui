@@ -3,7 +3,7 @@ package kui.serde.confluent
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
-import java.util.{Arrays, Base64}
+import java.util.{Arrays, Base64, Objects}
 
 import scala.annotation.tailrec
 import scala.util.control.NoStackTrace
@@ -202,7 +202,7 @@ object ProtobufPayload {
     ): Either[String, (List[(Int, Json)], Map[Int, List[(Int, Int)]])] =
       if offset >= until then
         restSlices match {
-          case Nil => Right((collected.reverse, singularSlices))
+          case Nil => Right((collected, singularSlices))
           case (nextFrom, nextUntil) :: tail =>
             scan(nextFrom, nextUntil, tail, collected, singularSlices)
         }
@@ -298,11 +298,12 @@ object ProtobufPayload {
     slices match {
       case Nil => Right(assemble(file, message, Nil))
       case (firstFrom, firstUntil) :: rest =>
-        scan(firstFrom, firstUntil, rest, Nil, Map.empty).flatMap { (entries, singularSlices) =>
-          if singularSlices.isEmpty then Right(assemble(file, message, entries))
+        scan(firstFrom, firstUntil, rest, Nil, Map.empty).flatMap { (revEntries, singularSlices) =>
+          if singularSlices.isEmpty then Right(assemble(file, message, revEntries.reverse))
           else
             decodeSingularFields(message.fields, singularSlices, Nil).map(merged =>
-              assemble(file, message, entries ++ merged)
+              // `merged.reverse_:::(revEntries)` computes `revEntries.reverse ::: merged` in one pass.
+              assemble(file, message, merged.reverse_:::(revEntries))
             )
         }
     }
@@ -351,30 +352,35 @@ object ProtobufPayload {
         val defaultKey = entrySchema.byNumber.get(1).map(keyField => defaultValue(file, keyField.fieldType))
         val defaultVal =
           entrySchema.byNumber.get(2).map(valueField => defaultValue(file, valueField.fieldType))
-        Json.obj(
-          values.flatMap { entry =>
-            val cursor = entry.hcursor
-            cursor
-              .get[Json]("key")
-              .toOption
-              .orElse(defaultKey)
-              .map(key =>
-                keyText(key) -> cursor
-                  .get[Json]("value")
-                  .toOption
-                  .orElse(defaultVal)
-                  .getOrElse(Json.Null)
-              )
-          }*
-        )
+        val fields = Vector.newBuilder[(String, Json)]
+        values.foreach { entry =>
+          val obj = entry.asObject
+          val keyOpt = obj.flatMap(_("key")).orElse(defaultKey)
+          keyOpt.foreach { key =>
+            val value = obj.flatMap(_("value")).orElse(defaultVal).getOrElse(Json.Null)
+            val _ = fields += (keyText(key) -> value)
+          }
+        }
+        Json.fromFields(fields.result())
       case None =>
         field.label match {
           // A packed run arrives as one array; an unpacked one arrives as several separate values, and an
           // encoder may mix the two in a single record. Flattening is what makes those three encodings of
           // the same list render identically, which is the whole promise of a packed field.
           case ProtoLabel.Repeated if isPackable(file, field.fieldType) =>
-            Json.arr(values.flatMap(value => value.asArray.map(_.toList).getOrElse(List(value)))*)
-          case ProtoLabel.Repeated => Json.arr(values*)
+            values match {
+              case single :: Nil if single.isArray => single
+              case _ =>
+                val builder = Vector.newBuilder[Json]
+                values.foreach { value =>
+                  value.asArray match {
+                    case Some(arr) => val _ = builder ++= arr
+                    case None => val _ = builder += value
+                  }
+                }
+                Json.fromValues(builder.result())
+            }
+          case ProtoLabel.Repeated => Json.fromValues(values)
           case _ => values.lastOption.getOrElse(Json.Null)
         }
     }
@@ -512,7 +518,7 @@ object ProtobufPayload {
     }
 
   private def enumType(file: ProtoFile, reference: String): Option[ProtoEnum] =
-    file.enumsByName.get(reference.stripPrefix("."))
+    file.enumByReference(reference)
 
   private def isPackable(file: ProtoFile, fieldType: ProtoType): Boolean = fieldType match {
     case ProtoType.Named(reference) => enumType(file, reference).isDefined
@@ -630,7 +636,7 @@ object ProtobufPayload {
   /** References have already been bound to the lexical symbol, before deciding packability. */
   private def resolve(file: ProtoFile, field: ProtoField, reference: String): Either[String, ProtoMessage] =
     field.mapEntry
-      .orElse(file.messagesByName.get(reference.stripPrefix(".")))
+      .orElse(file.messageByReference(reference))
       .toRight(unresolved(file, field, reference))
 
   private def unresolved(file: ProtoFile, field: ProtoField, reference: String): String =
@@ -724,16 +730,20 @@ object ProtobufPayload {
   private def printable(bytes: Array[Byte], from: Int, until: Int): Option[String] =
     Payloads.asPrintableTextSlice(bytes, from, until - from)
 
-  /** Cumulative decoded element/field budget for a single Protobuf payload. */
+  /** Cumulative decoded element/field budget for a single Protobuf payload.
+    *
+    * Strictly confined to a single synchronous decode invocation, so plain JDK 21 loads/stores (`getPlain` /
+    * `setPlain`) avoid per-element volatile barriers while preserving `.scalafix-pure.conf` compliance.
+    */
   final private class ElementBudget(maxElements: Long) {
     private val count = new AtomicLong(0L)
 
     def consume(elements: Long = 1L): Either[String, Unit] = {
-      val prev = count.get()
+      val prev = count.getPlain
       if maxElements < 0L || elements > maxElements - prev then
         Left(s"Protobuf payload exceeded the $maxElements-element decoding limit")
       else {
-        count.set(prev + elements)
+        count.setPlain(prev + elements)
         Right(())
       }
     }
@@ -742,7 +752,7 @@ object ProtobufPayload {
   final private class DecodeLimitExceeded(reason: String) extends RuntimeException(reason) with NoStackTrace
 
   /** `Appendable` overrides communicate abort by throwing; the exception is private to this object and caught
-    * immediately in `renderJsonBounded` and turned into `Left(...)`.
+    * immediately in `boundedAppend` and turned into `Left(...)`.
     */
   private def failLimit(reason: String): Nothing =
     // scalafix:off DisableSyntax.throw
@@ -753,11 +763,16 @@ object ProtobufPayload {
     * nested Protobuf payloads cannot amplify into unbounded JSON strings on the heap.
     */
   private def renderJsonBounded(json: Json, maxDecodedBytes: Int): Either[String, String] =
+    boundedAppend(maxDecodedBytes)(out => Printer.spaces2.unsafePrintToAppendable(json, out))
+
+  private[confluent] def boundedAppend(maxDecodedBytes: Int)(
+      write: Appendable => Unit
+  ): Either[String, String] =
     if maxDecodedBytes < 0 then Left(s"Protobuf decoded JSON exceeded the $maxDecodedBytes-byte output limit")
     else
       try {
         val out = new BoundedAppendable(maxDecodedBytes)
-        Printer.spaces2.unsafePrintToAppendable(json, out)
+        write(out)
         Right(out.result)
       } catch {
         case limit: DecodeLimitExceeded => Left(limit.getMessage)
@@ -768,26 +783,77 @@ object ProtobufPayload {
     private val byteCount = new AtomicLong(0L)
     private val pendingHighSurrogate = new AtomicBoolean(false)
 
+    private def failOutputLimit(): Nothing =
+      failLimit(s"Protobuf decoded JSON exceeded the $maxBytes-byte output limit")
+
     private def accountChar(ch: Char): Unit = {
+      val wasHigh = pendingHighSurrogate.getPlain
       val delta =
-        if pendingHighSurrogate.getAndSet(false) && Character.isLowSurrogate(ch) then 1L
-        else if ch < 0x80 then 1L
-        else if ch < 0x800 then 2L
+        if !wasHigh && ch < 0x80 then 1L
+        else if wasHigh then {
+          if Character.isLowSurrogate(ch) then {
+            pendingHighSurrogate.setPlain(false)
+            1L
+          } else if ch < 0x80 then {
+            pendingHighSurrogate.setPlain(false)
+            1L
+          } else if ch < 0x800 then {
+            pendingHighSurrogate.setPlain(false)
+            2L
+          } else if Character.isHighSurrogate(ch) then 3L
+          else {
+            pendingHighSurrogate.setPlain(false)
+            3L
+          }
+        } else if ch < 0x800 then 2L
         else if Character.isHighSurrogate(ch) then {
-          pendingHighSurrogate.set(true)
+          pendingHighSurrogate.setPlain(true)
           3L
         } else 3L
-      val prev = byteCount.get()
-      if delta > maxBytes.toLong - prev then
-        failLimit(s"Protobuf decoded JSON exceeded the $maxBytes-byte output limit")
-      byteCount.set(prev + delta)
+
+      val prev = byteCount.getPlain
+      if delta > maxBytes.toLong - prev then failOutputLimit()
+      byteCount.setPlain(prev + delta)
     }
 
     @tailrec
-    private def accountRange(csq: CharSequence, index: Int, end: Int): Unit =
-      if index < end then {
-        accountChar(csq.charAt(index))
-        accountRange(csq, index + 1, end)
+    private def accountRange(
+        csq: CharSequence,
+        index: Int,
+        end: Int,
+        accBytes: Long,
+        wasHigh: Boolean
+    ): Unit =
+      if index >= end then {
+        byteCount.setPlain(accBytes)
+        if wasHigh != pendingHighSurrogate.getPlain then pendingHighSurrogate.setPlain(wasHigh)
+      } else {
+        val ch = csq.charAt(index)
+        if !wasHigh && ch < 0x80 then {
+          val nextBytes = accBytes + 1L
+          if nextBytes > maxBytes.toLong then failOutputLimit()
+          accountRange(csq, index + 1, end, nextBytes, wasHigh = false)
+        } else if wasHigh && Character.isLowSurrogate(ch) then {
+          val nextBytes = accBytes + 1L
+          if nextBytes > maxBytes.toLong then failOutputLimit()
+          accountRange(csq, index + 1, end, nextBytes, wasHigh = false)
+        } else if ch < 0x80 then {
+          val nextBytes = accBytes + 1L
+          if nextBytes > maxBytes.toLong then failOutputLimit()
+          accountRange(csq, index + 1, end, nextBytes, wasHigh = false)
+        } else if ch < 0x800 then {
+          val nextBytes = accBytes + 2L
+          if nextBytes > maxBytes.toLong then failOutputLimit()
+          accountRange(csq, index + 1, end, nextBytes, wasHigh = false)
+        } else if Character.isHighSurrogate(ch) then {
+          val nextBytes = accBytes + 3L
+          if nextBytes > maxBytes.toLong then failOutputLimit()
+          accountRange(csq, index + 1, end, nextBytes, wasHigh = true)
+        } else {
+          val nextBytes = accBytes + 3L
+          if nextBytes > maxBytes.toLong then failOutputLimit()
+          accountRange(csq, index + 1, end, nextBytes, wasHigh = false)
+        }
       }
 
     override def append(c: Char): Appendable = {
@@ -797,17 +863,17 @@ object ProtobufPayload {
     }
 
     override def append(csq: CharSequence): Appendable = {
-      val seq: CharSequence = Option(csq).getOrElse("null")
+      val seq: CharSequence = if Objects.isNull(csq) then "null" else csq
       append(seq, 0, seq.length())
     }
 
     override def append(csq: CharSequence, start: Int, end: Int): Appendable = {
-      val seq: CharSequence = Option(csq).getOrElse("null")
+      val seq: CharSequence = if Objects.isNull(csq) then "null" else csq
       val len = end - start
       if len > 0 then {
-        if len.toLong > maxBytes.toLong - byteCount.get() then
-          failLimit(s"Protobuf decoded JSON exceeded the $maxBytes-byte output limit")
-        accountRange(seq, start, end)
+        val current = byteCount.getPlain
+        if len.toLong > maxBytes.toLong - current then failOutputLimit()
+        accountRange(seq, start, end, current, pendingHighSurrogate.getPlain)
         val _ = sb.append(seq, start, end)
       }
       this

@@ -5,6 +5,7 @@ import java.time.Duration
 import scala.annotation.tailrec
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import scala.jdk.CollectionConverters.*
+import scala.util.Try
 
 import cats.effect.syntax.all.*
 import cats.effect.{Async, Resource}
@@ -95,33 +96,46 @@ object ScramProvisioner {
               case (_, Resource.ExitCase.Succeeded) => Async[F].unit
               case (result, Resource.ExitCase.Errored(_) | Resource.ExitCase.Canceled) =>
                 Async[F].delay {
-                  result.values().values().asScala.foreach { future =>
-                    if !future.isDone then {
-                      val _ = future.cancel(true)
-                    }
+                  Option(result).foreach { active =>
+                    val perUser =
+                      Try(Option(active.values()).toList.flatMap(_.values().asScala)).getOrElse(Nil)
+                    perUser.foreach(cancelQuietly)
+                    Try(Option(active.all())).toOption.flatten.foreach(cancelQuietly)
                   }
                 }
             }
-            .use(result => awaitVoid(Async[F].pure(result.all())))
+            .use(result => awaitVoid(Async[F].delay(result.all())))
         }
       }
       .timeout(timeout)
   }
 
   private[kafka] def awaitVoid[F[_]: Async](make: F[KafkaFuture[Void]]): F[Unit] =
-    make.flatMap { future =>
-      Async[F].async[Unit] { callback =>
-        Async[F].delay {
-          val _ = future.whenComplete { (_, failure) =>
-            Option(failure) match {
-              case Some(thrown) => callback(Left(thrown))
-              case None => callback(Right(()))
-            }
-          }
+    Async[F].uncancelable { poll =>
+      make.flatMap { future =>
+        poll(awaitFuture(future)).onCancel(Async[F].delay(cancelQuietly(future)))
+      }
+    }
 
-          Some(Async[F].delay {
-            val _ = future.cancel(true)
-          })
+  private def awaitFuture[F[_]: Async](future: KafkaFuture[Void]): F[Unit] =
+    Async[F].async[Unit] { callback =>
+      Async[F].delay {
+        val _ = future.whenComplete { (_, failure) =>
+          Option(failure) match {
+            case Some(thrown) => callback(Left(thrown))
+            case None => callback(Right(()))
+          }
+        }
+
+        Some(Async[F].delay(cancelQuietly(future)))
+      }
+    }
+
+  private def cancelQuietly(future: KafkaFuture[?]): Unit =
+    Option(future).foreach { current =>
+      val _ = Try {
+        if !current.isDone then {
+          val _ = current.cancel(true)
         }
       }
     }

@@ -12,6 +12,7 @@ import kui.contracts.capability.{CapabilityState, DegradedReason, ReasonCode}
 import kui.kernel.ClusterId
 import kui.kernel.error.{ApplicationError, InfrastructureError, KuiError}
 import kui.testkit.KuiIOSuite
+import kui.testkit.fakes.FailingStructuredLogger
 
 /** What the consumer service is allowed to say about itself, and how a stale list is marked.
   *
@@ -132,5 +133,17 @@ final class ConsumerCapabilitySuite extends KuiIOSuite {
 
   test("a fresh list is published as current") {
     assertEquals(ConsumerSections.of(SnapshotFreshness.Fresh(At), List("orders")).status, "ok")
+  }
+
+  test("capabilityDocument still returns empty ServiceCapabilities when both report and logger fail") {
+    val failingCaps = new ConsumerCapabilities[IO] {
+      def report = IO.raiseError(new RuntimeException("capabilities exploded"))
+    }
+    val failingLogger = new FailingStructuredLogger[IO](new IllegalStateException("logger down"))
+
+    ConsumerApi.capabilityDocument[IO](failingCaps, failingLogger).map { doc =>
+      assertEquals(doc.service, ConsumerApi.Id)
+      assertEquals(doc.clusters, Map.empty)
+    }
   }
 }

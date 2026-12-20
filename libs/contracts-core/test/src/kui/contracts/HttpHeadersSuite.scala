@@ -1,5 +1,7 @@
 package kui.contracts
 
+import java.util.Locale
+
 import munit.FunSuite
 
 /** The header names are part of the wire contract, so they are pinned like any other wire value.
@@ -18,6 +20,6 @@ class HttpHeadersSuite extends FunSuite {
     // `EdgeHeaders` removes every inbound `X-Kui-*` header (ADR-040). A CSRF header inside that family
     // would be deleted before the check that needs it ever ran, which is precisely the failure this
     // constant was extracted to prevent.
-    assert(!HttpHeaders.Csrf.toLowerCase.startsWith("x-kui-"))
+    assert(!HttpHeaders.Csrf.toLowerCase(Locale.ROOT).startsWith("x-kui-"))
   }
 }

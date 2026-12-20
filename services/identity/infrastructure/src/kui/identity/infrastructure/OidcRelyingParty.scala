@@ -6,6 +6,8 @@ import java.security.{MessageDigest, SecureRandom}
 import java.time.Instant
 import java.util.{Base64, Locale}
 
+import scala.concurrent.duration.FiniteDuration
+
 import cats.effect.kernel.{Async, Clock, Resource, Sync}
 import cats.effect.std.Supervisor
 import cats.syntax.all.*
@@ -111,11 +113,11 @@ object OidcRelyingParty {
   ): Resource[F, OidcProviderPort[F]] =
     resourceWithClock[F](config, backend, Clock[F], logger)
 
-  final private case class CachedJwks(keySet: JWKSet, fetchedAt: Instant)
+  final private case class CachedJwks(keySet: JWKSet, fetchedAt: FiniteDuration)
 
   final private case class JwksCache(
       cached: Option[CachedJwks],
-      lastForceRefreshAt: Option[Instant]
+      lastForceRefreshAt: Option[FiniteDuration]
   )
 
   private[infrastructure] def resourceWithClock[F[_]: Async](
@@ -247,15 +249,18 @@ object OidcRelyingParty {
     private def fetchDiscovery: F[Either[KuiError, Discovered]] =
       parseDiscovery.flatMap {
         case Right(document) if document.issuer != config.issuer =>
-          logger
-            .warn(
-              Map(
-                "configured" -> OidcRelyingParty.sanitizeLogField(config.issuer),
-                "discovered" -> OidcRelyingParty.sanitizeLogField(document.issuer)
+          Async[F]
+            .defer(
+              logger.warn(
+                Map(
+                  "configured" -> OidcRelyingParty.sanitizeLogField(config.issuer),
+                  "discovered" -> OidcRelyingParty.sanitizeLogField(document.issuer)
+                )
+              )(
+                "identity: the OIDC discovery document names a different issuer than the one configured"
               )
-            )(
-              "identity: the OIDC discovery document names a different issuer than the one configured"
             )
+            .handleError(_ => ())
             .as(malformed("the discovery document names a different issuer than the one configured").asLeft)
         case other => other.pure[F]
       }
@@ -414,7 +419,7 @@ object OidcRelyingParty {
         nonce: String,
         now: Instant
     ): F[Either[KuiError, Identity]] =
-      cachedKeys(provider, now).flatMap {
+      cachedKeys(provider).flatMap {
         case Left(error) => error.asLeft[Identity].pure[F]
         case Right(resolved) =>
           validator.verifySignature(resolved.value, idToken) match {
@@ -424,7 +429,7 @@ object OidcRelyingParty {
                 case OidcSingleFlight.Resolution.Cached(cachedSet) =>
                   // Key rotation recovery: if verification failed against a cached JWKS, bypass the cache
                   // once (subject to cooldown) to fetch freshly published keys and retry verification once.
-                  forceRefreshKeys(provider, now).map {
+                  forceRefreshKeys(provider).map {
                     case Left(refreshError) => refreshError.asLeft[Identity]
                     case Right(OidcSingleFlight.Resolution.Cached(freshKeys)) if freshKeys eq cachedSet =>
                       error.asLeft[Identity]
@@ -439,59 +444,61 @@ object OidcRelyingParty {
       }
 
     private def cachedKeys(
-        provider: Discovered,
-        now: Instant
+        provider: Discovered
     ): F[Either[KuiError, OidcSingleFlight.Resolution[JWKSet]]] =
-      jwks.resolve { (cache, _) =>
-        warmJwks(cache, now) match {
-          // Warm reads never block on an in-flight refresh.
-          case Some(cached) => OidcSingleFlight.Plan.Serve(cached.keySet)
-          case None => OidcSingleFlight.Plan.Coalesce()
-        }
-      }(fetchKeys(provider))(updateJwksCache)
+      clock.monotonic.flatMap { monoNow =>
+        jwks.resolve { (cache, _) =>
+          warmJwks(cache, monoNow) match {
+            // Warm reads never block on an in-flight refresh.
+            case Some(cached) => OidcSingleFlight.Plan.Serve(cached.keySet)
+            case None => OidcSingleFlight.Plan.Coalesce()
+          }
+        }(fetchKeys(provider))(updateJwksCache)
+      }
 
     private def forceRefreshKeys(
-        provider: Discovered,
-        now: Instant
+        provider: Discovered
     ): F[Either[KuiError, OidcSingleFlight.Resolution[JWKSet]]] =
-      jwks.resolve { (cache, hasInFlight) =>
-        warmJwks(cache, now) match {
-          case Some(cached) if !hasInFlight && isForceRefreshCoolingDown(cache.lastForceRefreshAt, now) =>
-            OidcSingleFlight.Plan.Serve(cached.keySet)
-          case Some(_) =>
-            OidcSingleFlight.Plan.Coalesce(onStart = _.copy(lastForceRefreshAt = Some(now)))
-          case None =>
-            OidcSingleFlight.Plan.Coalesce()
-        }
-      }(fetchKeys(provider))(updateJwksCache)
+      clock.monotonic.flatMap { monoNow =>
+        jwks.resolve { (cache, hasInFlight) =>
+          warmJwks(cache, monoNow) match {
+            case Some(cached)
+                if !hasInFlight && isForceRefreshCoolingDown(cache.lastForceRefreshAt, monoNow) =>
+              OidcSingleFlight.Plan.Serve(cached.keySet)
+            case Some(_) =>
+              OidcSingleFlight.Plan.Coalesce(onStart = _.copy(lastForceRefreshAt = Some(monoNow)))
+            case None =>
+              OidcSingleFlight.Plan.Coalesce()
+          }
+        }(fetchKeys(provider))(updateJwksCache)
+      }
 
     private def updateJwksCache(result: Either[KuiError, JWKSet]): F[JwksCache => JwksCache] =
       result match {
         case Right(fresh) =>
-          clock.realTimeInstant.map { fetchedAt => (cache: JwksCache) =>
+          clock.monotonic.map { fetchedAt => (cache: JwksCache) =>
             cache.copy(cached = Some(CachedJwks(fresh, fetchedAt)))
           }
         case Left(_) =>
-          clock.realTimeInstant.attempt.map { nowOpt => (cache: JwksCache) =>
-            val retained = nowOpt.toOption.fold(cache.cached)(now =>
-              cache.cached.filter(cached => !isExpired(cached.fetchedAt, now))
+          clock.monotonic.attempt.map { nowOpt => (cache: JwksCache) =>
+            val retained = nowOpt.toOption.fold(cache.cached)(monoNow =>
+              cache.cached.filter(cached => !isExpired(cached.fetchedAt, monoNow))
             )
             cache.copy(cached = retained)
           }
       }
 
-    private def warmJwks(cache: JwksCache, now: Instant): Option[CachedJwks] =
-      cache.cached.filter(cached => !isExpired(cached.fetchedAt, now))
+    private def warmJwks(cache: JwksCache, monoNow: FiniteDuration): Option[CachedJwks] =
+      cache.cached.filter(cached => !isExpired(cached.fetchedAt, monoNow))
 
-    private def isExpired(fetchedAt: Instant, now: Instant): Boolean =
-      !now.isBefore(fetchedAt.plusMillis(OidcRelyingParty.JwksCacheTtl.toMillis))
+    private def isExpired(fetchedAt: FiniteDuration, monoNow: FiniteDuration): Boolean =
+      (monoNow - fetchedAt) >= OidcRelyingParty.JwksCacheTtl
 
-    private def isForceRefreshCoolingDown(lastForceRefreshAt: Option[Instant], now: Instant): Boolean =
-      lastForceRefreshAt.exists(last =>
-        !now.isBefore(last) && now.isBefore(
-          last.plusMillis(OidcRelyingParty.JwksForceRefreshCooldown.toMillis)
-        )
-      )
+    private def isForceRefreshCoolingDown(
+        lastForceRefreshAt: Option[FiniteDuration],
+        monoNow: FiniteDuration
+    ): Boolean =
+      lastForceRefreshAt.exists(at => (monoNow - at) < OidcRelyingParty.JwksForceRefreshCooldown)
 
     private def fetchKeys(provider: Discovered): F[Either[KuiError, JWKSet]] =
       http

@@ -1,14 +1,21 @@
 package kui.message.infrastructure
 
+import java.time.Instant
+
 import scala.jdk.CollectionConverters.*
 
-import cats.effect.IO
+import cats.effect.{IO, Ref}
 import io.opentelemetry.sdk.metrics.data.MetricData
+import org.typelevel.otel4s.metrics.KuiTestFailingCounter
 import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
 
-import kui.kernel.serde.Target
-import kui.kernel.{ClusterId, TopicName}
+import kui.config.{ClusterConfig, MaskingConfig}
+import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, ClusterSecurity}
+import kui.kernel.serde.{PayloadKind, SerdeName, Target}
+import kui.kernel.{ClusterId, Offset, PartitionId, TopicName}
+import kui.message.domain.{Decoded, DecodedRecord, TimestampType}
 import kui.observability.MetricNames
+import kui.security.masking.{MaskingKind, MaskingRule}
 import kui.testkit.KuiIOSuite
 
 /** `kui.masking.applied` as a real meter records it (DM-001, ADR-023).
@@ -161,5 +168,82 @@ final class MaskingMetricsSuite extends KuiIOSuite {
           collected <- testkit.collectMetrics
         } yield assertEquals(applications(collected.toList), Nil)
       }
+  }
+
+  test("Otel isolates both raised F errors and synchronous throws from Counter.inc") {
+    val raisedCounter = KuiTestFailingCounter(_ => IO.raiseError(new RuntimeException("otel export failed")))
+    val throwingCounter = KuiTestFailingCounter(_ => throw new IllegalStateException("sync counter boom"))
+
+    for {
+      raised <- MaskingMetrics.fromCounter[IO](raisedCounter).applied(prod, payments, Target.Key).attempt
+      thrown <- MaskingMetrics.fromCounter[IO](throwingCounter).applied(prod, payments, Target.Value).attempt
+    } yield {
+      assertEquals(raised, Right(()))
+      assertEquals(thrown, Right(()))
+    }
+  }
+
+  test("bestEffort isolates both raised F errors and synchronous throws on custom MaskingMetrics") {
+    val raising: MaskingMetrics[IO] =
+      (_, _, _) => IO.raiseError(new RuntimeException("async boom"))
+    val throwing: MaskingMetrics[IO] =
+      (_, _, _) => throw new IllegalStateException("sync boom")
+
+    for {
+      r1 <- MaskingMetrics.bestEffort[IO](raising).applied(prod, payments, Target.Key).attempt
+      r2 <- MaskingMetrics.bestEffort[IO](throwing).applied(prod, payments, Target.Value).attempt
+    } yield {
+      assertEquals(r1, Right(()))
+      assertEquals(r2, Right(()))
+    }
+  }
+
+  test(
+    "ConfiguredRecordMasking.forTopic succeeds and records Target.Value even when Target.Key counter fails"
+  ) {
+    val cluster = ClusterConfig(
+      id = prod,
+      name = "Production",
+      bootstrapServers = BootstrapServers.unsafe("broker:9092"),
+      security = ClusterSecurity.Plaintext,
+      properties = ClientProperties.empty,
+      readOnly = false,
+      admin = AdminTuning.default,
+      masking = MaskingConfig(
+        List(MaskingRule(MaskingKind.Replace("***"), None, None, None, None))
+      )
+    )
+    val sampleRecord = DecodedRecord(
+      partition = PartitionId.unsafe(0),
+      offset = Offset.unsafe(1L),
+      timestamp = Instant.EPOCH,
+      timestampType = TimestampType.CreateTime,
+      key = Decoded("secret-key", PayloadKind.Text, SerdeName.unsafe("String"), Map.empty),
+      value = Decoded("secret-value", PayloadKind.Text, SerdeName.unsafe("String"), Map.empty),
+      headers = Nil,
+      keySize = 10,
+      valueSize = 12,
+      headersSize = 0,
+      decodeErrors = Nil
+    )
+
+    for {
+      recordedTargets <- Ref.of[IO, List[String]](Nil)
+      counter = KuiTestFailingCounter { attrs =>
+        val target = attrs.collectFirst {
+          case attr if attr.key.name == MetricNames.Attr.Target => attr.value.toString
+        }
+        if target.contains(Target.Key.label) then throw new RuntimeException("key counter exploded")
+        else recordedTargets.update(_ ++ target.toList)
+      }
+      masking = ConfiguredRecordMasking.of[IO](List(cluster), MaskingMetrics.fromCounter[IO](counter))
+      mask <- masking.forTopic(prod, payments)
+      targets <- recordedTargets.get
+    } yield {
+      assertEquals(targets, List(Target.Value.label))
+      val masked = mask(sampleRecord)
+      assertEquals(masked.key.text, "***")
+      assertEquals(masked.value.text, "***")
+    }
   }
 }

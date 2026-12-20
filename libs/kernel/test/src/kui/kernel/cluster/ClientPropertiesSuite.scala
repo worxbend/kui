@@ -22,11 +22,53 @@ final class ClientPropertiesSuite extends KuiSuite {
     forAll(ClusterGenerators.genClientProperties, ClusterGenerators.genClientProperties) { (left, right) =>
       val merged = left ++ right
 
-      right.keys.foreach(key => assertEquals(merged.get(key).map(_.redacted), right.get(key).map(_.redacted)))
-      (left.keys -- right.keys).foreach(key =>
-        assertEquals(merged.get(key).map(_.redacted), left.get(key).map(_.redacted))
-      )
+      right.keys.foreach { key =>
+        assertEquals(merged.get(key), right.get(key))
+        assertEquals(merged.unsafeValues.get(key), right.unsafeValues.get(key))
+      }
+      (left.keys -- right.keys).foreach { key =>
+        assertEquals(merged.get(key), left.get(key))
+        assertEquals(merged.unsafeValues.get(key), left.unsafeValues.get(key))
+      }
+      assertEquals(merged.size, (left.keys ++ right.keys).size)
+      assertEquals(merged.nonEmpty, merged.size > 0)
     }
+  }
+
+  test("overrideLayerWinsForOverlappingSensitiveKeys") {
+    val base = ClientProperties.fromRaw(
+      Map(
+        "ssl.key.password" -> "base-key-secret",
+        "sasl.jaas.config" -> "BaseLoginModule required password=\"base\";",
+        "some.vendor.secret" -> "base-only-secret",
+        "bootstrap.servers" -> "base:9092"
+      )
+    )
+    val overrideLayer = ClientProperties.fromRaw(
+      Map(
+        "ssl.key.password" -> "override-key-secret",
+        "sasl.jaas.config" -> "OverrideLoginModule required password=\"override\";"
+      )
+    )
+
+    val merged = base ++ overrideLayer
+
+    assertEquals(merged.size, 4)
+    assert(merged.nonEmpty)
+    assertEquals(merged.get("ssl.key.password"), Some(PropertyValue.Sensitive(Secret("override-key-secret"))))
+    assertEquals(
+      merged.get("sasl.jaas.config"),
+      Some(PropertyValue.Sensitive(Secret("OverrideLoginModule required password=\"override\";")))
+    )
+    assertEquals(merged.get("some.vendor.secret"), Some(PropertyValue.Sensitive(Secret("base-only-secret"))))
+    assertEquals(merged.unsafeValues("ssl.key.password"), "override-key-secret")
+    assertEquals(
+      merged.unsafeValues("sasl.jaas.config"),
+      "OverrideLoginModule required password=\"override\";"
+    )
+    assertEquals(merged.unsafeValues("some.vendor.secret"), "base-only-secret")
+    assertEquals(merged.redactedValues("ssl.key.password"), PropertyValue.RedactedMarker)
+    assertEquals(merged.redactedValues("sasl.jaas.config"), PropertyValue.RedactedMarker)
   }
 
   test("sensitiveKeysAreClassifiedFromRaw") {
@@ -123,7 +165,14 @@ final class ClientPropertiesSuite extends KuiSuite {
 
   test("emptyIsEmpty") {
     assert(ClientProperties.empty.isEmpty)
+    assert(!ClientProperties.empty.nonEmpty)
+    assertEquals(ClientProperties.empty.size, 0)
     assertEquals(ClientProperties.empty.render, "")
+
+    val populated = ClientProperties.fromRaw(Map("a" -> "1", "ssl.key.password" -> "secret"))
+    assert(!populated.isEmpty)
+    assert(populated.nonEmpty)
+    assertEquals(populated.size, 2)
   }
 
   test("isSensitiveKeyTrimsWhitespaceAndCoversAdditionalSecretKeys") {

@@ -1202,4 +1202,103 @@ final class ConnectHttpSuite extends KuiIOSuite {
         .use(creds => runWith("misconfigured OAuth credentials", creds))
     } yield ()
   }
+
+  test(
+    "ConnectHttp.send recovers from credentials.authenticate failures without escaping or leaking secrets"
+  ) {
+    val secretCanary = "https://oauth:super-secret@auth.internal/token"
+    val authErr = InfrastructureError.AuthFailed(ConnectCredentials.TokenUpstreamName)
+    val dummyBackend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ => IO.pure(ResponseStub.adjust("{}", StatusCode.Ok): sttp.client4.Response[StubBody]))
+
+    val upstreamFailCreds: ConnectCredentials[IO] = _ => IO.raiseError(UpstreamFailure(authErr))
+    val asyncRuntimeCreds: ConnectCredentials[IO] =
+      _ => IO.raiseError(new IllegalStateException(s"failed contacting $secretCanary"))
+    val syncThrowCreds: ConnectCredentials[IO] =
+      _ => throw new IllegalArgumentException(s"bad token config $secretCanary")
+
+    for {
+      fromUpstream <- new ConnectHttp[IO](dummyBackend, base, payments, upstreamFailCreds).connectors.attempt
+      fromAsync <- new ConnectHttp[IO](dummyBackend, base, payments, asyncRuntimeCreds).connectors.attempt
+      fromSync <- new ConnectHttp[IO](dummyBackend, base, payments, syncThrowCreds).connectors.attempt
+    } yield {
+      assertEquals(fromUpstream, Right(Left(authErr)))
+      fromAsync match {
+        case Right(Left(InfrastructureError.Unreachable(upstream, cause))) =>
+          assertEquals(upstream, ConnectHttp.upstreamName(payments))
+          assertEquals(cause, "IllegalStateException")
+          assert(!cause.contains("super-secret"), cause)
+        case other => fail(s"expected isolated Unreachable from async credentials error, got $other")
+      }
+      fromSync match {
+        case Right(Left(InfrastructureError.Unreachable(upstream, cause))) =>
+          assertEquals(upstream, ConnectHttp.upstreamName(payments))
+          assertEquals(cause, "IllegalArgumentException")
+          assert(!cause.contains("super-secret"), cause)
+        case other => fail(s"expected isolated Unreachable from sync credentials error, got $other")
+      }
+    }
+  }
+
+  test(
+    "legacy restart succeeds when a pre-3.0 connector status omits the tasks key and rejects invalid tasks"
+  ) {
+    val pausedStatusNoTasks =
+      """{"name":"elastic-sink","connector":{"state":"PAUSED","worker_id":"10.0.0.1:8083"}}"""
+
+    val okCase = Ref.of[IO, List[String]](Nil).flatMap { asked =>
+      val backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF { request =>
+          val path = "/" + request.uri.path.mkString("/")
+          val body = path match {
+            case "/" => """{"version":"2.8.0"}"""
+            case "/connectors/elastic-sink/status" => pausedStatusNoTasks
+            case _ => ""
+          }
+          asked
+            .update(_ :+ s"${request.method.method} $path")
+            .as(ResponseStub.adjust(body, StatusCode.Ok): sttp.client4.Response[StubBody])
+        }
+
+      for {
+        result <- new ConnectHttp[IO](backend, base, payments, ConnectCredentials.anonymous[IO])
+          .operate(elastic, ConnectorOperation.Restart)
+        calls <- asked.get
+      } yield {
+        assertEquals(result, Right(()))
+        assertEquals(
+          calls,
+          List("GET /", "GET /connectors/elastic-sink/status", "POST /connectors/elastic-sink/restart")
+        )
+      }
+    }
+
+    val invalidTasksCases = List(
+      """{"name":"elastic-sink","connector":{"state":"PAUSED"},"tasks":null}""",
+      """{"name":"elastic-sink","connector":{"state":"PAUSED"},"tasks":"none"}""",
+      """{"name":"elastic-sink","connector":{"state":"PAUSED"},"tasks":[{"id":-1}]}"""
+    ).traverse_ { badStatus =>
+      Ref.of[IO, List[String]](Nil).flatMap { asked =>
+        val backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+          .thenRespondF { request =>
+            val path = "/" + request.uri.path.mkString("/")
+            val body = if path == "/" then """{"version":"2.8.0"}""" else badStatus
+            asked
+              .update(_ :+ request.method.method)
+              .as(ResponseStub.adjust(body, StatusCode.Ok): sttp.client4.Response[StubBody])
+          }
+
+        for {
+          answer <- new ConnectHttp[IO](backend, base, payments, ConnectCredentials.anonymous[IO])
+            .operate(elastic, ConnectorOperation.Restart)
+          methods <- asked.get
+        } yield {
+          assertEquals(answer.left.map(_.code), Left(ErrorCode.UpstreamUnavailable), clue = badStatus)
+          assertEquals(methods, List("GET", "GET"), clue = badStatus)
+        }
+      }
+    }
+
+    okCase *> invalidTasksCases
+  }
 }

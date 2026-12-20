@@ -67,6 +67,9 @@ object KafkaGroupAdminPort {
     private val context: Map[String, String] =
       Map("component" -> GroupAdmin.Component, "cluster.id" -> connection.id.value)
 
+    private def safeLog(write: => F[Unit]): F[Unit] =
+      Async[F].defer(write).handleError(_ => ())
+
     def list(states: Set[GroupState]): F[Either[KuiError, GroupListingPage]] =
       admin
         .listGroups(connection, states)
@@ -137,8 +140,10 @@ object KafkaGroupAdminPort {
       val commitsByGroup = committed.toOption.map(_.values).getOrElse(Map.empty)
       for {
         _ <- committed.left.toOption.traverse_(error =>
-          logger.debug(context ++ Map("error.code" -> error.code.wire))(
-            s"committed offsets are not available: ${error.message}"
+          safeLog(
+            logger.debug(context ++ Map("error.code" -> error.code.wire))(
+              s"committed offsets are not available: ${error.message}"
+            )
           )
         )
         wanted = partitionsOf(described, commitsByGroup)
@@ -147,13 +152,17 @@ object KafkaGroupAdminPort {
           else offsets.offsetBounds(connection, wanted)
         (ends, begins) = endsAndBegins
         _ <- ends.left.toOption.traverse_(error =>
-          logger.debug(context ++ Map("error.code" -> error.code.wire))(
-            s"log end offsets are not available: ${error.message}"
+          safeLog(
+            logger.debug(context ++ Map("error.code" -> error.code.wire))(
+              s"log end offsets are not available: ${error.message}"
+            )
           )
         )
         _ <- begins.left.toOption.traverse_(error =>
-          logger.debug(context ++ Map("error.code" -> error.code.wire))(
-            s"log beginning offsets are not available: ${error.message}"
+          safeLog(
+            logger.debug(context ++ Map("error.code" -> error.code.wire))(
+              s"log beginning offsets are not available: ${error.message}"
+            )
           )
         )
         now <- Async[F].realTimeInstant

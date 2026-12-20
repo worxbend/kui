@@ -131,9 +131,10 @@ object AlertsRoutes {
       Sse.stream(source, config, AlertsStreamEndpoint.EventName, instruments, logger)
     )
 
-  /** Cluster-validating overload of [[stream]]: rejects unknown clusters with `404 KUI-CLUSTER-NOT-FOUND`
-    * before opening an SSE subscription. Preserved for binary/source compatibility; delegates through
-    * [[AlertUseCases.changeStream]].
+  /** Cluster-validating overload of [[stream]]: rejects unknown clusters with `404 KUI-CLUSTER-NOT-FOUND` via
+    * [[AlertUseCases.validateCluster]] before opening an SSE subscription against the supplied
+    * [[AlertStore]]. Preserved for binary/source compatibility with callers passing custom [[AlertUseCases]]
+    * implementations alongside an explicit store.
     */
   def stream[F[_]: Async](
       alerts: AlertUseCases[F],
@@ -142,13 +143,14 @@ object AlertsRoutes {
       telemetry: Telemetry[F],
       logger: StructuredLogger[F],
       config: SseConfig
-  ): List[ServerEndpoint[Fs2Streams[F], F]] = {
-    val _ = store
-    stream[F](alerts, secured, telemetry, logger, config)
-  }
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    validatedStreamWith[F](alerts, store, secured, logger)(source =>
+      Sse.stream(source, config, AlertsStreamEndpoint.EventName, telemetry, logger)
+    )
 
   /** Cluster-validating overload of [[stream]] reusing pre-allocated [[Sse.Instruments]] across connections.
-    * Preserved for binary/source compatibility; delegates through [[AlertUseCases.changeStream]].
+    * Validates the cluster via [[AlertUseCases.validateCluster]] and opens the SSE subscription against the
+    * supplied [[AlertStore]].
     */
   def stream[F[_]: Async](
       alerts: AlertUseCases[F],
@@ -157,10 +159,10 @@ object AlertsRoutes {
       instruments: Sse.Instruments[F],
       logger: StructuredLogger[F],
       config: SseConfig
-  ): List[ServerEndpoint[Fs2Streams[F], F]] = {
-    val _ = store
-    stream[F](alerts, secured, instruments, logger, config)
-  }
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    validatedStreamWith[F](alerts, store, secured, logger)(source =>
+      Sse.stream(source, config, AlertsStreamEndpoint.EventName, instruments, logger)
+    )
 
   private def streamWith[F[_]: Async](
       store: AlertStore[F],
@@ -170,6 +172,21 @@ object AlertsRoutes {
     List(
       secured.stream(AlertsStreamEndpoint.endpoint[F]) { principal => ctx => cluster =>
         openStream[F](store, cluster, principal, ctx.correlationId, logger, wrap)
+      }
+    )
+
+  private def validatedStreamWith[F[_]: Async](
+      alerts: AlertUseCases[F],
+      store: AlertStore[F],
+      secured: AlertsApi.Securing[F],
+      logger: StructuredLogger[F]
+  )(wrap: Stream[F, SseEvent] => Stream[F, SseEvent]): List[ServerEndpoint[Fs2Streams[F], F]] =
+    List(
+      secured.stream(AlertsStreamEndpoint.endpoint[F]) { principal => ctx => cluster =>
+        alerts.validateCluster(cluster).flatMap {
+          case Left(error) => error.asLeft[Stream[F, Byte]].pure[F]
+          case Right(()) => openStream[F](store, cluster, principal, ctx.correlationId, logger, wrap)
+        }
       }
     )
 

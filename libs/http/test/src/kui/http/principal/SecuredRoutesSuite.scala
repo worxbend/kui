@@ -14,7 +14,8 @@ import io.circe.syntax.*
 import io.circe.{Codec, HCursor, Json}
 import io.opentelemetry.api.common.AttributeKey
 import munit.CatsEffectSuite
-import org.typelevel.otel4s.metrics.Counter
+import org.typelevel.log4cats.{SelfAwareStructuredLogger, StructuredLogger}
+import org.typelevel.otel4s.metrics.{Counter, KuiTestFailingCounter}
 import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.*
@@ -34,7 +35,7 @@ import kui.kernel.{ClusterId, RoleName, Secret, ServiceId, UserName}
 import kui.observability.{Correlation, MetricNames}
 import kui.security.*
 import kui.security.rbac.*
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** ADR-020 Amendment 1 and [[SecuredRoutes]] end-to-end verification.
   *
@@ -1063,6 +1064,260 @@ final class SecuredRoutesSuite extends CatsEffectSuite {
         assertEquals(authedInvalidBody.code.code, 400)
         assertEquals(code(authedInvalidBody), Some("KUI-VALIDATION"))
         assertEquals(rejections, Map("malformed" -> 1L))
+      }
+    }
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Observability error isolation in PrincipalVerification via SecuredRoutes (ADR-020)
+  // -----------------------------------------------------------------------------------------------
+
+  private def throwingSelfAwareLogger(
+      failIsDebugEnabled: Boolean,
+      throwSynchronously: Boolean
+  ): SelfAwareStructuredLogger[IO] =
+    new SelfAwareStructuredLogger[IO] {
+      private def explode[A](label: String): IO[A] =
+        if throwSynchronously then throw new IllegalStateException(s"sync throw: $label")
+        else IO.raiseError(new IllegalStateException(s"raised error: $label"))
+
+      def isTraceEnabled: IO[Boolean] = IO.pure(false)
+      def isDebugEnabled: IO[Boolean] =
+        if failIsDebugEnabled then explode("isDebugEnabled") else IO.pure(true)
+      def isInfoEnabled: IO[Boolean] = IO.pure(true)
+      def isWarnEnabled: IO[Boolean] = IO.pure(true)
+      def isErrorEnabled: IO[Boolean] = IO.pure(true)
+
+      def trace(ctx: Map[String, String])(msg: => String): IO[Unit] = explode("trace")
+      def debug(ctx: Map[String, String])(msg: => String): IO[Unit] = explode("debug")
+      def info(ctx: Map[String, String])(msg: => String): IO[Unit] = explode("info")
+      def warn(ctx: Map[String, String])(msg: => String): IO[Unit] = explode("warn")
+      def error(ctx: Map[String, String])(msg: => String): IO[Unit] = explode("error")
+
+      def trace(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = explode("trace")
+      def debug(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = explode("debug")
+      def info(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = explode("info")
+      def warn(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = explode("warn")
+      def error(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = explode("error")
+
+      def trace(msg: => String): IO[Unit] = explode("trace")
+      def debug(msg: => String): IO[Unit] = explode("debug")
+      def info(msg: => String): IO[Unit] = explode("info")
+      def warn(msg: => String): IO[Unit] = explode("warn")
+      def error(msg: => String): IO[Unit] = explode("error")
+
+      def trace(t: Throwable)(msg: => String): IO[Unit] = explode("trace")
+      def debug(t: Throwable)(msg: => String): IO[Unit] = explode("debug")
+      def info(t: Throwable)(msg: => String): IO[Unit] = explode("info")
+      def warn(t: Throwable)(msg: => String): IO[Unit] = explode("warn")
+      def error(t: Throwable)(msg: => String): IO[Unit] = explode("error")
+    }
+
+  private def stubBackendWithInterceptors(
+      endpoints: List[ServerEndpoint[Fs2Streams[IO], IO]],
+      logger: StructuredLogger[IO],
+      counter: Counter[IO, Long]
+  ): StreamBackend[IO, Fs2Streams[IO]] =
+    TapirStreamStubInterpreter[IO, Fs2Streams[IO]](
+      PrincipalInterceptor.interceptor[IO](logger, counter) :: ErrorInterceptor.interceptors[IO](logger),
+      StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]])
+    )
+      .whenServerEndpointsRunLogic(endpoints)
+      .backend()
+
+  test(
+    "SecuredRoutes returns uniform 401 KUI-UNAUTHENTICATED when rejection counter or logger fails or throws"
+  ) {
+    val raisingCounter = KuiTestFailingCounter(IO.raiseError(new IllegalStateException("counter raised")))
+    val throwingCounter = KuiTestFailingCounter(throw new IllegalStateException("counter threw"))
+    val failingLogger = new FailingStructuredLogger[IO](new IllegalStateException("logger raised"))
+    val syncThrowingLogger = throwingSelfAwareLogger(failIsDebugEnabled = false, throwSynchronously = true)
+
+    withTestkit { (testkit, workingCounter, workingLogger) =>
+      def buildBackend(counter: Counter[IO, Long], logger: StructuredLogger[IO]) = {
+        val secured = new SecuredRoutes[IO](PrincipalCodec.inProcess[IO], Service, counter, logger)
+        stubBackendWithInterceptors(
+          List(
+            secured(topicsEndpoint)(_ => _ => "ok".asRight[KuiError].pure[IO]),
+            secured.stream(streamEndpoint)(_ =>
+              _ =>
+                _ => Stream.emits("ok".getBytes(StandardCharsets.UTF_8)).covary[IO].asRight[KuiError].pure[IO]
+            ),
+            secured.withBody(echoEndpoint)(SecuredRoutes.bodyBytes[Echo])(_ =>
+              input => input.asRight[KuiError].pure[IO]
+            )
+          ),
+          logger,
+          counter
+        )
+      }
+
+      val sent = Echo("orders")
+      val readStream = asStream(Fs2Streams[IO])(_.through(fs2.text.utf8.decode).compile.string)
+
+      for {
+        expiredGet <- staleToken(RequestDigest.ofRequestLine("GET", "/internal/v1/topics"))
+        expiredStream <- staleToken(RequestDigest.ofRequestLine("GET", "/internal/v1/events"))
+        expiredBody <- staleToken(bound(sent))
+        mismatchedBody <- token(bound(Echo("different")))
+
+        // Case 1: raising counter + working logger -> 401 AND warn still logged across apply/stream/withBody.
+        b1 = buildBackend(raisingCounter, workingLogger)
+        r1Get <- basicRequest
+          .get(uri"http://message/internal/v1/topics")
+          .header(KuiEndpoint.PrincipalHeader, expiredGet.value)
+          .response(asStringAlways)
+          .send(b1)
+        r1Stream <- basicRequest
+          .get(uri"http://message/internal/v1/events")
+          .header(KuiEndpoint.PrincipalHeader, expiredStream.value)
+          .response(readStream)
+          .send(b1)
+        r1PreBody <- basicRequest
+          .post(Uri.unsafeParse(s"http://message$Path"))
+          .header(KuiEndpoint.PrincipalHeader, expiredBody.value)
+          .header("Content-Type", "application/json")
+          .body(SecuredRoutes.bodyBytes(sent))
+          .response(asStringAlways)
+          .send(b1)
+        r1PostBody <- basicRequest
+          .post(Uri.unsafeParse(s"http://message$Path"))
+          .header(KuiEndpoint.PrincipalHeader, mismatchedBody.value)
+          .header("Content-Type", "application/json")
+          .body(SecuredRoutes.bodyBytes(sent))
+          .response(asStringAlways)
+          .send(b1)
+        logs1 <- workingLogger.entries
+
+        // Case 2: working counter + failing logger -> 401 AND counter still incremented.
+        b2 = buildBackend(workingCounter, failingLogger)
+        r2Get <- basicRequest
+          .get(uri"http://message/internal/v1/topics")
+          .header(KuiEndpoint.PrincipalHeader, expiredGet.value)
+          .response(asStringAlways)
+          .send(b2)
+        r2PostBody <- basicRequest
+          .post(Uri.unsafeParse(s"http://message$Path"))
+          .header(KuiEndpoint.PrincipalHeader, mismatchedBody.value)
+          .header("Content-Type", "application/json")
+          .body(SecuredRoutes.bodyBytes(sent))
+          .response(asStringAlways)
+          .send(b2)
+        counts2 <- rejectionCounts(testkit)
+
+        // Case 3: synchronously throwing counter + synchronously throwing logger -> still uniform 401.
+        b3 = buildBackend(throwingCounter, syncThrowingLogger)
+        r3Get <- basicRequest
+          .get(uri"http://message/internal/v1/topics")
+          .header(KuiEndpoint.PrincipalHeader, expiredGet.value)
+          .response(asStringAlways)
+          .send(b3)
+        r3PreBody <- basicRequest
+          .post(Uri.unsafeParse(s"http://message$Path"))
+          .header(KuiEndpoint.PrincipalHeader, expiredBody.value)
+          .header("Content-Type", "application/json")
+          .body(SecuredRoutes.bodyBytes(sent))
+          .response(asStringAlways)
+          .send(b3)
+        r3PostBody <- basicRequest
+          .post(Uri.unsafeParse(s"http://message$Path"))
+          .header(KuiEndpoint.PrincipalHeader, mismatchedBody.value)
+          .header("Content-Type", "application/json")
+          .body(SecuredRoutes.bodyBytes(sent))
+          .response(asStringAlways)
+          .send(b3)
+      } yield {
+        List(r1Get, r1PreBody, r1PostBody, r2Get, r2PostBody, r3Get, r3PreBody, r3PostBody).foreach { resp =>
+          assertEquals(resp.code.code, 401, resp.body)
+          assertEquals(code(resp), Some("KUI-UNAUTHENTICATED"), resp.body)
+          assertEquals(messageOf(resp), Some("Unauthenticated"), resp.body)
+        }
+        assertEquals(r1Stream.code.code, 401)
+        assertEquals(
+          r1Stream.body.left.toOption.flatMap(b =>
+            parse(b).toOption.flatMap(_.hcursor.get[String]("code").toOption)
+          ),
+          Some("KUI-UNAUTHENTICATED")
+        )
+        assertEquals(
+          logs1.count(_.level == "warn"),
+          4,
+          s"warn must still be logged when counter fails: $logs1"
+        )
+        assertEquals(counts2, Map("expired" -> 1L, "request_mismatch" -> 1L))
+      }
+    }
+  }
+
+  test(
+    "SecuredRoutes serves 200 for valid principals when logger.debug or isDebugEnabled fails or throws"
+  ) {
+    val loggers: List[(String, StructuredLogger[IO])] = List(
+      "FailingStructuredLogger" -> new FailingStructuredLogger[IO](new IllegalStateException("debug raised")),
+      "SelfAware raising isDebugEnabled" ->
+        throwingSelfAwareLogger(failIsDebugEnabled = true, throwSynchronously = false),
+      "SelfAware throwing isDebugEnabled" ->
+        throwingSelfAwareLogger(failIsDebugEnabled = true, throwSynchronously = true),
+      "SelfAware raising debug" ->
+        throwingSelfAwareLogger(failIsDebugEnabled = false, throwSynchronously = false),
+      "SelfAware throwing debug" ->
+        throwingSelfAwareLogger(failIsDebugEnabled = false, throwSynchronously = true)
+    )
+
+    val sent = Echo("orders")
+    val readStream = asStream(Fs2Streams[IO])(_.through(fs2.text.utf8.decode).compile.string)
+
+    withTestkit { (_, counter, _) =>
+      loggers.traverse_ { case (label, badLogger) =>
+        val secured = new SecuredRoutes[IO](PrincipalCodec.inProcess[IO], Service, counter, badLogger)
+        val backend = stubBackendWithInterceptors(
+          List(
+            secured(topicsEndpoint)(_ => _ => "ok".asRight[KuiError].pure[IO]),
+            secured.stream(streamEndpoint)(_ =>
+              _ =>
+                _ =>
+                  Stream
+                    .emits("stream-ok".getBytes(StandardCharsets.UTF_8))
+                    .covary[IO]
+                    .asRight[KuiError]
+                    .pure[IO]
+            ),
+            secured.withBody(echoEndpoint)(SecuredRoutes.bodyBytes[Echo])(_ =>
+              input => input.asRight[KuiError].pure[IO]
+            )
+          ),
+          badLogger,
+          counter
+        )
+
+        for {
+          getTok <- token(RequestDigest.ofRequestLine("GET", "/internal/v1/topics"))
+          streamTok <- token(RequestDigest.ofRequestLine("GET", "/internal/v1/events"))
+          bodyTok <- token(bound(sent))
+          getResp <- basicRequest
+            .get(uri"http://message/internal/v1/topics")
+            .header(KuiEndpoint.PrincipalHeader, getTok.value)
+            .response(asStringAlways)
+            .send(backend)
+          streamResp <- basicRequest
+            .get(uri"http://message/internal/v1/events")
+            .header(KuiEndpoint.PrincipalHeader, streamTok.value)
+            .response(readStream)
+            .send(backend)
+          bodyResp <- basicRequest
+            .post(Uri.unsafeParse(s"http://message$Path"))
+            .header(KuiEndpoint.PrincipalHeader, bodyTok.value)
+            .header("Content-Type", "application/json")
+            .body(SecuredRoutes.bodyBytes(sent))
+            .response(asStringAlways)
+            .send(backend)
+        } yield {
+          assertEquals(getResp.code.code, 200, clue = label)
+          assertEquals(getResp.body, "ok", clue = label)
+          assertEquals(streamResp.code.code, 200, clue = label)
+          assertEquals(streamResp.body, Right("stream-ok"), clue = label)
+          assertEquals(bodyResp.code.code, 200, clue = label)
+        }
       }
     }
   }

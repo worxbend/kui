@@ -226,11 +226,9 @@ final class KafkaTopicWriter[F[_]: Async] private (
       }
       .handleErrorWith(failure =>
         KafkaAdminSupport
-          .safeLog(
-            logger.debug(failure)(
-              s"cluster ${cluster.value} did not answer describeConfigs for $AutoCreateTopics; a " +
-                "deletion plan will report that it does not know whether the topic can be recreated"
-            )
+          .logDebug(logger, failure)(
+            s"cluster ${cluster.value} did not answer describeConfigs for $AutoCreateTopics; a " +
+              "deletion plan will report that it does not know whether the topic can be recreated"
           )
           .as(Option.empty[Boolean])
       )

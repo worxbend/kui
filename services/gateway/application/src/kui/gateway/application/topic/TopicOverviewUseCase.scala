@@ -2,6 +2,8 @@ package kui.gateway.application.topic
 
 import java.time.Instant
 
+import scala.util.control.NonFatal
+
 import cats.effect.kernel.{Async, Clock, Resource}
 import cats.syntax.all.*
 import io.circe.Json
@@ -242,11 +244,15 @@ object TopicOverviewUseCase {
         .statuses(document)
         .toList
         .traverse_ { case (section, status) =>
-          counter.inc(
-            Attribute("aggregation", Aggregation),
-            Attribute("section", section),
-            Attribute("status", status)
-          )
+          Async[F]
+            .defer(
+              counter.inc(
+                Attribute("aggregation", Aggregation),
+                Attribute("section", section),
+                Attribute("status", status)
+              )
+            )
+            .recover { case NonFatal(_) => () }
         }
   }
 }

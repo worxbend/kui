@@ -1,14 +1,16 @@
 package kui.http.upstream
 
-import java.net.{InetAddress, ServerSocket, Socket}
+import java.net.{InetAddress, InetSocketAddress, ServerSocket, Socket}
 import java.nio.charset.StandardCharsets
-import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.{CountDownLatch, TimeUnit, TimeoutException}
 
 import scala.concurrent.duration.DurationInt
 
 import cats.effect.std.Supervisor
 import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
+import com.sun.net.httpserver.HttpServer
 import munit.Assertions
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.{asStreamAlwaysUnsafe, basicRequest}
@@ -142,6 +144,69 @@ final class TransportCancellationSuite extends KuiIOSuite {
     } yield {
       assertEquals(closedResult.left.toOption, Some(HttpTls.TransportClosed()))
       assertEquals(racingResult.left.toOption, Some(HttpTls.TransportClosed()))
+    }
+  }
+
+  test("canceling a request stalled in DNS resolution interrupts the lookup and releases its pool slot") {
+    val dnsEntered = new CountDownLatch(1)
+    val releaseDns = new CountDownLatch(1)
+    val interrupted = new AtomicBoolean(false)
+
+    val httpServer = Resource
+      .make(IO.blocking {
+        val srv = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+        val _ = srv.createContext(
+          "/probe",
+          exchange => {
+            exchange.getResponseHeaders.set("Connection", "close")
+            exchange.sendResponseHeaders(200, -1)
+            exchange.close()
+          }
+        )
+        srv.start()
+        srv
+      })(srv => IO.blocking(srv.stop(0)))
+      .map(_.getAddress.getPort)
+
+    httpServer.use { port =>
+      HttpTls
+        .resourceWithResolver[IO](
+          HttpTlsConfig.Default,
+          UrlPolicy.Dev,
+          host =>
+            if host == "stalled.invalid" then {
+              dnsEntered.countDown()
+              try {
+                val _ = releaseDns.await(5, TimeUnit.SECONDS)
+              } catch {
+                case _: InterruptedException =>
+                  interrupted.set(true)
+                  Thread.currentThread().interrupt()
+              }
+              Array(InetAddress.getByName("127.0.0.1"))
+            } else {
+              Array(InetAddress.getByName("127.0.0.1"))
+            },
+          HttpTls.Capacity(finite = 1, streaming = 1, queuedPerPool = 0)
+        )
+        .use { backend =>
+          for {
+            fiber <- basicRequest
+              .get(Uri.unsafeParse(s"http://stalled.invalid:$port/probe"))
+              .send(backend)
+              .start
+            entered <- IO.blocking(dnsEntered.await(5, TimeUnit.SECONDS))
+            _ <- IO(assert(entered, "stalled DNS lookup never started"))
+            _ <- fiber.cancel.timeout(2.seconds).guarantee(IO.delay(releaseDns.countDown()))
+            followUp <- basicRequest
+              .get(Uri.unsafeParse(s"http://fast.invalid:$port/probe"))
+              .send(backend)
+              .timeout(2.seconds)
+          } yield {
+            assert(interrupted.get(), "canceling during blocking DNS lookup must interrupt the resolver")
+            assertEquals(followUp.code.code, 200)
+          }
+        }
     }
   }
 

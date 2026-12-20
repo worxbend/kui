@@ -144,11 +144,15 @@ private[infrastructure] object AlertProjection {
 
   val MaxEventsPerCluster: Int = 500
   val MaxRebalancingGroups: Int = 2000
+  val MaxSubjectLength: Int = AlertKey.MaxSubjectLength
   val MaxTitleLength: Int = 1024
   val MaxDetailLength: Int = 4096
   val MaxActorLength: Int = 512
 
   val empty: AlertProjection = AlertProjection(Vector.empty, AlertRuleState.empty, None, Nil)
+
+  private[infrastructure] def boundSubject(subject: String): String =
+    AlertKey.boundSubject(subject)
 
   private[infrastructure] def boundTitle(title: String, rule: AlertRule): String =
     if title.isEmpty then rule.wire else title.take(MaxTitleLength)
@@ -156,11 +160,21 @@ private[infrastructure] object AlertProjection {
   private[infrastructure] def boundDetail(detail: String): String =
     detail.take(MaxDetailLength)
 
-  private[infrastructure] def boundEvent(event: AlertEvent): AlertEvent =
+  private[infrastructure] def boundEvent(event: AlertEvent): AlertEvent = {
+    val boundedSubject = boundSubject(event.key.subject)
+    val boundedKey =
+      if boundedSubject == event.key.subject then event.key
+      else event.key.copy(subject = boundedSubject)
+    val boundedId =
+      if boundedKey == event.key then event.id
+      else AlertEventId.of(boundedKey, event.openedAt)
     event.copy(
-      title = boundTitle(event.title, event.key.rule),
+      id = boundedId,
+      key = boundedKey,
+      title = boundTitle(event.title, boundedKey.rule),
       detail = boundDetail(event.detail)
     )
+  }
 
   /** Retention first, then the ceiling.
     *

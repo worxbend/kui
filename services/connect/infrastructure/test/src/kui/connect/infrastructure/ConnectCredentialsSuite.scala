@@ -5,6 +5,8 @@ import scala.concurrent.duration.*
 import cats.effect.kernel.Resource
 import cats.effect.testkit.TestControl
 import cats.effect.{IO, Ref}
+import cats.syntax.all.*
+import org.typelevel.log4cats.StructuredLogger
 import sttp.client4.impl.cats.implicits.*
 import sttp.client4.testing.{BackendStub, ResponseStub, StubBody}
 import sttp.client4.{asStringAlways, basicRequest, Backend, Request}
@@ -206,6 +208,52 @@ final class ConnectCredentialsSuite extends KuiIOSuite {
         assertEquals(timedOut.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
         assertEquals(shortElapsed, 2.seconds)
       }
+    }
+  }
+
+  test("fromOAuth isolates warn-logger failures so OAuth refusals never escape as exceptions") {
+    def failingWarnLogger(throwSync: Boolean): StructuredLogger[IO] = {
+      val failOp: () => IO[Unit] =
+        if throwSync then () => throw new RuntimeException("sync warn failure")
+        else () => IO.raiseError(new RuntimeException("async warn failure"))
+      new StructuredLogger[IO] {
+        def trace(message: => String): IO[Unit] = IO.unit
+        def debug(message: => String): IO[Unit] = IO.unit
+        def info(message: => String): IO[Unit] = IO.unit
+        def warn(message: => String): IO[Unit] = failOp()
+        def error(message: => String): IO[Unit] = IO.unit
+        def trace(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def debug(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def info(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def warn(t: Throwable)(message: => String): IO[Unit] = failOp()
+        def error(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def trace(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+        def debug(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+        def info(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+        def warn(ctx: Map[String, String])(message: => String): IO[Unit] = failOp()
+        def error(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+        def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = failOp()
+        def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+      }
+    }
+
+    val backend = issuerStub("", StatusCode.Unauthorized)
+
+    List(false, true).traverse_ { throwSync =>
+      ConnectCredentials
+        .oauth[IO](oauth(), backend, failingWarnLogger(throwSync))
+        .use(_.authenticate(request))
+        .attempt
+        .map {
+          case Right(Left(error)) =>
+            assertEquals(error.code, ErrorCode.UpstreamAuth, s"throwSync=$throwSync")
+            assert(error.message.contains(ConnectCredentials.TokenUpstreamName), error.message)
+          case other =>
+            fail(s"expected isolated Left(UpstreamAuth) for throwSync=$throwSync, got $other")
+        }
     }
   }
 }

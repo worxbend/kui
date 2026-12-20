@@ -89,10 +89,23 @@ object TopicPlanToken {
   /** Upper bound on an incoming token string before splitting, Base64-decoding, or computing HMAC-SHA256. */
   val MaxTokenLength: Int = 4096
 
+  /** Minimum HMAC-SHA256 signing key length in bytes (256 bits, matching
+    * `StreamingConfig.MinCursorKeyBytes`).
+    */
+  val MinKeyBytes: Int = 32
+
   /** Uses the existing cursor key (ADR-026): no new secret, and no new configuration for an operator to get
     * wrong.
     */
   def make[F[_]: Sync](key: Secret[Array[Byte]]): TopicPlanToken[F] = new Impl[F](key)
+
+  /** Validates that `key` meets [[MinKeyBytes]] before constructing a token service. */
+  def checked[F[_]: Sync](key: Secret[Array[Byte]]): F[TopicPlanToken[F]] =
+    if key.value.length < MinKeyBytes then
+      Sync[F].raiseError(
+        new IllegalArgumentException(s"topic plan token signing key must be at least $MinKeyBytes bytes")
+      )
+    else Sync[F].pure(new Impl[F](key))
 
   final private class Impl[F[_]: Sync](key: Secret[Array[Byte]]) extends TopicPlanToken[F] {
 

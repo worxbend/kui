@@ -133,7 +133,7 @@ object AlertRules {
     // clear when this exact directory supplied a percentage on this pass.
     val measuredDisks = facts.logDirectories.toOption.toList.flatten
       .filter(_.usedPercent.nonEmpty)
-      .map(directory => AlertKey(AlertRule.DiskUsage, directory.label))
+      .map(directory => AlertKey(AlertRule.DiskUsage, AlertKey.boundSubject(directory.label)))
       .toSet
 
     val opened = fired.collect {
@@ -309,7 +309,7 @@ object AlertRules {
           directory.usedPercent.flatMap(percent =>
             severityFor(limits, percent).map { case (severity, threshold) =>
               Firing(
-                key = AlertKey(AlertRule.DiskUsage, directory.label),
+                key = AlertKey(AlertRule.DiskUsage, AlertKey.boundSubject(directory.label)),
                 severity = severity,
                 title =
                   s"Log directory ${directory.path} is $percent% full on broker ${directory.broker.value}",

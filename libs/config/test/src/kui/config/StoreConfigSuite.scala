@@ -498,4 +498,124 @@ final class StoreConfigSuite extends KuiSuite {
     assert(found.head.problem.contains("MISSING_STORE_PROP_PW"), found.head.problem)
     assert(!found.head.render.contains("present-store-auth-canary"), found.head.render)
   }
+
+  test("partial store.kafka blocks without bootstrapServers are rejected instead of ignored") {
+    val securityOnly = ConfigFixtures.yaml(
+      s"""|kui:
+          |  store:
+          |    encryptionKey: "$keyMaterial"
+          |    kafka:
+          |      security:
+          |        protocol: SASL_SSL
+          |""".stripMargin
+    )
+    assertEquals(
+      problems(load(List(securityOnly))).map(_.key).sorted,
+      List("kui.store.kafka.bootstrapServers", "kui.store.kafka.security.mechanism")
+    )
+
+    val propertiesOnly = ConfigFixtures.yaml(
+      s"""|kui:
+          |  store:
+          |    encryptionKey: "$keyMaterial"
+          |    kafka:
+          |      properties:
+          |        client.dns.lookup: "use_all_dns_ips"
+          |""".stripMargin
+    )
+    assertEquals(
+      problems(load(List(propertiesOnly))).map(_.key),
+      List("kui.store.kafka.bootstrapServers")
+    )
+
+    val envPropertiesOnly = problems(
+      load(
+        Nil,
+        env = Map(
+          "KUI_STORE_ENCRYPTIONKEY" -> keyMaterial,
+          "KUI_STORE_KAFKA_PROPERTIES_CLIENT_ID" -> "kui"
+        )
+      )
+    )
+    assertEquals(
+      envPropertiesOnly.map(_.key).sorted,
+      List("kui.store.kafka.bootstrapServers", "kui.store.kafka.properties")
+    )
+  }
+
+  test("orphaned encryptionKeyId without encryptionKey or encryptionKeys is rejected with source") {
+    val yaml = ConfigFixtures.yaml(
+      """|kui:
+         |  store:
+         |    encryptionKeyId: "k1"
+         |""".stripMargin
+    )
+    val fromFile = problems(load(List(yaml)))
+    assertEquals(fromFile.map(_.key), List("kui.store.encryptionKeyId"))
+    assertEquals(fromFile.head.source, ConfigSourceName.File(yaml.toString))
+
+    val fromEnv = problems(load(Nil, env = Map("KUI_STORE_ENCRYPTIONKEYID" -> "k1")))
+    assertEquals(fromEnv.map(_.key), List("kui.store.encryptionKeyId"))
+    assertEquals(fromEnv.head.source, ConfigSourceName.Env)
+  }
+
+  test("store encryption keys are validated for key id pattern, base64, and 32-byte length at load time") {
+    val badBase64 = "not-valid-base64-canary!!!"
+    val shortKey = "AAECAwQFBgcICQoLDA0ODw==" // 16 bytes, not 32
+
+    val badSingle = ConfigFixtures.yaml(
+      s"""|kui:
+          |  server:
+          |    port: not-a-port
+          |  store:
+          |    encryptionKey: "$badBase64"
+          |    encryptionKeyId: "BAD_ID"
+          |""".stripMargin
+    )
+    val singleProblems = problems(load(List(badSingle)))
+    assertEquals(
+      singleProblems.map(_.key).sorted,
+      List("kui.server.port", "kui.store.encryptionKey", "kui.store.encryptionKeyId")
+    )
+    assertEquals(
+      singleProblems.find(_.key == "kui.store.encryptionKey").map(_.source),
+      Some(ConfigSourceName.File(badSingle.toString))
+    )
+    assertEquals(
+      singleProblems.find(_.key == "kui.store.encryptionKeyId").map(_.source),
+      Some(ConfigSourceName.File(badSingle.toString))
+    )
+    assert(!singleProblems.map(_.render).mkString("\n").contains(badBase64))
+
+    val shortEnvKey = problems(
+      load(
+        List(ConfigFixtures.yaml("kui:\n  store:\n    encryptionKey: \"env:SHORT_ENC_KEY\"\n")),
+        env = Map("SHORT_ENC_KEY" -> shortKey)
+      )
+    )
+    assertEquals(shortEnvKey.map(_.key), List("kui.store.encryptionKey"))
+    assert(shortEnvKey.head.problem.contains("32 bytes"), shortEnvKey.head.problem)
+    assert(!shortEnvKey.head.render.contains(shortKey), shortEnvKey.head.render)
+
+    val badMany = ConfigFixtures.yaml(
+      s"""|kui:
+          |  store:
+          |    encryptionKeys: "BAD_ID:$keyMaterial,k1:$badBase64,k2:$shortKey"
+          |    encryptionKeyId: "k1"
+          |""".stripMargin
+    )
+    val manyProblems = problems(load(List(badMany)))
+    assertEquals(
+      manyProblems.map(_.key),
+      List("kui.store.encryptionKeys", "kui.store.encryptionKeys", "kui.store.encryptionKeys")
+    )
+    assert(manyProblems.forall(_.source == ConfigSourceName.File(badMany.toString)))
+    val rendered = manyProblems.map(_.render).mkString("\n")
+    assert(rendered.contains("BAD_ID"), rendered)
+    assert(rendered.contains("k1"), rendered)
+    assert(rendered.contains("k2"), rendered)
+    assert(!rendered.contains(keyMaterial), rendered)
+    assert(!rendered.contains(badBase64), rendered)
+    assert(!rendered.contains(shortKey), rendered)
+  }
 }

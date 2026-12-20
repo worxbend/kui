@@ -186,8 +186,10 @@ final class SectionSuite extends FunSuite {
     )
   }
 
-  test("a section with no data offers none, and one with stale data still offers it") {
+  test("a section with no data offers none, and one with ok or stale data offers it") {
+    assertEquals(Section.Ok(1, at).toOption, Some(1))
     assertEquals(Section.Forbidden.toOption, None)
+    assertEquals(Section.NotConfigured.toOption, None)
     assertEquals(Section.Unavailable(ReasonCode.Unknown, "", None).toOption, None)
     assertEquals(Section.Stale(1, at, ReasonCode.Unknown).toOption, Some(1))
   }

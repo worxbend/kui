@@ -943,6 +943,12 @@
                 "schema" : {
                   "type" : "string"
                 }
+              },
+              "Cache-Control" : {
+                "required" : true,
+                "schema" : {
+                  "type" : "string"
+                }
               }
             },
             "content" : {
@@ -957,6 +963,12 @@
             "description" : "",
             "headers" : {
               "ETag" : {
+                "required" : true,
+                "schema" : {
+                  "type" : "string"
+                }
+              },
+              "Cache-Control" : {
                 "required" : true,
                 "schema" : {
                   "type" : "string"

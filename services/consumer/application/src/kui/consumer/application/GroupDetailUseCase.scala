@@ -187,26 +187,27 @@ object GroupDetailUseCase {
                     case CoalescedResult.Canceled => poll(describeCoalesced(cluster, group))
                   }
                 case Right(mine) =>
-                  Async[F].guaranteeCase(poll(admin(cluster).describe(List(group)))) { outcome =>
-                    // The slot is released (only if still ours) and the waiters are woken on every path,
-                    // cancellation included, so a cancelled describe never leaves a joiner blocked forever.
-                    inFlight.update { running =>
-                      if running.get(key).exists(_ eq mine) then running - key
-                      else running
-                    } >> (outcome match {
-                      case Outcome.Succeeded(result) =>
-                        result.flatMap(value => mine.complete(CoalescedResult.Done(value))).void
-                      case Outcome.Errored(_) =>
-                        mine
-                          .complete(
-                            CoalescedResult.Failed(
-                              kui.kernel.error.InfrastructureError.Upstream("kafka", 502)
+                  Async[F].guaranteeCase(poll(Async[F].defer(admin(cluster).describe(List(group))))) {
+                    outcome =>
+                      // The slot is released (only if still ours) and the waiters are woken on every path,
+                      // cancellation included, so a cancelled describe never leaves a joiner blocked forever.
+                      inFlight.update { running =>
+                        if running.get(key).exists(_ eq mine) then running - key
+                        else running
+                      } >> (outcome match {
+                        case Outcome.Succeeded(result) =>
+                          result.flatMap(value => mine.complete(CoalescedResult.Done(value))).void
+                        case Outcome.Errored(_) =>
+                          mine
+                            .complete(
+                              CoalescedResult.Failed(
+                                kui.kernel.error.InfrastructureError.Upstream("kafka", 502)
+                              )
                             )
-                          )
-                          .void
-                      case Outcome.Canceled() =>
-                        mine.complete(CoalescedResult.Canceled).void
-                    })
+                            .void
+                        case Outcome.Canceled() =>
+                          mine.complete(CoalescedResult.Canceled).void
+                      })
                   }
               }
           }
@@ -228,15 +229,18 @@ object GroupDetailUseCase {
         if group.isRebalancing && holdsNothing then
           lastSeen.get(cluster, group.groupId).flatMap {
             case Some((members, at)) =>
-              logger
-                .debug(
-                  Map(
-                    "cluster.id" -> cluster.value,
-                    "group.id" -> LogSanitizer.sanitize(group.groupId.value)
+              Async[F]
+                .defer(
+                  logger.debug(
+                    Map(
+                      "cluster.id" -> cluster.value,
+                      "group.id" -> LogSanitizer.sanitize(group.groupId.value)
+                    )
+                  )(
+                    "the group is rebalancing; rendering the assignments last seen"
                   )
-                )(
-                  "the group is rebalancing; rendering the assignments last seen"
                 )
+                .handleError(_ => ())
                 .as((group.copy(members = members), AssignmentFreshness.LastSeen(at)))
             case None => (group, AssignmentFreshness.Unknown: AssignmentFreshness).pure[F]
           }

@@ -174,6 +174,21 @@ final class TopicPlanTokenSuite extends KuiIOSuite {
     }
   }
 
+  test("checked rejects keys shorter than MinKeyBytes and accepts keys of at least MinKeyBytes") {
+    assertEquals(TopicPlanToken.MinKeyBytes, 32)
+    for {
+      empty <- TopicPlanToken.checked[IO](Secret(Array.emptyByteArray)).attempt
+      short <- TopicPlanToken.checked[IO](Secret(Array.fill[Byte](31)(1))).attempt
+      exact <- TopicPlanToken.checked[IO](Secret(Array.fill[Byte](32)(1)))
+      token <- exact.mint(cluster, topic, TopicMutation.Delete, "12", expiresAt)
+      verified <- exact.verify(cluster, topic, TopicMutation.Delete, token, now)
+    } yield {
+      assert(empty.left.exists(_.isInstanceOf[IllegalArgumentException]), s"got $empty")
+      assert(short.left.exists(_.isInstanceOf[IllegalArgumentException]), s"got $short")
+      assertEquals(verified, Right("12"))
+    }
+  }
+
   test("snapshots signing key bytes at construction so caller mutations do not invalidate tokens") {
     val mutableKey = "initial-secret-key-for-snapshot-check".getBytes(StandardCharsets.UTF_8)
     val snapshotted = TopicPlanToken.make[IO](Secret(mutableKey))

@@ -713,4 +713,57 @@ final class KafkaTopicWriteCallSuite extends KuiIOSuite {
       assertEquals(autoCreate, None)
     }
   }
+
+  test("credential-bearing Kafka exceptions never leak raw messages into write or autoCreateEnabled logs") {
+    val sentinel = "SENTINEL-writer-secret-773"
+    val spec = NewTopicSpec
+      .of(
+        orders,
+        partitions = Some(3),
+        replicationFactor = Some(1),
+        config = Map("ssl.key.password" -> sentinel)
+      )
+      .getOrElse(fail("valid new topic spec"))
+
+    val cases: List[(String, Throwable)] = List(
+      "ConfigException" -> new org.apache.kafka.common.config.ConfigException(
+        s"Invalid value $sentinel for configuration ssl.key.password"
+      ),
+      "InvalidConfigurationException" -> new org.apache.kafka.common.errors.InvalidConfigurationException(
+        s"Rejected value $sentinel for ssl.key.password"
+      ),
+      "SaslAuthenticationException" -> new org.apache.kafka.common.errors.SaslAuthenticationException(
+        s"SASL failed with password $sentinel"
+      ),
+      "KafkaClientConfigurationFailure" -> kui.kafka.KafkaClientConfigurationFailure(
+        kui.kernel.error.InfrastructureError.Unreachable("kafka", s"bad config $sentinel")
+      )
+    )
+
+    cases.foldLeft(IO.unit) { case (acc, (label, failure)) =>
+      acc *> {
+        val admin = StubAdmin { case _ => throw failure }
+        for {
+          tuple <- writerAndLoggerOver(admin)
+          (writer, _, logger) = tuple
+          writeResult <- writer.create(cluster, spec)
+          autoCreate <- writer.autoCreateEnabled(cluster)
+          entries <- logger.entries
+        } yield {
+          assert(writeResult.isLeft, s"$label: expected write failure, got $writeResult")
+          assertEquals(autoCreate, None, s"$label: expected autoCreateEnabled None")
+          assert(entries.size >= 2, s"$label: expected logs from write and autoCreateEnabled, got $entries")
+          entries.foreach { entry =>
+            assertEquals(entry.throwable, None, s"$label: raw credential-bearing throwable was logged")
+            assert(entry.context.contains("error.type"), s"$label: missing error.type in ${entry.context}")
+            assert(!entry.message.contains(sentinel), s"$label: message leaked sentinel: ${entry.message}")
+            assert(
+              !entry.context.values.exists(_.contains(sentinel)),
+              s"$label: context leaked sentinel: ${entry.context}"
+            )
+          }
+        }
+      }
+    }
+  }
 }

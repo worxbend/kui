@@ -126,6 +126,11 @@ object AdminClientPool {
       closed: Boolean
   )
 
+  /** Reference-counted per-cluster gate so creation and eviction serialize per cluster while idle clusters
+    * retain no `Semaphore` entries in memory.
+    */
+  final private case class GateEntry[F[_]](semaphore: Semaphore[F], waiters: Int)
+
   /** How a client is built. A parameter so that the pool's own behaviour — sharing, generations,
     * invalidation, measurement — can be tested without a broker, which is a different question from whether
     * `Admin.create` works and is answered by KAFKA-007 against a real one.
@@ -143,14 +148,20 @@ object AdminClientPool {
       factory: Factory[F],
       log: Option[Logger[F]] = None
   ): Resource[F, AdminClientPool[F]] =
+    resourceWithGateCount(metrics, factory, log).map(_._1)
+
+  private[kafka] def resourceWithGateCount[F[_]: {Async, Files}](
+      metrics: AdminMetrics[F],
+      factory: Factory[F],
+      log: Option[Logger[F]] = None
+  ): Resource[F, (AdminClientPool[F], F[Int])] =
     Resource.make(
       for {
         state <- Ref.of[F, PoolState[F]](PoolState(Map.empty, Map.empty, closed = false))
-        gates <- Ref.of[F, Map[ClusterId, Semaphore[F]]](Map.empty)
-        gateLock <- Semaphore[F](1)
+        gates <- Ref.of[F, Map[ClusterId, GateEntry[F]]](Map.empty)
         generations <- Ref.of[F, Long](0L)
-      } yield new Impl[F](state, gates, gateLock, generations, metrics, factory, log)
-    )(_.closeAll)
+      } yield (new Impl[F](state, gates, generations, metrics, factory, log), gates.get.map(_.size))
+    )(_._1.closeAll)
 
   /** `Admin.create` parses the properties and starts a network thread, so it is blocking work and belongs on
     * the blocking pool rather than on a compute worker.
@@ -169,8 +180,7 @@ object AdminClientPool {
 
   final private class Impl[F[_]: {Async, Files}](
       state: Ref[F, PoolState[F]],
-      gates: Ref[F, Map[ClusterId, Semaphore[F]]],
-      gateLock: Semaphore[F],
+      gates: Ref[F, Map[ClusterId, GateEntry[F]]],
       generations: Ref[F, Long],
       metrics: AdminMetrics[F],
       factory: Factory[F],
@@ -210,12 +220,25 @@ object AdminClientPool {
       state.get.flatMap { current =>
         if current.closed then Async[F].unit
         else
-          gateFor(id)
-            .flatMap(_.permit.use(_ => evictUnderGate(id)))
-            .flatMap { wasClosed =>
-              if wasClosed then Async[F].unit
-              else AdminLogging.bestEffort(log)(_.debug(s"admin client for cluster ${id.value} evicted"))
-            }
+          // Check for an active gate before inspecting `state.entries`. A concurrent `create`
+          // installs its gate before inserting into `state.entries` and removes its gate only
+          // afterwards, so checking `gates` first guarantees `evict` either serializes behind the
+          // in-flight creation or observes the inserted entry on the subsequent `state.get`.
+          checkoutExistingGate(id).use {
+            case Some(gate) =>
+              evictAndLog(id, gate.permit.use(_ => evictUnderGate(id)))
+            case None =>
+              state.get.flatMap { afterGateCheck =>
+                if afterGateCheck.closed || !afterGateCheck.entries.contains(id) then Async[F].unit
+                else evictAndLog(id, withGate(id)(evictUnderGate(id)))
+              }
+          }
+      }
+
+    private def evictAndLog(id: ClusterId, runEvict: F[Boolean]): F[Unit] =
+      runEvict.flatMap { wasClosed =>
+        if wasClosed then Async[F].unit
+        else AdminLogging.bestEffort(log)(_.debug(s"admin client for cluster ${id.value} evicted"))
       }
 
     private def evictUnderGate(id: ClusterId): F[Boolean] =
@@ -302,8 +325,7 @@ object AdminClientPool {
         else
           current.entries.get(connection.id) match {
             case Some(entry) if entry.fingerprint == wanted => entry.pure[F]
-            case _ =>
-              gateFor(connection.id).flatMap(_.permit.use(_ => getOrCreateUnderGate(connection, wanted)))
+            case _ => withGate(connection.id)(getOrCreateUnderGate(connection, wanted))
           }
       }
     }
@@ -338,18 +360,62 @@ object AdminClientPool {
           }
       }
 
-    private def gateFor(id: ClusterId): F[Semaphore[F]] =
-      // Keep one gate per id for the pool's lifetime. Removing it during eviction would let a call that
-      // already holds the old gate create in parallel with a later call holding a newly allocated gate.
-      gates.get.map(_.get(id)).flatMap {
-        case Some(gate) => gate.pure[F]
-        case None =>
-          gateLock.permit.use { _ =>
-            gates.get.map(_.get(id)).flatMap {
-              case Some(gate) => gate.pure[F]
-              case None => Semaphore[F](1).flatTap(gate => gates.update(_ + (id -> gate)))
-            }
+    private def withGate[A](id: ClusterId)(fa: F[A]): F[A] =
+      checkoutGate(id).use(_.permit.use(_ => fa))
+
+    private def checkoutGate(id: ClusterId): Resource[F, Semaphore[F]] =
+      Resource.make(acquireGate(id))(_ => releaseGate(id))
+
+    private def checkoutExistingGate(id: ClusterId): Resource[F, Option[Semaphore[F]]] =
+      Resource.make(
+        gates.modify { current =>
+          current.get(id) match {
+            case Some(entry) =>
+              (current.updated(id, entry.copy(waiters = entry.waiters + 1)), Some(entry.semaphore))
+            case None =>
+              (current, None)
           }
+        }
+      ) {
+        case Some(_) => releaseGate(id)
+        case None => Async[F].unit
+      }
+
+    private def acquireGate(id: ClusterId): F[Semaphore[F]] =
+      gates
+        .modify { current =>
+          current.get(id) match {
+            case Some(entry) =>
+              (current.updated(id, entry.copy(waiters = entry.waiters + 1)), Some(entry.semaphore))
+            case None =>
+              (current, None)
+          }
+        }
+        .flatMap {
+          case Some(existing) => existing.pure[F]
+          case None =>
+            Semaphore[F](1).flatMap { candidate =>
+              gates.modify { current =>
+                current.get(id) match {
+                  case Some(entry) =>
+                    (current.updated(id, entry.copy(waiters = entry.waiters + 1)), entry.semaphore)
+                  case None =>
+                    (current.updated(id, GateEntry(candidate, waiters = 1)), candidate)
+                }
+              }
+            }
+        }
+
+    private def releaseGate(id: ClusterId): F[Unit] =
+      gates.update { current =>
+        current.get(id) match {
+          case Some(entry) if entry.waiters > 1 =>
+            current.updated(id, entry.copy(waiters = entry.waiters - 1))
+          case Some(_) =>
+            current - id
+          case None =>
+            current
+        }
       }
 
     private def create(connection: ClusterConnection, fingerprint: ClientFingerprint): F[Entry[F]] =

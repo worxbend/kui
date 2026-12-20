@@ -10,6 +10,7 @@ import cats.data.{NonEmptyList, Validated, ValidatedNel}
 import cats.syntax.all.*
 
 import kui.cluster.contract.dto.{ClusterSecurityWrite, ClusterWriteRequest, StoreMaterialWrite}
+import kui.cluster.contract.{ClusterWriteEndpoints, ProfileEndpoints}
 import kui.cluster.domain.{ClusterProfile, ProfileOrigin, ProfileVersion}
 import kui.kernel.cluster.*
 import kui.kernel.error.{ApplicationError, FieldError, KuiError}
@@ -87,6 +88,12 @@ object ClusterWriteMapping {
   )
 
   private val HostnameVerificationKey: String = "ssl.endpoint.identification.algorithm"
+
+  private val ReservedClusterIds: Set[String] =
+    Set(ProfileEndpoints.StreamSegment, ClusterWriteEndpoints.ProbeSegment)
+
+  private val UnsluggableNameMessage: String =
+    "cluster name must contain ASCII letters or digits that form a valid cluster id"
 
   private enum WriteSaslMechanism {
     case Plain, ScramSha256, ScramSha512
@@ -321,24 +328,32 @@ object ClusterWriteMapping {
   }
 
   private def nameOf(id: ClusterId, name: String): ValidatedNel[FieldError, Unit] = {
-    val slugProblems = idMatches(id, name) match {
+    val slugged = ClusterId.slug(name)
+    val slugProblems = idMatches(id, slugged) match {
       case Validated.Valid(_) => Nil
       case Validated.Invalid(errors) => errors.toList.flatMap(_.restrictions)
     }
-    val restrictions = slugProblems ++ nameRestrictions(name)
+    val reservedProblems = (List(id) ++ slugged.toOption.filterNot(_ == id)).flatMap(reservedIdRestriction)
+    val restrictions = slugProblems ++ reservedProblems ++ nameRestrictions(name)
     if restrictions.isEmpty then Validated.validNel(())
     else Validated.invalidNel(FieldError(Some("name"), restrictions))
   }
 
   private def probeNameOf(name: String): ValidatedNel[FieldError, ClusterId] = {
     val slugged = ClusterId.slug(name)
-    val slugProblems = slugged.swap.toOption.toList
-    val restrictions = slugProblems ++ nameRestrictions(name)
+    val slugProblems = slugged.fold(_ => List(UnsluggableNameMessage), _ => Nil)
+    val reservedProblems = slugged.toOption.flatMap(reservedIdRestriction).toList
+    val restrictions = slugProblems ++ reservedProblems ++ nameRestrictions(name)
     slugged match {
       case Right(id) if restrictions.isEmpty => Validated.validNel(id)
       case _ => Validated.invalidNel(FieldError(Some("name"), restrictions))
     }
   }
+
+  private def reservedIdRestriction(id: ClusterId): Option[String] =
+    if ReservedClusterIds.contains(id.value) then
+      Some(s"'${id.value}' is a reserved route segment and cannot be used as a cluster id")
+    else None
 
   private def nameRestrictions(name: String): List[String] =
     ClusterProfile.validateDisplayName(name) match {
@@ -348,20 +363,20 @@ object ClusterWriteMapping {
 
   private def isControl(c: Char): Boolean = c < ' ' || c == '\u007f'
 
-  private def idMatches(id: ClusterId, name: String): ValidatedNel[FieldError, Unit] =
-    ClusterId.slug(name) match {
-      case Right(slugged) if slugged == id => Validated.validNel(())
-      case Right(slugged) =>
+  private def idMatches(id: ClusterId, slugged: Either[String, ClusterId]): ValidatedNel[FieldError, Unit] =
+    slugged match {
+      case Right(derived) if derived == id => Validated.validNel(())
+      case Right(derived) =>
         Validated.invalidNel(
           FieldError(
             Some("name"),
             List(
-              s"'$name' identifies the cluster '${slugged.value}', not '${id.value}'; " +
+              s"cluster name identifies '${derived.value}', not '${id.value}'; " +
                 "renaming a cluster creates a new one and removes the old one"
             )
           )
         )
-      case Left(problem) => Validated.invalidNel(FieldError(Some("name"), List(problem)))
+      case Left(_) => Validated.invalidNel(FieldError(Some("name"), List(UnsluggableNameMessage)))
     }
 
   private def bootstrapOf(raw: String): ValidatedNel[FieldError, BootstrapServers] =
@@ -428,11 +443,11 @@ object ClusterWriteMapping {
         (mechanismOf(request), tlsOf(request)).mapN((mechanism, tls) =>
           ClusterSecurity.Sasl(SaslProtocol.SaslSsl, mechanism, Some(tls))
         )
-      case other =>
+      case _ =>
         Validated.invalidNel(
           FieldError(
             Some("security.protocol"),
-            List(s"'$other' is not one of $Plaintext, $Ssl, $SaslPlaintext, $SaslSsl")
+            List(s"protocol must be one of $Plaintext, $Ssl, $SaslPlaintext, $SaslSsl")
           )
         )
     }
@@ -443,11 +458,11 @@ object ClusterWriteMapping {
   ): ValidatedNel[FieldError, Unit] =
     request.mechanism.map(_.trim).filter(_.nonEmpty) match {
       case None => Validated.validNel(())
-      case Some(mechanism) =>
+      case Some(_) =>
         Validated.invalidNel(
           FieldError.of(
             "security.mechanism",
-            s"'$mechanism' is only meaningful for a SASL protocol, and protocol is $protocol; " +
+            s"mechanism is only meaningful for a SASL protocol, and protocol is $protocol; " +
               s"set protocol to $SaslPlaintext or $SaslSsl, or remove the mechanism"
           )
         )
@@ -587,11 +602,13 @@ object ClusterWriteMapping {
       case Some("PLAIN") => Validated.validNel(WriteSaslMechanism.Plain)
       case Some("SCRAM-SHA-256") => Validated.validNel(WriteSaslMechanism.ScramSha256)
       case Some("SCRAM-SHA-512") => Validated.validNel(WriteSaslMechanism.ScramSha512)
-      case Some(other) =>
+      case Some(_) =>
         Validated.invalidNel(
           FieldError(
             Some("security.mechanism"),
-            List(s"'$other' cannot be set through this endpoint; PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512 can")
+            List(
+              "unsupported mechanism; PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512 can be set through this endpoint"
+            )
           )
         )
       case None =>

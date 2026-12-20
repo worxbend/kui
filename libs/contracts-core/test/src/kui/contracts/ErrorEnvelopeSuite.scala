@@ -102,6 +102,13 @@ final class ErrorEnvelopeSuite extends FunSuite {
     assertEquals(envelope.toOption.flatMap(ErrorEnvelope.codeOf), None)
   }
 
+  test("codeOf recovers every known ErrorCode from its ErrorEnvelope") {
+    ErrorCode.values.foreach { code =>
+      val envelope = ErrorEnvelope.of(ApplicationError.Refused(code, "refused"), correlationId, at)
+      assertEquals(ErrorEnvelope.codeOf(envelope), Some(code), clue = code.wire)
+    }
+  }
+
   test("details is always an array, never null and never missing") {
     val encoded = ErrorEnvelope.of(upstream, correlationId, at).asJson
     assertEquals(encoded.hcursor.get[List[ErrorDetail]]("details"), Right(Nil))

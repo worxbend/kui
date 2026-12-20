@@ -194,34 +194,65 @@ final class KernelCodecsSuite extends ScalaCheckSuite {
   }
 
   test("a value the kernel would refuse does not decode, and says why") {
-    def assertDecodingFailureNaming[A: io.circe.Decoder](json: String, fieldName: String): Unit =
+    def assertDecodingFailureNaming[A: io.circe.Decoder](json: String, expectedSubstring: String): Unit =
       decode[A](json) match {
         case Left(failure: io.circe.DecodingFailure) =>
           assert(
-            failure.message.contains(fieldName),
-            s"expected DecodingFailure naming '$fieldName', got '${failure.message}'"
+            failure.message.contains(expectedSubstring),
+            s"expected DecodingFailure containing '$expectedSubstring', got '${failure.message}'"
           )
         case other =>
-          fail(s"expected DecodingFailure naming '$fieldName' for $json, got $other")
+          fail(s"expected DecodingFailure containing '$expectedSubstring' for $json, got $other")
       }
 
     assertDecodingFailureNaming[ClusterId](Json.fromString("Not A Slug").noSpaces, "clusterId")
+    assertDecodingFailureNaming[KafkaClusterId](Json.fromString("").noSpaces, "kafkaClusterId")
     assert(decode[TopicName](Json.fromString("...").noSpaces).isRight)
     assertDecodingFailureNaming[TopicName](Json.fromString(".").noSpaces, "topicName")
     assertDecodingFailureNaming[TopicName](Json.fromString("..").noSpaces, "topicName")
     assertDecodingFailureNaming[TopicName](Json.fromString("x" * 250).noSpaces, "topicName")
+    assertDecodingFailureNaming[GroupId](Json.fromString("").noSpaces, "groupId")
+    assertDecodingFailureNaming[Subject](Json.fromString("").noSpaces, "subject")
+    assertDecodingFailureNaming[ConnectName](Json.fromString("").noSpaces, "connectName")
+    assertDecodingFailureNaming[ConnectorName](Json.fromString("").noSpaces, "connectorName")
+    assertDecodingFailureNaming[CorrelationId](Json.fromString("bad id").noSpaces, "correlationId")
+    assertDecodingFailureNaming[ServiceId](Json.fromString("BadService").noSpaces, "serviceId")
+    assertDecodingFailureNaming[UserName](Json.fromString("").noSpaces, "userName")
+    assertDecodingFailureNaming[RoleName](Json.fromString("").noSpaces, "roleName")
+    assertDecodingFailureNaming[Host](Json.fromString("bad host").noSpaces, "host")
+    assertDecodingFailureNaming[PartitionId]("-1", "partitionId")
+    assertDecodingFailureNaming[BrokerId]("-1", "brokerId")
+    assertDecodingFailureNaming[SchemaId]("-1", "schemaId")
+    assertDecodingFailureNaming[TaskId]("-1", "taskId")
     assertDecodingFailureNaming[Port]("0", "port")
     assertDecodingFailureNaming[Port]("65536", "port")
     assertDecodingFailureNaming[PositiveInt]("0", "positiveInt")
     assertDecodingFailureNaming[PositiveInt]("-1", "positiveInt")
+    assertDecodingFailureNaming[Offset]("-1", "offset")
+    assertDecodingFailureNaming[ByteSize]("-1", "byteSize")
+    assertDecodingFailureNaming[PageToken](Json.fromString("").noSpaces, "pageToken")
+    assertDecodingFailureNaming[SerdeName](Json.fromString("1bad").noSpaces, "serdeName")
+    assertDecodingFailureNaming[SearchMode](Json.fromString("FTS").noSpaces, "is not a search mode")
+    assertDecodingFailureNaming[Direction](Json.fromString("sideways").noSpaces, "direction")
+    assertDecodingFailureNaming[IsolationLevel](Json.fromString("read_all").noSpaces, "isolation")
+    assertDecodingFailureNaming[SortOrder](Json.fromString("ASC").noSpaces, "is not a sort order")
+    assertDecodingFailureNaming[TopicPartition]("""{"topic":"..","partition":0}""", "topicName")
+    assertDecodingFailureNaming[TopicPartition]("""{"topic":"orders","partition":-1}""", "partitionId")
   }
 
   test("a sort order is a lowercase string, not an ordinal") {
     assertEquals(SortOrder.Asc.asJson, Json.fromString("asc"))
     assertEquals(SortOrder.Desc.asJson, Json.fromString("desc"))
     assertEquals(decode[SortOrder](""""desc""""), Right(SortOrder.Desc))
-    assert(decode[SortOrder](""""ASC"""").isLeft)
-    assert(decode[SortOrder]("0").isLeft)
+    decode[SortOrder](""""ASC"""") match {
+      case Left(failure: io.circe.DecodingFailure) =>
+        assertEquals(failure.message, "'ASC' is not a sort order")
+      case other => fail(s"expected DecodingFailure for uppercase SortOrder, got $other")
+    }
+    decode[SortOrder]("0") match {
+      case Left(_: io.circe.DecodingFailure) => ()
+      case other => fail(s"expected DecodingFailure for ordinal SortOrder, got $other")
+    }
   }
 
   test("a page encodes its metadata, with absent values as null rather than missing") {
@@ -367,10 +398,64 @@ final class KernelCodecsSuite extends ScalaCheckSuite {
     roundTrips(SearchMode.Fts)
     roundTrips(Direction.Backward)
     roundTrips(IsolationLevel.ReadCommitted)
-    assert(decode[SerdeName](""""1bad"""").isLeft)
-    assert(decode[SearchMode](""""FTS"""").isLeft)
-    assert(decode[Direction](""""sideways"""").isLeft)
-    assert(decode[IsolationLevel](""""read_all"""").isLeft)
+    decode[SerdeName](""""1bad"""") match {
+      case Left(failure: io.circe.DecodingFailure) =>
+        assert(failure.message.contains("serdeName"), failure.message)
+      case other => fail(s"expected DecodingFailure for SerdeName, got $other")
+    }
+    decode[SearchMode](""""FTS"""") match {
+      case Left(failure: io.circe.DecodingFailure) =>
+        assertEquals(failure.message, "'FTS' is not a search mode")
+      case other => fail(s"expected DecodingFailure for SearchMode, got $other")
+    }
+    decode[Direction](""""sideways"""") match {
+      case Left(failure: io.circe.DecodingFailure) =>
+        assert(failure.message.contains("direction"), failure.message)
+      case other => fail(s"expected DecodingFailure for Direction, got $other")
+    }
+    decode[IsolationLevel](""""read_all"""") match {
+      case Left(failure: io.circe.DecodingFailure) =>
+        assert(failure.message.contains("isolation"), failure.message)
+      case other => fail(s"expected DecodingFailure for IsolationLevel, got $other")
+    }
+  }
+
+  test("every KernelSchemas Schema given is summonable and carries a non-empty description") {
+    import sttp.tapir.Schema
+
+    val schemas: List[(String, Schema[?])] = List(
+      "ClusterId" -> summon[Schema[ClusterId]],
+      "KafkaClusterId" -> summon[Schema[KafkaClusterId]],
+      "TopicName" -> summon[Schema[TopicName]],
+      "GroupId" -> summon[Schema[GroupId]],
+      "Subject" -> summon[Schema[Subject]],
+      "ConnectName" -> summon[Schema[ConnectName]],
+      "ConnectorName" -> summon[Schema[ConnectorName]],
+      "CorrelationId" -> summon[Schema[CorrelationId]],
+      "ServiceId" -> summon[Schema[ServiceId]],
+      "UserName" -> summon[Schema[UserName]],
+      "RoleName" -> summon[Schema[RoleName]],
+      "Host" -> summon[Schema[Host]],
+      "PartitionId" -> summon[Schema[PartitionId]],
+      "BrokerId" -> summon[Schema[BrokerId]],
+      "SchemaId" -> summon[Schema[SchemaId]],
+      "TaskId" -> summon[Schema[TaskId]],
+      "Port" -> summon[Schema[Port]],
+      "PositiveInt" -> summon[Schema[PositiveInt]],
+      "Offset" -> summon[Schema[Offset]],
+      "ByteSize" -> summon[Schema[ByteSize]],
+      "PageToken" -> summon[Schema[PageToken]],
+      "SerdeName" -> summon[Schema[SerdeName]],
+      "SearchMode" -> summon[Schema[SearchMode]],
+      "Direction" -> summon[Schema[Direction]],
+      "IsolationLevel" -> summon[Schema[IsolationLevel]],
+      "SortOrder" -> summon[Schema[SortOrder]],
+      "Page[String]" -> summon[Schema[Page[String]]]
+    )
+
+    schemas.foreach { (label, schema) =>
+      assert(schema.description.exists(_.nonEmpty), s"Schema[$label] must carry a non-empty description")
+    }
   }
 
   test("SearchMode and SortOrder Circe decoding failures bound oversized values and escape control chars") {

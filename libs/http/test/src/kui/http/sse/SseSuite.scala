@@ -12,9 +12,9 @@ import cats.~>
 import fs2.{Chunk, Stream}
 import io.circe.Json
 import munit.CatsEffectSuite
-import org.typelevel.otel4s.metrics.Meter
+import org.typelevel.otel4s.metrics.{KuiTestFailingCounter, KuiTestFailingUpDownCounter, Meter, MeterProvider}
 import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
-import org.typelevel.otel4s.trace.Tracer
+import org.typelevel.otel4s.trace.{Tracer, TracerProvider}
 
 import kui.contracts.ErrorEnvelope
 import kui.contracts.sse.{DoneReason, SseEventName}
@@ -760,6 +760,161 @@ final class SseSuite extends CatsEffectSuite {
         assertEquals(eventCounts.get("custom"), Some(1L))
         assertEquals(eventCounts.get(SseEventName.Done), Some(2L))
       }
+    }
+  }
+
+  test("failing or synchronously throwing Telemetry meter creation falls back to noop without aborting SSE") {
+    val failingTelemetry = new Telemetry[IO] {
+      def tracer(name: String): IO[Tracer[IO]] = TracerProvider.noop[IO].get(name)
+      def meter(name: String): IO[Meter[IO]] = IO.raiseError(new IllegalStateException("meter down"))
+    }
+    val throwingTelemetry = new Telemetry[IO] {
+      def tracer(name: String): IO[Tracer[IO]] = TracerProvider.noop[IO].get(name)
+      def meter(name: String): IO[Meter[IO]] = throw new IllegalStateException("meter threw")
+    }
+    val source = Stream.emits(
+      List(SseEvent.data("row", Json.fromInt(1)), SseEvent.done(DoneReason.Exhausted, None))
+    )
+
+    val program = for {
+      logger <- FakeStructuredLogger[IO]
+      fromFailing <- Sse
+        .stream[IO](source, SseConfig.default, streamName, failingTelemetry, logger)
+        .compile
+        .toList
+      fromThrowing <- Sse
+        .stream[IO](source, SseConfig.default, streamName, throwingTelemetry, logger)
+        .compile
+        .toList
+    } yield (fromFailing, fromThrowing)
+
+    TestControl.executeEmbed(program).map { case (fromFailing, fromThrowing) =>
+      assertEquals(fromFailing.map(_.name), List("row", SseEventName.Done))
+      assertEquals(fromThrowing.map(_.name), List("row", SseEventName.Done))
+    }
+  }
+
+  test(
+    "failing or synchronously throwing event Counter does not abort Instruments construction, drops, or terminal events"
+  ) {
+    val source = Stream.emits(1.to(30).toList).map(n => SseEvent.data("row", Json.fromInt(n))) ++
+      Stream.emit(SseEvent.done(DoneReason.Exhausted, Some("c-final")))
+
+    val program = for {
+      noopMeter <- MeterProvider.noop[IO].get("kui.stream")
+      noopActive <- noopMeter.upDownCounter[Long](MetricNames.StreamActive).create
+      logger <- FakeStructuredLogger[IO]
+      raisingInst = new Sse.Instruments[IO](
+        streamName,
+        noopActive,
+        KuiTestFailingCounter(IO.raiseError(new IllegalStateException("counter failed")))
+      )
+      throwingInst = new Sse.Instruments[IO](
+        streamName,
+        noopActive,
+        KuiTestFailingCounter(throw new IllegalStateException("counter threw"))
+      )
+      raisingEvents <- Sse
+        .stream[IO](source, SseConfig.default.copy(bufferSize = 2), streamName, raisingInst, logger)
+        .metered(5.milliseconds)
+        .compile
+        .toList
+      throwingEvents <- Sse
+        .stream[IO](source, SseConfig.default.copy(bufferSize = 2), streamName, throwingInst, logger)
+        .metered(5.milliseconds)
+        .compile
+        .toList
+    } yield (raisingEvents, throwingEvents)
+
+    TestControl.executeEmbed(program).map { case (raisingEvents, throwingEvents) =>
+      assertEquals(raisingEvents.lastOption.map(_.name), Some(SseEventName.Done))
+      assertEquals(throwingEvents.lastOption.map(_.name), Some(SseEventName.Done))
+    }
+  }
+
+  test(
+    "failing or throwing active UpDownCounter preserves stream delivery, primary errors, and avoids negative drift"
+  ) {
+    val source = Stream.emits(
+      List(SseEvent.data("row", Json.fromInt(1)), SseEvent.done(DoneReason.Exhausted, None))
+    )
+    val failingSource = Stream.emit(SseEvent.data("row", Json.fromInt(1))) ++
+      Stream.raiseError[IO](new RuntimeException("primary-stream-failure"))
+
+    val program = for {
+      noopMeter <- MeterProvider.noop[IO].get("kui.stream")
+      noopEvents <- noopMeter.counter[Long](MetricNames.StreamEvents).create
+      logger <- FakeStructuredLogger[IO]
+
+      // Case 1: inc raises -> stream still runs, dec is never invoked (no negative drift).
+      decOnRaisedInc <- Ref.of[IO, Int](0)
+      raisedIncInst = new Sse.Instruments[IO](
+        streamName,
+        KuiTestFailingUpDownCounter(
+          onInc = IO.raiseError(new IllegalStateException("inc failed")),
+          onDec = decOnRaisedInc.update(_ + 1)
+        ),
+        noopEvents
+      )
+      ev1 <- Sse.stream[IO](source, SseConfig.default, streamName, raisedIncInst, logger).compile.toList
+      dec1 <- decOnRaisedInc.get
+
+      // Case 2: inc throws synchronously -> stream still runs, dec is never invoked.
+      decOnThrownInc <- Ref.of[IO, Int](0)
+      thrownIncInst = new Sse.Instruments[IO](
+        streamName,
+        KuiTestFailingUpDownCounter(
+          onInc = throw new IllegalStateException("inc threw"),
+          onDec = decOnThrownInc.update(_ + 1)
+        ),
+        noopEvents
+      )
+      ev2 <- Sse.stream[IO](source, SseConfig.default, streamName, thrownIncInst, logger).compile.toList
+      dec2 <- decOnThrownInc.get
+
+      // Case 3: inc succeeds, dec raises -> normal completion succeeds AND primary stream error is preserved.
+      incCount3 <- Ref.of[IO, Int](0)
+      raisedDecInst = new Sse.Instruments[IO](
+        streamName,
+        KuiTestFailingUpDownCounter(
+          onInc = incCount3.update(_ + 1),
+          onDec = IO.raiseError(new IllegalStateException("dec failed"))
+        ),
+        noopEvents
+      )
+      ev3 <- Sse.stream[IO](source, SseConfig.default, streamName, raisedDecInst, logger).compile.toList
+      err3 <- Sse
+        .stream[IO](failingSource, SseConfig.default, streamName, raisedDecInst, logger)
+        .compile
+        .toList
+        .attempt
+
+      // Case 4: inc succeeds, dec throws synchronously -> normal completion succeeds AND primary error preserved.
+      thrownDecInst = new Sse.Instruments[IO](
+        streamName,
+        KuiTestFailingUpDownCounter(
+          onInc = IO.unit,
+          onDec = throw new IllegalStateException("dec threw")
+        ),
+        noopEvents
+      )
+      ev4 <- Sse.stream[IO](source, SseConfig.default, streamName, thrownDecInst, logger).compile.toList
+      err4 <- Sse
+        .stream[IO](failingSource, SseConfig.default, streamName, thrownDecInst, logger)
+        .compile
+        .toList
+        .attempt
+    } yield (ev1, dec1, ev2, dec2, ev3, err3, ev4, err4)
+
+    TestControl.executeEmbed(program).map { case (ev1, dec1, ev2, dec2, ev3, err3, ev4, err4) =>
+      assertEquals(ev1.map(_.name), List("row", SseEventName.Done))
+      assertEquals(dec1, 0, "dec must not run when inc failed in F")
+      assertEquals(ev2.map(_.name), List("row", SseEventName.Done))
+      assertEquals(dec2, 0, "dec must not run when inc threw synchronously")
+      assertEquals(ev3.map(_.name), List("row", SseEventName.Done))
+      assertEquals(err3.left.toOption.map(_.getMessage), Some("primary-stream-failure"))
+      assertEquals(ev4.map(_.name), List("row", SseEventName.Done))
+      assertEquals(err4.left.toOption.map(_.getMessage), Some("primary-stream-failure"))
     }
   }
 

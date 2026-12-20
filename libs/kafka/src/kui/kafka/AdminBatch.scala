@@ -49,8 +49,8 @@ object AdminBatch {
             case Left(failure) => skipAll(chunk, failure, operation)
           }
         }
-        // `foldLeft` in the order the chunks were cut, not in the order they finished.
-        .map(_.foldLeft(BatchResult.empty[K, A])((acc, part) => acc.combine(part)))
+        // Merge in the order the chunks were cut, not in the order they finished.
+        .map(BatchResult.combineAll)
 
   /** For a call that returns one future per key, such as `describeConfigs().values()`.
     *
@@ -107,8 +107,8 @@ object AdminBatch {
     else
       chunks(items, chunkSize)
         .parTraverseN(bounded(parallelism))(run)
-        // `foldLeft` in the order the chunks were cut, not in the order they finished.
-        .map(_.foldLeft(BatchResult.empty[K, A])((acc, part) => acc.combine(part)))
+        // Merge in the order the chunks were cut, not in the order they finished.
+        .map(BatchResult.combineAll)
 
   /** Runs one outcome-producing effect per key with bounded concurrency and assembles a [[BatchResult]] in
     * input order.

@@ -657,6 +657,85 @@ final class UpstreamCredentialsSuite extends KuiIOSuite {
     }
   }
 
+  test(
+    "closing credentials between start and refresh entry never dispatches a post-close outbound token POST"
+  ) {
+    val program = for {
+      calls <- Ref.of[IO, Int](0)
+      armStartGate <- Ref.of[IO, Boolean](false)
+      fiberSpawned <- Deferred[IO, Unit]
+      holdFiber <- Deferred[IO, Unit]
+      // Hold the supervised refresh fiber uncancelably until `onFinalize` sets `closed = true`, then let
+      // `refresh(gate)` actually execute before supervisor teardown completes so we deterministically test
+      // the post-close `isActiveGate` re-check.
+      given Async[IO] = uncancelablyGatedStartAsync(Async[IO], armStartGate, fiberSpawned, holdFiber)
+      issuer = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ => calls.update(_ + 1).as(tokenResponse("post-close-secret-leak", 3600L)))
+      allocated <- UpstreamCredentials.withBackend[IO](oauthConfig, issuer).allocated
+      (credential, release) = allocated
+      _ <- armStartGate.set(true)
+      waiter <- credential.authenticate(request).start
+      _ <- fiberSpawned.get
+      releaseFiber <- release.start
+      // `Resource.onFinalize` completes the waiter immediately once `closed = true`.
+      waiterResult <- waiter.joinWithNever.timeoutTo(
+        1.second,
+        IO.raiseError(new AssertionError("waiter did not wake when Resource.onFinalize ran"))
+      )
+      // Now let the supervised fiber enter `refresh(gate)` after `closed = true`.
+      _ <- holdFiber.complete(())
+      _ <- releaseFiber.joinWithNever.timeoutTo(
+        1.second,
+        IO.raiseError(new AssertionError("release hung waiting for supervised fiber"))
+      )
+      dispatched <- calls.get
+    } yield (waiterResult, dispatched)
+
+    TestControl.executeEmbed(program).map { case (waiterResult, dispatched) =>
+      assertEquals(waiterResult.left.toOption, Some(UpstreamCredentials.Failure.Transport))
+      assertEquals(dispatched, 0, "refresh must not dispatch an outbound OAuth POST after close")
+    }
+  }
+
+  test("closing credentials during an in-margin refresh never falls back to a stale cached token") {
+    val program = for {
+      calls <- Ref.of[IO, Int](0)
+      refreshStarted <- Deferred[IO, Unit]
+      refreshCancelled <- Deferred[IO, Unit]
+      issuer = issuerThen(calls)(_ =>
+        refreshStarted.complete(()).void >> IO.never.onCancel(refreshCancelled.complete(()).void)
+      )
+      allocated <- UpstreamCredentials.withBackend[IO](oauthConfig, issuer, marginOf20s).allocated
+      (credential, release) = allocated
+      initial <- credential.authenticate(request)
+      // At 85s `token-1` is due for refresh (>= 80s) and still valid (< 100s), so `fallback = Some(cached)`.
+      _ <- IO.sleep(85.seconds)
+      waiter1 <- credential.authenticate(request).start
+      _ <- refreshStarted.get
+      waiter2 <- credential.authenticate(request).start
+      _ <- IO.sleep(10.millis)
+      _ <- release
+      result1 <- waiter1.joinWithNever.timeoutTo(
+        1.second,
+        IO.raiseError(new AssertionError("waiter1 hung after release"))
+      )
+      result2 <- waiter2.joinWithNever.timeoutTo(
+        1.second,
+        IO.raiseError(new AssertionError("waiter2 hung after release"))
+      )
+      afterClose <- credential.authenticate(request)
+      wasCancelled <- refreshCancelled.tryGet
+    } yield (initial, result1, result2, afterClose, wasCancelled)
+
+    TestControl.executeEmbed(program).map { case (initial, result1, result2, afterClose, wasCancelled) =>
+      assertEquals(initial.map(authorizationHeaders), Right(List("Bearer token-1")))
+      assertEquals(result1.left.toOption, Some(UpstreamCredentials.Failure.Transport))
+      assertEquals(result2.left.toOption, Some(UpstreamCredentials.Failure.Transport))
+      assertEquals(afterClose.left.toOption, Some(UpstreamCredentials.Failure.Transport))
+      assertEquals(wasCancelled, Some(()))
+    }
+  }
+
   test("a monotonic clock failure during completion still clears refreshing and completes waiters") {
     val program = for {
       monotonicReads <- Ref.of[IO, Int](0)
@@ -1104,6 +1183,46 @@ final class UpstreamCredentialsSuite extends KuiIOSuite {
       override def start[A](fa: IO[A]): IO[Fiber[IO, Throwable, A]] =
         armed.getAndSet(false).flatMap { shouldGate =>
           if shouldGate then base.start(spawned.complete(()) *> hold.get *> fa)
+          else base.start(fa)
+        }
+    }
+
+  private def uncancelablyGatedStartAsync(
+      base: Async[IO],
+      armed: Ref[IO, Boolean],
+      spawned: Deferred[IO, Unit],
+      hold: Deferred[IO, Unit]
+  ): Async[IO] =
+    new Async[IO] {
+      export base.{
+        canceled,
+        cede,
+        cont,
+        deferred,
+        evalOn,
+        executionContext,
+        flatMap,
+        forceR,
+        handleErrorWith,
+        monotonic,
+        onCancel,
+        pure,
+        raiseError,
+        realTime,
+        ref,
+        suspend,
+        tailRecM,
+        uncancelable
+      }
+      override def unique: IO[Unique.Token] = base.unique
+      override protected def sleep(time: FiniteDuration): IO[Unit] = base.sleep(time: Duration)
+      override def racePair[A, B](fa: IO[A], fb: IO[B]): IO[Either[
+        (Outcome[IO, Throwable, A], Fiber[IO, Throwable, B]),
+        (Fiber[IO, Throwable, A], Outcome[IO, Throwable, B])
+      ]] = base.racePair(fa, fb)
+      override def start[A](fa: IO[A]): IO[Fiber[IO, Throwable, A]] =
+        armed.getAndSet(false).flatMap { shouldGate =>
+          if shouldGate then base.start(base.uncancelable(_ => spawned.complete(()) *> hold.get *> fa))
           else base.start(fa)
         }
     }

@@ -687,4 +687,107 @@ final class ClusterSecuritySuite extends KuiSuite {
       assert(loadWithPolicy(yaml, UrlPolicy.Dev, env).isRight)
     }
   }
+
+  test("sslSettingsUnderPlaintextAndSaslPlaintextAreRefusedWithoutLeakingSecrets") {
+    val plaintextWithSsl = cluster(
+      """        ssl:
+        |          verifyHostname: false
+        |          truststore:
+        |            location: /etc/kui/ca.p12
+        |            password: plaintext-trust-secret-canary
+        |          keyPassword: plaintext-key-secret-canary""".stripMargin
+    )
+    load(plaintextWithSsl) match {
+      case Left(errors) =>
+        assertEquals(
+          errors.problems.toList.map(_.key).sorted,
+          List(
+            "kui.clusters.0.security.ssl.keyPassword",
+            "kui.clusters.0.security.ssl.truststore.location",
+            "kui.clusters.0.security.ssl.truststore.password",
+            "kui.clusters.0.security.ssl.verifyHostname"
+          )
+        )
+        assert(!errors.render.contains("plaintext-trust-secret-canary"), errors.render)
+        assert(!errors.render.contains("plaintext-key-secret-canary"), errors.render)
+      case Right(_) => fail("expected PLAINTEXT with ssl.* settings to fail")
+    }
+
+    val saslPlaintextWithSslAndBadSasl = cluster(
+      """        protocol: SASL_PLAINTEXT
+        |        mechanism: PLAIN
+        |        ssl:
+        |          truststore:
+        |            inline: sasl-plaintext-inline-secret-canary
+        |          enabledProtocols: [TLSv1.3]""".stripMargin
+    )
+    load(saslPlaintextWithSslAndBadSasl) match {
+      case Left(errors) =>
+        assertEquals(
+          errors.problems.toList.map(_.key).sorted,
+          List(
+            "kui.clusters.0.security.password",
+            "kui.clusters.0.security.ssl.enabledProtocols",
+            "kui.clusters.0.security.ssl.truststore.inline",
+            "kui.clusters.0.security.username"
+          )
+        )
+        assert(!errors.render.contains("sasl-plaintext-inline-secret-canary"), errors.render)
+      case Right(_) => fail("expected SASL_PLAINTEXT with ssl.* and missing SASL fields to fail")
+    }
+  }
+
+  test("saslSslAccumulatesTlsErrorsAlongsideUnknownOrIncompleteSaslMechanismErrors") {
+    val unknownMechanismWithTlsError = cluster(
+      """        protocol: SASL_SSL
+        |        mechanism: BOGUS_MECH
+        |        ssl:
+        |          verifyHostname: maybe
+        |          truststore:
+        |            type: JKS""".stripMargin
+    )
+    assertEquals(
+      problemKeys(unknownMechanismWithTlsError),
+      List(
+        "kui.clusters.0.security.mechanism",
+        "kui.clusters.0.security.ssl.truststore.type",
+        "kui.clusters.0.security.ssl.verifyHostname"
+      )
+    )
+
+    val missingSaslFieldsWithTlsError = cluster(
+      """        protocol: SASL_SSL
+        |        mechanism: SCRAM-SHA-512
+        |        ssl:
+        |          keystore:
+        |            password: env:ORPHAN_PW
+        |            type: BOGUS""".stripMargin
+    )
+    assertEquals(
+      problemKeys(missingSaslFieldsWithTlsError),
+      List(
+        "kui.clusters.0.security.password",
+        "kui.clusters.0.security.ssl.keystore.password",
+        "kui.clusters.0.security.ssl.keystore.type",
+        "kui.clusters.0.security.username"
+      )
+    )
+  }
+
+  test("orphanedStoreTypeWithoutLocationOrInlineIsRejectedApplicativelyWithOrphanedPassword") {
+    val yaml = securedCluster("""          truststore:
+                                |            type: JKS
+                                |          keystore:
+                                |            type: BOGUS
+                                |            password: env:KEYSTORE_PW""".stripMargin)
+
+    assertEquals(
+      problemKeys(yaml),
+      List(
+        "kui.clusters.0.security.ssl.keystore.password",
+        "kui.clusters.0.security.ssl.keystore.type",
+        "kui.clusters.0.security.ssl.truststore.type"
+      )
+    )
+  }
 }

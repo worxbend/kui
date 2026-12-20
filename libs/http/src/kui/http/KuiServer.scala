@@ -1,5 +1,6 @@
 package kui.http
 
+import java.io.IOException
 import java.net.BindException
 import java.util.concurrent.atomic.AtomicReference
 
@@ -178,9 +179,13 @@ object KuiServer {
         .addEndpoints(routes)
       binding <- Resource.make(start(server, config, logger))(b => Async[F].defer(b.stop()))
       _ <- Resource.eval(
-        logger.info(
-          Map("host" -> binding.hostName, "port" -> binding.port.toString, "basePath" -> basePath)
-        )(s"listening on http://${binding.hostName}:${binding.port}${basePath}")
+        Async[F]
+          .defer(
+            logger.info(
+              Map("host" -> binding.hostName, "port" -> binding.port.toString, "basePath" -> basePath)
+            )(s"listening on http://${binding.hostName}:${binding.port}${basePath}")
+          )
+          .handleError(_ => ())
       )
     } yield ServerBinding(binding.hostName, binding.port, basePath)
   }
@@ -415,11 +420,21 @@ object KuiServer {
       logger: StructuredLogger[F]
   ): F[sttp.tapir.server.netty.cats.NettyCatsServerBinding[F]] =
     server.start().handleErrorWith {
-      case bind: BindException =>
+      case bind if isPortInUse(bind) =>
         val message =
           s"cannot bind ${config.host.value}:${config.port.value} — the port is already in use. " +
             "KUI does not fall back to another port; free this one or configure kui.server.port."
-        logger.error(bind)(message) *> Async[F].raiseError(new BindException(message))
+        Async[F].defer(logger.error(bind)(message)).handleError(_ => ()) *>
+          Async[F].raiseError(new BindException(message))
       case other => Async[F].raiseError(other)
+    }
+
+  private def isPortInUse(error: Throwable): Boolean =
+    error match {
+      case _: BindException => true
+      case io: IOException =>
+        io.getClass.getName == "io.netty.channel.unix.Errors$NativeIoException" &&
+        Option(io.getMessage).exists(msg => msg.contains("bind(") && msg.contains("Address already in use"))
+      case _ => false
     }
 }

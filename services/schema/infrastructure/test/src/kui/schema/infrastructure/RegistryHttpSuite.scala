@@ -974,4 +974,42 @@ final class RegistryHttpSuite extends KuiIOSuite {
       assertEquals(paths, List("/subjects/orders-value/versions", "/subjects/orders-value/versions/latest"))
     }
   }
+
+  test("versions deduplicates repeated positive version numbers while dropping non-positive entries") {
+    registry { case "/subjects/orders-value/versions" => (StatusCode.Ok, "[3,1,2,2,0,-1,3,1]") }
+      .versions(orders)
+      .map(_.map(_.map(_.map(_.value))))
+      .assertEquals(Right(Some(List(1, 2, 3))))
+  }
+
+  test(
+    "summary emits versionCount = None instead of Some(0) on empty/non-positive versions and deduplicates"
+  ) {
+    val emptyVersions = registry {
+      case "/subjects/orders-value/versions" => (StatusCode.Ok, "[]")
+      case "/subjects/orders-value/versions/latest" => (StatusCode.NotFound, "")
+      case "/config/orders-value" => (StatusCode.Ok, """{"compatibilityLevel":"FULL"}""")
+    }.summary(orders)
+
+    val nonPositiveOnly = registry {
+      case "/subjects/orders-value/versions" => (StatusCode.Ok, "[0,-1,-2]")
+      case "/subjects/orders-value/versions/latest" => (StatusCode.NotFound, "")
+    }.summary(orders)
+
+    val duplicatedVersions = registry {
+      case "/subjects/orders-value/versions" => (StatusCode.Ok, "[1,2,2,7,7,0]")
+      case "/subjects/orders-value/versions/latest" =>
+        (StatusCode.Ok, """{"version":7,"id":11,"schema":"\"string\""}""")
+    }.summary(orders)
+
+    for {
+      empty <- emptyVersions
+      nonPos <- nonPositiveOnly
+      deduped <- duplicatedVersions
+    } yield {
+      assertEquals(empty.map(_.map(_.versionCount)), Right(Some(None)))
+      assertEquals(nonPos.map(_.map(_.versionCount)), Right(Some(None)))
+      assertEquals(deduped.map(_.map(_.versionCount)), Right(Some(Some(3))))
+    }
+  }
 }

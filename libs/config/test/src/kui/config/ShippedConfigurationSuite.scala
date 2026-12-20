@@ -103,7 +103,7 @@ final class ShippedConfigurationSuite extends KuiSuite {
         "KUI_ANALYTICS_PASSWORD" -> "an-analytics-password",
         "KUI_ANALYTICS_TRUSTSTORE_PASSWORD" -> "a-truststore-password",
         "KUI_CURSOR_KEY" -> "a-cursor-key-long-enough-to-be-accepted",
-        "KUI_STORE_ENCRYPTION_KEY" -> "a-store-encryption-key",
+        "KUI_STORE_ENCRYPTION_KEY" -> "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
         "KUI_STORE_PASSWORD" -> "a-store-password"
       )
     )
@@ -561,7 +561,7 @@ final class ShippedConfigurationSuite extends KuiSuite {
       "KUI_ANALYTICS_PASSWORD" -> "an-analytics-password",
       "KUI_ANALYTICS_TRUSTSTORE_PASSWORD" -> "a-truststore-password",
       "KUI_CURSOR_KEY" -> "a-cursor-key-long-enough-to-be-accepted",
-      "KUI_STORE_ENCRYPTION_KEY" -> "a-store-encryption-key",
+      "KUI_STORE_ENCRYPTION_KEY" -> "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
       "KUI_STORE_PASSWORD" -> "a-store-password"
     )
 

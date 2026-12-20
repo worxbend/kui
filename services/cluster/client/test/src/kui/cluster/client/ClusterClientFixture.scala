@@ -69,7 +69,7 @@ object ClusterClientFixture {
       /** `None` means the change stream cannot be opened at all. */
       events: Option[Stream[IO, Byte]] = Some(Stream.never[IO]),
       streamStatus: StatusCode = StatusCode.Ok,
-      streamHeaders: List[Header] = Nil,
+      streamHeaders: List[Header] = List(Header("Content-Type", "text/event-stream; charset=utf-8")),
       streamOverride: Option[IO[sttp.client4.Response[StubBody]]] = None,
       beforeProfileAnswer: IO[Unit] = IO.unit,
       listOverride: Option[IO[sttp.client4.Response[StubBody]]] = None,
@@ -88,7 +88,8 @@ object ClusterClientFixture {
       ifNoneMatch: Option[String],
       followRedirects: Boolean = false,
       maxResponseBodyLength: Option[Long] = None,
-      readTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.Duration.Undefined
+      readTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.Duration.Undefined,
+      headers: List[Header] = Nil
   )
 
   final class Fake(
@@ -128,7 +129,8 @@ object ClusterClientFixture {
                 ifNoneMatch,
                 request.options.followRedirects,
                 request.options.maxResponseBodyLength,
-                request.options.readTimeout
+                request.options.readTimeout,
+                request.headers.toList
               )
             ) >>
             behaviour.get.flatMap(current =>

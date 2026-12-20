@@ -148,15 +148,76 @@ private[config] object ConfigLayers {
       fromCli ++ fromEnv ++ fromFiles
     }
 
-    /** Numeric member names directly under `prefix`, in ascending order, across all three layers. */
-    def indicesOf(prefix: String): List[Int] = {
+    /** Direct member names under a list-shaped `prefix` across CLI, environment, and YAML documents, keeping
+      * each member's highest-precedence source.
+      */
+    private def listMembersOf(prefix: String): Map[String, ConfigSourceName] = {
       val dotted = s"$prefix."
-      val fromCli = cli.keySet.filter(_.startsWith(dotted)).map(_.drop(dotted.length).takeWhile(_ != '.'))
       val envPrefix = s"${Layers.envName(prefix)}_"
-      val fromEnv =
-        env.keySet.filter(_.startsWith(envPrefix)).map(_.drop(envPrefix.length).takeWhile(_ != '_'))
-      val fromFiles = files.flatMap(document => Layers.membersOf(document.json, prefix)).toSet
-      (fromCli ++ fromEnv ++ fromFiles).toList.flatMap(_.toIntOption).filter(_ >= 0).distinct.sorted
+
+      val fromFiles: Map[String, ConfigSourceName] =
+        files.foldLeft(Map.empty[String, ConfigSourceName]) { (acc, document) =>
+          Layers.membersOf(document.json, prefix).foldLeft(acc) { (inner, member) =>
+            inner.updated(member, ConfigSourceName.File(document.path))
+          }
+        }
+
+      val fromEnv: Map[String, ConfigSourceName] =
+        env.keySet.foldLeft(Map.empty[String, ConfigSourceName]) { (acc, key) =>
+          if key.startsWith(envPrefix) then
+            acc.updated(Layers.envListMember(key.drop(envPrefix.length)), ConfigSourceName.Env)
+          else acc
+        }
+
+      val fromCli: Map[String, ConfigSourceName] =
+        cli.keySet.foldLeft(Map.empty[String, ConfigSourceName]) { (acc, key) =>
+          if key.startsWith(dotted) then
+            acc.updated(key.drop(dotted.length).takeWhile(_ != '.'), ConfigSourceName.Cli)
+          else acc
+        }
+
+      fromFiles ++ fromEnv ++ fromCli
+    }
+
+    /** Canonical non-negative numeric member names directly under `prefix`, in ascending order, across all
+      * three layers. Non-numeric, negative, and leading-zero member names are excluded here and rejected by
+      * [[validatedIndicesOf]].
+      */
+    def indicesOf(prefix: String): List[Int] =
+      listMembersOf(prefix).keysIterator
+        .flatMap(Layers.canonicalIndex)
+        .toList
+        .distinct
+        .sorted
+
+    /** Extracts canonical non-negative list indices under `prefix` and reports any non-numeric, negative, or
+      * leading-zero member names as [[ConfigProblem]]s naming the offending key and its originating layer.
+      */
+    def validatedIndicesOf(
+        prefix: String,
+        what: String,
+        sampleLeaves: List[String] = Nil
+    ): (List[Int], Problems[Unit]) = {
+      val members = listMembersOf(prefix)
+      members.keys.toList.partitionMap(raw => Layers.canonicalIndex(raw).toRight(raw)) match {
+        case (invalid, valid) =>
+          val problems: Problems[Unit] = invalid.sorted.map { name =>
+            val source = members.getOrElse(
+              name,
+              firstSourceOf(this, sampleLeaves.map(leaf => s"$prefix.$name.$leaf"))
+            )
+            ConfigProblem(
+              s"$prefix.$name",
+              s"is not a list entry; '$prefix' is a list of $what, so each entry must be a YAML '- ' " +
+                "item or a canonical non-negative index (0, 1, 2, ...)",
+              source
+            )
+          } match {
+            case Nil => ().validNel
+            case first :: rest => NonEmptyList(first, rest).invalid
+          }
+          (valid.sorted, problems)
+      }
     }
 
     /** Environment variable names under `prefix`, used to refuse file-only raw Kafka properties in env. */
@@ -174,6 +235,21 @@ private[config] object ConfigLayers {
       * like `schema-registry` has a spellable environment name.
       */
     def envName(key: String): String = key.toUpperCase(Locale.ROOT).replace('.', '_').replace('-', '_')
+
+    private[config] def canonicalIndex(raw: String): Option[Int] =
+      raw.toIntOption.filter(i => i >= 0 && i.toString == raw)
+
+    /** Extracts the direct list-member segment from the suffix of an environment variable name after the list
+      * prefix's trailing underscore. A leading underscore (produced when a negative index `-N` is encoded as
+      * `_N` in `KUI_<PREFIX>__N_<LEAF>`) is preserved as `-N` so negative indices are reported explicitly
+      * instead of silently dropped.
+      */
+    private[config] def envListMember(rest: String): String =
+      if rest.startsWith("_") then {
+        val segment = rest.drop(1).takeWhile(_ != '_')
+        if segment.nonEmpty then s"-${segment.toLowerCase(Locale.ROOT)}"
+        else rest.takeWhile(_ == '_')
+      } else rest.takeWhile(_ != '_').toLowerCase(Locale.ROOT)
 
     /** Reads one dotted path out of a parsed document, rendering the leaf as text. */
     def at(json: Json, key: String): Option[String] =

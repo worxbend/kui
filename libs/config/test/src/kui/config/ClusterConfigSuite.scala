@@ -298,4 +298,79 @@ final class ClusterConfigSuite extends KuiSuite {
     assert(found.head.problem.contains("MISSING_CLUSTER_PROP_PW"), found.head.problem)
     assert(!found.head.render.contains("present-auth-canary"), found.head.render)
   }
+
+  test("partial schemaRegistry and ksql blocks without url are rejected instead of ignored") {
+    val file = ConfigFixtures.yaml(
+      """kui:
+        |  clusters:
+        |    - name: Partial Ecosystem
+        |      bootstrapServers: broker:9092
+        |      schemaRegistry:
+        |        callTimeout: 10s
+        |        auth:
+        |          type: basic
+        |          username: kui
+        |          password: sr-partial-secret-canary
+        |      ksql:
+        |        callTimeout: 30s
+        |        streamTimeout: 10s
+        |        auth:
+        |          type: basic
+        |          username: kui
+        |          password: ksql-partial-secret-canary
+        |""".stripMargin
+    )
+
+    val found = problems(load(List(file)))
+    assertEquals(
+      found.map(_.key),
+      List(
+        "kui.clusters.0.ksql.streamTimeout",
+        "kui.clusters.0.ksql.url",
+        "kui.clusters.0.schemaRegistry.url"
+      )
+    )
+    val rendered = found.map(_.render).mkString("\n")
+    assert(!rendered.contains("sr-partial-secret-canary"), rendered)
+    assert(!rendered.contains("ksql-partial-secret-canary"), rendered)
+  }
+
+  test("cluster id validation accumulates alongside other cluster errors without duplicating name errors") {
+    val badExplicitId = ConfigFixtures.yaml(
+      """kui:
+        |  clusters:
+        |    - name: Good Name
+        |      id: "Not A Valid Id"
+        |      bootstrapServers: ""
+        |""".stripMargin
+    )
+    assertEquals(
+      problems(load(List(badExplicitId))).map(_.key),
+      List("kui.clusters.0.bootstrapServers", "kui.clusters.0.id")
+    )
+
+    val unslugifiableName = ConfigFixtures.yaml(
+      """kui:
+        |  clusters:
+        |    - name: "!!!"
+        |      bootstrapServers: ""
+        |""".stripMargin
+    )
+    assertEquals(
+      problems(load(List(unslugifiableName))).map(_.key),
+      List("kui.clusters.0.bootstrapServers", "kui.clusters.0.id")
+    )
+
+    val missingNameNoExplicitId = ConfigFixtures.yaml(
+      """kui:
+        |  clusters:
+        |    - name: ""
+        |      bootstrapServers: ""
+        |""".stripMargin
+    )
+    assertEquals(
+      problems(load(List(missingNameNoExplicitId))).map(_.key),
+      List("kui.clusters.0.bootstrapServers", "kui.clusters.0.name")
+    )
+  }
 }

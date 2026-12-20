@@ -130,43 +130,48 @@ object ClusterSecurityConfig {
       secrets: Map[String, Secret[String]]
   )(ref: (String, SecretRef)): Option[Secret[String]] = secrets.get(ref._1)
 
+  private val NonSslLeaves: List[String] = List(
+    "protocol",
+    "mechanism",
+    "username",
+    "password",
+    "serviceName",
+    "principal",
+    "keytab",
+    "useTicketCache",
+    "storeKey",
+    "tokenEndpoint",
+    "clientId",
+    "clientSecret",
+    "scope",
+    "profile",
+    "roleArn",
+    "stsRegion",
+    "namespace"
+  )
+
+  private val SslLeaves: List[String] = List(
+    "ssl.verifyHostname",
+    "ssl.enabledProtocols",
+    "ssl.cipherSuites",
+    "ssl.keyPassword",
+    "ssl.truststore.location",
+    "ssl.truststore.inline",
+    "ssl.truststore.password",
+    "ssl.truststore.type",
+    "ssl.keystore.location",
+    "ssl.keystore.inline",
+    "ssl.keystore.password",
+    "ssl.keystore.type"
+  )
+
   /** Everything the decoder reads, so a caller can register the keys with an unknown-key check.
     *
     * Returned rather than written down twice: a key that is decoded but not registered becomes an "unknown
     * configuration key" error on a perfectly valid file, which is the bug this list prevents.
     */
   def keysUnder(prefix: String): List[String] =
-    List(
-      "protocol",
-      "mechanism",
-      "username",
-      "password",
-      "serviceName",
-      "principal",
-      "keytab",
-      "useTicketCache",
-      "storeKey",
-      "tokenEndpoint",
-      "clientId",
-      "clientSecret",
-      "scope",
-      "profile",
-      "roleArn",
-      "stsRegion",
-      "namespace",
-      "ssl.verifyHostname",
-      "ssl.enabledProtocols",
-      "ssl.cipherSuites",
-      "ssl.keyPassword",
-      "ssl.truststore.location",
-      "ssl.truststore.inline",
-      "ssl.truststore.password",
-      "ssl.truststore.type",
-      "ssl.keystore.location",
-      "ssl.keystore.inline",
-      "ssl.keystore.password",
-      "ssl.keystore.type"
-    ).map(leaf => s"$prefix.$leaf")
+    (NonSslLeaves ++ SslLeaves).map(leaf => s"$prefix.$leaf")
 
   /** Path patterns for every security key under `prefix`, accepting both scalar values and YAML lists. */
   private[config] def keyPatterns(prefix: String): List[List[String]] =
@@ -189,8 +194,11 @@ object ClusterSecurityConfig {
     val reader = Reader(prefix, lookup, policy)
     reader.enumerated("protocol", Protocols, "PLAINTEXT").andThen {
       case "PLAINTEXT" =>
-        (rejectMechanism(reader, "PLAINTEXT"), draft(Map.empty, _ => ClusterSecurity.Plaintext).validNel)
-          .mapN((_, plaintext) => plaintext)
+        (
+          rejectMechanism(reader, "PLAINTEXT"),
+          rejectTls(reader, "PLAINTEXT"),
+          draft(Map.empty, _ => ClusterSecurity.Plaintext).validNel
+        ).mapN((_, _, plaintext) => plaintext)
       case "SSL" =>
         (rejectMechanism(reader, "SSL"), reader.tls)
           .mapN((_, tls) => draft(tls.secretRefs, secrets => ClusterSecurity.Ssl(tls.assemble(secrets))))
@@ -218,6 +226,26 @@ object ClusterSecurityConfig {
               "set protocol to SASL_PLAINTEXT or SASL_SSL, or remove the mechanism"
           )
           .invalidNel
+    }
+
+  /** Any `ssl.*` key under a protocol without TLS is refused, not ignored.
+    *
+    * Silently dropping TLS settings when `protocol` is `PLAINTEXT` (the default) or `SASL_PLAINTEXT`
+    * downgrades an operator's intended encrypted connection to plaintext without warning. Never echoes raw
+    * values because `ssl.*` includes passwords and inline store material.
+    */
+  private def rejectTls(reader: Reader, protocol: String): Problems[Unit] =
+    SslLeaves
+      .filter(leaf => reader.raw(leaf).map(_.trim).exists(_.nonEmpty))
+      .map { leaf =>
+        reader.problem(
+          leaf,
+          s"is only meaningful for a TLS protocol, and protocol is $protocol; " +
+            "set protocol to SSL or SASL_SSL, or remove the ssl.* setting"
+        )
+      } match {
+      case Nil => ().validNel
+      case first :: rest => NonEmptyList(first, rest).invalid
     }
 
   /** Follows the `env:` and `file:` references the draft collected.
@@ -279,14 +307,15 @@ object ClusterSecurityConfig {
       withTls: Boolean
   ): Problems[ClusterSecurityDraft] = {
     val tls: Problems[Option[TlsDraft]] =
-      if withTls then reader.tls.map(Some(_)) else None.validNel
-    (reader.required("mechanism", Mechanisms), tls).tupled.andThen { (mechanism, tlsDraft) =>
-      mechanismDraft(reader, mechanism).map { (refs, build) =>
-        draft(
-          refs ++ tlsDraft.fold(Map.empty[String, SecretRef])(_.secretRefs),
-          secrets => ClusterSecurity.Sasl(protocol, build(secrets), tlsDraft.map(_.assemble(secrets)))
-        )
-      }
+      if withTls then reader.tls.map(Some(_))
+      else rejectTls(reader, "SASL_PLAINTEXT").as(None)
+    val mechanism: Problems[MechanismDraft] =
+      reader.required("mechanism", Mechanisms).andThen(mechanismDraft(reader, _))
+    (mechanism, tls).mapN { case ((refs, build), tlsDraft) =>
+      draft(
+        refs ++ tlsDraft.fold(Map.empty[String, SecretRef])(_.secretRefs),
+        secrets => ClusterSecurity.Sasl(protocol, build(secrets), tlsDraft.map(_.assemble(secrets)))
+      )
     }
   }
 
@@ -525,6 +554,7 @@ object ClusterSecurityConfig {
       val location = raw(s"ssl.$which.location").map(_.trim).filter(_.nonEmpty)
       val inline = raw(s"ssl.$which.inline").map(_.trim).filter(_.nonEmpty)
       val password = optionalSecret(s"ssl.$which.password")
+      val rawType = raw(s"ssl.$which.type").map(_.trim).filter(_.nonEmpty)
       (location, inline) match {
         case (Some(_), Some(_)) =>
           problem(
@@ -532,15 +562,25 @@ object ClusterSecurityConfig {
             s"cannot be set together with ssl.$which.inline; a store comes from a path or from inline base64, not both"
           ).invalidNel
         case (None, None) =>
-          password match {
+          val orphanPassword: Problems[Unit] = password match {
             case Some(_) =>
               problem(
                 s"ssl.$which.password",
                 s"cannot be set without ssl.$which.location or ssl.$which.inline; " +
                   s"configure a $which source or remove the password"
               ).invalidNel
-            case None => None.validNel
+            case None => ().validNel
           }
+          val orphanType: Problems[Unit] = rawType match {
+            case Some(_) =>
+              problem(
+                s"ssl.$which.type",
+                s"cannot be set without ssl.$which.location or ssl.$which.inline; " +
+                  s"configure a $which source or remove the store type"
+              ).invalidNel
+            case None => ().validNel
+          }
+          (orphanPassword, orphanType).mapN((_, _) => None)
         case (Some(path), None) =>
           storeType(which).map(kind => Some((StoreSourceDraft.FromPath(path), password, kind)))
         case (None, Some(rawInline)) =>

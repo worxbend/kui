@@ -789,4 +789,177 @@ final class ValidationSuite extends KuiSuite {
     assert(load(List(validFile), policy = UrlPolicy.Strict).isRight)
     assert(SafeUrl.from("https://example.com/path?a=1#frag", UrlPolicy.Strict).isRight)
   }
+
+  test("non-numeric YAML map keys on list-shaped sections fail closed instead of dropping rules") {
+    val rbacMapFile = ConfigFixtures.yaml(
+      """kui:
+        |  rbac:
+        |    roles:
+        |      developers:
+        |        name: developers
+        |        clusters: [local]
+        |        subjects:
+        |          - provider: FORM
+        |            kind: group
+        |            value: devs
+        |        permissions:
+        |          - resource: TOPIC
+        |            value: ".*"
+        |            actions: [VIEW]
+        |    defaultRole:
+        |      permissions:
+        |        readonly:
+        |          resource: TOPIC
+        |          value: ".*"
+        |          actions: [VIEW]
+        |""".stripMargin
+    )
+    val rbacProblems = problems(load(List(rbacMapFile)))
+    assertEquals(
+      rbacProblems.map(p => (p.key, p.source)).sortBy(_._1),
+      List(
+        ("kui.rbac.defaultRole.permissions.readonly", ConfigSourceName.File(rbacMapFile.toString)),
+        ("kui.rbac.roles.developers", ConfigSourceName.File(rbacMapFile.toString))
+      )
+    )
+
+    val rbacNestedMapFile = ConfigFixtures.yaml(
+      """kui:
+        |  rbac:
+        |    roles:
+        |      - name: developers
+        |        clusters: [local]
+        |        subjects:
+        |          devs:
+        |            provider: FORM
+        |            kind: group
+        |            value: devs
+        |        permissions:
+        |          topics:
+        |            resource: TOPIC
+        |            value: ".*"
+        |            actions: [VIEW]
+        |""".stripMargin
+    )
+    val rbacNestedKeys = problems(load(List(rbacNestedMapFile))).map(_.key).toSet
+    assert(rbacNestedKeys.contains("kui.rbac.roles.0.subjects.devs"), rbacNestedKeys.toString)
+    assert(rbacNestedKeys.contains("kui.rbac.roles.0.permissions.topics"), rbacNestedKeys.toString)
+
+    val maskingAndEcosystemFile = ConfigFixtures.yaml(
+      """kui:
+        |  clusters:
+        |    - name: prod
+        |      bootstrapServers: "kafka:9092"
+        |      masking:
+        |        pii:
+        |          kind: remove
+        |          fields: [ssn]
+        |      serde:
+        |        patterns:
+        |          orders:
+        |            serde: String
+        |            topicValuesPattern: "orders.*"
+        |      connect:
+        |        primary:
+        |          url: "http://connect:8083"
+        |""".stripMargin
+    )
+    val clusterListProblems = problems(load(List(maskingAndEcosystemFile)))
+    assertEquals(
+      clusterListProblems.map(p => (p.key, p.source)).sortBy(_._1),
+      List(
+        ("kui.clusters.0.connect.primary", ConfigSourceName.File(maskingAndEcosystemFile.toString)),
+        ("kui.clusters.0.masking.pii", ConfigSourceName.File(maskingAndEcosystemFile.toString)),
+        ("kui.clusters.0.serde.patterns.orders", ConfigSourceName.File(maskingAndEcosystemFile.toString))
+      )
+    )
+
+    val clustersAndUsersMapFile = ConfigFixtures.yaml(
+      """kui:
+        |  clusters:
+        |    prod:
+        |      name: prod
+        |      bootstrapServers: "kafka:9092"
+        |  auth:
+        |    users:
+        |      admin:
+        |        name: admin
+        |        passwordHash: "top-secret-hash-canary"
+        |""".stripMargin
+    )
+    val topProblems = problems(load(List(clustersAndUsersMapFile)))
+    assertEquals(
+      topProblems.map(p => (p.key, p.source)).sortBy(_._1),
+      List(
+        ("kui.auth.users.admin", ConfigSourceName.File(clustersAndUsersMapFile.toString)),
+        ("kui.clusters.prod", ConfigSourceName.File(clustersAndUsersMapFile.toString))
+      )
+    )
+    assert(!topProblems.map(_.render).mkString("\n").contains("top-secret-hash-canary"))
+  }
+
+  test("negative and leading-zero list indices from CLI and env are rejected across all list sections") {
+    val cliProblems = problems(
+      KuiConfigSource
+        .loadFrom[IO](
+          List(
+            "--kui.clusters.-1.name=neg",
+            "--kui.clusters.-1.bootstrapServers=broker:9092",
+            "--kui.clusters.0.name=ok",
+            "--kui.clusters.0.bootstrapServers=broker:9092",
+            "--kui.clusters.0.masking.-1.kind=remove",
+            "--kui.clusters.0.masking.01.kind=remove",
+            "--kui.clusters.0.connect.-1.url=http://connect:8083",
+            "--kui.auth.users.-1.name=ada",
+            "--kui.auth.users.-1.passwordHash=cli-hash-canary",
+            "--kui.rbac.roles.01.name=devs"
+          ),
+          Nil,
+          Map.empty,
+          UrlPolicy.Dev
+        )
+        .unsafeRunSync()
+    )
+    assertEquals(
+      cliProblems.map(p => (p.key, p.source)).sortBy(_._1),
+      List(
+        ("kui.auth.users.-1", ConfigSourceName.Cli),
+        ("kui.clusters.-1", ConfigSourceName.Cli),
+        ("kui.clusters.0.connect.-1", ConfigSourceName.Cli),
+        ("kui.clusters.0.masking.-1", ConfigSourceName.Cli),
+        ("kui.clusters.0.masking.01", ConfigSourceName.Cli),
+        ("kui.rbac.roles.01", ConfigSourceName.Cli)
+      )
+    )
+    assert(!cliProblems.map(_.render).mkString("\n").contains("cli-hash-canary"))
+
+    val envProblems = problems(
+      load(
+        Nil,
+        env = Map(
+          "KUI_CLUSTERS__1_NAME" -> "neg",
+          "KUI_CLUSTERS_0_NAME" -> "ok",
+          "KUI_CLUSTERS_0_BOOTSTRAPSERVERS" -> "broker:9092",
+          "KUI_CLUSTERS_0_MASKING_01_KIND" -> "remove",
+          "KUI_CLUSTERS_0_CONNECT_01_URL" -> "http://connect:8083",
+          "KUI_AUTH_USERS_01_NAME" -> "ada",
+          "KUI_AUTH_USERS_01_PASSWORDHASH" -> "env-hash-canary",
+          "KUI_RBAC_ROLES_01_NAME" -> "devs",
+          "KUI_RBAC_ROLES__1_NAME" -> "neg-role"
+        )
+      )
+    )
+    assertEquals(
+      envProblems.map(p => (p.key, p.source)).sortBy(_._1),
+      List(
+        ("kui.auth.users.01", ConfigSourceName.Env),
+        ("kui.clusters.-1", ConfigSourceName.Env),
+        ("kui.clusters.0.connect.01", ConfigSourceName.Env),
+        ("kui.clusters.0.masking.01", ConfigSourceName.Env),
+        ("kui.rbac.roles.-1", ConfigSourceName.Env),
+        ("kui.rbac.roles.01", ConfigSourceName.Env)
+      )
+    )
+    assert(!envProblems.map(_.render).mkString("\n").contains("env-hash-canary"))
+  }
 }

@@ -4,7 +4,7 @@ import munit.ScalaCheckSuite
 import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
 
-import kui.kernel.serde.SerdeName
+import kui.kernel.serde.{SerdeName, Target}
 import kui.testkit.Generators
 
 /** What the identifiers of KERN-001 promise, checked rather than described.
@@ -286,6 +286,35 @@ final class IdsSuite extends ScalaCheckSuite {
         case other => fail(s"expected Format error for '$raw', got $other")
       }
     }
+  }
+
+  test("SerdeName constants, Ordering[SerdeName], and Target.label match the Kafbat vocabulary") {
+    val constants: List[(SerdeName, String)] = List(
+      SerdeName.Fallback -> "Fallback",
+      SerdeName.String -> "String",
+      SerdeName.Int32 -> "Int32",
+      SerdeName.Int64 -> "Int64",
+      SerdeName.UInt32 -> "UInt32",
+      SerdeName.UInt64 -> "UInt64",
+      SerdeName.Uuid -> "UUID",
+      SerdeName.Base64 -> "Base64",
+      SerdeName.Hex -> "Hex",
+      SerdeName.Json -> "Json",
+      SerdeName.SchemaRegistry -> "SchemaRegistry"
+    )
+
+    assertEquals(constants.map(_._1.value), constants.map(_._2))
+    assertEquals(constants.map(_._1).distinct.size, constants.size)
+    constants.foreach { (serde, wire) =>
+      assertEquals(SerdeName.from(wire), Right(serde), clue = wire)
+    }
+
+    val unsorted = List(SerdeName.Uuid, SerdeName.Base64, SerdeName.SchemaRegistry, SerdeName.Fallback)
+    assertEquals(unsorted.sorted.map(_.value), List("Base64", "Fallback", "SchemaRegistry", "UUID"))
+
+    assertEquals(Target.Key.label, "key")
+    assertEquals(Target.Value.label, "value")
+    assertEquals(Target.values.toList.map(_.label), List("key", "value"))
   }
 
   test("ASCII identifier smart constructors reject trailing newlines and control characters") {

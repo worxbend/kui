@@ -10,6 +10,8 @@ import cats.effect.testkit.TestControl
 import fs2.Stream
 import io.circe.Json
 import munit.CatsEffectSuite
+import org.typelevel.otel4s.metrics.{KuiTestFailingCounterMeter, Meter}
+import org.typelevel.otel4s.trace.{Tracer, TracerProvider}
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.tapir.{Endpoint, PublicEndpoint}
 
@@ -532,6 +534,59 @@ final class TopicOverviewUseCaseSuite extends CatsEffectSuite {
       assert(isReporting, "ConsumerGroupsSource must report isReportingTo == true for wrapped client")
       assertEquals(seen.count(_ == CapabilityKey(topicService, None)), 1)
       assertEquals(seen.count(_ == CapabilityKey(consumerService, None)), 1)
+    }
+  }
+
+  test("overview still returns Right(TopicOverviewDto) and counts sibling sections when counter.inc fails") {
+    val program = for {
+      recordedSections <- Ref.of[IO, List[String]](Nil)
+      failingMeter = KuiTestFailingCounterMeter { attrs =>
+        val section = attrs.collectFirst {
+          case attr if attr.key.name == "section" => attr.value.toString
+        }
+        section match {
+          case Some(TopicOverviewDto.TopicSection) =>
+            IO.raiseError(new RuntimeException("otel counter F-failure"))
+          case Some(TopicOverviewDto.ConsumerGroupsSection) =>
+            throw new IllegalStateException("otel counter synchronous throw")
+          case Some(other) => recordedSections.update(_ :+ other)
+          case None => IO.unit
+        }
+      }
+      failingTelemetry = new Telemetry[IO] {
+        def tracer(name: String): IO[Tracer[IO]] = TracerProvider.noop[IO].get(name)
+        def meter(name: String): IO[Meter[IO]] = IO.pure(failingMeter)
+      }
+      outcome <- (for {
+        logger <- Resource.eval(FakeStructuredLogger[IO])
+        registry <- CapabilityRegistry.resource[IO](
+          RegistryConfig.Default.copy(debounce = 1.millisecond),
+          Telemetry.noop[IO],
+          logger
+        )
+        signals <- Resource.eval(
+          CapabilitySignals.make[IO](RegistryConfig.Default, registry, List(topicService))
+        )
+        useCase <- TopicOverviewUseCase.resource[IO](
+          stubClient(topicService, IO.pure(Right(okResponse))),
+          signals,
+          failingTelemetry
+        )
+      } yield useCase).use(_.overview(cluster, topicName, principal, correlationId))
+      counted <- recordedSections.get
+    } yield (outcome, counted)
+
+    TestControl.executeEmbed(program).map { case (outcome, counted) =>
+      val dto = outcome.fold(err => fail(s"expected Right(TopicOverviewDto), got $err"), identity)
+      assertEquals(dto.topic, Section.Ok(sampleDetail, observedAt))
+      assertEquals(
+        counted.toSet,
+        Set(
+          TopicOverviewDto.ConnectorsSection,
+          TopicOverviewDto.AclsSection,
+          TopicOverviewDto.SchemasSection
+        )
+      )
     }
   }
 }

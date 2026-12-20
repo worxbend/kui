@@ -1,10 +1,12 @@
 package kui.kernel.browse
 
-import scala.concurrent.duration.{Duration, DurationInt}
+import scala.concurrent.duration.{Duration, DurationInt, DurationLong}
 
 import munit.ScalaCheckSuite
 import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
+
+import kui.kernel.ValidationError
 
 /** A budget's whole job is to reach zero and stay there.
   *
@@ -37,6 +39,20 @@ final class PollBudgetSuite extends ScalaCheckSuite {
         val left = budget.consume(records, bytes)
         assert(left.recordsLeft <= budget.recordsLeft)
         assert(left.bytesLeft <= budget.bytesLeft)
+    }
+  }
+
+  property("consumeIsAdditiveAcrossConsecutiveSteps") {
+    val genStep = for {
+      records <- Gen.chooseNum(0, 5000)
+      bytes <- Gen.chooseNum(0L, 50000L)
+      elapsedMs <- Gen.chooseNum(0L, 10000L)
+    } yield (records, bytes, elapsedMs.millis)
+
+    forAll(BrowseGenerators.pollBudget, genStep, genStep) { (budget, first, second) =>
+      val chained = budget.consume(first._1, first._2, first._3).consume(second._1, second._2, second._3)
+      val combined = budget.consume(first._1 + second._1, first._2 + second._2, first._3 + second._3)
+      assertEquals(chained, combined)
     }
   }
 
@@ -76,15 +92,56 @@ final class PollBudgetSuite extends ScalaCheckSuite {
   }
 
   test("aBudgetThatIsSpentBeforeItStartsIsRefused") {
-    assert(PollBudget.of(0, 1000L, 5.seconds).isLeft)
-    assert(PollBudget.of(-1, 1000L, 5.seconds).isLeft)
-    assert(PollBudget.of(10, 0L, 5.seconds).isLeft)
-    assert(PollBudget.of(10, -1L, 5.seconds).isLeft)
-    assert(PollBudget.of(10, 1000L, Duration.Zero).isLeft)
-    assert(PollBudget.of(10, 1000L, Duration.Zero - 1.second).isLeft)
-    assert(PollBudget.of(10, 1000L, 5.seconds, Some(0L)).isLeft)
-    assert(PollBudget.of(10, 1000L, 5.seconds, Some(-1L)).isLeft)
-    assert(PollBudget.of(10, 1000L, 5.seconds, Some(1024L)).isRight)
+    assertEquals(
+      PollBudget.of(0, 1000L, 5.seconds),
+      Left(ValidationError.Invariant("maxRecords", "must be greater than zero"))
+    )
+    assertEquals(
+      PollBudget.of(-1, 1000L, 5.seconds),
+      Left(ValidationError.Invariant("maxRecords", "must be greater than zero"))
+    )
+    assertEquals(
+      PollBudget.of(10, 0L, 5.seconds),
+      Left(ValidationError.Invariant("maxBytes", "must be greater than zero"))
+    )
+    assertEquals(
+      PollBudget.of(10, -1L, 5.seconds),
+      Left(ValidationError.Invariant("maxBytes", "must be greater than zero"))
+    )
+    assertEquals(
+      PollBudget.of(10, 1000L, Duration.Zero),
+      Left(ValidationError.Invariant("deadline", "must be greater than zero"))
+    )
+    assertEquals(
+      PollBudget.of(10, 1000L, Duration.Zero - 1.second),
+      Left(ValidationError.Invariant("deadline", "must be greater than zero"))
+    )
+    assertEquals(
+      PollBudget.of(10, 1000L, 5.seconds, Some(0L)),
+      Left(ValidationError.Invariant("throttleBytesPerSecond", "must be greater than zero when present"))
+    )
+    assertEquals(
+      PollBudget.of(10, 1000L, 5.seconds, Some(-1L)),
+      Left(ValidationError.Invariant("throttleBytesPerSecond", "must be greater than zero when present"))
+    )
+
+    val unthrottled = PollBudget.of(10, 1000L, 5.seconds)
+    assertEquals(unthrottled, Right(PollBudget.unsafe(10, 1000L, 5.seconds, None)))
+
+    val throttled = PollBudget.of(10, 1000L, 5.seconds, Some(1024L))
+    throttled match {
+      case Right(budget) =>
+        assertEquals(budget.maxRecords, 10)
+        assertEquals(budget.maxBytes, 1000L)
+        assertEquals(budget.deadline, 5.seconds)
+        assertEquals(budget.throttleBytesPerSecond, Some(1024L))
+        assertEquals(budget.recordsLeft, 10)
+        assertEquals(budget.bytesLeft, 1000L)
+        assertEquals(budget.timeLeft, 5.seconds)
+        assert(!budget.isExhausted)
+        assertEquals(budget.exhaustedDimension, None)
+      case Left(err) => fail(s"expected valid PollBudget, got $err")
+    }
   }
 
   test("aRefusedBudgetNamesTheFieldThatIsWrong") {

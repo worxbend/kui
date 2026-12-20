@@ -5,6 +5,7 @@ import scala.util.Try
 
 import cats.Monad
 import cats.effect.Async
+import cats.effect.std.Semaphore
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import org.apache.kafka.clients.admin.{
@@ -176,17 +177,20 @@ object OffsetLookup {
   final private class Impl[F[_]: Async](pool: AdminClientPool[F], log: Option[Logger[F]])
       extends OffsetLookup[F] {
 
+    private val MissingOffsetReason: SkipReason =
+      SkipReason.Failed(ErrorCode.UpstreamUnavailable, "the broker reported no offset")
+
     def endOffsets(
         conn: ClusterConnection,
         partitions: Set[TopicPartition]
     ): F[Either[KuiError, BatchResult[TopicPartition, Offset]]] =
-      lookup(conn, partitions.iterator.map(_ -> OffsetSpec.latest()).toMap).map(_.map(required))
+      lookupUniform(conn, partitions, OffsetSpec.latest()).map(_.map(required))
 
     def beginningOffsets(
         conn: ClusterConnection,
         partitions: Set[TopicPartition]
     ): F[Either[KuiError, BatchResult[TopicPartition, Offset]]] =
-      lookup(conn, partitions.iterator.map(_ -> OffsetSpec.earliest()).toMap).map(_.map(required))
+      lookupUniform(conn, partitions, OffsetSpec.earliest()).map(_.map(required))
 
     def offsetsForTimes(
         conn: ClusterConnection,
@@ -233,11 +237,17 @@ object OffsetLookup {
               val skipped = BatchResult[TopicPartition, Offset](Map.empty, unaskable)
               if askable.isEmpty then
                 logAllUnavailable(conn, unaskable.size).as((Right(skipped), Right(skipped)))
-              else
-                Async[F].both(
-                  listAskable(conn, askable, OffsetSpec.latest(), unaskable).map(_.map(required)),
-                  listAskable(conn, askable, OffsetSpec.earliest(), unaskable).map(_.map(required))
-                )
+              else {
+                val preparedChunks = prepareChunks(askable, conn.admin.partitionChunkSize)
+                Semaphore[F](AdminBatch.bounded(conn.admin.parallelism).toLong).flatMap { bulkhead =>
+                  Async[F].both(
+                    listAskable(conn, preparedChunks, OffsetSpec.latest(), unaskable, Some(bulkhead))
+                      .map(_.map(required)),
+                    listAskable(conn, preparedChunks, OffsetSpec.earliest(), unaskable, Some(bulkhead))
+                      .map(_.map(required))
+                  )
+                }
+              }
           }
 
     override def offsetWindow(
@@ -272,15 +282,24 @@ object OffsetLookup {
                   )
                 )
               else {
-                val beginF = listChunked(admin, conn, askable, OffsetSpec.earliest()).map(required)
-                val endF = listChunked(admin, conn, askable, OffsetSpec.latest()).map(required)
-                val timeF = timestampMs match {
-                  case None => Async[F].pure(BatchResult.empty[TopicPartition, Option[Offset]])
-                  case Some(at) => listChunked(admin, conn, askable, OffsetSpec.forTimestamp(at))
+                val preparedChunks = prepareChunks(askable, conn.admin.partitionChunkSize)
+                Semaphore[F](AdminBatch.bounded(conn.admin.parallelism).toLong).flatMap { bulkhead =>
+                  val shared = Some(bulkhead)
+                  val beginF =
+                    listChunkedUniform(admin, conn, preparedChunks, OffsetSpec.earliest(), shared)
+                      .map(required)
+                  val endF =
+                    listChunkedUniform(admin, conn, preparedChunks, OffsetSpec.latest(), shared)
+                      .map(required)
+                  val timeF = timestampMs match {
+                    case None => Async[F].pure(BatchResult.empty[TopicPartition, Option[Offset]])
+                    case Some(at) =>
+                      listChunkedUniform(admin, conn, preparedChunks, OffsetSpec.forTimestamp(at), shared)
+                  }
+                  Async[F]
+                    .both(beginF, Async[F].both(endF, timeF))
+                    .map { case (begin, (end, times)) => OffsetWindowResult(offline, begin, end, times) }
                 }
-                Async[F]
-                  .both(beginF, Async[F].both(endF, timeF))
-                  .map { case (begin, (end, times)) => OffsetWindowResult(offline, begin, end, times) }
               }
             }
           }
@@ -294,13 +313,45 @@ object OffsetLookup {
     private def required(
         result: BatchResult[TopicPartition, Option[Offset]]
     ): BatchResult[TopicPartition, Offset] = {
-      val present = result.values.collect { case (partition, Some(offset)) => partition -> offset }
-      val missing = result.values.collect { case (partition, None) =>
-        partition -> SkipReason.Failed(ErrorCode.UpstreamUnavailable, "the broker reported no offset")
+      val present = Map.newBuilder[TopicPartition, Offset]
+      val missing = List.newBuilder[(TopicPartition, SkipReason)]
+      result.values.foreach {
+        case (partition, Some(offset)) =>
+          val _ = present += (partition -> offset)
+        case (partition, None) =>
+          val _ = missing += (partition -> MissingOffsetReason)
       }
+      val missingEntries = missing.result()
+      val mergedSkipped =
+        if missingEntries.isEmpty then result.skipped
+        else result.skipped ++ missingEntries
 
-      BatchResult(present, result.skipped ++ missing)
+      BatchResult(present.result(), mergedSkipped)
     }
+
+    private def lookupUniform(
+        conn: ClusterConnection,
+        partitions: Set[TopicPartition],
+        spec: OffsetSpec
+    ): F[Either[KuiError, BatchResult[TopicPartition, Option[Offset]]]] =
+      if partitions.isEmpty then Async[F].pure(Right(BatchResult.empty[TopicPartition, Option[Offset]]))
+      else
+        pool
+          .run(conn, Operation) { admin =>
+            describePartitionStates(admin, conn, partitions).flatMap { unaskable =>
+              val askable = partitions.diff(unaskable.keySet)
+              val skipped = BatchResult[TopicPartition, Option[Offset]](Map.empty, unaskable)
+
+              if askable.isEmpty then logAllUnavailable(conn, unaskable.size).as(skipped)
+              else {
+                val preparedChunks = prepareChunks(askable, conn.admin.partitionChunkSize)
+                listChunkedUniform(admin, conn, preparedChunks, spec, bulkhead = None)
+                  .map(_.combine(skipped))
+              }
+            }
+          }
+          .attempt
+          .map(_.leftMap(KafkaErrorMapper.map(Operation, _, conn.admin.apiTimeout.toMillis)))
 
     /** One `listOffsets` call, chunked, with leaderless and unavailable partitions removed before it is sent.
       */
@@ -313,7 +364,7 @@ object OffsetLookup {
         pool
           .run(conn, Operation) { admin =>
             describePartitionStates(admin, conn, wanted.keySet).flatMap { unaskable =>
-              val askable = wanted.view.filterKeys(!unaskable.contains(_)).toMap
+              val askable = wanted.view.filterKeys(!unaskable.contains(_)).toList
 
               val skipped = BatchResult[TopicPartition, Option[Offset]](Map.empty, unaskable)
 
@@ -323,7 +374,7 @@ object OffsetLookup {
               else
                 AdminBatch
                   .chunkedBatch(
-                    askable.toList,
+                    askable,
                     conn.admin.partitionChunkSize,
                     conn.admin.parallelism
                   )(chunk => listChunk(admin, conn, chunk))
@@ -335,28 +386,45 @@ object OffsetLookup {
 
     private def listAskable(
         conn: ClusterConnection,
-        askable: Set[TopicPartition],
+        preparedChunks: List[List[(TopicPartition, KafkaTopicPartition)]],
         spec: OffsetSpec,
-        unaskable: Map[TopicPartition, SkipReason]
+        unaskable: Map[TopicPartition, SkipReason],
+        bulkhead: Option[Semaphore[F]]
     ): F[Either[KuiError, BatchResult[TopicPartition, Option[Offset]]]] = {
       val skipped = BatchResult[TopicPartition, Option[Offset]](Map.empty, unaskable)
       pool
-        .run(conn, Operation)(admin => listChunked(admin, conn, askable, spec).map(_.combine(skipped)))
+        .run(conn, Operation)(admin =>
+          listChunkedUniform(admin, conn, preparedChunks, spec, bulkhead).map(_.combine(skipped))
+        )
         .attempt
         .map(_.leftMap(KafkaErrorMapper.map(Operation, _, conn.admin.apiTimeout.toMillis)))
     }
 
-    private def listChunked(
+    private def prepareChunks(
+        askable: Set[TopicPartition],
+        chunkSize: Int
+    ): List[List[(TopicPartition, KafkaTopicPartition)]] = {
+      val prepared = askable.iterator.map(p => (p, AdminConversions.kafkaPartition(p))).toList
+      AdminBatch.chunks(prepared, chunkSize)
+    }
+
+    private def listChunkedUniform(
         admin: Admin,
         conn: ClusterConnection,
-        askable: Set[TopicPartition],
-        spec: OffsetSpec
+        preparedChunks: List[List[(TopicPartition, KafkaTopicPartition)]],
+        spec: OffsetSpec,
+        bulkhead: Option[Semaphore[F]]
     ): F[BatchResult[TopicPartition, Option[Offset]]] =
-      AdminBatch.chunkedBatch(
-        askable.iterator.map(_ -> spec).toList,
-        conn.admin.partitionChunkSize,
-        conn.admin.parallelism
-      )(chunk => listChunk(admin, conn, chunk))
+      if preparedChunks.isEmpty then Async[F].pure(BatchResult.empty[TopicPartition, Option[Offset]])
+      else
+        preparedChunks
+          .parTraverseN(AdminBatch.bounded(conn.admin.parallelism)) { chunk =>
+            withBulkhead(bulkhead)(listChunkUniform(admin, conn, chunk, spec))
+          }
+          .map(BatchResult.combineAll)
+
+    private def withBulkhead[A](bulkhead: Option[Semaphore[F]])(fa: F[A]): F[A] =
+      bulkhead.fold(fa)(_.permit.use(_ => fa))
 
     private def logAllUnavailable(conn: ClusterConnection, count: Int): F[Unit] =
       AdminLogging.bestEffort(log)(
@@ -366,6 +434,29 @@ object OffsetLookup {
         )
       )
 
+    private def listChunkUniform(
+        admin: Admin,
+        conn: ClusterConnection,
+        prepared: List[(TopicPartition, KafkaTopicPartition)],
+        spec: OffsetSpec
+    ): F[BatchResult[TopicPartition, Option[Offset]]] =
+      KafkaFutures.withPending(
+        acquire = Async[F].delay {
+          val request = java.util.HashMap.newHashMap[KafkaTopicPartition, OffsetSpec](prepared.size)
+          prepared.foreach { case (_, kafkaTp) =>
+            val _ = request.put(kafkaTp, spec)
+          }
+          admin.listOffsets(request, new ListOffsetsOptions())
+        },
+        pending = result => prepared.flatMap((_, kafkaTp) => Try(result.partitionResult(kafkaTp)).toOption)
+      ) { result =>
+        prepared
+          .parTraverseN(AdminBatch.bounded(conn.admin.parallelism)) { case (partition, kafkaTp) =>
+            awaitPartitionOffset(result, kafkaTp).map(partition -> _)
+          }
+          .map(BatchResult.fromOutcomes)
+      }
+
     private def listChunk(
         admin: Admin,
         conn: ClusterConnection,
@@ -373,19 +464,22 @@ object OffsetLookup {
     ): F[BatchResult[TopicPartition, Option[Offset]]] = {
       val prepared =
         chunk.map((partition, spec) => (partition, AdminConversions.kafkaPartition(partition), spec))
-      val request = prepared.iterator.map((_, kafkaTp, spec) => kafkaTp -> spec).toMap
-      val kafkaPartitions = prepared.iterator.map((partition, kafkaTp, _) => partition -> kafkaTp).toMap
 
       KafkaFutures.withPending(
-        acquire = Async[F].delay(admin.listOffsets(request.asJava, new ListOffsetsOptions())),
+        acquire = Async[F].delay {
+          val request = java.util.HashMap.newHashMap[KafkaTopicPartition, OffsetSpec](prepared.size)
+          prepared.foreach { case (_, kafkaTp, spec) =>
+            val _ = request.put(kafkaTp, spec)
+          }
+          admin.listOffsets(request, new ListOffsetsOptions())
+        },
         pending = result => prepared.flatMap((_, kafkaTp, _) => Try(result.partitionResult(kafkaTp)).toOption)
       ) { result =>
-        AdminBatch.collectOutcomes(prepared.map(_._1), conn.admin.parallelism) { partition =>
-          awaitPartitionOffset(
-            result,
-            kafkaPartitions.getOrElse(partition, AdminConversions.kafkaPartition(partition))
-          )
-        }
+        prepared
+          .parTraverseN(AdminBatch.bounded(conn.admin.parallelism)) { case (partition, kafkaTp, _) =>
+            awaitPartitionOffset(result, kafkaTp).map(partition -> _)
+          }
+          .map(BatchResult.fromOutcomes)
       }
     }
 

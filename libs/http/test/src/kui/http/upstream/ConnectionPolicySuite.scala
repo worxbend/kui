@@ -2,6 +2,9 @@ package kui.http.upstream
 
 import java.net.{InetAddress, InetSocketAddress, ServerSocket, SocketTimeoutException}
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+
+import scala.concurrent.duration.DurationInt
 
 import cats.effect.{IO, Resource}
 import com.sun.net.httpserver.{HttpExchange, HttpServer}
@@ -230,6 +233,98 @@ final class ConnectionPolicySuite extends KuiIOSuite {
     assert(!UrlPolicy.allowsAddress(privateIp, UrlPolicy.Strict.copy(allowLoopback = true)))
     assert(!UrlPolicy.allowsAddress(loopback, UrlPolicy.Strict.copy(allowPrivate = true)))
     assert(UrlPolicy.allowsAddress(privateIp, UrlPolicy.Strict.copy(allowPrivate = true)))
+  }
+
+  test("DNS resolution runs off io-compute worker threads for both streaming and finite transports") {
+    val requests = new AtomicInteger(0)
+    val streamThread = new AtomicReference[String]("")
+    val finiteThread = new AtomicReference[String]("")
+    server(requests).use { port =>
+      val streamCheck = HttpTls
+        .resourceWithResolver[IO](
+          HttpTlsConfig.Default,
+          UrlPolicy.Dev,
+          _ => {
+            streamThread.set(Thread.currentThread().getName)
+            Array(InetAddress.getByName("127.0.0.1"))
+          }
+        )
+        .use { backend =>
+          basicRequest
+            .get(Uri.unsafeParse(s"http://registry.invalid:$port/probe"))
+            .send(backend)
+            .map(resp => assertEquals(resp.code.code, 200))
+        }
+
+      val finiteCheck = HttpTls
+        .finiteResourceWithResolver[IO](
+          HttpTlsConfig.Default,
+          UrlPolicy.Dev,
+          _ => {
+            finiteThread.set(Thread.currentThread().getName)
+            Array(InetAddress.getByName("127.0.0.1"))
+          }
+        )
+        .use { backend =>
+          basicRequest
+            .get(Uri.unsafeParse(s"http://registry.invalid:$port/probe"))
+            .send(backend)
+            .map(resp => assertEquals(resp.code.code, 200))
+        }
+
+      (streamCheck *> finiteCheck).map { _ =>
+        List("stream" -> streamThread.get(), "finite" -> finiteThread.get()).foreach { case (label, name) =>
+          assert(name.nonEmpty, s"$label resolver did not run")
+          assert(
+            !name.matches("^io-compute-\\d+$"),
+            s"$label DNS resolution ran synchronously on compute thread: $name"
+          )
+        }
+      }
+    }
+  }
+
+  test("a stalled DNS lookup for host A does not block host B on the same pool") {
+    val requests = new AtomicInteger(0)
+    val dnsEntered = new CountDownLatch(1)
+    val releaseDns = new CountDownLatch(1)
+    server(requests).use { port =>
+      HttpTls
+        .resourceWithResolver[IO](
+          HttpTlsConfig.Default,
+          UrlPolicy.Dev,
+          host =>
+            if host == "stalled.invalid" then {
+              dnsEntered.countDown()
+              val _ = releaseDns.await(5, TimeUnit.SECONDS)
+              Array(InetAddress.getByName("127.0.0.1"))
+            } else {
+              Array(InetAddress.getByName("127.0.0.1"))
+            },
+          HttpTls.Capacity(finite = 2, streaming = 1, queuedPerPool = 0)
+        )
+        .use { backend =>
+          for {
+            stalledFiber <- basicRequest
+              .get(Uri.unsafeParse(s"http://stalled.invalid:$port/probe"))
+              .send(backend)
+              .attempt
+              .start
+            entered <- IO.blocking(dnsEntered.await(5, TimeUnit.SECONDS))
+            _ <- IO(assert(entered, "stalled DNS lookup never started"))
+            fastResponse <- basicRequest
+              .get(Uri.unsafeParse(s"http://fast.invalid:$port/probe"))
+              .send(backend)
+              .timeout(2.seconds)
+              .guarantee(IO.delay(releaseDns.countDown()))
+            stalledOutcome <- stalledFiber.joinWithNever.timeout(2.seconds)
+          } yield {
+            assertEquals(fastResponse.code.code, 200)
+            assertEquals(stalledOutcome.map(_.code.code), Right(200))
+            assertEquals(requests.get(), 2)
+          }
+        }
+    }
   }
 
   private def server(requests: AtomicInteger, observe: HttpExchange => Unit = _ => ()): Resource[IO, Int] =

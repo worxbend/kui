@@ -399,7 +399,7 @@ final class SignInRoutesSuite extends KuiIOSuite {
   }
 
   test("a signed-in principal is a Session principal, so it is still held to the CSRF check") {
-    // W11-A1: `principalOf` sets `PrincipalKind.Session` here rather than reading the kind off the wire,
+    // W11-A1: `validatedPrincipalOf` sets `PrincipalKind.Session` here rather than reading the kind off the wire,
     // and the scaladoc says why — "how KUI came to believe an identity is this process's conclusion, not a
     // caller's assertion". Changing that one word to `PrincipalKind.Bearer` left the whole gateway module
     // green, and it is not a labelling mistake: `CsrfCheck.verdict` exempts `Bearer` outright, because a

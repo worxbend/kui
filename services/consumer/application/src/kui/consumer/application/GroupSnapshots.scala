@@ -5,6 +5,7 @@ import java.time.Instant
 import scala.annotation.tailrec
 import scala.collection.mutable
 import scala.concurrent.duration.FiniteDuration
+import scala.util.control.NonFatal
 
 import cats.effect.kernel.{Ref, Resource, Temporal}
 import cats.effect.std.{Semaphore, Supervisor}
@@ -269,15 +270,19 @@ object GroupSnapshots {
           profiles.all
             .flatMap(impl.sync)
             .handleErrorWith(err =>
-              logger.warn(err)(
-                "consumer group snapshot reconciliation failed; retaining current snapshots"
+              safeLog(
+                logger.warn(err)(
+                  "consumer group snapshot reconciliation failed; retaining current snapshots"
+                )
               )
             )
         )
         .handleErrorWith(err =>
           Stream.eval(
-            logger.warn(err)(
-              "consumer group profile change stream failed; stopping dynamic reconciliation"
+            safeLog(
+              logger.warn(err)(
+                "consumer group profile change stream failed; stopping dynamic reconciliation"
+              )
             )
           )
         )
@@ -326,17 +331,27 @@ object GroupSnapshots {
       }
     } yield snapshot
 
+  private def safeLog[F[_]: Temporal](effect: => F[Unit]): F[Unit] =
+    Temporal[F].unit.flatMap { _ =>
+      val fa =
+        try effect
+        catch {
+          case NonFatal(_) => Temporal[F].unit
+        }
+      fa.handleError(_ => ())
+    }
+
   private def releaseQuietly[F[_]: Temporal](
       cluster: ClusterId,
       release: F[Unit],
       logger: StructuredLogger[F]
   ): F[Unit] =
     release.handleErrorWith(err =>
-      logger
-        .warn(Map("cluster.id" -> cluster.value), err)(
+      safeLog(
+        logger.warn(Map("cluster.id" -> cluster.value), err)(
           s"failed to release consumer-group snapshot cell for ${cluster.value}"
         )
-        .handleError(_ => ())
+      )
     )
 
   /** The refresh pass: the ordered set of port calls that produce one `GroupSnapshot`.
@@ -370,11 +385,11 @@ object GroupSnapshots {
           .flatMap {
             case Right(described) => described.pure[F]
             case Left(error) =>
-              logger
-                .debug(context ++ Map("error.code" -> error.code.wire))(
+              safeLog(
+                logger.debug(context ++ Map("error.code" -> error.code.wire))(
                   s"consumer groups on ${cluster.value} could not be described: ${error.message}"
                 )
-                .as(Map.empty[GroupId, ConsumerGroup])
+              ).as(Map.empty[GroupId, ConsumerGroup])
           }
           .flatMap { described =>
             Temporal[F].realTimeInstant.map { now =>
@@ -477,21 +492,20 @@ object GroupSnapshots {
           supervisor
             .supervise(
               cell.refresh.void.handleErrorWith(err =>
-                logger
-                  .warn(Map("cluster.id" -> cluster.value), err)(
+                safeLog(
+                  logger.warn(Map("cluster.id" -> cluster.value), err)(
                     s"consumer-group snapshot refresh failed for ${cluster.value}"
                   )
-                  .handleError(_ => ())
+                )
               )
             )
             .as(true)
             .handleErrorWith(err =>
-              logger
-                .warn(Map("cluster.id" -> cluster.value), err)(
+              safeLog(
+                logger.warn(Map("cluster.id" -> cluster.value), err)(
                   s"failed to schedule consumer-group snapshot refresh for ${cluster.value}"
                 )
-                .handleError(_ => ())
-                .as(false)
+              ).as(false)
             )
       }
 
@@ -499,11 +513,11 @@ object GroupSnapshots {
       cells.get.map(_.get(cluster)).flatMap {
         case None => Temporal[F].unit
         case Some(entry) =>
-          logger
-            .debug(Map("cluster.id" -> cluster.value))(
+          safeLog(
+            logger.debug(Map("cluster.id" -> cluster.value))(
               s"dropping the consumer-group snapshot for ${cluster.value}: $reason"
             )
-            .handleError(_ => ()) >>
+          ) >>
             Temporal[F].uncancelable { _ =>
               entry.resetHistory >> entry.cell.clear
             } >>

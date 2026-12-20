@@ -104,4 +104,29 @@ final class ValuesSuite extends ScalaCheckSuite {
       List("audit-10", "orders-1", "orders-2")
     )
   }
+
+  test("topic partition replicas sort by topic, partition, and then broker id") {
+    val replicas = List(
+      TopicPartitionReplica(
+        TopicPartition(TopicName.unsafe("orders"), PartitionId.unsafe(1)),
+        BrokerId.unsafe(3)
+      ),
+      TopicPartitionReplica(
+        TopicPartition(TopicName.unsafe("orders"), PartitionId.unsafe(0)),
+        BrokerId.unsafe(2)
+      ),
+      TopicPartitionReplica(
+        TopicPartition(TopicName.unsafe("audit"), PartitionId.unsafe(5)),
+        BrokerId.unsafe(9)
+      ),
+      TopicPartitionReplica(
+        TopicPartition(TopicName.unsafe("orders"), PartitionId.unsafe(1)),
+        BrokerId.unsafe(1)
+      )
+    )
+    assertEquals(
+      replicas.sorted.map(r => s"${r.tp.topic.value}-${r.tp.partition.value}@${r.broker.value}"),
+      List("audit-5@9", "orders-0@2", "orders-1@1", "orders-1@3")
+    )
+  }
 }

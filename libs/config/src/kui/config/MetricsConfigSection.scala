@@ -65,6 +65,17 @@ private[config] object MetricsConfigSection {
       staleTtl: FiniteDuration
   )
 
+  private val DefaultQueryBudgets: QueryBudgets = QueryBudgets(
+    queryTimeout = MetricsSourceSettings.DefaultQueryTimeout,
+    maxConcurrentQueries = MetricsSourceSettings.DefaultMaxConcurrentQueries,
+    maxSeriesPerQuery = MetricsSourceSettings.DefaultMaxSeriesPerQuery,
+    maxPointsPerSeries = MetricsSourceSettings.DefaultMaxPointsPerSeries,
+    maxResponseBytes = MetricsSourceSettings.DefaultMaxResponseBytes,
+    maxCacheBytes = MetricsSourceSettings.DefaultMaxCacheBytes,
+    cacheTtl = MetricsSourceSettings.DefaultCacheTtl,
+    staleTtl = MetricsSourceSettings.DefaultStaleTtl
+  )
+
   final private case class DecodedQueryBudgets(
       budgets: Problems[QueryBudgets],
       queryTimeout: Problems[FiniteDuration],
@@ -161,7 +172,16 @@ private[config] object MetricsConfigSection {
       ),
       layers
     )
-    val decodedBudgets = decodeQueryBudgets(layers, prefix)
+    val isPrometheusApi = kind == Validated.Valid(MetricsSourceKind.PrometheusApi)
+    val decodedBudgets =
+      if isPrometheusApi then decodeQueryBudgets(layers, prefix)
+      else
+        DecodedQueryBudgets(
+          budgets = DefaultQueryBudgets.validNel,
+          queryTimeout = MetricsSourceSettings.DefaultQueryTimeout.validNel,
+          cacheTtl = MetricsSourceSettings.DefaultCacheTtl.validNel,
+          staleTtl = MetricsSourceSettings.DefaultStaleTtl.validNel
+        )
     val id = ClusterId
       .from(name)
       .leftMap(error =>
@@ -191,7 +211,16 @@ private[config] object MetricsConfigSection {
         ().validNel
     }
 
-    val isPrometheusApi = kind == Validated.Valid(MetricsSourceKind.PrometheusApi)
+    val baseUrlRule = check2(url, kind) { (address, protocol) =>
+      protocol match {
+        case MetricsSourceKind.PrometheusApi =>
+          prometheusBaseUrlProblem(URI.create(address.value)).fold(().validNel[ConfigProblem]) { problem =>
+            ConfigProblem(s"$prefix.url", problem, sourceOf(layers, s"$prefix.url")).invalidNel
+          }
+        case _ => ().validNel
+      }
+    }
+
     for {
       auth <-
         if isPrometheusApi then decodeMetricsSourceAuth[F](layers, policy, prefix)
@@ -200,8 +229,9 @@ private[config] object MetricsConfigSection {
         if isPrometheusApi then decodeHttpTls[F](layers, s"$prefix.tls")
         else Async[F].pure(HttpTlsConfig.Default.validNel)
     } yield {
-      val validatedSource = (id, url, kind, callTimeout, decodedBudgets.budgets, auth, tls)
-        .mapN { (clusterId, address, protocol, callBudget, queryBudgets, credentials, tlsConfig) =>
+      val transportRule = checkMetricsSourceHttps(layers, prefix, url, kind, auth, tls)
+      val validatedSource = (id, url, kind, callTimeout, decodedBudgets.budgets, auth, tls).mapN {
+        (clusterId, address, protocol, callBudget, queryBudgets, credentials, tlsConfig) =>
           clusterId -> MetricsSourceSettings(
             address,
             protocol,
@@ -217,9 +247,8 @@ private[config] object MetricsConfigSection {
             credentials,
             tlsConfig
           )
-        }
-        .andThen { case pair @ (_, source) => validateMetricsSourceSecurity(layers, prefix, source).as(pair) }
-      (validatedSource, sourceRules).mapN((pair, _) => pair)
+      }
+      (validatedSource, sourceRules, baseUrlRule, transportRule).mapN((pair, _, _, _) => pair)
     }
   }
 
@@ -435,35 +464,43 @@ private[config] object MetricsConfigSection {
         ).invalidNel
     }
 
-  private def validateMetricsSourceSecurity(
+  private def checkMetricsSourceHttps(
       layers: Layers,
       prefix: String,
-      source: MetricsSourceSettings
-  ): Problems[Unit] =
-    source.kind match {
-      case MetricsSourceKind.PrometheusApi =>
-        val uri = URI.create(source.url.value)
-        val urlSource = sourceOf(layers, s"$prefix.url")
-        val baseRule = prometheusBaseUrlProblem(uri).fold(().validNel[ConfigProblem]) { problem =>
-          ConfigProblem(s"$prefix.url", problem, urlSource).invalidNel
-        }
-        val secure = Option(uri.getScheme).exists(_.equalsIgnoreCase("https"))
-        val requiresHttps = source.auth match {
-          case UpstreamAuthConfig.Anonymous => source.tls != HttpTlsConfig.Default
-          case _ => true
-        }
-        val transportRule =
-          if !requiresHttps || secure then ().validNel
+      url: Problems[SafeUrl],
+      kind: Problems[MetricsSourceKind],
+      auth: Problems[UpstreamAuthConfig],
+      tls: Problems[HttpTlsConfig]
+  ): Problems[Unit] = {
+    val authConfiguredNonAnonymous = auth match {
+      case Validated.Valid(UpstreamAuthConfig.Anonymous) => false
+      case Validated.Valid(_) => true
+      case Validated.Invalid(_) =>
+        layers
+          .first(s"$prefix.auth.type")
+          .flatMap((_, raw) => UpstreamAuthConfig.fromWire(raw))
+          .exists(_ != UpstreamAuthConfig.Mechanism.None)
+    }
+    val tlsConfigured = tls match {
+      case Validated.Valid(tlsConfig) => tlsConfig != HttpTlsConfig.Default
+      case Validated.Invalid(_) =>
+        HttpTlsConfig.keysUnder(s"$prefix.tls").exists(layers.first(_).isDefined)
+    }
+    check2(url, kind) { (address, protocol) =>
+      protocol match {
+        case MetricsSourceKind.PrometheusApi =>
+          val secure = Option(URI.create(address.value).getScheme).exists(_.equalsIgnoreCase("https"))
+          if !(authConfiguredNonAnonymous || tlsConfigured) || secure then ().validNel
           else
             ConfigProblem(
               s"$prefix.url",
               "must use HTTPS when authentication or custom TLS material is configured",
-              urlSource
+              sourceOf(layers, s"$prefix.url")
             ).invalidNel
-        (baseRule, transportRule).mapN((_, _) => ())
-
-      case _ => ().validNel
+        case _ => ().validNel
+      }
     }
+  }
 
   private def prometheusBaseUrlProblem(uri: URI): Option[String] = {
     val path = Option(uri.getPath).getOrElse("").reverse.dropWhile(_ == '/').reverse

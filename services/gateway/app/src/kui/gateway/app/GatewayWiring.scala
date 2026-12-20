@@ -211,7 +211,6 @@ object GatewayWiring {
   final private case class EdgeAuth[F[_]](
       sessions: SessionStore[F],
       loginLimiter: EdgeRateLimiter[F],
-      sessionCreationLimiter: EdgeRateLimiter[F],
       oidcStates: BrowserOidcState[F]
   )
 
@@ -238,9 +237,8 @@ object GatewayWiring {
       sessions <- InMemorySessionStore.resource[F](SessionConfig.Default)
       _ <- SessionSweep.resource[F](sessions, SessionConfig.Default.sweepInterval, logger)
       loginLimiter <- Resource.eval(EdgeRateLimiter.make[F]())
-      sessionCreationLimiter <- Resource.eval(EdgeRateLimiter.make[F]())
       oidcStates <- Resource.eval(BrowserOidcState.make[F]())
-    } yield EdgeAuth(sessions, loginLimiter, sessionCreationLimiter, oidcStates)
+    } yield EdgeAuth(sessions, loginLimiter, oidcStates)
 
   private def wireCapabilities[F[_]: Async](
       config: GatewayServiceConfig,
@@ -335,6 +333,16 @@ object GatewayWiring {
         Async[F].fromEither(proxyRoutes[F](clients, capabilities.signals, rbac).leftMap(BadContract.apply))
       )
       capabilityInstruments <- Resource.eval(Sse.instruments[F](telemetry, CapabilityRoutes.EventName))
+      sessionInterceptors <- Resource.eval(
+        SessionMiddleware.makeInterceptors[F](
+          edgeAuth.sessions,
+          logger,
+          normalizedBasePath,
+          secureCookies = !config.gateway.devInsecureCookies,
+          authenticationRequired = config.auth.authType != kui.config.AuthType.Disabled,
+          trustedProxies = config.auth.trustedProxies
+        )
+      )
       instrumentation <- Resource.eval(
         KuiInterceptors.serverInterceptors[F](telemetry, GatewayApi.ServiceName)
       )
@@ -361,15 +369,7 @@ object GatewayWiring {
       ),
       interceptors = Cors.interceptor[F](config.gateway.cors).toList ++
         EdgeHeaders.interceptors[F] ++
-        SessionMiddleware.interceptors[F](
-          edgeAuth.sessions,
-          logger,
-          normalizedBasePath,
-          secureCookies = !config.gateway.devInsecureCookies,
-          authenticationRequired = config.auth.authType != kui.config.AuthType.Disabled,
-          trustedProxies = config.auth.trustedProxies,
-          creationLimiter = Some(edgeAuth.sessionCreationLimiter)
-        ) ++
+        sessionInterceptors ++
         instrumentation ++
         ErrorInterceptor.interceptors[F](logger),
       readiness = readiness,

@@ -66,7 +66,7 @@ final class TopicWiringSuite extends KuiIOSuite {
   test("the configured cursor key is the key plan tokens are signed with, byte for byte") {
     // Byte for byte and in UTF-8: two replicas given the same `kui.streaming.cursorKey` have to derive
     // the same bytes from it, or a plan minted on one is refused by the other.
-    val configured = Secret("a-shared-secret-é")
+    val configured = Secret("a-shared-secret-with-at-least-32-bytes-é")
 
     FakeStructuredLogger[IO].flatMap(fake =>
       TopicWiring.signingKey[IO](Some(configured), fake).map { key =>
@@ -79,12 +79,51 @@ final class TopicWiringSuite extends KuiIOSuite {
   }
 
   test("a configured key is announced, so a log says which of the two modes this process is in") {
+    val configured = Secret("0123456789abcdef0123456789abcdef")
     FakeStructuredLogger[IO].flatMap(fake =>
-      TopicWiring.signingKey[IO](Some(Secret("shared")), fake) *> fake.entries.map { entries =>
+      TopicWiring.signingKey[IO](Some(configured), fake) *> fake.entries.map { entries =>
         assertEquals(entries.map(_.level), List("info"))
         assert(entries.head.message.contains("configured kui.streaming.cursorKey"), entries.head.message)
       }
     )
+  }
+
+  test("a configured cursor key shorter than MinCursorKeyBytes is rejected without leaking the secret") {
+    val canary = "too-short-secret-canary"
+    for {
+      fake <- FakeStructuredLogger[IO]
+      empty <- TopicWiring.signingKey[IO](Some(Secret("")), fake).attempt
+      short <- TopicWiring.signingKey[IO](Some(Secret(canary)), fake).attempt
+      wiredShort <- TopicWiring
+        .make[IO](
+          Nil,
+          RbacPolicy.Disabled,
+          1.minute,
+          "_",
+          Some(Secret(canary)),
+          Telemetry.noop[IO],
+          PrincipalCodec.unsigned[IO],
+          fake
+        )
+        .use_
+        .attempt
+      entries <- fake.entries
+    } yield {
+      assert(empty.left.exists(_.isInstanceOf[IllegalArgumentException]), clue = empty)
+      assert(short.left.exists(_.isInstanceOf[IllegalArgumentException]), clue = short)
+      assert(wiredShort.left.exists(_.isInstanceOf[IllegalArgumentException]), clue = wiredShort)
+      assert(!short.left.exists(err => Option(err.getMessage).exists(_.contains(canary))), clue = short)
+      assert(
+        !wiredShort.left.exists(err => Option(err.getMessage).exists(_.contains(canary))),
+        clue = wiredShort
+      )
+      assert(
+        entries.forall(entry =>
+          !entry.message.contains("configured kui.streaming.cursorKey") && !entry.message.contains(canary)
+        ),
+        clue = entries
+      )
+    }
   }
 
   test("an unconfigured deployment gets a fresh key and is told what that costs") {

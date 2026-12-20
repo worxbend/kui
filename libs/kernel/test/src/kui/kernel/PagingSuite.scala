@@ -45,6 +45,7 @@ final class PagingSuite extends ScalaCheckSuite {
   test("a page past the end of the list is empty rather than an error") {
     val page = Page.of((1 to 10).toList, request(99, 25))
     assertEquals(page.items, Nil)
+    assert(page.isEmpty)
     assertEquals(page.totalItems, Some(10L))
     assertEquals(page.page, 99)
   }
@@ -88,6 +89,8 @@ final class PagingSuite extends ScalaCheckSuite {
   test("an empty page still says which page was asked for") {
     val page = Page.empty[String](request(3, 50))
     assertEquals(page.items, Nil)
+    assert(page.isEmpty)
+    assert(!Page.of(List("a"), request(1, 50)).isEmpty)
     assertEquals(page.page, 3)
     assertEquals(page.pageSize, 50)
     assertEquals(page.totalItems, Some(0L))

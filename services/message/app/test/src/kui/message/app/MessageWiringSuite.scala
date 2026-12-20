@@ -31,12 +31,14 @@ import sttp.tapir.server.stub4.TapirStreamStubInterpreter
 import kui.cache.CacheMetrics
 import kui.config.{
   ClusterConfig,
+  LiveClusterState,
   MaskingConfig,
   RegistryAuthConfig,
   SafeUrl,
   SchemaRegistrySettings,
   UrlPolicy
 }
+import kui.contracts.capability.ServiceCapabilities
 import kui.contracts.message.DecodedPayloadDto
 import kui.contracts.{ErrorEnvelope, HttpHeaders, KuiEndpoint}
 import kui.http.principal.{RbacGuard, SecuredRoutes}
@@ -45,7 +47,7 @@ import kui.kernel.error.ErrorCode
 import kui.kernel.serde.{SerdeName, Target}
 import kui.kernel.{ClusterId, Offset, PartitionId, Secret, TopicName, UserName}
 import kui.message.api.MessageApi
-import kui.message.application.produce.MutationGuard
+import kui.message.application.produce.{MutationGuard, ResendLimits}
 import kui.message.contract.{
   FilterIdDto,
   FilterRegistrationDto,
@@ -53,9 +55,11 @@ import kui.message.contract.{
   FilterTestResultDto,
   MessageDto,
   MessageMutationEndpoints,
-  ProduceRequestDto
+  OffsetRangeDto,
+  ProduceRequestDto,
+  ResendRequestDto
 }
-import kui.message.infrastructure.ConfiguredClusterProfiles
+import kui.message.infrastructure.{BrowseTuning, ConfiguredClusterProfiles}
 import kui.observability.{MetricNames, Telemetry}
 import kui.security.audit.{AuditSink, MutationKind, MutationOutcome, MutationRecord}
 import kui.security.masking.{KeepEnds, MaskingKind, MaskingRule}
@@ -1210,6 +1214,159 @@ final class MessageWiringSuite extends KuiIOSuite {
           )
         }
       }
+  }
+
+  test(
+    "makeWithLiveClusterState prunes Removed clusters from both GET /capabilities and MessageServer.capabilities"
+  ) {
+    val codec = testPrincipalCodec
+    val prod = ClusterId.unsafe("prod")
+    val staging = ClusterId.unsafe("staging")
+    val clusters = List(registryCluster(prod.value, None), registryCluster(staging.value, None))
+
+    for {
+      states <- Ref.of[IO, Map[ClusterId, LiveClusterState]](
+        Map(prod -> LiveClusterState.Present(readOnly = false), staging -> LiveClusterState.Unloaded)
+      )
+      logger <- FakeStructuredLogger[IO]
+      _ <- MessageWiring
+        .makeWithLiveClusterState[IO](
+          clusters = clusters,
+          policy = UrlPolicy.Dev,
+          rbac = RbacPolicy.Disabled,
+          cursorKey = Some(Secret("0123456789abcdef0123456789abcdef")),
+          telemetry = Telemetry.noop[IO],
+          principals = codec,
+          logger = logger,
+          clusterStateOf =
+            states.get.map(map => (id: ClusterId) => map.getOrElse(id, LiveClusterState.Unloaded))
+        )
+        .use { server =>
+          val backend = TapirStreamStubInterpreter(
+            server.interceptors,
+            StreamBackendStub[IO, Fs2Streams[IO]](summon)
+          )
+            .whenServerEndpointsRunLogic(server.routes)
+            .backend()
+
+          def fetchCapabilities: IO[ServiceCapabilities] =
+            basicRequest
+              .get(uri"http://message/capabilities")
+              .response(asStringAlways)
+              .send(backend)
+              .map { resp =>
+                assertEquals(resp.code.code, 200, resp.body)
+                decode[ServiceCapabilities](resp.body).fold(
+                  err => fail(s"bad capabilities JSON: $err (${resp.body})"),
+                  identity
+                )
+              }
+
+          for {
+            beforeHttp <- fetchCapabilities
+            beforeDirect <- server.capabilities
+            _ <- states.update(_.updated(staging, LiveClusterState.Removed))
+            afterHttp <- fetchCapabilities
+            afterDirect <- server.capabilities
+          } yield {
+            assertEquals(beforeHttp.clusters.keySet, Set(prod, staging))
+            assertEquals(beforeDirect.clusters.keySet, Set(prod, staging))
+            assertEquals(afterHttp.clusters.keySet, Set(prod))
+            assertEquals(afterDirect.clusters.keySet, Set(prod))
+          }
+        }
+    } yield ()
+  }
+
+  test("makeWithLiveClusterState threads custom RouteLimits coherently into routes and use cases") {
+    val codec = testPrincipalCodec
+    val prod = ClusterId.unsafe("prod")
+    val clusters = List(registryCluster(prod.value, None))
+    val customLimits = MessageApi.RouteLimits(
+      produceMaxCount = 2,
+      resend = ResendLimits(maxRecords = 2L)
+    )
+    val produceOverCap = ProduceRequestDto(None, Some("k"), Some("v"), Nil, None, None, count = 3)
+    val resendOverCap = ResendRequestDto(
+      TopicName.unsafe("replay"),
+      List(OffsetRangeDto(PartitionId.unsafe(0), Offset.unsafe(0L), Offset.unsafe(3L)))
+    )
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      _ <- MessageWiring
+        .makeWithLiveClusterState[IO](
+          clusters = clusters,
+          policy = UrlPolicy.Dev,
+          rbac = RbacPolicy.Disabled,
+          cursorKey = Some(Secret("0123456789abcdef0123456789abcdef")),
+          telemetry = Telemetry.noop[IO],
+          principals = codec,
+          logger = logger,
+          clusterStateOf = IO.pure(_ => LiveClusterState.Unloaded),
+          tuning = BrowseTuning.Default,
+          limits = customLimits
+        )
+        .use { server =>
+          val backend = TapirStreamStubInterpreter(
+            server.interceptors,
+            StreamBackendStub[IO, Fs2Streams[IO]](summon)
+          )
+            .whenServerEndpointsRunLogic(server.routes)
+            .backend()
+
+          def postMutation(path: String, signedBody: Array[Byte], body: String): IO[Response[String]] =
+            for {
+              now <- IO.realTimeInstant
+              signed <- codec.sign(
+                PrincipalClaims(
+                  subject = UserName.unsafe("alice"),
+                  roles = Set.empty,
+                  kind = PrincipalKind.Session,
+                  sessionRef = None,
+                  issuedAt = now,
+                  expiresAt = now.plusSeconds(60),
+                  audience = MessageApi.Id,
+                  requestDigest = RequestDigests.of("POST", path, signedBody)
+                )
+              )
+              resp <- basicRequest
+                .post(uri"${s"http://message$path"}")
+                .header(KuiEndpoint.PrincipalHeader, signed.value)
+                .header(HttpHeaders.Csrf, "test-csrf")
+                .contentType("application/json")
+                .body(body)
+                .response(asStringAlways)
+                .send(backend)
+            } yield resp
+
+          val producePath = "/internal/v1/clusters/prod/topics/orders/messages"
+          val resendPath = "/internal/v1/clusters/prod/topics/orders/messages/resend"
+
+          for {
+            produceResp <- postMutation(
+              producePath,
+              SecuredRoutes.bodyBytes(produceOverCap),
+              produceOverCap.asJson.noSpaces
+            )
+            resendResp <- postMutation(
+              resendPath,
+              SecuredRoutes.bodyBytes(resendOverCap),
+              resendOverCap.asJson.noSpaces
+            )
+          } yield {
+            assertEquals(produceResp.code.code, 400, produceResp.body)
+            val produceEnv = decode[ErrorEnvelope](produceResp.body).toOption.get
+            assertEquals(produceEnv.code, ErrorCode.Validation.wire)
+            assert(produceEnv.message.contains("between 1 and 2"), produceEnv.message)
+
+            assertEquals(resendResp.code.code, 400, resendResp.body)
+            val resendEnv = decode[ErrorEnvelope](resendResp.body).toOption.get
+            assertEquals(resendEnv.code, ErrorCode.Validation.wire)
+            assert(resendEnv.message.contains("at most 2 records"), resendEnv.message)
+          }
+        }
+    } yield ()
   }
 
   private def registryCluster(id: String, registry: Option[SchemaRegistrySettings]): ClusterConfig =

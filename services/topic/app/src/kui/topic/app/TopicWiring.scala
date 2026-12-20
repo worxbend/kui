@@ -21,7 +21,7 @@ import kui.cluster.client.{
   ClusterProfilesConfig,
   HttpClusterProfiles
 }
-import kui.config.{ClusterConfig, HttpTlsConfig, KuiConfig, TopicsConfig, UrlPolicy}
+import kui.config.{ClusterConfig, HttpTlsConfig, KuiConfig, StreamingConfig, TopicsConfig, UrlPolicy}
 import kui.contracts.capability.ServiceCapabilities
 import kui.http.health.ReadinessCheck
 import kui.http.principal.{PrincipalVerification, RbacGuard}
@@ -374,7 +374,7 @@ object TopicWiring {
       detail = TopicDetailUseCase.make[F](admin, snapshots)
       config = TopicConfigUseCase.make[F](admin)
       key <- Resource.eval(signingKey[F](cursorKey, logger))
-      tokens = TopicPlanToken.make[F](key)
+      tokens <- Resource.eval(TopicPlanToken.checked[F](key))
       audit = LoggingAuditSink.make[F](logger)
       guard = MutationGuard.make[F](profiles, snapshots, audit, logger)
       topicAdmin = TopicAdminUseCase.make[F](admin, writer, profiles, guard, tokens, logger)
@@ -457,9 +457,17 @@ object TopicWiring {
   ): F[Secret[Array[Byte]]] =
     configured match {
       case Some(secret) =>
-        Async[F]
-          .pure(Secret(secret.value.getBytes(StandardCharsets.UTF_8)))
-          .flatTap(_ => logger.info("plan tokens are signed with the configured kui.streaming.cursorKey"))
+        val bytes = secret.value.getBytes(StandardCharsets.UTF_8)
+        if bytes.length < StreamingConfig.MinCursorKeyBytes then
+          Async[F].raiseError(
+            new IllegalArgumentException(
+              s"kui.streaming.cursorKey must be at least ${StreamingConfig.MinCursorKeyBytes} bytes"
+            )
+          )
+        else
+          Async[F]
+            .pure(Secret(bytes))
+            .flatTap(_ => logger.info("plan tokens are signed with the configured kui.streaming.cursorKey"))
       case None =>
         Async[F]
           .blocking(Secret(randomKey()))

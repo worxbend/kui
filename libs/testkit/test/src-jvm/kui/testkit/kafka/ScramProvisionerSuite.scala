@@ -283,4 +283,136 @@ final class ScramProvisionerSuite extends KuiIOSuite {
       )
     }
   }
+
+  test("awaitVoid cancels the produced KafkaFuture when canceled before async registration completes") {
+    val program = for {
+      makeEntered <- Deferred[IO, Unit]
+      releaseMake <- Deferred[IO, Unit]
+      produced = new KafkaFutureImpl[Void]()
+      fiber <- ScramProvisioner
+        .awaitVoid[IO](makeEntered.complete(()) *> releaseMake.get.as(produced: KafkaFuture[Void]))
+        .start
+      _ <- makeEntered.get
+      cancelFiber <- fiber.cancel.start
+      _ <- IO.sleep(10.millis)
+      _ <- releaseMake.complete(())
+      _ <- cancelFiber.joinWithNever
+      outcome <- fiber.join
+    } yield (outcome, produced.isCancelled)
+
+    TestControl.executeEmbed(program).map { case (outcome, isCancelled) =>
+      assert(outcome.isCanceled, s"expected canceled outcome, got $outcome")
+      assert(isCancelled, "KafkaFuture returned during in-flight cancellation must be canceled")
+    }
+  }
+
+  test("awaitVoid absorbs NonFatal exceptions thrown by KafkaFuture.cancel during cancellation") {
+    Dispatcher.sequential[IO].use { dispatcher =>
+      for {
+        registered <- Deferred[IO, Unit]
+        throwingFuture = new KafkaFutureImpl[Void] {
+          override def whenComplete(
+              action: KafkaFuture.BiConsumer[? >: Void, ? >: Throwable]
+          ): KafkaFuture[Void] = {
+            val result = super.whenComplete(action)
+            dispatcher.unsafeRunAndForget(registered.complete(()).void)
+            result
+          }
+          override def cancel(mayInterruptIfRunning: Boolean): Boolean =
+            throw new IllegalStateException("cancel boom")
+        }
+        fiber <- ScramProvisioner.awaitVoid[IO](IO.pure(throwingFuture)).start
+        _ <- registered.get.timeout(2.seconds)
+        _ <- fiber.cancel.timeout(2.seconds)
+        outcome <- fiber.join
+      } yield assert(outcome.isCanceled, s"expected clean cancellation, got $outcome")
+    }
+  }
+
+  test(
+    "provisionWith release absorbs throwing cancel calls, cancels remaining futures, and preserves primary error"
+  ) {
+    val throwingFirst = new KafkaFutureImpl[Void] {
+      override def cancel(mayInterruptIfRunning: Boolean): Boolean =
+        throw new IllegalStateException("cancel boom")
+    }
+    val pendingSecond = new KafkaFutureImpl[Void]()
+    val failedAll = new KafkaFutureImpl[Void]()
+    val _ = failedAll.completeExceptionally(new InvalidRequestException("primary-scram-failure"))
+
+    val orderedMap = new java.util.LinkedHashMap[String, KafkaFuture[Void]]()
+    val _ = orderedMap.put("first", throwingFirst)
+    val _ = orderedMap.put("second", pendingSecond)
+
+    val result = new AlterUserScramCredentialsResult(orderedMap) {
+      override def all(): KafkaFuture[Void] = failedAll
+    }
+
+    val handler = new InvocationHandler {
+      def invoke(proxy: Any, method: Method, args: Array[Object]): Object =
+        method.getName match {
+          case "alterUserScramCredentials" => result
+          case "close" => null
+          case "toString" => "ThrowingCancelAdmin"
+          case other => throw new UnsupportedOperationException(s"Unexpected Admin call: $other")
+        }
+    }
+    val admin =
+      Proxy
+        .newProxyInstance(classOf[Admin].getClassLoader, Array(classOf[Admin]), handler)
+        .asInstanceOf[Admin]
+
+    val program = for {
+      closes <- Ref.of[IO, Int](0)
+      adminResource = Resource.make(IO.pure(admin))(_ => closes.update(_ + 1))
+      outcome <- ScramProvisioner
+        .provisionWith(adminResource, user, attempts = 5, retryDelay = 500.millis)
+        .attempt
+      closedCount <- closes.get
+    } yield (outcome, closedCount)
+
+    TestControl.executeEmbed(program).map { case (outcome, closedCount) =>
+      assertEquals(outcome.left.toOption.map(_.getMessage), Some("primary-scram-failure"))
+      assert(pendingSecond.isCancelled, "remaining per-user futures must still be canceled")
+      assertEquals(closedCount, 1)
+    }
+  }
+
+  test("provisionWith release handles null values() map and still cancels result.all()") {
+    Dispatcher.sequential[IO].use { dispatcher =>
+      for {
+        registered <- Deferred[IO, Unit]
+        closes <- Ref.of[IO, Int](0)
+        pendingAll <- observableFuture(dispatcher, registered)
+        result = new AlterUserScramCredentialsResult(Map.empty[String, KafkaFuture[Void]].asJava) {
+          override def values(): java.util.Map[String, KafkaFuture[Void]] = null
+          override def all(): KafkaFuture[Void] = pendingAll
+        }
+        handler = new InvocationHandler {
+          def invoke(proxy: Any, method: Method, args: Array[Object]): Object =
+            method.getName match {
+              case "alterUserScramCredentials" => result
+              case "close" => null
+              case "toString" => "NullValuesAdmin"
+              case other => throw new UnsupportedOperationException(s"Unexpected Admin call: $other")
+            }
+        }
+        admin = Proxy
+          .newProxyInstance(classOf[Admin].getClassLoader, Array(classOf[Admin]), handler)
+          .asInstanceOf[Admin]
+        adminResource = Resource.make(IO.pure(admin))(_ => closes.update(_ + 1))
+        fiber <- ScramProvisioner
+          .provisionWith(adminResource, user, attempts = 5, retryDelay = 500.millis)
+          .start
+        _ <- registered.get.timeout(2.seconds)
+        _ <- fiber.cancel.timeout(2.seconds)
+        outcome <- fiber.join
+        closedCount <- closes.get
+      } yield {
+        assert(outcome.isCanceled, s"expected canceled outcome, got $outcome")
+        assert(pendingAll.isCancelled, "result.all() must be canceled even when values() is null")
+        assertEquals(closedCount, 1)
+      }
+    }
+  }
 }

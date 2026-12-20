@@ -96,7 +96,14 @@ object Sse {
       logger: StructuredLogger[F]
   ): Stream[F, SseEvent] =
     Stream
-      .eval(instruments[F](telemetry, streamName))
+      .eval(
+        Temporal[F].unit.flatMap { _ =>
+          Try(instruments[F](telemetry, streamName)).fold(
+            _ => Instruments.noop[F](streamName),
+            _.handleErrorWith(_ => Instruments.noop[F](streamName))
+          )
+        }
+      )
       .flatMap(inst => stream(source, config, streamName, inst, logger))
 
   /** Same as [[stream]], reusing pre-created [[Instruments]] across connections. */
@@ -108,7 +115,7 @@ object Sse {
       logger: StructuredLogger[F]
   ): Stream[F, SseEvent] =
     Stream
-      .resource(instruments.active)
+      .resource(safeActive(instruments))
       .flatMap(_ =>
         buffered(
           rateLimited(source, config).through(atMostOneTerminal(streamName, logger)),
@@ -116,7 +123,7 @@ object Sse {
           instruments
         )
           .through(heartbeats(config.heartbeatInterval))
-          .evalTap(instruments.emitted)
+          .evalTap(event => safeMetric(instruments.emitted(event)))
       )
 
   /** Turns a failed effect into a terminal `error` event instead of a broken connection.
@@ -291,6 +298,23 @@ object Sse {
       case Some(perSecond) => source.metered(1.second / perSecond.toLong)
     }
 
+  private def safeMetric[F[_]: Temporal](effect: => F[Unit]): F[Unit] =
+    Temporal[F].unit.flatMap { _ =>
+      Try(effect).fold(_ => Temporal[F].unit, _.handleError(_ => ()))
+    }
+
+  private def safeActive[F[_]: Temporal](instruments: Instruments[F]): Resource[F, Unit] =
+    Resource
+      .make(
+        Temporal[F].unit.flatMap { _ =>
+          Try(instruments.incActive).fold(
+            _ => Temporal[F].pure(false),
+            _.as(true).handleError(_ => false)
+          )
+        }
+      )(incremented => Temporal[F].whenA(incremented)(safeMetric(instruments.decActive)))
+      .void
+
   /** A bounded hand-off between the producer and the writer, dropping the oldest on overflow.
     *
     * Dropping rather than blocking is PLAN §28's rule, and the reason is what unbounded buffering does
@@ -313,7 +337,9 @@ object Sse {
       .flatMap { buffer =>
         val producer = source
           .evalMap { event =>
-            buffer.offer(event).flatMap(dropped => Temporal[F].whenA(dropped)(instruments.dropped))
+            buffer
+              .offer(event)
+              .flatMap(dropped => Temporal[F].whenA(dropped)(safeMetric(instruments.dropped)))
           }
           .onFinalize(buffer.close)
 
@@ -435,28 +461,35 @@ object Sse {
   ) {
 
     private val stream = Attribute(MetricNames.Attr.Stream, streamName)
+    private val droppedAttrs: List[Attribute[String]] = List(stream, DroppedEventAttr)
 
-    private val knownEventEmitted: Map[String, F[Unit]] =
+    private val knownEventAttrs: Map[String, List[Attribute[String]]] =
       KnownEventAttrs.map { (name, attr) =>
-        name -> events.inc(stream, attr)
+        name -> List(stream, attr)
       }
+
+    private[sse] def incActive: F[Unit] =
+      openStreams.inc(stream)
+
+    private[sse] def decActive: F[Unit] =
+      openStreams.dec(stream)
 
     /** Held for as long as the stream is open.
       *
       * The decrement is a resource finaliser, so a leaked stream shows up as a gauge that never returns to
       * zero — which is exactly what makes it a leak detector rather than a statistic.
       */
-    private[sse] val active: Resource[F, Unit] =
-      Resource.make(openStreams.inc(stream))(_ => openStreams.dec(stream))
+    private[sse] def active: Resource[F, Unit] =
+      Resource.make(incActive)(_ => decActive)
 
     private[sse] def emitted(event: SseEvent): F[Unit] =
-      knownEventEmitted.getOrElse(
-        event.name,
-        events.inc(stream, Attribute(MetricNames.Attr.Event, event.name))
-      )
+      knownEventAttrs.get(event.name) match {
+        case Some(attrs) => events.inc(attrs)
+        case None => events.inc(stream, Attribute(MetricNames.Attr.Event, event.name))
+      }
 
-    private[sse] val dropped: F[Unit] =
-      events.inc(stream, DroppedEventAttr)
+    private[sse] def dropped: F[Unit] =
+      events.inc(droppedAttrs)
   }
 
   private object Instruments {
@@ -472,6 +505,9 @@ object Sse {
           .withDescription("Events pushed down an open stream, by event name")
           .create
       } yield new Instruments[F](streamName, open, events)
+
+    def noop[F[_]: Monad](streamName: String): F[Instruments[F]] =
+      make[F](Telemetry.noop[F], streamName)
   }
 
   /** The `event` label an overflow is counted under.

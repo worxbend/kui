@@ -316,6 +316,25 @@ final class ConsumerFragmentsSuite extends ScalaCheckSuite {
     assertGroupReject[LagAnomaly]("UNKNOWN_ANOMALY", "anomaly")
   }
 
+  test("GroupCodecs Tapir Schema givens list every wire value in their description") {
+    import sttp.tapir.Schema
+
+    val stateDesc = summon[Schema[GroupState]].description.getOrElse(fail("missing GroupState description"))
+    GroupState.All.foreach(s => assert(stateDesc.contains(s.wire), stateDesc))
+
+    val protocolDesc =
+      summon[Schema[GroupProtocol]].description.getOrElse(fail("missing GroupProtocol description"))
+    GroupProtocol.All.foreach(p => assert(protocolDesc.contains(p.wire), protocolDesc))
+
+    val resetDesc =
+      summon[Schema[ResetTarget]].description.getOrElse(fail("missing ResetTarget description"))
+    ResetTarget.All.foreach(r => assert(resetDesc.contains(r.wire), resetDesc))
+
+    val anomalyDesc =
+      summon[Schema[LagAnomaly]].description.getOrElse(fail("missing LagAnomaly description"))
+    LagAnomaly.All.foreach(a => assert(anomalyDesc.contains(a.wire), anomalyDesc))
+  }
+
   test("GroupSortField round-trips every value, defines Id as Default, and emits KernelDecodeFailure") {
     assertEquals(GroupSortField.Default, GroupSortField.Id)
     assertEquals(GroupSortField.All.map(_.wire), List("id", "members", "topics", "lag", "state"))

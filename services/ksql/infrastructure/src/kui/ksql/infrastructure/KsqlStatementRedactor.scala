@@ -162,7 +162,9 @@ object KsqlStatementRedactor {
       if i >= len then len
       else {
         val ch = input.charAt(i)
-        if ch.isLetterOrDigit || ch == '_' || ch == '.' || ch == '-' then wordEnd(i + 1)
+        if ch.isLetterOrDigit || ch == '_' || ch == '.' ||
+          (ch == '-' && !(i + 1 < len && input.charAt(i + 1) == '-'))
+        then wordEnd(i + 1)
         else i
       }
 

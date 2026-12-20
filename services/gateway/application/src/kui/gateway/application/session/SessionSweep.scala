@@ -52,8 +52,12 @@ object SessionSweep {
       .flatMap(store.sweep)
       .void
       .recoverWith { case NonFatal(error) =>
-        logger.warn(Map("operation" -> "kui.gateway.session.sweep"), error)(
-          s"session expiry sweep failed: ${error.getMessage}"
-        )
+        Async[F]
+          .defer(
+            logger.warn(Map("operation" -> "kui.gateway.session.sweep"), error)(
+              s"session expiry sweep failed: ${error.getMessage}"
+            )
+          )
+          .recover { case NonFatal(_) => () }
       }
 }

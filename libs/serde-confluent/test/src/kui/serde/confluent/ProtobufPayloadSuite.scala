@@ -687,6 +687,172 @@ final class ProtobufPayloadSuite extends KuiSuite {
     assert(ProtobufPayload.decode(recursive, framed(Nil, leaf)).isRight)
   }
 
+  test("boundedAppend counts split surrogate pairs, lone surrogates, null sequences, and exact boundaries") {
+    val rocket = "\uD83D\uDE80"
+    val high = rocket.charAt(0)
+    val low = rocket.charAt(1)
+
+    // Split surrogate pair across two append(Char) calls: 3 + 1 = 4 UTF-8 bytes.
+    assertEquals(
+      ProtobufPayload.boundedAppend(4) { out =>
+        val _ = out.append(high)
+        val _ = out.append(low)
+      },
+      Right(rocket)
+    )
+    assert(
+      ProtobufPayload
+        .boundedAppend(3) { out =>
+          val _ = out.append(high)
+          val _ = out.append(low)
+        }
+        .left
+        .exists(_.contains("output limit"))
+    )
+
+    // Split surrogate pair across two append(CharSequence) calls: 3 + 1 = 4 UTF-8 bytes.
+    assertEquals(
+      ProtobufPayload.boundedAppend(4) { out =>
+        val _ = out.append(high.toString)
+        val _ = out.append(low.toString)
+      },
+      Right(rocket)
+    )
+    assert(
+      ProtobufPayload
+        .boundedAppend(3) { out =>
+          val _ = out.append(high.toString)
+          val _ = out.append(low.toString)
+        }
+        .left
+        .exists(_.contains("output limit"))
+    )
+
+    // Lone high surrogate followed by ASCII ('a': 3+1=4), 2-byte ('ó': 3+2=5), 3-byte ('€': 3+3=6),
+    // and another high+low surrogate pair (3+4=7).
+    val loneThenAscii = s"${high}a"
+    assertEquals(
+      ProtobufPayload.boundedAppend(4) { out =>
+        val _ = out.append(loneThenAscii)
+      },
+      Right(loneThenAscii)
+    )
+    assert(
+      ProtobufPayload
+        .boundedAppend(3) { out =>
+          val _ = out.append(loneThenAscii)
+        }
+        .isLeft
+    )
+
+    val loneThenTwoByte = s"${high}ó"
+    assertEquals(
+      ProtobufPayload.boundedAppend(5) { out =>
+        val _ = out.append(loneThenTwoByte)
+      },
+      Right(loneThenTwoByte)
+    )
+    assert(
+      ProtobufPayload
+        .boundedAppend(4) { out =>
+          val _ = out.append(loneThenTwoByte)
+        }
+        .isLeft
+    )
+
+    val loneThenThreeByte = s"${high}€"
+    assertEquals(
+      ProtobufPayload.boundedAppend(6) { out =>
+        val _ = out.append(loneThenThreeByte)
+      },
+      Right(loneThenThreeByte)
+    )
+    assert(
+      ProtobufPayload
+        .boundedAppend(5) { out =>
+          val _ = out.append(loneThenThreeByte)
+        }
+        .isLeft
+    )
+
+    val loneThenPair = s"${high}$rocket"
+    assertEquals(
+      ProtobufPayload.boundedAppend(7) { out =>
+        val _ = out.append(loneThenPair)
+      },
+      Right(loneThenPair)
+    )
+    assert(
+      ProtobufPayload
+        .boundedAppend(6) { out =>
+          val _ = out.append(loneThenPair)
+        }
+        .isLeft
+    )
+
+    // Lone low surrogate without preceding high surrogate is 3 UTF-8 bytes.
+    assertEquals(
+      ProtobufPayload.boundedAppend(3) { out =>
+        val _ = out.append(low)
+      },
+      Right(low.toString)
+    )
+    assert(
+      ProtobufPayload
+        .boundedAppend(2) { out =>
+          val _ = out.append(low)
+        }
+        .isLeft
+    )
+
+    // Null CharSequence follows Appendable's "null" contract (4 ASCII bytes).
+    assertEquals(
+      ProtobufPayload.boundedAppend(4) { out =>
+        val _ = out.append(null: CharSequence)
+      },
+      Right("null")
+    )
+    assert(
+      ProtobufPayload
+        .boundedAppend(3) { out =>
+          val _ = out.append(null: CharSequence, 0, 4)
+        }
+        .isLeft
+    )
+  }
+
+  test("mixed packed/unpacked repeated fields and singular messages preserve exact wire order and output") {
+    val address1 = Encoder().string(1, "Kraków").result()
+    val address2 = Encoder().string(2, "30-001").result()
+    val body = framed(
+      Nil,
+      Encoder()
+        .string(6, "first")
+        .varint(9, 1L)
+        .message(7, address1)
+        .varintsPacked(9, List(2L, 3L))
+        .string(6, "second")
+        .varintsPacked(9, List(4L, 5L))
+        .message(7, address2)
+        .varint(9, 6L)
+        .string(6, "third")
+        .result()
+    )
+
+    val json = decoded(body)
+    assertEquals(json.hcursor.downField("tags").as[List[String]], Right(List("first", "second", "third")))
+    assertEquals(json.hcursor.downField("sizes").as[List[Int]], Right(List(1, 2, 3, 4, 5, 6)))
+    assertEquals(json.hcursor.downField("shipping").get[String]("city"), Right("Kraków"))
+    assertEquals(json.hcursor.downField("shipping").get[String]("postcode"), Right("30-001"))
+
+    // Pre-indexed reference lookups resolve both leading-dot and bare qualified names.
+    val resolved = file.resolved
+    assert(resolved.messageByReference(".shop.orders.OrderPlaced.Address").isDefined)
+    assert(resolved.messageByReference("shop.orders.OrderPlaced.Address").isDefined)
+    assert(resolved.enumByReference(".shop.orders.OrderPlaced.Status").isDefined)
+    assert(resolved.enumByReference("shop.orders.OrderPlaced.Status").isDefined)
+  }
+
   test("corrupt 64-bit varint field tags above 2^29 - 1 return Left instead of truncating to Int") {
     def rawTagVarint(fieldNumber: Long, value: Long): Array[Byte] = {
       val out = new ByteArrayOutputStream()

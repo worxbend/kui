@@ -1,11 +1,14 @@
 package kui.kafka.admin
 
 import java.lang.reflect.{InvocationHandler, Method, Proxy}
-import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.{CopyOnWriteArrayList, LinkedBlockingQueue}
 
+import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
 import cats.effect.{Deferred, IO, Ref, Resource}
+import cats.syntax.all.*
 import org.apache.kafka.clients.admin.{
   Admin,
   DescribeTopicsResult,
@@ -765,6 +768,123 @@ final class OffsetLookupSuite extends KuiIOSuite {
           )
         )
       )
+    }
+  }
+
+  test("offsetBounds and offsetWindow enforce a shared parallelism bulkhead across concurrent specs") {
+    val parts = (0 until 4).map(partition).toSet
+    val infos = (0 until 4).map(n => info(n, hasLeader = true)).toList
+    val cappedConn = connection.copy(
+      admin = connection.admin.copy(partitionChunkSize = 1, parallelism = 2)
+    )
+
+    def runCapped[A](expectedRpcCount: Int)(invoke: OffsetLookup[IO] => IO[A]): IO[(A, Int)] = {
+      val inFlight = new AtomicInteger(0)
+      val peak = new AtomicInteger(0)
+      val pending = new LinkedBlockingQueue[() => Unit]()
+
+      val admin = Proxy
+        .newProxyInstance(
+          getClass.getClassLoader,
+          Array(classOf[Admin]),
+          new InvocationHandler {
+            def invoke(proxy: Any, method: Method, args: Array[AnyRef] | Null): AnyRef =
+              if method.getName == "describeTopics" then describeTopics(infos)
+              else if method.getName == "listOffsets" then {
+                val now = inFlight.incrementAndGet()
+                val _ = peak.accumulateAndGet(now, math.max)
+                val request = Option(args)
+                  .flatMap(_.headOption)
+                  .collect { case map: java.util.Map[?, ?] => map.asScala.toMap }
+                  .getOrElse(Map.empty)
+                val futures = request.toList.collect { case (tp: KafkaTopicPartition, spec: OffsetSpec) =>
+                  val future = new KafkaFutureImpl[ListOffsetsResult.ListOffsetsResultInfo]()
+                  val offsetValue = spec match {
+                    case _: OffsetSpec.EarliestSpec => tp.partition.toLong * 10L
+                    case _: OffsetSpec.LatestSpec => tp.partition.toLong * 100L + 50L
+                    case _: OffsetSpec.TimestampSpec => tp.partition.toLong * 50L + 5L
+                    case _ => 0L
+                  }
+                  (tp, future, offsetValue)
+                }
+                val _ = pending.offer { () =>
+                  val _ = inFlight.decrementAndGet()
+                  futures.foreach { case (_, future, offsetValue) =>
+                    val _ = future.complete(
+                      new ListOffsetsResult.ListOffsetsResultInfo(
+                        offsetValue,
+                        -1L,
+                        java.util.Optional.empty()
+                      )
+                    )
+                  }
+                }
+                listOffsetsMap(futures.map { case (tp, future, _) =>
+                  tp -> (future: KafkaFuture[ListOffsetsResult.ListOffsetsResultInfo])
+                }.toMap)
+              } else throw new AssertionError(s"unexpected Admin method ${method.getName}")
+          }
+        )
+        .asInstanceOf[Admin]
+
+      val lookup = OffsetLookup.make[IO](StubAdmin.pool(admin))
+
+      def drain(remaining: Int, held: List[() => Unit]): IO[Unit] =
+        if remaining == 0 then held.traverse_(complete => IO(complete()))
+        else
+          IO.blocking(pending.take()).flatMap { next =>
+            val nextHeld = next :: held
+            if nextHeld.size == 2 then
+              // Hold 2 concurrent RPCs open briefly to verify no 3rd RPC slips past the bulkhead.
+              IO.sleep(15.millis) >>
+                IO(assertEquals(inFlight.get(), 2, "bulkhead allowed more than parallelism=2 RPCs")) >>
+                IO(nextHeld.last()) >>
+                drain(remaining - 1, nextHeld.init)
+            else drain(remaining - 1, nextHeld)
+          }
+
+      for {
+        fiber <- invoke(lookup).start
+        _ <- drain(expectedRpcCount, Nil)
+        result <- fiber.joinWithNever
+      } yield (result, peak.get())
+    }
+
+    for {
+      boundsOutcome <- runCapped(expectedRpcCount = 8)(_.offsetBounds(cappedConn, parts))
+      (bounds, boundsPeak) = boundsOutcome
+      windowOutcome <- runCapped(expectedRpcCount = 12)(
+        _.offsetWindow(cappedConn, parts, Some(1700000000000L))
+      )
+      (window, windowPeak) = windowOutcome
+    } yield {
+      assertEquals(boundsPeak, 2, "offsetBounds exceeded shared parallelism bulkhead")
+      assertEquals(
+        bounds._1.map(_.values),
+        Right((0 until 4).map(n => partition(n) -> Offset.unsafe(n.toLong * 100L + 50L)).toMap)
+      )
+      assertEquals(
+        bounds._2.map(_.values),
+        Right((0 until 4).map(n => partition(n) -> Offset.unsafe(n.toLong * 10L)).toMap)
+      )
+      assertEquals(windowPeak, 2, "offsetWindow exceeded shared parallelism bulkhead")
+      window match {
+        case Right(res) =>
+          assertEquals(res.leaderless, Set.empty[TopicPartition])
+          assertEquals(
+            res.beginning.values,
+            (0 until 4).map(n => partition(n) -> Offset.unsafe(n.toLong * 10L)).toMap
+          )
+          assertEquals(
+            res.end.values,
+            (0 until 4).map(n => partition(n) -> Offset.unsafe(n.toLong * 100L + 50L)).toMap
+          )
+          assertEquals(
+            res.atTimestamp.values,
+            (0 until 4).map(n => partition(n) -> Some(Offset.unsafe(n.toLong * 50L + 5L))).toMap
+          )
+        case Left(err) => fail(s"expected Right offsetWindow, got $err")
+      }
     }
   }
 }

@@ -1152,4 +1152,89 @@ final class CelFilterEngineSuite extends KuiIOSuite {
       )
     }
   }
+
+  test("evaluate returns typed FilterTestOutcome without conflating runtime FilterError with KuiError") {
+    val shortDeadline = generous.copy(evaluationDeadline = 50.millis)
+    val started = new java.util.concurrent.CountDownLatch(1)
+    val interrupted = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val stalling = record.copy(headers = new StallingHeaders(started, 20.seconds, interrupted))
+    val oversizedSource = "record.partition == 0" + (" " * (shortDeadline.maxSourceBytes + 1))
+
+    engine(shortDeadline).use { port =>
+      for {
+        matched <- port.evaluate("record.value.status == 'FAILED'", record)
+        unmatched <- port.evaluate("record.value.status == 'PAID'", record)
+        runtimeFailed <- port.evaluate("record.value.nosuchfield == 'x'", record)
+        nonBoolFailed <- port.evaluate("1 + 1", record)
+        timedOut <- port.evaluate("size(record.headers) > 0", stalling)
+        compileFailed <- port.evaluate("record.partition ==", record)
+        oversized <- port.evaluate(oversizedSource, record)
+        legacyRuntime <- port.test("record.value.nosuchfield == 'x'", record)
+      } yield {
+        assertEquals(matched, Right(FilterTestOutcome.Matched))
+        assertEquals(unmatched, Right(FilterTestOutcome.DidNotMatch))
+
+        runtimeFailed match {
+          case Right(FilterTestOutcome.Failed(FilterError.Runtime(msg))) => assert(msg.nonEmpty)
+          case other => fail(s"expected Right(Failed(Runtime)), got $other")
+        }
+
+        nonBoolFailed match {
+          case Right(FilterTestOutcome.Failed(FilterError.Runtime(msg))) =>
+            assert(msg.contains("true or false"), msg)
+          case other => fail(s"expected Right(Failed(Runtime)) for non-boolean, got $other")
+        }
+
+        timedOut match {
+          case Right(FilterTestOutcome.Failed(FilterError.Timeout(afterMs))) =>
+            assertEquals(afterMs, 50L)
+          case other => fail(s"expected Right(Failed(Timeout)), got $other")
+        }
+
+        assertEquals(compileFailed.left.map(_.code), Left(ErrorCode.FilterCompile))
+        assertEquals(oversized.left.map(_.code), Left(ErrorCode.Validation))
+        assertEquals(oversized.left.map(_.details.flatMap(_.field)), Left(List("filterSource")))
+
+        legacyRuntime match {
+          case Left(error) =>
+            assertEquals(error.code, ErrorCode.Validation)
+            assertEquals(error.details, Nil)
+            assert(error.message.nonEmpty)
+          case Right(value) => fail(s"expected legacy test Left(Validation), got Right($value)")
+        }
+      }
+    }
+  }
+
+  test("MessageFilterPort default evaluate delegates compatibly to test") {
+    def stubPort(result: Either[KuiError, Boolean]): MessageFilterPort[IO] =
+      new MessageFilterPort[IO] {
+        def register(source: String): IO[Either[KuiError, FilterId]] =
+          IO.raiseError(new AssertionError("unused"))
+        def predicate(id: FilterId, source: Option[String]): IO[Either[KuiError, MessagePredicate[IO]]] =
+          IO.raiseError(new AssertionError("unused"))
+        def test(source: String, sample: FilterableRecord): IO[Either[KuiError, Boolean]] =
+          IO.pure(result)
+      }
+
+    val detailValidation = ApplicationError.Invalid(
+      "too large",
+      List(kui.kernel.error.FieldError.of("filterSource", "at most 8192 bytes"))
+    )
+    val compileError = ApplicationError.FilterCompile("syntax error", Nil)
+
+    for {
+      matched <- stubPort(Right(true)).evaluate("true", record)
+      unmatched <- stubPort(Right(false)).evaluate("false", record)
+      runtime <- stubPort(Left(ApplicationError.Invalid("no such key", Nil))).evaluate("x", record)
+      validation <- stubPort(Left(detailValidation)).evaluate("x", record)
+      compile <- stubPort(Left(compileError)).evaluate("x", record)
+    } yield {
+      assertEquals(matched, Right(FilterTestOutcome.Matched))
+      assertEquals(unmatched, Right(FilterTestOutcome.DidNotMatch))
+      assertEquals(runtime, Right(FilterTestOutcome.Failed(FilterError.Runtime("no such key"))))
+      assertEquals(validation, Left(detailValidation))
+      assertEquals(compile, Left(compileError))
+    }
+  }
 }

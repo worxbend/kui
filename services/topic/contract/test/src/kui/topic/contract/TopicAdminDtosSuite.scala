@@ -100,6 +100,55 @@ final class TopicAdminDtosSuite extends FunSuite {
     assertFieldsAlign(ConfirmRequest("signed-token"))
   }
 
+  // ------------------------------------------------------------------------------------- secret redaction
+
+  test("admin request and plan DTOs redact config values and signed confirmation tokens in toString") {
+    val secretValue = "SENTINEL-topic-config-secret"
+    val signedToken = "SENTINEL-signed-plan-token.hmac"
+
+    val createReq = CreateTopicRequest(
+      orders,
+      Some(6),
+      Some(3),
+      Map("ssl.key.password" -> secretValue, "cleanup.policy" -> "compact")
+    )
+    val createRendered = createReq.toString
+    assert(!createRendered.contains(secretValue), createRendered)
+    assert(!createRendered.contains("compact"), createRendered)
+    assert(createRendered.contains("Map(cleanup.policy=***, ssl.key.password=***)"), createRendered)
+
+    val updateReq = UpdateTopicConfigRequest(
+      set = Map("ssl.key.password" -> secretValue, "retention.ms" -> "60000"),
+      remove = List("cleanup.policy")
+    )
+    val updateRendered = updateReq.toString
+    assert(!updateRendered.contains(secretValue), updateRendered)
+    assert(!updateRendered.contains("60000"), updateRendered)
+    assert(updateRendered.contains("Map(retention.ms=***, ssl.key.password=***)"), updateRendered)
+    assert(updateRendered.contains("List(cleanup.policy)"), updateRendered)
+
+    val partitionWithToken = partitionPlan.copy(token = Some(signedToken))
+    assert(!partitionWithToken.toString.contains(signedToken), partitionWithToken.toString)
+    assert(partitionWithToken.toString.contains("Some(***)"), partitionWithToken.toString)
+    assert(
+      partitionPlan.copy(token = None).toString.contains(",None,"),
+      partitionPlan.copy(token = None).toString
+    )
+
+    val deletionWithToken =
+      DeletionPlanDto(orders, 6, Some(42L), Some(true), Nil, Some(signedToken), Some(at), at)
+    assert(!deletionWithToken.toString.contains(signedToken), deletionWithToken.toString)
+    assert(deletionWithToken.toString.contains("Some(***)"), deletionWithToken.toString)
+    assert(
+      deletionWithToken.copy(token = None).toString.contains(",None,"),
+      deletionWithToken.copy(token = None).toString
+    )
+
+    val confirm = ConfirmRequest(signedToken)
+    assertEquals(confirm.toString, "ConfirmRequest(***)")
+    assert(!confirm.toString.contains(signedToken), confirm.toString)
+  }
+
   private def assertFieldsAlign[A: Encoder](value: A)(using schema: TapirSchema[A]): Unit = {
     val written = value.asJson.asObject.map(_.keys.toSet).getOrElse(fail("expected a JSON object"))
     assertEquals(schemaFields[A].toSet, written)

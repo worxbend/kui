@@ -87,7 +87,9 @@ object ConnectCredentials {
         .map(_.leftMap(UpstreamCredentials.toKuiError(TokenUpstreamName, _)))
         .flatTap {
           case Left(error) =>
-            logger.warn(s"the Kafka Connect OAuth token could not be obtained: ${error.message}")
+            Async[F]
+              .defer(logger.warn(s"the Kafka Connect OAuth token could not be obtained: ${error.message}"))
+              .handleError(_ => ())
           case Right(_) => Async[F].unit
         }
 

@@ -1483,4 +1483,63 @@ final class KsqlHttpSuite extends KuiIOSuite {
       assertEquals(pulledLater, pulledAfter, "upstream pump must stop pulling once channel closes")
     }
   }
+
+  test("pull-query fails closed with UpstreamKsql on non-array non-error JSON and unrecognized-only arrays") {
+    import cats.syntax.all.*
+
+    val statement = KsqlStatement.parse("SELECT * FROM ORDERS;").toOption.get
+    val malformedPayloads = List(
+      "{}",
+      """{"status":"ok"}""",
+      "true",
+      "42",
+      "null",
+      """{"header":{"schema":"`ID` STRING"}}""",
+      "[123]",
+      """[{"unknown":true}]""",
+      "[null, {}]"
+    )
+
+    malformedPayloads.traverse_ { body =>
+      server { case "/query" => (StatusCode.Ok, body) }
+        .execute(statement)
+        .map(result =>
+          assertEquals(
+            result.left.map(_.code),
+            Left(ErrorCode.UpstreamKsql),
+            clue = s"payload '$body' must fail closed, got $result"
+          )
+        )
+    }
+  }
+
+  test("pull-query preserves single-object HTTP 200 error payloads and valid empty or framed arrays") {
+    val statement = KsqlStatement.parse("SELECT * FROM ORDERS;").toOption.get
+
+    for {
+      nestedErr <- server { case "/query" =>
+        (StatusCode.Ok, """{"errorMessage":{"message":"single-object query failure"}}""")
+      }.execute(statement)
+      typedErr <- server { case "/query" =>
+        (StatusCode.Ok, """{"@type":"generic_error","message":"cannot execute pull query"}""")
+      }.execute(statement)
+      endedOnly <- server { case "/query" =>
+        (StatusCode.Ok, """[{"finalMessage":"Limit Reached"}]""")
+      }.execute(statement)
+      headerPlusUnknown <- server { case "/query" =>
+        (StatusCode.Ok, """[{"header":{"schema":"`ID` STRING"}},{"unknown":true}]""")
+      }.execute(statement)
+    } yield {
+      assertEquals(
+        nestedErr.left.map(e => (e.code, e.message)),
+        Left((ErrorCode.UpstreamKsql, "single-object query failure"))
+      )
+      assertEquals(
+        typedErr.left.map(e => (e.code, e.message)),
+        Left((ErrorCode.UpstreamKsql, "cannot execute pull query"))
+      )
+      assertEquals(endedOnly, Right(StatementOutcome.Rows(Nil, Nil)))
+      assertEquals(headerPlusUnknown, Right(StatementOutcome.Rows(List("ID"), Nil)))
+    }
+  }
 }

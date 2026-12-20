@@ -79,19 +79,21 @@ private[config] object ClusterConfigSection {
   def decodeClusters[F[_]: Async](
       layers: Layers,
       policy: UrlPolicy
-  ): F[Problems[List[ClusterConfig]]] = {
-    val indices = layers.indicesOf(ClustersPrefix)
-    indices
-      .traverse(index => decodeCluster[F](layers, index, policy).map(_.map(index -> _)))
-      .map(_.sequence)
-      .map { drafts =>
-        (
-          drafts.andThen(rejectDuplicateIds),
-          ConfigReader.denseIndices(ClustersPrefix, "clusters", indices),
-          rejectEnvironmentProperties(layers, indices)
-        ).mapN((list, _, _) => list)
-      }
-  }
+  ): F[Problems[List[ClusterConfig]]] =
+    layers.validatedIndicesOf(ClustersPrefix, "clusters") match {
+      case (indices, shapeProblems) =>
+        indices
+          .traverse(index => decodeCluster[F](layers, index, policy).map(_.map(index -> _)))
+          .map(_.sequence)
+          .map { drafts =>
+            (
+              drafts.andThen(rejectDuplicateIds),
+              shapeProblems,
+              ConfigReader.denseIndices(ClustersPrefix, "clusters", indices),
+              rejectEnvironmentProperties(layers, indices)
+            ).mapN((list, _, _, _) => list)
+          }
+    }
 
   /** D-4: `properties` is file-only, and an environment variable under it says so rather than being ignored.
     */
@@ -145,6 +147,7 @@ private[config] object ClusterConfigSection {
       ),
       layers
     )
+    val nameAndId = resolveClusterNameAndId(layers, prefix, name)
     val servers = readPure(
       field(
         s"$prefix.bootstrapServers",
@@ -169,7 +172,7 @@ private[config] object ClusterConfigSection {
       connect <- decodeConnectClusters[F](layers, s"$prefix.connect", policy)
       ksql <- decodeKsql[F](layers, s"$prefix.ksql", policy)
     } yield (
-      name,
+      nameAndId,
       servers,
       readOnly,
       security,
@@ -180,10 +183,9 @@ private[config] object ClusterConfigSection {
       ksql,
       serde,
       masking
-    ).tupled
-      .andThen {
-        (
-            clusterName,
+    ).mapN {
+      case (
+            (clusterName, id),
             bootstrap,
             readonly,
             sec,
@@ -194,24 +196,22 @@ private[config] object ClusterConfigSection {
             ksqldb,
             serdes,
             maskingRules
-        ) =>
-          clusterId(layers, prefix, clusterName).map { id =>
-            ClusterConfig(
-              id = id,
-              name = clusterName,
-              bootstrapServers = bootstrap,
-              security = sec,
-              properties = resolvedProperties,
-              readOnly = readonly,
-              admin = tuning,
-              serde = serdes,
-              schemaRegistry = schemaRegistry,
-              connect = connectClusters,
-              ksql = ksqldb,
-              masking = maskingRules
-            )
-          }
-      }
+          ) =>
+        ClusterConfig(
+          id = id,
+          name = clusterName,
+          bootstrapServers = bootstrap,
+          security = sec,
+          properties = resolvedProperties,
+          readOnly = readonly,
+          admin = tuning,
+          serde = serdes,
+          schemaRegistry = schemaRegistry,
+          connect = connectClusters,
+          ksql = ksqldb,
+          masking = maskingRules
+        )
+    }
   }
 
   // -------------------------------------------------------------------------------------------
@@ -224,7 +224,9 @@ private[config] object ClusterConfigSection {
       policy: UrlPolicy
   ): F[Problems[Option[SchemaRegistrySettings]]] = {
     val urlKey = s"$prefix.url"
-    if layers.first(urlKey).isEmpty then Async[F].pure(none[SchemaRegistrySettings].validNel)
+    val presenceKeys = List(urlKey, s"$prefix.callTimeout") ++ UpstreamAuthConfig.keysUnder(s"$prefix.auth")
+    if !presenceKeys.exists(layers.first(_).isDefined) then
+      Async[F].pure(none[SchemaRegistrySettings].validNel)
     else {
       val urls = readPure(
         field(
@@ -286,18 +288,20 @@ private[config] object ClusterConfigSection {
       layers: Layers,
       prefix: String,
       policy: UrlPolicy
-  ): F[Problems[List[ConnectClusterSettings]]] = {
-    val indices = layers.indicesOf(prefix)
-    indices
-      .traverse(index => decodeConnectCluster[F](layers, prefix, index, policy))
-      .map(_.sequence)
-      .map { entries =>
-        (
-          entries.andThen(rejectDuplicateConnectNames(prefix, _)),
-          ConfigReader.denseIndices(prefix, "Connect clusters", indices)
-        ).mapN((connect, _) => connect)
-      }
-  }
+  ): F[Problems[List[ConnectClusterSettings]]] =
+    layers.validatedIndicesOf(prefix, "Connect clusters") match {
+      case (indices, shapeProblems) =>
+        indices
+          .traverse(index => decodeConnectCluster[F](layers, prefix, index, policy))
+          .map(_.sequence)
+          .map { entries =>
+            (
+              entries.andThen(rejectDuplicateConnectNames(prefix, _)),
+              shapeProblems,
+              ConfigReader.denseIndices(prefix, "Connect clusters", indices)
+            ).mapN((connect, _, _) => connect)
+          }
+    }
 
   private def decodeConnectCluster[F[_]: Async](
       layers: Layers,
@@ -385,7 +389,10 @@ private[config] object ClusterConfigSection {
       policy: UrlPolicy
   ): F[Problems[Option[KsqlSettings]]] = {
     val urlKey = s"$prefix.url"
-    if layers.first(urlKey).isEmpty then Async[F].pure(none[KsqlSettings].validNel)
+    val presenceKeys =
+      List(urlKey, s"$prefix.callTimeout", s"$prefix.streamTimeout") ++
+        UpstreamAuthConfig.keysUnder(s"$prefix.auth")
+    if !presenceKeys.exists(layers.first(_).isDefined) then Async[F].pure(none[KsqlSettings].validNel)
     else {
       val urls = readPure(
         field(
@@ -496,11 +503,13 @@ private[config] object ClusterConfigSection {
   private def decodeSerdePatterns(
       layers: Layers,
       prefix: String
-  ): Problems[List[SerdePatternConfig]] = {
-    val indices = layers.indicesOf(prefix)
-    val entries = indices.map(index => decodeSerdePattern(layers, prefix, index)).sequence
-    (entries, ConfigReader.denseIndices(prefix, "serde patterns", indices)).mapN((rules, _) => rules)
-  }
+  ): Problems[List[SerdePatternConfig]] =
+    layers.validatedIndicesOf(prefix, "serde patterns") match {
+      case (indices, shapeProblems) =>
+        val entries = indices.map(index => decodeSerdePattern(layers, prefix, index)).sequence
+        (entries, shapeProblems, ConfigReader.denseIndices(prefix, "serde patterns", indices))
+          .mapN((rules, _, _) => rules)
+    }
 
   private def decodeSerdePattern(
       layers: Layers,
@@ -542,13 +551,13 @@ private[config] object ClusterConfigSection {
   private def decodeMasking(
       layers: Layers,
       prefix: String
-  ): Problems[MaskingConfig] = {
-    val indices = layers.indicesOf(prefix)
-    val entries = indices.map(index => decodeMaskingRule(layers, prefix, index)).sequence
-    (entries, ConfigReader.denseIndices(prefix, "masking rules", indices)).mapN((rules, _) =>
-      MaskingConfig(rules)
-    )
-  }
+  ): Problems[MaskingConfig] =
+    layers.validatedIndicesOf(prefix, "masking rules") match {
+      case (indices, shapeProblems) =>
+        val entries = indices.map(index => decodeMaskingRule(layers, prefix, index)).sequence
+        (entries, shapeProblems, ConfigReader.denseIndices(prefix, "masking rules", indices))
+          .mapN((rules, _, _) => MaskingConfig(rules))
+    }
 
   private def decodeMaskingRule(
       layers: Layers,
@@ -724,18 +733,27 @@ private[config] object ClusterConfigSection {
       }
     }
 
-  private def clusterId(layers: Layers, prefix: String, name: String): Problems[ClusterId] =
+  private def resolveClusterNameAndId(
+      layers: Layers,
+      prefix: String,
+      name: Problems[String]
+  ): Problems[(String, ClusterId)] =
     layers.first(s"$prefix.id") match {
       case Some((source, raw)) =>
-        ClusterId.from(raw.trim) match {
-          case Right(id) => id.validNel
-          case Left(error) =>
-            ConfigProblem(s"$prefix.id", s"expected ${error.message} (found '$raw')", source).invalidNel
-        }
+        val explicitId: Problems[ClusterId] =
+          ClusterId.from(raw.trim) match {
+            case Right(id) => id.validNel
+            case Left(error) =>
+              ConfigProblem(s"$prefix.id", s"expected ${error.message} (found '$raw')", source).invalidNel
+          }
+        (name, explicitId).tupled
       case None =>
-        ClusterConfig.slug(name) match {
-          case Right(id) => id.validNel
-          case Left(problem) => ConfigProblem(s"$prefix.id", problem, ConfigSourceName.Default).invalidNel
+        name.andThen { clusterName =>
+          ClusterConfig.slug(clusterName) match {
+            case Right(id) => (clusterName, id).validNel
+            case Left(problem) =>
+              ConfigProblem(s"$prefix.id", problem, ConfigSourceName.Default).invalidNel
+          }
         }
     }
 

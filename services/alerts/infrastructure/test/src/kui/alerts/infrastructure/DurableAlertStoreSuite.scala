@@ -424,6 +424,94 @@ final class DurableAlertStoreSuite extends KuiIOSuite {
   }
 
   test(
+    "overlong (>4200-char) log directory alerts and directly constructed unbounded events round-trip cleanly"
+  ) {
+    import DurableAlertStore.given
+
+    val limits = AlertLimits(1, 1, 5.minutes, 80, 90)
+    val sharedPrefix = "/" + ("nested/" * 700) // 4901 chars
+    val pathA = s"${sharedPrefix}disk-a"
+    val pathB = s"${sharedPrefix}disk-b"
+    val factsOpen = ClusterFacts(
+      FactReading.Read(PartitionFacts(0, 0, complete = true)),
+      FactReading.Read(Set.empty),
+      FactReading.Read(
+        List(
+          LogDirectoryFact(BrokerId.unsafe(1), pathA, Some(85)),
+          LogDirectoryFact(BrokerId.unsafe(1), pathB, Some(95))
+        )
+      )
+    )
+    val evalOpen = AlertRules.evaluate(at, limits, factsOpen, Nil, AlertRuleState.empty)
+
+    val directUnbounded = AlertEvent.open(
+      AlertKey(AlertRule.DiskUsage, s"broker-9:/${"x" * 5000}"),
+      AlertSeverity.Warning,
+      at.plusSeconds(5),
+      "t" * 2000,
+      "d" * 5000
+    )
+
+    val directEncoded = io.circe.Encoder[AlertEvent].apply(directUnbounded)
+    val directDecoded = io.circe.Decoder[AlertEvent].decodeJson(directEncoded)
+    val decodedDirect = directDecoded.fold(err => fail(s"expected direct codec round-trip: $err"), identity)
+    assert(decodedDirect.key.subject.length <= AlertProjection.MaxSubjectLength)
+    assertEquals(decodedDirect.id, AlertEventId.of(decodedDirect.key, decodedDirect.openedAt))
+
+    for {
+      metadata <- TestConfigStore.create
+      logger <- FakeStructuredLogger[IO]
+      first = DurableAlertStore[IO](metadata, 7.days, logger)
+      _ <- first.record(cluster, evalOpen, at)
+      second = DurableAlertStore[IO](metadata, 7.days, logger)
+      restored1 <- second.feedResult(cluster, reader, 10, None)
+      snapshot <- second.evaluationSnapshot(cluster)
+      evalNext = AlertRules.evaluate(
+        at.plusSeconds(60),
+        limits,
+        ClusterFacts(
+          FactReading.Read(PartitionFacts(0, 0, complete = true)),
+          FactReading.Read(Set.empty),
+          FactReading.Read(
+            List(
+              LogDirectoryFact(BrokerId.unsafe(1), pathA, Some(92)),
+              LogDirectoryFact(BrokerId.unsafe(1), pathB, Some(25))
+            )
+          )
+        ),
+        snapshot._1,
+        snapshot._2
+      )
+      _ <- second.record(cluster, evalNext, at.plusSeconds(60))
+      _ <- second.record(
+        cluster,
+        Evaluation(List(directUnbounded), Nil, Nil, AlertRuleState.empty, Nil),
+        at.plusSeconds(120)
+      )
+      third = DurableAlertStore[IO](metadata, 7.days, logger)
+      restored2 <- third.feedResult(cluster, reader, 10, None)
+      openCount <- third.openCountResult(cluster)
+    } yield {
+      val feed1 = restored1.fold(err => fail(s"expected first round-trip success, got $err"), identity)
+      assertEquals(feed1.events.size, 2)
+      assertEquals(feed1.openCount, 2)
+      feed1.events.foreach { restoredEvent =>
+        assert(restoredEvent.key.subject.length <= AlertProjection.MaxSubjectLength)
+        assertEquals(restoredEvent.id, AlertEventId.of(restoredEvent.key, restoredEvent.openedAt))
+      }
+
+      val feed2 = restored2.fold(err => fail(s"expected second round-trip success, got $err"), identity)
+      assertEquals(feed2.events.size, 3)
+      assertEquals(feed2.openCount, 2)
+      assertEquals(openCount, Right(2))
+      feed2.events.foreach { restoredEvent =>
+        assert(restoredEvent.key.subject.length <= AlertProjection.MaxSubjectLength)
+        assertEquals(restoredEvent.id, AlertEventId.of(restoredEvent.key, restoredEvent.openedAt))
+      }
+    }
+  }
+
+  test(
     "an event with an empty title and a NotEvaluated report with an empty error message round-trip cleanly"
   ) {
     val emptyTitleEvent = AlertEvent.open(

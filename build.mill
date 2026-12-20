@@ -297,6 +297,15 @@ object libs extends Module {
       // the other way round.
       object test extends KuiCoverageTests with KuiCrossTests {
         def moduleDeps = super.moduleDeps ++ Seq(testkit.jvm)
+
+        // Isolate JVM-global `Locale.setDefault` mutation from sibling test suites.
+        override def testForkGrouping = Task {
+          val isolated = Set("kui.kernel.search.NameIndexLocaleJvmSuite")
+          val discovered = discoveredTestClasses()
+          val rest = discovered.filterNot(isolated.contains)
+          val localeMutating = discovered.filter(isolated.contains)
+          Seq(rest).filter(_.nonEmpty) ++ localeMutating.map(Seq(_))
+        }
       }
     }
 
@@ -881,7 +890,22 @@ object libs extends Module {
       def moduleDeps = Seq(kernel.jvm)
       def mvnDeps    = super.mvnDeps() ++ Seq(mvn"com.nimbusds:nimbus-jose-jwt:${Versions.nimbus}")
 
-      object test extends KuiCoverageTests with KuiCrossTests
+      object test extends KuiCoverageTests with KuiCrossTests {
+        // Isolate suites that temporarily mutate JVM-global `Locale.setDefault` via `LocaleGuard`
+        // so sibling suites never observe a transient non-root default locale.
+        override def testForkGrouping = Task {
+          val isolated = Set(
+            "kui.security.AccountNameSuite",
+            "kui.security.JwsPrincipalCodecSuite",
+            "kui.security.PrincipalCodecSuite",
+            "kui.security.rbac.RbacLawsSuite"
+          )
+          val discovered = discoveredTestClasses()
+          val rest = discovered.filterNot(isolated.contains)
+          val localeMutating = discovered.filter(isolated.contains)
+          Seq(rest).filter(_.nonEmpty) ++ localeMutating.map(Seq(_))
+        }
+      }
     }
 
   }

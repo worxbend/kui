@@ -972,4 +972,66 @@ final class AdminClientPoolSuite extends KuiIOSuite {
       assertEquals(closed, 2)
     }
   }
+
+  // ------------------------------------------------------------ bounded reference-counted gates
+
+  test("gates are released when idle, absent evicts allocate none, and unrelated clusters do not serialize") {
+    val clusterA = plaintext.copy(id = ClusterId.unsafe("cluster-a"))
+    val clusterB = plaintext.copy(id = ClusterId.unsafe("cluster-b"))
+
+    for {
+      t <- tracker
+      aStarted <- Deferred[IO, Unit]
+      allowA <- Deferred[IO, Unit]
+      factory: AdminClientPool.Factory[IO] = (conn, _, rendered) =>
+        Resource.make {
+          val waitA =
+            if conn.id == clusterA.id then aStarted.complete(()).void >> allowA.get
+            else IO.unit
+          waitA >> t.properties.update(_ :+ rendered.unsafeValues) >> t.created.update(_ + 1) >>
+            IO(fakeAdmin())
+        }(_ => t.closed.update(_ + 1))
+      _ <- AdminClientPool.resourceWithGateCount[IO](AdminMetrics.noop[IO], factory).use {
+        case (pool, activeGates) =>
+          for {
+            // Evicting absent cluster IDs must not allocate or retain any gate entries.
+            _ <- (1 to 200).toList.traverse_(i => pool.evict(ClusterId.unsafe(s"ghost-$i")))
+            gatesAfterGhostEvicts <- activeGates
+            _ <- IO(assertEquals(gatesAfterGhostEvicts, 0))
+
+            // Start creation for cluster A and pause inside its factory.
+            fiberA <- pool.run(clusterA, "describeCluster")(succeed).start
+            _ <- aStarted.get
+            gatesWhileABlocked <- activeGates
+            _ <- IO(assertEquals(gatesWhileABlocked, 1))
+
+            // Unrelated cluster B must create and complete without waiting on cluster A's gate.
+            _ <- pool.run(clusterB, "describeCluster")(succeed)
+            gatesAfterB <- activeGates
+            _ <- IO(assertEquals(gatesAfterB, 1))
+
+            // A cancelled waiter on cluster A's gate must decrement waiters without leaking the gate.
+            waiterA <- pool.run(clusterA, "describeCluster")(succeed).start
+            _ <- IO.cede
+            _ <- waiterA.cancel
+
+            _ <- allowA.complete(())
+            _ <- fiberA.joinWithNever
+            gatesAfterA <- activeGates
+            _ <- IO(assertEquals(gatesAfterA, 0))
+
+            // Evicting both clusters cleans up entries and retains zero gates afterwards.
+            _ <- pool.evict(clusterA.id)
+            _ <- pool.evict(clusterB.id)
+            gatesAfterEvicts <- activeGates
+            _ <- IO(assertEquals(gatesAfterEvicts, 0))
+          } yield ()
+      }
+      created <- t.created.get
+      closed <- t.closed.get
+    } yield {
+      assertEquals(created, 2)
+      assertEquals(closed, 2)
+    }
+  }
 }

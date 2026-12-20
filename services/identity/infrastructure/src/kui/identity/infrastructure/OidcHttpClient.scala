@@ -1,6 +1,9 @@
 package kui.identity.infrastructure
 
+import java.net.SocketTimeoutException
+import java.net.http.HttpTimeoutException
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.TimeoutException
 
 import scala.annotation.tailrec
 import scala.concurrent.duration.FiniteDuration
@@ -10,7 +13,7 @@ import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
 import sttp.capabilities.StreamMaxLengthExceededException
-import sttp.client4.{asStringAlways, basicRequest, Backend, Request}
+import sttp.client4.{asStringAlways, basicRequest, Backend, Request, SttpClientException}
 import sttp.model.{MediaType, StatusCode, Uri}
 
 import kui.kernel.error.{InfrastructureError, KuiError}
@@ -78,12 +81,16 @@ final private[infrastructure] class OidcHttpClient[F[_]: Async](
       timeoutLog: String,
       onErrorStatus: (StatusCode, String) => KuiError
   ): F[Either[KuiError, String]] =
-    request
-      .followRedirects(false)
-      .readTimeout(callTimeout)
-      .maxResponseBodyLength(maxBytes)
-      .response(asStringAlways)
-      .send(backend)
+    Async[F]
+      .defer(
+        request
+          .followRedirects(false)
+          .readTimeout(callTimeout)
+          .maxResponseBodyLength(maxBytes)
+          .response(asStringAlways)
+          .send(backend)
+      )
+      .timeout(callTimeout)
       .map { response =>
         if OidcHttpClient.exceedsLimit(response.body, maxBytes) then
           malformed(s"the provider's $what exceeded the $maxBytes-byte limit").asLeft[String]
@@ -95,27 +102,28 @@ final private[infrastructure] class OidcHttpClient[F[_]: Async](
       }
       .handleErrorWith {
         case error if OidcHttpClient.isResponseLimitCause(error) =>
-          logger
-            .warn(Map("limit.bytes" -> maxBytes.toString))(
+          logSafely(
+            logger.warn(Map("limit.bytes" -> maxBytes.toString))(
               s"identity: the OIDC $what exceeded the configured size limit"
             )
-            .as(malformed(s"the provider's $what exceeded the $maxBytes-byte limit").asLeft[String])
+          ).as(malformed(s"the provider's $what exceeded the $maxBytes-byte limit").asLeft[String])
+        case error if OidcHttpClient.isTimeoutCause(error) =>
+          logSafely(
+            logger.warn(Map("timeout" -> callTimeout.toString))(timeoutLog)
+          ).as(unreachable.asLeft[String])
         case error =>
-          logger
-            .error(
+          logSafely(
+            logger.error(
               Map(
                 "error.class" -> OidcHttpClient.safeFailureCause(error),
                 "oidc.operation" -> what
               )
             )(failureLog)
-            .as(unreachable.asLeft[String])
+          ).as(unreachable.asLeft[String])
       }
-      .timeoutTo(
-        callTimeout,
-        logger
-          .warn(Map("timeout" -> callTimeout.toString))(timeoutLog)
-          .as(unreachable.asLeft[String])
-      )
+
+  private def logSafely(effect: => F[Unit]): F[Unit] =
+    Async[F].defer(effect).handleError(_ => ())
 
   private def malformed(what: String): KuiError =
     InfrastructureError.Unreachable(providerLabel, what)
@@ -137,18 +145,30 @@ private[infrastructure] object OidcHttpClient {
     else if body.length.toLong * 3L <= maxBytes then false
     else body.getBytes(StandardCharsets.UTF_8).length.toLong > maxBytes
 
-  def isResponseLimitCause(error: Throwable): Boolean = {
+  def isResponseLimitCause(error: Throwable): Boolean =
+    hasCause(error) {
+      case _: StreamMaxLengthExceededException => true
+      case _ => false
+    }
+
+  def isTimeoutCause(error: Throwable): Boolean =
+    hasCause(error) {
+      case _: TimeoutException | _: SocketTimeoutException | _: HttpTimeoutException |
+          _: SttpClientException.TimeoutException =>
+        true
+      case _ => false
+    }
+
+  private def hasCause(error: Throwable)(predicate: Throwable => Boolean): Boolean = {
     @tailrec
     def loop(current: Throwable, remaining: Int): Boolean =
-      current match {
-        case _: StreamMaxLengthExceededException => true
-        case _ if remaining <= 0 => false
-        case _ =>
-          Option(current.getCause) match {
-            case Some(cause) if cause ne current => loop(cause, remaining - 1)
-            case _ => false
-          }
-      }
+      if predicate(current) then true
+      else if remaining <= 0 then false
+      else
+        Option(current.getCause) match {
+          case Some(cause) if cause ne current => loop(cause, remaining - 1)
+          case _ => false
+        }
 
     loop(error, 16)
   }

@@ -16,7 +16,7 @@ import kui.kernel.error.KuiError
 import kui.kernel.group.GroupState
 import kui.kernel.{ClusterId, GroupId, Offset, TopicPartition}
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 final class GroupSnapshotLifecycleSuite extends KuiIOSuite {
   test("shutdown joins profile reconciliation before draining refresh resources") {
@@ -555,4 +555,60 @@ final class GroupSnapshotLifecycleSuite extends KuiIOSuite {
       def deleteOffsets(group: GroupId, partitions: Set[TopicPartition]) = IO.pure(Right(()))
       def deleteGroup(id: GroupId) = IO.pure(Right(()))
     }
+
+  test("failing logger during profile-change error recovery does not terminate dynamic reconciliation") {
+    val clusterA = ClusterId.unsafe("cluster-a")
+    val clusterB = ClusterId.unsafe("cluster-b")
+    val viewA = ClusterProfileView(clusterA, "Cluster A", readOnly = false)
+    val viewB = ClusterProfileView(clusterB, "Cluster B", readOnly = false)
+    val failingLogger = new FailingStructuredLogger[IO](new IllegalStateException("log sink down"))
+
+    for {
+      queue <- Queue.unbounded[IO, Option[ClusterId]]
+      reads <- Ref.of[IO, Int](0)
+      syncedB <- Deferred[IO, Unit]
+      profiles = new ClusterProfileSource[IO] {
+        def profileOf(cluster: ClusterId) = IO.pure(Right(viewA))
+        def all: IO[List[ClusterProfileView]] =
+          reads.getAndUpdate(_ + 1).flatMap {
+            case 0 => IO.pure(List(viewA))
+            case 1 => IO.raiseError(new RuntimeException("transient profile failure"))
+            case _ => IO.pure(List(viewA, viewB))
+          }
+        def changes: Stream[IO, ClusterId] = Stream.fromQueueNoneTerminated(queue)
+      }
+      makeCell = (cluster: ClusterId) =>
+        Resource.eval {
+          for {
+            previous <- Ref.of[IO, Option[GroupSnapshot]](None)
+            _ <- if cluster == clusterB then syncedB.complete(()).void else IO.unit
+          } yield (
+            SnapshotCell.constant[IO, GroupSnapshot](GroupSnapshot.empty(ConsumerRig.At), ConsumerRig.At),
+            previous
+          )
+        }
+      hasB <- GroupSnapshots.resourceWithCellFactory[IO](profiles, makeCell, failingLogger).use { snapshots =>
+        for {
+          _ <- queue.offer(Some(clusterA))
+          _ <- queue.offer(Some(clusterB))
+          _ <- syncedB.get
+          _ <- waitUntil(snapshots.of(clusterB).map(_.isDefined))
+          _ <- queue.offer(None)
+          cellB <- snapshots.of(clusterB)
+        } yield cellB.isDefined
+      }
+      // Also verify outer stream failure with failing logger shuts down cleanly without crashing teardown.
+      failingStreamProfiles = new ClusterProfileSource[IO] {
+        def profileOf(cluster: ClusterId) = IO.pure(Right(viewA))
+        def all: IO[List[ClusterProfileView]] = IO.pure(List(viewA))
+        def changes: Stream[IO, ClusterId] = Stream.raiseError[IO](new RuntimeException("change stream died"))
+      }
+      outerOk <- GroupSnapshots
+        .resourceWithCellFactory[IO](failingStreamProfiles, makeCell, failingLogger)
+        .use(_.of(clusterA).map(_.isDefined))
+    } yield {
+      assert(hasB, "cluster-b was never reconciled when logger failed on reconciliation error")
+      assert(outerOk, "initial cluster-a should remain available when change stream and logger both fail")
+    }
+  }
 }

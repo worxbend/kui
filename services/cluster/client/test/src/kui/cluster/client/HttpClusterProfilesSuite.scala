@@ -1657,6 +1657,318 @@ final class HttpClusterProfilesSuite extends CatsEffectSuite {
       }
     )
   }
+
+  test("http200WithMissingContentTypeIsRejectedLogsMissingAndPreservesBackoff") {
+    TestControl.executeEmbed(
+      for {
+        fake <- fake(
+          Behaviour
+            .of(profile(Prod, 1L))
+            .copy(events = Some(Stream.empty), streamStatus = StatusCode.Ok, streamHeaders = Nil)
+        )
+        outcome <- client(fake, fastConfig).use { (profiles, logger) =>
+          for {
+            _ <- IO.sleep(10.minutes)
+            healthDuringBad <- profiles.health
+            warnings <- logger.entries.map(_.filter(_.level == "warn"))
+            callsDuringBad <- fake.recorded
+            _ <- fake.update(
+              _.copy(
+                events = silent,
+                streamStatus = StatusCode.Ok,
+                streamHeaders = List(sttp.model.Header("Content-Type", "text/event-stream; charset=utf-8"))
+              )
+            )
+            _ <- IO.sleep(1.minute)
+            healthAfterGood <- profiles.health
+          } yield (healthDuringBad, warnings, callsDuringBad, healthAfterGood)
+        }
+      } yield {
+        val healthDuringBad = outcome._1
+        val warnings = outcome._2
+        val callsDuringBad = outcome._3
+        val healthAfterGood = outcome._4
+        val streamCalls = callsDuringBad.count(_.path.endsWith("/stream"))
+        assertEquals(healthDuringBad.subscribed, false, "HTTP 200 without Content-Type must not subscribe")
+        assertEquals(warnings.size, 1, warnings.map(_.message).mkString("\n"))
+        assert(
+          warnings.head.context.get("reason").exists(_.contains("missing")),
+          s"expected warning reason to mention missing content-type, got ${warnings.head}"
+        )
+        assert(streamCalls < 40, s"missing Content-Type reset backoff: $streamCalls attempts in 10 minutes")
+        assertEquals(healthAfterGood.subscribed, true)
+      }
+    )
+  }
+
+  test("streamOpenSendsSseHeadersAndConnectionClose") {
+    TestControl.executeEmbed(
+      for {
+        fake <- fake(Behaviour.of(profile(Prod, 1L)).copy(events = silent))
+        calls <- client(fake, fastConfig).use { (_, _) =>
+          IO.sleep(1.second) *> fake.recorded
+        }
+      } yield {
+        val streamCalls = calls.filter(_.path.endsWith("/stream"))
+        assert(streamCalls.nonEmpty, calls.toString)
+        streamCalls.foreach { call =>
+          assertEquals(
+            call.headers.find(_.name.equalsIgnoreCase("Accept")).map(_.value),
+            Some("text/event-stream"),
+            call.headers.toString
+          )
+          assertEquals(
+            call.headers.find(_.name.equalsIgnoreCase("Cache-Control")).map(_.value),
+            Some("no-cache"),
+            call.headers.toString
+          )
+          assertEquals(
+            call.headers.find(_.name.equalsIgnoreCase("Connection")).map(_.value),
+            Some("close"),
+            call.headers.toString
+          )
+        }
+      }
+    )
+  }
+
+  test("unconditionalProfileFetchRejects304NotModifiedOnDiscoveryAndRemovalRevalidation") {
+    val unexpected304 = IO.pure(
+      sttp.client4.testing.ResponseStub.adjust(
+        "",
+        StatusCode.NotModified,
+        List(sttp.model.Header("ETag", "\"1\""))
+      )
+    )
+
+    TestControl.executeEmbed(
+      for {
+        // 1. Initial discovery omits If-None-Match; HTTP 304 must fail closed instead of succeeding.
+        discoveryFake <- fake(
+          Behaviour
+            .of(profile(Prod, 1L))
+            .copy(profileOverride = Some(unexpected304), events = silent)
+        )
+        discoveryOutcome <- client(discoveryFake, fastConfig).use { (profiles, _) =>
+          (profiles.all, profiles.health, discoveryFake.recorded).tupled
+        }
+
+        // 2. Removal revalidation omits If-None-Match; HTTP 304 must fail closed and record health error.
+        send <- cats.effect.Deferred[IO, Unit]
+        processed <- cats.effect.Deferred[IO, Unit]
+        bytes = changeBytes(Prod, 1L, ClusterChangeDto.Removed).getBytes("UTF-8").toList
+        stream = Stream.eval(send.get).drain ++ Stream.emits(bytes).covary[IO] ++
+          Stream.eval(processed.complete(())).drain ++ Stream.never[IO]
+        revalidateFake <- ClusterClientFixture.fake(
+          Behaviour.of(profile(Prod, 1L)).copy(events = Some(stream))
+        )
+        revalidateOutcome <- client(revalidateFake, fastConfig).use { (profiles, _) =>
+          for {
+            _ <- revalidateFake.update(_.copy(profileOverride = Some(unexpected304)))
+            _ <- revalidateFake.reset
+            _ <- send.complete(())
+            _ <- processed.get
+            _ <- IO.sleep(100.millis)
+            current <- profiles.get(Prod)
+            health <- profiles.health
+            calls <- revalidateFake.recorded
+          } yield (current, health, calls)
+        }
+      } yield {
+        val expectedError = kui.kernel.error.InfrastructureError.Unreachable(
+          "cluster",
+          "received 304 Not Modified for an unconditional profile request"
+        )
+
+        assertEquals(discoveryOutcome._1, Map.empty[kui.kernel.ClusterId, ClusterProfile])
+        assertEquals(discoveryOutcome._2.lastError, Some(expectedError))
+        assert(discoveryOutcome._2.failingSince.isDefined, discoveryOutcome._2.toString)
+        assertEquals(
+          discoveryOutcome._3.filter(_.path.endsWith("/profile")).flatMap(_.ifNoneMatch),
+          Nil
+        )
+
+        assertEquals(revalidateOutcome._1.map(_.version), Some(1L))
+        assertEquals(revalidateOutcome._2.lastError, Some(expectedError))
+        assert(revalidateOutcome._2.failingSince.isDefined, revalidateOutcome._2.toString)
+        assertEquals(
+          revalidateOutcome._3.filter(_.path.endsWith("/profile")).flatMap(_.ifNoneMatch),
+          Nil
+        )
+      }
+    )
+  }
+
+  test("earlyStreamTerminationOverLoopbackBlazeFreesSingleStreamingSlotForReconnect") {
+    import java.net.InetSocketAddress
+    import java.nio.charset.StandardCharsets
+    import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
+    import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
+
+    import cats.effect.kernel.Resource
+    import com.sun.net.httpserver.{HttpExchange, HttpServer}
+    import io.circe.syntax.*
+    import sttp.model.Uri
+
+    import kui.config.{HttpTlsConfig, UrlPolicy}
+    import kui.contracts.Section
+    import kui.contracts.cluster.{ClusterRowDto, ClusterSecurityDto}
+    import kui.http.sse.SseWire
+    import kui.http.upstream.HttpTls
+
+    val version = new AtomicInteger(1)
+    val streamAttempts = new AtomicInteger(0)
+    val firstHeaders = new AtomicReference[Map[String, String]](Map.empty)
+    val stopped = new AtomicBoolean(false)
+    val releaseSecondStream = new CountDownLatch(1)
+
+    def writeJson(exchange: HttpExchange, body: String, etag: Option[String] = None): Unit = {
+      val bytes = body.getBytes(StandardCharsets.UTF_8)
+      exchange.getResponseHeaders.set("Content-Type", "application/json")
+      etag.foreach(tag => exchange.getResponseHeaders.set("ETag", tag))
+      exchange.sendResponseHeaders(200, bytes.length.toLong)
+      val out = exchange.getResponseBody
+      try out.write(bytes)
+      finally out.close()
+    }
+
+    val loopbackServer: Resource[IO, Int] = Resource
+      .make(IO.blocking {
+        val executor = Executors.newCachedThreadPool()
+        val server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+        server.setExecutor(executor)
+        val _ = server.createContext(
+          "/internal/v1/clusters",
+          exchange => {
+            val path = exchange.getRequestURI.getPath
+            if path.endsWith("/stream") then {
+              val attempt = streamAttempts.incrementAndGet()
+              if attempt == 1 then {
+                val hdrs = Map(
+                  "Accept" -> Option(exchange.getRequestHeaders.getFirst("Accept")).getOrElse(""),
+                  "Cache-Control" -> Option(exchange.getRequestHeaders.getFirst("Cache-Control"))
+                    .getOrElse(""),
+                  "Connection" -> Option(exchange.getRequestHeaders.getFirst("Connection")).getOrElse("")
+                )
+                firstHeaders.set(hdrs)
+                exchange.getResponseHeaders.set("Content-Type", "text/event-stream; charset=utf-8")
+                exchange.sendResponseHeaders(200, 0L)
+                val out = exchange.getResponseBody
+                try {
+                  out.write("data: ".getBytes(StandardCharsets.UTF_8))
+                  val chunk = Array.fill[Byte](8192)('a'.toByte)
+                  val targetBytes = SseWire.DefaultMaxFrameChars + 8192
+                  var written = 0
+                  while written < targetBytes && !stopped.get() do {
+                    out.write(chunk)
+                    out.flush()
+                    written += chunk.length
+                  }
+                  // Keep writing until the client aborts early on FrameLimitExceeded and closes the socket.
+                  while !stopped.get() do {
+                    out.write(chunk)
+                    out.flush()
+                    Thread.sleep(10L)
+                  }
+                } catch {
+                  case _: Exception => ()
+                } finally
+                  try out.close()
+                  catch { case _: Exception => () }
+              } else {
+                version.set(2)
+                exchange.getResponseHeaders.set("Content-Type", "text/event-stream; charset=utf-8")
+                exchange.sendResponseHeaders(200, 0L)
+                val out = exchange.getResponseBody
+                try {
+                  out.write(changeBytes(Prod, 2L).getBytes(StandardCharsets.UTF_8))
+                  out.flush()
+                  val _ = releaseSecondStream.await(10L, TimeUnit.SECONDS)
+                } catch {
+                  case _: Exception => ()
+                } finally
+                  try out.close()
+                  catch { case _: Exception => () }
+              }
+            } else if path.endsWith("/profile") then {
+              val current = profile(Prod, version.get().toLong)
+              val etag = kui.cluster.contract.dto.ClusterProfileDto.etagOf(current.version)
+              writeJson(exchange, current.asJson.noSpaces, Some(etag))
+            } else {
+              val current = profile(Prod, version.get().toLong)
+              val row = ClusterRowDto(
+                id = current.id,
+                name = current.name,
+                readOnly = current.readOnly,
+                bootstrapServers = current.bootstrapServers.value,
+                security = ClusterSecurityDto("SASL_SSL", Some("SCRAM-SHA-512"), false, false),
+                summary = Section.NotConfigured
+              )
+              val listBody = io.circe.Json
+                .obj("items" -> List(row).asJson, "generatedAt" -> At.asJson)
+                .noSpaces
+              writeJson(exchange, listBody)
+            }
+          }
+        )
+        server.start()
+        (server, executor)
+      }) { case (server, executor) =>
+        IO.blocking {
+          stopped.set(true)
+          releaseSecondStream.countDown()
+          server.stop(0)
+          val _ = executor.shutdownNow()
+        }
+      }
+      .map(_._1.getAddress.getPort)
+
+    val loopbackConfig = ClusterProfilesConfig(
+      pollInterval = 60.seconds,
+      requestTimeout = 3.seconds,
+      reconnectBackoff = 50.millis,
+      maxReconnectBackoff = 200.millis
+    )
+
+    (for {
+      port <- loopbackServer
+      backend <- HttpTls.resource[IO](
+        HttpTlsConfig.Default,
+        UrlPolicy.Dev,
+        HttpTls.Capacity(finite = 1, streaming = 1, queuedPerPool = 0)
+      )
+      logger <- Resource.eval(kui.testkit.fakes.FakeStructuredLogger[IO])
+      profiles <- HttpClusterProfiles.resource[IO](
+        Uri.unsafeParse(s"http://127.0.0.1:$port"),
+        backend,
+        kui.security.PrincipalCodec.inProcess[IO],
+        kui.kernel.UserName.unsafe("kui-topic-service"),
+        loopbackConfig,
+        Telemetry.noop[IO],
+        logger
+      )
+    } yield profiles).use { profiles =>
+      def awaitUpdated(remaining: Int): IO[(Option[ClusterProfile], ProfileClientHealth)] =
+        (profiles.get(Prod), profiles.health).tupled.flatMap { case (current, health) =>
+          if current.exists(_.version == 2L) && health.subscribed then IO.pure((current, health))
+          else if remaining <= 0 then IO.pure((current, health))
+          else IO.sleep(50.millis) *> awaitUpdated(remaining - 1)
+        }
+
+      awaitUpdated(80).map { case (current, health) =>
+        val headers = firstHeaders.get()
+        assertEquals(headers.get("Accept"), Some("text/event-stream"), headers.toString)
+        assertEquals(headers.get("Cache-Control"), Some("no-cache"), headers.toString)
+        assertEquals(headers.get("Connection"), Some("close"), headers.toString)
+        assert(
+          streamAttempts.get() >= 2,
+          s"expected reconnect after early termination, got ${streamAttempts.get()}"
+        )
+        assertEquals(current.map(_.version), Some(2L), "reconnected SSE stream must deliver v2 update")
+        assertEquals(health.subscribed, true, s"expected subscribed=true after reconnect, got $health")
+      }
+    }
+  }
 }
 
 /** The backoff curve, on its own.

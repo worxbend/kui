@@ -73,6 +73,13 @@ final class CapabilityDtosSuite extends FunSuite {
         "UNKNOWN"
       )
     )
+
+    val sentences = ReasonCode.values.toList.map(_.sentence)
+    assertEquals(sentences.distinct.size, sentences.size)
+    sentences.foreach { sentence =>
+      assert(sentence.nonEmpty, "ReasonCode.sentence must be non-empty")
+      assert(!sentence.contains("\n"), s"ReasonCode.sentence must be single-line: $sentence")
+    }
   }
 
   test("a reason code from a newer gateway decodes as Unknown rather than failing") {
@@ -145,6 +152,8 @@ final class CapabilityDtosSuite extends FunSuite {
       )
     )
 
+    assertEquals(prettyJson.print(expected.asJson), GoldenDocuments.serviceCapabilities)
+    assertEquals(decode[ServiceCapabilities](expected.asJson.noSpaces), Right(expected))
     assertEquals(decode[ServiceCapabilities](GoldenDocuments.serviceCapabilities), Right(expected))
     assertEquals(
       decode[ServiceCapabilities](
@@ -154,6 +163,55 @@ final class CapabilityDtosSuite extends FunSuite {
       ),
       Right(expected)
     )
+  }
+
+  test(
+    "ServiceCapabilities, ClusterCapability, and CapabilityEntry round-trip optional fields and omit safely"
+  ) {
+    val populated = ServiceCapabilities(
+      ServiceId.unsafe("cluster"),
+      Map(
+        ClusterId.unsafe("prod-eu") -> ClusterCapability(
+          configured = true,
+          features = List("DESCRIBE_QUORUM"),
+          status = "degraded",
+          name = Some("Production EU"),
+          reason = Some("controller latency elevated")
+        )
+      )
+    )
+    val encoded = populated.asJson
+    assertEquals(decode[ServiceCapabilities](encoded.noSpaces), Right(populated))
+    assertEquals(
+      encoded.hcursor.downField("clusters").downField("prod-eu").get[Option[String]]("name"),
+      Right(Some("Production EU"))
+    )
+    assertEquals(
+      encoded.hcursor.downField("clusters").downField("prod-eu").get[Option[String]]("reason"),
+      Right(Some("controller latency elevated"))
+    )
+
+    // Backward-compatible decoding when optional fields are omitted by an older service.
+    assertEquals(
+      decode[ClusterCapability]("""{"status":"available"}"""),
+      Right(ClusterCapability(configured = false, features = Nil, status = "available", None, None))
+    )
+    assertEquals(
+      decode[ServiceCapabilities]("""{"service":"cluster"}"""),
+      Right(ServiceCapabilities(ServiceId.unsafe("cluster"), Map.empty))
+    )
+
+    // CapabilityEntry with populated name round-trips and tolerates omission from older gateways.
+    val namedEntry = CapabilityEntry(
+      CapabilityKey(ServiceId.unsafe("cluster"), Some(ClusterId.unsafe("prod-eu"))),
+      CapabilityState.Available,
+      at,
+      name = Some("Production EU")
+    )
+    assertEquals(decode[CapabilityEntry](namedEntry.asJson.noSpaces), Right(namedEntry))
+
+    val withoutName = namedEntry.asJson.mapObject(_.remove("name"))
+    assertEquals(withoutName.as[CapabilityEntry], Right(namedEntry.copy(name = None)))
   }
 
   test("a cluster id that is not a legal slug is not accepted as a map key") {

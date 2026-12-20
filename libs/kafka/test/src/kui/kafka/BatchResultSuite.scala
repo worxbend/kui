@@ -182,4 +182,31 @@ final class BatchResultSuite extends KuiSuite {
       Prop.passed
     }
   }
+
+  property("combineAllMatchesFoldingCombineIncludingOverlapsAndAllSkippedParts") {
+    val genParts: Gen[List[BatchResult[Int, String]]] =
+      Gen.chooseNum(0, 12).flatMap { count =>
+        Gen.sequence[List[BatchResult[Int, String]], BatchResult[Int, String]](
+          (0 until count).toList.map(i => genArbitrary(s"p$i"))
+        )
+      }
+
+    forAll(genParts) { parts =>
+      val folded = parts.foldLeft(BatchResult.empty[Int, String])((acc, part) => acc.combine(part))
+      assertEquals(BatchResult.combineAll(parts), folded)
+      Prop.passed
+    }
+  }
+
+  test("combineAllAndCombineHandleManyAllSkippedChunksLinearly") {
+    val chunks = (0 until 500).toList.map { i =>
+      BatchResult.allSkipped[Int, String](Set(i * 2, i * 2 + 1), SkipReason.NoLeader)
+    }
+    val combinedAll = BatchResult.combineAll(chunks)
+    val folded = chunks.foldLeft(BatchResult.empty[Int, String])(_.combine(_))
+
+    assertEquals(combinedAll, folded)
+    assertEquals(combinedAll.values, Map.empty[Int, String])
+    assertEquals(combinedAll.skipped.keySet, (0 until 1000).toSet)
+  }
 }

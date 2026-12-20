@@ -282,7 +282,7 @@ object UpstreamCredentials {
       _ <- Resource.onFinalize {
         state
           .modify(current => (current.copy(refreshing = None, closed = true), current.refreshing))
-          .flatMap(_.traverse_(_.complete(Left(Failure.Transport)).void))
+          .flatMap(_.traverse_(_.complete(RefreshOutcome.Closed).void))
       }
     } yield new OAuthCredentials[F](config, backend, settings, state, supervisor, enforceOuterTimeout)
 
@@ -341,6 +341,11 @@ object UpstreamCredentials {
     override def toString: String = "CachedToken(<redacted>)"
   }
 
+  private enum RefreshOutcome {
+    case Completed(value: Either[Failure, CachedToken])
+    case Closed
+  }
+
   /** @param retryAfter
     *   while the cached token is still valid, no refresh is started before this instant, because the last one
     *   failed for a transient reason. Once the token has expired it no longer applies: every caller then
@@ -348,7 +353,7 @@ object UpstreamCredentials {
     */
   final private case class OAuthState[F[_]](
       cached: Option[CachedToken],
-      refreshing: Option[Deferred[F, Either[Failure, CachedToken]]],
+      refreshing: Option[Deferred[F, RefreshOutcome]],
       retryAfter: Option[FiniteDuration],
       closed: Boolean = false
   )
@@ -358,7 +363,7 @@ object UpstreamCredentials {
     case Closed[F[_]]() extends StateDecision[F]
     case Serve[F[_]](cached: CachedToken) extends StateDecision[F]
     case Await[F[_]](
-        running: Deferred[F, Either[Failure, CachedToken]],
+        running: Deferred[F, RefreshOutcome],
         fallback: Option[CachedToken]
     ) extends StateDecision[F]
     case NeedsFetch[F[_]](fallback: Option[CachedToken]) extends StateDecision[F]
@@ -394,14 +399,14 @@ object UpstreamCredentials {
       * when this caller arrived.
       */
     final case class Await[F[_]](
-        running: Deferred[F, Either[Failure, CachedToken]],
+        running: Deferred[F, RefreshOutcome],
         fallback: Option[CachedToken]
     ) extends TokenStep[F]
 
     /** Nothing is running: start the refresh `gate` announces, and wait for it. `fallback` as for [[Await]].
       */
     final case class Fetch[F[_]](
-        gate: Deferred[F, Either[Failure, CachedToken]],
+        gate: Deferred[F, RefreshOutcome],
         fallback: Option[CachedToken]
     ) extends TokenStep[F]
   }
@@ -500,7 +505,7 @@ object UpstreamCredentials {
     private def claimOrAwaitRefresh(now: FiniteDuration): F[Either[Failure, CachedToken]] =
       Async[F].uncancelable { poll =>
         for {
-          candidate <- Deferred[F, Either[Failure, CachedToken]]
+          candidate <- Deferred[F, RefreshOutcome]
           step <- state.modify(next(now, candidate))
           result <- step match {
             case TokenStep.Closed() => closedResult
@@ -512,7 +517,7 @@ object UpstreamCredentials {
         } yield result
       }
 
-    private def next(now: FiniteDuration, candidate: Deferred[F, Either[Failure, CachedToken]])(
+    private def next(now: FiniteDuration, candidate: Deferred[F, RefreshOutcome])(
         current: OAuthState[F]
     ): (OAuthState[F], TokenStep[F]) =
       inspectState(now, current) match {
@@ -525,68 +530,90 @@ object UpstreamCredentials {
 
     /** A refresh's outcome for one caller: the outcome itself, unless it is a transient failure and the token
       * the caller could fall back to is still valid **now** — after the wait, which can have outlasted it.
+      * Resource closure is never eligible for stale-token fallback.
       */
     private def orFallback(
         fallback: Option[CachedToken]
-    )(result: Either[Failure, CachedToken]): F[Either[Failure, CachedToken]] =
-      (result, fallback) match {
-        case (Left(failure), Some(cached)) if isTransient(failure) =>
-          Clock[F].monotonic.map(now => if cached.isValid(now) then cached.asRight[Failure] else result)
-        case _ => result.pure[F]
+    )(outcome: RefreshOutcome): F[Either[Failure, CachedToken]] =
+      outcome match {
+        case RefreshOutcome.Closed => closedResult
+        case RefreshOutcome.Completed(result) =>
+          (result, fallback) match {
+            case (Left(failure), Some(cached)) if isTransient(failure) =>
+              Clock[F].monotonic.map(now => if cached.isValid(now) then cached.asRight[Failure] else result)
+            case _ => result.pure[F]
+          }
       }
 
     private def isActiveGate(
         current: OAuthState[F],
-        gate: Deferred[F, Either[Failure, CachedToken]]
+        gate: Deferred[F, RefreshOutcome]
     ): Boolean =
       !current.closed && current.refreshing.exists(_ eq gate)
 
     private def updateIfActiveGate(
-        gate: Deferred[F, Either[Failure, CachedToken]]
+        gate: Deferred[F, RefreshOutcome]
     )(update: OAuthState[F] => OAuthState[F]): F[Unit] =
       state.update(current => if isActiveGate(current, gate) then update(current) else current)
 
     /** Runs the refresh `gate` announces on the supervisor. If it cannot even be started — the supervisor is
-      * already closed because the credentials are being released — the gate is completed with a typed failure
-      * at once, so neither this caller nor any later one waits on a refresh that will never run.
+      * already closed because the credentials are being released — the gate is completed with closure at
+      * once, so neither this caller nor any later one waits on a refresh that will never run.
       */
-    private def start(gate: Deferred[F, Either[Failure, CachedToken]]): F[Unit] =
+    private def start(gate: Deferred[F, RefreshOutcome]): F[Unit] =
       state.get.flatMap { current =>
-        if !isActiveGate(current, gate) then gate.complete(Left(Failure.Transport)).void
+        if !isActiveGate(current, gate) then gate.complete(RefreshOutcome.Closed).void
         else
           supervisor
             .supervise(refresh(gate))
             .void
-            .handleErrorWith(_ => complete(gate, Left(Failure.Transport)))
+            .handleErrorWith(_ => complete(gate, RefreshOutcome.Closed))
       }
 
-    private def refresh(gate: Deferred[F, Either[Failure, CachedToken]]): F[Unit] =
-      fetch.guaranteeCase {
-        case Outcome.Succeeded(result) => result.flatMap(complete(gate, _))
-        case Outcome.Errored(_) | Outcome.Canceled() => complete(gate, Left(Failure.Transport))
-      }.void
+    private def refresh(gate: Deferred[F, RefreshOutcome]): F[Unit] =
+      Async[F].uncancelable { poll =>
+        state.get.flatMap { current =>
+          if !isActiveGate(current, gate) then complete(gate, RefreshOutcome.Closed)
+          else
+            poll(fetch).guaranteeCase {
+              case Outcome.Succeeded(result) =>
+                result.flatMap(value => complete(gate, RefreshOutcome.Completed(value)))
+              case Outcome.Errored(_) =>
+                complete(gate, RefreshOutcome.Completed(Left(Failure.Transport)))
+              case Outcome.Canceled() =>
+                state.get.flatMap { after =>
+                  val outcome =
+                    if after.closed then RefreshOutcome.Closed
+                    else RefreshOutcome.Completed(Left(Failure.Transport))
+                  complete(gate, outcome)
+                }
+            }.void
+        }
+      }
 
     /** Publishes a refresh's outcome. A new token replaces the cached one; a failure keeps it — it may still
       * be valid — and a transient one holds off the next refresh for [[EarlyRefreshRetryInterval]] for as
       * long as it is.
       */
     private def complete(
-        gate: Deferred[F, Either[Failure, CachedToken]],
-        result: Either[Failure, CachedToken]
+        gate: Deferred[F, RefreshOutcome],
+        outcome: RefreshOutcome
     ): F[Unit] = {
-      val updateState = result match {
-        case Right(fresh) =>
+      val updateState = outcome match {
+        case RefreshOutcome.Closed =>
+          updateIfActiveGate(gate)(_.copy(refreshing = None))
+        case RefreshOutcome.Completed(Right(fresh)) =>
           updateIfActiveGate(gate)(_.copy(cached = Some(fresh), refreshing = None, retryAfter = None))
-        case Left(failure) if isTransient(failure) =>
+        case RefreshOutcome.Completed(Left(failure)) if isTransient(failure) =>
           Clock[F].monotonic.attempt.flatMap { nowOpt =>
             val retryAfter = nowOpt.toOption.map(_ + EarlyRefreshRetryInterval)
             updateIfActiveGate(gate)(_.copy(refreshing = None, retryAfter = retryAfter))
           }
-        case Left(_) =>
+        case RefreshOutcome.Completed(Left(_)) =>
           updateIfActiveGate(gate)(_.copy(refreshing = None, retryAfter = None))
       }
 
-      updateState.guarantee(gate.complete(result).void)
+      updateState.guarantee(gate.complete(outcome).void)
     }
 
     /** One token request. The token's lifetime is counted from when the request was **sent**, not when the

@@ -620,4 +620,148 @@ final class AlertsStreamSuite extends CatsEffectSuite {
       assert(clue(brokenLog._2).contains(ErrorCode.StoreEnvelope.wire), brokenLog._2)
     }
   }
+
+  test(
+    "compatibility overloads with custom AlertUseCases (default changeStream) validate cluster and stream from store"
+  ) {
+    val profiles = new AlertsTestServer.Profiles
+
+    def customAlerts: AlertUseCases[IO] =
+      new AlertUseCases[IO] {
+        def feed(
+            principal: Principal,
+            id: ClusterId,
+            limit: Int,
+            markRead: Boolean
+        ): IO[Either[KuiError, AlertFeed]] =
+          IO.raiseError(new IllegalStateException("not under test"))
+
+        def acknowledge(
+            principal: Principal,
+            id: ClusterId,
+            eventId: AlertEventId
+        ): IO[Either[KuiError, AcknowledgedAlert]] =
+          IO.raiseError(new IllegalStateException("not under test"))
+
+        override def validateCluster(
+            id: ClusterId
+        )(using applicative: cats.Applicative[IO]): IO[Either[KuiError, Unit]] =
+          applicative.map(profiles.profileOf(id))(_.map(_ => ()))
+      }
+
+    def checkOverload(
+        name: String,
+        buildRoutes: (
+            AlertUseCases[IO],
+            AlertStore[IO],
+            AlertsApi.Securing[IO],
+            org.typelevel.otel4s.metrics.Counter[IO, Long],
+            Sse.Instruments[IO],
+            FakeStructuredLogger[IO]
+        ) => List[sttp.tapir.server.ServerEndpoint[Fs2Streams[IO], IO]]
+    ): IO[Unit] =
+      for {
+        logger <- FakeStructuredLogger[IO]
+        meter <- MeterProvider.noop[IO].get("kui.alerts")
+        rejections <- PrincipalVerification.rejectionCounter[IO](meter)
+        instruments <- Sse.instruments[IO](Telemetry.noop[IO], AlertsApi.StreamName)
+        interceptors <- AlertsApi.interceptors[IO](Telemetry.noop[IO], rejections, logger)
+        subscriptions <- Ref.of[IO, Int](0)
+        store = new AlertStore[IO] {
+          def feed(
+              id: ClusterId,
+              principal: Principal,
+              limit: Int,
+              markRead: Option[Instant]
+          ): IO[AlertFeed] =
+            IO.pure(AlertFeed(Nil, 0, 6, Map.empty, 0, None, Some(at), Nil))
+          def acknowledge(
+              id: ClusterId,
+              event: AlertEventId,
+              when: Instant,
+              by: String
+          ): IO[Either[KuiError, AlertEvent]] =
+            IO.raiseError(new IllegalStateException("not under test"))
+          def record(id: ClusterId, evaluation: Evaluation, when: Instant): IO[Unit] = IO.unit
+          def ruleState(id: ClusterId): IO[AlertRuleState] = IO.pure(AlertRuleState.empty)
+          def changes: Stream[IO, ClusterId] =
+            Stream.eval(subscriptions.update(_ + 1)) >> Stream.emit(AlertsTestServer.cluster)
+        }
+        secured = AlertsApi.Securing[IO](
+          AlertsTestServer.codec,
+          rejections,
+          logger,
+          RbacGuard.allowAll[IO]
+        )
+        routes = buildRoutes(customAlerts, store, secured, rejections, instruments, logger)
+        backend = TapirStreamStubInterpreter(interceptors, StreamBackendStub[IO, Fs2Streams[IO]](summon))
+          .whenServerEndpointsRunLogic(routes)
+          .backend()
+        validPath = streamPath(AlertsTestServer.cluster)
+        validToken <- AlertsTestServer.token("GET", validPath)
+        validResp <- basicRequest
+          .get(AlertsTestServer.address(validPath))
+          .header(KuiEndpoint.PrincipalHeader, validToken.value)
+          .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+          .send(backend)
+        wire <- validResp.body.through(fs2.text.utf8.decode).compile.string
+        subsAfterValid <- subscriptions.get
+        unknownPath = streamPath(AlertsTestServer.unknown)
+        unknownToken <- AlertsTestServer.token("GET", unknownPath)
+        unknownResp <- basicRequest
+          .get(AlertsTestServer.address(unknownPath))
+          .header(KuiEndpoint.PrincipalHeader, unknownToken.value)
+          .response(asStringAlways)
+          .send(backend)
+        subsAfterUnknown <- subscriptions.get
+      } yield {
+        assertEquals(validResp.code.code, 200, s"$name: $wire")
+        assert(clue(wire).contains("event: alerts\n"), s"$name: $wire")
+        assert(clue(wire).contains("\"openCount\":6"), s"$name: $wire")
+        assertEquals(subsAfterValid, 1, name)
+        assertEquals(unknownResp.code.code, 404, s"$name: ${unknownResp.body}")
+        assert(unknownResp.body.contains("KUI-CLUSTER-NOT-FOUND"), s"$name: ${unknownResp.body}")
+        assertEquals(subsAfterUnknown, 1, s"$name: unknown cluster must not subscribe to store")
+      }
+
+    val capabilities = AlertsCapabilities.make[IO](profiles)
+    checkOverload(
+      "AlertsRoutes.stream(telemetry)",
+      (u, s, sec, _, _, log) => AlertsRoutes.stream[IO](u, s, sec, Telemetry.noop[IO], log, SseConfig.default)
+    ) *>
+      checkOverload(
+        "AlertsRoutes.stream(instruments)",
+        (u, s, sec, _, inst, log) => AlertsRoutes.stream[IO](u, s, sec, inst, log, SseConfig.default)
+      ) *>
+      checkOverload(
+        "AlertsApi.routes(telemetry)",
+        (u, s, _, rej, _, log) =>
+          AlertsApi.routes[IO](
+            u,
+            s,
+            Nil,
+            capabilities,
+            AlertsTestServer.codec,
+            rej,
+            Telemetry.noop[IO],
+            log,
+            RbacGuard.allowAll[IO]
+          )
+      ) *>
+      checkOverload(
+        "AlertsApi.routes(instruments)",
+        (u, s, _, rej, inst, log) =>
+          AlertsApi.routes[IO](
+            u,
+            s,
+            Nil,
+            capabilities,
+            AlertsTestServer.codec,
+            rej,
+            inst,
+            log,
+            RbacGuard.allowAll[IO]
+          )
+      )
+  }
 }

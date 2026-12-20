@@ -785,4 +785,93 @@ final class MetricsAndAlertsConfigSuite extends KuiSuite {
     assertEquals(fromCli.metrics.sources(cluster101).url.value, "http://cli-101:9404/metrics")
     assertEquals(fromCli.metrics.sources(cluster0).url.value, "http://broker-0:9404/metrics")
   }
+
+  test("out-of-range query budgets on exposition or invalid-kind sources emit no contradictory errors") {
+    List("prometheus", "jmx").foreach { kind =>
+      val found = problems(s"""kui:
+                              |  metrics:
+                              |    sources:
+                              |      local:
+                              |        url: "http://metrics:9404/metrics"
+                              |        kind: $kind
+                              |        queryTimeout: 999s
+                              |        maxConcurrentQueries: 0
+                              |""".stripMargin)
+
+      assertEquals(
+        found.map(_.key),
+        List("kui.metrics.sources.local.maxConcurrentQueries", "kui.metrics.sources.local.queryTimeout"),
+        clue = kind
+      )
+      assert(
+        found.forall(_.problem.contains("only valid for a prometheus-api")),
+        found.map(_.render).mkString("\n")
+      )
+    }
+
+    val invalidKind = problems("""kui:
+                                 |  metrics:
+                                 |    sources:
+                                 |      local:
+                                 |        url: "http://metrics:9404/metrics"
+                                 |        kind: prometheus_api
+                                 |        queryTimeout: 999s
+                                 |        maxConcurrentQueries: 0
+                                 |""".stripMargin)
+    assertEquals(invalidKind.map(_.key), List("kui.metrics.sources.local.kind"))
+  }
+
+  test(
+    "Prometheus API base URL and HTTPS checks accumulate alongside id, timeout, budget, auth, and TLS errors"
+  ) {
+    val withBadFields = problems("""kui:
+                                   |  metrics:
+                                   |    sources:
+                                   |      "Not An Id":
+                                   |        url: "http://prometheus:9090/api/v1/query"
+                                   |        kind: prometheus-api
+                                   |        callTimeout: 999s
+                                   |        maxConcurrentQueries: 0
+                                   |        auth:
+                                   |          type: bearer
+                                   |          token: bearer-canary
+                                   |""".stripMargin)
+
+    val urlProblems = withBadFields.filter(_.key == "kui.metrics.sources.Not An Id.url")
+    assertEquals(urlProblems.size, 2, urlProblems.map(_.render).mkString("\n"))
+    assert(urlProblems.exists(_.problem.contains("/api/v1/query")), urlProblems.map(_.problem).mkString("\n"))
+    assert(urlProblems.exists(_.problem.contains("HTTPS")), urlProblems.map(_.problem).mkString("\n"))
+    assertEquals(
+      withBadFields.map(_.key).distinct.sorted,
+      List(
+        "kui.metrics.sources.Not An Id",
+        "kui.metrics.sources.Not An Id.callTimeout",
+        "kui.metrics.sources.Not An Id.maxConcurrentQueries",
+        "kui.metrics.sources.Not An Id.url"
+      )
+    )
+    assert(!withBadFields.map(_.render).mkString("\n").contains("bearer-canary"))
+
+    val withIncompleteAuthAndTls = problems("""kui:
+                                              |  metrics:
+                                              |    sources:
+                                              |      local:
+                                              |        url: "http://prometheus:9090"
+                                              |        kind: prometheus-api
+                                              |        auth:
+                                              |          type: bearer
+                                              |        tls:
+                                              |          truststore:
+                                              |            type: JKS
+                                              |            location: /etc/kui/truststore.jks
+                                              |""".stripMargin)
+    assertEquals(
+      withIncompleteAuthAndTls.map(_.key),
+      List(
+        "kui.metrics.sources.local.auth.token",
+        "kui.metrics.sources.local.tls.truststore.password",
+        "kui.metrics.sources.local.url"
+      )
+    )
+  }
 }

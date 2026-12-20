@@ -272,6 +272,52 @@ final class AlertRulesSuite extends ScalaCheckSuite {
     assertEquals(next.refreshed, Nil)
   }
 
+  test(
+    "overlong (>4200-char) log directory paths bound deterministically, stay distinct, refresh, and clear"
+  ) {
+    val sharedPrefix = "/" + ("segment/" * 600) // 4801 chars
+    val pathAlpha = s"${sharedPrefix}alpha"
+    val pathBeta = s"${sharedPrefix}beta"
+
+    val opened = firstPass(
+      directories(
+        directory(pathAlpha, Some(85)),
+        directory(pathBeta, Some(95))
+      )
+    )
+
+    assertEquals(opened.opened.size, 2)
+    opened.opened.foreach { event =>
+      assert(event.key.subject.length <= AlertKey.MaxSubjectLength, clue = event.key.subject.length)
+      assertEquals(event.id, AlertEventId.of(event.key, event.openedAt))
+      assertEquals(AlertKey.boundSubject(event.key.subject), event.key.subject)
+    }
+    assertEquals(opened.opened.map(_.key.subject).toSet.size, 2)
+    assertEquals(opened.opened.map(_.id).toSet.size, 2)
+
+    val refreshed = AlertRules.evaluate(
+      now.plusSeconds(60),
+      limits,
+      directories(
+        directory(pathAlpha, Some(92)),
+        directory(pathBeta, Some(20))
+      ),
+      opened.opened,
+      opened.state
+    )
+
+    val expectedAlphaKey = AlertKey(AlertRule.DiskUsage, AlertKey.boundSubject(s"broker-1:$pathAlpha"))
+    val expectedBetaKey = AlertKey(AlertRule.DiskUsage, AlertKey.boundSubject(s"broker-1:$pathBeta"))
+
+    assertEquals(refreshed.opened, Nil)
+    assertEquals(refreshed.refreshed.map(_.key), List(expectedAlphaKey))
+    assertEquals(refreshed.refreshed.map(_.severity), List(AlertSeverity.Critical))
+    assertEquals(
+      refreshed.resolved,
+      opened.opened.filter(_.key == expectedBetaKey).map(_.id)
+    )
+  }
+
   test("every rule appears in the report of every pass, whatever it found") {
     val evaluation = firstPass(healthy)
 

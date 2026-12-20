@@ -244,6 +244,34 @@ object MessageWiring {
       clusterStateOf: F[ClusterId => LiveClusterState],
       tuning: BrowseTuning = BrowseTuning.Default
   ): Resource[F, MessageServer[F]] =
+    makeWithLiveClusterState[F](
+      clusters = clusters,
+      policy = policy,
+      rbac = rbac,
+      cursorKey = cursorKey,
+      telemetry = telemetry,
+      principals = principals,
+      logger = logger,
+      clusterStateOf = clusterStateOf,
+      tuning = tuning,
+      limits = MessageApi.RouteLimits.Default
+    )
+
+  /** [[makeWithLiveClusterState]] accepting explicit [[MessageApi.RouteLimits]] so route-level limits and
+    * application use-case limits are owned in one place and cannot diverge.
+    */
+  def makeWithLiveClusterState[F[_]: {Async, Parallel, Files}](
+      clusters: List[ClusterConfig],
+      policy: UrlPolicy,
+      rbac: RbacPolicy,
+      cursorKey: Option[Secret[String]],
+      telemetry: Telemetry[F],
+      principals: PrincipalCodec[F],
+      logger: StructuredLogger[F],
+      clusterStateOf: F[ClusterId => LiveClusterState],
+      tuning: BrowseTuning,
+      limits: MessageApi.RouteLimits
+  ): Resource[F, MessageServer[F]] =
     for {
       meter <- Resource.eval(telemetry.meter(Instrumentation))
       rejections <- Resource.eval(PrincipalVerification.rejectionCounter[F](meter))
@@ -251,6 +279,9 @@ object MessageWiring {
       interceptors <- Resource.eval(MessageApi.interceptors[F](telemetry, rejections, logger))
       configured = ConfiguredClusterProfiles.of[F](clusters)
       profiles = liveClusterProfiles[F](configured, clusterStateOf)
+      liveClusterIds: F[List[ClusterId]] = clusterStateOf.map(lookup =>
+        configured.ids.filterNot(id => lookup(id) == LiveClusterState.Removed)
+      )
       cacheMetrics <- Resource.eval(CacheMetrics.otel4s[F](meter))
       registryMetrics <- Resource.eval(SerdeRegistryMetrics.otel4s[F](meter))
       serdes <- serdesFor[F](clusters, policy, telemetry, logger, cacheMetrics, registryMetrics)
@@ -290,7 +321,7 @@ object MessageWiring {
       // A track reads through the same record source a browse does, so the seek arithmetic and the
       // decoding have one implementation: what a track matches on is exactly what the browse screen would
       // have shown for the same record.
-      track = TrackUseCase.makeAsync[F](profiles, serdeSource, source, masking)
+      track = TrackUseCase.makeAsync[F](profiles, serdeSource, source, masking, limits.browse)
       // ADR-047's three parts, wired once and shared by both writes. The guard is the only way this
       // service changes a cluster: it holds the read-only refusal and the audit record, and it is what
       // returns the result, so a use case cannot be added that writes without going through them.
@@ -310,7 +341,7 @@ object MessageWiring {
       // A resend reads through the same record source a browse does, so the seek arithmetic has one
       // implementation, and it is bounded by the same budget a browse is — a copy of ten million
       // records is refused by a ceiling rather than attempted.
-      resend = ResendUseCase.make[F](producers, source, guard, BrowseUseCase.DefaultBudget)
+      resend = ResendUseCase.make[F](producers, source, guard, limits.browseBudget, limits.resend)
       // The purge (MS-008). It is the one operation in this service that takes data away, so it gets
       // its own port and its own admin client rather than borrowing the browse consumer's: emptying a
       // topic is a pair of admin calls — `listOffsets` for the plan, `deleteRecords` for the apply —
@@ -353,17 +384,18 @@ object MessageWiring {
         produce,
         resend,
         purge,
-        configured.ids,
+        liveClusterIds,
         readiness,
         principals,
         rejections,
         logger,
         browseInstruments,
-        permissions
+        permissions,
+        limits
       ),
       interceptors = interceptors,
       readiness = readiness,
-      capabilities = MessageApi.capabilityDocument[F](configured.ids)
+      capabilities = MessageApi.capabilityDocument[F](liveClusterIds)
     )
 
   /** The lookup [[make]] passes: no live opinion about any cluster, so every flag is the static one. */

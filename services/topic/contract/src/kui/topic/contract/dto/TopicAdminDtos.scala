@@ -40,7 +40,12 @@ final case class CreateTopicRequest(
     partitions: Option[Int],
     replicationFactor: Option[Int],
     config: Map[String, String]
-)
+) {
+  override def toString: String = {
+    val renderedConfig = config.keys.toList.sorted.map(key => s"$key=***").mkString(", ")
+    s"CreateTopicRequest($name,$partitions,$replicationFactor,Map($renderedConfig))"
+  }
+}
 
 object CreateTopicRequest {
 
@@ -122,7 +127,13 @@ object CreatedTopicDto {
   * Keys not named in either field are left exactly as they are. The reference product's endpoint replaces the
   * whole dynamic set instead, which silently reverts every override a client did not resend.
   */
-final case class UpdateTopicConfigRequest(set: Map[String, String], remove: List[String])
+final case class UpdateTopicConfigRequest(set: Map[String, String], remove: List[String]) {
+  override def toString: String = {
+    val renderedSet = set.keys.toList.sorted.map(key => s"$key=***").mkString(", ")
+    val renderedRemove = remove.mkString(", ")
+    s"UpdateTopicConfigRequest(Map($renderedSet),List($renderedRemove))"
+  }
+}
 
 object UpdateTopicConfigRequest {
 
@@ -211,6 +222,11 @@ final case class PartitionPlanDto(
 
   /** How many partitions the change adds. Derived, so it cannot disagree with the two counts. */
   def added: Int = target - current
+
+  override def toString: String = {
+    val maskedToken = token.fold("None")(_ => "Some(***)")
+    s"PartitionPlanDto($topic,$current,$target,$warnings,$maskedToken,$expiresAt,$computedAt)"
+  }
 }
 
 object PartitionPlanDto {
@@ -275,7 +291,12 @@ final case class DeletionPlanDto(
     token: Option[String],
     expiresAt: Option[Instant],
     computedAt: Instant
-)
+) {
+  override def toString: String = {
+    val maskedToken = token.fold("None")(_ => "Some(***)")
+    s"DeletionPlanDto($topic,$partitions,$records,$autoCreateEnabled,$warnings,$maskedToken,$expiresAt,$computedAt)"
+  }
+}
 
 object DeletionPlanDto {
 
@@ -327,7 +348,9 @@ object DeletionPlanDto {
   * they could differ from what the operator was shown, which is the substitution the two-phase flow exists to
   * make impossible.
   */
-final case class ConfirmRequest(token: String)
+final case class ConfirmRequest(token: String) {
+  override def toString: String = "ConfirmRequest(***)"
+}
 
 object ConfirmRequest {
 

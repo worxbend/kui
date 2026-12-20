@@ -1692,4 +1692,58 @@ final class EndpointDecisionSuite extends FunSuite {
         .isLeft
     )
   }
+
+  test(
+    "Compiled handles isGlobal, operationName, pathless renderPath, out-of-bounds parameterAt, and EndpointIO pairs"
+  ) {
+    val compiledRead = EndpointAuthorization.compile(readTopic)
+    val compiledGlobal = EndpointAuthorization.compile(editRegistration)
+    val compiledUndeclared = EndpointAuthorization.compile(undeclared)
+
+    assert(!compiledRead.isGlobal)
+    assert(compiledGlobal.isGlobal)
+    assert(!compiledUndeclared.isGlobal)
+
+    assertEquals(compiledRead.operationName, "topic.get")
+    assertEquals(compiledGlobal.operationName, "cluster.put")
+    assertEquals(compiledUndeclared.operationName, "cluster.list")
+
+    assertEquals(compiledRead.parameterAt(-1), None)
+    assertEquals(compiledRead.parameterAt(compiledRead.pathLength), None)
+    assertEquals(compiledRead.parameterAt(99), None)
+
+    val pathless = endpoint.get.name("root.ping")
+    val compiledPathless = EndpointAuthorization.compile(pathless)
+    assertEquals(compiledPathless.pathLength, 0)
+    assertEquals(compiledPathless.renderPath(_ => "_"), None)
+    assertEquals(compiledPathless.parameterAt(0), None)
+    assertEquals(compiledPathless.operationName, "root.ping")
+
+    // Traverse EndpointIO.Pair and EndpointIO.MappedPair alongside path segments in `slots`.
+    final case class HeaderPair(a: String, b: String)
+    val ioPair: EndpointIO[(String, String)] = header[String]("X-A").and(header[String]("X-B"))
+    val mappedIoPair: EndpointIO[HeaderPair] = ioPair.mapTo[HeaderPair]
+    val withIoPairs = endpoint.get
+      .in(ioPair)
+      .in(mappedIoPair)
+      .in("internal" / "v1" / "clusters" / path[String]("clusterId") / "items" / path[String]("itemId"))
+      .name("item.get")
+      .attribute(
+        EndpointAuthorization.Key,
+        EndpointAuthorization.one(
+          "item.get",
+          ResourceRequirement.named(Resource.Topic, "itemId", Action.TopicView)
+        )
+      )
+
+    val compiledWithIo = EndpointAuthorization.compile(withIoPairs)
+    assertEquals(compiledWithIo.pathLength, 6)
+    assertEquals(compiledWithIo.pathParameters, Set("clusterId", "itemId"))
+    assertEquals(compiledWithIo.parameterAt(3), Some("clusterId"))
+    assertEquals(compiledWithIo.parameterAt(5), Some("itemId"))
+    assertEquals(
+      compiledWithIo.pathValue("itemId", List("api", "v1", "clusters", "local", "items", "orders")),
+      Some("orders")
+    )
+  }
 }

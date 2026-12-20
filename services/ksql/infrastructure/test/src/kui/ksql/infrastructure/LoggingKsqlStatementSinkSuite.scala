@@ -181,6 +181,32 @@ final class LoggingKsqlStatementSinkSuite extends CatsEffectSuite {
     }
   }
 
+  test("redacts secrets when SQL line comments immediately follow WITH, SET, or property names") {
+    val withComment =
+      "CREATE SOURCE CONNECTOR c WITH--comment\n('connection.password' = 'top-secret', sasl-password = 'hyphen-secret');"
+    val setComment =
+      "SET--comment\n'ssl.keystore.password' = 'ks-top-secret';"
+    val keyComment =
+      "SET ssl.keystore.password--comment\n = 'unquoted-key-secret';"
+
+    val redactedWith = KsqlStatementRedactor.redact(withComment)
+    val redactedSet = KsqlStatementRedactor.redact(setComment)
+    val redactedKey = KsqlStatementRedactor.redact(keyComment)
+
+    assertEquals(
+      redactedWith,
+      "CREATE SOURCE CONNECTOR c WITH--comment\n('connection.password' = '***', sasl-password = '***');"
+    )
+    assert(!redactedWith.contains("top-secret"), redactedWith)
+    assert(!redactedWith.contains("hyphen-secret"), redactedWith)
+
+    assertEquals(redactedSet, "SET--comment\n'ssl.keystore.password' = '***';")
+    assert(!redactedSet.contains("ks-top-secret"), redactedSet)
+
+    assertEquals(redactedKey, "SET ssl.keystore.password--comment\n = '***';")
+    assert(!redactedKey.contains("unquoted-key-secret"), redactedKey)
+  }
+
   test("fromAuditSink maps to MutationKind.RunKsqlStatement, redacts secrets, and isolates sync throws") {
     import cats.effect.Ref
     import kui.security.audit.{AuditSink, MutationKind, MutationRecord}

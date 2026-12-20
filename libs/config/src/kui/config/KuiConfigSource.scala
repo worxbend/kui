@@ -111,6 +111,7 @@ object KuiConfigSource {
 
   private def decode[F[_]: Async](layers: Layers, policy: UrlPolicy): F[Problems[KuiConfig]] = {
     val unknown = UnknownKeysCheck.check(layers.documents)
+    val listShapes = validateListShapes(layers)
     val server = decodeServer(layers)
     val telemetry = decodeTelemetry(layers, policy)
     val clusterProfiles = ProfileClientConfigSection.decode(layers, policy)
@@ -131,6 +132,7 @@ object KuiConfigSource {
         .map(_.andThen(identity))
     } yield (
       unknown,
+      listShapes,
       server,
       gateway,
       telemetry,
@@ -143,7 +145,7 @@ object KuiConfigSource {
       rbac,
       metrics,
       alerts
-    ).mapN((_, s, g, t, st, tp, cn, sr, cs, a, r, m, al) =>
+    ).mapN((_, _, s, g, t, st, tp, cn, sr, cs, a, r, m, al) =>
       KuiConfig(s, g, t, st, tp, cn, sr, cs, a, r, m, al)
     ).andThen(config =>
       (
@@ -151,6 +153,24 @@ object KuiConfigSource {
         devInsecureCookiesMatchesScheme(config, layers)
       ).mapN((_, _) => config)
     )
+  }
+
+  /** Rejects non-numeric, negative, and leading-zero member names on the list-shaped sections owned by
+    * `AuthConfigSection` and `RbacConfigSection` without changing their public `ConfigReader.Indices`
+    * signatures.
+    */
+  private def validateListShapes(layers: Layers): Problems[Unit] = {
+    val authUsers = layers.validatedIndicesOf("kui.auth.users", "auth users")._2
+    val rolesResult = layers.validatedIndicesOf("kui.rbac.roles", "RBAC roles")
+    val roleNested = rolesResult._1.flatMap { index =>
+      List(
+        layers.validatedIndicesOf(s"kui.rbac.roles.$index.subjects", "RBAC role subjects")._2,
+        layers.validatedIndicesOf(s"kui.rbac.roles.$index.permissions", "RBAC role permissions")._2
+      )
+    }.sequence_
+    val defaultRolePermissions =
+      layers.validatedIndicesOf("kui.rbac.defaultRole.permissions", "RBAC default role permissions")._2
+    (authUsers, rolesResult._2, roleNested, defaultRolePermissions).mapN((_, _, _, _) => ())
   }
 
   /** CFG-001: refuse `kui.server.devInsecureCookies: true` when `kui.auth.oidc.redirectUri` uses `https://`
@@ -294,24 +314,9 @@ object KuiConfigSource {
 
   private def decodePrincipalKeys[F[_]: Async](layers: Layers): F[Problems[List[PrincipalKeyConfig]]] = {
     val prefix = "kui.gateway.principalKeys"
-    layers
-      .childrenOf(prefix)
-      .toList
-      .partitionMap(name => name.toIntOption.filter(i => i >= 0 && i.toString == name).toRight(name)) match {
-      case (notIndices, indices) =>
-        val sortedIndices = indices.sorted
+    layers.validatedIndicesOf(prefix, "principal keys", List("kid", "key", "notBefore")) match {
+      case (sortedIndices, misshapen) =>
         val dense = ConfigReader.denseIndices(prefix, "principal keys", sortedIndices)
-        val misshapen: Problems[Unit] = notIndices.sorted.map(name =>
-          ConfigProblem(
-            s"$prefix.$name",
-            s"is not a list entry; '$prefix' is a list of keys, so each entry is written as a '- ' item " +
-              "rather than as a named child",
-            firstSourceOf(layers, List("kid", "key", "notBefore").map(leaf => s"$prefix.$name.$leaf"))
-          )
-        ) match {
-          case Nil => ().validNel
-          case first :: rest => NonEmptyList(first, rest).invalid
-        }
         sortedIndices
           .traverse(index => decodePrincipalKey[F](layers, index))
           .map(_.sequence)

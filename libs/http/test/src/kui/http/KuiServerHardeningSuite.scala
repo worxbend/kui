@@ -1,14 +1,16 @@
 package kui.http
 
 import java.io.{BufferedReader, ByteArrayOutputStream, InputStreamReader}
-import java.net.Socket
+import java.net.{BindException, InetAddress, ServerSocket, Socket}
 import java.nio.charset.StandardCharsets
 
 import scala.concurrent.duration.DurationInt
 
 import cats.effect.{Deferred, IO, Ref, Resource}
+import cats.syntax.all.*
 import io.netty.handler.codec.http.HttpVersion
 import munit.CatsEffectSuite
+import org.typelevel.log4cats.StructuredLogger
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.*
 import sttp.client4.httpclient.fs2.HttpClientFs2Backend
@@ -18,7 +20,7 @@ import sttp.tapir.server.ServerEndpoint
 
 import kui.config.ServerConfig
 import kui.kernel.{Host, Port}
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** Transport hardening invariants for [[KuiServer]]: bounded pre-auth request body size and disabled
   * framework `Server` header fingerprinting.
@@ -473,4 +475,91 @@ final class KuiServerHardeningSuite extends CatsEffectSuite {
     assertEquals(p4._2, KuiServer.WriteAction.ForwardThenReject413(HttpVersion.HTTP_1_1))
     assertEquals(p4._1.rejection, KuiServer.RejectionState.Done)
   }
+
+  test("KuiServer.resource stays bound and serves requests when startup logger fails or throws") {
+    val badLoggers: List[(String, StructuredLogger[IO])] = List(
+      "failing" -> new FailingStructuredLogger[IO](new IllegalStateException("startup log failed")),
+      "throwing" -> syncThrowingLogger
+    )
+
+    badLoggers.traverse_ { case (label, badLogger) =>
+      val config = ServerConfig(Host.unsafe("127.0.0.1"), Port.unsafe(0), "/")
+      for {
+        invocations <- Ref.of[IO, Int](0)
+        response <- (
+          KuiServer.resource[IO](
+            config,
+            List(echoEndpoint(invocations)),
+            ErrorInterceptor.interceptors[IO](badLogger),
+            badLogger,
+            gracefulShutdown = 10.millis
+          ),
+          HttpClientFs2Backend.resource[IO]()
+        ).tupled.use { case (binding, backend) =>
+          basicRequest
+            .post(Uri.unsafeParse(s"http://127.0.0.1:${binding.port}/echo"))
+            .body("hello")
+            .response(asStringAlways)
+            .send(backend)
+        }
+      } yield {
+        assertEquals(response.code.code, 200, clue = label)
+        assertEquals(response.body, "len:5", clue = label)
+      }
+    }
+  }
+
+  test("KuiServer.resource preserves BindException when error logger fails or throws on port conflict") {
+    val badLoggers: List[(String, StructuredLogger[IO])] = List(
+      "failing" -> new FailingStructuredLogger[IO](new IllegalStateException("bind error log failed")),
+      "throwing" -> syncThrowingLogger
+    )
+
+    Resource
+      .fromAutoCloseable(IO.blocking(new ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))))
+      .use { occupied =>
+        val port = occupied.getLocalPort
+        val config = ServerConfig(Host.unsafe("127.0.0.1"), Port.unsafe(port), "/")
+        badLoggers.traverse_ { case (label, badLogger) =>
+          KuiServer
+            .resource[IO](config, Nil, Nil, badLogger, gracefulShutdown = 10.millis)
+            .use(_ => IO.unit)
+            .attempt
+            .map {
+              case Left(err: BindException) =>
+                assert(
+                  err.getMessage.contains(s"127.0.0.1:$port"),
+                  s"$label: expected port in BindException message, got: ${err.getMessage}"
+                )
+              case other =>
+                fail(s"$label: expected BindException, got $other")
+            }
+        }
+      }
+  }
+
+  private def syncThrowingLogger: StructuredLogger[IO] =
+    new StructuredLogger[IO] {
+      private def boom: IO[Unit] = throw new IllegalStateException("sync logger throw")
+      def trace(ctx: Map[String, String])(msg: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String])(msg: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String])(msg: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String])(msg: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String])(msg: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = boom
+      def trace(msg: => String): IO[Unit] = boom
+      def debug(msg: => String): IO[Unit] = boom
+      def info(msg: => String): IO[Unit] = boom
+      def warn(msg: => String): IO[Unit] = boom
+      def error(msg: => String): IO[Unit] = boom
+      def trace(t: Throwable)(msg: => String): IO[Unit] = boom
+      def debug(t: Throwable)(msg: => String): IO[Unit] = boom
+      def info(t: Throwable)(msg: => String): IO[Unit] = boom
+      def warn(t: Throwable)(msg: => String): IO[Unit] = boom
+      def error(t: Throwable)(msg: => String): IO[Unit] = boom
+    }
 }

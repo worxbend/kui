@@ -4,8 +4,10 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.HexFormat
 
+import scala.util.Try
+
 import cats.Monad
-import cats.effect.kernel.Clock
+import cats.effect.kernel.{Clock, Sync}
 import cats.syntax.all.*
 import org.typelevel.log4cats.{SelfAwareStructuredLogger, StructuredLogger}
 import org.typelevel.otel4s.Attribute
@@ -83,26 +85,31 @@ object PrincipalVerification {
       logger: StructuredLogger[F],
       rejections: Counter[F, Long]
   )(token: SignedPrincipal, ctx: RequestContext): F[Either[KuiError, Principal]] =
-    for {
-      now <- Clock[F].realTimeInstant
-      outcome <- codec.verify(token, service, ctx.digest, now)
-      result <- outcome match {
-        case Right(principal) => accept[F](logger, service, ctx, principal)
-        case Left(failure) => reject[F](logger, rejections, service, ctx, failure)
-      }
-    } yield result
+    verifyWith[F](codec, service, logger, rejections)(token, ctx)(guardSync[F])
+
+  /** `Sync[F]`-backed counterpart to [[verify]] that isolates telemetry and logging failures (both raised in
+    * `F` and synchronously thrown) independently so observability faults can never turn a uniform `401`
+    * refusal or a valid authenticated call into HTTP `500`.
+    */
+  private[principal] def verifyResilient[F[_]: Sync](
+      codec: PrincipalCodec[F],
+      service: ServiceId,
+      logger: StructuredLogger[F],
+      rejections: Counter[F, Long]
+  )(token: SignedPrincipal, ctx: RequestContext): F[Either[KuiError, Principal]] =
+    verifyWith[F](codec, service, logger, rejections)(token, ctx)(isolate[F])
 
   /** Pre-body verification for bodied endpoints: checks token syntax, signature, issuer, audience, and expiry
     * before Tapir decodes the request body.
     *
     * Because the request body has not been decoded yet, `ctx.digest` covers the request line alone. A
     * `PrincipalError.RequestMismatch` is therefore expected for a genuinely body-bound token and is allowed
-    * through to the post-body [[verify]] call, which completes the binding check against the reconstructed
-    * body bytes. Every earlier failure (`Malformed`, `UnknownKeyId`, `BadSignature`, `WrongAudience`,
-    * `Expired`) is logged once, counted once, and refused immediately with `401` before body or parameter
-    * decoding runs.
+    * through to the post-body [[verifyResilient]] call, which completes the binding check against the
+    * reconstructed body bytes. Every earlier failure (`Malformed`, `UnknownKeyId`, `BadSignature`,
+    * `WrongAudience`, `Expired`) is logged once, counted once, and refused immediately with `401` before body
+    * or parameter decoding runs, with telemetry and logging isolated from the refusal path.
     */
-  private[principal] def verifyBeforeBody[F[_]: {Monad, Clock}](
+  private[principal] def verifyBeforeBody[F[_]: Sync](
       codec: PrincipalCodec[F],
       service: ServiceId,
       logger: StructuredLogger[F],
@@ -113,7 +120,8 @@ object PrincipalVerification {
       outcome <- codec.verify(token, service, ctx.digest, now)
       result <- outcome match {
         case Right(_) | Left(PrincipalError.RequestMismatch) => ().asRight[KuiError].pure[F]
-        case Left(failure) => reject[F](logger, rejections, service, ctx, failure).map(_.void)
+        case Left(failure) =>
+          rejectWith[F](logger, rejections, service, ctx, failure)(isolate[F]).map(_.void)
       }
     } yield result
 
@@ -145,6 +153,23 @@ object PrincipalVerification {
       case Left(error) => render(error, ctx).map(_.asLeft[(Principal, RequestContext)])
     }
 
+  /** `Sync[F]`-backed counterpart to [[secured]] used by [[SecuredRoutes]] so counter or logger failures
+    * never degrade authentication into HTTP `500`.
+    */
+  private[principal] def securedResilient[F[_]: Sync, E](
+      codec: PrincipalCodec[F],
+      service: ServiceId,
+      logger: StructuredLogger[F],
+      rejections: Counter[F, Long]
+  )(render: (KuiError, RequestContext) => F[E])(
+      token: SignedPrincipal,
+      ctx: RequestContext
+  ): F[Either[E, (Principal, RequestContext)]] =
+    verifyResilient[F](codec, service, logger, rejections)(token, ctx).flatMap {
+      case Right(principal) => (principal, ctx).asRight[E].pure[F]
+      case Left(error) => render(error, ctx).map(_.asLeft[(Principal, RequestContext)])
+    }
+
   private val Hex: HexFormat = HexFormat.of()
 
   /** The identity a log line may carry.
@@ -164,18 +189,41 @@ object PrincipalVerification {
 
   // -----------------------------------------------------------------------------------------------
 
+  private def verifyWith[F[_]: {Monad, Clock}](
+      codec: PrincipalCodec[F],
+      service: ServiceId,
+      logger: StructuredLogger[F],
+      rejections: Counter[F, Long]
+  )(token: SignedPrincipal, ctx: RequestContext)(
+      guard: (=> F[Unit]) => F[Unit]
+  ): F[Either[KuiError, Principal]] =
+    for {
+      now <- Clock[F].realTimeInstant
+      outcome <- codec.verify(token, service, ctx.digest, now)
+      result <- outcome match {
+        case Right(principal) => acceptWith[F](logger, service, ctx, principal)(guard)
+        case Left(failure) => rejectWith[F](logger, rejections, service, ctx, failure)(guard)
+      }
+    } yield result
+
+  private def guardSync[F[_]: Monad](effect: => F[Unit]): F[Unit] =
+    Monad[F].unit.flatMap(_ => Try(effect).getOrElse(Monad[F].unit))
+
+  private def isolate[F[_]: Sync](effect: => F[Unit]): F[Unit] =
+    Sync[F].defer(effect).handleError(_ => ())
+
   /** One DEBUG line per verified request, carrying the four fields `ARCHITECTURE.md` §13 names.
     *
     * DEBUG and not INFO: a line per successful request doubles the log volume of a healthy service and tells
     * nobody anything the metrics do not. It exists for the day someone has to prove which identity a request
     * ran as, and on that day it is turned on.
     */
-  private def accept[F[_]: Monad](
+  private def acceptWith[F[_]: Monad](
       logger: StructuredLogger[F],
       service: ServiceId,
       ctx: RequestContext,
       principal: Principal
-  ): F[Either[KuiError, Principal]] = {
+  )(guard: (=> F[Unit]) => F[Unit]): F[Either[KuiError, Principal]] = {
     def logDebug: F[Unit] =
       logger.debug(context(service, ctx) + (ContextKeys.UserId -> hashedUserId(principal)))(
         s"verified a ${principal.kind.wire} principal"
@@ -183,9 +231,9 @@ object PrincipalVerification {
 
     val emit: F[Unit] = logger match {
       case selfAware: SelfAwareStructuredLogger[F] =>
-        selfAware.isDebugEnabled.ifM(logDebug, Monad[F].unit)
+        guard(selfAware.isDebugEnabled.ifM(logDebug, Monad[F].unit))
       case _ =>
-        logDebug
+        guard(logDebug)
     }
 
     emit.as(principal.asRight[KuiError])
@@ -196,19 +244,19 @@ object PrincipalVerification {
     * WARN rather than ERROR. A refused token is very often a client mistake or a token that expired in
     * flight, and a service that logs those at ERROR teaches its operators to ignore ERROR.
     */
-  private def reject[F[_]: Monad](
+  private def rejectWith[F[_]: Monad](
       logger: StructuredLogger[F],
       rejections: Counter[F, Long],
       service: ServiceId,
       ctx: RequestContext,
       failure: PrincipalError
-  ): F[Either[KuiError, Principal]] =
-    rejections.inc(Attribute(MetricNames.Attr.Reason, failure.metricLabel)) *>
-      logger
-        .warn(context(service, ctx) + (MetricNames.Attr.Reason -> failure.metricLabel))(
+  )(guard: (=> F[Unit]) => F[Unit]): F[Either[KuiError, Principal]] =
+    guard(rejections.inc(Attribute(MetricNames.Attr.Reason, failure.metricLabel))) *>
+      guard(
+        logger.warn(context(service, ctx) + (MetricNames.Attr.Reason -> failure.metricLabel))(
           s"refused a signed principal: ${failure.metricLabel}"
         )
-        .as(Unauthenticated.asLeft[Principal])
+      ).as(Unauthenticated.asLeft[Principal])
 
   private def context(service: ServiceId, ctx: RequestContext): Map[String, String] = {
     val operation = LoggingAuditSink.sanitize(s"${ctx.digest.method} ${ctx.digest.path}")

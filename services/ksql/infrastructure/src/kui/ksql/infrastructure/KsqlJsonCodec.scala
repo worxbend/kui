@@ -32,28 +32,43 @@ private[infrastructure] object KsqlJsonCodec {
 
   def decodePullQuery(body: String): Either[KuiError, StatementOutcome] =
     parser.parse(body).left.map(_ => malformed("its query answer is not JSON")).flatMap { json =>
-      val elements = json.asArray.getOrElse(Vector(json))
-      val rows = List.newBuilder[List[Option[String]]]
-
-      @tailrec
-      def decodeElements(
-          index: Int,
-          columns: Option[List[String]]
-      ): Either[KuiError, StatementOutcome] =
-        if index >= elements.size then Right(StatementOutcome.Rows(columns.getOrElse(Nil), rows.result()))
-        else
-          decodeFrame(elements(index)) match {
+      json.asArray match {
+        case None =>
+          decodeFrame(json) match {
             case Some(Left(error)) => Left(error)
-            case Some(Right(QueryFrame.Header(names))) =>
-              decodeElements(index + 1, columns.orElse(Some(names)))
-            case Some(Right(QueryFrame.Row(row))) =>
-              val _ = rows += row.values
-              decodeElements(index + 1, columns)
-            case Some(Right(QueryFrame.Ended(_))) | None =>
-              decodeElements(index + 1, columns)
+            case _ =>
+              Left(malformed("its query answer is not the JSON array of frames the /query endpoint returns"))
           }
+        case Some(elements) if elements.isEmpty =>
+          Right(StatementOutcome.Rows(Nil, Nil))
+        case Some(elements) =>
+          val rows = List.newBuilder[List[Option[String]]]
 
-      decodeElements(0, None)
+          @tailrec
+          def decodeElements(
+              index: Int,
+              columns: Option[List[String]],
+              recognized: Boolean
+          ): Either[KuiError, StatementOutcome] =
+            if index >= elements.size then
+              if recognized then Right(StatementOutcome.Rows(columns.getOrElse(Nil), rows.result()))
+              else Left(malformed("its query answer carried no recognized query frames"))
+            else
+              decodeFrame(elements(index)) match {
+                case Some(Left(error)) => Left(error)
+                case Some(Right(QueryFrame.Header(names))) =>
+                  decodeElements(index + 1, columns.orElse(Some(names)), recognized = true)
+                case Some(Right(QueryFrame.Row(row))) =>
+                  val _ = rows += row.values
+                  decodeElements(index + 1, columns, recognized = true)
+                case Some(Right(QueryFrame.Ended(_))) =>
+                  decodeElements(index + 1, columns, recognized = true)
+                case None =>
+                  decodeElements(index + 1, columns, recognized)
+              }
+
+          decodeElements(0, None, recognized = false)
+      }
     }
 
   /** What a name looks like when the server returned a row and did not name it.

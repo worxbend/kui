@@ -1,6 +1,7 @@
 package kui.connect.infrastructure
 
 import scala.annotation.tailrec
+import scala.util.control.NonFatal
 
 import cats.Functor
 import cats.effect.kernel.Async
@@ -167,11 +168,19 @@ final class ConnectHttp[F[_]: Async](
     get(base.addPath("status"), Some(connector)).flatMap {
       case Left(error) => error.asLeft[Unit].pure[F]
       case Right(body) =>
-        val ids = for {
-          json <- parser.parse(body).toOption
-          tasks <- json.hcursor.get[List[Json]]("tasks").toOption
-          ids <- tasks.traverse(_.hcursor.get[Int]("id").toOption.filter(_ >= 0))
-        } yield ids.distinct.sorted
+        val ids = parser.parse(body).toOption.flatMap { json =>
+          val cursor = json.hcursor
+          cursor.downField("tasks").focus match {
+            case None =>
+              Option.when(cursor.downField("connector").get[String]("state").isRight)(Nil)
+            case Some(tasksJson) =>
+              tasksJson
+                .as[List[Json]]
+                .toOption
+                .flatMap(_.traverse(_.hcursor.get[Int]("id").toOption.filter(_ >= 0)))
+                .map(_.distinct.sorted)
+          }
+        }
         ids match {
           case None =>
             malformed("the task identities needed for a legacy restart could not be read")
@@ -360,18 +369,25 @@ final class ConnectHttp[F[_]: Async](
     val requestPath = "/" + request.uri.path.filter(_.nonEmpty).mkString("/")
     val requestLine = s"${request.method.method} $requestPath"
 
-    credentials
-      .authenticate(
-        request
-          .header("Accept", "application/json")
-          .maxResponseBodyLength(responseLimit)
-          .response(asStringAlways)
+    Async[F]
+      .defer(
+        credentials.authenticate(
+          request
+            .header("Accept", "application/json")
+            .maxResponseBodyLength(responseLimit)
+            .response(asStringAlways)
+        )
       )
+      .recover {
+        case UpstreamFailure(error) => Left(error)
+        case NonFatal(failure) =>
+          Left(InfrastructureError.Unreachable(upstreamName, UpstreamClient.safeFailureCause(failure)))
+      }
       .flatMap {
         case Left(error) => error.asLeft[String].pure[F]
         case Right(authenticated) =>
-          authenticated
-            .send(backend)
+          Async[F]
+            .defer(authenticated.send(backend))
             .map { response =>
               if UpstreamClient.exceedsUtf8ByteLimit(response.body, responseLimit) then Left(responseTooLarge)
               else if response.code.isSuccess then Right(response.body)
@@ -386,7 +402,7 @@ final class ConnectHttp[F[_]: Async](
               // it in a message. Anything else is genuinely unexpected and is reported as an upstream that
               // did not produce a response, which is the honest description.
               case UpstreamFailure(error) => Left(error)
-              case failure: Exception =>
+              case NonFatal(failure) =>
                 Left(InfrastructureError.Unreachable(upstreamName, UpstreamClient.safeFailureCause(failure)))
             }
       }

@@ -69,6 +69,21 @@ final case class ProtoFile(
     (topLevel ++ messages.flatMap(collect(root, _))).toMap
   }
 
+  /** Qualified symbol lookups accepting both resolved leading-dot references (`".pkg.Type"`) and bare names
+    * (`"pkg.Type"`) without allocating a stripped prefix string on every wire tag.
+    */
+  private lazy val messagesByReference: Map[String, ProtoMessage] =
+    messagesByName ++ messagesByName.iterator.map((name, msg) => s".$name" -> msg)
+
+  private lazy val enumsByReference: Map[String, ProtoEnum] =
+    enumsByName ++ enumsByName.iterator.map((name, enumDef) => s".$name" -> enumDef)
+
+  private[confluent] def messageByReference(reference: String): Option[ProtoMessage] =
+    messagesByReference.get(reference)
+
+  private[confluent] def enumByReference(reference: String): Option[ProtoEnum] =
+    enumsByReference.get(reference)
+
   /** Bind named fields against the shared message/enum namespace before decoding wire types. A leading dot is
     * absolute; otherwise search the enclosing message and its parents, not unrelated symbols with the same
     * suffix. https://protobuf.dev/programming-guides/proto3/#name-resolution

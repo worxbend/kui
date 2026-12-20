@@ -11,7 +11,7 @@ import kui.kernel.GroupId
 import kui.kernel.error.{ErrorCode, InfrastructureError}
 import kui.kernel.group.GroupState
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** The refresh pass, and what it does when only half the cluster answers.
   *
@@ -323,6 +323,26 @@ final class GroupSnapshotsSuite extends KuiIOSuite {
       val uncommittedSample = snap.paceSamples(uncommitted.groupId)
       assertEquals(uncommittedSample.committedTotal, None)
       assertEquals(uncommittedSample.partitions.size, 2)
+    }
+  }
+
+  test("refreshOne succeeds with incomplete rows even when logger fails on partial-ACL describe failure") {
+    val failingLogger = new FailingStructuredLogger[IO](new IllegalStateException("logger down"))
+    for {
+      port <- ConsumerRig.port(
+        ConsumerRig.PortState.Empty.copy(
+          listing = Right(ConsumerRig.listingOf(List(orders))),
+          described = Left(kui.kernel.error.ApplicationError.Forbidden("no DESCRIBE on groups"))
+        )
+      )
+      result <- GroupSnapshots.refreshOne[IO](port, None, failingLogger, ConsumerRig.Cluster)
+    } yield result match {
+      case Right(snapshot) =>
+        assertEquals(snapshot.summaries.size, 1)
+        val row = snapshot.summaries.head
+        assert(!row.completeness.membersKnown)
+        assert(!row.completeness.committedOffsetsKnown)
+      case Left(error) => fail(s"failing logger turned partial-ACL degradation into failure: $error")
     }
   }
 }

@@ -4,6 +4,7 @@ import java.io.ByteArrayInputStream
 import java.net.{InetAddress, InetSocketAddress}
 import java.nio.file.{Files, Path}
 import java.security.{KeyStore, PrivateKey, SecureRandom}
+import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue}
 import java.util.{Arrays, Base64}
 import javax.net.ssl.{
   KeyManager,
@@ -341,9 +342,18 @@ object HttpTls {
         }
       } yield Prepared(context, config.truststore.isEmpty, trustManagers, keyManagers)
 
+  /** Reference-identity wrapper so each admitted request removes only its own pre-resolved entry on release.
+    */
+  final private class ResolvedAddress(val address: InetSocketAddress)
+
   /** Admission precedes Blaze's masked borrow. No admitted load can fill its internal queue: total and
     * per-key limits both equal the external active budget, and queueing is disabled defensively. Idle
-    * connections for other keys are evicted by PoolManager.borrow before opening a new connection. Source:
+    * connections for other keys are evicted by PoolManager.borrow before opening a new connection.
+    *
+    * DNS resolution runs off the Cats Effect compute pool via `Async[F].interruptible` before `client.run`
+    * acquires Blaze's `PoolManager` mutex, handing off the policy-validated `InetSocketAddress` through a
+    * `Resource`-scoped per-`RequestKey` queue so a slow or stalled DNS lookup never blocks `io-compute`
+    * threads or unrelated hosts sharing the same pool. Source:
     * https://github.com/http4s/blaze/blob/v0.23.17/blaze-client/src/main/scala/org/http4s/blaze/client/PoolManager.scala
     */
   private def clientResource[F[_]: Async](
@@ -356,10 +366,18 @@ object HttpTls {
     for {
       slots <- Resource.eval(Semaphore[F](active.toLong))
       outstanding <- Resource.eval(Semaphore[F](active.toLong + queued.toLong))
+      resolved <- Resource.eval(
+        Async[F].delay(new ConcurrentHashMap[RequestKey, ConcurrentLinkedQueue[ResolvedAddress]]())
+      )
       client <- BlazeClientBuilder[F]
         .withSslContext(sslContext)
         .withCheckEndpointAuthentication(true)
-        .withCustomDnsResolver(key => destination(key, policy, resolve))
+        .withCustomDnsResolver { key =>
+          pollResolved(resolved, key) match {
+            case Some(address) => Right(address)
+            case None => destination(key, policy, resolve)
+          }
+        }
         .withRetries(0)
         .withMaxTotalConnections(active)
         .withMaxConnectionsPerRequestKey(_ => active)
@@ -371,10 +389,70 @@ object HttpTls {
         Resource.make(outstanding.tryAcquire.flatMap {
           case true => Async[F].unit
           case false => Async[F].raiseError[Unit](CapacityExceeded())
-        })(_ => outstanding.release) *> slots.permit *> client.run(request)
+        })(_ => outstanding.release) *>
+          slots.permit *>
+          resolveForRequest(resolved, request, policy, resolve) *>
+          client.run(request)
       }
       (admitted, slots.count)
     }
+
+  private def resolveForRequest[F[_]: Async](
+      resolved: ConcurrentHashMap[RequestKey, ConcurrentLinkedQueue[ResolvedAddress]],
+      request: org.http4s.Request[F],
+      policy: UrlPolicy,
+      resolve: String => Array[InetAddress]
+  ): Resource[F, Unit] = {
+    val key = RequestKey.fromRequest(request)
+    for {
+      address <- Resource.eval(
+        Async[F].interruptible(destination(key, policy, resolve)).flatMap(Async[F].fromEither)
+      )
+      _ <- Resource.make(
+        Async[F].delay {
+          val entry = new ResolvedAddress(address)
+          enqueueResolved(resolved, key, entry)
+          entry
+        }
+      )(entry => Async[F].delay(removeResolved(resolved, key, entry)))
+    } yield ()
+  }
+
+  private def enqueueResolved(
+      resolved: ConcurrentHashMap[RequestKey, ConcurrentLinkedQueue[ResolvedAddress]],
+      key: RequestKey,
+      entry: ResolvedAddress
+  ): Unit = {
+    val _ = resolved.compute(
+      key,
+      (_, existing) => {
+        val queue = Option(existing).getOrElse(new ConcurrentLinkedQueue[ResolvedAddress]())
+        val _ = queue.offer(entry)
+        queue
+      }
+    )
+  }
+
+  private def pollResolved(
+      resolved: ConcurrentHashMap[RequestKey, ConcurrentLinkedQueue[ResolvedAddress]],
+      key: RequestKey
+  ): Option[InetSocketAddress] =
+    Option(resolved.get(key)).flatMap(queue => Option(queue.poll())).map(_.address)
+
+  private def removeResolved(
+      resolved: ConcurrentHashMap[RequestKey, ConcurrentLinkedQueue[ResolvedAddress]],
+      key: RequestKey,
+      entry: ResolvedAddress
+  ): Unit = {
+    val _ = resolved.compute(
+      key,
+      (_, existing) =>
+        Option(existing).flatMap { queue =>
+          val _ = queue.remove(entry)
+          Option.when(!queue.isEmpty)(queue)
+        }.orNull
+    )
+  }
 
   private def loadTrustManagers[F[_]: Async](config: HttpTrustStore): F[List[TrustManager]] =
     loadStore[F](config.material, config.password, config.format, "truststore").flatMap { store =>

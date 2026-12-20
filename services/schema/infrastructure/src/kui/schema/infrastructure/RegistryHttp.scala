@@ -119,7 +119,7 @@ final class RegistryHttp[F[_]: Async](
                   // Absent when the latest version went away between the two requests. The count still
                   // stands: it was measured, and a row with a count and no format says exactly that.
                   format = latest.map(_.format),
-                  versionCount = Some(numbers.size),
+                  versionCount = Option.when(numbers.nonEmpty)(numbers.size),
                   compatibility = ownLevel.map(SubjectCompatibility.own)
                 ).some
               })
@@ -133,7 +133,7 @@ final class RegistryHttp[F[_]: Async](
         case None => Right(None)
         case Some(body) =>
           decode[List[Int]](body, "a JSON array of version numbers").map(numbers =>
-            Some(numbers.filter(_ >= 1).sorted.map(SchemaVersion.unsafe))
+            Some(numbers.filter(_ >= 1).distinct.sorted.map(SchemaVersion.unsafe))
           )
       })
     }

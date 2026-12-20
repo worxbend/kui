@@ -8,6 +8,7 @@ import cats.effect.IO
 import cats.effect.kernel.{Clock, Ref}
 import cats.effect.testkit.TestControl
 import munit.CatsEffectSuite
+import org.typelevel.log4cats.StructuredLogger
 
 import kui.security.Principal
 import kui.testkit.fakes.FakeStructuredLogger
@@ -104,6 +105,68 @@ final class SessionSweepSuite extends CatsEffectSuite {
       assert(
         warnings.exists(e => e.level == "warn" && e.message.contains("transient sweep failure")),
         s"expected a warning log for the transient failure, got: $warnings"
+      )
+    }
+  }
+
+  test("sweep fiber survives both F-failing and synchronously throwing StructuredLogger on sweep failure") {
+    def failingWarnLogger(onWarn: => IO[Unit]): StructuredLogger[IO] =
+      new StructuredLogger[IO] {
+        def trace(message: => String): IO[Unit] = IO.unit
+        def debug(message: => String): IO[Unit] = IO.unit
+        def info(message: => String): IO[Unit] = IO.unit
+        def warn(message: => String): IO[Unit] = IO.unit
+        def error(message: => String): IO[Unit] = IO.unit
+        def trace(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def debug(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def info(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def warn(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def error(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def trace(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+        def debug(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+        def info(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+        def warn(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+        def error(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+        def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = onWarn
+        def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+      }
+
+    def runWith(logger: StructuredLogger[IO]): IO[Int] =
+      for {
+        sweeps <- Ref.of[IO, Int](0)
+        flakyStore = new SessionStore[IO] {
+          def create(principal: Principal, now: Instant): IO[Session] =
+            IO.raiseError(new UnsupportedOperationException)
+          def get(id: SessionId, now: Instant): IO[Option[Session]] = IO.pure(None)
+          def rotate(id: SessionId, now: Instant): IO[Option[Session]] = IO.pure(None)
+          def delete(id: SessionId): IO[Unit] = IO.unit
+          def retire(id: SessionId, now: Instant): IO[Unit] = IO.unit
+          def isRetired(id: SessionId, now: Instant): IO[Boolean] = IO.pure(false)
+          def sweep(now: Instant): IO[Int] =
+            sweeps.modify(n => (n + 1, n + 1)).flatMap {
+              case 1 => IO.raiseError(new RuntimeException("transient sweep failure"))
+              case _ => IO.pure(0)
+            }
+        }
+        count <- SessionSweep.resource[IO](flakyStore, 1.minute, logger).use { _ =>
+          IO.sleep(3.minutes + 10.seconds) *> sweeps.get
+        }
+      } yield count
+
+    val program = for {
+      afterFailedF <- runWith(failingWarnLogger(IO.raiseError(new RuntimeException("logger IO failed"))))
+      afterSyncThrow <- runWith(failingWarnLogger(throw new IllegalStateException("logger sync throw")))
+    } yield (afterFailedF, afterSyncThrow)
+
+    TestControl.executeEmbed(program).map { case (afterFailedF, afterSyncThrow) =>
+      assertEquals(afterFailedF, 3, "F-failing logger must not kill the SessionSweep background fiber")
+      assertEquals(
+        afterSyncThrow,
+        3,
+        "synchronously throwing logger must not kill the SessionSweep background fiber"
       )
     }
   }

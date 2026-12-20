@@ -1,14 +1,27 @@
 package kui.topic.api
 
+import java.nio.charset.StandardCharsets
 import java.time.Instant
 
 import cats.effect.IO
 import cats.syntax.all.*
+import io.circe.Encoder
 import munit.CatsEffectSuite
 import sttp.client4.*
+import sttp.model.Method
 
-import kui.kernel.{BrokerId, PartitionId, TopicName}
+import kui.contracts.{HttpHeaders, KuiEndpoint}
+import kui.http.principal.SecuredRoutes
+import kui.kernel.{BrokerId, PartitionId, TopicName, UserName}
+import kui.security.{PrincipalClaims, PrincipalKind, RequestDigests}
 import kui.topic.application.{Fresh, TopicCapability}
+import kui.topic.contract.dto.{
+  ConfirmRequest,
+  CreateTopicRequest,
+  DeletionPlanDto,
+  PartitionPlanDto,
+  UpdateTopicConfigRequest
+}
 import kui.topic.domain.*
 
 /** That nothing a topic response touches can carry a credential out of the process.
@@ -115,6 +128,38 @@ final class SecretLeakSuite extends CatsEffectSuite {
           .map(_.body.fold(identity, identity))
       }
 
+  private def sendAdminJson[A: Encoder](
+      server: TopicTestServer,
+      requestPath: String,
+      method: Method,
+      payload: A
+  ): IO[String] = {
+    val bodyBytes = SecuredRoutes.bodyBytes(payload)
+    val rawBody = new String(bodyBytes, StandardCharsets.UTF_8)
+    for {
+      now <- IO.realTimeInstant
+      token <- TopicTestServer.codec.sign(
+        PrincipalClaims(
+          subject = UserName.unsafe("alice"),
+          roles = Set.empty,
+          kind = PrincipalKind.Session,
+          sessionRef = None,
+          issuedAt = now,
+          expiresAt = now.plusSeconds(60L),
+          audience = TopicApi.Id,
+          requestDigest = RequestDigests.of(method.method, requestPath.takeWhile(_ != '?'), bodyBytes)
+        )
+      )
+      response <- basicRequest
+        .method(method, uri"${TopicTestServer.uri(requestPath)}")
+        .header(KuiEndpoint.PrincipalHeader, token.value)
+        .header(HttpHeaders.Csrf, "csrf-token")
+        .contentType("application/json")
+        .body(rawBody)
+        .send(server.backend)
+    } yield response.body.fold(identity, identity)
+  }
+
   test("the sentinel appears in no response body, no log line and no span attribute") {
     TopicTestServer
       .resource(
@@ -180,5 +225,61 @@ final class SecretLeakSuite extends CatsEffectSuite {
       assertEquals(dto.defaultValue, None)
       assert(!dto.toString.contains(Sentinel), s"TopicConfigEntryDto.toString leaked sentinel: $dto")
     }
+
+    val orders = TopicName.unsafe("orders")
+    val adminDtos: List[Any] = List(
+      CreateTopicRequest(orders, Some(3), Some(1), Map("ssl.key.password" -> Sentinel)),
+      UpdateTopicConfigRequest(Map("ssl.key.password" -> Sentinel), List("retention.ms")),
+      PartitionPlanDto(orders, 3, 6, Nil, Some(Sentinel), Some(at), at),
+      DeletionPlanDto(orders, 3, Some(1L), Some(false), Nil, Some(Sentinel), Some(at), at),
+      ConfirmRequest(Sentinel)
+    )
+    adminDtos.foreach { dto =>
+      assert(!dto.toString.contains(Sentinel), s"admin DTO toString leaked sentinel: $dto")
+    }
+  }
+
+  test("POST /topics and PATCH /topics/{topic}/config never leak a sentinel secret config value") {
+    val orders = TopicName.unsafe("orders")
+    val createReq = CreateTopicRequest(
+      name = orders,
+      partitions = Some(3),
+      replicationFactor = Some(1),
+      config = Map("ssl.key.password" -> Sentinel)
+    )
+    val updateReq = UpdateTopicConfigRequest(
+      set = Map("ssl.key.password" -> Sentinel),
+      remove = Nil
+    )
+
+    TopicTestServer
+      .resource(
+        TopicTestServer.online(snapshot),
+        config = Right(config),
+        created = Right(CreatedTopic(TopicTestServer.Cluster, orders, Some(3), Some(1))),
+        configured = Right(config)
+      )
+      .use { server =>
+        for {
+          createBody <- sendAdminJson(server, path(""), Method.POST, createReq)
+          updateBody <- sendAdminJson(server, path("/orders/config"), Method.PATCH, updateReq)
+          entries <- server.logger.entries
+          spans <- server.telemetry.finishedSpans
+        } yield {
+          List(createBody, updateBody).zipWithIndex.foreach { (text, index) =>
+            assert(!text.contains(Sentinel), s"admin response $index leaked the sentinel: $text")
+          }
+
+          val logged = entries
+            .map(entry => entry.message + entry.context.mkString(",") + entry.throwable.fold("")(_.toString))
+            .mkString("\n")
+          assert(!logged.contains(Sentinel), s"admin log line leaked the sentinel: $logged")
+
+          val attributes = spans
+            .flatMap(span => span.getAttributes.asMap().values().toArray.toList.map(_.toString))
+            .mkString("\n")
+          assert(!attributes.contains(Sentinel), s"admin span attribute leaked the sentinel: $attributes")
+        }
+      }
   }
 }

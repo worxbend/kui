@@ -97,6 +97,7 @@ final class ProfileRoutesSuite extends CatsEffectSuite {
 
       assertEquals(response.code.code, 200, response.body)
       assertEquals(response.header("ETag"), Some("\"7\""))
+      assertEquals(response.header("Cache-Control"), Some("no-store"))
       assertEquals(json.get[Long]("version"), Right(7L))
       assertEquals(json.get[String]("id"), Right("prod-eu"))
     }
@@ -106,6 +107,7 @@ final class ProfileRoutesSuite extends CatsEffectSuite {
     server().use(get(_, path, ifNoneMatch = Some("\"7\""))).map { response =>
       assertEquals(response.code.code, 304, response.body)
       assertEquals(response.header("ETag"), Some("\"7\""))
+      assertEquals(response.header("Cache-Control"), Some("no-store"))
       assertEquals(response.body, "")
     }
   }
@@ -557,6 +559,124 @@ final class ProfileRoutesSuite extends CatsEffectSuite {
           .map(_.getValue)
           .sum
         assertEquals(emittedEvents, 4L)
+      }
+    }
+  }
+
+  test("nonSystemPrincipalsAreAlwaysForbiddenFromSubscribingToTheClusterChangeStream") {
+    import kui.http.principal.PrincipalVerification
+    import kui.kernel.{RoleName, UserName}
+    import kui.security.rbac.{Action, ClusterFlags, RbacPolicy, Resource, Role}
+
+    val adminRole = RoleName.unsafe("super-admin")
+    val adminPolicy = RbacPolicy(
+      roles = List(
+        Role(
+          name = adminRole,
+          clusters = Set(profile.id),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(Resource.ApplicationConfig, None, Set(Action.ApplicationConfigEdit))
+          )
+        )
+      ),
+      defaultRole = None
+    )
+
+    val guards: List[(String, FakeStructuredLogger[IO] => RbacGuard[IO])] = List(
+      "RbacPolicy.Disabled" -> (logger =>
+        RbacGuard.fromPolicy[IO](RbacPolicy.Disabled, _ => ClusterFlags.Writable, logger)
+      ),
+      "ApplicationConfig.Edit" -> (logger =>
+        RbacGuard.fromPolicy[IO](adminPolicy, _ => ClusterFlags.Writable, logger)
+      ),
+      "strict" -> strictGuard
+    )
+
+    val disallowedKinds = List(PrincipalKind.Session, PrincipalKind.Bearer, PrincipalKind.Anonymous)
+
+    guards.foldLeft(IO.unit) { case (acc, (label, guardFactory)) =>
+      acc *> server(guard = guardFactory).use { service =>
+        val checkDisallowed = disallowedKinds.foldLeft(IO.unit) { (inner, kind) =>
+          inner *> (for {
+            _ <- service.logger.reset
+            response <- get(
+              service,
+              ClusterStreamEndpoint.StreamPath,
+              kind = kind,
+              subject = "alice-secret-name",
+              roles = Set(adminRole)
+            )
+            entries <- service.logger.entries
+          } yield {
+            assertEquals(response.code.code, 403, s"$label/$kind: ${response.body}")
+            assert(response.body.contains("KUI-FORBIDDEN"), s"$label/$kind: ${response.body}")
+
+            val expectedHash = PrincipalVerification.hashedUserId(
+              Principal(UserName.unsafe("alice-secret-name"), Set(adminRole), kind)
+            )
+            val warns = entries.filter(_.level == "warn")
+            assert(warns.nonEmpty, s"expected WARN log for $label/$kind, got $entries")
+            val ctx = warns.last.context
+            assertEquals(ctx.get("user.id"), Some(expectedHash))
+            assertEquals(ctx.get("principal.kind"), Some(kind.wire))
+            assert(!warns.mkString("\n").contains("alice-secret-name"), warns.toString)
+          })
+        }
+
+        val checkSystem = openStream(service).flatMap { response =>
+          response.body.compile.drain.as(assertEquals(response.code.code, 200, s"$label/system"))
+        }
+
+        checkDisallowed *> checkSystem
+      }
+    }
+  }
+
+  test("streamRouteRefusalStillReturns403WhenLoggerFails") {
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      val telemetry = Telemetry.fromProviders(testkit.tracerProvider, testkit.meterProvider)
+      val codec = PrincipalCodec.inProcess[IO]
+      val failingLogger = new kui.testkit.fakes.FailingStructuredLogger[IO](
+        new RuntimeException("log sink down")
+      )
+
+      for {
+        rejections <- ClusterTestServer.rejectionCounter(testkit)
+        interceptors <- ClusterApi.interceptors[IO](telemetry, rejections, failingLogger)
+        backend = TapirStreamStubInterpreter(interceptors, StreamBackendStub[IO, Fs2Streams[IO]](summon))
+          .whenServerEndpointsRunLogic(
+            ProfileRoutes[IO](
+              new ClusterFixtures.StubRegistry(List(profile)),
+              codec,
+              rejections,
+              telemetry,
+              failingLogger,
+              RbacGuard.allowAll[IO]
+            )
+          )
+          .backend()
+        now <- IO.realTimeInstant
+        token <- codec.sign(
+          PrincipalClaims(
+            subject = kui.kernel.UserName.unsafe("alice"),
+            roles = Set.empty,
+            kind = PrincipalKind.Session,
+            sessionRef = None,
+            issuedAt = now,
+            expiresAt = now.plusSeconds(60L),
+            audience = kui.cluster.application.ClusterService.Id,
+            requestDigest = RequestDigest.ofRequestLine("GET", ClusterStreamEndpoint.StreamPath)
+          )
+        )
+        response <- basicRequest
+          .get(Uri.unsafeParse(s"http://cluster${ClusterStreamEndpoint.StreamPath}"))
+          .header(KuiEndpoint.PrincipalHeader, token.value)
+          .response(asStringAlways)
+          .send(backend)
+      } yield {
+        assertEquals(response.code.code, 403, response.body)
+        assert(response.body.contains("KUI-FORBIDDEN"), response.body)
       }
     }
   }

@@ -6,6 +6,7 @@ import java.util.Locale
 import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
 import scala.util.matching.Regex
+import scala.util.{Failure, Success}
 
 import com.networknt.schema.{
   InputFormat,
@@ -13,7 +14,7 @@ import com.networknt.schema.{
   SchemaRegistry as JsonSchemaRegistry,
   SpecificationVersion
 }
-import io.circe.parser
+import org.typelevel.jawn.{Facade, Parser}
 
 import kui.serde.builtin.Payloads
 
@@ -36,8 +37,9 @@ import kui.serde.builtin.Payloads
   * meanings of the word at once.
   *
   * The library validates straight from a `String`, so KUI never constructs a Jackson tree and this module
-  * needs no Jackson dependency of its own. Well-formedness is checked with circe, which the module already
-  * has, and which produces the same judgement.
+  * needs no Jackson dependency of its own. Well-formedness is checked with jawn's streaming `NullFacade` (on
+  * the classpath via `circe-parser`), which applies the exact same RFC 8259 grammar without allocating a
+  * Circe `Json` AST.
   */
 object JsonSchemaPayload {
 
@@ -84,13 +86,12 @@ object JsonSchemaPayload {
   /** Decodes a slice of a framed payload directly without copying the body bytes. */
   private[confluent] def decodeSlice(bytes: Array[Byte], offset: Int, length: Int): Either[String, String] =
     decodeUtf8Strict(bytes, offset, length).flatMap { text =>
-      parser
-        .parse(text)
+      checkJsonSyntax(text)
         .map(_ => text)
         .left
         .map(failure =>
           "the payload after the Schema Registry header is not valid JSON, although the record claims a " +
-            s"JSON Schema: ${failure.message}"
+            s"JSON Schema: $failure"
         )
     }
 
@@ -129,15 +130,21 @@ object JsonSchemaPayload {
   private[confluent] def validateJsonInput(json: String): Either[String, Unit] =
     if json.trim.isEmpty then Left("this is not valid JSON: input is empty")
     else
-      parser.parse(json).map(_ => ()).left.map { failure =>
+      checkJsonSyntax(json).left.map { failure =>
         val at = PositionPattern
-          .findFirstMatchIn(failure.message)
+          .findFirstMatchIn(failure)
           .map(found => s" at line ${found.group(1)}, column ${found.group(2)}")
           .getOrElse("")
-        if failure.message.startsWith("expected eof") then
+        if failure.startsWith("expected eof") || failure.startsWith("expected whitespace or eof") then
           s"this is not valid JSON: unexpected trailing content$at"
         else s"this is not valid JSON$at"
       }
+
+  private def checkJsonSyntax(text: String): Either[String, Unit] =
+    Parser.parseFromString[Unit](text)(using Facade.NullFacade) match {
+      case Success(_) => Right(())
+      case Failure(failure) => Left(message(failure))
+    }
 
   private def message(failure: Throwable): String =
     Option(failure.getMessage).filter(_.nonEmpty).getOrElse(failure.getClass.getSimpleName)

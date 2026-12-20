@@ -112,18 +112,22 @@ object SttpServiceClient {
       config.url.value,
       principals,
       calls = upstream.backend,
-      streaming = Some(underlying),
+      streaming = Some(
+        StreamingTransport(
+          backend = underlying,
+          openCircuitSince = upstream.openCircuitSince,
+          // Streaming bypasses `UpstreamClient` so the body remains unbounded, while response-header
+          // acquisition is still explicitly bounded by `config.timeout`.
+          openTimeout = config.timeout,
+          urlPolicy = Some(policy),
+          tracer = Some(tracer)
+        )
+      ),
       circuits = upstream.circuitStates,
       subscribedCircuits = upstream.subscribedCircuitStates,
-      openCircuitSince = upstream.openCircuitSince,
       // `UpstreamClient` already bounds the call, retries inside that bound and trips a breaker on it.
       // A second timeout here would only be a slower copy of the first.
-      callTimeout = None,
-      // Streaming bypasses `UpstreamClient` so the body remains unbounded, while response-header
-      // acquisition is still explicitly bounded by `config.timeout`.
-      streamOpenTimeout = config.timeout,
-      streamUrlPolicy = Some(policy),
-      streamTracer = Some(tracer)
+      callTimeout = None
     )
 
   /** Builds a finite-only client for a non-streaming service over a plain `Backend[F]`.
@@ -152,11 +156,7 @@ object SttpServiceClient {
           streaming = None,
           circuits = upstream.circuitStates,
           subscribedCircuits = upstream.subscribedCircuitStates,
-          openCircuitSince = Async[F].pure(None),
-          callTimeout = None,
-          streamOpenTimeout = config.timeout,
-          streamUrlPolicy = Some(policy),
-          streamTracer = None
+          callTimeout = None
         )
       )
 
@@ -211,14 +211,18 @@ object SttpServiceClient {
       baseUrl,
       principals,
       calls = backend,
-      streaming = Some(backend),
+      streaming = Some(
+        StreamingTransport(
+          backend = backend,
+          openCircuitSince = Async[F].pure(None),
+          openTimeout = callTimeout,
+          urlPolicy = None,
+          tracer = None
+        )
+      ),
       circuits = Stream.empty,
       subscribedCircuits = Resource.pure(Stream.empty),
-      openCircuitSince = Async[F].pure(None),
-      callTimeout = Some(callTimeout),
-      streamOpenTimeout = callTimeout,
-      streamUrlPolicy = None,
-      streamTracer = None
+      callTimeout = Some(callTimeout)
     )
 
   /** The gateway's per-service upstream policy, derived from the two knobs an operator sets.
@@ -296,20 +300,28 @@ object SttpServiceClient {
     envelope.message == refusal.message
   }
 
+  final private case class StreamingTransport[F[_]](
+      backend: StreamBackend[F, Fs2Streams[F]],
+      openCircuitSince: F[Option[Instant]],
+      openTimeout: FiniteDuration,
+      urlPolicy: Option[UrlPolicy],
+      tracer: Option[Tracer[F]]
+  )
+
   final private class Impl[F[_]: Async](
       val service: ServiceId,
       baseUrl: String,
       principals: PrincipalCodec[F],
       calls: Backend[F],
-      streaming: Option[StreamBackend[F, Fs2Streams[F]]],
+      streaming: Option[StreamingTransport[F]],
       circuits: Stream[F, CircuitEvent],
       subscribedCircuits: Resource[F, Stream[F, CircuitEvent]],
-      openCircuitSince: F[Option[Instant]],
-      callTimeout: Option[FiniteDuration],
-      streamOpenTimeout: FiniteDuration,
-      streamUrlPolicy: Option[UrlPolicy],
-      streamTracer: Option[Tracer[F]]
+      callTimeout: Option[FiniteDuration]
   ) extends ServiceClient[F] {
+
+    private type StreamReq =
+      GenericRequest[DecodeResult[Either[ErrorEnvelope, Stream[F, Byte]]], Fs2Streams[F]]
+    private type StreamResponse = Response[DecodeResult[Either[ErrorEnvelope, Stream[F, Byte]]]]
 
     private val baseUri: Option[sttp.model.Uri] = uri"$baseUrl".some
 
@@ -323,21 +335,17 @@ object SttpServiceClient {
     def call[I, O](endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, O, Any], input: I)(
         ctx: CallContext
     ): F[Either[KuiError, O]] = {
-      def build(token: SignedPrincipal): Request[DecodeResult[Either[ErrorEnvelope, O]]] = {
-        val raw = UpstreamClient.withExactEndpointPath(
-          interpreter.toSecureRequest(endpoint, baseUri).apply(token).apply(input)
+      def build(token: SignedPrincipal): GenericRequest[DecodeResult[Either[ErrorEnvelope, O]], Any] =
+        applyQueryFilter(
+          UpstreamClient.withExactEndpointPath(
+            interpreter.toSecureRequest(endpoint, baseUri).apply(token).apply(input)
+          ),
+          ctx
         )
-        val uri = filterQueryParams(raw.uri, ctx)
-        if uri == raw.uri then raw else raw.method(raw.method, uri)
-      }
 
-      val draft = build(Placeholder)
-      signed(draft, ctx).flatMap { token =>
-        val ready = withSignedPrincipal(draft, token, () => build(token))
-        send(decorate(ready, ctx)).map {
-          case Left(error) => Left(error)
-          case Right(response) => decoded(response.code.code, response.body)
-        }
+      prepareSignedRequest(build, ctx).flatMap(send).map {
+        case Left(error) => Left(error)
+        case Right(response) => decoded(response.code.code, response.body)
       }
     }
 
@@ -383,8 +391,7 @@ object SttpServiceClient {
         ctx: CallContext
     ): F[Either[KuiError, O]] = {
       val raw = UpstreamClient.withExactEndpointPath(interpreter.toRequest(endpoint, baseUri).apply(input))
-      val uri = filterQueryParams(raw.uri, ctx)
-      val ready = if uri == raw.uri then raw else raw.method(raw.method, uri)
+      val ready = applyQueryFilter(raw, ctx)
       send(decorate(ready, ctx)).map {
         case Left(error) => Left(error)
         case Right(response) => decoded(response.code.code, response.body)
@@ -408,177 +415,193 @@ object SttpServiceClient {
               ApplicationError.Unsupported(s"streaming is not enabled for service '${service.value}'")
             )
           )
-        case Some(streamBackend) =>
-          def build(
-              token: SignedPrincipal
-          ): StreamRequest[DecodeResult[Either[ErrorEnvelope, Stream[F, Byte]]], Fs2Streams[F]] = {
-            val raw = streamInterpreter
-              .toSecureRequest[SignedPrincipal, I, ErrorEnvelope, Stream[F, Byte], Fs2Streams[F]](
-                endpoint,
-                baseUri
-              )
-              .apply(token)
-              .apply(input)
-            val uri = filterQueryParams(raw.uri, ctx)
-            if uri == raw.uri then raw else raw.method(raw.method, uri)
+        case Some(transport) =>
+          def build(token: SignedPrincipal): StreamReq =
+            applyQueryFilter(
+              streamInterpreter
+                .toSecureRequest[SignedPrincipal, I, ErrorEnvelope, Stream[F, Byte], Fs2Streams[F]](
+                  endpoint,
+                  baseUri
+                )
+                .apply(token)
+                .apply(input),
+              ctx
+            )
+
+          (for {
+            signedReq <- Stream.eval(prepareSignedRequest(build, ctx))
+            openRequest = signedReq.readTimeout(transport.openTimeout).followRedirects(false)
+            _ <- Stream.fromEither[F](checkStreamUrlPolicy(openRequest, transport.urlPolicy))
+            _ <- ensureCircuitClosed(transport)
+            opened <- Stream.resource(openStreamResource(transport, openRequest))
+          } yield opened).flatMap { case (response, bodyFinalized) =>
+            decoded(
+              response.code.code,
+              response.body,
+              failureContext = "the stream could not be opened"
+            ) match {
+              case Right(bytes) => bytes.onFinalize(bodyFinalized.set(true))
+              case Left(error) => Stream.raiseError[F](UpstreamRejection(error))
+            }
           }
+      }
 
-          val draft = build(Placeholder)
-          Stream
-            .eval(signed(draft, ctx))
-            .flatMap { token =>
-              val ready = withSignedPrincipal(draft, token, () => build(token))
-              val openRequest = decorate(ready, ctx).readTimeout(streamOpenTimeout).followRedirects(false)
-              val timeoutRejection =
-                UpstreamRejection(InfrastructureError.Timeout(service.value, streamOpenTimeout.toMillis))
+    private def applyQueryFilter[O, R](
+        raw: GenericRequest[O, R],
+        ctx: CallContext
+    ): GenericRequest[O, R] = {
+      val uri = filterQueryParams(raw.uri, ctx)
+      if uri == raw.uri then raw else raw.method(raw.method, uri)
+    }
 
-              type StreamReq =
-                GenericRequest[DecodeResult[Either[ErrorEnvelope, Stream[F, Byte]]], Fs2Streams[F]]
-              type StreamResponse = Response[DecodeResult[Either[ErrorEnvelope, Stream[F, Byte]]]]
+    private def prepareSignedRequest[O, R](
+        build: SignedPrincipal => GenericRequest[O, R],
+        ctx: CallContext
+    ): F[GenericRequest[O, R]] = {
+      val draft = build(Placeholder)
+      signed(draft, ctx).map { token =>
+        val ready = withSignedPrincipal(draft, token, () => build(token))
+        decorate(ready, ctx)
+      }
+    }
 
-              val policyCheck: Either[UpstreamRejection, Unit] =
-                streamUrlPolicy match {
-                  case None => Right(())
-                  case Some(policy) =>
-                    SafeUrl.from(openRequest.uri.toString, policy) match {
-                      case Right(_) => Right(())
-                      case Left(_) =>
-                        Left(
-                          localRefusal(
-                            InfrastructureError.Unreachable(
-                              service.value,
-                              "refused by the URL policy"
-                            )
-                          )
-                        )
-                    }
-                }
+    private def urlPolicyRefusal: UpstreamRejection =
+      localRefusal(InfrastructureError.Unreachable(service.value, "refused by the URL policy"))
 
-              policyCheck match {
-                case Left(rejection) => Stream.raiseError[F](rejection)
-                case Right(_) =>
-                  Stream.eval(openCircuitSince).flatMap {
-                    case Some(since) =>
-                      Stream.raiseError[F](
-                        UpstreamRejection(InfrastructureError.CircuitOpen(service.value, since))
-                      )
-                    case None =>
-                      def sendWithOpenTimeout(request: StreamReq, poll: Poll[F]): F[StreamResponse] =
-                        Async[F]
-                          .start(Async[F].defer(streamBackend.send(request)))
-                          .flatMap { sendFiber =>
-                            def cleanupSend: F[Unit] =
-                              sendFiber.cancel *> sendFiber.join.flatMap {
-                                case Outcome.Succeeded(fa) => fa.flatMap(closeUnconsumed)
-                                case Outcome.Errored(_) | Outcome.Canceled() => Async[F].unit
-                              }
+    private def checkStreamUrlPolicy(
+        request: StreamReq,
+        urlPolicy: Option[UrlPolicy]
+    ): Either[UpstreamRejection, Unit] =
+      urlPolicy match {
+        case None => Right(())
+        case Some(policy) =>
+          SafeUrl.from(request.uri.toString, policy) match {
+            case Right(_) => Right(())
+            case Left(_) => Left(urlPolicyRefusal)
+          }
+      }
 
-                            poll(Async[F].racePair(sendFiber.join, Async[F].sleep(streamOpenTimeout)))
-                              .onCancel(cleanupSend)
-                              .flatMap {
-                                case Left((joinOutcome, timerFiber)) =>
-                                  timerFiber.cancel *> (joinOutcome match {
-                                    case Outcome.Succeeded(fa) =>
-                                      fa.flatMap {
-                                        case Outcome.Succeeded(fb) => fb
-                                        case Outcome.Errored(error) => Async[F].raiseError(error)
-                                        case Outcome.Canceled() =>
-                                          poll(Async[F].canceled) *> Async[F].raiseError(
-                                            new CancellationException("stream open canceled")
-                                          )
-                                      }
-                                    case Outcome.Errored(error) => Async[F].raiseError(error)
-                                    case Outcome.Canceled() =>
-                                      poll(Async[F].canceled) *> Async[F].raiseError(
-                                        new CancellationException("stream open canceled")
-                                      )
-                                  })
-                                case Right((joinFiber, _)) =>
-                                  joinFiber.cancel *> cleanupSend *> Async[F].raiseError(timeoutRejection)
-                              }
-                          }
-                          .adaptError {
-                            case rejection: UpstreamRejection => rejection
-                            case error if UpstreamClient.isCapacityExceededCause(error) =>
-                              localRefusal(
-                                InfrastructureError.Timeout(s"${service.value} (transport queue full)", 0L)
-                              )
-                            case error if UpstreamClient.isTransportClosedCause(error) =>
-                              localRefusal(InfrastructureError.Unreachable(service.value, "transport closed"))
-                            case error if UpstreamClient.isAddressRejectedCause(error) =>
-                              localRefusal(
-                                InfrastructureError.Unreachable(service.value, "refused by the URL policy")
-                              )
-                            case error if UpstreamInstrumentation.isTimeoutCause(error) => timeoutRejection
-                          }
+    private def ensureCircuitClosed(transport: StreamingTransport[F]): Stream[F, Unit] =
+      Stream.eval(transport.openCircuitSince).flatMap {
+        case Some(since) =>
+          Stream.raiseError[F](UpstreamRejection(InfrastructureError.CircuitOpen(service.value, since)))
+        case None => Stream.emit(())
+      }
 
-                      def openResponse(poll: Poll[F]): F[StreamResponse] =
-                        streamTracer match {
-                          case None => sendWithOpenTimeout(openRequest, poll)
-                          case Some(tracer) =>
-                            val spanName = s"${openRequest.method.method} ${service.value}"
-                            tracer
-                              .spanBuilder(spanName)
-                              .withSpanKind(SpanKind.Client)
-                              .build
-                              .use { span =>
-                                val propagated = withTraceparent(openRequest, span)
-                                sendWithOpenTimeout(propagated, poll).guaranteeCase { exit =>
-                                  val outcome: F[UpstreamOutcome] = exit match {
-                                    case Outcome.Succeeded(fa) =>
-                                      fa.map(response =>
-                                        UpstreamInstrumentation.outcomeOf(Right(response.code.code))
-                                      )
-                                    case Outcome.Errored(
-                                          UpstreamRejection(_: InfrastructureError.Timeout)
-                                        ) =>
-                                      Async[F].pure(UpstreamOutcome.Timeout)
-                                    case Outcome.Errored(
-                                          UpstreamRejection(_: InfrastructureError.CircuitOpen)
-                                        ) =>
-                                      Async[F].pure(UpstreamOutcome.CircuitOpen)
-                                    case Outcome.Errored(error) =>
-                                      Async[F].pure(UpstreamInstrumentation.outcomeOf(Left(error)))
-                                    case Outcome.Canceled() =>
-                                      Async[F].pure(UpstreamOutcome.Canceled)
-                                  }
-                                  outcome.flatMap(value =>
-                                    span.addAttributes(
-                                      Attribute(MetricNames.Attr.Upstream, service.value),
-                                      Attribute(MetricNames.Attr.Outcome, value.wire)
-                                    )
-                                  )
-                                }
-                              }
-                        }
+    private def unwrapOutcome[A](outcome: Outcome[F, Throwable, A], poll: Poll[F]): F[A] =
+      outcome match {
+        case Outcome.Succeeded(fa) => fa
+        case Outcome.Errored(error) => Async[F].raiseError(error)
+        case Outcome.Canceled() =>
+          poll(Async[F].canceled) *> Async[F].raiseError(
+            new CancellationException("stream open canceled")
+          )
+      }
 
-                      val openStreamResource =
-                        Resource.makeFull[F, (StreamResponse, Ref[F, Boolean])] { poll =>
-                          Ref.of[F, Boolean](false).flatMap { bodyFinalized =>
-                            openResponse(poll).map(response => (response, bodyFinalized))
-                          }
-                        } { case (response, bodyFinalized) =>
-                          bodyFinalized.get.flatMap {
-                            case true => Async[F].unit
-                            case false => closeUnconsumed(response)
-                          }
-                        }
+    private def unwrapJoinOutcome(
+        joinOutcome: Outcome[F, Throwable, Outcome[F, Throwable, StreamResponse]],
+        poll: Poll[F]
+    ): F[StreamResponse] =
+      unwrapOutcome(joinOutcome, poll).flatMap(unwrapOutcome(_, poll))
 
-                      Stream
-                        .resource(openStreamResource)
-                        .flatMap { case (response, bodyFinalized) =>
-                          decoded(
-                            response.code.code,
-                            response.body,
-                            failureContext = "the stream could not be opened"
-                          ) match {
-                            case Right(bytes) => bytes.onFinalize(bodyFinalized.set(true))
-                            case Left(error) => Stream.raiseError[F](UpstreamRejection(error))
-                          }
-                        }
-                  }
+    private def adaptStreamOpenError(
+        timeoutRejection: UpstreamRejection
+    ): PartialFunction[Throwable, Throwable] = {
+      case rejection: UpstreamRejection => rejection
+      case error if UpstreamClient.isCapacityExceededCause(error) =>
+        localRefusal(
+          InfrastructureError.Timeout(s"${service.value} (transport queue full)", 0L)
+        )
+      case error if UpstreamClient.isTransportClosedCause(error) =>
+        localRefusal(InfrastructureError.Unreachable(service.value, "transport closed"))
+      case error if UpstreamClient.isAddressRejectedCause(error) => urlPolicyRefusal
+      case error if UpstreamInstrumentation.isTimeoutCause(error) => timeoutRejection
+    }
+
+    private def sendWithOpenTimeout(
+        transport: StreamingTransport[F],
+        request: StreamReq,
+        poll: Poll[F]
+    ): F[StreamResponse] = {
+      val timeoutRejection =
+        UpstreamRejection(InfrastructureError.Timeout(service.value, transport.openTimeout.toMillis))
+
+      Async[F]
+        .start(Async[F].defer(transport.backend.send(request)))
+        .flatMap { sendFiber =>
+          def cleanupSend: F[Unit] =
+            sendFiber.cancel *> sendFiber.join.flatMap {
+              case Outcome.Succeeded(fa) => fa.flatMap(closeUnconsumed)
+              case Outcome.Errored(_) | Outcome.Canceled() => Async[F].unit
+            }
+
+          poll(Async[F].racePair(sendFiber.join, Async[F].sleep(transport.openTimeout)))
+            .onCancel(cleanupSend)
+            .flatMap {
+              case Left((joinOutcome, timerFiber)) =>
+                timerFiber.cancel *> unwrapJoinOutcome(joinOutcome, poll)
+              case Right((joinFiber, _)) =>
+                joinFiber.cancel *> cleanupSend *> Async[F].raiseError(timeoutRejection)
+            }
+        }
+        .adaptError(adaptStreamOpenError(timeoutRejection))
+    }
+
+    private def streamOpenOutcome(
+        exit: Outcome[F, Throwable, StreamResponse]
+    ): F[UpstreamOutcome] =
+      exit match {
+        case Outcome.Succeeded(fa) =>
+          fa.map(response => UpstreamInstrumentation.outcomeOf(Right(response.code.code)))
+        case Outcome.Errored(UpstreamRejection(_: InfrastructureError.Timeout)) =>
+          Async[F].pure(UpstreamOutcome.Timeout)
+        case Outcome.Errored(UpstreamRejection(_: InfrastructureError.CircuitOpen)) =>
+          Async[F].pure(UpstreamOutcome.CircuitOpen)
+        case Outcome.Errored(error) =>
+          Async[F].pure(UpstreamInstrumentation.outcomeOf(Left(error)))
+        case Outcome.Canceled() =>
+          Async[F].pure(UpstreamOutcome.Canceled)
+      }
+
+    private def openStreamResponse(
+        transport: StreamingTransport[F],
+        request: StreamReq,
+        poll: Poll[F]
+    ): F[StreamResponse] =
+      transport.tracer match {
+        case None => sendWithOpenTimeout(transport, request, poll)
+        case Some(tracer) =>
+          val spanName = s"${request.method.method} ${service.value}"
+          tracer
+            .spanBuilder(spanName)
+            .withSpanKind(SpanKind.Client)
+            .build
+            .use { span =>
+              val propagated = withTraceparent(request, span)
+              sendWithOpenTimeout(transport, propagated, poll).guaranteeCase { exit =>
+                streamOpenOutcome(exit).flatMap(value =>
+                  span.addAttributes(
+                    Attribute(MetricNames.Attr.Upstream, service.value),
+                    Attribute(MetricNames.Attr.Outcome, value.wire)
+                  )
+                )
               }
             }
+      }
+
+    private def openStreamResource(
+        transport: StreamingTransport[F],
+        request: StreamReq
+    ): Resource[F, (StreamResponse, Ref[F, Boolean])] =
+      Resource.makeFull[F, (StreamResponse, Ref[F, Boolean])] { poll =>
+        Ref.of[F, Boolean](false).flatMap { bodyFinalized =>
+          openStreamResponse(transport, request, poll).map(response => (response, bodyFinalized))
+        }
+      } { case (response, bodyFinalized) =>
+        bodyFinalized.get.flatMap {
+          case true => Async[F].unit
+          case false => closeUnconsumed(response)
+        }
       }
 
     private def withTraceparent[O, R](

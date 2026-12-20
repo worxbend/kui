@@ -178,31 +178,10 @@ final class EdgeRateLimiterSuite extends KuiIOSuite {
     import scala.concurrent.duration.FiniteDuration
     import cats.effect.kernel.{Ref, Sync}
 
-    def wallClockShiftedSync(wallShift: Ref[IO, FiniteDuration]): Sync[IO] =
-      new Sync[IO] {
-        private val base = IO.asyncForIO
-        export base.{
-          canceled,
-          flatMap,
-          forceR,
-          handleErrorWith,
-          monotonic,
-          onCancel,
-          pure,
-          raiseError,
-          rootCancelScope,
-          suspend,
-          tailRecM,
-          uncancelable
-        }
-        override def realTime: IO[FiniteDuration] =
-          (base.realTime, wallShift.get).mapN(_ + _)
-      }
-
     TestControl.executeEmbed {
       for {
         wallShift <- Ref.of[IO, FiniteDuration](0.seconds)
-        given Sync[IO] = wallClockShiftedSync(wallShift)
+        given Sync[IO] = AuthTestClock.wallClockShiftedSync(wallShift)
         limiter <- EdgeRateLimiter.make[IO](maxEntries = 8)
         first <- limiter.tryAcquireWithRetryAfter("ip:1", maxAttempts = 1, window = 1.minute)
         // Jump wall clock backward by 2 hours: must NOT extend Retry-After past 60s.

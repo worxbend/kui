@@ -232,4 +232,19 @@ final class JsonSchemaPayloadSuite extends FunSuite {
       assert(!error.contains(canary), s"canary token leaked into JSON Schema encode error: $error")
     }
   }
+
+  test("large JSON document decodes and validates cleanly via streaming syntax check") {
+    val items = (1 to 2000).map(i => s"""{"sku":"SKU-$i","price":${i % 97}.5}""").mkString(",")
+    val largeJson = s"""{"id":"large-order","quantity":2000,"items":[$items]}"""
+    val bytes = largeJson.getBytes("UTF-8")
+
+    assertEquals(JsonSchemaPayload.decode(bytes), Right(largeJson))
+    assertEquals(JsonSchemaPayload.encode(schema, largeJson).map(new String(_, "UTF-8")), Right(largeJson))
+
+    val withTrailing = s"$largeJson trailing"
+    val decodedBad = JsonSchemaPayload.decode(withTrailing.getBytes("UTF-8"))
+    assert(decodedBad.left.exists(_.contains("not valid JSON")), decodedBad)
+    val encodedBad = JsonSchemaPayload.encode(schema, withTrailing)
+    assert(encodedBad.left.exists(_.contains("unexpected trailing content")), encodedBad)
+  }
 }

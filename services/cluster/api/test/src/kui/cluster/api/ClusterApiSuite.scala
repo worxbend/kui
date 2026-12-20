@@ -63,11 +63,25 @@ final class ClusterApiSuite extends CatsEffectSuite {
         backend <- HttpClientFs2Backend.resource[IO]()
       } yield (binding, backend)).use { (binding, backend) =>
         for {
-          token <- ClusterTestServer.token(digest =
+          sessionToken <- ClusterTestServer.token(digest =
             kui.security.RequestDigest.ofRequestLine(
               "GET",
               ClusterStreamEndpoint.StreamPath
             )
+          )
+          refused <- basicRequest
+            .get(uri"http://127.0.0.1:${binding.port}/internal/v1/clusters/stream")
+            .header(KuiEndpoint.PrincipalHeader, sessionToken.value)
+            .response(asStringAlways)
+            .send(backend)
+          _ = assertEquals(refused.code.code, 403, refused.body)
+          _ = assert(refused.body.contains("KUI-FORBIDDEN"), refused.body)
+          token <- ClusterTestServer.token(
+            digest = kui.security.RequestDigest.ofRequestLine(
+              "GET",
+              ClusterStreamEndpoint.StreamPath
+            ),
+            kind = kui.security.PrincipalKind.System
           )
           response <- basicRequest
             .get(uri"http://127.0.0.1:${binding.port}/internal/v1/clusters/stream")

@@ -65,6 +65,16 @@ object AuthRoutes {
   private val retryAfterHeader: sttp.tapir.EndpointOutput[Option[String]] =
     sttp.tapir.header[Option[String]]("Retry-After")
 
+  final private case class AuthContext[F[_]](
+      store: SessionStore[F],
+      identity: Option[ServiceClient[F]],
+      basePath: String,
+      secureCookies: Boolean,
+      limiter: EdgeRateLimiter[F],
+      oidcStates: BrowserOidcState[F],
+      canonicalTrustedProxies: Set[String]
+  )
+
   /** @param policy
     *   the deployment's roles. A disabled policy is not an empty answer: it grants everything, over every
     *   cluster, because a deployment that has configured no roles has not asked for authorization.
@@ -86,24 +96,23 @@ object AuthRoutes {
       loginLimiter: Option[EdgeRateLimiter[F]] = None,
       oidcStates: Option[BrowserOidcState[F]] = None
   ): List[ServerEndpoint[Any, F]] = {
-    val resolvedLimiter = loginLimiter.getOrElse(EdgeRateLimiter.unsafe[F]())
-    val resolvedOidc = oidcStates.getOrElse(new BrowserOidcState[F])
+    val ctx = AuthContext(
+      store = store,
+      identity = identity,
+      basePath = basePath,
+      secureCookies = secureCookies,
+      limiter = loginLimiter.getOrElse(EdgeRateLimiter.unsafe[F]()),
+      oidcStates = oidcStates.getOrElse(new BrowserOidcState[F]),
+      canonicalTrustedProxies = ClientAddress.canonicalize(auth.trustedProxies)
+    )
 
     List(
       me[F](policy, auth),
       settings[F](auth, policy),
-      login[F](store, identity, basePath, secureCookies, resolvedLimiter, auth.trustedProxies),
-      changePassword[F](identity, resolvedLimiter, auth.trustedProxies),
-      oidcStart[F](identity, resolvedOidc, resolvedLimiter, auth.trustedProxies),
-      oidcCallback[F](
-        store,
-        identity,
-        basePath,
-        secureCookies,
-        resolvedOidc,
-        resolvedLimiter,
-        auth.trustedProxies
-      ),
+      login[F](ctx),
+      changePassword[F](ctx),
+      oidcStart[F](ctx),
+      oidcCallback[F](ctx),
       logout[F](store)
     )
   }
@@ -164,39 +173,28 @@ object AuthRoutes {
   // Signing in
   // -----------------------------------------------------------------------------------------------
 
-  private def login[F[_]: Sync](
-      store: SessionStore[F],
-      identity: Option[ServiceClient[F]],
-      basePath: String,
-      secureCookies: Boolean,
-      limiter: EdgeRateLimiter[F],
-      trustedProxies: Set[String]
-  ): ServerEndpoint[Any, F] =
+  private def login[F[_]: Sync](ctx: AuthContext[F]): ServerEndpoint[Any, F] =
     AuthEndpoints.loginWithSession
       .in(request)
       .errorOut(retryAfterHeader)
       .serverLogic[F] { (credentials, req) =>
         withinRateLimit[F, (LoginResponse, Option[CookieValueWithMeta])](
-          limiter,
+          ctx.limiter,
           req,
           List(
-            s"login:ip:${ClientAddress.bucketOf(req, trustedProxies)}" -> MaxLoginAttemptsPerIp,
+            s"login:ip:${ClientAddress.bucketOfCanonical(req, ctx.canonicalTrustedProxies)}" -> MaxLoginAttemptsPerIp,
             loginUserKey(credentials.username) -> MaxLoginAttemptsPerUser
           )
         ) {
           answering[F, (LoginResponse, Option[CookieValueWithMeta])](req) {
-            withIdentity(identity) { client =>
+            withIdentity(ctx.identity) { client =>
               call(client, req)(IdentityEndpoints.login, credentials).flatMap {
                 case Left(error) => error.asLeft[(LoginResponse, Option[CookieValueWithMeta])].pure[F]
 
-                case Right(LoginResponse.SignedIn(who)) =>
-                  validatedPrincipalOf(who) match {
-                    case Left(error) =>
-                      error.asLeft[(LoginResponse, Option[CookieValueWithMeta])].pure[F]
-                    case Right(principal) =>
-                      signIn[F](store, req, principal, basePath, secureCookies)
-                        .map(cookie => (LoginResponse.SignedIn(who), Some(cookie)).asRight[KuiError])
-                  }
+                case Right(signed @ LoginResponse.SignedIn(who)) =>
+                  completeSignIn[F, (LoginResponse, Option[CookieValueWithMeta])](ctx, req, who)(cookie =>
+                    (signed, Some(cookie))
+                  )
 
                 // A required password change grants no session at all, so the session the request arrived
                 // on is left exactly as it was — anonymous. Handing out a cookie here would be handing out
@@ -209,24 +207,21 @@ object AuthRoutes {
         }
       }
 
-  private def changePassword[F[_]: Sync](
-      identity: Option[ServiceClient[F]],
-      limiter: EdgeRateLimiter[F],
-      trustedProxies: Set[String]
-  ): ServerEndpoint[Any, F] =
+  private def changePassword[F[_]: Sync](ctx: AuthContext[F]): ServerEndpoint[Any, F] =
     AuthEndpoints.changePassword
       .in(request)
       .errorOut(retryAfterHeader)
       .serverLogic[F] { (change, req) =>
         withinRateLimit[F, Unit](
-          limiter,
+          ctx.limiter,
           req,
           List(
-            s"password:ip:${ClientAddress.bucketOf(req, trustedProxies)}" -> MaxPasswordChangeAttemptsPerIp
+            s"password:ip:${ClientAddress.bucketOfCanonical(req, ctx.canonicalTrustedProxies)}" ->
+              MaxPasswordChangeAttemptsPerIp
           )
         ) {
           answering[F, Unit](req) {
-            withIdentity(identity)(client => call(client, req)(IdentityEndpoints.changePassword, change))
+            withIdentity(ctx.identity)(client => call(client, req)(IdentityEndpoints.changePassword, change))
           }
         }
       }
@@ -239,28 +234,26 @@ object AuthRoutes {
     * allowed to call this without limit could therefore push every other user's half-finished sign-in out of
     * that store and turn single sign-on off for the whole deployment from one anonymous cookie.
     */
-  private def oidcStart[F[_]: Sync](
-      identity: Option[ServiceClient[F]],
-      states: BrowserOidcState[F],
-      limiter: EdgeRateLimiter[F],
-      trustedProxies: Set[String]
-  ): ServerEndpoint[Any, F] =
+  private def oidcStart[F[_]: Sync](ctx: AuthContext[F]): ServerEndpoint[Any, F] =
     AuthEndpoints.oidcStart
       .in(request)
       .errorOut(retryAfterHeader)
       .serverLogic[F] { req =>
         withinRateLimit[F, OidcStartResponse](
-          limiter,
+          ctx.limiter,
           req,
-          List(s"oidc:start:ip:${ClientAddress.bucketOf(req, trustedProxies)}" -> MaxOidcStartsPerIp)
+          List(
+            s"oidc:start:ip:${ClientAddress.bucketOfCanonical(req, ctx.canonicalTrustedProxies)}" ->
+              MaxOidcStartsPerIp
+          )
         ) {
           answering[F, OidcStartResponse](req) {
-            withIdentity(identity)(client => call(client, req)(IdentityEndpoints.oidcStart, ()))
+            withIdentity(ctx.identity)(client => call(client, req)(IdentityEndpoints.oidcStart, ()))
           }.flatMap {
             case Left(errorResponse) => errorResponse.asLeft[OidcStartResponse].pure[F]
             case Right(started) =>
               sessionOf[F](req)
-                .flatMap(session => states.bindWithRetryAfter(session.id, started.state))
+                .flatMap(session => ctx.oidcStates.bindWithRetryAfter(session.id, started.state))
                 .flatMap {
                   case None => started.asRight[AuthError].pure[F]
                   case Some(retryAfter) =>
@@ -281,27 +274,22 @@ object AuthRoutes {
     * credentials, and a public route that lets one client drive those without limit is a way to have the
     * provider throttle — or flag — the deployment itself.
     */
-  private def oidcCallback[F[_]: Sync](
-      store: SessionStore[F],
-      identity: Option[ServiceClient[F]],
-      basePath: String,
-      secureCookies: Boolean,
-      states: BrowserOidcState[F],
-      limiter: EdgeRateLimiter[F],
-      trustedProxies: Set[String]
-  ): ServerEndpoint[Any, F] =
+  private def oidcCallback[F[_]: Sync](ctx: AuthContext[F]): ServerEndpoint[Any, F] =
     AuthEndpoints.oidcCallback
       .in(request)
       .errorOut(retryAfterHeader)
       .serverLogic[F] { (code, state, req) =>
         withinRateLimit[F, (StatusCode, String, CookieValueWithMeta)](
-          limiter,
+          ctx.limiter,
           req,
-          List(s"oidc:callback:ip:${ClientAddress.bucketOf(req, trustedProxies)}" -> MaxOidcCallbacksPerIp)
+          List(
+            s"oidc:callback:ip:${ClientAddress.bucketOfCanonical(req, ctx.canonicalTrustedProxies)}" ->
+              MaxOidcCallbacksPerIp
+          )
         ) {
           answering[F, (StatusCode, String, CookieValueWithMeta)](req) {
-            withIdentity(identity) { client =>
-              sessionOf[F](req).flatMap(session => states.consume(session.id, state)).flatMap {
+            withIdentity(ctx.identity) { client =>
+              sessionOf[F](req).flatMap(session => ctx.oidcStates.consume(session.id, state)).flatMap {
                 case false =>
                   ApplicationError
                     .Unauthenticated("invalid or expired browser sign-in state")
@@ -312,15 +300,9 @@ object AuthRoutes {
                     .flatMap {
                       case Left(error) => error.asLeft[(StatusCode, String, CookieValueWithMeta)].pure[F]
                       case Right(LoginResponse.SignedIn(who)) =>
-                        validatedPrincipalOf(who) match {
-                          case Left(error) =>
-                            error.asLeft[(StatusCode, String, CookieValueWithMeta)].pure[F]
-                          case Right(principal) =>
-                            signIn[F](store, req, principal, basePath, secureCookies)
-                              .map(cookie =>
-                                (StatusCode.Found, landingPage(basePath), cookie).asRight[KuiError]
-                              )
-                        }
+                        completeSignIn[F, (StatusCode, String, CookieValueWithMeta)](ctx, req, who)(cookie =>
+                          (StatusCode.Found, landingPage(ctx.basePath), cookie)
+                        )
                       case Right(LoginResponse.PasswordChangeRequired(_)) =>
                         // A provider sign-in cannot produce this: there is no KUI password behind it to
                         // change. Answering with the same refusal as an unusable callback keeps the failure
@@ -334,6 +316,18 @@ object AuthRoutes {
           }
         }
       }
+
+  private def completeSignIn[F[_]: Sync, A](
+      ctx: AuthContext[F],
+      req: ServerRequest,
+      who: IdentityPrincipalDto
+  )(onSignedIn: CookieValueWithMeta => A): F[Either[KuiError, A]] =
+    validatedPrincipalOf(who) match {
+      case Left(error) => error.asLeft[A].pure[F]
+      case Right(principal) =>
+        signIn[F](ctx.store, req, principal, ctx.basePath, ctx.secureCookies)
+          .map(cookie => onSignedIn(cookie).asRight[KuiError])
+    }
 
   private def logout[F[_]: Sync](store: SessionStore[F]): ServerEndpoint[Any, F] =
     AuthEndpoints.logout.in(request).serverLogicSuccess[F] { req =>
@@ -576,14 +570,6 @@ object AuthRoutes {
           .flatMap(RoleName.from(_).leftMap(_ => InvalidIdentityPrincipal))
       }
     } yield Principal(name, roles.toSet, PrincipalKind.Session)
-
-  /** Unchecked conversion retained for package-internal callers that have already validated `who`. */
-  private[auth] def principalOf(who: IdentityPrincipalDto): Principal =
-    Principal(
-      UserName.unsafe(who.name),
-      who.roles.map(RoleName.unsafe).toSet,
-      PrincipalKind.Session
-    )
 
   private def toResponse(policy: RbacPolicy, auth: AuthConfig, session: Session): AuthMeResponse =
     AuthMeResponse(

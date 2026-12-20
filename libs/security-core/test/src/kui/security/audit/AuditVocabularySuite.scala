@@ -1,6 +1,7 @@
 package kui.security.audit
 
 import java.time.Instant
+import java.util.Locale
 
 import cats.Id
 import munit.FunSuite
@@ -36,7 +37,7 @@ final class AuditVocabularySuite extends FunSuite {
     assertEquals(ops.distinct.size, ops.size)
     ops.foreach { op =>
       assert(op.nonEmpty)
-      assertEquals(op, op.toLowerCase)
+      assertEquals(op, op.toLowerCase(Locale.ROOT))
     }
     assertEquals(MutationKind.AcknowledgeAlert.operation, "alerts.event.acknowledge")
     assertEquals(MutationKind.PauseConnector.operation, "connect.connector.pause")

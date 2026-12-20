@@ -536,4 +536,52 @@ final class PrometheusExpositionSuite extends FunSuite {
     assertEquals(sample.bytesInPerSecond, None)
     assertEquals(sample.topicBytesInPerSecond, Some(List(TopicProducer("__consumer_offsets", 157.0))))
   }
+
+  test(
+    "brokerSampleAt skips lines with malformed label tails instead of misclassifying slices as aggregates"
+  ) {
+    val malformedBeforeAggregate =
+      """kafka_server_BrokerTopicMetrics_OneMinuteRate{name="BytesInPerSec",topic="orders\"} 999.0
+        |kafka_server_BrokerTopicMetrics_OneMinuteRate{name="BytesInPerSec",topic="orders"garbage} 888.0
+        |kafka_server_BrokerTopicMetrics_OneMinuteRate{name="BytesInPerSec";topic="orders"} 777.0
+        |kafka_server_BrokerTopicMetrics_OneMinuteRate{name="BytesInPerSec",} 120.5
+        |""".stripMargin
+
+    val sample = sampleOf(malformedBeforeAggregate)
+    assertEquals(sample.bytesInPerSecond, Some(120.5))
+    assertEquals(sample.topicBytesInPerSecond, Some(Nil))
+
+    val malformedOnly =
+      """kafka_server_BrokerTopicMetrics_OneMinuteRate{name="BytesInPerSec",topic="orders\"} 999.0
+        |""".stripMargin
+    val refused = PrometheusExposition.brokerSampleAt(at, malformedOnly)
+    assert(refused.isLeft, s"malformed-only exposition must not fabricate an aggregate: $refused")
+    // `parse` retains its documented partial-label behavior for callers that inspect raw samples.
+    assertEquals(
+      PrometheusExposition.parse(malformedOnly).map(_.labels),
+      List(Map("name" -> "BytesInPerSec"))
+    )
+  }
+
+  test("brokerSampleAt deduplicates repeated topic and purgatory slices first-wins") {
+    val duplicated =
+      """kafka_server_brokertopicmetrics_bytesinpersec_oneminuterate 500.0
+        |kafka_server_brokertopicmetrics_bytesinpersec_oneminuterate{topic="orders",} 100.0
+        |kafka_server_brokertopicmetrics_bytesinpersec_oneminuterate{topic="payments",} 50.0
+        |kafka_server_brokertopicmetrics_bytesinpersec_oneminuterate{topic="orders",} 999.0
+        |kafka_server_delayedoperationpurgatory_value{delayedoperation="Fetch",name="PurgatorySize"} 12.0
+        |kafka_server_delayedoperationpurgatory_value{delayedoperation="Produce",name="PurgatorySize"} 3.0
+        |kafka_server_delayedoperationpurgatory_value{delayedoperation="Fetch",name="PurgatorySize"} 999.0
+        |""".stripMargin
+
+    val sample = sampleOf(duplicated)
+    assertEquals(
+      sample.topicBytesInPerSecond,
+      Some(List(TopicProducer("orders", 100.0), TopicProducer("payments", 50.0)))
+    )
+    assertEquals(
+      sample.purgatory,
+      List(PurgatoryQueue("Fetch", 12L), PurgatoryQueue("Produce", 3L))
+    )
+  }
 }

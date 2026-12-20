@@ -19,7 +19,7 @@ import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiEr
 import kui.kernel.group.{GroupProtocol, GroupState, LagAnomaly}
 import kui.kernel.{ClusterId, GroupId, Offset, PartitionId, TopicName, TopicPartition}
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** The seam: `libs/kafka`'s results on one side, the consumer domain on the other.
   *
@@ -1033,5 +1033,48 @@ final class KafkaGroupAdminPortSuite extends KuiIOSuite {
     }
 
     checkSkips *> checkGlobalFailure
+  }
+
+  test("describe degrades cleanly when committed, end, and beginning offsets fail and logger fails") {
+    val failingLogger = new FailingStructuredLogger[IO](new IllegalStateException("logger down"))
+    val forbidden = ApplicationError.Forbidden("no topic read acl")
+
+    for {
+      listing <- Ref.of[IO, Either[KuiError, GroupListingResult]](
+        Right(
+          GroupListingResult.complete(
+            List(GroupListing(orders, isSimple = false, GroupState.Stable, GroupProtocol.Classic))
+          )
+        )
+      )
+      describedRef <- Ref.of[IO, Either[KuiError, BatchResult[GroupId, GroupDescription]]](
+        Right(BatchResult.complete(Map(orders -> description(List(member(Set(0)))))))
+      )
+      committedRef <- Ref.of[IO, Either[KuiError, BatchResult[GroupId, List[CommittedOffset]]]](
+        Left(forbidden)
+      )
+      altered <- Ref.of[IO, List[(GroupId, Map[TopicPartition, Offset])]](Nil)
+      deleteSkips <- Ref.of[IO, Map[GroupId, SkipReason]](Map.empty)
+      stability <- Ref.of[IO, List[Boolean]](Nil)
+      askedTimestamps <- Ref.of[IO, List[Map[TopicPartition, Long]]](Nil)
+      admin = new FakeAdmin(listing, describedRef, committedRef, altered, deleteSkips, stability)
+      lookup = new FakeOffsets(
+        ends = Left(forbidden),
+        begins = Left(forbidden),
+        offline = Set.empty,
+        times = None,
+        metadataFailure = None,
+        askedTimestamps = askedTimestamps
+      )
+      port = KafkaGroupAdminPort.make[IO](admin, lookup, connection, failingLogger)
+      result <- port.describe(List(orders))
+    } yield result match {
+      case Right(groups) =>
+        val group = groups(orders)
+        assert(!group.completeness.committedOffsetsKnown)
+        assert(!group.completeness.endOffsetsKnown)
+        assertEquals(group.members.map(_.memberId), List("m-1"))
+      case Left(error) => fail(s"failing logger broke degraded describe: $error")
+    }
   }
 }

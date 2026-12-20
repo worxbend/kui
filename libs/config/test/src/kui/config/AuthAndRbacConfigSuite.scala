@@ -190,6 +190,37 @@ final class AuthAndRbacConfigSuite extends KuiSuite {
     )
   }
 
+  test("partial oidc block without issuer is rejected instead of silently dropped") {
+    val withoutIssuer = problems(
+      """kui:
+        |  auth:
+        |    oidc:
+        |      clientId: kui
+        |      clientSecret: "oidc-partial-secret-canary"
+        |      redirectUri: "http://localhost:8080/api/v1/auth/oidc/callback"
+        |""".stripMargin
+    )
+    assertEquals(withoutIssuer.map(_.key), List("kui.auth.oidc.issuer"))
+    assert(!withoutIssuer.map(_.render).mkString("\n").contains("oidc-partial-secret-canary"))
+
+    val onlyScopes = problems(
+      """kui:
+        |  auth:
+        |    oidc:
+        |      scopes: [email]
+        |""".stripMargin
+    )
+    assertEquals(
+      onlyScopes.map(_.key).sorted,
+      List(
+        "kui.auth.oidc.clientId",
+        "kui.auth.oidc.clientSecret",
+        "kui.auth.oidc.issuer",
+        "kui.auth.oidc.redirectUri"
+      )
+    )
+  }
+
   test("type: oidc with no provider configured is refused") {
     assertEquals(problems("kui:\n  auth:\n    type: oidc\n").map(_.key), List("kui.auth.oidc"))
   }

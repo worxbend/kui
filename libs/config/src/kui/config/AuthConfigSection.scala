@@ -222,60 +222,78 @@ object AuthConfigSection {
     )
   }
 
+  private val OidcLeaves: List[String] =
+    List(
+      "issuer",
+      "clientId",
+      "clientSecret",
+      "redirectUri",
+      "scopes",
+      "usernameClaim",
+      "groupsClaim",
+      "label"
+    )
+
   /** The OIDC block, which is absent for most deployments and complete for the rest.
     *
-    * "Present" is decided by the issuer, because that is the one key an operator cannot omit and cannot have
-    * written by accident. A block with an issuer and no client id is a half-finished edit and is reported as
-    * such, rather than being ignored because one field was missing.
+    * Any legal `kui.auth.oidc.*` leaf being configured activates validation of the whole block, so omitting
+    * `issuer` while setting `clientId`/`clientSecret`/`redirectUri`/`scopes`/claims is reported as an
+    * incomplete configuration rather than silently dropped.
     */
-  private def oidc(lookup: Lookup, policy: UrlPolicy): Problems[Option[OidcDraft]] =
-    ConfigReader.optional(lookup, s"$OidcPrefix.issuer") match {
-      case None => none[OidcDraft].validNel
-      case Some(rawIssuer) =>
-        (
-          validateIssuer(lookup, rawIssuer, policy),
-          ConfigReader.required(
+  private def oidc(lookup: Lookup, policy: UrlPolicy): Problems[Option[OidcDraft]] = {
+    val configured = OidcLeaves.exists(leaf => ConfigReader.optional(lookup, s"$OidcPrefix.$leaf").isDefined)
+    if !configured then none[OidcDraft].validNel
+    else
+      (
+        ConfigReader
+          .required(
             lookup,
-            s"$OidcPrefix.clientId",
-            "the client id registered with the provider"
-          ),
-          ConfigReader
-            .required(
-              lookup,
-              s"$OidcPrefix.clientSecret",
-              "the client secret, normally as env:NAME or file:PATH"
-            )
-            .map(SecretRef.parse),
-          ConfigReader
-            .required(
-              lookup,
-              s"$OidcPrefix.redirectUri",
-              "the address this deployment serves the callback on, registered with the provider"
-            )
-            .andThen(validateRedirectUri(lookup, _))
-        ).mapN { (issuer, clientId, clientSecret, redirectUri) =>
-          val configured = ConfigReader.list(lookup, s"$OidcPrefix.scopes") match {
-            case Nil => OidcConfig.DefaultScopes
-            case listed => listed
-          }
-          OidcDraft(
-            issuer = issuer,
-            clientId = clientId,
-            clientSecret = clientSecret,
-            redirectUri = redirectUri,
-            // `openid` is added rather than demanded: a provider asked for a plain OAuth 2 flow returns no
-            // ID token, KUI then has no verified identity, and the operator's mistake would surface as a
-            // login that succeeds at the provider and fails here.
-            scopes =
-              if configured.contains(OidcConfig.RequiredScope) then configured
-              else OidcConfig.RequiredScope :: configured,
-            usernameClaim =
-              ConfigReader.withDefault(lookup, s"$OidcPrefix.usernameClaim", OidcConfig.DefaultUsernameClaim),
-            groupsClaim = ConfigReader.optional(lookup, s"$OidcPrefix.groupsClaim"),
-            label = ConfigReader.withDefault(lookup, s"$OidcPrefix.label", "your identity provider")
+            s"$OidcPrefix.issuer",
+            "the OpenID Connect issuer URL, such as https://accounts.example.com"
           )
-        }.map(_.some)
-    }
+          .andThen(validateIssuer(lookup, _, policy)),
+        ConfigReader.required(
+          lookup,
+          s"$OidcPrefix.clientId",
+          "the client id registered with the provider"
+        ),
+        ConfigReader
+          .required(
+            lookup,
+            s"$OidcPrefix.clientSecret",
+            "the client secret, normally as env:NAME or file:PATH"
+          )
+          .map(SecretRef.parse),
+        ConfigReader
+          .required(
+            lookup,
+            s"$OidcPrefix.redirectUri",
+            "the address this deployment serves the callback on, registered with the provider"
+          )
+          .andThen(validateRedirectUri(lookup, _))
+      ).mapN { (issuer, clientId, clientSecret, redirectUri) =>
+        val configuredScopes = ConfigReader.list(lookup, s"$OidcPrefix.scopes") match {
+          case Nil => OidcConfig.DefaultScopes
+          case listed => listed
+        }
+        OidcDraft(
+          issuer = issuer,
+          clientId = clientId,
+          clientSecret = clientSecret,
+          redirectUri = redirectUri,
+          // `openid` is added rather than demanded: a provider asked for a plain OAuth 2 flow returns no
+          // ID token, KUI then has no verified identity, and the operator's mistake would surface as a
+          // login that succeeds at the provider and fails here.
+          scopes =
+            if configuredScopes.contains(OidcConfig.RequiredScope) then configuredScopes
+            else OidcConfig.RequiredScope :: configuredScopes,
+          usernameClaim =
+            ConfigReader.withDefault(lookup, s"$OidcPrefix.usernameClaim", OidcConfig.DefaultUsernameClaim),
+          groupsClaim = ConfigReader.optional(lookup, s"$OidcPrefix.groupsClaim"),
+          label = ConfigReader.withDefault(lookup, s"$OidcPrefix.label", "your identity provider")
+        )
+      }.map(_.some)
+  }
 
   private def validateIssuer(lookup: Lookup, raw: String, policy: UrlPolicy): Problems[String] =
     SafeUrl.from(raw, policy) match {

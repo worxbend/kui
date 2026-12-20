@@ -1022,4 +1022,81 @@ final class ClusterWriteRoutesSuite extends CatsEffectSuite {
       }
     }
   }
+
+  test("reservedRouteSegmentClusterNamesAreRejectedWith400OnWriteAndProbe") {
+    val cases = List(
+      ("/internal/v1/clusters/stream", "Stream"),
+      ("/internal/v1/clusters/connection-test", "Connection Test")
+    )
+
+    cases.traverse_ { case (writePath, reservedName) =>
+      val payload = request.copy(name = reservedName)
+      for {
+        seenWrites <- Ref.of[IO, List[(ClusterProfile, ProfileVersion)]](Nil)
+        seenProbes <- Ref.of[IO, List[ClusterProfile]](Nil)
+        recordingProbe = new kui.cluster.application.ClusterProbeUseCase[IO] {
+          def probe(profile: ClusterProfile): IO[Either[KuiError, Connectivity]] =
+            seenProbes.update(_ :+ profile).as(Right(Connectivity.Reachable))
+        }
+        outcome <- server(new ClusterWriteUseCaseStub(seen = Some(seenWrites)), probe = recordingProbe).use {
+          service =>
+            for {
+              putResp <- put(service, body = payload.asJson, at = writePath)
+              probeResp <- test_connection(service, body = payload.asJson)
+              writes <- seenWrites.get
+              probes <- seenProbes.get
+            } yield (putResp, probeResp, writes, probes)
+        }
+      } yield {
+        val putResp = outcome._1
+        val probeResp = outcome._2
+        val writes = outcome._3
+        val probes = outcome._4
+        assertEquals(putResp.code.code, 400, s"$reservedName PUT: ${putResp.body}")
+        assertEquals(code(putResp), Some(ErrorCode.Validation.wire))
+        assert(putResp.body.contains("reserved"), putResp.body)
+        assertEquals(probeResp.code.code, 400, s"$reservedName PROBE: ${probeResp.body}")
+        assertEquals(code(probeResp), Some(ErrorCode.Validation.wire))
+        assert(probeResp.body.contains("reserved"), probeResp.body)
+        assertEquals(writes, Nil)
+        assertEquals(probes, Nil)
+      }
+    }
+  }
+
+  test("validationErrorsNeverEchoRawCallerStringsForNameProtocolOrMechanism") {
+    val sentinel = "RAW-CALLER-SENTINEL-DO-NOT-ECHO"
+    val brokenSasl = request.copy(
+      name = s"other $sentinel\nline",
+      security = request.security.copy(
+        protocol = "SASL_SSL",
+        mechanism = Some(s"CUSTOM-$sentinel\r\n")
+      )
+    )
+    val brokenProtocol = request.copy(
+      name = s"other $sentinel",
+      security = request.security.copy(
+        protocol = s"UNKNOWN-$sentinel\n",
+        mechanism = Some(s"MECH-$sentinel")
+      )
+    )
+    val brokenPlaintextMech = request.copy(
+      security = request.security.copy(
+        protocol = "PLAINTEXT",
+        mechanism = Some(s"MECH-$sentinel\n")
+      )
+    )
+
+    server(new ClusterWriteUseCaseStub()).use { service =>
+      for {
+        r1 <- put(service, body = brokenSasl.asJson)
+        r2 <- put(service, body = brokenProtocol.asJson)
+        r3 <- put(service, body = brokenPlaintextMech.asJson)
+      } yield List(r1, r2, r3).foreach { response =>
+        assertEquals(response.code.code, 400, response.body)
+        assertEquals(code(response), Some(ErrorCode.Validation.wire))
+        assert(!response.body.contains(sentinel), s"raw input echoed in 400 body: ${response.body}")
+      }
+    }
+  }
 }

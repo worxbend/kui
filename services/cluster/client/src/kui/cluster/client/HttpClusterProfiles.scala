@@ -497,7 +497,7 @@ object HttpClusterProfiles {
     ): F[Either[KuiError, ProfileResult]] = {
       val uri = baseUri.addPath(profilePath(id))
       val extraHeaders = etag.map(sttp.model.Header(ProfileEndpoints.IfNoneMatchHeader, _)).toList
-      sendSigned(sttp.model.Method.GET, uri, extraHeaders, profileAnswer(id, _))
+      sendSigned(sttp.model.Method.GET, uri, extraHeaders, profileAnswer(id, etag.isDefined, _))
     }
 
     private def sendSigned[A](
@@ -540,6 +540,7 @@ object HttpClusterProfiles {
 
     private def profileAnswer(
         expectedId: ClusterId,
+        conditional: Boolean,
         response: Response[String]
     ): Either[KuiError, ProfileResult] =
       if UpstreamClient.exceedsUtf8ByteLimit(response.body, MaxResponseBytes) then Left(responseLimitError)
@@ -547,10 +548,17 @@ object HttpClusterProfiles {
         val tag = response.header(ProfileEndpoints.ETagHeader)
 
         response.code.code match {
-          case 304 =>
+          case 304 if conditional =>
             // A 304 with no ETag is a proxy that stripped it. The caller's copy is still current — that is
             // what the status means — so the tag it already holds stands.
             Right(ProfileResult.NotModified(tag.getOrElse("")))
+          case 304 =>
+            Left(
+              InfrastructureError.Unreachable(
+                ServiceName,
+                "received 304 Not Modified for an unconditional profile request"
+              )
+            )
           case 200 =>
             io.circe.parser
               .parse(response.body)
@@ -656,6 +664,9 @@ object HttpClusterProfiles {
       val send = basicRequest
         .get(uri)
         .header(KuiEndpoint.PrincipalHeader, token.value)
+        .header("Accept", "text/event-stream")
+        .header("Cache-Control", "no-cache")
+        .header("Connection", "close")
         .followRedirects(false)
         .readTimeout(config.requestTimeout)
         .response(asStreamAlwaysUnsafe(Fs2Streams[F]))
@@ -701,7 +712,7 @@ object HttpClusterProfiles {
 
     private def isValidEventStream(response: Response[?]): Boolean =
       response.code == StatusCode.Ok &&
-        response.contentType.forall { raw =>
+        response.contentType.exists { raw =>
           val mediaType = raw.takeWhile(_ != ';').trim.toLowerCase(Locale.ROOT)
           mediaType == "text/event-stream"
         }

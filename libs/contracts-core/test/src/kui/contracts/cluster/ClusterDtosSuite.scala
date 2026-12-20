@@ -506,7 +506,7 @@ final class ClusterDtosSuite extends ScalaCheckSuite {
     val forbidden = List("password", "jaas", "keystore\"", "truststore\"", "secret", "credential", "username")
     val encoded =
       List(row.asJson, summary.asJson, broker.asJson, configEntry.asJson, logDir.asJson, quorum.asJson)
-        .map(_.noSpaces.toLowerCase)
+        .map(_.noSpaces.toLowerCase(java.util.Locale.ROOT))
 
     encoded.foreach(document =>
       forbidden.foreach(word => assert(!document.contains(word), s"'$word' in $document"))

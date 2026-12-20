@@ -36,6 +36,17 @@ final class AdminTuningSuite extends KuiSuite {
     assertEquals(problems, Left(List("admin.topicChunkSize")))
   }
 
+  test("validateRejectsNonPositivePartitionChunkSize") {
+    assertEquals(
+      AdminTuning.default.copy(partitionChunkSize = 0).validate.left.map(_.toList),
+      Left(List(ValidationError.Range("admin.partitionChunkSize", Some("1"), None, "0")))
+    )
+    assertEquals(
+      AdminTuning.default.copy(partitionChunkSize = -5).validate.left.map(_.toList),
+      Left(List(ValidationError.Range("admin.partitionChunkSize", Some("1"), None, "-5")))
+    )
+  }
+
   test("validateRejectsNonPositiveParallelism") {
     val problems = AdminTuning.default.copy(parallelism = -1).validate.left.map(_.toList.map(_.fieldName))
 
@@ -54,14 +65,16 @@ final class AdminTuningSuite extends KuiSuite {
 
   test("validateReportsEveryProblemAtOnce") {
     val problems = AdminTuning.default
-      .copy(topicChunkSize = 0, groupChunkSize = 0, parallelism = 0)
+      .copy(topicChunkSize = 0, partitionChunkSize = 0, groupChunkSize = 0, parallelism = 0)
       .validate
       .left
       .map(_.toList.map(_.fieldName))
 
     assertEquals(
       problems,
-      Left(List("admin.topicChunkSize", "admin.groupChunkSize", "admin.parallelism"))
+      Left(
+        List("admin.topicChunkSize", "admin.partitionChunkSize", "admin.groupChunkSize", "admin.parallelism")
+      )
     )
   }
 

@@ -48,6 +48,7 @@ final case class BatchResult[K, A](values: Map[K, A], skipped: Map[K, SkipReason
     // common case — does no subtraction at all.
     val mergedSkipped =
       if skipped.isEmpty && that.skipped.isEmpty then skipped
+      else if mergedValues.isEmpty then BatchResult.mergeLeftBiased(skipped, that.skipped)
       else
         BatchResult.mergeLeftBiased(skipped, that.skipped).filterNot((key, _) => mergedValues.contains(key))
 
@@ -69,6 +70,45 @@ final case class BatchResult[K, A](values: Map[K, A], skipped: Map[K, SkipReason
 object BatchResult {
 
   def empty[K, A]: BatchResult[K, A] = BatchResult(Map.empty, Map.empty)
+
+  /** Merges a sequence of chunk results in strict linear time (`O(N)` total entries).
+    *
+    * Semantically identical to `parts.foldLeft(BatchResult.empty[K, A])(_.combine(_))`: the first value seen
+    * for a key wins, the first skip reason seen for a key wins, and a key that succeeded in any part is never
+    * retained in `skipped`. Unlike folding `combine` directly, this never re-scans the accumulated `skipped`
+    * map on each chunk.
+    */
+  private[kafka] def combineAll[K, A](parts: Iterable[BatchResult[K, A]]): BatchResult[K, A] = {
+    val mergedValues = parts.foldLeft(Map.empty[K, A]) { (acc, part) =>
+      if part.values.isEmpty then acc
+      else if acc.isEmpty then part.values
+      else
+        part.values.foldLeft(acc) { (m, entry) =>
+          if m.contains(entry._1) then m else m.updated(entry._1, entry._2)
+        }
+    }
+    val mergedSkipped =
+      if mergedValues.isEmpty then
+        parts.foldLeft(Map.empty[K, SkipReason]) { (acc, part) =>
+          if part.skipped.isEmpty then acc
+          else if acc.isEmpty then part.skipped
+          else
+            part.skipped.foldLeft(acc) { (m, entry) =>
+              if m.contains(entry._1) then m else m.updated(entry._1, entry._2)
+            }
+        }
+      else
+        parts.foldLeft(Map.empty[K, SkipReason]) { (acc, part) =>
+          if part.skipped.isEmpty then acc
+          else
+            part.skipped.foldLeft(acc) { (m, entry) =>
+              if m.contains(entry._1) || mergedValues.contains(entry._1) then m
+              else m.updated(entry._1, entry._2)
+            }
+        }
+
+    BatchResult(mergedValues, mergedSkipped)
+  }
 
   /** Assembles one result from per-key outcomes in a single pass, rather than folding one single-entry
     * `BatchResult` per key through `combine`.
