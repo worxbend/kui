@@ -176,27 +176,26 @@ object AdminClientPool {
         if current.closed then Async[F].unit
         else
           gateFor(id)
-            .flatMap(
-              _.permit.use { _ =>
-                // Waiting for the gate stays cancellable; this part does not. Once the entry is out
-                // of the map, `closeAll` cannot find it, so a cancellation between the two steps
-                // would leak the client and its keystore files.
-                Async[F].uncancelable { _ =>
-                  state
-                    .modify { inside =>
-                      if inside.closed then (inside, (true, None))
-                      else (inside.copy(entries = inside.entries - id), (false, inside.entries.get(id)))
-                    }
-                    .flatMap { (wasClosed, removed) =>
-                      removed.fold(Async[F].unit)(_.release).as(wasClosed)
-                    }
-                }
-              }
-            )
+            .flatMap(_.permit.use(_ => evictUnderGate(id)))
             .flatMap { wasClosed =>
               if wasClosed then Async[F].unit
-              else logged(_.debug(s"admin client for cluster ${id.value} evicted"))
+              else AdminLogging.bestEffort(log)(_.debug(s"admin client for cluster ${id.value} evicted"))
             }
+      }
+
+    private def evictUnderGate(id: ClusterId): F[Boolean] =
+      // Waiting for the gate stays cancellable; this part does not. Once the entry is out
+      // of the map, `closeAll` cannot find it, so a cancellation between the two steps
+      // would leak the client and its keystore files.
+      Async[F].uncancelable { _ =>
+        state
+          .modify { inside =>
+            if inside.closed then (inside, (true, None))
+            else (inside.copy(entries = inside.entries - id), (false, inside.entries.get(id)))
+          }
+          .flatMap { (wasClosed, removed) =>
+            removed.fold(Async[F].unit)(_.release).as(wasClosed)
+          }
       }
 
     /** Closes every client the pool still holds. Runs on `Resource` release, including on the cancellation
@@ -237,20 +236,19 @@ object AdminClientPool {
           current.entries.get(connection.id) match {
             case Some(entry) => entry.pure[F]
             case None =>
-              gateFor(connection.id).flatMap { gate =>
-                gate.permit.use { _ =>
-                  // Re-read inside the gate: ten concurrent first calls all miss above, and exactly one
-                  // of them should create a client.
-                  state.get.flatMap { inside =>
-                    if inside.closed then closedError[Entry[F]]
-                    else
-                      inside.entries.get(connection.id) match {
-                        case Some(entry) => entry.pure[F]
-                        case None => create(connection)
-                      }
-                  }
-                }
-              }
+              gateFor(connection.id).flatMap(_.permit.use(_ => getOrCreateUnderGate(connection)))
+          }
+      }
+
+    private def getOrCreateUnderGate(connection: ClusterConnection): F[Entry[F]] =
+      // Re-read inside the gate: ten concurrent first calls all miss above, and exactly one
+      // of them should create a client.
+      state.get.flatMap { inside =>
+        if inside.closed then closedError[Entry[F]]
+        else
+          inside.entries.get(connection.id) match {
+            case Some(entry) => entry.pure[F]
+            case None => create(connection)
           }
       }
 
@@ -282,7 +280,7 @@ object AdminClientPool {
             (rendered, releaseProperties) = allocated
             entry <- rendered match {
               case Left(error) =>
-                releaseProperties >> Async[F]
+                releaseProperties.attempt.void >> Async[F]
                   .raiseError[Entry[F]](KafkaClientConfigurationFailure(error))
               case Right(properties) =>
                 openClient(connection, clientId, properties, releaseProperties)
@@ -306,7 +304,7 @@ object AdminClientPool {
               connection,
               clientId,
               ClientTimeouts.forAdmin(properties, connection)
-            ).allocated.onError(_ => releaseProperties)
+            ).allocated.onError(_ => releaseProperties.attempt.void)
             (client, releaseClient) = allocated
             // Order matters: the client has to stop using the keystore before the keystore is deleted.
             //
@@ -329,12 +327,14 @@ object AdminClientPool {
               if inserted then
                 // Best-effort: the client is already cached, so a failing log line must not turn the
                 // caller's call into a failure that never reached Kafka.
-                logged(
-                  _.info(
-                    s"admin client ${clientId.value} created for cluster ${connection.id.value} " +
-                      s"at ${connection.bootstrapServers.value}"
+                AdminLogging
+                  .bestEffort(log)(
+                    _.info(
+                      s"admin client ${clientId.value} created for cluster ${connection.id.value} " +
+                        s"at ${connection.bootstrapServers.value}"
+                    )
                   )
-                ).attempt.void.as(entry)
+                  .as(entry)
               else
                 (abandonPendingCalls(entry.client).attempt >> entry.release).attempt.void >>
                   closedError[Entry[F]]
@@ -356,7 +356,7 @@ object AdminClientPool {
       remove(id, generation).flatMap {
         case false => Async[F].unit
         case true =>
-          logged(
+          AdminLogging.bestEffort(log)(
             _.info(
               s"admin client for cluster ${id.value} (generation $generation) invalidated after " +
                 KafkaFutures.unwrap(reason).getClass.getName
@@ -395,9 +395,6 @@ object AdminClientPool {
             case None => false.pure[F]
           }
       }
-
-    private def logged(write: Logger[F] => F[Unit]): F[Unit] =
-      log.fold(Async[F].unit)(logger => Async[F].defer(write(logger)).attempt.void)
   }
 
 }

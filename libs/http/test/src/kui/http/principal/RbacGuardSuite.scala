@@ -1215,4 +1215,87 @@ final class RbacGuardSuite extends CatsEffectSuite {
       }
     }
   }
+
+  test(
+    "isClusterVisible filters silently without refusal WARN logs across fromPolicy, live, Forwarding, and allowWhen"
+  ) {
+    val hiddenCluster = ClusterId.unsafe("hidden")
+    val clusterScopedList: AnyEndpoint =
+      endpoint.get
+        .in("internal" / "v1" / "clusters")
+        .name("cluster.list")
+        .attribute(EndpointAuthorization.Key, EndpointAuthorization.clusterScoped("cluster.list"))
+    val rbac = policy(Resource.Topic, Action.TopicView)
+    val systemPrincipal = Principal(UserName.unsafe("kui-system"), Set.empty, PrincipalKind.System)
+
+    FakeStructuredLogger[IO].flatMap { logger =>
+      val fromPolicy = RbacGuard.fromPolicy[IO](rbac, _ => ClusterFlags.Writable, logger)
+      val live = RbacGuard.live[IO](rbac, IO.pure(_ => ClusterFlags.Writable), logger)
+      val forwarded = new RbacGuard.Forwarding[IO](live) {}
+      val admitted = RbacGuard.allowWhen[IO](live) { (who, ep) =>
+        who.kind == PrincipalKind.System && EndpointAuthorization.of(ep).exists(_.operation == "cluster.list")
+      }
+
+      for {
+        fpAllowed <- fromPolicy.isClusterVisible(principal(reader), clusterScopedList, Cluster)
+        fpHidden <- fromPolicy.isClusterVisible(principal(reader), clusterScopedList, hiddenCluster)
+        fpRoleless <- fromPolicy.isClusterVisible(principal(), clusterScopedList, Cluster)
+        liveAllowed <- live.isClusterVisible(principal(reader), clusterScopedList, Cluster)
+        liveHidden <- live.isClusterVisible(principal(reader), clusterScopedList, hiddenCluster)
+        fwdAllowed <- forwarded.isClusterVisible(principal(reader), clusterScopedList, Cluster)
+        fwdHidden <- forwarded.isClusterVisible(principal(reader), clusterScopedList, hiddenCluster)
+        sysAdmitted <- admitted.isClusterVisible(systemPrincipal, clusterScopedList, hiddenCluster)
+        humanHidden <- admitted.isClusterVisible(principal(reader), clusterScopedList, hiddenCluster)
+        allowAllVisible <- RbacGuard
+          .allowAll[IO]
+          .isClusterVisible(principal(), clusterScopedList, hiddenCluster)
+        entriesAfterFiltering <- logger.entries
+        undeclaredVisible <- live.isClusterVisible(principal(reader), undeclared, Cluster)
+        entriesAfterUndeclared <- logger.entries
+      } yield {
+        assertEquals(fpAllowed, true)
+        assertEquals(fpHidden, false)
+        assertEquals(fpRoleless, false)
+        assertEquals(liveAllowed, true)
+        assertEquals(liveHidden, false)
+        assertEquals(fwdAllowed, true)
+        assertEquals(fwdHidden, false)
+        assertEquals(sysAdmitted, true)
+        assertEquals(humanHidden, false)
+        assertEquals(allowAllVisible, true)
+        assertEquals(entriesAfterFiltering, Nil, s"expected zero refusal logs, got $entriesAfterFiltering")
+        assertEquals(undeclaredVisible, false)
+        assertEquals(entriesAfterUndeclared.map(_.level), List("error"))
+      }
+    }
+  }
+
+  test("default isClusterVisible delegates to authorize with the endpoint's cluster path") {
+    val seenPaths = new java.util.concurrent.atomic.AtomicReference[List[String]](Nil)
+    val customGuard = new RbacGuard[IO] {
+      def authorize(
+          principal: Principal,
+          endpoint: AnyEndpoint,
+          requestPath: String
+      ): IO[Either[kui.kernel.error.KuiError, Unit]] =
+        IO {
+          val _ = seenPaths.updateAndGet(_ :+ requestPath)
+          if requestPath.contains(Cluster.value) then Right(())
+          else Left(kui.kernel.error.ApplicationError.Forbidden("denied"))
+        }
+    }
+
+    for {
+      ok <- customGuard.isClusterVisible(principal(reader), declared, Cluster)
+      denied <- customGuard.isClusterVisible(principal(reader), declared, ClusterId.unsafe("other"))
+      paths <- IO(seenPaths.get)
+    } yield {
+      assertEquals(ok, true)
+      assertEquals(denied, false)
+      assertEquals(
+        paths,
+        List(s"/internal/v1/clusters/${Cluster.value}/topics", "/internal/v1/clusters/other/topics")
+      )
+    }
+  }
 }

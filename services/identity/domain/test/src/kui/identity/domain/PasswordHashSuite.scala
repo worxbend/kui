@@ -93,12 +93,10 @@ final class PasswordHashSuite extends KuiSuite {
   }
 
   test("identity wire vocabulary is decoded independently of the host locale") {
-    val previous = Locale.getDefault
-    try {
-      Locale.setDefault(Locale.forLanguageTag("tr-TR"))
+    LocaleGuard.withDefault(Locale.forLanguageTag("tr-TR")) {
       assertEquals(AuthMode.fromWire("OIDC"), Some(AuthMode.Oidc))
       assertEquals(PasswordAlgorithm.fromWire("PBKDF2-SHA256"), Some(PasswordAlgorithm.Pbkdf2HmacSha256))
-    } finally Locale.setDefault(previous)
+    }
   }
 
   test("a truncated hash is refused, and the failure does not echo the value") {

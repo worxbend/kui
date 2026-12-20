@@ -328,7 +328,14 @@ object PartitionPlan {
       target: Int,
       computedAt: Instant
   ): Either[KuiError, PartitionPlan] =
-    if target <= current then
+    if current < 0 then
+      Left(
+        DomainError.InvariantViolation(
+          s"'${topic.value}' reported a negative partition count ($current); a partition count cannot be negative",
+          List(FieldError.of("partitions", "a non-negative current partition count"))
+        )
+      )
+    else if target <= current then
       Left(
         DomainError.InvariantViolation(
           s"'${topic.value}' already has $current partitions, and Kafka cannot remove one; a partition " +
@@ -336,14 +343,18 @@ object PartitionPlan {
           List(FieldError.of("partitions", s"more than $current"))
         )
       )
-    else if target > NewTopicSpec.MaxPartitions then
+    else if target > NewTopicSpec.MaxPartitions then {
+      val expected =
+        if current >= NewTopicSpec.MaxPartitions then
+          s"at most ${NewTopicSpec.MaxPartitions} (topic already has $current partitions)"
+        else s"between ${current + 1} and ${NewTopicSpec.MaxPartitions}"
       Left(
         DomainError.InvariantViolation(
           s"a topic has at most ${NewTopicSpec.MaxPartitions} partitions",
-          List(FieldError.of("partitions", s"between ${current + 1} and ${NewTopicSpec.MaxPartitions}"))
+          List(FieldError.of("partitions", expected))
         )
       )
-    else
+    } else
       Right(
         PartitionPlan(
           topic = topic,

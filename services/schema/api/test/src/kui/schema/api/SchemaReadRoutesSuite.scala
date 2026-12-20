@@ -155,7 +155,9 @@ final class SchemaReadRoutesSuite extends KuiIOSuite {
       backend: Backend[IO],
       path: String,
       roles: Set[RoleName] = Set.empty
-  ): IO[Response[String]] =
+  ): IO[Response[String]] = {
+    val uri = Uri.unsafeParse(s"http://schema$path")
+    val digestPath = uri.path.mkString("/", "/", "")
     IO.realTimeInstant
       .flatMap(now =>
         codec.sign(
@@ -167,17 +169,18 @@ final class SchemaReadRoutesSuite extends KuiIOSuite {
             issuedAt = now,
             expiresAt = now.plusSeconds(60.seconds.toSeconds),
             audience = SchemaApi.Id,
-            requestDigest = RequestDigest.ofRequestLine("GET", path.takeWhile(_ != '?'))
+            requestDigest = RequestDigest.ofRequestLine("GET", digestPath)
           )
         )
       )
       .flatMap(signed =>
         basicRequest
-          .get(Uri.unsafeParse(s"http://schema$path"))
+          .get(uri)
           .header(KuiEndpoint.PrincipalHeader, signed.value)
           .response(asStringAlways)
           .send(backend)
       )
+  }
 
   private def body(response: Response[String]): Json =
     parse(response.body).fold(failure => fail(s"not JSON: ${failure.message} in ${response.body}"), identity)
@@ -478,6 +481,35 @@ final class SchemaReadRoutesSuite extends KuiIOSuite {
         )
         assert(!hugeMsg.contains(oversized), hugeMsg)
         assert(hugeMsg.contains(("v" * 61) + "..."), hugeMsg)
+      }
+    }
+  }
+
+  test("subjectSchema accumulates subject and version FieldErrors and rejects C1/U+2028/U+2029 controls") {
+    List(
+      "orders\u0080value",
+      "orders\u0085value",
+      "orders\u009fvalue",
+      "orders\u2028value",
+      "orders\u2029value"
+    )
+      .foreach { bad =>
+        val result = SchemaMapping.subject(Subject.unsafe(bad))
+        assertEquals(result.left.toOption.map(_.details.map(_.field)), Some(List(Some("subject"))), bad)
+      }
+
+    server.use { backend =>
+      get(backend, s"${base()}/subjects/a%2fb/versions/bogus").map { response =>
+        assertEquals(response.code.code, 400, response.body)
+        val cursor = body(response).hcursor
+        assertEquals(cursor.get[String]("code"), Right("KUI-VALIDATION"))
+        val fields = cursor
+          .downField("details")
+          .values
+          .toList
+          .flatten
+          .flatMap(_.hcursor.get[Option[String]]("field").toOption.flatten)
+        assertEquals(fields, List("subject", "version"))
       }
     }
   }

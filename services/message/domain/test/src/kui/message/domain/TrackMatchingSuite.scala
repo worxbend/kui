@@ -186,4 +186,80 @@ final class TrackMatchingSuite extends FunSuite {
     assert(matches(MatchOperator.NotEquals, source, "unrelated")(duplicated))
     assert(matches(MatchOperator.NotContains, source, "unrelated")(duplicated))
   }
+
+  test("duplicate headers share one regex CPU budget instead of multiplying it per header") {
+    val evilHeaders = List.fill(80)(RenderedHeader("x-evil", "a" * 40 + "!"))
+    val prepared = PreparedMatch.of(TrackMatch(MatchSource.Header("x-evil"), MatchOperator.Regex, "(a+)+$"))
+    val budgetNanos = 25_000_000L // 25 ms shared across all 80 headers
+
+    val started = System.nanoTime()
+    val hit = prepared.matchesWithin(record(evilHeaders), budgetNanos)
+    val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+
+    assert(!hit)
+    // Without a shared deadline, 80 headers * 25 ms = 2,000 ms (or 80 * 50 ms = 4,000 ms).
+    assert(elapsedMs < 500L, s"duplicate headers multiplied regex budget: elapsed=${elapsedMs}ms")
+  }
+
+  test("matchesWithin aborts immediately for non-positive regex budgets and handles huge budgets safely") {
+    val prepared = PreparedMatch.of(TrackMatch(MatchSource.Value, MatchOperator.Regex, "total"))
+
+    assert(!prepared.matchesWithin(carries, 0L))
+    assert(!prepared.matchesWithin(carries, -100L))
+    assert(prepared.matchesWithin(carries, Long.MaxValue))
+  }
+
+  test("DeadlineGuardedInput slices without copying and preserves CharSequence bounds and toString") {
+    val deadline = System.nanoTime() + java.time.Duration.ofSeconds(10).toNanos
+    val result = scala.util.boundary[Boolean] {
+      val label = summon[scala.util.boundary.Label[Boolean]]
+      val root = new PreparedMatch.DeadlineGuardedInput("0123456789", 0, 10, label, deadline)
+      val mid = root.subSequence(2, 8)
+      val nested = mid.subSequence(1, 5)
+
+      assertEquals(mid.length(), 6)
+      assertEquals(mid.charAt(0), '2')
+      assertEquals(mid.charAt(5), '7')
+      assertEquals(mid.toString, "234567")
+
+      assertEquals(nested.length(), 4)
+      assertEquals(nested.charAt(0), '3')
+      assertEquals(nested.charAt(3), '6')
+      assertEquals(nested.toString, "3456")
+
+      val _ = intercept[IndexOutOfBoundsException](mid.charAt(6))
+      val _ = intercept[IndexOutOfBoundsException](mid.charAt(-1))
+      val _ = intercept[IndexOutOfBoundsException](mid.subSequence(2, 7))
+      true
+    }
+    assert(result)
+  }
+
+  test("DeadlineGuardedInput breaks immediately on expired deadline during subSequence and charAt") {
+    val expired = System.nanoTime() - 1_000_000L
+    val viaCharAt = scala.util.boundary[Boolean] {
+      val input = new PreparedMatch.DeadlineGuardedInput(
+        "abcdef",
+        0,
+        6,
+        summon[scala.util.boundary.Label[Boolean]],
+        expired
+      )
+      val _ = input.charAt(0)
+      true
+    }
+    val viaSubSeq = scala.util.boundary[Boolean] {
+      val input = new PreparedMatch.DeadlineGuardedInput(
+        "abcdef",
+        0,
+        6,
+        summon[scala.util.boundary.Label[Boolean]],
+        expired
+      )
+      val _ = input.subSequence(1, 3)
+      true
+    }
+    assert(!viaCharAt)
+    assert(!viaSubSeq)
+  }
 }

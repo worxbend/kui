@@ -1068,7 +1068,8 @@ final class SttpServiceClientSuite extends CatsEffectSuite {
               SttpServiceClient.UpstreamRejection(InfrastructureError.Unreachable(upstream, cause))
             ) =>
           assertEquals(upstream, Fixture.Cluster.value)
-          assert(cause.contains("refused by the URL policy"), cause)
+          assertEquals(cause, "refused by the URL policy")
+          assert(!cause.contains("127.0.0.1"), s"refusal cause must not leak target address: $cause")
         case other =>
           fail(s"expected UpstreamRejection(InfrastructureError.Unreachable) under Strict policy, got $other")
       }
@@ -1111,6 +1112,82 @@ final class SttpServiceClientSuite extends CatsEffectSuite {
         case other =>
           fail(s"expected UpstreamRejection(ApplicationError.Unsupported) on finiteResource, got $other")
       }
+    }
+  }
+
+  test("malformed upstream response bodies never leak canary secrets into Unreachable causes") {
+    val canary = "canary-upstream-secret-token-9911"
+    val malformedBody = Json.obj("secret" -> Json.fromString(canary))
+    val streamEndpoint = AlertsStreamEndpoint.endpoint[IO]
+
+    for {
+      callStub <- Fixture.stub(ServiceBehaviour.Ok(malformedBody))
+      callResult <- Fixture
+        .client(Fixture.Cluster, callStub)
+        .use(_.call(getCluster, cluster)(Fixture.context()))
+      publicStub <- Fixture.stub(ServiceBehaviour.Ok(malformedBody))
+      publicResult <- Fixture
+        .client(Fixture.Cluster, publicStub)
+        .use(_.callPublic(HealthEndpoints.ready, ())(Fixture.context()))
+      streamStub <- Fixture.stub(ServiceBehaviour.Failure(500, malformedBody))
+      streamResult <- Fixture
+        .client(Fixture.Cluster, streamStub)
+        .use(_.streamBytes(streamEndpoint, cluster)(Fixture.context(Some(cluster))).compile.drain.attempt)
+    } yield {
+      callResult match {
+        case Left(InfrastructureError.Unreachable(upstream, cause)) =>
+          assertEquals(upstream, "cluster")
+          assert(cause.startsWith("the response could not be decoded: "), cause)
+          assert(!cause.contains(canary), s"call cause leaked response body: $cause")
+        case other => fail(s"expected Left(InfrastructureError.Unreachable), got $other")
+      }
+
+      publicResult match {
+        case Left(InfrastructureError.Unreachable(upstream, cause)) =>
+          assertEquals(upstream, "cluster")
+          assert(cause.startsWith("the response could not be decoded: "), cause)
+          assert(!cause.contains(canary), s"callPublic cause leaked response body: $cause")
+        case other => fail(s"expected Left(InfrastructureError.Unreachable), got $other")
+      }
+
+      streamResult match {
+        case Left(SttpServiceClient.UpstreamRejection(InfrastructureError.Unreachable(upstream, cause))) =>
+          assertEquals(upstream, "cluster")
+          assert(cause.startsWith("the stream could not be opened: "), cause)
+          assert(!cause.contains(canary), s"streamBytes cause leaked response body: $cause")
+        case other => fail(s"expected UpstreamRejection(InfrastructureError.Unreachable), got $other")
+      }
+    }
+  }
+
+  test("call and callPublic do not double base-URL path prefixes on service URLs") {
+    val basePathConfig = Fixture.config(base = "http://cluster:8081/svc-prefix")
+    val readyBody = Json.obj(
+      "ready" -> Json.True,
+      "checks" -> Json.arr(),
+      "at" -> Json.fromString("2026-09-03T10:11:12.000Z")
+    )
+
+    for {
+      callStub <- Fixture.stub(ServiceBehaviour.Ok(clusterBody))
+      callResult <- Fixture
+        .client(Fixture.Cluster, callStub, basePathConfig)
+        .use(_.call(getCluster, cluster)(Fixture.context()))
+      callSent <- callStub.sent.map(_.head)
+      callClaims = claimsOf(callSent.header(KuiEndpoint.PrincipalHeader).getOrElse(fail("missing principal")))
+
+      publicStub <- Fixture.stub(ServiceBehaviour.Ok(readyBody))
+      publicResult <- Fixture
+        .client(Fixture.Cluster, publicStub, basePathConfig)
+        .use(_.callPublic(HealthEndpoints.ready, ())(Fixture.context()))
+      publicSent <- publicStub.sent.map(_.head)
+    } yield {
+      assertEquals(callResult.map(_.cluster.name), Right("Production EU"))
+      assertEquals(callSent.uri, "http://cluster:8081/svc-prefix/internal/v1/clusters/prod-eu")
+      assertEquals(callClaims.requestDigest.path, "/svc-prefix/internal/v1/clusters/prod-eu")
+
+      assertEquals(publicResult.map(_.ready), Right(true))
+      assertEquals(publicSent.uri, "http://cluster:8081/svc-prefix/health/ready")
     }
   }
 }

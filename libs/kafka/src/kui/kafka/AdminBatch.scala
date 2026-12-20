@@ -167,8 +167,7 @@ object AdminBatch {
                 case KeyOutcome.Succeeded(key, value) => key -> Right(value)
                 case KeyOutcome.Suppressed(key, reason) => key -> Left(reason)
                 case KeyOutcome.Failed(key, failure) =>
-                  val mapped = KafkaErrorMapper.map(operation, failure, apiTimeoutMs)
-                  key -> Left(SkipReason.Failed(mapped.code, mapped.message))
+                  key -> Left(KafkaErrorMapper.toSkipReason(operation, failure, apiTimeoutMs))
               }
               Right(BatchResult.fromOutcomes(batchOutcomes))
           }
@@ -221,7 +220,7 @@ object AdminBatch {
     * validation (`AdminTuning.validate`) — but a defensive floor here costs nothing and turns a hypothetical
     * crash into a serialised batch.
     */
-  private def bounded(parallelism: Int): Int = math.max(1, parallelism)
+  private[kafka] def bounded(parallelism: Int): Int = math.max(1, parallelism)
 
   /** A chunk that answered. Any key the broker did not mention is a skip with a stated reason, never a silent
     * absence: `describeConfigs` on a partly-authorized cluster returns fewer entries than it was asked about,
@@ -249,10 +248,5 @@ object AdminBatch {
     BatchResult.allSkipped[K, A](chunk.toSet, skipReason(failure, operation))
 
   private def skipReason(failure: Throwable, operation: String): SkipReason =
-    KafkaErrorMapper
-      .suppressible(failure)
-      .getOrElse {
-        val mapped = KafkaErrorMapper.map(operation, failure)
-        SkipReason.Failed(mapped.code, mapped.message)
-      }
+    KafkaErrorMapper.toSkipReason(operation, failure)
 }

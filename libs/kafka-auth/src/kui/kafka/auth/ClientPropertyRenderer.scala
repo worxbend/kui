@@ -13,6 +13,7 @@ import cats.syntax.all.*
 
 import kui.kafka.auth.Jaas.{JaasFlag, JaasValue}
 import kui.kernel.cluster.*
+import kui.kernel.error.{DomainError, FieldError}
 import kui.kernel.{Secret, ValidationError}
 
 /** The single place in KUI where a Kafka client property map is assembled.
@@ -56,8 +57,7 @@ object ClientPropertyRenderer {
     *   2. `security.protocol`, derived from the security setting rather than configured beside it
     *   3. the TLS block, whenever the connection uses TLS at all
     *   4. the SASL block: `sasl.mechanism`, `sasl.jaas.config` and the mechanism-specific keys
-    *   5. the per-purpose non-security defaults
-    *   6. `connection.overrides`, applied last and winning on every key (ADR-022)
+    *   5. `connection.overrides`, applied last and winning on every key (ADR-022)
     *
     * An inline keystore that is not PEM renders a `location` pointing at the path `materialized` supplies.
     * When `materialized` has no entry for such a store the render fails, rather than emitting a `location`
@@ -84,17 +84,19 @@ object ClientPropertyRenderer {
     val sasl: Either[NonEmptyList[ValidationError], ClientProperties] =
       connection.security.saslMechanism.fold(Right(ClientProperties.empty))(renderSasl)
 
-    (tls, sasl) match {
-      case (Right(tlsProperties), Right(saslProperties)) =>
-        Right(
-          identity ++ tlsProperties ++ saslProperties ++ defaultsFor(purpose) ++
-            connection.overrides
-        )
-      case (Left(left), Left(right)) => Left(left ++ right.toList)
-      case (Left(left), _) => Left(left)
-      case (_, Left(right)) => Left(right)
-    }
+    (tls.toValidated, sasl.toValidated).mapN { (tlsProperties, saslProperties) =>
+      identity ++ tlsProperties ++ saslProperties ++ connection.overrides
+    }.toEither
   }
+
+  /** Converts accumulated validation errors into a single `InvariantViolation` naming every failing field. */
+  private[auth] def validationToInvariantViolation(
+      errors: NonEmptyList[ValidationError]
+  ): DomainError.InvariantViolation =
+    DomainError.InvariantViolation(
+      errors.toList.map(_.message).mkString("; "),
+      errors.toList.map(FieldError.fromValidation)
+    )
 
   /** A blank `clientId` is filled in from the purpose and the cluster, so that a caller that has nothing
     * better to say still produces an attributable id rather than letting Kafka generate an anonymous one.
@@ -105,16 +107,6 @@ object ClientPropertyRenderer {
       clientId: String
   ): String =
     if clientId.isBlank then s"${purpose.prefix}-${connection.id.value}" else clientId
-
-  /** M1 adds no non-security defaults. The hook exists because `ClientPurpose` is threaded through for
-    * exactly this reason and a later task (`isolation.level` for the store's consumer, `enable.idempotence`
-    * for its producer) needs somewhere to put them that is not a call site.
-    */
-  private def defaultsFor(purpose: ClientPurpose): ClientProperties = purpose match {
-    case ClientPurpose.Admin => ClientProperties.empty
-    case ClientPurpose.Consumer => ClientProperties.empty
-    case ClientPurpose.Producer => ClientProperties.empty
-  }
 
   // ---------------------------------------------------------------- TLS
 
@@ -179,11 +171,11 @@ object ClientPropertyRenderer {
         else Right(Some(entries.mkString(",")))
     }
 
-  private def validateStoreLocation(
-      location: String,
+  private def validateNonBlankNoControl(
+      value: String,
       field: String
   ): Either[NonEmptyList[ValidationError], String] =
-    if location.exists(Jaas.forbiddenCharacters.contains) then
+    if value.exists(Jaas.forbiddenCharacters.contains) then
       Left(
         NonEmptyList.one(
           ValidationError.Invariant(
@@ -192,13 +184,36 @@ object ClientPropertyRenderer {
           )
         )
       )
-    else if location.isBlank then
+    else if value.isBlank then
       Left(
         NonEmptyList.one(
           ValidationError.Invariant(field, "must not be blank")
         )
       )
-    else Right(location)
+    else Right(value)
+
+  private def renderFileBackedStore(
+      prefix: String,
+      storeType: StoreType,
+      source: StoreSource,
+      materializedPath: Option[String],
+      extra: Map[String, PropertyValue]
+  ): Either[NonEmptyList[ValidationError], ClientProperties] = {
+    val locationField = s"$prefix.location"
+    val resolvedLocation = source match {
+      case StoreSource.FromPath(location) => validateNonBlankNoControl(location, locationField)
+      case StoreSource.Inline(_) => materializedPath.toRight(missingPath(locationField))
+    }
+
+    resolvedLocation.map { location =>
+      ClientProperties.fromMap(
+        Map(
+          s"$prefix.type" -> PropertyValue.Plain(storeType.wireName),
+          locationField -> PropertyValue.Plain(location)
+        ) ++ extra
+      )
+    }
+  }
 
   private def renderTrustStore(
       ref: TrustStoreRef,
@@ -219,25 +234,8 @@ object ClientPropertyRenderer {
           ) ++ password
         )
 
-      case (storeType, StoreSource.FromPath(location)) =>
-        validateStoreLocation(location, "ssl.truststore.location").map { validLocation =>
-          ClientProperties.fromMap(
-            Map(
-              "ssl.truststore.type" -> PropertyValue.Plain(storeType.wireName),
-              "ssl.truststore.location" -> PropertyValue.Plain(validLocation)
-            ) ++ password
-          )
-        }
-
-      case (storeType, StoreSource.Inline(_)) =>
-        path.toRight(missingPath("ssl.truststore.location")).map { location =>
-          ClientProperties.fromMap(
-            Map(
-              "ssl.truststore.type" -> PropertyValue.Plain(storeType.wireName),
-              "ssl.truststore.location" -> PropertyValue.Plain(location)
-            ) ++ password
-          )
-        }
+      case (storeType, source) =>
+        renderFileBackedStore("ssl.truststore", storeType, source, path, password)
     }
   }
 
@@ -262,25 +260,8 @@ object ClientPropertyRenderer {
           ) ++ passwords
         )
 
-      case (storeType, StoreSource.FromPath(location)) =>
-        validateStoreLocation(location, "ssl.keystore.location").map { validLocation =>
-          ClientProperties.fromMap(
-            Map(
-              "ssl.keystore.type" -> PropertyValue.Plain(storeType.wireName),
-              "ssl.keystore.location" -> PropertyValue.Plain(validLocation)
-            ) ++ passwords
-          )
-        }
-
-      case (storeType, StoreSource.Inline(_)) =>
-        path.toRight(missingPath("ssl.keystore.location")).map { location =>
-          ClientProperties.fromMap(
-            Map(
-              "ssl.keystore.type" -> PropertyValue.Plain(storeType.wireName),
-              "ssl.keystore.location" -> PropertyValue.Plain(location)
-            ) ++ passwords
-          )
-        }
+      case (storeType, source) =>
+        renderFileBackedStore("ssl.keystore", storeType, source, path, passwords)
     }
   }
 
@@ -389,7 +370,7 @@ object ClientPropertyRenderer {
   ): Either[NonEmptyList[ValidationError], ClientProperties] = {
     val extra: Either[NonEmptyList[ValidationError], Map[String, PropertyValue]] = mechanism match {
       case SaslMechanism.Gssapi(serviceName, _, _, _, _) =>
-        validateKerberosServiceName(serviceName).map(valid =>
+        validateNonBlankNoControl(serviceName, "sasl.kerberos.service.name").map(valid =>
           Map("sasl.kerberos.service.name" -> PropertyValue.Plain(valid))
         )
 
@@ -438,41 +419,15 @@ object ClientPropertyRenderer {
     val jaas: Either[NonEmptyList[ValidationError], Secret[String]] =
       jaasFor(mechanism)
 
-    (extra, jaas) match {
-      case (Right(extraProperties), Right(jaasValue)) =>
-        Right(
-          ClientProperties.fromMap(
-            Map(
-              "sasl.mechanism" -> PropertyValue.Plain(mechanism.wireName),
-              "sasl.jaas.config" -> PropertyValue.Sensitive(jaasValue)
-            ) ++ extraProperties
-          )
-        )
-      case (Left(left), Left(right)) => Left(left ++ right.toList)
-      case (Left(left), _) => Left(left)
-      case (_, Left(right)) => Left(right)
-    }
+    (extra.toValidated, jaas.toValidated).mapN { (extraProperties, jaasValue) =>
+      ClientProperties.fromMap(
+        Map(
+          "sasl.mechanism" -> PropertyValue.Plain(mechanism.wireName),
+          "sasl.jaas.config" -> PropertyValue.Sensitive(jaasValue)
+        ) ++ extraProperties
+      )
+    }.toEither
   }
-
-  private def validateKerberosServiceName(
-      serviceName: String
-  ): Either[NonEmptyList[ValidationError], String] =
-    if serviceName.exists(Jaas.forbiddenCharacters.contains) then
-      Left(
-        NonEmptyList.one(
-          ValidationError.Invariant(
-            "sasl.kerberos.service.name",
-            "must not contain a control character (a line break or a tab)"
-          )
-        )
-      )
-    else if serviceName.isBlank then
-      Left(
-        NonEmptyList.one(
-          ValidationError.Invariant("sasl.kerberos.service.name", "must not be blank")
-        )
-      )
-    else Right(serviceName)
 
   private def validateAzureNamespace(
       namespace: String

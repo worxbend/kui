@@ -58,7 +58,11 @@ final class SystemProfileAccessSuite extends KuiIOSuite {
         )
       )
 
-  test("admits System principals on cluster.profile and cluster.stream via authorize and authorizeSegments") {
+  test(
+    "admits System principals on cluster.list, cluster.profile, and cluster.stream via authorize, authorizeSegments, and isClusterVisible"
+  ) {
+    val listPath = "/internal/v1/clusters"
+    val listSegments = List("internal", "v1", "clusters")
     val profilePath = "/internal/v1/clusters/prod/profile"
     val profileSegments = List("internal", "v1", "clusters", "prod", "profile")
     val streamPath = "/internal/v1/clusters/stream"
@@ -71,6 +75,17 @@ final class SystemProfileAccessSuite extends KuiIOSuite {
       )
 
       for {
+        listAuth <- guard.authorize(SystemPrincipal, ClusterEndpoints.listClusters, listPath)
+        listSeg <- guard.authorizeSegments(
+          SystemPrincipal,
+          ClusterEndpoints.listClusters,
+          listPath,
+          listSegments
+        )
+        listVisibleSystem <- guard.isClusterVisible(SystemPrincipal, ClusterEndpoints.listClusters, Prod)
+        listVisibleHuman <- guard.isClusterVisible(UnprivilegedHuman, ClusterEndpoints.listClusters, Prod)
+        profileVisibleSystem <- guard.isClusterVisible(SystemPrincipal, ProfileEndpoints.profile, Prod)
+        profileVisibleHuman <- guard.isClusterVisible(UnprivilegedHuman, ProfileEndpoints.profile, Prod)
         profileAuth <- guard.authorize(SystemPrincipal, ProfileEndpoints.profile, profilePath)
         profileSeg <- guard.authorizeSegments(
           SystemPrincipal,
@@ -80,11 +95,19 @@ final class SystemProfileAccessSuite extends KuiIOSuite {
         )
         streamAuth <- guard.authorize(SystemPrincipal, streamEndpoint, streamPath)
         streamSeg <- guard.authorizeSegments(SystemPrincipal, streamEndpoint, streamPath, streamSegments)
+        warns <- logger.entries.map(_.filter(_.level == "warn"))
       } yield {
+        assertEquals(listAuth, Right(()))
+        assertEquals(listSeg, Right(()))
+        assertEquals(listVisibleSystem, true)
+        assertEquals(listVisibleHuman, false)
+        assertEquals(profileVisibleSystem, true)
+        assertEquals(profileVisibleHuman, false)
         assertEquals(profileAuth, Right(()))
         assertEquals(profileSeg, Right(()))
         assertEquals(streamAuth, Right(()))
         assertEquals(streamSeg, Right(()))
+        assertEquals(warns, Nil, s"expected zero WARN logs from isClusterVisible filtering: $warns")
       }
     }
   }

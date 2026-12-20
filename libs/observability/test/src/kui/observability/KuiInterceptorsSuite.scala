@@ -140,6 +140,44 @@ final class KuiInterceptorsSuite extends CatsEffectSuite {
     }
   }
 
+  test("duplicate X-Kui-Correlation-Id headers are normalized instead of failing with DecodeResult.Multiple") {
+    withStub { (backend, _) =>
+      for {
+        identical <- basicRequest
+          .get(uri"http://x/correlation")
+          .header(Correlation.HeaderName, "same-id-1", DuplicateHeaderBehavior.Add)
+          .header(Correlation.HeaderName.toLowerCase, "same-id-1", DuplicateHeaderBehavior.Add)
+          .response(asStringAlways)
+          .send(backend)
+        conflicting <- basicRequest
+          .get(uri"http://x/correlation")
+          .header(Correlation.HeaderName, "first-id-1", DuplicateHeaderBehavior.Add)
+          .header(Correlation.HeaderName, "second-id-2", DuplicateHeaderBehavior.Add)
+          .response(asStringAlways)
+          .send(backend)
+        validPlusInvalid <- basicRequest
+          .get(uri"http://x/correlation")
+          .header(Correlation.HeaderName, "first-valid-1", DuplicateHeaderBehavior.Add)
+          .header(Correlation.HeaderName, "invalid header\r\nvalue", DuplicateHeaderBehavior.Add)
+          .response(asStringAlways)
+          .send(backend)
+      } yield {
+        assertEquals(identical.code.code, 200)
+        assertEquals(identical.body, "same-id-1")
+
+        assertEquals(conflicting.code.code, 200)
+        assertNotEquals(conflicting.body, "first-id-1")
+        assertNotEquals(conflicting.body, "second-id-2")
+        assertEquals(conflicting.body.length, 16)
+
+        assertEquals(validPlusInvalid.code.code, 200)
+        assertNotEquals(validPlusInvalid.body, "first-valid-1")
+        assert(!validPlusInvalid.body.contains("invalid"), validPlusInvalid.body)
+        assertEquals(validPlusInvalid.body.length, 16)
+      }
+    }
+  }
+
   // ---------------------------------------------------------------------------------------------
   // Tracing
   // ---------------------------------------------------------------------------------------------

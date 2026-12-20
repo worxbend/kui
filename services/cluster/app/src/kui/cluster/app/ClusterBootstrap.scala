@@ -1,10 +1,12 @@
 package kui.cluster.app
 
+import java.time.Instant
+
 import scala.concurrent.duration.*
 
 import cats.Parallel
 import cats.data.NonEmptyList
-import cats.effect.kernel.{Async, Resource}
+import cats.effect.kernel.{Async, Clock, Resource}
 import cats.syntax.all.*
 import fs2.io.file.Files
 import org.typelevel.log4cats.{LoggerFactory, StructuredLogger}
@@ -12,13 +14,18 @@ import org.typelevel.log4cats.{LoggerFactory, StructuredLogger}
 import kui.cache.CacheMetrics
 import kui.cluster.application.*
 import kui.cluster.domain.{
+  ClockPort,
   ClusterAdmin as ClusterAdminPort,
   ClusterProfile,
   ProfileOrigin,
   ProfileVersion,
   StoreHealth
 }
-import kui.cluster.infrastructure.store.{ClusterConfigStoreAdapter, ProfileChangeListener}
+import kui.cluster.infrastructure.store.{
+  ClusterConfigStoreAdapter,
+  ProfileChangeListener,
+  StoredUiSettingsAdapter
+}
 import kui.cluster.infrastructure.{
   ClusterAdminAdapter,
   ClusterAdminClients,
@@ -78,7 +85,8 @@ object ClusterBootstrap {
       probe: ClusterProbeUseCase[F],
       capabilities: CapabilityReportUseCase[F],
       health: F[StoreHealth],
-      storeMode: String
+      storeMode: String,
+      uiSettings: UiSettingsUseCase[F]
   )
 
   /** The `client.id` prefix this process uses for its store clients, so a broker's connection list names it.
@@ -145,7 +153,7 @@ object ClusterBootstrap {
       configStore <- ConfigStoreResource.resource[F](store, StoreClientId, logger)
       clusterStore <- ClusterConfigStoreAdapter.resource[F](configStore, logger)
       // Step 4. The registry resolves once here, before anything downstream exists.
-      registry <- ClusterRegistry.make[F](statics, clusterStore, ClusterWiring.clock[F], logger)
+      registry <- ClusterRegistry.make[F](statics, clusterStore, clock[F], logger)
       _ <- Resource.eval(logResolved[F](registry, logger))
       // Step 5. The admin clients. The pool creates one per cluster on first use rather than eagerly: a
       // cluster whose address is wrong must not delay - or prevent - the start of the other nine.
@@ -186,19 +194,25 @@ object ClusterBootstrap {
       // the only one of them would look like no change at all — and it hands its list straight to the
       // registry rather than asking it to list and decode the whole store a second time.
       resolved <- Resource.eval(registry.snapshot)
-      _ <- ProfileChangeListener.resource[F](
+      reconciler <- ProfileChangeListener.reconcilerResource[F](
         clusterStore,
         profiles => registry.applyStored(profiles).void,
         logger,
         initial = storedVersions(resolved)
       )
       // Catch up any store changes that arrived between `ClusterRegistry.make` and registering the
-      // change listener above so readiness reflects them immediately.
-      _ <- Resource.eval(registry.reload.void)
+      // change listener above so readiness reflects them immediately, then synchronize the listener's
+      // known versions with the caught-up snapshot.
+      caughtUp <- Resource.eval(registry.reload)
+      _ <- Resource.eval(reconciler.syncKnown(storedVersions(caughtUp)))
       topology = ClusterTopologyUseCase.make[F](registry, snapshots, logger)
       brokers = BrokerDetailUseCase.make[F](registry, snapshots, admin, logger)
       capabilities = CapabilityReportUseCase.make[F](registry, snapshots)
       write = ClusterWriteUseCase.make[F](registry, clusterStore, logger)
+      uiSettings = new UiSettingsUseCase[F](
+        registry,
+        UiSettingsStore.fromRepository(new StoredUiSettingsAdapter[F](configStore))
+      )
       // The connectivity probe. It takes the raw `KafkaClusterAdmin` rather than `admin` above, because it
       // must not be traced and retried as a read: it is a bounded yes/no with its own five-second timeout,
       // concurrency bulkhead, and URL policy enforcement against caller-supplied bootstrap servers.
@@ -219,8 +233,20 @@ object ClusterBootstrap {
       probe = probe,
       capabilities = capabilities,
       health = clusterStore.health,
-      storeMode = ClusterWiring.storeModeOf(store)
+      storeMode = storeModeOf(store),
+      uiSettings = uiSettings
     )
+
+  /** Which metadata store this deployment has: `kafka`, `file`, or none at all. */
+  def storeModeOf(store: StoreConfig): String =
+    if store.kafka.isDefined then "kafka"
+    else if store.dir.isDefined then "file"
+    else "none"
+
+  /** The domain's clock port, over the effect's own clock. */
+  def clock[F[_]: Clock]: ClockPort[F] = new ClockPort[F] {
+    def now: F[Instant] = Clock[F].realTimeInstant
+  }
 
   /** The checks behind `/health/ready`, in the order an operator wants to read them.
     *

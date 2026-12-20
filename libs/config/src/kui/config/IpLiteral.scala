@@ -34,8 +34,18 @@ object IpLiteral {
     if len < 7 || len > 15 then None
     else {
       @tailrec
-      def loop(pos: Int, octetIndex: Int, acc: List[Byte]): Option[Array[Byte]] =
-        if octetIndex == 4 then if pos == len then Some(acc.reverse.toArray) else None
+      def loop(pos: Int, octetIndex: Int, packed: Int): Option[Array[Byte]] =
+        if octetIndex == 4 then
+          if pos == len then
+            Some(
+              Array(
+                ((packed >>> 24) & 0xff).toByte,
+                ((packed >>> 16) & 0xff).toByte,
+                ((packed >>> 8) & 0xff).toByte,
+                (packed & 0xff).toByte
+              )
+            )
+          else None
         else if pos >= len then None
         else {
           val dotAt = raw.indexOf('.', pos)
@@ -44,16 +54,17 @@ object IpLiteral {
             else if dotAt >= 0 then -1
             else len
           if end < 0 then None
-          else
-            parseDecimalOctet(raw, pos, end) match {
-              case None => None
-              case Some(octet) =>
-                val nextPos = if octetIndex < 3 then end + 1 else end
-                loop(nextPos, octetIndex + 1, octet.toByte :: acc)
+          else {
+            val octet = parseDecimalOctet(raw, pos, end)
+            if octet < 0 then None
+            else {
+              val nextPos = if octetIndex < 3 then end + 1 else end
+              loop(nextPos, octetIndex + 1, (packed << 8) | octet)
             }
+          }
         }
 
-      loop(0, 0, Nil)
+      loop(0, 0, 0)
     }
   }
 
@@ -88,17 +99,17 @@ object IpLiteral {
     }
   }
 
-  private def parseDecimalOctet(s: String, start: Int, end: Int): Option[Int] = {
+  private def parseDecimalOctet(s: String, start: Int, end: Int): Int = {
     val width = end - start
-    if width < 1 || width > 3 || (width > 1 && s.charAt(start) == '0') then None
+    if width < 1 || width > 3 || (width > 1 && s.charAt(start) == '0') then -1
     else {
       @tailrec
-      def loop(i: Int, value: Int): Option[Int] =
-        if i == end then if value <= 255 then Some(value) else None
+      def loop(i: Int, value: Int): Int =
+        if i == end then if value <= 255 then value else -1
         else {
           val ch = s.charAt(i)
           if ch >= '0' && ch <= '9' then loop(i + 1, value * 10 + (ch - '0'))
-          else None
+          else -1
         }
 
       loop(start, 0)
@@ -168,11 +179,21 @@ object IpLiteral {
       right: List[Int],
       ipv4: Option[Array[Byte]]
   ): Array[Byte] = {
-    val hexGroups = left ::: List.fill(zeroGroups)(0) ::: right
-    val hexBytes = hexGroups.flatMap(g => List(((g >> 8) & 0xff).toByte, (g & 0xff).toByte))
-    ipv4 match {
-      case Some(v4) => (hexBytes ++ v4.toList).toArray
-      case None => hexBytes.toArray
-    }
+    val out = new Array[Byte](16)
+
+    @tailrec
+    def writeGroups(groups: List[Int], offset: Int): Int =
+      groups match {
+        case head :: tail =>
+          out(offset) = ((head >> 8) & 0xff).toByte
+          out(offset + 1) = (head & 0xff).toByte
+          writeGroups(tail, offset + 2)
+        case Nil => offset
+      }
+
+    val afterLeft = writeGroups(left, 0)
+    val afterRight = writeGroups(right, afterLeft + (zeroGroups << 1))
+    ipv4.foreach(v4 => System.arraycopy(v4, 0, out, afterRight, 4))
+    out
   }
 }

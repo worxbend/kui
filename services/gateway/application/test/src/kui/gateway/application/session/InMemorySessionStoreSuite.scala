@@ -87,13 +87,19 @@ final class InMemorySessionStoreSuite extends CatsEffectSuite {
         rotated <- sessions.rotate(original.id, now)
         oldStillWorks <- sessions.get(original.id, now)
         newWorks <- sessions.get(rotated.get.id, now)
-      } yield (rotated.map(_.id), oldStillWorks, newWorks.isDefined)
+      } yield (original, rotated, oldStillWorks, newWorks)
     }
 
-    program.map { (rotatedId, oldStillWorks, newWorks) =>
-      assertNotEquals(rotatedId, None)
+    program.map { (original, rotated, oldStillWorks, newWorks) =>
+      assertNotEquals(rotated.map(_.id), None)
+      assertNotEquals(rotated.map(_.id), Some(original.id), "rotation must issue a fresh session id")
+      assertNotEquals(
+        rotated.map(_.csrfSecret.value),
+        Some(original.csrfSecret.value),
+        "rotation must issue a fresh CSRF secret alongside the new session id"
+      )
       assertEquals(oldStillWorks, None, "a stolen pre-rotation id must be worthless")
-      assert(newWorks)
+      assertEquals(newWorks.map(_.csrfSecret.value), rotated.map(_.csrfSecret.value))
     }
   }
 

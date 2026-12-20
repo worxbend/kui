@@ -1,9 +1,8 @@
 package kui.metrics.api
 
-import java.time.Instant
-
 import kui.contracts.Section
 import kui.contracts.capability.ReasonCode
+import kui.kernel.error.ApplicationError
 import kui.metrics.application.MetricsReading
 import kui.metrics.contract.dto.*
 import kui.metrics.domain.*
@@ -119,10 +118,9 @@ object MetricsMapping {
   def sectionOf[A, B](reading: MetricsReading[A])(toDto: A => B): Section[B] = reading match {
     case MetricsReading.Measured(value, at) => Section.Ok(toDto(value), at)
     case MetricsReading.NotMeasured(_) => Section.NotConfigured
-    case MetricsReading.Unreadable(failure, at) => unavailable(failure.message, ReasonCode.of(failure), at)
+    case MetricsReading.Unreadable(failure: ApplicationError.Unsupported, at) =>
+      Section.Unavailable(ReasonCode.NotConfigured, failure.message, Some(at))
+    case MetricsReading.Unreadable(failure, at) => Section.fromEither(Left(failure), at)
     case MetricsReading.Stale(value, at) => Section.Stale(toDto(value), at, ReasonCode.UpstreamUnavailable)
   }
-
-  private def unavailable[B](message: String, reason: ReasonCode, at: Instant): Section[B] =
-    Section.Unavailable(reason, message, Some(at))
 }

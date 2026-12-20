@@ -1,5 +1,7 @@
 package kui.http.principal
 
+import scala.annotation.tailrec
+
 import cats.effect.kernel.{Async, Clock, Sync}
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
@@ -10,7 +12,7 @@ import sttp.tapir.json.circe.jsonBody
 import sttp.tapir.server.interceptor.decodefailure.{DecodeFailureHandler, DecodeFailureInterceptor}
 import sttp.tapir.server.interceptor.{DecodeFailureContext, Interceptor}
 import sttp.tapir.server.model.ValuedEndpointOutput
-import sttp.tapir.{header, statusCode, EndpointIO, EndpointInput, EndpointOutput}
+import sttp.tapir.{header, statusCode, DecodeResult, EndpointIO, EndpointInput, EndpointOutput}
 
 import kui.contracts.ErrorEnvelope.given
 import kui.contracts.{ErrorEnvelope, KuiEndpoint}
@@ -81,9 +83,11 @@ object PrincipalInterceptor {
     new DecodeFailureInterceptor[F](handler[F](logger, rejections))
 
   /** Whether this failure is about the principal header rather than about the request's own fields. */
+  @tailrec
   def isPrincipalHeader(input: EndpointInput[?]): Boolean =
     input match {
       case headerInput: EndpointIO.Header[?] => headerInput.name == KuiEndpoint.PrincipalHeader
+      case EndpointInput.Auth(wrapped, _, _, _) => isPrincipalHeader(wrapped)
       case _ => false
     }
 
@@ -99,18 +103,29 @@ object PrincipalInterceptor {
         else respond[F](logger, rejections, ctx).map(Some(_))
     }
 
+  private val MalformedMetricLabel: String =
+    PrincipalError.Malformed("header decode failure").metricLabel
+
+  private def reasonFor(failure: DecodeResult.Failure): String =
+    failure match {
+      case DecodeResult.Missing => PrincipalError.Missing.metricLabel
+      case _: DecodeResult.Multiple[?] | _: DecodeResult.Error | _: DecodeResult.InvalidValue |
+          _: DecodeResult.Mismatch =>
+        MalformedMetricLabel
+    }
+
   /** The 401, with the same body [[PrincipalVerification]] produces and the same counter incremented.
     *
-    * `PrincipalError.Missing` is the reason recorded, because that is precisely what happened, and it is the
-    * label an operator needs to tell "the gateway is not sending the header at all" apart from "the gateway
-    * is sending one this service cannot verify".
+    * A missing header records `PrincipalError.Missing` while duplicate or malformed header decode failures
+    * record `PrincipalError.Malformed`, keeping the 401 wire response byte-identical while letting operators
+    * tell "the gateway is not sending the header at all" apart from "a broken or duplicate header arrived".
     */
   private def respond[F[_]: Sync](
       logger: StructuredLogger[F],
       rejections: Counter[F, Long],
       ctx: DecodeFailureContext
   ): F[ValuedEndpointOutput[?]] = {
-    val reason = PrincipalError.Missing.metricLabel
+    val reason = reasonFor(ctx.failure)
 
     for {
       correlationId <- kui.http.ErrorInterceptor.correlationIdOf[F](ctx.request)

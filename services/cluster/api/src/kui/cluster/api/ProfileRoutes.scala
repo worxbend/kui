@@ -162,15 +162,9 @@ object ProfileRoutes {
       principal: kui.security.Principal,
       guard: RbacGuard[F]
   ): Stream[F, SseEvent] =
-    changes[F](registry).evalFilter(event =>
-      event.data.hcursor.get[String]("id") match {
-        case Left(_) => false.pure[F]
-        case Right(id) =>
-          guard
-            .authorize(principal, ProfileEndpoints.profile, s"/internal/v1/clusters/$id/profile")
-            .map(_.isRight)
-      }
-    )
+    changeDtos[F](registry)
+      .evalFilter(change => guard.isClusterVisible(principal, ProfileEndpoints.profile, change.id))
+      .map(encodeChange)
 
   /** The registry's snapshots, as the differences between them.
     *
@@ -180,12 +174,7 @@ object ProfileRoutes {
     * consumer already fetched, not a change to it.
     */
   def changes[F[_]: Async](registry: ClusterRegistry[F]): Stream[F, SseEvent] =
-    registry.changes.zipWithPrevious
-      .flatMap((previous, current) =>
-        Stream
-          .eval(Clock[F].realTimeInstant)
-          .flatMap(now => Stream.emits(previous.toList.flatMap(diff(_, current, now))))
-      )
+    changeDtos[F](registry).map(encodeChange)
 
   /** What changed between two registry snapshots, in cluster id order.
     *
@@ -193,7 +182,22 @@ object ProfileRoutes {
     * must make every consumer drop its clients, and "I have heard nothing about it" is indistinguishable from
     * a healthy quiet cluster.
     */
-  def diff(previous: RegistrySnapshot, current: RegistrySnapshot, at: Instant): List[SseEvent] = {
+  def diff(previous: RegistrySnapshot, current: RegistrySnapshot, at: Instant): List[SseEvent] =
+    diffDtos(previous, current, at).map(encodeChange)
+
+  private def changeDtos[F[_]: Async](registry: ClusterRegistry[F]): Stream[F, ClusterChangeDto] =
+    registry.changes.zipWithPrevious
+      .flatMap((previous, current) =>
+        Stream
+          .eval(Clock[F].realTimeInstant)
+          .flatMap(now => Stream.emits(previous.toList.flatMap(diffDtos(_, current, now))))
+      )
+
+  private def diffDtos(
+      previous: RegistrySnapshot,
+      current: RegistrySnapshot,
+      at: Instant
+  ): List[ClusterChangeDto] = {
     val updated = current.profiles.toList.collect {
       case (id, profile) if !previous.profiles.get(id).contains(profile) =>
         ClusterChangeDto(id, profile.version.value, ClusterChangeDto.Updated, at)
@@ -204,8 +208,9 @@ object ProfileRoutes {
         ClusterChangeDto(id, profile.version.value, ClusterChangeDto.Removed, at)
     }
 
-    (updated ++ removed)
-      .sortBy(change => change.id.value)
-      .map(change => SseEvent.data(ClusterStreamEndpoint.EventName, change.asJson))
+    (updated ++ removed).sortBy(change => change.id.value)
   }
+
+  private def encodeChange(change: ClusterChangeDto): SseEvent =
+    SseEvent.data(ClusterStreamEndpoint.EventName, change.asJson)
 }

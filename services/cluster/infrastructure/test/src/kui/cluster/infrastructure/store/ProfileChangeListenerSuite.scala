@@ -525,6 +525,110 @@ final class ProfileChangeListenerSuite extends KuiIOSuite {
     TestControl.executeEmbed(scenario)
   }
 
+  test("syncKnown adopts gap additions and deletions so subsequent changes reconcile accurately") {
+    val prod = profile("prod", 1L)
+    val staging = profile("staging", 2L)
+
+    TestControl.executeEmbed(
+      for {
+        reconciled <- Ref.of[IO, List[List[ClusterProfile]]](Nil)
+        result <- listening(
+          profiles => reconciled.update(_ :+ profiles),
+          initial = Map(prod.id -> prod.version)
+        ) { (listener, store) =>
+          for {
+            // Simulate startup gap: `prod` was deleted and `staging@v2` was added before `onChange`
+            // registered, then caught up by `registry.reload` and passed to `syncKnown`.
+            _ <- listener.syncKnown(Map(staging.id -> staging.version))
+            afterSync <- listener.known
+            // Now delete `staging` — the listener must recognize `staging` as known and reconcile `Nil`.
+            _ <- store.push(
+              StoreChange.Deleted(
+                ClusterConfigStoreAdapter.keyFor(staging.id).toOption.get,
+                3L,
+                StubConfigStore.At
+              )
+            )
+            _ <- eventually(reconciled.get)(_.nonEmpty)
+            afterDelete <- eventually(listener.known)(_.isEmpty)
+          } yield (afterSync, afterDelete)
+        }
+        calls <- reconciled.get
+      } yield {
+        assertEquals(result._1, Map(staging.id -> staging.version))
+        assertEquals(result._2, Map.empty[ClusterId, ProfileVersion])
+        assertEquals(calls, List(Nil))
+      }
+    )
+  }
+
+  test("syncKnown preserves concurrent worker additions, updates, and removals without regressing") {
+    val prod = profile("prod", 1L)
+    val prodNewer = profile("prod", 4L)
+    val added = profile("added", 1L)
+    val gapCluster = profile("gap", 2L)
+
+    TestControl.executeEmbed(
+      listening(_ => IO.unit, initial = Map(prod.id -> prod.version)) { (listener, store) =>
+        for {
+          // Concurrent live worker event arrives before `syncKnown`: `prod` advances to v4 and `added@v1` appears.
+          _ <- store.hold(recordFor(prodNewer, 4L))
+          _ <- store.hold(recordFor(added, 1L))
+          _ <- store.push(StoreChange.Upserted(recordFor(added, 1L)))
+          _ <- eventually(listener.known)(m =>
+            m.get(prod.id).contains(prodNewer.version) && m.get(added.id).contains(added.version)
+          )
+          // Catch-up snapshot from slightly earlier reload has `prod@v2` and `gap@v2` (no `added`).
+          _ <- listener.syncKnown(
+            Map(prod.id -> ProfileVersion.unsafe(2L), gapCluster.id -> gapCluster.version)
+          )
+          known <- listener.known
+        } yield {
+          assertEquals(known.get(prod.id), Some(prodNewer.version))
+          assertEquals(known.get(added.id), Some(added.version))
+          assertEquals(known.get(gapCluster.id), Some(gapCluster.version))
+        }
+      }
+    )
+  }
+
+  test("reconcilerResource reconciles changes and syncKnown without allocating a subscriber hub") {
+    val prod = profile("prod", 1L)
+
+    TestControl.executeEmbed(
+      for {
+        store <- StubConfigStore()
+        logger <- FakeStructuredLogger[IO]
+        reconciled <- Ref.of[IO, List[List[ClusterProfile]]](Nil)
+        result <- ClusterConfigStoreAdapter
+          .resource[IO](store, logger)
+          .flatMap(adapter =>
+            ProfileChangeListener.reconcilerResource[IO](
+              adapter,
+              profiles => reconciled.update(_ :+ profiles),
+              logger
+            )
+          )
+          .use { reconciler =>
+            for {
+              emptyChanges <- reconciler.changes.compile.toList
+              _ <- store.hold(recordFor(prod, 1L))
+              _ <- store.push(StoreChange.Upserted(recordFor(prod, 1L)))
+              knownAfterAdd <- eventually(reconciler.known)(_.contains(prod.id))
+              _ <- reconciler.syncKnown(Map(prod.id -> ProfileVersion.unsafe(5L)))
+              knownAfterSync <- reconciler.known
+            } yield (emptyChanges, knownAfterAdd, knownAfterSync)
+          }
+        calls <- reconciled.get
+      } yield {
+        assertEquals(result._1, Nil)
+        assertEquals(result._2.get(prod.id), Some(prod.version))
+        assertEquals(result._3.get(prod.id), Some(ProfileVersion.unsafe(5L)))
+        assertEquals(calls.size, 1)
+      }
+    )
+  }
+
   /** Pushes clusters nobody has seen until one comes back, which is the first moment the subscription in
     * `changes` is known to be registered. Each attempt uses a fresh id so that every push is a genuine
     * addition: re-pushing one the listener has already recorded publishes nothing at all, which is why

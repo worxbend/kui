@@ -1,18 +1,21 @@
 package kui.http.health
 
+import scala.compiletime.asMatchable
+
 import cats.Parallel
 import cats.effect.kernel.{Clock, Ref, Temporal}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import sttp.model.StatusCode
 import sttp.tapir.*
-import sttp.tapir.json.circe.jsonBody
+import sttp.tapir.json.circe.{circeCodec, jsonBody}
 import sttp.tapir.server.ServerEndpoint
 
-import kui.contracts.ErrorEnvelope
 import kui.contracts.ErrorEnvelope.given
 import kui.contracts.capability.ServiceCapabilities
 import kui.contracts.health.{CheckResult, LivenessReport, ReadinessReport}
+import kui.contracts.{ErrorDetail, ErrorEnvelope}
+import kui.kernel.error.ErrorCode
 
 /** The three endpoints every KUI service exposes, implemented once.
   *
@@ -88,11 +91,123 @@ object HealthEndpoints {
       .name("health.live")
       .description("Whether the process should be restarted. Never depends on an upstream.")
 
+  private val readinessReportJsonCodec: Codec.JsonCodec[ReadinessReport] =
+    circeCodec[ReadinessReport]
+
+  private val errorEnvelopeJsonCodec: Codec.JsonCodec[ErrorEnvelope] =
+    circeCodec[ErrorEnvelope]
+
+  private[health] def envelopeFromReport(report: ReadinessReport): ErrorEnvelope = {
+    val failing = report.checks.filterNot(_.healthy)
+    val message =
+      if failing.isEmpty then "service is not ready"
+      else s"service is not ready: ${failing.map(_.name).mkString(", ")}"
+    val details = failing.map { check =>
+      ErrorDetail(
+        field = Some(check.name),
+        restrictions = List(check.detail.filter(_.nonEmpty).getOrElse("unhealthy"))
+      )
+    }
+    ErrorEnvelope(
+      code = ErrorCode.UpstreamUnavailable.wire,
+      message = message,
+      details = details,
+      correlationId = "",
+      timestamp = report.at,
+      retryable = ErrorCode.UpstreamUnavailable.retryable
+    )
+  }
+
+  private val unreadyPayloadJsonCodec: Codec.JsonCodec[Either[ReadinessReport, ErrorEnvelope]] = {
+    given Schema[Either[ReadinessReport, ErrorEnvelope]] =
+      summon[Schema[ReadinessReport]].as[Either[ReadinessReport, ErrorEnvelope]]
+
+    Codec.json[Either[ReadinessReport, ErrorEnvelope]] { raw =>
+      readinessReportJsonCodec.decode(raw) match {
+        case DecodeResult.Value(report) => DecodeResult.Value(Left(report))
+        case reportFailure =>
+          errorEnvelopeJsonCodec.decode(raw) match {
+            case DecodeResult.Value(envelope) => DecodeResult.Value(Right(envelope))
+            case _ => reportFailure.map(Left(_))
+          }
+      }
+    } {
+      case Left(report) => readinessReportJsonCodec.encode(report)
+      case Right(envelope) => errorEnvelopeJsonCodec.encode(envelope)
+    }
+  }
+
+  private val unreadyEnvelopeJsonCodec: Codec.JsonCodec[ErrorEnvelope] = {
+    given Schema[ErrorEnvelope] = summon[Schema[ReadinessReport]].as[ErrorEnvelope]
+
+    Codec.json[ErrorEnvelope] { raw =>
+      unreadyPayloadJsonCodec.decode(raw).map(_.fold(envelopeFromReport, identity))
+    }(errorEnvelopeJsonCodec.encode)
+  }
+
+  private val unreadyPayloadBody: EndpointIO.Body[String, Either[ReadinessReport, ErrorEnvelope]] =
+    customCodecJsonBody[Either[ReadinessReport, ErrorEnvelope]](using unreadyPayloadJsonCodec)
+
+  private val unreadyEnvelopeBody: EndpointIO.Body[String, ErrorEnvelope] =
+    customCodecJsonBody[ErrorEnvelope](using unreadyEnvelopeJsonCodec)
+
   val ready: PublicEndpoint[Unit, ErrorEnvelope, ReadinessReport, Any] =
     endpoint.get
       .in("health" / "ready")
       .out(jsonBody[ReadinessReport])
-      .errorOut(jsonBody[ErrorEnvelope])
+      .errorOut(
+        oneOf[ErrorEnvelope](
+          oneOfVariantValueMatcher(
+            StatusCode.ServiceUnavailable,
+            unreadyEnvelopeBody
+              .description("Service is not ready; body is a ReadinessReport (or an ErrorEnvelope).")
+          ) { case value =>
+            value.asMatchable match {
+              case envelope: ErrorEnvelope => envelope.code == ErrorCode.UpstreamUnavailable.wire
+              case _ => false
+            }
+          },
+          oneOfDefaultVariant(jsonBody[ErrorEnvelope])
+        )
+      )
+      .name("health.ready")
+      .description("Whether the service can serve requests now, and which checks say otherwise.")
+
+  /** The same readiness endpoint, preserving the structured 503 [[ReadinessReport]] in `Left(report)` for
+    * callers that want individual check results without flattening them into an [[ErrorEnvelope]].
+    *
+    * A 503 response carrying a proxy-generated [[ErrorEnvelope]] falls back to `Right(envelope)`, as do all
+    * other non-2xx error responses.
+    */
+  val readyStatus: PublicEndpoint[Unit, Either[ReadinessReport, ErrorEnvelope], ReadinessReport, Any] =
+    endpoint.get
+      .in("health" / "ready")
+      .out(jsonBody[ReadinessReport])
+      .errorOut(
+        oneOf[Either[ReadinessReport, ErrorEnvelope]](
+          oneOfVariantValueMatcher(
+            StatusCode.ServiceUnavailable,
+            unreadyPayloadBody
+              .description("Service is not ready; body is a ReadinessReport (or an ErrorEnvelope).")
+          ) { case value =>
+            value.asMatchable match {
+              case Left(_) => true
+              case Right(inner) =>
+                inner.asMatchable match {
+                  case envelope: ErrorEnvelope => envelope.code == ErrorCode.UpstreamUnavailable.wire
+                  case _ => false
+                }
+              case _ => false
+            }
+          },
+          oneOfDefaultVariant(
+            jsonBody[ErrorEnvelope].map[Either[ReadinessReport, ErrorEnvelope]](Right(_)) {
+              case Right(envelope) => envelope
+              case Left(report) => envelopeFromReport(report)
+            }
+          )
+        )
+      )
       .name("health.ready")
       .description("Whether the service can serve requests now, and which checks say otherwise.")
 
@@ -107,20 +222,16 @@ object HealthEndpoints {
   private def liveRoute[F[_]: Temporal]: ServerEndpoint[Any, F] =
     live.serverLogicSuccess[F](_ => Clock[F].realTimeInstant.map(LivenessReport.at))
 
-  /** The served readiness route adds the status code to the body, so that a load balancer can read the
-    * verdict without parsing JSON. The description above stays body-only, because a client decodes the body
-    * and reads the status from the response it already has.
+  /** The served readiness route answers 200 when ready and 503 when not, both with a [[ReadinessReport]] JSON
+    * body, so load balancers can read the status without parsing JSON and callers using [[ready]] or
+    * [[readyStatus]] decode the 503 body without failing.
     */
   private def readyRoute[F[_]: {Temporal, Parallel}](
       checks: List[ReadinessCheck[F]]
   ): ServerEndpoint[Any, F] =
-    endpoint.get
-      .in("health" / "ready")
-      .out(statusCode.and(jsonBody[ReadinessReport]))
-      .errorOut(jsonBody[ErrorEnvelope])
-      .name("health.ready")
-      .description("Whether the service can serve requests now, and which checks say otherwise.")
-      .serverLogicSuccess[F](_ => report(checks).map(r => (statusOf(r), r)))
+    readyStatus.serverLogic[F](_ =>
+      report(checks).map(r => if statusOf(r) == StatusCode.Ok then Right(r) else Left(Left(r)))
+    )
 
   private def capabilitiesRoute[F[_]](reported: F[ServiceCapabilities]): ServerEndpoint[Any, F] =
     capabilities.serverLogicSuccess[F](_ => reported)

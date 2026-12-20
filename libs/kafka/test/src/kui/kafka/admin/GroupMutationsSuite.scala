@@ -12,7 +12,8 @@ import org.apache.kafka.clients.admin.{
   Admin,
   AlterConsumerGroupOffsetsResult,
   DeleteConsumerGroupOffsetsResult,
-  DeleteConsumerGroupsResult
+  DeleteConsumerGroupsResult,
+  KuiTestAdminResults
 }
 import org.apache.kafka.common.errors.*
 import org.apache.kafka.common.protocol.Errors
@@ -54,20 +55,14 @@ final class GroupMutationsSuite extends ScalaCheckSuite {
     TopicPartition(TopicName.unsafe("orders"), PartitionId.unsafe(n))
 
   private def alterResult(failure: Option[Throwable]): AlterConsumerGroupOffsetsResult = {
-    val outcome =
-      failure match {
-        case None =>
-          KafkaFuture.completedFuture(Map.empty[KafkaTopicPartition, Errors].asJava)
-        case Some(error) =>
-          val future =
-            new org.apache.kafka.common.internals.KafkaFutureImpl[java.util.Map[KafkaTopicPartition, Errors]]
-          future.completeExceptionally(error)
-          future
-      }
+    val outcome: KafkaFuture[java.util.Map[KafkaTopicPartition, Errors]] = failure match {
+      case None =>
+        KafkaFuture.completedFuture(Map.empty[KafkaTopicPartition, Errors].asJava)
+      case Some(error) =>
+        KuiTestAdminResults.failed[java.util.Map[KafkaTopicPartition, Errors]](error)
+    }
 
-    val constructor = classOf[AlterConsumerGroupOffsetsResult].getDeclaredConstructors.head
-    constructor.setAccessible(true)
-    constructor.newInstance(outcome).asInstanceOf[AlterConsumerGroupOffsetsResult]
+    KuiTestAdminResults.alterConsumerGroupOffsets(outcome)
   }
 
   private def alterPort(failure: Option[Throwable]) =
@@ -83,15 +78,10 @@ final class GroupMutationsSuite extends ScalaCheckSuite {
       case None =>
         KafkaFuture.completedFuture(partitions.iterator.map(_ -> Errors.NONE).toMap.asJava)
       case Some(error) =>
-        val future =
-          new org.apache.kafka.common.internals.KafkaFutureImpl[java.util.Map[KafkaTopicPartition, Errors]]
-        val _ = future.completeExceptionally(error)
-        future
+        KuiTestAdminResults.failed[java.util.Map[KafkaTopicPartition, Errors]](error)
     }
 
-    val constructor = classOf[DeleteConsumerGroupOffsetsResult].getDeclaredConstructors.head
-    constructor.setAccessible(true)
-    constructor.newInstance(outcome, partitions.asJava).asInstanceOf[DeleteConsumerGroupOffsetsResult]
+    KuiTestAdminResults.deleteConsumerGroupOffsets(outcome, partitions.asJava)
   }
 
   private def deleteOffsetsPort(
@@ -140,16 +130,10 @@ final class GroupMutationsSuite extends ScalaCheckSuite {
     val futures = Map(
       "orders" -> KafkaFuture.completedFuture(null.asInstanceOf[Void]),
       "audit" -> KafkaFuture.completedFuture(null.asInstanceOf[Void]),
-      "live" -> {
-        val future = new org.apache.kafka.common.internals.KafkaFutureImpl[Void]
-        future.completeExceptionally(new GroupIdNotFoundException("live"))
-        future
-      }
+      "live" -> KuiTestAdminResults.failed[Void](new GroupIdNotFoundException("live"))
     ).asJava
 
-    val constructor = classOf[DeleteConsumerGroupsResult].getDeclaredConstructors.head
-    constructor.setAccessible(true)
-    val result = constructor.newInstance(futures).asInstanceOf[DeleteConsumerGroupsResult]
+    val result = KuiTestAdminResults.deleteConsumerGroups(futures)
 
     val port = KafkaGroupAdmin[IO](
       StubAdmin.pool(StubAdmin { case "deleteConsumerGroups" => result })
@@ -174,23 +158,15 @@ final class GroupMutationsSuite extends ScalaCheckSuite {
     val staleGen = GroupId.unsafe("stale-gen")
     val denied = GroupId.unsafe("denied")
 
-    def failedVoid(failure: Throwable): KafkaFuture[Void] = {
-      val future = new org.apache.kafka.common.internals.KafkaFutureImpl[Void]
-      val _ = future.completeExceptionally(failure)
-      future
-    }
-
     val futures: java.util.Map[String, KafkaFuture[Void]] = Map(
       orders.value -> KafkaFuture.completedFuture(null.asInstanceOf[Void]),
-      active.value -> failedVoid(new GroupNotEmptyException("active has 2 members")),
-      rejoining.value -> failedVoid(new UnknownMemberIdException("m-1")),
-      staleGen.value -> failedVoid(new IllegalGenerationException("gen mismatch")),
-      denied.value -> failedVoid(new GroupAuthorizationException("not allowed"))
+      active.value -> KuiTestAdminResults.failed[Void](new GroupNotEmptyException("active has 2 members")),
+      rejoining.value -> KuiTestAdminResults.failed[Void](new UnknownMemberIdException("m-1")),
+      staleGen.value -> KuiTestAdminResults.failed[Void](new IllegalGenerationException("gen mismatch")),
+      denied.value -> KuiTestAdminResults.failed[Void](new GroupAuthorizationException("not allowed"))
     ).asJava
 
-    val constructor = classOf[DeleteConsumerGroupsResult].getDeclaredConstructors.head
-    constructor.setAccessible(true)
-    val result = constructor.newInstance(futures).asInstanceOf[DeleteConsumerGroupsResult]
+    val result = KuiTestAdminResults.deleteConsumerGroups(futures)
 
     val port = KafkaGroupAdmin[IO](
       StubAdmin.pool(StubAdmin { case "deleteConsumerGroups" => result })
@@ -227,8 +203,6 @@ final class GroupMutationsSuite extends ScalaCheckSuite {
 
   test("deleteGroups deduplicates and chunks by groupChunkSize") {
     val seenChunks = new CopyOnWriteArrayList[List[String]]()
-    val constructor = classOf[DeleteConsumerGroupsResult].getDeclaredConstructors.head
-    constructor.setAccessible(true)
 
     val admin = Proxy
       .newProxyInstance(
@@ -244,7 +218,7 @@ final class GroupMutationsSuite extends ScalaCheckSuite {
               val _ = seenChunks.add(groupIds)
               val futures: java.util.Map[String, KafkaFuture[Void]] =
                 groupIds.map(id => id -> KafkaFuture.completedFuture(null.asInstanceOf[Void])).toMap.asJava
-              constructor.newInstance(futures).asInstanceOf[DeleteConsumerGroupsResult]
+              KuiTestAdminResults.deleteConsumerGroups(futures)
             } else throw new AssertionError(s"this test's Admin does not answer ${method.getName}")
         }
       )
@@ -293,20 +267,14 @@ final class GroupMutationsSuite extends ScalaCheckSuite {
   }
 
   test("deleteGroups reconnect-class failure invalidates the pooled client and reports apiTimeout") {
-    val constructor = classOf[DeleteConsumerGroupsResult].getDeclaredConstructors.head
-    constructor.setAccessible(true)
+    def failedResult(failure: Throwable): DeleteConsumerGroupsResult =
+      KuiTestAdminResults.deleteConsumerGroups(
+        Map(orders.value -> KuiTestAdminResults.failed[Void](failure)).asJava
+      )
 
-    def failedResult(failure: Throwable): DeleteConsumerGroupsResult = {
-      val future = new org.apache.kafka.common.internals.KafkaFutureImpl[Void]
-      val _ = future.completeExceptionally(failure)
-      constructor
-        .newInstance(Map(orders.value -> (future: KafkaFuture[Void])).asJava)
-        .asInstanceOf[DeleteConsumerGroupsResult]
-    }
-
-    val okResult = constructor
-      .newInstance(Map(orders.value -> KafkaFuture.completedFuture(null.asInstanceOf[Void])).asJava)
-      .asInstanceOf[DeleteConsumerGroupsResult]
+    val okResult = KuiTestAdminResults.deleteConsumerGroups(
+      Map(orders.value -> KafkaFuture.completedFuture(null.asInstanceOf[Void])).asJava
+    )
 
     val program = for {
       created <- Ref.of[IO, Int](0)

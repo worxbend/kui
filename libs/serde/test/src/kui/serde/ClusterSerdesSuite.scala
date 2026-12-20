@@ -771,4 +771,54 @@ final class ClusterSerdesSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("anonymous exceptions in startup and suggest fall back to 'Exception' without leaking FQCNs") {
+    val secret = "secret-anon-credential"
+    val anonStartupFactory: SerdeFactory[IO] = new SerdeFactory[IO] {
+      val name: SerdeName = SerdeName.SchemaRegistry
+      val describe: SerdeDescription = SerdeDescription(name, "anonymous startup thrower", false)
+      def create(profile: SerdeProfile): Resource[IO, Either[String, Serde[IO]]] =
+        Resource.eval(IO.raiseError(new RuntimeException(secret) {}))
+    }
+    val anonSuggestFactory: SerdeFactory[IO] = new SerdeFactory[IO] {
+      val name: SerdeName = SerdeName.unsafe("AnonSuggest")
+      val describe: SerdeDescription = SerdeDescription(name, "anonymous suggest thrower", false)
+      def create(profile: SerdeProfile): Resource[IO, Either[String, Serde[IO]]] =
+        Resource.pure(
+          Right(new SimpleSerde[IO] {
+            val name: SerdeName = SerdeName.unsafe("AnonSuggest")
+            val summary: String = "anonymous suggest thrower"
+            def decode(h: List[RawHeader], b: Array[Byte]): Either[DeserializeFailure, DeserializeResult] =
+              Right(DeserializeResult.text("unused"))
+            def encode(i: String, h: List[RawHeader]): Either[SerializeFailure, Array[Byte]] =
+              Right(Array.emptyByteArray)
+            def claims(sample: Array[Byte]): Boolean = false
+            override def canDeserialize(t: TopicName, target: Target): IO[Boolean] =
+              IO.raiseError(new IllegalStateException(secret) {})
+          })
+        )
+    }
+
+    serdes(List(anonStartupFactory, anonSuggestFactory), rules).use { cs =>
+      for {
+        explicit <- askForRegistry(cs)
+        rows <- cs.suggest(topic, Target.Value, SerdeUse.Deserialize)
+      } yield {
+        assertUnavailable(explicit, "(Exception)")
+        val startupReason = explicit.swap.map(_.message).getOrElse("")
+        assert(!startupReason.contains("ClusterSerdesSuite"), s"leaked FQCN: $startupReason")
+        assert(!startupReason.contains("$anon"), s"leaked anonymous class name: $startupReason")
+        assert(!startupReason.contains(secret), s"leaked exception message: $startupReason")
+
+        val suggestReason = rows
+          .find(_.name == SerdeName.unsafe("AnonSuggest"))
+          .flatMap(_.unavailableReason)
+          .getOrElse(fail("expected AnonSuggest unavailable row"))
+        assert(suggestReason.contains("(Exception)"), s"expected '(Exception)' in: $suggestReason")
+        assert(!suggestReason.contains("ClusterSerdesSuite"), s"leaked FQCN: $suggestReason")
+        assert(!suggestReason.contains("$anon"), s"leaked anonymous class name: $suggestReason")
+        assert(!suggestReason.contains(secret), s"leaked exception message: $suggestReason")
+      }
+    }
+  }
 }

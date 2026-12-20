@@ -69,10 +69,12 @@ object SchemaMutationRoutes {
     secured.withBody(SchemaMutationEndpoints.registerVersion)((_, _, _, request) =>
       SecuredRoutes.bodyBytes(request)
     ) { principal => (_, cluster, subject, request) =>
-      (for {
-        validSubject <- SchemaMapping.subject(subject)
-        proposed <- SchemaMapping.validateToRegister(request)
-      } yield (validSubject, proposed)) match {
+      SchemaMapping.finishValidation(
+        (
+          SchemaMapping.validateSubject(subject),
+          SchemaMapping.validateRegisterRequest(request)
+        ).tupled
+      ) match {
         case Left(error) => error.asLeft[RegisteredVersionDto].pure[F]
         case Right((validSubject, proposed)) =>
           authorizeReferences(
@@ -112,10 +114,12 @@ object SchemaMutationRoutes {
     secured.withBody(SchemaMutationEndpoints.setSubjectCompatibility)((_, _, _, request) =>
       SecuredRoutes.bodyBytes(request)
     ) { principal => (_, cluster, subject, request) =>
-      (for {
-        validSubject <- SchemaMapping.subject(subject)
-        level <- SchemaMapping.level(request.level)
-      } yield (validSubject, level)) match {
+      SchemaMapping.finishValidation(
+        (
+          SchemaMapping.validateSubject(subject),
+          SchemaMapping.validateLevel(request.level)
+        ).tupled
+      ) match {
         case Left(error) => error.asLeft[CompatibilityDto].pure[F]
         case Right((validSubject, level)) =>
           set
@@ -131,11 +135,13 @@ object SchemaMutationRoutes {
     secured.withBody(SchemaMutationEndpoints.checkCompatibility)((_, _, _, request) =>
       SecuredRoutes.bodyBytes(request)
     ) { principal => (cluster, subject, rawVersion, request) =>
-      (for {
-        validSubject <- SchemaMapping.subject(subject)
-        version <- SchemaMapping.version(rawVersion)
-        proposed <- SchemaMapping.validateProposed(request)
-      } yield (validSubject, version, proposed)) match {
+      SchemaMapping.finishValidation(
+        (
+          SchemaMapping.validateSubject(subject),
+          SchemaMapping.validateVersion(rawVersion),
+          SchemaMapping.validateCompatibilityRequest(request)
+        ).tupled
+      ) match {
         case Left(error) => error.asLeft[CompatibilityCheckDto].pure[F]
         case Right((validSubject, version, proposed)) =>
           authorizeReferences(

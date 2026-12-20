@@ -661,6 +661,11 @@ final class RegistryHttpSuite extends KuiIOSuite {
       "orders\u0000value",
       "orders\nvalue",
       "orders\u007fvalue",
+      "orders\u0080value",
+      "orders\u0085value",
+      "orders\u009fvalue",
+      "orders\u2028value",
+      "orders\u2029value",
       "   "
     )
     val proposed = ProposedSchema(SchemaFormat.Avro, "{}", Nil)

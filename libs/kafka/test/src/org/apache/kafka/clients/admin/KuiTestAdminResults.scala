@@ -9,10 +9,13 @@ import java.util.{
   Set as JSet
 }
 
+import org.apache.kafka.clients.admin.internals.CoordinatorKey
+import org.apache.kafka.clients.consumer.OffsetAndMetadata
 import org.apache.kafka.common.acl.{AclBinding, AclOperation}
 import org.apache.kafka.common.config.ConfigResource
 import org.apache.kafka.common.internals.KafkaFutureImpl
-import org.apache.kafka.common.{KafkaFuture, Node, Uuid}
+import org.apache.kafka.common.protocol.Errors
+import org.apache.kafka.common.{KafkaFuture, Node, TopicPartition, Uuid}
 
 /** Package-private constructors for Kafka `Admin` result wrappers used by `libs/kafka` unit tests.
   *
@@ -59,9 +62,50 @@ object KuiTestAdminResults {
     new DescribeConfigsResult(values)
 
   def describeLogDirs(
-      values: JMap[Integer, KafkaFuture[JMap[String, LogDirDescription]]]
+      values: JMap[Integer, KafkaFuture[JMap[String, LogDirDescription]]] | Null
   ): DescribeLogDirsResult =
     new DescribeLogDirsResult(values)
+
+  def describeTopics(
+      values: JMap[String, KafkaFuture[TopicDescription]]
+  ): DescribeTopicsResult =
+    DescribeTopicsResult.ofTopicNames(values)
+
+  def listOffsets(
+      values: JMap[TopicPartition, KafkaFuture[ListOffsetsResult.ListOffsetsResultInfo]]
+  ): ListOffsetsResult =
+    new ListOffsetsResult(values)
+
+  def listGroups(
+      entries: KafkaFuture[JCollection[Object]]
+  ): ListGroupsResult =
+    new ListGroupsResult(entries)
+
+  def describeConsumerGroups(
+      values: JMap[String, KafkaFuture[ConsumerGroupDescription]]
+  ): DescribeConsumerGroupsResult =
+    new DescribeConsumerGroupsResult(values)
+
+  def listConsumerGroupOffsets(
+      values: JMap[CoordinatorKey, KafkaFuture[JMap[TopicPartition, OffsetAndMetadata]]]
+  ): ListConsumerGroupOffsetsResult =
+    new ListConsumerGroupOffsetsResult(values)
+
+  def alterConsumerGroupOffsets(
+      future: KafkaFuture[JMap[TopicPartition, Errors]]
+  ): AlterConsumerGroupOffsetsResult =
+    new AlterConsumerGroupOffsetsResult(future)
+
+  def deleteConsumerGroupOffsets(
+      future: KafkaFuture[JMap[TopicPartition, Errors]],
+      partitions: JSet[TopicPartition]
+  ): DeleteConsumerGroupOffsetsResult =
+    new DeleteConsumerGroupOffsetsResult(future, partitions)
+
+  def deleteConsumerGroups(
+      values: JMap[String, KafkaFuture[Void]]
+  ): DeleteConsumerGroupsResult =
+    new DeleteConsumerGroupsResult(values)
 
   def describeAcls(bindings: JCollection[AclBinding]): DescribeAclsResult =
     new DescribeAclsResult(KafkaFuture.completedFuture(bindings))

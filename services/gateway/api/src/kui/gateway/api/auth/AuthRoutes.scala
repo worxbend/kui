@@ -1,5 +1,9 @@
 package kui.gateway.api.auth
 
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.HexFormat
+
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 import cats.effect.kernel.{Clock, Sync}
@@ -171,7 +175,7 @@ object AuthRoutes {
           req,
           List(
             s"login:ip:${ClientAddress.bucketOf(req, trustedProxies)}" -> MaxLoginAttemptsPerIp,
-            s"login:user:${kui.security.AccountName.canonical(credentials.username)}" -> MaxLoginAttemptsPerUser
+            loginUserKey(credentials.username) -> MaxLoginAttemptsPerUser
           )
         ) {
           answering[F, (LoginResponse, Option[CookieValueWithMeta])](req) {
@@ -352,6 +356,31 @@ object AuthRoutes {
   private val MaxLoginAttemptsPerIp: Int = 20
   private val MaxLoginAttemptsPerUser: Int = 5
   private val MaxPasswordChangeAttemptsPerIp: Int = 10
+
+  /** Upper bound on username characters canonicalized before hashing into a fixed-size rate-limit key.
+    *
+    * Valid `UserName` values are at most 255 characters, so 4096 leaves ample headroom for leading/trailing
+    * whitespace on legitimate inputs while preventing multi-megabyte request bodies from allocating
+    * proportional transient buffers or heap-resident limiter keys.
+    */
+  private val MaxUsernameBucketInputChars: Int = 4096
+  private val Hex: HexFormat = HexFormat.of()
+
+  /** Fixed-size (64-char SHA-256 hex) bucket derived from the canonicalized username so plaintext usernames
+    * are never retained in [[EdgeRateLimiter]] heap state and attacker-controlled lengths cannot exhaust
+    * memory.
+    */
+  private[auth] def usernameBucket(raw: String): String = {
+    val input =
+      if raw.length > MaxUsernameBucketInputChars then
+        s"oversize:${kui.security.AccountName.canonical(raw.substring(0, MaxUsernameBucketInputChars))}"
+      else kui.security.AccountName.canonical(raw)
+    val digest = MessageDigest.getInstance("SHA-256").digest(input.getBytes(StandardCharsets.UTF_8))
+    Hex.formatHex(digest)
+  }
+
+  private[auth] def loginUserKey(raw: String): String =
+    s"login:user:${usernameBucket(raw)}"
 
   /** Provider sign-ins started, and provider callbacks completed, per client address per window.
     *

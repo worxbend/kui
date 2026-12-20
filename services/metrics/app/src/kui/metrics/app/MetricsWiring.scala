@@ -499,9 +499,12 @@ object MetricsWiring {
     * queries never queue behind an undersized default pool.
     */
   private[app] def queryTransportCapacity(settings: MetricsSourceSettings): (Int, Int) = {
-    val maxConcurrent = math.max(1, settings.maxConcurrentQueries)
+    val maxConcurrent = queryMaxConcurrent(settings).value
     (maxConcurrent, math.max(2, maxConcurrent))
   }
+
+  private def queryMaxConcurrent(settings: MetricsSourceSettings): PositiveInt =
+    PositiveInt.from(settings.maxConcurrentQueries).getOrElse(PositiveInt.One)
 
   private[app] def queryTokenUpstreamName(cluster: ClusterId): String =
     s"${PrometheusQueryClient.UpstreamName}-query-token-${cluster.value}"
@@ -535,7 +538,7 @@ object MetricsWiring {
       name = s"prometheus-query-${cluster.value}",
       urls = NonEmptyList.one(settings.url),
       callTimeout = settings.callTimeout,
-      maxConcurrent = PositiveInt.unsafe(settings.maxConcurrentQueries),
+      maxConcurrent = queryMaxConcurrent(settings),
       maxRetries = MaxRetries,
       urlPolicy = policy
     )

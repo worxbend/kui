@@ -6,12 +6,14 @@ import java.util.Base64
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
-import cats.effect.IO
+import cats.effect.{IO, SyncIO}
+import org.scalacheck.Gen
+import org.scalacheck.Prop.forAll
 
 import kui.kernel.error.ErrorCode
 import kui.kernel.{ClusterId, Secret, TopicName}
-import kui.testkit.KuiIOSuite
-import kui.topic.domain.TopicMutation
+import kui.testkit.{KuiIOSuite, KuiSuite}
+import kui.topic.domain.{TopicGenerators, TopicMutation}
 
 final class TopicPlanTokenSuite extends KuiIOSuite {
 
@@ -122,6 +124,129 @@ final class TopicPlanTokenSuite extends KuiIOSuite {
     } yield {
       assertEquals(rejectedRaw.left.map(_.code), Left(ErrorCode.Validation))
       assertEquals(rejectedSigned.left.map(_.code), Left(ErrorCode.Validation))
+    }
+  }
+
+  test("round-trips sub-millisecond expiry Instants at millisecond granularity") {
+    val subMillisExpiry = Instant.parse("2026-09-04T09:05:00.123456789Z")
+    val sameMilliLaterNanos = Instant.parse("2026-09-04T09:05:00.123999999Z")
+    val nextMilli = Instant.parse("2026-09-04T09:05:00.124Z")
+
+    for {
+      token <- tokens.mint(cluster, topic, TopicMutation.IncreasePartitions, "12", subMillisExpiry)
+      atExact <- tokens.verify(cluster, topic, TopicMutation.IncreasePartitions, token, subMillisExpiry)
+      withinMilli <- tokens.verify(
+        cluster,
+        topic,
+        TopicMutation.IncreasePartitions,
+        token,
+        sameMilliLaterNanos
+      )
+      afterMilli <- tokens.verify(cluster, topic, TopicMutation.IncreasePartitions, token, nextMilli)
+    } yield {
+      assertEquals(atExact, Right("12"))
+      assertEquals(withinMilli, Right("12"))
+      assertEquals(afterMilli.left.map(_.code), Left(ErrorCode.Validation))
+    }
+  }
+
+  test("round-trips detail strings containing pipe delimiters") {
+    val pipeDetails = List("|", "||", "a|b", "12|extra|fields", "|leading", "trailing|")
+
+    pipeDetails.foldLeft(IO.unit) { (acc, detail) =>
+      acc >> (for {
+        token <- tokens.mint(cluster, topic, TopicMutation.Delete, detail, expiresAt)
+        verified <- tokens.verify(cluster, topic, TopicMutation.Delete, token, now)
+      } yield assertEquals(verified, Right(detail), s"failed round-trip for detail '$detail'"))
+    }
+  }
+
+  test("empty signing key fails mint cleanly and returns Left(Validation) on verify without throwing") {
+    val emptyTokens = TopicPlanToken.make[IO](Secret(Array.emptyByteArray))
+
+    for {
+      validToken <- tokens.mint(cluster, topic, TopicMutation.Delete, "12", expiresAt)
+      mintAttempt <- emptyTokens.mint(cluster, topic, TopicMutation.Delete, "12", expiresAt).attempt
+      verified <- emptyTokens.verify(cluster, topic, TopicMutation.Delete, validToken, now)
+    } yield {
+      assert(mintAttempt.left.exists(_.isInstanceOf[IllegalArgumentException]), s"got $mintAttempt")
+      assertEquals(verified.left.map(_.code), Left(ErrorCode.Validation))
+    }
+  }
+
+  test("snapshots signing key bytes at construction so caller mutations do not invalidate tokens") {
+    val mutableKey = "initial-secret-key-for-snapshot-check".getBytes(StandardCharsets.UTF_8)
+    val snapshotted = TopicPlanToken.make[IO](Secret(mutableKey))
+
+    for {
+      tokenBefore <- snapshotted.mint(cluster, topic, TopicMutation.IncreasePartitions, "24", expiresAt)
+      _ <- IO(java.util.Arrays.fill(mutableKey, 0.toByte))
+      verifiedBefore <- snapshotted.verify(
+        cluster,
+        topic,
+        TopicMutation.IncreasePartitions,
+        tokenBefore,
+        now
+      )
+      tokenAfter <- snapshotted.mint(cluster, topic, TopicMutation.IncreasePartitions, "48", expiresAt)
+      verifiedAfter <- snapshotted.verify(
+        cluster,
+        topic,
+        TopicMutation.IncreasePartitions,
+        tokenAfter,
+        now
+      )
+    } yield {
+      assertEquals(verifiedBefore, Right("24"))
+      assertEquals(verifiedAfter, Right("48"))
+    }
+  }
+}
+
+final class TopicPlanTokenPropertySuite extends KuiSuite {
+
+  private val keyBytes: Array[Byte] =
+    "property-test-secret-key-for-topic-plan-tokens".getBytes(StandardCharsets.UTF_8)
+  private val tokens: TopicPlanToken[SyncIO] = TopicPlanToken.make[SyncIO](Secret(keyBytes))
+
+  private val clusterGen: Gen[ClusterId] =
+    for {
+      first <- Gen.alphaLowerChar
+      middle <- Gen.listOfN(4, Gen.oneOf(Gen.alphaLowerChar, Gen.numChar, Gen.const('-')))
+      last <- Gen.alphaLowerChar
+    } yield ClusterId.unsafe((first :: middle ::: List(last)).mkString)
+
+  private val detailGen: Gen[String] =
+    Gen
+      .listOf(Gen.oneOf(Gen.alphaNumChar, Gen.const('|'), Gen.const('/'), Gen.const('.'), Gen.const(' ')))
+      .map(_.take(200).mkString)
+
+  private val subMillisInstantGen: Gen[Instant] =
+    for {
+      epochSec <- Gen.choose(0L, 4_000_000_000L)
+      nanos <- Gen.choose(0, 999_999_999)
+    } yield Instant.ofEpochSecond(epochSec, nanos.toLong)
+
+  property("mint and verify round-trip arbitrary subjects, operations, pipe-bearing details, and instants") {
+    val gen = for {
+      cluster <- clusterGen
+      topic <- TopicGenerators.topicName
+      op <- Gen.oneOf(TopicMutation.All)
+      detail <- detailGen
+      expiresAt <- subMillisInstantGen
+    } yield (cluster, topic, op, detail, expiresAt)
+
+    forAll(gen) { case (cluster, topic, op, detail, expiresAt) =>
+      val token = tokens.mint(cluster, topic, op, detail, expiresAt).unsafeRunSync()
+      assertEquals(tokens.verify(cluster, topic, op, token, expiresAt).unsafeRunSync(), Right(detail))
+      assertEquals(
+        tokens.verify(cluster, topic, op, token, expiresAt.minusMillis(1L)).unsafeRunSync(),
+        Right(detail)
+      )
+      assertEquals(
+        tokens.verify(cluster, topic, op, token, expiresAt.plusMillis(1L)).unsafeRunSync().left.map(_.code),
+        Left(ErrorCode.Validation)
+      )
     }
   }
 }

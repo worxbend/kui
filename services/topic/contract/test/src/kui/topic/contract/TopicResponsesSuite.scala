@@ -2,17 +2,20 @@ package kui.topic.contract
 
 import java.time.Instant
 
-import io.circe.Json
 import io.circe.parser.parse
 import io.circe.syntax.*
-import munit.FunSuite
+import io.circe.{Decoder, Encoder, Json}
+import munit.ScalaCheckSuite
+import org.scalacheck.Gen
+import org.scalacheck.Prop.forAll
+import sttp.tapir.{FieldName, Schema as TapirSchema, SchemaType}
 
 import kui.contracts.ErrorEnvelope.given
 import kui.contracts.Section
 import kui.contracts.capability.ReasonCode
 import kui.contracts.paging.{PageDto, PageInfo}
 import kui.contracts.topic.*
-import kui.kernel.{BrokerId, ClusterId, PartitionId, TopicName}
+import kui.kernel.{BrokerId, ClusterId, PartitionId, TopicName, ValidationError}
 import kui.topic.contract.dto.*
 
 /** That each response envelope is exactly the document committed beside it, and that the failure shapes a
@@ -21,7 +24,7 @@ import kui.topic.contract.dto.*
   * Cross-compiled: the same assertions run under Node, which is what makes "the browser decodes what the
   * service encodes" a fact rather than a hope.
   */
-final class TopicResponsesSuite extends FunSuite {
+final class TopicResponsesSuite extends ScalaCheckSuite {
 
   private val at = Instant.parse("2026-09-03T10:11:12Z")
 
@@ -294,6 +297,30 @@ final class TopicResponsesSuite extends FunSuite {
     assert(unknown.as[TopicConfigResponse].isLeft, unknown.as[TopicConfigResponse].toString)
   }
 
+  test("unknown TopicConfigViewDto status bounds oversized input and escapes control characters") {
+    val oversized = "z" * 512
+    val oversizedResult = Json.obj("status" -> Json.fromString(oversized)).as[TopicConfigViewDto]
+    oversizedResult match {
+      case Left(failure) =>
+        assert(failure.message.contains(ValidationError.preview(oversized)), failure.message)
+        assert(!failure.message.contains(oversized), failure.message)
+      case Right(other) =>
+        fail(s"expected decoding failure for oversized status, got $other")
+    }
+
+    val control = "bad\r\n\t\u001b[31mred"
+    val controlResult = Json.obj("status" -> Json.fromString(control)).as[TopicConfigViewDto]
+    controlResult match {
+      case Left(failure) =>
+        assert(failure.message.contains(ValidationError.preview(control)), failure.message)
+        assert(!failure.message.contains("\r"), failure.message)
+        assert(!failure.message.contains("\n"), failure.message)
+        assert(!failure.message.contains("\u001b"), failure.message)
+      case Right(other) =>
+        fail(s"expected decoding failure for control-char status, got $other")
+    }
+  }
+
   test("a sensitive settings key never carries its value, whatever the producer put in the field") {
     // Enforced by `TopicConfigEntryDto`'s own encoder, asserted here on the text because this is the
     // document that leaves the process.
@@ -377,5 +404,241 @@ final class TopicResponsesSuite extends FunSuite {
       topics.asJson.hcursor.downField("topics").downField("data").downField("page").keys.map(_.toList),
       Some(List("page", "pageSize", "totalItems", "pageCount", "nextPageToken"))
     )
+  }
+
+  // ------------------------------------------------------------------------------------- schema alignment
+
+  private def productOf[A](schema: TapirSchema[A]): SchemaType.SProduct[A] =
+    schema.schemaType match {
+      case product: SchemaType.SProduct[A] @unchecked => product
+      case other => fail(s"expected a product schema, got $other")
+    }
+
+  private def assertFieldsAlign[A: Encoder](value: A)(using schema: TapirSchema[A]): Unit = {
+    val written = value.asJson.asObject.map(_.keys.toSet).getOrElse(fail("expected a JSON object"))
+    val described = productOf(schema).fields.map(_.name.name).toSet
+    assertEquals(described, written)
+  }
+
+  test("TopicConfigViewDto publishes a discriminated coproduct schema aligned with its codec") {
+    val schema = summon[TapirSchema[TopicConfigViewDto]]
+    assertEquals(schema.name, Some(TapirSchema.SName("kui.topic.contract.dto.TopicConfigViewDto")))
+
+    schema.schemaType match {
+      case cp: SchemaType.SCoproduct[TopicConfigViewDto] @unchecked =>
+        val disc = cp.discriminator.getOrElse(fail("expected discriminator on TopicConfigViewDto schema"))
+        assertEquals(disc.name, FieldName("status"))
+        assertEquals(disc.mapping.keySet, Set("entries", "not_permitted"))
+
+        val byName = cp.subtypes.flatMap(sub => sub.name.map(_.fullName -> sub)).toMap
+        val entriesSchema =
+          byName.getOrElse(
+            "kui.topic.contract.dto.TopicConfigViewDto.Entries",
+            fail("missing Entries subtype")
+          )
+        val notPermittedSchema =
+          byName.getOrElse(
+            "kui.topic.contract.dto.TopicConfigViewDto.NotPermitted",
+            fail("missing NotPermitted subtype")
+          )
+
+        val entriesProduct = productOf(entriesSchema)
+        val entriesWritten =
+          (TopicConfigViewDto.Entries(Nil): TopicConfigViewDto).asJson.asObject.get.keys.toSet
+        assertEquals(entriesProduct.fields.map(_.name.name).toSet, entriesWritten)
+        assertEquals(
+          entriesProduct.fields.find(_.name.name == "status").map(_.schema.isOptional),
+          Some(false)
+        )
+        assertEquals(entriesProduct.fields.find(_.name.name == "values").map(_.schema.isOptional), Some(true))
+
+        val notPermittedProduct = productOf(notPermittedSchema)
+        val notPermittedWritten =
+          (TopicConfigViewDto.NotPermitted("denied"): TopicConfigViewDto).asJson.asObject.get.keys.toSet
+        assertEquals(notPermittedProduct.fields.map(_.name.name).toSet, notPermittedWritten)
+        assertEquals(
+          notPermittedProduct.fields.find(_.name.name == "status").map(_.schema.isOptional),
+          Some(false)
+        )
+        assertEquals(
+          notPermittedProduct.fields.find(_.name.name == "detail").map(_.schema.isOptional),
+          Some(false)
+        )
+
+        assertEquals(
+          cp.subtypeSchema(TopicConfigViewDto.Entries(Nil)).flatMap(_.schema.name),
+          entriesSchema.name
+        )
+        assertEquals(
+          cp.subtypeSchema(TopicConfigViewDto.NotPermitted("denied")).flatMap(_.schema.name),
+          notPermittedSchema.name
+        )
+
+      case other =>
+        fail(s"expected SCoproduct for TopicConfigViewDto, got $other")
+    }
+  }
+
+  test("every response product DTO schema describes exactly the fields its codec writes") {
+    assertFieldsAlign(topics)
+    assertFieldsAlign(detail)
+    assertFieldsAlign(config)
+    assertFieldsAlign(partitions)
+    assertFieldsAlign(
+      TopicStatisticsDto(topicCount = 128, partitionCount = None, sizeBytes = None, incompleteTopics = 1)
+    )
+    assertFieldsAlign(statistics)
+    assertFieldsAlign(names)
+    assertFieldsAlign(refresh)
+  }
+
+  // ----------------------------------------------------------------------------- ScalaCheck round-trips
+
+  private val instantGen: Gen[Instant] =
+    Gen.choose(0L, 4_000_000_000_000L).map(Instant.ofEpochMilli)
+
+  private val slugGen: Gen[ClusterId] =
+    for {
+      first <- Gen.alphaLowerChar
+      middle <- Gen.listOfN(5, Gen.oneOf(Gen.alphaLowerChar, Gen.numChar, Gen.const('-')))
+      last <- Gen.alphaLowerChar
+    } yield ClusterId.unsafe((first :: middle ::: List(last)).mkString)
+
+  private val topicNameGen: Gen[TopicName] =
+    for {
+      head <- Gen.alphaChar
+      tail <- Gen.listOfN(6, Gen.oneOf(Gen.alphaNumChar, Gen.const('.'), Gen.const('_'), Gen.const('-')))
+    } yield TopicName.unsafe((head :: tail).mkString)
+
+  private val reasonCodeGen: Gen[ReasonCode] =
+    Gen.oneOf(ReasonCode.values.toSeq)
+
+  private def sectionGen[A](dataGen: Gen[A]): Gen[Section[A]] =
+    Gen.oneOf(
+      for {
+        data <- dataGen
+        fetchedAt <- instantGen
+      } yield Section.Ok(data, fetchedAt),
+      for {
+        data <- dataGen
+        fetchedAt <- instantGen
+        reason <- reasonCodeGen
+      } yield Section.Stale(data, fetchedAt, reason),
+      for {
+        reason <- reasonCodeGen
+        msg <- Gen.alphaNumStr
+        since <- Gen.option(instantGen)
+      } yield Section.Unavailable(reason, msg, since),
+      Gen.const(Section.Forbidden),
+      Gen.const(Section.NotConfigured)
+    )
+
+  private val configEntryGen: Gen[TopicConfigEntryDto] =
+    for {
+      name <- Gen.nonEmptyListOf(Gen.alphaLowerChar).map(_.take(12).mkString)
+      sensitive <- Gen.oneOf(true, false)
+      // Sensitive entries redact both `value` and `defaultValue` to None on encode by design.
+      value <- if sensitive then Gen.const(None) else Gen.option(Gen.alphaNumStr)
+      defaultValue <- if sensitive then Gen.const(None) else Gen.option(Gen.alphaNumStr)
+      source <- Gen.oneOf("default", "dynamic-topic", "static-broker")
+      readOnly <- Gen.oneOf(true, false)
+      doc <- Gen.option(Gen.alphaNumStr)
+    } yield TopicConfigEntryDto(name, value, defaultValue, source, sensitive, readOnly, doc)
+
+  private val configViewGen: Gen[TopicConfigViewDto] =
+    Gen.oneOf(
+      Gen.listOfN(3, configEntryGen).map(TopicConfigViewDto.Entries(_)),
+      Gen.alphaNumStr.map(TopicConfigViewDto.NotPermitted(_))
+    )
+
+  private val replicaGen: Gen[ReplicaDto] =
+    for {
+      broker <- Gen.choose(0, 100).map(BrokerId.unsafe)
+      leader <- Gen.oneOf(true, false)
+      inSync <- Gen.oneOf(true, false)
+    } yield ReplicaDto(broker, leader, inSync)
+
+  private val partitionGen: Gen[PartitionDto] =
+    for {
+      id <- Gen.choose(0, 128).map(PartitionId.unsafe)
+      leader <- Gen.option(Gen.choose(0, 100).map(BrokerId.unsafe))
+      replicas <- Gen.listOfN(2, replicaGen)
+      earliest <- Gen.option(Gen.choose(0L, 1_000_000L))
+      latest <- Gen.option(Gen.choose(0L, 1_000_000L))
+      count <- Gen.option(Gen.choose(0L, 1_000_000L))
+      size <- Gen.option(Gen.choose(0L, 1_000_000L))
+    } yield PartitionDto(id, leader, replicas, earliest, latest, count, size)
+
+  private val rowGen: Gen[TopicRowDto] =
+    for {
+      name <- topicNameGen
+      internal <- Gen.oneOf(true, false)
+      partitions <- Gen.choose(1, 100)
+      rf <- Gen.option(Gen.choose(1, 5))
+      oos <- Gen.choose(0, 10)
+      offline <- Gen.choose(0, 10)
+      msgs <- Gen.option(Gen.choose(0L, 1_000_000L))
+      size <- Gen.option(Gen.choose(0L, 1_000_000L))
+      rate <- Gen.option(Gen.choose(0, 100_000).map(_.toDouble / 10.0))
+      policy <- Gen.option(Gen.oneOf("delete", "compact", "compact,delete"))
+    } yield TopicRowDto(name, internal, partitions, rf, oos, offline, msgs, size, rate, policy)
+
+  private val statisticsDtoGen: Gen[TopicStatisticsDto] =
+    for {
+      topicCount <- Gen.choose(0, 10_000)
+      partitionCount <- Gen.option(Gen.choose(0L, 1_000_000L))
+      sizeBytes <- Gen.option(Gen.choose(0L, 1_000_000_000L))
+      incomplete <- Gen.choose(0, 100)
+    } yield TopicStatisticsDto(topicCount, partitionCount, sizeBytes, incomplete)
+
+  private def assertRoundTrip[A: {Encoder, Decoder}](value: A): Unit =
+    assertEquals(value.asJson.as[A], Right(value))
+
+  property("TopicConfigViewDto and TopicConfigResponse round-trip through Circe") {
+    forAll(configViewGen, sectionGen(configViewGen)) { (view, section) =>
+      assertRoundTrip(view)
+      assertRoundTrip(TopicConfigResponse(section))
+    }
+  }
+
+  property("TopicsResponse, TopicDetailResponse, and PartitionsResponse round-trip through Circe") {
+    val pageGen = for {
+      rows <- Gen.listOfN(2, rowGen)
+      page <- Gen.choose(1, 20)
+      pageSize <- Gen.choose(1, 100)
+      total <- Gen.option(Gen.choose(0L, 10_000L))
+    } yield PageDto(rows, PageInfo(page, pageSize, total, None))
+
+    val detailGen = for {
+      row <- rowGen
+      parts <- Gen.listOfN(2, partitionGen)
+      policy <- Gen.option(Gen.oneOf("delete", "compact"))
+      segments <- Gen.option(Gen.choose(0, 10_000))
+    } yield TopicDetailDto(row, parts, policy, segments)
+
+    forAll(
+      sectionGen(pageGen),
+      Gen.choose(0, 50),
+      sectionGen(detailGen),
+      Gen.oneOf(true, false),
+      sectionGen(Gen.listOfN(2, partitionGen))
+    ) { (topicsSection, incomplete, detailSection, truncated, partsSection) =>
+      assertRoundTrip(TopicsResponse(topicsSection, incomplete))
+      assertRoundTrip(TopicDetailResponse(detailSection, truncated))
+      assertRoundTrip(PartitionsResponse(partsSection))
+    }
+  }
+
+  property("TopicStatisticsResponse, TopicNamesResponse, and RefreshAcceptedDto round-trip through Circe") {
+    forAll(
+      sectionGen(statisticsDtoGen),
+      sectionGen(Gen.listOfN(3, topicNameGen)),
+      slugGen,
+      instantGen
+    ) { (statsSection, namesSection, clusterId, requestedAt) =>
+      assertRoundTrip(TopicStatisticsResponse(statsSection))
+      assertRoundTrip(TopicNamesResponse(namesSection))
+      assertRoundTrip(RefreshAcceptedDto(clusterId, requestedAt))
+    }
   }
 }

@@ -125,7 +125,7 @@ object SessionMiddleware {
         trustedProxies
       ),
       CsrfInterceptor[F](logger, baseSegments, authenticationRequired),
-      stampCookieInterceptor[F](basePath, baseSegments, secureCookies)
+      stampCookieInterceptor[F](basePath, baseSegments, secureCookies, authenticationRequired)
     )
   }
 
@@ -526,7 +526,8 @@ object SessionMiddleware {
   private def stampCookieInterceptor[F[_]: Sync](
       basePath: String,
       baseSegments: List[String],
-      secureCookies: Boolean
+      secureCookies: Boolean,
+      authenticationRequired: Boolean
   ): RequestInterceptor[F] =
     RequestInterceptor.transformResultEffect[F](
       new RequestInterceptor.RequestResultEffectTransform[F] {
@@ -534,7 +535,7 @@ object SessionMiddleware {
           result.map {
             case RequestResult.Response(response, source) =>
               RequestResult.Response(
-                stamped(request, response, basePath, baseSegments, secureCookies),
+                stamped(request, response, basePath, baseSegments, secureCookies, authenticationRequired),
                 source
               )
             case failure => failure
@@ -550,13 +551,16 @@ object SessionMiddleware {
       response: ServerResponse[B],
       basePath: String,
       baseSegments: List[String],
-      secure: Boolean
+      secure: Boolean,
+      authenticationRequired: Boolean
   ): ServerResponse[B] = {
     val mintedSession =
       if request.attribute(MintedAttribute).contains(true) then request.attribute(Attribute)
       else None
-    val api = isApiUnder(underBaseSegments(RequestSegments.of(request), baseSegments))
-    applyResponseHeaders(response, mintedSession, basePath, secure, api)
+    val under = underBaseSegments(RequestSegments.of(request), baseSegments)
+    val protectedResponse =
+      isApiUnder(under) || (authenticationRequired && needsAuthenticationUnder(under))
+    applyResponseHeaders(response, mintedSession, basePath, secure, protectedResponse)
   }
 
   /** Whether a path is the gateway's own API (`/api/v1/...`, under the base path), health probes included.

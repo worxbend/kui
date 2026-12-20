@@ -432,4 +432,52 @@ final class KsqlUseCasesSuite extends CatsEffectSuite {
       }
     )
   }
+
+  test("every KUI-VALIDATION refusal populates structured FieldError entries for statement or token") {
+    rig().flatMap { rig =>
+      for {
+        planBadSyntax <- rig.useCases.plan(alice, cluster, "   ")
+        planUnknownTarget <- rig.useCases.plan(alice, cluster, "DROP STREAM NOWHERE DELETE TOPIC;")
+        execBadSyntax <- rig.useCases.execute(alice, cluster, "SHOW STREAMS; SHOW TABLES;", None)
+        execPush <- rig.useCases.execute(alice, cluster, pushQuery, None)
+        execMissingToken <- rig.useCases.execute(alice, cluster, dropWithTopic, None)
+        execBadToken <- rig.useCases.execute(alice, cluster, dropWithTopic, Some("invalid.token"))
+        execUnknownTarget <- rig.useCases.execute(
+          alice,
+          cluster,
+          "DROP STREAM NOWHERE DELETE TOPIC;",
+          Some("any.token")
+        )
+        streamBadSyntax <- rig.useCases.stream(alice, cluster, "   ")
+        streamPull <- rig.useCases.stream(alice, cluster, "SELECT * FROM ORDERS WHERE ID = '1';")
+      } yield {
+        val statementRefusals = List(
+          "planBadSyntax" -> planBadSyntax,
+          "planUnknownTarget" -> planUnknownTarget,
+          "execBadSyntax" -> execBadSyntax,
+          "execPush" -> execPush,
+          "execUnknownTarget" -> execUnknownTarget,
+          "streamBadSyntax" -> streamBadSyntax,
+          "streamPull" -> streamPull
+        )
+        statementRefusals.foreach { case (label, result) =>
+          val error = result.left.toOption.getOrElse(fail(s"$label: expected Left"))
+          assertEquals(error.code, ErrorCode.Validation, label)
+          assertEquals(error.details.map(_.field), List(Some("statement")), label)
+          assertEquals(error.details.flatMap(_.restrictions), List(error.message), label)
+        }
+
+        val tokenRefusals = List(
+          "execMissingToken" -> execMissingToken,
+          "execBadToken" -> execBadToken
+        )
+        tokenRefusals.foreach { case (label, result) =>
+          val error = result.left.toOption.getOrElse(fail(s"$label: expected Left"))
+          assertEquals(error.code, ErrorCode.Validation, label)
+          assertEquals(error.details.map(_.field), List(Some("token")), label)
+          assertEquals(error.details.flatMap(_.restrictions), List(error.message), label)
+        }
+      }
+    }
+  }
 }

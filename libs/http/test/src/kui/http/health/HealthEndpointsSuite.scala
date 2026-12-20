@@ -1,16 +1,27 @@
 package kui.http.health
 
+import java.time.Instant
+
 import scala.concurrent.duration.DurationInt
 
 import cats.effect.IO
 import cats.effect.testkit.TestControl
 import io.circe.parser.decode
+import io.circe.syntax.*
 import munit.CatsEffectSuite
+import sttp.client4.impl.cats.implicits.*
+import sttp.client4.testing.{BackendStub, ResponseStub}
+import sttp.model.StatusCode
+import sttp.tapir.DecodeResult
+import sttp.tapir.client.sttp4.SttpClientInterpreter
 import sttp.tapir.server.ServerEndpoint
 
+import kui.contracts.ErrorEnvelope.given
 import kui.contracts.capability.{ClusterCapability, ServiceCapabilities}
 import kui.contracts.health.{CheckResult, LivenessReport, ReadinessReport}
+import kui.contracts.{ErrorDetail, ErrorEnvelope}
 import kui.http.TestServer
+import kui.kernel.error.ErrorCode
 import kui.kernel.{ClusterId, ServiceId}
 import kui.testkit.fakes.FakeCapabilities
 
@@ -264,5 +275,132 @@ final class HealthEndpointsSuite extends CatsEffectSuite {
       HealthEndpoints.paths,
       Set(HealthEndpoints.LivePath, HealthEndpoints.ReadyPath, HealthEndpoints.CapabilitiesPath)
     )
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // SttpClientInterpreter contract fidelity against real 200 and 503 HealthEndpoints.probes
+  // ---------------------------------------------------------------------------------------------
+
+  test(
+    "HealthEndpoints.ready and readyStatus decode both 200 and 503 responses from real HealthEndpoints.probes"
+  ) {
+    val interpreter = SttpClientInterpreter()
+
+    val probeProbes = HealthEndpoints.probes[IO](List(passing, failing)).map(widen)
+    val healthyProbes = HealthEndpoints.probes[IO](List(passing)).map(widen)
+
+    val unreadyCheck = TestServer.resource(probeProbes).use { server =>
+      val readyReq = interpreter.toRequest(HealthEndpoints.ready, Some(server.baseUri)).apply(())
+      val statusReq = interpreter.toRequest(HealthEndpoints.readyStatus, Some(server.baseUri)).apply(())
+      for {
+        readyResp <- readyReq.send(server.backend)
+        statusResp <- statusReq.send(server.backend)
+      } yield {
+        assertEquals(readyResp.code, StatusCode.ServiceUnavailable)
+        readyResp.body match {
+          case DecodeResult.Value(Left(envelope)) =>
+            assertEquals(envelope.code, ErrorCode.UpstreamUnavailable.wire)
+            assertEquals(envelope.retryable, true)
+            assertEquals(envelope.message, "service is not ready: schema-registry")
+            assertEquals(
+              envelope.details,
+              List(ErrorDetail(Some("schema-registry"), List("connection refused")))
+            )
+          case other =>
+            fail(s"expected decoded ErrorEnvelope from 503 ReadinessReport, got $other")
+        }
+
+        assertEquals(statusResp.code, StatusCode.ServiceUnavailable)
+        statusResp.body match {
+          case DecodeResult.Value(Left(Left(report))) =>
+            assertEquals(report.ready, false)
+            assertEquals(report.checks.map(_.name).sorted, List("config", "schema-registry"))
+            assertEquals(
+              report.checks.filterNot(_.healthy),
+              List(CheckResult.failed("schema-registry", "connection refused"))
+            )
+          case other =>
+            fail(s"expected Left(Left(ReadinessReport)) from 503 probes, got $other")
+        }
+      }
+    }
+
+    val healthyCheck = TestServer.resource(healthyProbes).use { server =>
+      val readyReq = interpreter.toRequest(HealthEndpoints.ready, Some(server.baseUri)).apply(())
+      val statusReq = interpreter.toRequest(HealthEndpoints.readyStatus, Some(server.baseUri)).apply(())
+      for {
+        readyResp <- readyReq.send(server.backend)
+        statusResp <- statusReq.send(server.backend)
+      } yield {
+        assertEquals(readyResp.code, StatusCode.Ok)
+        readyResp.body match {
+          case DecodeResult.Value(Right(report)) =>
+            assertEquals(report.ready, true)
+            assertEquals(report.checks, List(CheckResult.healthy("config")))
+          case other =>
+            fail(s"expected Right(ReadinessReport) from 200 probes, got $other")
+        }
+
+        assertEquals(statusResp.code, StatusCode.Ok)
+        statusResp.body match {
+          case DecodeResult.Value(Right(report)) =>
+            assertEquals(report.ready, true)
+          case other =>
+            fail(s"expected Right(ReadinessReport) from 200 probes, got $other")
+        }
+      }
+    }
+
+    unreadyCheck *> healthyCheck
+  }
+
+  test(
+    "HealthEndpoints.ready and readyStatus fall back to ErrorEnvelope on 503 proxy errors and decode default errors"
+  ) {
+    val interpreter = SttpClientInterpreter()
+    val baseUri = sttp.model.Uri.unsafeParse("http://service.internal")
+    val at = Instant.parse("2026-09-03T10:11:12Z")
+    val proxyEnvelope = ErrorEnvelope(
+      code = ErrorCode.UpstreamUnavailable.wire,
+      message = "reverse proxy could not reach backend",
+      details = Nil,
+      correlationId = "corr-proxy-503",
+      timestamp = at,
+      retryable = true
+    )
+    val internalEnvelope = ErrorEnvelope(
+      code = ErrorCode.Internal.wire,
+      message = "Internal error",
+      details = Nil,
+      correlationId = "corr-500",
+      timestamp = at,
+      retryable = false
+    )
+
+    val proxy503Backend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespond(ResponseStub.adjust(proxyEnvelope.asJson.noSpaces, StatusCode.ServiceUnavailable))
+    val internal500Backend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespond(ResponseStub.adjust(internalEnvelope.asJson.noSpaces, StatusCode.InternalServerError))
+
+    for {
+      ready503 <- interpreter.toRequest(HealthEndpoints.ready, Some(baseUri)).apply(()).send(proxy503Backend)
+      status503 <- interpreter
+        .toRequest(HealthEndpoints.readyStatus, Some(baseUri))
+        .apply(())
+        .send(proxy503Backend)
+      ready500 <- interpreter
+        .toRequest(HealthEndpoints.ready, Some(baseUri))
+        .apply(())
+        .send(internal500Backend)
+      status500 <- interpreter
+        .toRequest(HealthEndpoints.readyStatus, Some(baseUri))
+        .apply(())
+        .send(internal500Backend)
+    } yield {
+      assertEquals(ready503.body, DecodeResult.Value(Left(proxyEnvelope)))
+      assertEquals(status503.body, DecodeResult.Value(Left(Right(proxyEnvelope))))
+      assertEquals(ready500.body, DecodeResult.Value(Left(internalEnvelope)))
+      assertEquals(status500.body, DecodeResult.Value(Left(Right(internalEnvelope))))
+    }
   }
 }

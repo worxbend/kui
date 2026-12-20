@@ -104,6 +104,62 @@ final class StringContainsFilterSuite extends KuiSuite {
   test("the always predicate is the no-filter case, and it is a predicate like any other") {
     assertEquals(MessagePredicate.always[IO].test(record()).unsafeRunSync(), Right(true))
   }
+
+  test("ASCII fast path and Unicode fallback handle folding, boundaries, and backtracking identically") {
+    // Non-ASCII characters whose Locale.ROOT lowercase folds to ASCII or expands length.
+    assert(matches("k", record(value = "temp=\u212a")), "Kelvin sign folds to ASCII 'k'")
+    assert(matches("\u212a", record(value = "temp=K")), "Kelvin needle folds to 'k' and matches ASCII 'K'")
+    assert(matches("i", record(value = "\u0130")), "Latin capital I with dot above folds to 'i\\u0307'")
+    assert(!matches("ab", record(value = "\u0130")), "short non-ASCII haystack must not false-match")
+    assert(matches("ŁÓDŹ", record(value = "city=łódź")), "non-ASCII case folding matches")
+    assert(matches("łódź", record(headers = Map("city" -> "ŁÓDŹ"))), "header values support Unicode folding")
+
+    // Boundary and backtracking positions.
+    assert(matches("abc", record(value = "ABC")))
+    assert(matches("abc", record(value = "xxABC")))
+    assert(matches("abc", record(value = "ABCxx")))
+    assert(matches("aab", record(value = "aaab")))
+    assert(!matches("abcd", record(value = "abc")))
+    assert(!matches("abc", record(key = "", value = "", headers = Map.empty)))
+
+    // Pre-allocated effects are reused across invocations.
+    val pred = StringContainsFilter[IO]("ok")
+    assert(pred.test(record(value = "OK")) eq pred.test(record(key = "ok")))
+    assert(pred.test(record(value = "no")) eq pred.test(record(key = "nope")))
+  }
+
+  private val mixedUnicodeAndAsciiGen: Gen[String] = {
+    val interestingChar: Gen[Char] = Gen.oneOf(
+      Gen.alphaNumChar,
+      Gen.oneOf(
+        'A', 'Z', 'a', 'z', 'I', 'i', 'K', 'k', ' ', '-', '_', '\u0130', '\u0131', '\u212a', '\u00df',
+        '\u03a3', '\u03c2', '\u03c3', 'Ł', 'ł', 'Ó', 'ó', 'É', 'é', '中'
+      )
+    )
+    Gen.chooseNum(0, 24).flatMap(n => Gen.listOfN(n, interestingChar).map(_.mkString))
+  }
+
+  property("ASCII/Unicode matching is bit-for-bit identical to Locale.ROOT toLowerCase.contains") {
+    def referenceMatches(r: FilterableRecord, loweredNeedle: String): Boolean =
+      if loweredNeedle.isEmpty then true
+      else
+        r.keyAsText.toLowerCase(Locale.ROOT).contains(loweredNeedle) ||
+        r.valueAsText.toLowerCase(Locale.ROOT).contains(loweredNeedle) ||
+        r.headers.values.exists(_.toLowerCase(Locale.ROOT).contains(loweredNeedle))
+
+    forAll(
+      mixedUnicodeAndAsciiGen,
+      mixedUnicodeAndAsciiGen,
+      mixedUnicodeAndAsciiGen,
+      mixedUnicodeAndAsciiGen
+    ) { (needle, key, value, headerValue) =>
+      val rec = record(key = key, value = value, headers = Map("h" -> headerValue))
+      val lowered = needle.toLowerCase(Locale.ROOT)
+      val expected = referenceMatches(rec, lowered)
+      StringContainsFilter.matches(rec, lowered) == expected &&
+      matches(needle, rec) == expected
+    }
+  }
 }
 
 object StringContainsFilterSuite {

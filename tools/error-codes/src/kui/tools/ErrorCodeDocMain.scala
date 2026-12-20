@@ -1,7 +1,6 @@
 package kui.tools
 
-import java.nio.charset.StandardCharsets
-import java.nio.file.{Files, Path, Paths}
+import java.nio.file.{Path, Paths}
 
 import kui.kernel.error.ErrorCode
 
@@ -64,23 +63,35 @@ object ErrorCodeDocMain {
   private[tools] def exitStatus(outcome: Outcome): Option[Int] =
     Option.when(outcome.status != 0)(outcome.status)
 
-  def main(args: Array[String]): Unit = {
-    val checkOnly = args.contains("--check")
-    val target = args.find(!_.startsWith("--")).map(Paths.get(_)).getOrElse(defaultTarget)
+  private[tools] def run(args: Array[String], root: Path): Outcome =
+    GeneratorCli.parseArgs(args, defaultTarget) match {
+      case Left(problem) => Outcome(problem, None, 1)
+      case Right(parsed) =>
+        GeneratorCli.confineTarget(parsed.target, root) match {
+          case Left(problem) => Outcome(problem, None, 1)
+          case Right(confined) =>
+            val outcome = decide(
+              parsed.target,
+              parsed.checkOnly,
+              ErrorCodeDoc.render(ErrorCode.values.toList),
+              GeneratorCli.readUtf8(confined)
+            )
+            outcome.write match {
+              case None => outcome
+              case Some(content) =>
+                GeneratorCli.writeUtf8(confined, root, content) match {
+                  case Right(()) => outcome
+                  case Left(problem) => Outcome(problem, None, 1)
+                }
+            }
+        }
+    }
 
-    val outcome = decide(target, checkOnly, ErrorCodeDoc.render(ErrorCode.values.toList), read(target))
-    outcome.write.foreach(content => write(target, content))
+  def main(args: Array[String]): Unit = {
+    val outcome = run(args, Paths.get("").toAbsolutePath)
     println(outcome.message)
     exitStatus(outcome).foreach(status => sys.exit(status))
   }
 
   private val defaultTarget: Path = Paths.get("docs", "api", "error-codes.md")
-
-  private def read(target: Path): Option[String] =
-    Option.when(Files.exists(target))(new String(Files.readAllBytes(target), StandardCharsets.UTF_8))
-
-  private def write(target: Path, content: String): Unit = {
-    Option(target.getParent).foreach(parent => Files.createDirectories(parent))
-    val _ = Files.write(target, content.getBytes(StandardCharsets.UTF_8))
-  }
 }

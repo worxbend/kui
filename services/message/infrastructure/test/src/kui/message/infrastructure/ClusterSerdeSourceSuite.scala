@@ -525,4 +525,149 @@ final class ClusterSerdeSourceSuite extends KuiIOSuite {
       assertEquals(detections, List(countingName))
     }
   }
+
+  test(
+    "decode degrades to fallback with class-name-only DecodeError when deserializer construction fails or throws"
+  ) {
+    import cats.syntax.all.*
+    val brokenName = SerdeName.unsafe("BrokenDeser")
+    val secretMsg = "https://user:secret@registry.internal:8081/boom"
+
+    def brokenDeserFactory(syncThrow: Boolean): SerdeFactory[IO] =
+      new SerdeFactory[IO] {
+        def name: SerdeName = brokenName
+        def describe: SerdeDescription =
+          SerdeDescription(brokenName, "Throws on deserializer()", coveredByIntegrationTest = false)
+        def create(profile: SerdeProfile): Resource[IO, Either[String, Serde[IO]]] =
+          Resource.pure(
+            Right(new Serde[IO] {
+              def name: SerdeName = brokenName
+              def describe: SerdeDescription =
+                SerdeDescription(brokenName, "Throws on deserializer()", coveredByIntegrationTest = false)
+              def canDeserialize(topic: TopicName, target: Target): IO[Boolean] = IO.pure(true)
+              def canSerialize(topic: TopicName, target: Target): IO[Boolean] = IO.pure(false)
+              def preferable(topic: TopicName, target: Target): IO[Boolean] = IO.pure(false)
+              def schema(topic: TopicName, target: Target): IO[Option[SchemaDescription]] = IO.pure(None)
+              def parameters(topic: TopicName, target: Target): IO[List[SerdeParameter]] = IO.pure(Nil)
+              def deserializer(topic: TopicName, target: Target): IO[Deserializer[IO]] =
+                if syncThrow then throw new IllegalStateException(secretMsg)
+                else IO.raiseError(new IllegalStateException(secretMsg))
+              def serializer(
+                  topic: TopicName,
+                  target: Target,
+                  params: Map[String, String]
+              ): IO[Serializer[IO]] =
+                IO.raiseError(new AssertionError("unexpected serializer call"))
+            })
+          )
+      }
+
+    List(false, true).traverse_ { syncThrow =>
+      for {
+        failed <- Ref.of[IO, List[(SerdeName, Target, TopicName)]](Nil)
+        detected <- Ref.of[IO, List[SerdeName]](Nil)
+        result <- ClusterSerdes
+          .resource[IO](profile, List(brokenDeserFactory(syncThrow)))
+          .use { serdes =>
+            new ClusterSerdeSource[IO](Map(cluster -> serdes), decodeMetrics(failed, detected))
+              .decodeWithError(
+                cluster,
+                topic,
+                Target.Value,
+                requested = Some(brokenName),
+                bytes = Some("hello".getBytes("UTF-8"))
+              )
+          }
+        recordedFailures <- failed.get
+      } yield {
+        assertEquals(result._1.serde, SerdeName.Fallback)
+        assertEquals(result._1.text, "hello")
+        assertEquals(
+          result._2,
+          Some(kui.message.domain.DecodeError(Target.Value, brokenName, "IllegalStateException"))
+        )
+        assert(!result._2.exists(_.cause.contains(secretMsg)))
+        assertEquals(recordedFailures, List((brokenName, Target.Value, topic)))
+      }
+    }
+  }
+
+  test("serialize converts serializer construction and encode exceptions into typed KuiError with metrics") {
+    import cats.syntax.all.*
+    val brokenName = SerdeName.unsafe("BrokenSer")
+    val secretMsg = "https://user:secret@registry.internal:8081/encode-boom"
+
+    enum Mode {
+      case SyncFactoryThrow
+      case AsyncFactoryFail
+      case SyncEncodeThrow
+      case AsyncEncodeFail
+    }
+
+    def brokenSerFactory(mode: Mode): SerdeFactory[IO] =
+      new SerdeFactory[IO] {
+        def name: SerdeName = brokenName
+        def describe: SerdeDescription =
+          SerdeDescription(brokenName, "Failing serializer", coveredByIntegrationTest = false)
+        def create(profile: SerdeProfile): Resource[IO, Either[String, Serde[IO]]] =
+          Resource.pure(
+            Right(new Serde[IO] {
+              def name: SerdeName = brokenName
+              def describe: SerdeDescription =
+                SerdeDescription(brokenName, "Failing serializer", coveredByIntegrationTest = false)
+              def canDeserialize(topic: TopicName, target: Target): IO[Boolean] = IO.pure(false)
+              def canSerialize(topic: TopicName, target: Target): IO[Boolean] = IO.pure(true)
+              def preferable(topic: TopicName, target: Target): IO[Boolean] = IO.pure(false)
+              def schema(topic: TopicName, target: Target): IO[Option[SchemaDescription]] = IO.pure(None)
+              def parameters(topic: TopicName, target: Target): IO[List[SerdeParameter]] = IO.pure(Nil)
+              def deserializer(topic: TopicName, target: Target): IO[Deserializer[IO]] =
+                IO.raiseError(new AssertionError("unexpected deserializer call"))
+              def serializer(
+                  topic: TopicName,
+                  target: Target,
+                  params: Map[String, String]
+              ): IO[Serializer[IO]] =
+                mode match {
+                  case Mode.SyncFactoryThrow => throw new IllegalArgumentException(secretMsg)
+                  case Mode.AsyncFactoryFail => IO.raiseError(new IllegalArgumentException(secretMsg))
+                  case Mode.SyncEncodeThrow =>
+                    IO.pure(new Serializer[IO] {
+                      def serde: SerdeName = brokenName
+                      def serialize(
+                          input: String,
+                          headers: List[RawHeader]
+                      ): IO[Either[SerializeFailure, Array[Byte]]] =
+                        throw new IllegalArgumentException(secretMsg)
+                    })
+                  case Mode.AsyncEncodeFail =>
+                    IO.pure(new Serializer[IO] {
+                      def serde: SerdeName = brokenName
+                      def serialize(
+                          input: String,
+                          headers: List[RawHeader]
+                      ): IO[Either[SerializeFailure, Array[Byte]]] =
+                        IO.raiseError(new IllegalArgumentException(secretMsg))
+                    })
+                }
+            })
+          )
+      }
+
+    Mode.values.toList.traverse_ { mode =>
+      for {
+        recorded <- Ref.of[IO, List[(SerdeName, TopicName, SerializeFailureReason)]](Nil)
+        result <- ClusterSerdes
+          .resource[IO](profile, List(brokenSerFactory(mode)))
+          .use { serdes =>
+            new ClusterSerdeSource[IO](Map(cluster -> serdes), recordingMetrics(recorded))
+              .serialize(cluster, topic, Target.Value, Some(brokenName), Map.empty, Some("{}"))
+          }
+        metrics <- recorded.get
+      } yield {
+        assertEquals(result, Left(ApplicationError.InvalidState("IllegalArgumentException")), s"mode=$mode")
+        assert(!result.left.exists(_.message.contains(secretMsg)))
+        assertEquals(metrics, List((brokenName, topic, SerializeFailureReason.Encode)), s"mode=$mode")
+      }
+    }
+  }
 }

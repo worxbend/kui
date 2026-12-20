@@ -7,10 +7,14 @@ import scala.jdk.CollectionConverters.*
 
 import cats.effect.{IO, Ref, Resource}
 import org.apache.kafka.clients.admin.internals.CoordinatorKey
-import org.apache.kafka.clients.admin.{Admin, ListConsumerGroupOffsetsOptions, ListConsumerGroupOffsetsResult}
+import org.apache.kafka.clients.admin.{
+  Admin,
+  KuiTestAdminResults,
+  ListConsumerGroupOffsetsOptions,
+  ListConsumerGroupOffsetsResult
+}
 import org.apache.kafka.clients.consumer.OffsetAndMetadata
 import org.apache.kafka.common.errors.{InvalidRequestException, TimeoutException, UnsupportedVersionException}
-import org.apache.kafka.common.internals.KafkaFutureImpl
 import org.apache.kafka.common.{KafkaFuture, TopicPartition as KafkaTopicPartition}
 
 import kui.kafka.{AdminClientPool, FakeAdminMetrics, SkipReason}
@@ -302,22 +306,14 @@ final class CommittedOffsetsSuite extends KuiIOSuite {
       group: GroupId,
       failure: Throwable
   ): ListConsumerGroupOffsetsResult = {
-    val future = new KafkaFutureImpl[java.util.Map[KafkaTopicPartition, OffsetAndMetadata]]
-    val _ = future.completeExceptionally(failure)
     val futures = Map(
-      CoordinatorKey.byGroupId(group.value) -> (future: KafkaFuture[
-        java.util.Map[KafkaTopicPartition, OffsetAndMetadata]
-      ])
+      CoordinatorKey.byGroupId(group.value) ->
+        KuiTestAdminResults.failed[java.util.Map[KafkaTopicPartition, OffsetAndMetadata]](failure)
     ).asJava
 
-    val constructor = classOf[ListConsumerGroupOffsetsResult].getDeclaredConstructors.head
-    constructor.setAccessible(true)
-    constructor.newInstance(futures).asInstanceOf[ListConsumerGroupOffsetsResult]
+    KuiTestAdminResults.listConsumerGroupOffsets(futures)
   }
 
-  /** `ListConsumerGroupOffsetsResult`'s constructor is package-private — the client builds these and
-    * applications read them — so the one call that builds a fake is reflective and confined here.
-    */
   private def offsetsResult(
       group: GroupId,
       offsets: java.util.Map[KafkaTopicPartition, OffsetAndMetadata]
@@ -326,8 +322,6 @@ final class CommittedOffsetsSuite extends KuiIOSuite {
       CoordinatorKey.byGroupId(group.value) -> KafkaFuture.completedFuture(offsets)
     ).asJava
 
-    val constructor = classOf[ListConsumerGroupOffsetsResult].getDeclaredConstructors.head
-    constructor.setAccessible(true)
-    constructor.newInstance(futures).asInstanceOf[ListConsumerGroupOffsetsResult]
+    KuiTestAdminResults.listConsumerGroupOffsets(futures)
   }
 }

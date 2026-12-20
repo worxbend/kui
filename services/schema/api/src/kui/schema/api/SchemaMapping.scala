@@ -1,5 +1,6 @@
 package kui.schema.api
 
+import cats.data.ValidatedNel
 import cats.syntax.all.*
 
 import kui.kernel.error.{ApplicationError, FieldError, KuiError}
@@ -129,47 +130,18 @@ object SchemaMapping {
   /** Validates that a subject path parameter cannot traverse upstream Schema Registry paths or inject
     * delimiters or control characters.
     */
-  def subject(subject: Subject): Either[KuiError, Subject] = {
-    val raw = subject.value
-    val trimmed = raw.trim
+  def subject(subject: Subject): Either[KuiError, Subject] =
+    SubjectValidation.validate(subject)
 
-    if trimmed.isEmpty then
-      Left(
-        ApplicationError.Invalid(
-          "schema registry subject must not be blank",
-          List(FieldError.of("subject", "must not be blank"))
-        )
-      )
-    else if raw == "." || raw == ".." || trimmed == "." || trimmed == ".." then
-      Left(
-        ApplicationError.Invalid(
-          "schema registry subject must not be a dot path segment",
-          List(FieldError.of("subject", "must not be '.' or '..'"))
-        )
-      )
-    else if raw.exists(ch => ch == '/' || ch == '\\' || ch == '?' || ch == '#') then
-      Left(
-        ApplicationError.Invalid(
-          "schema registry subject must not contain '/', '\\', '?' or '#'",
-          List(FieldError.of("subject", "must not contain '/', '\\', '?' or '#'"))
-        )
-      )
-    else if raw.exists(ch => ch <= 0x1f || ch == 0x7f) then
-      Left(
-        ApplicationError.Invalid(
-          "schema registry subject must not contain control characters",
-          List(FieldError.of("subject", "must not contain control characters"))
-        )
-      )
-    else Right(subject)
-  }
+  private[api] def validateSubject(subject: Subject): ValidatedNel[ApplicationError.Invalid, Subject] =
+    SubjectValidation.validate(subject).toValidatedNel
 
   private val MaxReflectedInputLength: Int = 64
 
   private val SupportedLevels: String = CompatibilityLevel.values.map(_.wire).mkString(", ")
 
   private def isControlChar(c: Char): Boolean =
-    Character.isISOControl(c) || c == '\u2028' || c == '\u2029'
+    SubjectValidation.isControlChar(c)
 
   /** Bounds and sanitizes raw user input before reflecting it into a validation error message. */
   private def sanitizeReflectedInput(raw: String): String = {
@@ -200,16 +172,22 @@ object SchemaMapping {
     * wrong document with nothing anywhere saying so.
     */
   def version(raw: String): Either[KuiError, VersionSelector] =
-    VersionSelector.parse(raw).left.map { domainMessage =>
-      val trimmed = raw.trim
-      val message =
-        if trimmed.toIntOption.isDefined then domainMessage
-        else s"'${sanitizeReflectedInput(trimmed)}' is neither a version number nor the word 'latest'"
-      ApplicationError.Invalid(
-        message,
-        List(FieldError.of("version", "must be a positive integer or 'latest'"))
-      )
-    }
+    finishValidation(validateVersion(raw))
+
+  private[api] def validateVersion(raw: String): ValidatedNel[ApplicationError.Invalid, VersionSelector] =
+    VersionSelector
+      .parse(raw)
+      .leftMap { domainMessage =>
+        val trimmed = raw.trim
+        val message =
+          if trimmed.toIntOption.isDefined then domainMessage
+          else s"'${sanitizeReflectedInput(trimmed)}' is neither a version number nor the word 'latest'"
+        ApplicationError.Invalid(
+          message,
+          List(FieldError.of("version", "must be a positive integer or 'latest'"))
+        )
+      }
+      .toValidatedNel
 
   /** A requested compatibility level, refused with the list of the seven KUI knows.
     *
@@ -217,6 +195,9 @@ object SchemaMapping {
     * the reader to guess whether KUI's spelling matches their registry's.
     */
   def level(raw: String): Either[KuiError, CompatibilityLevel] =
+    finishValidation(validateLevel(raw))
+
+  private[api] def validateLevel(raw: String): ValidatedNel[ApplicationError.Invalid, CompatibilityLevel] =
     CompatibilityLevel
       .fromWire(raw)
       .toRight {
@@ -226,58 +207,72 @@ object SchemaMapping {
           List(FieldError.of("level", s"must be one of $SupportedLevels"))
         )
       }
+      .toValidatedNel
 
-  /** Validates every schema reference in a request body instead of silently dropping malformed entries. */
+  /** Validates every schema reference in a request body instead of silently dropping malformed entries,
+    * accumulating every field error across all entries.
+    */
   def references(dtos: List[SchemaReferenceDto]): Either[KuiError, List[SchemaReference]] =
-    dtos.zipWithIndex.traverse { case (reference, index) =>
-      val fieldPrefix = s"references[$index]"
-      val nameResult: Either[KuiError, String] =
-        if reference.name.trim.isEmpty then
-          Left(
-            ApplicationError.Invalid(
-              s"$fieldPrefix.name must not be blank",
-              List(FieldError.of(s"$fieldPrefix.name", "must not be blank"))
-            )
-          )
-        else if reference.name.exists(ch => ch <= 0x1f || ch == 0x7f) then
-          Left(
-            ApplicationError.Invalid(
-              s"$fieldPrefix.name must not contain control characters",
-              List(FieldError.of(s"$fieldPrefix.name", "must not contain control characters"))
-            )
-          )
-        else Right(reference.name)
+    finishValidation(validateReferences(dtos))
 
-      val subjectResult: Either[KuiError, Subject] =
-        subject(reference.subject).left.map {
-          case invalid: ApplicationError.Invalid =>
-            invalid.copy(fields =
-              invalid.fields.map(detail => detail.copy(field = Some(s"$fieldPrefix.subject")))
-            )
-          case other => other
-        }
+  private[api] def validateReferences(
+      dtos: List[SchemaReferenceDto]
+  ): ValidatedNel[ApplicationError.Invalid, List[SchemaReference]] =
+    dtos.zipWithIndex.traverse { case (reference, index) => validateReference(reference, index) }
 
-      val versionResult: Either[KuiError, SchemaVersion] =
-        SchemaVersion
-          .from(reference.version)
-          .left
-          .map(_ =>
-            ApplicationError.Invalid(
-              s"$fieldPrefix.version must be a positive integer",
-              List(FieldError.of(s"$fieldPrefix.version", "must be a positive integer"))
-            )
+  private def validateReference(
+      reference: SchemaReferenceDto,
+      index: Int
+  ): ValidatedNel[ApplicationError.Invalid, SchemaReference] = {
+    val fieldPrefix = s"references[$index]"
+    val nameResult: ValidatedNel[ApplicationError.Invalid, String] =
+      if reference.name.trim.isEmpty then
+        ApplicationError
+          .Invalid(
+            s"$fieldPrefix.name must not be blank",
+            List(FieldError.of(s"$fieldPrefix.name", "must not be blank"))
           )
+          .invalidNel
+      else if reference.name.exists(SubjectValidation.isControlChar) then
+        ApplicationError
+          .Invalid(
+            s"$fieldPrefix.name must not contain control characters",
+            List(FieldError.of(s"$fieldPrefix.name", "must not contain control characters"))
+          )
+          .invalidNel
+      else reference.name.validNel
 
-      for {
-        validName <- nameResult
-        validSubject <- subjectResult
-        validVersion <- versionResult
-      } yield SchemaReference(validName, validSubject, validVersion)
-    }
+    val subjectResult: ValidatedNel[ApplicationError.Invalid, Subject] =
+      SubjectValidation
+        .validate(reference.subject)
+        .leftMap(invalid =>
+          invalid
+            .copy(fields = invalid.fields.map(detail => detail.copy(field = Some(s"$fieldPrefix.subject"))))
+        )
+        .toValidatedNel
+
+    val versionResult: ValidatedNel[ApplicationError.Invalid, SchemaVersion] =
+      SchemaVersion
+        .from(reference.version)
+        .leftMap(_ =>
+          ApplicationError.Invalid(
+            s"$fieldPrefix.version must be a positive integer",
+            List(FieldError.of(s"$fieldPrefix.version", "must be a positive integer"))
+          )
+        )
+        .toValidatedNel
+
+    (nameResult, subjectResult, versionResult).mapN(SchemaReference.apply)
+  }
 
   /** Validating counterpart to [[toRegister]] that refuses malformed references with `400 KUI-VALIDATION`. */
   def validateToRegister(request: RegisterSchemaRequest): Either[KuiError, ProposedSchema] =
-    references(request.references).map(validReferences =>
+    finishValidation(validateRegisterRequest(request))
+
+  private[api] def validateRegisterRequest(
+      request: RegisterSchemaRequest
+  ): ValidatedNel[ApplicationError.Invalid, ProposedSchema] =
+    validateReferences(request.references).map(validReferences =>
       ProposedSchema(
         format = SchemaFormat.fromRegistry(Some(request.schemaType)),
         definition = request.definition,
@@ -287,13 +282,29 @@ object SchemaMapping {
 
   /** Validating counterpart to [[proposed]] that refuses malformed references with `400 KUI-VALIDATION`. */
   def validateProposed(request: CompatibilityCheckRequest): Either[KuiError, ProposedSchema] =
-    references(request.references).map(validReferences =>
+    finishValidation(validateCompatibilityRequest(request))
+
+  private[api] def validateCompatibilityRequest(
+      request: CompatibilityCheckRequest
+  ): ValidatedNel[ApplicationError.Invalid, ProposedSchema] =
+    validateReferences(request.references).map(validReferences =>
       ProposedSchema(
         format = SchemaFormat.fromRegistry(Some(request.schemaType)),
         definition = request.definition,
         references = validReferences
       )
     )
+
+  private[api] def finishValidation[A](
+      validated: ValidatedNel[ApplicationError.Invalid, A]
+  ): Either[KuiError, A] =
+    validated.toEither.leftMap { errors =>
+      val fields = errors.toList.flatMap(_.fields)
+      val message =
+        if errors.tail.isEmpty then errors.head.message
+        else s"request validation failed (${fields.size} errors)"
+      ApplicationError.Invalid(message, fields)
+    }
 
   /** A proposed schema from the browser.
     *

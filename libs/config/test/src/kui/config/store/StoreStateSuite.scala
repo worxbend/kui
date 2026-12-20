@@ -167,6 +167,51 @@ final class StoreStateSuite extends KuiSuite {
     assertEquals(state.outcomeAt(0L), None)
   }
 
+  test("outcomeWindowMaintainsExactBoundaryAcross1024LimitAndFindsOldestMiddleNewest") {
+    val atLimit = fold(
+      StoreState.empty,
+      (0 until StoreState.OutcomeWindow).toList.map(i =>
+        record(StoreKey(StoreSection.Cluster, s"k$i"), 1L) -> i.toLong
+      )
+    )
+    assertEquals(atLimit.outcomes.size, StoreState.OutcomeWindow)
+    assert(atLimit.outcomeAt(0L).isDefined)
+    assert(atLimit.outcomeAt(512L).isDefined)
+    assert(atLimit.outcomeAt((StoreState.OutcomeWindow - 1).toLong).isDefined)
+
+    val onePast = atLimit
+      .apply(
+        record(StoreKey(StoreSection.Cluster, "k-next"), 1L),
+        StoreState.OutcomeWindow.toLong
+      )
+      ._1
+    assertEquals(onePast.outcomes.size, StoreState.OutcomeWindow)
+    assertEquals(onePast.outcomeAt(0L), None)
+    assert(onePast.outcomeAt(1L).isDefined)
+    assert(onePast.outcomeAt(512L).isDefined)
+    assert(onePast.outcomeAt(StoreState.OutcomeWindow.toLong).isDefined)
+  }
+
+  test("listIsolatesSectionsSkipsTombstonesAndMatchesRenderOrder") {
+    val entries = List(
+      record(StoreKey(StoreSection.Cluster, "zeta"), 1L) -> 0L,
+      record(StoreKey(StoreSection.Cluster, "alpha"), 1L) -> 1L,
+      record(StoreKey(StoreSection.Cluster, "middle"), 1L) -> 2L,
+      StoreRecord.tombstone(StoreKey(StoreSection.Cluster, "middle"), 2L, "ops", at) -> 3L,
+      record(StoreKey(StoreSection.Settings, "global"), 1L) -> 4L,
+      record(StoreKey(StoreSection.Other("connect"), "b"), 1L) -> 5L,
+      record(StoreKey(StoreSection.Other("connect"), "a"), 1L) -> 6L
+    )
+    val state = fold(StoreState.empty, entries)
+    assertEquals(state.list(StoreSection.Cluster).map(_.key.render), List("cluster/alpha", "cluster/zeta"))
+    assertEquals(state.list(StoreSection.Settings).map(_.key.render), List("settings/global"))
+    assertEquals(
+      state.list(StoreSection.Other("connect")).map(_.key.render),
+      List("connect/a", "connect/b")
+    )
+    assertEquals(state.list(StoreSection.Alerts), Nil)
+  }
+
   test("theEmptyStateReportsNoLog") {
     assertEquals(StoreState.empty.lastAppliedOffset, -1L)
     assertEquals(StoreState.empty.nextVersion(key), 1L)

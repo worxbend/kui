@@ -241,16 +241,22 @@ object InMemorySessionStore {
       }
 
     def rotate(id: SessionId, now: Instant): F[Option[Session]] =
-      randomToken.flatMap { newId =>
-        ref.modify { state =>
+      for {
+        newId <- randomToken
+        newSecret <- randomToken
+        result <- ref.modify { state =>
           state.find(id) match {
             case Some(existing) if !existing.isExpired(now, idleTimeout) =>
-              val rotated = existing.copy(id = SessionId.unsafe(newId), lastSeenAt = now)
+              val rotated = existing.copy(
+                id = SessionId.unsafe(newId),
+                csrfSecret = Secret(newSecret),
+                lastSeenAt = now
+              )
               (insert(retireState(state, id, now), rotated), Some(rotated))
             case _ => (state, None)
           }
         }
-      }
+      } yield result
 
     def delete(id: SessionId): F[Unit] =
       ref.update(remove(_, id))

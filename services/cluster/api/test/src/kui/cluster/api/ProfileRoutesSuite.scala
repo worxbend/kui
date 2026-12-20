@@ -177,6 +177,7 @@ final class ProfileRoutesSuite extends CatsEffectSuite {
       guard = RbacGuard.fromPolicy[IO](policy, _ => ClusterFlags.Writable, logger)
       visible <- ProfileRoutes.visibleChanges(registry, caller, guard).compile.toList
       anonymous <- ProfileRoutes.visibleChanges(registry, Principal.Anonymous, guard).compile.toList
+      warns <- logger.entries.map(_.filter(_.level == "warn"))
     } yield {
       assertEquals(
         visible.map(_.data.hcursor.get[String]("id")),
@@ -187,6 +188,7 @@ final class ProfileRoutesSuite extends CatsEffectSuite {
         List(Right("updated"), Right("removed"))
       )
       assertEquals(anonymous, Nil)
+      assertEquals(warns, Nil, s"filtering stream events must not emit refusal WARN logs: $warns")
     }
   }
 
@@ -342,22 +344,26 @@ final class ProfileRoutesSuite extends CatsEffectSuite {
       guard = SystemProfileAccess.admitting[IO](strictGuard(logger))
       heard <- ProfileRoutes.visibleChanges(registry, system, guard).compile.toList
       silent <- ProfileRoutes.visibleChanges(registry, person, guard).compile.toList
+      warns <- logger.entries.map(_.filter(_.level == "warn"))
     } yield {
       assertEquals(
         heard.map(_.data.hcursor.get[String]("id")),
         List(Right("prod-eu"), Right("prod-us"))
       )
       assertEquals(silent, Nil)
+      assertEquals(warns, Nil, s"expected zero WARN logs during stream visibility filtering: $warns")
     }
   }
 
   test("theSystemAdmissionCoversOnlyTheProfileDistributionEndpoints") {
-    // Never a mutation, an administrative route or a browser-facing read: those still meet the guard.
+    // Never a mutation, an administrative route or a single-cluster browser read: those still meet the guard.
     val system = Principal(kui.kernel.UserName.unsafe("kui-consumer"), Set.empty, PrincipalKind.System)
     val person = Principal(kui.kernel.UserName.unsafe("alice"), Set.empty, PrincipalKind.Session)
 
+    assert(SystemProfileAccess.admits(system, kui.cluster.contract.ClusterEndpoints.listClusters))
     assert(SystemProfileAccess.admits(system, ProfileEndpoints.profile))
     assert(SystemProfileAccess.admits(system, ClusterStreamEndpoint.endpoint[IO]))
+    assert(!SystemProfileAccess.admits(person, kui.cluster.contract.ClusterEndpoints.listClusters))
     assert(!SystemProfileAccess.admits(person, ProfileEndpoints.profile))
     assert(!SystemProfileAccess.admits(system, kui.cluster.contract.ClusterEndpoints.getCluster))
     assert(!SystemProfileAccess.admits(system, kui.cluster.contract.ClusterWriteEndpoints.put))

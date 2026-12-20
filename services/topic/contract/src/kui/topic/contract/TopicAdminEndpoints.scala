@@ -65,10 +65,10 @@ object TopicAdminEndpoints {
   /** The operation names, as they appear in the audit record and in the endpoint's marker.
     *
     * `val`s rather than literals at the use site because the same strings are
-    * `TopicMutation.<case>.operation` in the application layer, and the api module's suite — the one place
-    * that can see both a contract and an application type — asserts the two sets are equal. Two enums in two
-    * modules with the same names is exactly the drift build rule A14 exists for, and this is the assertion
-    * that catches it across a boundary the rule cannot see.
+    * `TopicMutation.<case>.operation` in the domain layer, and the api module's suite — the one place that
+    * can see both a contract and a domain type — asserts the two sets are equal. Two enums in two modules
+    * with the same names is exactly the drift build rule A14 exists for, and this is the assertion that
+    * catches it across a boundary the rule cannot see.
     */
   val CreateOperation: String = "topic.create"
   val AlterConfigOperation: String = "topic.config.alter"
@@ -109,7 +109,7 @@ object TopicAdminEndpoints {
       .attribute(
         EndpointAuthorization.Key,
         EndpointAuthorization
-          .one("topic.create", ResourceRequirement.inBody(Resource.Topic, "name", Action.TopicCreate))
+          .one(CreateOperation, ResourceRequirement.inBody(Resource.Topic, "name", Action.TopicCreate))
       )
       .summary("Create a topic")
       .description(
@@ -144,7 +144,7 @@ object TopicAdminEndpoints {
       .attribute(
         EndpointAuthorization.Key,
         EndpointAuthorization.one(
-          "topic.config.alter",
+          AlterConfigOperation,
           ResourceRequirement.named(Resource.Topic, TopicNameParam, Action.TopicEdit)
         )
       )
@@ -181,7 +181,7 @@ object TopicAdminEndpoints {
       .attribute(
         EndpointAuthorization.Key,
         EndpointAuthorization.one(
-          "topic.partitions.increase",
+          IncreasePartitionsOperation,
           ResourceRequirement.named(Resource.Topic, TopicNameParam, Action.TopicEdit)
         )
       )
@@ -219,7 +219,7 @@ object TopicAdminEndpoints {
       .attribute(
         EndpointAuthorization.Key,
         EndpointAuthorization.one(
-          "topic.partitions.increase",
+          IncreasePartitionsOperation,
           ResourceRequirement.named(Resource.Topic, TopicNameParam, Action.TopicEdit)
         )
       )
@@ -250,7 +250,7 @@ object TopicAdminEndpoints {
       .attribute(
         EndpointAuthorization.Key,
         EndpointAuthorization
-          .one("topic.delete", ResourceRequirement.named(Resource.Topic, TopicNameParam, Action.TopicDelete))
+          .one(DeleteOperation, ResourceRequirement.named(Resource.Topic, TopicNameParam, Action.TopicDelete))
       )
       .summary("What deleting this topic would destroy")
       .description(
@@ -289,7 +289,7 @@ object TopicAdminEndpoints {
       .attribute(
         EndpointAuthorization.Key,
         EndpointAuthorization
-          .one("topic.delete", ResourceRequirement.named(Resource.Topic, TopicNameParam, Action.TopicDelete))
+          .one(DeleteOperation, ResourceRequirement.named(Resource.Topic, TopicNameParam, Action.TopicDelete))
       )
       .summary("Delete a topic")
       .description(

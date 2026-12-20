@@ -346,6 +346,58 @@ final class TopicAdministrationSuite extends KuiSuite {
     val _ = assertValidationError(PartitionPlan.of(orders, current = 6, target = 6, now), "partitions")
     val _ = assertValidationError(PartitionPlan.of(orders, current = 6, target = 3, now), "partitions")
     assertEquals(PartitionPlan.of(orders, current = 6, target = 12, now).map(_.added), Right(6))
+    assertEquals(PartitionPlan.of(orders, current = 0, target = 1, now).map(_.added), Right(1))
+    assertEquals(
+      PartitionPlan
+        .of(orders, current = NewTopicSpec.MaxPartitions - 1, target = NewTopicSpec.MaxPartitions, now)
+        .map(_.added),
+      Right(1)
+    )
+  }
+
+  test("partitionPlanRefusesNegativeCurrentAndAvoidsInvertedRangeAtOrAboveMaxPartitions") {
+    List(
+      (-5, 0),
+      (-1, 1),
+      (Int.MinValue, 1),
+      (Int.MinValue, Int.MaxValue)
+    ).foreach { case (current, target) =>
+      val _ = assertValidationError(
+        PartitionPlan.of(orders, current = current, target = target, now),
+        "partitions",
+        s"negative current=$current target=$target"
+      )
+    }
+
+    val atMax = assertValidationError(
+      PartitionPlan.of(
+        orders,
+        current = NewTopicSpec.MaxPartitions,
+        target = NewTopicSpec.MaxPartitions + 1,
+        now
+      ),
+      "partitions",
+      "current == MaxPartitions"
+    )
+    val expectedAtMax = atMax.details.flatMap(_.restrictions).mkString
+    assert(!expectedAtMax.contains("between 10001 and 10000"), expectedAtMax)
+    assert(expectedAtMax.contains(s"at most ${NewTopicSpec.MaxPartitions}"), expectedAtMax)
+    assert(expectedAtMax.contains(NewTopicSpec.MaxPartitions.toString), expectedAtMax)
+
+    val aboveMax = assertValidationError(
+      PartitionPlan.of(
+        orders,
+        current = NewTopicSpec.MaxPartitions + 5,
+        target = NewTopicSpec.MaxPartitions + 10,
+        now
+      ),
+      "partitions",
+      "current > MaxPartitions"
+    )
+    val expectedAboveMax = aboveMax.details.flatMap(_.restrictions).mkString
+    assert(!expectedAboveMax.contains("between"), expectedAboveMax)
+    assert(expectedAboveMax.contains(s"at most ${NewTopicSpec.MaxPartitions}"), expectedAboveMax)
+    assert(expectedAboveMax.contains((NewTopicSpec.MaxPartitions + 5).toString), expectedAboveMax)
   }
 
   test("everyPartitionPlanCarriesTheKeyRoutingWarning") {
@@ -369,6 +421,7 @@ final class TopicAdministrationSuite extends KuiSuite {
           assertEquals(plan.current, current)
           assertEquals(plan.target, target)
           assertEquals(plan.added, target - current)
+          assert(plan.added > 0 && plan.added <= NewTopicSpec.MaxPartitions)
           assertEquals(plan.warnings.map(_.code), List(PlanWarning.KeyRouting))
         case Left(error) =>
           fail(s"expected valid PartitionPlan($current -> $target), got $error")
@@ -376,17 +429,31 @@ final class TopicAdministrationSuite extends KuiSuite {
     }
   }
 
-  property("partitionPlanRefusesNonIncreasesAndTargetsAboveMax") {
-    val invalidGen = for {
-      current <- Gen.choose(1, NewTopicSpec.MaxPartitions)
-      target <- Gen.oneOf(
-        Gen.choose(Int.MinValue, current),
-        Gen.choose(NewTopicSpec.MaxPartitions + 1, NewTopicSpec.MaxPartitions + 100_000)
-      )
-    } yield (current, target)
+  property("partitionPlanRefusesNegativeCurrentNonIncreasesAndTargetsAboveMaxWithNonInvertedRanges") {
+    val invalidGen = Gen.oneOf(
+      for {
+        current <- Gen.choose(Int.MinValue, -1)
+        target <- Gen.choose(Int.MinValue, Int.MaxValue)
+      } yield (current, target),
+      for {
+        current <- Gen.choose(0, NewTopicSpec.MaxPartitions + 100)
+        target <- Gen.oneOf(
+          Gen.choose(Int.MinValue, current),
+          Gen.choose(NewTopicSpec.MaxPartitions + 1, NewTopicSpec.MaxPartitions + 100_000)
+        )
+      } yield (current, target)
+    )
+    val betweenPattern = """between (-?\d+) and (-?\d+)""".r
 
     forAll(invalidGen) { case (current, target) =>
-      val _ = assertValidationError(PartitionPlan.of(orders, current, target, now), "partitions")
+      val error = assertValidationError(PartitionPlan.of(orders, current, target, now), "partitions")
+      error.details.flatMap(_.restrictions).foreach { msg =>
+        betweenPattern.findFirstMatchIn(msg).foreach { matched =>
+          val low = matched.group(1).toLong
+          val high = matched.group(2).toLong
+          assert(low <= high, s"inverted range '$msg' for current=$current target=$target")
+        }
+      }
     }
   }
 

@@ -98,13 +98,17 @@ object ConfigStore {
   ): ConfigStore[F] =
     new ConfigStore[F] {
       private val live: Map[StoreKey, StoreRecord] = records.filterNot((_, record) => record.deleted)
+      private val liveBySection: Map[StoreSection, List[StoreRecord]] =
+        live
+          .groupBy(_._1.section)
+          .view
+          .mapValues(_.toList.sortBy(_._1.id).map(_._2))
+          .toMap
 
       def get(key: StoreKey): F[Option[StoreRecord]] = Async[F].pure(live.get(key))
 
       def list(section: StoreSection): F[List[StoreRecord]] =
-        Async[F].pure(
-          live.toList.filter((key, _) => key.section == section).sortBy((key, _) => key.render).map(_._2)
-        )
+        Async[F].pure(liveBySection.getOrElse(section, Nil))
 
       def put(
           key: StoreKey,

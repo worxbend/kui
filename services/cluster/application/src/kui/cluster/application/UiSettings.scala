@@ -3,80 +3,29 @@ package kui.cluster.application
 import cats.Monad
 import cats.syntax.all.*
 
+import kui.cluster.domain.{UiSettingsPrincipal, UiSettingsRepository}
 import kui.kernel.ClusterId
 import kui.kernel.error.KuiError
 import kui.security.Principal
 
-enum AppearanceTheme(val wire: String) {
-  case Auto extends AppearanceTheme("auto")
-  case Light extends AppearanceTheme("light")
-  case Dark extends AppearanceTheme("dark")
-}
+type AppearanceTheme = kui.cluster.domain.AppearanceTheme
+val AppearanceTheme: kui.cluster.domain.AppearanceTheme.type = kui.cluster.domain.AppearanceTheme
 
-object AppearanceTheme {
-  def fromWire(raw: String): Option[AppearanceTheme] = values.find(_.wire == raw)
-  given CanEqual[AppearanceTheme, AppearanceTheme] = CanEqual.derived
-}
+type AppearanceAccent = kui.cluster.domain.AppearanceAccent
+val AppearanceAccent: kui.cluster.domain.AppearanceAccent.type = kui.cluster.domain.AppearanceAccent
 
-enum AppearanceAccent(val wire: String) {
-  case Blue extends AppearanceAccent("blue")
-  case Teal extends AppearanceAccent("teal")
-  case Green extends AppearanceAccent("green")
-  case Amber extends AppearanceAccent("amber")
-}
+type AppearanceDensity = kui.cluster.domain.AppearanceDensity
+val AppearanceDensity: kui.cluster.domain.AppearanceDensity.type = kui.cluster.domain.AppearanceDensity
 
-object AppearanceAccent {
-  def fromWire(raw: String): Option[AppearanceAccent] = values.find(_.wire == raw)
-  given CanEqual[AppearanceAccent, AppearanceAccent] = CanEqual.derived
-}
+type UiAppearance = kui.cluster.domain.UiAppearance
+val UiAppearance: kui.cluster.domain.UiAppearance.type = kui.cluster.domain.UiAppearance
 
-enum AppearanceDensity(val wire: String) {
-  case Comfortable extends AppearanceDensity("comfortable")
-  case Compact extends AppearanceDensity("compact")
-}
+type MessageViewMode = kui.cluster.domain.MessageViewMode
+val MessageViewMode: kui.cluster.domain.MessageViewMode.type = kui.cluster.domain.MessageViewMode
 
-object AppearanceDensity {
-  def fromWire(raw: String): Option[AppearanceDensity] = values.find(_.wire == raw)
-  given CanEqual[AppearanceDensity, AppearanceDensity] = CanEqual.derived
-}
-
-/** The complete appearance snapshot; writes replace it atomically for one principal and cluster. */
-final case class UiAppearance(
-    theme: AppearanceTheme,
-    accent: AppearanceAccent,
-    density: AppearanceDensity
-)
-
-object UiAppearance {
-  val Default: UiAppearance =
-    UiAppearance(AppearanceTheme.Auto, AppearanceAccent.Blue, AppearanceDensity.Comfortable)
-
-  given CanEqual[UiAppearance, UiAppearance] = CanEqual.derived
-}
-
-/** How the message browser presents a bounded browse. Live mode always remains an infinite tail. */
-enum MessageViewMode(val wire: String) {
-  case Pages extends MessageViewMode("pages")
-  case Infinite extends MessageViewMode("infinite")
-}
-
-object MessageViewMode {
-  def fromWire(raw: String): Option[MessageViewMode] = values.find(_.wire == raw)
-  given CanEqual[MessageViewMode, MessageViewMode] = CanEqual.derived
-}
-
-/** Defaults applied when a message URL does not explicitly choose a page size or presentation mode. */
-final case class MessageBrowserSettings(pageSize: Int, mode: MessageViewMode)
-
-object MessageBrowserSettings {
-  val MinPageSize: Int = 1
-  val MaxPageSize: Int = 500
-  val Default: MessageBrowserSettings = MessageBrowserSettings(100, MessageViewMode.Pages)
-
-  def validPageSize(value: Int): Boolean = value >= MinPageSize && value <= MaxPageSize
-
-  given CanEqual[MessageBrowserSettings, MessageBrowserSettings] = CanEqual.derived
-}
+type MessageBrowserSettings = kui.cluster.domain.MessageBrowserSettings
+val MessageBrowserSettings: kui.cluster.domain.MessageBrowserSettings.type =
+  kui.cluster.domain.MessageBrowserSettings
 
 /** Persistence boundary for principal-scoped settings. */
 trait UiSettingsStore[F[_]] {
@@ -95,6 +44,39 @@ trait UiSettingsStore[F[_]] {
       principal: Principal,
       settings: MessageBrowserSettings
   ): F[Either[KuiError, MessageBrowserSettings]]
+}
+
+object UiSettingsStore {
+
+  /** Adapts the domain's pure [[UiSettingsRepository]] port to the application's `Principal` boundary. */
+  def fromRepository[F[_]](repository: UiSettingsRepository[F]): UiSettingsStore[F] =
+    new UiSettingsStore[F] {
+      private def keyOf(principal: Principal): UiSettingsPrincipal =
+        UiSettingsPrincipal(principal.kind.wire, principal.name)
+
+      def get(cluster: ClusterId, principal: Principal): F[Either[KuiError, Option[UiAppearance]]] =
+        repository.get(cluster, keyOf(principal))
+
+      def put(
+          cluster: ClusterId,
+          principal: Principal,
+          appearance: UiAppearance
+      ): F[Either[KuiError, UiAppearance]] =
+        repository.put(cluster, keyOf(principal), appearance)
+
+      def getMessageBrowser(
+          cluster: ClusterId,
+          principal: Principal
+      ): F[Either[KuiError, Option[MessageBrowserSettings]]] =
+        repository.getMessageBrowser(cluster, keyOf(principal))
+
+      def putMessageBrowser(
+          cluster: ClusterId,
+          principal: Principal,
+          settings: MessageBrowserSettings
+      ): F[Either[KuiError, MessageBrowserSettings]] =
+        repository.putMessageBrowser(cluster, keyOf(principal), settings)
+    }
 }
 
 /** Resolves the cluster before touching metadata, keeping unknown cluster ids a truthful 404. */

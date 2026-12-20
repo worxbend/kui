@@ -291,6 +291,43 @@ final class ProtobufPayloadSuite extends KuiSuite {
     assertEquals(json.hcursor.get[String]("unknown_77"), Right("from the future"))
   }
 
+  test(
+    "unknown length-delimited fields render valid UTF-8 including U+FFFD as text and invalid UTF-8 as Base64"
+  ) {
+    val validReplacementUtf8 = "before \uFFFD after".getBytes(StandardCharsets.UTF_8)
+    val invalidUtf8 = Array[Byte](0xc3.toByte, 0x28.toByte, 0x61.toByte)
+    val truncatedMultibyte = Array[Byte]('o'.toByte, 'k'.toByte, 0xe2.toByte, 0x82.toByte)
+    val withControl = Array[Byte]('a'.toByte, 0x00.toByte, 'b'.toByte)
+    val withWhitespace = "line1\tline2\r\nline3".getBytes(StandardCharsets.UTF_8)
+
+    val body = framed(
+      Nil,
+      Encoder()
+        .bytes(71, validReplacementUtf8)
+        .bytes(72, invalidUtf8)
+        .bytes(73, truncatedMultibyte)
+        .bytes(74, withControl)
+        .bytes(75, withWhitespace)
+        .result()
+    )
+
+    val json = decoded(body)
+    assertEquals(json.hcursor.get[String]("unknown_71"), Right("before \uFFFD after"))
+    assertEquals(
+      json.hcursor.get[String]("unknown_72"),
+      Right(java.util.Base64.getEncoder.encodeToString(invalidUtf8))
+    )
+    assertEquals(
+      json.hcursor.get[String]("unknown_73"),
+      Right(java.util.Base64.getEncoder.encodeToString(truncatedMultibyte))
+    )
+    assertEquals(
+      json.hcursor.get[String]("unknown_74"),
+      Right(java.util.Base64.getEncoder.encodeToString(withControl))
+    )
+    assertEquals(json.hcursor.get[String]("unknown_75"), Right("line1\tline2\r\nline3"))
+  }
+
   test("the message-index path selects which message of the schema the record is") {
     val cancelled = framed(List(1), Encoder().string(1, "o-2").result())
     assertEquals(decoded(cancelled).hcursor.get[String]("id"), Right("o-2"))

@@ -5,9 +5,9 @@ import java.util.concurrent.ConcurrentHashMap
 import scala.annotation.{tailrec, unused}
 import scala.compiletime.asMatchable
 
-import cats.Applicative
 import cats.effect.kernel.Sync
 import cats.syntax.all.*
+import cats.{Applicative, Functor}
 import org.typelevel.log4cats.StructuredLogger
 import sttp.tapir.{AnyEndpoint, EndpointIO, EndpointInput}
 
@@ -158,6 +158,22 @@ trait RbacGuard[F[_]] {
       @unused action: Action
   ): String => Boolean =
     _ => true
+
+  /** Silently checks whether `principal` may see `cluster` through `endpoint` when filtering lists or change
+    * streams (ADR-021).
+    *
+    * Unlike [[authorize]], a policy denial is an expected filtering outcome and MUST NOT emit refusal `WARN`
+    * audit logs. Misdeclared endpoints still fail closed and log at `ERROR`.
+    *
+    * Defaults to [[authorize]] for compatibility with custom implementations; [[RbacGuard.fromPolicy]] and
+    * [[RbacGuard.live]] override it to run [[EndpointDecision.decide]] without refusal `WARN` logs.
+    */
+  def isClusterVisible(
+      principal: Principal,
+      endpoint: AnyEndpoint,
+      cluster: ClusterId
+  )(using Functor[F]): F[Boolean] =
+    authorize(principal, endpoint, RbacGuard.clusterRequestPath(endpoint, cluster)).map(_.isRight)
 }
 
 object RbacGuard {
@@ -181,6 +197,13 @@ object RbacGuard {
           endpoint: AnyEndpoint,
           requestPath: String
       ): F[Either[KuiError, Unit]] = ().asRight[KuiError].pure[F]
+
+      override def isClusterVisible(
+          principal: Principal,
+          endpoint: AnyEndpoint,
+          cluster: ClusterId
+      )(using @unused functor: Functor[F]): F[Boolean] =
+        true.pure[F]
     }
 
   /** Base class for [[RbacGuard]] decorators that forwards every trait method to `underlying` by
@@ -236,6 +259,13 @@ object RbacGuard {
         action: Action
     ): String => Boolean =
       underlying.visibilityFilter(principal, cluster, resource, action)
+
+    override def isClusterVisible(
+        principal: Principal,
+        endpoint: AnyEndpoint,
+        cluster: ClusterId
+    )(using F: Functor[F]): F[Boolean] =
+      underlying.isClusterVisible(principal, endpoint, cluster)(using F)
   }
 
   /** Wraps `guard` so that non-body endpoint checks matching `predicate` are admitted immediately, while all
@@ -247,6 +277,7 @@ object RbacGuard {
   )(predicate: (Principal, AnyEndpoint) => Boolean): RbacGuard[F] =
     new Forwarding[F](guard) {
       private val allowed: F[Either[KuiError, Unit]] = ().asRight[KuiError].pure[F]
+      private val visible: F[Boolean] = true.pure[F]
 
       override def authorize(
           principal: Principal,
@@ -264,6 +295,14 @@ object RbacGuard {
       ): F[Either[KuiError, Unit]] =
         if predicate(principal, endpoint) then allowed
         else super.authorizeSegments(principal, endpoint, requestPath, requestSegments)
+
+      override def isClusterVisible(
+          principal: Principal,
+          endpoint: AnyEndpoint,
+          cluster: ClusterId
+      )(using F: Functor[F]): F[Boolean] =
+        if predicate(principal, endpoint) then visible
+        else super.isClusterVisible(principal, endpoint, cluster)(using F)
     }
 
   /** The real guard: this deployment's roles, and what it knows about each cluster.
@@ -419,6 +458,31 @@ object RbacGuard {
       if !policy.enabled then _ => true
       else Rbac.visibilityPredicate(policy, principal, staticFlags(cluster), Some(cluster), resource, action)
 
+    override def isClusterVisible(
+        principal: Principal,
+        endpoint: AnyEndpoint,
+        cluster: ClusterId
+    )(using @unused functor: Functor[F]): F[Boolean] =
+      currentFlags.flatMap { flagsFor =>
+        EndpointDecision.decide(
+          policy,
+          principal,
+          flagsFor(cluster),
+          endpoint,
+          Some(cluster),
+          requestSegments = Nil
+        ) match {
+          case Right(Decision.Allowed) => true.pure[F]
+          case Right(Decision.Denied(_)) => false.pure[F]
+          case Left(problem) =>
+            logger
+              .error(Map(ContextKeys.ClusterId -> cluster.value))(
+                s"$problem; cluster visibility was refused because it could not be authorized"
+              )
+              .as(false)
+        }
+      }
+
     private def pathSegments(requestPath: String): List[String] =
       requestPath.split('/').iterator.filter(_.nonEmpty).toList
 
@@ -553,6 +617,16 @@ object RbacGuard {
         }
       }
     }
+  }
+
+  private def clusterRequestPath(endpoint: AnyEndpoint, cluster: ClusterId): String = {
+    val segments = extractPathSlots(endpoint.input).map {
+      case PathSlot.Fixed(segment) => segment
+      case PathSlot.Capture(Some(name)) if name == ClusterIdParam => cluster.value
+      case PathSlot.Capture(_) => "_"
+    }
+    if segments.isEmpty then s"/internal/v1/clusters/${cluster.value}"
+    else segments.mkString("/", "/", "")
   }
 
   private def computeClusterLookup(endpoint: AnyEndpoint): ClusterLookup = {

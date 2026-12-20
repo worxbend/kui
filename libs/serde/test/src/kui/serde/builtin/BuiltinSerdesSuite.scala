@@ -430,4 +430,14 @@ final class BuiltinSerdesSuite extends KuiSuite {
       Payloads.looksLikeText(bytes) == expectedPrintable.isDefined
     }
   }
+
+  property(
+    "Payloads.asUtf8Slice and asPrintableTextSlice ignore surrounding bytes and match full-array calls"
+  ) {
+    forAll(payloadSamplesGen, payloadSamplesGen, payloadSamplesGen) { (prefix, body, suffix) =>
+      val framed = prefix ++ body ++ suffix
+      Payloads.asUtf8Slice(framed, prefix.length, body.length) == Payloads.asUtf8(body) &&
+      Payloads.asPrintableTextSlice(framed, prefix.length, body.length) == Payloads.asPrintableText(body)
+    }
+  }
 }

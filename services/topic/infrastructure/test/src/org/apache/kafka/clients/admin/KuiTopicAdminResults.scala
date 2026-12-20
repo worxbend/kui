@@ -64,6 +64,21 @@ object KuiTopicAdminResults {
   ): CreateTopicsResult =
     new CreateTopicsResult(values)
 
+  /** A `CreateTopicsResult` exposing explicit tracked futures for `all()` and `values()`, so cancellation
+    * tests can verify that both the awaited `all()` future and the per-topic `values()` futures are cancelled
+    * when the calling fiber is cancelled.
+    */
+  def createTopicsPending(
+      allFuture: KafkaFuture[java.lang.Void],
+      valueFutures: JMap[String, KafkaFuture[java.lang.Void]]
+  ): CreateTopicsResult =
+    new CreateTopicsResult(
+      java.util.Collections.emptyMap[String, KafkaFuture[CreateTopicsResult.TopicMetadataAndConfig]]()
+    ) {
+      override def all(): KafkaFuture[java.lang.Void] = allFuture
+      override def values(): JMap[String, KafkaFuture[java.lang.Void]] = valueFutures
+    }
+
   /** The metadata a broker returns for a topic it has just created. */
   def created(partitions: Int, replicationFactor: Int): CreateTopicsResult.TopicMetadataAndConfig =
     new CreateTopicsResult.TopicMetadataAndConfig(

@@ -6,7 +6,13 @@ import java.util.concurrent.CopyOnWriteArrayList
 import scala.jdk.CollectionConverters.*
 
 import cats.effect.{Deferred, IO, Ref, Resource}
-import org.apache.kafka.clients.admin.{Admin, DescribeTopicsResult, ListOffsetsResult, TopicDescription}
+import org.apache.kafka.clients.admin.{
+  Admin,
+  DescribeTopicsResult,
+  KuiTestAdminResults,
+  ListOffsetsResult,
+  TopicDescription
+}
 import org.apache.kafka.common.errors.{
   TimeoutException,
   TopicAuthorizationException,
@@ -70,25 +76,16 @@ final class OffsetLookupSuite extends KuiIOSuite {
 
   private def describeTopics(partitions: List[TopicPartitionInfo]): DescribeTopicsResult = {
     val description = new TopicDescription("orders", false, partitions.asJava)
-    // `ofTopicNames` is package-private: the client builds these results and applications read them.
-    val factory = classOf[DescribeTopicsResult].getDeclaredMethods
-      .find(m => m.getName == "ofTopicNames")
-      .getOrElse(fail("kafka-clients no longer offers DescribeTopicsResult.ofTopicNames"))
-    factory.setAccessible(true)
-    factory
-      .invoke(null, Map("orders" -> KafkaFuture.completedFuture(description)).asJava)
-      .asInstanceOf[DescribeTopicsResult]
+    KuiTestAdminResults.describeTopics(Map("orders" -> KafkaFuture.completedFuture(description)).asJava)
   }
 
   private def listOffsets(offsets: Map[KafkaTopicPartition, Long]): ListOffsetsResult = {
     val infos = offsets.map { (tp, offset) =>
       tp -> new ListOffsetsResult.ListOffsetsResultInfo(offset, -1L, java.util.Optional.empty())
     }
-    val constructor = classOf[ListOffsetsResult].getDeclaredConstructors.head
-    constructor.setAccessible(true)
-    constructor
-      .newInstance(infos.map((tp, resultInfo) => tp -> KafkaFuture.completedFuture(resultInfo)).asJava)
-      .asInstanceOf[ListOffsetsResult]
+    KuiTestAdminResults.listOffsets(
+      infos.map((tp, resultInfo) => tp -> KafkaFuture.completedFuture(resultInfo)).asJava
+    )
   }
 
   /** Records whether `listOffsets` was called at all, which is the assertion for a fully offline topic. */
@@ -224,29 +221,18 @@ final class OffsetLookupSuite extends KuiIOSuite {
   private def kafkaTp(topic: String, n: Int): KafkaTopicPartition =
     new KafkaTopicPartition(topic, n)
 
-  private def failedFuture[A](failure: Throwable): KafkaFuture[A] = {
-    val future = new KafkaFutureImpl[A]
-    val _ = future.completeExceptionally(failure)
-    future
-  }
+  private def failedFuture[A](failure: Throwable): KafkaFuture[A] =
+    KuiTestAdminResults.failed[A](failure)
 
   private def describeTopicsMap(
       futures: Map[String, KafkaFuture[TopicDescription]]
-  ): DescribeTopicsResult = {
-    val factory = classOf[DescribeTopicsResult].getDeclaredMethods
-      .find(m => m.getName == "ofTopicNames")
-      .getOrElse(fail("kafka-clients no longer offers DescribeTopicsResult.ofTopicNames"))
-    factory.setAccessible(true)
-    factory.invoke(null, futures.asJava).asInstanceOf[DescribeTopicsResult]
-  }
+  ): DescribeTopicsResult =
+    KuiTestAdminResults.describeTopics(futures.asJava)
 
   private def listOffsetsMap(
       futures: Map[KafkaTopicPartition, KafkaFuture[ListOffsetsResult.ListOffsetsResultInfo]]
-  ): ListOffsetsResult = {
-    val constructor = classOf[ListOffsetsResult].getDeclaredConstructors.head
-    constructor.setAccessible(true)
-    constructor.newInstance(futures.asJava).asInstanceOf[ListOffsetsResult]
-  }
+  ): ListOffsetsResult =
+    KuiTestAdminResults.listOffsets(futures.asJava)
 
   test("deleted and unauthorized topics in describeTopics isolate to skipped partitions") {
     val orders0 = topicPartition("orders", 0)

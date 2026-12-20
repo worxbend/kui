@@ -7,7 +7,7 @@ import fs2.io.file.Files
 import org.typelevel.log4cats.Logger
 
 import kui.kernel.cluster.{ClientProperties, ClusterConnection}
-import kui.kernel.error.{DomainError, FieldError, KuiError}
+import kui.kernel.error.KuiError
 
 /** Check, materialize, render — the one entry point every client factory in `libs/kafka` uses.
   *
@@ -78,12 +78,7 @@ object ConnectionProperties {
       .left
       // Every bad field, not the first: this error reaches CFGOP-001's accumulator, and the
       // milestone's exit criteria require a startup message that names all of them at once.
-      .map(errors =>
-        DomainError.InvariantViolation(
-          errors.toList.map(_.message).mkString("; "),
-          errors.toList.map(FieldError.fromValidation)
-        )
-      )
+      .map(ClientPropertyRenderer.validationToInvariantViolation)
 
   /** The two lines an operator needs when a handshake fails, and nothing else.
     *

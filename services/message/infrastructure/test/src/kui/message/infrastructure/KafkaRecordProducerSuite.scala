@@ -6,9 +6,12 @@ import cats.effect.IO
 import cats.effect.kernel.{Deferred, Ref, Resource}
 import cats.syntax.all.*
 import fs2.kafka.{ProducerSettings, Serializer}
+import org.apache.kafka.clients.producer.ProducerConfig
 import org.apache.kafka.common.errors.{TimeoutException, TopicAuthorizationException}
 import org.typelevel.log4cats.StructuredLogger
 
+import kui.kernel.ClusterId
+import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -183,6 +186,98 @@ final class KafkaRecordProducerSuite extends KuiIOSuite {
       assert(wasOuterReleased, "outer resource cleanup (e.g. TLS keystores) must still run")
       assertEquals(exitCase, Some(Resource.ExitCase.Canceled))
       assertEquals(entries.map(_.level), List("warn"))
+    }
+  }
+
+  test("configure applies bounded default buffer.memory while preserving operator overrides") {
+    IO {
+      val defaults = ProducerSettings[IO, Array[Byte], Array[Byte]](
+        Serializer.identity[IO],
+        Serializer.identity[IO]
+      )
+      val configured = KafkaRecordProducer.configure(defaults)
+      assertEquals(
+        configured.properties.get(ProducerConfig.BUFFER_MEMORY_CONFIG),
+        Some(KafkaRecordProducer.DefaultBufferMemoryBytes.toString)
+      )
+      assertEquals(KafkaRecordProducer.DefaultBufferMemoryBytes, 4L * 1024L * 1024L)
+
+      val overridden = defaults.withProperty(ProducerConfig.BUFFER_MEMORY_CONFIG, "16777216")
+      assertEquals(
+        KafkaRecordProducer.configure(overridden).properties.get(ProducerConfig.BUFFER_MEMORY_CONFIG),
+        Some("16777216")
+      )
+    }
+  }
+
+  test("bounded enforces per-cluster producer concurrency limits, isolates clusters, and releases permits") {
+    val clusterA = ClusterId.unsafe("cluster-a")
+    val clusterB = ClusterId.unsafe("cluster-b")
+    val unknown = ClusterId.unsafe("ghost")
+    val known = Set(clusterA, clusterB)
+
+    for {
+      opened <- Ref.of[IO, List[ClusterId]](Nil)
+      open = (cluster: ClusterId) =>
+        if !known.contains(cluster) then
+          Resource.pure[IO, Either[KuiError, String]](
+            ApplicationError.NotFound("cluster", cluster.value, ErrorCode.ClusterNotFound).asLeft
+          )
+        else
+          Resource.make(opened.update(_ :+ cluster).as(Right(cluster.value): Either[KuiError, String]))(_ =>
+            IO.unit
+          )
+      bounded <- KafkaRecordProducer.bounded[IO, String](
+        maxConcurrentPerCluster = 1,
+        open = open,
+        isKnownCluster = known.contains
+      )
+      entered <- Deferred[IO, Unit]
+      release <- Deferred[IO, Unit]
+      fiber <- bounded(clusterA).use(res => entered.complete(()) >> release.get.as(res)).start
+      _ <- entered.get
+      saturated <- bounded(clusterA).use(IO.pure)
+      sibling <- bounded(clusterB).use(IO.pure)
+      missing <- bounded(unknown).use(IO.pure)
+      _ <- release.complete(())
+      first <- fiber.joinWithNever
+      afterRelease <- bounded(clusterA).use(IO.pure)
+      opens <- opened.get
+    } yield {
+      assertEquals(first, Right("cluster-a"))
+      assertEquals(saturated.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+      assertEquals(sibling, Right("cluster-b"))
+      assertEquals(missing.left.map(_.code), Left(ErrorCode.ClusterNotFound))
+      assertEquals(afterRelease, Right("cluster-a"))
+      assertEquals(opens.count(_ == clusterA), 2)
+      assertEquals(opens.count(_ == clusterB), 1)
+    }
+  }
+
+  test("bounded never leaks producer permits on acquisition error or cancellation") {
+    val clusterA = ClusterId.unsafe("cluster-a")
+    for {
+      attempt <- Ref.of[IO, Int](0)
+      started <- Deferred[IO, Unit]
+      open = (_: ClusterId) =>
+        Resource.eval(attempt.updateAndGet(_ + 1)).flatMap {
+          case 1 => Resource.eval(IO.raiseError[Either[KuiError, String]](new IllegalStateException("boom")))
+          case 2 => Resource.eval(started.complete(()) >> IO.never[Either[KuiError, String]])
+          case _ => Resource.pure[IO, Either[KuiError, String]](Right("ok"))
+        }
+      bounded <- KafkaRecordProducer.bounded[IO, String](
+        maxConcurrentPerCluster = 1,
+        open = open,
+        isKnownCluster = _ == clusterA
+      )
+      failed <- bounded(clusterA).use(IO.pure).attempt
+      fiber <- bounded(clusterA).use(IO.pure).start
+      _ <- started.get
+      _ <- fiber.cancel
+      recovered <- bounded(clusterA).use(IO.pure)
+    } yield {
+      assert(failed.isLeft)
+      assertEquals(recovered, Right("ok"))
     }
   }
 }

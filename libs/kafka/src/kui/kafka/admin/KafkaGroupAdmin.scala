@@ -24,7 +24,15 @@ import org.apache.kafka.common.errors.{
 import org.apache.kafka.common.{GroupState as KafkaGroupState, KafkaFuture}
 import org.typelevel.log4cats.Logger
 
-import kui.kafka.{AdminBatch, AdminClientPool, BatchResult, KafkaErrorMapper, KafkaFutures, SkipReason}
+import kui.kafka.{
+  AdminBatch,
+  AdminClientPool,
+  AdminLogging,
+  BatchResult,
+  KafkaErrorMapper,
+  KafkaFutures,
+  SkipReason
+}
 import kui.kernel.cluster.ClusterConnection
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.group.GroupState
@@ -74,7 +82,7 @@ object KafkaGroupAdmin {
           // capability downgrade, not a retry: the second call asks a smaller question, and the states are
           // then applied in memory so that the caller cannot tell which path answered it.
           case failure if filterAtBroker && isFilterUnsupported(failure) =>
-            logged(
+            AdminLogging.bestEffort(log)(
               _.debug(
                 s"cluster ${conn.id.value} does not support the group state filter; " +
                   "listing every group and filtering in memory"
@@ -141,7 +149,7 @@ object KafkaGroupAdmin {
                   )
                 )
               else Async[F].unit
-            _ <- logged(
+            _ <- AdminLogging.bestEffort(log)(
               _.debug(
                 s"cluster ${conn.id.value} listed ${groups.size} consumer group(s); " +
                   s"${acc.nonConsumer} non-consumer group(s) dropped; " +
@@ -243,12 +251,14 @@ object KafkaGroupAdmin {
             .map(raw => AdminConversions.groupDescription(id, raw))
             .recoverWith {
               case failure if isGroupNotFound(failure) =>
-                logged(
-                  _.debug(
-                    s"cluster ${conn.id.value} does not know group ${id.value}; " +
-                      "describing it as a dead group with no members"
+                AdminLogging
+                  .bestEffort(log)(
+                    _.debug(
+                      s"cluster ${conn.id.value} does not know group ${id.value}; " +
+                        "describing it as a dead group with no members"
+                    )
                   )
-                ).as(GroupDescription.dead(id))
+                  .as(GroupDescription.dead(id))
             }
             .map(_.asRight[SkipReason])
             .handleErrorWith(failure =>
@@ -328,7 +338,7 @@ object KafkaGroupAdmin {
         }
         .recoverWith {
           case failure if requireStable && isFilterUnsupported(failure) =>
-            logged(
+            AdminLogging.bestEffort(log)(
               _.debug(
                 s"cluster ${conn.id.value} does not support requireStable committed offsets; " +
                   "asking without it"
@@ -461,22 +471,27 @@ object KafkaGroupAdmin {
         operation: String,
         partitions: Int
     )(call: F[Unit]): F[Either[KuiError, Unit]] =
-      logged(
+      AdminLogging.bestEffort(log)(
         _.info(
           s"cluster ${conn.id.value}: $operation on group ${group.value} over $partitions partition(s)"
         )
       ) >> call.attempt.flatMap {
         case Right(()) =>
-          logged(_.info(s"cluster ${conn.id.value}: $operation on group ${group.value} succeeded"))
+          AdminLogging
+            .bestEffort(log)(
+              _.info(s"cluster ${conn.id.value}: $operation on group ${group.value} succeeded")
+            )
             .as(Right(()))
         case Left(failure) =>
           val error = mutationError(operation, failure, conn)
-          logged(
-            _.info(
-              s"cluster ${conn.id.value}: $operation on group ${group.value} was refused " +
-                s"(${error.code.wire})"
+          AdminLogging
+            .bestEffort(log)(
+              _.info(
+                s"cluster ${conn.id.value}: $operation on group ${group.value} was refused " +
+                  s"(${error.code.wire})"
+              )
             )
-          ).as(Left(error))
+            .as(Left(error))
       }
 
     /** The group-specific refusals first, the general mapping second. */
@@ -488,8 +503,5 @@ object KafkaGroupAdmin {
     // ---------------------------------------------------------------- helpers
 
     private def apiTimeout(conn: ClusterConnection): Long = conn.admin.apiTimeout.toMillis
-
-    private def logged(write: Logger[F] => F[Unit]): F[Unit] =
-      log.fold(Async[F].unit)(logger => Async[F].defer(write(logger)).attempt.void)
   }
 }

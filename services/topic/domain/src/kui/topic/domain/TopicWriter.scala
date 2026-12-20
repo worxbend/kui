@@ -18,8 +18,9 @@ import kui.kernel.{ClusterId, TopicName}
   * be a copy of the rule, and a copy is the one that can disagree. An adapter implementing this port may
   * assume it is only called for a mutation that has already been permitted and recorded.
   *
-  * Every method is total: a failure is a `TopicError` on the left, never a raised exception, which is the
-  * same contract [[TopicAdmin]] carries and which `PortContractSuite` asserts for both.
+  * Every method is total: a failure is a `TopicError` on the left (or `None` for [[autoCreateEnabled]]),
+  * never a raised exception, which is the same contract [[TopicAdmin]] carries and which
+  * `KafkaTopicWriteCallSuite` asserts for `KafkaTopicWriter`.
   */
 trait TopicWriter[F[_]] {
 

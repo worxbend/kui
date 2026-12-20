@@ -1,6 +1,6 @@
 package kui.message.application
 
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.{Duration, FiniteDuration}
 
 import cats.effect.kernel.{Ref, Temporal}
 import cats.syntax.all.*
@@ -10,7 +10,15 @@ import kui.kernel.TopicName
 import kui.kernel.browse.{Direction, PollBudget, SeekMode}
 import kui.kernel.error.KuiError
 import kui.message.domain.ports.{ClusterProfileSource, SerdeSource}
-import kui.message.domain.{BrowseLimits, BrowseRequest, DecodedRecord, PreparedMatch, TrackHit, TrackQuery}
+import kui.message.domain.{
+  BrowseLimits,
+  BrowseRequest,
+  DecodedRecord,
+  MatchOperator,
+  PreparedMatch,
+  TrackHit,
+  TrackQuery
+}
 
 /** What a track has to say. */
 enum TrackEvent {
@@ -159,7 +167,8 @@ object TrackUseCase {
                           .update(now => now.copy(completedTopics = now.completedTopics + 1))
                           .as(Option.empty[TrackEvent])
                       case ScanEvent.Completed(_) => Option.empty[TrackEvent].pure[F]
-                      case ScanEvent.Record(raw) => consider(query, topic, prepared, progress, raw, mask)
+                      case ScanEvent.Record(raw) =>
+                        consider(query, topic, prepared, budget, startedAt, progress, raw, mask)
                     }
                     .unNone
                 }
@@ -176,6 +185,8 @@ object TrackUseCase {
           query: TrackQuery,
           topic: TopicName,
           prepared: PreparedMatch,
+          budget: PollBudget,
+          startedAt: FiniteDuration,
           progress: Ref[F, Progress],
           raw: RawRecord,
           mask: RecordMask
@@ -184,16 +195,43 @@ object TrackUseCase {
           progress.update(_.saw(raw, false)).as(Option.empty[TrackEvent])
         else
           decode(query, topic, raw, mask).flatMap { record =>
-            val matched = prepared.matches(record)
-
-            progress.updateAndGet(_.saw(raw, matched)).map { now =>
-              if matched && now.matched <= query.limit.toLong then
-                Some(TrackEvent.Hit(TrackHit(topic, record)))
-              else if now.read % ProgressEvery == 0L then
-                Some(TrackEvent.Scanned(topic, now.read, now.matched))
-              else None
+            matchRecord(query, prepared, budget, startedAt, record).flatMap { matched =>
+              progress.updateAndGet(_.saw(raw, matched)).map { now =>
+                if matched && now.matched <= query.limit.toLong then
+                  Some(TrackEvent.Hit(TrackHit(topic, record)))
+                else if now.read % ProgressEvery == 0L then
+                  Some(TrackEvent.Scanned(topic, now.read, now.matched))
+                else None
+              }
             }
           }
+
+      /** Evaluates `prepared` against one decoded record.
+        *
+        * For [[MatchOperator.Regex]], clamps the per-record CPU budget to the remaining track deadline and
+        * yields cooperatively around the synchronous match so pathological patterns cannot starve compute
+        * threads or delay deadline interruption.
+        */
+      private def matchRecord(
+          query: TrackQuery,
+          prepared: PreparedMatch,
+          budget: PollBudget,
+          startedAt: FiniteDuration,
+          record: DecodedRecord
+      ): F[Boolean] =
+        query.matcher.operator match {
+          case MatchOperator.Regex =>
+            Temporal[F].monotonic.flatMap { now =>
+              val remaining = budget.deadline - (now - startedAt)
+              val allowedNanos =
+                if remaining <= Duration.Zero then 0L
+                else math.min(PreparedMatch.MatchBudget.toNanos, remaining.toNanos)
+              if allowedNanos <= 0L then Temporal[F].cede.as(false)
+              else Temporal[F].cede.map(_ => prepared.matchesWithin(record, allowedNanos)) <* Temporal[F].cede
+            }
+          case _ =>
+            prepared.matches(record).pure[F]
+        }
 
       /** Ends the stream once the limit has been reached, whichever topic reached it. */
       private def stopAtLimit(

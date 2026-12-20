@@ -2,6 +2,7 @@ package kui.gateway.api.auth
 
 import java.net.{Inet6Address, InetAddress}
 
+import scala.annotation.tailrec
 import scala.util.Try
 
 import sttp.tapir.model.ServerRequest
@@ -80,16 +81,28 @@ private[auth] object ClientAddress {
     resolveCanonical(remote, forwarded, canonicalize(configured))
   }
 
+  private val MaxForwardedHops: Int = 32
+
   private def resolveCanonical(remote: String, forwarded: List[String], trusted: Set[String]): String =
     if !trusted.contains(remote) || forwarded.size != 1 then remote
     else {
-      val raw = forwarded.head.split(",", -1).toList.map(_.trim)
-      val parsed = raw.map(IpLiteral.canonical)
-      if raw.size > 32 || parsed.exists(_.isEmpty) then remote
-      else
-        (parsed.flatten :+ remote).reverse
-          .dropWhile(trusted.contains)
-          .headOption
-          .getOrElse(parsed.flatten.headOption.getOrElse(remote))
+      val header = forwarded.head
+
+      @tailrec
+      def walk(end: Int, inspected: Int): String =
+        if inspected >= MaxForwardedHops then remote
+        else {
+          val comma = if end == 0 then -1 else header.lastIndexOf(',', end - 1)
+          val token = header.substring(comma + 1, end).trim
+          IpLiteral.canonical(token) match {
+            case None => remote
+            case Some(ip) if !trusted.contains(ip) => ip
+            case Some(ip) =>
+              if comma < 0 then ip
+              else walk(comma, inspected + 1)
+          }
+        }
+
+      walk(header.length, 0)
     }
 }

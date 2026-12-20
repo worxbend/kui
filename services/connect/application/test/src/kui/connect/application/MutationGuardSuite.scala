@@ -185,17 +185,18 @@ final class MutationGuardSuite extends KuiIOSuite {
 
   test("an uncaught exception carrying secrets does not leak its message into audit detail") {
     val secret = "connect-worker-basic-auth-canary-secret-12345"
+    val thrown = new IllegalStateException(s"worker auth failed: $secret")
     for {
       sink <- RecordingSink.create
       mutations <- guard(sink)
       attempt <- mutations
         .guard(caller, cluster, payments, elastic, ConnectorOperation.Restart)(
-          IO.raiseError[Either[KuiError, Unit]](new IllegalStateException(s"worker auth failed: $secret"))
+          IO.raiseError[Either[KuiError, Unit]](thrown)
         )
         .attempt
       written <- sink.written.get
     } yield {
-      assert(attempt.isLeft)
+      assert(attempt.left.exists(_ eq thrown), s"the original throwable was replaced: $attempt")
       assertEquals(written.map(_.outcome.label), List("failed"))
       assertEquals(
         written.head.detail.get("reason"),

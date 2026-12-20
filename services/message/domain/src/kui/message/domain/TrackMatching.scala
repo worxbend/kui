@@ -1,7 +1,9 @@
 package kui.message.domain
 
+import java.util.Objects
 import java.util.regex.Pattern
 
+import scala.annotation.tailrec
 import scala.util.boundary
 import scala.util.boundary.break
 import scala.util.control.NonFatal
@@ -33,7 +35,17 @@ final class PreparedMatch private (matcher: TrackMatch, compiled: Option[Pattern
     * "this record does not contain X" has to mean if it is to be usable for finding the messages that are
     * missing something.
     */
-  def matches(record: DecodedRecord): Boolean = {
+  def matches(record: DecodedRecord): Boolean =
+    matchesWithin(record, PreparedMatch.MatchBudget.toNanos)
+
+  /** Whether this record is a hit, bounding regex evaluation across all subjects of the record to a single
+    * shared wall-clock budget of `maxDurationNanos`.
+    *
+    * For non-regex operators this behaves identically to [[matches]]. For [[MatchOperator.Regex]], a
+    * non-positive budget returns `false` immediately without invoking the regex engine, and duplicate headers
+    * share the single deadline rather than receiving a fresh budget each.
+    */
+  def matchesWithin(record: DecodedRecord, maxDurationNanos: Long): Boolean = {
     val subjects: List[String] =
       matcher.source match {
         case MatchSource.Value => Option.unless(record.value.absent)(record.value.text).toList
@@ -51,11 +63,32 @@ final class PreparedMatch private (matcher: TrackMatch, compiled: Option[Pattern
       // still answered rather than thrown, because a matcher that threw would fail a scan at its millionth
       // record with the first 999,999 already delivered.
       case MatchOperator.Regex =>
-        compiled.exists(pattern => subjects.exists(text => find(pattern, text)))
+        if maxDurationNanos <= 0L then false
+        else
+          compiled.exists { pattern =>
+            val clampedNanos = math.min(maxDurationNanos, PreparedMatch.MaxBudgetNanos)
+            val deadline = System.nanoTime() + clampedNanos
+            findAny(pattern, subjects, deadline)
+          }
     }
   }
 
-  /** Runs the match under a wall-clock budget rather than trusting the pattern to terminate.
+  /** Evaluates `pattern` across every subject of one record under a single shared `deadline`. */
+  private def findAny(pattern: Pattern, subjects: List[String], deadline: Long): Boolean = {
+    @tailrec
+    def loop(remaining: List[String]): Boolean =
+      remaining match {
+        case Nil => false
+        case _ if System.nanoTime() - deadline > 0L => false
+        case text :: tail =>
+          if find(pattern, text, deadline) then true
+          else loop(tail)
+      }
+
+    loop(subjects)
+  }
+
+  /** Runs the match under a shared wall-clock deadline rather than trusting the pattern to terminate.
     *
     * `java.util.regex` has no built-in deadline, and a user-supplied pattern is free to be one that
     * catastrophically backtracks (`(a+)+$` and its relatives) — which turns one record into an
@@ -69,11 +102,19 @@ final class PreparedMatch private (matcher: TrackMatch, compiled: Option[Pattern
     * `(a|b)*c` over a few thousand characters of record value throws `StackOverflowError` in well under a
     * millisecond. That error is why the handler below names one fatal error explicitly; see `recovered`.
     */
-  private def find(pattern: Pattern, text: String): Boolean =
+  private def find(pattern: Pattern, text: String, deadline: Long): Boolean =
     try
       boundary[Boolean] {
         pattern
-          .matcher(new PreparedMatch.DeadlineGuardedInput(text, summon[boundary.Label[Boolean]]))
+          .matcher(
+            new PreparedMatch.DeadlineGuardedInput(
+              text = text,
+              offset = 0,
+              len = text.length,
+              label = summon[boundary.Label[Boolean]],
+              deadline = deadline
+            )
+          )
           .find()
       }
     catch { case failure if PreparedMatch.recovered(failure) => false }
@@ -87,7 +128,11 @@ object PreparedMatch {
     * long enough that no pattern anyone would write on purpose ever brushes it — this exists for the pattern
     * nobody would write on purpose.
     */
-  private val MatchBudget: java.time.Duration = java.time.Duration.ofMillis(50)
+  val MatchBudget: java.time.Duration = java.time.Duration.ofMillis(50)
+
+  /** Upper clamp on `maxDurationNanos` so `System.nanoTime() + budget` stays within signed difference range.
+    */
+  private val MaxBudgetNanos: Long = Long.MaxValue / 2L
 
   /** What one record's match may throw and still be answered as a miss.
     *
@@ -110,27 +155,40 @@ object PreparedMatch {
       case _ => false
     }
 
-  /** A `CharSequence` view of `text` that raises once `deadline` has passed.
+  /** A zero-copy `CharSequence` slice of `text` that raises once `deadline` has passed.
     *
     * `Matcher.find()` re-reads the sequence character by character with no hook of its own to interrupt, so
-    * the deadline is enforced the only place available: every `charAt`. A pattern that backtracks
-    * catastrophically calls this far more times than there are characters in `text`, so the check fires long
-    * before the match itself ever would.
+    * the deadline is enforced the only place available: every `charAt` and `subSequence`. Representing slices
+    * by `(offset, len)` avoids copying substrings on every `subSequence` call while enforcing the exact same
+    * shared deadline across the whole record.
     */
-  final private class DeadlineGuardedInput(
+  final private[domain] class DeadlineGuardedInput(
       text: String,
+      offset: Int,
+      len: Int,
       label: boundary.Label[Boolean],
-      deadline: Long = System.nanoTime() + MatchBudget.toNanos
+      deadline: Long
   ) extends CharSequence {
 
     private def guarded[A](value: => A): A =
       if System.nanoTime() - deadline > 0L then break(false)(using label)
       else value
 
-    def length(): Int = text.length
-    def charAt(index: Int): Char = guarded(text.charAt(index))
+    def length(): Int = len
+
+    def charAt(index: Int): Char =
+      guarded {
+        val checked = Objects.checkIndex(index, len)
+        text.charAt(offset + checked)
+      }
+
     def subSequence(start: Int, end: Int): CharSequence =
-      guarded(new DeadlineGuardedInput(text.subSequence(start, end).toString, label, deadline))
+      guarded {
+        val checkedStart = Objects.checkFromToIndex(start, end, len)
+        new DeadlineGuardedInput(text, offset + checkedStart, end - checkedStart, label, deadline)
+      }
+
+    override def toString: String = text.substring(offset, offset + len)
   }
 
   /** Compiles the matcher once, for the whole scan.

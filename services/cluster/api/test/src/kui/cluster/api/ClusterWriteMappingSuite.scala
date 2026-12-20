@@ -518,11 +518,24 @@ final class ClusterWriteMappingSuite extends ScalaCheckSuite {
     assertEquals(mismatched.flatMap(_.field), List("name"))
     assert(mismatched.head.restrictions.exists(_.contains("staging-us")), mismatched.toString)
 
-    List("", "   ", "!!!", "***").foreach { unsluggable =>
+    List("", "   ", "!!!", "***", "производство").foreach { unsluggable =>
       val fields = invalidFields(
         ClusterWriteMapping.profileOf(ProdId, ProfileVersion.Static, validRequest(name = unsluggable))
       )
       assertEquals(fields.flatMap(_.field), List("name"))
+      assert(
+        fields.forall(_.restrictions.forall(!_.contains("kui.clusters"))),
+        s"HTTP validation error must not leak YAML config hints: $fields"
+      )
+
+      val probeFields = invalidFields(
+        ClusterWriteMapping.profileForProbe(validRequest(name = unsluggable))
+      )
+      assertEquals(probeFields.flatMap(_.field), List("name"))
+      assert(
+        probeFields.forall(_.restrictions.forall(!_.contains("kui.clusters"))),
+        s"probe HTTP validation error must not leak YAML config hints: $probeFields"
+      )
     }
   }
 
@@ -541,7 +554,7 @@ final class ClusterWriteMappingSuite extends ScalaCheckSuite {
     assert(!controlNameFields.flatMap(_.field).contains("displayName"), controlNameFields.toString)
 
     val longName = "a" * (kui.cluster.domain.ClusterProfile.MaxDisplayNameLength + 1)
-    val longId = kui.config.ClusterConfig.slug(longName).fold(err => fail(err), identity)
+    val longId = ClusterId.slug(longName).fold(err => fail(err), identity)
     val overlongFields = invalidFields(
       ClusterWriteMapping.profileOf(
         longId,

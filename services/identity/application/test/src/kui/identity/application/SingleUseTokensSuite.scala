@@ -2,10 +2,14 @@ package kui.identity.application
 
 import java.time.Instant
 
-import scala.concurrent.duration.DurationInt
+import scala.concurrent.duration.{DurationInt, DurationLong}
 
 import cats.effect.IO
 import cats.syntax.all.*
+import munit.ScalaCheckSuite
+import org.scalacheck.Gen
+import org.scalacheck.Prop.forAll
+import org.scalacheck.Test.Parameters
 
 import kui.kernel.Secret
 import kui.testkit.KuiIOSuite
@@ -16,7 +20,10 @@ import kui.testkit.KuiIOSuite
   * token that never expires is one an old browser history can still complete, and an unbounded store is a way
   * for an unauthenticated caller to exhaust this process's memory.
   */
-final class SingleUseTokensSuite extends KuiIOSuite {
+final class SingleUseTokensSuite extends KuiIOSuite with ScalaCheckSuite {
+
+  override def scalaCheckTestParameters: Parameters =
+    super.scalaCheckTestParameters.withMinSuccessfulTests(100).withWorkers(1)
 
   private val now: Instant = Instant.parse("2026-09-04T09:00:00Z")
 
@@ -160,5 +167,185 @@ final class SingleUseTokensSuite extends KuiIOSuite {
       token <- tokens.issue("only-once", now)
       results <- List.fill(16)(tokens.redeem(token, now)).parSequence
     } yield assertEquals(results.flatten, List("only-once"))
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // ScalaCheck state-machine property verifying dual Map / TreeMap index coherence
+  // -----------------------------------------------------------------------------------------------
+
+  private enum TokenOp {
+    case Issue(payload: Int, deltaMs: Long)
+    case MintAndRemember(payload: Int, deltaMs: Long)
+    case Overwrite(slot: Int, payload: Int, deltaMs: Long)
+    case Redeem(slot: Int, deltaMs: Long)
+    case RedeemUnknown(raw: String, deltaMs: Long)
+  }
+
+  private val genDeltaMs: Gen[Long] =
+    Gen.frequency(
+      3 -> Gen.const(0L),
+      5 -> Gen.chooseNum(1L, 20L),
+      2 -> Gen.chooseNum(21L, 80L),
+      1 -> Gen.chooseNum(-5L, -1L)
+    )
+
+  private val genOp: Gen[TokenOp] =
+    Gen.frequency(
+      3 -> (for {
+        payload <- Gen.chooseNum(0, 1000)
+        delta <- genDeltaMs
+      } yield TokenOp.Issue(payload, delta)),
+      2 -> (for {
+        payload <- Gen.chooseNum(0, 1000)
+        delta <- genDeltaMs
+      } yield TokenOp.MintAndRemember(payload, delta)),
+      3 -> (for {
+        slot <- Gen.chooseNum(0, 30)
+        payload <- Gen.chooseNum(0, 1000)
+        delta <- genDeltaMs
+      } yield TokenOp.Overwrite(slot, payload, delta)),
+      4 -> (for {
+        slot <- Gen.chooseNum(0, 30)
+        delta <- genDeltaMs
+      } yield TokenOp.Redeem(slot, delta)),
+      1 -> (for {
+        raw <- Gen.alphaNumStr.map(s => s"unknown-$s")
+        delta <- genDeltaMs
+      } yield TokenOp.RedeemUnknown(raw, delta))
+    )
+
+  final private case class ModelEntry(payload: Int, expiresAt: Instant, seq: Long)
+
+  final private case class ReferenceModel(
+      entries: Map[String, ModelEntry],
+      knownTokens: Vector[Secret[String]],
+      now: Instant,
+      nextSeq: Long
+  ) {
+    def advance(deltaMs: Long): ReferenceModel =
+      copy(now = now.plusMillis(deltaMs))
+
+    def remember(token: Secret[String], payload: Int, ttlMillis: Long, capacity: Int): ReferenceModel = {
+      val pruned = entries.filter((_, entry) => entry.expiresAt.isAfter(now)) - token.value
+      val targetSize = math.max(0, capacity - 1)
+      val evicted =
+        if pruned.size <= targetSize then pruned
+        else {
+          val keepCount = targetSize
+          val sorted = pruned.toList.sortBy((_, entry) => (entry.expiresAt.toEpochMilli, entry.seq))
+          sorted.drop(pruned.size - keepCount).toMap
+        }
+      val updated = evicted.updated(token.value, ModelEntry(payload, now.plusMillis(ttlMillis), nextSeq))
+      val nextKnown =
+        if knownTokens.exists(_.value == token.value) then knownTokens
+        else knownTokens :+ token
+      copy(entries = updated, knownTokens = nextKnown, nextSeq = nextSeq + 1L)
+    }
+
+    def redeem(token: Secret[String]): (ReferenceModel, Option[Int]) =
+      entries.get(token.value) match {
+        case Some(entry) if entry.expiresAt.isAfter(now) =>
+          (copy(entries = entries - token.value), Some(entry.payload))
+        case Some(_) =>
+          (copy(entries = entries - token.value), None)
+        case None =>
+          (this, None)
+      }
+  }
+
+  property(
+    "randomized issue/remember/overwrite/redeem sequences match a reference Map model and enforce capacity"
+  ) {
+    val genScenario = for {
+      capacity <- Gen.chooseNum(0, 6)
+      ttlMillis <- Gen.chooseNum(1L, 50L)
+      opCount <- Gen.chooseNum(10, 60)
+      ops <- Gen.listOfN(opCount, genOp)
+    } yield (capacity, ttlMillis, ops)
+
+    forAll(genScenario) { (capacity, ttlMillis, ops) =>
+      val effectiveCap = math.max(1, capacity)
+
+      val program: IO[Unit] =
+        for {
+          store <- SingleUseTokens.make[IO, Int](ttl = ttlMillis.millis, capacity = capacity)
+          finalModel <- ops.foldLeftM(ReferenceModel(Map.empty, Vector.empty, now, 0L)) { (model, op) =>
+            op match {
+              case TokenOp.Issue(payload, deltaMs) =>
+                val stepped = model.advance(deltaMs)
+                store.issue(payload, stepped.now).map { token =>
+                  val next = stepped.remember(token, payload, ttlMillis, capacity)
+                  assert(next.entries.size <= effectiveCap, s"model exceeded capacity $effectiveCap")
+                  next
+                }
+
+              case TokenOp.MintAndRemember(payload, deltaMs) =>
+                val stepped = model.advance(deltaMs)
+                for {
+                  token <- store.mint
+                  before <- store.redeem(token, stepped.now)
+                  _ = assertEquals(before, None, "minted-but-unremembered token must not redeem")
+                  _ <- store.remember(token, payload, stepped.now)
+                } yield stepped.remember(token, payload, ttlMillis, capacity)
+
+              case TokenOp.Overwrite(slot, payload, deltaMs) =>
+                val stepped = model.advance(deltaMs)
+                if stepped.knownTokens.isEmpty then IO.pure(stepped)
+                else {
+                  val token = stepped.knownTokens(math.floorMod(slot, stepped.knownTokens.size))
+                  store
+                    .remember(token, payload, stepped.now)
+                    .as(stepped.remember(token, payload, ttlMillis, capacity))
+                }
+
+              case TokenOp.Redeem(slot, deltaMs) =>
+                val stepped = model.advance(deltaMs)
+                if stepped.knownTokens.isEmpty then IO.pure(stepped)
+                else {
+                  val token = stepped.knownTokens(math.floorMod(slot, stepped.knownTokens.size))
+                  val expectedPair = stepped.redeem(token)
+                  val nextModel = expectedPair._1
+                  val expected = expectedPair._2
+                  store.redeem(token, stepped.now).map { actual =>
+                    assertEquals(actual, expected, s"mismatch redeeming token at ${stepped.now}")
+                    nextModel
+                  }
+                }
+
+              case TokenOp.RedeemUnknown(raw, deltaMs) =>
+                val stepped = model.advance(deltaMs)
+                store.redeem(Secret(raw), stepped.now).map { actual =>
+                  assertEquals(actual, None, s"unknown token '$raw' unexpectedly redeemed")
+                  stepped
+                }
+            }
+          }
+          // Exhaustive final sweep: verify every single known token matches the model, live count never
+          // exceeds capacity, and every second redemption returns None (single-use + zero ghost entries).
+          redeemedCount <- finalModel.knownTokens.foldLeftM((finalModel, 0)) { (acc, token) =>
+            val curModel = acc._1
+            val count = acc._2
+            val expectedPair = curModel.redeem(token)
+            val nextModel = expectedPair._1
+            val expected = expectedPair._2
+            for {
+              first <- store.redeem(token, curModel.now)
+              second <- store.redeem(token, curModel.now)
+            } yield {
+              assertEquals(first, expected, "final sweep mismatch (possible dual-index desynchronization)")
+              assertEquals(second, None, "token redeemed more than once")
+              (nextModel, if first.isDefined then count + 1 else count)
+            }
+          }
+        } yield {
+          assert(
+            redeemedCount._2 <= effectiveCap,
+            s"live redeemed tokens ${redeemedCount._2} exceeded effective capacity $effectiveCap"
+          )
+          assertEquals(redeemedCount._1.entries, Map.empty[String, ModelEntry])
+        }
+
+      program.unsafeRunSync()(using munitIORuntime)
+    }
   }
 }

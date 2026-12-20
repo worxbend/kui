@@ -1,7 +1,6 @@
 package kui.config
 
-import java.util.Locale
-
+import kui.kernel.ClusterId
 import kui.kernel.cluster.{
   AdminTuning,
   BootstrapServers,
@@ -9,7 +8,6 @@ import kui.kernel.cluster.{
   ClusterConnection,
   ClusterSecurity
 }
-import kui.kernel.{ClusterId, ValidationError}
 
 /** One statically configured cluster: everything KUI needs to open a client, and nothing about what it found
   * when it did.
@@ -82,30 +80,8 @@ object ClusterConfig {
     * `Left` telling the operator to set `id` explicitly. Inventing `cluster-1` for them would put an
     * identifier they never chose into every URL and every RBAC rule.
     */
-  def slug(name: String): Either[String, ClusterId] = {
-    val lowered = name.toLowerCase(Locale.ROOT)
-    val dashed = lowered.map(character => if isSlugCharacter(character) then character else '-')
-    val collapsed = dashed.split('-').filter(_.nonEmpty).mkString("-")
-
-    // A name longer than the id's own limit is truncated rather than refused, and the trailing dash a
-    // truncation can leave behind is trimmed, because `production-eu-` is not a legal id.
-    val bounded = collapsed.take(MaxIdLength).reverse.dropWhile(_ == '-').reverse
-
-    if bounded.isEmpty then
-      Left(
-        s"'$name' contains no letters or digits that can be made into a URL slug; " +
-          "set kui.clusters.<n>.id explicitly"
-      )
-    else
-      ClusterId.from(bounded) match {
-        case Right(id) => Right(id)
-        case Left(error: ValidationError) =>
-          Left(s"'$name' does not produce a usable id ('$bounded': ${error.message}); set it explicitly")
-      }
-  }
-
-  /** `ClusterId`'s own upper bound, repeated here because the opaque type does not publish it. */
-  private val MaxIdLength: Int = 64
+  def slug(name: String): Either[String, ClusterId] =
+    ClusterId.slug(name).left.map(problem => s"$problem; set kui.clusters.<n>.id explicitly")
 
   /** Which raw property keys hold a secret.
     *
@@ -115,9 +91,6 @@ object ClusterConfig {
     * a password into `docker logs`.
     */
   def isSecretProperty(key: String): Boolean = ClientPropertyOverrides.isSecretKey(key)
-
-  private def isSlugCharacter(character: Char): Boolean =
-    (character >= 'a' && character <= 'z') || (character >= '0' && character <= '9')
 
   given CanEqual[ClusterConfig, ClusterConfig] = CanEqual.derived
 }

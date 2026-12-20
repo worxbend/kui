@@ -78,7 +78,8 @@ object TopicPlanToken {
   private val Separator: Char = '.'
   private val SeparatorPattern: String = Pattern.quote(Separator.toString)
   private val Field: Char = '|'
-  private val FieldPattern: String = Pattern.quote(Field.toString)
+  private val UrlEncoder: Base64.Encoder = Base64.getUrlEncoder.withoutPadding
+  private val UrlDecoder: Base64.Decoder = Base64.getUrlDecoder
 
   /** How long a plan may be confirmed for. ADR-045 fixes five minutes: long enough to read a warning and
     * think about it, short enough that the cluster has probably not moved.
@@ -95,6 +96,11 @@ object TopicPlanToken {
 
   final private class Impl[F[_]: Sync](key: Secret[Array[Byte]]) extends TopicPlanToken[F] {
 
+    // Snapshot key bytes once at construction so later mutations to the caller's array cannot affect
+    // signing/verification and an empty key never throws an uncaught IllegalArgumentException in verify.
+    private val keySpec: Option[SecretKeySpec] =
+      Option.when(key.value.nonEmpty)(new SecretKeySpec(key.value, Algorithm))
+
     def mint(
         cluster: ClusterId,
         topic: TopicName,
@@ -102,9 +108,14 @@ object TopicPlanToken {
         detail: String,
         expiresAt: Instant
     ): F[String] =
-      Sync[F].delay {
-        val bytes = render(cluster, topic, operation, detail, expiresAt).getBytes(StandardCharsets.UTF_8)
-        s"${encode(bytes)}$Separator${encode(signBytes(bytes))}"
+      keySpec match {
+        case None =>
+          Sync[F].raiseError(new IllegalArgumentException("topic plan token signing key must not be empty"))
+        case Some(spec) =>
+          Sync[F].delay {
+            val bytes = render(cluster, topic, operation, detail, expiresAt).getBytes(StandardCharsets.UTF_8)
+            s"${encode(bytes)}$Separator${encode(signBytes(spec, bytes))}"
+          }
       }
 
     def verify(
@@ -116,27 +127,31 @@ object TopicPlanToken {
     ): F[Either[KuiError, String]] =
       if token.length > MaxTokenLength then Sync[F].pure(Left(invalid))
       else
-        Sync[F].delay {
-          val verified = for {
-            parts <- splitToken(token)
-            payloadBytes <- decode(parts.payload)
-            mac <- decode(parts.signature)
-            // Constant-time MAC check over raw decoded bytes, before UTF-8 decoding or parsing.
-            _ <- Option.when(MessageDigest.isEqual(signBytes(payloadBytes), mac))(())
-            parsed <- parse(new String(payloadBytes, StandardCharsets.UTF_8))
-            _ <- Option.when(
-              parsed.subject == subjectOf(cluster, topic) &&
-                parsed.operation == operation.operation &&
-                !now.isAfter(parsed.expiresAt)
-            )(())
-          } yield parsed.detail
+        keySpec match {
+          case None => Sync[F].pure(Left(invalid))
+          case Some(spec) =>
+            Sync[F].delay {
+              val verified = for {
+                parts <- splitToken(token)
+                payloadBytes <- decode(parts.payload)
+                mac <- decode(parts.signature)
+                // Constant-time MAC check over raw decoded bytes, before UTF-8 decoding or parsing.
+                _ <- Option.when(MessageDigest.isEqual(signBytes(spec, payloadBytes), mac))(())
+                parsed <- parse(new String(payloadBytes, StandardCharsets.UTF_8))
+                _ <- Option.when(
+                  parsed.subject == subjectOf(cluster, topic) &&
+                    parsed.operation == operation.operation &&
+                    now.toEpochMilli <= parsed.expiresAt.toEpochMilli
+                )(())
+              } yield parsed.detail
 
-          verified.toRight(invalid)
+              verified.toRight(invalid)
+            }
         }
 
-    private def signBytes(payloadBytes: Array[Byte]): Array[Byte] = {
+    private def signBytes(spec: SecretKeySpec, payloadBytes: Array[Byte]): Array[Byte] = {
       val mac = Mac.getInstance(Algorithm)
-      mac.init(new SecretKeySpec(key.value, Algorithm))
+      mac.init(spec)
       mac.doFinal(payloadBytes)
     }
   }
@@ -163,10 +178,10 @@ object TopicPlanToken {
       Nil
     )
 
-  private def encode(bytes: Array[Byte]): String = Base64.getUrlEncoder.withoutPadding.encodeToString(bytes)
+  private def encode(bytes: Array[Byte]): String = UrlEncoder.encodeToString(bytes)
 
   private def decode(raw: String): Option[Array[Byte]] =
-    try Some(Base64.getUrlDecoder.decode(raw))
+    try Some(UrlDecoder.decode(raw))
     catch { case NonFatal(_) => None }
 
   /** The cluster and topic a token is bound to, joined, so that a plan for `orders.v1` on staging cannot be
@@ -189,15 +204,29 @@ object TopicPlanToken {
 
   /** `(subject, operation, detail, expiry)`.
     *
-    * `split(String)` is a regex split and `|` is alternation, so the delimiter is quoted. Quoting rather than
-    * using the `Char` overload keeps the `-1` limit, which is what preserves an empty detail field.
+    * Neither `version`, `subject` (`clusterId/topicName`), `operation`, nor `expiry` (epoch millis) can
+    * contain `|`, while `detail` is caller-rendered and may be empty or contain `|`. Locating the first three
+    * `|` delimiters and the final `|` delimiter preserves arbitrary `detail` values losslessly without
+    * changing the `v1` wire format.
     */
-  private def parse(payload: String): Option[ParsedPayload] =
-    payload.split(FieldPattern, -1).toList match {
-      case version :: subject :: operation :: detail :: expiry :: Nil if version == Version =>
+  private def parse(payload: String): Option[ParsedPayload] = {
+    val i1 = payload.indexOf(Field)
+    val i2 = if i1 >= 0 then payload.indexOf(Field, i1 + 1) else -1
+    val i3 = if i2 >= 0 then payload.indexOf(Field, i2 + 1) else -1
+    val last = payload.lastIndexOf(Field)
+    if i1 < 0 || i2 < 0 || i3 < 0 || last <= i3 then None
+    else {
+      val version = payload.substring(0, i1)
+      if version != Version then None
+      else {
+        val subject = payload.substring(i1 + 1, i2)
+        val operation = payload.substring(i2 + 1, i3)
+        val detail = payload.substring(i3 + 1, last)
+        val expiry = payload.substring(last + 1)
         expiry.toLongOption.map(millis =>
           ParsedPayload(subject, operation, detail, Instant.ofEpochMilli(millis))
         )
-      case _ => None
+      }
     }
+  }
 }

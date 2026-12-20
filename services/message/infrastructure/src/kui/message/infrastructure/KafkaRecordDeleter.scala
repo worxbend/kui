@@ -166,11 +166,14 @@ final class KafkaRecordDeleter[F[_]: Async](
           // make must not be refused because KUI could not read a setting it only wanted in order to
           // say something useful about it.
           .handleErrorWith(failure =>
-            logger
-              .debug(failure)(
-                s"cluster ${cluster.value} did not answer describeConfigs for $CleanupPolicy on " +
-                  s"'${topic.value}'; the purge plan will not say whether the topic is compacted"
+            Async[F]
+              .defer(
+                logger.debug(failure)(
+                  s"cluster ${cluster.value} did not answer describeConfigs for $CleanupPolicy on " +
+                    s"'${topic.value}'; the purge plan will not say whether the topic is compacted"
+                )
               )
+              .handleError(_ => ())
               .as(Option.empty[String])
           )
     }

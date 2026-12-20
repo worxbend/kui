@@ -24,7 +24,7 @@ import kui.contracts.message.DecodedPayloadDto
 import kui.contracts.sse.SseEventName
 import kui.contracts.{ErrorEnvelope, KuiEndpoint}
 import kui.http.principal.{PrincipalVerification, RbacGuard}
-import kui.http.sse.Sse
+import kui.http.sse.{Sse, SseConfig}
 import kui.kernel.browse.{Direction, PollBudget, SeekMode}
 import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, FieldError, InfrastructureError, KuiError}
 import kui.kernel.serde.{PayloadKind, SerdeName, SerdeUse, Target}
@@ -72,7 +72,8 @@ final class MessageRoutesSuite extends KuiIOSuite {
     */
   private def backendFor(
       browse: BrowseUseCase[IO],
-      logger: FakeStructuredLogger[IO]
+      logger: FakeStructuredLogger[IO],
+      sse: SseConfig = SseConfig.default
   ): IO[StreamBackend[IO, Fs2Streams[IO]]] =
     for {
       meter <- MeterProvider.noop[IO].get("kui.message")
@@ -84,7 +85,8 @@ final class MessageRoutesSuite extends KuiIOSuite {
         rejections = rejections,
         logger = logger,
         telemetry = Telemetry.noop[IO],
-        guard = RbacGuard.allowAll[IO]
+        guard = RbacGuard.allowAll[IO],
+        sse = sse
       )
     } yield TapirStreamStubInterpreter(interceptors, StreamBackendStub[IO, Fs2Streams[IO]](summon))
       .whenServerEndpointsRunLogic(routes)
@@ -725,6 +727,83 @@ final class MessageRoutesSuite extends KuiIOSuite {
           s"query '$query'"
         )
       }
+    }
+  }
+
+  test("effectiveSse applies DefaultLiveRateLimit to live tails while keeping bounded browses unthrottled") {
+    assertEquals(MessageRoutes.DefaultLiveRateLimit, 100)
+    assertEquals(
+      MessageRoutes.effectiveSse(SseConfig.default, live = true).rateLimit,
+      Some(MessageRoutes.DefaultLiveRateLimit)
+    )
+    assertEquals(MessageRoutes.effectiveSse(SseConfig.default, live = false).rateLimit, None)
+    val explicit = SseConfig.default.copy(rateLimit = Some(25))
+    assertEquals(MessageRoutes.effectiveSse(explicit, live = true).rateLimit, Some(25))
+    assertEquals(MessageRoutes.effectiveSse(explicit, live = false).rateLimit, Some(25))
+  }
+
+  test("live-tail browse streams are metered by default while non-live browses are unthrottled") {
+    def burstBrowse(phaseEvents: Int): BrowseUseCase[IO] = new BrowseUseCase[IO] {
+      def browse(request: BrowseRequest, budget: PollBudget): Stream[IO, BrowseEvent] =
+        Stream.emits(
+          List.fill(phaseEvents)(BrowseEvent.Phase("tick")) :+ BrowseEvent.Finished(BrowseEnd.Exhausted, None)
+        )
+
+      def resume(
+          cluster: ClusterId,
+          topic: TopicName,
+          cursor: String,
+          stringFilter: Option[String],
+          limits: BrowseLimits,
+          filterSource: Option[String]
+      ): IO[Either[KuiError, BrowseRequest]] =
+        IO.raiseError(new AssertionError("resume should not be invoked"))
+    }
+
+    def runElapsed(
+        phaseEvents: Int,
+        query: String,
+        sse: SseConfig = SseConfig.default
+    ): IO[(scala.concurrent.duration.FiniteDuration, String)] =
+      for {
+        logger <- FakeStructuredLogger[IO]
+        backend <- backendFor(burstBrowse(phaseEvents), logger, sse)
+        principal <- principalFor(basePath)
+        pathWithQuery = if query.isEmpty then basePath else s"$basePath?$query"
+        started <- IO.monotonic
+        response <- basicRequest
+          .get(uri"${s"http://message$pathWithQuery"}")
+          .header(KuiEndpoint.PrincipalHeader, principal)
+          .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+          .send(backend)
+        wire <- response.body.through(fs2.text.utf8.decode).compile.string
+        finished <- IO.monotonic
+      } yield (finished - started, wire)
+
+    for {
+      nonLive <- runElapsed(phaseEvents = 25, query = "")
+      liveDefault <- runElapsed(phaseEvents = 25, query = "live=true&seekTo=latest")
+      liveCustom <- runElapsed(
+        phaseEvents = 4,
+        query = "live=true&seekTo=latest",
+        sse = SseConfig.default.copy(rateLimit = Some(10))
+      )
+    } yield {
+      // 26 events metered at 100/sec (10ms per event) takes ~250ms; unthrottled finishes much faster.
+      assert(
+        liveDefault._1 >= 150.millis,
+        s"live-tail stream must be metered at DefaultLiveRateLimit (100/s), got ${liveDefault._1}"
+      )
+      assert(
+        nonLive._1 < liveDefault._1,
+        s"non-live browse (${nonLive._1}) should not be throttled like live tail (${liveDefault._1})"
+      )
+      // 5 events metered at 10/sec (100ms per event) takes ~400ms, proving explicit override is preserved.
+      assert(
+        liveCustom._1 >= 250.millis,
+        s"explicit sse.rateLimit override must be preserved on live tails, got ${liveCustom._1}"
+      )
+      assert(liveDefault._2.contains(s"event: ${SseEventName.Done}\n"))
     }
   }
 }

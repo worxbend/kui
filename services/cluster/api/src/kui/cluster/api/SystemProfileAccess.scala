@@ -24,13 +24,14 @@ import kui.security.{Principal, PrincipalKind}
   * audience and request digest before this runs. And the admission is as narrow as it can be:
   *
   *   - only `System` principals — `Session`, `Bearer` and `Anonymous` callers get the full guard;
-  *   - only the two read-only profile-distribution endpoints, named by their declared operation — never a
-  *     mutating, administrative or browser-facing route, which still go to the wrapped guard unchanged.
+  *   - only the three read-only profile-distribution endpoints (`cluster.list`, `cluster.profile`, and
+  *     `cluster.stream`), named by their declared operation — never a mutating, administrative or
+  *     single-cluster browser route, which still go to the wrapped guard unchanged.
   */
 private[api] object SystemProfileAccess {
 
   /** The declared operations of the profile-distribution endpoints a `System` principal may read. */
-  val Operations: Set[String] = Set("cluster.profile", "cluster.stream")
+  val Operations: Set[String] = Set("cluster.list", "cluster.profile", "cluster.stream")
 
   /** Whether this principal is KUI itself reading a profile-distribution endpoint. */
   def admits(principal: Principal, endpoint: AnyEndpoint): Boolean =

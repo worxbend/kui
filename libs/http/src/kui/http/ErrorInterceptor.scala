@@ -305,7 +305,7 @@ object ErrorInterceptor {
   def detailOf(ctx: sttp.tapir.server.interceptor.DecodeFailureContext): ErrorDetail =
     ctx.failure match {
       case DecodeResult.Error(_, KernelDecodeFailure(error)) =>
-        ErrorDetail(Some(error.fieldName), List(error.message))
+        ErrorDetail(Some(error.fieldName), List(sanitizeLogValue(error.message)))
 
       case DecodeResult.Error(_, cause) if isSensitiveInput(ctx.failingInput) =>
         ErrorDetail(fieldOf(ctx.failingInput), redactedRestrictions(cause))
@@ -317,7 +317,8 @@ object ErrorInterceptor {
             Option(cause)
               .flatMap(c => Option(c.getMessage))
               .filter(_.nonEmpty)
-              .getOrElse("could not be decoded")
+              .map(sanitizeLogValue)
+              .getOrElse(CouldNotBeDecoded)
           )
         )
 
@@ -335,8 +336,8 @@ object ErrorInterceptor {
 
       case DecodeResult.Mismatch(expected, actual) =>
         val message =
-          if isSensitiveInput(ctx.failingInput) then s"expected '$expected'"
-          else s"expected '$expected', got '$actual'"
+          if isSensitiveInput(ctx.failingInput) then sanitizeLogValue(s"expected '$expected'")
+          else sanitizeLogValue(s"expected '$expected', got '$actual'")
         ErrorDetail(fieldOf(ctx.failingInput), List(message))
 
       case DecodeResult.Multiple(values) =>
@@ -348,15 +349,49 @@ object ErrorInterceptor {
     * A body has no name of its own, so it is called `body`: `"field": "body"` is what tells a caller the
     * problem is in what they sent rather than in the URL.
     */
-  @tailrec
-  def fieldOf(input: EndpointInput[?]): Option[String] =
+  def fieldOf(input: EndpointInput[?]): Option[String] = {
+    @tailrec
+    def loop(worklist: List[EndpointInput[?]], found: Option[String]): Option[String] =
+      worklist match {
+        case Nil => found
+        case head :: tail =>
+          head match {
+            case EndpointInput.Auth(wrapped, _, _, _) => loop(wrapped :: tail, found)
+            case EndpointInput.MappedPair(wrapped, _) => loop(wrapped :: tail, found)
+            case EndpointIO.MappedPair(wrapped, _) => loop(wrapped :: tail, found)
+            case EndpointInput.Pair(left, right, _, _) => loop(left :: right :: tail, found)
+            case EndpointIO.Pair(left, right, _, _) => loop(left :: right :: tail, found)
+            case _: EndpointIO.Empty[?] => loop(tail, found)
+            case leaf =>
+              leafFieldOf(leaf) match {
+                case Some(name) =>
+                  found match {
+                    case None => loop(tail, Some(name))
+                    case Some(_) => None
+                  }
+                case None => loop(tail, found)
+              }
+          }
+      }
+
+    input match {
+      case EndpointInput.Auth(wrapped, _, _, _) => fieldOf(wrapped)
+      case EndpointInput.MappedPair(wrapped, _) => loop(List(wrapped), None)
+      case EndpointIO.MappedPair(wrapped, _) => loop(List(wrapped), None)
+      case EndpointInput.Pair(left, right, _, _) => loop(List(left, right), None)
+      case EndpointIO.Pair(left, right, _, _) => loop(List(left, right), None)
+      case leaf => leafFieldOf(leaf)
+    }
+  }
+
+  private def leafFieldOf(input: EndpointInput[?]): Option[String] =
     input match {
       case EndpointInput.PathCapture(name, _, _) => name.orElse(Some("path"))
       case EndpointInput.PathsCapture(_, _) => Some("path")
       case query: EndpointInput.Query[?] => Some(query.name)
       case cookie: EndpointInput.Cookie[?] => Some(cookie.name)
       case headerInput: EndpointIO.Header[?] => Some(headerInput.name)
-      case EndpointInput.Auth(wrapped, _, _, _) => fieldOf(wrapped)
+      case EndpointIO.FixedHeader(h, _, _) => Some(h.name)
       case _: EndpointIO.Body[?, ?] => Some("body")
       case _: EndpointIO.StreamBodyWrapper[?, ?] => Some("body")
       case _: EndpointIO.OneOfBody[?, ?] => Some("body")

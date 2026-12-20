@@ -8,7 +8,7 @@ import fs2.io.file.{Files, Flag, Flags, Path, PosixPermissions}
 import kui.kafka.auth.ClientPropertyRenderer.StoreRole
 import kui.kernel.ClusterId
 import kui.kernel.cluster.*
-import kui.kernel.error.{DomainError, FieldError, InfrastructureError, KuiError}
+import kui.kernel.error.{InfrastructureError, KuiError}
 
 /** Writes inline keystores to disk for exactly as long as a client needs them.
   *
@@ -96,12 +96,7 @@ object KeyStoreMaterializer {
         Base64Decoding.decodeBytes(base64, field).toValidatedNel.map(role -> _)
       }
       .toEither
-      .leftMap(errors =>
-        DomainError.InvariantViolation(
-          errors.toList.map(_.message).mkString("; "),
-          errors.toList.map(FieldError.fromValidation)
-        )
-      )
+      .leftMap(ClientPropertyRenderer.validationToInvariantViolation)
   }
 
   // ------------------------------------------------------------------ writing

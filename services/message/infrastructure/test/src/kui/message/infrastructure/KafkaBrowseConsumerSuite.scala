@@ -8,13 +8,16 @@ import scala.jdk.CollectionConverters.*
 
 import cats.effect.kernel.Outcome
 import cats.effect.{Deferred, IO, Ref, Resource}
+import cats.syntax.all.*
 import org.apache.kafka.clients.consumer.{CloseOptions, ConsumerRecord, KafkaConsumer}
 import org.apache.kafka.common.header.internals.RecordHeaders
 import org.apache.kafka.common.record.TimestampType
 import org.apache.kafka.common.serialization.ByteArrayDeserializer
+import org.typelevel.log4cats.StructuredLogger
 
-import kui.kernel.TopicName
-import kui.kernel.error.InfrastructureError
+import kui.kernel.browse.IsolationLevel
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
+import kui.kernel.{ClusterId, TopicName}
 import kui.testkit.KuiIOSuite
 
 final class KafkaBrowseConsumerSuite extends KuiIOSuite {
@@ -133,5 +136,131 @@ final class KafkaBrowseConsumerSuite extends KuiIOSuite {
 
   test("closing is bounded well below the client's thirty second default") {
     IO(assert(KafkaBrowseConsumer.CloseTimeout <= 5.seconds))
+  }
+
+  test("closeSafely swallows close failures even when logger.warn fails asynchronously or throws") {
+    def brokenWarnLogger(syncThrow: Boolean): StructuredLogger[IO] = {
+      def failLog: IO[Unit] =
+        if syncThrow then throw new RuntimeException("sync warn logger failure")
+        else IO.raiseError(new RuntimeException("async warn logger failure"))
+
+      new StructuredLogger[IO] {
+        def error(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def error(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def warn(ctx: Map[String, String])(msg: => String): IO[Unit] = failLog
+        def warn(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = failLog
+        def info(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def info(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def debug(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def debug(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def trace(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def trace(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def error(message: => String): IO[Unit] = IO.unit
+        def error(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def warn(message: => String): IO[Unit] = failLog
+        def warn(t: Throwable)(message: => String): IO[Unit] = failLog
+        def info(message: => String): IO[Unit] = IO.unit
+        def info(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def debug(message: => String): IO[Unit] = IO.unit
+        def debug(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def trace(message: => String): IO[Unit] = IO.unit
+        def trace(t: Throwable)(message: => String): IO[Unit] = IO.unit
+      }
+    }
+
+    List(false, true).traverse_ { syncThrow =>
+      KafkaBrowseConsumer
+        .closeSafely[IO](
+          IO.raiseError(new IllegalStateException("close failed")),
+          brokenWarnLogger(syncThrow)
+        )
+    }
+  }
+
+  test("bounded enforces per-cluster concurrency limits, isolates clusters, and releases permits cleanly") {
+    val clusterA = ClusterId.unsafe("cluster-a")
+    val clusterB = ClusterId.unsafe("cluster-b")
+    val unknown = ClusterId.unsafe("ghost")
+    val known = Set(clusterA, clusterB)
+
+    for {
+      opened <- Ref.of[IO, List[ClusterId]](Nil)
+      closed <- Ref.of[IO, List[ClusterId]](Nil)
+      open = (cluster: ClusterId, _: IsolationLevel) =>
+        if !known.contains(cluster) then
+          Resource.pure[IO, Either[KuiError, String]](
+            ApplicationError.NotFound("cluster", cluster.value, ErrorCode.ClusterNotFound).asLeft
+          )
+        else
+          Resource.make(opened.update(_ :+ cluster).as(Right(cluster.value): Either[KuiError, String]))(_ =>
+            closed.update(_ :+ cluster)
+          )
+      bounded <- KafkaBrowseConsumer.bounded[IO, String](
+        maxConcurrentPerCluster = 2,
+        open = open,
+        isKnownCluster = known.contains
+      )
+      held1 <- Deferred[IO, Unit]
+      held2 <- Deferred[IO, Unit]
+      release1 <- Deferred[IO, Unit]
+      release2 <- Deferred[IO, Unit]
+      fiber1 <- bounded(clusterA, IsolationLevel.ReadUncommitted)
+        .use(res => held1.complete(()) >> release1.get.as(res))
+        .start
+      fiber2 <- bounded(clusterA, IsolationLevel.ReadCommitted)
+        .use(res => held2.complete(()) >> release2.get.as(res))
+        .start
+      _ <- held1.get
+      _ <- held2.get
+      saturated <- bounded(clusterA, IsolationLevel.ReadUncommitted).use(IO.pure)
+      otherCluster <- bounded(clusterB, IsolationLevel.ReadUncommitted).use(IO.pure)
+      unknownResult <- bounded(unknown, IsolationLevel.ReadUncommitted).use(IO.pure)
+      _ <- release1.complete(())
+      firstResult <- fiber1.joinWithNever
+      afterRelease <- bounded(clusterA, IsolationLevel.ReadUncommitted).use(IO.pure)
+      _ <- release2.complete(())
+      secondResult <- fiber2.joinWithNever
+      openedList <- opened.get
+      closedList <- closed.get
+    } yield {
+      assertEquals(firstResult, Right("cluster-a"))
+      assertEquals(secondResult, Right("cluster-a"))
+      assertEquals(saturated.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+      assertEquals(otherCluster, Right("cluster-b"))
+      assertEquals(unknownResult.left.map(_.code), Left(ErrorCode.ClusterNotFound))
+      assertEquals(afterRelease, Right("cluster-a"))
+      // Saturated request never opened a consumer; unknown never touched the bulkhead.
+      assertEquals(openedList.count(_ == clusterA), 3)
+      assertEquals(openedList.count(_ == clusterB), 1)
+      assertEquals(closedList.count(_ == clusterA), 3)
+      assertEquals(closedList.count(_ == clusterB), 1)
+    }
+  }
+
+  test("bounded never leaks permits when inner consumer open fails or is cancelled") {
+    val clusterA = ClusterId.unsafe("cluster-a")
+    for {
+      attempt <- Ref.of[IO, Int](0)
+      started <- Deferred[IO, Unit]
+      open = (_: ClusterId, _: IsolationLevel) =>
+        Resource.eval(attempt.updateAndGet(_ + 1)).flatMap {
+          case 1 => Resource.eval(IO.raiseError[Either[KuiError, String]](new IllegalStateException("boom")))
+          case 2 => Resource.eval(started.complete(()) >> IO.never[Either[KuiError, String]])
+          case _ => Resource.pure[IO, Either[KuiError, String]](Right("ok"))
+        }
+      bounded <- KafkaBrowseConsumer.bounded[IO, String](
+        maxConcurrentPerCluster = 1,
+        open = open,
+        isKnownCluster = _ == clusterA
+      )
+      failed <- bounded(clusterA, IsolationLevel.ReadUncommitted).use(IO.pure).attempt
+      fiber <- bounded(clusterA, IsolationLevel.ReadUncommitted).use(IO.pure).start
+      _ <- started.get
+      _ <- fiber.cancel
+      recovered <- bounded(clusterA, IsolationLevel.ReadUncommitted).use(IO.pure)
+    } yield {
+      assert(failed.isLeft)
+      assertEquals(recovered, Right("ok"))
+    }
   }
 }

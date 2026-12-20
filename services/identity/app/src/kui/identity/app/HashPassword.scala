@@ -30,21 +30,32 @@ object HashPassword extends IOApp {
     "usage: HashPassword  — reads the password from standard input and prints the encoded hash"
 
   def run(args: List[String]): IO[ExitCode] =
+    runWith(
+      args,
+      readLine = IO.blocking(Option(scala.io.StdIn.readLine())),
+      writeLine = IO.println
+    )
+
+  private[app] def runWith(
+      args: List[String],
+      readLine: IO[Option[String]],
+      writeLine: String => IO[Unit]
+  ): IO[ExitCode] =
     if args.nonEmpty then
-      IO.println(
+      writeLine(
         s"$Usage\n\nThe password is deliberately not an argument: an argument is visible in 'ps' to " +
           "every user on this machine and is written to the shell's history."
       ).as(ExitCode(2))
     else
       for {
-        typed <- IO.blocking(Option(scala.io.StdIn.readLine()).map(_.trim).getOrElse(""))
+        typed <- readLine.map(_.map(_.trim).getOrElse(""))
         exit <- PasswordRules.check(Secret(typed)) match {
-          case Left(broken) => IO.println(broken.message).as(ExitCode(1))
+          case Left(broken) => writeLine(broken.message).as(ExitCode(1))
           case Right(password) =>
             for {
               hasher <- Pbkdf2PasswordHasher.make[IO]
               hashed <- hasher.hash(password)
-              _ <- IO.println(hashed.encoded)
+              _ <- writeLine(hashed.encoded)
             } yield ExitCode.Success
         }
       } yield exit

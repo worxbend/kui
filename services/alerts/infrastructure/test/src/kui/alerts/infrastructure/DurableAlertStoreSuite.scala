@@ -11,7 +11,7 @@ import io.circe.syntax.*
 
 import kui.alerts.domain.*
 import kui.config.store.*
-import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{BrokerId, ClusterId, GroupId, UserName}
 import kui.security.{Principal, PrincipalKind}
 import kui.testkit.KuiIOSuite
@@ -569,6 +569,59 @@ final class DurableAlertStoreSuite extends KuiIOSuite {
     } yield assertEquals(feed.reports, reports)
   }
 
+  test(
+    "NotEvaluated outcomes round-trip on the sealed KuiError side matching KuiError.isInfrastructure"
+  ) {
+    val reports = List(
+      RuleReport(
+        AlertRule.OfflinePartitions,
+        RuleOutcome.NotEvaluated(ApplicationError.Forbidden("missing cluster describe ACL"))
+      ),
+      RuleReport(
+        AlertRule.UnderReplicatedPartitions,
+        RuleOutcome.NotEvaluated(ApplicationError.Unsupported("older broker API"))
+      ),
+      RuleReport(
+        AlertRule.StuckRebalance,
+        RuleOutcome.NotEvaluated(InfrastructureError.Unreachable("kafka-admin", "refused"))
+      ),
+      RuleReport(
+        AlertRule.DiskUsage,
+        RuleOutcome.NotEvaluated(InfrastructureError.Timeout("describeLogDirs", 5000L))
+      )
+    )
+
+    for {
+      metadata <- TestConfigStore.create
+      logger <- FakeStructuredLogger[IO]
+      first = DurableAlertStore[IO](metadata, 7.days, logger)
+      _ <- first.record(cluster, Evaluation(Nil, Nil, Nil, AlertRuleState.empty, reports), at)
+      restored = DurableAlertStore[IO](metadata, 7.days, logger)
+      feed <- restored.feed(cluster, reader, 10, None)
+    } yield {
+      assertEquals(feed.reports.size, reports.size)
+      feed.reports.zip(reports).foreach { case (decoded, original) =>
+        assertEquals(decoded.rule, original.rule)
+        (decoded.outcome, original.outcome) match {
+          case (RuleOutcome.NotEvaluated(got), RuleOutcome.NotEvaluated(expected)) =>
+            assertEquals(got.code, expected.code)
+            assertEquals(got.message, expected.message)
+            assertEquals(
+              got.isInstanceOf[InfrastructureError],
+              KuiError.isInfrastructure(got.code),
+              s"ADT side mismatch for ${got.code}: $got"
+            )
+            assertEquals(
+              got.isInstanceOf[ApplicationError],
+              !KuiError.isInfrastructure(got.code),
+              s"ApplicationError mismatch for ${got.code}: $got"
+            )
+          case other => fail(s"expected NotEvaluated outcomes, got $other")
+        }
+      }
+    }
+  }
+
   // -----------------------------------------------------------------------------------------------
   // Fail-closed JSON decode guards
   // -----------------------------------------------------------------------------------------------
@@ -674,6 +727,123 @@ final class DurableAlertStoreSuite extends KuiIOSuite {
       projectionJson(events = Json.arr(eventJson(lastSeenAt = event.openedAt.minusSeconds(1)))),
       "lastSeenAt is before openedAt"
     )
+  }
+
+  private def assertStoreEnvelopeFailure(payload: Json, expectedFragment: String): IO[Unit] = {
+    val key = StoreKey(StoreSection.Alerts, cluster.value)
+    for {
+      metadata <- TestConfigStore.create
+      _ <- metadata.put(key, payload, None, "test")
+      logger <- FakeStructuredLogger[IO]
+      store = DurableAlertStore[IO](metadata, 7.days, logger)
+      result <- store.feedResult(cluster, reader, 10, None)
+    } yield result match {
+      case Left(error) =>
+        assertEquals(error.code, ErrorCode.StoreEnvelope, error)
+        assert(
+          error.message.contains(expectedFragment),
+          s"expected '$expectedFragment' in '${error.message}'"
+        )
+      case Right(feed) =>
+        fail(s"expected StoreEnvelope failure containing '$expectedFragment', got $feed")
+    }
+  }
+
+  test("codec fails closed with StoreEnvelope when resolution.at is before openedAt") {
+    val payload = projectionJson(
+      events = Json.arr(
+        eventJson(
+          resolution = Json.obj(
+            "at" -> event.openedAt.minusSeconds(1).asJson,
+            "kind" -> Json.fromString(AlertResolutionKind.Cleared.wire),
+            "by" -> Json.Null
+          )
+        )
+      )
+    )
+    assertStoreEnvelopeFailure(payload, "resolution.at is before openedAt")
+  }
+
+  test("codec fails closed with StoreEnvelope on duplicate event ids, open keys, or report rules") {
+    val duplicateIds = projectionJson(events = Json.arr(eventJson(), eventJson()))
+
+    val reopenedSameKey = AlertEvent.open(
+      event.key,
+      AlertSeverity.Critical,
+      at.plusSeconds(30),
+      "Broker 1 disk usage is critical",
+      "92% used"
+    )
+    val twoOpenSameKey = projectionJson(
+      events = Json.arr(
+        eventJson(),
+        eventJson(
+          id = reopenedSameKey.id.value,
+          severity = reopenedSameKey.severity.wire,
+          openedAt = reopenedSameKey.openedAt,
+          lastSeenAt = reopenedSameKey.lastSeenAt,
+          title = reopenedSameKey.title,
+          detail = reopenedSameKey.detail
+        )
+      )
+    )
+
+    val duplicateRuleReports = projectionJson(
+      reports = Json.arr(
+        Json.obj(
+          "rule" -> Json.fromString(AlertRule.DiskUsage.wire),
+          "outcome" -> Json
+            .obj("kind" -> Json.fromString("evaluated"), "unmeasuredSubjects" -> Json.fromInt(0))
+        ),
+        Json.obj(
+          "rule" -> Json.fromString(AlertRule.DiskUsage.wire),
+          "outcome" -> Json.obj(
+            "kind" -> Json.fromString("evaluated"),
+            "unmeasuredSubjects" -> Json.fromInt(1)
+          )
+        )
+      )
+    )
+
+    val closedThenReopened = projectionJson(
+      events = Json.arr(
+        eventJson(
+          resolution = Json.obj(
+            "at" -> at.plusSeconds(15).asJson,
+            "kind" -> Json.fromString(AlertResolutionKind.Cleared.wire),
+            "by" -> Json.Null
+          )
+        ),
+        eventJson(
+          id = reopenedSameKey.id.value,
+          severity = reopenedSameKey.severity.wire,
+          openedAt = reopenedSameKey.openedAt,
+          lastSeenAt = reopenedSameKey.lastSeenAt,
+          title = reopenedSameKey.title,
+          detail = reopenedSameKey.detail
+        )
+      )
+    )
+
+    val validCheck = {
+      val key = StoreKey(StoreSection.Alerts, cluster.value)
+      for {
+        metadata <- TestConfigStore.create
+        _ <- metadata.put(key, closedThenReopened, None, "test")
+        logger <- FakeStructuredLogger[IO]
+        store = DurableAlertStore[IO](metadata, 7.days, logger)
+        feed <- store.feedResult(cluster, reader, 10, None)
+      } yield {
+        assert(feed.isRight, feed)
+        assertEquals(feed.map(_.openCount), Right(1))
+        assertEquals(feed.map(_.total), Right(2))
+      }
+    }
+
+    assertStoreEnvelopeFailure(duplicateIds, "duplicate alert event ids") *>
+      assertStoreEnvelopeFailure(twoOpenSameKey, "multiple open alerts for the same key") *>
+      assertStoreEnvelopeFailure(duplicateRuleReports, "duplicate alert rules") *>
+      validCheck
   }
 
   test("codec fails closed on negative unmeasuredSubjects, unknown error code, and unknown outcome kind") {

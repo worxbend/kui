@@ -522,4 +522,74 @@ final class StaticRoutesSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("subdirectories and repeated trailing slashes serve the shell rather than directory listings") {
+    // Direct resource-loader confinement checks: directories and sibling prefixes are always refused.
+    val loader = StaticRoutes.readClasspathResource("/web-test")
+    assertEquals(loader("/web-test"), None)
+    assertEquals(loader("/web-test/assets"), None)
+    assertEquals(loader("/web-test-upgraded/main.js"), None)
+    assert(loader("/web-test/assets/chunk.js").isDefined)
+
+    // Segment sanitization drops all trailing empty segments and rejects any interior empty segment.
+    assertEquals(StaticRoutes.sanitizeSegments(List("", "")), Some(Nil))
+    assertEquals(StaticRoutes.sanitizeSegments(List("assets", "", "")), Some(List("assets")))
+    assertEquals(StaticRoutes.sanitizeSegments(List("", "main.js")), None)
+    assertEquals(StaticRoutes.sanitizeSegments(List("assets", "", "chunk.js")), None)
+
+    server().use { running =>
+      for {
+        subdir <- running.get("/ui/assets")
+        subdirSlash <- running.get("/ui/assets/")
+        doubleSlashRoot <- running.get("/ui//")
+        nestedFile <- running.get("/ui/assets/chunk.js")
+      } yield {
+        List("/ui/assets" -> subdir, "/ui/assets/" -> subdirSlash, "/ui//" -> doubleSlashRoot).foreach {
+          case (path, response) =>
+            assertEquals(response.code.code, 200, s"$path: ${response.body}")
+            assertEquals(response.header("Content-Type"), Some("text/html; charset=utf-8"), path)
+            assert(response.body.contains(IndexHtml.BootstrapElementId), s"$path: ${response.body}")
+            assert(!response.body.contains("chunk.js"), s"$path leaked a directory listing: ${response.body}")
+            assert(
+              !response.body.contains("importmap.json"),
+              s"$path leaked a directory listing: ${response.body}"
+            )
+        }
+
+        assertEquals(nestedFile.code.code, 200, nestedFile.body)
+        assertEquals(nestedFile.header("Content-Type"), Some("text/javascript; charset=utf-8"))
+        assert(nestedFile.body.contains("export const chunk = 1;"), nestedFile.body)
+      }
+    }
+  }
+
+  test(
+    "control characters are refused, plus signs are preserved, and 404 responses never reflect path text"
+  ) {
+    assertEquals(StaticRoutes.percentDecode("a+b.js"), Some("a+b.js"))
+    assertEquals(StaticRoutes.percentDecode("a%2Bb.js"), Some("a+b.js"))
+    assertEquals(StaticRoutes.percentDecode("broken%2"), None)
+    assertEquals(StaticRoutes.percentDecode("broken%ZZ"), None)
+
+    server().use { running =>
+      for {
+        nul <- running.get("/ui/bad%00name.js")
+        newline <- running.get("/ui/bad%0aname.js")
+        del <- running.get("/ui/bad%7fname.js")
+        plus <- running.get("/ui/a+b.js")
+        canary <- running.get("/ui/canary-missing-segment-9876.js")
+      } yield {
+        assertEquals(nul.code.code, 400, nul.body)
+        assertEquals(newline.code.code, 400, newline.body)
+        assertEquals(del.code.code, 400, del.body)
+
+        assertEquals(plus.code.code, 404, plus.body)
+        assertEquals(plus.body, "asset not found")
+
+        assertEquals(canary.code.code, 404, canary.body)
+        assertEquals(canary.body, "asset not found")
+        assert(!canary.body.contains("canary-missing-segment-9876.js"), canary.body)
+      }
+    }
+  }
 }

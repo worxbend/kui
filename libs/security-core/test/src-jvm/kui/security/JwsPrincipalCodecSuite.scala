@@ -3,6 +3,7 @@ package kui.security
 import java.time.Instant
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.{Callable, CyclicBarrier, Executors, TimeUnit}
 
 import cats.data.{EitherT, NonEmptyList}
 import cats.{Eval, MonadThrow}
@@ -491,29 +492,39 @@ final class JwsPrincipalCodecSuite extends ScalaCheckSuite {
   }
 
   test("reused JwsCodec signer and verifier remain thread-safe under concurrent calls") {
-    import java.util.concurrent.{Callable, Executors}
-
-    val pool = Executors.newFixedThreadPool(4)
+    val workers = 4
+    val iterations = 8
+    val barrier = new CyclicBarrier(workers)
+    val pool = Executors.newFixedThreadPool(workers)
     try {
-      val tasks = (1 to 32).map { i =>
-        val req = RequestDigests.of("POST", s"/internal/v1/topics/$i", s"""{"n":$i}""".getBytes("UTF-8"))
-        val c = claims(request = req)
-        new Callable[Either[String, Unit]] {
-          def call(): Either[String, Unit] =
-            for {
-              token <- codec.sign(c).left.map(_.toString)
-              verified <- codec.verify(token, service, req, now).left.map(_.toString)
-              principal <- verified.left.map(_.toString)
-              _ <- Either.cond(principal == c.principal, (), s"principal mismatch: $principal")
-            } yield ()
+      val tasks = (0 until workers).map { worker =>
+        new Callable[List[Either[String, Unit]]] {
+          def call(): List[Either[String, Unit]] =
+            (0 until iterations).toList.map { iter =>
+              val i = worker * iterations + iter + 1
+              val req =
+                RequestDigests.of("POST", s"/internal/v1/topics/$i", s"""{"n":$i}""".getBytes("UTF-8"))
+              val c = claims(request = req)
+              val _ = barrier.await(5L, TimeUnit.SECONDS)
+              for {
+                token <- codec.sign(c).left.map(_.toString)
+                verified <- codec.verify(token, service, req, now).left.map(_.toString)
+                principal <- verified.left.map(_.toString)
+                _ <- Either.cond(principal == c.principal, (), s"principal mismatch: $principal")
+              } yield ()
+            }
         }
       }
       val futures = tasks.map(pool.submit)
       futures.foreach { f =>
-        assertEquals(f.get(), Right(()))
+        assertEquals(f.get(10L, TimeUnit.SECONDS), List.fill(iterations)(Right(())))
       }
     } finally {
       val _ = pool.shutdownNow()
+      assert(
+        pool.awaitTermination(5L, TimeUnit.SECONDS),
+        "JwsPrincipalCodecSuite worker pool did not terminate within 5 seconds"
+      )
     }
   }
 

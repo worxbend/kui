@@ -79,10 +79,12 @@ object SchemaRoutes {
       secured: SchemaApi.Securing[F]
   ): ServerEndpoint[Any, F] =
     secured(SchemaEndpoints.schema) { _ => (cluster, subject, rawVersion) =>
-      (for {
-        validSubject <- SchemaMapping.subject(subject)
-        version <- SchemaMapping.version(rawVersion)
-      } yield (validSubject, version)) match {
+      SchemaMapping.finishValidation(
+        (
+          SchemaMapping.validateSubject(subject),
+          SchemaMapping.validateVersion(rawVersion)
+        ).tupled
+      ) match {
         case Left(error) => error.asLeft[SchemaDto].pure[F]
         case Right((validSubject, version)) =>
           schema.schema(cluster, validSubject, version).map(_.map(SchemaMapping.schema))

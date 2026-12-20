@@ -71,7 +71,11 @@ final class KafkaTopicWriter[F[_]: Async](
           spec.replicationFactor.map(java.lang.Short.valueOf).toJava: Optional[java.lang.Short]
         ).configs(spec.config.asJava)
 
-        KafkaFutures.fromFuture(Async[F].delay(admin.createTopics(List(topic).asJava).all())).void
+        KafkaFutures.withPending(
+          acquire = Async[F].delay(admin.createTopics(List(topic).asJava)),
+          pending =
+            result => Option(result).flatMap(r => Option(r.values)).fold(Iterable.empty)(_.values.asScala)
+        )(result => KafkaFutures.fromFuture(Async[F].delay(result.all())).void)
       }
     }
 

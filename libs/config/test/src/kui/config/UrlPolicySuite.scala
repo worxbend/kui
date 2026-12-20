@@ -585,4 +585,125 @@ final class UrlPolicySuite extends KuiSuite {
       assert(accepted(raw, UrlPolicy.Strict), s"$raw was refused under the strict policy")
     }
   }
+
+  test("carrier-grade NAT and 172.16/12 textual checks respect exact 4-label boundaries") {
+    List(
+      "https://172.16.example.test/",
+      "https://172.31.example.test/",
+      "https://100.64.example.test/",
+      "https://100.127.example.test/"
+    ).foreach { refused =>
+      assert(!accepted(refused, UrlPolicy.Strict), s"$refused was accepted under Strict")
+      assert(accepted(refused, UrlPolicy.Dev), s"$refused was refused under Dev")
+    }
+
+    List(
+      "https://172.15.example.test/",
+      "https://172.32.example.test/",
+      "https://172.16.example/",
+      "https://172.16.a.b.c/",
+      "https://172.abc.example.test/",
+      "https://100.63.example.test/",
+      "https://100.128.example.test/",
+      "https://100.64.example/",
+      "https://100.64.a.b.c/"
+    ).foreach { allowed =>
+      assert(accepted(allowed, UrlPolicy.Strict), s"$allowed was refused under Strict")
+    }
+  }
+
+  test("inet_aton literal parser handles boundaries, zero padding, and malformed inputs") {
+    assertEquals(SafeUrl.literalAddress("0"), Some(InetAddress.getByAddress(Array[Byte](0, 0, 0, 0))))
+    assertEquals(SafeUrl.literalAddress("00"), Some(InetAddress.getByAddress(Array[Byte](0, 0, 0, 0))))
+    assertEquals(SafeUrl.literalAddress("0x0"), Some(InetAddress.getByAddress(Array[Byte](0, 0, 0, 0))))
+    assertEquals(
+      SafeUrl.literalAddress("0x0000000000000000"),
+      Some(InetAddress.getByAddress(Array[Byte](0, 0, 0, 0)))
+    )
+    assertEquals(
+      SafeUrl.literalAddress("4294967295"),
+      Some(InetAddress.getByAddress(Array[Byte](-1, -1, -1, -1)))
+    )
+    assertEquals(
+      SafeUrl.literalAddress("0xffffffff"),
+      Some(InetAddress.getByAddress(Array[Byte](-1, -1, -1, -1)))
+    )
+    assertEquals(
+      SafeUrl.literalAddress("127.256"),
+      Some(InetAddress.getByAddress(Array[Byte](127, 0, 1, 0)))
+    )
+    assertEquals(
+      SafeUrl.literalAddress("127.0.65535"),
+      Some(InetAddress.getByAddress(Array[Byte](127, 0, -1, -1)))
+    )
+    assertEquals(
+      SafeUrl.literalAddress("0177.0.0.1"),
+      Some(InetAddress.getByAddress(Array[Byte](127, 0, 0, 1)))
+    )
+
+    List(
+      "",
+      "example.com",
+      ".127.0.0.1",
+      "+127.0.0.1",
+      "-1.0.0.1",
+      "127..0.1",
+      "127.0.0.1.2",
+      "127.1..",
+      "1.2.3.4..",
+      "08.0.0.1",
+      "0x.0.0.1",
+      "0x1g.0.0.1",
+      "0x100000000",
+      "4294967296",
+      "256.1"
+    ).foreach { nonLiteral =>
+      assertEquals(SafeUrl.literalAddress(nonLiteral), None, nonLiteral)
+    }
+  }
+
+  test("mixed UrlPolicy flags enforce allowLoopback and allowPrivate independently") {
+    val loopbackOnly = UrlPolicy.Strict.copy(allowLoopback = true)
+    val privateOnly = UrlPolicy.Strict.copy(allowPrivate = true)
+
+    assert(accepted("http://127.0.0.1:8080/", loopbackOnly))
+    assert(!accepted("http://10.0.0.1:8080/", loopbackOnly))
+
+    assert(!accepted("http://127.0.0.1:8080/", privateOnly))
+    assert(accepted("http://10.0.0.1:8080/", privateOnly))
+  }
+
+  property("IpLiteral.canonical round-trips every dotted-quad IPv4 including high-bit octets") {
+    forAllNoShrink(octet, octet, octet, octet) { (a, b, c, d) =>
+      val literal = s"$a.$b.$c.$d"
+      assertEquals(IpLiteral.canonical(literal), Some(literal))
+      assertEquals(
+        IpLiteral.parseIpv4Bytes(literal).map(_.toList),
+        Some(List(a.toByte, b.toByte, c.toByte, d.toByte))
+      )
+    }
+  }
+
+  property("IpLiteral.parseIpv6Bytes matches InetAddress bytes across compressed and IPv4-tail forms") {
+    val ipv6Forms: Gen[String] =
+      for {
+        groups <- Gen.listOfN(8, Gen.choose(0, 0xffff))
+        v4 <- Gen.listOfN(4, octet)
+        form <- Gen.oneOf(
+          groups.map(g => f"$g%04x").mkString(":"),
+          s"${f"${groups(0)}%x"}::${f"${groups(7)}%x"}",
+          s"::${f"${groups(6)}%x"}:${f"${groups(7)}%x"}",
+          s"${f"${groups(0)}%x"}:${f"${groups(1)}%x"}::",
+          s"::ffff:${v4.mkString(".")}",
+          s"64:ff9b::${v4.mkString(".")}",
+          s"${groups.take(6).map(g => f"$g%x").mkString(":")}:${v4.mkString(".")}"
+        )
+      } yield form
+
+    forAllNoShrink(ipv6Forms) { literal =>
+      val expected = InetAddress.getByName(literal).getAddress.toList
+      val parsed = IpLiteral.parseAddress(literal).map(_.getAddress.toList)
+      assertEquals(parsed, Some(expected), literal)
+    }
+  }
 }

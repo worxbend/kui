@@ -900,6 +900,37 @@ final class ClientPropertyRendererSuite extends KuiSuite {
     )
   }
 
+  test("renderAccumulatesTlsAndSaslErrorsTogetherInOrder") {
+    val combined = ClusterSecurity.Sasl(
+      SaslProtocol.SaslSsl,
+      SaslMechanism.Gssapi(
+        "kafka\nbad",
+        "kui\nbad@EXAMPLE.COM",
+        None,
+        useTicketCache = false,
+        storeKey = false
+      ),
+      Some(
+        TlsConfig.default.copy(
+          truststore = Some(TrustStoreRef(StoreSource.FromPath("  "), None, StoreType.Pkcs12)),
+          keystore = Some(KeyStoreRef(StoreSource.Inline(Secret("AAAA")), None, None, StoreType.Jks))
+        )
+      )
+    )
+
+    assertEquals(
+      render(combined),
+      Left(
+        List(
+          "ssl.truststore.location",
+          "ssl.keystore.location",
+          "sasl.kerberos.service.name",
+          "sasl.jaas.config.principal"
+        )
+      )
+    )
+  }
+
   property("validationErrorsNeverLeakSecrets") {
     forAll(genInvalidSecurityWithSecrets) { (security, extraSecrets) =>
       ClientPropertyRenderer.render(connection(security), ClientPurpose.Admin, "kui-admin-prod") match {

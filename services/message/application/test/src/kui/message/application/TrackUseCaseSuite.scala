@@ -443,4 +443,58 @@ final class TrackUseCaseSuite extends KuiIOSuite {
         )
       }
   }
+
+  test("regex tracking clamps per-record budget to remaining track deadline and finishes promptly") {
+    val logs = Map(orders -> List(record(0L, "a" * 40 + "!"), record(1L, "a" * 40 + "!")))
+    val delayed = new RecordSource[IO] {
+      def browse(request: BrowseRequest, budget: PollBudget) = sourceOf(logs).browse(request, budget)
+      def assignedStarts(request: BrowseRequest) = sourceOf(logs).assignedStarts(request)
+      override def scan(request: BrowseRequest, budget: PollBudget, upperOffsets: Map[PartitionId, Offset]) =
+        Stream.sleep_[IO](995.millis) ++ sourceOf(logs).scan(request, budget, upperOffsets)
+    }
+
+    TestControl.executeEmbed(
+      TrackUseCase
+        .make[IO](clusters, serdes, delayed, RecordMasking.none[IO])
+        .track(
+          queryOver(List(orders), "(a+)+$", operator = MatchOperator.Regex),
+          PollBudget.unsafe(100, 10000, 1.second)
+        )
+        .compile
+        .toList
+        .map { events =>
+          assert(hits(events).isEmpty)
+          assert(ending(events).read >= 0L)
+          assert(!events.exists {
+            case TrackEvent.Failed(_) => true
+            case _ => false
+          })
+        }
+    )
+  }
+
+  test("regex tracking yields cooperatively across records so sibling fibers make progress") {
+    val logs = Map(
+      orders -> List.tabulate(10)(idx => record(idx.toLong, s"order-$idx"))
+    )
+
+    TestControl.executeEmbed {
+      for {
+        siblingRan <- cats.effect.kernel.Ref.of[IO, Boolean](false)
+        trackFiber <- TrackUseCase
+          .make[IO](clusters, serdes, sourceOf(logs), RecordMasking.none[IO])
+          .track(queryOver(List(orders), "order-\\d+", operator = MatchOperator.Regex), budget)
+          .compile
+          .toList
+          .start
+        siblingFiber <- siblingRan.set(true).start
+        events <- trackFiber.joinWithNever
+        _ <- siblingFiber.joinWithNever
+        ran <- siblingRan.get
+      } yield {
+        assert(ran, "sibling fiber should run cooperatively while regex tracking yields")
+        assertEquals(hits(events).size, 10)
+      }
+    }
+  }
 }

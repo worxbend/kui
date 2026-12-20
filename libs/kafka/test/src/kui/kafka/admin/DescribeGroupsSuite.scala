@@ -5,7 +5,7 @@ import scala.jdk.CollectionConverters.*
 import cats.effect.{Deferred, IO, Ref, Resource}
 import org.apache.kafka.clients.admin.{
   ConsumerGroupDescription,
-  DescribeConsumerGroupsResult,
+  KuiTestAdminResults,
   MemberAssignment as KafkaMemberAssignment,
   MemberDescription
 }
@@ -98,17 +98,12 @@ final class DescribeGroupsSuite extends KuiIOSuite {
     )
 
   private def port(answers: Map[String, KafkaFuture[ConsumerGroupDescription]]) = {
-    val constructor = classOf[DescribeConsumerGroupsResult].getDeclaredConstructors.head
-    constructor.setAccessible(true)
-    val result = constructor.newInstance(answers.asJava).asInstanceOf[DescribeConsumerGroupsResult]
+    val result = KuiTestAdminResults.describeConsumerGroups(answers.asJava)
     KafkaGroupAdmin[IO](StubAdmin.pool(StubAdmin { case "describeConsumerGroups" => result }))
   }
 
-  private def failed(failure: Throwable): KafkaFuture[ConsumerGroupDescription] = {
-    val future = new KafkaFutureImplLike
-    future.completeExceptionally(failure)
-    future
-  }
+  private def failed(failure: Throwable): KafkaFuture[ConsumerGroupDescription] =
+    KuiTestAdminResults.failed[ConsumerGroupDescription](failure)
 
   /** A `KafkaFuture` that is already broken, which is what a per-group failure arrives as. */
   final private class KafkaFutureImplLike
@@ -211,16 +206,12 @@ final class DescribeGroupsSuite extends KuiIOSuite {
   test(
     "reconnect-class timeout invalidates the pooled client, records failure metrics, and reports apiTimeout"
   ) {
-    val constructor = classOf[DescribeConsumerGroupsResult].getDeclaredConstructors.head
-    constructor.setAccessible(true)
-    val timedOut = constructor
-      .newInstance(Map("orders" -> failed(new TimeoutException("broker stalled"))).asJava)
-      .asInstanceOf[DescribeConsumerGroupsResult]
-    val healthy = constructor
-      .newInstance(
-        Map("orders" -> KafkaFuture.completedFuture(described(Nil, GroupType.CLASSIC, null))).asJava
-      )
-      .asInstanceOf[DescribeConsumerGroupsResult]
+    val timedOut = KuiTestAdminResults.describeConsumerGroups(
+      Map("orders" -> failed(new TimeoutException("broker stalled"))).asJava
+    )
+    val healthy = KuiTestAdminResults.describeConsumerGroups(
+      Map("orders" -> KafkaFuture.completedFuture(described(Nil, GroupType.CLASSIC, null))).asJava
+    )
 
     for {
       created <- Ref.of[IO, Int](0)
@@ -297,21 +288,17 @@ final class DescribeGroupsSuite extends KuiIOSuite {
 
   test("cancelling describeGroups mid-flight cancels all pending sibling group futures") {
     val serialConn = connection.copy(admin = connection.admin.copy(parallelism = 1))
-    val constructor = classOf[DescribeConsumerGroupsResult].getDeclaredConstructors.head
-    constructor.setAccessible(true)
 
     for {
       pendingOrders <- IO(new KafkaFutureImplLike)
       pendingGhost <- IO(new KafkaFutureImplLike)
       called <- Deferred[IO, Unit]
-      result = constructor
-        .newInstance(
-          Map(
-            orders.value -> (pendingOrders: KafkaFuture[ConsumerGroupDescription]),
-            ghost.value -> (pendingGhost: KafkaFuture[ConsumerGroupDescription])
-          ).asJava
-        )
-        .asInstanceOf[DescribeConsumerGroupsResult]
+      result = KuiTestAdminResults.describeConsumerGroups(
+        Map(
+          orders.value -> (pendingOrders: KafkaFuture[ConsumerGroupDescription]),
+          ghost.value -> (pendingGhost: KafkaFuture[ConsumerGroupDescription])
+        ).asJava
+      )
       admin = StubAdmin { case "describeConsumerGroups" =>
         import cats.effect.unsafe.implicits.global
         val _ = called.complete(()).unsafeRunSync()

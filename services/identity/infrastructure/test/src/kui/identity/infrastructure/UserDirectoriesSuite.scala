@@ -3,7 +3,7 @@ package kui.identity.infrastructure
 import java.time.Instant
 import java.util.Locale
 
-import cats.effect.{IO, Ref}
+import cats.effect.{IO, Ref, SyncIO}
 import fs2.Stream
 import io.circe.{Json, JsonObject}
 
@@ -65,14 +65,16 @@ final class UserDirectoriesSuite extends KuiIOSuite {
   }
 
   test("case-insensitive account lookup does not depend on the host locale") {
-    IO(Locale.getDefault)
-      .bracket { _ =>
-        IO(Locale.setDefault(Locale.forLanguageTag("tr-TR"))) *>
-          IO.defer(ConfiguredUserDirectory.fromRecords[IO](List(account)).find("ADMIN"))
-      }(previous => IO(Locale.setDefault(previous)))
-      .map { found =>
-        assertEquals(found.map(_.name.value), Some("Admin"))
+    IO.delay {
+      LocaleGuard.withDefault(Locale.forLanguageTag("tr-TR")) {
+        val canonicalKey = ConfiguredUserDirectory.key("ADMIN")
+        val found = ConfiguredUserDirectory.fromRecords[SyncIO](List(account)).find("ADMIN").unsafeRunSync()
+        (canonicalKey, found)
       }
+    }.map { (canonicalKey, found) =>
+      assertEquals(canonicalKey, "admin")
+      assertEquals(found.map(_.name.value), Some("Admin"))
+    }
   }
 
   test("a file-backed deployment refuses a password change and says what to configure instead") {

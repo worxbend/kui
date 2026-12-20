@@ -8,7 +8,7 @@ import org.apache.kafka.clients.consumer.OffsetAndMetadata
 import org.apache.kafka.common.acl.AclOperation
 import org.apache.kafka.common.{GroupState as KafkaGroupState, GroupType, Node, TopicPartition}
 
-import kui.kafka.{KafkaErrorMapper, SkipReason}
+import kui.kafka.KafkaErrorMapper
 import kui.kernel.group.{GroupProtocol, GroupState}
 import kui.kernel.{BrokerId, GroupId, KafkaClusterId, Offset, PartitionId, TopicName, ValidationError}
 
@@ -204,14 +204,7 @@ object AdminConversions {
     */
   def logDir(path: String, raw: jadmin.LogDirDescription): LogDir = LogDir(
     path = path,
-    error = Option(raw.error).map { failure =>
-      KafkaErrorMapper
-        .suppressible(failure)
-        .getOrElse {
-          val mapped = KafkaErrorMapper.map("describeLogDirs", failure)
-          SkipReason.Failed(mapped.code, mapped.message)
-        }
-    },
+    error = Option(raw.error).map(KafkaErrorMapper.toSkipReason("describeLogDirs", _)),
     totalBytes = reportedSize(raw.totalBytes),
     usableBytes = reportedSize(raw.usableBytes),
     replicas = Option(raw.replicaInfos)

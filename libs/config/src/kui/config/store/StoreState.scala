@@ -2,6 +2,8 @@ package kui.config.store
 
 import java.time.Instant
 
+import scala.annotation.tailrec
+
 /** What happened when one record from the log was folded into the state. */
 enum StoreApplied {
 
@@ -39,19 +41,33 @@ final case class StoreState(
     * writer may have moved the key on again. So it asks what happened to *its own offset*, which is a fact
     * about the log and not a guess about the present.
     */
-  def outcomeAt(offset: Long): Option[StoreApplied] =
-    outcomes.collectFirst { case (recorded, applied) if recorded == offset => applied }
+  def outcomeAt(offset: Long): Option[StoreApplied] = {
+    @tailrec
+    def loop(index: Int): Option[StoreApplied] =
+      if index < 0 then None
+      else {
+        val entry = outcomes(index)
+        if entry._1 == offset then Some(entry._2)
+        else loop(index - 1)
+      }
+
+    loop(outcomes.length - 1)
+  }
 
   /** The live record for a key. `None` for a key that was never written and for one that was deleted: a
     * tombstone is kept in `records` so that versions keep counting, but it is not a value anybody reads.
     */
   def get(key: StoreKey): Option[StoreRecord] = records.get(key).filterNot(_.deleted)
 
-  def list(section: StoreSection): List[StoreRecord] =
-    records.toList
-      .filter((key, record) => key.section == section && !record.deleted)
-      .sortBy((key, _) => key.render)
-      .map(_._2)
+  def list(section: StoreSection): List[StoreRecord] = {
+    val matching = List.newBuilder[StoreRecord]
+    records.foreach { (key, record) =>
+      if key.section == section && !record.deleted then {
+        val _ = matching += record
+      }
+    }
+    matching.result().sortBy(_.key.id)
+  }
 
   /** The version the next accepted write to this key must carry. */
   def nextVersion(key: StoreKey): Long = records.get(key).fold(1L)(_.version + 1L)
@@ -172,11 +188,11 @@ final case class StoreState(
     * reader is a writer asking about an offset it produced seconds ago.
     */
   private def withOutcome(offset: Long, applied: StoreApplied): StoreState = {
-    val appended = outcomes :+ (offset -> applied)
-    copy(outcomes =
-      if appended.size > StoreState.OutcomeWindow then appended.drop(appended.size - StoreState.OutcomeWindow)
-      else appended
-    )
+    val base =
+      if outcomes.size >= StoreState.OutcomeWindow then
+        outcomes.drop(outcomes.size - StoreState.OutcomeWindow + 1)
+      else outcomes
+    copy(outcomes = base :+ (offset -> applied))
   }
 }
 

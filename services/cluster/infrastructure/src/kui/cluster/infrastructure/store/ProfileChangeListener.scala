@@ -44,6 +44,14 @@ trait ProfileChangeListener[F[_]] {
 
   /** The versions this listener currently believes each cluster is at. For tests and diagnostics. */
   def known: F[Map[ClusterId, ProfileVersion]]
+
+  /** Synchronizes this listener's baseline with a catch-up snapshot read after listener registration.
+    *
+    * Any cluster already reconciled by the live worker keeps its worker-observed state (and monotonically
+    * higher version), while untouched clusters adopt the catch-up snapshot so additions, updates, or removals
+    * from the startup gap are reflected accurately.
+    */
+  def syncKnown(versions: Map[ClusterId, ProfileVersion]): F[Unit]
 }
 
 object ProfileChangeListener {
@@ -83,18 +91,58 @@ object ProfileChangeListener {
       // buffered events and waking every subscriber with an end of stream rather than leaving it
       // parked on a hub nobody will publish to again.
       hub <- DropOldestHub.resource[F, ProfileChanged](MaxSubscriberQueue)
-      versions <- Resource.eval(Ref.of[F, Map[ClusterId, ProfileVersion]](initial))
+      listener <- makeResource(store, reconcile, logger, initial, hub.subscribe, hub.publish)
+    } yield listener
+
+  /** Reconcile-only variant of [[resource]] for composition roots that do not subscribe to [[changes]].
+    *
+    * Skips allocating an unsubscribed [[DropOldestHub]] while preserving identical reconciliation, backoff,
+    * health-logging, and [[syncKnown]] semantics.
+    */
+  def reconcilerResource[F[_]: Async](
+      store: ClusterConfigStore[F],
+      reconcile: List[ClusterProfile] => F[Unit],
+      logger: StructuredLogger[F],
+      initial: Map[ClusterId, ProfileVersion] = Map.empty
+  ): Resource[F, ProfileChangeListener[F]] =
+    makeResource(store, reconcile, logger, initial, Stream.empty, _ => Async[F].unit)
+
+  private def makeResource[F[_]: Async](
+      store: ClusterConfigStore[F],
+      reconcile: List[ClusterProfile] => F[Unit],
+      logger: StructuredLogger[F],
+      initial: Map[ClusterId, ProfileVersion],
+      changeStream: Stream[F, ProfileChanged],
+      publishEvent: ProfileChanged => F[Unit]
+  ): Resource[F, ProfileChangeListener[F]] =
+    for {
+      versions <- Resource.eval(Ref.of[F, VersionState](VersionState(initial, Set.empty)))
       degraded <- Resource.eval(Ref.of[F, Boolean](false))
       pending <- Resource.eval(Ref.of[F, Pending[F]](Pending.empty[F]))
       random <- Resource.eval(Random.scalaUtilRandom[F])
-      listener = new Impl[F](store, reconcile, logger, hub, versions, degraded, pending, random)
+      listener = new Impl[F](
+        store,
+        reconcile,
+        logger,
+        changeStream,
+        publishEvent,
+        versions,
+        degraded,
+        pending,
+        random
+      )
       // Single sequential worker fiber owned by this resource: releasing cancels and joins any
-      // sleeping backoff retry before the hub closes.
+      // sleeping backoff retry before any hub closes.
       _ <- listener.runWorker.background
       // Deregistration runs first (LIFO), including on the cancellation path: a handler left
       // registered on a store that outlives this resource would keep enqueueing into a closed owner.
       _ <- Resource.make(store.onChange(listener.enqueue))(deregister => deregister)
     } yield listener
+
+  final private case class VersionState(
+      known: Map[ClusterId, ProfileVersion],
+      touchedByWorker: Set[ClusterId]
+  )
 
   final private case class Pending[F[_]](
       latest: Option[List[ClusterProfile]],
@@ -164,16 +212,29 @@ object ProfileChangeListener {
       store: ClusterConfigStore[F],
       reconcile: List[ClusterProfile] => F[Unit],
       logger: StructuredLogger[F],
-      hub: DropOldestHub[F, ProfileChanged],
-      versions: Ref[F, Map[ClusterId, ProfileVersion]],
+      changeStream: Stream[F, ProfileChanged],
+      publishEvent: ProfileChanged => F[Unit],
+      versions: Ref[F, VersionState],
       degraded: Ref[F, Boolean],
       pending: Ref[F, Pending[F]],
       random: Random[F]
   ) extends ProfileChangeListener[F] {
 
-    def changes: Stream[F, ProfileChanged] = hub.subscribe
+    def changes: Stream[F, ProfileChanged] = changeStream
 
-    def known: F[Map[ClusterId, ProfileVersion]] = versions.get
+    def known: F[Map[ClusterId, ProfileVersion]] = versions.get.map(_.known)
+
+    def syncKnown(synced: Map[ClusterId, ProfileVersion]): F[Unit] =
+      versions.update { state =>
+        val preservedFromWorker = state.touchedByWorker.toList.flatMap { id =>
+          state.known.get(id).map { current =>
+            val ceiling = synced.get(id).fold(current.value)(s => math.max(current.value, s.value))
+            id -> ProfileVersion.unsafe(ceiling)
+          }
+        }.toMap
+        val adoptedFromCatchUp = synced.view.filterKeys(id => !state.touchedByWorker.contains(id)).toMap
+        state.copy(known = adoptedFromCatchUp ++ preservedFromWorker)
+      }
 
     /** Non-blocking handoff from the store's change feed into the listener's conflating latest-snapshot cell.
       *
@@ -236,7 +297,7 @@ object ProfileChangeListener {
     private def process(profiles: List[ClusterProfile], delay: FiniteDuration): F[Unit] =
       for {
         now <- Async[F].realTimeInstant
-        current <- versions.get
+        current <- versions.get.map(_.known)
         diffed = ProfileChangeListener.diff(current, profiles, now)
         merged = diffed._1
         events = diffed._2
@@ -250,7 +311,13 @@ object ProfileChangeListener {
               case Right(()) =>
                 // `max` again at the commit, not a blind overwrite: the retry may have taken long enough
                 // for a later emission to have moved a version on, and a plain `set` would walk it back.
-                versions.update(existing => ProfileChangeListener.merge(existing, merged)) >>
+                val touchedIds = events.iterator.map(_.clusterId).toSet
+                versions.update(existing =>
+                  VersionState(
+                    known = ProfileChangeListener.merge(existing.known, merged),
+                    touchedByWorker = existing.touchedByWorker ++ touchedIds
+                  )
+                ) >>
                   events.traverse_ { event =>
                     logger
                       .info(
@@ -258,7 +325,7 @@ object ProfileChangeListener {
                           s"at profile version ${event.version.value}"
                       )
                       .attempt
-                      .void >> hub.publish(event)
+                      .void >> publishEvent(event)
                   }
               case Left(failure) =>
                 for {

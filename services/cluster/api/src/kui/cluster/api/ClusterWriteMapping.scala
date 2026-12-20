@@ -229,7 +229,7 @@ object ClusterWriteMapping {
   }
 
   private def probeNameOf(name: String): ValidatedNel[FieldError, ClusterId] = {
-    val slugged = kui.config.ClusterConfig.slug(name)
+    val slugged = ClusterId.slug(name)
     val slugProblems = slugged.swap.toOption.toList
     val restrictions = slugProblems ++ nameRestrictions(name)
     slugged match {
@@ -238,21 +238,16 @@ object ClusterWriteMapping {
     }
   }
 
-  private def nameRestrictions(name: String): List[String] = {
-    val lengthProblem =
-      if name.trim.length > ClusterProfile.MaxDisplayNameLength then
-        List(s"must be 1 to ${ClusterProfile.MaxDisplayNameLength} non-blank characters")
-      else Nil
-    val controlProblem =
-      if name.exists(isControl) then List("must not contain control characters")
-      else Nil
-    lengthProblem ++ controlProblem
-  }
+  private def nameRestrictions(name: String): List[String] =
+    ClusterProfile.validateDisplayName(name) match {
+      case Validated.Valid(_) => Nil
+      case Validated.Invalid(errors) => errors.toList.flatMap(_.restrictions)
+    }
 
   private def isControl(c: Char): Boolean = c < ' ' || c == '\u007f'
 
   private def idMatches(id: ClusterId, name: String): ValidatedNel[FieldError, Unit] =
-    kui.config.ClusterConfig.slug(name) match {
+    ClusterId.slug(name) match {
       case Right(slugged) if slugged == id => Validated.validNel(())
       case Right(slugged) =>
         Validated.invalidNel(

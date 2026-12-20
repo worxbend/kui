@@ -15,6 +15,7 @@ import org.apache.kafka.common.config.ConfigResource
 import org.apache.kafka.common.errors.{
   ClusterAuthorizationException,
   InvalidRequestException,
+  LogDirNotFoundException,
   UnknownTopicOrPartitionException,
   UnsupportedVersionException
 }
@@ -60,7 +61,9 @@ object KafkaClusterAdmin {
           // module, and it is a capability downgrade rather than a failure retry: the second call
           // asks a smaller question, not the same question again.
           case failure if isUnsupported(failure) =>
-            logged(_.debug(s"cluster ${connection.id.value} does not support authorized operations")) >>
+            AdminLogging.bestEffort(log)(
+              _.debug(s"cluster ${connection.id.value} does not support authorized operations")
+            ) >>
               describeClusterWith(connection, includeAuthorizedOperations = false)
         }
         .attemptMapped("describeCluster", connection)
@@ -195,7 +198,7 @@ object KafkaClusterAdmin {
         connection: ClusterConnection,
         detected: BrokerVersion
     ): F[BrokerVersion] =
-      logged(
+      AdminLogging.bestEffort(log)(
         _.warn(
           s"cluster ${connection.id.value} reports metadata.version " +
             s"${detected.raw.getOrElse("?")}, which is newer than this build of KUI knows about " +
@@ -206,7 +209,7 @@ object KafkaClusterAdmin {
 
     /** The line an operator quotes in a bug report, plus ADR-030's below-minimum warning. */
     private def announce(connection: ClusterConnection, detected: BrokerVersion): F[BrokerVersion] =
-      logged(
+      AdminLogging.bestEffort(log)(
         _.info(
           s"cluster ${connection.id.value} reports Kafka " +
             s"${detected.version.fold("an undetectable version")(_.render)} " +
@@ -214,7 +217,7 @@ object KafkaClusterAdmin {
         )
       ) >> {
         if detected.meetsMinimum.contains(false) then
-          logged(
+          AdminLogging.bestEffort(log)(
             _.warn(
               s"cluster ${connection.id.value} reports Kafka " +
                 s"${detected.version.fold("?")(_.render)}, below the supported minimum " +
@@ -256,12 +259,14 @@ object KafkaClusterAdmin {
           // statement — not an error, and at DEBUG rather than WARN because on a managed service
           // this is the permanent steady state and a WARN every thirty seconds is not a signal.
           case Left(failure) if isConfigDowngrade(failure) =>
-            logged(
-              _.debug(
-                s"cluster ${connection.id.value} does not expose broker configuration " +
-                  s"(${KafkaFutures.unwrap(failure).getClass.getSimpleName})"
+            AdminLogging
+              .bestEffort(log)(
+                _.debug(
+                  s"cluster ${connection.id.value} does not expose broker configuration " +
+                    s"(${KafkaFutures.unwrap(failure).getClass.getSimpleName})"
+                )
               )
-            ).as(Right(Nil))
+              .as(Right(Nil))
           case Left(failure) =>
             Async[F].pure(
               Left(KafkaErrorMapper.map("describeConfigs", failure, apiTimeout(connection)))
@@ -293,10 +298,17 @@ object KafkaClusterAdmin {
         val result =
           admin.describeLogDirs(List(Integer.valueOf(broker.value)).asJava, new DescribeLogDirsOptions())
 
-        Option(result.descriptions.get(Integer.valueOf(broker.value))) match {
+        Option(result)
+          .flatMap(r => Option(r.descriptions))
+          .flatMap(m => Option(m.get(Integer.valueOf(broker.value)))) match {
           case Some(future) =>
             KafkaFutures.fromFuture(Async[F].delay(future)).map(AdminConversions.logDirs)
-          case None => Async[F].pure(List.empty[LogDir])
+          case None =>
+            Async[F].raiseError(
+              new LogDirNotFoundException(
+                s"describeLogDirs returned no entry for broker ${broker.value}"
+              )
+            )
         }
       }
 
@@ -332,9 +344,11 @@ object KafkaClusterAdmin {
           // KUI may not ask, so KUI does not know. Dimming a page for a missing ACL on an optional
           // panel is worse than an empty panel.
           case Left(failure) if isClusterAuthorization(failure) =>
-            logged(
-              _.debug(s"cluster ${connection.id.value} did not allow describeMetadataQuorum")
-            ).as(Right(None))
+            AdminLogging
+              .bestEffort(log)(
+                _.debug(s"cluster ${connection.id.value} did not allow describeMetadataQuorum")
+              )
+              .as(Right(None))
           case Left(failure) =>
             Async[F].pure(
               Left(KafkaErrorMapper.map("describeMetadataQuorum", failure, apiTimeout(connection)))
@@ -388,7 +402,7 @@ object KafkaClusterAdmin {
       } yield features
 
     private def logCapabilities(connection: ClusterConnection, features: ClusterFeatures): F[Unit] =
-      logged(
+      AdminLogging.bestEffort(log)(
         _.info(
           s"cluster ${connection.id.value} supports [${render(features.present)}]; " +
             s"not supported [${render(features.absent)}]; undetermined [${render(features.unknown)}]"
@@ -479,9 +493,6 @@ object KafkaClusterAdmin {
 
     private def isReconnectOrTimeout(failure: Throwable): Boolean =
       isReconnect(failure) || KafkaFutures.unwrap(failure).isInstanceOf[JavaTimeoutException]
-
-    private def logged(write: Logger[F] => F[Unit]): F[Unit] =
-      log.fold(Async[F].unit)(logger => Async[F].defer(write(logger)).attempt.void)
 
     extension [A](fa: F[A]) {
 

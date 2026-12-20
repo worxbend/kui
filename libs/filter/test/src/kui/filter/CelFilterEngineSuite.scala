@@ -212,6 +212,68 @@ final class CelFilterEngineSuite extends KuiIOSuite {
     ).assertEquals(Right(true))
   }
 
+  test("withinContainerBudget rejects non-containers and over-budget structures without false rejections") {
+    // Non-containers and malformed outer delimiters fail pre-parse without invoking Jawn.
+    List(
+      "",
+      "   \t\r\n  ",
+      "plain text",
+      "123",
+      "true",
+      "false",
+      "null",
+      "\"hello\"",
+      "{",
+      "}",
+      "[",
+      "]",
+      "{]",
+      "[}",
+      "{}{}",
+      "{} []"
+    ).foreach { nonContainer =>
+      assertEquals(CelEnvironment.withinContainerBudget(nonContainer, 100), false, clue = nonContainer)
+      assertEquals(CelEnvironment.asDynamic(nonContainer, maxNodes = 100), None, clue = nonContainer)
+    }
+
+    // RFC 8259 whitespace-padded objects and arrays pass and convert cleanly.
+    assert(CelEnvironment.withinContainerBudget(" \t\r\n{\"a\":1}\r\n ", maxNodes = 2))
+    assert(CelEnvironment.asDynamic(" \t\r\n{\"a\":1}\r\n ", maxNodes = 2).isDefined)
+    assert(CelEnvironment.withinContainerBudget(" \n[1,2]\t ", maxNodes = 3))
+    assert(CelEnvironment.asDynamic(" \n[1,2]\t ", maxNodes = 3).isDefined)
+
+    // Structural delimiters and commas inside quoted strings (including escaped quotes and backslashes)
+    // must never be counted against container, depth, or comma budgets.
+    val trickyStringJson = """{"s":"{[[[,\"\\\",]]]}","t":"\\"}"""
+    assert(CelEnvironment.withinContainerBudget(trickyStringJson, maxNodes = 3, maxDepth = 1))
+    assert(CelEnvironment.asDynamic(trickyStringJson, maxNodes = 3).isDefined)
+
+    // Depth boundary: 500 empty nested arrays fit inside MaxJsonDepth = 500; 501 exceeds it pre-parse.
+    val depth500 = ("[" * 500) + ("]" * 500)
+    val depth501 = ("[" * 501) + ("]" * 501)
+    assert(CelEnvironment.withinContainerBudget(depth500, maxNodes = 500))
+    assert(CelEnvironment.asDynamic(depth500, maxNodes = 500).isDefined)
+    assertEquals(CelEnvironment.withinContainerBudget(depth501, maxNodes = 1000), false)
+    assertEquals(CelEnvironment.asDynamic(depth501, maxNodes = 1000), None)
+
+    // Container count and comma count lower bounds reject over-budget inputs pre-parse.
+    assert(CelEnvironment.withinContainerBudget("[[[]]]", maxNodes = 3))
+    assert(CelEnvironment.asDynamic("[[[]]]", maxNodes = 3).isDefined)
+    assertEquals(CelEnvironment.withinContainerBudget("[[[[]]]]", maxNodes = 3), false)
+    assertEquals(CelEnvironment.asDynamic("[[[[]]]]", maxNodes = 3), None)
+
+    assert(CelEnvironment.withinContainerBudget("[1,2,3]", maxNodes = 3))
+    assertEquals(CelEnvironment.asDynamic("[1,2,3]", maxNodes = 3), None)
+    assertEquals(CelEnvironment.withinContainerBudget("[1,2,3,4]", maxNodes = 3), false)
+    assertEquals(CelEnvironment.asDynamic("[1,2,3,4]", maxNodes = 3), None)
+
+    // Empty headers reuse the shared empty map and evaluate identically in CEL.
+    val noHeaders = record.copy(headers = Map.empty)
+    val fields = CelEnvironment.recordFields(noHeaders)
+    assertEquals(fields.get("headers"), java.util.Collections.emptyMap[String, String]())
+    evaluate("size(record.headers) == 0", noHeaders).assertEquals(Right(true))
+  }
+
   test(
     "referencedDynamicFields finds record.key/record.value however a filter spells them, and nothing" +
       " when a filter never mentions either"

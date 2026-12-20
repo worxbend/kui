@@ -147,6 +147,36 @@ final class IdsSuite extends ScalaCheckSuite {
     assertEquals(ids.sorted.map(_.value), List("dev", "prod-eu", "prod-us"))
   }
 
+  test("ClusterId.slug derives ADR-031 slugs with transport-neutral errors and bounded length") {
+    assertEquals(ClusterId.slug("Production EU").map(_.value), Right("production-eu"))
+    assertEquals(ClusterId.slug("prod  /  eu").map(_.value), Right("prod-eu"))
+    assertEquals(ClusterId.slug("kafka_1").map(_.value), Right("kafka-1"))
+    assertEquals(ClusterId.slug("  Staging  ").map(_.value), Right("staging"))
+    assertEquals(ClusterId.slug("a" * 100).map(_.value), Right("a" * ClusterId.MaxLength))
+    assertEquals(ClusterId.slug(("a" * 63) + " b").map(_.value), Right("a" * 63))
+
+    List("***", "производство", "", "   ").foreach { unsluggable =>
+      ClusterId.slug(unsluggable) match {
+        case Left(problem) =>
+          assert(problem.contains(s"'$unsluggable'"), problem)
+          assert(!problem.contains("kui.clusters"), s"slug error must stay transport-neutral: $problem")
+        case Right(id) => fail(s"expected failure for '$unsluggable', got '${id.value}'")
+      }
+    }
+  }
+
+  property("every ClusterId.slug output satisfies ClusterId.from") {
+    val names =
+      Gen.nonEmptyListOf(Gen.oneOf(Gen.alphaNumChar, Gen.const(' '), Gen.oneOf('-', '_', '/', '.', 'é')))
+
+    forAll(names.map(_.mkString)) { name =>
+      ClusterId.slug(name) match {
+        case Right(id) => ClusterId.from(id.value) == Right(id)
+        case Left(_) => true
+      }
+    }
+  }
+
   test("bounded 1..255 string identifiers validate boundaries, field names, and ordering") {
     def assertBounded[A](
         field: String,

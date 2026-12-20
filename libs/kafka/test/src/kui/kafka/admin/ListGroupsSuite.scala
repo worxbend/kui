@@ -9,6 +9,7 @@ import cats.effect.IO
 import org.apache.kafka.clients.admin.{
   Admin,
   GroupListing as KafkaGroupListing,
+  KuiTestAdminResults,
   ListGroupsOptions,
   ListGroupsResult
 }
@@ -55,16 +56,8 @@ final class ListGroupsSuite extends KuiIOSuite {
   /** `ListGroupsResult` partitions one collection into listings and failures, which is exactly the shape a
     * cluster with one unreachable coordinator produces.
     */
-  private def result(entries: List[AnyRef]): ListGroupsResult = {
-    // The constructor is package-private in kafka-clients: the client builds these, applications only read
-    // them. Reaching it reflectively is confined to this one line, and it is what lets the partial-listing
-    // and total-failure branches be tested at all without breaking a broker.
-    val constructor = classOf[ListGroupsResult].getDeclaredConstructors.head
-    constructor.setAccessible(true)
-    constructor
-      .newInstance(KafkaFuture.completedFuture(entries.asJava))
-      .asInstanceOf[ListGroupsResult]
-  }
+  private def result(entries: List[AnyRef]): ListGroupsResult =
+    KuiTestAdminResults.listGroups(KafkaFuture.completedFuture(entries.asJava))
 
   private def admin(entries: List[AnyRef]) =
     StubAdmin { case "listGroups" => result(entries) }

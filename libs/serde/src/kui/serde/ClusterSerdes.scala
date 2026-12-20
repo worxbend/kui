@@ -214,7 +214,7 @@ object ClusterSerdes {
     * from an HTTP client or parser may contain credentials, URLs, or payloads (ADR-023).
     */
   private def startupFailureReason(name: SerdeName, error: Throwable): String =
-    s"the '${name.value}' serde failed to initialize (${errorClassName(error)})"
+    s"the '${name.value}' serde failed to initialize (${Deserializers.exceptionName(error)})"
 
   /** A safe user-facing reason when a serde throws while building picker suggestions.
     *
@@ -222,10 +222,7 @@ object ClusterSerdes {
     * from an HTTP client or parser may contain credentials, URLs, or payloads (ADR-023).
     */
   private def suggestFailureReason(name: SerdeName, error: Throwable): String =
-    s"the '${name.value}' serde failed to inspect this topic (${errorClassName(error)})"
-
-  private def errorClassName(error: Throwable): String =
-    Option(error.getClass.getSimpleName).filter(_.nonEmpty).getOrElse(error.getClass.getName)
+    s"the '${name.value}' serde failed to inspect this topic (${Deserializers.exceptionName(error)})"
 
   private enum SuggestEntry[F[_]] {
     case Available(

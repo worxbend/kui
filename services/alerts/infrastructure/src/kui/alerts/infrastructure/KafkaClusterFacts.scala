@@ -12,7 +12,7 @@ import kui.alerts.domain.*
 import kui.kafka.admin.{ClusterAdmin, GroupAdmin, LogDir}
 import kui.kafka.{AdminBatch, AdminClientPool, KafkaErrorMapper, KafkaFutures}
 import kui.kernel.cluster.ClusterConnection
-import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
+import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.group.GroupState
 import kui.kernel.{BrokerId, ClusterId, TopicName}
 
@@ -192,10 +192,11 @@ final class KafkaClusterFacts[F[_]: Async](
       case Left(failure) => FactReading.Unreadable(failure)
       case Right(result) if !result.isComplete =>
         FactReading.Unreadable(
-          ApplicationError.Refused(
+          InfrastructureError.Remote(
             ErrorCode.UpstreamUnavailable,
             s"${result.coordinatorFailures.size} group coordinator(s) on cluster ${cluster.value} did " +
-              "not answer, so KUI cannot say which groups are rebalancing"
+              "not answer, so KUI cannot say which groups are rebalancing",
+            Nil
           )
         )
       case Right(result) => FactReading.Read(result.groups.map(_.groupId).toSet)

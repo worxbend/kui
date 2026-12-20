@@ -188,4 +188,69 @@ final class DropOldestHubSuite extends KuiIOSuite {
       assertEquals(observed, List(1, 3))
     }
   }
+
+  test("handles repeated overflow and clean drain cycles without losing bufferedCount invariants") {
+    enum Event {
+      case Item(n: Int)
+      case Missed(count: Long)
+    }
+
+    val program = for {
+      hub <- DropOldestHub.create[IO, Event](maxQueued = 4, onOverflow = Some(Event.Missed(_)))
+      gate1 <- Deferred[IO, Unit]
+      gate2 <- Deferred[IO, Unit]
+      reached0 <- Deferred[IO, Unit]
+      reached103 <- Deferred[IO, Unit]
+      seen <- Ref.of[IO, List[Event]](Nil)
+      sub <- hub.subscribe
+        .evalTap { ev =>
+          seen.update(_ :+ ev) >> (ev match {
+            case Event.Item(0) => reached0.complete(()).void >> gate1.get
+            case Event.Item(103) => reached103.complete(()).void >> gate2.get
+            case _ => IO.unit
+          })
+        }
+        .compile
+        .drain
+        .start
+      _ <- IO.sleep(1.millisecond)
+      _ <- hub.publish(Event.Item(0))
+      _ <- reached0.get
+      // Burst 1: 100 items into maxQueued=4 -> 96 missed, 96..99 retained.
+      _ <- (1 to 100).toList.traverse_(n => hub.publish(Event.Item(n)))
+      _ <- gate1.complete(())
+      // Wait for burst 1 to drain, then publish 3 clean items (101..103) without overflow.
+      _ <- IO.sleep(1.millisecond)
+      _ <- (101 to 103).toList.traverse_(n => hub.publish(Event.Item(n)))
+      _ <- reached103.get
+      // Burst 2 while stalled at 103: 10 items into maxQueued=4 -> 6 missed, 110..113 retained.
+      _ <- (104 to 113).toList.traverse_(n => hub.publish(Event.Item(n)))
+      _ <- hub.close
+      _ <- gate2.complete(())
+      _ <- sub.joinWithNever.timeout(2.seconds)
+      observed <- seen.get
+    } yield observed
+
+    TestControl.executeEmbed(program).map { observed =>
+      assertEquals(
+        observed,
+        List(
+          Event.Item(0),
+          Event.Missed(96L),
+          Event.Item(97),
+          Event.Item(98),
+          Event.Item(99),
+          Event.Item(100),
+          Event.Item(101),
+          Event.Item(102),
+          Event.Item(103),
+          Event.Missed(6L),
+          Event.Item(110),
+          Event.Item(111),
+          Event.Item(112),
+          Event.Item(113)
+        )
+      )
+    }
+  }
 }

@@ -1,6 +1,7 @@
 package kui.tools
 
-import java.nio.file.Paths
+import java.nio.charset.StandardCharsets
+import java.nio.file.{Files, Path, Paths}
 
 import munit.FunSuite
 
@@ -113,5 +114,68 @@ final class ErrorCodeDocSuite extends FunSuite {
       ErrorCodeDoc.escapeCell("a | b\nc\r\nd\re"),
       "a \\| b c d e"
     )
+  }
+
+  private def withTempDirs[A](body: (Path, Path) => A): A = {
+    val parent = Files.createTempDirectory("kui-error-code-doc-test-")
+    val root = Files.createDirectory(parent.resolve("workspace"))
+    val outside = Files.createDirectory(parent.resolve("outside"))
+    try body(root, outside)
+    finally {
+      val stream = Files.walk(parent)
+      try
+        stream.sorted(java.util.Comparator.reverseOrder()).forEach { p =>
+          val _ = Files.deleteIfExists(p)
+        }
+      finally stream.close()
+    }
+  }
+
+  test("run rejects unknown flags, extra args, escaping paths, and symlinks without writing") {
+    withTempDirs { (root, outside) =>
+      val expected = ErrorCodeDoc.render(ErrorCode.values.toList)
+
+      val typo = ErrorCodeDocMain.run(Array("--chek"), root)
+      assertEquals(typo.status, 1)
+      assertEquals(ErrorCodeDocMain.exitStatus(typo), Some(1))
+      assert(!Files.exists(root.resolve("docs/api/error-codes.md")))
+
+      val extra = ErrorCodeDocMain.run(Array("a.md", "b.md"), root)
+      assertEquals(extra.status, 1)
+      assert(!Files.exists(root.resolve("a.md")))
+
+      val traversal = ErrorCodeDocMain.run(Array("../outside/escape.md"), root)
+      assertEquals(traversal.status, 1)
+      assert(!Files.exists(outside.resolve("escape.md")))
+
+      val absOutside = ErrorCodeDocMain.run(Array(outside.resolve("abs.md").toString), root)
+      assertEquals(absOutside.status, 1)
+      assert(!Files.exists(outside.resolve("abs.md")))
+
+      val outsideFile = Files.writeString(outside.resolve("existing.md"), "untouched", StandardCharsets.UTF_8)
+      val fileLink = Files.createSymbolicLink(root.resolve("link.md"), outsideFile)
+      val symlinkTarget = ErrorCodeDocMain.run(Array(fileLink.toString), root)
+      assertEquals(symlinkTarget.status, 1)
+      assertEquals(Files.readString(outsideFile, StandardCharsets.UTF_8), "untouched")
+
+      val dirLink = Files.createSymbolicLink(root.resolve("linked-dir"), outside)
+      val symlinkDir = ErrorCodeDocMain.run(Array(dirLink.resolve("nested/doc.md").toString), root)
+      assertEquals(symlinkDir.status, 1)
+      assert(!Files.exists(outside.resolve("nested/doc.md")))
+
+      val target = root.resolve("docs/api/error-codes.md")
+      val wrote = ErrorCodeDocMain.run(Array(target.toString), root)
+      assertEquals(wrote.status, 0, wrote.message)
+      assertEquals(ErrorCodeDocMain.exitStatus(wrote), None)
+      assertEquals(Files.readString(target, StandardCharsets.UTF_8), expected)
+
+      val checked = ErrorCodeDocMain.run(Array("--check", target.toString), root)
+      assertEquals(checked.status, 0, checked.message)
+
+      val _ = Files.writeString(target, "# stale\n", StandardCharsets.UTF_8)
+      val stale = ErrorCodeDocMain.run(Array("--check", target.toString), root)
+      assertEquals(stale.status, 1, stale.message)
+      assertEquals(ErrorCodeDocMain.exitStatus(stale), Some(1))
+    }
   }
 }

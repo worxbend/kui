@@ -18,7 +18,7 @@ import kui.contracts.{ErrorEnvelope, HttpHeaders, KuiEndpoint}
 import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.http.sse.Sse
 import kui.kernel.browse.PollBudget
-import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, FieldError, KuiError}
+import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, FieldError, InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, Offset, PartitionId, RoleName, Secret, TopicName, UserName}
 import kui.message.application.produce.{ProduceUseCase, ResendLimits, ResendUseCase}
 import kui.message.application.purge.PurgeUseCase
@@ -586,5 +586,50 @@ final class ResendRoutesSuite extends KuiIOSuite {
     )
     val normalized = MessageMutationRoutes.normalizeResendFields(domainErr)
     assertEquals(normalized.details.flatMap(_.field), List("ranges", "toTopic"))
+  }
+
+  for {
+    outage <- List(
+      InfrastructureError.Timeout("produce", 30000L),
+      InfrastructureError.Unreachable("kafka", "connection refused"),
+      InfrastructureError.AuthFailed("kafka")
+    )
+  } test(s"pre-receipt broker outage ${outage.code.wire} fails fast without attempting remaining ranges") {
+    val unreachable = ApplicationError.Refused(ErrorCode.InvalidState, "should not be reached")
+    run(List(Left(outage), Left(unreachable), Left(unreachable), Left(unreachable))).map {
+      (response, calls) =>
+        assertEquals(calls, List(0), s"expected fail-fast after first outage ${outage.code.wire}")
+        assertEquals(response.code.code, outage.code.httpStatus, response.body)
+        val envelope = decode[ErrorEnvelope](response.body).toOption.get
+        assertEquals(envelope.code, outage.code.wire)
+        assertEquals(envelope.message, outage.message)
+    }
+  }
+
+  for {
+    outage <- List(
+      InfrastructureError.Timeout("produce", 30000L),
+      InfrastructureError.Unreachable("kafka", "connection refused"),
+      InfrastructureError.AuthFailed("kafka")
+    )
+  } test(
+    s"post-receipt broker outage ${outage.code.wire} fails fast and records every unattempted range in the 200 receipt"
+  ) {
+    val outcomes = List(
+      Right(ResendResult(3L, 3L, Nil)),
+      Left(outage),
+      Right(ResendResult(3L, 3L, Nil)),
+      Right(ResendResult(3L, 3L, Nil))
+    )
+    run(outcomes).map { (response, calls) =>
+      assertEquals(response.code.code, 200, response.body)
+      assertEquals(calls, List(0, 1), s"remaining ranges 2 and 3 must not be attempted after ${outage.code}")
+      val receipt = decode[ResendResultDto](response.body).toOption.get
+      assertEquals(receipt.read, 3L)
+      assertEquals(receipt.written, 3L)
+      assertEquals(receipt.rangeFailures.map(_.range.partition.value), List(1, 2, 3))
+      assertEquals(receipt.rangeFailures.map(_.code), List.fill(3)(outage.code.wire))
+      assertEquals(receipt.rangeFailures.map(_.error), List.fill(3)(outage.message))
+    }
   }
 }

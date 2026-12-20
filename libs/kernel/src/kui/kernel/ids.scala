@@ -32,6 +32,8 @@ import scala.util.matching.Regex
 opaque type ClusterId = String
 
 object ClusterId {
+  val MaxLength: Int = 64
+
   private val Field: String = "clusterId"
   private val Pattern: Regex = "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$".r
   private val Expected: String =
@@ -40,6 +42,36 @@ object ClusterId {
 
   def from(raw: String): Either[ValidationError, ClusterId] =
     Checks.matching(Field, Pattern, Expected)(raw)
+
+  /** ADR-031's derivation, as a total function with a transport-neutral failure message.
+    *
+    * Lower-cases the name, replaces every run of characters outside `[a-z0-9]` with a single dash, trims
+    * leading and trailing dashes, and bounds the result to [[MaxLength]] characters without leaving a
+    * trailing dash. `"Production EU"` becomes `production-eu`; `"prod / eu"` becomes `prod-eu`.
+    *
+    * A name that leaves nothing behind — `"***"`, or a name written entirely in a non-Latin script — is a
+    * `Left` rather than an invented identifier.
+    */
+  def slug(name: String): Either[String, ClusterId] = {
+    val lowered = name.toLowerCase(java.util.Locale.ROOT)
+    val dashed = lowered.map(character => if isSlugCharacter(character) then character else '-')
+    val collapsed = dashed.split('-').filter(_.nonEmpty).mkString("-")
+
+    // A name longer than the id's own limit is truncated rather than refused, and the trailing dash a
+    // truncation can leave behind is trimmed, because `production-eu-` is not a legal id.
+    val bounded = collapsed.take(MaxLength).reverse.dropWhile(_ == '-').reverse
+
+    if bounded.isEmpty then Left(s"'$name' contains no letters or digits that can be made into a URL slug")
+    else
+      from(bounded) match {
+        case Right(id) => Right(id)
+        case Left(error: ValidationError) =>
+          Left(s"'$name' does not produce a usable id ('$bounded': ${error.message})")
+      }
+  }
+
+  private def isSlugCharacter(character: Char): Boolean =
+    (character >= 'a' && character <= 'z') || (character >= '0' && character <= '9')
 
   /** Wraps a value that has already been validated somewhere else. Never call it on user input. */
   def unsafe(raw: String): ClusterId = raw

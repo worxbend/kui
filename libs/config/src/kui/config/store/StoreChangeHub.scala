@@ -1,5 +1,7 @@
 package kui.config.store
 
+import scala.collection.immutable.Queue
+
 import cats.effect.syntax.all.*
 import cats.effect.{Async, Deferred, Ref}
 import cats.syntax.all.*
@@ -8,7 +10,7 @@ import fs2.{Chunk, Stream}
 /** Non-blocking bounded broadcast hub for `StoreChange` subscribers.
   *
   * A slow subscriber must never back-pressure the tail follower (which applies state and advances
-  * `WriteWaiter`). Each subscriber holds a bounded `Vector` of at most `maxQueued` changes; when full,
+  * `WriteWaiter`). Each subscriber holds a bounded `Queue` of at most `maxQueued` changes; when full,
   * `publish` drops the oldest entry and increments `missed`. On its next pull the subscriber receives
   * `StoreChange.Desynchronized(missed)` followed by the retained tail, and on `close` every subscriber drains
   * cleanly to EOF.
@@ -29,9 +31,20 @@ final private[store] class StoreChangeHub[F[_]: Async] private (
               sub.waiter.foreach { gate =>
                 val _ = toWake += gate
               }
-              if sub.buffer.size >= maxQueued then
-                StoreChangeHub.Subscriber[F](sub.buffer.drop(1) :+ change, sub.missed + 1L, None)
-              else StoreChangeHub.Subscriber[F](sub.buffer :+ change, sub.missed, None)
+              if sub.bufferedCount >= maxQueued then
+                StoreChangeHub.Subscriber[F](
+                  sub.buffer.tail.enqueue(change),
+                  sub.bufferedCount,
+                  sub.missed + 1L,
+                  None
+                )
+              else
+                StoreChangeHub.Subscriber[F](
+                  sub.buffer.enqueue(change),
+                  sub.bufferedCount + 1,
+                  sub.missed,
+                  None
+                )
             }.toMap
             (current.copy(subscribers = updatedSubs), toWake.result())
           }
@@ -47,7 +60,7 @@ final private[store] class StoreChangeHub[F[_]: Async] private (
           else {
             val waiters = current.subscribers.values.flatMap(_.waiter).toList
             val remaining = current.subscribers.collect {
-              case (id, sub) if sub.buffer.nonEmpty || sub.missed > 0L =>
+              case (id, sub) if sub.bufferedCount > 0 || sub.missed > 0L =>
                 id -> sub.copy(waiter = none[Deferred[F, Unit]])
             }
             (current.copy(closed = true, subscribers = remaining), waiters)
@@ -71,7 +84,7 @@ final private[store] class StoreChangeHub[F[_]: Async] private (
         val id = current.nextId
         val next = current.copy(
           nextId = id + 1L,
-          subscribers = current.subscribers.updated(id, StoreChangeHub.Subscriber(Vector.empty, 0L, None))
+          subscribers = current.subscribers.updated(id, StoreChangeHub.Subscriber.empty[F])
         )
         (next, Some(id))
       }
@@ -89,47 +102,81 @@ final private[store] class StoreChangeHub[F[_]: Async] private (
       }
     }
 
+  private def drain(
+      current: StoreChangeHub.HubState[F],
+      id: Long
+  ): (StoreChangeHub.HubState[F], StoreChangeHub.Drain) =
+    current.subscribers.get(id) match {
+      case None => (current, StoreChangeHub.Drain.Closed)
+      case Some(sub) if sub.missed > 0L || sub.bufferedCount > 0 =>
+        val nextSubs =
+          if current.closed then current.subscribers - id
+          else current.subscribers.updated(id, StoreChangeHub.Subscriber.empty[F])
+        (current.copy(subscribers = nextSubs), StoreChangeHub.Drain.Ready(sub.missed, sub.buffer))
+      case Some(_) if current.closed =>
+        (current.copy(subscribers = current.subscribers - id), StoreChangeHub.Drain.Closed)
+      case Some(_) => (current, StoreChangeHub.Drain.Empty)
+    }
+
+  private def park(
+      current: StoreChangeHub.HubState[F],
+      id: Long,
+      gate: Deferred[F, Unit]
+  ): (StoreChangeHub.HubState[F], Either[Deferred[F, Unit], Option[(Long, Queue[StoreChange])]]) =
+    drain(current, id) match {
+      case (next, StoreChangeHub.Drain.Closed) => (next, Right(None))
+      case (next, StoreChangeHub.Drain.Ready(missed, buffer)) => (next, Right(Some((missed, buffer))))
+      case (_, StoreChangeHub.Drain.Empty) =>
+        val updatedSubs = current.subscribers.updatedWith(id)(_.map(_.copy(waiter = Some(gate))))
+        (current.copy(subscribers = updatedSubs), Left(gate))
+    }
+
+  private def buildChunk(missed: Long, buffer: Queue[StoreChange]): Chunk[StoreChange] =
+    if missed > 0L then Chunk.singleton(StoreChange.Desynchronized(missed)) ++ Chunk.from(buffer)
+    else Chunk.from(buffer)
+
   private def nextChunk(id: Long): F[Option[Chunk[StoreChange]]] =
     Async[F].uncancelable { poll =>
-      Deferred[F, Unit].flatMap { gate =>
-        state
-          .modify { current =>
-            current.subscribers.get(id) match {
-              case None => (current, Right(none[Chunk[StoreChange]]))
-              case Some(sub) if sub.missed > 0L || sub.buffer.nonEmpty =>
-                val chunk =
-                  if sub.missed > 0L then Chunk.from(StoreChange.Desynchronized(sub.missed) +: sub.buffer)
-                  else Chunk.from(sub.buffer)
-                val nextSubs =
-                  if current.closed then current.subscribers - id
-                  else current.subscribers.updated(id, StoreChangeHub.Subscriber(Vector.empty, 0L, None))
-                (current.copy(subscribers = nextSubs), Right(Some(chunk)))
-              case Some(_) if current.closed =>
-                (current.copy(subscribers = current.subscribers - id), Right(none[Chunk[StoreChange]]))
-              case Some(sub) =>
-                (
-                  current
-                    .copy(subscribers = current.subscribers.updated(id, sub.copy(waiter = Some(gate)))),
-                  Left(gate)
-                )
+      state
+        .modify(drain(_, id))
+        .flatMap {
+          case StoreChangeHub.Drain.Closed => Async[F].pure(none[Chunk[StoreChange]])
+          case StoreChangeHub.Drain.Ready(missed, buffer) =>
+            Async[F].pure(Some(buildChunk(missed, buffer)))
+          case StoreChangeHub.Drain.Empty =>
+            Deferred[F, Unit].flatMap { gate =>
+              state
+                .modify(park(_, id, gate))
+                .flatMap {
+                  case Right(None) => Async[F].pure(none[Chunk[StoreChange]])
+                  case Right(Some((missed, buffer))) =>
+                    Async[F].pure(Some(buildChunk(missed, buffer)))
+                  case Left(waiting) =>
+                    poll(waiting.get).onCancel(clearWaiter(id, waiting)) *> poll(nextChunk(id))
+                }
             }
-          }
-          .flatMap {
-            case Right(result) => Async[F].pure(result)
-            case Left(waiting) =>
-              poll(waiting.get).onCancel(clearWaiter(id, waiting)) *> poll(nextChunk(id))
-          }
-      }
+        }
     }
 }
 
 private[store] object StoreChangeHub {
 
   final private[StoreChangeHub] case class Subscriber[F[_]](
-      buffer: Vector[StoreChange],
+      buffer: Queue[StoreChange],
+      bufferedCount: Int,
       missed: Long,
       waiter: Option[Deferred[F, Unit]]
   )
+
+  private[StoreChangeHub] object Subscriber {
+    def empty[F[_]]: Subscriber[F] = Subscriber(Queue.empty, 0, 0L, None)
+  }
+
+  private[StoreChangeHub] enum Drain {
+    case Closed
+    case Ready(missed: Long, buffer: Queue[StoreChange])
+    case Empty
+  }
 
   final private[StoreChangeHub] case class HubState[F[_]](
       nextId: Long,

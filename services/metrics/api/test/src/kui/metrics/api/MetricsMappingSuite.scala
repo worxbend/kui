@@ -6,7 +6,7 @@ import munit.FunSuite
 
 import kui.contracts.Section
 import kui.contracts.capability.ReasonCode
-import kui.kernel.error.InfrastructureError
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError}
 import kui.metrics.application.MetricsReading
 import kui.metrics.contract.dto.{ThroughputRangeDto, TopProducersDto}
 import kui.metrics.domain.*
@@ -170,5 +170,44 @@ final class MetricsMappingSuite extends FunSuite {
         assertEquals(reason, ReasonCode.UpstreamUnavailable)
       case other => fail(s"expected a stale section, got $other")
     }
+  }
+
+  test("an open circuit breaker preserves its own opened timestamp instead of the request instant") {
+    val openedAt = at.minusSeconds(45)
+    val open = InfrastructureError.CircuitOpen("metrics-exporter", openedAt)
+    val section = MetricsMapping.sectionOf(MetricsReading.Unreadable(open, at))(MetricsMapping.series)
+
+    assertEquals(
+      section,
+      Section.Unavailable(ReasonCode.CircuitOpen, open.message, Some(openedAt))
+    )
+  }
+
+  test("a forbidden unreadable failure maps to Section.Forbidden rather than Section.Unavailable") {
+    val denied = ApplicationError.Forbidden("missing metrics permission")
+    val section = MetricsMapping.sectionOf(MetricsReading.Unreadable(denied, at))(MetricsMapping.series)
+
+    assertEquals(section, Section.Forbidden)
+  }
+
+  test("an unsupported unreadable failure preserves its message as Unavailable(NotConfigured)") {
+    val unsupported = ApplicationError.Unsupported("the Prometheus query result")
+    val section = MetricsMapping.sectionOf(MetricsReading.Unreadable(unsupported, at))(MetricsMapping.series)
+
+    assertEquals(
+      section,
+      Section.Unavailable(ReasonCode.NotConfigured, unsupported.message, Some(at))
+    )
+  }
+
+  test("an upstream-unavailable Remote failure keeps its exact Unavailable section") {
+    val remote = InfrastructureError.Remote(ErrorCode.UpstreamUnavailable, "no RequestMetrics family", Nil)
+    val section =
+      MetricsMapping.sectionOf(MetricsReading.Unreadable(remote, at))(MetricsMapping.latencySeries)
+
+    assertEquals(
+      section,
+      Section.Unavailable(ReasonCode.UpstreamUnavailable, "no RequestMetrics family", Some(at))
+    )
   }
 }

@@ -45,8 +45,9 @@ final class TopicAdminEndpointsSuite extends munit.FunSuite {
   }
 
   test("theOperationNamesAreTheSameFourStringsEverywhere") {
-    // The audit record, the marker and the application layer's enum all use these. The api module's suite
-    // holds them equal to the application enum; this one holds the contract's own two copies together.
+    // The audit record, the marker, the authorization declaration, and the domain layer's enum all use
+    // these. The api module's suite holds them equal to `TopicMutation`; this one holds the contract's own
+    // copies together.
     assertEquals(
       TopicAdminEndpoints.all.flatMap(_.attribute(KuiEndpoint.MutationKey)).map(_.operation).distinct.sorted,
       List(

@@ -104,6 +104,29 @@ final class FailoverSuite extends CatsEffectSuite {
     )
   }
 
+  test("rebase preserves pre-encoded %2F segments and trailing slashes without double-encoding") {
+    val encodedReq = sttp.model.Uri.unsafeParse("http://ignored/subjects/team%2Forders-value/versions/")
+
+    assertEquals(
+      Failover.rebase(encodedReq, url("https://registry-b:8081")).toString,
+      "https://registry-b:8081/subjects/team%2Forders-value/versions/"
+    )
+    assertEquals(
+      Failover.rebase(encodedReq, url("https://host/api/")).toString,
+      "https://host/api/subjects/team%2Forders-value/versions/"
+    )
+    assertEquals(
+      Failover.rebase(sttp.model.Uri.unsafeParse("http://ignored/"), url("https://host/api/")).toString,
+      "https://host/api/"
+    )
+  }
+
+  test("isConnectionFailure and isBeforeTransmission classify StubUpstream.ConnectionRefusedException") {
+    val refused = new kui.testkit.stubs.StubUpstream.ConnectionRefusedException
+    assert(Failover.isConnectionFailure(refused))
+    assert(Failover.isBeforeTransmission(refused))
+  }
+
   test("isConnectionFailure is about reaching it, not about what it said") {
     assert(Failover.isConnectionFailure(new java.net.ConnectException("refused")))
     assert(Failover.isConnectionFailure(new java.net.UnknownHostException("registry-a")))

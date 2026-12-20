@@ -177,7 +177,10 @@ object CelEnvironment {
     val _ = fields.put("timestampMs", java.lang.Long.valueOf(record.timestampMs))
     val _ = fields.put("keyAsText", record.keyAsText)
     val _ = fields.put("valueAsText", record.valueAsText)
-    val _ = fields.put("headers", record.headers.asJava)
+    val _ = fields.put(
+      "headers",
+      if record.headers.isEmpty then Collections.emptyMap[String, String]() else record.headers.asJava
+    )
     if neededDynamicFields.contains("key") then
       asDynamic(record.keyAsText, maxJsonNodes, maxJsonChars).foreach { value =>
         val _ = fields.put("key", value)
@@ -286,13 +289,93 @@ object CelEnvironment {
       maxNodes: Int = DefaultMaxJsonNodes,
       maxChars: Int = DefaultMaxJsonChars
   ): Option[Object] =
-    if text.length > maxChars || maxNodes <= 0 then None
+    if text.length > maxChars || maxNodes <= 0 || !withinContainerBudget(text, maxNodes, MaxJsonDepth) then
+      None
     else
       parser.parse(text) match {
         case Right(json) if json.isObject || json.isArray =>
           toJava(json, maxNodes)
         case _ => None
       }
+
+  /** Pure, zero-allocation pre-parse structural guard for [[asDynamic]].
+    *
+    * Rejects non-container payloads (empty text, plain text, JSON scalars) and payloads whose container
+    * nesting depth (`> maxDepth`), container count (`{` + `[` `> maxNodes`), or comma count (`>= maxNodes`)
+    * already prove they cannot fit within the conversion budget — avoiding Jawn parsing and Circe AST
+    * materialization on rejected inputs while [[JavaConverter]] continues enforcing exact limits.
+    */
+  private[filter] def withinContainerBudget(
+      text: String,
+      maxNodes: Int,
+      maxDepth: Int = MaxJsonDepth
+  ): Boolean =
+    if maxNodes <= 0 || maxDepth <= 0 then false
+    else {
+      val len = text.length
+
+      @tailrec
+      def skipLeading(index: Int): Int =
+        if index < len && isJsonWhitespace(text.charAt(index)) then skipLeading(index + 1)
+        else index
+
+      @tailrec
+      def skipTrailing(index: Int): Int =
+        if index >= 0 && isJsonWhitespace(text.charAt(index)) then skipTrailing(index - 1)
+        else index
+
+      val start = skipLeading(0)
+      val end = skipTrailing(len - 1)
+      if start >= end then false
+      else {
+        val open = text.charAt(start)
+        val close = text.charAt(end)
+        if !((open == '{' && close == '}') || (open == '[' && close == ']')) then false
+        else {
+          @tailrec
+          def scan(
+              index: Int,
+              depth: Int,
+              containers: Int,
+              commas: Int,
+              inString: Boolean,
+              escaped: Boolean
+          ): Boolean =
+            if index > end then depth == 0 && !inString
+            else {
+              val c = text.charAt(index)
+              if inString then
+                if escaped then scan(index + 1, depth, containers, commas, inString = true, escaped = false)
+                else if c == '\\' then
+                  scan(index + 1, depth, containers, commas, inString = true, escaped = true)
+                else if c == '"' then
+                  scan(index + 1, depth, containers, commas, inString = false, escaped = false)
+                else scan(index + 1, depth, containers, commas, inString = true, escaped = false)
+              else if c == '"' then
+                scan(index + 1, depth, containers, commas, inString = true, escaped = false)
+              else if c == '{' || c == '[' then {
+                val nextDepth = depth + 1
+                val nextContainers = containers + 1
+                if nextDepth > maxDepth || nextContainers > maxNodes then false
+                else scan(index + 1, nextDepth, nextContainers, commas, inString = false, escaped = false)
+              } else if c == '}' || c == ']' then {
+                val nextDepth = depth - 1
+                if nextDepth < 0 || (nextDepth == 0 && index < end) then false
+                else scan(index + 1, nextDepth, containers, commas, inString = false, escaped = false)
+              } else if c == ',' then {
+                val nextCommas = commas + 1
+                if nextCommas >= maxNodes then false
+                else scan(index + 1, depth, containers, nextCommas, inString = false, escaped = false)
+              } else scan(index + 1, depth, containers, commas, inString = false, escaped = false)
+            }
+
+          scan(start, depth = 0, containers = 0, commas = 0, inString = false, escaped = false)
+        }
+      }
+    }
+
+  private def isJsonWhitespace(c: Char): Boolean =
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
 
   private def toJava(json: Json, maxNodes: Int): Option[Object] =
     new JavaConverter(maxNodes).convert(json)

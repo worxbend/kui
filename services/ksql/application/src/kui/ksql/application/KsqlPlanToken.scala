@@ -12,7 +12,7 @@ import scala.util.control.NonFatal
 
 import cats.effect.kernel.Sync
 
-import kui.kernel.error.{ApplicationError, KuiError}
+import kui.kernel.error.{ApplicationError, FieldError, KuiError}
 import kui.kernel.{ClusterId, Secret}
 
 /** The token that says "run exactly the statement the operator was shown" (ADR-045).
@@ -169,13 +169,13 @@ object KsqlPlanToken {
     }
   }
 
+  private val InvalidTokenMessage: String =
+    "this confirmation is no longer valid for this statement; ask for the statement to be planned " +
+      "again and confirm the plan that comes back"
+
   /** The refusal, which is one sentence for four different failures on purpose. */
   private val invalid: KuiError =
-    ApplicationError.Invalid(
-      "this confirmation is no longer valid for this statement; ask for the statement to be planned " +
-        "again and confirm the plan that comes back",
-      Nil
-    )
+    ApplicationError.Invalid(InvalidTokenMessage, List(FieldError.of("token", InvalidTokenMessage)))
 
   private def encode(bytes: Array[Byte]): String = Base64.getUrlEncoder.withoutPadding.encodeToString(bytes)
 

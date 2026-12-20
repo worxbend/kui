@@ -16,8 +16,8 @@ import org.apache.kafka.common.internals.KafkaFutureImpl
 import org.apache.kafka.common.{KafkaFuture, Node, TopicPartitionInfo, Uuid}
 
 import kui.alerts.domain.{FactReading, PartitionFacts}
-import kui.kafka.admin.{ClusterAdmin, GroupAdmin}
-import kui.kafka.{AdminClientPool, AdminMetrics, ClientId}
+import kui.kafka.admin.{ClusterAdmin, GroupAdmin, GroupListingResult}
+import kui.kafka.{AdminClientPool, AdminMetrics, ClientId, SkipReason}
 import kui.kernel.ClusterId
 import kui.kernel.cluster.{
   AdminTuning,
@@ -275,6 +275,56 @@ final class KafkaClusterFactsReadSuite extends KuiIOSuite {
     sweep(client).map { swept =>
       assertEquals(swept.partitions.failure.map(_.code), Some(ErrorCode.Timeout))
       assertEquals(swept.clientsBuilt, 2)
+    }
+  }
+
+  test(
+    "an incomplete group coordinator listing surfaces as an InfrastructureError matching isInfrastructure"
+  ) {
+    val emptyAdmin = admin(Nil, futures())
+    val partialGroups: GroupAdmin[IO] = {
+      val incomplete: Either[KuiError, GroupListingResult] = Right(
+        GroupListingResult(
+          groups = Nil,
+          coordinatorFailures = List(SkipReason.Failed(ErrorCode.UpstreamUnavailable, "coordinator 2 down")),
+          nonConsumerGroups = 0
+        )
+      )
+      val handler: InvocationHandler = (_: Any, method: Method, _: Array[AnyRef]) =>
+        method.getName match {
+          case "listGroups" => IO.pure(incomplete)
+          case "toString" => "PartialGroupsAdmin"
+          case "hashCode" => Integer.valueOf(2)
+          case "equals" => java.lang.Boolean.FALSE
+          case other => throw new UnsupportedOperationException(s"unexpected GroupAdmin call '$other'")
+        }
+      Proxy
+        .newProxyInstance(classOf[GroupAdmin[IO]].getClassLoader, Array(classOf[GroupAdmin[IO]]), handler)
+        .asInstanceOf[GroupAdmin[IO]]
+    }
+
+    for {
+      recorded <- Ref.of[IO, List[(String, Boolean)]](Nil)
+      logger <- FakeStructuredLogger[IO]
+      factory: AdminClientPool.Factory[IO] = (_: ClusterConnection, _: ClientId, _: ClientProperties) =>
+        Resource.pure(emptyAdmin)
+      rebalancing <- AdminClientPool.resourceWith[IO](new RecordingMetrics(recorded), factory).use { pool =>
+        val facts = new KafkaClusterFacts[IO](
+          id,
+          connection,
+          refusing(classOf[ClusterAdmin[IO]]),
+          partialGroups,
+          pool,
+          logger
+        )
+        facts.read(id).map(_.rebalancingGroups)
+      }
+    } yield rebalancing match {
+      case FactReading.Unreadable(error) =>
+        assertEquals(error.code, ErrorCode.UpstreamUnavailable)
+        assert(error.isInstanceOf[InfrastructureError], s"expected InfrastructureError, got $error")
+        assertEquals(error.isInstanceOf[InfrastructureError], KuiError.isInfrastructure(error.code))
+      case other => fail(s"expected FactReading.Unreadable, got $other")
     }
   }
 }

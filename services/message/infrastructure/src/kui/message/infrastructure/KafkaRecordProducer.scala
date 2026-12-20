@@ -5,17 +5,18 @@ import java.time.Instant
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 import cats.Parallel
-import cats.effect.kernel.{Async, Resource}
+import cats.effect.kernel.{Async, Ref, Resource}
+import cats.effect.std.Semaphore
 import cats.syntax.all.*
 import fs2.Chunk
 import fs2.io.file.Files
 import fs2.kafka.{Header, HeaderSerializer, Headers, KafkaProducer, ProducerRecord, ProducerSettings}
-import org.apache.kafka.clients.producer.RecordMetadata
+import org.apache.kafka.clients.producer.{ProducerConfig, RecordMetadata}
 import org.typelevel.log4cats.StructuredLogger
 
 import kui.kafka.{KafkaErrorMapper, ProducerFactory}
 import kui.kernel.cluster.ClusterConnection
-import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, Offset, PartitionId, TopicName}
 import kui.message.application.produce.{RawProducerRecord, RecordProducer, RecordProducers}
 import kui.message.domain.ProducedAt
@@ -147,11 +148,24 @@ object KafkaRecordProducer {
     */
   val CloseTimeout: FiniteDuration = 5.seconds
 
-  /** Applies the per-request producer's bounded close timeout on top of [[ProducerFactory.settings]]. */
+  /** Bounded default `buffer.memory` (4 MiB) applied to per-request producers when not explicitly set in
+    * cluster properties. Kafka defaults to 32 MiB per producer, which multiplies under concurrent writes.
+    */
+  val DefaultBufferMemoryBytes: Long = 4L * 1024L * 1024L
+
+  /** Default per-cluster cap on concurrently open produce/resend Kafka producers. */
+  val DefaultMaxConcurrentPerCluster: Int = 8
+
+  /** Applies the per-request producer's bounded close timeout and default `buffer.memory` cap on top of
+    * [[ProducerFactory.settings]], preserving any operator-supplied `buffer.memory` override.
+    */
   private[infrastructure] def configure[F[_]](
       settings: ProducerSettings[F, Array[Byte], Array[Byte]]
-  ): ProducerSettings[F, Array[Byte], Array[Byte]] =
-    settings.withCloseTimeout(CloseTimeout)
+  ): ProducerSettings[F, Array[Byte], Array[Byte]] = {
+    val withTimeout = settings.withCloseTimeout(CloseTimeout)
+    if withTimeout.properties.contains(ProducerConfig.BUFFER_MEMORY_CONFIG) then withTimeout
+    else withTimeout.withProperty(ProducerConfig.BUFFER_MEMORY_CONFIG, DefaultBufferMemoryBytes.toString)
+  }
 
   /** Acquires `acquire` as an `Either` and swallows teardown failures best-effort with a warning.
     *
@@ -218,6 +232,75 @@ object KafkaRecordProducer {
   /** A dispatch failure that says the connection is gone, so the rest of the batch cannot fare better. */
   private[infrastructure] def stopsDispatch(failure: Throwable): Boolean =
     KafkaErrorMapper.classify(failure) == KafkaErrorMapper.FailureClass.Reconnect
+
+  /** Builds a [[RecordProducers]] bounded by a per-cluster concurrency bulkhead.
+    *
+    * Each known cluster receives its own fail-fast semaphore of `maxConcurrentPerCluster` permits so
+    * concurrent produce/resend requests against one cluster cannot exhaust heap or connections, nor starve
+    * sibling clusters. Saturation fails fast with `KUI-UPSTREAM-UNAVAILABLE` (503, retryable) without opening
+    * a producer, and permits are released only after the inner producer finalizer completes.
+    */
+  def boundedResource[F[_]: {Async, Parallel, Files}](
+      connections: ClusterId => Option[ClusterConnection],
+      logger: StructuredLogger[F],
+      maxConcurrentPerCluster: Int = DefaultMaxConcurrentPerCluster
+  ): F[RecordProducers[F]] = {
+    val underlying = resource[F](connections, logger)
+    bounded[F, RecordProducer[F]](
+      maxConcurrentPerCluster,
+      underlying.forCluster,
+      connections(_).isDefined
+    ).map { openBounded =>
+      new RecordProducers[F] {
+        def forCluster(cluster: ClusterId): Resource[F, Either[KuiError, RecordProducer[F]]] =
+          openBounded(cluster)
+      }
+    }
+  }
+
+  /** Generic per-cluster bulkhead wrapper used by [[boundedResource]], testable without a broker. */
+  private[infrastructure] def bounded[F[_]: Async, A](
+      maxConcurrentPerCluster: Int,
+      open: ClusterId => Resource[F, Either[KuiError, A]],
+      isKnownCluster: ClusterId => Boolean
+  ): F[ClusterId => Resource[F, Either[KuiError, A]]] = {
+    val limit = math.max(1, maxConcurrentPerCluster).toLong
+    (Ref.of[F, Map[ClusterId, Semaphore[F]]](Map.empty), Semaphore[F](1L)).mapN { (permits, lock) =>
+      def semaphoreFor(cluster: ClusterId): F[Semaphore[F]] =
+        permits.get.map(_.get(cluster)).flatMap {
+          case Some(sem) => sem.pure[F]
+          case None =>
+            lock.permit.use { _ =>
+              permits.get.map(_.get(cluster)).flatMap {
+                case Some(sem) => sem.pure[F]
+                case None =>
+                  Semaphore[F](limit).flatTap(sem => permits.update(_.updated(cluster, sem)))
+              }
+            }
+        }
+
+      (cluster: ClusterId) =>
+        if !isKnownCluster(cluster) then open(cluster)
+        else
+          Resource.eval(semaphoreFor(cluster)).flatMap { sem =>
+            Resource
+              .make(sem.tryAcquire)(acquired => Async[F].whenA(acquired)(sem.release))
+              .flatMap {
+                case false =>
+                  Resource.pure[F, Either[KuiError, A]](bulkheadFull(cluster).asLeft)
+                case true =>
+                  open(cluster)
+              }
+          }
+    }
+  }
+
+  private def bulkheadFull(cluster: ClusterId): KuiError =
+    InfrastructureError.Remote(
+      ErrorCode.UpstreamUnavailable,
+      s"too many concurrent producers are open for cluster '${cluster.value}'; retry shortly",
+      Nil
+    )
 
   /** A producer per cluster, opened for one request and closed when it ends or is cancelled.
     *

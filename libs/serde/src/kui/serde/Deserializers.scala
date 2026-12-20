@@ -41,7 +41,7 @@ object Deserializers {
       case Some(payload) =>
         Sync[F]
           .defer(d.deserialize(headers, payload))
-          .handleError(t => Left(DeserializeFailure(d.serde, describe(t))))
+          .handleError(t => Left(DeserializeFailure(d.serde, exceptionName(t))))
     }
 
   /** [[attempt]], then the fallback when it failed.
@@ -69,7 +69,9 @@ object Deserializers {
         }
     }
 
-  /** An unexpected exception reduced to its simple class name alone, never echoing `getMessage`. */
-  private def describe(t: Throwable): String =
+  /** An unexpected exception reduced to its simple class name alone, never echoing `getMessage` or leaking
+    * internal anonymous-class FQCNs.
+    */
+  private[serde] def exceptionName(t: Throwable): String =
     Option(t.getClass.getSimpleName).filter(_.nonEmpty).getOrElse("Exception")
 }

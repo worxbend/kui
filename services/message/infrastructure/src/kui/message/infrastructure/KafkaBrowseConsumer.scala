@@ -6,7 +6,8 @@ import java.{lang as jl, util as ju}
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import scala.jdk.CollectionConverters.*
 
-import cats.effect.kernel.{Async, Resource}
+import cats.effect.kernel.{Async, Ref, Resource}
+import cats.effect.std.Semaphore
 import cats.syntax.all.*
 import fs2.io.file.Files
 import org.apache.kafka.clients.consumer.{CloseOptions, ConsumerRecord, KafkaConsumer}
@@ -18,7 +19,7 @@ import org.typelevel.log4cats.StructuredLogger
 import kui.kafka.{ConsumerFactory, KafkaErrorMapper}
 import kui.kernel.browse.IsolationLevel
 import kui.kernel.cluster.ClusterConnection
-import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, Offset, PartitionId, TopicName}
 import kui.message.application.{RawHeader, RawRecord}
 import kui.message.domain.TimestampType
@@ -162,6 +163,72 @@ object KafkaBrowseConsumer {
     */
   val CloseTimeout: FiniteDuration = 5.seconds
 
+  /** Default per-cluster cap on concurrently open browse/track/resend Kafka consumers. */
+  val DefaultMaxConcurrentPerCluster: Int = 16
+
+  /** Builds a consumer resource factory bounded by a per-cluster concurrency bulkhead.
+    *
+    * Each known cluster receives its own fail-fast semaphore of `maxConcurrentPerCluster` permits so one busy
+    * cluster cannot starve sibling clusters or exhaust heap/sockets with unbounded `KafkaConsumer` instances.
+    * When a cluster's bulkhead is saturated, requests fail fast with `KUI-UPSTREAM-UNAVAILABLE` (503,
+    * retryable) without allocating a consumer. Permits are released only after the inner consumer finalizer
+    * finishes closing.
+    */
+  def boundedResource[F[_]: {Async, Files}](
+      connections: ClusterId => Option[ClusterConnection],
+      logger: StructuredLogger[F],
+      maxConcurrentPerCluster: Int = DefaultMaxConcurrentPerCluster
+  ): F[(ClusterId, IsolationLevel) => Resource[F, Either[KuiError, BrowseConsumer[F]]]] =
+    bounded[F, BrowseConsumer[F]](
+      maxConcurrentPerCluster,
+      resource[F](connections, logger),
+      connections(_).isDefined
+    )
+
+  /** Generic per-cluster bulkhead wrapper used by [[boundedResource]], testable without a broker. */
+  private[infrastructure] def bounded[F[_]: Async, A](
+      maxConcurrentPerCluster: Int,
+      open: (ClusterId, IsolationLevel) => Resource[F, Either[KuiError, A]],
+      isKnownCluster: ClusterId => Boolean
+  ): F[(ClusterId, IsolationLevel) => Resource[F, Either[KuiError, A]]] = {
+    val limit = math.max(1, maxConcurrentPerCluster).toLong
+    (Ref.of[F, Map[ClusterId, Semaphore[F]]](Map.empty), Semaphore[F](1L)).mapN { (permits, lock) =>
+      def semaphoreFor(cluster: ClusterId): F[Semaphore[F]] =
+        permits.get.map(_.get(cluster)).flatMap {
+          case Some(sem) => sem.pure[F]
+          case None =>
+            lock.permit.use { _ =>
+              permits.get.map(_.get(cluster)).flatMap {
+                case Some(sem) => sem.pure[F]
+                case None =>
+                  Semaphore[F](limit).flatTap(sem => permits.update(_.updated(cluster, sem)))
+              }
+            }
+        }
+
+      (cluster: ClusterId, isolation: IsolationLevel) =>
+        if !isKnownCluster(cluster) then open(cluster, isolation)
+        else
+          Resource.eval(semaphoreFor(cluster)).flatMap { sem =>
+            Resource
+              .make(sem.tryAcquire)(acquired => Async[F].whenA(acquired)(sem.release))
+              .flatMap {
+                case false =>
+                  Resource.pure[F, Either[KuiError, A]](bulkheadFull(cluster).asLeft)
+                case true =>
+                  open(cluster, isolation)
+              }
+          }
+    }
+  }
+
+  private def bulkheadFull(cluster: ClusterId): KuiError =
+    InfrastructureError.Remote(
+      ErrorCode.UpstreamUnavailable,
+      s"too many concurrent browse consumers are open for cluster '${cluster.value}'; retry shortly",
+      Nil
+    )
+
   /** Runs `blocking` so that cancelling the caller invokes `wakeup` and then waits for `blocking` to exit.
     *
     * The wait is the point: the consumer is released only after nothing is using it any more, so the
@@ -239,6 +306,17 @@ object KafkaBrowseConsumer {
       )
     }
 
+  /** Runs `close` and swallows any teardown failure after logging a best-effort warning. */
+  private[infrastructure] def closeSafely[F[_]: Async](
+      close: F[Unit],
+      logger: StructuredLogger[F]
+  ): F[Unit] =
+    close.handleErrorWith(t =>
+      Async[F]
+        .defer(logger.warn(t)("closing the browse consumer failed; the browse itself finished"))
+        .handleError(_ => ())
+    )
+
   /** Closing must not fail the browse it is finishing.
     *
     * A consumer whose broker has already gone away throws on close, and a `Resource` finaliser that raised
@@ -255,11 +333,12 @@ object KafkaBrowseConsumer {
       // terminal `error` event; logging it again here would double every such line.
       _ => Async[F].unit,
       open =>
-        Async[F]
-          .blocking(open.close(CloseOptions.timeout(java.time.Duration.ofMillis(CloseTimeout.toMillis))))
-          .handleErrorWith(t =>
-            logger.warn(t)("closing the browse consumer failed; the browse itself finished")
-          )
+        closeSafely(
+          Async[F].blocking(
+            open.close(CloseOptions.timeout(java.time.Duration.ofMillis(CloseTimeout.toMillis)))
+          ),
+          logger
+        )
     )
 
   private def topicPartitions(topic: TopicName, partitions: List[PartitionId]): ju.List[TopicPartition] =

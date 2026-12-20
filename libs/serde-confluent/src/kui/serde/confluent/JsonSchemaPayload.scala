@@ -1,7 +1,6 @@
 package kui.serde.confluent
 
-import java.nio.ByteBuffer
-import java.nio.charset.{CharacterCodingException, CodingErrorAction, StandardCharsets}
+import java.nio.charset.StandardCharsets
 import java.util.Locale
 
 import scala.jdk.CollectionConverters.*
@@ -14,6 +13,8 @@ import com.networknt.schema.{
   SpecificationVersion
 }
 import io.circe.parser
+
+import kui.serde.builtin.Payloads
 
 /** JSON Schema payloads: the bytes are JSON, and the schema decides whether they are *allowed*.
   *
@@ -92,20 +93,13 @@ object JsonSchemaPayload {
         )
     }
 
-  private def decodeUtf8Strict(bytes: Array[Byte], offset: Int, length: Int): Either[String, String] = {
-    val decoder = StandardCharsets.UTF_8
-      .newDecoder()
-      .onMalformedInput(CodingErrorAction.REPORT)
-      .onUnmappableCharacter(CodingErrorAction.REPORT)
-    try Right(decoder.decode(ByteBuffer.wrap(bytes, offset, length)).toString)
-    catch {
-      case _: CharacterCodingException =>
-        Left(
-          "the payload after the Schema Registry header is not valid UTF-8, although the record claims a " +
-            "JSON Schema"
-        )
-    }
-  }
+  private def decodeUtf8Strict(bytes: Array[Byte], offset: Int, length: Int): Either[String, String] =
+    Payloads
+      .asUtf8Slice(bytes, offset, length)
+      .toRight(
+        "the payload after the Schema Registry header is not valid UTF-8, although the record claims a " +
+          "JSON Schema"
+      )
 
   /** Text to bytes, refused unless the schema accepts it.
     *

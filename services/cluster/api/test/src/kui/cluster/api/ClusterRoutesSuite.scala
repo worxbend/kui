@@ -329,13 +329,98 @@ final class ClusterRoutesSuite extends CatsEffectSuite {
     ).use { service =>
       for {
         person <- get(service, "/internal/v1/clusters")
+        warnsAfterPerson <- service.logger.entries.map(_.filter(_.level == "warn"))
         system <- get(service, "/internal/v1/clusters", PrincipalKind.System)
+        warnsAfterSystem <- service.logger.entries.map(_.filter(_.level == "warn"))
       } yield {
         assertEquals(person.code.code, 200, person.body)
         assertEquals(body(person).hcursor.downField("items").focus.flatMap(_.asArray).map(_.size), Some(0))
+        assertEquals(
+          warnsAfterPerson,
+          Nil,
+          s"filtering hidden clusters must not emit refusal WARN logs: $warnsAfterPerson"
+        )
         assertEquals(system.code.code, 200, system.body)
         assertEquals(body(system).hcursor.downField("items").downN(0).get[String]("id"), Right("prod-eu"))
+        assertEquals(warnsAfterSystem, Nil)
       }
+    }
+  }
+
+  test("listClustersFetchesTopologyOnlyForVisibleClustersAndEmitsZeroRefusalWarns") {
+    val visibleId = ClusterId.unsafe("visible-eu")
+    val hiddenId = ClusterId.unsafe("hidden-us")
+    val visibleProfile = ClusterFixtures.profile(id = visibleId, name = "Visible EU")
+    val hiddenProfile = ClusterFixtures.profile(id = hiddenId, name = "Hidden US")
+    val visibleView = TopologyView(
+      visibleProfile.ref,
+      Some(ClusterFixtures.topology(visibleProfile)),
+      SnapshotFreshness.Fresh(ClusterFixtures.At)
+    )
+    val hiddenView = TopologyView(
+      hiddenProfile.ref,
+      Some(ClusterFixtures.topology(hiddenProfile)),
+      SnapshotFreshness.Fresh(ClusterFixtures.At)
+    )
+    val role = kui.kernel.RoleName.unsafe("viewer")
+    val policy = kui.security.rbac.RbacPolicy(
+      List(kui.security.rbac.Role(role, Set(visibleId), Nil, Nil)),
+      defaultRole = None
+    )
+
+    for {
+      viewedIds <- Ref.of[IO, List[ClusterId]](Nil)
+      viewAllCalled <- Ref.of[IO, Boolean](false)
+      recordingTopology = new ClusterTopologyUseCase[IO] {
+        private val byId = Map(visibleId -> visibleView, hiddenId -> hiddenView)
+        def view(id: ClusterId) =
+          viewedIds.update(_ :+ id).as(byId.get(id).toRight(ClusterFixtures.notFound(id)))
+        def viewAll = viewAllCalled.set(true).as(List(visibleView, hiddenView))
+        def forceRefresh(id: ClusterId) = IO.pure(Right(()))
+      }
+      result <- server(
+        registry = new ClusterFixtures.StubRegistry(List(visibleProfile, hiddenProfile)),
+        topology = recordingTopology,
+        guard =
+          logger => RbacGuard.fromPolicy[IO](policy, _ => kui.security.rbac.ClusterFlags.Writable, logger)
+      ).use { service =>
+        for {
+          now <- IO.realTimeInstant
+          signed <- service.principals.sign(
+            PrincipalClaims(
+              subject = UserName.unsafe("alice"),
+              roles = Set(role),
+              kind = PrincipalKind.Session,
+              sessionRef = None,
+              issuedAt = now,
+              expiresAt = now.plusSeconds(60L),
+              audience = kui.cluster.application.ClusterService.Id,
+              requestDigest = RequestDigest.ofRequestLine("GET", "/internal/v1/clusters")
+            )
+          )
+          response <- basicRequest
+            .get(address("/internal/v1/clusters"))
+            .header(KuiEndpoint.PrincipalHeader, signed.value)
+            .response(asStringAlways)
+            .send(service.backend)
+          logs <- service.logger.entries
+          asked <- viewedIds.get
+          calledAll <- viewAllCalled.get
+        } yield (response, logs, asked, calledAll)
+      }
+    } yield {
+      assertEquals(result._1.code.code, 200, result._1.body)
+      assertEquals(
+        body(result._1).hcursor
+          .downField("items")
+          .focus
+          .flatMap(_.asArray)
+          .map(_.flatMap(_.hcursor.get[String]("id").toOption)),
+        Some(Vector("visible-eu"))
+      )
+      assertEquals(result._3, List(visibleId))
+      assertEquals(result._4, false)
+      assertEquals(result._2.filter(_.level == "warn"), Nil, s"expected zero WARN logs, got ${result._2}")
     }
   }
 

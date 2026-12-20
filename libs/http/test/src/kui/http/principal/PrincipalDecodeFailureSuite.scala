@@ -227,4 +227,139 @@ final class PrincipalDecodeFailureSuite extends CatsEffectSuite {
       }
     }
   }
+
+  test("duplicate X-Kui-Principal headers return 401 KUI-UNAUTHENTICATED and record malformed reason") {
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      for {
+        meter <- testkit.meterProvider.get("test")
+        counter <- PrincipalVerification.rejectionCounter[IO](meter)
+        logger <- FakeStructuredLogger[IO]
+        secured = new SecuredRoutes[IO](PrincipalCodec.inProcess[IO], Service, counter, logger)
+        interceptors = PrincipalInterceptor.interceptor[IO](logger, counter) ::
+          ErrorInterceptor.interceptors[IO](logger)
+        backend = TapirStubInterpreter(interceptors, BackendStub[IO](summon))
+          .whenServerEndpointRunLogic(
+            secured(securedEndpoint)(_ => limit => s"limit=${limit.getOrElse(0)}".asRight[KuiError].pure[IO])
+          )
+          .backend()
+        now <- IO.realTimeInstant
+        validSigned <- PrincipalCodec
+          .inProcess[IO]
+          .sign(
+            PrincipalClaims(
+              subject = UserName.unsafe("operator"),
+              roles = Set(RoleName.unsafe("Reader")),
+              kind = PrincipalKind.Session,
+              sessionRef = None,
+              issuedAt = now,
+              expiresAt = now.plusSeconds(60L),
+              audience = Service,
+              requestDigest = RequestDigest.ofRequestLine("GET", "/internal/v1/topics")
+            )
+          )
+        response <- basicRequest
+          .get(uri"http://topic/internal/v1/topics")
+          .header(KuiEndpoint.PrincipalHeader, validSigned.value, DuplicateHeaderBehavior.Add)
+          .header(KuiEndpoint.PrincipalHeader, validSigned.value, DuplicateHeaderBehavior.Add)
+          .header(Correlation.HeaderName, "corr-dup-principal")
+          .response(asStringAlways)
+          .send(backend)
+        metrics <- testkit.collectMetrics
+        logs <- logger.entries
+      } yield {
+        assertEquals(response.code.code, 401)
+        assertEquals(response.header(Correlation.HeaderName), Some("corr-dup-principal"))
+        val env = parse(response.body).flatMap(_.as[ErrorEnvelope]).fold(f => fail(f.toString), identity)
+        assertEquals(env.code, "KUI-UNAUTHENTICATED")
+        assertEquals(env.message, "Unauthenticated")
+        assertEquals(env.correlationId, "corr-dup-principal")
+
+        val reasonKey = AttributeKey.stringKey(MetricNames.Attr.Reason)
+        val counts = metrics
+          .filter(_.getName == MetricNames.PrincipalRejected)
+          .flatMap(_.getLongSumData.getPoints.asScala.toList)
+          .map(point => point.getAttributes.get(reasonKey) -> point.getValue)
+          .toMap
+        assertEquals(counts, Map("malformed" -> 1L))
+
+        val warns = logs.filter(_.level == "warn")
+        assertEquals(warns.size, 1, logs.toString)
+        assertEquals(warns.head.context.get(MetricNames.Attr.Reason), Some("malformed"))
+        assertEquals(warns.head.context.get(ContextKeys.CorrelationId), Some("corr-dup-principal"))
+      }
+    }
+  }
+
+  test("isPrincipalHeader unwraps EndpointInput.Auth and turns missing/malformed auth principal into 401") {
+    val authPrincipal = auth.apiKey(header[String](KuiEndpoint.PrincipalHeader))
+    val authOtherHeader = auth.apiKey(header[String]("X-Other-Auth"))
+    val authQuery = auth.apiKey(query[String]("api_key"))
+
+    assert(PrincipalInterceptor.isPrincipalHeader(authPrincipal))
+    assert(!PrincipalInterceptor.isPrincipalHeader(authOtherHeader))
+    assert(!PrincipalInterceptor.isPrincipalHeader(authQuery))
+
+    given Codec[String, SignedPrincipal, CodecFormat.TextPlain] =
+      Codec.string.mapDecode(raw =>
+        SignedPrincipal.from(raw) match {
+          case Right(token) => DecodeResult.Value(token)
+          case Left(reason) => DecodeResult.Error(raw, new IllegalArgumentException(reason.metricLabel))
+        }
+      )(_.value)
+
+    val authSecuredEndpoint: Endpoint[SignedPrincipal, Unit, ErrorEnvelope, String, Any] =
+      KuiEndpoint.base
+        .securityIn(auth.apiKey(header[SignedPrincipal](KuiEndpoint.PrincipalHeader)))
+        .get
+        .name("authWrapped")
+        .in("internal" / "v1" / "auth-wrapped")
+        .out(stringBody)
+
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      for {
+        meter <- testkit.meterProvider.get("test")
+        counter <- PrincipalVerification.rejectionCounter[IO](meter)
+        logger <- FakeStructuredLogger[IO]
+        secured = new SecuredRoutes[IO](PrincipalCodec.inProcess[IO], Service, counter, logger)
+        interceptors = PrincipalInterceptor.interceptor[IO](logger, counter) ::
+          ErrorInterceptor.interceptors[IO](logger)
+        backend = TapirStubInterpreter(interceptors, BackendStub[IO](summon))
+          .whenServerEndpointRunLogic(
+            secured(authSecuredEndpoint)(_ => _ => "ok".asRight[KuiError].pure[IO])
+          )
+          .backend()
+        missingResp <- basicRequest
+          .get(uri"http://topic/internal/v1/auth-wrapped")
+          .header(Correlation.HeaderName, "corr-auth-missing")
+          .response(asStringAlways)
+          .send(backend)
+        blankResp <- basicRequest
+          .get(uri"http://topic/internal/v1/auth-wrapped")
+          .header(KuiEndpoint.PrincipalHeader, "   ")
+          .header(Correlation.HeaderName, "corr-auth-blank")
+          .response(asStringAlways)
+          .send(backend)
+        metrics <- testkit.collectMetrics
+      } yield {
+        assertEquals(missingResp.code.code, 401)
+        assertEquals(
+          parse(missingResp.body).flatMap(_.as[ErrorEnvelope]).map(_.code),
+          Right("KUI-UNAUTHENTICATED")
+        )
+        assertEquals(blankResp.code.code, 401)
+        assertEquals(
+          parse(blankResp.body).flatMap(_.as[ErrorEnvelope]).map(_.code),
+          Right("KUI-UNAUTHENTICATED")
+        )
+
+        val reasonKey = AttributeKey.stringKey(MetricNames.Attr.Reason)
+        val counts = metrics
+          .filter(_.getName == MetricNames.PrincipalRejected)
+          .flatMap(_.getLongSumData.getPoints.asScala.toList)
+          .map(point => point.getAttributes.get(reasonKey) -> point.getValue)
+          .toMap
+        assertEquals(counts, Map("missing" -> 1L, "malformed" -> 1L))
+      }
+    }
+  }
 }

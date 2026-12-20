@@ -23,6 +23,12 @@ import kui.kernel.TopicName
   */
 object SerdeAutodetect {
 
+  private enum ProbeMatch {
+    case Rejected
+    case ByTopic
+    case BySample(result: DeserializeResult)
+  }
+
   /** @param sample
     *   one record's payload, usually the first of a page. `None` when there is no record to look at yet — an
     *   empty topic, or a picker opened before anything was fetched — in which case the ranking falls back to
@@ -37,7 +43,10 @@ object SerdeAutodetect {
   ): F[List[SerdeName]] =
     candidates
       .traverse(serde =>
-        probe(serde, topic, target, sample).map(res => Option.when(res.isDefined)(serde.name))
+        probe(serde, topic, target, sample).map {
+          case ProbeMatch.Rejected => None
+          case ProbeMatch.ByTopic | ProbeMatch.BySample(_) => Some(serde.name)
+        }
       )
       .map(_.flatten)
 
@@ -58,8 +67,9 @@ object SerdeAutodetect {
       case Nil => Right(none[(Serde[F], Option[DeserializeResult])]).pure[F]
       case serde :: tail =>
         probe(serde, topic, target, sample).map {
-          case Some(decoded) => Right(Some((serde, decoded)))
-          case None => Left(tail)
+          case ProbeMatch.Rejected => Left(tail)
+          case ProbeMatch.ByTopic => Right(Some((serde, None)))
+          case ProbeMatch.BySample(result) => Right(Some((serde, Some(result))))
         }
     }
 
@@ -68,32 +78,50 @@ object SerdeAutodetect {
       topic: TopicName,
       target: Target,
       sample: Option[Array[Byte]]
-  ): F[Option[Option[DeserializeResult]]] =
+  ): F[ProbeMatch] =
     Sync[F]
       .defer(serde.canDeserialize(topic, target))
       .flatMap {
-        case false => none[Option[DeserializeResult]].pure[F]
+        case false => Sync[F].pure(ProbeMatch.Rejected)
         case true =>
           sample match {
-            case None =>
-              Sync[F]
-                .defer(serde.preferable(topic, target))
-                .map(yes => Option.when(yes)(none[DeserializeResult]))
-            case Some(bytes) =>
-              serde match {
-                case detector: SampleDetector =>
-                  Sync[F].delay(detector.claims(bytes)).flatMap {
-                    case true => decodeSample(serde, topic, target, bytes).map(_.map(Some(_)))
-                    case false => none[Option[DeserializeResult]].pure[F]
-                  }
-                // A serde that cannot look at bytes is never auto-detected. `Base64` and `Hex` are the
-                // reason: they render any payload, so a rule that ranked whatever decodes successfully would
-                // rank them for everything and rank them first for nothing anyone wanted.
-                case _ => none[Option[DeserializeResult]].pure[F]
-              }
+            case None => probeByTopic(serde, topic, target)
+            case Some(bytes) => probeBySample(serde, topic, target, bytes)
           }
       }
-      .handleError(_ => none[Option[DeserializeResult]])
+      .handleError(_ => ProbeMatch.Rejected)
+
+  private def probeByTopic[F[_]: Sync](
+      serde: Serde[F],
+      topic: TopicName,
+      target: Target
+  ): F[ProbeMatch] =
+    Sync[F]
+      .defer(serde.preferable(topic, target))
+      .map(yes => if yes then ProbeMatch.ByTopic else ProbeMatch.Rejected)
+
+  private def probeBySample[F[_]: Sync](
+      serde: Serde[F],
+      topic: TopicName,
+      target: Target,
+      bytes: Array[Byte]
+  ): F[ProbeMatch] =
+    serde match {
+      case detector: SampleDetector =>
+        Sync[F].delay(detector.claims(bytes)).flatMap {
+          case true =>
+            decodeSample(serde, topic, target, bytes).map {
+              case Some(result) => ProbeMatch.BySample(result)
+              case None => ProbeMatch.Rejected
+            }
+          case false => Sync[F].pure(ProbeMatch.Rejected)
+        }
+      // A serde that cannot inspect sample bytes is never auto-detected from a sample. `Base64` and `Hex`
+      // extend `SimpleSerde` and return `false` from `claims` for the same reason: they render any payload,
+      // so a rule that ranked whatever decodes successfully would rank them for everything and rank them
+      // first for nothing anyone wanted.
+      case _ => Sync[F].pure(ProbeMatch.Rejected)
+    }
 
   /** The claim, verified. `claims` is a cheap look at the bytes; this is the decode itself, and the two can
     * disagree — a JSON payload that starts with `{` but fails to parse or exceeds a nesting limit, say. Where

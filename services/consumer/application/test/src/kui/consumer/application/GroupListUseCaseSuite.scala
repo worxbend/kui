@@ -1,13 +1,23 @@
 package kui.consumer.application
 
-import munit.FunSuite
+import cats.effect.IO
+import munit.ScalaCheckSuite
+import org.scalacheck.Gen
+import org.scalacheck.Prop.forAll
+import org.scalacheck.Test.Parameters
 
+import kui.cache.SnapshotCell
 import kui.consumer.domain.GroupSummary
+import kui.kernel.ClusterId
 import kui.kernel.group.GroupState
 import kui.kernel.search.NameIndex
+import kui.testkit.KuiIOSuite
 
 /** Filter, search, sort, page — the order, and the two orderings that are lies if they are got wrong. */
-final class GroupListUseCaseSuite extends FunSuite {
+final class GroupListUseCaseSuite extends KuiIOSuite with ScalaCheckSuite {
+
+  override def scalaCheckTestParameters: Parameters =
+    super.scalaCheckTestParameters.withMinSuccessfulTests(100).withWorkers(1)
 
   private def row(
       id: String,
@@ -234,5 +244,263 @@ final class GroupListUseCaseSuite extends FunSuite {
 
     assertEquals(page.items.map(_.groupId.value), List("shipping"))
     assertEquals(page.totalItems, Some(1L))
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // ScalaCheck properties: GroupQuery.normalise, sorting, pagination, and summariesByIdAsc fast path
+  // -----------------------------------------------------------------------------------------------
+
+  private val stateRank: Map[GroupState, Int] = Map(
+    GroupState.PreparingRebalance -> 0,
+    GroupState.CompletingRebalance -> 1,
+    GroupState.Stable -> 2,
+    GroupState.Empty -> 3,
+    GroupState.Dead -> 4,
+    GroupState.Unknown -> 5
+  )
+
+  private val genGroupId: Gen[String] =
+    for {
+      prefix <- Gen.oneOf("orders", "billing", "audit", "shipping", "team/app", "Metrics", "alpha", "zeta")
+      suffix <- Gen.chooseNum(0, 99)
+    } yield s"$prefix-$suffix"
+
+  private val genSummaryList: Gen[Vector[GroupSummary]] =
+    for {
+      size <- Gen.chooseNum(0, 35)
+      ids <- Gen.listOfN(size, genGroupId).map(_.distinct)
+      built <- Gen.sequence[List[GroupSummary], GroupSummary](
+        ids.map { id =>
+          for {
+            state <- Gen.oneOf(GroupState.All)
+            lag <- Gen.option(Gen.chooseNum(0L, 100_000L))
+            members <- Gen.chooseNum(0, 20)
+            topics <- Gen.chooseNum(0, 10)
+          } yield row(id, state = state, lag = lag, members = members, topics = topics)
+        }
+      )
+    } yield built.toVector
+
+  private val genStatesFilter: Gen[Set[GroupState]] =
+    Gen.someOf(GroupState.All).map(_.toSet)
+
+  private val genSearch: Gen[Option[String]] =
+    Gen.frequency(
+      3 -> Gen.const(None),
+      1 -> Gen.const(Some("")),
+      1 -> Gen.const(Some("   ")),
+      2 -> Gen.oneOf("ord", "BILL", "team/", "0", "1", "no-such-group", "  orders  ").map(Some(_))
+    )
+
+  private val genSortField: Gen[GroupSortField] = Gen.oneOf(GroupSortField.All)
+
+  private val genRawQuery: Gen[GroupQuery] =
+    for {
+      states <- genStatesFilter
+      search <- genSearch
+      sort <- genSortField
+      descending <- Gen.oneOf(true, false)
+      page <- Gen.frequency(
+        1 -> Gen.chooseNum(-10, 0),
+        4 -> Gen.chooseNum(1, 8),
+        1 -> Gen.const(100_000_000)
+      )
+      pageSize <- Gen.frequency(
+        1 -> Gen.chooseNum(-10, 0),
+        4 -> Gen.chooseNum(1, 30),
+        1 -> Gen.chooseNum(GroupQuery.MaxPageSize + 1, 1000)
+      )
+    } yield GroupQuery(states, search, sort, descending, page, pageSize)
+
+  private def assertPairOrder(a: GroupSummary, b: GroupSummary, sort: GroupSortField, desc: Boolean): Unit = {
+    val cmp = sort match {
+      case GroupSortField.Id =>
+        val c = a.groupId.value.compareTo(b.groupId.value)
+        if desc then -c else c
+      case GroupSortField.Members =>
+        val c = java.lang.Integer.compare(a.memberCount, b.memberCount)
+        val directed = if desc then -c else c
+        if directed != 0 then directed else a.groupId.value.compareTo(b.groupId.value)
+      case GroupSortField.Topics =>
+        val c = java.lang.Integer.compare(a.topicCount, b.topicCount)
+        val directed = if desc then -c else c
+        if directed != 0 then directed else a.groupId.value.compareTo(b.groupId.value)
+      case GroupSortField.State =>
+        val c = java.lang.Integer.compare(stateRank(a.state), stateRank(b.state))
+        val directed = if desc then -c else c
+        if directed != 0 then directed else a.groupId.value.compareTo(b.groupId.value)
+      case GroupSortField.Lag =>
+        val lagCmp = (a.totalLag, b.totalLag) match {
+          case (Some(al), Some(bl)) =>
+            val c = java.lang.Long.compare(al, bl)
+            if desc then -c else c
+          case (Some(_), None) => -1
+          case (None, Some(_)) => 1
+          case (None, None) => 0
+        }
+        if lagCmp != 0 then lagCmp else a.groupId.value.compareTo(b.groupId.value)
+    }
+    assert(
+      cmp < 0,
+      s"ordering violated for sort=$sort desc=$desc between $a and $b"
+    )
+  }
+
+  property("GroupQuery.normalise is idempotent and enforces page, pageSize, and search invariants") {
+    forAll(genRawQuery) { raw =>
+      val first = GroupQuery.normalise(raw)
+      val norm1 = first._1
+      val notes1 = first._2
+      val second = GroupQuery.normalise(norm1)
+      val norm2 = second._1
+      val notes2 = second._2
+
+      assertEquals(norm2, norm1)
+      assertEquals(notes2, Nil)
+      assert(norm1.page >= 1, s"page not clamped: $norm1")
+      assert(norm1.pageSize >= 1 && norm1.pageSize <= GroupQuery.MaxPageSize, s"pageSize not clamped: $norm1")
+      assert(norm1.search.forall(s => s.nonEmpty && s == s.trim), s"search not trimmed: $norm1")
+      val expectClamped = raw.page < 1 || raw.pageSize < 1 || raw.pageSize > GroupQuery.MaxPageSize
+      assertEquals(notes1.nonEmpty, expectClamped, s"notes=$notes1 raw=$raw")
+    }
+  }
+
+  property(
+    "applyQuery enforces total deterministic ordering and None-lag-last across all sort fields and directions"
+  ) {
+    val gen = for {
+      summaries <- genSummaryList
+      states <- genStatesFilter
+      search <- genSearch
+      sort <- genSortField
+      descending <- Gen.oneOf(true, false)
+      shuffleSeed <- Gen.long
+    } yield (summaries, states, search, sort, descending, shuffleSeed)
+
+    forAll(gen) { (summaries, states, search, sort, descending, shuffleSeed) =>
+      val normalised = GroupQuery
+        .normalise(GroupQuery(states, search, sort, descending, page = 1, pageSize = GroupQuery.MaxPageSize))
+        ._1
+      val nameIndex = NameIndex.of(summaries.map(_.groupId.value).toList)
+      val shuffled = new scala.util.Random(shuffleSeed).shuffle(summaries.toList).toVector
+      val shuffledIndex = NameIndex.of(shuffled.map(_.groupId.value).toList)
+
+      val ordered = GroupListUseCase.applyQuery(summaries, normalised, nameIndex)
+      val orderedShuffled = GroupListUseCase.applyQuery(shuffled, normalised, shuffledIndex)
+
+      assertEquals(ordered, orderedShuffled, "ordering must be independent of input vector order")
+      assertEquals(ordered.totalItems, Some(ordered.items.size.toLong))
+
+      if sort == GroupSortField.Lag then {
+        val afterFirstNone = ordered.items.dropWhile(_.totalLag.isDefined)
+        assert(
+          afterFirstNone.forall(_.totalLag.isEmpty),
+          s"Some lag appeared after None lag (desc=$descending): ${ordered.items
+              .map(r => r.groupId.value -> r.totalLag)}"
+        )
+      }
+
+      ordered.items.sliding(2).foreach {
+        case List(a, b) => assertPairOrder(a, b, sort, descending)
+        case _ => ()
+      }
+    }
+  }
+
+  property("concatenating all pages reconstructs the complete sorted result without gaps or duplicates") {
+    val gen = for {
+      summaries <- genSummaryList
+      states <- genStatesFilter
+      search <- genSearch
+      sort <- genSortField
+      descending <- Gen.oneOf(true, false)
+      pageSize <- Gen.chooseNum(1, 12)
+    } yield (summaries, states, search, sort, descending, pageSize)
+
+    forAll(gen) { (summaries, states, search, sort, descending, pageSize) =>
+      val base = GroupQuery
+        .normalise(GroupQuery(states, search, sort, descending, page = 1, pageSize = GroupQuery.MaxPageSize))
+        ._1
+      val nameIndex = NameIndex.of(summaries.map(_.groupId.value).toList)
+      val full = GroupListUseCase.applyQuery(summaries, base, nameIndex)
+      val total = full.items.size
+      val pageCount = if total == 0 then 0 else (total + pageSize - 1) / pageSize
+
+      val pages = (1 to pageCount).toList.map { p =>
+        GroupListUseCase.applyQuery(summaries, base.copy(page = p, pageSize = pageSize), nameIndex)
+      }
+      pages.foreach { page =>
+        assertEquals(page.totalItems, Some(total.toLong))
+        assert(page.items.size <= pageSize)
+      }
+      assertEquals(pages.flatMap(_.items), full.items)
+
+      val pastEnd = GroupListUseCase.applyQuery(
+        summaries,
+        base.copy(page = pageCount + 1, pageSize = pageSize),
+        nameIndex
+      )
+      assertEquals(pastEnd.items, Nil)
+      assertEquals(pastEnd.totalItems, Some(total.toLong))
+    }
+  }
+
+  property(
+    "GroupListUseCase.make summariesByIdAsc fast path matches applyQuery for all queries and visibility filters"
+  ) {
+    val gen = for {
+      summaries <- genSummaryList
+      rawQuery <- genRawQuery
+      visibilityMod <- Gen.chooseNum(1, 4)
+    } yield (summaries, rawQuery, visibilityMod)
+
+    forAll(gen) { (summaries, rawQuery, visibilityMod) =>
+      val snapshot = GroupSnapshot(
+        version = 1L,
+        summaries = summaries,
+        groups = Map.empty,
+        paceSamples = Map.empty,
+        incompleteCoordinators = 0,
+        takenAt = ConsumerRig.At
+      )
+      val cell = SnapshotCell.constant[IO, GroupSnapshot](snapshot, ConsumerRig.At)
+      val cluster = ConsumerRig.Cluster
+      val snapshots = new GroupSnapshots[IO] {
+        def of(id: ClusterId): IO[Option[SnapshotCell[IO, GroupSnapshot]]] =
+          IO.pure(Option.when(id == cluster)(cell))
+        def all: IO[List[(ClusterId, SnapshotCell[IO, GroupSnapshot])]] =
+          IO.pure(List(cluster -> cell))
+        def previousOf(id: ClusterId): IO[Option[GroupSnapshot]] = IO.pure(None)
+        def requestRefresh(id: ClusterId): IO[Boolean] = IO.pure(false)
+        def invalidate(id: ClusterId, reason: String): IO[Unit] = IO.unit
+      }
+      val useCase = GroupListUseCase.make[IO](snapshots)
+      val visible: String => Boolean = id => math.floorMod(id.hashCode, visibilityMod) == 0
+
+      val expectedNorm = GroupQuery.normalise(rawQuery)
+      val normalised = expectedNorm._1
+      val expectedNotes = expectedNorm._2
+
+      val unfilteredView = useCase
+        .list(cluster, rawQuery)
+        .unsafeRunSync()(using munitIORuntime)
+        .fold(err => fail(err.message), identity)
+      val expectedUnfilteredPage = GroupListUseCase.applyQuery(summaries, normalised, snapshot.index)
+
+      assertEquals(unfilteredView.page, expectedUnfilteredPage)
+      assertEquals(unfilteredView.notes, expectedNotes)
+      assertEquals(unfilteredView.stateCounts, GroupListUseCase.stateCountsOf(summaries))
+
+      val filteredView = useCase
+        .list(cluster, rawQuery, visible)
+        .unsafeRunSync()(using munitIORuntime)
+        .fold(err => fail(err.message), identity)
+      val visibleRows = summaries.filter(s => visible(s.groupId.value))
+      val expectedFilteredPage = GroupListUseCase.applyQuery(visibleRows, normalised, snapshot.index)
+
+      assertEquals(filteredView.page, expectedFilteredPage)
+      assertEquals(filteredView.notes, expectedNotes)
+      assertEquals(filteredView.stateCounts, GroupListUseCase.stateCountsOf(visibleRows))
+    }
   }
 }

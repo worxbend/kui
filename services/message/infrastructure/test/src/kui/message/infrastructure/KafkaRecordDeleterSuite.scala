@@ -595,4 +595,45 @@ final class KafkaRecordDeleterSuite extends KuiIOSuite {
       assertEquals(plan, Left(InfrastructureError.Timeout("listOffsets", 7000L)))
     }
   }
+
+  test("cleanupPolicy still degrades to None when both describeConfigs and debug logger fail") {
+    import cats.syntax.all.*
+    def brokenDebugLogger(syncThrow: Boolean): org.typelevel.log4cats.StructuredLogger[IO] = {
+      def failLog: IO[Unit] =
+        if syncThrow then throw new RuntimeException("sync debug logger failure")
+        else IO.raiseError(new RuntimeException("async debug logger failure"))
+
+      new org.typelevel.log4cats.StructuredLogger[IO] {
+        def error(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def error(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def warn(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def warn(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def info(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def info(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def debug(ctx: Map[String, String])(msg: => String): IO[Unit] = failLog
+        def debug(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = failLog
+        def trace(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def trace(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def error(message: => String): IO[Unit] = IO.unit
+        def error(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def warn(message: => String): IO[Unit] = IO.unit
+        def warn(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def info(message: => String): IO[Unit] = IO.unit
+        def info(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def debug(message: => String): IO[Unit] = failLog
+        def debug(t: Throwable)(message: => String): IO[Unit] = failLog
+        def trace(message: => String): IO[Unit] = IO.unit
+        def trace(t: Throwable)(message: => String): IO[Unit] = IO.unit
+      }
+    }
+
+    List(false, true).traverse_ { syncThrow =>
+      val deleter = new KafkaRecordDeleter[IO](
+        new DirectAdminPool(StubAdmin(PartialFunction.empty)),
+        id => Option.when(id == cluster)(connection),
+        brokenDebugLogger(syncThrow)
+      )
+      deleter.cleanupPolicy(cluster, orders).map(assertEquals(_, None))
+    }
+  }
 }

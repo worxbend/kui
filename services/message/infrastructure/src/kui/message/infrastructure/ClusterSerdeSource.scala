@@ -19,7 +19,8 @@ import kui.serde.{
   RawHeader as SerdeHeader,
   Serde,
   SerdeAutodetect,
-  SerdeMetrics
+  SerdeMetrics,
+  SerializeFailure
 }
 
 /** `libs/serde` behind the message domain's `SerdeSource` port.
@@ -139,29 +140,40 @@ final class ClusterSerdeSource[F[_]](
         // registry that recovers between them can be both "could not be used" and the serde that was used;
         // the second is the truth.
         val skipped = skippedError(unusable, target, serde.name)
-        for {
-          primary <- serde.deserializer(topic, target)
-          fallback <- serdes.fallback.deserializer(topic, target)
-          outcome <- Deserializers.withFallback(primary, fallback, Nil, bytes)
-          _ <- outcome match {
-            case (_, Some(_)) => record(metrics.deserializeFailed(serde.name, target, topic))
-            case (_, None) => sync.unit
-          }
-        } yield outcome match {
-          case (result, None) => (rendered(result, serde.name, absent = bytes.isEmpty), skipped)
-          // The text on the record is the fallback's, so the serde named on it is the fallback's too:
-          // `serde` answers "what produced this text?", and the failure beside it answers "what did I
-          // configure wrongly?" — attributing to the unavailable or failed serde, never the fallback.
-          //
-          // `skipped` wins over the fallback's own complaint when both are present, and that ordering is
-          // the whole point of it: "the SchemaRegistry serde is configured for this topic and could not be
-          // used - the registry could not be reached" names the thing an operator can fix, while "the
-          // payload is not valid UTF-8" describes the consequence and points at the data.
-          case (result, Some(failure)) =>
-            (
-              rendered(result, serdes.fallback.name, absent = bytes.isEmpty),
-              skipped.orElse(Some(DecodeError(target, failure.serde, failure.cause)))
-            )
+        sync.defer(serde.deserializer(topic, target)).attempt.flatMap {
+          case Left(failure) =>
+            record(metrics.deserializeFailed(serde.name, target, topic)) >>
+              fallbackOnly(serdes, topic, target, bytes).map((decoded, _) =>
+                (
+                  decoded,
+                  skipped.orElse(Some(DecodeError(target, serde.name, classNameOnly(failure))))
+                )
+              )
+
+          case Right(primary) =>
+            for {
+              fallback <- serdes.fallback.deserializer(topic, target)
+              outcome <- Deserializers.withFallback(primary, fallback, Nil, bytes)
+              _ <- outcome match {
+                case (_, Some(_)) => record(metrics.deserializeFailed(serde.name, target, topic))
+                case (_, None) => sync.unit
+              }
+            } yield outcome match {
+              case (result, None) => (rendered(result, serde.name, absent = bytes.isEmpty), skipped)
+              // The text on the record is the fallback's, so the serde named on it is the fallback's too:
+              // `serde` answers "what produced this text?", and the failure beside it answers "what did I
+              // configure wrongly?" — attributing to the unavailable or failed serde, never the fallback.
+              //
+              // `skipped` wins over the fallback's own complaint when both are present, and that ordering is
+              // the whole point of it: "the SchemaRegistry serde is configured for this topic and could not
+              // be used - the registry could not be reached" names the thing an operator can fix, while "the
+              // payload is not valid UTF-8" describes the consequence and points at the data.
+              case (result, Some(failure)) =>
+                (
+                  rendered(result, serdes.fallback.name, absent = bytes.isEmpty),
+                  skipped.orElse(Some(DecodeError(target, failure.serde, failure.cause)))
+                )
+            }
         }
     }
 
@@ -241,6 +253,12 @@ final class ClusterSerdeSource[F[_]](
     */
   private def asText(value: Json): String = value.asString.getOrElse(value.noSpaces)
 
+  /** An unexpected exception reduced to its simple class name alone, never echoing `getMessage` or leaking
+    * upstream URLs, credentials, or internal anonymous-class FQCNs into a record or HTTP response.
+    */
+  private def classNameOnly(t: Throwable): String =
+    Option(t.getClass.getSimpleName).filter(_.nonEmpty).getOrElse("Exception")
+
   def serialize(
       cluster: ClusterId,
       topic: TopicName,
@@ -265,9 +283,10 @@ final class ClusterSerdeSource[F[_]](
             serdes.resolve(topic, target, requested).flatMap {
               case Left(error) => error.asLeft[Option[Array[Byte]]].pure[F]
               case Right(serde) =>
-                serde
-                  .serializer(topic, target, properties)
-                  .flatMap(_.serialize(input, List.empty[SerdeHeader]))
+                sync
+                  .defer(serde.serializer(topic, target, properties))
+                  .flatMap(serializer => sync.defer(serializer.serialize(input, List.empty[SerdeHeader])))
+                  .handleError(t => Left(SerializeFailure.encode(serde.name, classNameOnly(t))))
                   .flatMap {
                     case Right(bytes) => Some(bytes).asRight[KuiError].pure[F]
                     // Terminal, unlike a decode failure: bytes KUI could not encode would put a record

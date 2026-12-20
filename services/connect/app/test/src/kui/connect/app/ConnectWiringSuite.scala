@@ -496,6 +496,23 @@ final class ConnectWiringSuite extends KuiIOSuite {
             // for the old hardcoded 5s DefaultRequestTimeout.
             assert(elapsed < 2.seconds, s"OAuth call took $elapsed instead of honoring $shortTimeout")
             assert(stalledIssuer.arrived.get() >= 1)
+
+            val body = document(response)
+            val workers = body.hcursor
+              .downField("connectors")
+              .downField("data")
+              .downField("workers")
+              .as[List[Json]]
+              .getOrElse(fail(s"expected workers array in ${response.body}"))
+            assertEquals(workers.size, 1, response.body)
+            val workerConnectors = workers.head.hcursor.downField("connectors")
+            assertEquals(workerConnectors.get[String]("status"), Right("unavailable"), response.body)
+            assertEquals(workerConnectors.get[String]("reason"), Right("UPSTREAM_UNAVAILABLE"), response.body)
+            assertEquals(
+              serving.lastPath.get(),
+              "",
+              "the Connect worker must not be called when the OAuth token request timed out"
+            )
           }
         }
       }

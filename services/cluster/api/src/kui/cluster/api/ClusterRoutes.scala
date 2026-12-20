@@ -17,7 +17,7 @@ import kui.contracts.cluster.{ClusterRowDto, LogDirDto}
 import kui.http.principal.RbacGuard
 import kui.kernel.ClusterId
 import kui.kernel.error.{ErrorCode, KuiError}
-import kui.security.{PrincipalCodec, PrincipalKind}
+import kui.security.PrincipalCodec
 
 /** The six read endpoints, bound to use cases.
   *
@@ -48,9 +48,11 @@ object ClusterRoutes {
       guard: RbacGuard[F]
   ): List[ServerEndpoint[Any, F]] = {
     val secured = ClusterApi.Securing[F](principals, rejections, logger, guard)
+    val listGuard = SystemProfileAccess.admitting[F](guard)
+    val securedList = ClusterApi.Securing[F](principals, rejections, logger, listGuard)
 
     List(
-      listClusters(registry, topology, secured, guard),
+      listClusters(registry, topology, securedList, listGuard),
       getCluster(registry, topology, secured),
       listBrokers(brokers, secured),
       brokerConfigs(brokers, secured),
@@ -68,28 +70,21 @@ object ClusterRoutes {
       registry: ClusterRegistry[F],
       topology: ClusterTopologyUseCase[F],
       secured: ClusterApi.Securing[F],
-      guard: RbacGuard[F]
+      listGuard: RbacGuard[F]
   ): ServerEndpoint[Any, F] =
     secured(ClusterEndpoints.listClusters) { ctx => _ =>
       for {
         configured <- registry.list
-        // KUI's own profile distribution reads the whole list: `HttpClusterProfiles` calls as a `System`
-        // principal with no roles, and filtering it like a person would blind every consuming service.
-        profiles <-
-          if ctx.kind == PrincipalKind.System then configured.pure[F]
-          else
-            configured.filterA(profile =>
-              guard
-                .authorize(ctx, ClusterEndpoints.getCluster, s"/internal/v1/clusters/${profile.id.value}")
-                .map(_.isRight)
-            )
-        views <- topology.viewAll
+        // KUI's own profile distribution (`HttpClusterProfiles`, as a `System` principal) is admitted by
+        // `SystemProfileAccess`; human callers are filtered silently without refusal WARN logs (ADR-021).
+        profiles <- configured.filterA(profile =>
+          listGuard.isClusterVisible(ctx, ClusterEndpoints.listClusters, profile.id)
+        )
+        sorted = profiles.sortBy(profile => (profile.label, profile.id.value))
+        views <- sorted.traverse(profile => topology.view(profile.id).map(found => profile -> found.toOption))
         now <- Clock[F].realTimeInstant
       } yield {
-        val byId = views.map(view => view.cluster.id -> view).toMap
-        val rows = profiles
-          .sortBy(profile => (profile.label, profile.id.value))
-          .map(profile => rowOf(profile, byId.get(profile.id), now))
+        val rows = views.map((profile, view) => rowOf(profile, view, now))
 
         ClustersResponse(rows, now).asRight[KuiError]
       }

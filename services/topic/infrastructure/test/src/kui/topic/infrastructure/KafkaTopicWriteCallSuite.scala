@@ -502,6 +502,31 @@ final class KafkaTopicWriteCallSuite extends KuiIOSuite {
       } yield assert(pending.isCancelled, s"$label left its underlying KafkaFuture pending on cancel")
     }
 
+    val createCheck = {
+      val spec = NewTopicSpec
+        .of(orders, partitions = Some(3), replicationFactor = Some(1), config = Map.empty)
+        .getOrElse(fail("valid new topic spec"))
+      val pendingAll = new KafkaFutureImpl[java.lang.Void]()
+      val pendingValue = new KafkaFutureImpl[java.lang.Void]()
+      val called = new CompletableFuture[Unit]()
+      val admin = StubAdmin { case ("createTopics", _) =>
+        val _ = called.complete(())
+        KuiTopicAdminResults.createTopicsPending(
+          pendingAll,
+          Map(orders.value -> (pendingValue: KafkaFuture[java.lang.Void])).asJava
+        )
+      }
+      for {
+        writer <- writerOver(admin)
+        fiber <- writer.create(cluster, spec).start
+        _ <- IO.fromCompletableFuture(IO.pure(called))
+        _ <- fiber.cancel
+      } yield {
+        assert(pendingAll.isCancelled, "create left result.all() future pending on cancel")
+        assert(pendingValue.isCancelled, "create left result.values() future pending on cancel")
+      }
+    }
+
     val alterCheck = assertCancels(
       (called, pending) =>
         StubAdmin { case ("incrementalAlterConfigs", _) =>
@@ -597,8 +622,68 @@ final class KafkaTopicWriteCallSuite extends KuiIOSuite {
       )
     }
 
-    alterCheck >> partitionsCheck >> deleteCheck >> deleteByIdCheck >>
+    createCheck >> alterCheck >> partitionsCheck >> deleteCheck >> deleteByIdCheck >>
       autoCreateNodesCheck >> autoCreateConfigsCheck
+  }
+
+  test("every TopicWriter method is total across unknown clusters and unexpected Admin failures") {
+    val unknown = ClusterId.unsafe("no-such-cluster")
+    val spec = NewTopicSpec
+      .of(orders, partitions = Some(3), replicationFactor = Some(1), config = Map.empty)
+      .getOrElse(fail("valid new topic spec"))
+    val change = TopicConfigChange
+      .of(set = Map("retention.ms" -> "60000"), remove = Set.empty)
+      .getOrElse(fail("valid config change"))
+    val topicId = org.apache.kafka.common.Uuid.fromString("AAAAAAAAAAAAAAAAAAAAAQ").toString
+    val explodingAdmin = StubAdmin { case _ =>
+      throw new RuntimeException("unexpected admin client failure")
+    }
+
+    def runAll(
+        steps: List[IO[Either[Throwable, Either[TopicError, Unit]]]]
+    ): IO[List[Either[Throwable, Either[TopicError, Unit]]]] =
+      steps.foldLeft(IO.pure(List.empty[Either[Throwable, Either[TopicError, Unit]]])) { (acc, step) =>
+        for {
+          soFar <- acc
+          next <- step
+        } yield soFar :+ next
+      }
+
+    for {
+      writer <- writerOver(explodingAdmin)
+      unknownWrites <- runAll(
+        List(
+          writer.create(unknown, spec).attempt,
+          writer.alterConfig(unknown, orders, change).attempt,
+          writer.increasePartitions(unknown, orders, 12).attempt,
+          writer.delete(unknown, orders).attempt,
+          writer.deleteById(unknown, orders, topicId).attempt
+        )
+      )
+      unknownAutoCreate <- writer.autoCreateEnabled(unknown).attempt
+      failingWrites <- runAll(
+        List(
+          writer.create(cluster, spec).attempt,
+          writer.alterConfig(cluster, orders, change).attempt,
+          writer.increasePartitions(cluster, orders, 12).attempt,
+          writer.delete(cluster, orders).attempt,
+          writer.deleteById(cluster, orders, topicId).attempt
+        )
+      )
+      failingAutoCreate <- writer.autoCreateEnabled(cluster).attempt
+    } yield {
+      unknownWrites.foreach {
+        case Right(Left(TopicError.ClusterNotFound(id))) => assertEquals(id, unknown)
+        case other => fail(s"expected Right(Left(ClusterNotFound)), got $other")
+      }
+      assertEquals(unknownAutoCreate, Right(None))
+
+      failingWrites.foreach {
+        case Right(Left(_: TopicError)) => ()
+        case other => fail(s"expected Right(Left(TopicError)), got $other")
+      }
+      assertEquals(failingAutoCreate, Right(None))
+    }
   }
 
   test("failing logger does not replace primary TopicError or autoCreateEnabled None") {

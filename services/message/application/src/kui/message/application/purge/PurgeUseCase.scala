@@ -2,6 +2,8 @@ package kui.message.application.purge
 
 import java.time.Instant
 
+import scala.util.Try
+
 import cats.data.EitherT
 import cats.effect.kernel.Temporal
 import cats.syntax.all.*
@@ -98,10 +100,13 @@ object PurgeUseCase {
             tokens.mintChecked(cluster, topic, plan.partitions.filterNot(_.isEmpty), expiresAt, identity)
           )
           _ <- EitherT.liftF(
-            logger
-              .info(context(cluster, topic))(
-                s"planned a purge of ${plan.records} record(s) across ${plan.deletions.size} partition(s)"
-              )
+            Temporal[F].unit.flatMap { _ =>
+              Try(
+                logger.info(context(cluster, topic))(
+                  s"planned a purge of ${plan.records} record(s) across ${plan.deletions.size} partition(s)"
+                )
+              ).fold(_ => Temporal[F].unit, _.handleError(_ => ()))
+            }
           )
         } yield PurgeOffer(plan, token, expiresAt)).value
 

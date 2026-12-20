@@ -732,6 +732,20 @@ final class MetricsWiringSuite extends KuiIOSuite {
     assertEquals(config.name, "prometheus-query-quickstart")
   }
 
+  test("non-positive maxConcurrentQueries clamps to PositiveInt.One across pool and bulkhead configs") {
+    List(0, -1, -100).foreach { raw =>
+      val settings = querySettings(SafeUrl.unsafe("https://prometheus.example/prometheus")).copy(
+        maxConcurrentQueries = raw
+      )
+      val capacity = MetricsWiring.queryTransportCapacity(settings)
+      val upstream = MetricsWiring.queryUpstreamConfig(quickstart, settings, UrlPolicy.Strict)
+
+      assertEquals(capacity, (1, 2), s"raw=$raw")
+      assertEquals(upstream.maxConcurrent, PositiveInt.One, s"raw=$raw")
+      assertEquals(capacity._1, upstream.maxConcurrent.value, s"raw=$raw")
+    }
+  }
+
   // -----------------------------------------------------------------------------------------------
   // What the process says about itself
   // -----------------------------------------------------------------------------------------------

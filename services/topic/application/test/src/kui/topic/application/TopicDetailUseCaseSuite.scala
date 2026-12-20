@@ -3,6 +3,7 @@ package kui.topic.application
 import java.time.Instant
 
 import cats.effect.{Deferred, IO}
+import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
 
 import kui.cache.{Snapshot, SnapshotCell}
@@ -292,5 +293,80 @@ final class TopicDetailFreshnessSuite extends KuiSuite {
     assertEquals(snapCharSeq.value.toString, "orders")
     assert(asFreshLive == Fresh.Live("orders"))
     assert(asFreshLive != asFreshSnap)
+  }
+
+  test("Fresh.FromSnapshot.copy preserves typed failure and satisfies case-class identity laws") {
+    val scrapedAt = Instant.parse("2026-09-04T10:00:00Z")
+    val laterAt = Instant.parse("2026-09-04T10:05:00Z")
+    val retryable: TopicError.Unreachable = TopicError.Unreachable("Disconnect", retryable = true)
+    val permanent: TopicError.Unreachable = TopicError.Unreachable("SaslAuthentication", retryable = false)
+
+    val original = Fresh.FromSnapshot.of("orders", scrapedAt, retryable)
+
+    // Copy identity law: fs.copy() == fs, preserving failure, cause, and retryable.
+    val identityCopy = original.copy()
+    assertEquals(identityCopy, original)
+    assertEquals(identityCopy.hashCode, original.hashCode)
+    assertEquals(identityCopy.failure, Some(retryable))
+    assertEquals(identityCopy.cause, Some(retryable))
+    assertEquals(identityCopy.retryable, Some(true))
+
+    // Partial updates preserve untouched fields including failure.
+    val updatedValue = original.copy(value = "payments")
+    assertEquals(updatedValue.value, "payments")
+    assertEquals(updatedValue.scrapedAt, scrapedAt)
+    assertEquals(updatedValue.reason, retryable.message)
+    assertEquals(updatedValue.failure, Some(retryable))
+    assertEquals(updatedValue.retryable, Some(true))
+
+    val updatedReason = original.copy(scrapedAt = laterAt, reason = "custom")
+    assertEquals(updatedReason.scrapedAt, laterAt)
+    assertEquals(updatedReason.reason, "custom")
+    assertEquals(updatedReason.failure, Some(retryable))
+
+    // Explicit failure override works for both Some and None.
+    val swappedFailure = original.copy(failure = Some(permanent))
+    assertEquals(swappedFailure.failure, Some(permanent))
+    assertEquals(swappedFailure.retryable, Some(false))
+
+    val clearedFailure = original.copy(failure = None)
+    assertEquals(clearedFailure.failure, None)
+    assertEquals(clearedFailure.retryable, None)
+    assertEquals(clearedFailure, Fresh.FromSnapshot("orders", scrapedAt, retryable.message))
+
+    // Covariance on copy widens cleanly while preserving failure.
+    val widened: Fresh.FromSnapshot[CharSequence] = original.copy(value = new StringBuilder("buf"))
+    assertEquals(widened.value.toString, "buf")
+    assertEquals(widened.failure, Some(retryable))
+
+    // 3-arg pattern match and Product metadata remain intact.
+    original match {
+      case Fresh.FromSnapshot(v, at, r) =>
+        assertEquals(v, "orders")
+        assertEquals(at, scrapedAt)
+        assertEquals(r, retryable.message)
+    }
+    assertEquals(original.productPrefix, "FromSnapshot")
+    assertEquals(original.productArity, 3)
+    assertEquals(original.productElementNames.toList, List("value", "scrapedAt", "reason"))
+    assertEquals(original.productIterator.toList, List("orders", scrapedAt, retryable.message))
+  }
+
+  property("Fresh.FromSnapshot.copy satisfies identity law for arbitrary values and failures") {
+    val failureGen: Gen[Option[TopicError.Unreachable]] = Gen.option(
+      for {
+        msg <- Gen.alphaNumStr
+        retryable <- Gen.oneOf(true, false)
+      } yield TopicError.Unreachable(msg, retryable): TopicError.Unreachable
+    )
+
+    forAll(Gen.alphaNumStr, instant, Gen.alphaNumStr, failureGen) { (value, at, reason, failure) =>
+      val snapshot = Fresh.FromSnapshot(value, at, reason)(failure)
+      val copied = snapshot.copy()
+      assertEquals(copied, snapshot)
+      assertEquals(copied.hashCode, snapshot.hashCode)
+      assertEquals(copied.failure, failure)
+      assertEquals(copied.retryable, failure.map(_.retryable))
+    }
   }
 }

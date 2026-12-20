@@ -4,6 +4,7 @@ import scala.concurrent.duration.DurationInt
 
 import cats.effect.IO
 import cats.effect.kernel.{Deferred, Ref}
+import cats.effect.testkit.TestControl
 
 import kui.identity.application.IdentityFixtures.*
 import kui.identity.domain.{AuthMode, Identity}
@@ -269,34 +270,36 @@ final class OidcLoginUseCaseSuite extends KuiIOSuite {
   }
 
   test("a cancellation requested while recording an OIDC callback audit entry still completes the write") {
-    for {
-      auditStarted <- Deferred[IO, Unit]
-      releaseAudit <- Deferred[IO, Unit]
-      auditCanceled <- Ref.of[IO, Boolean](false)
-      records <- Ref.of[IO, List[AuthenticationRecord]](Nil)
-      port <- provider
-      tokens <- SingleUseTokens.make[IO, PendingLogin]()
-      logger <- FakeStructuredLogger[IO]
-      blockingAudit = new AuthAuditSink[IO] {
-        def record(entry: AuthenticationRecord): IO[Unit] =
-          (auditStarted.complete(()) >> releaseAudit.get >> records.update(_ :+ entry))
-            .onCancel(auditCanceled.set(true))
+    TestControl.executeEmbed {
+      for {
+        auditStarted <- Deferred[IO, Unit]
+        releaseAudit <- Deferred[IO, Unit]
+        auditCanceled <- Ref.of[IO, Boolean](false)
+        records <- Ref.of[IO, List[AuthenticationRecord]](Nil)
+        port <- provider
+        tokens <- SingleUseTokens.make[IO, PendingLogin]()
+        logger <- FakeStructuredLogger[IO]
+        blockingAudit = new AuthAuditSink[IO] {
+          def record(entry: AuthenticationRecord): IO[Unit] =
+            (auditStarted.complete(()) >> releaseAudit.get >> records.update(_ :+ entry))
+              .onCancel(auditCanceled.set(true))
+        }
+        useCase = new OidcLoginUseCase[IO](oidcConfig(), port, tokens, blockingAudit, logger)
+        started <- useCase.start()
+        state = started.toOption.map(_.state).getOrElse(fail("start refused"))
+        running <- useCase.complete("good-code", state).start
+        _ <- auditStarted.get
+        cancelling <- running.cancel.start
+        _ <- IO.sleep(1.milli)
+        _ <- releaseAudit.complete(())
+        _ <- cancelling.joinWithNever
+        wasCanceled <- auditCanceled.get
+        entries <- records.get
+      } yield {
+        assertEquals(wasCanceled, false, "OIDC audit write must be uncancelable")
+        assertEquals(entries.map(_.event), List(AuthenticationEvent.OidcCallback))
+        assertEquals(entries.map(_.outcome), List(MutationOutcome.Succeeded))
       }
-      useCase = new OidcLoginUseCase[IO](oidcConfig(), port, tokens, blockingAudit, logger)
-      started <- useCase.start()
-      state = started.toOption.map(_.state).getOrElse(fail("start refused"))
-      running <- useCase.complete("good-code", state).start
-      _ <- auditStarted.get
-      cancelling <- running.cancel.start
-      _ <- IO.sleep(20.millis)
-      _ <- releaseAudit.complete(())
-      _ <- cancelling.joinWithNever
-      wasCanceled <- auditCanceled.get
-      entries <- records.get
-    } yield {
-      assertEquals(wasCanceled, false, "OIDC audit write must be uncancelable")
-      assertEquals(entries.map(_.event), List(AuthenticationEvent.OidcCallback))
-      assertEquals(entries.map(_.outcome), List(MutationOutcome.Succeeded))
     }
   }
 

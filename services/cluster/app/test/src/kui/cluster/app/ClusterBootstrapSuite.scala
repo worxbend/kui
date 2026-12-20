@@ -56,11 +56,18 @@ final class ClusterBootstrapSuite extends CatsEffectSuite {
       for {
         snapshot <- started.registry.snapshot
         report <- HealthEndpoints.report[IO](ClusterBootstrap.readiness[IO](started))
+        appearance <- started.uiSettings.get(kui.security.Principal.Anonymous, ClusterId.unsafe("local"))
+        browser <- started.uiSettings.getMessageBrowser(
+          kui.security.Principal.Anonymous,
+          ClusterId.unsafe("local")
+        )
       } yield {
         assertEquals(snapshot.size, 1)
         assertEquals(started.storeMode, "none")
         assertEquals(report.ready, true)
         assertEquals(report.checks.map(_.name), List("process", "config", "store"))
+        assertEquals(appearance, Right(kui.cluster.application.UiAppearance.Default))
+        assertEquals(browser, Right(kui.cluster.application.MessageBrowserSettings.Default))
       }
     }
   }

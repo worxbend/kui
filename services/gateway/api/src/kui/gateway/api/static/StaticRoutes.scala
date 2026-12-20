@@ -1,11 +1,17 @@
 package kui.gateway.api.static
 
-import java.net.{URLConnection, URLDecoder}
-import java.nio.charset.StandardCharsets
+import java.io.ByteArrayOutputStream
+import java.net.{JarURLConnection, URL, URLConnection}
+import java.nio.ByteBuffer
+import java.nio.charset.{CodingErrorAction, StandardCharsets}
+import java.nio.file.{Files, Path}
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 import java.util.{HexFormat, Locale}
+
+import scala.annotation.tailrec
+import scala.util.Try
 
 import cats.effect.kernel.{Async, Sync}
 import cats.syntax.all.*
@@ -138,7 +144,7 @@ object StaticRoutes {
       bootstrap: BootstrapConfig,
       resourcePrefix: String = "/web"
   ): List[ServerEndpoint[Any, F]] =
-    routesWithLoader[F](basePath, bootstrap, resourcePrefix, readClasspathResource)
+    routesWithLoader[F](basePath, bootstrap, resourcePrefix, readClasspathResource(resourcePrefix))
 
   private[static] def routesWithLoader[F[_]: Async](
       basePath: String,
@@ -240,36 +246,22 @@ object StaticRoutes {
       segments: List[String],
       ifNoneMatch: Option[String]
   ): F[Either[(StatusCode, String), Served]] =
-    sanitize(segments) match {
+    sanitizeSegments(segments) match {
       case None =>
-        // A traversal attempt or an otherwise unrepresentable path. Refused outright rather than
-        // resolved and rejected, so that no code path here ever calls `getResourceAsStream` with a
-        // string an attacker chose unfiltered.
+        // A traversal attempt, interior empty segment, control character, or malformed escape. Refused
+        // outright before any classpath lookup.
         Sync[F].pure(Left((StatusCode.BadRequest, "invalid path")))
-      case Some(safe) =>
-        // A trailing slash — `/ui/`, or a real directory nested deeper — produces one trailing empty
-        // segment once tapir splits the path. Dropped here rather than resolved: `getResourceAsStream`
-        // answers a *directory* resource with a stream of its child names, not a 404, so without this a
-        // request for `/ui/` would "succeed" by serving the literal text `index.html` — the directory
-        // listing — as if it were a file.
-        val fileSegments = safe match {
-          case init :+ "" => init
-          case other => other
-        }
-
-        fileSegments match {
-          case Nil => indexOrMissing[F](cache, ifNoneMatch)
-          case nonEmpty =>
-            cache.asset[F](nonEmpty).flatMap {
-              case Some(cached) =>
-                Sync[F].pure(Right(revalidated(cached, ifNoneMatch)))
-              case None if namesAnAsset(nonEmpty.last) =>
-                // A miss on something that is unmistakably a static asset is a real 404, not a route
-                // into the single-page application. See [[namesAnAsset]] for why that distinction
-                // has to be made here.
-                Sync[F].pure(Left((StatusCode.NotFound, s"no such asset: ${nonEmpty.last}")))
-              case None => indexOrMissing[F](cache, ifNoneMatch)
-            }
+      case Some(Nil) => indexOrMissing[F](cache, ifNoneMatch)
+      case Some(nonEmpty) =>
+        cache.asset[F](nonEmpty).flatMap {
+          case Some(cached) =>
+            Sync[F].pure(Right(revalidated(cached, ifNoneMatch)))
+          case None if namesAnAsset(nonEmpty.last) =>
+            // A miss on something that is unmistakably a static asset is a real 404, not a route
+            // into the single-page application. Return a fixed body so attacker-controlled path
+            // segments are never reflected into the response.
+            Sync[F].pure(Left((StatusCode.NotFound, "asset not found")))
+          case None => indexOrMissing[F](cache, ifNoneMatch)
         }
     }
 
@@ -310,23 +302,139 @@ object StaticRoutes {
     * attacker chose unfiltered — on an exploded classpath directory, a `..` really does walk up the
     * filesystem.
     */
-  private def sanitize(segments: List[String]): Option[List[String]] = {
-    val decoded = scala.util.Try(segments.map(URLDecoder.decode(_, StandardCharsets.UTF_8)))
-    decoded.toOption.filter(_.forall(isSafeSegment))
-  }
+  private[static] def sanitizeSegments(segments: List[String]): Option[List[String]] =
+    sanitize(segments).flatMap { safe =>
+      val trimmed = safe.reverse.dropWhile(_.isEmpty).reverse
+      Option.when(!trimmed.exists(_.isEmpty))(trimmed)
+    }
+
+  private def sanitize(segments: List[String]): Option[List[String]] =
+    segments.traverse(percentDecode).filter(_.forall(isSafeSegment))
 
   private def isSafeSegment(segment: String): Boolean =
-    segment != ".." && segment != "." && !segment.contains('\\') && !segment.contains('/') &&
-      !segment.contains(' ')
+    segment != ".." &&
+      segment != "." &&
+      !segment.contains('\\') &&
+      !segment.contains('/') &&
+      !segment.contains(' ') &&
+      !segment.exists(c => c < 0x20 || c == 0x7f || Character.isISOControl(c))
 
-  private def resourcePath(resourcePrefix: String, segments: List[String]): String =
-    (resourcePrefix :: segments).mkString("/").replace("//", "/")
+  private def hexDigit(c: Char): Int =
+    if c >= '0' && c <= '9' then c - '0'
+    else if c >= 'a' && c <= 'f' then c - 'a' + 10
+    else if c >= 'A' && c <= 'F' then c - 'A' + 10
+    else -1
 
-  private def readClasspathResource(path: String): Option[Array[Byte]] =
-    Option(getClass.getResourceAsStream(path)).map { stream =>
-      try stream.readAllBytes()
-      finally stream.close()
+  /** Percent-decodes `%XX` sequences in a path segment as strict UTF-8 without converting `+` to space. */
+  private[static] def percentDecode(segment: String): Option[String] =
+    if !segment.contains('%') then Some(segment)
+    else {
+      val len = segment.length
+      val out = new ByteArrayOutputStream(len)
+
+      @tailrec
+      def loop(i: Int): Boolean =
+        if i >= len then true
+        else if segment.charAt(i) == '%' then
+          if i + 2 >= len then false
+          else {
+            val hi = hexDigit(segment.charAt(i + 1))
+            val lo = hexDigit(segment.charAt(i + 2))
+            if hi < 0 || lo < 0 then false
+            else {
+              out.write((hi << 4) | lo)
+              loop(i + 3)
+            }
+          }
+        else {
+          val nextPct = segment.indexOf('%', i)
+          val end = if nextPct < 0 then len else nextPct
+          val bytes = segment.substring(i, end).getBytes(StandardCharsets.UTF_8)
+          out.write(bytes, 0, bytes.length)
+          loop(end)
+        }
+
+      if !loop(0) then None
+      else
+        Try {
+          StandardCharsets.UTF_8
+            .newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+            .decode(ByteBuffer.wrap(out.toByteArray))
+            .toString
+        }.toOption
     }
+
+  private def normalizePrefix(resourcePrefix: String): String = {
+    val trimmed = resourcePrefix.stripPrefix("/").stripSuffix("/")
+    if trimmed.isEmpty then "/" else s"/$trimmed"
+  }
+
+  private def resourcePath(resourcePrefix: String, segments: List[String]): String = {
+    val prefix = normalizePrefix(resourcePrefix)
+    if prefix == "/" then s"/${segments.mkString("/")}"
+    else s"$prefix/${segments.mkString("/")}"
+  }
+
+  private def allowedFileRoots(normalizedPrefix: String): List[Path] = {
+    val resourceName = normalizedPrefix.stripPrefix("/")
+    val urls = Option(getClass.getClassLoader) match {
+      case Some(loader) =>
+        Try {
+          val enumeration = loader.getResources(resourceName)
+          val builder = List.newBuilder[URL]
+          while enumeration.hasMoreElements do builder += enumeration.nextElement()
+          builder.result()
+        }.getOrElse(Nil)
+      case None =>
+        Option(getClass.getResource(normalizedPrefix)).toList
+    }
+    urls
+      .filter(_.getProtocol == "file")
+      .flatMap(url => Try(Path.of(url.toURI).toRealPath()).toOption)
+      .distinct
+  }
+
+  /** Reads a classpath file under `resourcePrefix`, refusing directories and paths outside the prefix. */
+  private[static] def readClasspathResource(resourcePrefix: String)(path: String): Option[Array[Byte]] = {
+    val normalizedPrefix = normalizePrefix(resourcePrefix)
+    val prefixNoSlash = normalizedPrefix.stripPrefix("/")
+    Option(getClass.getResource(path)).flatMap { url =>
+      url.getProtocol match {
+        case "file" =>
+          val roots = allowedFileRoots(normalizedPrefix)
+          Try(Path.of(url.toURI)).toOption.flatMap { candidate =>
+            if Files.isDirectory(candidate) then None
+            else
+              Try(candidate.toRealPath()).toOption.flatMap { real =>
+                if !Files.isDirectory(real) && Files.isRegularFile(real) &&
+                  roots.exists(root => real.startsWith(root) && real != root)
+                then Try(Files.readAllBytes(real)).toOption
+                else None
+              }
+          }
+        case "jar" =>
+          Try(url.openConnection()).toOption.flatMap {
+            case jarConn: JarURLConnection =>
+              Option(jarConn.getJarEntry)
+                .filter { entry =>
+                  !entry.isDirectory &&
+                  (prefixNoSlash.isEmpty || entry.getName.startsWith(s"$prefixNoSlash/"))
+                }
+                .flatMap { _ =>
+                  Try {
+                    val stream = jarConn.getInputStream
+                    try stream.readAllBytes()
+                    finally stream.close()
+                  }.toOption
+                }
+            case _ => None
+          }
+        case _ => None
+      }
+    }
+  }
 
   private[static] def contentTypeOf(name: String): String =
     extensionOf(name).flatMap(ContentTypes.get).getOrElse {

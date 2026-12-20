@@ -126,9 +126,9 @@ final class AlertTransitionSuite extends KuiIOSuite {
             .map(i => GroupId.unsafe(f"g-$i%04d") -> at.plusSeconds(i.toLong))
             .toMap
         )
-        val extraReports = List.fill(AlertRule.All.size + 3)(
-          RuleReport(AlertRule.DiskUsage, RuleOutcome.evaluated)
-        )
+        val extraReports =
+          AlertRule.All.map(RuleReport(_, RuleOutcome.evaluated)) ++
+            List.fill(3)(RuleReport(AlertRule.DiskUsage, RuleOutcome.evaluated))
         for {
           _ <- store.record(
             cluster,

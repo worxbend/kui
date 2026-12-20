@@ -103,6 +103,14 @@ object MessageWiring {
       queuedPerPool = MaxQueuedPerRegistry
     )
 
+  /** Per-cluster cap on concurrently open browse/track/resend Kafka consumers wired by [[make]]. */
+  val MaxConcurrentBrowseConsumersPerCluster: Int =
+    KafkaBrowseConsumer.DefaultMaxConcurrentPerCluster
+
+  /** Per-cluster cap on concurrently open produce/resend Kafka producers wired by [[make]]. */
+  val MaxConcurrentProducersPerCluster: Int =
+    KafkaRecordProducer.DefaultMaxConcurrentPerCluster
+
   /** Builds everything except the listener.
     *
     * @param clusters
@@ -214,10 +222,14 @@ object MessageWiring {
       // is what stops the first records of the first filtered browse timing out for no visible reason.
       filterEngines <- filterEnginesFor[F](clusters, meter, cacheMetrics)
       filterSource = new CelFilterSource[F](filterEngines)
-      source = new KafkaRecordSource[F](
-        KafkaBrowseConsumer.resource[F](configured.connectionFor, logger),
-        tuning
+      openConsumer <- Resource.eval(
+        KafkaBrowseConsumer.boundedResource[F](
+          configured.connectionFor,
+          logger,
+          MaxConcurrentBrowseConsumersPerCluster
+        )
       )
+      source = new KafkaRecordSource[F](openConsumer, tuning)
       serdeMetrics <- Resource.eval(SerdeMetrics.otel4s[F](meter))
       serdeSource = new ClusterSerdeSource[F](serdes, serdeMetrics)
       // DM-001, ADR-023. The masking engine's first production caller: rules come from this process's
@@ -248,7 +260,13 @@ object MessageWiring {
       // principal the gateway signed and the route verified (ADR-020), so an audit record names the
       // person who made the request rather than a constant this file chose.
       guard = MutationGuard.make[F](profiles, LoggingAuditSink.make[F](logger), logger)
-      producers = KafkaRecordProducer.resource[F](configured.connectionFor, logger)
+      producers <- Resource.eval(
+        KafkaRecordProducer.boundedResource[F](
+          configured.connectionFor,
+          logger,
+          MaxConcurrentProducersPerCluster
+        )
+      )
       produce = ProduceUseCase.make[F](producers, serdeSource, guard)
       // A resend reads through the same record source a browse does, so the seek arithmetic has one
       // implementation, and it is bounded by the same budget a browse is — a copy of ten million

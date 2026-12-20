@@ -291,4 +291,18 @@ final class KsqlPlanTokenSuite extends CatsEffectSuite {
       assertEquals(verified, Right(()))
     }
   }
+
+  test("every token verification refusal populates a FieldError on 'token'") {
+    for {
+      token <- tokens.mint(cluster, statement, expiry)
+      expired <- tokens.verify(cluster, statement, token, expiry.plusSeconds(1))
+      wrongStatement <- tokens.verify(cluster, "DROP TABLE USERS DELETE TOPIC;", token, now)
+      malformed <- tokens.verify(cluster, statement, "not-a-token", now)
+    } yield List(expired, wrongStatement, malformed).foreach { result =>
+      val error = result.left.toOption.getOrElse(fail(s"expected Left, got $result"))
+      assertEquals(error.code, ErrorCode.Validation)
+      assertEquals(error.details.map(_.field), List(Some("token")))
+      assertEquals(error.details.flatMap(_.restrictions), List(error.message))
+    }
+  }
 }

@@ -93,18 +93,38 @@ object Failover {
     * nothing about failover. This replaces the scheme and authority with the chosen one and prefixes the base
     * URL's own path, so a base of `https://host/api` and a request path of `/subjects` becomes
     * `https://host/api/subjects`.
+    *
+    * Operates on `Uri.Segment` values rather than `uri.path` strings so pre-encoded path segments (such as
+    * `%2F`) are not double-encoded and trailing empty segments are preserved.
     */
   def rebase(uri: Uri, base: SafeUrl): Uri =
     Uri.parse(base.value) match {
       case Left(_) => uri
       case Right(baseUri) =>
-        val prefix = baseUri.path.filter(_.nonEmpty)
+        val prefix = nonEmptyPathSegments(baseUri)
+        val reqSegments = uri.pathSegments.segments
+        val finalSegments =
+          if prefix.isEmpty then reqSegments
+          else if reqSegments.isEmpty then prefix
+          else prefix ++ reqSegments
         uri
           .scheme(baseUri.scheme.getOrElse("http"))
           .host(baseUri.host.getOrElse(""))
           .port(baseUri.port)
-          .withPath(prefix ++ uri.path.filter(_.nonEmpty))
+          .withPathSegments(finalSegments)
     }
+
+  private[upstream] def nonEmptyPathSegments(uri: Uri): scala.collection.Seq[Uri.Segment] = {
+    val segments = uri.pathSegments.segments
+    if segments.exists(_.v.isEmpty) then segments.filter(_.v.nonEmpty) else segments
+  }
+
+  private[upstream] def hasSegmentPrefix(
+      segments: scala.collection.Seq[Uri.Segment],
+      prefix: scala.collection.Seq[Uri.Segment]
+  ): Boolean =
+    segments.lengthCompare(prefix) >= 0 &&
+      segments.zip(prefix).forall { case (segment, expected) => segment.encoded == expected.encoded }
 
   private[upstream] val DefaultMaxCauseDepth: Int = UpstreamInstrumentation.MaxCauseDepth
 

@@ -112,17 +112,36 @@ final class ConsumerContractSuite extends ScalaCheckSuite {
   test("everyGoldenFileDecodes") {
     // The reverse direction. Without it a golden file that is not actually valid — a trailing comma, a
     // renamed field — sits there passing every encode test, because an encode test never reads it back.
-    assert(decode[PageDto[GroupSummaryDto]](GoldenDocuments.groupPage).isRight)
-    assert(decode[GroupsResponse](GoldenDocuments.groupsResponse).isRight)
-    assert(decode[GroupsResponse](GoldenDocuments.groupsResponseStale).isRight)
-    assert(decode[GroupDetailDto](GoldenDocuments.groupDetail).isRight)
-    assert(decode[LagDeltaDto](GoldenDocuments.lagDelta).isRight)
-    assert(decode[TopicConsumersDto](GoldenDocuments.topicConsumers).isRight)
-    assert(decode[ResetPlanDto](GoldenDocuments.resetPlan).isRight)
-    assert(decode[ResetPlanRequest](GoldenDocuments.resetPlanRequest).isRight)
-    assert(decode[ResetApplyRequest](GoldenDocuments.resetApplyRequest).isRight)
-    assert(decode[DeletedOffsetsDto](GoldenDocuments.deletedOffsets).isRight)
-    assert(decode[IncompleteDto](GoldenDocuments.incomplete).isRight)
+    val incomplete = ConsumerSamples.unknownLagSummary.incomplete.getOrElse(fail("the sample has none"))
+    assertEquals(decode[PageDto[GroupSummaryDto]](GoldenDocuments.groupPage), Right(ConsumerSamples.page))
+    assertEquals(
+      decode[GroupsResponse](GoldenDocuments.groupsResponse),
+      Right(ConsumerSamples.groupsResponse)
+    )
+    assertEquals(
+      decode[GroupsResponse](GoldenDocuments.groupsResponseStale),
+      Right(ConsumerSamples.groupsResponseStale)
+    )
+    assertEquals(decode[GroupDetailDto](GoldenDocuments.groupDetail), Right(ConsumerSamples.detail))
+    assertEquals(decode[LagDeltaDto](GoldenDocuments.lagDelta), Right(ConsumerSamples.lagDelta))
+    assertEquals(
+      decode[TopicConsumersDto](GoldenDocuments.topicConsumers),
+      Right(ConsumerSamples.topicConsumers)
+    )
+    assertEquals(decode[ResetPlanDto](GoldenDocuments.resetPlan), Right(ConsumerSamples.resetPlan))
+    assertEquals(
+      decode[ResetPlanRequest](GoldenDocuments.resetPlanRequest),
+      Right(ConsumerSamples.resetPlanRequest)
+    )
+    assertEquals(
+      decode[ResetApplyRequest](GoldenDocuments.resetApplyRequest),
+      Right(ConsumerSamples.resetApplyRequest)
+    )
+    assertEquals(
+      decode[DeletedOffsetsDto](GoldenDocuments.deletedOffsets),
+      Right(ConsumerSamples.deletedOffsets)
+    )
+    assertEquals(decode[IncompleteDto](GoldenDocuments.incomplete), Right(incomplete))
   }
 
   /** A coordinator, whole or absent — never half of one, which is the invariant the mapping keeps. */
@@ -209,7 +228,10 @@ final class ConsumerContractSuite extends ScalaCheckSuite {
   }
 
   test("roundTripsForEveryDto") {
+    val incomplete = ConsumerSamples.unknownLagSummary.incomplete.getOrElse(fail("the sample has none"))
     assertRoundTrips("group-page", ConsumerSamples.page)
+    assertRoundTrips("groups-response", ConsumerSamples.groupsResponse)
+    assertRoundTrips("groups-response-stale", ConsumerSamples.groupsResponseStale)
     assertRoundTrips("group-detail", ConsumerSamples.detail)
     assertRoundTrips("lag-delta", ConsumerSamples.lagDelta)
     assertRoundTrips("topic-consumers", ConsumerSamples.topicConsumers)
@@ -217,6 +239,7 @@ final class ConsumerContractSuite extends ScalaCheckSuite {
     assertRoundTrips("reset-plan-request", ConsumerSamples.resetPlanRequest)
     assertRoundTrips("reset-apply-request", ConsumerSamples.resetApplyRequest)
     assertRoundTrips("deleted-offsets", ConsumerSamples.deletedOffsets)
+    assertRoundTrips("incomplete", incomplete)
   }
 
   property("roundTripsForAnyGroupSummary") {

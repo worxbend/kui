@@ -17,6 +17,7 @@ import sttp.model.{Method, StatusCode}
 import sttp.tapir.server.stub4.TapirStubInterpreter
 
 import kui.contracts.capability.ReasonCode
+import kui.contracts.rbac.EndpointAuthorization
 import kui.contracts.{ErrorEnvelope, HttpHeaders, KuiEndpoint, Section}
 import kui.http.principal.{RbacGuard, SecuredRoutes}
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
@@ -34,6 +35,7 @@ import kui.security.{
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 import kui.topic.application.{Planned, TopicAdminUseCase}
+import kui.topic.contract.TopicAdminEndpoints
 import kui.topic.contract.dto.*
 import kui.topic.domain.*
 
@@ -711,5 +713,40 @@ final class TopicAdminRoutesSuite extends KuiIOSuite {
           assertEquals(decodeBody[ErrorEnvelope](rReadOnly).code, ErrorCode.ReadOnly.wire)
         }
       }
+  }
+
+  // ------------------------------------------------------------------ contract-domain parity
+
+  test(
+    "TopicAdminEndpoints operation names, authorization keys, and destructive markers match TopicMutation"
+  ) {
+    val mutationOps = TopicAdminEndpoints.all
+      .flatMap(_.attribute(KuiEndpoint.MutationKey))
+      .map(_.operation)
+      .distinct
+      .sorted
+
+    assertEquals(mutationOps, TopicMutation.All.map(_.operation).sorted)
+
+    TopicAdminEndpoints.all.foreach { endpoint =>
+      val label = endpoint.info.name.getOrElse(endpoint.showPathTemplate())
+      val mutation = endpoint
+        .attribute(KuiEndpoint.MutationKey)
+        .getOrElse(fail(s"$label is missing KuiEndpoint.MutationKey"))
+      val auth = endpoint
+        .attribute(EndpointAuthorization.Key)
+        .getOrElse(fail(s"$label is missing EndpointAuthorization.Key"))
+
+      assertEquals(
+        auth.operation,
+        mutation.operation,
+        s"$label EndpointAuthorization operation drifted from MutationKey operation"
+      )
+    }
+
+    assertEquals(
+      TopicAdminEndpoints.destructive.flatMap(_.attribute(KuiEndpoint.MutationKey)).map(_.operation).sorted,
+      TopicMutation.All.filter(_.destructive).map(_.operation).sorted
+    )
   }
 }

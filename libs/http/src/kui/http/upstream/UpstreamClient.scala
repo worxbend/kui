@@ -292,33 +292,46 @@ object UpstreamClient {
   /** Request tag marking a request whose URI already targets the full configured endpoint path.
     *
     * Used by [[UpstreamCredentials]] when sending OAuth token requests through an [[UpstreamClient]] whose
-    * configured URL is the full token endpoint (e.g. `https://issuer.example/oauth2/token`). Without this,
-    * [[Failover.rebase]] would prepend `baseUri.path` a second time, doubling `/oauth2/token` into
-    * `/oauth2/token/oauth2/token`.
+    * configured URL is the full token endpoint (e.g. `https://issuer.example/oauth2/token`), and by Tapir
+    * clients that build requests against `baseUri` for `RequestDigest` signing. Without this,
+    * [[Failover.rebase]] would prepend `baseUri`'s path a second time, doubling `/oauth2/token` into
+    * `/oauth2/token/oauth2/token` or `/kui/...` into `/kui/kui/...`.
     */
-  private[upstream] val ExactEndpointPathTag: AttributeKey[Boolean] =
+  val ExactEndpointPathTag: AttributeKey[Boolean] =
     new AttributeKey[Boolean]("kui.upstream.exactEndpointPath")
+
+  /** Marks a request whose URI already includes the configured upstream base path so failover rebasing
+    * replaces scheme and authority without prepending the base path a second time.
+    */
+  def withExactEndpointPath[T](request: sttp.client4.Request[T]): sttp.client4.Request[T] =
+    request.attribute(ExactEndpointPathTag, true)
 
   /** Rebases a request tagged with [[ExactEndpointPathTag]] onto `base` without prepending `base`'s path a
     * second time when `uri` already starts with `base`'s path, while staying compatible with empty-path
-    * requests.
+    * requests and preserving per-segment encoding metadata and trailing slashes.
     */
   private[upstream] def rebaseExactEndpoint(uri: Uri, base: SafeUrl): Uri =
     Uri.parse(base.value) match {
       case Left(_) => uri
       case Right(baseUri) =>
-        val basePath = baseUri.path.filter(_.nonEmpty)
-        val reqPath = uri.path.filter(_.nonEmpty)
-        val finalPath =
-          if reqPath.isEmpty then basePath
-          else if reqPath.startsWith(basePath) then reqPath
-          else basePath ++ reqPath
+        val baseSegments = Failover.nonEmptyPathSegments(baseUri)
+        val reqSegments = uri.pathSegments.segments
+        val finalSegments = exactEndpointSegments(reqSegments, baseSegments)
         uri
           .scheme(baseUri.scheme.getOrElse("http"))
           .host(baseUri.host.getOrElse(""))
           .port(baseUri.port)
-          .withPath(finalPath)
+          .withPathSegments(finalSegments)
     }
+
+  private def exactEndpointSegments(
+      reqSegments: scala.collection.Seq[Uri.Segment],
+      baseSegments: scala.collection.Seq[Uri.Segment]
+  ): scala.collection.Seq[Uri.Segment] =
+    if baseSegments.isEmpty then reqSegments
+    else if reqSegments.isEmpty || (reqSegments.sizeIs == 1 && reqSegments.head.v.isEmpty) then baseSegments
+    else if Failover.hasSegmentPrefix(reqSegments, baseSegments) then reqSegments
+    else baseSegments ++ reqSegments
 
   /** Policy refusals — either from the per-call URL check (`UpstreamFailure`) or from the transport's
     * resolved-address check (`HttpTls.AddressRejected`) — must fail immediately without retry backoff or
@@ -363,34 +376,30 @@ object UpstreamClient {
       scheme: String,
       host: String,
       port: Option[Int],
-      nonEmptyPath: Seq[String]
+      nonEmptySegments: scala.collection.Seq[Uri.Segment]
   ) {
     def rebase(uri: Uri): Uri = {
-      val reqPath = nonEmptySegments(uri.path)
-      val finalPath = if nonEmptyPath.isEmpty then reqPath else nonEmptyPath ++ reqPath
+      val reqSegments = uri.pathSegments.segments
+      val finalSegments =
+        if nonEmptySegments.isEmpty then reqSegments
+        else if reqSegments.isEmpty then nonEmptySegments
+        else nonEmptySegments ++ reqSegments
       uri
         .scheme(scheme)
         .host(host)
         .port(port)
-        .withPath(finalPath)
+        .withPathSegments(finalSegments)
     }
 
     def rebaseExactEndpoint(uri: Uri): Uri = {
-      val reqPath = nonEmptySegments(uri.path)
-      val finalPath =
-        if reqPath.isEmpty then nonEmptyPath
-        else if reqPath.startsWith(nonEmptyPath) then reqPath
-        else nonEmptyPath ++ reqPath
+      val finalSegments = exactEndpointSegments(uri.pathSegments.segments, nonEmptySegments)
       uri
         .scheme(scheme)
         .host(host)
         .port(port)
-        .withPath(finalPath)
+        .withPathSegments(finalSegments)
     }
   }
-
-  private def nonEmptySegments(path: Seq[String]): Seq[String] =
-    if path.exists(_.isEmpty) then path.filter(_.nonEmpty) else path
 
   private def parseBase(base: SafeUrl): Option[PreparsedBase] =
     Uri.parse(base.value).toOption.map { baseUri =>
@@ -398,7 +407,7 @@ object UpstreamClient {
         scheme = baseUri.scheme.getOrElse("http"),
         host = baseUri.host.getOrElse(""),
         port = baseUri.port,
-        nonEmptyPath = nonEmptySegments(baseUri.path)
+        nonEmptySegments = Failover.nonEmptyPathSegments(baseUri)
       )
     }
 

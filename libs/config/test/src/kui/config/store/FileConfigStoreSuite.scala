@@ -422,4 +422,32 @@ final class FileConfigStoreSuite extends KuiIOSuite {
       assertEquals(health.unreadableKeys, Nil)
     }
   }
+
+  test("readOnlyPrecomputesSortedLiveRecordsPerSectionAndExcludesTombstones") {
+    val at = java.time.Instant.parse("2026-09-03T10:00:00Z")
+    val cZeta = StoreKey(StoreSection.Cluster, "zeta")
+    val cAlpha = StoreKey(StoreSection.Cluster, "alpha")
+    val cDead = StoreKey(StoreSection.Cluster, "dead")
+    val sGlobal = StoreKey.SettingsGlobal
+    val store = ConfigStore.readOnly[IO](
+      Map(
+        cZeta -> StoreRecord(1, cZeta, 1L, at, "gitops", deleted = false, io.circe.Json.obj()),
+        cAlpha -> StoreRecord(1, cAlpha, 1L, at, "gitops", deleted = false, io.circe.Json.obj()),
+        cDead -> StoreRecord.tombstone(cDead, 2L, "gitops", at),
+        sGlobal -> StoreRecord(1, sGlobal, 1L, at, "gitops", deleted = false, io.circe.Json.obj())
+      ),
+      StoreHealth.ReadOnly("test", Nil)
+    )
+    for {
+      clusters <- store.list(StoreSection.Cluster)
+      settings <- store.list(StoreSection.Settings)
+      alerts <- store.list(StoreSection.Alerts)
+      dead <- store.get(cDead)
+    } yield {
+      assertEquals(clusters.map(_.key.render), List("cluster/alpha", "cluster/zeta"))
+      assertEquals(settings.map(_.key.render), List("settings/global"))
+      assertEquals(alerts, Nil)
+      assertEquals(dead, None)
+    }
+  }
 }

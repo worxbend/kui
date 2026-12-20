@@ -362,4 +362,48 @@ final class PurgeUseCaseSuite extends KuiIOSuite {
       assertEquals(records.head.detail.get("deletedBefore"), Some("1:60"))
     }
   }
+
+  test("plan succeeds even when its auxiliary info logger fails asynchronously or throws synchronously") {
+    def brokenInfoLogger(syncThrow: Boolean): org.typelevel.log4cats.StructuredLogger[IO] = {
+      def failLog: IO[Unit] =
+        if syncThrow then throw new RuntimeException("sync info logger failure")
+        else IO.raiseError(new RuntimeException("async info logger failure"))
+
+      new org.typelevel.log4cats.StructuredLogger[IO] {
+        def error(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def error(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def warn(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def warn(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def info(ctx: Map[String, String])(msg: => String): IO[Unit] = failLog
+        def info(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = failLog
+        def debug(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def debug(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def trace(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def trace(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def error(message: => String): IO[Unit] = IO.unit
+        def error(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def warn(message: => String): IO[Unit] = IO.unit
+        def warn(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def info(message: => String): IO[Unit] = failLog
+        def info(t: Throwable)(message: => String): IO[Unit] = failLog
+        def debug(message: => String): IO[Unit] = IO.unit
+        def debug(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def trace(message: => String): IO[Unit] = IO.unit
+        def trace(t: Throwable)(message: => String): IO[Unit] = IO.unit
+      }
+    }
+
+    import cats.syntax.all.*
+    List(false, true).traverse_ { syncThrow =>
+      for {
+        built <- rig(List(planned(0, 0L, 100L)))
+        profiles = new ProduceRig.Profiles(readOnly = false, known = true)
+        audit <- ProduceRig.RecordingAudit.make
+        logger = brokenInfoLogger(syncThrow)
+        guard = MutationGuard.make[IO](profiles, audit, logger)
+        purge = PurgeUseCase.make[IO](built.deleter, profiles, guard, built.tokens, logger)
+        offer <- purge.plan(ProduceRig.Cluster, ProduceRig.Topic)
+      } yield assert(offer.isRight, s"expected purge plan to succeed with syncThrow=$syncThrow: $offer")
+    }
+  }
 }

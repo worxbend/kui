@@ -1,6 +1,7 @@
 package kui.tools
 
-import java.nio.file.Paths
+import java.nio.charset.StandardCharsets
+import java.nio.file.{Files, Path, Paths}
 import java.util.Locale
 
 import munit.FunSuite
@@ -252,5 +253,73 @@ final class BrowserConstantsSuite extends FunSuite {
       BrowserConstants.jsdoc("closes */ comment\non two\r\nlines"),
       "closes *\\/ comment on two lines"
     )
+  }
+
+  private def withTempDirs[A](body: (Path, Path) => A): A = {
+    val parent = Files.createTempDirectory("kui-browser-constants-test-")
+    val root = Files.createDirectory(parent.resolve("workspace"))
+    val outside = Files.createDirectory(parent.resolve("outside"))
+    try body(root, outside)
+    finally {
+      val stream = Files.walk(parent)
+      try
+        stream.sorted(java.util.Comparator.reverseOrder()).forEach { p =>
+          val _ = Files.deleteIfExists(p)
+        }
+      finally stream.close()
+    }
+  }
+
+  test("run rejects unknown flags, extra args, escaping paths, and symlinks without writing") {
+    withTempDirs { (root, outside) =>
+      val expected = BrowserConstants.render(ErrorCode.values.toList).fold(fail(_), identity)
+
+      // Unknown flags and extra positional args must exit non-zero and never write.
+      val typo = BrowserConstantsMain.run(Array("--chek"), root)
+      assertEquals(typo.status, 1)
+      assertEquals(BrowserConstantsMain.exitStatus(typo), Some(1))
+      assert(!Files.exists(root.resolve("frontend/packages/api/src/constants.generated.ts")))
+
+      val extra = BrowserConstantsMain.run(Array("a.ts", "b.ts"), root)
+      assertEquals(extra.status, 1)
+      assert(!Files.exists(root.resolve("a.ts")))
+
+      // Relative traversal and absolute paths outside the workspace root are refused.
+      val traversal = BrowserConstantsMain.run(Array("../outside/escape.ts"), root)
+      assertEquals(traversal.status, 1)
+      assert(!Files.exists(outside.resolve("escape.ts")))
+
+      val absOutside = BrowserConstantsMain.run(Array(outside.resolve("abs.ts").toString), root)
+      assertEquals(absOutside.status, 1)
+      assert(!Files.exists(outside.resolve("abs.ts")))
+
+      // Symlinked target file pointing outside is refused and leaves the outside file untouched.
+      val outsideFile = Files.writeString(outside.resolve("existing.ts"), "untouched", StandardCharsets.UTF_8)
+      val fileLink = Files.createSymbolicLink(root.resolve("link.ts"), outsideFile)
+      val symlinkTarget = BrowserConstantsMain.run(Array(fileLink.toString), root)
+      assertEquals(symlinkTarget.status, 1)
+      assertEquals(Files.readString(outsideFile, StandardCharsets.UTF_8), "untouched")
+
+      // Symlinked ancestor directory escaping the workspace root is refused even for nested new paths.
+      val dirLink = Files.createSymbolicLink(root.resolve("linked-dir"), outside)
+      val symlinkDir = BrowserConstantsMain.run(Array(dirLink.resolve("nested/out.ts").toString), root)
+      assertEquals(symlinkDir.status, 1)
+      assert(!Files.exists(outside.resolve("nested/out.ts")))
+
+      // Valid confined target writes, passes --check, and detects staleness.
+      val target = root.resolve("frontend/packages/api/src/constants.generated.ts")
+      val wrote = BrowserConstantsMain.run(Array(target.toString), root)
+      assertEquals(wrote.status, 0, wrote.message)
+      assertEquals(BrowserConstantsMain.exitStatus(wrote), None)
+      assertEquals(Files.readString(target, StandardCharsets.UTF_8), expected)
+
+      val checked = BrowserConstantsMain.run(Array(target.toString, "--check"), root)
+      assertEquals(checked.status, 0, checked.message)
+
+      val _ = Files.writeString(target, "// stale\n", StandardCharsets.UTF_8)
+      val stale = BrowserConstantsMain.run(Array(target.toString, "--check"), root)
+      assertEquals(stale.status, 1, stale.message)
+      assertEquals(BrowserConstantsMain.exitStatus(stale), Some(1))
+    }
   }
 }

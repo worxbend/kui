@@ -15,7 +15,7 @@ import kui.kernel.TopicName
   * their serde is wrong for this topic, which is the one thing they need to know.
   *
   * `Fallback` is not one serde among many. It is the terminal case of resolution: it is never a candidate for
-  * auto-detection (`preferable` is always false and it is not a [[SampleDetector]]), it is never returned by
+  * auto-detection (`preferable` and [[SampleDetector.claims]] are always false), it is never returned by
   * `suggest`, and everything else in `libs/serde` is optional in a way that this is not. Every other serde
   * may return `Left`; `Deserializers.withFallback`, which ends here, may not.
   */

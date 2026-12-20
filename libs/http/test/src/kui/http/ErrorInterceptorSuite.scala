@@ -852,6 +852,94 @@ final class ErrorInterceptorSuite extends CatsEffectSuite {
     )
     assertEquals(publicDetail.restrictions, List("expected '2026-01-01', got 'not-a-date'"))
   }
+
+  test(
+    "detailOf bounds and sanitizes non-sensitive Error, Mismatch, and KernelDecodeFailure while preserving short messages"
+  ) {
+    val dummyEndpoint: AnyEndpoint = endpoint.get.in("sanitize-test")
+    val overlong = "x" * 700
+    val injected = "bad\r\nvalue\u2028sep\u2029end\u0000"
+
+    val errorInjected = ErrorInterceptor.detailOf(
+      DecodeFailureContext(
+        failingInput = query[String]("q"),
+        failure = DecodeResult.Error(injected, new IllegalArgumentException(injected)),
+        endpoint = dummyEndpoint,
+        request = dummyRequest
+      )
+    )
+    assertEquals(errorInjected.field, Some("q"))
+    assertEquals(errorInjected.restrictions, List("bad??value?sep?end?"))
+
+    val errorOverlong = ErrorInterceptor.detailOf(
+      DecodeFailureContext(
+        failingInput = query[String]("q"),
+        failure = DecodeResult.Error(overlong, new IllegalArgumentException(overlong)),
+        endpoint = dummyEndpoint,
+        request = dummyRequest
+      )
+    )
+    assertEquals(errorOverlong.restrictions.head.length, 512)
+    assert(errorOverlong.restrictions.head.endsWith("..."), errorOverlong.restrictions.head)
+
+    val mismatchInjected = ErrorInterceptor.detailOf(
+      DecodeFailureContext(
+        failingInput = query[String]("mode"),
+        failure = DecodeResult.Mismatch("fast", injected),
+        endpoint = dummyEndpoint,
+        request = dummyRequest
+      )
+    )
+    assertEquals(mismatchInjected.restrictions, List("expected 'fast', got 'bad??value?sep?end?'"))
+
+    val mismatchOverlong = ErrorInterceptor.detailOf(
+      DecodeFailureContext(
+        failingInput = query[String]("mode"),
+        failure = DecodeResult.Mismatch("fast", overlong),
+        endpoint = dummyEndpoint,
+        request = dummyRequest
+      )
+    )
+    assertEquals(mismatchOverlong.restrictions.head.length, 512)
+    assert(mismatchOverlong.restrictions.head.endsWith("..."), mismatchOverlong.restrictions.head)
+
+    val kernelFailure = kui.contracts.KernelDecodeFailure(
+      kui.kernel.ValidationError.Invariant("clusterId", s"invalid\r\ncluster\u2028$overlong")
+    )
+    val kernelDetail = ErrorInterceptor.detailOf(
+      DecodeFailureContext(
+        failingInput = path[String]("clusterId"),
+        failure = DecodeResult.Error("raw", kernelFailure),
+        endpoint = dummyEndpoint,
+        request = dummyRequest
+      )
+    )
+    assertEquals(kernelDetail.field, Some("clusterId"))
+    assertEquals(kernelDetail.restrictions.head.length, 512)
+    assert(
+      kernelDetail.restrictions.head.startsWith("clusterId is invalid: invalid??cluster?"),
+      kernelDetail.restrictions.head
+    )
+    assert(kernelDetail.restrictions.head.endsWith("..."), kernelDetail.restrictions.head)
+  }
+
+  test("fieldOf extracts FixedHeader name and unwraps single-leaf MappedPair wrappers") {
+    val fixedHeaderInput: EndpointIO[Unit] = header("X-Requested-With", "XMLHttpRequest")
+    val singleLeafInputMapped: EndpointInput[String] =
+      emptyInput.and(query[String]("cursor")).map((s: String) => s)((s: String) => s)
+    val emptyIo: EndpointIO[Unit] = EndpointIO.Empty(Codec.idPlain(), EndpointIO.Info.empty)
+    val singleLeafIoMapped: EndpointIO[String] =
+      emptyIo.and(header[String]("X-Correlation")).map((s: String) => s)((s: String) => s)
+    val multiLeafInputMapped: EndpointInput[String] =
+      query[String]("a").and(query[String]("b")).map { case (a, b) => s"$a:$b" }(s => (s, s))
+
+    assert(singleLeafInputMapped.isInstanceOf[EndpointInput.MappedPair[?, ?, ?, ?]])
+    assert(singleLeafIoMapped.isInstanceOf[EndpointIO.MappedPair[?, ?, ?, ?]])
+    assertEquals(ErrorInterceptor.fieldOf(fixedHeaderInput), Some("X-Requested-With"))
+    assertEquals(ErrorInterceptor.fieldOf(singleLeafInputMapped), Some("cursor"))
+    assertEquals(ErrorInterceptor.fieldOf(singleLeafIoMapped), Some("X-Correlation"))
+    assertEquals(ErrorInterceptor.fieldOf(multiLeafInputMapped), None)
+  }
 }
 
 object ErrorInterceptorSuite {

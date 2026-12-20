@@ -196,7 +196,8 @@ object ClusterProfile {
     }
   }
 
-  private def validateDisplayName(raw: String): ValidatedNel[FieldError, String] = {
+  /** Validates a cluster display name, accumulating length and control-character checks. */
+  def validateDisplayName(raw: String): ValidatedNel[FieldError, String] = {
     val trimmed = raw.trim
 
     val length =
@@ -204,7 +205,7 @@ object ClusterProfile {
       else invalid("displayName", s"must be 1 to $MaxDisplayNameLength non-blank characters")
 
     val control =
-      if trimmed.exists(isControl) then invalid("displayName", "must not contain control characters")
+      if raw.exists(isControl) then invalid("displayName", "must not contain control characters")
       else Validated.validNel(trimmed)
 
     // Both checks run and both can contribute, but the value carried forward is the trimmed name.

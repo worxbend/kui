@@ -1115,4 +1115,61 @@ final class StoreReplaySuite extends KuiIOSuite {
       assertEquals(waiterOutcome._2, Left(StoreError.Unreachable("kafka:9092", "the store is closing")))
     }
   }
+
+  test("storeChangeHubHandlesRepeatedOverflowsAndCanceledParkedSubscribers") {
+    def upsert(i: Int): StoreChange = {
+      val key = StoreKey(StoreSection.Cluster, s"c$i")
+      StoreChange.Upserted(StoreRecord(1, key, 1L, at, "test", deleted = false, Json.obj()))
+    }
+
+    val program = for {
+      hub <- StoreChangeHub.create[IO](maxQueued = 3)
+      parkedSub <- hub.subscribe.compile.drain.start
+      firstSeen <- Deferred[IO, Unit]
+      unblock <- Deferred[IO, Unit]
+      drainedFirst <- Deferred[IO, Unit]
+      seen <- Ref.of[IO, List[StoreChange]](Nil)
+      activeSub <- hub.subscribe
+        .evalTap { change =>
+          seen.update(_ :+ change) >> (change match {
+            case StoreChange.Upserted(rec) if rec.key.id == "c0" =>
+              firstSeen.complete(()).void >> unblock.get
+            case StoreChange.Upserted(rec) if rec.key.id == "c5" =>
+              drainedFirst.complete(()).void
+            case _ => IO.unit
+          })
+        }
+        .compile
+        .drain
+        .start
+      _ <- IO.sleep(1.millisecond)
+      // Cancel the parked subscriber while idle; activeSub must remain unaffected.
+      _ <- parkedSub.cancel
+      _ <- hub.publish(upsert(0))
+      _ <- firstSeen.get
+      // Overflow maxQueued=3 with 5 changes -> 2 missed, c3..c5 retained.
+      _ <- (1 to 5).toList.traverse_(i => hub.publish(upsert(i)))
+      _ <- unblock.complete(())
+      _ <- drainedFirst.get
+      // Next single publish without overflow must NOT emit another Desynchronized marker.
+      _ <- hub.publish(upsert(6))
+      _ <- hub.close
+      _ <- activeSub.joinWithNever.timeout(2.seconds)
+      observed <- seen.get
+    } yield observed
+
+    TestControl.executeEmbed(program).map { observed =>
+      assertEquals(
+        observed,
+        List(
+          upsert(0),
+          StoreChange.Desynchronized(2L),
+          upsert(3),
+          upsert(4),
+          upsert(5),
+          upsert(6)
+        )
+      )
+    }
+  }
 }

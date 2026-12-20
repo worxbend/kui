@@ -682,4 +682,27 @@ final class AdminClientPoolSuite extends KuiIOSuite {
       assertEquals(closed, 0)
     }
   }
+
+  test("factoryFailurePropagatesOriginalErrorAndReleasesMaterializedKeystore") {
+    val factoryBoom = new IllegalStateException("factory boom")
+
+    for {
+      t <- tracker
+      failingFactory: AdminClientPool.Factory[IO] = (_, _, rendered) =>
+        Resource.eval(
+          t.properties.update(_ :+ rendered.unsafeValues) >> IO.raiseError[Admin](factoryBoom)
+        )
+      outcome <- AdminClientPool
+        .resourceWith[IO](AdminMetrics.noop[IO], failingFactory)
+        .use(_.run(withKeystore, "describeCluster")(succeed))
+        .attempt
+      seen <- t.properties.get
+    } yield {
+      assert(outcome.left.exists(_ eq factoryBoom), s"expected original factory error, got $outcome")
+      val path = seen.headOption
+        .flatMap(_.get("ssl.truststore.location"))
+        .getOrElse(fail("no truststore was materialized"))
+      assert(!JFiles.exists(JPath.of(path)), s"$path leaked after factory failure")
+    }
+  }
 }

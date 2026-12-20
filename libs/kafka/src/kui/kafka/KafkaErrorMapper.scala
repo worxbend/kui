@@ -272,6 +272,19 @@ object KafkaErrorMapper {
     }
   }
 
+  /** Converts any failure into a [[SkipReason]], preferring [[suppressible]] and falling back to
+    * [[SkipReason.Failed]] with the code and message from [[map]].
+    */
+  private[kafka] def toSkipReason(
+      operation: String,
+      failure: Throwable,
+      apiTimeoutMs: Long = 0L
+  ): SkipReason =
+    suppressible(failure).getOrElse {
+      val mapped = map(operation, failure, apiTimeoutMs)
+      SkipReason.Failed(mapped.code, mapped.message)
+    }
+
   // ------------------------------------------------------------------ helpers
 
   private val InvalidConfigValuePattern: Regex =

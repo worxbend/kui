@@ -8,7 +8,7 @@ import cats.syntax.all.*
 import fs2.Stream
 
 import kui.kernel.ClusterId
-import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, KuiError}
 import kui.ksql.domain.*
 import kui.security.Principal
 import kui.security.audit.MutationOutcome
@@ -191,7 +191,7 @@ object KsqlUseCases {
           // the trail that describe things that did not happen.
           case Right(statement) if statement.push =>
             ApplicationError
-              .Invalid(PushQueryElsewhere, Nil)
+              .Invalid(PushQueryElsewhere, List(FieldError.of("statement", PushQueryElsewhere)))
               .asLeft[ExecutedStatement]
               .pure[F]
 
@@ -242,7 +242,10 @@ object KsqlUseCases {
 
           case Right(statement) if !statement.push =>
             ApplicationError
-              .Invalid(FinishingQueryElsewhere, Nil)
+              .Invalid(
+                FinishingQueryElsewhere,
+                List(FieldError.of("statement", FinishingQueryElsewhere))
+              )
               .asLeft[Stream[F, Either[KuiError, QueryFrame]]]
               .pure[F]
 
@@ -305,8 +308,8 @@ object KsqlUseCases {
                 identified
                   .toRight(
                     ApplicationError.Invalid(
-                      "KUI cannot identify the exact ksqlDB object and Kafka topic to delete; refresh the objects and plan again",
-                      Nil
+                      UnidentifiedTargetMessage,
+                      List(FieldError.of("statement", UnidentifiedTargetMessage))
                     ): KuiError
                   )
                   .map { case (item, topic, properties) =>
@@ -345,9 +348,8 @@ object KsqlUseCases {
             case None =>
               ApplicationError
                 .Invalid(
-                  "this statement deletes a Kafka topic, so it needs a confirmation: plan it at " +
-                    "POST .../ksql/statements/plan and send the token it answers with",
-                  Nil
+                  MissingConfirmationTokenMessage,
+                  List(FieldError.of("token", MissingConfirmationTokenMessage))
                 )
                 .asLeft[Unit]
                 .pure[F]
@@ -358,15 +360,28 @@ object KsqlUseCases {
                   Clock[F].realTimeInstant.flatMap(now => tokens.verify(cluster, binding, value, now))
                 case _ =>
                   ApplicationError
-                    .Invalid("the destructive target could not be verified; plan again", Nil)
+                    .Invalid(
+                      UnverifiableTargetMessage,
+                      List(FieldError.of("statement", UnverifiableTargetMessage))
+                    )
                     .asLeft[Unit]
                     .pure[F]
               }
           }
     }
 
+  private val UnidentifiedTargetMessage: String =
+    "KUI cannot identify the exact ksqlDB object and Kafka topic to delete; refresh the objects and plan again"
+
+  private val MissingConfirmationTokenMessage: String =
+    "this statement deletes a Kafka topic, so it needs a confirmation: plan it at " +
+      "POST .../ksql/statements/plan and send the token it answers with"
+
+  private val UnverifiableTargetMessage: String =
+    "the destructive target could not be verified; plan again"
+
   private def invalid(problem: StatementProblem): KuiError =
-    ApplicationError.Invalid(problem.message, Nil)
+    ApplicationError.Invalid(problem.message, List(FieldError.of("statement", problem.message)))
 
   /** A cluster that configured no ksqlDB, asked to do something with one.
     *

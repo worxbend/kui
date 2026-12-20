@@ -32,6 +32,60 @@ final class TrustedProxySuite extends KuiIOSuite {
       ClientAddress.resolve("::1", List("2001:db8::1"), Set("0:0:0:0:0:0:0:1")),
       "2001:db8:0:0:0:0:0:1"
     )
+    // A malformed hop encountered before any untrusted IP is reached still falls back to the socket.
+    assertEquals(
+      ClientAddress
+        .resolve("127.0.0.1", List("198.51.100.2, bad-hop, 10.0.0.1"), Set("127.0.0.1", "10.0.0.1")),
+      "127.0.0.1"
+    )
+  }
+
+  test("spoofed non-IP prefixes and overlong prefixes do not force fallback to the trusted proxy IP") {
+    val trusted = Set("127.0.0.1", "10.0.0.1")
+
+    List(
+      "x, 203.0.113.5",
+      "x, 203.0.113.5, 10.0.0.1",
+      ", 203.0.113.5",
+      "example.com, [::1]:8080, 203.0.113.5, 10.0.0.1",
+      (List.fill(40)("192.0.2.1") :+ "203.0.113.5").mkString(", "),
+      (List.fill(40)("spoofed") ++ List("203.0.113.5", "10.0.0.1")).mkString(", ")
+    ).foreach { header =>
+      assertEquals(ClientAddress.resolve("127.0.0.1", List(header), trusted), "203.0.113.5", header)
+    }
+
+    // All-trusted chains remain bounded at 32 hops from the right.
+    val exactly32Trusted = ("10.0.0.2" :: List.fill(31)("10.0.0.1")).mkString(", ")
+    val tooManyTrusted = ("10.0.0.2" :: List.fill(32)("10.0.0.1")).mkString(", ")
+    val trustedThree = Set("127.0.0.1", "10.0.0.1", "10.0.0.2")
+    assertEquals(ClientAddress.resolve("127.0.0.1", List(exactly32Trusted), trustedThree), "10.0.0.2")
+    assertEquals(ClientAddress.resolve("127.0.0.1", List(tooManyTrusted), trustedThree), "127.0.0.1")
+  }
+
+  test("a spoofed X-Forwarded-For prefix cannot collapse a client into the proxy's rate-limit bucket") {
+    val auth = AuthConfig.Default.copy(trustedProxies = Set("127.0.0.1", "::1"))
+    GatewayTestServer.resource(auth = auth).use { server =>
+      for {
+        me <- server.get("/api/v1/auth/me")
+        headers = Map(
+          "Cookie" -> me.header("Set-Cookie").get.takeWhile(_ != ';'),
+          SessionMiddleware.CsrfHeaderName -> decode[AuthMeResponse](me.body).toOption.get.csrfToken
+        )
+        attempt = (xff: String) =>
+          server.postJson(
+            "/api/v1/auth/password",
+            """{"challenge":"x","newPassword":"long-password"}""",
+            headers + ("X-Forwarded-For" -> xff)
+          )
+        spent <- (1 to 10).toList.traverse(_ => attempt("spoofed-prefix, 203.0.113.77"))
+        blocked <- attempt("different-garbage, 203.0.113.77")
+        otherClient <- attempt("203.0.113.88")
+      } yield {
+        assert(spent.forall(_.code.code == 501), spent.map(_.code.code).toString)
+        assertEquals(blocked.code.code, 429, blocked.body)
+        assertEquals(otherClient.code.code, 501, otherClient.body)
+      }
+    }
   }
 
   test("an IPv6 client is budgeted by the /64 it controls and an IPv4 client by its address") {

@@ -8,17 +8,19 @@ import javax.crypto.spec.SecretKeySpec
 
 import scala.concurrent.duration.*
 
-import cats.effect.IO
-import cats.effect.kernel.Ref
+import cats.effect.{IO, Ref, SyncIO}
 import cats.syntax.all.*
+import org.scalacheck.Gen
+import org.scalacheck.Prop.forAll
 
 import kui.consumer.domain.*
 import kui.consumer.domain.fixtures.GroupFixtures
+import kui.kernel.error.{ErrorCode, KuiError}
 import kui.kernel.group.{GroupState, ResetTarget}
-import kui.kernel.{GroupId, Offset, Secret}
+import kui.kernel.{ClusterId, GroupId, Offset, PartitionId, Secret, TopicName, TopicPartition}
 import kui.security.Principal
-import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.{Generators, KuiIOSuite, KuiSuite}
 
 /** Three rules of ADR-045's plan→token→confirm that `MutationSuite` leaves open. Each was found by mutation
   * against `./mill services.consumer.application.test` (48 cases, 5 suites), which stayed green for all
@@ -69,6 +71,18 @@ final class ResetPlanTokenSuite extends KuiIOSuite {
   )
 
   private val tokens: PlanToken[IO] = PlanToken.make[IO](Secret("a-test-key".getBytes("UTF-8")))
+
+  private val InvalidTokenMessage: String =
+    "the reset plan token is not valid; plan the reset again and confirm the plan it returns"
+
+  private def assertInvalidToken(result: Either[KuiError, ResetPlan], context: String): Unit =
+    result match {
+      case Left(error) =>
+        assertEquals(error.code, ErrorCode.Validation, clue = context)
+        assertEquals(error.message, InvalidTokenMessage, clue = context)
+      case Right(plan) =>
+        fail(s"$context: expected invalid token refusal, got $plan")
+    }
 
   // -- the canonical rendering -----------------------------------------------------------------------
 
@@ -151,7 +165,10 @@ final class ResetPlanTokenSuite extends KuiIOSuite {
           case Left(error) =>
             fail(s"groupId '${specialGroup.value}' failed round-trip: $error")
         }
-        assert(wrongGroup.isLeft, s"token for '${specialGroup.value}' accepted for '${group.value}'")
+        assertInvalidToken(
+          wrongGroup,
+          s"token for '${specialGroup.value}' accepted for '${group.value}'"
+        )
       }
     }
   }
@@ -211,8 +228,8 @@ final class ResetPlanTokenSuite extends KuiIOSuite {
           assertEquals(decoded.offsets.map((p, o) => p.partition.value -> o.value), Map(0 -> 42L))
         case Left(error) => fail(s"legacy v1 token failed verification: $error")
       }
-      assert(wrongCluster.isLeft)
-      assert(wrongGroup.isLeft)
+      assertInvalidToken(wrongCluster, "legacy v1 token accepted for wrong cluster")
+      assertInvalidToken(wrongGroup, "legacy v1 token accepted for wrong group")
     }
   }
 
@@ -223,8 +240,8 @@ final class ResetPlanTokenSuite extends KuiIOSuite {
       withTrailingDot <- tokens.verify(ConsumerRig.Cluster, group, s"$token.", now)
       withTwoDots <- tokens.verify(ConsumerRig.Cluster, group, s"$token..", now)
     } yield {
-      assert(withTrailingDot.isLeft, "token with trailing '.' was accepted")
-      assert(withTwoDots.isLeft, "token with trailing '..' was accepted")
+      assertInvalidToken(withTrailingDot, "token with trailing '.' was accepted")
+      assertInvalidToken(withTwoDots, "token with trailing '..' was accepted")
     }
   }
 
@@ -283,7 +300,7 @@ final class ResetPlanTokenSuite extends KuiIOSuite {
       }
       assertEquals(emptyVerified.map(_.partitions), Right(Nil))
       badResults.foreach { (raw, res) =>
-        assert(res.isLeft, s"malformed offsets '$raw' was unexpectedly accepted: $res")
+        assertInvalidToken(res, s"malformed offsets '$raw' was unexpectedly accepted")
       }
     }
   }
@@ -340,9 +357,19 @@ final class ResetPlanTokenSuite extends KuiIOSuite {
         onTheWire.minusMillis(OffsetResetUseCase.TokenTtl.toMillis / 2)
       )
     } yield {
-      assert(wellInside.isRight, "a token halfway through its lifetime was refused")
-      assert(justAlive.isRight, "a token at its own expiry is still good")
-      assert(expired.isLeft, "a token past its expiry was accepted")
+      wellInside match {
+        case Right(decoded) =>
+          assertEquals(decoded.group, group)
+          assertEquals(decoded.offsets, plannedReset.plan.offsets)
+        case Left(err) => fail(s"a token halfway through its lifetime was refused: $err")
+      }
+      justAlive match {
+        case Right(decoded) =>
+          assertEquals(decoded.group, group)
+          assertEquals(decoded.offsets, plannedReset.plan.offsets)
+        case Left(err) => fail(s"a token at its own expiry was refused: $err")
+      }
+      assertInvalidToken(expired, "a token past its expiry was accepted")
     }
   }
 
@@ -391,4 +418,190 @@ final class ResetPlanTokenSuite extends KuiIOSuite {
       guard = MutationGuard.make[IO](profiles, audit, snapshots, logger)
       useCase = OffsetResetUseCase.make[IO](_ => port, guard, profiles, tokens, logger)
     } yield (useCase, audit, port)
+}
+
+/** ScalaCheck invariants for [[PlanToken]]'s v2 wire codec, canonical sorting, and `@tailrec` offset parser.
+  */
+final class PlanTokenPropertiesSuite extends KuiSuite {
+
+  private val InvalidTokenMessage: String =
+    "the reset plan token is not valid; plan the reset again and confirm the plan it returns"
+
+  private val primaryTokens: PlanToken[SyncIO] =
+    PlanToken.make[SyncIO](Secret("plan-token-property-primary-key-32b".getBytes(StandardCharsets.UTF_8)))
+
+  private val otherKeyTokens: PlanToken[SyncIO] =
+    PlanToken.make[SyncIO](Secret("plan-token-property-another-key-32b".getBytes(StandardCharsets.UTF_8)))
+
+  private val clusterGen: Gen[ClusterId] = Generators.validSlug.map(ClusterId.unsafe)
+
+  private val delimiterRichChar: Gen[Char] = Gen.frequency(
+    6 -> Gen.alphaNumChar,
+    2 -> Gen.oneOf('/', '|', ':', ',', '.'),
+    1 -> Gen.asciiPrintableChar
+  )
+
+  private val groupGen: Gen[GroupId] = Gen
+    .frequency(
+      2 -> Gen.chooseNum(1, 64).flatMap(n => Gen.listOfN(n, delimiterRichChar).map(_.mkString)),
+      1 -> Generators.validBoundedName
+    )
+    .map(GroupId.unsafe)
+
+  private val topicGen: Gen[TopicName] = Generators.validTopicName.map(TopicName.unsafe)
+
+  private val specGen: Gen[ResetSpec] = Gen.oneOf(ResetTarget.All).map {
+    case ResetTarget.Earliest => ResetSpec.ToEarliest
+    case ResetTarget.Latest => ResetSpec.ToLatest
+    case ResetTarget.Timestamp => ResetSpec.ToTimestamp(Instant.parse("2026-09-10T00:00:00Z"))
+    case ResetTarget.Offset => ResetSpec.ToOffsets(Map.empty)
+    case ResetTarget.ShiftBy => ResetSpec.ShiftBy(-10L)
+    case ResetTarget.Duration => ResetSpec.ByDuration(5.minutes)
+  }
+
+  private val offsetsMapGen: Gen[Map[PartitionId, Offset]] =
+    for {
+      size <- Gen.chooseNum(0, 24)
+      pairs <- Gen.listOfN(
+        size,
+        for {
+          pid <- Gen.chooseNum(0, 10_000).map(PartitionId.unsafe)
+          offset <- Gen.chooseNum(0L, Long.MaxValue).map(Offset.unsafe)
+        } yield pid -> offset
+      )
+    } yield pairs.toMap
+
+  private val expiresAtGen: Gen[Instant] =
+    Gen.chooseNum(1L, 4_102_444_800_000L).map(Instant.ofEpochMilli)
+
+  private def shuffle[A](items: List[A], seed: Long): List[A] = {
+    val rng = new scala.util.Random(seed)
+    rng.shuffle(items)
+  }
+
+  private def buildPlan(
+      group: GroupId,
+      topic: TopicName,
+      spec: ResetSpec,
+      orderedOffsets: List[(PartitionId, Offset)]
+  ): ResetPlan = {
+    val partitions = orderedOffsets.map { (pid, offset) =>
+      PlannedPartition(TopicPartition(topic, pid), None, offset, None)
+    }
+    ResetPlan(
+      group = group,
+      scope = ResetScope(topic, partitions.map(_.partition).toSet),
+      spec = spec,
+      partitions = partitions,
+      warnings = Nil,
+      computedAt = Instant.EPOCH
+    )
+  }
+
+  private def assertInvalid(result: Either[KuiError, ResetPlan], context: String): Unit =
+    result match {
+      case Left(err) =>
+        assertEquals(err.code, ErrorCode.Validation, clue = context)
+        assertEquals(err.message, InvalidTokenMessage, clue = context)
+      case Right(plan) =>
+        fail(s"$context: expected invalid token, got $plan")
+    }
+
+  private def tamperToken(token: String, index: Int): String = {
+    val chars = token.toCharArray
+    val pos = math.floorMod(index, chars.length)
+    val orig = chars(pos)
+    // Pick a different base64url character (never '.', so the 2-part shape stays intact when tampering
+    // payload or signature bytes).
+    val replacement =
+      if orig == '.' then 'A'
+      else if orig == 'A' then 'B'
+      else 'A'
+    chars(pos) = replacement
+    new String(chars)
+  }
+
+  property("PlanToken v2 round-trips losslessly and mints permutation-invariant token bytes") {
+    val gen = for {
+      cluster <- clusterGen
+      group <- groupGen
+      topic <- topicGen
+      spec <- specGen
+      offsets <- offsetsMapGen
+      expiresAt <- expiresAtGen
+      seed1 <- Gen.long
+      seed2 <- Gen.long
+    } yield (cluster, group, topic, spec, offsets, expiresAt, seed1, seed2)
+
+    forAll(gen) { (cluster, group, topic, spec, offsets, expiresAt, seed1, seed2) =>
+      val plan1 = buildPlan(group, topic, spec, shuffle(offsets.toList, seed1))
+      val plan2 = buildPlan(group, topic, spec, shuffle(offsets.toList, seed2))
+
+      val token1 = primaryTokens.mint(cluster, plan1, expiresAt).unsafeRunSync()
+      val token2 = primaryTokens.mint(cluster, plan2, expiresAt).unsafeRunSync()
+      assertEquals(token1, token2, "identical plans in different partition orders must mint equal tokens")
+
+      val verifiedAtBoundary = primaryTokens.verify(cluster, group, token1, expiresAt).unsafeRunSync()
+      val verifiedBefore =
+        primaryTokens.verify(cluster, group, token1, expiresAt.minusMillis(1L)).unsafeRunSync()
+
+      val expectedOffsets = offsets.map((pid, off) => TopicPartition(topic, pid) -> off)
+      val expectedPartitionOrder = offsets.keys.map(_.value).toList.sorted
+
+      List(verifiedAtBoundary, verifiedBefore).foreach {
+        case Right(decoded) =>
+          assertEquals(decoded.group, group)
+          assertEquals(decoded.scope.topic, topic)
+          assertEquals(decoded.spec.target, spec.target)
+          assertEquals(decoded.partitions.map(_.partition.partition.value), expectedPartitionOrder)
+          assertEquals(decoded.offsets, expectedOffsets)
+          assertEquals(decoded.scope.partitions, expectedOffsets.keySet)
+        case Left(err) =>
+          fail(s"valid token failed verification: $err")
+      }
+    }
+  }
+
+  property(
+    "PlanToken rejects tampering, wrong cluster, wrong group, wrong key, and expiry with uniform error"
+  ) {
+    val gen = for {
+      cluster <- clusterGen
+      otherCluster <- clusterGen.suchThat(_ != cluster)
+      group <- groupGen
+      otherGroup <- groupGen.suchThat(_ != group)
+      topic <- topicGen
+      spec <- specGen
+      offsets <- offsetsMapGen
+      expiresAt <- expiresAtGen
+      tamperPos <- Gen.chooseNum(0, 1000)
+    } yield (cluster, otherCluster, group, otherGroup, topic, spec, offsets, expiresAt, tamperPos)
+
+    forAll(gen) { (cluster, otherCluster, group, otherGroup, topic, spec, offsets, expiresAt, tamperPos) =>
+      val plan = buildPlan(group, topic, spec, offsets.toList)
+      val token = primaryTokens.mint(cluster, plan, expiresAt).unsafeRunSync()
+
+      assertInvalid(
+        primaryTokens.verify(cluster, group, token, expiresAt.plusMillis(1L)).unsafeRunSync(),
+        "expired token"
+      )
+      assertInvalid(
+        primaryTokens.verify(otherCluster, group, token, expiresAt).unsafeRunSync(),
+        "wrong cluster"
+      )
+      assertInvalid(
+        primaryTokens.verify(cluster, otherGroup, token, expiresAt).unsafeRunSync(),
+        "wrong group"
+      )
+      assertInvalid(
+        otherKeyTokens.verify(cluster, group, token, expiresAt).unsafeRunSync(),
+        "wrong signing key"
+      )
+      val tampered = tamperToken(token, tamperPos)
+      assertInvalid(
+        primaryTokens.verify(cluster, group, tampered, expiresAt).unsafeRunSync(),
+        s"tampered token at pos=$tamperPos"
+      )
+    }
+  }
 }

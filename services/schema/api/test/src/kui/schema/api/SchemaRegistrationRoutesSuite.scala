@@ -1035,4 +1035,112 @@ final class SchemaRegistrationRoutesSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("SchemaMapping.references and mutation routes accumulate FieldErrors and reject C1/U+2028/U+2029") {
+    val badRefs = List(
+      SchemaReferenceDto("bad\u0085name", Subject.unsafe("orders\u2028value"), 0),
+      SchemaReferenceDto("line\u2029sep", Subject.unsafe("a/b"), -2)
+    )
+    val directRefs = SchemaMapping.references(badRefs)
+    assertEquals(
+      directRefs.left.toOption.map(_.details.flatMap(_.field)),
+      Some(
+        List(
+          "references[0].name",
+          "references[0].subject",
+          "references[0].version",
+          "references[1].name",
+          "references[1].subject",
+          "references[1].version"
+        )
+      )
+    )
+
+    val singleBadRef = SchemaMapping.references(
+      List(SchemaReferenceDto("bad\u009fname", Subject.unsafe("address-value"), 1))
+    )
+    assertEquals(
+      singleBadRef.left.toOption.map(_.message),
+      Some("references[0].name must not contain control characters")
+    )
+    assertEquals(
+      singleBadRef.left.toOption.map(_.details.flatMap(_.field)),
+      Some(List("references[0].name"))
+    )
+
+    def detailFields(response: Response[String]): List[String] =
+      body(response).hcursor
+        .downField("details")
+        .values
+        .toList
+        .flatten
+        .flatMap(_.hcursor.get[Option[String]]("field").toOption.flatten)
+
+    val badRegReq = request.copy(references = badRefs)
+    val badCheckReq = CompatibilityCheckRequest(
+      schemaType = "AVRO",
+      definition = request.definition,
+      references = badRefs
+    )
+
+    server().use { (backend, registry, _) =>
+      for {
+        regRes <- post(
+          backend,
+          s"/internal/v1/clusters/${cluster.value}/schemas/subjects/a%2fb/versions",
+          badRegReq
+        )
+        compatRes <- putCompat(
+          backend,
+          subjectCompatPath(cluster, "a%2fb"),
+          "BOGUS_LEVEL",
+          roles = Set.empty
+        )
+        checkRes <- checkPost(
+          backend,
+          s"/internal/v1/clusters/${cluster.value}/schemas/subjects/a%2fb/versions/bogus/compatibility",
+          badCheckReq
+        )
+        proposals <- registry.proposals.get
+        subjectWrites <- registry.subjectWrites.get
+        checked <- registry.checked.get
+      } yield {
+        assertEquals(regRes.code.code, 400, regRes.body)
+        assertEquals(
+          detailFields(regRes),
+          List(
+            "subject",
+            "references[0].name",
+            "references[0].subject",
+            "references[0].version",
+            "references[1].name",
+            "references[1].subject",
+            "references[1].version"
+          )
+        )
+
+        assertEquals(compatRes.code.code, 400, compatRes.body)
+        assertEquals(detailFields(compatRes), List("subject", "level"))
+
+        assertEquals(checkRes.code.code, 400, checkRes.body)
+        assertEquals(
+          detailFields(checkRes),
+          List(
+            "subject",
+            "version",
+            "references[0].name",
+            "references[0].subject",
+            "references[0].version",
+            "references[1].name",
+            "references[1].subject",
+            "references[1].version"
+          )
+        )
+
+        assertEquals(proposals, Nil)
+        assertEquals(subjectWrites, Nil)
+        assertEquals(checked, Nil)
+      }
+    }
+  }
 }

@@ -85,8 +85,9 @@ abstract class SimpleSerde[F[_]](using F: Applicative[F]) extends Serde[F] with 
   * `Array[Byte]` in the signature that the Schema-Registry serde — the one serde for which the topic-level
   * question is the meaningful one — has no use for.
   *
-  * A serde that is not a detector is never auto-detected. That is deliberate for `Base64` and `Hex`, which
-  * can render literally any bytes and so would win every detection if they were allowed to compete.
+  * A serde that is not a detector, or whose [[claims]] always returns `false`, is never auto-detected from a
+  * sample. `Base64` and `Hex` extend [[SimpleSerde]] and return `false` from `claims` because they can render
+  * literally any bytes and would otherwise win every detection if they were allowed to compete.
   */
 trait SampleDetector {
 

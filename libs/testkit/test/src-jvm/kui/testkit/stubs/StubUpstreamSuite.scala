@@ -38,14 +38,26 @@ final class StubUpstreamSuite extends KuiIOSuite {
     }
   }
 
-  test("a refused connection raises, the way a real one does") {
+  test("a refused connection raises a ConnectException, the way a real socket does") {
+    assert((new StubUpstream.ConnectionRefusedException).isInstanceOf[java.net.ConnectException])
+
     for {
       stub <- StubUpstream(UpstreamBehaviour.ConnectionRefused)
       result <- request.send(stub.backend).attempt
-    } yield assert(
-      result.left.exists(_.isInstanceOf[StubUpstream.ConnectionRefusedException]),
-      s"expected a refused connection, got $result"
-    )
+    } yield {
+      val rootCause = result.left.toOption.map {
+        case wrapped: SttpClientException.ConnectException => wrapped.getCause
+        case other => other
+      }
+      assert(
+        rootCause.exists(_.isInstanceOf[StubUpstream.ConnectionRefusedException]),
+        s"expected a refused connection, got $result"
+      )
+      assert(
+        rootCause.exists(_.isInstanceOf[java.net.ConnectException]),
+        s"expected a ConnectException, got $result"
+      )
+    }
   }
 
   test("a slow upstream takes the exact simulated duration it was told to") {
@@ -60,11 +72,16 @@ final class StubUpstreamSuite extends KuiIOSuite {
     }
   }
 
-  test("every call is recorded, which is how a retry count is asserted") {
+  test("every call is recorded with its outbound headers, which is how retries and headers are asserted") {
     for {
       stub <- StubUpstream(UpstreamBehaviour.Ok(Json.obj()))
-      _ <- request.send(stub.backend)
-      _ <- request.post(uri"http://upstream.internal/things").body("{}").send(stub.backend)
+      _ <- request.header("X-Kui-Correlation-Id", "corr-1").send(stub.backend)
+      _ <- request
+        .post(uri"http://upstream.internal/things")
+        .header("X-Custom", "one", DuplicateHeaderBehavior.Add)
+        .header("X-Custom", "two", DuplicateHeaderBehavior.Add)
+        .body("{}")
+        .send(stub.backend)
       seen <- stub.requests
       _ <- stub.reset
       none <- stub.requests
@@ -74,7 +91,16 @@ final class StubUpstreamSuite extends KuiIOSuite {
         seen.map(_.uri),
         List("http://upstream.internal/health", "http://upstream.internal/things")
       )
+      assertEquals(seen.head.header("x-kui-correlation-id"), Some("corr-1"))
+      assertEquals(seen(1).header("X-CUSTOM"), Some("one"))
+      assertEquals(seen(1).headerValues("x-custom"), List("one", "two"))
+      assertEquals(seen(1).header("X-Missing"), None)
       assertEquals(none, Nil)
+
+      // 3-arg source/binary compatibility
+      val legacy = RecordedRequest("GET", "http://upstream.internal/health", "")
+      assertEquals(legacy.headers, Nil)
+      assertEquals(new RecordedRequest("GET", "http://upstream.internal/health", ""), legacy)
     }
   }
 }

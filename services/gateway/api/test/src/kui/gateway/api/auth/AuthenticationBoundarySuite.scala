@@ -221,15 +221,25 @@ final class AuthenticationBoundarySuite extends KuiIOSuite {
         yaml <- server.get("/api/docs/docs.yaml")
         merged <- server.get("/api/v1/openapi.json")
         headers <- signedIn(server)
+        uiSignedIn <- server.get("/api/docs/", headers)
         yamlSignedIn <- server.get("/api/docs/docs.yaml", headers)
         mergedSignedIn <- server.get("/api/v1/openapi.json", headers)
       } yield {
         List(ui, uiAssets, yaml, merged).foreach { response =>
           assertEquals(response.code.code, 401, response.body)
           assertEquals(codeOf(response.body), "KUI-UNAUTHENTICATED")
+          assertEquals(response.header("Cache-Control"), Some("no-store"))
+          assertEquals(response.header("X-Content-Type-Options"), Some("nosniff"))
         }
+        assertEquals(uiSignedIn.code.code, 200, uiSignedIn.body)
+        assertEquals(uiSignedIn.header("Cache-Control"), Some("no-store"))
+        assertEquals(uiSignedIn.header("X-Content-Type-Options"), Some("nosniff"))
         assertEquals(yamlSignedIn.code.code, 200, yamlSignedIn.body)
+        assertEquals(yamlSignedIn.header("Cache-Control"), Some("no-store"))
+        assertEquals(yamlSignedIn.header("X-Content-Type-Options"), Some("nosniff"))
         assertEquals(mergedSignedIn.code.code, 200, mergedSignedIn.body)
+        assertEquals(mergedSignedIn.header("Cache-Control"), Some("no-store"))
+        assertEquals(mergedSignedIn.header("X-Content-Type-Options"), Some("nosniff"))
       }
     }
   }

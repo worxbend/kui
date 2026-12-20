@@ -128,7 +128,7 @@ final private[infrastructure] case class AlertProjection(
           events = AlertProjection.bounded(byId.values.toVector, at, retention),
           ruleState = AlertProjection.boundRuleState(evaluation.state),
           evaluatedAt = Some(at),
-          reports = evaluation.reports.take(AlertRule.All.size)
+          reports = evaluation.reports.distinctBy(_.rule).take(AlertRule.All.size)
         )
       )
     }

@@ -4,6 +4,7 @@ import scala.concurrent.duration.DurationInt
 
 import cats.Functor
 import cats.effect.kernel.Deferred
+import cats.effect.testkit.TestControl
 import cats.effect.{IO, Ref}
 import cats.syntax.all.*
 
@@ -297,32 +298,34 @@ final class LoginUseCaseSuite extends KuiIOSuite {
   }
 
   test("a cancellation requested while recording a login audit entry still completes the audit write") {
-    for {
-      auditStarted <- Deferred[IO, Unit]
-      releaseAudit <- Deferred[IO, Unit]
-      auditCanceled <- Ref.of[IO, Boolean](false)
-      records <- Ref.of[IO, List[AuthenticationRecord]](Nil)
-      users <- FakeDirectory.make(List(account()))
-      hasher <- FakeHasher.make
-      challenges <- SingleUseTokens.make[IO, UserName]()
-      logger <- FakeStructuredLogger[IO]
-      blockingAudit = new AuthAuditSink[IO] {
-        def record(entry: AuthenticationRecord): IO[Unit] =
-          (auditStarted.complete(()) >> releaseAudit.get >> records.update(_ :+ entry))
-            .onCancel(auditCanceled.set(true))
+    TestControl.executeEmbed {
+      for {
+        auditStarted <- Deferred[IO, Unit]
+        releaseAudit <- Deferred[IO, Unit]
+        auditCanceled <- Ref.of[IO, Boolean](false)
+        records <- Ref.of[IO, List[AuthenticationRecord]](Nil)
+        users <- FakeDirectory.make(List(account()))
+        hasher <- FakeHasher.make
+        challenges <- SingleUseTokens.make[IO, UserName]()
+        logger <- FakeStructuredLogger[IO]
+        blockingAudit = new AuthAuditSink[IO] {
+          def record(entry: AuthenticationRecord): IO[Unit] =
+            (auditStarted.complete(()) >> releaseAudit.get >> records.update(_ :+ entry))
+              .onCancel(auditCanceled.set(true))
+        }
+        login = new LoginUseCase[IO](formConfig(), users, hasher, challenges, blockingAudit, logger)
+        running <- login(Credentials("ada", Secret("correct horse battery staple"))).start
+        _ <- auditStarted.get
+        cancelling <- running.cancel.start
+        _ <- IO.sleep(1.milli)
+        _ <- releaseAudit.complete(())
+        _ <- cancelling.joinWithNever
+        wasCanceled <- auditCanceled.get
+        entries <- records.get
+      } yield {
+        assertEquals(wasCanceled, false, "login audit write must be uncancelable")
+        assertEquals(entries.map(_.outcome), List(MutationOutcome.Succeeded))
       }
-      login = new LoginUseCase[IO](formConfig(), users, hasher, challenges, blockingAudit, logger)
-      running <- login(Credentials("ada", Secret("correct horse battery staple"))).start
-      _ <- auditStarted.get
-      cancelling <- running.cancel.start
-      _ <- IO.sleep(20.millis)
-      _ <- releaseAudit.complete(())
-      _ <- cancelling.joinWithNever
-      wasCanceled <- auditCanceled.get
-      entries <- records.get
-    } yield {
-      assertEquals(wasCanceled, false, "login audit write must be uncancelable")
-      assertEquals(entries.map(_.outcome), List(MutationOutcome.Succeeded))
     }
   }
 }
@@ -534,40 +537,42 @@ final class ChangePasswordUseCaseSuite extends KuiIOSuite {
   }
 
   test("a cancellation requested while recording a succeeded password change still records Succeeded once") {
-    for {
-      auditStarted <- Deferred[IO, Unit]
-      releaseAudit <- Deferred[IO, Unit]
-      auditCanceled <- Ref.of[IO, Boolean](false)
-      records <- Ref.of[IO, List[AuthenticationRecord]](Nil)
-      users <- FakeDirectory.make(List(account(mustChangePassword = true)))
-      hasher <- FakeHasher.make
-      challenges <- SingleUseTokens.make[IO, UserName]()
-      logger <- FakeStructuredLogger[IO]
-      blockingAudit = new AuthAuditSink[IO] {
-        def record(entry: AuthenticationRecord): IO[Unit] =
-          if entry.event == AuthenticationEvent.PasswordChange then
-            (auditStarted.complete(()) >> releaseAudit.get >> records.update(_ :+ entry))
-              .onCancel(auditCanceled.set(true))
-          else records.update(_ :+ entry)
+    TestControl.executeEmbed {
+      for {
+        auditStarted <- Deferred[IO, Unit]
+        releaseAudit <- Deferred[IO, Unit]
+        auditCanceled <- Ref.of[IO, Boolean](false)
+        records <- Ref.of[IO, List[AuthenticationRecord]](Nil)
+        users <- FakeDirectory.make(List(account(mustChangePassword = true)))
+        hasher <- FakeHasher.make
+        challenges <- SingleUseTokens.make[IO, UserName]()
+        logger <- FakeStructuredLogger[IO]
+        blockingAudit = new AuthAuditSink[IO] {
+          def record(entry: AuthenticationRecord): IO[Unit] =
+            if entry.event == AuthenticationEvent.PasswordChange then
+              (auditStarted.complete(()) >> releaseAudit.get >> records.update(_ :+ entry))
+                .onCancel(auditCanceled.set(true))
+            else records.update(_ :+ entry)
+        }
+        config = formConfig()
+        login = new LoginUseCase[IO](config, users, hasher, challenges, blockingAudit, logger)
+        change = new ChangePasswordUseCase[IO](config, users, hasher, challenges, blockingAudit)
+        first <- login(Credentials("ada", Secret("correct horse battery staple")))
+        running <- change(challengeFrom(first), Secret("a much longer new password")).start
+        _ <- auditStarted.get
+        cancelling <- running.cancel.start
+        _ <- IO.sleep(1.milli)
+        _ <- releaseAudit.complete(())
+        _ <- cancelling.joinWithNever
+        wasCanceled <- auditCanceled.get
+        entries <- records.get
+      } yield {
+        assertEquals(wasCanceled, false, "audit write must be uncancelable")
+        assertEquals(
+          entries.filter(_.event == AuthenticationEvent.PasswordChange).map(_.outcome),
+          List(MutationOutcome.Succeeded)
+        )
       }
-      config = formConfig()
-      login = new LoginUseCase[IO](config, users, hasher, challenges, blockingAudit, logger)
-      change = new ChangePasswordUseCase[IO](config, users, hasher, challenges, blockingAudit)
-      first <- login(Credentials("ada", Secret("correct horse battery staple")))
-      running <- change(challengeFrom(first), Secret("a much longer new password")).start
-      _ <- auditStarted.get
-      cancelling <- running.cancel.start
-      _ <- IO.sleep(20.millis)
-      _ <- releaseAudit.complete(())
-      _ <- cancelling.joinWithNever
-      wasCanceled <- auditCanceled.get
-      entries <- records.get
-    } yield {
-      assertEquals(wasCanceled, false, "audit write must be uncancelable")
-      assertEquals(
-        entries.filter(_.event == AuthenticationEvent.PasswordChange).map(_.outcome),
-        List(MutationOutcome.Succeeded)
-      )
     }
   }
 

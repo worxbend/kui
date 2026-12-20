@@ -3,6 +3,7 @@ package kui.config
 import java.net.{InetAddress, URI}
 import java.util.Locale
 
+import scala.annotation.tailrec
 import scala.util.Try
 
 import kui.kernel.ValidationError
@@ -207,27 +208,29 @@ object SafeUrl {
       host: String,
       raw: String,
       policy: UrlPolicy
-  ): Either[ValidationError, Unit] = {
-    val safe = redactUserInfo(raw)
-    classify(host) match {
-      case HostClass.Loopback if !policy.allowLoopback =>
-        Left(
-          ValidationError.Invariant(
-            Field,
-            s"'$safe' points at this machine; a loopback address is only allowed in development"
+  ): Either[ValidationError, Unit] =
+    if policy.allowLoopback && policy.allowPrivate then Right(())
+    else
+      classify(host) match {
+        case HostClass.Loopback if !policy.allowLoopback =>
+          val safe = redactUserInfo(raw)
+          Left(
+            ValidationError.Invariant(
+              Field,
+              s"'$safe' points at this machine; a loopback address is only allowed in development"
+            )
           )
-        )
-      case HostClass.NotPubliclyRoutable if !policy.allowPrivate =>
-        Left(
-          ValidationError.Invariant(
-            Field,
-            s"'$safe' is a private, link-local or cloud-metadata address; those are refused so that " +
-              "a mistyped or hostile URL cannot make KUI read a network's internal endpoints"
+        case HostClass.NotPubliclyRoutable if !policy.allowPrivate =>
+          val safe = redactUserInfo(raw)
+          Left(
+            ValidationError.Invariant(
+              Field,
+              s"'$safe' is a private, link-local or cloud-metadata address; those are refused so that " +
+                "a mistyped or hostile URL cannot make KUI read a network's internal endpoints"
+            )
           )
-        )
-      case _ => Right(())
-    }
-  }
+        case _ => Right(())
+      }
 
   /** Where a URL's host leads, decided without DNS and without consulting this machine's interfaces. */
   private enum HostClass derives CanEqual {
@@ -403,8 +406,15 @@ object SafeUrl {
     else None
   }
 
-  private def isZeroRange(bytes: Array[Byte], start: Int, endExclusive: Int): Boolean =
-    (start until endExclusive).forall(i => bytes(i) == 0)
+  private def isZeroRange(bytes: Array[Byte], start: Int, endExclusive: Int): Boolean = {
+    @tailrec
+    def loop(i: Int): Boolean =
+      if i >= endExclusive then true
+      else if bytes(i) != 0 then false
+      else loop(i + 1)
+
+    loop(start)
+  }
 
   private def isReservedFirstOctet(host: String): Boolean =
     host.indexOf('.') match {
@@ -412,16 +422,35 @@ object SafeUrl {
       case _ => false
     }
 
-  private def isCarrierGradeOrPrivate172(host: String): Boolean =
-    host.split('.').toList match {
-      case first :: second :: _ :: _ :: Nil =>
-        (first, second.toIntOption) match {
-          case ("172", Some(octet)) => octet >= 16 && octet <= 31
-          case ("100", Some(octet)) => octet >= 64 && octet <= 127
-          case _ => false
+  private def isCarrierGradeOrPrivate172(host: String): Boolean = {
+    val is172 = host.startsWith("172.")
+    val is100 = !is172 && host.startsWith("100.")
+    if !is172 && !is100 then false
+    else {
+      @tailrec
+      def trimTrailingDots(end: Int): Int =
+        if end > 0 && host.charAt(end - 1) == '.' then trimTrailingDots(end - 1) else end
+
+      val end = trimTrailingDots(host.length)
+      val dot2 = host.indexOf('.', 4)
+      if dot2 < 0 || dot2 >= end then false
+      else {
+        val dot3 = host.indexOf('.', dot2 + 1)
+        if dot3 < 0 || dot3 >= end then false
+        else {
+          val dot4 = host.indexOf('.', dot3 + 1)
+          if dot4 >= 0 && dot4 < end then false
+          else
+            host.substring(4, dot2).toIntOption match {
+              case Some(octet) =>
+                if is172 then octet >= 16 && octet <= 31
+                else octet >= 64 && octet <= 127
+              case None => false
+            }
         }
-      case _ => false
+      }
     }
+  }
 
   /** The address `host` denotes, if and only if `host` is an address literal; `None` for a name, and for an
     * IPv6 literal that does not parse.
@@ -448,48 +477,72 @@ object SafeUrl {
   private def ipv4Address(name: String): Option[InetAddress] =
     ipv4Literal(name).flatMap(bytes => Try(InetAddress.getByAddress(bytes)).toOption)
 
-  /** An ASCII digit of `radix`. `Character.digit` alone also accepts the digits of other scripts, which no
-    * resolver reads as numbers.
+  /** An ASCII digit value in `radix`, or `-1` if `c` is not a valid ASCII digit for `radix`.
+    * `Character.digit` alone also accepts the digits of other scripts, which no resolver reads as numbers.
     */
-  private def isDigitIn(radix: Int)(c: Char): Boolean =
-    c < 0x80 && Character.digit(c, radix) >= 0
+  private def asciiDigit(c: Char, radix: Int): Int = {
+    val d =
+      if c >= '0' && c <= '9' then c - '0'
+      else if c >= 'a' && c <= 'f' then c - 'a' + 10
+      else if c >= 'A' && c <= 'F' then c - 'A' + 10
+      else -1
+    if d >= 0 && d < radix then d else -1
+  }
 
   /** `inet_aton` semantics: one to four parts, each decimal, hexadecimal (`0x…`) or octal (`0…`), with the
     * last part supplying every byte the earlier parts did not. This is what the C library, and therefore
     * every operating system resolver, accepts — `2130706433`, `0x7f.1` and `127.1` are all `127.0.0.1`.
     */
   private def ipv4Literal(host: String): Option[Array[Byte]] = {
-    val parts = host.split("\\.", -1).toList
-    if parts.isEmpty || parts.sizeIs > 4 then None
-    else
-      allParts(parts).flatMap { values =>
-        val leading = values.init
-        val trailing = values.last
-        val trailingLimit = 1L << (8 * (4 - leading.size))
-        if leading.exists(_ > 255L) || trailing >= trailingLimit then None
-        else {
-          val packed = leading.zipWithIndex.foldLeft(trailing) { case (acc, (value, index)) =>
-            acc | (value << (8 * (3 - index)))
+    val len = host.length
+    if len == 0 then None
+    else {
+      val firstChar = host.charAt(0)
+      if firstChar < '0' || firstChar > '9' then None
+      else {
+        @tailrec
+        def loop(pos: Int, partIndex: Int, packed: Long): Option[Array[Byte]] = {
+          val dotAt = host.indexOf('.', pos)
+          if dotAt >= 0 then
+            if partIndex == 3 then None
+            else {
+              val value = parseUnsignedPart(host, pos, dotAt)
+              if value < 0L || value > 255L then None
+              else loop(dotAt + 1, partIndex + 1, packed | (value << (8 * (3 - partIndex))))
+            }
+          else {
+            val value = parseUnsignedPart(host, pos, len)
+            val trailingLimit = 1L << (8 * (4 - partIndex))
+            if value < 0L || value >= trailingLimit then None
+            else {
+              val finalPacked = packed | value
+              Some(
+                Array(
+                  ((finalPacked >> 24) & 0xff).toByte,
+                  ((finalPacked >> 16) & 0xff).toByte,
+                  ((finalPacked >> 8) & 0xff).toByte,
+                  (finalPacked & 0xff).toByte
+                )
+              )
+            }
           }
-          Some(
-            Array(
-              ((packed >> 24) & 0xff).toByte,
-              ((packed >> 16) & 0xff).toByte,
-              ((packed >> 8) & 0xff).toByte,
-              (packed & 0xff).toByte
-            )
-          )
         }
+
+        loop(0, 0, 0L)
       }
+    }
   }
 
-  private def unsignedPart(part: String): Option[Long] =
-    if part.isEmpty then None
-    else if part.startsWith("0x") || part.startsWith("0X") then digits(part.drop(2), 16)
-    else if part.startsWith("0") && part.length > 1 then digits(part.drop(1), 8)
-    else digits(part, 10)
+  private def parseUnsignedPart(s: String, start: Int, end: Int): Long = {
+    val width = end - start
+    if width <= 0 then -1L
+    else if width >= 2 && s.charAt(start) == '0' && (s.charAt(start + 1) == 'x' || s.charAt(start + 1) == 'X')
+    then parseDigits(s, start + 2, end, 16)
+    else if width > 1 && s.charAt(start) == '0' then parseDigits(s, start + 1, end, 8)
+    else parseDigits(s, start, end, 10)
+  }
 
-  /** A part's digits in `radix`, or `None` when they are not a number `inet_aton` would accept.
+  /** A part's digits in `radix`, or `-1L` when they are not a number `inet_aton` would accept.
     *
     * Leading zeros are padding, and `strtoul` skips any number of them, so they are dropped *before* the
     * length bound: `0x00000000000007f000001` is `0x7f000001` and `000000000000000177` is octal `177`.
@@ -497,19 +550,26 @@ object SafeUrl {
     * public. Only ASCII digits of the radix count: a sign, which `parseLong` would accept, makes the part a
     * name exactly as it does for the C library.
     */
-  private def digits(text: String, radix: Int): Option[Long] = {
-    val significant = text.dropWhile(_ == '0')
-    if text.isEmpty || significant.length > MaxSignificantDigits || !text.forall(isDigitIn(radix)) then None
-    else if significant.isEmpty then Some(0L)
-    else Try(java.lang.Long.parseLong(significant, radix)).toOption
-  }
+  private def parseDigits(s: String, start: Int, end: Int, radix: Int): Long =
+    if start >= end then -1L
+    else {
+      @tailrec
+      def skipZeros(i: Int): Int =
+        if i < end && s.charAt(i) == '0' then skipZeros(i + 1) else i
 
-  /** Every part parsed, or nothing at all if any one of them is not a number. */
-  private def allParts(parts: List[String]): Option[List[Long]] =
-    parts.foldRight(Option(List.empty[Long]))((part, accumulated) =>
-      for {
-        rest <- accumulated
-        value <- unsignedPart(part)
-      } yield value :: rest
-    )
+      val sigStart = skipZeros(start)
+      if end - sigStart > MaxSignificantDigits then -1L
+      else {
+        @tailrec
+        def loop(i: Int, acc: Long): Long =
+          if i == end then acc
+          else {
+            val d = asciiDigit(s.charAt(i), radix)
+            if d < 0 then -1L
+            else loop(i + 1, acc * radix + d)
+          }
+
+        loop(sigStart, 0L)
+      }
+    }
 }

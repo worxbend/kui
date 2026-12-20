@@ -610,6 +610,16 @@ final class MessageWiringSuite extends KuiIOSuite {
     assertEquals(MessageWiring.TransportCapacity.streaming, 1)
     assertEquals(MessageWiring.TransportCapacity.queuedPerPool, 4)
     assertEquals(MessageWiring.MaxQueuedPerRegistry, 4)
+    assertEquals(
+      MessageWiring.MaxConcurrentBrowseConsumersPerCluster,
+      kui.message.infrastructure.KafkaBrowseConsumer.DefaultMaxConcurrentPerCluster
+    )
+    assertEquals(MessageWiring.MaxConcurrentBrowseConsumersPerCluster, 16)
+    assertEquals(
+      MessageWiring.MaxConcurrentProducersPerCluster,
+      kui.message.infrastructure.KafkaRecordProducer.DefaultMaxConcurrentPerCluster
+    )
+    assertEquals(MessageWiring.MaxConcurrentProducersPerCluster, 8)
   }
 
   test(

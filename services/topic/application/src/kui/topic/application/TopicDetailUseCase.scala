@@ -49,9 +49,32 @@ object Fresh {
 
   final case class Live[+A](value: A) extends Fresh[A]
 
-  final case class FromSnapshot[+A](value: A, scrapedAt: Instant, reason: String)(
+  final class FromSnapshot[+A](val value: A, val scrapedAt: Instant, val reason: String)(
       val failure: Option[TopicError.Unreachable] = None
-  ) extends Fresh[A] {
+  ) extends Fresh[A]
+      with Product
+      with Serializable {
+
+    def _1: A = value
+    def _2: Instant = scrapedAt
+    def _3: String = reason
+
+    override def productPrefix: String = "FromSnapshot"
+    override def productArity: Int = 3
+    override def productElement(n: Int): Any = (value, scrapedAt, reason).productElement(n)
+    override def productElementName(n: Int): String = Vector("value", "scrapedAt", "reason")(n)
+    override def canEqual(that: Any): Boolean = that.isInstanceOf[FromSnapshot[?]]
+
+    /** Explicit single-parameter-list `copy` so default arguments preserve `failure` instead of resetting it
+      * to `None` as a two-parameter-list case class's synthesized `copy` would.
+      */
+    def copy[B >: A](
+        value: B = this.value,
+        scrapedAt: Instant = this.scrapedAt,
+        reason: String = this.reason,
+        failure: Option[TopicError.Unreachable] = this.failure
+    ): FromSnapshot[B] =
+      new FromSnapshot(value, scrapedAt, reason)(failure)
 
     override def equals(other: Any): Boolean = other.asMatchable match {
       case that: FromSnapshot[?] =>
@@ -80,9 +103,17 @@ object Fresh {
     def apply[A](value: A, scrapedAt: Instant, reason: String): FromSnapshot[A] =
       new FromSnapshot(value, scrapedAt, reason)(None)
 
+    /** Constructs a snapshot fallback with an explicit typed failure option. */
+    def apply[A](value: A, scrapedAt: Instant, reason: String)(
+        failure: Option[TopicError.Unreachable]
+    ): FromSnapshot[A] =
+      new FromSnapshot(value, scrapedAt, reason)(failure)
+
     /** Constructs a snapshot fallback carrying the typed reachability failure that caused it. */
     def of[A](value: A, scrapedAt: Instant, failure: TopicError.Unreachable): FromSnapshot[A] =
       new FromSnapshot(value, scrapedAt, failure.message)(Some(failure))
+
+    def unapply[A](snapshot: FromSnapshot[A]): FromSnapshot[A] = snapshot
   }
 }
 

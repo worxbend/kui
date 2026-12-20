@@ -564,7 +564,7 @@ object RegistryHttp {
   private val MaxUpstreamMessageLength: Int = 1024
 
   private def isControlChar(c: Char): Boolean =
-    Character.isISOControl(c) || c == '\u2028' || c == '\u2029'
+    SubjectValidation.isControlChar(c)
 
   /** Bounds and sanitizes an upstream JSON error message before it enters error envelopes or `/capabilities`
     * reasons. Truncates to [[MaxUpstreamMessageLength]] characters with `"..."` without splitting UTF-16
@@ -599,40 +599,8 @@ object RegistryHttp {
   /** Validates that a subject name cannot alter upstream Schema Registry path resolution or inject query,
     * fragment, or control characters when interpolated as a single path segment.
     */
-  private[infrastructure] def validateSubject(subject: Subject): Either[KuiError, String] = {
-    val raw = subject.value
-    val trimmed = raw.trim
-
-    if trimmed.isEmpty then
-      Left(
-        ApplicationError.Invalid(
-          "schema registry subject must not be blank",
-          List(FieldError.of("subject", "must not be blank"))
-        )
-      )
-    else if raw == "." || raw == ".." || trimmed == "." || trimmed == ".." then
-      Left(
-        ApplicationError.Invalid(
-          "schema registry subject must not be a dot path segment",
-          List(FieldError.of("subject", "must not be '.' or '..'"))
-        )
-      )
-    else if raw.exists(ch => ch == '/' || ch == '\\' || ch == '?' || ch == '#') then
-      Left(
-        ApplicationError.Invalid(
-          "schema registry subject must not contain '/', '\\', '?' or '#'",
-          List(FieldError.of("subject", "must not contain '/', '\\', '?' or '#'"))
-        )
-      )
-    else if raw.exists(ch => ch <= 0x1f || ch == 0x7f) then
-      Left(
-        ApplicationError.Invalid(
-          "schema registry subject must not contain control characters",
-          List(FieldError.of("subject", "must not contain control characters"))
-        )
-      )
-    else Right(raw)
-  }
+  private[infrastructure] def validateSubject(subject: Subject): Either[KuiError, String] =
+    SubjectValidation.validate(subject).map(_.value)
 
   /** The request field a registration refusal belongs beside: the schema text the operator pasted.
     *

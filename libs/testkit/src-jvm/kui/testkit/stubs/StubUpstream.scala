@@ -32,7 +32,30 @@ enum UpstreamBehaviour {
 /** One call the upstream received, for asserting what a client actually sent — how many retries, with which
   * headers, to which path.
   */
-final case class RecordedRequest(method: String, uri: String, body: String)
+final case class RecordedRequest(
+    method: String,
+    uri: String,
+    body: String,
+    headers: List[(String, String)]
+) {
+
+  def this(method: String, uri: String, body: String) =
+    this(method, uri, body, Nil)
+
+  /** Case-insensitive lookup for the first value of an outbound header. */
+  def header(name: String): Option[String] =
+    headers.collectFirst { case (key, value) if key.equalsIgnoreCase(name) => value }
+
+  /** Case-insensitive lookup for every value of an outbound header, in wire order. */
+  def headerValues(name: String): List[String] =
+    headers.collect { case (key, value) if key.equalsIgnoreCase(name) => value }
+}
+
+object RecordedRequest {
+
+  def apply(method: String, uri: String, body: String): RecordedRequest =
+    new RecordedRequest(method, uri, body, Nil)
+}
 
 /** A fake HTTP upstream a test can reconfigure while a client is running.
   *
@@ -57,8 +80,9 @@ trait StubUpstream {
 
 object StubUpstream {
 
-  /** What a refused connection looks like to a client: the same exception a real one raises. */
-  final class ConnectionRefusedException extends RuntimeException("connection refused (stub upstream)")
+  /** What a refused connection looks like to a client: the same `ConnectException` a real socket raises. */
+  final class ConnectionRefusedException
+      extends java.net.ConnectException("connection refused (stub upstream)")
 
   def apply(initial: UpstreamBehaviour = UpstreamBehaviour.Ok(Json.obj())): IO[StubUpstream] =
     for {
@@ -78,7 +102,8 @@ object StubUpstream {
             _ :+ RecordedRequest(
               request.method.method,
               request.uri.toString,
-              request.body.show
+              request.body.show,
+              request.headers.map(h => h.name -> h.value).toList
             )
           )
           record >> behaviour.get.flatMap(answer)

@@ -9,7 +9,7 @@ import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
 import cats.effect.testkit.TestControl
-import cats.effect.{IO, Ref}
+import cats.effect.{IO, Ref, Resource}
 import org.apache.kafka.clients.admin.{
   Admin,
   Config,
@@ -26,7 +26,7 @@ import org.apache.kafka.common.errors.*
 import org.apache.kafka.common.internals.KafkaFutureImpl
 import org.apache.kafka.common.{KafkaFuture, Node}
 
-import kui.kafka.{AdminClientPool, SkipReason}
+import kui.kafka.{AdminClientPool, AdminMetrics, SkipReason}
 import kui.kernel.cluster.*
 import kui.kernel.error.{ErrorCode, InfrastructureError}
 import kui.kernel.{BrokerId, ClusterId, KafkaClusterId}
@@ -231,6 +231,69 @@ final class KafkaClusterAdminSuite extends KuiIOSuite {
       case Right(batch) => fail(s"expected Left(Unreachable), got Right($batch)")
       case Left(error) =>
         assertEquals(error.code, ErrorCode.UpstreamUnavailable)
+    }
+  }
+
+  test("describeLogDirsRecordsOmittedBrokerAsNotFoundSkipWithoutFailingHealthyBrokersOrInvalidatingPool") {
+    val admin = adminWith { case ("describeLogDirs", (brokers: java.util.Collection[?]) :: _) =>
+      val map = brokers.asScala
+        .collect {
+          case rawId if rawId.asInstanceOf[Integer].intValue() == 1 =>
+            rawId.asInstanceOf[Integer] -> KafkaFuture.completedFuture(emptyLogDirMap)
+        }
+        .toMap
+        .asJava
+      KuiTestAdminResults.describeLogDirs(map)
+    }
+
+    for {
+      created <- Ref.of[IO, Int](0)
+      factory: AdminClientPool.Factory[IO] = (_, _, _) =>
+        Resource.make(created.update(_ + 1).as(admin))(_ => IO.unit)
+      outcome <- AdminClientPool.resourceWith[IO](AdminMetrics.noop[IO], factory).use { pool =>
+        val clusterAdmin = KafkaClusterAdmin[IO](pool)
+        for {
+          first <- clusterAdmin.describeLogDirs(connection(), Set(broker1, broker2))
+          second <- clusterAdmin.describeLogDirs(connection(), Set(broker1))
+        } yield (first, second)
+      }
+      totalCreated <- created.get
+    } yield {
+      outcome._1 match {
+        case Left(error) => fail(s"expected Right(BatchResult), got Left($error)")
+        case Right(batch) =>
+          assertEquals(batch.values.keySet, Set(broker1))
+          assertEquals(batch.skipped, Map(broker2 -> SkipReason.NotFound("LogDirNotFound")))
+      }
+      assertEquals(outcome._2.map(_.values.keySet), Right(Set(broker1)))
+      assertEquals(totalCreated, 1, "omitted broker entry must not invalidate the pooled AdminClient")
+    }
+  }
+
+  test("describeLogDirsRecordsNullDescriptionsMapAndNullResultAsNotFoundSkip") {
+    val nullDescriptionsAdmin = adminWith { case ("describeLogDirs", _) =>
+      KuiTestAdminResults.describeLogDirs(null)
+    }
+    val nullResultAdmin = adminWith { case ("describeLogDirs", _) =>
+      null
+    }
+
+    for {
+      nullDescriptions <- KafkaClusterAdmin[IO](StubAdmin.pool(nullDescriptionsAdmin))
+        .describeLogDirs(connection(), Set(broker1))
+      nullResult <- KafkaClusterAdmin[IO](StubAdmin.pool(nullResultAdmin))
+        .describeLogDirs(connection(), Set(broker1))
+    } yield {
+      assertEquals(nullDescriptions.map(_.values), Right(Map.empty[BrokerId, List[LogDir]]))
+      assertEquals(
+        nullDescriptions.map(_.skipped),
+        Right(Map(broker1 -> SkipReason.NotFound("LogDirNotFound")))
+      )
+      assertEquals(nullResult.map(_.values), Right(Map.empty[BrokerId, List[LogDir]]))
+      assertEquals(
+        nullResult.map(_.skipped),
+        Right(Map(broker1 -> SkipReason.NotFound("LogDirNotFound")))
+      )
     }
   }
 

@@ -183,6 +183,12 @@ object MessageMutationRoutes {
       case _ => false
     }
 
+  private def isOutageError(error: KuiError): Boolean =
+    error.code match {
+      case ErrorCode.Timeout | ErrorCode.UpstreamUnavailable | ErrorCode.UpstreamAuth => true
+      case _ => false
+    }
+
   private def runResendRanges[F[_]: Async](
       resend: ResendUseCase[F],
       principal: Principal,
@@ -194,8 +200,10 @@ object MessageMutationRoutes {
         resend.resend(principal, one).map { result =>
           val next = acc.record(one, result)
           result match {
-            case Left(error) if !next.completed && isClusterTerminalError(error) =>
+            case Left(error) if !next.completed && (isClusterTerminalError(error) || isOutageError(error)) =>
               Right(next)
+            case Left(error) if next.completed && isOutageError(error) =>
+              Right(rest.foldLeft(next)((sofar, remaining) => sofar.record(remaining, Left(error))))
             case _ =>
               Left((rest, next))
           }

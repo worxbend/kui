@@ -16,7 +16,7 @@ import org.typelevel.log4cats.StructuredLogger
 import kui.alerts.application.{AlertFeed, AlertStore}
 import kui.alerts.domain.*
 import kui.config.store.*
-import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
+import kui.kernel.error.{ErrorCode, KuiError}
 import kui.kernel.{ClusterId, GroupId}
 import kui.security.Principal
 
@@ -236,6 +236,11 @@ object DurableAlertStore {
           "id does not match the event key and openedAt"
         )
         _ <- ensure(!lastSeenAt.isBefore(openedAt), cursor, "lastSeenAt is before openedAt")
+        _ <- ensure(
+          resolution.forall(r => !r.at.isBefore(openedAt)),
+          cursor,
+          "resolution.at is before openedAt"
+        )
       } yield AlertEvent(id, key, severity, openedAt, lastSeenAt, title, detail, resolution)
     },
     Encoder.instance { (event: AlertEvent) =>
@@ -330,7 +335,7 @@ object DurableAlertStore {
               .fromWire(rawCode)
               .toRight(DecodingFailure(s"unknown error code '$rawCode'", cursor.history))
             message <- boundedString(cursor, "message", MaxErrorMessageLength, allowEmpty = false)
-          } yield RuleOutcome.NotEvaluated(InfrastructureError.Remote(code, message, Nil))
+          } yield RuleOutcome.NotEvaluated(KuiError.remote(code, message))
         case other => Left(DecodingFailure(s"unknown rule outcome '$other'", cursor.history))
       }
     },
@@ -366,6 +371,17 @@ object DurableAlertStore {
           cursor,
           s"events contains ${events.size} entries; maximum is ${InMemoryAlertStore.MaxEventsPerCluster}"
         )
+        _ <- ensure(
+          events.map(_.id).toSet.size == events.size,
+          cursor,
+          "events contains duplicate alert event ids"
+        )
+        openEvents = events.filter(_.isOpen)
+        _ <- ensure(
+          openEvents.map(_.key).toSet.size == openEvents.size,
+          cursor,
+          "events contains multiple open alerts for the same key"
+        )
         state <- cursor.get[AlertRuleState]("ruleState")
         evaluatedAt <- cursor.get[Option[Instant]]("evaluatedAt")
         reports <- cursor.get[List[RuleReport]]("reports")
@@ -373,6 +389,11 @@ object DurableAlertStore {
           reports.size <= AlertRule.All.size,
           cursor,
           s"reports contains ${reports.size} entries; maximum is ${AlertRule.All.size}"
+        )
+        _ <- ensure(
+          reports.map(_.rule).toSet.size == reports.size,
+          cursor,
+          "reports contains duplicate alert rules"
         )
       } yield AlertProjection(events, state, evaluatedAt, reports)
     },

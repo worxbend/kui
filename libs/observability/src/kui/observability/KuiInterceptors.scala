@@ -115,24 +115,37 @@ object KuiInterceptors {
     */
   def correlationInterceptor[F[_]: Async]: RequestInterceptor[F] =
     RequestInterceptor.transformServerRequest[F] { request =>
-      request.header(Correlation.HeaderName).flatMap(Correlation.accept) match {
-        case Some(_) => Async[F].pure(request)
-        case None =>
-          Correlation.newRandom[F].map { id =>
-            val headers = request.headers.filterNot(_.is(Correlation.HeaderName)) :+
-              Header(Correlation.HeaderName, id.value)
-            request.withOverride(
-              methodOverride = None,
-              uriOverride = None,
-              protocolOverride = None,
-              connectionInfoOverride = None,
-              pathSegmentsOverride = None,
-              queryParametersOverride = None,
-              headersOverride = Some(headers)
-            )
+      val matching = request.headers.filter(_.is(Correlation.HeaderName))
+      matching match {
+        case Seq(single) if Correlation.accept(single.value).isDefined =>
+          Async[F].pure(request)
+        case Seq(first, rest*) =>
+          Correlation.accept(first.value) match {
+            case Some(id)
+                if rest.nonEmpty && rest
+                  .forall(h => Correlation.accept(h.value).exists(_.value == id.value)) =>
+              Async[F].pure(withCorrelationHeader(request, id.value))
+            case _ =>
+              Correlation.newRandom[F].map(id => withCorrelationHeader(request, id.value))
           }
+        case _ =>
+          Correlation.newRandom[F].map(id => withCorrelationHeader(request, id.value))
       }
     }
+
+  private def withCorrelationHeader(request: ServerRequest, id: String): ServerRequest = {
+    val headers = request.headers.filterNot(_.is(Correlation.HeaderName)) :+
+      Header(Correlation.HeaderName, id)
+    request.withOverride(
+      methodOverride = None,
+      uriOverride = None,
+      protocolOverride = None,
+      connectionInfoOverride = None,
+      pathSegmentsOverride = None,
+      queryParametersOverride = None,
+      headersOverride = Some(headers)
+    )
+  }
 
   // ---------------------------------------------------------------------------------------------
   // Tracing

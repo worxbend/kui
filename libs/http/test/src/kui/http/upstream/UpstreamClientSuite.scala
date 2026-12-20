@@ -809,4 +809,109 @@ final class UpstreamClientSuite extends CatsEffectSuite {
       )
     }
   }
+
+  // ---------------------------------------------------------------------------------------------
+  // URI rebasing, exact-endpoint tagging, and encoded segments
+  // ---------------------------------------------------------------------------------------------
+
+  test("withExactEndpointPath prevents base-path doubling and preserves %2F segments and trailing slashes") {
+    val config = UpstreamFixture
+      .config(
+        "topic",
+        NonEmptyList.of(
+          UpstreamFixture.url("http://topic-a:8081/kui/"),
+          UpstreamFixture.url("http://topic-b:8081/kui")
+        )
+      )
+      .copy(maxRetries = 0)
+
+    val alreadyPrefixed =
+      sttp.model.Uri.unsafeParse("http://topic-a:8081/kui/internal/v1/topics/team%2Forders/")
+
+    val program = for {
+      seen <- Ref.of[IO, List[String]](Nil)
+      backend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest.thenRespondF { req =>
+        val rendered = req.uri.toString
+        seen.update(_ :+ rendered) *> {
+          if req.uri.host.contains("topic-a") then
+            IO.raiseError(new kui.testkit.stubs.StubUpstream.ConnectionRefusedException)
+          else IO.pure(ResponseStub.adjust("ok", StatusCode.Ok))
+        }
+      }
+      result <- UpstreamFixture.client(config, backend).use { client =>
+        for {
+          response <- UpstreamClient
+            .withExactEndpointPath(basicRequest.get(alreadyPrefixed))
+            .send(client.backend)
+          uris <- seen.get
+        } yield (response.code, uris)
+      }
+    } yield result
+
+    TestControl.executeEmbed(program).map { (code, uris) =>
+      assertEquals(code, StatusCode.Ok)
+      assertEquals(
+        uris,
+        List(
+          "http://topic-a:8081/kui/internal/v1/topics/team%2Forders/",
+          "http://topic-b:8081/kui/internal/v1/topics/team%2Forders/"
+        )
+      )
+    }
+  }
+
+  test("rebaseExactEndpoint preserves %2F segments, trailing slashes, and empty-path compatibility") {
+    val oauthBase = UpstreamFixture.url("https://issuer.example/oauth2/token")
+    val prefixedBase = UpstreamFixture.url("https://service.internal/kui")
+
+    assertEquals(
+      UpstreamClient.rebaseExactEndpoint(sttp.model.Uri.unsafeParse("http://ignored/"), oauthBase).toString,
+      "https://issuer.example/oauth2/token"
+    )
+    assertEquals(
+      UpstreamClient
+        .rebaseExactEndpoint(sttp.model.Uri.unsafeParse("https://issuer.example/oauth2/token"), oauthBase)
+        .toString,
+      "https://issuer.example/oauth2/token"
+    )
+    assertEquals(
+      UpstreamClient
+        .rebaseExactEndpoint(
+          sttp.model.Uri.unsafeParse("http://ignored/kui/subjects/a%2Fb/"),
+          prefixedBase
+        )
+        .toString,
+      "https://service.internal/kui/subjects/a%2Fb/"
+    )
+    assertEquals(
+      UpstreamClient
+        .rebaseExactEndpoint(
+          sttp.model.Uri.unsafeParse("http://ignored/subjects/a%2Fb/"),
+          prefixedBase
+        )
+        .toString,
+      "https://service.internal/kui/subjects/a%2Fb/"
+    )
+  }
+
+  test("PreparsedBase.rebase preserves %2F segments and trailing slashes during normal calls") {
+    val config = UpstreamFixture
+      .config("registry", NonEmptyList.one(UpstreamFixture.url("http://registry-a:8081/api/")))
+      .copy(maxRetries = 0)
+    val encodedReq = sttp.model.Uri.unsafeParse("http://ignored/subjects/a%2Fb/versions/")
+
+    val program = for {
+      seen <- Ref.of[IO, List[String]](Nil)
+      backend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest.thenRespondF { req =>
+        seen.update(_ :+ req.uri.toString).as(ResponseStub.adjust("ok", StatusCode.Ok))
+      }
+      uris <- UpstreamFixture.client(config, backend).use { client =>
+        basicRequest.get(encodedReq).send(client.backend) *> seen.get
+      }
+    } yield uris
+
+    TestControl.executeEmbed(program).map { uris =>
+      assertEquals(uris, List("http://registry-a:8081/api/subjects/a%2Fb/versions/"))
+    }
+  }
 }

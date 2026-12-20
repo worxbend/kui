@@ -1296,4 +1296,30 @@ final class KsqlHttpSuite extends KuiIOSuite {
       assertNoControls(frameBlankMsg)
     }
   }
+
+  test("HTTP 400 rejections populate a FieldError on 'statement' with the refusal message") {
+    val refusal = """{"@type":"statement_error","error_code":40001,"message":"line 1:1: mismatched input"}"""
+    val pushStmt = KsqlStatement.parse("SELECT * FROM ORDERS EMIT CHANGES;").toOption.get
+
+    for {
+      withMessage <- server { case "/ksql" => (StatusCode.BadRequest, refusal) }.objects
+      blankMessage <- server { case "/ksql" => (StatusCode.BadRequest, """{"message":"   "}""") }.objects
+      streamRefusal <- server(
+        PartialFunction.empty,
+        streamBody = refusal,
+        streamStatus = StatusCode.BadRequest
+      ).rows(pushStmt).compile.toList
+    } yield {
+      val errors = List(
+        withMessage.left.toOption.getOrElse(fail("expected Left for withMessage")),
+        blankMessage.left.toOption.getOrElse(fail("expected Left for blankMessage")),
+        streamRefusal.headOption.flatMap(_.left.toOption).getOrElse(fail("expected Left for streamRefusal"))
+      )
+      errors.foreach { error =>
+        assertEquals(error.code, ErrorCode.Validation)
+        assertEquals(error.details.map(_.field), List(Some("statement")))
+        assertEquals(error.details.flatMap(_.restrictions), List(error.message))
+      }
+    }
+  }
 }

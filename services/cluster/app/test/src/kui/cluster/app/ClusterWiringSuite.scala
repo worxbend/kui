@@ -1,7 +1,5 @@
 package kui.cluster.app
 
-import scala.concurrent.duration.*
-
 import cats.effect.IO
 import munit.CatsEffectSuite
 
@@ -175,44 +173,107 @@ final class ClusterWiringSuite extends CatsEffectSuite {
     def changes: fs2.Stream[IO, kui.cluster.application.RegistrySnapshot] = signal.discrete
   }
 
-  private def eventually[A](read: IO[A])(holds: A => Boolean): IO[A] =
-    read
-      .flatMap(value =>
-        if holds(value) then IO.pure(value) else IO.sleep(10.millis) >> eventually(read)(holds)
-      )
-      .timeout(5.seconds)
-
-  test("theReadOnlyFlagsTheServicesGuardReadsFollowTheLiveRegistryAndNotStartupConfiguration") {
+  test("livePermissionsEnforcesReadOnlyImmediatelyFromRegistrySnapshotWithoutRace") {
     // A cluster registered read-only at runtime, and a static cluster whose stored override turns
-    // read-only on, are both refused writes the moment the registry resolves them - not after a restart.
+    // read-only on, are both refused writes on the very next call after the registry snapshot updates —
+    // synchronously, with no background fiber or sleep window.
+    import sttp.tapir.*
     import kui.cluster.application.RegistryVersion
     import kui.cluster.domain.{ProfileOrigin, ProfileVersion}
+    import kui.contracts.rbac.{EndpointAuthorization, ResourceRequirement}
+    import kui.kernel.{ClusterId, RoleName, UserName}
+    import kui.security.{Principal, PrincipalKind}
+    import kui.security.rbac.{Action, RbacPolicy, Resource, Role}
 
-    for {
-      statics <- ClusterBootstrap.profilesOf[IO](List(clusterConfig("prod", readOnly = false)))
-      overridden <- ClusterBootstrap.profilesOf[IO](List(clusterConfig("prod", readOnly = true)))
-      added <- ClusterBootstrap.profilesOf[IO](List(clusterConfig("added", readOnly = true)))
-      signal <- fs2.concurrent.SignallingRef[IO].of(snapshotOf(statics, RegistryVersion.Initial))
-      registry = new PublishedRegistry(signal)
-      observed <- ClusterWiring.liveReadOnly[IO](registry).use { readOnly =>
-        val updated = snapshotOf(
-          overridden.map(_.at(ProfileVersion.unsafe(2L), ProfileOrigin.StaticThenStored)) ++
-            added.map(_.at(ProfileVersion.unsafe(1L), ProfileOrigin.Stored)),
-          RegistryVersion.Initial.next
+    val prod = ClusterId.unsafe("prod")
+    val added = ClusterId.unsafe("added")
+    val adminRole = RoleName.unsafe("ops")
+    val caller = Principal(UserName.unsafe("alice"), Set(adminRole), PrincipalKind.Session)
+    val policy = RbacPolicy(
+      roles = List(
+        Role(
+          name = adminRole,
+          clusters = Set(prod, added),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(Resource.Topic, None, Set(Action.TopicCreate, Action.TopicView))
+          )
+        )
+      ),
+      defaultRole = None
+    )
+    val writeEndpoint: AnyEndpoint =
+      endpoint.post
+        .in("internal" / "v1" / "clusters" / path[String]("clusterId") / "topics")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization.one(
+            "createTopic",
+            ResourceRequirement.unnamed(Resource.Topic, Action.TopicCreate)
+          )
+        )
+    val readEndpoint: AnyEndpoint =
+      endpoint.get
+        .in("internal" / "v1" / "clusters" / path[String]("clusterId") / "topics")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization.one(
+            "listTopics",
+            ResourceRequirement.unnamed(Resource.Topic, Action.TopicView)
+          )
         )
 
-        for {
-          before <- IO(readOnly.get)
-          _ <- signal.set(updated)
-          after <- eventually(IO(readOnly.get))(_.size == 2)
-        } yield (before, after)
-      }
-    } yield {
-      assertEquals(observed._1, Map(kui.kernel.ClusterId.unsafe("prod") -> false))
-      assertEquals(
-        observed._2,
-        Map(kui.kernel.ClusterId.unsafe("prod") -> true, kui.kernel.ClusterId.unsafe("added") -> true)
+    for {
+      logger <- FakeStructuredLogger[IO]
+      statics <- ClusterBootstrap.profilesOf[IO](List(clusterConfig("prod", readOnly = false)))
+      overridden <- ClusterBootstrap.profilesOf[IO](List(clusterConfig("prod", readOnly = true)))
+      addedProfiles <- ClusterBootstrap.profilesOf[IO](List(clusterConfig("added", readOnly = true)))
+      signal <- fs2.concurrent.SignallingRef[IO].of(snapshotOf(statics, RegistryVersion.Initial))
+      registry = new PublishedRegistry(signal)
+      guard = ClusterWiring.livePermissions[IO](policy, registry, logger)
+      writableBefore <- guard.authorizeSegments(
+        caller,
+        writeEndpoint,
+        "/internal/v1/clusters/prod/topics",
+        List("internal", "v1", "clusters", "prod", "topics")
       )
+      updated = snapshotOf(
+        overridden.map(_.at(ProfileVersion.unsafe(2L), ProfileOrigin.StaticThenStored)) ++
+          addedProfiles.map(_.at(ProfileVersion.unsafe(1L), ProfileOrigin.Stored)),
+        RegistryVersion.Initial.next
+      )
+      _ <- signal.set(updated)
+      prodRefusedImmediately <- guard.authorizeSegments(
+        caller,
+        writeEndpoint,
+        "/internal/v1/clusters/prod/topics",
+        List("internal", "v1", "clusters", "prod", "topics")
+      )
+      addedRefusedImmediately <- guard.authorizeSegments(
+        caller,
+        writeEndpoint,
+        "/internal/v1/clusters/added/topics",
+        List("internal", "v1", "clusters", "added", "topics")
+      )
+      prodReadStillAllowed <- guard.authorizeSegments(
+        caller,
+        readEndpoint,
+        "/internal/v1/clusters/prod/topics",
+        List("internal", "v1", "clusters", "prod", "topics")
+      )
+      _ <- signal.set(snapshotOf(statics, RegistryVersion.Initial.next.next))
+      writableAgainImmediately <- guard.authorizeSegments(
+        caller,
+        writeEndpoint,
+        "/internal/v1/clusters/prod/topics",
+        List("internal", "v1", "clusters", "prod", "topics")
+      )
+    } yield {
+      assertEquals(writableBefore, Right(()))
+      assertEquals(prodRefusedImmediately.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+      assertEquals(addedRefusedImmediately.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+      assertEquals(prodReadStillAllowed, Right(()))
+      assertEquals(writableAgainImmediately, Right(()))
     }
   }
 
@@ -255,6 +316,9 @@ final class ClusterWiringSuite extends CatsEffectSuite {
       )
     )
 
+    assertEquals(ClusterBootstrap.storeModeOf(none), "none")
+    assertEquals(ClusterBootstrap.storeModeOf(file), "file")
+    assertEquals(ClusterBootstrap.storeModeOf(kafka), "kafka")
     assertEquals(ClusterWiring.storeModeOf(none), "none")
     assertEquals(ClusterWiring.storeModeOf(file), "file")
     assertEquals(ClusterWiring.storeModeOf(kafka), "kafka")

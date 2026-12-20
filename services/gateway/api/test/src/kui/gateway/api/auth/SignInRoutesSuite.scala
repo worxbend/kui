@@ -176,6 +176,40 @@ final class SignInRoutesSuite extends KuiIOSuite {
     }
   }
 
+  test("login rate-limit keys are constant-size hashes that never retain plaintext or oversize usernames") {
+    val canary = "sensitive-operator-login-name"
+    val oversize = "u" * 65_536
+
+    val canonicalKey = AuthRoutes.loginUserKey("ada")
+    assertEquals(canonicalKey.length, 75)
+    assertEquals(AuthRoutes.loginUserKey("ADA"), canonicalKey)
+    assertEquals(AuthRoutes.loginUserKey("  Ada  "), canonicalKey)
+
+    val canaryKey = AuthRoutes.loginUserKey(canary)
+    assertEquals(canaryKey.length, 75)
+    assert(!canaryKey.contains(canary), canaryKey)
+
+    val oversizeKey = AuthRoutes.loginUserKey(oversize)
+    assertEquals(oversizeKey.length, 75)
+    assert(oversizeKey.startsWith("login:user:"), oversizeKey)
+
+    identityAnswering(changeRequired).use { identity =>
+      GatewayTestServer.resource(identity = Some(identity)).use { server =>
+        for {
+          me <- server.get(s"$api/auth/me")
+          headers = Map(
+            "Cookie" -> me.header("Set-Cookie").get.takeWhile(_ != ';'),
+            SessionMiddleware.CsrfHeaderName -> decode[AuthMeResponse](me.body).toOption.get.csrfToken
+          )
+          payload = io.circe.Json
+            .obj("username" -> ("x" * 16_384).asJson, "password" -> "wrong".asJson)
+            .noSpaces
+          responses <- (1 to 6).toList.traverse(_ => server.postJson(s"$api/auth/login", payload, headers))
+        } yield assertEquals(responses.map(_.code.code), List(200, 200, 200, 200, 200, 429))
+      }
+    }
+  }
+
   private val ada: IdentityPrincipalDto =
     IdentityPrincipalDto("ada", List("operators"), "session")
 

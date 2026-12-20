@@ -318,7 +318,9 @@ object SttpServiceClient {
         ctx: CallContext
     ): F[Either[KuiError, O]] = {
       def build(token: SignedPrincipal): Request[DecodeResult[Either[ErrorEnvelope, O]]] =
-        interpreter.toSecureRequest(endpoint, baseUri).apply(token).apply(input)
+        UpstreamClient.withExactEndpointPath(
+          interpreter.toSecureRequest(endpoint, baseUri).apply(token).apply(input)
+        )
 
       val draft = build(Placeholder)
       signed(draft, ctx).flatMap { token =>
@@ -339,7 +341,21 @@ object SttpServiceClient {
         case DecodeResult.Value(Right(output)) => Right(output)
         case DecodeResult.Value(Left(envelope)) => Left(errorOf(service, status, envelope))
         case failure: DecodeResult.Failure =>
-          Left(InfrastructureError.Unreachable(service.value, s"$failureContext: $failure"))
+          Left(
+            InfrastructureError.Unreachable(
+              service.value,
+              s"$failureContext: ${decodeFailureSummary(failure)}"
+            )
+          )
+      }
+
+    private def decodeFailureSummary(failure: DecodeResult.Failure): String =
+      failure match {
+        case DecodeResult.Missing => "missing"
+        case _: DecodeResult.Multiple[?] => "multiple"
+        case _: DecodeResult.Mismatch => "mismatch"
+        case _: DecodeResult.InvalidValue => "invalid value"
+        case DecodeResult.Error(_, error) => UpstreamClient.safeFailureCause(error)
       }
 
     /** Streaming deliberately bypasses the resilience wrapper that `call` goes through.
@@ -356,11 +372,13 @@ object SttpServiceClient {
       */
     def callPublic[I, O](endpoint: PublicEndpoint[I, ErrorEnvelope, O, Any], input: I)(
         ctx: CallContext
-    ): F[Either[KuiError, O]] =
-      send(decorate(interpreter.toRequest(endpoint, baseUri).apply(input), ctx)).map {
+    ): F[Either[KuiError, O]] = {
+      val ready = UpstreamClient.withExactEndpointPath(interpreter.toRequest(endpoint, baseUri).apply(input))
+      send(decorate(ready, ctx)).map {
         case Left(error) => Left(error)
         case Right(response) => decoded(response.code.code, response.body)
       }
+    }
 
     def stream[I](
         endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, Stream[F, Byte], Fs2Streams[F]],
@@ -410,12 +428,12 @@ object SttpServiceClient {
                   case Some(policy) =>
                     SafeUrl.from(openRequest.uri.toString, policy) match {
                       case Right(_) => Right(())
-                      case Left(violation) =>
+                      case Left(_) =>
                         Left(
                           UpstreamRejection(
                             InfrastructureError.Unreachable(
                               service.value,
-                              s"refused by the URL policy: ${violation.message}"
+                              "refused by the URL policy"
                             )
                           )
                         )

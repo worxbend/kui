@@ -4,7 +4,7 @@ import java.time.Instant
 
 import io.circe.syntax.*
 import io.circe.{Codec, DecodingFailure, HCursor, Json}
-import sttp.tapir.Schema
+import sttp.tapir.{FieldName, Schema, SchemaType}
 
 // `ErrorEnvelope` is where the house `Codec[Instant]` lives: RFC 3339 with exactly three fractional
 // digits, because `Instant.toString` drops trailing zeros and the same instant would otherwise be
@@ -13,10 +13,10 @@ import sttp.tapir.Schema
 import kui.contracts.ErrorEnvelope.given
 import kui.contracts.KernelCodecs.given
 import kui.contracts.KernelSchemas.given
-import kui.contracts.Section
 import kui.contracts.paging.PageDto
 import kui.contracts.topic.{PartitionDto, TopicConfigEntryDto, TopicDetailDto, TopicRowDto}
-import kui.kernel.{ClusterId, TopicName}
+import kui.contracts.{KernelSchemas, Section}
+import kui.kernel.{ClusterId, TopicName, ValidationError}
 
 /** One page of the topic list.
   *
@@ -124,22 +124,30 @@ enum TopicConfigViewDto {
 
   /** The `status` discriminator, contract like [[kui.contracts.Section]]'s. */
   def status: String = this match {
-    case Entries(_) => "entries"
-    case NotPermitted(_) => "not_permitted"
+    case Entries(_) => TopicConfigViewDto.EntriesStatus
+    case NotPermitted(_) => TopicConfigViewDto.NotPermittedStatus
   }
 }
 
 object TopicConfigViewDto {
 
+  private val EntriesStatus: String = "entries"
+  private val NotPermittedStatus: String = "not_permitted"
+
   given Codec[TopicConfigViewDto] = Codec.from(
     (cursor: HCursor) =>
       cursor.get[String]("status").flatMap {
-        case "entries" =>
+        case EntriesStatus =>
           cursor.getOrElse[List[TopicConfigEntryDto]]("values")(Nil).map(Entries(_))
-        case "not_permitted" =>
+        case NotPermittedStatus =>
           cursor.get[String]("detail").map(NotPermitted(_))
         case other =>
-          Left(DecodingFailure(s"'$other' is not a topic config view status", cursor.history))
+          Left(
+            DecodingFailure(
+              s"'${ValidationError.preview(other)}' is not a topic config view status",
+              cursor.history
+            )
+          )
       },
     (view: TopicConfigViewDto) =>
       view match {
@@ -150,14 +158,39 @@ object TopicConfigViewDto {
       }
   )
 
-  /** Tapir cannot see inside a union of two shapes, and a schema that lies is worse than a vague one, so the
-    * documented schema is an open object with its discriminator described — the same choice `Section` made.
-    */
-  given Schema[TopicConfigViewDto] = Schema
-    .any[TopicConfigViewDto]
-    .description(
-      "A topic's settings: status is entries (with values) or not_permitted (with detail)"
+  given Schema[TopicConfigViewDto] = {
+    val statusField = FieldName("status")
+    val entries = KernelSchemas.withDiscriminatorField(
+      Schema
+        .derived[Entries]
+        .name(Schema.SName("kui.topic.contract.dto.TopicConfigViewDto.Entries")),
+      statusField,
+      EntriesStatus
     )
+    val notPermitted = KernelSchemas.withDiscriminatorField(
+      Schema
+        .derived[NotPermitted]
+        .name(Schema.SName("kui.topic.contract.dto.TopicConfigViewDto.NotPermitted")),
+      statusField,
+      NotPermittedStatus
+    )
+
+    KernelSchemas
+      .discriminatedCoproduct[TopicConfigViewDto](
+        name = "kui.topic.contract.dto.TopicConfigViewDto",
+        discriminatorField = statusField,
+        variants = List(
+          EntriesStatus -> entries,
+          NotPermittedStatus -> notPermitted
+        )
+      ) {
+        case v: Entries => Some(SchemaType.SchemaWithValue(entries, v))
+        case v: NotPermitted => Some(SchemaType.SchemaWithValue(notPermitted, v))
+      }
+      .description(
+        "A topic's settings: status is entries (with values) or not_permitted (with detail)"
+      )
+  }
 
   given CanEqual[TopicConfigViewDto, TopicConfigViewDto] = CanEqual.derived
 }

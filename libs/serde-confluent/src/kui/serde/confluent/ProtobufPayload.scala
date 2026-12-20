@@ -8,6 +8,8 @@ import scala.annotation.tailrec
 
 import io.circe.Json
 
+import kui.serde.builtin.Payloads
+
 /** Protobuf binary to JSON text, against a schema the registry supplied.
   *
   * Pure functions over a parsed [[ProtoFile]] and some bytes: no effect, no registry, no cache. Which schema
@@ -556,11 +558,6 @@ object ProtobufPayload {
     * encoding starts with a small tag byte, which decodes to a control character, so this rejects almost
     * every non-string run while accepting almost every real string.
     */
-  private def printable(bytes: Array[Byte], from: Int, until: Int): Option[String] = {
-    val candidate = text(bytes, from, until)
-    val clean = candidate.forall(character =>
-      !character.isControl || character == '\n' || character == '\t' || character == '\r'
-    )
-    Option.when(clean && !candidate.contains('�'))(candidate)
-  }
+  private def printable(bytes: Array[Byte], from: Int, until: Int): Option[String] =
+    Payloads.asPrintableTextSlice(bytes, from, until - from)
 }

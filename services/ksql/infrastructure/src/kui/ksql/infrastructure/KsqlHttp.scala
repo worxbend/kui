@@ -17,7 +17,7 @@ import sttp.model.{StatusCode, Uri}
 
 import kui.config.SafeUrl
 import kui.http.upstream.{UpstreamClient, UpstreamFailure}
-import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, InfrastructureError, KuiError}
 import kui.ksql.application.KsqlClient
 import kui.ksql.domain.*
 
@@ -355,12 +355,10 @@ final class KsqlHttp[F[_]: Async](
       )
       .flatMap(sanitizeUpstreamMessage)
 
-    if status == StatusCode.BadRequest then
-      ApplicationError.Invalid(
-        detail.getOrElse("the ksqlDB cluster refused this statement and gave no reason"),
-        Nil
-      )
-    else if status == StatusCode.Unauthorized || status == StatusCode.Forbidden then
+    if status == StatusCode.BadRequest then {
+      val reason = detail.getOrElse("the ksqlDB cluster refused this statement and gave no reason")
+      ApplicationError.Invalid(reason, List(FieldError.of("statement", reason)))
+    } else if status == StatusCode.Unauthorized || status == StatusCode.Forbidden then
       InfrastructureError.AuthFailed(upstreamName)
     else if status == StatusCode.NotFound then
       // A 404 on `/ksql` is not an absence: that path exists on every ksqlDB server there has ever been.

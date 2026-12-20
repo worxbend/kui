@@ -728,6 +728,16 @@
               }
             }
           },
+          "503" : {
+            "description" : "Service is not ready; body is a ReadinessReport (or an ErrorEnvelope).",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ReadinessReport"
+                }
+              }
+            }
+          },
           "default" : {
             "description" : "",
             "content" : {

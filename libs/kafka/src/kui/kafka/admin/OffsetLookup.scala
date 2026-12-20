@@ -16,7 +16,15 @@ import org.apache.kafka.clients.admin.{
 import org.apache.kafka.common.{KafkaFuture, TopicPartition as KafkaTopicPartition}
 import org.typelevel.log4cats.Logger
 
-import kui.kafka.{AdminBatch, AdminClientPool, BatchResult, KafkaErrorMapper, KafkaFutures, SkipReason}
+import kui.kafka.{
+  AdminBatch,
+  AdminClientPool,
+  AdminLogging,
+  BatchResult,
+  KafkaErrorMapper,
+  KafkaFutures,
+  SkipReason
+}
 import kui.kernel.cluster.ClusterConnection
 import kui.kernel.error.{ErrorCode, KuiError}
 import kui.kernel.{Offset, TopicPartition}
@@ -155,12 +163,14 @@ object OffsetLookup {
               // Every partition is offline or unavailable: there is nothing to ask, and asking would cost a
               // sixty-second timeout to learn what the metadata already said.
               if askable.isEmpty then
-                logged(
-                  _.debug(
-                    s"cluster ${conn.id.value}: all ${unaskable.size} partition(s) are leaderless or " +
-                      "unavailable; no listOffsets call was made"
+                AdminLogging
+                  .bestEffort(log)(
+                    _.debug(
+                      s"cluster ${conn.id.value}: all ${unaskable.size} partition(s) are leaderless or " +
+                        "unavailable; no listOffsets call was made"
+                    )
                   )
-                ).as(skipped)
+                  .as(skipped)
               else
                 AdminBatch
                   .chunkedBatch(
@@ -182,18 +192,18 @@ object OffsetLookup {
       val prepared =
         chunk.map((partition, spec) => (partition, AdminConversions.kafkaPartition(partition), spec))
       val request = prepared.iterator.map((_, kafkaTp, spec) => kafkaTp -> spec).toMap
+      val kafkaPartitions = prepared.iterator.map((partition, kafkaTp, _) => partition -> kafkaTp).toMap
 
       KafkaFutures.withPending(
         acquire = Async[F].delay(admin.listOffsets(request.asJava, new ListOffsetsOptions())),
         pending = result => prepared.flatMap((_, kafkaTp, _) => Try(result.partitionResult(kafkaTp)).toOption)
       ) { result =>
-        if prepared.isEmpty then BatchResult.empty[TopicPartition, Option[Offset]].pure[F]
-        else
-          prepared
-            .parTraverseN(bounded(conn)) { (partition, kafkaTp, _) =>
-              awaitPartitionOffset(result, kafkaTp).map(partition -> _)
-            }
-            .map(BatchResult.fromOutcomes)
+        AdminBatch.collectOutcomes(prepared.map(_._1), conn.admin.parallelism) { partition =>
+          awaitPartitionOffset(
+            result,
+            kafkaPartitions.getOrElse(partition, AdminConversions.kafkaPartition(partition))
+          )
+        }
       }
     }
 
@@ -236,7 +246,9 @@ object OffsetLookup {
 
       AdminBatch
         .chunks(byTopic.keys.toList.sorted, conn.admin.topicChunkSize)
-        .parTraverseN(bounded(conn))(chunk => describeTopicChunk(admin, conn, chunk, byTopic))
+        .parTraverseN(AdminBatch.bounded(conn.admin.parallelism))(chunk =>
+          describeTopicChunk(admin, conn, chunk, byTopic)
+        )
         .map(_.flatten.toMap)
     }
 
@@ -251,7 +263,7 @@ object OffsetLookup {
         pending = _.values.asScala
       ) { futures =>
         chunk
-          .parTraverseN(bounded(conn)) { topicName =>
+          .parTraverseN(AdminBatch.bounded(conn.admin.parallelism)) { topicName =>
             offlinePartitionsForTopic(Option(futures.get(topicName)), byTopic.getOrElse(topicName, Set.empty))
           }
           .map(_.flatten)
@@ -292,10 +304,5 @@ object OffsetLookup {
           .forall(info => Option(info.leader).isEmpty || info.leader.id < 0)
       }
     }
-
-    private def bounded(conn: ClusterConnection): Int = math.max(1, conn.admin.parallelism)
-
-    private def logged(write: Logger[F] => F[Unit]): F[Unit] =
-      log.fold(Async[F].unit)(logger => Async[F].defer(write(logger)).attempt.void)
   }
 }
