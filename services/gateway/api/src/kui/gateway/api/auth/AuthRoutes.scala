@@ -57,8 +57,13 @@ import kui.security.{Principal, PrincipalKind}
   */
 object AuthRoutes {
 
+  private type AuthError = (ErrorEnvelope, StatusCode, Option[String])
+
   private val request: sttp.tapir.EndpointInput[ServerRequest] =
     sttp.tapir.extractFromRequest(identity)
+
+  private val retryAfterHeader: sttp.tapir.EndpointOutput[Option[String]] =
+    sttp.tapir.header[Option[String]]("Retry-After")
 
   /** @param policy
     *   the deployment's roles. A disabled policy is not an empty answer: it grants everything, over every
@@ -169,6 +174,7 @@ object AuthRoutes {
   ): ServerEndpoint[Any, F] =
     AuthEndpoints.loginWithSession
       .in(request)
+      .errorOut(retryAfterHeader)
       .serverLogic[F] { (credentials, req) =>
         withinRateLimit[F, (LoginResponse, Option[CookieValueWithMeta])](
           limiter,
@@ -210,6 +216,7 @@ object AuthRoutes {
   ): ServerEndpoint[Any, F] =
     AuthEndpoints.changePassword
       .in(request)
+      .errorOut(retryAfterHeader)
       .serverLogic[F] { (change, req) =>
         withinRateLimit[F, Unit](
           limiter,
@@ -240,6 +247,7 @@ object AuthRoutes {
   ): ServerEndpoint[Any, F] =
     AuthEndpoints.oidcStart
       .in(request)
+      .errorOut(retryAfterHeader)
       .serverLogic[F] { req =>
         withinRateLimit[F, OidcStartResponse](
           limiter,
@@ -251,11 +259,17 @@ object AuthRoutes {
           }.flatMap {
             case Left(errorResponse) => errorResponse.asLeft[OidcStartResponse].pure[F]
             case Right(started) =>
-              sessionOf[F](req).flatMap(session => states.bind(session.id, started.state)).flatMap {
-                case true => started.asRight[(ErrorEnvelope, StatusCode)].pure[F]
-                case false =>
-                  tooManyRequests[F, OidcStartResponse](req, "too many pending sign-ins; try again later")
-              }
+              sessionOf[F](req)
+                .flatMap(session => states.bindWithRetryAfter(session.id, started.state))
+                .flatMap {
+                  case None => started.asRight[AuthError].pure[F]
+                  case Some(retryAfter) =>
+                    tooManyRequests[F, OidcStartResponse](
+                      req,
+                      Some(EdgeRateLimiter.retryAfterSeconds(retryAfter)),
+                      "too many pending sign-ins; try again later"
+                    )
+                }
           }
         }
       }
@@ -278,6 +292,7 @@ object AuthRoutes {
   ): ServerEndpoint[Any, F] =
     AuthEndpoints.oidcCallback
       .in(request)
+      .errorOut(retryAfterHeader)
       .serverLogic[F] { (code, state, req) =>
         withinRateLimit[F, (StatusCode, String, CookieValueWithMeta)](
           limiter,
@@ -334,15 +349,15 @@ object AuthRoutes {
     */
   private def answering[F[_]: Sync, A](req: ServerRequest)(
       result: F[Either[KuiError, A]]
-  ): F[Either[(ErrorEnvelope, StatusCode), A]] =
+  ): F[Either[AuthError, A]] =
     result.flatMap {
-      case Right(value) => value.asRight[(ErrorEnvelope, StatusCode)].pure[F]
+      case Right(value) => value.asRight[AuthError].pure[F]
       case Left(error) =>
         for {
           correlationId <- correlationOf[F](req)
           now <- Clock[F].realTimeInstant
           (status, envelope) = ErrorInterceptor.render(error, correlationId, now)
-        } yield (envelope, StatusCode(status)).asLeft[A]
+        } yield (envelope, StatusCode(status), None).asLeft[A]
     }
 
   /** How many attempts a single window tolerates, and how long a window lasts, for each throttled key.
@@ -401,25 +416,27 @@ object AuthRoutes {
       limiter: EdgeRateLimiter[F],
       req: ServerRequest,
       limits: List[(String, Int)]
-  )(action: => F[Either[(ErrorEnvelope, StatusCode), A]]): F[Either[(ErrorEnvelope, StatusCode), A]] =
+  )(action: => F[Either[AuthError, A]]): F[Either[AuthError, A]] =
     limits
-      .foldLeft(true.pure[F]) { (acc, limit) =>
+      .foldLeft(Option.empty[FiniteDuration].pure[F]) { (acc, limit) =>
         acc.flatMap {
-          case false => false.pure[F]
-          case true => limiter.tryAcquire(limit._1, limit._2, RateLimitWindow)
+          case denied @ Some(_) => denied.pure[F]
+          case None => limiter.tryAcquireWithRetryAfter(limit._1, limit._2, RateLimitWindow)
         }
       }
       .flatMap {
-        case true => action
-        case false => tooManyRequests[F, A](req)
+        case None => action
+        case Some(retryAfter) =>
+          tooManyRequests[F, A](req, Some(EdgeRateLimiter.retryAfterSeconds(retryAfter)))
       }
 
   private val DefaultRateLimitMessage: String = "too many attempts; wait before trying again"
 
   private def tooManyRequests[F[_]: Sync, A](
       req: ServerRequest,
+      retryAfter: Option[String],
       message: String = DefaultRateLimitMessage
-  ): F[Either[(ErrorEnvelope, StatusCode), A]] =
+  ): F[Either[AuthError, A]] =
     for {
       correlationId <- correlationOf[F](req)
       now <- Clock[F].realTimeInstant
@@ -432,7 +449,8 @@ object AuthRoutes {
         timestamp = now,
         retryable = true
       ),
-      StatusCode.TooManyRequests
+      StatusCode.TooManyRequests,
+      retryAfter
     ).asLeft[A]
 
   /** Replaces the session with a new one for `principal`, and answers with the cookie for it.

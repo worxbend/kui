@@ -1,6 +1,7 @@
 package kui.contracts
 
 import java.time.Instant
+import java.time.temporal.ChronoUnit
 
 import io.circe.parser.decode
 import io.circe.syntax.*
@@ -145,6 +146,35 @@ final class ErrorEnvelopeSuite extends FunSuite {
       assertEquals(
         ErrorEnvelope.of(validation, correlationId, row._1).asJson.hcursor.get[String]("timestamp"),
         Right(row._2)
+      )
+    }
+  }
+
+  test("formatTimestamp and Codec[Instant] round-trip year-0, BCE, 5-digit, and MIN/MAX instants") {
+    import ErrorEnvelope.given
+
+    val boundaryCases = List(
+      Instant.parse("0000-01-01T00:00:00Z") -> "0000-01-01T00:00:00.000Z",
+      Instant.parse("-0005-01-01T00:00:00Z") -> "-0005-01-01T00:00:00.000Z",
+      Instant.parse("+10000-01-01T00:00:00Z") -> "+10000-01-01T00:00:00.000Z",
+      Instant.MIN -> "-1000000000-01-01T00:00:00.000Z",
+      Instant.MAX -> "+1000000000-12-31T23:59:59.999Z"
+    )
+
+    boundaryCases.foreach { row =>
+      val instant = row._1
+      val expectedWire = row._2
+      val expectedDecoded = instant.truncatedTo(ChronoUnit.MILLIS)
+
+      assertEquals(ErrorEnvelope.formatTimestamp(instant), expectedWire)
+      assertEquals(Instant.parse(ErrorEnvelope.formatTimestamp(instant)), expectedDecoded)
+      assertEquals(instant.asJson.noSpaces, s""""$expectedWire"""")
+      assertEquals(decode[Instant](instant.asJson.noSpaces), Right(expectedDecoded))
+
+      val envelope = ErrorEnvelope.of(validation, correlationId, instant)
+      assertEquals(
+        decode[ErrorEnvelope](envelope.asJson.noSpaces),
+        Right(envelope.copy(timestamp = expectedDecoded))
       )
     }
   }

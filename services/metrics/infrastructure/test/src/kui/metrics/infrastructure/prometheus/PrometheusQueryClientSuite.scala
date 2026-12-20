@@ -21,7 +21,7 @@ import sttp.client4.{basicRequest, Backend, SttpClientException}
 import sttp.model.{StatusCode, Uri}
 
 import kui.config.{MetricsSourceKind, MetricsSourceSettings, SafeUrl, UpstreamAuthConfig, UrlPolicy}
-import kui.http.upstream.{UpstreamClient, UpstreamConfig, UpstreamCredentials, UpstreamFailure}
+import kui.http.upstream.{CircuitState, UpstreamClient, UpstreamConfig, UpstreamCredentials, UpstreamFailure}
 import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, PositiveInt, Secret, ServiceId}
 import kui.observability.Telemetry
@@ -1023,6 +1023,99 @@ final class PrometheusQueryClientSuite extends CatsEffectSuite {
           Vector(QueryLimit.ResponseBytes)
         )
       }
+    }
+  }
+
+  test("consecutive timeouts open the UpstreamClient circuit breaker and short-circuit further calls") {
+    val threshold = 3
+    val program = for {
+      calls <- Ref.of[IO, Int](0)
+      recorded <- RecordingMetrics.create
+      logger <- FakeStructuredLogger[IO]
+      backend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest.thenRespondF { _ =>
+        calls.update(_ + 1) *> IO.never[sttp.client4.Response[sttp.client4.testing.StubBody]]
+      }
+      configured = settingsFor("http://prometheus.example/base", 500.millis)
+      credentials = UpstreamCredentials.static[IO](configured.auth).get
+      observed <- UpstreamClient
+        .resource[IO](
+          UpstreamConfig(
+            name = PrometheusQueryClient.UpstreamName,
+            urls = NonEmptyList.one(configured.url),
+            callTimeout = configured.callTimeout,
+            maxConcurrent = PositiveInt.unsafe(configured.maxConcurrentQueries),
+            maxRetries = 0,
+            failureThreshold = PositiveInt.unsafe(threshold),
+            resetTimeout = 30.seconds,
+            urlPolicy = UrlPolicy.Dev
+          ),
+          backend,
+          Telemetry.noop[IO],
+          ServiceId.unsafe("metrics"),
+          logger
+        )
+        .flatMap(upstream =>
+          PrometheusQueryClient
+            .resource[IO](upstream, configured, credentials, ClusterId.unsafe("prod"), recorded)
+            .map(queries => (upstream, queries))
+        )
+        .use { case (upstream, queries) =>
+          for {
+            first <- queries.instant(query, at)
+            second <- queries.instant(query, at.plusSeconds(1))
+            third <- queries.instant(query, at.plusSeconds(2))
+            stateAfterThree <- upstream.currentState
+            fourth <- queries.instant(query, at.plusSeconds(3))
+            totalCalls <- calls.get
+            events <- recorded.events
+          } yield (List(first, second, third), stateAfterThree, fourth, totalCalls, events)
+        }
+    } yield observed
+
+    TestControl.executeEmbed(program).map { case (timedOut, stateAfterThree, fourth, totalCalls, events) =>
+      assertEquals(timedOut.map(_.left.map(_.code)), List.fill(threshold)(Left(ErrorCode.Timeout)))
+      assertEquals(stateAfterThree, CircuitState.Open)
+      assert(fourth.left.exists(_.isInstanceOf[InfrastructureError.CircuitOpen]), clue(fourth))
+      assertEquals(totalCalls, threshold)
+      assertEquals(
+        events.collect { case RecordedMetric.Logical(outcome) => outcome },
+        Vector.fill(threshold)(QueryOutcome.Timeout) :+ QueryOutcome.CircuitOpen
+      )
+    }
+  }
+
+  test("when credential acquisition exhausts callTimeout, backend is not called and Timeout is returned") {
+    val oauthConfig: UpstreamAuthConfig.OAuth = UpstreamAuthConfig.OAuth(
+      SafeUrl.from("http://oauth.example/oauth/token", UrlPolicy.Dev).fold(e => fail(e.message), identity),
+      "kui",
+      Secret("oauth-secret-canary"),
+      None
+    )
+
+    val program = for {
+      backendCalls <- Ref.of[IO, Int](0)
+      recorded <- RecordingMetrics.create
+      tokenBackend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest.thenRespondF { _ =>
+        IO.sleep(500.millis).as(ResponseStub.adjust(oauthToken(), StatusCode.Ok))
+      }
+      backend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest.thenRespondF { _ =>
+        backendCalls.update(_ + 1).as(ResponseStub.adjust(successVector(), StatusCode.Ok))
+      }
+      configured = settingsFor("http://prometheus.example/base", 500.millis).copy(auth = oauthConfig)
+      observed <- UpstreamCredentials
+        .withBackend[IO](oauthConfig, tokenBackend)
+        .flatMap(creds => queryResource(backend, configured, creds, recorded))
+        .use { queries =>
+          for {
+            result <- queries.instant(query, at)
+            calls <- backendCalls.get
+          } yield (result, calls)
+        }
+    } yield observed
+
+    TestControl.executeEmbed(program).map { case (result, calls) =>
+      assertEquals(result.left.map(_.code), Left(ErrorCode.Timeout), clue(result))
+      assertEquals(calls, 0)
     }
   }
 

@@ -66,10 +66,11 @@ object DeleteGroupUseCase {
           (for {
             found <- EitherT(GroupPreconditions.existsAndEmpty(port, group, requireCommittedOffsets = true))
             before = GroupPreconditions.committedOf(found)
+            safeGroup = LogSanitizer.sanitize(group.value)
             _ <- EitherT.liftF(
               logger.info(
-                Map("cluster.id" -> cluster.value, "group.id" -> group.value, "operation" -> Operation)
-              )(s"deleting consumer group ${group.value}")
+                Map("cluster.id" -> cluster.value, "group.id" -> safeGroup, "operation" -> Operation)
+              )(s"deleting consumer group $safeGroup")
             )
             _ <- EitherT(port.deleteGroup(group))
           } yield AuditedOutcome((), before = AuditOffsets.of(before), after = Map.empty)).value
@@ -111,12 +112,13 @@ object DeleteOffsetsUseCase {
                 // Nothing to delete is not a failure and not a lie: the group holds no committed
                 // offsets for this topic, which is the state the caller asked for.
                 EitherT.pure[F, KuiError](AuditedOutcome(DeletedOffsets(topic, Set.empty)))
-              else
+              else {
+                val safeGroup = LogSanitizer.sanitize(group.value)
                 for {
                   _ <- EitherT.liftF(
                     logger.info(
-                      Map("cluster.id" -> cluster.value, "group.id" -> group.value, "operation" -> Operation)
-                    )(s"deleting ${partitions.size} committed offset(s) of ${group.value} for ${topic.value}")
+                      Map("cluster.id" -> cluster.value, "group.id" -> safeGroup, "operation" -> Operation)
+                    )(s"deleting ${partitions.size} committed offset(s) of $safeGroup for ${topic.value}")
                   )
                   _ <- EitherT(port.deleteOffsets(group, partitions))
                 } yield AuditedOutcome(
@@ -124,6 +126,7 @@ object DeleteOffsetsUseCase {
                   before = AuditOffsets.of(committed.view.filterKeys(partitions.contains).toMap),
                   after = Map.empty
                 )
+              }
           } yield outcome).value
         }
     }

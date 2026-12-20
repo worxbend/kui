@@ -36,17 +36,7 @@ object Main extends IOApp {
       args,
       (config, telemetry, principals, logger) =>
         TopicWiring
-          .make[IO](
-            config.clusters,
-            config.rbac,
-            config.topics.refreshInterval,
-            config.topics.internalPrefix,
-            config.streaming.cursorKey,
-            telemetry,
-            principals,
-            logger,
-            scrapeTimeout = Some(config.topics.scrapeTimeout)
-          )
+          .standalone[IO](config, telemetry, principals, logger)
           .map(service => ServiceMain.Serving(service.routes, service.interceptors))
     )
 }

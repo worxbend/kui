@@ -7,7 +7,9 @@ import scala.concurrent.duration.*
 import cats.Parallel
 import cats.data.NonEmptyList
 import cats.effect.kernel.{Async, Clock, Resource}
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
+import fs2.Stream
 import fs2.io.file.Files
 import org.typelevel.log4cats.{LoggerFactory, StructuredLogger}
 
@@ -188,6 +190,10 @@ object ClusterBootstrap {
         ),
         logger
       )
+      // Evict deleted clusters from `ClusterAdminClients` and `AdminClientPool` so neither their profiles
+      // (including credentials) nor their Kafka `Admin` client threads and materialized keystores outlive
+      // runtime removal.
+      _ <- watchRemovedClusters[F](registry, clients, logger)
       // A profile edited in the store reaches this replica here: the listener applies the list the store
       // already decoded to the registry, which republishes, which is what makes an edit take effect without
       // a restart. It starts knowing the stored clusters the registry resolved above — otherwise deleting
@@ -323,6 +329,44 @@ object ClusterBootstrap {
         origin = ProfileOrigin.Static
       )
       .leftMap(error => s"  - ${cluster.id.value}: ${ClusterProfile.formatError(error)}")
+
+  /** Watches registry changes and evicts every cluster that disappears from `clients` and the underlying
+    * `AdminClientPool`, isolating per-cluster eviction errors so one failure cannot drop sibling evictions or
+    * stop the watcher.
+    */
+  private[app] def watchRemovedClusters[F[_]: Async](
+      registry: ClusterRegistry[F],
+      clients: ClusterAdminClients[F],
+      logger: StructuredLogger[F]
+  ): Resource[F, Unit] =
+    for {
+      initial <- Resource.eval(registry.snapshot)
+      _ <- (Stream.emit(initial) ++ registry.changes).zipWithPrevious
+        .evalMap {
+          case (Some(previous), current) =>
+            val removed = (previous.profiles.keySet -- current.profiles.keySet).toList.sortBy(_.value)
+            removed.traverse_ { id =>
+              clients
+                .evict(id)
+                .handleErrorWith(failure =>
+                  logger
+                    .warn(
+                      Map(
+                        "service.name" -> ClusterService.Id.value,
+                        "operation" -> "kui.cluster.clients.evict",
+                        "cluster.id" -> id.value
+                      )
+                    )(s"failed to evict admin client for removed cluster: ${failure.getClass.getName}")
+                    .attempt
+                    .void
+                )
+            }
+          case (None, _) => Async[F].unit
+        }
+        .compile
+        .drain
+        .background
+    } yield ()
 
   /** The store's contribution to a resolved snapshot: every cluster that did not come from configuration
     * alone, at its stored version. This is what a change listener must already know when it starts.

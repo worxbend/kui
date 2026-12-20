@@ -47,6 +47,14 @@ trait ClusterAdminClients[F[_]] {
     */
   def invalidate(id: ClusterId): F[Unit]
 
+  /** Removes this cluster from the registry and evicts its admin client from the pool.
+    *
+    * Unlike [[invalidate]], which discards only the current socket while keeping the cluster registered,
+    * `evict` is for a cluster removed from configuration so neither its `ClusterProfile` (including
+    * credentials) nor its live Kafka `Admin` client and materialized keystores are retained.
+    */
+  def evict(id: ClusterId): F[Unit] = invalidate(id)
+
   /** How many clusters this registry currently vouches for.
     *
     * An upper bound on open clients rather than a count of them: the pool creates a client lazily on the
@@ -299,6 +307,13 @@ object ClusterAdminClients {
 
     def invalidate(id: ClusterId): F[Unit] =
       Async[F].uncancelable(_ => pool.invalidate(id))
+
+    override def evict(id: ClusterId): F[Unit] =
+      writeLease(id).use { _ =>
+        Async[F].uncancelable { _ =>
+          known.update(_.removed(id)) >> pool.evict(id)
+        }
+      }
 
     def openClients: F[Int] = known.get.map(_.size)
 

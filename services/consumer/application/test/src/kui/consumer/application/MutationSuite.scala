@@ -783,4 +783,41 @@ final class MutationSuite extends KuiIOSuite {
       assertEquals(unmatched.left.map(_.code), Left(ErrorCode.Validation))
     }
   }
+
+  test("consumer mutation use cases sanitize control characters and cap group IDs in logs") {
+    val trickyGroup = GroupId.unsafe("grp\r\nforged\t\u001b[31m\u007f\u0085\u2028\u2029" + ("g" * 600))
+    val trickyEmpty = GroupFixtures.group(
+      id = trickyGroup.value,
+      state = GroupState.Empty,
+      partitions = List(GroupFixtures.state(0, Some(40L)))
+    )
+
+    for {
+      rigged <- rig(trickyEmpty)
+      (port, _, guard, _) = rigged
+      profiles <- ConsumerRig.profiles(readOnly = false)
+      logger <- FakeStructuredLogger[IO]
+      deleteGroup = DeleteGroupUseCase.make[IO](_ => port, guard, logger)
+      deleteOffsets = DeleteOffsetsUseCase.make[IO](_ => port, guard, logger)
+      reset = OffsetResetUseCase.make[IO](_ => port, guard, profiles, tokens, logger)
+      _ <- deleteGroup.delete(Caller, ConsumerRig.Cluster, trickyGroup)
+      _ <- deleteOffsets.delete(Caller, ConsumerRig.Cluster, trickyGroup, GroupFixtures.Orders)
+      _ <- reset.plan(ConsumerRig.Cluster, trickyGroup, scope, ResetSpec.ToEarliest)
+      entries <- logger.entries
+    } yield {
+      assertEquals(entries.size, 3)
+      entries.foreach { entry =>
+        val mdcGroup = entry.context.getOrElse("group.id", fail(s"missing group.id in $entry"))
+        assert(mdcGroup.endsWith("...(truncated)"), mdcGroup)
+        assert(mdcGroup.contains("grp\\r\\nforged\\t\\u001b[31m\\u007f\\u0085\\u2028\\u2029"), mdcGroup)
+        assert(!mdcGroup.exists(c => Character.isISOControl(c) || c == '\u2028' || c == '\u2029'), mdcGroup)
+        assert(
+          !entry.message.exists(c => Character.isISOControl(c) || c == '\u2028' || c == '\u2029'),
+          entry.message
+        )
+      }
+      assert(entries.head.message.endsWith("...(truncated)"), entries.head.message)
+      assert(entries(1).message.contains("...(truncated)"), entries(1).message)
+    }
+  }
 }

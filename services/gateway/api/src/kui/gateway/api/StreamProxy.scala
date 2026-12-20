@@ -154,8 +154,12 @@ object StreamProxy {
           case true => Stream.empty
           case false =>
             Stream
-              .eval(failure.get.flatMap(onMissingTerminal))
-              .flatMap(envelope => Stream.emits(SseEvent.bytes(SseEvent.error(envelope))))
+              .eval((watch.separator, failure.get.flatMap(onMissingTerminal)).tupled)
+              .flatMap { (prefix, envelope) =>
+                val frame = Stream.chunk(Chunk.array(SseEvent.bytes(SseEvent.error(envelope))))
+                if prefix.isEmpty then frame
+                else Stream.chunk(Chunk.array(prefix)) ++ frame
+              }
         }
     }
 
@@ -195,15 +199,16 @@ object StreamProxy {
           else
             state.update { latest =>
               if latest.seen then latest
-              else {
-                val scanned = TerminalWatch.scan(latest.line, chunk)
-                if (scanned._1 eq latest.line) && !scanned._2 then latest
-                else TerminalWatch.WatchState(scanned._1, scanned._2)
-              }
+              else TerminalWatch.scan(latest, chunk)
             }
         }
 
     def sawTerminal: F[Boolean] = state.get.map(_.seen)
+
+    /** Byte separator needed before appending a synthetic fallback SSE frame so mid-line or mid-frame
+      * truncation never corrupts the fallback error event.
+      */
+    private[api] def separator: F[Array[Byte]] = state.get.map(_.separator)
 
     /** Payload bytes retained solely for terminal detection. Package-visible so the bounded-memory rule can
       * be asserted directly instead of inferred from a timing-sensitive heap measurement.
@@ -212,94 +217,183 @@ object StreamProxy {
   }
 
   private val Newline: Byte = '\n'.toByte
+  private val CarriageReturn: Byte = '\r'.toByte
+  private val SingleNewline: Array[Byte] = Array(Newline)
+  private val DoubleNewline: Array[Byte] = Array(Newline, Newline)
 
   private[api] object TerminalWatch {
 
-    final private case class WatchState(line: LineState, seen: Boolean)
+    final private case class WatchState(
+        line: LineState,
+        atLineStart: Boolean,
+        skipNextLf: Boolean,
+        inFrame: Boolean,
+        frameHasData: Boolean,
+        frameTerminalEvent: Boolean,
+        seen: Boolean
+    ) {
+      def separator: Array[Byte] =
+        if !inFrame && atLineStart then Array.emptyByteArray
+        else if inFrame && atLineStart && !skipNextLf then SingleNewline
+        else DoubleNewline
+    }
 
-    private val InitialState: WatchState = WatchState(LineState.Start, seen = false)
+    private val InitialState: WatchState =
+      WatchState(
+        line = LineState.Start,
+        atLineStart = true,
+        skipNextLf = false,
+        inFrame = false,
+        frameHasData = false,
+        frameTerminalEvent = false,
+        seen = false
+      )
 
-    /** Constant-size progress through the only two lines the watcher cares about.
+    /** Constant-size progress through the SSE field prefixes the watcher cares about (`event:` and `data:`).
       *
       * A Kafka value lives on an SSE `data:` line and can be megabytes long. Keeping that line until its
       * newline both retained the whole payload and re-scanned the growing prefix for every network chunk.
-      * Once a line stops being a possible `event: done` or `event: error`, [[LineState.Discard]] remembers
-      * that single fact until the newline; payload bytes themselves are never retained.
+      * Once a line's prefix is classified into [[LineState.DataLine]], [[LineState.EventOther]], or
+      * [[LineState.Discard]], a fixed-size parser position is enough until its line break arrives; payload
+      * bytes themselves are never retained.
       */
     private enum LineState {
-      case Prefix(matched: Int)
-      case LeadingWhitespace
-      case Name(target: String, matched: Int)
-      case TrailingWhitespace
+      case Start
+      case EventPrefix(matched: Int)
+      case EventLeadingWhitespace
+      case EventName(target: String, matched: Int)
+      case EventTrailingWhitespace
+      case EventOther
+      case DataPrefix(matched: Int)
+      case DataLine
       case Discard
-
-      def isTerminal: Boolean = this match {
-        case TrailingWhitespace => true
-        case _ => false
-      }
 
       /** No state contains bytes from the body; each case is a fixed-size parser position. */
       def retainedPayloadBytes: Int = 0
     }
 
-    private object LineState {
-      val Start: LineState = LineState.Prefix(0)
-    }
-
-    /** Scans one transport chunk once over its primitive byte array and returns the next line state plus
-      * whether it completed a terminal event line. `0x0a` cannot occur inside a multi-byte UTF-8 sequence, so
-      * byte-level line detection is exact even when the transport splits a character across chunks.
+    /** Scans one transport chunk once over its primitive byte array and returns the next frame/line parser
+      * state. `0x0a` and `0x0d` cannot occur inside a multi-byte UTF-8 sequence, so byte-level line and blank
+      * line detection is exact even when the transport splits a character across chunks.
       */
-    private def scan(initial: LineState, chunk: Chunk[Byte]): (LineState, Boolean) = {
+    private def scan(initial: WatchState, chunk: Chunk[Byte]): WatchState = {
       val slice = chunk.toArraySlice
       val bytes: Array[Byte] = slice.values
-      var current = initial
-      var terminal = false
+      var line = initial.line
+      var atLineStart = initial.atLineStart
+      var skipNextLf = initial.skipNextLf
+      var inFrame = initial.inFrame
+      var frameHasData = initial.frameHasData
+      var frameTerminalEvent = initial.frameTerminalEvent
+      var seen = initial.seen
       var index = slice.offset
       val end = slice.offset + slice.length
 
-      while index < end && !terminal do
-        current match {
-          case LineState.Discard =>
-            while index < end && bytes(index) != Newline do index += 1
-            if index < end then {
-              current = LineState.Start
+      while index < end && !seen do
+        if skipNextLf then {
+          skipNextLf = false
+          if bytes(index) == Newline then index += 1
+        } else
+          line match {
+            case LineState.Discard | LineState.DataLine | LineState.EventOther =>
+              while index < end && bytes(index) != Newline && bytes(index) != CarriageReturn do index += 1
+              if index < end then {
+                if bytes(index) == CarriageReturn then skipNextLf = true
+                line match {
+                  case LineState.DataLine => frameHasData = true
+                  case LineState.EventOther => frameTerminalEvent = false
+                  case _ => ()
+                }
+                inFrame = true
+                atLineStart = true
+                line = LineState.Start
+                index += 1
+              }
+            case _ =>
+              val byte = bytes(index)
+              if byte == Newline || byte == CarriageReturn then {
+                if byte == CarriageReturn then skipNextLf = true
+                if atLineStart then {
+                  if inFrame then {
+                    if frameTerminalEvent && frameHasData then seen = true
+                    inFrame = false
+                    frameHasData = false
+                    frameTerminalEvent = false
+                  }
+                  line = LineState.Start
+                } else {
+                  line match {
+                    case LineState.EventTrailingWhitespace =>
+                      frameTerminalEvent = true
+                    case LineState.EventPrefix(5) | LineState.EventLeadingWhitespace |
+                        LineState.EventName(_, _) =>
+                      frameTerminalEvent = false
+                    case LineState.DataPrefix(4) =>
+                      frameHasData = true
+                    case _ => ()
+                  }
+                  inFrame = true
+                  atLineStart = true
+                  line = LineState.Start
+                }
+              } else {
+                atLineStart = false
+                line = advance(line, byte)
+              }
               index += 1
-            }
-          case _ =>
-            val byte = bytes(index)
-            if byte == Newline then {
-              terminal = current.isTerminal
-              current = LineState.Start
-            } else current = advance(current, byte)
-            index += 1
-        }
+          }
 
-      (current, terminal)
+      if (line eq initial.line) &&
+        atLineStart == initial.atLineStart &&
+        skipNextLf == initial.skipNextLf &&
+        inFrame == initial.inFrame &&
+        frameHasData == initial.frameHasData &&
+        frameTerminalEvent == initial.frameTerminalEvent &&
+        seen == initial.seen
+      then initial
+      else WatchState(line, atLineStart, skipNextLf, inFrame, frameHasData, frameTerminalEvent, seen)
     }
 
     private def advance(current: LineState, byte: Byte): LineState =
       current match {
-        case LineState.Prefix(matched) =>
-          if byte != EventPrefix.charAt(matched).toByte then LineState.Discard
-          else if matched + 1 == EventPrefix.length then LineState.LeadingWhitespace
-          else LineState.Prefix(matched + 1)
-
-        case LineState.LeadingWhitespace =>
-          if isTrimWhitespace(byte) then LineState.LeadingWhitespace
-          else if byte == SseEventName.Done.charAt(0).toByte then
-            LineState.Name(SseEventName.Done, matched = 1)
-          else if byte == SseEventName.Error.charAt(0).toByte then
-            LineState.Name(SseEventName.Error, matched = 1)
+        case LineState.Start =>
+          if byte == EventFieldName.charAt(0).toByte then LineState.EventPrefix(1)
+          else if byte == DataFieldName.charAt(0).toByte then LineState.DataPrefix(1)
           else LineState.Discard
 
-        case LineState.Name(target, matched) =>
-          if byte != target.charAt(matched).toByte then LineState.Discard
-          else if matched + 1 == target.length then LineState.TrailingWhitespace
-          else LineState.Name(target, matched + 1)
+        case LineState.EventPrefix(matched) =>
+          if matched < EventFieldName.length then
+            if byte == EventFieldName.charAt(matched).toByte then LineState.EventPrefix(matched + 1)
+            else LineState.Discard
+          else if byte == Colon then LineState.EventLeadingWhitespace
+          else LineState.Discard
 
-        case LineState.TrailingWhitespace =>
-          if isTrimWhitespace(byte) then LineState.TrailingWhitespace else LineState.Discard
+        case LineState.EventLeadingWhitespace =>
+          if isTrimWhitespace(byte) then LineState.EventLeadingWhitespace
+          else if byte == SseEventName.Done.charAt(0).toByte then
+            LineState.EventName(SseEventName.Done, matched = 1)
+          else if byte == SseEventName.Error.charAt(0).toByte then
+            LineState.EventName(SseEventName.Error, matched = 1)
+          else LineState.EventOther
+
+        case LineState.EventName(target, matched) =>
+          if byte != target.charAt(matched).toByte then LineState.EventOther
+          else if matched + 1 == target.length then LineState.EventTrailingWhitespace
+          else LineState.EventName(target, matched + 1)
+
+        case LineState.EventTrailingWhitespace =>
+          if isTrimWhitespace(byte) then LineState.EventTrailingWhitespace else LineState.EventOther
+
+        case LineState.EventOther => LineState.EventOther
+
+        case LineState.DataPrefix(matched) =>
+          if matched < DataFieldName.length then
+            if byte == DataFieldName.charAt(matched).toByte then LineState.DataPrefix(matched + 1)
+            else LineState.Discard
+          else if byte == Colon then LineState.DataLine
+          else LineState.Discard
+
+        case LineState.DataLine => LineState.DataLine
 
         case LineState.Discard => LineState.Discard
       }
@@ -309,7 +403,9 @@ object StreamProxy {
       */
     private def isTrimWhitespace(byte: Byte): Boolean = (byte & 0xff) <= 0x20
 
-    private val EventPrefix: String = "event:"
+    private val Colon: Byte = ':'.toByte
+    private val EventFieldName: String = "event"
+    private val DataFieldName: String = "data"
 
     def apply[F[_]: Async]: F[TerminalWatch[F]] =
       Ref.of[F, WatchState](InitialState).map(new TerminalWatch[F](_))

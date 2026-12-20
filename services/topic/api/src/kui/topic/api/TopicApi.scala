@@ -96,10 +96,37 @@ object TopicApi {
       logger: StructuredLogger[F],
       guard: RbacGuard[F]
   ): List[ServerEndpoint[Any, F]] =
+    routes[F](
+      snapshots,
+      detail,
+      config,
+      admin,
+      capabilities,
+      readiness,
+      principals,
+      rejections,
+      logger,
+      guard,
+      TopicListDefaults.Default
+    )
+
+  def routes[F[_]: {Async, Parallel}](
+      snapshots: TopicSnapshots[F],
+      detail: TopicDetailUseCase[F],
+      config: TopicConfigUseCase[F],
+      admin: TopicAdminUseCase[F],
+      capabilities: TopicCapabilityUseCase[F],
+      readiness: List[ReadinessCheck[F]],
+      principals: PrincipalCodec[F],
+      rejections: Counter[F, Long],
+      logger: StructuredLogger[F],
+      guard: RbacGuard[F],
+      listDefaults: TopicListDefaults
+  ): List[ServerEndpoint[Any, F]] =
     // The health endpoints come first because nothing else can match their paths and a probe should travel
     // the shortest route through the router.
     HealthEndpoints.make[F](readiness, capabilityDocument[F](capabilities, logger)) ++
-      TopicRoutes[F](snapshots, detail, config, principals, rejections, logger, guard) ++
+      TopicRoutes[F](snapshots, detail, config, principals, rejections, logger, guard, listDefaults) ++
       TopicAdminRoutes[F](admin, Securing[F](principals, rejections, logger, guard))
 
   /** The cross-cutting chain, outermost first, composed by [[PrincipalInterceptor.serviceInterceptors]]:

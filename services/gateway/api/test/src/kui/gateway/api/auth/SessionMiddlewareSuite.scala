@@ -6,8 +6,10 @@ import scala.concurrent.duration.DurationInt
 
 import cats.effect.IO
 import io.circe.parser.decode
-import sttp.model.{Header, StatusCode}
+import sttp.client4.{asStringAlways, basicRequest}
+import sttp.model.{Header, Method, StatusCode, Uri}
 import sttp.tapir.*
+import sttp.tapir.model.{ConnectionInfo, ServerRequest}
 import sttp.tapir.server.model.ServerResponse
 
 import kui.gateway.api.{GatewayApi, GatewayTestServer}
@@ -543,6 +545,68 @@ final class SessionMiddlewareSuite extends KuiIOSuite {
         assertEquals(second.header("Set-Cookie"), None)
         assertEquals(second.headers("Cache-Control"), List("private, max-age=30"))
         assertEquals(second.headers("X-Content-Type-Options"), List("nosniff"))
+      }
+    }
+  }
+
+  test("cookieValue scans multiple Cookie headers, ignores malformed siblings, and rejects control chars") {
+    def requestWithHeaders(hdrs: Header*): ServerRequest = new ServerRequest {
+      override def protocol: String = "HTTP/2"
+      override def connectionInfo: ConnectionInfo = ConnectionInfo(None, None, None)
+      override def underlying: Any = ()
+      override def pathSegments: List[String] = List("api", "v1", "auth", "me")
+      override def queryParameters: sttp.model.QueryParams = sttp.model.QueryParams.fromSeq(Nil)
+      override def method: Method = Method.GET
+      override def uri: Uri = Uri.unsafeParse("http://localhost/api/v1/auth/me")
+      override def headers: scala.collection.immutable.Seq[Header] = hdrs.toList
+      override def attribute[T](k: AttributeKey[T]): Option[T] = None
+      override def attribute[T](k: AttributeKey[T], v: T): ServerRequest = this
+      override def withUnderlying(underlying: Any): ServerRequest = this
+    }
+
+    // Multiple Cookie headers (HTTP/2 RFC 9113 §8.2.3).
+    val split = requestWithHeaders(
+      Header("Cookie", "theme=dark"),
+      Header("Cookie", s"${SessionMiddleware.CookieName}=sess-from-second")
+    )
+    assertEquals(SessionMiddleware.cookieValue(split), Some("sess-from-second"))
+
+    // Malformed siblings (`; ;`, nameless `=val`, non-token name) must not drop valid kui_session.
+    val withMalformedSiblings = requestWithHeaders(
+      Header("Cookie", s"; ; =nameless; bad name=1; ${SessionMiddleware.CookieName}=sess-ok; broken")
+    )
+    assertEquals(SessionMiddleware.cookieValue(withMalformedSiblings), Some("sess-ok"))
+
+    // Exact-name matching still holds across multiple headers and malformed siblings.
+    val decoyOnly = requestWithHeaders(
+      Header("Cookie", s"bad name=1; ${SessionMiddleware.CookieName}_backup=planted")
+    )
+    assertEquals(SessionMiddleware.cookieValue(decoyOnly), None)
+
+    // Control characters inside or bordering kui_session itself must still be rejected per RFC 6265.
+    List("bad\u0007val", "\u0001leading", "trailing\u000b", "has\r\ncrlf").foreach { invalid =>
+      val bad = requestWithHeaders(Header("Cookie", s"${SessionMiddleware.CookieName}=$invalid"))
+      assertEquals(SessionMiddleware.cookieValue(bad), None, s"accepted control char in '$invalid'")
+    }
+
+    // Real HTTP round-trip with multiple Cookie headers and malformed siblings alongside the session cookie.
+    GatewayTestServer.resource().use { server =>
+      for {
+        first <- server.get(meUri)
+        session = cookieOf(first)
+        token = tokenOf(first)
+        fromMalformed <- server.get(
+          meUri,
+          Map("Cookie" -> s"; ; =val; bad name=1; $session; ;")
+        )
+        fromSplit <- basicRequest
+          .get(server.at(meUri))
+          .headers(Header("Cookie", "unrelated=1"), Header("Cookie", session))
+          .response(asStringAlways)
+          .send(server.backend)
+      } yield {
+        assertEquals(tokenOf(fromMalformed), token, "malformed sibling cookies dropped a valid session")
+        assertEquals(tokenOf(fromSplit), token, "split Cookie headers dropped a valid session")
       }
     }
   }

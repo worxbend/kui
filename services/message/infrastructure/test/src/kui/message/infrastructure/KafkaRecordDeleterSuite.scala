@@ -497,6 +497,63 @@ final class KafkaRecordDeleterSuite extends KuiIOSuite {
     } yield assert(pending.isCancelled, "expected describeConfigs resource future to be cancelled")
   }
 
+  test("cancelling topicId or watermarks during describeTopics cancels pending describeTopics futures") {
+    def assertCancels(run: KafkaRecordDeleter[IO] => IO[?]): IO[Unit] = {
+      val pending = new KafkaFutureImpl[TopicDescription]()
+      val sibling = new KafkaFutureImpl[TopicDescription]()
+      val entered = new CompletableFuture[Unit]()
+
+      val admin = StubAdmin { case ("describeTopics", _) =>
+        val _ = entered.complete(())
+        KuiMessageAdminResults.describeTopics(
+          Map[String, KafkaFuture[TopicDescription]](
+            orders.value -> pending,
+            "sibling.topic" -> sibling
+          ).asJava
+        )
+      }
+
+      for {
+        deleter <- deleterOver(admin)
+        fiber <- run(deleter).start
+        _ <- IO.fromCompletableFuture(IO.pure(entered))
+        _ <- fiber.cancel
+      } yield {
+        assert(pending.isCancelled, "expected target describeTopics future to be cancelled")
+        assert(sibling.isCancelled, "expected sibling describeTopics future to be cancelled")
+      }
+    }
+
+    assertCancels(_.topicId(cluster, orders)) *> assertCancels(_.watermarks(cluster, orders))
+  }
+
+  test("describeTopics omitting the topic or returning null maps cleanly to TopicNotFound") {
+    val omittedAdmin = StubAdmin { case ("describeTopics", _) =>
+      KuiMessageAdminResults.describeTopics(java.util.Collections.emptyMap())
+    }
+    val nullDescriptionAdmin = StubAdmin { case ("describeTopics", _) =>
+      KuiMessageAdminResults.describeTopics(
+        Map[String, KafkaFuture[TopicDescription]](
+          orders.value -> KafkaFuture.completedFuture[TopicDescription](null)
+        ).asJava
+      )
+    }
+
+    for {
+      omittedDeleter <- deleterOver(omittedAdmin)
+      omittedId <- omittedDeleter.topicId(cluster, orders)
+      omittedPlan <- omittedDeleter.watermarks(cluster, orders)
+      nullDeleter <- deleterOver(nullDescriptionAdmin)
+      nullId <- nullDeleter.topicId(cluster, orders)
+      nullPlan <- nullDeleter.watermarks(cluster, orders)
+    } yield {
+      assertEquals(omittedId.left.map(_.code), Left(ErrorCode.TopicNotFound))
+      assertEquals(omittedPlan.left.map(_.code), Left(ErrorCode.TopicNotFound))
+      assertEquals(nullId.left.map(_.code), Left(ErrorCode.TopicNotFound))
+      assertEquals(nullPlan.left.map(_.code), Left(ErrorCode.TopicNotFound))
+    }
+  }
+
   // ------------------------------------------------------------------- reconnect-class partition failures
 
   /** A direct pool that remembers which clusters it was asked to invalidate. */

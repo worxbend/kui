@@ -5,6 +5,7 @@ import java.security.MessageDigest
 import java.time.Instant
 
 import scala.collection.immutable.TreeMap
+import scala.concurrent.duration.FiniteDuration
 
 import cats.effect.kernel.{Clock, Ref, Sync}
 import cats.syntax.all.*
@@ -26,12 +27,21 @@ final class BrowserOidcState[F[_]: Sync] private (
       BrowserOidcState.DefaultMaxEntries
     )
 
-  def bind(session: SessionId, state: String): F[Boolean] =
+  /** Attempts to bind `state` to `session`. Returns `None` on success, or `Some(retryAfter)` computed from
+    * the earliest pending expiry (clamped to >= 1 second) when the table is at [[maxEntries]].
+    */
+  private[auth] def bindWithRetryAfter(session: SessionId, state: String): F[Option[FiniteDuration]] =
     Clock[F].realTimeInstant.flatMap { now =>
       pending.modify { current =>
         val live = current.prune(now)
-        if live.entries.size >= maxEntries && !live.entries.contains(session) then (live, false)
-        else {
+        if live.entries.size >= maxEntries && !live.entries.contains(session) then {
+          val retryAfter = live.byExpiry.headOption
+            .map { case ((earliestExpiry, _), _) =>
+              EdgeRateLimiter.remainingDuration(now, earliestExpiry)
+            }
+            .getOrElse(EdgeRateLimiter.MinRetryAfter)
+          (live, Some(retryAfter))
+        } else {
           val withoutOld = live.entries.get(session) match {
             case Some(old) => live.byExpiry - ((old.expiresAt, old.seq))
             case None => live.byExpiry
@@ -43,10 +53,13 @@ final class BrowserOidcState[F[_]: Sync] private (
             byExpiry = withoutOld.updated((expiresAt, seq), session),
             nextSeq = seq + 1L
           )
-          (next, true)
+          (next, None)
         }
       }
     }
+
+  def bind(session: SessionId, state: String): F[Boolean] =
+    bindWithRetryAfter(session, state).map(_.isEmpty)
 
   def consume(session: SessionId, state: String): F[Boolean] =
     Clock[F].realTimeInstant.flatMap { now =>

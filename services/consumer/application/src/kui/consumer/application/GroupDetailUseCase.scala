@@ -229,7 +229,12 @@ object GroupDetailUseCase {
           lastSeen.get(cluster, group.groupId).flatMap {
             case Some((members, at)) =>
               logger
-                .debug(Map("cluster.id" -> cluster.value, "group.id" -> group.groupId.value))(
+                .debug(
+                  Map(
+                    "cluster.id" -> cluster.value,
+                    "group.id" -> LogSanitizer.sanitize(group.groupId.value)
+                  )
+                )(
                   "the group is rebalancing; rendering the assignments last seen"
                 )
                 .as((group.copy(members = members), AssignmentFreshness.LastSeen(at)))

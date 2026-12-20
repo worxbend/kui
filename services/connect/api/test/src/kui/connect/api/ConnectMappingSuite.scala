@@ -124,18 +124,22 @@ final class ConnectMappingSuite extends FunSuite {
   }
 
   test("a malformed Connect cluster name is a validation failure naming the path parameter") {
-    ConnectMapping.connectName("c" * 300) match {
+    val overlong = "canary-secret-" + ("c" * 300)
+    ConnectMapping.connectName(overlong) match {
       case Left(error) =>
         assertEquals(error.code, ErrorCode.Validation)
         assertEquals(error.details.flatMap(_.field), List(ConnectEndpoints.ConnectNameParam))
+        assert(!error.message.contains("canary-secret"), error.message)
       case Right(name) => fail(s"expected a refusal, got $name")
     }
   }
 
   test("a malformed connector name is a validation failure naming its own path parameter") {
-    ConnectMapping.connectorName("c" * 300) match {
+    val overlong = "canary-secret-" + ("c" * 300)
+    ConnectMapping.connectorName(overlong) match {
       case Left(error) =>
         assertEquals(error.details.flatMap(_.field), List(ConnectEndpoints.ConnectorNameParam))
+        assert(!error.message.contains("canary-secret"), error.message)
       case Right(name) => fail(s"expected a refusal, got $name")
     }
   }
@@ -146,7 +150,9 @@ final class ConnectMappingSuite extends FunSuite {
     assertEquals(ConnectMapping.connectorName("orders.v1-sink").map(_.value), Right("orders.v1-sink"))
   }
 
-  test("dot-segment, delimiter, blank, and control-char connector names are rejected with KUI-VALIDATION") {
+  test(
+    "dot-segment, delimiter, blank, and control-char connect and connector names are rejected with KUI-VALIDATION"
+  ) {
     val badNames = List(
       "",
       "   ",
@@ -161,15 +167,25 @@ final class ConnectMappingSuite extends FunSuite {
       "orders#frag",
       "orders\u0000sink",
       "orders\nsink",
-      "orders\u007fsink"
+      "orders\u007fsink",
+      "orders\u0085sink",
+      "orders\u009bsink",
+      "orders\u2028sink",
+      "orders\u2029sink"
     )
 
     badNames.foreach { raw =>
+      ConnectMapping.connectName(raw) match {
+        case Left(error) =>
+          assertEquals(error.code, ErrorCode.Validation, clue = raw)
+          assertEquals(error.details.flatMap(_.field), List(ConnectEndpoints.ConnectNameParam), clue = raw)
+        case Right(accepted) => fail(s"expected connectName validation refusal for '$raw', got $accepted")
+      }
       ConnectMapping.connectorName(raw) match {
         case Left(error) =>
           assertEquals(error.code, ErrorCode.Validation, clue = raw)
           assertEquals(error.details.flatMap(_.field), List(ConnectEndpoints.ConnectorNameParam), clue = raw)
-        case Right(accepted) => fail(s"expected validation refusal for '$raw', got $accepted")
+        case Right(accepted) => fail(s"expected connectorName validation refusal for '$raw', got $accepted")
       }
     }
   }

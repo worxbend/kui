@@ -123,4 +123,34 @@ final class RawRecordEqualitySuite extends FunSuite {
     assertEquals(emptyValue.hashCode(), emptyValue2.hashCode())
     assertEquals(a.equals("not a producer record"), false)
   }
+
+  test("RawRecord.serialisedSize clamps negative sizes to zero and avoids Int overflow") {
+    val negativeSizes = RawRecord(
+      partition = p0,
+      offset = o1,
+      timestamp = at,
+      timestampType = TimestampType.CreateTime,
+      key = None,
+      value = None,
+      headers = Nil,
+      keySize = -1,
+      valueSize = Int.MinValue,
+      headersSize = -42
+    )
+    assertEquals(negativeSizes.serialisedSize, 0L)
+
+    val maxSizes = negativeSizes.copy(
+      keySize = Int.MaxValue,
+      valueSize = Int.MaxValue,
+      headersSize = Int.MaxValue
+    )
+    assertEquals(maxSizes.serialisedSize, 3L * Int.MaxValue.toLong)
+  }
+
+  test("RawRecord.saturatingAdd saturates at Long.MaxValue without wrapping negative") {
+    assertEquals(RawRecord.saturatingAdd(10L, 25L), 35L)
+    assertEquals(RawRecord.saturatingAdd(Long.MaxValue - 5L, 5L), Long.MaxValue)
+    assertEquals(RawRecord.saturatingAdd(Long.MaxValue - 5L, 6L), Long.MaxValue)
+    assertEquals(RawRecord.saturatingAdd(Long.MaxValue, 1L), Long.MaxValue)
+  }
 }

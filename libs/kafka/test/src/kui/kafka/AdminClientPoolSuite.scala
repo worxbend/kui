@@ -705,4 +705,106 @@ final class AdminClientPoolSuite extends KuiIOSuite {
       assert(!JFiles.exists(JPath.of(path)), s"$path leaked after factory failure")
     }
   }
+
+  private def observableAdmin(abandoned: Ref[IO, List[java.time.Duration]]): Admin = {
+    val handler: InvocationHandler = (_: Any, method: Method, args: Array[Object] | Null) =>
+      if method.getName == "close" && args != null && args.length == 1 then {
+        args(0) match {
+          case duration: java.time.Duration =>
+            abandoned.update(_ :+ duration).unsafeRunSync()(using munitIORuntime)
+          case _ => ()
+        }
+        null
+      } else if method.getName == "toString" then "ObservableFakeAdmin"
+      else if method.getName == "hashCode" then Integer.valueOf(0)
+      else if method.getName == "equals" then java.lang.Boolean.FALSE
+      else null
+
+    Proxy
+      .newProxyInstance(classOf[Admin].getClassLoader, Array(classOf[Admin]), handler)
+      .asInstanceOf[Admin]
+  }
+
+  test("closeAll closes multiple pooled clients concurrently rather than serially") {
+    val staging = plaintext.copy(id = ClusterId.unsafe("staging"))
+    val dev = plaintext.copy(id = ClusterId.unsafe("dev"))
+
+    val program = for {
+      t <- tracker
+      slowFactory: AdminClientPool.Factory[IO] = (_, _, rendered) =>
+        Resource.make(
+          t.properties.update(_ :+ rendered.unsafeValues) >> t.created.update(_ + 1) >> IO(fakeAdmin())
+        )(_ => IO.sleep(5.seconds) >> t.closed.update(_ + 1))
+      allocated <- AdminClientPool.resourceWith[IO](AdminMetrics.noop[IO], slowFactory).allocated
+      (pool, release) = allocated
+      _ <- pool.run(plaintext, "describeCluster")(succeed)
+      _ <- pool.run(staging, "describeCluster")(succeed)
+      _ <- pool.run(dev, "describeCluster")(succeed)
+      elapsed <- release.timed.map(_._1)
+      closed <- t.closed.get
+    } yield (elapsed, closed)
+
+    TestControl.executeEmbed(program).map { case (elapsed, closed) =>
+      assertEquals(closed, 3)
+      assertEquals(
+        elapsed,
+        5.seconds,
+        s"closeAll serialized client closes ($elapsed) instead of closing concurrently"
+      )
+    }
+  }
+
+  private def closeAllWaitsForInFlightRelease(
+      triggerRelease: AdminClientPool[IO] => IO[Unit]
+  ): IO[Unit] = {
+    val program = for {
+      t <- tracker
+      closing <- Deferred[IO, Unit]
+      gate <- Deferred[IO, Unit]
+      shutdownDone <- Deferred[IO, Unit]
+      abandoned <- Ref.of[IO, List[java.time.Duration]](Nil)
+      factory: AdminClientPool.Factory[IO] = (_, _, rendered) =>
+        Resource.make(
+          t.properties.update(_ :+ rendered.unsafeValues) >>
+            t.created.update(_ + 1) >>
+            IO(observableAdmin(abandoned))
+        )(_ => closing.complete(()).void >> gate.get >> t.closed.update(_ + 1))
+      allocated <- AdminClientPool.resourceWith[IO](AdminMetrics.noop[IO], factory).allocated
+      (pool, release) = allocated
+      _ <- pool.run(withKeystore, "describeCluster")(succeed)
+      inFlight <- triggerRelease(pool).start
+      _ <- closing.get
+      shutdown <- (release >> shutdownDone.complete(()).void).start
+      _ <- IO.sleep(1.second)
+      doneWhilePaused <- shutdownDone.tryGet
+      abandonedWhilePaused <- abandoned.get
+      _ <- gate.complete(())
+      _ <- shutdown.joinWithNever
+      _ <- inFlight.joinWithNever
+      doneAfterGate <- shutdownDone.tryGet
+      closed <- t.closed.get
+      truststore <- truststoreOf(t)
+    } yield (doneWhilePaused, abandonedWhilePaused, doneAfterGate, closed, truststore)
+
+    TestControl.executeEmbed(program).map {
+      case (doneWhilePaused, abandonedWhilePaused, doneAfterGate, closed, truststore) =>
+        assertEquals(doneWhilePaused, None, "closeAll returned before the in-flight release completed")
+        assert(
+          abandonedWhilePaused.contains(java.time.Duration.ofMillis(1L)),
+          s"closeAll did not abandon pending calls on in-flight client: $abandonedWhilePaused"
+        )
+        assertEquals(doneAfterGate, Some(()))
+        assertEquals(closed, 1)
+        assert(!JFiles.exists(truststore), s"$truststore outlived closeAll")
+        assert(!JFiles.exists(truststore.getParent), s"${truststore.getParent} outlived closeAll")
+    }
+  }
+
+  test("closeAll abandons pending calls and waits for an in-flight invalidate release to finish") {
+    closeAllWaitsForInFlightRelease(_.invalidate(id))
+  }
+
+  test("closeAll abandons pending calls and waits for an in-flight evict release to finish") {
+    closeAllWaitsForInFlightRelease(_.evict(id))
+  }
 }

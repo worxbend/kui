@@ -53,11 +53,17 @@ import kui.topic.domain.{NewTopicSpec, TopicConfigChange, TopicWriter}
   * The read-only refusal and the audit record are `MutationGuard`'s, in the application layer, and they
   * happen before this class is reached. A second check here would be a copy of the rule.
   */
-final class KafkaTopicWriter[F[_]: Async](
+final class KafkaTopicWriter[F[_]: Async] private (
     pool: AdminClientPool[F],
-    connections: ClusterId => Option[ClusterConnection],
+    lookup: KafkaAdminSupport.ConnectionLookup[F],
     logger: StructuredLogger[F]
 ) extends TopicWriter[F] {
+
+  def this(
+      pool: AdminClientPool[F],
+      connections: ClusterId => Option[ClusterConnection],
+      logger: StructuredLogger[F]
+  ) = this(pool, KafkaAdminSupport.ConnectionLookup.sync[F](connections), logger)
 
   import KafkaTopicWriter.*
 
@@ -172,59 +178,62 @@ final class KafkaTopicWriter[F[_]: Async](
     * not know.
     */
   def autoCreateEnabled(cluster: ClusterId): F[Option[Boolean]] =
-    connections(cluster) match {
-      case None => Option.empty[Boolean].pure[F]
-      case Some(connection) =>
-        pool
-          .run(connection, "describeConfigs.broker") { admin =>
-            for {
-              nodes <- KafkaFutures.withPending(
-                acquire = Async[F].delay(admin.describeCluster()),
-                pending = result =>
-                  Option(result).toList
-                    .flatMap(r => List(r.nodes, r.controller, r.clusterId, r.authorizedOperations))
-              ) { result =>
-                Option(result).flatMap(r => Option(r.nodes)) match {
-                  case None => Async[F].pure(Option.empty[java.util.Collection[org.apache.kafka.common.Node]])
-                  case Some(future) => KafkaFutures.fromNullableFuture(Async[F].pure(future))
-                }
-              }
-              answer <- nodes.flatMap(_.asScala.headOption) match {
-                case None => Option.empty[Boolean].pure[F]
-                case Some(node) =>
-                  val resource = new ConfigResource(ConfigResource.Type.BROKER, node.idString)
-
-                  KafkaFutures.withPending(
-                    acquire = Async[F].delay(
-                      admin.describeConfigs(List(resource).asJava, new DescribeConfigsOptions())
-                    ),
-                    pending = result =>
-                      Option(result).flatMap(r => Option(r.values)).fold(Iterable.empty)(_.values.asScala)
-                  ) { result =>
-                    KafkaFutures
-                      .fromFuture(Async[F].delay(result.all()))
-                      .map(
-                        _.asScala
-                          .get(resource)
-                          .flatMap(config => Option(config.get(AutoCreateTopics)))
-                          .flatMap(entry => Option(entry.value))
-                          .flatMap(_.toBooleanOption)
-                      )
+    lookup
+      .resolve(cluster)
+      .flatMap {
+        case None => Option.empty[Boolean].pure[F]
+        case Some(connection) =>
+          pool
+            .run(connection, "describeConfigs.broker") { admin =>
+              for {
+                nodes <- KafkaFutures.withPending(
+                  acquire = Async[F].delay(admin.describeCluster()),
+                  pending = result =>
+                    Option(result).toList
+                      .flatMap(r => List(r.nodes, r.controller, r.clusterId, r.authorizedOperations))
+                ) { result =>
+                  Option(result).flatMap(r => Option(r.nodes)) match {
+                    case None =>
+                      Async[F].pure(Option.empty[java.util.Collection[org.apache.kafka.common.Node]])
+                    case Some(future) => KafkaFutures.fromNullableFuture(Async[F].pure(future))
                   }
-              }
-            } yield answer
-          }
-          .handleErrorWith(failure =>
-            KafkaAdminSupport
-              .safeLog(
-                logger.debug(failure)(
-                  s"cluster ${cluster.value} did not answer describeConfigs for $AutoCreateTopics; a " +
-                    "deletion plan will report that it does not know whether the topic can be recreated"
-                )
-              )
-              .as(Option.empty[Boolean])
+                }
+                answer <- nodes.flatMap(_.asScala.headOption) match {
+                  case None => Option.empty[Boolean].pure[F]
+                  case Some(node) =>
+                    val resource = new ConfigResource(ConfigResource.Type.BROKER, node.idString)
+
+                    KafkaFutures.withPending(
+                      acquire = Async[F].delay(
+                        admin.describeConfigs(List(resource).asJava, new DescribeConfigsOptions())
+                      ),
+                      pending = result =>
+                        Option(result).flatMap(r => Option(r.values)).fold(Iterable.empty)(_.values.asScala)
+                    ) { result =>
+                      KafkaFutures
+                        .fromFuture(Async[F].delay(result.all()))
+                        .map(
+                          _.asScala
+                            .get(resource)
+                            .flatMap(config => Option(config.get(AutoCreateTopics)))
+                            .flatMap(entry => Option(entry.value))
+                            .flatMap(_.toBooleanOption)
+                        )
+                    }
+                }
+              } yield answer
+            }
+      }
+      .handleErrorWith(failure =>
+        KafkaAdminSupport
+          .safeLog(
+            logger.debug(failure)(
+              s"cluster ${cluster.value} did not answer describeConfigs for $AutoCreateTopics; a " +
+                "deletion plan will report that it does not know whether the topic can be recreated"
+            )
           )
-    }
+          .as(Option.empty[Boolean])
+      )
 
   // ---------------------------------------------------------------------------------- plumbing
 
@@ -232,10 +241,18 @@ final class KafkaTopicWriter[F[_]: Async](
       cluster: ClusterId,
       topic: Option[TopicName]
   )(call: ClusterConnection => F[Unit]): F[Either[dom.TopicError, Unit]] =
-    KafkaAdminSupport.withConnection(connections, logger, "write", writeError)(cluster, topic)(call)
+    KafkaAdminSupport.withConnectionF(lookup, logger, "write", writeError)(cluster, topic)(call)
 }
 
 object KafkaTopicWriter {
+
+  /** Builds a [[KafkaTopicWriter]] resolving live [[ClusterConnection]] values asynchronously per call. */
+  def fromLookup[F[_]: Async](
+      pool: AdminClientPool[F],
+      connections: ClusterId => F[Option[ClusterConnection]],
+      logger: StructuredLogger[F]
+  ): KafkaTopicWriter[F] =
+    new KafkaTopicWriter[F](pool, KafkaAdminSupport.ConnectionLookup(connections), logger)
 
   private val AutoCreateTopics: String = "auto.create.topics.enable"
 

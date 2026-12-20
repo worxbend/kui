@@ -1,9 +1,10 @@
 package kui.gateway.api.auth
 
-import java.time.Instant
+import java.time.{Duration, Instant}
+import java.util.concurrent.TimeUnit
 
 import scala.collection.immutable.TreeMap
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 import cats.effect.kernel.{Clock, Ref, Sync}
 import cats.syntax.all.*
@@ -20,18 +21,32 @@ final class EdgeRateLimiter[F[_]: Sync] private (
     val maxEntries: Int
 ) {
 
-  /** `true` when `key` still had budget left in its current window, which this call then spends one unit of;
-    * `false` when it did not or when the table is at capacity for unseen keys.
+  /** Attempts to spend one unit of `key`'s budget in its current window.
+    *
+    * Returns `None` when allowed, or `Some(retryAfter)` when `key` has exhausted its budget or the table is
+    * at capacity for unseen keys. The returned delay is computed from the active window expiry (or the
+    * earliest active expiry when at [[maxEntries]]) and clamped to at least 1 second.
     */
-  def tryAcquire(key: String, maxAttempts: Int, window: FiniteDuration): F[Boolean] =
+  def tryAcquireWithRetryAfter(
+      key: String,
+      maxAttempts: Int,
+      window: FiniteDuration
+  ): F[Option[FiniteDuration]] =
     Clock[F].realTimeInstant.flatMap { now =>
       state.modify { current =>
         val live = current.prune(now)
         live.entries.get(key) match {
-          case Some(EdgeRateLimiter.Window(count, _, _)) if count >= maxAttempts => (live, false)
+          case Some(EdgeRateLimiter.Window(count, expiresAt, _)) if count >= maxAttempts =>
+            (live, Some(EdgeRateLimiter.remainingDuration(now, expiresAt)))
           case Some(w @ EdgeRateLimiter.Window(count, _, _)) =>
-            (live.copy(entries = live.entries.updated(key, w.copy(count = count + 1))), true)
-          case None if live.entries.size >= maxEntries => (live, false)
+            (live.copy(entries = live.entries.updated(key, w.copy(count = count + 1))), None)
+          case None if live.entries.size >= maxEntries =>
+            val retryAfter = live.byExpiry.headOption
+              .map { case ((earliestExpiry, _), _) =>
+                EdgeRateLimiter.remainingDuration(now, earliestExpiry)
+              }
+              .getOrElse(EdgeRateLimiter.MinRetryAfter)
+            (live, Some(retryAfter))
           case None =>
             val expiresAt = now.plusNanos(window.toNanos)
             val seq = live.nextSeq
@@ -40,10 +55,16 @@ final class EdgeRateLimiter[F[_]: Sync] private (
               byExpiry = live.byExpiry.updated((expiresAt, seq), key),
               nextSeq = seq + 1L
             )
-            (next, true)
+            (next, None)
         }
       }
     }
+
+  /** `true` when `key` still had budget left in its current window, which this call then spends one unit of;
+    * `false` when it did not or when the table is at capacity for unseen keys.
+    */
+  def tryAcquire(key: String, maxAttempts: Int, window: FiniteDuration): F[Boolean] =
+    tryAcquireWithRetryAfter(key, maxAttempts, window).map(_.isEmpty)
 
   /** Number of currently tracked keys, for deterministic tests. */
   private[auth] def size: F[Int] = state.get.map(_.entries.size)
@@ -53,6 +74,27 @@ object EdgeRateLimiter {
 
   /** Default ceiling on tracked distinct keys within a window. */
   val DefaultMaxEntries: Int = 10_000
+
+  private[auth] val MinRetryAfter: FiniteDuration = 1.second
+
+  private[auth] def remainingDuration(now: Instant, expiresAt: Instant): FiniteDuration = {
+    val remaining = Duration.between(now, expiresAt)
+    if remaining.isZero || remaining.isNegative then MinRetryAfter
+    else {
+      val nanos = remaining.toNanos
+      if nanos < MinRetryAfter.toNanos then MinRetryAfter
+      else FiniteDuration(nanos, TimeUnit.NANOSECONDS)
+    }
+  }
+
+  /** Formats a retry delay as RFC 9110 `Retry-After` delta-seconds (ceiling, minimum 1). */
+  private[auth] def retryAfterSeconds(delay: FiniteDuration): String = {
+    val nanos = delay.toNanos
+    val seconds =
+      if nanos <= 0L then 1L
+      else (nanos + 999_999_999L) / 1_000_000_000L
+    math.max(1L, seconds).toString
+  }
 
   private given Ordering[Instant] = (a: Instant, b: Instant) => a.compareTo(b)
 

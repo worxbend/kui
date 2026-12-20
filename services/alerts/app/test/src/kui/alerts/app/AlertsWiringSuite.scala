@@ -1,10 +1,17 @@
 package kui.alerts.app
 
-import munit.FunSuite
+import scala.concurrent.duration.DurationInt
+
+import cats.effect.{IO, Resource}
 
 import kui.alerts.application.AlertsService
 import kui.alerts.domain.AlertLimits
-import kui.config.{AlertThresholds, AlertsConfig}
+import kui.config.{AlertThresholds, AlertsConfig, StoreConfig}
+import kui.observability.Telemetry
+import kui.security.PrincipalCodec
+import kui.security.rbac.RbacPolicy
+import kui.testkit.KuiIOSuite
+import kui.testkit.fakes.FakeStructuredLogger
 
 /** The one place `kui.config`'s five numbers become the domain's five numbers.
   *
@@ -13,7 +20,7 @@ import kui.config.{AlertThresholds, AlertsConfig}
   * transposition of `diskUsedWarningPercent` and `diskUsedCriticalPercent` would compile, would pass any test
   * that only checked the shape, and would open a critical event at 80% and a warning at 90%.
   */
-final class AlertsWiringSuite extends FunSuite {
+final class AlertsWiringSuite extends KuiIOSuite {
 
   test("every threshold reaches the rules as the operator wrote it") {
     val configured = AlertThresholds(
@@ -70,5 +77,53 @@ final class AlertsWiringSuite extends FunSuite {
   test("the service id is the one the gateway is configured with and the audit line carries") {
     assertEquals(AlertsService.Id.value, "alerts")
     assertEquals(AlertsWiring.Instrumentation, "kui.alerts")
+  }
+
+  test("makeWithEvaluator logs alert threshold provenance for both tuned and default configs") {
+    val tuned = AlertsConfig(
+      retention = 36.hours,
+      evaluationInterval = 17.seconds,
+      thresholds = AlertThresholds(
+        offlinePartitions = 3,
+        underReplicatedPartitions = 7,
+        rebalanceDuration = 11.minutes,
+        diskUsedWarningPercent = 55,
+        diskUsedCriticalPercent = 66
+      )
+    )
+
+    def runWith(alerts: AlertsConfig) =
+      FakeStructuredLogger[IO].flatMap { logger =>
+        AlertsWiring
+          .makeWithEvaluator[IO](
+            clusters = Nil,
+            alerts = alerts,
+            storeConfig = StoreConfig.Default,
+            rbac = RbacPolicy.Disabled,
+            telemetry = Telemetry.noop[IO],
+            principals = PrincipalCodec.inProcess[IO],
+            logger = logger
+          )((_, _, _) => Resource.unit)
+          .use(_ => logger.entries)
+      }
+
+    for {
+      tunedEntries <- runWith(tuned)
+      defaultEntries <- runWith(AlertsConfig.Default)
+    } yield {
+      val tunedLine = tunedEntries.filter(_.context.contains("alerts.source"))
+      assertEquals(tunedLine.size, 1, tunedEntries.toString)
+      assertEquals(tunedLine.head.context.get("alerts.source"), Some("kui.alerts"))
+      assertEquals(tunedLine.head.context.get("alerts.diskUsedWarningPercent"), Some("55"))
+      assertEquals(tunedLine.head.context.get("alerts.diskUsedCriticalPercent"), Some("66"))
+
+      val defaultLine = defaultEntries.filter(_.context.contains("alerts.source"))
+      assertEquals(defaultLine.size, 1, defaultEntries.toString)
+      assertEquals(defaultLine.head.context.get("alerts.source"), Some("shipped defaults"))
+      assertEquals(
+        defaultLine.head.context.get("alerts.retention"),
+        Some(AlertsConfig.DefaultRetention.toString)
+      )
+    }
   }
 }

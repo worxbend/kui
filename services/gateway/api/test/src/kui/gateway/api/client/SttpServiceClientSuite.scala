@@ -1190,4 +1190,49 @@ final class SttpServiceClientSuite extends CatsEffectSuite {
       assertEquals(publicSent.uri, "http://cluster:8081/svc-prefix/health/ready")
     }
   }
+
+  test("presentQueryKeys strips Tapir-encoded default query params omitted from the original request") {
+    val topicsBody = Json.obj(
+      "topics" -> Json.obj(
+        "status" -> Json.fromString("unavailable"),
+        "reason" -> Json.fromString("UPSTREAM_UNAVAILABLE"),
+        "detail" -> Json.fromString("down"),
+        "fetchedAt" -> Json.fromString("2026-09-03T10:11:12.000Z")
+      ),
+      "incompleteTopics" -> Json.fromInt(0)
+    )
+    val defaultParams = kui.topic.contract.TopicListParams.Default
+
+    for {
+      stub <- Fixture.stub(ServiceBehaviour.Ok(topicsBody))
+      _ <- Fixture
+        .client(Fixture.Topic, stub, Fixture.config("http://topic:8082"))
+        .use { client =>
+          // 1. Empty presentQueryKeys: omits all Tapir-re-encoded defaults (mode, showInternal, page, pageSize).
+          client.call(kui.topic.contract.TopicEndpoints.listTopics, (cluster, defaultParams))(
+            Fixture.context(Some(cluster)).copy(presentQueryKeys = Some(Set.empty))
+          ) >>
+            // 2. Partial presentQueryKeys: retains only the explicitly present keys.
+            client.call(kui.topic.contract.TopicEndpoints.listTopics, (cluster, defaultParams))(
+              Fixture.context(Some(cluster)).copy(presentQueryKeys = Some(Set("mode", "pageSize")))
+            ) >>
+            // 3. None (internal direct fan-out): preserves all encoded query keys.
+            client.call(kui.topic.contract.TopicEndpoints.listTopics, (cluster, defaultParams))(
+              Fixture.context(Some(cluster))
+            )
+        }
+      sent <- stub.sent
+    } yield {
+      assertEquals(sent.size, 3)
+      assertEquals(sent.head.uri, "http://topic:8082/internal/v1/clusters/prod-eu/topics")
+      assertEquals(
+        sent(1).uri,
+        "http://topic:8082/internal/v1/clusters/prod-eu/topics?mode=plain&pageSize=25"
+      )
+      assert(sent(2).uri.contains("mode=plain"), sent(2).uri)
+      assert(sent(2).uri.contains("showInternal=false"), sent(2).uri)
+      assert(sent(2).uri.contains("page=1"), sent(2).uri)
+      assert(sent(2).uri.contains("pageSize=25"), sent(2).uri)
+    }
+  }
 }

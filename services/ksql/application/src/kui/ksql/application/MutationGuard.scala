@@ -1,5 +1,8 @@
 package kui.ksql.application
 
+import scala.annotation.unused
+
+import cats.Monad
 import cats.effect.kernel.Temporal
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
@@ -54,6 +57,52 @@ trait MutationGuard[F[_]] {
       operation: String,
       outcomeOf: A => MutationOutcome = (_: A) => MutationOutcome.Succeeded
   )(op: F[Either[KuiError, A]]): F[Either[KuiError, A]]
+
+  /** Two-phase guarded mutation separating pre-dispatch preparation (configuration checks, confirmation token
+    * verification, client lookup) from the post-dispatch ksqlDB execution.
+    *
+    * `prepare` runs before the post-dispatch `onCancel(MutationOutcome.Unknown)` scope so cancelling a
+    * pre-dispatch read such as `client.objects` never writes a false `Unknown` audit record claiming ksqlDB
+    * may have executed the statement. Decided `Left` refusals and unexpected exceptions from `prepare` are
+    * still audited via [[MutationAuditPolicy.outcomeFor]] / `MutationOutcome.Failed`. Only
+    * `dispatch(prepared)` runs inside the post-dispatch `Unknown` cancellation scope.
+    *
+    * Defaults to [[guard]] for source and binary compatibility with custom implementations.
+    */
+  def guardPrepared[P, A](
+      principal: Principal,
+      cluster: ClusterId,
+      statement: KsqlStatement,
+      operation: String,
+      outcomeOf: A => MutationOutcome = (_: A) => MutationOutcome.Succeeded
+  )(prepare: F[Either[KuiError, P]])(dispatch: P => F[Either[KuiError, A]])(using
+      Monad[F]
+  ): F[Either[KuiError, A]] =
+    guard(principal, cluster, statement, operation, outcomeOf)(
+      prepare.flatMap {
+        case Left(error) => error.asLeft[A].pure[F]
+        case Right(prepared) => dispatch(prepared)
+      }
+    )
+
+  /** Profile-reusing variant of [[guardPrepared]] that hands the guard's already-resolved writable
+    * [[KsqlProfileView]] to `prepare` so callers do not look up `profileOf(cluster)` a second time.
+    */
+  private[application] def guardPreparedWithProfile[P, A](
+      principal: Principal,
+      cluster: ClusterId,
+      statement: KsqlStatement,
+      operation: String,
+      outcomeOf: A => MutationOutcome = (_: A) => MutationOutcome.Succeeded
+  )(prepare: KsqlProfileView => F[Either[KuiError, P]])(dispatch: P => F[Either[KuiError, A]])(
+      fallback: => F[Either[KuiError, KsqlProfileView]]
+  )(using Monad[F]): F[Either[KuiError, A]] =
+    guardPrepared(principal, cluster, statement, operation, outcomeOf)(
+      fallback.flatMap {
+        case Left(error) => error.asLeft[P].pure[F]
+        case Right(profile) => prepare(profile)
+      }
+    )(dispatch)
 }
 
 object MutationGuard {
@@ -71,7 +120,42 @@ object MutationGuard {
           statement: KsqlStatement,
           operation: String,
           outcomeOf: A => MutationOutcome
-      )(op: F[Either[KuiError, A]]): F[Either[KuiError, A]] = {
+      )(op: F[Either[KuiError, A]]): F[Either[KuiError, A]] =
+        runPrepared(principal, cluster, statement, operation, outcomeOf)(_ =>
+          Temporal[F].pure(().asRight[KuiError])
+        )(_ => op)
+
+      override def guardPrepared[P, A](
+          principal: Principal,
+          cluster: ClusterId,
+          statement: KsqlStatement,
+          operation: String,
+          outcomeOf: A => MutationOutcome
+      )(prepare: F[Either[KuiError, P]])(dispatch: P => F[Either[KuiError, A]])(using
+          @unused monad: Monad[F]
+      ): F[Either[KuiError, A]] =
+        runPrepared(principal, cluster, statement, operation, outcomeOf)(_ => prepare)(dispatch)
+
+      override private[application] def guardPreparedWithProfile[P, A](
+          principal: Principal,
+          cluster: ClusterId,
+          statement: KsqlStatement,
+          operation: String,
+          outcomeOf: A => MutationOutcome
+      )(prepare: KsqlProfileView => F[Either[KuiError, P]])(dispatch: P => F[Either[KuiError, A]])(
+          @unused fallback: => F[Either[KuiError, KsqlProfileView]]
+      )(using @unused monad: Monad[F]): F[Either[KuiError, A]] =
+        runPrepared(principal, cluster, statement, operation, outcomeOf)(prepare)(dispatch)
+
+      private def runPrepared[P, A](
+          principal: Principal,
+          cluster: ClusterId,
+          statement: KsqlStatement,
+          operation: String,
+          outcomeOf: A => MutationOutcome
+      )(prepare: KsqlProfileView => F[Either[KuiError, P]])(
+          dispatch: P => F[Either[KuiError, A]]
+      ): F[Either[KuiError, A]] = {
         val resource = KsqlStatementRecord.resourceOf(cluster)
 
         val context = Map(
@@ -126,35 +210,54 @@ object MutationGuard {
               write(MutationOutcome.Refused, Some(s"${refusal.code.wire}: ${refusal.message}"))
                 .as(refusal.asLeft[A])
 
-          case Right(_) =>
+          case Right(profile) =>
             Temporal[F].uncancelable { poll =>
-              // Only `poll(op)` is cancelable; once the server may have run the statement, the audit
-              // write runs uncancelably and exactly once per outcome.
-              poll(op)
-                .onCancel(
+              // Pre-dispatch checks run cancelably WITHOUT `onCancel(Unknown)` because ksqlDB has not been
+              // asked to execute the statement yet. Any decided refusal or failure is still audited
+              // uncancelably.
+              poll(Temporal[F].unit.flatMap(_ => prepare(profile))).attempt.flatMap {
+                case Left(failure) =>
                   write(
-                    MutationOutcome.Unknown,
-                    Some("the statement was cancelled after the ksqlDB cluster was asked to run it")
-                  )
-                )
-                .attempt
-                .flatMap {
-                  case Left(failure) =>
-                    write(
-                      MutationOutcome.Failed,
-                      Some(s"${ErrorCode.Internal.wire}: ${MutationAuditPolicy.describeThrowable(failure)}")
-                    ) >> Temporal[F].raiseError[Either[KuiError, A]](failure)
-                  case Right(Right(value)) =>
-                    val outcome = outcomeOf(value)
-                    val reason = Option.when(outcome == MutationOutcome.Unknown)(
-                      "the command is accepted but completion is still pending"
-                    )
-                    write(outcome, reason).as(value.asRight[KuiError])
-                  case Right(Left(error)) =>
-                    val outcome = MutationAuditPolicy.outcomeFor(error)
+                    MutationOutcome.Failed,
+                    Some(s"${ErrorCode.Internal.wire}: ${MutationAuditPolicy.describeThrowable(failure)}")
+                  ) >> Temporal[F].raiseError[Either[KuiError, A]](failure)
 
-                    write(outcome, Some(s"${error.code.wire}: ${error.message}")).as(error.asLeft[A])
-                }
+                case Right(Left(error)) =>
+                  val outcome = MutationAuditPolicy.outcomeFor(error)
+                  write(outcome, Some(s"${error.code.wire}: ${error.message}")).as(error.asLeft[A])
+
+                case Right(Right(prepared)) =>
+                  // Only `poll(dispatch(prepared))` is cancelable inside the post-dispatch scope; once the
+                  // server may have run the statement, cancellation is audited as `Unknown` and any settled
+                  // outcome is audited uncancelably and exactly once.
+                  poll(Temporal[F].unit.flatMap(_ => dispatch(prepared)))
+                    .onCancel(
+                      write(
+                        MutationOutcome.Unknown,
+                        Some("the statement was cancelled after the ksqlDB cluster was asked to run it")
+                      )
+                    )
+                    .attempt
+                    .flatMap {
+                      case Left(failure) =>
+                        write(
+                          MutationOutcome.Failed,
+                          Some(
+                            s"${ErrorCode.Internal.wire}: ${MutationAuditPolicy.describeThrowable(failure)}"
+                          )
+                        ) >> Temporal[F].raiseError[Either[KuiError, A]](failure)
+                      case Right(Right(value)) =>
+                        val outcome = outcomeOf(value)
+                        val reason = Option.when(outcome == MutationOutcome.Unknown)(
+                          "the command is accepted but completion is still pending"
+                        )
+                        write(outcome, reason).as(value.asRight[KuiError])
+                      case Right(Left(error)) =>
+                        val outcome = MutationAuditPolicy.outcomeFor(error)
+
+                        write(outcome, Some(s"${error.code.wire}: ${error.message}")).as(error.asLeft[A])
+                    }
+              }
             }
         }
       }

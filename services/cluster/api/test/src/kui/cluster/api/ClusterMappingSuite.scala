@@ -282,6 +282,38 @@ final class ClusterMappingSuite extends ScalaCheckSuite {
       dir.replicas.map(replica => (replica.topic, replica.partition)).take(3),
       List(("orders", 1), ("audit", 0), ("orders", 0))
     )
+    assertEquals(dir.topicCount, 3)
+    assertEquals(dir.partitionCount, 4)
+  }
+
+  test("logDirHandlesEmptyReplicasAndExtremeSizesWithoutOverflow") {
+    val empty = kui.cluster.domain.LogDir
+      .from(kui.cluster.domain.LogDirPath.unsafe("/mnt/empty"), None, Some(100L), Some(100L), Nil)
+      .fold(error => fail(error.message), identity)
+    val emptyDto = ClusterMapping.logDir(BrokerId.unsafe(1), empty)
+    assertEquals(emptyDto.topicCount, 0)
+    assertEquals(emptyDto.partitionCount, 0)
+    assertEquals(emptyDto.replicas, Nil)
+
+    val big = kui.cluster.domain.ReplicaInfo(
+      kui.kernel.TopicPartition(kui.kernel.TopicName.unsafe("b"), kui.kernel.PartitionId.unsafe(0)),
+      sizeBytes = Long.MaxValue,
+      offsetLag = 0L,
+      isFuture = false
+    )
+    val zero = kui.cluster.domain.ReplicaInfo(
+      kui.kernel.TopicPartition(kui.kernel.TopicName.unsafe("a"), kui.kernel.PartitionId.unsafe(0)),
+      sizeBytes = 0L,
+      offsetLag = 0L,
+      isFuture = false
+    )
+    val extreme = kui.cluster.domain.LogDir
+      .from(kui.cluster.domain.LogDirPath.unsafe("/mnt/big"), None, None, None, List(zero, big))
+      .fold(error => fail(error.message), identity)
+    val extremeDto = ClusterMapping.logDir(BrokerId.unsafe(1), extreme)
+    assertEquals(extremeDto.replicas.map(_.sizeBytes), List(Long.MaxValue, 0L))
+    assertEquals(extremeDto.topicCount, 2)
+    assertEquals(extremeDto.partitionCount, 2)
   }
 
   test("aSummaryReportsWhatKafkaSaidAndNothingItDidNot") {

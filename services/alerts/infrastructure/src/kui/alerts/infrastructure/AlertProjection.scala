@@ -65,6 +65,10 @@ final private[infrastructure] case class AlertProjection(
 
   /** Marks an open event as acknowledged, validating and bounding the actor name to
     * [[AlertProjection.MaxActorLength]] before mutating projection state.
+    *
+    * Clamps the persisted resolution timestamp to at least `target.openedAt` so replica wall-clock skew can
+    * never persist a record with `resolution.at < openedAt` (which [[DurableAlertStore]]'s fail-closed
+    * decoder rejects with `KUI-STORE-ENVELOPE`).
     */
   def acknowledge(
       event: AlertEventId,
@@ -81,7 +85,9 @@ final private[infrastructure] case class AlertProjection(
           case -1 => Left(InMemoryAlertStore.notOpen(event))
           case index if !events(index).isOpen => Left(InMemoryAlertStore.alreadyClosed(event))
           case index =>
-            val closed = events(index).copy(resolution = Some(resolution))
+            val target = events(index)
+            val effectiveAt = if at.isBefore(target.openedAt) then target.openedAt else at
+            val closed = target.copy(resolution = Some(resolution.copy(at = effectiveAt)))
             Right((copy(events = events.updated(index, closed)), closed))
         }
       }

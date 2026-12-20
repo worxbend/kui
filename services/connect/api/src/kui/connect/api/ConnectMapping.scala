@@ -8,8 +8,8 @@ import kui.connect.contract.dto.*
 import kui.connect.domain.*
 import kui.contracts.Section
 import kui.contracts.capability.ReasonCode
-import kui.kernel.error.{DomainError, ErrorCode, KuiError}
-import kui.kernel.{ConnectName, ConnectorName, ValidationError}
+import kui.kernel.error.{ErrorCode, KuiError}
+import kui.kernel.{ConnectName, ConnectorName}
 
 /** Application types to wire types, and the one place the two vocabularies are allowed to meet (ADR-033).
   *
@@ -124,18 +124,7 @@ object ConnectMapping {
     * the second is looking at a stale screen.
     */
   def connectName(raw: String): Either[KuiError, ConnectName] =
-    ConnectName
-      .from(raw)
-      .left
-      .map(_ =>
-        DomainError.fromValidation(
-          ValidationError.Format(
-            ConnectEndpoints.ConnectNameParam,
-            "a Kafka Connect cluster name, as kui.clusters.<n>.connect[].name gives it",
-            raw
-          )
-        )
-      )
+    ConnectorNames.parseConnectName(raw, ConnectEndpoints.ConnectNameParam)
 
   def connectorName(raw: String): Either[KuiError, ConnectorName] =
     ConnectorNames.parseSegment(raw, ConnectEndpoints.ConnectorNameParam)

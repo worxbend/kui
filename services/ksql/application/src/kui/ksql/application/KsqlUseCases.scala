@@ -196,7 +196,7 @@ object KsqlUseCases {
               .pure[F]
 
           case Right(statement) =>
-            guard.guard[ExecutedStatement](
+            guard.guardPreparedWithProfile[KsqlClient[F], ExecutedStatement](
               principal,
               cluster,
               statement,
@@ -206,30 +206,25 @@ object KsqlUseCases {
                   case StatementOutcome.Pending(_, _) => MutationOutcome.Unknown
                   case _ => MutationOutcome.Succeeded
                 }
-            ) {
-              profiles.profileOf(cluster).flatMap {
+            )(profile =>
+              if !profile.configured then notConfigured(cluster).asLeft[KsqlClient[F]].pure[F]
+              else
+                confirmed(cluster, statement, token).flatMap {
+                  case Left(refusal) => refusal.asLeft[KsqlClient[F]].pure[F]
+                  case Right(_) =>
+                    profiles.client(cluster).map {
+                      case None => notWired(cluster).asLeft[KsqlClient[F]]
+                      case Some(client) => client.asRight[KuiError]
+                    }
+                }
+            )(client =>
+              client.execute(statement).flatMap {
                 case Left(error) => error.asLeft[ExecutedStatement].pure[F]
-
-                case Right(profile) if !profile.configured =>
-                  notConfigured(cluster).asLeft[ExecutedStatement].pure[F]
-
-                case Right(_) =>
-                  confirmed(cluster, statement, token).flatMap {
-                    case Left(refusal) => refusal.asLeft[ExecutedStatement].pure[F]
-                    case Right(_) =>
-                      profiles.client(cluster).flatMap {
-                        case None => notWired(cluster).asLeft[ExecutedStatement].pure[F]
-                        case Some(client) =>
-                          client.execute(statement).flatMap {
-                            case Left(error) => error.asLeft[ExecutedStatement].pure[F]
-                            case Right(outcome) =>
-                              Clock[F].realTimeInstant
-                                .map(now => ExecutedStatement(statement, outcome, now).asRight[KuiError])
-                          }
-                      }
-                  }
+                case Right(outcome) =>
+                  Clock[F].realTimeInstant
+                    .map(now => ExecutedStatement(statement, outcome, now).asRight[KuiError])
               }
-            }
+            )(profiles.profileOf(cluster))
         }
 
       def stream(

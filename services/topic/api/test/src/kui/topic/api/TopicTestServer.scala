@@ -256,7 +256,8 @@ object TopicTestServer {
       // It defaults to allowing everything so that a suite about topics is about topics; the suite that
       // is about the guard passes a real policy.
       rbac: RbacPolicy = RbacPolicy.Disabled,
-      clusterFlags: Map[ClusterId, ClusterFlags] = Map.empty
+      clusterFlags: Map[ClusterId, ClusterFlags] = Map.empty,
+      listDefaults: TopicListDefaults = TopicListDefaults.Default
   ): Resource[IO, TopicTestServer] =
     OtelJavaTestkit.inMemory[IO]().evalMap { testkit =>
       for {
@@ -289,7 +290,8 @@ object TopicTestServer {
             rbac,
             cluster => clusterFlags.getOrElse(cluster, ClusterFlags.Writable),
             logger
-          )
+          ),
+          listDefaults
         )
 
         TopicTestServer(

@@ -32,8 +32,8 @@ import sttp.tapir.{
 
 import kui.contracts.ErrorEnvelope.given
 import kui.contracts.{ErrorDetail, ErrorEnvelope, KernelDecodeFailure}
-import kui.kernel.CorrelationId
 import kui.kernel.error.{ErrorCode, KuiError}
+import kui.kernel.{CorrelationId, ValidationError as KernelValidationError}
 import kui.observability.{ContextKeys, Correlation}
 
 /** The one place a failure becomes an HTTP response.
@@ -281,8 +281,9 @@ object ErrorInterceptor {
     *
     * Naming the field is the whole value of a 400 to whoever has to fix the request. The best case is a
     * kernel type's own rejection — `ClusterId.from` failing, say — which arrives wrapped in
-    * `KernelDecodeFailure` and already knows both the field name and the rule it broke, so it is passed
-    * through unchanged rather than being re-described here.
+    * `KernelDecodeFailure` and already knows both the field name and the rule it broke; for URL inputs its
+    * message is passed through, while for sensitive inputs the rejected value is omitted and only the field
+    * name and rule are rendered.
     *
     * ==What a body, header or cookie failure may say==
     *
@@ -305,7 +306,10 @@ object ErrorInterceptor {
   def detailOf(ctx: sttp.tapir.server.interceptor.DecodeFailureContext): ErrorDetail =
     ctx.failure match {
       case DecodeResult.Error(_, KernelDecodeFailure(error)) =>
-        ErrorDetail(Some(error.fieldName), List(sanitizeLogValue(error.message)))
+        val rendered =
+          if isSensitiveInput(ctx.failingInput) then describeKernelValidationError(error)
+          else error.message
+        ErrorDetail(Some(error.fieldName), List(sanitizeLogValue(rendered)))
 
       case DecodeResult.Error(_, cause) if isSensitiveInput(ctx.failingInput) =>
         ErrorDetail(fieldOf(ctx.failingInput), redactedRestrictions(cause))
@@ -438,6 +442,23 @@ object ErrorInterceptor {
           .getOrElse(CursorOp.opsToPath(decoding.history))
           .stripPrefix(".")
         if at.isEmpty then what else s"$at: $what"
+    }
+
+  /** One kernel validation error on a sensitive input, described from its rule without ever reading `got`. */
+  private def describeKernelValidationError(error: KernelValidationError): String =
+    error match {
+      case KernelValidationError.Format(field, expected, _) =>
+        s"$field must be $expected"
+      case KernelValidationError.Range(field, min, max, _) =>
+        val bounds = (min, max) match {
+          case (Some(low), Some(high)) => s"between $low and $high"
+          case (Some(low), None) => s"at least $low"
+          case (None, Some(high)) => s"at most $high"
+          case (None, None) => "a valid number"
+        }
+        s"$field must be $bounds"
+      case KernelValidationError.Invariant(field, rule) =>
+        s"$field is invalid: $rule"
     }
 
   /** One validation failure on a sensitive input, described from its path and validator rule without ever

@@ -1,24 +1,31 @@
 package kui.topic.app
 
 import java.nio.charset.StandardCharsets
+import java.time.Instant
 
 import scala.concurrent.duration.DurationInt
 
 import cats.effect.{IO, Ref}
 import cats.syntax.all.*
 
-import kui.config.ClusterConfig
+import kui.cluster.client.{
+  ClusterProfile,
+  ClusterProfiles as ClientClusterProfiles,
+  ProfileChange,
+  ProfileClientHealth
+}
+import kui.config.{ClusterConfig, KuiConfig, TopicsConfig, UrlPolicy}
 import kui.contracts.capability.ReasonCode
 import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, ClusterSecurity}
 import kui.kernel.error.ErrorCode
-import kui.kernel.{ClusterId, Secret}
+import kui.kernel.{ClusterId, PageSize, Secret}
 import kui.observability.Telemetry
 import kui.security.audit.{AuditSink, MutationOutcome, MutationRecord}
 import kui.security.rbac.{ClusterFlags, RbacPolicy}
 import kui.security.{Principal, PrincipalCodec}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
-import kui.topic.api.TopicErrors
+import kui.topic.api.TopicListDefaults
 import kui.topic.application.{MutationGuard, TopicSnapshots}
 import kui.topic.contract.TopicAdminEndpoints
 import kui.topic.domain.{TopicError, TopicMutation}
@@ -178,8 +185,7 @@ final class TopicWiringSuite extends KuiIOSuite {
         TopicWiring.liveReadOnlyProfiles[IO](configured, readOnlyOf),
         noSnapshots,
         recording(records),
-        logger,
-        TopicErrors.toKui
+        logger
       )
       delete = guard.guard(Principal.Anonymous, prod, TopicMutation.Delete, "orders")(
         ran.update(_ + 1).as(().asRight[TopicError])
@@ -279,5 +285,87 @@ final class TopicWiringSuite extends KuiIOSuite {
       assert(viaMake.nonEmpty)
       assertEquals(viaLive, viaMake)
     }
+  }
+
+  test("fromProfiles reflects runtime cluster additions and removals in capabilities without restart") {
+    val dynamicCluster = clusterConfig(prod, readOnly = false)
+    val dynamicProfile = ClusterProfile(prod, "Prod", readOnly = false, dynamicCluster.connection, 1L)
+
+    def await[A](read: IO[A])(holds: A => Boolean): IO[A] = {
+      def loop: IO[A] =
+        read.flatMap(value => if holds(value) then IO.pure(value) else IO.sleep(10.millis) >> loop)
+      loop.timeout(5.seconds)
+    }
+
+    for {
+      state <- Ref.of[IO, Map[ClusterId, ClusterProfile]](Map.empty)
+      handlers <- Ref.of[IO, List[ProfileChange => IO[Unit]]](Nil)
+      logger <- FakeStructuredLogger[IO]
+      profiles = new ClientClusterProfiles[IO] {
+        def all: IO[Map[ClusterId, ClusterProfile]] = state.get
+        def get(id: ClusterId): IO[Option[ClusterProfile]] = state.get.map(_.get(id))
+        def onChange(handler: ProfileChange => IO[Unit]): IO[IO[Unit]] =
+          handlers.update(_ :+ handler).as(handlers.update(_.filterNot(_ eq handler)))
+        def health: IO[ProfileClientHealth] =
+          IO.pure(ProfileClientHealth(Some(Instant.EPOCH), None, None, subscribed = true))
+      }
+      _ <- TopicWiring
+        .fromProfiles[IO](
+          profiles,
+          RbacPolicy.Disabled,
+          1.minute,
+          "__",
+          Some(Secret("0123456789abcdef0123456789abcdef")),
+          Telemetry.noop[IO],
+          PrincipalCodec.inProcess[IO],
+          logger,
+          scrapeTimeout = Some(200.millis)
+        )
+        .use { server =>
+          for {
+            initial <- server.capabilities
+            _ <- state.set(Map(prod -> dynamicProfile))
+            _ <- handlers.get.flatMap(_.traverse_(_(ProfileChange.Updated(prod, None, 1L))))
+            afterAdd <- await(server.capabilities)(_.clusters.contains(prod))
+            _ <- state.set(Map.empty)
+            _ <- handlers.get.flatMap(_.traverse_(_(ProfileChange.Removed(prod))))
+            afterRemove <- await(server.capabilities)(_.clusters.isEmpty)
+          } yield {
+            assertEquals(initial.clusters, Map.empty)
+            assertEquals(afterAdd.clusters.keySet, Set(prod))
+            assertEquals(afterRemove.clusters, Map.empty)
+          }
+        }
+    } yield ()
+  }
+
+  test("standalone falls back to static clusters when no clusterProfiles URL is configured") {
+    val config = KuiConfig.Default.copy(
+      topics = TopicsConfig.Default.copy(
+        defaultSearchMode = kui.kernel.search.SearchMode.Fts,
+        defaultPageSize = PageSize.unsafe(10),
+        maxPageSize = PageSize.unsafe(50)
+      )
+    )
+
+    assertEquals(
+      TopicWiring.listDefaultsOf(config.topics),
+      TopicListDefaults(
+        defaultSearchMode = kui.kernel.search.SearchMode.Fts,
+        defaultPageSize = PageSize.unsafe(10),
+        maxPageSize = PageSize.unsafe(50)
+      )
+    )
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      _ <- TopicWiring
+        .standalone[IO](config, Telemetry.noop[IO], PrincipalCodec.inProcess[IO], logger, UrlPolicy.Strict)
+        .use(server => IO(assert(server.routes.nonEmpty)))
+      entries <- logger.entries
+    } yield assert(
+      entries.exists(_.message.contains("falling back to static kui.clusters[]")),
+      entries.toString
+    )
   }
 }

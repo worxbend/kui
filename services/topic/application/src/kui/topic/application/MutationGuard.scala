@@ -164,9 +164,17 @@ object MutationGuard {
       profiles: ClusterProfiles[F],
       snapshots: TopicSnapshots[F],
       audit: AuditSink[F],
+      logger: StructuredLogger[F]
+  ): MutationGuard[F] =
+    make[F](profiles, snapshots, audit, logger, TopicError.toKui)
+
+  def make[F[_]: Temporal](
+      profiles: ClusterProfiles[F],
+      snapshots: TopicSnapshots[F],
+      audit: AuditSink[F],
       logger: StructuredLogger[F],
-      /** How a `TopicError` reaches the wire. Passed in rather than imported: `TopicErrors` lives in the api
-        * module and rule A3 forbids this layer from seeing it.
+      /** How a `TopicError` reaches the wire. Defaults to [[TopicError.toKui]] via the 4-argument overload;
+        * retained here for source and binary compatibility with explicit-mapper callers.
         */
       toKui: TopicError => KuiError
   ): MutationGuard[F] =

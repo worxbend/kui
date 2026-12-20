@@ -10,6 +10,7 @@ import sttp.tapir.server.interceptor.Interceptor
 import kui.config.{
   ClusterConfig,
   HttpTlsConfig,
+  LiveClusterState,
   RegistryAuthConfig,
   SafeUrl,
   SchemaRegistrySettings,
@@ -173,6 +174,29 @@ object SchemaWiring {
       logger: StructuredLogger[F],
       readOnlyOf: F[ClusterId => Option[Boolean]]
   ): Resource[F, SchemaServer[F]] =
+    makeWithLiveClusterState[F](
+      clusters,
+      policy,
+      rbac,
+      telemetry,
+      principals,
+      logger,
+      clusterStateOf =
+        readOnlyOf.map(lookup => (cluster: ClusterId) => LiveClusterState.fromReadOnly(lookup(cluster)))
+    )
+
+  /** [[make]], overlaid with a health-aware [[LiveClusterState]] lookup so runtime `readOnly` toggles and
+    * runtime cluster deletions take effect without restarting the service.
+    */
+  def makeWithLiveClusterState[F[_]: {Async, Parallel}](
+      clusters: List[ClusterConfig],
+      policy: UrlPolicy,
+      rbac: RbacPolicy,
+      telemetry: Telemetry[F],
+      principals: PrincipalCodec[F],
+      logger: StructuredLogger[F],
+      clusterStateOf: F[ClusterId => LiveClusterState]
+  ): Resource[F, SchemaServer[F]] =
     for {
       meter <- Resource.eval(telemetry.meter(Instrumentation))
       rejections <- Resource.eval(PrincipalVerification.rejectionCounter[F](meter))
@@ -186,7 +210,7 @@ object SchemaWiring {
         ConfiguredClusterRegistries.profilesOf(clusters),
         ports
       )
-      registries = liveReadOnlyRegistries[F](configured, readOnlyOf)
+      registries = liveClusterRegistries[F](configured, clusterStateOf)
 
       audit = LoggingAuditSink.make[F](logger)
 
@@ -199,10 +223,9 @@ object SchemaWiring {
       check = CompatibilityCheckUseCase.make[F](registries)
       capabilities = SchemaCapabilities.make[F](registries, logger)
 
-      // Fail closed to read-only for unknown clusters so mutations are never admitted on unconfigured ids.
       guard = RbacGuard.live[F](
         rbac,
-        liveClusterFlags[F](clusters, readOnlyOf),
+        liveClusterFlagsFromState[F](clusters, clusterStateOf),
         logger
       )
 
@@ -239,30 +262,67 @@ object SchemaWiring {
       underlying: ClusterRegistries[F],
       readOnlyOf: F[ClusterId => Option[Boolean]]
   ): ClusterRegistries[F] =
+    liveClusterRegistries[F](
+      underlying,
+      readOnlyOf.map(lookup => (cluster: ClusterId) => LiveClusterState.fromReadOnly(lookup(cluster)))
+    )
+
+  private[app] def liveClusterRegistries[F[_]: Monad](
+      underlying: ClusterRegistries[F],
+      clusterStateOf: F[ClusterId => LiveClusterState]
+  ): ClusterRegistries[F] =
     new ClusterRegistries[F] {
-      private def overlay(lookup: ClusterId => Option[Boolean])(profile: RegistryProfile): RegistryProfile =
-        lookup(profile.cluster).fold(profile)(readOnly => profile.copy(readOnly = readOnly))
+      private def overlay(
+          lookup: ClusterId => LiveClusterState
+      )(profile: RegistryProfile): Option[RegistryProfile] =
+        lookup(profile.cluster) match {
+          case LiveClusterState.Unloaded => Some(profile)
+          case LiveClusterState.Present(readOnly) => Some(profile.copy(readOnly = readOnly))
+          case LiveClusterState.Removed => None
+        }
 
       def all: F[List[RegistryProfile]] =
-        underlying.all.flatMap(profiles => readOnlyOf.map(lookup => profiles.map(overlay(lookup))))
+        underlying.all.flatMap(profiles => clusterStateOf.map(lookup => profiles.flatMap(overlay(lookup))))
 
       def profile(cluster: ClusterId): F[Option[RegistryProfile]] =
-        underlying.profile(cluster).flatMap(found => readOnlyOf.map(lookup => found.map(overlay(lookup))))
+        underlying
+          .profile(cluster)
+          .flatMap(found => clusterStateOf.map(lookup => found.flatMap(overlay(lookup))))
 
       def registry(cluster: ClusterId): F[Option[SchemaRegistryPort[F]]] =
-        underlying.registry(cluster)
+        clusterStateOf.flatMap { lookup =>
+          if lookup(cluster) == LiveClusterState.Removed then Option.empty[SchemaRegistryPort[F]].pure[F]
+          else underlying.registry(cluster)
+        }
     }
 
   /** Live RBAC cluster flags, preserving fail-closed read-only behavior for unknown cluster ids. */
   private[app] def liveClusterFlags[F[_]: Functor](
       clusters: List[ClusterConfig],
       readOnlyOf: F[ClusterId => Option[Boolean]]
+  ): F[ClusterId => ClusterFlags] =
+    liveClusterFlagsFromState[F](
+      clusters,
+      readOnlyOf.map(lookup => (cluster: ClusterId) => LiveClusterState.fromReadOnly(lookup(cluster)))
+    )
+
+  private[app] def liveClusterFlagsFromState[F[_]: Functor](
+      clusters: List[ClusterConfig],
+      clusterStateOf: F[ClusterId => LiveClusterState]
   ): F[ClusterId => ClusterFlags] = {
     val staticById = clusters.map(cluster => cluster.id -> cluster.readOnly).toMap
-    readOnlyOf.map { lookup => (cluster: ClusterId) =>
-      staticById.get(cluster) match {
-        case None => ClusterFlags(readOnly = true)
-        case Some(staticReadOnly) => ClusterFlags(lookup(cluster).getOrElse(staticReadOnly))
+    clusterStateOf.map { lookup => (cluster: ClusterId) =>
+      lookup(cluster) match {
+        case LiveClusterState.Removed => ClusterFlags.Writable
+        case state =>
+          staticById.get(cluster) match {
+            case None => ClusterFlags(readOnly = true)
+            case Some(staticReadOnly) =>
+              state match {
+                case LiveClusterState.Present(readOnly) => ClusterFlags(readOnly)
+                case _ => ClusterFlags(staticReadOnly)
+              }
+          }
       }
     }
   }

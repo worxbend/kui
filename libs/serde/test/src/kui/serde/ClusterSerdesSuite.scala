@@ -821,4 +821,80 @@ final class ClusterSerdesSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("cancelling a rebuild with two due factories restores both slots without wedging the second") {
+    val nameA = SerdeName.unsafe("CustomA")
+    val nameB = SerdeName.unsafe("CustomB")
+
+    def customSerde(serdeName: SerdeName): Serde[IO] = new SimpleSerde[IO] {
+      val name: SerdeName = serdeName
+      val summary: String = s"custom ${serdeName.value}"
+      def decode(h: List[RawHeader], b: Array[Byte]): Either[DeserializeFailure, DeserializeResult] =
+        Right(DeserializeResult.text(serdeName.value))
+      def encode(i: String, h: List[RawHeader]): Either[SerializeFailure, Array[Byte]] =
+        Right(Array.emptyByteArray)
+      def claims(sample: Array[Byte]): Boolean = false
+    }
+
+    val program = for {
+      attemptsA <- Ref.of[IO, Int](0)
+      attemptsB <- Ref.of[IO, Int](0)
+      events <- Ref.of[IO, Vector[String]](Vector.empty)
+      factoryA = new SerdeFactory[IO] {
+        val name: SerdeName = nameA
+        val describe: SerdeDescription = SerdeDescription(name, "custom A", false)
+        def create(profile: SerdeProfile): Resource[IO, Either[String, Serde[IO]]] =
+          Resource.eval(attemptsA.updateAndGet(_ + 1)).flatMap { attempt =>
+            Resource
+              .make(events.update(_ :+ s"a-acquire-$attempt"))(_ => events.update(_ :+ s"a-release-$attempt"))
+              .evalMap { _ =>
+                attempt match {
+                  case 1 => IO.pure(Left("a-down"))
+                  case 2 => IO.never[Either[String, Serde[IO]]]
+                  case _ => IO.pure(Right(customSerde(nameA)))
+                }
+              }
+          }
+      }
+      factoryB = new SerdeFactory[IO] {
+        val name: SerdeName = nameB
+        val describe: SerdeDescription = SerdeDescription(name, "custom B", false)
+        def create(profile: SerdeProfile): Resource[IO, Either[String, Serde[IO]]] =
+          Resource.eval(attemptsB.updateAndGet(_ + 1)).flatMap { attempt =>
+            Resource
+              .make(events.update(_ :+ s"b-acquire-$attempt"))(_ => events.update(_ :+ s"b-release-$attempt"))
+              .as(if attempt == 1 then Left("b-down") else Right(customSerde(nameB)))
+          }
+      }
+      outcome <- ClusterSerdes
+        .resource[IO](SerdeProfile(cluster, 1L, Rules.empty, Map.empty), List(factoryA, factoryB), cooldown)
+        .use { cs =>
+          for {
+            _ <- IO.sleep(cooldown)
+            stuck <- cs.allF.start
+            _ <- IO.sleep(1.second)
+            _ <- stuck.cancel
+            afterCancel <- events.get
+            recovered <- cs.allF
+            afterRecover <- events.get
+          } yield (afterCancel, recovered.map(_.name), afterRecover)
+        }
+      finalEvents <- events.get
+    } yield (outcome, finalEvents)
+
+    TestControl.executeEmbed(program).map { case ((afterCancel, recoveredNames, afterRecover), finalEvents) =>
+      assertEquals(afterCancel, Vector("a-acquire-1", "b-acquire-1", "a-acquire-2", "a-release-2"))
+      assert(recoveredNames.contains(nameA), s"first factory did not recover: $recoveredNames")
+      assert(
+        recoveredNames.contains(nameB),
+        s"second factory stayed wedged in Slot.Retrying after cancellation: $recoveredNames"
+      )
+      assertEquals(
+        afterRecover,
+        Vector("a-acquire-1", "b-acquire-1", "a-acquire-2", "a-release-2", "a-acquire-3", "b-acquire-2")
+      )
+      assert(finalEvents.contains("a-release-3"), s"rebuilt A was not released: $finalEvents")
+      assert(finalEvents.contains("b-release-2"), s"rebuilt B was not released: $finalEvents")
+    }
+  }
 }

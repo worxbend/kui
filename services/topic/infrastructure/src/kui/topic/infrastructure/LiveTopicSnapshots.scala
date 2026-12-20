@@ -4,38 +4,27 @@ import java.time.Instant
 
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
-import cats.effect.kernel.{Clock, Concurrent, Outcome, Ref, Resource, Temporal}
-import cats.effect.std.Supervisor
+import cats.effect.kernel.{Async, Clock, Concurrent, Outcome, Ref, Resource, Temporal}
+import cats.effect.std.{Queue, Semaphore, Supervisor}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
+import fs2.Stream
 import org.typelevel.log4cats.StructuredLogger
 
 import kui.cache.{CacheMetrics, SnapshotCell, SnapshotLoadFailure}
+import kui.cluster.client.{ClusterProfile, ClusterProfiles}
 import kui.kernel.ClusterId
-import kui.kernel.error.InfrastructureError
+import kui.kernel.cluster.ClusterConnection
+import kui.kernel.error.{InfrastructureError, KuiError}
 import kui.topic.application.TopicSnapshots
 import kui.topic.domain.{TopicAdmin, TopicError, TopicSnapshot}
 
 /** One `SnapshotCell` per configured cluster, each scraping in the background.
   *
-  * ==Why the cells are built up front rather than on demand==
-  *
-  * `TopicSnapshots.of` returns an effect, so a registry that created a cell on first ask would be legal. It
-  * would also mean the first person to open the topics screen after a restart waits for a full scrape, and
-  * that a cell created inside a request would outlive the request that made it with nothing owning its fiber.
-  * Building them all inside the composition root's `Resource` puts every background fiber under one lifetime
-  * that ends when the process does, and means the first screen is served from a scrape that already happened
-  * — which is the whole promise `SnapshotCell` exists to make.
-  *
-  * The cost is that a KUI configured with a cluster nobody looks at still scrapes it. That is deliberate: the
-  * capability report has to say whether each cluster is reachable *before* anyone asks, or the sidebar cannot
-  * grey out the one that is down.
-  *
-  * ==What `of` returning `None` means==
-  *
-  * The cluster is not configured. It is a 404 at the edge and never an empty list — an empty topic list reads
-  * as "this cluster has no topics", which is a different and much more alarming statement than "KUI has never
-  * heard of this cluster".
+  * Supports both static startup cluster lists ([[resource]] / [[resourceWithTimeoutHook]]) and dynamic live
+  * profile reconciliation ([[resourceFromProfiles]]) where cluster additions start cells, removals tear down
+  * cells and evict pooled clients, and `ClusterConnection` changes evict and rebuild the affected cluster's
+  * cell without disturbing metadata-only (`name`/`readOnly`) updates.
   */
 object LiveTopicSnapshots {
 
@@ -55,6 +44,12 @@ object LiveTopicSnapshots {
     case Running
     case Pending
   }
+
+  final private case class DynamicEntry[F[_]](
+      connection: ClusterConnection,
+      cell: SnapshotCell[F, TopicSnapshot],
+      release: F[Unit]
+  )
 
   def resource[F[_]: Temporal](
       clusters: List[ClusterId],
@@ -92,53 +87,264 @@ object LiveTopicSnapshots {
   ): Resource[F, TopicSnapshots[F]] =
     for {
       cells <- allocateCellsConcurrently(clusters.toVector)(cluster =>
-        // One previous-scrape reference per cluster, created with the cell and released with it. It is what
-        // the produce rate is differenced against, and it is a `Ref` beside the cell rather than a read of
-        // the cell itself because the load runs *inside* the cell's own construction: at the moment the
-        // scrape needs the previous value there is no cell to ask. Exactly one pass is kept, which is all a
-        // difference needs — the consumer service holds its previous `GroupSnapshot` the same way and for
-        // the same reason.
-        Resource
-          .eval(Ref.of[F, Option[TopicSnapshot]](None))
-          .flatMap { previous =>
-            val onTimeout: F[Unit] = {
-              val logWarn = scrapeTimeout.fold(Temporal[F].unit)(budget =>
-                logger
-                  .warn(
-                    Map(
-                      "cache" -> Name,
-                      "cluster.id" -> cluster.value,
-                      "timeout.ms" -> budget.toMillis.toString
-                    )
-                  )(
-                    s"topic scrape for cluster '${cluster.value}' exceeded ${budget.toMillis}ms; " +
-                      "running timeout recovery hook"
-                  )
-                  .handleError(_ => ())
-              )
-              val runHook = onScrapeTimeout(cluster).handleErrorWith(err =>
-                logger
-                  .warn(
-                    Map(
-                      "cache" -> Name,
-                      "cluster.id" -> cluster.value,
-                      "error.type" -> err.getClass.getSimpleName
-                    )
-                  )(s"timeout recovery hook failed for cluster '${cluster.value}'")
-                  .handleError(_ => ())
-              )
-              logWarn >> runHook
-            }
-            SnapshotCell
-              .resource[F, TopicSnapshot](Name, cluster, interval, metrics, Some(logger))(
-                scrapeWithTimeoutHook[F](cluster, admin, previous, scrapeTimeout, onTimeout)
-              )
-              .map(cluster -> _)
-          }
+        cellResource[F](cluster, admin, interval, metrics, logger, scrapeTimeout, onScrapeTimeout)
+          .map(cluster -> _)
       )
       supervisor <- Supervisor[F]
       states <- Resource.eval(Ref.of[F, Map[ClusterId, RefreshState]](Map.empty))
     } yield makeWith[F](cells.toMap, supervisor, states)
+
+  /** Dynamic profile-reconciling counterpart to [[resourceWithTimeoutHook]].
+    *
+    * Matches `GroupSnapshots.resource`'s semaphore-gated `sync` and concurrent teardown:
+    *   - new clusters allocate a `SnapshotCell` uncancelably;
+    *   - removed clusters drop their cell, release it concurrently, and invoke `onConnectionEvict`;
+    *   - `ClusterConnection` updates release the previous cell, invoke `onConnectionEvict`, and allocate a
+    *     fresh cell so stale snapshots and pooled clients never leak across connection edits;
+    *   - metadata-only updates (`name`, `readOnly`) leave running scrape cells and pools untouched.
+    */
+  def resourceFromProfiles[F[_]: Async](
+      profiles: ClusterProfiles[F],
+      admin: TopicAdmin[F],
+      interval: FiniteDuration,
+      metrics: CacheMetrics[F],
+      logger: StructuredLogger[F],
+      scrapeTimeout: Option[FiniteDuration] = None
+  ): Resource[F, TopicSnapshots[F]] =
+    resourceFromProfiles[F](
+      profiles,
+      admin,
+      interval,
+      metrics,
+      logger,
+      scrapeTimeout,
+      onScrapeTimeout = _ => Async[F].unit,
+      onConnectionEvict = _ => Async[F].unit
+    )
+
+  def resourceFromProfiles[F[_]: Async](
+      profiles: ClusterProfiles[F],
+      admin: TopicAdmin[F],
+      interval: FiniteDuration,
+      metrics: CacheMetrics[F],
+      logger: StructuredLogger[F],
+      scrapeTimeout: Option[FiniteDuration],
+      onScrapeTimeout: ClusterId => F[Unit],
+      onConnectionEvict: ClusterId => F[Unit]
+  ): Resource[F, TopicSnapshots[F]] =
+    resourceFromProfilesWith[F](
+      profiles,
+      cluster => cellResource[F](cluster, admin, interval, metrics, logger, scrapeTimeout, onScrapeTimeout),
+      logger,
+      onConnectionEvict
+    )
+
+  private[infrastructure] def resourceFromProfilesWith[F[_]: Async](
+      profiles: ClusterProfiles[F],
+      makeCell: ClusterId => Resource[F, SnapshotCell[F, TopicSnapshot]],
+      logger: StructuredLogger[F],
+      onConnectionEvict: ClusterId => F[Unit]
+  ): Resource[F, TopicSnapshots[F]] =
+    for {
+      entries <- Resource.eval(Ref.of[F, Map[ClusterId, DynamicEntry[F]]](Map.empty))
+      states <- Resource.eval(Ref.of[F, Map[ClusterId, RefreshState]](Map.empty))
+      gate <- Resource.eval(Semaphore[F](1L))
+      wake <- Resource.eval(Queue.bounded[F, Unit](1))
+      // LIFO release order: stop watcher, deregister callback, cancel refreshes, then tear down cells in parallel.
+      _ <- Resource.onFinalize(
+        gate.permit.use(_ =>
+          entries.getAndSet(Map.empty).flatMap { drained =>
+            releaseConcurrently(
+              drained.toVector.map { case (cluster, entry) =>
+                cluster -> entry.release
+              },
+              logger
+            )
+          }
+        )
+      )
+      supervisor <- Supervisor[F]
+      // Register before reading the initial snapshot so updates arriving during startup wake the loop.
+      _ <- Resource.make(profiles.onChange(_ => wake.tryOffer(()).void))(identity)
+      sync = (current: Map[ClusterId, ClusterProfile]) =>
+        syncEntries[F](current, entries, states, gate, makeCell, onConnectionEvict, logger)
+      _ <- Resource.eval(
+        profiles.all
+          .flatMap(sync)
+          .handleErrorWith(err =>
+            logger
+              .warn(err)("initial topic snapshot reconciliation failed; awaiting next profile update")
+              .handleError(_ => ())
+          )
+      )
+      _ <- Stream
+        .fromQueueUnterminated(wake)
+        .evalMap(_ =>
+          profiles.all
+            .flatMap(sync)
+            .handleErrorWith(err =>
+              logger
+                .warn(err)("topic snapshot reconciliation failed; retaining current snapshots")
+                .handleError(_ => ())
+            )
+        )
+        .compile
+        .drain
+        .background
+    } yield makeDynamic[F](entries, supervisor, states)
+
+  private def cellResource[F[_]: Temporal](
+      cluster: ClusterId,
+      admin: TopicAdmin[F],
+      interval: FiniteDuration,
+      metrics: CacheMetrics[F],
+      logger: StructuredLogger[F],
+      scrapeTimeout: Option[FiniteDuration],
+      onScrapeTimeout: ClusterId => F[Unit]
+  ): Resource[F, SnapshotCell[F, TopicSnapshot]] =
+    // One previous-scrape reference per cluster, created with the cell and released with it. It is what the
+    // produce rate is differenced against, and it is a `Ref` beside the cell rather than a read of the cell
+    // itself because the load runs *inside* the cell's own construction.
+    Resource
+      .eval(Ref.of[F, Option[TopicSnapshot]](None))
+      .flatMap { previous =>
+        val onTimeout: F[Unit] = {
+          val logWarn = scrapeTimeout.fold(Temporal[F].unit)(budget =>
+            logger
+              .warn(
+                Map(
+                  "cache" -> Name,
+                  "cluster.id" -> cluster.value,
+                  "timeout.ms" -> budget.toMillis.toString
+                )
+              )(
+                s"topic scrape for cluster '${cluster.value}' exceeded ${budget.toMillis}ms; " +
+                  "running timeout recovery hook"
+              )
+              .handleError(_ => ())
+          )
+          val runHook = onScrapeTimeout(cluster).handleErrorWith(err =>
+            logger
+              .warn(
+                Map(
+                  "cache" -> Name,
+                  "cluster.id" -> cluster.value,
+                  "error.type" -> err.getClass.getSimpleName
+                )
+              )(s"timeout recovery hook failed for cluster '${cluster.value}'")
+              .handleError(_ => ())
+          )
+          logWarn >> runHook
+        }
+        SnapshotCell.resource[F, TopicSnapshot](Name, cluster, interval, metrics, Some(logger))(
+          scrapeWithTimeoutHook[F](cluster, admin, previous, scrapeTimeout, onTimeout)
+        )
+      }
+
+  private def syncEntries[F[_]: Async](
+      wanted: Map[ClusterId, ClusterProfile],
+      entries: Ref[F, Map[ClusterId, DynamicEntry[F]]],
+      states: Ref[F, Map[ClusterId, RefreshState]],
+      gate: Semaphore[F],
+      makeCell: ClusterId => Resource[F, SnapshotCell[F, TopicSnapshot]],
+      onConnectionEvict: ClusterId => F[Unit],
+      logger: StructuredLogger[F]
+  ): F[Unit] =
+    gate.permit.use { _ =>
+      for {
+        held <- entries.get
+        removedIds = held.keySet.diff(wanted.keySet)
+        changedIds = wanted.collect {
+          case (id, profile) if held.get(id).exists(_.connection != profile.connection) => id
+        }.toSet
+        toTearDownIds = removedIds ++ changedIds
+        toTearDown = held.view.filterKeys(toTearDownIds.contains).toVector
+        _ <- Async[F].uncancelable { _ =>
+          entries.update(_ -- toTearDownIds) >>
+            states.update(_ -- toTearDownIds) >>
+            releaseConcurrently(
+              toTearDown.map { case (cluster, entry) => cluster -> entry.release },
+              logger
+            ) >>
+            toTearDownIds.toList.sortBy(_.value).traverse_(id => evictQuietly(id, onConnectionEvict, logger))
+        }
+        toStart = wanted.toList
+          .collect {
+            case (id, profile) if !held.contains(id) || changedIds.contains(id) => id -> profile.connection
+          }
+          .sortBy(_._1.value)
+        _ <- toStart.traverse_ { case (cluster, connection) =>
+          startEntry(cluster, connection, entries, makeCell, logger)
+        }
+      } yield ()
+    }
+
+  private def startEntry[F[_]: Async](
+      cluster: ClusterId,
+      connection: ClusterConnection,
+      entries: Ref[F, Map[ClusterId, DynamicEntry[F]]],
+      makeCell: ClusterId => Resource[F, SnapshotCell[F, TopicSnapshot]],
+      logger: StructuredLogger[F]
+  ): F[Unit] =
+    Async[F].uncancelable { _ =>
+      makeCell(cluster).allocated.flatMap { case (cell, release) =>
+        val entry = DynamicEntry(connection, cell, release)
+        entries
+          .modify { current =>
+            current.get(cluster) match {
+              case Some(_) => (current, Some(release))
+              case None => (current.updated(cluster, entry), None)
+            }
+          }
+          .flatMap(_.traverse_(redundant => releaseQuietly(cluster, redundant, logger)))
+          .onError { case _ => releaseQuietly(cluster, release, logger) }
+      }
+    }
+
+  private def evictQuietly[F[_]: Async](
+      cluster: ClusterId,
+      onConnectionEvict: ClusterId => F[Unit],
+      logger: StructuredLogger[F]
+  ): F[Unit] =
+    onConnectionEvict(cluster).handleErrorWith(err =>
+      logger
+        .warn(Map("cluster.id" -> cluster.value), err)(
+          s"failed to evict topic admin client for ${cluster.value}"
+        )
+        .handleError(_ => ())
+    )
+
+  private def releaseQuietly[F[_]: Concurrent](
+      cluster: ClusterId,
+      release: F[Unit],
+      logger: StructuredLogger[F]
+  ): F[Unit] =
+    release.handleErrorWith(err =>
+      logger
+        .warn(Map("cluster.id" -> cluster.value), err)(
+          s"failed to release topic snapshot cell for ${cluster.value}"
+        )
+        .handleError(_ => ())
+    )
+
+  private def releaseConcurrently[F[_]: Concurrent](
+      items: Vector[(ClusterId, F[Unit])],
+      logger: StructuredLogger[F]
+  ): F[Unit] =
+    items.size match {
+      case 0 => Concurrent[F].unit
+      case 1 =>
+        val head = items.head
+        releaseQuietly(head._1, head._2, logger)
+      case n =>
+        val split = items.splitAt(n / 2)
+        Concurrent[F]
+          .both(
+            releaseConcurrently(split._1, logger),
+            releaseConcurrently(split._2, logger)
+          )
+          .void
+    }
 
   /** Composes per-cluster `SnapshotCell` resources concurrently via `Resource.both` so shutdown tears down
     * every cluster's background cell in parallel rather than serializing `N` teardown waits.
@@ -174,26 +380,11 @@ object LiveTopicSnapshots {
     new TopicSnapshots[F] {
       def of(cluster: ClusterId): F[Option[SnapshotCell[F, TopicSnapshot]]] = cells.get(cluster).pure[F]
 
-      /** Starts a refresh and returns immediately.
-        *
-        * `refresh` on a cell blocks until the scrape it joined finishes, and this method's whole contract is
-        * that it does not — the refresh button must answer at once rather than hanging for as long as an
-        * unreachable cluster takes to time out. The refresh therefore has to run somewhere else, and the
-        * cell's own `refresh` is idempotent under concurrency, so five presses of the button are one request
-        * to the broker no matter how many fibers ask.
-        */
       def requestRefresh(cluster: ClusterId): F[Boolean] =
         cells.get(cluster).traverse(cell => supervisor.supervise(cell.refresh.attempt.void)).map(_.isDefined)
     }
 
-  /** Coalescing variant used by [[resource]] (and testable directly with a counting `Supervisor`).
-    *
-    * At most one supervised refresh fiber runs per cluster at any time:
-    *   - `Idle -> Running` starts the single supervised loop;
-    *   - `Running -> Pending` and `Pending -> Pending` spawn zero additional fibers and guarantee one
-    *     follow-up `cell.refresh` once the current pass finishes, so a mutation committed mid-scrape is not
-    *     lost by joining the stale pre-mutation scrape.
-    */
+  /** Coalescing variant used by [[resource]] (and testable directly with a counting `Supervisor`). */
   private[infrastructure] def makeWith[F[_]: Concurrent](
       cells: Map[ClusterId, SnapshotCell[F, TopicSnapshot]],
       supervisor: Supervisor[F],
@@ -205,26 +396,49 @@ object LiveTopicSnapshots {
       def requestRefresh(cluster: ClusterId): F[Boolean] =
         cells.get(cluster) match {
           case None => false.pure[F]
-          case Some(cell) =>
-            Concurrent[F].uncancelable { _ =>
-              states
-                .modify { current =>
-                  current.getOrElse(cluster, RefreshState.Idle) match {
-                    case RefreshState.Idle =>
-                      (current.updated(cluster, RefreshState.Running), true)
-                    case RefreshState.Running | RefreshState.Pending =>
-                      (current.updated(cluster, RefreshState.Pending), false)
-                  }
-                }
-                .flatMap { shouldStart =>
-                  if shouldStart then
-                    supervisor
-                      .supervise(drainRefresh(cluster, cell, states))
-                      .onError(_ => states.update(_ - cluster))
-                      .as(true)
-                  else true.pure[F]
-                }
-            }
+          case Some(cell) => enqueueRefresh(cluster, cell, supervisor, states)
+        }
+    }
+
+  private def makeDynamic[F[_]: Concurrent](
+      entries: Ref[F, Map[ClusterId, DynamicEntry[F]]],
+      supervisor: Supervisor[F],
+      states: Ref[F, Map[ClusterId, RefreshState]]
+  ): TopicSnapshots[F] =
+    new TopicSnapshots[F] {
+      def of(cluster: ClusterId): F[Option[SnapshotCell[F, TopicSnapshot]]] =
+        entries.get.map(_.get(cluster).map(_.cell))
+
+      def requestRefresh(cluster: ClusterId): F[Boolean] =
+        entries.get.map(_.get(cluster).map(_.cell)).flatMap {
+          case None => false.pure[F]
+          case Some(cell) => enqueueRefresh(cluster, cell, supervisor, states)
+        }
+    }
+
+  private def enqueueRefresh[F[_]: Concurrent](
+      cluster: ClusterId,
+      cell: SnapshotCell[F, TopicSnapshot],
+      supervisor: Supervisor[F],
+      states: Ref[F, Map[ClusterId, RefreshState]]
+  ): F[Boolean] =
+    Concurrent[F].uncancelable { _ =>
+      states
+        .modify { current =>
+          current.getOrElse(cluster, RefreshState.Idle) match {
+            case RefreshState.Idle =>
+              (current.updated(cluster, RefreshState.Running), true)
+            case RefreshState.Running | RefreshState.Pending =>
+              (current.updated(cluster, RefreshState.Pending), false)
+          }
+        }
+        .flatMap { shouldStart =>
+          if shouldStart then
+            supervisor
+              .supervise(drainRefresh(cluster, cell, states))
+              .onError(_ => states.update(_ - cluster))
+              .as(true)
+          else true.pure[F]
         }
     }
 
@@ -253,17 +467,7 @@ object LiveTopicSnapshots {
       }
     }
 
-  /** One scrape, as the `load` a cell runs.
-    *
-    * A `TopicError` becomes a `SnapshotLoadFailure`, which is how a cell that can only fail with a
-    * `Throwable` keeps the `KuiError` the screen has to show. The cell catches it, keeps the previous
-    * snapshot in place, and moves only the status to `Offline` — which is the behaviour a user sees as "the
-    * page still shows what KUI last saw, greyed out and stamped with when it was seen".
-    *
-    * @param previous
-    *   the last snapshot this cluster produced, which the new one differences its produce rates against. It
-    *   is read before the scrape's result is inspected and written only when a snapshot was built
-    */
+  /** One scrape, as the `load` a cell runs. */
   def scrape[F[_]: {Temporal, Clock}](
       cluster: ClusterId,
       admin: TopicAdmin[F],
@@ -303,10 +507,6 @@ object LiveTopicSnapshots {
         Temporal[F].raiseError[TopicSnapshot](SnapshotLoadFailure(asKuiError(failure)))
       case Right(scraped) =>
         Clock[F].realTimeInstant.flatMap { now =>
-          // Atomically difference against and advance `previous`, ignoring any older concurrent/invalidated
-          // scrape that finishes after a newer snapshot has already been recorded. A failed pass never
-          // reaches here, so the rate after an outage is still measured across the gap against the last real
-          // observation.
           previous.modify { before =>
             val snapshot = TopicSnapshot.of(scraped.topics.toVector, now, scraped.incomplete, before)
             val next =
@@ -320,23 +520,18 @@ object LiveTopicSnapshots {
 
   /** A `TopicError` as the `KuiError` a snapshot's `Offline` status carries.
     *
-    * Only the two failure cases can occur here: a scrape is not about one topic, so `NotFound` cannot happen,
-    * and the cluster was resolved before the cell was created, so `ClusterNotFound` cannot either. They are
-    * still mapped rather than left to a partial match, because a partial match in a background fiber fails
-    * silently and the screen would simply stop updating.
+    * Delegates `Forbidden` and `Unreachable` to the canonical [[TopicError.toKui]] mapping so scrape-status
+    * errors never diverge from route errors, while keeping an explicit unreachable fallback for the
+    * scrape-impossible variants (`NotFound`, `ClusterNotFound`, `AlreadyExists`, `Rejected`).
     */
-  def asKuiError(failure: TopicError): kui.kernel.error.KuiError =
+  def asKuiError(failure: TopicError): KuiError =
     failure match {
-      case TopicError.Forbidden(detail) =>
-        kui.kernel.error.ApplicationError.Forbidden(s"KUI is not authorized: $detail")
-      case TopicError.Unreachable(detail, true) =>
-        InfrastructureError.Timeout(s"kafka: $detail", 0L)
-      case TopicError.Unreachable(detail, false) =>
-        InfrastructureError.Unreachable("kafka", detail)
+      case error: (TopicError.Forbidden | TopicError.Unreachable) =>
+        error.toKui
       case other: (
             TopicError.NotFound | TopicError.ClusterNotFound | TopicError.AlreadyExists | TopicError.Rejected
           ) =>
-        InfrastructureError.Unreachable("kafka", other.message)
+        InfrastructureError.Unreachable(TopicError.Upstream, other.message)
     }
 
   /** An empty snapshot, for a cluster that has been configured and never successfully scraped. */

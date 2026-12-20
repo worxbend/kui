@@ -113,4 +113,18 @@ final class PartitionCensusSuite extends munit.FunSuite {
     assertEquals(TopicSweep.emptyCluster.complete, Some(PartitionCensus.empty))
     assertEquals(TopicSweep.emptyCluster.census.partitions, 0)
   }
+
+  test("partitionCensusOfMatchesIncrementalAddAcrossEmptyAndMixedPlacements") {
+    assertEquals(PartitionCensus.of(Nil), PartitionCensus.empty)
+
+    val mixed = List(
+      TopologyFixtures.placement(leader = 1, replicas = List(1, 2, 3), inSync = Some(List(1, 2, 3))),
+      TopologyFixtures.placement(leader = 2, replicas = List(1, 2, 3), inSync = Some(List(2))),
+      PartitionPlacement(leader = None, replicas = Set(broker(2), broker(3)), inSync = Set.empty),
+      TopologyFixtures.placement(leader = 1, replicas = List(1, 4), inSync = Some(List(1, 4)))
+    )
+
+    val expected = mixed.foldLeft(PartitionCensus.empty)(_.add(_))
+    assertEquals(PartitionCensus.of(mixed), expected)
+  }
 }

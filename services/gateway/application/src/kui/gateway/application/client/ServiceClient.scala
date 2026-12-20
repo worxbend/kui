@@ -26,12 +26,30 @@ trait TypedStreamRejection {
   * Who is asking, which request this belongs to, and — when the operation is about one Kafka cluster — which
   * cluster. The gateway holds these three things per inbound request and hands the same three to every
   * upstream it fans out to, which is what makes one browser request readable as one trace.
+  *
+  * @param presentQueryKeys
+  *   when `Some(keys)`, the query parameter keys actually present on the original inbound browser request.
+  *   Transport clients strip Tapir-re-encoded default query parameters whose keys were omitted from the
+  *   browser request so downstream services can apply server-configured defaults (`kui.topics.*`). `None`
+  *   leaves all encoded query parameters intact (used by direct internal fan-out calls).
   */
 final case class CallContext(
     principal: Principal,
     correlationId: CorrelationId,
-    cluster: Option[ClusterId]
+    cluster: Option[ClusterId],
+    presentQueryKeys: Option[Set[String]] = None
 )
+
+object CallContext {
+
+  /** 3-argument compatibility constructor preserving binary and source compatibility. */
+  def apply(
+      principal: Principal,
+      correlationId: CorrelationId,
+      cluster: Option[ClusterId]
+  ): CallContext =
+    new CallContext(principal, correlationId, cluster, None)
+}
 
 /** One service, reachable by calling the endpoint values it published.
   *

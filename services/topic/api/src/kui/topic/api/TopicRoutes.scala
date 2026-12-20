@@ -6,18 +6,19 @@ import cats.effect.kernel.{Async, Clock}
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
 import org.typelevel.otel4s.metrics.Counter
+import sttp.tapir.extractFromRequest
 import sttp.tapir.server.ServerEndpoint
 
 import kui.cache.Snapshot
 import kui.contracts.Section
 import kui.http.principal.RbacGuard
-import kui.kernel.error.KuiError
+import kui.kernel.error.{ApplicationError, FieldError, KuiError}
 import kui.kernel.{ClusterId, TopicName}
 import kui.security.PrincipalCodec
 import kui.security.rbac.{Action, Resource}
 import kui.topic.application.*
 import kui.topic.contract.dto.*
-import kui.topic.contract.{TopicEndpoints, TopicListParams}
+import kui.topic.contract.{TopicEndpoints, TopicListParams, TopicQueryCodecs}
 import kui.topic.domain.{TopicError, TopicSnapshot, TopicStatistics}
 
 /** The seven endpoints, bound to use cases.
@@ -54,6 +55,18 @@ object TopicRoutes {
       rejections: Counter[F, Long],
       logger: StructuredLogger[F],
       guard: RbacGuard[F]
+  ): List[ServerEndpoint[Any, F]] =
+    apply[F](snapshots, detail, config, principals, rejections, logger, guard, TopicListDefaults.Default)
+
+  def apply[F[_]: Async](
+      snapshots: TopicSnapshots[F],
+      detail: TopicDetailUseCase[F],
+      config: TopicConfigUseCase[F],
+      principals: PrincipalCodec[F],
+      rejections: Counter[F, Long],
+      logger: StructuredLogger[F],
+      guard: RbacGuard[F],
+      listDefaults: TopicListDefaults
   ): List[ServerEndpoint[Any, F]] = {
     val secured = TopicApi.Securing[F](principals, rejections, logger, guard)
 
@@ -62,7 +75,7 @@ object TopicRoutes {
     // first or both are served as the detail page of a topic with that name. `TopicEndpoints.all` declares
     // the same order for the gateway's proxy routes, which are derived from that list in order.
     List(
-      listTopics(snapshots, secured, guard),
+      listTopics(snapshots, secured, guard, listDefaults),
       topicStatistics(snapshots, secured, guard),
       topicNames(snapshots, secured, guard),
       getTopic(detail, secured),
@@ -84,23 +97,50 @@ object TopicRoutes {
   private def listTopics[F[_]: Async](
       snapshots: TopicSnapshots[F],
       secured: TopicApi.Securing[F],
-      guard: RbacGuard[F]
+      guard: RbacGuard[F],
+      listDefaults: TopicListDefaults
   ): ServerEndpoint[Any, F] =
-    secured(TopicEndpoints.listTopics) { principal => (cluster, params) =>
-      withSnapshot(snapshots, cluster) { snapshot =>
-        Clock[F].realTimeInstant.map { now =>
-          val isVisible = guard.visibilityFilter(principal, cluster, Resource.Topic, Action.TopicView)
-          val visible: TopicName => Boolean = name => isVisible(name.value)
-          val query = queryOf(params, visible)
-          val section =
-            TopicSections.of(snapshot, now)(topics => TopicMapping.page(ListTopics(topics, query)))
+    secured(TopicEndpoints.listTopics.in(extractFromRequest(_.uri.paramsMap))) {
+      principal => (cluster, params, queryParams) =>
+        val effectiveMode =
+          if queryParams.contains(TopicQueryCodecs.ModeParam) then params.mode
+          else listDefaults.defaultSearchMode
+        val effectivePageSize =
+          if queryParams.contains(TopicQueryCodecs.PageSizeParam) then params.page.pageSize
+          else listDefaults.defaultPageSize
 
-          TopicsResponse(
-            section,
-            incompleteTopics = snapshot.value.map(_.incomplete.keys.count(visible)).getOrElse(0)
+        if effectivePageSize.value > listDefaults.maxPageSize.value then {
+          val max = listDefaults.maxPageSize.value
+          val invalid: KuiError = ApplicationError.Invalid(
+            s"${TopicQueryCodecs.PageSizeParam} must be between 1 and $max, got ${effectivePageSize.value}",
+            List(
+              FieldError(
+                Some(TopicQueryCodecs.PageSizeParam),
+                List(s"must be between 1 and $max")
+              )
+            )
           )
+          invalid.asLeft[TopicsResponse].pure[F]
+        } else {
+          val effectiveParams = params.copy(
+            mode = effectiveMode,
+            page = params.page.copy(pageSize = effectivePageSize)
+          )
+          withSnapshot(snapshots, cluster) { snapshot =>
+            Clock[F].realTimeInstant.map { now =>
+              val isVisible = guard.visibilityFilter(principal, cluster, Resource.Topic, Action.TopicView)
+              val visible: TopicName => Boolean = name => isVisible(name.value)
+              val query = queryOf(effectiveParams, visible)
+              val section =
+                TopicSections.of(snapshot, now)(topics => TopicMapping.page(ListTopics(topics, query)))
+
+              TopicsResponse(
+                section,
+                incompleteTopics = snapshot.value.map(_.incomplete.keys.count(visible)).getOrElse(0)
+              )
+            }
+          }
         }
-      }
     }
 
   /** The cluster-wide totals above the list.

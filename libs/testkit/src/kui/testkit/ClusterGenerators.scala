@@ -138,7 +138,10 @@ object ClusterGenerators {
     for {
       protocol <- genSaslProtocol
       mechanism <- genSaslMechanism
-      tls <- Gen.option(genTlsConfig)
+      tls <- protocol match {
+        case SaslProtocol.SaslSsl => Gen.option(genTlsConfig)
+        case SaslProtocol.SaslPlaintext => Gen.const(None)
+      }
     } yield ClusterSecurity.Sasl(protocol, mechanism, tls)
   )
 
@@ -202,9 +205,12 @@ object ClusterGenerators {
         }
       }
 
-  def secretsOfSecurity(security: ClusterSecurity): List[String] =
-    security.tlsConfig.toList.flatMap(secretsOfTls) ++
-      security.saslMechanism.toList.flatMap(secretsOfMechanism)
+  def secretsOfSecurity(security: ClusterSecurity): List[String] = security match {
+    case ClusterSecurity.Plaintext => Nil
+    case ClusterSecurity.Ssl(tls) => secretsOfTls(tls)
+    case ClusterSecurity.Sasl(_, mechanism, tls) =>
+      tls.toList.flatMap(secretsOfTls) ++ secretsOfMechanism(mechanism)
+  }
 
   def secretsOfTls(tls: TlsConfig): List[String] = {
     val trust = tls.truststore.toList.flatMap { ref =>

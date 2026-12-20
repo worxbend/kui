@@ -83,9 +83,23 @@ final class KafkaToDomainSuite extends KuiSuite {
   }
 
   test("operationTokensAreLowercaseHyphenated") {
-    assertEquals(KafkaToDomain.operationToken(adm.ClusterOperation.DescribeConfigs), "describe-configs")
-    assertEquals(KafkaToDomain.operationToken(adm.ClusterOperation.IdempotentWrite), "idempotent-write")
-    assertEquals(KafkaToDomain.operationToken(adm.ClusterOperation.All), "all")
+    val expected = Map(
+      adm.ClusterOperation.Describe -> "describe",
+      adm.ClusterOperation.DescribeConfigs -> "describe-configs",
+      adm.ClusterOperation.Alter -> "alter",
+      adm.ClusterOperation.AlterConfigs -> "alter-configs",
+      adm.ClusterOperation.ClusterAction -> "cluster-action",
+      adm.ClusterOperation.Create -> "create",
+      adm.ClusterOperation.Delete -> "delete",
+      adm.ClusterOperation.IdempotentWrite -> "idempotent-write",
+      adm.ClusterOperation.All -> "all",
+      adm.ClusterOperation.Unknown -> "unknown"
+    )
+
+    assertEquals(expected.keySet, adm.ClusterOperation.values.toSet)
+    adm.ClusterOperation.values.foreach { op =>
+      assertEquals(KafkaToDomain.operationToken(op), expected(op))
+    }
   }
 
   test("theControllerModeIsKRaftOnlyWhenAQuorumAnswered") {

@@ -4,7 +4,7 @@ import scala.concurrent.duration.*
 
 import cats.Applicative
 import cats.effect.syntax.all.*
-import cats.effect.{Ref, Resource, Sync}
+import cats.effect.{Poll, Ref, Resource, Sync}
 import cats.syntax.all.*
 
 import kui.kernel.error.{ApplicationError, InfrastructureError, KuiError}
@@ -464,9 +464,11 @@ object ClusterSerdes {
       }
 
     private def recovered(at: FiniteDuration): F[View[F]] =
-      state.modify(claim(_, at)).flatMap { (view, claims) =>
-        if claims.isEmpty then F.pure(view)
-        else claims.traverse_(rebuild) >> state.get.map(_.view)
+      F.uncancelable { poll =>
+        state.modify(claim(_, at)).flatMap { (view, claims) =>
+          if claims.isEmpty then F.pure(view)
+          else rebuildAll(poll, claims) >> state.get.map(_.view)
+        }
       }
 
     /** Marks every configured serde whose cooldown has elapsed as being rebuilt, and hands those to the
@@ -488,22 +490,39 @@ object ClusterSerdes {
         }
       }
 
-    /** One attempt at building a claimed serde again.
+    private def rebuildAll(poll: Poll[F], remaining: List[Claim[F]]): F[Unit] =
+      remaining match {
+        case Nil => F.unit
+        case head :: tail =>
+          rebuildOne(poll, head, remaining) >> rebuildAll(poll, tail)
+      }
+
+    /** One attempt at building a claimed serde again while holding the remaining claimed slots.
       *
       * Only the acquire is cancelable. Once `allocated` has returned, the allocation is either published for
-      * the finalizer or released here, with no gap in which a cancellation could drop it on the floor.
+      * the finalizer or released here, with no gap in which a cancellation could drop it on the floor. On
+      * cancellation, every claim in `remaining` still in `Slot.Retrying` is atomically restored to its
+      * previous `Slot.Down` so no slot is wedged.
       */
-    private def rebuild(claimed: Claim[F]): F[Unit] =
-      F.uncancelable { poll =>
-        poll(F.defer(claimed.factory.create(profile).allocated)).attempt
-          .onCancel(state.update(_.updated(claimed.index, claimed.previous)))
-          .flatMap {
-            case Right((Right(serde), release)) => install(claimed.index, serde, release)
-            case Right((Left(reason), release)) => release.attempt.void >> markDown(claimed.index, reason)
-            // A factory is meant to answer `Left`, not throw. One that throws anyway has said nothing new
-            // about the service behind it, so the reason the user already has is the honest one to keep.
-            case Left(_) => markDown(claimed.index, claimed.previous.reason)
+    private def rebuildOne(poll: Poll[F], claimed: Claim[F], remaining: List[Claim[F]]): F[Unit] =
+      poll(F.defer(claimed.factory.create(profile).allocated)).attempt
+        .onCancel(restoreRemaining(remaining))
+        .flatMap {
+          case Right((Right(serde), release)) => install(claimed.index, serde, release)
+          case Right((Left(reason), release)) => release.attempt.void >> markDown(claimed.index, reason)
+          // A factory is meant to answer `Left`, not throw. One that throws anyway has said nothing new
+          // about the service behind it, so the reason the user already has is the honest one to keep.
+          case Left(_) => markDown(claimed.index, claimed.previous.reason)
+        }
+
+    private def restoreRemaining(remaining: List[Claim[F]]): F[Unit] =
+      state.update { now =>
+        remaining.foldLeft(now) { (acc, claimed) =>
+          acc.entries(claimed.index).slot match {
+            case Slot.Retrying(_) => acc.updated(claimed.index, claimed.previous)
+            case _ => acc
           }
+        }
       }
 
     private def install(index: Int, serde: Serde[F], release: F[Unit]): F[Unit] =

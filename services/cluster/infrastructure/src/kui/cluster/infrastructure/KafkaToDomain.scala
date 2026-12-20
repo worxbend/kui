@@ -73,10 +73,18 @@ object KafkaToDomain {
   /** The wire token for a cluster-scoped ACL operation: the enum name, lowercase-hyphenated, exactly as
     * `ClusterFeature.token` is built, so that the two vocabularies read alike on one screen.
     */
-  def operationToken(operation: adm.ClusterOperation): String =
-    operation.toString
-      .replaceAll("([a-z0-9])([A-Z])", "$1-$2")
-      .toLowerCase(java.util.Locale.ROOT)
+  def operationToken(operation: adm.ClusterOperation): String = operation match {
+    case adm.ClusterOperation.Describe => "describe"
+    case adm.ClusterOperation.DescribeConfigs => "describe-configs"
+    case adm.ClusterOperation.Alter => "alter"
+    case adm.ClusterOperation.AlterConfigs => "alter-configs"
+    case adm.ClusterOperation.ClusterAction => "cluster-action"
+    case adm.ClusterOperation.Create => "create"
+    case adm.ClusterOperation.Delete => "delete"
+    case adm.ClusterOperation.IdempotentWrite => "idempotent-write"
+    case adm.ClusterOperation.All => "all"
+    case adm.ClusterOperation.Unknown => "unknown"
+  }
 
   /** KRaft when the cluster answered `describeMetadataQuorum` with a quorum, and `Unknown` otherwise.
     *

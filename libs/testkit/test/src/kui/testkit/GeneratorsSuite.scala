@@ -226,4 +226,58 @@ final class GeneratorsSuite extends KuiSuite {
       }
     }
   }
+
+  property("ClusterGenerators.genClusterSecurity never attaches TLS config to SASL_PLAINTEXT") {
+    forAll(ClusterGenerators.genClusterSecurity) {
+      case ClusterSecurity.Sasl(SaslProtocol.SaslPlaintext, _, tls) =>
+        assertEquals(tls, None)
+      case ClusterSecurity.Plaintext | ClusterSecurity.Ssl(_) |
+          ClusterSecurity.Sasl(SaslProtocol.SaslSsl, _, _) =>
+        ()
+    }
+  }
+
+  test(
+    "ClusterGenerators.secretsOfSecurity extracts structurally present TLS secrets even on SASL_PLAINTEXT"
+  ) {
+    val trustInline = s"${ClusterGenerators.SecretMarker}-trust-inline"
+    val trustPassword = s"${ClusterGenerators.SecretMarker}-trust-pw"
+    val keyInline = s"${ClusterGenerators.SecretMarker}-key-inline"
+    val keyPassword = s"${ClusterGenerators.SecretMarker}-key-pw"
+    val keyKeyPassword = s"${ClusterGenerators.SecretMarker}-key-key-pw"
+    val saslPassword = s"${ClusterGenerators.SecretMarker}-sasl-pw"
+
+    val manual = ClusterSecurity.Sasl(
+      protocol = SaslProtocol.SaslPlaintext,
+      mechanism = SaslMechanism.Plain("alice", Secret(saslPassword)),
+      tls = Some(
+        TlsConfig(
+          truststore = Some(
+            TrustStoreRef(
+              StoreSource.Inline(Secret(trustInline)),
+              Some(Secret(trustPassword)),
+              StoreType.Pkcs12
+            )
+          ),
+          keystore = Some(
+            KeyStoreRef(
+              StoreSource.Inline(Secret(keyInline)),
+              Some(Secret(keyPassword)),
+              Some(Secret(keyKeyPassword)),
+              StoreType.Jks
+            )
+          ),
+          verifyHostname = true,
+          enabledProtocols = None,
+          cipherSuites = None
+        )
+      )
+    )
+
+    val extracted = ClusterGenerators.secretsOfSecurity(manual)
+    assertEquals(
+      extracted.toSet,
+      Set(trustInline, trustPassword, keyInline, keyPassword, keyKeyPassword, saslPassword)
+    )
+  }
 }

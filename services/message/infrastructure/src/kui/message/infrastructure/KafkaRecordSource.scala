@@ -1,9 +1,8 @@
 package kui.message.infrastructure
 
-import java.time.Instant
-
 import scala.concurrent.duration.{Duration, DurationInt, FiniteDuration}
 
+import cats.Monad
 import cats.data.EitherT
 import cats.effect.kernel.{Ref, Resource, Temporal}
 import cats.syntax.all.*
@@ -120,7 +119,8 @@ final class KafkaRecordSource[F[_]: Temporal](
               case Right(windows) =>
                 request.direction match {
                   case Direction.Forward => forward(consumer, request, windows, budget, completion)
-                  case Direction.Backward => backward(consumer, request, windows, budget, completion)
+                  case Direction.Backward =>
+                    new BackwardWalker(consumer, request, budget, tuning).stream(windows, completion)
                 }
             }
       }
@@ -308,7 +308,7 @@ final class KafkaRecordSource[F[_]: Temporal](
 
     Stream
       .unfoldLoopEval(Progress.empty) { progress =>
-        pollWithPositions(consumer).flatMap {
+        pollWithPositions(consumer, tuning.pollTimeout).flatMap {
           case Left(error) => (List(Left(error)), Option.empty[Progress]).pure[F]
           case Right((polled, positions)) =>
             val next = progress.copy(next = positions)
@@ -326,7 +326,7 @@ final class KafkaRecordSource[F[_]: Temporal](
             val selectedCount = selected.records.size
             val advanced = next.copy(
               emitted = next.emitted + selectedCount,
-              bytes = addBytes(next.bytes, selected.bytes)
+              bytes = saturatingAdd(next.bytes, selected.bytes)
             )
             val atEnd = !live && reachedEnd(advanced, bounds)
             val done = !live && (exhausted(advanced.emitted, advanced.bytes, budget) || atEnd)
@@ -345,293 +345,6 @@ final class KafkaRecordSource[F[_]: Temporal](
       }
       .flatMap(Stream.emits)
   }
-
-  // ------------------------------------------------------------------------------------ backward
-
-  /** The window walk.
-    *
-    * One round reads a one-offset window per active partition. One offset is deliberate: if an aggregate
-    * budget ends a round after partition 3, partitions 4 onward remain untouched, and every partition that
-    * did contribute completed its whole window. A continuation can therefore resume every partition at its
-    * emitted or untouched boundary without skipping the newer half of a partly-read window.
-    *
-    * A chunk accumulates at most `limit` candidates per active partition (or the smaller aggregate budget),
-    * then sorts and emits them together. Keeping the original candidate depth preserves deterministic
-    * newest-first ordering when partitions' timestamps differ; chunking lets an ordinary page cancel the
-    * source as soon as it fills, while a selective filter can pull another chunk and keep scanning toward the
-    * aggregate budget.
-    */
-  private def backward(
-      consumer: BrowseConsumer[F],
-      request: BrowseRequest,
-      windows: List[Window],
-      budget: PollBudget,
-      completion: Ref[F, ScanCompletion]
-  ): Stream[F, Either[KuiError, RawRecord]] = {
-
-    /** Reads one request-depth window per partition with one assignment. This is the ordinary page path:
-      * Kafka can return the whole bounded range in one poll instead of paying one assignment and fetch setup
-      * per offset. A small aggregate record budget still uses `fill`, whose one-offset round robin is what
-      * prevents a high partition id from being starved.
-      *
-      * The fetched candidates are replayed in the same depth-first, partition-round-robin order as `fill`
-      * before the byte budget is applied. The broker work is batched; the logical selection is unchanged.
-      */
-    def batch(walk: Walk): F[Either[KuiError, Option[(Walk, Selected)]]] = {
-      val split = walk.remaining.flatMap(_.newest(size = request.limit.toLong))
-      val round = split.map((window, _) => window)
-      val slots = round.foldLeft(0L)((total, window) => addLong(total, window.size))
-      val recordsRemaining = math.max(0, budget.recordsLeft - walk.emitted).toLong
-      val prefetchAllowance = multiplyLong(slots, CandidatePrefetchBytesPerRecord)
-
-      if round.isEmpty || slots > recordsRemaining || prefetchAllowance > budget.bytesLeft - walk.bytes then
-        Option.empty[(Walk, Selected)].asRight.pure[F]
-      else
-        readCandidateBatch(consumer, request.topic, round, prefetchAllowance).map {
-          case Left(error) => error.asLeft[Option[(Walk, Selected)]]
-          case Right(None) => Option.empty[(Walk, Selected)].asRight[KuiError]
-          case Right(Some(candidates)) =>
-            val selected = within(
-              inScanOrder(round, candidates),
-              recordsLeft = math.min(recordsRemaining, Int.MaxValue.toLong).toInt,
-              bytesLeft = budget.bytesLeft - walk.bytes
-            )
-            Some(
-              Walk(
-                if selected.records.size < candidates.size then walk.remaining
-                else split.flatMap((_, below) => below),
-                emitted = walk.emitted + selected.records.size,
-                bytes = addBytes(walk.bytes, selected.bytes)
-              ) -> selected
-            ).asRight[KuiError]
-        }
-    }
-
-    def fill(walk: Walk, target: Int): F[Either[KuiError, (Walk, Selected)]] =
-      Temporal[F].tailRecM(Fill.from(walk)) { filling =>
-        if filling.remaining.isEmpty ||
-          exhausted(filling.emitted, filling.bytes, budget) ||
-          filling.chunkRecords >= target
-        then
-          Right(
-            Right(
-              Walk(
-                filling.remaining ++ filling.deferredReversed.reverse,
-                filling.emitted,
-                filling.bytes
-              ) ->
-                Selected(filling.reversed.reverse, filling.chunkBytes)
-            )
-          ).pure[F]
-        else {
-          val room = target - filling.chunkRecords
-          val (chosen, waiting) = filling.remaining.splitAt(room)
-          val split = chosen.flatMap(_.newest(size = 1L))
-          val round = split.map((window, _) => window)
-
-          if round.isEmpty then Left(filling.copy(remaining = waiting)).pure[F]
-          else
-            readWindows(
-              consumer,
-              request.topic,
-              round,
-              recordsLeft = room,
-              bytesLeft = budget.bytesLeft - filling.bytes
-            ).map {
-              case Left(error) => Right(Left(error))
-              case Right((selected, unread)) =>
-                val unreadPartitions = unread.map(_.partition).toSet
-                val visited = split.filterNot(pair => unreadPartitions.contains(pair._1.partition))
-                val untouched = chosen.filter(window => unreadPartitions.contains(window.partition))
-                val depths = visited.foldLeft(filling.depths)((seen, pair) =>
-                  seen.updated(pair._1.partition, seen.getOrElse(pair._1.partition, 0) + 1)
-                )
-                val (continuing, deferred) = visited
-                  .flatMap((_, below) => below)
-                  .partition(window => depths.getOrElse(window.partition, 0) < request.limit)
-
-                Left(
-                  Fill(
-                    // Partitions not chosen for this depth stay ahead of the partitions that just moved
-                    // down one. That is the round-robin boundary which prevents a small aggregate budget
-                    // from starving the tail of a high-partition assignment.
-                    remaining = untouched ++ waiting ++ continuing,
-                    deferredReversed = deferred.reverse ::: filling.deferredReversed,
-                    depths = depths,
-                    emitted = filling.emitted + selected.records.size,
-                    bytes = addBytes(filling.bytes, selected.bytes),
-                    reversed = selected.records.reverse ::: filling.reversed,
-                    chunkRecords = filling.chunkRecords + selected.records.size,
-                    chunkBytes = addBytes(filling.chunkBytes, selected.bytes)
-                  )
-                )
-            }
-        }
-      }
-
-    def emit(answer: (Walk, Selected)): F[(List[Either[KuiError, RawRecord]], Option[Walk])] = {
-      val (next, selected) = answer
-      val newestFirst = mergeHeads(selected.records).map(_.asRight[KuiError])
-      val more = Option.when(
-        next.remaining.nonEmpty && !exhausted(next.emitted, next.bytes, budget)
-      )(next)
-      val reason =
-        if next.remaining.isEmpty then ScanCompletion.End
-        else if next.emitted >= budget.recordsLeft then ScanCompletion.RecordBudget
-        else ScanCompletion.ByteBudget
-      Option.when(more.isEmpty)(reason).traverse_(completion.set).as((newestFirst, more))
-    }
-
-    Stream
-      .unfoldLoopEval(Walk(windows, emitted = 0, bytes = 0L)) { walk =>
-        if walk.remaining.isEmpty || exhausted(walk.emitted, walk.bytes, budget) then
-          (List.empty[Either[KuiError, RawRecord]], Option.empty[Walk]).pure[F]
-        else {
-          val recordsRemaining = budget.recordsLeft - walk.emitted
-          val target = aggregateChunkSize(request.limit, walk.remaining.size, recordsRemaining)
-
-          batch(walk).flatMap {
-            case Left(error) => (List(Left(error)), Option.empty[Walk]).pure[F]
-            case Right(Some(answer)) => emit(answer)
-            case Right(None) =>
-              fill(walk, target).flatMap {
-                case Left(error) => (List(Left(error)), Option.empty[Walk]).pure[F]
-                case Right(answer) => emit(answer)
-              }
-          }
-        }
-      }
-      .flatMap(Stream.emits)
-  }
-
-  /** Drains several widened backward windows under one assignment.
-    *
-    * The retained candidate set is bounded by `request.limit * partitions` before this method is called.
-    * Records are accumulated because none can be called globally newest until every partition in the
-    * candidate range has answered. Kafka may transport records just outside a resumed upper bound in the same
-    * poll; `holds` drops those before they enter the retained set.
-    */
-  private def readCandidateBatch(
-      consumer: BrowseConsumer[F],
-      topic: TopicName,
-      round: List[Window],
-      maxRetainedBytes: Long
-  ): F[Either[KuiError, Option[List[RawRecord]]]] = {
-    val roundByPartition = round.map(window => window.partition -> window).toMap
-    val bounds = roundByPartition.map((partition, window) => partition -> window.high)
-
-    def drain(
-        progress: Progress,
-        reversed: List[RawRecord],
-        retainedBytes: Long
-    ): F[Either[KuiError, Option[List[RawRecord]]]] =
-      if reachedEnd(progress, bounds) then Some(reversed.reverse).asRight[KuiError].pure[F]
-      else
-        pollWithPositions(consumer).flatMap {
-          case Left(error) => error.asLeft[Option[List[RawRecord]]].pure[F]
-          case Right((polled, positions)) =>
-            val kept = polled.filter(record =>
-              roundByPartition.get(record.partition).exists(_.holds(record.partition, record.offset))
-            )
-            val keptBytes = kept.foldLeft(0L)((total, record) => addBytes(total, serialisedSize(record)))
-            val nextBytes = addBytes(retainedBytes, keptBytes)
-            if nextBytes > maxRetainedBytes then Option.empty[List[RawRecord]].asRight[KuiError].pure[F]
-            else drain(progress.copy(next = positions), kept.reverse ::: reversed, nextBytes)
-        }
-
-    assignAndSeek(consumer, topic, round.map(window => window.partition -> window.low)).flatMap {
-      case Left(error) => error.asLeft[Option[List[RawRecord]]].pure[F]
-      case Right(_) => drain(Progress.empty, reversed = Nil, retainedBytes = 0L)
-    }
-  }
-
-  /** Reads one bounded window on each of several partitions, to their ends.
-    *
-    * The one-offset windows drain one partition at a time. A completed partition is therefore unassigned
-    * before it can feed records above its window while another partition is still catching up, and the
-    * aggregate record and byte allowance can stop between two complete windows without creating a cursor gap.
-    * Accumulation prepends into a reversed list, so the cost stays linear in the bounded result.
-    */
-  private def readWindows(
-      consumer: BrowseConsumer[F],
-      topic: TopicName,
-      round: List[Window],
-      recordsLeft: Int,
-      bytesLeft: Long
-  ): F[Either[KuiError, (Selected, List[Window])]] = {
-    def readWindow(window: Window, recordRoom: Int, byteRoom: Long): F[Either[KuiError, Selected]] = {
-      val bounds = Map(window.partition -> window.high)
-
-      def drain(progress: Progress, reversed: List[RawRecord], bytes: Long): F[Either[KuiError, Selected]] =
-        if reachedEnd(progress, bounds) ||
-          reversed.size >= recordRoom ||
-          bytes >= byteRoom
-        then Selected(reversed.reverse, bytes).asRight[KuiError].pure[F]
-        else
-          pollWithPositions(consumer).flatMap {
-            case Left(error) => error.asLeft[Selected].pure[F]
-            case Right((polled, positions)) =>
-              val selected = within(
-                polled,
-                recordsLeft = recordRoom - reversed.size,
-                bytesLeft = byteRoom - bytes,
-                include = record => window.holds(record.partition, record.offset)
-              )
-              drain(
-                progress.copy(next = positions),
-                selected.records.reverse ::: reversed,
-                addBytes(bytes, selected.bytes)
-              )
-          }
-
-      assignAndSeek(consumer, topic, List(window.partition -> window.low)).flatMap {
-        case Left(error) => error.asLeft[Selected].pure[F]
-        case Right(_) => drain(Progress.empty, reversed = Nil, bytes = 0L)
-      }
-    }
-
-    Temporal[F].tailRecM(WindowDrain(round, reversed = Nil, records = 0, bytes = 0L)) { draining =>
-      if draining.remaining.isEmpty || draining.records >= recordsLeft || draining.bytes >= bytesLeft then
-        Right(Right((Selected(draining.reversed.reverse, draining.bytes), draining.remaining))).pure[F]
-      else
-        readWindow(
-          draining.remaining.head,
-          recordRoom = recordsLeft - draining.records,
-          byteRoom = bytesLeft - draining.bytes
-        ).map {
-          case Left(error) => Right(Left(error))
-          case Right(selected) =>
-            Left(
-              WindowDrain(
-                remaining = draining.remaining.tail,
-                reversed = selected.records.reverse ::: draining.reversed,
-                records = draining.records + selected.records.size,
-                bytes = addBytes(draining.bytes, selected.bytes)
-              )
-            )
-        }
-    }
-  }
-
-  // -------------------------------------------------------------------------------------- shared
-
-  private def pollWithPositions(
-      consumer: BrowseConsumer[F]
-  ): F[Either[KuiError, (List[RawRecord], Map[PartitionId, Long])]] =
-    (for {
-      records <- EitherT(consumer.poll(tuning.pollTimeout))
-      positions <- EitherT(consumer.positions)
-    } yield (records, positions)).value
-
-  private def assignAndSeek(
-      consumer: BrowseConsumer[F],
-      topic: TopicName,
-      positions: List[(PartitionId, Long)]
-  ): F[Either[KuiError, Unit]] =
-    (for {
-      _ <- EitherT(consumer.assign(topic, positions.map(_._1)))
-      _ <- positions.traverse((partition, offset) => EitherT(consumer.seek(topic, partition, offset)))
-    } yield ()).value
 }
 
 object KafkaRecordSource {
@@ -672,47 +385,10 @@ object KafkaRecordSource {
     }
   }
 
-  /** The state of a backward walk: which windows are still to be read, and how much raw input it consumed. */
-  final private case class Walk(remaining: List[Window], emitted: Int, bytes: Long)
-
-  /** A bounded backward output chunk while it is being filled one complete offset-depth at a time. */
-  final private case class Fill(
-      remaining: List[Window],
-      deferredReversed: List[Window],
-      depths: Map[PartitionId, Int],
-      emitted: Int,
-      bytes: Long,
-      reversed: List[RawRecord],
-      chunkRecords: Int,
-      chunkBytes: Long
-  )
-
-  private object Fill {
-    def from(walk: Walk): Fill =
-      Fill(
-        remaining = walk.remaining,
-        deferredReversed = Nil,
-        depths = Map.empty,
-        emitted = walk.emitted,
-        bytes = walk.bytes,
-        reversed = Nil,
-        chunkRecords = 0,
-        chunkBytes = 0L
-      )
-  }
-
-  /** Aggregate state while the one-offset windows selected for a backward round drain in order. */
-  final private case class WindowDrain(
-      remaining: List[Window],
-      reversed: List[RawRecord],
-      records: Int,
-      bytes: Long
-  )
-
   /** How far each partition has been read, and the raw input consumed. */
-  final private case class Progress(next: Map[PartitionId, Long], emitted: Int, bytes: Long)
+  final private[infrastructure] case class Progress(next: Map[PartitionId, Long], emitted: Int, bytes: Long)
 
-  private object Progress {
+  private[infrastructure] object Progress {
     val empty: Progress = Progress(Map.empty, 0, 0L)
   }
 
@@ -723,9 +399,28 @@ object KafkaRecordSource {
     * [[PollBudget.consume]]; it guarantees progress past a large record while bounding an overshoot to one
     * broker record.
     */
-  final private case class Selected(records: List[RawRecord], bytes: Long)
+  final private[infrastructure] case class Selected(records: List[RawRecord], bytes: Long)
 
-  private def within(
+  private[infrastructure] def pollWithPositions[F[_]: Monad](
+      consumer: BrowseConsumer[F],
+      pollTimeout: FiniteDuration
+  ): F[Either[KuiError, (List[RawRecord], Map[PartitionId, Long])]] =
+    (for {
+      records <- EitherT(consumer.poll(pollTimeout))
+      positions <- EitherT(consumer.positions)
+    } yield (records, positions)).value
+
+  private[infrastructure] def assignAndSeek[F[_]: Monad](
+      consumer: BrowseConsumer[F],
+      topic: TopicName,
+      positions: List[(PartitionId, Long)]
+  ): F[Either[KuiError, Unit]] =
+    (for {
+      _ <- EitherT(consumer.assign(topic, positions.map(_._1)))
+      _ <- positions.traverse((partition, offset) => EitherT(consumer.seek(topic, partition, offset)))
+    } yield ()).value
+
+  private[infrastructure] def within(
       records: List[RawRecord],
       recordsLeft: Int,
       bytesLeft: Long,
@@ -746,88 +441,20 @@ object KafkaRecordSource {
           case record :: tail if !include(record) =>
             loop(tail, recordRoom, byteRoom, selected, bytes)
           case record :: tail =>
-            val size = serialisedSize(record)
-            loop(tail, recordRoom - 1, byteRoom - size, record :: selected, addBytes(bytes, size))
+            val size = record.serialisedSize
+            loop(tail, recordRoom - 1, byteRoom - size, record :: selected, saturatingAdd(bytes, size))
         }
 
     loop(records, math.max(0, recordsLeft), math.max(0L, bytesLeft), Nil, 0L)
   }
 
-  private def exhausted(records: Int, bytes: Long, budget: PollBudget): Boolean =
+  private[infrastructure] def exhausted(records: Int, bytes: Long, budget: PollBudget): Boolean =
     records >= budget.recordsLeft || bytes >= budget.bytesLeft
 
-  private def serialisedSize(record: RawRecord): Long =
-    math.max(0, record.keySize).toLong +
-      math.max(0, record.valueSize).toLong +
-      math.max(0, record.headersSize).toLong
-
-  private def addBytes(left: Long, right: Long): Long =
+  private[infrastructure] def saturatingAdd(left: Long, right: Long): Long =
     if right >= Long.MaxValue - left then Long.MaxValue else left + right
 
-  private def addLong(left: Long, right: Long): Long =
-    if right >= Long.MaxValue - left then Long.MaxValue else left + right
-
-  private def multiplyLong(left: Long, right: Long): Long =
-    if left <= 0L || right <= 0L then 0L
-    else if left > Long.MaxValue / right then Long.MaxValue
-    else left * right
-
-  /** Candidate batching is a latency optimization, never permission to speculatively read an enormous range
-    * near an exhausted byte budget. Four KiB per offset keeps ordinary pages on the fast path while large
-    * assignments and deliberately small budgets retain the exact one-offset walk. The actual bytes are still
-    * measured; a batch whose records exceed this allowance falls back before emitting anything.
-    */
-  private val CandidatePrefetchBytesPerRecord: Long = 4L * 1024L
-
-  /** The order the exact one-offset walker would have accounted these candidates: newest offset depth first,
-    * then the stable partition order of the current walk. Replaying that order before `within` makes a tight
-    * byte budget select the same records even though Kafka fetched their windows together.
-    */
-  private def inScanOrder(round: List[Window], records: List[RawRecord]): List[RawRecord] = {
-    val positions = round.zipWithIndex.map((window, index) => window.partition -> (window, index)).toMap
-
-    records.sortBy { record =>
-      val (window, partitionIndex) = positions(record.partition)
-      (math.max(0L, window.high - 1L - record.offset.value), partitionIndex)
-    }
-  }
-
-  /** The old backward read needed `limit` candidates from every partition to preserve newest-first order.
-    * Keep that depth when the aggregate record budget can afford it, but never let multiplication by a large
-    * assignment escape the request-wide cap.
-    */
-  private def aggregateChunkSize(limit: Int, partitions: Int, recordsRemaining: Int): Int = {
-    val candidates = math.max(1L, limit.toLong) * math.max(1L, partitions.toLong)
-    math.max(1L, math.min(math.max(1L, recordsRemaining.toLong), candidates)).toInt
-  }
-
-  /** Compare only partition heads; timestamps must never reorder offsets within a partition. */
-  private def mergeHeads(records: List[RawRecord]): List[RawRecord] = {
-    val heads = scala.collection.mutable.PriorityQueue.empty[List[RawRecord]](using
-      Ordering.by[List[RawRecord], RawRecord](_.head)(using Newest.reverse)
-    )
-    records
-      .groupBy(_.partition)
-      .values
-      .foreach(partition => heads.enqueue(partition.sortBy(_.offset.value)(using Ordering.Long.reverse)))
-    val result = List.newBuilder[RawRecord]
-    while heads.nonEmpty do {
-      val next = heads.dequeue()
-      val _ = result += next.head
-      if next.tail.nonEmpty then heads.enqueue(next.tail)
-    }
-    result.result()
-  }
-
-  /** Deterministic ordering between partition heads; never applied to a whole partition. */
-  private val Newest: Ordering[RawRecord] =
-    Ordering
-      .by[RawRecord, (Instant, Int, Long)](record =>
-        (record.timestamp, record.partition.value, record.offset.value)
-      )
-      .reverse
-
-  private def reachedEnd(progress: Progress, bounds: Map[PartitionId, Long]): Boolean =
+  private[infrastructure] def reachedEnd(progress: Progress, bounds: Map[PartitionId, Long]): Boolean =
     bounds.forall((partition, high) => progress.next.getOrElse(partition, Long.MinValue) >= high)
 
   private def clamp(value: Long, low: Long, high: Long): Long =

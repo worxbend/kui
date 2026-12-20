@@ -2,10 +2,12 @@ package kui.config.store
 
 import java.nio.file.attribute.PosixFilePermissions
 import java.nio.file.{Files, Path}
+import java.util.concurrent.TimeoutException
 
 import scala.concurrent.duration.*
 
 import cats.effect.IO
+import cats.effect.testkit.TestControl
 import org.typelevel.log4cats.noop.NoOpFactory
 import org.typelevel.log4cats.{LoggerFactory, SelfAwareStructuredLogger}
 
@@ -23,23 +25,25 @@ final class FileConfigStoreSuite extends KuiIOSuite {
 
   private given LoggerFactory[IO] = NoOpFactory[IO]
 
-  private def storeAt(root: Path): IO[ConfigStore[IO]] =
-    FileConfigStore.resource[IO](root).allocated.map(_._1)
+  private def withStoreAt[A](root: Path)(use: ConfigStore[IO] => IO[A]): IO[A] =
+    FileConfigStore.resource[IO](root).use(use)
 
-  private def defaultStore: IO[ConfigStore[IO]] = storeAt(StoreFixtures.fileStoreRoot())
+  private def withDefaultStore[A](use: ConfigStore[IO] => IO[A]): IO[A] =
+    withStoreAt(StoreFixtures.fileStoreRoot())(use)
 
   private val localKey = StoreKey(StoreSection.Cluster, "local")
   private val brokenKey = StoreKey(StoreSection.Cluster, "broken")
 
   test("readsEveryEnvelopeInTheTree") {
-    for {
-      store <- defaultStore
-      local <- store.get(localKey)
-      settings <- store.get(StoreKey.SettingsGlobal)
-    } yield {
-      assertEquals(local.map(_.version), Some(1L))
-      assertEquals(settings.map(_.version), Some(4L))
-      assertEquals(settings.flatMap(_.payload.hcursor.get[String]("theme").toOption), Some("dark"))
+    withDefaultStore { store =>
+      for {
+        local <- store.get(localKey)
+        settings <- store.get(StoreKey.SettingsGlobal)
+      } yield {
+        assertEquals(local.map(_.version), Some(1L))
+        assertEquals(settings.map(_.version), Some(4L))
+        assertEquals(settings.flatMap(_.payload.hcursor.get[String]("theme").toOption), Some("dark"))
+      }
     }
   }
 
@@ -55,40 +59,43 @@ final class FileConfigStoreSuite extends KuiIOSuite {
       "cluster/retired.json",
       """{"envelopeVersion":1,"key":"cluster/retired","version":9,"updatedAt":"2026-09-03T09:00:00Z","updatedBy":"gitops","deleted":true,"payload":{}}"""
     )
-    for {
-      store <- storeAt(root)
-      clusters <- store.list(StoreSection.Cluster)
-      settings <- store.list(StoreSection.Settings)
-    } yield {
-      assertEquals(clusters.map(_.key.render), List("cluster/aardvark", "cluster/local"))
-      assertEquals(settings.map(_.key.render), List("settings/global"))
+    withStoreAt(root) { store =>
+      for {
+        clusters <- store.list(StoreSection.Cluster)
+        settings <- store.list(StoreSection.Settings)
+      } yield {
+        assertEquals(clusters.map(_.key.render), List("cluster/aardvark", "cluster/local"))
+        assertEquals(settings.map(_.key.render), List("settings/global"))
+      }
     }
   }
 
   test("missingRootIsAnEmptyStore") {
     // "No directory" and "an empty directory" are the same statement about a deployment, so neither is
     // an error.
-    for {
-      store <- storeAt(Path.of("/nonexistent/kui/store"))
-      clusters <- store.list(StoreSection.Cluster)
-      health <- store.health
-    } yield {
-      assertEquals(clusters, Nil)
-      assert(!health.writable)
-      assertEquals(health.unreadableKeys, Nil)
+    withStoreAt(Path.of("/nonexistent/kui/store")) { store =>
+      for {
+        clusters <- store.list(StoreSection.Cluster)
+        health <- store.health
+      } yield {
+        assertEquals(clusters, Nil)
+        assert(!health.writable)
+        assertEquals(health.unreadableKeys, Nil)
+      }
     }
   }
 
   test("brokenFileIsSkippedAndRecorded") {
-    for {
-      store <- defaultStore
-      broken <- store.get(brokenKey)
-      local <- store.get(localKey)
-      health <- store.health
-    } yield {
-      assertEquals(broken, None)
-      assert(local.isDefined, "one unreadable file must not cost the other keys")
-      assertEquals(health.unreadableKeys, List(brokenKey))
+    withDefaultStore { store =>
+      for {
+        broken <- store.get(brokenKey)
+        local <- store.get(localKey)
+        health <- store.health
+      } yield {
+        assertEquals(broken, None)
+        assert(local.isDefined, "one unreadable file must not cost the other keys")
+        assertEquals(health.unreadableKeys, List(brokenKey))
+      }
     }
   }
 
@@ -99,13 +106,14 @@ final class FileConfigStoreSuite extends KuiIOSuite {
       "cluster/impostor.json",
       """{"envelopeVersion":1,"key":"cluster/somewhere-else","version":1,"updatedAt":"2026-09-03T09:00:00Z","updatedBy":"gitops","deleted":false,"payload":{}}"""
     )
-    for {
-      store <- storeAt(root)
-      clusters <- store.list(StoreSection.Cluster)
-      health <- store.health
-    } yield {
-      assertEquals(clusters, Nil)
-      assertEquals(health.unreadableKeys, List(StoreKey(StoreSection.Cluster, "impostor")))
+    withStoreAt(root) { store =>
+      for {
+        clusters <- store.list(StoreSection.Cluster)
+        health <- store.health
+      } yield {
+        assertEquals(clusters, Nil)
+        assertEquals(health.unreadableKeys, List(StoreKey(StoreSection.Cluster, "impostor")))
+      }
     }
   }
 
@@ -116,15 +124,16 @@ final class FileConfigStoreSuite extends KuiIOSuite {
       "cluster/future.json",
       """{"envelopeVersion":99,"key":"cluster/future","version":1,"updatedAt":"2026-09-03T09:00:00Z","updatedBy":"gitops","deleted":false,"payload":{}}"""
     )
-    for {
-      store <- storeAt(root)
-      future <- store.get(StoreKey(StoreSection.Cluster, "future"))
-      settings <- store.get(StoreKey.SettingsGlobal)
-      health <- store.health
-    } yield {
-      assertEquals(future, None)
-      assert(settings.isDefined)
-      assertEquals(health.unreadableKeys, List(StoreKey(StoreSection.Cluster, "future")))
+    withStoreAt(root) { store =>
+      for {
+        future <- store.get(StoreKey(StoreSection.Cluster, "future"))
+        settings <- store.get(StoreKey.SettingsGlobal)
+        health <- store.health
+      } yield {
+        assertEquals(future, None)
+        assert(settings.isDefined)
+        assertEquals(health.unreadableKeys, List(StoreKey(StoreSection.Cluster, "future")))
+      }
     }
   }
 
@@ -140,47 +149,51 @@ final class FileConfigStoreSuite extends KuiIOSuite {
       "cluster/negative.json",
       """{"envelopeVersion":1,"key":"cluster/negative","version":-2,"updatedAt":"2026-09-03T09:00:00Z","updatedBy":"gitops","deleted":false,"payload":{}}"""
     )
-    for {
-      store <- storeAt(root)
-      zero <- store.get(StoreKey(StoreSection.Cluster, "zero"))
-      negative <- store.get(StoreKey(StoreSection.Cluster, "negative"))
-      settings <- store.get(StoreKey.SettingsGlobal)
-      health <- store.health
-    } yield {
-      assertEquals(zero, None)
-      assertEquals(negative, None)
-      assert(settings.isDefined)
-      assertEquals(
-        health.unreadableKeys.toSet,
-        Set(StoreKey(StoreSection.Cluster, "zero"), StoreKey(StoreSection.Cluster, "negative"))
-      )
+    withStoreAt(root) { store =>
+      for {
+        zero <- store.get(StoreKey(StoreSection.Cluster, "zero"))
+        negative <- store.get(StoreKey(StoreSection.Cluster, "negative"))
+        settings <- store.get(StoreKey.SettingsGlobal)
+        health <- store.health
+      } yield {
+        assertEquals(zero, None)
+        assertEquals(negative, None)
+        assert(settings.isDefined)
+        assertEquals(
+          health.unreadableKeys.toSet,
+          Set(StoreKey(StoreSection.Cluster, "zero"), StoreKey(StoreSection.Cluster, "negative"))
+        )
+      }
     }
   }
 
   test("writesReportNotConfigured") {
-    for {
-      store <- defaultStore
-      written <- store.put(localKey, io.circe.Json.obj(), Some(1L), "test")
-      deleted <- store.delete(localKey, 1L, "test")
-    } yield {
-      assertEquals(written.left.map(_.code.wire), Left("KUI-STORE-NOT-CONFIGURED"))
-      assertEquals(deleted.left.map(_.code.wire), Left("KUI-STORE-NOT-CONFIGURED"))
+    withDefaultStore { store =>
+      for {
+        written <- store.put(localKey, io.circe.Json.obj(), Some(1L), "test")
+        deleted <- store.delete(localKey, 1L, "test")
+      } yield {
+        assertEquals(written.left.map(_.code.wire), Left("KUI-STORE-NOT-CONFIGURED"))
+        assertEquals(deleted.left.map(_.code.wire), Left("KUI-STORE-NOT-CONFIGURED"))
+      }
     }
   }
 
   test("changesIsEmptyAndDoesNotTerminateTheConsumer") {
     // A `changes.foreach` written against the Kafka adapter runs for the life of the process. It must
     // behave identically here rather than falling out of its loop the moment the file adapter is used,
-    // so the stream is empty *and* never completes: a timeout is the pass condition.
-    defaultStore.flatMap(store => store.changes.take(1).compile.drain.timeout(200.millis).attempt).map {
-      case Left(_: java.util.concurrent.TimeoutException) => ()
-      case other => fail(s"expected the changes stream to hang rather than complete, got $other")
+    // so the stream is empty *and* never completes: a virtual-time timeout is the pass condition.
+    withDefaultStore { store =>
+      TestControl.executeEmbed(store.changes.take(1).compile.drain.timeout(1.minute).attempt).map {
+        case Left(_: TimeoutException) => ()
+        case other => fail(s"expected the changes stream to hang rather than complete, got $other")
+      }
     }
   }
 
   test("secretMarkerIsReturnedAsAMarker") {
     // Decision 1: the file adapter does not decrypt, because its whole point is running with no key.
-    defaultStore.flatMap(_.get(localKey)).map { record =>
+    withDefaultStore(_.get(localKey)).map { record =>
       val payload = record.map(_.payload).getOrElse(fail("cluster/local should have been read"))
       assertEquals(SecretJson.plaintextPaths(payload), List("security.password"))
     }
@@ -193,15 +206,16 @@ final class FileConfigStoreSuite extends KuiIOSuite {
       "cluster/encrypted.json",
       """{"envelopeVersion":1,"key":"cluster/encrypted","version":1,"updatedAt":"2026-09-03T09:00:00Z","updatedBy":"gitops","deleted":false,"payload":{"password":{"$enc":{"alg":"AES-256-GCM","keyId":"k1","iv":"AAAA","ct":"BBBB"}}}}"""
     )
-    for {
-      store <- storeAt(root)
-      encrypted <- store.get(StoreKey(StoreSection.Cluster, "encrypted"))
-      health <- store.health
-    } yield {
-      // Handing a caller a ciphertext as if it were a password defers the failure to a connection
-      // attempt that cannot explain itself, so the record is withheld and named instead.
-      assertEquals(encrypted, None)
-      assertEquals(health.unreadableKeys, List(StoreKey(StoreSection.Cluster, "encrypted")))
+    withStoreAt(root) { store =>
+      for {
+        encrypted <- store.get(StoreKey(StoreSection.Cluster, "encrypted"))
+        health <- store.health
+      } yield {
+        // Handing a caller a ciphertext as if it were a password defers the failure to a connection
+        // attempt that cannot explain itself, so the record is withheld and named instead.
+        assertEquals(encrypted, None)
+        assertEquals(health.unreadableKeys, List(StoreKey(StoreSection.Cluster, "encrypted")))
+      }
     }
   }
 
@@ -212,13 +226,14 @@ final class FileConfigStoreSuite extends KuiIOSuite {
       "cluster/mixed.json",
       """{"envelopeVersion":1,"key":"cluster/mixed","version":1,"updatedAt":"2026-09-03T09:00:00Z","updatedBy":"gitops","deleted":false,"payload":{"security":{"password":{"$secret":"plain"},"truststorePassword":{"$enc":{"alg":"AES-256-GCM","keyId":"k1","iv":"AAAA","ct":"BBBB"}}}}}"""
     )
-    for {
-      store <- storeAt(root)
-      mixed <- store.get(StoreKey(StoreSection.Cluster, "mixed"))
-      health <- store.health
-    } yield {
-      assertEquals(mixed, None)
-      assertEquals(health.unreadableKeys, List(StoreKey(StoreSection.Cluster, "mixed")))
+    withStoreAt(root) { store =>
+      for {
+        mixed <- store.get(StoreKey(StoreSection.Cluster, "mixed"))
+        health <- store.health
+      } yield {
+        assertEquals(mixed, None)
+        assertEquals(health.unreadableKeys, List(StoreKey(StoreSection.Cluster, "mixed")))
+      }
     }
   }
 
@@ -229,40 +244,45 @@ final class FileConfigStoreSuite extends KuiIOSuite {
       "cluster/literal-enc.json",
       """{"envelopeVersion":1,"key":"cluster/literal-enc","version":1,"updatedAt":"2026-09-03T09:00:00Z","updatedBy":"gitops","deleted":false,"payload":{"displayName":"$enc","note":"mentions \"$enc\" in prose","metadata":{"$enc":"not-a-marker","other":true}}}"""
     )
-    for {
-      store <- storeAt(root)
-      loaded <- store.get(StoreKey(StoreSection.Cluster, "literal-enc"))
-      health <- store.health
-    } yield {
-      assert(loaded.isDefined, "literal \"$enc\" text and non-marker objects must not false-positive")
-      assertEquals(health.unreadableKeys, Nil)
+    withStoreAt(root) { store =>
+      for {
+        loaded <- store.get(StoreKey(StoreSection.Cluster, "literal-enc"))
+        health <- store.health
+      } yield {
+        assert(loaded.isDefined, "literal \"$enc\" text and non-marker objects must not false-positive")
+        assertEquals(health.unreadableKeys, Nil)
+      }
     }
   }
 
   test("emptyStoreSatisfiesTheSameContract") {
     val store = ConfigStore.empty[IO]
-    for {
-      clusters <- store.list(StoreSection.Cluster)
-      got <- store.get(localKey)
-      written <- store.put(localKey, io.circe.Json.obj(), None, "test")
-      deleted <- store.delete(localKey, 1L, "test")
-      health <- store.health
-      hangs <- store.changes.take(1).compile.drain.timeout(200.millis).attempt
-    } yield {
-      assertEquals(clusters, Nil)
-      assertEquals(got, None)
-      assertEquals(written.left.map(_.code.wire), Left("KUI-STORE-NOT-CONFIGURED"))
-      assertEquals(deleted.left.map(_.code.wire), Left("KUI-STORE-NOT-CONFIGURED"))
-      assert(!health.writable)
-      assert(hangs.isLeft, "the empty store's changes stream must not complete either")
+    TestControl.executeEmbed {
+      for {
+        clusters <- store.list(StoreSection.Cluster)
+        got <- store.get(localKey)
+        written <- store.put(localKey, io.circe.Json.obj(), None, "test")
+        deleted <- store.delete(localKey, 1L, "test")
+        health <- store.health
+        hangs <- store.changes.take(1).compile.drain.timeout(1.minute).attempt
+      } yield {
+        assertEquals(clusters, Nil)
+        assertEquals(got, None)
+        assertEquals(written.left.map(_.code.wire), Left("KUI-STORE-NOT-CONFIGURED"))
+        assertEquals(deleted.left.map(_.code.wire), Left("KUI-STORE-NOT-CONFIGURED"))
+        assert(!health.writable)
+        hangs match {
+          case Left(_: TimeoutException) => ()
+          case other => fail(s"expected empty store changes stream to hang until timeout, got $other")
+        }
+      }
     }
   }
 
   test("aDirectoryThatIsNotReadableJsonNeverStopsStartup") {
     val root = StoreFixtures.fileStoreRoot()
     val _ = Files.createDirectories(root.resolve("cluster/nested/deeper"))
-    storeAt(root)
-      .flatMap(_.list(StoreSection.Cluster))
+    withStoreAt(root)(_.list(StoreSection.Cluster))
       .map(records => assertEquals(records.map(_.key.render), List("cluster/local")))
   }
 
@@ -319,14 +339,18 @@ final class FileConfigStoreSuite extends KuiIOSuite {
           else
             for {
               logger <- FakeStructuredLogger[IO]
-              store <- FileConfigStore
+              result <- FileConfigStore
                 .resource[IO](root)(using IO.asyncForIO, capturingFactory(logger))
-                .allocated
-                .map(_._1)
-              settings <- store.get(StoreKey.SettingsGlobal)
-              health <- store.health
+                .use { store =>
+                  for {
+                    settings <- store.get(StoreKey.SettingsGlobal)
+                    health <- store.health
+                  } yield (settings, health)
+                }
               entries <- logger.entries
             } yield {
+              val settings = result._1
+              val health = result._2
               assert(settings.isDefined, "other readable sections must still load")
               assertEquals(health.unreadableKeys, List(StoreKey(StoreSection.Cluster, "directory")))
               assert(
@@ -343,11 +367,9 @@ final class FileConfigStoreSuite extends KuiIOSuite {
             else
               for {
                 logger <- FakeStructuredLogger[IO]
-                store <- FileConfigStore
+                health <- FileConfigStore
                   .resource[IO](root)(using IO.asyncForIO, capturingFactory(logger))
-                  .allocated
-                  .map(_._1)
-                health <- store.health
+                  .use(_.health)
                 entries <- logger.entries
               } yield {
                 assertEquals(health.unreadableKeys, List(StoreKey(StoreSection.Other("unreadable"), "root")))
@@ -372,15 +394,20 @@ final class FileConfigStoreSuite extends KuiIOSuite {
 
     for {
       logger <- FakeStructuredLogger[IO]
-      store <- FileConfigStore
+      result <- FileConfigStore
         .resource[IO](root, maxFileBytes = 256L)(using IO.asyncForIO, capturingFactory(logger))
-        .allocated
-        .map(_._1)
-      settings <- store.get(StoreKey.SettingsGlobal)
-      oversized <- store.get(StoreKey(StoreSection.Cluster, "oversized"))
-      health <- store.health
+        .use { store =>
+          for {
+            settings <- store.get(StoreKey.SettingsGlobal)
+            oversized <- store.get(StoreKey(StoreSection.Cluster, "oversized"))
+            health <- store.health
+          } yield (settings, oversized, health)
+        }
       entries <- logger.entries
     } yield {
+      val settings = result._1
+      val oversized = result._2
+      val health = result._3
       assert(settings.isDefined, "normal files within cap must still load")
       assertEquals(oversized, None)
       assertEquals(
@@ -413,13 +440,14 @@ final class FileConfigStoreSuite extends KuiIOSuite {
     val _ = Files.createDirectories(clusterDir)
     val _ = Files.createSymbolicLink(clusterDir.resolve("linked.json"), backing)
 
-    for {
-      store <- storeAt(root)
-      linked <- store.get(StoreKey(StoreSection.Cluster, "linked"))
-      health <- store.health
-    } yield {
-      assertEquals(linked.map(_.version), Some(2L))
-      assertEquals(health.unreadableKeys, Nil)
+    withStoreAt(root) { store =>
+      for {
+        linked <- store.get(StoreKey(StoreSection.Cluster, "linked"))
+        health <- store.health
+      } yield {
+        assertEquals(linked.map(_.version), Some(2L))
+        assertEquals(health.unreadableKeys, Nil)
+      }
     }
   }
 

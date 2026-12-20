@@ -1,5 +1,6 @@
 package kui.kafka.auth
 
+import cats.effect.syntax.all.*
 import cats.effect.{Async, Resource}
 import cats.syntax.all.*
 import fs2.Stream
@@ -170,13 +171,13 @@ object KeyStoreMaterializer {
     acquired match {
       case Left(_) => Async[F].unit
       case Right(directory) =>
-        val zeroThenDelete = Files[F]
+        val zeroAll = Files[F]
           .list(directory)
           .evalMap(file => Files[F].size(file).flatMap(zeroFill(file, _)).attempt.void)
           .compile
           .drain
 
-        (zeroThenDelete >> Files[F].deleteRecursively(directory)).attempt.void
+        zeroAll.attempt.void.guarantee(Files[F].deleteRecursively(directory).attempt.void)
     }
 
   /** The flags the wipe opens a store with: write, and nothing else.

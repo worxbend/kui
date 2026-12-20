@@ -88,4 +88,66 @@ final class EdgeRateLimiterSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("tryAcquireWithRetryAfter returns exact remaining window expiry and clamps below one second") {
+    TestControl.executeEmbed {
+      for {
+        limiter <- EdgeRateLimiter.make[IO](maxEntries = 8)
+        first <- limiter.tryAcquireWithRetryAfter("ip:1", maxAttempts = 1, window = 1.minute)
+        immediateDeny <- limiter.tryAcquireWithRetryAfter("ip:1", maxAttempts = 1, window = 1.minute)
+        _ <- IO.sleep(15.seconds)
+        midWindowDeny <- limiter.tryAcquireWithRetryAfter("ip:1", maxAttempts = 1, window = 1.minute)
+        _ <- IO.sleep(44.seconds + 500.millis)
+        clampedDeny <- limiter.tryAcquireWithRetryAfter("ip:1", maxAttempts = 1, window = 1.minute)
+        _ <- IO.sleep(500.millis)
+        afterExpiry <- limiter.tryAcquireWithRetryAfter("ip:1", maxAttempts = 1, window = 1.minute)
+      } yield {
+        assertEquals(first, None)
+        assertEquals(immediateDeny, Some(60.seconds))
+        assertEquals(midWindowDeny, Some(45.seconds))
+        assertEquals(clampedDeny, Some(1.second))
+        assertEquals(afterExpiry, None)
+      }
+    }
+  }
+
+  test("tryAcquireWithRetryAfter reports earliest active expiry when table is at capacity") {
+    TestControl.executeEmbed {
+      for {
+        limiter <- EdgeRateLimiter.make[IO](maxEntries = 2)
+        _ <- limiter.tryAcquireWithRetryAfter("long", maxAttempts = 1, window = 2.minutes)
+        _ <- limiter.tryAcquireWithRetryAfter("short", maxAttempts = 1, window = 30.seconds)
+        _ <- IO.sleep(10.seconds)
+        overflowDeny <- limiter.tryAcquireWithRetryAfter("unseen", maxAttempts = 1, window = 1.minute)
+        _ <- IO.sleep(19.seconds + 700.millis)
+        nearExpiryDeny <- limiter.tryAcquireWithRetryAfter("unseen", maxAttempts = 1, window = 1.minute)
+      } yield {
+        assertEquals(overflowDeny, Some(20.seconds))
+        assertEquals(nearExpiryDeny, Some(1.second))
+        assertEquals(EdgeRateLimiter.retryAfterSeconds(60.seconds), "60")
+        assertEquals(EdgeRateLimiter.retryAfterSeconds(59.seconds + 1.milli), "60")
+        assertEquals(EdgeRateLimiter.retryAfterSeconds(1.second), "1")
+        assertEquals(EdgeRateLimiter.retryAfterSeconds(100.millis), "1")
+      }
+    }
+  }
+
+  test("BrowserOidcState.bindWithRetryAfter reports earliest pending expiry when full") {
+    import kui.gateway.application.session.SessionId
+    TestControl.executeEmbed {
+      for {
+        states <- BrowserOidcState.make[IO](maxEntries = 2)
+        first <- states.bindWithRetryAfter(SessionId.unsafe("s1"), "st1")
+        _ <- IO.sleep(100.seconds)
+        second <- states.bindWithRetryAfter(SessionId.unsafe("s2"), "st2")
+        _ <- IO.sleep(20.seconds)
+        full <- states.bindWithRetryAfter(SessionId.unsafe("s3"), "st3")
+      } yield {
+        assertEquals(first, None)
+        assertEquals(second, None)
+        // s1 expires at t = 600s, current t = 120s -> 480s remaining.
+        assertEquals(full, Some(480.seconds))
+      }
+    }
+  }
 }

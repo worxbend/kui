@@ -3,7 +3,8 @@ package kui.kafka
 import scala.concurrent.duration.*
 
 import cats.effect.std.Semaphore
-import cats.effect.{Async, Ref, Resource}
+import cats.effect.syntax.all.*
+import cats.effect.{Async, Deferred, Ref, Resource}
 import cats.syntax.all.*
 import fs2.io.file.Files
 import org.apache.kafka.clients.admin.Admin
@@ -65,6 +66,9 @@ object AdminClientPool {
     */
   private val CloseTimeout: FiniteDuration = 5.seconds
 
+  /** Maximum number of clients closed or abandoned concurrently during [[Impl.closeAll]]. */
+  private val CloseParallelism: Int = 16
+
   /** What the pool holds for one cluster.
     *
     * `generation` is what makes invalidation idempotent under concurrency: `run` remembers the generation it
@@ -83,11 +87,13 @@ object AdminClientPool {
       release: F[Unit]
   )
 
-  /** Pool state held under a single atomic `Ref` so shutdown (`closed = true`) and in-flight client insertion
-    * linearize cleanly without leaking clients or materialized keystores.
+  /** Pool state held under a single atomic `Ref` so shutdown (`closed = true`), in-flight client insertion,
+    * and concurrent remove/evict releases linearize cleanly without leaking clients or materialized
+    * keystores.
     */
   final private case class PoolState[F[_]](
       entries: Map[ClusterId, Entry[F]],
+      inFlightReleases: Map[Long, (Admin, Deferred[F, Unit])],
       closed: Boolean
   )
 
@@ -110,7 +116,7 @@ object AdminClientPool {
   ): Resource[F, AdminClientPool[F]] =
     Resource.make(
       for {
-        state <- Ref.of[F, PoolState[F]](PoolState(Map.empty, closed = false))
+        state <- Ref.of[F, PoolState[F]](PoolState(Map.empty, Map.empty, closed = false))
         gates <- Ref.of[F, Map[ClusterId, Semaphore[F]]](Map.empty)
         gateLock <- Semaphore[F](1)
         generations <- Ref.of[F, Long](0L)
@@ -185,36 +191,67 @@ object AdminClientPool {
 
     private def evictUnderGate(id: ClusterId): F[Boolean] =
       // Waiting for the gate stays cancellable; this part does not. Once the entry is out
-      // of the map, `closeAll` cannot find it, so a cancellation between the two steps
-      // would leak the client and its keystore files.
+      // of the map, `closeAll` tracks it via `inFlightReleases` until release finishes.
       Async[F].uncancelable { _ =>
-        state
-          .modify { inside =>
-            if inside.closed then (inside, (true, None))
-            else (inside.copy(entries = inside.entries - id), (false, inside.entries.get(id)))
-          }
-          .flatMap { (wasClosed, removed) =>
-            removed.fold(Async[F].unit)(_.release).as(wasClosed)
-          }
+        Deferred[F, Unit].flatMap { done =>
+          state
+            .modify { inside =>
+              if inside.closed then (inside, (true, None))
+              else
+                inside.entries.get(id) match {
+                  case Some(entry) =>
+                    val next = inside.copy(
+                      entries = inside.entries - id,
+                      inFlightReleases = inside.inFlightReleases + (entry.generation -> (entry.client, done))
+                    )
+                    (next, (false, Some(entry)))
+                  case None =>
+                    (inside, (false, None))
+                }
+            }
+            .flatMap { (wasClosed, removed) =>
+              removed.fold(Async[F].unit)(releaseTracked(_, done)).as(wasClosed)
+            }
+        }
       }
 
-    /** Closes every client the pool still holds. Runs on `Resource` release, including on the cancellation
-      * path, which is the only thing standing between a cancelled startup and a process that keeps a Kafka
-      * network thread alive for ever.
+    /** Closes every client the pool still holds and waits for any concurrent remove/evict releases to finish.
+      * Runs on `Resource` release, including on the cancellation path, which is the only thing standing
+      * between a cancelled startup and a process that keeps a Kafka network thread alive for ever.
       *
       * Calls still pending here are abandoned first. Everything that ran through the pool was acquired inside
       * its scope and has been released already, so nobody can receive their answers, and `close`'s grace
       * period would only wait for them: against a broker that never answers that is the whole
-      * [[CloseTimeout]], once per pool, on every shutdown.
+      * [[CloseTimeout]], once per pool, on every shutdown. Entries are closed concurrently (bounded by
+      * [[CloseParallelism]]) so N unreachable clusters do not serialize N * [[CloseTimeout]].
       */
     def closeAll: F[Unit] =
       state
         .modify { current =>
-          (PoolState[F](Map.empty, closed = true), current.entries.values.toList)
+          (
+            PoolState[F](Map.empty, Map.empty, closed = true),
+            (current.entries.values.toList, current.inFlightReleases.values.toList)
+          )
         }
-        .flatMap(
-          _.traverse_(entry => (abandonPendingCalls(entry.client).attempt >> entry.release).attempt.void)
-        )
+        .flatMap { (entries, inFlight) =>
+          val closeEntries = entries
+            .parTraverseN(CloseParallelism)(entry =>
+              (abandonPendingCalls(entry.client).attempt >> entry.release).attempt.void
+            )
+            .void
+          val drainInFlight =
+            inFlight
+              .parTraverseN(CloseParallelism)((client, _) => abandonPendingCalls(client).attempt.void)
+              .void >>
+              inFlight.traverse_((_, done) => done.get)
+          Async[F].both(closeEntries, drainInFlight).void
+        }
+
+    private def releaseTracked(entry: Entry[F], done: Deferred[F, Unit]): F[Unit] =
+      entry.release.attempt.void.guarantee(
+        state.update(s => s.copy(inFlightReleases = s.inFlightReleases - entry.generation)) >>
+          done.complete(()).void
+      )
 
     /** Moves the client's hard-shutdown deadline to now, which aborts its pending calls.
       *
@@ -380,20 +417,26 @@ object AdminClientPool {
       */
     private def remove(id: ClusterId, generation: Long): F[Boolean] =
       Async[F].uncancelable { _ =>
-        state
-          .modify { current =>
-            if current.closed then (current, None)
-            else
-              current.entries.get(id) match {
-                case Some(entry) if entry.generation == generation =>
-                  (current.copy(entries = current.entries - id), Some(entry))
-                case _ => (current, None)
-              }
-          }
-          .flatMap {
-            case Some(entry) => entry.release.attempt.as(true)
-            case None => false.pure[F]
-          }
+        Deferred[F, Unit].flatMap { done =>
+          state
+            .modify { current =>
+              if current.closed then (current, None)
+              else
+                current.entries.get(id) match {
+                  case Some(entry) if entry.generation == generation =>
+                    val next = current.copy(
+                      entries = current.entries - id,
+                      inFlightReleases = current.inFlightReleases + (entry.generation -> (entry.client, done))
+                    )
+                    (next, Some(entry))
+                  case _ => (current, None)
+                }
+            }
+            .flatMap {
+              case Some(entry) => releaseTracked(entry, done).as(true)
+              case None => false.pure[F]
+            }
+        }
       }
   }
 

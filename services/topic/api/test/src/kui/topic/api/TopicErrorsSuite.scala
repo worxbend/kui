@@ -118,4 +118,23 @@ final class TopicErrorsSuite extends FunSuite {
       TopicErrors.toKui(TopicError.ClusterNotFound(cluster)).message
     )
   }
+
+  test("TopicErrors delegates directly to the canonical TopicError.toKui mapping and constants") {
+    val allCases: List[TopicError] = List(
+      TopicError.NotFound(topic),
+      TopicError.ClusterNotFound(cluster),
+      TopicError.Forbidden("denied"),
+      TopicError.Unreachable("timeout", retryable = true),
+      TopicError.Unreachable("tls", retryable = false),
+      TopicError.AlreadyExists(topic),
+      TopicError.Rejected("bad config")
+    )
+
+    assertEquals(TopicErrors.Upstream, TopicError.Upstream)
+    assertEquals(TopicErrors.RetryableAfterMs, TopicError.RetryableAfterMs)
+    allCases.foreach { err =>
+      assertEquals(TopicErrors.toKui(err), err.toKui)
+      assertEquals(TopicError.toKui(err), err.toKui)
+    }
+  }
 }

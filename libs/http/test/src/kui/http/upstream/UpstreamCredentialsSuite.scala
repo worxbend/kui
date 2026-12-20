@@ -168,8 +168,21 @@ final class UpstreamCredentialsSuite extends KuiIOSuite {
   test("malformed token and expiry responses have typed, secret-safe reasons") {
     val cases = List(
       "not-json body-canary" -> UpstreamCredentials.MalformedReason.InvalidJson,
+      "[]" -> UpstreamCredentials.MalformedReason.InvalidJson,
+      "null" -> UpstreamCredentials.MalformedReason.InvalidJson,
+      "42" -> UpstreamCredentials.MalformedReason.InvalidJson,
+      """"ok-body-canary"""" -> UpstreamCredentials.MalformedReason.InvalidJson,
+      "true" -> UpstreamCredentials.MalformedReason.InvalidJson,
       """{"expires_in":3600}""" -> UpstreamCredentials.MalformedReason.MissingToken,
+      """{"access_token":"","expires_in":3600}""" -> UpstreamCredentials.MalformedReason.EmptyToken,
       """{"access_token":"   ","expires_in":3600}""" -> UpstreamCredentials.MalformedReason.EmptyToken,
+      """{"access_token":12345,"expires_in":3600}""" -> UpstreamCredentials.MalformedReason.InvalidToken,
+      """{"access_token":null,"expires_in":3600}""" -> UpstreamCredentials.MalformedReason.InvalidToken,
+      """{"access_token":true,"expires_in":3600}""" -> UpstreamCredentials.MalformedReason.InvalidToken,
+      """{"access_token":["token-canary"],"expires_in":3600}""" ->
+        UpstreamCredentials.MalformedReason.InvalidToken,
+      """{"access_token":{"nested":"token-canary"},"expires_in":3600}""" ->
+        UpstreamCredentials.MalformedReason.InvalidToken,
       """{"access_token":"token-canary"}""" -> UpstreamCredentials.MalformedReason.MissingExpiry,
       """{"access_token":"token-canary","expires_in":0}""" ->
         UpstreamCredentials.MalformedReason.InvalidExpiry,
@@ -183,8 +196,9 @@ final class UpstreamCredentialsSuite extends KuiIOSuite {
       UpstreamCredentials.withBackend[IO](oauthConfig, responding(StatusCode.Ok, body)).use { credential =>
         credential.authenticate(request).map { result =>
           val failure = result.left.toOption.getOrElse(fail(s"accepted malformed token response: $body"))
-          assertEquals(failure, UpstreamCredentials.Failure.Malformed(reason))
+          assertEquals(failure, UpstreamCredentials.Failure.Malformed(reason), clue = body)
           assert(!failure.message.contains("canary"), failure.message)
+          assert(!failure.toString.contains("canary"), failure.toString)
         }
       }
     }

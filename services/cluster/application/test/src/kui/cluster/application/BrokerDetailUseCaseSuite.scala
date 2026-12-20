@@ -406,6 +406,23 @@ final class BrokerDetailUseCaseSuite extends munit.CatsEffectSuite {
     }
   }
 
+  test("brokerListCountsOfflineDirectoriesPerBroker") {
+    val mixedDirs = List(
+      TopologyFixtures.logDir("/data-0", List(bigger)),
+      TopologyFixtures.logDir("/data-1", List(smaller), error = Some(LogDirError.Offline)),
+      TopologyFixtures.logDir("/data-2", Nil, error = Some(LogDirError.Offline))
+    )
+    val loadByBroker = PartialResult.complete(
+      Map(broker1 -> mixedDirs, broker2 -> dirs, BrokerId.unsafe(3) -> Nil)
+    )
+
+    rig(logDirs = Right(loadByBroker)).use { built =>
+      built.brokers.brokers(prod.id).map { result =>
+        assertEquals(result.map(_.brokers.map(_.offlineDirCount)), Right(List(2, 0, 0)))
+      }
+    }
+  }
+
   test("configsAreLiveSortedAndKeepSensitiveRowsWithNoValue") {
     rig(configs = Map(broker1 -> Right(List(sensitiveEntry, plainEntry)))).use { built =>
       built.brokers.configs(prod.id, broker1, includeDocs = false).map {

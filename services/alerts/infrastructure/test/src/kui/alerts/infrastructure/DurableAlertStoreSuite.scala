@@ -1131,6 +1131,34 @@ final class DurableAlertStoreSuite extends KuiIOSuite {
       assertEquals(result.toOption.flatMap(_.left.toOption).map(_.code), Some(ErrorCode.StoreEnvelope))
     }
   }
+
+  test("acknowledging with an earlier wall-clock instant clamps resolution.at and round-trips cleanly") {
+    val skewedAt = at.minusSeconds(5)
+
+    for {
+      metadata <- TestConfigStore.create
+      logger <- FakeStructuredLogger[IO]
+      first = DurableAlertStore[IO](metadata, 7.days, logger)
+      _ <- first.record(cluster, opening(event), at)
+      blankResult <- first.acknowledge(cluster, event.id, skewedAt, "   ")
+      _ = assertEquals(blankResult.left.map(_.code), Left(ErrorCode.Validation))
+      acknowledged <- first.acknowledge(cluster, event.id, skewedAt, "ada")
+      second = DurableAlertStore[IO](metadata, 7.days, logger)
+      restored <- second.feedResult(cluster, reader, 100, None)
+      openCount <- second.openCountResult(cluster)
+    } yield {
+      val closed = acknowledged.fold(err => fail(s"expected acknowledgement success, got $err"), identity)
+      assertEquals(closed.resolution.map(_.at), Some(event.openedAt))
+      assertEquals(closed.resolution.map(_.kind), Some(AlertResolutionKind.Acknowledged))
+      assertEquals(closed.resolution.flatMap(_.by), Some("ada"))
+
+      val feed =
+        restored.fold(err => fail(s"expected clean round-trip without StoreEnvelope, got $err"), identity)
+      assertEquals(feed.openCount, 0)
+      assertEquals(feed.events.headOption.flatMap(_.resolution).map(_.at), Some(event.openedAt))
+      assertEquals(openCount, Right(0))
+    }
+  }
 }
 
 final private class TestConfigStore private (

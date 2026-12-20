@@ -318,6 +318,8 @@ object Rbac {
       case VisibilityScope.AllowAll => _ => true
       case VisibilityScope.DenyAll => _ => false
       case VisibilityScope.Matching(patterns) => name => patterns.exists(_.matches(name))
+      case VisibilityScope.MatchingConnector(connectorPatterns, connectPatterns) =>
+        name => matchesConnector(name, connectorPatterns, connectPatterns)
     }
 
   /** The subset of `items` the principal may see, for a list endpoint.
@@ -344,6 +346,8 @@ object Rbac {
         case VisibilityScope.DenyAll => Nil
         case VisibilityScope.Matching(patterns) =>
           items.filter(item => patterns.exists(_.matches(nameOf(item))))
+        case VisibilityScope.MatchingConnector(connectorPatterns, connectPatterns) =>
+          items.filter(item => matchesConnector(nameOf(item), connectorPatterns, connectPatterns))
       }
 
   /** Everything this principal may do, across every cluster.
@@ -390,6 +394,10 @@ object Rbac {
     case AllowAll
     case DenyAll
     case Matching(patterns: List[ResourcePattern])
+    case MatchingConnector(
+        connectorPatterns: List[ResourcePattern],
+        connectPatterns: List[ResourcePattern]
+    )
   }
 
   private def visibilityScope(
@@ -407,13 +415,46 @@ object Rbac {
 
       if clusterGateFor(policy, heldRoles, cluster).isDefined then VisibilityScope.DenyAll
       else {
-        val patterns = effectivePermissionsFor(policy, heldRoles, cluster).collect {
+        val granted = effectivePermissionsFor(policy, heldRoles, cluster)
+        val patterns = granted.collect {
           case Permission(r, Some(pattern), actions) if r == resource && actions.contains(action) => pattern
         }
-        if patterns.isEmpty then VisibilityScope.DenyAll
+
+        if resource == Resource.Connector then {
+          val connectPatterns = action.onParentConnect match {
+            case Some(parentAction) =>
+              granted.collect {
+                case Permission(Resource.Connect, Some(pattern), actions) if actions.contains(parentAction) =>
+                  pattern
+              }
+            case None => Nil
+          }
+
+          if patterns.isEmpty && connectPatterns.isEmpty then VisibilityScope.DenyAll
+          else if connectPatterns.isEmpty then VisibilityScope.Matching(patterns)
+          else VisibilityScope.MatchingConnector(patterns, connectPatterns)
+        } else if patterns.isEmpty then VisibilityScope.DenyAll
         else VisibilityScope.Matching(patterns)
       }
     }
+
+  private def matchesConnector(
+      name: String,
+      connectorPatterns: List[ResourcePattern],
+      connectPatterns: List[ResourcePattern]
+  ): Boolean =
+    connectorPatterns.exists(_.matches(name)) ||
+      parentConnectName(name).exists(connect => connectPatterns.exists(_.matches(connect)))
+
+  private def parentConnectName(name: String): Option[String] = {
+    val slash = name.indexOf('/')
+    if slash <= 0 || slash >= name.length - 1 || name.indexOf('/', slash + 1) >= 0 then None
+    else {
+      val connect = name.substring(0, slash)
+      val connector = name.substring(slash + 1)
+      Option.when(connect.trim.nonEmpty && connector.trim.nonEmpty)(connect)
+    }
+  }
 
   private def effectivePermissionsFor(
       policy: RbacPolicy,

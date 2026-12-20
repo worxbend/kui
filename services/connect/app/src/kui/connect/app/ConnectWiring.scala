@@ -11,6 +11,7 @@ import kui.config.{
   ClusterConfig,
   ConnectClusterSettings,
   HttpTlsConfig,
+  LiveClusterState,
   SafeUrl,
   UpstreamAuthConfig,
   UrlPolicy
@@ -23,7 +24,7 @@ import kui.contracts.capability.ServiceCapabilities
 import kui.http.health.ReadinessCheck
 import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.http.upstream.{HttpTls, UpstreamClient, UpstreamConfig, UpstreamCredentials}
-import kui.kernel.error.KuiError
+import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.{ClusterId, ConnectName, PositiveInt}
 import kui.observability.Telemetry
 import kui.security.PrincipalCodec
@@ -164,6 +165,29 @@ object ConnectWiring {
       logger: StructuredLogger[F],
       readOnlyOf: F[ClusterId => Option[Boolean]]
   ): Resource[F, ConnectServer[F]] =
+    makeWithLiveClusterState[F](
+      clusters,
+      policy,
+      rbac,
+      telemetry,
+      principals,
+      logger,
+      clusterStateOf =
+        readOnlyOf.map(lookup => (cluster: ClusterId) => LiveClusterState.fromReadOnly(lookup(cluster)))
+    )
+
+  /** [[make]], overlaid with a health-aware [[LiveClusterState]] lookup so runtime `readOnly` toggles and
+    * runtime cluster deletions take effect without restarting the service.
+    */
+  def makeWithLiveClusterState[F[_]: {Async, Parallel}](
+      clusters: List[ClusterConfig],
+      policy: UrlPolicy,
+      rbac: RbacPolicy,
+      telemetry: Telemetry[F],
+      principals: PrincipalCodec[F],
+      logger: StructuredLogger[F],
+      clusterStateOf: F[ClusterId => LiveClusterState]
+  ): Resource[F, ConnectServer[F]] =
     for {
       meter <- Resource.eval(telemetry.meter(Instrumentation))
       rejections <- Resource.eval(PrincipalVerification.rejectionCounter[F](meter))
@@ -174,29 +198,18 @@ object ConnectWiring {
       _ <- Resource.eval(startupLog[F](clusters, logger))
 
       configured = new ConfiguredConnectSource[F](clusters, workers)
-      sources = liveReadOnlySource[F](configured, readOnlyOf)
+      sources = liveClusterSource[F](configured, clusterStateOf)
 
       audit = LoggingConnectorOperationSink.make[F](logger)
-      // Who did it is not wired here. It is a parameter of every `guard` call, threaded from the principal
-      // the gateway signed and the route verified (ADR-020), so an audit line names the person who made
-      // the request rather than a constant this file chose.
       guard = MutationGuard.make[F](sources, audit, logger)
       useCases = ConnectUseCases.make[F](sources, guard)
       capabilities = ConnectCapabilities.make[F](sources, logger)
 
-      // Readiness is deliberately empty, for the schema service's reason: "can this service answer" is true
-      // as soon as it is wired. A check that waited for a worker would take the connect service out of
-      // rotation whenever an *optional* dependency was slow — turning a component KUI treats as hostile
-      // into a reason for KUI itself to be restarted.
       readiness = List.empty[ReadinessCheck[F]]
 
-      // The permission check this service runs for itself, over the same declaration on the same endpoints
-      // the gateway read (ADR-021). Read-only follows `readOnlyOf` with fallback to this process's own
-      // `kui.clusters[]`, so a pause on a read-only cluster is refused here whether or not the gateway was
-      // asked.
       permissions = RbacGuard.live[F](
         rbac,
-        liveClusterFlags[F](clusters, readOnlyOf),
+        liveClusterFlagsFromState[F](clusters, clusterStateOf),
         logger
       )
     } yield ConnectServer(
@@ -221,23 +234,44 @@ object ConnectWiring {
       underlying: ClusterConnectSource[F],
       readOnlyOf: F[ClusterId => Option[Boolean]]
   ): ClusterConnectSource[F] =
+    liveClusterSource[F](
+      underlying,
+      readOnlyOf.map(lookup => (cluster: ClusterId) => LiveClusterState.fromReadOnly(lookup(cluster)))
+    )
+
+  private[app] def liveClusterSource[F[_]: Monad](
+      underlying: ClusterConnectSource[F],
+      clusterStateOf: F[ClusterId => LiveClusterState]
+  ): ClusterConnectSource[F] =
     new ClusterConnectSource[F] {
-      private def overlay(lookup: ClusterId => Option[Boolean])(
-          view: ConnectProfileView
-      ): ConnectProfileView =
-        lookup(view.cluster).fold(view)(readOnly => view.copy(readOnly = readOnly))
+      private def overlay(
+          lookup: ClusterId => LiveClusterState
+      )(view: ConnectProfileView): Option[ConnectProfileView] =
+        lookup(view.cluster) match {
+          case LiveClusterState.Unloaded => Some(view)
+          case LiveClusterState.Present(readOnly) => Some(view.copy(readOnly = readOnly))
+          case LiveClusterState.Removed => None
+        }
 
       def profileOf(cluster: ClusterId): F[Either[KuiError, ConnectProfileView]] =
         underlying.profileOf(cluster).flatMap {
           case left @ Left(_) => left.pure[F]
-          case Right(view) => readOnlyOf.map(lookup => Right(overlay(lookup)(view)))
+          case Right(view) =>
+            clusterStateOf.map(lookup =>
+              overlay(lookup)(view).toRight(
+                ApplicationError.NotFound("cluster", cluster.value, ErrorCode.ClusterNotFound)
+              )
+            )
         }
 
       def all: F[List[ConnectProfileView]] =
-        underlying.all.flatMap(views => readOnlyOf.map(lookup => views.map(overlay(lookup))))
+        underlying.all.flatMap(views => clusterStateOf.map(lookup => views.flatMap(overlay(lookup))))
 
       def worker(cluster: ClusterId, connect: ConnectName): F[Option[ConnectWorkerPort[F]]] =
-        underlying.worker(cluster, connect)
+        clusterStateOf.flatMap { lookup =>
+          if lookup(cluster) == LiveClusterState.Removed then Option.empty[ConnectWorkerPort[F]].pure[F]
+          else underlying.worker(cluster, connect)
+        }
     }
 
   /** Live RBAC cluster flags, preserving existing unknown-cluster semantics (writable at guard so the use
@@ -246,12 +280,29 @@ object ConnectWiring {
   private[app] def liveClusterFlags[F[_]: Functor](
       clusters: List[ClusterConfig],
       readOnlyOf: F[ClusterId => Option[Boolean]]
+  ): F[ClusterId => ClusterFlags] =
+    liveClusterFlagsFromState[F](
+      clusters,
+      readOnlyOf.map(lookup => (cluster: ClusterId) => LiveClusterState.fromReadOnly(lookup(cluster)))
+    )
+
+  private[app] def liveClusterFlagsFromState[F[_]: Functor](
+      clusters: List[ClusterConfig],
+      clusterStateOf: F[ClusterId => LiveClusterState]
   ): F[ClusterId => ClusterFlags] = {
     val staticById = clusters.map(cluster => cluster.id -> cluster.readOnly).toMap
-    readOnlyOf.map { lookup => (cluster: ClusterId) =>
-      staticById.get(cluster) match {
-        case None => ClusterFlags.Writable
-        case Some(staticReadOnly) => ClusterFlags(lookup(cluster).getOrElse(staticReadOnly))
+    clusterStateOf.map { lookup => (cluster: ClusterId) =>
+      lookup(cluster) match {
+        case LiveClusterState.Removed => ClusterFlags.Writable
+        case state =>
+          staticById.get(cluster) match {
+            case None => ClusterFlags.Writable
+            case Some(staticReadOnly) =>
+              state match {
+                case LiveClusterState.Present(readOnly) => ClusterFlags(readOnly)
+                case _ => ClusterFlags(staticReadOnly)
+              }
+          }
       }
     }
   }

@@ -592,6 +592,34 @@ final class ShippedConfigurationSuite extends KuiSuite {
     }
   }
 
+  test("external repository files read by libs.config.test are stamped in KUI_CONFIG_SHIPPED_INPUTS") {
+    val stamps = sys.env.getOrElse("KUI_CONFIG_SHIPPED_INPUTS", "")
+    assert(
+      stamps.nonEmpty,
+      clue = "KUI_CONFIG_SHIPPED_INPUTS is unset: libs.config.test no longer declares the external " +
+        "repository trees/files its suites read, so `libs.config.test.testCached` can return stale verdicts."
+    )
+
+    val entries = stamps.split(' ').filter(_.nonEmpty).toList
+    val unstamped = entries.filter(entry => !entry.contains('@') || entry.endsWith("@"))
+    assertEquals(
+      unstamped,
+      Nil,
+      clue = s"KUI_CONFIG_SHIPPED_INPUTS carries an entry without a content hash: $unstamped"
+    )
+
+    val paths = entries.map(_.takeWhile(_ != '@')).toSet
+    assert(paths.contains("deployment"), s"expected deployment/ in KUI_CONFIG_SHIPPED_INPUTS, got $paths")
+    assert(
+      paths.contains("docs/operations/masking.md"),
+      s"expected docs/operations/masking.md in KUI_CONFIG_SHIPPED_INPUTS, got $paths"
+    )
+    assert(
+      paths.exists(p => p.startsWith("frontend/packages/") && p.endsWith("/package.json")),
+      s"expected frontend/packages/*/package.json entries in KUI_CONFIG_SHIPPED_INPUTS, got $paths"
+    )
+  }
+
   /** The repository root, found by walking up to the directory holding `build.mill`.
     *
     * A test runs in a sandbox directory, so a relative path means nothing. Walking up to a file that only the

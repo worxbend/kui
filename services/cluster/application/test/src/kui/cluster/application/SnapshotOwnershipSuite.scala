@@ -367,4 +367,115 @@ final class SnapshotOwnershipSuite extends munit.CatsEffectSuite {
       }
     } yield ())
   }
+
+  test("requestRefreshDeduplicatesWhilePhaseTwoTopologyRefreshIsInFlightAndResetsAfterwards") {
+    val profile = ClusterProfileFixtures.plaintext("prod", "Production")
+
+    TestControl.executeEmbed(for {
+      clock <- FakeClock[IO]()
+      logger <- FakeStructuredLogger[IO]
+      store <- FakeClusterConfigStore.make[IO](List(profile))
+      gateActive <- Ref.of[IO, Boolean](false)
+      forcedSweeps <- Ref.of[IO, Int](0)
+      forcedDescribes <- Ref.of[IO, Int](0)
+      phaseTwoStarted <- Deferred[IO, Unit]
+      releasePhaseTwo <- Deferred[IO, Unit]
+      secondSweepDone <- Deferred[IO, Unit]
+      secondDescribeDone <- Deferred[IO, Unit]
+      admin = new ClusterAdmin[IO] {
+        def describeCluster(p: ClusterProfile): IO[Either[KuiError, ClusterDescription]] =
+          gateActive.get.flatMap { gated =>
+            if !gated then IO.pure(Right(TopologyFixtures.defaultDescription))
+            else
+              forcedDescribes.updateAndGet(_ + 1).flatMap { count =>
+                if count == 1 then
+                  phaseTwoStarted.complete(()) >>
+                    releasePhaseTwo.get >>
+                    IO.pure(Right(TopologyFixtures.defaultDescription))
+                else
+                  secondDescribeDone.complete(()) >>
+                    IO.pure(Right(TopologyFixtures.defaultDescription))
+              }
+          }
+        def detectVersion(p: ClusterProfile): IO[Either[KuiError, Option[KafkaVersion]]] =
+          IO.pure(Right(TopologyFixtures.defaultVersion))
+        def describeQuorum(p: ClusterProfile): IO[Either[KuiError, Option[QuorumInfo]]] =
+          IO.pure(Right(None))
+        def brokerConfigs(
+            p: ClusterProfile,
+            broker: BrokerId,
+            docs: Boolean
+        ): IO[Either[KuiError, List[ConfigEntry]]] =
+          IO.pure(Right(Nil))
+        def describeLogDirs(
+            p: ClusterProfile,
+            brokers: NonEmptyList[BrokerId]
+        ): IO[Either[KuiError, PartialResult[BrokerId, List[LogDir]]]] =
+          IO.pure(Right(PartialResult.empty[BrokerId, List[LogDir]]))
+        def sweepPartitions(p: ClusterProfile): IO[Either[KuiError, TopicSweep]] =
+          gateActive.get.flatMap { gated =>
+            if !gated then IO.pure(Right(TopicSweep.emptyCluster))
+            else
+              forcedSweeps.updateAndGet(_ + 1).flatMap { count =>
+                (if count >= 2 then secondSweepDone.complete(()).void else IO.unit)
+                  .as(Right(TopicSweep.emptyCluster))
+              }
+          }
+        def capabilities(p: ClusterProfile): IO[ClusterFeatures] =
+          IO.pure(TopologyFixtures.allFeatures)
+      }
+      clockPort = new ClockPort[IO] {
+        def now: IO[Instant] = clock.now
+      }
+      _ <- ClusterRegistry.make[IO](Nil, store, clockPort, logger).use { registry =>
+        ClusterSnapshots
+          .resource[IO](registry, admin, CacheMetrics.noop[IO], ClusterRig.Tuning, logger)
+          .use { snapshots =>
+            for {
+              _ <- ClusterRig.eventually(
+                snapshots
+                  .topologyOf(profile.id)
+                  .flatMap(_.fold(IO.pure(false))(_.get.map(_.status == SnapshotStatus.Online)))
+              )(identity)
+              _ <- ClusterRig.eventually(
+                snapshots
+                  .partitionsOf(profile.id)
+                  .flatMap(_.fold(IO.pure(false))(_.get.map(_.status == SnapshotStatus.Online)))
+              )(identity)
+              _ <- gateActive.set(true)
+              first <- snapshots.requestRefresh(profile.id)
+              // Phase 1 (`partitions.refresh`) has finished and phase 2 (`topology.refresh`) is now gated.
+              _ <- phaseTwoStarted.get
+              // Overlapping requests during phase 2 must deduplicate and NOT start a second phase-1 sweep.
+              second <- snapshots.requestRefresh(profile.id)
+              third <- snapshots.requestRefresh(profile.id)
+              _ <- IO.sleep(1.second)
+              sweepsWhileGated <- forcedSweeps.get
+              describesWhileGated <- forcedDescribes.get
+              // Release phase 2; once complete, a subsequent request must run a fresh forced refresh.
+              _ <- releasePhaseTwo.complete(())
+              _ <- IO.sleep(1.second)
+              afterComplete <- snapshots.requestRefresh(profile.id)
+              _ <- secondSweepDone.get
+              _ <- secondDescribeDone.get
+              sweepsAfter <- forcedSweeps.get
+              describesAfter <- forcedDescribes.get
+            } yield {
+              assert(first)
+              assert(second)
+              assert(third)
+              assertEquals(
+                sweepsWhileGated,
+                1,
+                "a second requestRefresh during phase 2 must not start an overlapping partition sweep"
+              )
+              assertEquals(describesWhileGated, 1)
+              assert(afterComplete)
+              assertEquals(sweepsAfter, 2)
+              assertEquals(describesAfter, 2)
+            }
+          }
+      }
+    } yield ())
+  }
 }

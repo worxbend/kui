@@ -381,4 +381,68 @@ final class MetricsBufferSuite extends KuiIOSuite {
         }
     }
   }
+
+  test("purgatory queues are deduplicated by operation, sorted, and capped at MaxPurgatoryQueues") {
+    val duplicatedAndHuge =
+      List(PurgatoryQueue("Fetch", 481L), PurgatoryQueue("Fetch", 999L)) ++
+        (0 until (MetricsBuffer.MaxPurgatoryQueues + 100)).toList.map(idx =>
+          PurgatoryQueue(f"Op-$idx%04d", idx.toLong)
+        )
+
+    val hostile = sample(noon.minusSeconds(60), 42.0).copy(purgatory = duplicatedAndHuge)
+    val retained = MetricsBuffer.RetainedSample.from(hostile)
+
+    assertEquals(MetricsBuffer.MaxPurgatoryQueues, 128)
+    assertEquals(retained.handlers.purgatory.size, MetricsBuffer.MaxPurgatoryQueues)
+    assertEquals(retained.handlers.purgatory.map(_.operation).distinct.size, MetricsBuffer.MaxPurgatoryQueues)
+    assertEquals(
+      retained.handlers.purgatory.find(_.operation == "Fetch"),
+      Some(PurgatoryQueue("Fetch", 481L))
+    )
+    assertEquals(
+      retained.handlers.purgatory.map(_.operation),
+      retained.handlers.purgatory.map(_.operation).sorted
+    )
+
+    buffer().flatMap { held =>
+      held.record(hostile) *> held.requestHandlers(noon).map {
+        case Right(observed) =>
+          assertEquals(observed.value.purgatory, retained.handlers.purgatory)
+        case Left(failure) => fail(s"expected bounded purgatory reading, got $failure")
+      }
+    }
+  }
+
+  test("retained samples bound thousands of internal topics to an Int count and at most MaxRanked topics") {
+    val manyInternals = (0 until 5000).toList.map { idx =>
+      val rate = if idx % 10 == 0 then Double.NaN else idx.toDouble
+      TopicProducer(f"__internal-$idx%04d", rate)
+    }
+    val manyApps = (0 until 200).toList.map(idx => TopicProducer(f"app-$idx%04d", idx.toDouble))
+    val hostile = sample(noon.minusSeconds(60), 42.0).copy(
+      topicBytesInPerSecond = Some(manyInternals ++ manyApps)
+    )
+
+    val retained = MetricsBuffer.RetainedSample.from(hostile)
+    val compactProducers = retained.producers.getOrElse(fail("expected retained TopProducers"))
+    assertEquals(compactProducers.topics.size, TopProducers.MaxRanked)
+    assertEquals(compactProducers.internalTopicsExcluded, 5000)
+    assert(
+      compactProducers.topics.forall(topic => !topic.topic.startsWith(TopProducers.InternalTopicPrefix)),
+      "no internal TopicProducer instances should be retained in historical samples"
+    )
+
+    buffer().flatMap { held =>
+      held.record(hostile) *>
+        (held.producers(5, noon), held.producers(0, noon), held.producers(-3, noon)).tupled.map {
+          case (Right(top5), Right(zero), Right(negative)) =>
+            assertEquals(top5.value.topics.size, 5)
+            assertEquals(top5.value.internalTopicsExcluded, 5000)
+            assertEquals(top5.value.topics.head.topic, "app-0199")
+            assertEquals(zero.value, TopProducers(Nil, 5000))
+            assertEquals(negative.value, TopProducers(Nil, 5000))
+          case other => fail(s"expected producer rankings, got $other")
+        }
+    }
+  }
 }

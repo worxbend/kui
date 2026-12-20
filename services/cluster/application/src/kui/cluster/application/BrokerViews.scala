@@ -1,5 +1,7 @@
 package kui.cluster.application
 
+import scala.annotation.tailrec
+
 import kui.cluster.domain.{Broker, ClusterRef, ConfigEntry, LogDir, LogDirPath}
 import kui.kernel.{BrokerId, TopicPartition}
 
@@ -81,10 +83,24 @@ final case class BrokerLogDirs(
 
   def offline: List[LogDir] = dirs.filterNot(_.isHealthy)
 
-  private def sumOf(field: LogDir => Option[Long]): Option[Long] = {
-    val reported = dirs.flatMap(dir => field(dir))
-    if reported.isEmpty then None else Some(reported.sum)
-  }
+  private def sumOf(field: LogDir => Option[Long]): Option[Long] =
+    sumOfLoop(dirs, field, 0L, found = false)
+
+  @tailrec
+  private def sumOfLoop(
+      remaining: List[LogDir],
+      field: LogDir => Option[Long],
+      acc: Long,
+      found: Boolean
+  ): Option[Long] =
+    remaining match {
+      case Nil => if found then Some(acc) else None
+      case head :: tail =>
+        field(head) match {
+          case Some(value) => sumOfLoop(tail, field, acc + value, found = true)
+          case None => sumOfLoop(tail, field, acc, found)
+        }
+    }
 }
 
 object BrokerLogDirs {
@@ -113,10 +129,13 @@ final case class PartitionSizes(
     partitions: List[PartitionSize],
     freshness: SnapshotFreshness
 ) {
-  def totalBytes: Long = partitions.map(_.sizeBytes).sum
+  def totalBytes: Long = partitions.foldLeft(0L)(_ + _.sizeBytes)
 }
 
 object PartitionSizes {
+
+  private val DescBySize: Ordering[PartitionSize] =
+    (a, b) => java.lang.Long.compare(b.sizeBytes, a.sizeBytes)
 
   /** Reshapes one broker's log directories into the per-partition view.
     *
@@ -134,7 +153,7 @@ object PartitionSizes {
       replica <- dir.replicas
     } yield PartitionSize(replica.partition, dir.path, replica.sizeBytes, replica.offsetLag, replica.isFuture)
 
-    PartitionSizes(cluster, broker, sizes.sortBy(size => -size.sizeBytes), freshness)
+    PartitionSizes(cluster, broker, sizes.sorted(using DescBySize), freshness)
   }
 
   given CanEqual[PartitionSizes, PartitionSizes] = CanEqual.derived

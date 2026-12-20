@@ -2,13 +2,15 @@ package kui.cluster.api
 
 import java.time.Instant
 
+import scala.collection.mutable
+
 import kui.cluster.application.{BrokerListRow, SnapshotFreshness}
 import kui.cluster.contract.dto.ClusterProfileDto
 import kui.cluster.domain.*
 import kui.contracts.Section
 import kui.contracts.cluster.*
 import kui.kernel.cluster.*
-import kui.kernel.{ClusterId, Secret}
+import kui.kernel.{ClusterId, Secret, TopicName}
 
 /** Turning what this service knows into what a browser reads.
   *
@@ -199,35 +201,54 @@ object ClusterMapping {
       synonyms = entry.synonyms.map(_.name)
     )
 
+  private val LogDirReplicaOrdering: Ordering[LogDirReplicaDto] = (a, b) => {
+    val bySize = java.lang.Long.compare(b.sizeBytes, a.sizeBytes)
+    if bySize != 0 then bySize
+    else {
+      val byTopic = a.topic.compareTo(b.topic)
+      if byTopic != 0 then byTopic
+      else Integer.compare(a.partition, b.partition)
+    }
+  }
+
   /** One log directory. The per-directory error is carried across as its own description rather than folded
     * into the section: a broker with one offline disk and three healthy ones is a good answer with a warning
     * in it, not a failure.
     */
-  def logDir(brokerId: kui.kernel.BrokerId, dir: LogDir): LogDirDto =
+  def logDir(brokerId: kui.kernel.BrokerId, dir: LogDir): LogDirDto = {
+    val buffer = mutable.ArrayBuffer.empty[LogDirReplicaDto]
+    val topics = mutable.HashSet.empty[TopicName]
+
+    dir.replicas.foreach { replica =>
+      val _ = topics.add(replica.partition.topic)
+      val _ = buffer.addOne(
+        LogDirReplicaDto(
+          topic = replica.partition.topic.value,
+          partition = replica.partition.partition.value,
+          sizeBytes = replica.sizeBytes,
+          offsetLag = replica.offsetLag,
+          isFuture = replica.isFuture
+        )
+      )
+    }
+
+    val _ = buffer.sortInPlace()(using LogDirReplicaOrdering)
+
     LogDirDto(
       brokerId = brokerId,
       path = dir.path.value,
       error = dir.error.map(_.describe),
       totalBytes = dir.totalBytes,
       usableBytes = dir.usableBytes,
-      topicCount = dir.replicas.map(_.partition.topic).distinct.size,
-      partitionCount = dir.replicas.size,
+      topicCount = topics.size,
+      partitionCount = buffer.size,
       // The breakdown behind the two counts above, biggest first. Sorting here rather than in the browser is
       // deliberate: every client that renders this list wants the same order, and a broker with thousands of
       // topic-partitions is a list the screen will want to truncate — truncating an unsorted list would drop
       // exactly the large partitions the operator opened the page to find.
-      replicas = dir.replicas
-        .map(replica =>
-          LogDirReplicaDto(
-            topic = replica.partition.topic.value,
-            partition = replica.partition.partition.value,
-            sizeBytes = replica.sizeBytes,
-            offsetLag = replica.offsetLag,
-            isFuture = replica.isFuture
-          )
-        )
-        .sortBy(replica => (-replica.sizeBytes, replica.topic, replica.partition))
+      replicas = buffer.toList
     )
+  }
 
   /** A connection's *shape*: which protocol, which mechanism, whether stores were configured.
     *

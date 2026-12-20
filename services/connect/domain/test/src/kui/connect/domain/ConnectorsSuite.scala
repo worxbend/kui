@@ -216,7 +216,12 @@ final class ConnectorsSuite extends ScalaCheckSuite {
       "a#frag",
       "a\u0000b",
       "a\nb",
-      "a\u007fb"
+      "a\u007fb",
+      "a\u0080b",
+      "a\u0085b",
+      "a\u009fb",
+      "a\u2028b",
+      "a\u2029b"
     )
 
     invalid.foreach { raw =>
@@ -226,6 +231,30 @@ final class ConnectorsSuite extends ScalaCheckSuite {
           assertEquals(error.details.flatMap(_.field), List("customField"), clue = raw)
         case Right(accepted) => fail(s"expected parseSegment rejection for '$raw', got $accepted")
       }
+      ConnectorNames.parseConnectName(raw, "customConnect") match {
+        case Left(error) =>
+          assertEquals(error.code, ErrorCode.Validation, clue = raw)
+          assertEquals(error.details.flatMap(_.field), List("customConnect"), clue = raw)
+        case Right(accepted) => fail(s"expected parseConnectName rejection for '$raw', got $accepted")
+      }
+    }
+
+    assertEquals(ConnectorNames.parseConnectName("payments").map(_.value), Right("payments"))
+    assertEquals(ConnectorNames.parseConnectName("connect.eu-1").map(_.value), Right("connect.eu-1"))
+
+    val overlongCanary = "secret-canary-" + ("z" * 300)
+    List(
+      ConnectorNames.parseSegment(overlongCanary),
+      ConnectorNames.parseConnectName(overlongCanary)
+    ).foreach {
+      case Left(error) =>
+        assert(!error.message.contains("secret-canary"), error.message)
+        assert(
+          error.details.forall(_.restrictions.forall(!_.contains("secret-canary"))),
+          error.details.toString
+        )
+        assert(error.message.contains(s"${overlongCanary.length} characters"), error.message)
+      case Right(accepted) => fail(s"expected overlong rejection, got $accepted")
     }
   }
 

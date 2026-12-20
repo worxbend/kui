@@ -129,7 +129,12 @@ final class LoginUseCase[F[_]: Sync](
   private def rejected(username: String, reason: RejectionReason): F[LoginOutcome] =
     Sync[F]
       .defer(
-        logger.info(Map("auth.subject" -> username, "auth.reason" -> reason.label))(
+        logger.info(
+          Map(
+            "auth.subject" -> IdentityLogSanitizer.sanitize(username),
+            "auth.reason" -> reason.label
+          )
+        )(
           "a sign-in was refused"
         )
       )

@@ -11,7 +11,7 @@ import cats.effect.kernel.Resource
 import cats.syntax.all.*
 import sttp.client4.*
 import sttp.client4.httpclient.fs2.HttpClientFs2Backend
-import sttp.model.Uri
+import sttp.model.{Header, Uri}
 
 import kui.config.ServerConfig
 import kui.gateway.api.LocaleGuard
@@ -101,6 +101,22 @@ final class StaticRoutesSuite extends KuiIOSuite {
       basicRequest
         .head(Uri.unsafeParse(s"http://localhost:${binding.port}$path"))
         .header("If-None-Match", etag)
+        .response(asStringAlways)
+        .followRedirects(false)
+        .send(backend)
+
+    def getIfNoneMatchHeaders(path: String, etags: List[String]): IO[Response[String]] =
+      basicRequest
+        .get(Uri.unsafeParse(s"http://localhost:${binding.port}$path"))
+        .headers(etags.map(Header("If-None-Match", _))*)
+        .response(asStringAlways)
+        .followRedirects(false)
+        .send(backend)
+
+    def headIfNoneMatchHeaders(path: String, etags: List[String]): IO[Response[String]] =
+      basicRequest
+        .head(Uri.unsafeParse(s"http://localhost:${binding.port}$path"))
+        .headers(etags.map(Header("If-None-Match", _))*)
         .response(asStringAlways)
         .followRedirects(false)
         .send(backend)
@@ -265,8 +281,11 @@ final class StaticRoutesSuite extends KuiIOSuite {
         second <- running.getIfNoneMatch("/ui/main.js", etag)
       } yield {
         assertEquals(first.code.code, 200, first.body)
+        val expectedLength = first.body.getBytes("UTF-8").length.toString
+        assertEquals(first.headers("Content-Length"), List(expectedLength))
         assertEquals(second.code.code, 304, second.body)
         assertEquals(second.body, "", "a 304 must carry no body")
+        assertEquals(second.header("Content-Length"), Some(expectedLength))
         assertEquals(second.header("ETag"), Some(etag))
         assertEquals(second.header("Cache-Control"), Some("no-cache"))
       }
@@ -489,6 +508,10 @@ final class StaticRoutesSuite extends KuiIOSuite {
         )
         assertEquals(assetHead304.code.code, 304)
         assertEquals(assetHead304.header("ETag"), Some(assetEtag))
+        assertEquals(
+          assetHead304.header("Content-Length"),
+          Some(firstAsset.body.getBytes("UTF-8").length.toString)
+        )
         assertEquals(assetHead304.body, "")
 
         assertEquals(firstIndex.code.code, 200)
@@ -589,6 +612,45 @@ final class StaticRoutesSuite extends KuiIOSuite {
         assertEquals(canary.code.code, 404, canary.body)
         assertEquals(canary.body, "asset not found")
         assert(!canary.body.contains("canary-missing-segment-9876.js"), canary.body)
+      }
+    }
+  }
+
+  test(
+    "304 preserves representation Content-Length on GET and HEAD and honours multiple/quoted If-None-Match"
+  ) {
+    assertEquals(
+      StaticRoutes.parseEntityTags("\"a,b\", W/\"c,d\", \"e\""),
+      List("\"a,b\"", "W/\"c,d\"", "\"e\"")
+    )
+    assertEquals(StaticRoutes.parseEntityTags("\"a, *, b\""), List("\"a, *, b\""))
+
+    server().use { running =>
+      for {
+        full <- running.get("/ui/main.js")
+        etag = full.header("ETag").getOrElse(fail("missing ETag"))
+        expectedLength = full.body.getBytes("UTF-8").length.toString
+        getMulti <- running.getIfNoneMatchHeaders("/ui/main.js", List("\"other-1\"", etag))
+        headMulti <- running.headIfNoneMatchHeaders("/ui/main.js", List("\"other-1\"", s"W/$etag"))
+        quotedComma <- running.getIfNoneMatch("/ui/main.js", s"\"tag,with,commas\", $etag")
+        quotedStar <- running.getIfNoneMatch("/ui/main.js", "\"not, *, wildcard\"")
+      } yield {
+        assert(expectedLength.toInt > 0, "fixture asset must be non-empty")
+        assertEquals(full.headers("Content-Length"), List(expectedLength))
+
+        assertEquals(getMulti.code.code, 304, getMulti.body)
+        assertEquals(getMulti.body, "")
+        assertEquals(getMulti.header("Content-Length"), Some(expectedLength))
+
+        assertEquals(headMulti.code.code, 304, headMulti.body)
+        assertEquals(headMulti.body, "")
+        assertEquals(headMulti.header("Content-Length"), Some(expectedLength))
+
+        assertEquals(quotedComma.code.code, 304, quotedComma.body)
+        assertEquals(quotedComma.header("Content-Length"), Some(expectedLength))
+
+        // A quoted entity-tag containing `*` must never be misread as the unquoted wildcard `*`.
+        assertEquals(quotedStar.code.code, 200, quotedStar.body)
       }
     }
   }

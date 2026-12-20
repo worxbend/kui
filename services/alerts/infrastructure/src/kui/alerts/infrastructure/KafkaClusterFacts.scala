@@ -10,9 +10,9 @@ import org.typelevel.log4cats.StructuredLogger
 
 import kui.alerts.domain.*
 import kui.kafka.admin.{ClusterAdmin, GroupAdmin, LogDir}
-import kui.kafka.{AdminBatch, AdminClientPool, KafkaErrorMapper, KafkaFutures}
+import kui.kafka.{AdminBatch, AdminClientPool, KafkaErrorMapper, KafkaFutures, SkipReason}
 import kui.kernel.cluster.ClusterConnection
-import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.group.GroupState
 import kui.kernel.{BrokerId, ClusterId, TopicName}
 
@@ -205,9 +205,12 @@ final class KafkaClusterFacts[F[_]: Async](
   /** Every broker's log directories, as percentages where a percentage exists.
     *
     * Two calls, because `describeLogDirs` is per broker and the broker list comes from `describeCluster`. A
-    * broker that refuses is left out of the list rather than failing the entire reading. The disk rule judges
-    * only directories with measured percentages and preserves open alerts for absent subjects, including
-    * every directory on a skipped broker. Missing is never evidence of recovery.
+    * broker that refuses is left out of the list rather than failing the entire reading while at least one
+    * broker answers; if every broker is skipped (for example on an all-broker ACL refusal or unsupported API
+    * version), the reading is reported as [[FactReading.Unreadable]] so `AlertRules` reports
+    * `RuleOutcome.NotEvaluated` instead of falsely claiming `Evaluated(0)`. The disk rule judges only
+    * directories with measured percentages and preserves open alerts for absent subjects, including every
+    * directory on a skipped broker. Missing is never evidence of recovery.
     */
   private def describeDirectories: F[FactReading[List[LogDirectoryFact]]] =
     clusters.describeCluster(connection).flatMap {
@@ -220,6 +223,8 @@ final class KafkaClusterFacts[F[_]: Async](
         else
           clusters.describeLogDirs(connection, brokers).map {
             case Left(failure) => FactReading.Unreadable(failure)
+            case Right(batch) if batch.values.isEmpty && batch.skipped.nonEmpty =>
+              FactReading.Unreadable(unreadableLogDirs(batch.skipped))
             case Right(batch) =>
               FactReading.Read(
                 batch.values.toList
@@ -228,6 +233,40 @@ final class KafkaClusterFacts[F[_]: Async](
               )
           }
     }
+
+  private def unreadableLogDirs(skipped: Map[BrokerId, SkipReason]): KuiError = {
+    val ordered = skipped.toList.sortBy(_._1.value)
+    val reasons = ordered.map(_._2)
+
+    if reasons.forall {
+        case _: SkipReason.NotAuthorized => true
+        case _ => false
+      }
+    then
+      ApplicationError.Forbidden(
+        s"KUI is not authorized to describe log directories on cluster ${cluster.value}"
+      )
+    else if reasons.forall {
+        case _: SkipReason.Unsupported => true
+        case _ => false
+      }
+    then ApplicationError.Unsupported("describeLogDirs")
+    else {
+      val failedCodes = reasons.collect { case SkipReason.Failed(code, _) => code }
+      val code =
+        if failedCodes.size == reasons.size then
+          failedCodes.distinct match {
+            case uniform :: Nil => uniform
+            case _ => ErrorCode.UpstreamUnavailable
+          }
+        else ErrorCode.UpstreamUnavailable
+      val detail = reasons.headOption.map(_.message).getOrElse("no broker answered")
+      val message =
+        s"describeLogDirs could not read log directories from any of the ${ordered.size} broker(s) " +
+          s"on cluster ${cluster.value} ($detail)"
+      KuiError.remote(code, message)
+    }
+  }
 }
 
 object KafkaClusterFacts {

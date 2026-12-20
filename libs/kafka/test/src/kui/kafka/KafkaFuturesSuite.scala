@@ -216,4 +216,50 @@ final class KafkaFuturesSuite extends KuiIOSuite {
       assert(!otherCancelled, "withPending cancelled a future even though use succeeded")
     }
   }
+
+  test("withPending preserves primary use error when pending extractor throws") {
+    val primary = new TimeoutException("primary failure")
+
+    for {
+      outcome <- KafkaFutures
+        .withPending[IO, String, String](
+          acquire = IO.pure("acquired"),
+          pending = _ => throw new IllegalStateException("pending extractor exploded")
+        )(_ => IO.raiseError(primary))
+        .attempt
+    } yield assert(
+      outcome.left.exists(_ eq primary),
+      s"expected primary error to be preserved when pending throws, got $outcome"
+    )
+  }
+
+  test("withPending isolates a throwing cancel(true) on one sibling and still cancels remaining siblings") {
+    val primary = new TimeoutException("primary failure")
+
+    final class ThrowingCancelFuture extends KafkaFutureImpl[String] {
+      override def cancel(mayInterruptIfRunning: Boolean): Boolean =
+        throw new IllegalStateException("cancel callback threw")
+    }
+
+    for {
+      first <- pending[String]
+      throwing <- IO(new ThrowingCancelFuture())
+      last <- pending[String]
+      outcome <- KafkaFutures
+        .withPending(
+          acquire = IO.pure(List[KafkaFuture[?]](first, throwing, last)),
+          pending = identity
+        )(_ => IO.raiseError[String](primary))
+        .attempt
+      firstCancelled <- IO(first.isCancelled)
+      lastCancelled <- IO(last.isCancelled)
+    } yield {
+      assert(
+        outcome.left.exists(_ eq primary),
+        s"expected primary error to be preserved when cancel(true) throws, got $outcome"
+      )
+      assert(firstCancelled, "first sibling future was not cancelled")
+      assert(lastCancelled, "remaining sibling future after throwing cancel(true) was left pending")
+    }
+  }
 }

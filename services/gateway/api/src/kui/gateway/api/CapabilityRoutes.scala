@@ -136,6 +136,9 @@ object CapabilityRoutes {
         deltas.filter(change => allowed(change.entry.key)).map(changeEvent)
     }
 
+  private val serverRequest: EndpointInput[ServerRequest] =
+    extractFromRequest[ServerRequest](identity)
+
   private def streamRoute[F[_]: Async](
       registry: CapabilityRegistry[F],
       telemetry: Telemetry[F],
@@ -143,11 +146,9 @@ object CapabilityRoutes {
       config: SseConfig,
       rbac: RbacPolicy
   ): ServerEndpoint[Fs2Streams[F], F] =
-    streamEndpoint[F].in(caller).serverLogicSuccess[F] { principal =>
-      // The correlation id is minted per connection rather than read from the request, because the
-      // failure this guards against happens long after the request headers were handled and the id has
-      // to be the one that identifies *this* stream in the logs.
-      Correlation.newRandom[F].map { correlationId =>
+    streamEndpoint[F].in(serverRequest).serverLogicSuccess[F] { request =>
+      val principal = principalOf(request)
+      ErrorInterceptor.correlationIdOf[F](request).map { correlationId =>
         Sse.encode(
           Sse.stream(
             guardedEvents(registry, rbac, principal, correlationId, logger),
@@ -167,8 +168,9 @@ object CapabilityRoutes {
       config: SseConfig,
       rbac: RbacPolicy
   ): ServerEndpoint[Fs2Streams[F], F] =
-    streamEndpoint[F].in(caller).serverLogicSuccess[F] { principal =>
-      Correlation.newRandom[F].map { correlationId =>
+    streamEndpoint[F].in(serverRequest).serverLogicSuccess[F] { request =>
+      val principal = principalOf(request)
+      ErrorInterceptor.correlationIdOf[F](request).map { correlationId =>
         Sse.encode(
           Sse.stream(
             guardedEvents(registry, rbac, principal, correlationId, logger),
@@ -215,7 +217,7 @@ object CapabilityRoutes {
       rbac: RbacPolicy
   ): ServerEndpoint[Any, F] =
     CapabilityEndpoints.probe
-      .in(extractFromRequest[ServerRequest](identity))
+      .in(serverRequest)
       .errorOut(statusCode)
       .serverLogic[F] { (raw, request) =>
         if mayProbe(rbac, principalOf(request)) then

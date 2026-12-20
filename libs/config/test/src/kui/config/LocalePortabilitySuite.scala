@@ -9,13 +9,8 @@ import kui.testkit.KuiSuite
 
 final class LocalePortabilitySuite extends KuiSuite {
 
-  private def underTurkishLocale[A](body: => A): A = {
-    val previous = Locale.getDefault
-    try {
-      Locale.setDefault(Locale.forLanguageTag("tr-TR"))
-      body
-    } finally Locale.setDefault(previous)
-  }
+  private def underTurkishLocale[A](body: => A): A =
+    LocaleGuard.withDefaultLocale(Locale.forLanguageTag("tr-TR"))(body)
 
   test("wire token parsing is independent of the host locale") {
     val parsed = underTurkishLocale {

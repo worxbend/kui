@@ -42,10 +42,17 @@ import sttp.tapir.server.ServerEndpoint
   */
 object StaticRoutes {
 
-  /** What one served representation is: a status, the bytes, the content type, the cache policy and the
-    * validator. Named because it is now five things and a five-tuple in three signatures is unreadable.
+  /** What one served representation is: a status, the wire bytes (empty on 304), the content type, the cache
+    * policy, the validator, and the full representation length in bytes.
     */
-  private type Served = (StatusCode, Array[Byte], String, String, String)
+  final private case class Served(
+      status: StatusCode,
+      bytes: Array[Byte],
+      contentType: String,
+      cacheControl: String,
+      etag: String,
+      contentLength: Int
+  )
 
   final private case class CachedAsset(bytes: Array[Byte], contentType: String, etag: String)
 
@@ -184,20 +191,37 @@ object StaticRoutes {
       .name("gateway.static.rootRedirect")
       .serverLogicSuccess[F](_ => ().pure[F])
 
+  private val ifNoneMatchHeaders: EndpointInput[List[String]] =
+    extractFromRequest(_.headers.filter(_.is("If-None-Match")).map(_.value).toList)
+
   private def serveUi[F[_]: Async](cache: AssetCache): ServerEndpoint[Any, F] =
     endpoint.get
       .in("ui")
       .in(paths)
-      .in(header[Option[String]]("If-None-Match"))
+      .in(ifNoneMatchHeaders)
       .out(statusCode)
       .out(byteArrayBody)
       .out(header[String]("Content-Type"))
       .out(header[String]("Cache-Control"))
       .out(header[String]("ETag"))
+      .out(header[String]("Content-Length"))
       .errorOut(statusCode)
       .errorOut(stringBody)
       .name("gateway.static.ui")
-      .serverLogic[F]((segments, ifNoneMatch) => respond[F](cache, segments, ifNoneMatch))
+      .serverLogic[F]((segments, ifNoneMatch) =>
+        respond[F](cache, segments, ifNoneMatch).map(
+          _.map(served =>
+            (
+              served.status,
+              served.bytes,
+              served.contentType,
+              served.cacheControl,
+              served.etag,
+              served.contentLength.toString
+            )
+          )
+        )
+      )
 
   /** The same route for `HEAD`, answering the headers a `GET` would answer and no body.
     *
@@ -215,7 +239,7 @@ object StaticRoutes {
     endpoint.head
       .in("ui")
       .in(paths)
-      .in(header[Option[String]]("If-None-Match"))
+      .in(ifNoneMatchHeaders)
       .out(statusCode)
       .out(header[String]("Content-Type"))
       .out(header[String]("Cache-Control"))
@@ -227,8 +251,14 @@ object StaticRoutes {
         respond[F](cache, segments, ifNoneMatch).map(
           _.bimap(
             (status, _) => status,
-            (status, bytes, contentType, cacheControl, etag) =>
-              (status, contentType, cacheControl, etag, bytes.length.toString)
+            served =>
+              (
+                served.status,
+                served.contentType,
+                served.cacheControl,
+                served.etag,
+                served.contentLength.toString
+              )
           )
         )
       )
@@ -244,7 +274,7 @@ object StaticRoutes {
   private def respond[F[_]: Sync](
       cache: AssetCache,
       segments: List[String],
-      ifNoneMatch: Option[String]
+      ifNoneMatch: List[String]
   ): F[Either[(StatusCode, String), Served]] =
     sanitizeSegments(segments) match {
       case None =>
@@ -503,12 +533,13 @@ object StaticRoutes {
     AssetsMissingPage.getBytes(StandardCharsets.UTF_8)
 
   private lazy val AssetsMissingServed: Served =
-    (
+    Served(
       StatusCode.ServiceUnavailable,
       AssetsMissingBytes,
       ContentTypes("html"),
       CachePolicy,
-      etagOf(AssetsMissingBytes)
+      etagOf(AssetsMissingBytes),
+      AssetsMissingBytes.length
     )
 
   /** The response, answered `304` when the browser already has these exact bytes.
@@ -525,22 +556,64 @@ object StaticRoutes {
     *
     * ## What counts as a match
     *
-    * `If-None-Match` may carry a list, and each entry may be weak (`W/"…"`). The comparison a `304` needs is
-    * RFC 9110's *weak* comparison, which ignores the `W/` prefix, so it is stripped before comparing. `*`
-    * matches anything the server has, which for a route that always has a representation means always.
+    * `If-None-Match` may carry a list (across one or more headers), and each entry may be weak (`W/"…"`). The
+    * comparison a `304` needs is RFC 9110's *weak* comparison, which ignores the `W/` prefix, so it is
+    * stripped before comparing. `*` matches anything the server has, which for a route that always has a
+    * representation means always.
     */
-  private def revalidated(asset: CachedAsset, ifNoneMatch: Option[String]): Served =
+  private def revalidated(asset: CachedAsset, ifNoneMatch: List[String]): Served =
     if matches(ifNoneMatch, asset.etag) then
-      // No body. RFC 9110 requires a `304` to carry none, and the headers that describe the representation
-      // are still sent so a cache can refresh what it holds about it.
-      (StatusCode.NotModified, Array.emptyByteArray, asset.contentType, CachePolicy, asset.etag)
-    else (StatusCode.Ok, asset.bytes, asset.contentType, CachePolicy, asset.etag)
+      // No body. RFC 9110 requires a `304` to carry none, while `Content-Length` still reports the full
+      // representation length so caches and `HEAD 304` see the true asset size (RFC 9110 §8.6, §15.4.5).
+      Served(
+        StatusCode.NotModified,
+        Array.emptyByteArray,
+        asset.contentType,
+        CachePolicy,
+        asset.etag,
+        asset.bytes.length
+      )
+    else
+      Served(
+        StatusCode.Ok,
+        asset.bytes,
+        asset.contentType,
+        CachePolicy,
+        asset.etag,
+        asset.bytes.length
+      )
 
-  private def matches(ifNoneMatch: Option[String], etag: String): Boolean =
+  private def matches(ifNoneMatch: List[String], etag: String): Boolean =
     ifNoneMatch.exists { header =>
-      val candidates = header.split(',').map(_.trim).filter(_.nonEmpty)
-      candidates.contains("*") || candidates.map(stripWeak).contains(etag)
+      val candidates = parseEntityTags(header)
+      candidates.contains("*") || candidates.exists(candidate => stripWeak(candidate) == etag)
     }
+
+  /** Splits a comma-separated `If-None-Match` header value without splitting commas inside quoted entity-tags
+    * (RFC 9110 §8.8.3, §13.1.2).
+    */
+  private[static] def parseEntityTags(headerValue: String): List[String] = {
+    val builder = List.newBuilder[String]
+    val len = headerValue.length
+
+    @tailrec
+    def loop(index: Int, tokenStart: Int, inQuotes: Boolean): List[String] =
+      if index >= len then {
+        val token = headerValue.substring(tokenStart, len).trim
+        if token.nonEmpty then builder += token
+        builder.result()
+      } else {
+        val ch = headerValue.charAt(index)
+        if ch == '"' then loop(index + 1, tokenStart, !inQuotes)
+        else if ch == ',' && !inQuotes then {
+          val token = headerValue.substring(tokenStart, index).trim
+          if token.nonEmpty then builder += token
+          loop(index + 1, index + 1, inQuotes = false)
+        } else loop(index + 1, tokenStart, inQuotes)
+      }
+
+    loop(0, 0, inQuotes = false)
+  }
 
   private def stripWeak(candidate: String): String =
     if candidate.startsWith("W/") then candidate.substring(2) else candidate
@@ -553,7 +626,7 @@ object StaticRoutes {
     */
   private def indexOrMissing[F[_]: Sync](
       cache: AssetCache,
-      ifNoneMatch: Option[String]
+      ifNoneMatch: List[String]
   ): F[Either[(StatusCode, String), Served]] =
     cache.index[F].map {
       case Some(cached) => Right(revalidated(cached, ifNoneMatch))

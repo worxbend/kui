@@ -280,7 +280,9 @@ final class ResetPlanTokenSuite extends KuiIOSuite {
       ":10",
       "-1:10",
       "0:-1",
-      "0:10,bad"
+      "0:10,bad",
+      "0:10,0:20",
+      "0:10,1:20,0:30"
     )
 
     for {
@@ -391,6 +393,109 @@ final class ResetPlanTokenSuite extends KuiIOSuite {
       // Partition 5 has a committed offset in the window the port answers with and is not in the plan.
       assertEquals(before, "orders-0=40")
       assert(!before.contains("orders-5"), s"the record names a partition the reset never wrote: $before")
+    }
+  }
+
+  test("emptySigningKeyRefusesVerifyAndRaisesOnMintAndKeyArrayMutationDoesNotAffectToken") {
+    val emptyTokens = PlanToken.make[IO](Secret(Array.emptyByteArray))
+    val now = Instant.parse("2026-09-11T09:00:00Z")
+    val plan = planOf(List(plannedPartition(0, 10L)))
+
+    val mutableKey = "initial-signing-key-32-bytes-ok!".getBytes(StandardCharsets.UTF_8)
+    val snapshotted = PlanToken.make[IO](Secret(mutableKey))
+    java.util.Arrays.fill(mutableKey, 0.toByte)
+
+    for {
+      mintEmpty <- emptyTokens.mint(ConsumerRig.Cluster, plan, now.plusSeconds(60L)).attempt
+      verifyEmpty <- emptyTokens.verify(ConsumerRig.Cluster, group, "abc.def", now)
+      minted <- snapshotted.mint(ConsumerRig.Cluster, plan, now.plusSeconds(60L))
+      verified <- snapshotted.verify(ConsumerRig.Cluster, group, minted, now)
+    } yield {
+      assert(mintEmpty.left.exists(_.isInstanceOf[IllegalArgumentException]), mintEmpty.toString)
+      assertInvalidToken(verifyEmpty, "empty key must return Left(invalid) without throwing")
+      assertEquals(verified.map(_.group), Right(group))
+    }
+  }
+
+  test("tokensExceedingMaxTokenLengthAndOutOfRangeEpochMillisAreRefused") {
+    val keyBytes = "a-test-key".getBytes(StandardCharsets.UTF_8)
+    val now = Instant.parse("2026-09-11T09:00:00Z")
+    val oversized = ("A" * PlanToken.MaxTokenLength) + ".B"
+
+    def signWithExpiry(rawExpiry: String): String = {
+      val encoder = Base64.getUrlEncoder.withoutPadding
+      val enc = (s: String) => encoder.encodeToString(s.getBytes(StandardCharsets.UTF_8))
+      val payload = List(
+        "v2",
+        enc(ConsumerRig.Cluster.value),
+        enc(group.value),
+        enc(GroupFixtures.Orders.value),
+        ResetTarget.Latest.wire,
+        "0:10",
+        rawExpiry
+      ).mkString("|")
+      val mac = Mac.getInstance("HmacSHA256")
+      mac.init(new SecretKeySpec(keyBytes, "HmacSHA256"))
+      val sig = mac.doFinal(payload.getBytes(StandardCharsets.UTF_8))
+      s"${enc(payload)}.${encoder.encodeToString(sig)}"
+    }
+
+    for {
+      tooLong <- tokens.verify(ConsumerRig.Cluster, group, oversized, now)
+      overflowExpiry <- tokens.verify(
+        ConsumerRig.Cluster,
+        group,
+        signWithExpiry("99999999999999999999999999999"),
+        now
+      )
+      minLongExpiry <- tokens.verify(ConsumerRig.Cluster, group, signWithExpiry(Long.MinValue.toString), now)
+      nonNumericExpiry <- tokens.verify(ConsumerRig.Cluster, group, signWithExpiry("not-an-epoch"), now)
+    } yield {
+      assertInvalidToken(tooLong, "token exceeding MaxTokenLength must be refused")
+      assertInvalidToken(overflowExpiry, "overflowing epoch millis must be refused")
+      assertInvalidToken(minLongExpiry, "Long.MinValue expiry must be refused")
+      assertInvalidToken(nonNumericExpiry, "non-numeric expiry must be refused")
+    }
+  }
+
+  test("macIsVerifiedOverRawDecodedBytesBeforeUtf8Decoding") {
+    // A payload containing a literal U+FFFD replacement character (UTF-8: EF BF BD) signed legitimately must
+    // NOT validate when an attacker swaps those three bytes for an invalid single byte 0xFF that decodes
+    // lossily to the same U+FFFD character under new String(bytes, UTF_8).
+    val keyBytes = "a-test-key".getBytes(StandardCharsets.UTF_8)
+    val now = Instant.parse("2026-09-11T09:00:00Z")
+    val expiresAt = now.plusSeconds(60L)
+    val groupWithReplacement = GroupId.unsafe("orders-\ufffd-group")
+    val v1Payload =
+      s"v1|${PlanToken.qualify(ConsumerRig.Cluster, groupWithReplacement)}|${GroupFixtures.Orders.value}|LATEST|0:10|${expiresAt.toEpochMilli}"
+    val legitimateBytes = v1Payload.getBytes(StandardCharsets.UTF_8)
+    val mac = Mac.getInstance("HmacSHA256")
+    mac.init(new SecretKeySpec(keyBytes, "HmacSHA256"))
+    val sig = mac.doFinal(legitimateBytes)
+
+    // Replace UTF-8 sequence EF BF BD with invalid single byte 0xFF (which decodes to U+FFFD).
+    val idx = legitimateBytes.indexOf(0xef.toByte)
+    assert(idx >= 0, "expected EF BF BD sequence in UTF-8 payload")
+    val forgedBytes =
+      legitimateBytes.slice(0, idx) ++ Array(0xff.toByte) ++ legitimateBytes.slice(
+        idx + 3,
+        legitimateBytes.length
+      )
+    assertEquals(new String(forgedBytes, StandardCharsets.UTF_8), v1Payload)
+
+    val encoder = Base64.getUrlEncoder.withoutPadding
+    val legitimateToken = s"${encoder.encodeToString(legitimateBytes)}.${encoder.encodeToString(sig)}"
+    val forgedToken = s"${encoder.encodeToString(forgedBytes)}.${encoder.encodeToString(sig)}"
+
+    for {
+      legit <- tokens.verify(ConsumerRig.Cluster, groupWithReplacement, legitimateToken, now)
+      forged <- tokens.verify(ConsumerRig.Cluster, groupWithReplacement, forgedToken, now)
+    } yield {
+      assertEquals(legit.map(_.group), Right(groupWithReplacement))
+      assertInvalidToken(
+        forged,
+        "invalid UTF-8 bytes colliding under U+FFFD must be rejected by raw-byte MAC"
+      )
     }
   }
 

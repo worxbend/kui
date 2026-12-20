@@ -13,6 +13,7 @@ import scala.util.Using
 
 import cats.effect.{Async, IO, Ref, Resource}
 import cats.syntax.all.*
+import fs2.Stream
 import fs2.io.file.{FileHandle, Files, Flag, Flags, Path, WriteCursor}
 
 import kui.kafka.auth.ClientPropertyRenderer.StoreRole
@@ -554,6 +555,42 @@ final class KeyStoreMaterializerSuite extends KuiIOSuite {
         Nil,
         s"temp directory leaked after setPosixPermissions failure: $remaining"
       )
+    }
+  }
+
+  test("deleteRecursively still removes keystore files when Files.list fails during cleanUp") {
+    val security = inlineTruststore(StoreType.Pkcs12, storeBase64("PKCS12"))
+    val delegate = Files[IO]
+
+    for {
+      base <- temporaryBase
+      deleteCalled <- Ref.of[IO, Boolean](false)
+      handler: InvocationHandler = (_: Any, method: Method, args: Array[Object] | Null) =>
+        (method.getName, args) match {
+          case ("list", _) =>
+            Stream.raiseError[IO](new java.io.IOException("cannot list directory"))
+          case ("deleteRecursively", arguments: Array[Object]) =>
+            deleteCalled.set(true) >> method.invoke(delegate, arguments*).asInstanceOf[IO[Unit]]
+          case (_, arguments: Array[Object]) => method.invoke(delegate, arguments*)
+          case (_, null) => method.invoke(delegate)
+        }
+      failingListFiles: Files[IO] = Proxy
+        .newProxyInstance(classOf[Files[IO]].getClassLoader, Array(classOf[Files[IO]]), handler)
+        .asInstanceOf[Files[IO]]
+      path <- KeyStoreMaterializer
+        .resource[IO](connection(security), Some(base))(using Async[IO], failingListFiles)
+        .use {
+          case Left(error) => IO(fail(error.message))
+          case Right(paths) => IO.pure(paths.getOrElse(StoreRole.TrustStore, fail("no path")))
+        }
+      didDelete <- deleteCalled.get
+      remaining <- IO(Using.resource(JFiles.list(base.toNioPath))(_.toList.asScala.toList))
+    } yield {
+      val file = JPath.of(path)
+      assert(didDelete, "deleteRecursively did not run after Files.list failed")
+      assert(!JFiles.exists(file), s"$file survived cleanup when Files.list failed")
+      assert(!JFiles.exists(file.getParent), s"${file.getParent} survived cleanup when Files.list failed")
+      assertEquals(remaining, Nil)
     }
   }
 }

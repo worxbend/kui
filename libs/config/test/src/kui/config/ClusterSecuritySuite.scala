@@ -79,15 +79,12 @@ final class ClusterSecuritySuite extends KuiSuite {
       s"$prefix.username" -> "kui",
       s"$prefix.password" -> "pw"
     )
-    val previous = Locale.getDefault
-    val decoded =
-      try {
-        Locale.setDefault(Locale.forLanguageTag("tr-TR"))
-        ClusterSecurityConfig.decode(
-          prefix,
-          key => values.get(key).map(value => ConfigSourceName.Default -> value)
-        )
-      } finally Locale.setDefault(previous)
+    val decoded = LocaleGuard.withDefaultLocale(Locale.forLanguageTag("tr-TR")) {
+      ClusterSecurityConfig.decode(
+        prefix,
+        key => values.get(key).map(value => ConfigSourceName.Default -> value)
+      )
+    }
 
     val security = decoded.toEither.map(
       _.assemble(Map(s"$prefix.password" -> kui.kernel.Secret("pw")))

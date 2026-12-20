@@ -8,6 +8,7 @@ import sttp.tapir.*
 import sttp.tapir.model.ServerRequest
 import sttp.tapir.server.ServerEndpoint
 
+import kui.contracts.rbac.EndpointAuthorization
 import kui.contracts.{ErrorEnvelope, PublicApi}
 import kui.gateway.api.auth.SessionMiddleware
 import kui.gateway.application.capability.CapabilitySignals
@@ -100,7 +101,8 @@ object ContractRouting {
       principal: Principal,
       correlationId: CorrelationId,
       cluster: Option[ClusterId],
-      requestSegments: List[String]
+      requestSegments: List[String],
+      presentQueryKeys: Set[String]
   )
 
   final private case class RewriteState[A](
@@ -118,6 +120,9 @@ object ContractRouting {
     rewrittenSegments(endpoint).map { _ =>
       val typed = Unsafe.narrow(endpoint)
       val target = ProxyTarget(service, endpoint, typed, client, signals, rbac)
+      val scopeFor: List[String] => ClusterScope.Scope =
+        if hasClusterIdPathParam(endpoint) then clusterScopeFor(endpoint)
+        else _ => ClusterScope.Scope.None
 
       val public: Endpoint[ServerRequest, Any, ErrorEnvelope, Any, Fs2Streams[F]] =
         Endpoint(
@@ -130,8 +135,37 @@ object ContractRouting {
 
       public
         .errorOut(statusCode)
-        .serverSecurityLogic[CallerContext, F](callerContextOf[F])
+        .serverSecurityLogic[CallerContext, F](callerContextOf[F](_, scopeFor))
         .serverLogic(caller => input => proxy(target, caller, input))
+    }
+
+  /** Whether this endpoint declares `/internal/v1/clusters/{clusterId}` as its path prefix. Static endpoints
+    * under `/internal/v1/clusters/...` without a `{clusterId}` path capture (such as `cluster.probe` at
+    * `/internal/v1/clusters/connection-test`) are not cluster-scoped and must not stamp `X-Kui-Cluster-Id`.
+    */
+  private def hasClusterIdPathParam(endpoint: AnyEndpoint): Boolean = {
+    val pathLeaves = leaves(endpoint.input).collect {
+      case EndpointInput.FixedPath(segment, _, _) => Left(segment)
+      case EndpointInput.PathCapture(name, _, _) => Right(name)
+    }
+    pathLeaves match {
+      case Left(s0) :: Left(s1) :: Left(seg) :: Right(Some(param)) :: _ =>
+        List(s0, s1) == InternalPrefix && seg == ClusterScope.Segment && param == ClusterIdField
+      case _ => false
+    }
+  }
+
+  /** Extracts and validates `{clusterId}` by right-aligning against the endpoint's path template so base
+    * paths containing `/api/v1` cannot misalign cluster scoping.
+    */
+  private def clusterScopeFor(endpoint: AnyEndpoint)(segments: List[String]): ClusterScope.Scope =
+    EndpointAuthorization.pathValue(endpoint, ClusterIdField, segments) match {
+      case Some(raw) =>
+        ClusterId.from(raw) match {
+          case Right(id) => ClusterScope.Scope.Cluster(id)
+          case Left(error) => ClusterScope.Scope.Malformed(raw, error)
+        }
+      case None => ClusterScope.Scope.None
     }
 
   /** Replaces the leading fixed prefix segments (`InternalPrefix` -> `PublicPrefix`) in lockstep with
@@ -207,7 +241,12 @@ object ContractRouting {
         case Left(denied) => Async[F].pure(Left(denied))
         case Right(_) =>
           target.client.call(Unsafe.secured(target.typed), input)(
-            CallContext(caller.principal, caller.correlationId, caller.cluster)
+            CallContext(
+              caller.principal,
+              caller.correlationId,
+              caller.cluster,
+              Some(caller.presentQueryKeys)
+            )
           )
       }
       answer <- result match {
@@ -266,12 +305,13 @@ object ContractRouting {
   private[api] def callerOf[F[_]: Async](
       request: ServerRequest
   ): F[Either[(ErrorEnvelope, StatusCode), (Principal, CorrelationId, Option[ClusterId], List[String])]] =
-    callerContextOf[F](request).map(
+    callerContextOf[F](request, ClusterScope.of).map(
       _.map(ctx => (ctx.principal, ctx.correlationId, ctx.cluster, ctx.requestSegments))
     )
 
   private def callerContextOf[F[_]: Async](
-      request: ServerRequest
+      request: ServerRequest,
+      scopeFor: List[String] => ClusterScope.Scope
   ): F[Either[(ErrorEnvelope, StatusCode), CallerContext]] =
     ErrorInterceptor.correlationIdOf[F](request).flatMap { correlationId =>
       val principal = request
@@ -281,7 +321,7 @@ object ContractRouting {
 
       val segments = RequestSegments.of(request)
 
-      ClusterScope.of(segments) match {
+      scopeFor(segments) match {
         case ClusterScope.Scope.Malformed(raw, error) =>
           Clock[F].realTimeInstant.map { now =>
             val invalid: KuiError = ApplicationError.Invalid(
@@ -294,7 +334,15 @@ object ContractRouting {
 
         case scope =>
           Async[F].pure(
-            Right(CallerContext(principal, correlationId, ClusterScope.clusterOf(scope), segments))
+            Right(
+              CallerContext(
+                principal,
+                correlationId,
+                ClusterScope.clusterOf(scope),
+                segments,
+                request.uri.paramsMap.keySet
+              )
+            )
           )
       }
     }

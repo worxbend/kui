@@ -78,7 +78,7 @@ object OffsetResetUseCase {
           "service.name" -> ConsumerService.Id.value,
           "operation" -> Operation,
           "cluster.id" -> cluster.value,
-          "group.id" -> group.value
+          "group.id" -> LogSanitizer.sanitize(group.value)
         )
 
       def plan(

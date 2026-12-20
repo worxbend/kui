@@ -409,4 +409,38 @@ final class SchemaRegistrySerdeFactorySuite extends KuiIOSuite {
       assert(row.flatMap(_.unavailableReason).forall(!_.contains("bad-oauth-secret")))
     }
   }
+
+  test("when acquireParsed and releaseRegistry both fail, assemble preserves the primary acquisition error") {
+    val primary = new RuntimeException("parsed cache allocation failed")
+    val secondary = new IllegalStateException("registry release failed")
+
+    for {
+      events <- Ref.of[IO, List[String]](Nil)
+      exitCases <- Ref.of[IO, List[Resource.ExitCase]](Nil)
+      acquireRegistry = Resource.makeCase(
+        events.update(_ :+ "registry:acquire").as(stubRegistry(IO.pure(Right(None))))
+      )((_, exitCase) =>
+        events.update(_ :+ "registry:release") >>
+          exitCases.update(_ :+ exitCase) >>
+          IO.raiseError(secondary)
+      )
+      acquireParsed = Resource
+        .eval[IO, kui.cache.TypedBoundedCache[IO, java.lang.Integer, String, ParsedSchema]](
+          IO.raiseError(primary)
+        )
+      outcome <- SchemaRegistrySerdeFactory
+        .assemble[IO](acquireRegistry, acquireParsed)
+        .use(_ => IO.unit)
+        .attempt
+      recorded <- events.get
+      recordedExitCases <- exitCases.get
+    } yield {
+      assert(
+        outcome.left.exists(_ eq primary),
+        s"expected primary acquireParsed error to be preserved over releaseRegistry error, got $outcome"
+      )
+      assertEquals(recorded, List("registry:acquire", "registry:release"))
+      assertEquals(recordedExitCases, List(Resource.ExitCase.Errored(primary)))
+    }
+  }
 }

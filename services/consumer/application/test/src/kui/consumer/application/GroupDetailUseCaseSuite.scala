@@ -442,4 +442,35 @@ final class GroupDetailUseCaseSuite extends KuiIOSuite {
         }
     }
   }
+
+  test("GroupDetailUseCase sanitizes control characters and caps group IDs in rebalance debug logs") {
+    val trickyGroup = GroupId.unsafe("rebal\r\n\u0085\u2028" + ("r" * 600))
+    val trickyRebalancing = GroupFixtures.group(
+      id = trickyGroup.value,
+      state = GroupState.PreparingRebalance,
+      members = List(GroupFixtures.member("m-2", Set.empty)),
+      partitions = List(GroupFixtures.state(0, Some(95L)))
+    )
+    val seenAt = ConsumerRig.At.minusSeconds(60)
+    val seed = Map((ConsumerRig.Cluster, trickyGroup) -> (settled.members, seenAt))
+
+    for {
+      port <- describing(trickyRebalancing)
+      seen <- lastSeen(seed)
+      logger <- FakeStructuredLogger[IO]
+      useCase = GroupDetailUseCase.make[IO](snapshots, _ => port, seen, logger)
+      result <- useCase.detail(ConsumerRig.Cluster, trickyGroup)
+      entries <- logger.entries
+    } yield {
+      assert(result.isRight, result.toString)
+      val debugEntry = entries.find(_.level == "debug").getOrElse(fail(s"expected debug log, got $entries"))
+      val loggedGroup = debugEntry.context.getOrElse("group.id", fail("missing group.id MDC"))
+      assert(loggedGroup.endsWith("...(truncated)"), loggedGroup)
+      assert(loggedGroup.contains("rebal\\r\\n\\u0085\\u2028"), loggedGroup)
+      assert(
+        !loggedGroup.exists(c => Character.isISOControl(c) || c == '\u2028' || c == '\u2029'),
+        loggedGroup
+      )
+    }
+  }
 }

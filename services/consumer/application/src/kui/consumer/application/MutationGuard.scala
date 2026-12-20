@@ -119,11 +119,12 @@ object MutationGuard {
           defaultBefore: Map[String, Long],
           defaultAfter: Map[String, Long]
       )(op: F[Either[KuiError, AuditedOutcome[A]]]): F[Either[KuiError, A]] = {
+        val safeResource = LogSanitizer.sanitize(resource)
         val context = Map(
           "service.name" -> ConsumerService.Id.value,
           "cluster.id" -> cluster.value,
           "operation" -> kind.operation,
-          "resource" -> resource
+          "resource" -> safeResource
         )
 
         def write(
@@ -217,7 +218,7 @@ object MutationGuard {
                   case Right(Right(audited)) =>
                     write(MutationOutcome.Succeeded, None, audited.before, audited.after) >>
                       snapshots
-                        .invalidate(cluster, s"${kind.operation} on $resource")
+                        .invalidate(cluster, s"${kind.operation} on $safeResource")
                         .handleErrorWith(failure =>
                           logger
                             .warn(context)(

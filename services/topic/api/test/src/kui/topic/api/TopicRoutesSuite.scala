@@ -249,6 +249,65 @@ final class TopicRoutesSuite extends CatsEffectSuite {
     }
   }
 
+  test("listDefaults applies configured defaultSearchMode, defaultPageSize, and maxPageSize") {
+    val ftsSnapshot = TopicSnapshot.of(
+      Vector(
+        summary("orders-created", internal = false),
+        summary("payments-settled", internal = false),
+        summary("shipments-ready", internal = false)
+      ),
+      at
+    )
+    val defaults = TopicListDefaults(
+      defaultSearchMode = kui.kernel.search.SearchMode.Fts,
+      defaultPageSize = kui.kernel.PageSize.unsafe(1),
+      maxPageSize = kui.kernel.PageSize.unsafe(2)
+    )
+
+    TopicTestServer.resource(TopicTestServer.online(ftsSnapshot), listDefaults = defaults).use { server =>
+      for {
+        // Omitting pageSize uses configured defaultPageSize (1).
+        defaultSized <- get(server, listPath())
+        // Explicit pageSize within maxPageSize overrides defaultPageSize.
+        explicitSized <- get(server, listPath("?pageSize=2"))
+        // Explicit pageSize above configured maxPageSize is rejected with 400 KUI-VALIDATION naming pageSize.
+        tooLarge <- get(server, listPath("?pageSize=3"))
+        // Omitting mode uses configured defaultSearchMode (Fts), matching a typo ("ordrs") that Plain misses.
+        defaultFts <- get(server, listPath("?q=ordrs"))
+        // Explicit mode=plain overrides configured defaultSearchMode (Fts), returning 0 hits for "ordrs".
+        explicitPlain <- get(server, listPath("?q=ordrs&mode=plain"))
+      } yield {
+        assertEquals(defaultSized.code, StatusCode.Ok, defaultSized.body.toString)
+        assertEquals(field(body(defaultSized), "topics", "data", "page", "pageSize"), Some(Json.fromInt(1)))
+        assertEquals(
+          field(body(defaultSized), "topics", "data", "items").flatMap(_.asArray).map(_.size),
+          Some(1)
+        )
+
+        assertEquals(explicitSized.code, StatusCode.Ok, explicitSized.body.toString)
+        assertEquals(field(body(explicitSized), "topics", "data", "page", "pageSize"), Some(Json.fromInt(2)))
+        assertEquals(
+          field(body(explicitSized), "topics", "data", "items").flatMap(_.asArray).map(_.size),
+          Some(2)
+        )
+
+        assertEquals(tooLarge.code, StatusCode.BadRequest, tooLarge.body.toString)
+        val tooLargeJson = body(tooLarge)
+        assertEquals(field(tooLargeJson, "code"), Some(Json.fromString("KUI-VALIDATION")))
+        assert(tooLarge.body.fold(identity, identity).contains("pageSize"), tooLarge.body.toString)
+
+        assertEquals(defaultFts.code, StatusCode.Ok, defaultFts.body.toString)
+        assertEquals(field(body(defaultFts), "topics", "data", "page", "totalItems"), Some(Json.fromInt(1)))
+
+        assertEquals(explicitPlain.code, StatusCode.Ok, explicitPlain.body.toString)
+        assertEquals(
+          field(body(explicitPlain), "topics", "data", "page", "totalItems"),
+          Some(Json.fromInt(0))
+        )
+      }
+    }
+  }
+
   test("refreshAnswers202Immediately") {
     // With a cell whose refresh never completes and a virtual clock. A regression that awaited the scrape
     // fails this suite rather than merely slowing it: `TestControl.executeEmbed` raises rather than

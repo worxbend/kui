@@ -217,7 +217,24 @@ final class TopicProxySuite extends CatsEffectSuite {
       for {
         _ <- server.get(asked)
         seen <- calls.get
-      } yield assertEquals(seen.map(_.input), List((ClusterId.unsafe("prod-eu"), expected).toString))
+      } yield {
+        assertEquals(seen.map(_.input), List((ClusterId.unsafe("prod-eu"), expected).toString))
+        assertEquals(
+          seen.map(_.context.presentQueryKeys),
+          List(Some(Set("q", "mode", "showInternal", "sort", "page", "pageSize")))
+        )
+      }
+    }
+  }
+
+  test("an unparameterized list request propagates an empty presentQueryKeys set rather than defaults") {
+    val response = recorded(GoldenDocuments.topicsResponse)
+
+    serving(Right(response)) { (server, calls, _) =>
+      for {
+        _ <- server.get("/api/v1/clusters/prod-eu/topics")
+        seen <- calls.get
+      } yield assertEquals(seen.map(_.context.presentQueryKeys), List(Some(Set.empty[String])))
     }
   }
 

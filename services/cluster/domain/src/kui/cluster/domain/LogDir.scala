@@ -100,7 +100,7 @@ final case class LogDir private (
     * Distinct from `totalBytes - usableBytes`, which is the *filesystem's* view and includes everything on
     * the disk that is not Kafka.
     */
-  def usedByKafkaBytes: Long = replicas.map(_.sizeBytes).sum
+  lazy val usedByKafkaBytes: Long = replicas.foldLeft(0L)(_ + _.sizeBytes)
 
   /** Only the current replicas. A future replica is a second copy being moved in, and counting it would
     * double-count the partition.

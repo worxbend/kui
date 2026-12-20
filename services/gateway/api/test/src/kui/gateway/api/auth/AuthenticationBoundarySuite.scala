@@ -44,6 +44,12 @@ final class AuthenticationBoundarySuite extends KuiIOSuite {
       } yield {
         assertEquals(flood.last.code.code, 429)
         assertEquals(flood.last.header("Set-Cookie"), None)
+        val retryAfter = flood.last
+          .header("Retry-After")
+          .flatMap(_.toIntOption)
+          .getOrElse(fail(s"missing integer Retry-After on 429: ${flood.last.headers}"))
+        assert(retryAfter >= 1 && retryAfter <= 60, s"unexpected Retry-After: $retryAfter")
+        assertEquals(retained.header("Retry-After"), None)
         val throttled = decode[ErrorEnvelope](flood.last.body)
           .fold(err => fail(s"${flood.last.body} (${err.getMessage})"), identity)
         assertEquals(throttled.code, SessionMiddleware.AuthRateLimitedCode)
@@ -129,8 +135,10 @@ final class AuthenticationBoundarySuite extends KuiIOSuite {
         } yield {
           assertEquals(read.code.code, 200)
           assertEquals(forged.code.code, 403)
+          assertEquals(forged.header("Retry-After"), None)
           assertEquals(write.code.code, 200)
           assertEquals(anonymous.code.code, 401)
+          assertEquals(anonymous.header("Retry-After"), None)
         }
       }
   }

@@ -438,19 +438,22 @@ final class ProfileChangeListenerSuite extends KuiIOSuite {
             .allocated
           listener = allocated._1
           release = allocated._2
-          // Subscribe and pause on the very first event so the hub's 256-entry buffer overflows.
+          subscribed <- Ref.of[IO, List[ProfileChanged]](Nil)
+          // Subscribe and pause on the very first prod event so the hub's 256-entry buffer overflows.
           subscriber <- listener.changes
             .evalTap { event =>
-              received.update(_ :+ event) >>
-                firstReceived.tryGet.flatMap {
-                  case None => firstReceived.complete(()) >> resumeSubscriber.get
-                  case Some(_) => IO.unit
-                }
+              if event.clusterId.value == "prod" then
+                received.update(_ :+ event) >>
+                  firstReceived.tryGet.flatMap {
+                    case None => firstReceived.complete(()) >> resumeSubscriber.get
+                    case Some(_) => IO.unit
+                  }
+              else subscribed.update(event :: _)
             }
             .compile
             .drain
             .start
-          _ <- IO.cede
+          _ <- warmUntilSubscribed(store, subscribed)
           // Push version 1 first to confirm the subscriber is registered and paused.
           _ <- store.hold(recordFor(profile("prod", 1L), 1L))
           _ <- store.push(StoreChange.Upserted(recordFor(profile("prod", 1L), 1L)))
@@ -492,16 +495,20 @@ final class ProfileChangeListenerSuite extends KuiIOSuite {
       attempts <- Ref.of[IO, Int](0)
       reconciled <- Ref.of[IO, List[Long]](Nil)
       reconcile = (profiles: List[ClusterProfile]) =>
-        attempts.updateAndGet(_ + 1).flatMap { n =>
-          if n == 1 then IO.raiseError(new RuntimeException("transient reconcile failure"))
-          else reconciled.update(_ ++ profiles.map(_.version.value))
+        profiles.find(_.id.value == "prod") match {
+          case None => IO.unit
+          case Some(prod) =>
+            attempts.updateAndGet(_ + 1).flatMap { n =>
+              if n == 1 then IO.raiseError(new RuntimeException("transient reconcile failure"))
+              else reconciled.update(_ :+ prod.version.value)
+            }
         }
       seen <- Ref.of[IO, List[ProfileChanged]](Nil)
       _ <- ClusterConfigStoreAdapter.resource[IO](store, failingLogger).use { adapter =>
         ProfileChangeListener.resource[IO](adapter, reconcile, failingLogger).use { listener =>
           for {
             watching <- listener.changes.evalTap(ev => seen.update(_ :+ ev)).compile.drain.start
-            _ <- IO.cede
+            _ <- warmUntilSubscribed(store, seen)
             first = recordFor(profile("prod", 1L), 1L)
             _ <- store.hold(first)
             _ <- store.push(StoreChange.Upserted(first))
@@ -510,13 +517,13 @@ final class ProfileChangeListenerSuite extends KuiIOSuite {
             _ <- store.hold(second)
             _ <- store.push(StoreChange.Upserted(second))
             _ <- eventually(listener.known)(_.get(ClusterId.unsafe("prod")).exists(_.value == 2L))
-            _ <- eventually(seen.get)(_.exists(_.version.value == 2L))
+            _ <- eventually(seen.get)(_.exists(ev => ev.clusterId.value == "prod" && ev.version.value == 2L))
             _ <- watching.cancel
           } yield ()
         }
       }
       versions <- reconciled.get
-      events <- seen.get
+      events <- seen.get.map(_.filter(_.clusterId.value == "prod"))
     } yield {
       assertEquals(versions, List(1L, 2L))
       assertEquals(events.map(_.version.value), List(1L, 2L))

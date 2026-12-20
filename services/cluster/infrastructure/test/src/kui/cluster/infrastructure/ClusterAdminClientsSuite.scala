@@ -358,4 +358,51 @@ final class ClusterAdminClientsSuite extends KuiIOSuite {
       }
     } yield ())
   }
+
+  test("evictRemovesKnownProfileEvictsPoolAndDropsOpenClientsToZero") {
+    registry { (clients, pool) =>
+      for {
+        _ <- clients.connectionFor(TestProfiles.profile(id = "prod"))
+        _ <- clients.connectionFor(TestProfiles.profile(id = "staging"))
+        before <- clients.openClients
+        _ <- clients.evict(ClusterId.unsafe("prod"))
+        afterFirst <- clients.openClients
+        _ <- clients.evict(ClusterId.unsafe("staging"))
+        afterSecond <- clients.openClients
+        events <- pool.events.get
+      } yield {
+        assertEquals(before, 2)
+        assertEquals(afterFirst, 1)
+        assertEquals(afterSecond, 0)
+        assertEquals(events.reverse, List("evict:prod", "evict:staging"))
+      }
+    }
+  }
+
+  test("evictWaitsForActiveReadersBeforeEvictingFromPool") {
+    TestControl.executeEmbed(registry { (clients, pool) =>
+      val profile = TestProfiles.profile(id = "prod")
+      for {
+        _ <- clients.connectionFor(profile)
+        entered <- Deferred[IO, Unit]
+        release <- Deferred[IO, Unit]
+        reader <- clients.withConnection(profile)(_ => entered.complete(()) >> release.get).start
+        _ <- entered.get
+        evicting <- clients.evict(profile.id).start
+        _ <- IO.sleep(1.millisecond)
+        eventsWhileReading <- pool.events.get
+        openWhileReading <- clients.openClients
+        _ <- release.complete(())
+        _ <- reader.joinWithNever
+        _ <- evicting.joinWithNever
+        eventsAfter <- pool.events.get
+        openAfter <- clients.openClients
+      } yield {
+        assertEquals(eventsWhileReading, Nil, "evict must wait for active readers to finish")
+        assertEquals(openWhileReading, 1)
+        assertEquals(eventsAfter, List("evict:prod"))
+        assertEquals(openAfter, 0)
+      }
+    })
+  }
 }

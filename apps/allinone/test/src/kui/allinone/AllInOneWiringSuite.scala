@@ -1019,4 +1019,105 @@ final class AllInOneWiringSuite extends KuiIOSuite {
       assertEquals(single, List(42))
     }
   }
+
+  test("warnsWhenClusterProfilesEndpointIsConfiguredInAllInOneMode") {
+    val withClusterProfiles = AllInOneConfig.Default.copy(
+      topics = TopicsConfig.Default.copy(
+        clusterProfiles = Some(
+          kui.config.ProfileClientConfig(
+            url = SafeUrl.unsafe("http://kui-cluster:8081"),
+            pollInterval = 60.seconds,
+            requestTimeout = 5.seconds,
+            reconnectBackoff = 1.second,
+            maxReconnectBackoff = 30.seconds,
+            startupTimeout = 10.seconds
+          )
+        )
+      )
+    )
+
+    assert(withClusterProfiles.hasIgnoredClusterProfiles)
+    assert(!AllInOneConfig.Default.hasIgnoredClusterProfiles)
+
+    wire(withClusterProfiles).use { (_, logger) =>
+      logger.entries.map { entries =>
+        val warnings = entries.filter(_.level == "warn").map(_.message)
+        assert(
+          warnings.contains(AllInOneWiring.IgnoredClusterProfiles),
+          s"expected IgnoredClusterProfiles warning, got: $warnings"
+        )
+      }
+    }
+  }
+
+  test("AllInOneConfig.toKuiConfig preserves every section carried by AllInOneConfig") {
+    val full = KuiConfig(
+      server = ephemeral,
+      gateway = configuredForTheOtherDeploymentShape.gateway,
+      telemetry = kui.config.TelemetryConfig.Default,
+      store = StoreConfig.Default,
+      topics = TopicsConfig.Default.copy(
+        internalPrefix = "_",
+        defaultSearchMode = kui.kernel.search.SearchMode.Fts,
+        defaultPageSize = kui.kernel.PageSize.unsafe(10),
+        maxPageSize = kui.kernel.PageSize.unsafe(50)
+      ),
+      consumers = ConsumersConfig.Default.copy(refreshInterval = 15.seconds),
+      streaming = StreamingConfig.Default.copy(cursorKey = Some(Secret("0123456789abcdef0123456789abcdef"))),
+      clusters = List(unmeasuredCluster),
+      auth = AuthConfig.Default,
+      rbac = RbacPolicy(roles = Nil, defaultRole = Some(DefaultRole(Nil))),
+      metrics = configuredWithAMetricsSource.metrics,
+      alerts = configuredWithTunedAlertThresholds.alerts
+    )
+
+    assertEquals(AllInOneConfig.from(full).toKuiConfig, full)
+  }
+
+  test("all-in-one gateway enforces kui.topics.maxPageSize end-to-end") {
+    val config = AllInOneConfig.Default.copy(
+      server = ephemeral,
+      gateway = GatewayConfig.Default.copy(readinessInterval = 1.hour),
+      clusters = List(unmeasuredCluster),
+      topics = TopicsConfig.Default.copy(
+        defaultPageSize = kui.kernel.PageSize.unsafe(5),
+        maxPageSize = kui.kernel.PageSize.unsafe(10)
+      )
+    )
+
+    FakeStructuredLogger[IO].flatMap { logger =>
+      (for {
+        gateway <- AllInOneWiring
+          .resource[IO](config, Telemetry.noop[IO], logger, urlPolicy = Some(UrlPolicy.Dev))
+        binding <- KuiServer.resource[IO](
+          ephemeral,
+          gateway.routes,
+          gateway.interceptors,
+          logger,
+          gracefulShutdown = 10.millis
+        )
+        backend <- HttpClientFs2Backend.resource[IO]()
+      } yield (binding, backend)).use { case (binding, backend) =>
+        val baseUrl = s"http://localhost:${binding.port}"
+        for {
+          exceedsMax <- basicRequest
+            .get(
+              Uri.unsafeParse(s"$baseUrl/api/v1/clusters/${unmeasuredCluster.id.value}/topics?pageSize=20")
+            )
+            .response(asStringAlways)
+            .send(backend)
+          omitted <- basicRequest
+            .get(Uri.unsafeParse(s"$baseUrl/api/v1/clusters/${unmeasuredCluster.id.value}/topics"))
+            .response(asStringAlways)
+            .send(backend)
+        } yield {
+          assertEquals(exceedsMax.code.code, 400, exceedsMax.body)
+          assert(exceedsMax.body.contains("KUI-VALIDATION"), exceedsMax.body)
+          assert(exceedsMax.body.contains("pageSize"), exceedsMax.body)
+          // Omitted pageSize must NOT be rejected (gateway did not stamp default 25 > maxPageSize 10).
+          assertEquals(omitted.code.code, 200, omitted.body)
+        }
+      }
+    }
+  }
 }

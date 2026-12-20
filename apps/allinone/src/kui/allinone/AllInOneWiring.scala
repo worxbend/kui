@@ -22,6 +22,7 @@ import kui.config.{
   ClusterConfig,
   ConsumersConfig,
   KuiConfig,
+  LiveClusterState,
   MetricsConfig,
   StoreConfig,
   StreamingConfig,
@@ -111,6 +112,12 @@ object AllInOneWiring {
     "kui.gateway.services is ignored in all-in-one mode. Every service runs inside this process and is " +
       "called in memory, so no address is dialled and no container has to be reachable. Remove the " +
       "section, or run the distributed deployment."
+
+  /** The same, for the remote cluster-profile client endpoint. */
+  val IgnoredClusterProfiles: String =
+    "kui.clusterProfiles is ignored in all-in-one mode. Every service reads cluster profiles in memory " +
+      "from the in-process cluster service, so no remote profile endpoint is dialled. Remove the section, " +
+      "or run the distributed deployment."
 
   /** Builds the whole product, with no listener started.
     *
@@ -283,14 +290,9 @@ object AllInOneWiring {
       principals: PrincipalCodec[F],
       logger: StructuredLogger[F]
   ) {
-    val liveReadOnlyLookup: F[ClusterId => Option[Boolean]] = liveReadOnly[F](profiles)
+    val liveClusterStateLookup: F[ClusterId => LiveClusterState] = liveClusterState[F](profiles)
 
-    val collectorConfig: KuiConfig = KuiConfig.Default.copy(
-      metrics = config.metrics,
-      alerts = config.alerts,
-      store = config.store,
-      rbac = config.rbac
-    )
+    val collectorConfig: KuiConfig = config.toKuiConfig
 
     def inProcess(
         service: ServiceId,
@@ -372,17 +374,76 @@ object AllInOneWiring {
         ctx.inProcess(IdentityApi.Id, identityService.routes, identityService.interceptors)
       )
 
-  /** Independent `Resource`s for the static-list services (`topic`, `message`, `schema`, `connect`, `ksql`)
-    * whose read-only refusals follow the cluster service's live profiles so UI read-only toggles take effect
-    * immediately.
+  /** Independent `Resource`s for the static-list services (`message`, `schema`, `connect`, `ksql`) whose
+    * read-only refusals and runtime cluster deletions follow the cluster service's live profiles.
     */
   private def staticReadOnlyServiceResources[F[_]: {Async, Parallel, Files}](
       ctx: ServiceWiringContext[F]
   ): List[Resource[F, ServiceClient[F]]] =
     List(
-      TopicWiring
-        .makeWithLiveReadOnly[F](
+      MessageWiring
+        .makeWithLiveClusterState[F](
           ctx.config.clusters,
+          ctx.policy,
+          ctx.config.rbac,
+          ctx.config.streaming.cursorKey,
+          ctx.telemetry,
+          ctx.principals,
+          ctx.logger,
+          clusterStateOf = ctx.liveClusterStateLookup
+        )
+        .map(messageService =>
+          ctx.inProcess(MessageApi.Id, messageService.routes, messageService.interceptors)
+        ),
+      SchemaWiring
+        .makeWithLiveClusterState[F](
+          ctx.config.clusters,
+          ctx.policy,
+          ctx.config.rbac,
+          ctx.telemetry,
+          ctx.principals,
+          ctx.logger,
+          clusterStateOf = ctx.liveClusterStateLookup
+        )
+        .map(schemaService => ctx.inProcess(SchemaApi.Id, schemaService.routes, schemaService.interceptors)),
+      ConnectWiring
+        .makeWithLiveClusterState[F](
+          ctx.config.clusters,
+          ctx.policy,
+          ctx.config.rbac,
+          ctx.telemetry,
+          ctx.principals,
+          ctx.logger,
+          clusterStateOf = ctx.liveClusterStateLookup
+        )
+        .map(connectService =>
+          ctx.inProcess(ConnectApi.Id, connectService.routes, connectService.interceptors)
+        ),
+      KsqlWiring
+        .makeWithLiveClusterState[F](
+          ctx.config.clusters,
+          ctx.policy,
+          ctx.config.rbac,
+          ctx.config.streaming.cursorKey,
+          ctx.telemetry,
+          ctx.principals,
+          ctx.logger,
+          clusterStateOf = ctx.liveClusterStateLookup
+        )
+        .map(ksqlService => ctx.inProcess(KsqlApi.Id, ksqlService.routes, ksqlService.interceptors))
+    )
+
+  /** Independent `Resource`s for services (`topic`, `consumer`, `metrics`, `alerts`) that subscribe directly
+    * to the cluster service's live resolved profiles so dynamic cluster additions, updates, removals, and
+    * read-only toggles arrive without restart.
+    */
+  private def profileBackedServiceResources[F[_]: {Async, Parallel, Files}](
+      ctx: ServiceWiringContext[F]
+  ): List[Resource[F, ServiceClient[F]]] =
+    List(
+      TopicWiring
+        .fromProfiles[F](
+          ctx.profiles,
           ctx.config.rbac,
           ctx.config.topics.refreshInterval,
           ctx.config.topics.internalPrefix,
@@ -390,70 +451,10 @@ object AllInOneWiring {
           ctx.telemetry,
           ctx.principals,
           ctx.logger,
-          readOnlyOf = ctx.liveReadOnlyLookup,
-          scrapeTimeout = Some(ctx.config.topics.scrapeTimeout)
+          scrapeTimeout = Some(ctx.config.topics.scrapeTimeout),
+          listDefaults = TopicWiring.listDefaultsOf(ctx.config.topics)
         )
         .map(topicService => ctx.inProcess(TopicApi.Id, topicService.routes, topicService.interceptors)),
-      MessageWiring
-        .makeWithLiveReadOnly[F](
-          ctx.config.clusters,
-          ctx.policy,
-          ctx.config.rbac,
-          ctx.config.streaming.cursorKey,
-          ctx.telemetry,
-          ctx.principals,
-          ctx.logger,
-          readOnlyOf = ctx.liveReadOnlyLookup
-        )
-        .map(messageService =>
-          ctx.inProcess(MessageApi.Id, messageService.routes, messageService.interceptors)
-        ),
-      SchemaWiring
-        .makeWithLiveReadOnly[F](
-          ctx.config.clusters,
-          ctx.policy,
-          ctx.config.rbac,
-          ctx.telemetry,
-          ctx.principals,
-          ctx.logger,
-          readOnlyOf = ctx.liveReadOnlyLookup
-        )
-        .map(schemaService => ctx.inProcess(SchemaApi.Id, schemaService.routes, schemaService.interceptors)),
-      ConnectWiring
-        .makeWithLiveReadOnly[F](
-          ctx.config.clusters,
-          ctx.policy,
-          ctx.config.rbac,
-          ctx.telemetry,
-          ctx.principals,
-          ctx.logger,
-          readOnlyOf = ctx.liveReadOnlyLookup
-        )
-        .map(connectService =>
-          ctx.inProcess(ConnectApi.Id, connectService.routes, connectService.interceptors)
-        ),
-      KsqlWiring
-        .makeWithLiveReadOnly[F](
-          ctx.config.clusters,
-          ctx.policy,
-          ctx.config.rbac,
-          ctx.config.streaming.cursorKey,
-          ctx.telemetry,
-          ctx.principals,
-          ctx.logger,
-          readOnlyOf = ctx.liveReadOnlyLookup
-        )
-        .map(ksqlService => ctx.inProcess(KsqlApi.Id, ksqlService.routes, ksqlService.interceptors))
-    )
-
-  /** Independent `Resource`s for services (`consumer`, `metrics`, `alerts`) that subscribe directly to the
-    * cluster service's live resolved profiles so dynamic cluster additions, updates, removals, and read-only
-    * toggles arrive without restart.
-    */
-  private def profileBackedServiceResources[F[_]: {Async, Parallel, Files}](
-      ctx: ServiceWiringContext[F]
-  ): List[Resource[F, ServiceClient[F]]] =
-    List(
       ConsumerWiring
         .fromProfiles[F](
           ctx.profiles,
@@ -479,27 +480,44 @@ object AllInOneWiring {
         .map(metricsService =>
           ctx.inProcess(MetricsApi.Id, metricsService.routes, metricsService.interceptors)
         ),
-      (Resource.eval(logAlertThresholds[F](ctx.logger, ctx.config.alerts)) *>
-        AlertsWiring.fromProfiles[F](
+      AlertsWiring
+        .fromProfiles[F](
           ctx.profiles,
           ctx.collectorConfig,
           ctx.telemetry,
           ctx.principals,
           ctx.logger
-        )).map(alertsService => ctx.inProcess(AlertsApi.Id, alertsService.routes, alertsService.interceptors))
+        )
+        .map(alertsService => ctx.inProcess(AlertsApi.Id, alertsService.routes, alertsService.interceptors))
     )
 
-  /** Each cluster's `readOnly` as the cluster service currently resolves it, for the static-list services.
-    *
-    * A plain lookup rather than the `ClusterProfiles` port itself, so service `app` modules gain no edge to
-    * `services/cluster/client`: each service needs one boolean per cluster, and this is the one place that
-    * holds both modules. `None` for a cluster the snapshot does not hold, which leaves each service's static
-    * flag in force — including before the first fetch has completed.
+  /** Each cluster's `readOnly` as the cluster service currently resolves it, preserved for source/binary
+    * compatibility. New callers should prefer [[liveClusterState]], which distinguishes unloaded feeds from
+    * runtime cluster deletions.
     */
   private[allinone] def liveReadOnly[F[_]: Functor](
       profiles: ClusterProfiles[F]
   ): F[ClusterId => Option[Boolean]] =
     profiles.all.map(current => (cluster: ClusterId) => current.get(cluster).map(_.readOnly))
+
+  /** Health-aware live cluster overlay for static-list services (`message`, `schema`, `connect`, `ksql`),
+    * distinguishing [[LiveClusterState.Unloaded]] (before the first authoritative fetch succeeds) from
+    * [[LiveClusterState.Present]] and [[LiveClusterState.Removed]] (after an authoritative fetch succeeds and
+    * the cluster is absent).
+    */
+  private[allinone] def liveClusterState[F[_]: FlatMap](
+      profiles: ClusterProfiles[F]
+  ): F[ClusterId => LiveClusterState] =
+    profiles.health.flatMap { health =>
+      profiles.all.map { current => (cluster: ClusterId) =>
+        current.get(cluster) match {
+          case Some(profile) => LiveClusterState.Present(profile.readOnly)
+          case None =>
+            if health.lastSuccessAt.isDefined then LiveClusterState.Removed
+            else LiveClusterState.Unloaded
+        }
+      }
+    }
 
   /** Live gateway edge `ClusterFlags` derived from `profiles`, falling back to startup `clusters` only before
     * the first authoritative snapshot succeeds. Once `profiles.health.lastSuccessAt` is defined, a cluster
@@ -541,29 +559,15 @@ object AllInOneWiring {
     * INFO and not WARN: nothing is wrong with either answer. `source` is what an operator reads -- it says
     * whether these five numbers came out of their YAML or out of the jar.
     */
+  /** Delegates to [[AlertsWiring.logAlertThresholds]], retained as a public compatible helper while
+    * `AlertsWiring.makeWithEvaluator` owns emitting the line once during startup for both standalone and
+    * all-in-one deployments.
+    */
   def logAlertThresholds[F[_]](
       logger: StructuredLogger[F],
       alerts: AlertsConfig
-  ): F[Unit] = {
-    val tuned = alerts != AlertsConfig.Default
-    val thresholds = alerts.thresholds
-
-    logger.info(
-      Map(
-        "alerts.source" -> (if tuned then "kui.alerts" else "shipped defaults"),
-        "alerts.retention" -> alerts.retention.toString,
-        "alerts.evaluationInterval" -> alerts.evaluationInterval.toString,
-        "alerts.offlinePartitions" -> thresholds.offlinePartitions.toString,
-        "alerts.underReplicatedPartitions" -> thresholds.underReplicatedPartitions.toString,
-        "alerts.rebalanceDuration" -> thresholds.rebalanceDuration.toString,
-        "alerts.diskUsedWarningPercent" -> thresholds.diskUsedWarningPercent.toString,
-        "alerts.diskUsedCriticalPercent" -> thresholds.diskUsedCriticalPercent.toString
-      )
-    )(
-      if tuned then "alert thresholds taken from kui.alerts"
-      else "no kui.alerts section; the alert rules use the shipped default thresholds"
-    )
-  }
+  ): F[Unit] =
+    AlertsWiring.logAlertThresholds[F](logger, alerts)
 
   /** Says out loud which configured keys this deployment shape is not going to act on.
     *
@@ -576,7 +580,8 @@ object AllInOneWiring {
       config: AllInOneConfig
   ): F[Unit] =
     logger.warn(IgnoredPrincipalKeys).whenA(config.hasIgnoredPrincipalKeys) *>
-      logger.warn(IgnoredServiceUrls).whenA(config.hasIgnoredServiceUrls)
+      logger.warn(IgnoredServiceUrls).whenA(config.hasIgnoredServiceUrls) *>
+      logger.warn(IgnoredClusterProfiles).whenA(config.hasIgnoredClusterProfiles)
 
   /** The one INFO line this process writes as it starts.
     *

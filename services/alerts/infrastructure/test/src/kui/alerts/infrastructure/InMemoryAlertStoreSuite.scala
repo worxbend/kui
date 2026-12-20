@@ -598,4 +598,26 @@ final class InMemoryAlertStoreSuite extends CatsEffectSuite {
       assertEquals(nonWarmUp.last, ClusterId.unsafe(s"cluster-$overflowCount"))
     }
   }
+
+  test("acknowledging with an earlier wall-clock instant clamps resolution.at to openedAt") {
+    val open = event("broker-1:/var", at)
+    val skewedAt = at.minusSeconds(5)
+
+    store.use { held =>
+      for {
+        _ <- held.record(cluster, opening(List(open)), at)
+        blank <- held.acknowledge(cluster, open.id, skewedAt, "  ")
+        acked <- held.acknowledge(cluster, open.id, skewedAt, "ada")
+        feed <- held.feed(cluster, ada, 100, None)
+      } yield {
+        assertEquals(blank.left.map(_.code), Left(kui.kernel.error.ErrorCode.Validation))
+        val closed = acked.fold(err => fail(s"expected acknowledgement success, got $err"), identity)
+        assertEquals(closed.resolution.map(_.at), Some(open.openedAt))
+        assertEquals(closed.resolution.map(_.kind), Some(AlertResolutionKind.Acknowledged))
+        assertEquals(closed.resolution.flatMap(_.by), Some("ada"))
+        assertEquals(feed.openCount, 0)
+        assertEquals(feed.events.headOption.flatMap(_.resolution).map(_.at), Some(open.openedAt))
+      }
+    }
+  }
 }

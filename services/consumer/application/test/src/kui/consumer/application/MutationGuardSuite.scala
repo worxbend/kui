@@ -277,4 +277,56 @@ final class MutationGuardSuite extends KuiIOSuite {
       assertEquals(invalidated, Nil)
     }
   }
+
+  test("MutationGuard sanitizes control characters and caps length in logger MDC and invalidation reason") {
+    val injectedResource = "grp\r\nforged\u001b[31m\u0085\u2028\u2029" + ("x" * 600)
+    for {
+      written <- audit
+      readOnlyProfiles <- profiles(readOnly = true)
+      writableProfiles <- profiles(readOnly = false)
+      logger <- FakeStructuredLogger[IO]
+      invalidationReasons <- Ref.of[IO, List[String]](Nil)
+      snapshots = new GroupSnapshots[IO] {
+        def of(cluster: ClusterId): IO[Option[SnapshotCell[IO, GroupSnapshot]]] = IO.pure(None)
+        def all: IO[List[(ClusterId, SnapshotCell[IO, GroupSnapshot])]] = IO.pure(Nil)
+        def previousOf(cluster: ClusterId): IO[Option[GroupSnapshot]] = IO.pure(None)
+        def requestRefresh(cluster: ClusterId): IO[Boolean] = IO.pure(false)
+        def invalidate(cluster: ClusterId, reason: String): IO[Unit] = invalidationReasons.update(_ :+ reason)
+      }
+      readOnlyGuard = MutationGuard.make[IO](readOnlyProfiles, written, snapshots, logger)
+      writableGuard = MutationGuard.make[IO](writableProfiles, written, snapshots, logger)
+      _ <- readOnlyGuard.guard(
+        Principal.Anonymous,
+        Cluster,
+        MutationKind.DeleteGroup,
+        injectedResource,
+        Map.empty,
+        Map.empty
+      )(IO.pure(().asRight[KuiError]))
+      _ <- writableGuard.guard(
+        Principal.Anonymous,
+        Cluster,
+        MutationKind.DeleteGroup,
+        injectedResource,
+        Map.empty,
+        Map.empty
+      )(IO.pure(().asRight[KuiError]))
+      entries <- logger.entries
+      reasons <- invalidationReasons.get
+    } yield {
+      val loggedResource = entries.head.context.getOrElse("resource", fail("missing resource MDC"))
+      assert(loggedResource.endsWith("...(truncated)"), loggedResource)
+      assert(loggedResource.contains("grp\\r\\nforged\\u001b[31m\\u0085\\u2028\\u2029"), loggedResource)
+      assert(
+        !loggedResource.exists(c => Character.isISOControl(c) || c == '\u2028' || c == '\u2029'),
+        loggedResource
+      )
+      assertEquals(reasons.size, 1)
+      assert(reasons.head.endsWith("...(truncated)"), reasons.head)
+      assert(
+        !reasons.head.exists(c => Character.isISOControl(c) || c == '\u2028' || c == '\u2029'),
+        reasons.head
+      )
+    }
+  }
 }

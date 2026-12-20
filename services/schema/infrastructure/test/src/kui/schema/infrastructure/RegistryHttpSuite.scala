@@ -946,4 +946,32 @@ final class RegistryHttpSuite extends KuiIOSuite {
       assertEquals(ctrlOnly409.left.toOption.map(_.details), Some(Nil))
     }
   }
+
+  test("summary short-circuits and never calls GET /config/{subject} when GET /versions/latest fails") {
+    for {
+      asked <- Ref.of[IO, List[String]](Nil)
+      backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF { request =>
+          val path = "/" + request.uri.path.mkString("/")
+          asked.update(_ :+ path).as {
+            path match {
+              case "/subjects/orders-value/versions" =>
+                ResponseStub.adjust("[1,2]", StatusCode.Ok): sttp.client4.Response[StubBody]
+              case "/subjects/orders-value/versions/latest" =>
+                ResponseStub.adjust("", StatusCode.ServiceUnavailable): sttp.client4.Response[StubBody]
+              case _ =>
+                ResponseStub.adjust(
+                  """{"compatibilityLevel":"FULL"}""",
+                  StatusCode.Ok
+                ): sttp.client4.Response[StubBody]
+            }
+          }
+        }
+      result <- new RegistryHttp[IO](backend, base, RegistryCredentials.anonymous[IO]).summary(orders)
+      paths <- asked.get
+    } yield {
+      assertEquals(result.left.map(_.code), Left(ErrorCode.UpstreamUnusable))
+      assertEquals(paths, List("/subjects/orders-value/versions", "/subjects/orders-value/versions/latest"))
+    }
+  }
 }

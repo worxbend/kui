@@ -42,10 +42,15 @@ private[tools] object GeneratorCli {
     loop(0, None, checkOnly = false)
   }
 
+  final private case class ConfinedTarget(path: Path, realRoot: Path)
+
   /** Confines `target` inside `root.toRealPath()`, refusing path traversal, symlinked targets, and any
     * existing ancestor whose real path escapes the workspace root.
     */
   def confineTarget(target: Path, root: Path): Either[String, Path] =
+    confine(target, root).map(_.path)
+
+  private def confine(target: Path, root: Path): Either[String, ConfinedTarget] =
     for {
       realRoot <- Try(root.toAbsolutePath.normalize.toRealPath()).toEither.left.map(err =>
         s"cannot resolve workspace root '$root': ${err.getMessage}"
@@ -94,31 +99,80 @@ private[tools] object GeneratorCli {
         (),
         s"refused target path '$target': ancestor escapes workspace root '$realRoot'"
       )
-    } yield underRealRoot
+    } yield ConfinedTarget(underRealRoot, realRoot)
 
-  def readUtf8(confinedTarget: Path): Option[String] =
-    Option.when(
-      Files.exists(confinedTarget, LinkOption.NOFOLLOW_LINKS) &&
-        Files.isRegularFile(confinedTarget, LinkOption.NOFOLLOW_LINKS)
-    )(new String(Files.readAllBytes(confinedTarget), StandardCharsets.UTF_8))
+  /** Reads an existing regular file under `confinedTarget` as UTF-8, returning `Right(None)` when absent and
+    * `Left` instead of throwing when the read fails (e.g., unreadable permissions or TOCTOU unlink).
+    */
+  def readUtf8Either(confinedTarget: Path): Either[String, Option[String]] =
+    if !Files.exists(confinedTarget, LinkOption.NOFOLLOW_LINKS) ||
+      !Files.isRegularFile(confinedTarget, LinkOption.NOFOLLOW_LINKS)
+    then Right(None)
+    else
+      Try(new String(Files.readAllBytes(confinedTarget), StandardCharsets.UTF_8)).toEither.left
+        .map(err => s"failed to read '$confinedTarget': ${err.getMessage}")
+        .map(Some(_))
 
   def writeUtf8(target: Path, root: Path, content: String): Either[String, Unit] =
-    confineTarget(target, root).flatMap { confined =>
-      Try {
-        val realRoot = root.toAbsolutePath.normalize.toRealPath()
-        Option(confined.getParent).foreach { parent =>
-          val _ = Files.createDirectories(parent)
+    confine(target, root).flatMap(writeConfinedUtf8(target, _, content))
+
+  private def writeConfinedUtf8(
+      displayTarget: Path,
+      confined: ConfinedTarget,
+      content: String
+  ): Either[String, Unit] =
+    Try {
+      Option(confined.path.getParent).foreach { parent =>
+        val _ = Files.createDirectories(parent)
+      }
+      val parentSafe =
+        Option(confined.path.getParent).forall(p => p.toRealPath().startsWith(confined.realRoot))
+      if !parentSafe || Files.isSymbolicLink(confined.path) then
+        Left(s"refused target path '$displayTarget': escapes workspace root '${confined.realRoot}'")
+      else {
+        val _ = Files.write(confined.path, content.getBytes(StandardCharsets.UTF_8))
+        Right(())
+      }
+    }.toEither.left
+      .map(err => s"failed to write '$displayTarget': ${err.getMessage}")
+      .flatten
+
+  /** Shared CLI execution pipeline for code/doc generators: parses arguments, confines the target once, reads
+    * the existing file lazily only in `--check` mode, delegates the decision, and performs the post-directory
+    * symlink/real-path check before writing.
+    */
+  def run[O](
+      args: Array[String],
+      root: Path,
+      defaultTarget: Path,
+      decide: (Path, Boolean, Option[String]) => O,
+      writeOf: O => Option[String],
+      onError: String => O
+  ): O =
+    parseArgs(args, defaultTarget) match {
+      case Left(problem) => onError(problem)
+      case Right(parsed) =>
+        confine(parsed.target, root) match {
+          case Left(problem) => onError(problem)
+          case Right(confined) =>
+            val committedResult =
+              if parsed.checkOnly then readUtf8Either(confined.path)
+              else Right(None)
+
+            committedResult match {
+              case Left(problem) => onError(problem)
+              case Right(committed) =>
+                val outcome = decide(parsed.target, parsed.checkOnly, committed)
+                writeOf(outcome) match {
+                  case None => outcome
+                  case Some(content) =>
+                    writeConfinedUtf8(parsed.target, confined, content) match {
+                      case Right(()) => outcome
+                      case Left(problem) => onError(problem)
+                    }
+                }
+            }
         }
-        val parentSafe = Option(confined.getParent).forall(p => p.toRealPath().startsWith(realRoot))
-        if !parentSafe || Files.isSymbolicLink(confined) then
-          Left(s"refused target path '$target': escapes workspace root '$realRoot'")
-        else {
-          val _ = Files.write(confined, content.getBytes(StandardCharsets.UTF_8))
-          Right(())
-        }
-      }.toEither.left
-        .map(err => s"failed to write '$target': ${err.getMessage}")
-        .flatten
     }
 
   private def nearestExistingAncestor(path: Path): Option[Path] = {

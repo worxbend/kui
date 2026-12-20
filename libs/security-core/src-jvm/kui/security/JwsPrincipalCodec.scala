@@ -206,7 +206,9 @@ object JwsPrincipalCodec {
           .toRight(PrincipalError.UnknownKeyId(kid.getOrElse("")))
         _ <- verifySignatureWithAny(jws, candidates)
         _ <- Either.cond(
-          Option(jws.getHeader.getCustomParam("iss")).map(_.toString).contains(issuer),
+          Option(jws.getHeader.getCustomParam("iss"))
+            .collect { case value: String => value }
+            .contains(issuer),
           (),
           PrincipalError.Malformed("the token was not minted by this issuer")
         )

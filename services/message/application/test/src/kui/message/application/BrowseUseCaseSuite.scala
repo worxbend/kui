@@ -1466,4 +1466,15 @@ final class BrowseUseCaseSuite extends KuiIOSuite {
       assertEquals(records.head.decodeErrors, List(DecodeError(Target.Value, avro, "Unknown magic byte")))
     }
   }
+
+  test("browse byte accounting clamps negative raw record sizes to zero") {
+    val withNegativeSizes = raw(0L, "payload").copy(keySize = -1, valueSize = -1, headersSize = -5)
+    val normal = raw(1L, "abc").copy(keySize = 2, valueSize = 3, headersSize = 4)
+
+    events(useCase(List(Right(withNegativeSizes), Right(normal))), request(limit = 10)).map { produced =>
+      val consumed = produced.collect { case c: BrowseEvent.Consumed => c }.last
+      assertEquals(consumed.read, 2L)
+      assertEquals(consumed.bytes, 9L)
+    }
+  }
 }

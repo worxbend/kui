@@ -78,7 +78,7 @@ final class RegistryHttp[F[_]: Async](
     Uri.parse(baseUrl.value).getOrElse(uri"http://schema-registry.invalid").withWholePath("")
 
   def subjects: F[Either[KuiError, List[Subject]]] =
-    get(root.addPath("subjects")).map(_.flatMap {
+    get(root.addPath(SubjectsPath)).map(_.flatMap {
       // A registry with no subjects answers `[]`; a 404 here is not "no subjects", it is a URL that is not
       // a Schema Registry at all — most often a proxy or an ingress pointed at the wrong service.
       case None => Left(notARegistry("GET /subjects answered 404"))
@@ -110,25 +110,26 @@ final class RegistryHttp[F[_]: Async](
         case Left(error) => error.asLeft[Option[SubjectSummary]].pure[F]
         case Right(None) => none[SubjectSummary].asRight[KuiError].pure[F]
         case Right(Some(numbers)) =>
-          (schema(subject, VersionSelector.Latest), subjectCompatibility(subject)).tupled.map {
-            case (Left(error), _) => error.asLeft[Option[SubjectSummary]]
-            case (_, Left(error)) => error.asLeft[Option[SubjectSummary]]
-            case (Right(latest), Right(ownLevel)) =>
-              SubjectSummary(
-                subject = subject,
-                // Absent when the latest version went away between the two requests. The count still
-                // stands: it was measured, and a row with a count and no format says exactly that.
-                format = latest.map(_.format),
-                versionCount = Some(numbers.size),
-                compatibility = ownLevel.map(SubjectCompatibility.own)
-              ).some.asRight[KuiError]
+          schema(subject, VersionSelector.Latest).flatMap {
+            case Left(error) => error.asLeft[Option[SubjectSummary]].pure[F]
+            case Right(latest) =>
+              subjectCompatibility(subject).map(_.map { ownLevel =>
+                SubjectSummary(
+                  subject = subject,
+                  // Absent when the latest version went away between the two requests. The count still
+                  // stands: it was measured, and a row with a count and no format says exactly that.
+                  format = latest.map(_.format),
+                  versionCount = Some(numbers.size),
+                  compatibility = ownLevel.map(SubjectCompatibility.own)
+                ).some
+              })
           }
       }
     }
 
   def versions(subject: Subject): F[Either[KuiError, Option[List[SchemaVersion]]]] =
     withValidSubject(subject) { valid =>
-      get(root.addPath("subjects", valid, "versions")).map(_.flatMap {
+      get(root.addPath(SubjectsPath, valid, VersionsPath)).map(_.flatMap {
         case None => Right(None)
         case Some(body) =>
           decode[List[Int]](body, "a JSON array of version numbers").map(numbers =>
@@ -139,14 +140,14 @@ final class RegistryHttp[F[_]: Async](
 
   def schema(subject: Subject, version: VersionSelector): F[Either[KuiError, Option[RegisteredSchema]]] =
     withValidSubject(subject) { valid =>
-      get(root.addPath("subjects", valid, "versions", version.path)).map(_.flatMap {
+      get(root.addPath(SubjectsPath, valid, VersionsPath, version.path)).map(_.flatMap {
         case None => Right(None)
         case Some(body) => parseSchema(body, subject).map(Some(_))
       })
     }
 
   def globalCompatibility: F[Either[KuiError, CompatibilityLevel]] =
-    get(root.addPath("config")).map(_.flatMap {
+    get(root.addPath(ConfigPath)).map(_.flatMap {
       // No global level has ever been set, so the registry's own default is in force. That is a fact, not
       // an absence: `BACKWARD` is what the registry will apply to the next registration.
       case None => Right(CompatibilityLevel.RegistryDefault)
@@ -159,7 +160,7 @@ final class RegistryHttp[F[_]: Async](
     // subject that does not exist at all; the two are told apart by the caller, which has already looked
     // the subject up, rather than by a second request from here.
     withValidSubject(subject) { valid =>
-      get(root.addPath("config", valid)).map(_.flatMap {
+      get(root.addPath(ConfigPath, valid)).map(_.flatMap {
         case None => Right(None)
         case Some(body) => parseLevel(body)
       })
@@ -187,7 +188,7 @@ final class RegistryHttp[F[_]: Async](
     withValidSubject(subject) { valid =>
       val body = schemaBody(proposed)
 
-      post(root.addPath("subjects", valid, "versions"), body, RegisteredField).flatMap {
+      post(root.addPath(SubjectsPath, valid, VersionsPath), body, RegisteredField).flatMap {
         // A 404 on registration is not an absence: the subject is *created* by this call, so there is nothing
         // that could be missing. It is the same misconfigured address `subjects` reports.
         case Left(error) => error.asLeft[RegisteredVersion].pure[F]
@@ -213,7 +214,7 @@ final class RegistryHttp[F[_]: Async](
     * be a lie about what happened to the operator's schema.
     */
   private def lookupVersion(validSubject: String, body: Json): F[Option[SchemaVersion]] =
-    post(root.addPath("subjects", validSubject), body).map {
+    post(root.addPath(SubjectsPath, validSubject), body).map {
       case Right(Some(answer)) =>
         parser
           .parse(answer)
@@ -224,7 +225,7 @@ final class RegistryHttp[F[_]: Async](
     }
 
   private def parseId(body: String): Either[KuiError, SchemaId] =
-    parser.parse(body).left.map(_ => malformed("it is not JSON")).flatMap { json =>
+    parser.parse(body).left.map(_ => malformed(NotJsonReason)).flatMap { json =>
       json.hcursor
         .get[Int]("id")
         .left
@@ -233,10 +234,10 @@ final class RegistryHttp[F[_]: Async](
     }
 
   def setGlobalCompatibility(level: CompatibilityLevel): F[Either[KuiError, Unit]] =
-    put(root.addPath("config"), levelBody(level)).map(_.void)
+    put(root.addPath(ConfigPath), levelBody(level)).map(_.void)
 
   def setSubjectCompatibility(subject: Subject, level: CompatibilityLevel): F[Either[KuiError, Unit]] =
-    withValidSubject(subject)(valid => put(root.addPath("config", valid), levelBody(level)).map(_.void))
+    withValidSubject(subject)(valid => put(root.addPath(ConfigPath, valid), levelBody(level)).map(_.void))
 
   def checkCompatibility(
       subject: Subject,
@@ -245,7 +246,7 @@ final class RegistryHttp[F[_]: Async](
   ): F[Either[KuiError, Option[CompatibilityVerdict]]] =
     withValidSubject(subject) { valid =>
       val uri = root
-        .addPath("compatibility", "subjects", valid, "versions", version.path)
+        .addPath("compatibility", SubjectsPath, valid, VersionsPath, version.path)
         // Without this the registry answers a bare `{"is_compatible": false}` and the operator is told
         // "no" with no reason, which is the least useful possible answer to "why will this not register".
         .addParam("verbose", "true")
@@ -352,7 +353,7 @@ final class RegistryHttp[F[_]: Async](
     parser.decode[A](body).left.map(_ => malformed(s"it is not $expected"))
 
   private def parseSchema(body: String, subject: Subject): Either[KuiError, RegisteredSchema] =
-    parser.parse(body).left.map(_ => malformed("it is not JSON")).flatMap { json =>
+    parser.parse(body).left.map(_ => malformed(NotJsonReason)).flatMap { json =>
       val cursor = json.hcursor
       for {
         definition <- cursor
@@ -401,7 +402,7 @@ final class RegistryHttp[F[_]: Async](
     * override has been deleted. Non-object JSON or non-string level values fail closed.
     */
   private def parseLevel(body: String): Either[KuiError, Option[CompatibilityLevel]] =
-    parser.parse(body).left.map(_ => malformed("it is not JSON")).flatMap { json =>
+    parser.parse(body).left.map(_ => malformed(NotJsonReason)).flatMap { json =>
       json.asObject.toRight(malformed("it is not a JSON object")).flatMap { obj =>
         val field = obj("compatibilityLevel").filterNot(_.isNull).orElse(obj("compatibility"))
         field match {
@@ -427,7 +428,7 @@ final class RegistryHttp[F[_]: Async](
     }
 
   private def parseVerdict(body: String): Either[KuiError, CompatibilityVerdict] =
-    parser.parse(body).left.map(_ => malformed("it is not JSON")).flatMap { json =>
+    parser.parse(body).left.map(_ => malformed(NotJsonReason)).flatMap { json =>
       val cursor = json.hcursor
       cursor
         .get[Boolean]("is_compatible")
@@ -560,6 +561,11 @@ object RegistryHttp {
 
   /** Default ceiling for one Schema Registry HTTP response body. */
   val DefaultMaxResponseBytes: Long = 10L * 1024L * 1024L
+
+  private val SubjectsPath: String = "subjects"
+  private val VersionsPath: String = "versions"
+  private val ConfigPath: String = "config"
+  private val NotJsonReason: String = "it is not JSON"
 
   private val MaxUpstreamMessageLength: Int = 1024
 

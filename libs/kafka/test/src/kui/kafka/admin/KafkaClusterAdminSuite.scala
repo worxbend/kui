@@ -2,7 +2,7 @@ package kui.kafka.admin
 
 import java.lang.reflect.{InvocationHandler, Method, Proxy}
 import java.time.Instant
-import java.util.concurrent.{CompletionException, CopyOnWriteArrayList}
+import java.util.concurrent.{CompletableFuture, CompletionException, CopyOnWriteArrayList}
 import java.util.{List as JList, Map as JMap, Set as JSet}
 
 import scala.concurrent.duration.*
@@ -294,6 +294,47 @@ final class KafkaClusterAdminSuite extends KuiIOSuite {
         nullResult.map(_.skipped),
         Right(Map(broker1 -> SkipReason.NotFound("LogDirNotFound")))
       )
+    }
+  }
+
+  test("describeLogDirs cancels pending KafkaFuture when fiber is cancelled") {
+    val registered = new CompletableFuture[Unit]()
+    val pendingFuture = new KafkaFutureImpl[JMap[String, LogDirDescription]]() {
+      override def whenComplete(
+          biConsumer: KafkaFuture.BiConsumer[? >: JMap[String, LogDirDescription], ? >: Throwable]
+      ): KafkaFuture[JMap[String, LogDirDescription]] = {
+        val next = super.whenComplete(biConsumer)
+        val _ = registered.complete(())
+        next
+      }
+    }
+
+    val admin = adminWith { case ("describeLogDirs", _) =>
+      KuiTestAdminResults.describeLogDirs(JMap.of(Integer.valueOf(broker1.value), pendingFuture))
+    }
+
+    for {
+      fiber <- KafkaClusterAdmin[IO](StubAdmin.pool(admin))
+        .describeLogDirs(connection(), Set(broker1))
+        .start
+      _ <- IO.fromCompletableFuture(IO.pure(registered))
+      _ <- fiber.cancel
+      cancelled <- IO(pendingFuture.isCancelled)
+    } yield assert(cancelled, "pending describeLogDirs future was not cancelled on fiber cancellation")
+  }
+
+  test("describeLogDirs cancels stray pending futures when requested broker is absent") {
+    for {
+      strayFuture <- IO(new KafkaFutureImpl[JMap[String, LogDirDescription]]())
+      admin = adminWith { case ("describeLogDirs", _) =>
+        KuiTestAdminResults.describeLogDirs(JMap.of(Integer.valueOf(broker2.value), strayFuture))
+      }
+      result <- KafkaClusterAdmin[IO](StubAdmin.pool(admin)).describeLogDirs(connection(), Set(broker1))
+      strayCancelled <- IO(strayFuture.isCancelled)
+    } yield {
+      assertEquals(result.map(_.values), Right(Map.empty[BrokerId, List[LogDir]]))
+      assertEquals(result.map(_.skipped), Right(Map(broker1 -> SkipReason.NotFound("LogDirNotFound"))))
+      assert(strayCancelled, "stray pending future for another broker was left uncancelled")
     }
   }
 

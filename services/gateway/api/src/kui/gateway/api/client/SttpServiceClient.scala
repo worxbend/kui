@@ -317,10 +317,13 @@ object SttpServiceClient {
     def call[I, O](endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, O, Any], input: I)(
         ctx: CallContext
     ): F[Either[KuiError, O]] = {
-      def build(token: SignedPrincipal): Request[DecodeResult[Either[ErrorEnvelope, O]]] =
-        UpstreamClient.withExactEndpointPath(
+      def build(token: SignedPrincipal): Request[DecodeResult[Either[ErrorEnvelope, O]]] = {
+        val raw = UpstreamClient.withExactEndpointPath(
           interpreter.toSecureRequest(endpoint, baseUri).apply(token).apply(input)
         )
+        val uri = filterQueryParams(raw.uri, ctx)
+        if uri == raw.uri then raw else raw.method(raw.method, uri)
+      }
 
       val draft = build(Placeholder)
       signed(draft, ctx).flatMap { token =>
@@ -373,7 +376,9 @@ object SttpServiceClient {
     def callPublic[I, O](endpoint: PublicEndpoint[I, ErrorEnvelope, O, Any], input: I)(
         ctx: CallContext
     ): F[Either[KuiError, O]] = {
-      val ready = UpstreamClient.withExactEndpointPath(interpreter.toRequest(endpoint, baseUri).apply(input))
+      val raw = UpstreamClient.withExactEndpointPath(interpreter.toRequest(endpoint, baseUri).apply(input))
+      val uri = filterQueryParams(raw.uri, ctx)
+      val ready = if uri == raw.uri then raw else raw.method(raw.method, uri)
       send(decorate(ready, ctx)).map {
         case Left(error) => Left(error)
         case Right(response) => decoded(response.code.code, response.body)
@@ -400,14 +405,17 @@ object SttpServiceClient {
         case Some(streamBackend) =>
           def build(
               token: SignedPrincipal
-          ): StreamRequest[DecodeResult[Either[ErrorEnvelope, Stream[F, Byte]]], Fs2Streams[F]] =
-            streamInterpreter
+          ): StreamRequest[DecodeResult[Either[ErrorEnvelope, Stream[F, Byte]]], Fs2Streams[F]] = {
+            val raw = streamInterpreter
               .toSecureRequest[SignedPrincipal, I, ErrorEnvelope, Stream[F, Byte], Fs2Streams[F]](
                 endpoint,
                 baseUri
               )
               .apply(token)
               .apply(input)
+            val uri = filterQueryParams(raw.uri, ctx)
+            if uri == raw.uri then raw else raw.method(raw.method, uri)
+          }
 
           val draft = build(Placeholder)
           Stream
@@ -601,6 +609,19 @@ object SttpServiceClient {
             )
           )
         )
+      }
+
+    private def filterQueryParams(uri: sttp.model.Uri, ctx: CallContext): sttp.model.Uri =
+      ctx.presentQueryKeys match {
+        case None => uri
+        case Some(present) =>
+          val filtered = uri.querySegments.filter {
+            case sttp.model.Uri.QuerySegment.KeyValue(key, _, _, _) => present.contains(key)
+            case sttp.model.Uri.QuerySegment.Value(value, _) => present.contains(value)
+            case _: sttp.model.Uri.QuerySegment.Plain => true
+          }
+          if filtered.size == uri.querySegments.size then uri
+          else uri.copy(querySegments = filtered)
       }
 
     private def decorate[O, R](

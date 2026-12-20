@@ -15,10 +15,9 @@ import org.apache.kafka.common.errors.{
 import org.apache.kafka.common.internals.KafkaFutureImpl
 import org.apache.kafka.common.{KafkaFuture, Node, TopicPartitionInfo, Uuid}
 
-import kui.alerts.domain.{FactReading, PartitionFacts}
-import kui.kafka.admin.{ClusterAdmin, GroupAdmin, GroupListingResult}
-import kui.kafka.{AdminClientPool, AdminMetrics, ClientId, SkipReason}
-import kui.kernel.ClusterId
+import kui.alerts.domain.{FactReading, LogDirectoryFact, PartitionFacts}
+import kui.kafka.admin.{ClusterAdmin, ClusterDescription, GroupAdmin, GroupListingResult, KafkaNode, LogDir}
+import kui.kafka.{AdminClientPool, AdminMetrics, BatchResult, ClientId, SkipReason}
 import kui.kernel.cluster.{
   AdminTuning,
   BootstrapServers,
@@ -26,7 +25,8 @@ import kui.kernel.cluster.{
   ClusterConnection,
   ClusterSecurity
 }
-import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
+import kui.kernel.{BrokerId, ClusterId}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -325,6 +325,143 @@ final class KafkaClusterFactsReadSuite extends KuiIOSuite {
         assert(error.isInstanceOf[InfrastructureError], s"expected InfrastructureError, got $error")
         assertEquals(error.isInstanceOf[InfrastructureError], KuiError.isInfrastructure(error.code))
       case other => fail(s"expected FactReading.Unreadable, got $other")
+    }
+  }
+
+  private def readDirectories(
+      brokers: List[BrokerId],
+      logDirsResult: Either[KuiError, BatchResult[BrokerId, List[LogDir]]]
+  ): IO[FactReading[List[LogDirectoryFact]]] = {
+    val emptyAdmin = admin(Nil, futures())
+    val description: Either[KuiError, ClusterDescription] = Right(
+      ClusterDescription(
+        kafkaClusterId = None,
+        controller = None,
+        nodes = brokers.map(broker => KafkaNode(broker, s"broker-${broker.value}.example", 9092, None)),
+        authorizedOperations = None
+      )
+    )
+    val clusterAdmin: ClusterAdmin[IO] = {
+      val handler: InvocationHandler = (_: Any, method: Method, _: Array[AnyRef]) =>
+        method.getName match {
+          case "describeCluster" => IO.pure(description)
+          case "describeLogDirs" => IO.pure(logDirsResult)
+          case "toString" => "StubClusterAdmin"
+          case "hashCode" => Integer.valueOf(3)
+          case "equals" => java.lang.Boolean.FALSE
+          case other => throw new UnsupportedOperationException(s"unexpected ClusterAdmin call '$other'")
+        }
+      Proxy
+        .newProxyInstance(
+          classOf[ClusterAdmin[IO]].getClassLoader,
+          Array(classOf[ClusterAdmin[IO]]),
+          handler
+        )
+        .asInstanceOf[ClusterAdmin[IO]]
+    }
+
+    for {
+      recorded <- Ref.of[IO, List[(String, Boolean)]](Nil)
+      logger <- FakeStructuredLogger[IO]
+      factory: AdminClientPool.Factory[IO] = (_: ClusterConnection, _: ClientId, _: ClientProperties) =>
+        Resource.pure(emptyAdmin)
+      reading <- AdminClientPool.resourceWith[IO](new RecordingMetrics(recorded), factory).use { pool =>
+        val facts = new KafkaClusterFacts[IO](
+          id,
+          connection,
+          clusterAdmin,
+          refusing(classOf[GroupAdmin[IO]]),
+          pool,
+          logger
+        )
+        facts.read(id).map(_.logDirectories)
+      }
+    } yield reading
+  }
+
+  test("all-broker ACL refusal on describeLogDirs surfaces as Unreadable Forbidden, not Read(Nil)") {
+    val b1 = BrokerId.unsafe(1)
+    val b2 = BrokerId.unsafe(2)
+    val skipped = BatchResult.allSkipped[BrokerId, List[LogDir]](
+      Set(b1, b2),
+      SkipReason.NotAuthorized("no DESCRIBE on cluster")
+    )
+
+    readDirectories(List(b1, b2), Right(skipped)).map {
+      case FactReading.Unreadable(error: ApplicationError.Forbidden) =>
+        assertEquals(error.code, ErrorCode.Forbidden)
+        assert(error.message.contains(id.value), error.message)
+      case other => fail(s"expected FactReading.Unreadable(Forbidden), got $other")
+    }
+  }
+
+  test("all-broker UnsupportedVersionException on describeLogDirs surfaces as Unreadable Unsupported") {
+    val b1 = BrokerId.unsafe(1)
+    val b2 = BrokerId.unsafe(2)
+    val skipped = BatchResult.allSkipped[BrokerId, List[LogDir]](
+      Set(b1, b2),
+      SkipReason.Unsupported("describeLogDirs")
+    )
+
+    readDirectories(List(b1, b2), Right(skipped)).map {
+      case FactReading.Unreadable(error: ApplicationError.Unsupported) =>
+        assertEquals(error.code, ErrorCode.Unsupported)
+        assertEquals(error.feature, "describeLogDirs")
+      case other => fail(s"expected FactReading.Unreadable(Unsupported), got $other")
+    }
+  }
+
+  test("total-skip describeLogDirs preserves uniform Failed code and uses deterministic broker ordering") {
+    val b1 = BrokerId.unsafe(1)
+    val b2 = BrokerId.unsafe(2)
+    val uniformTimeout = BatchResult[BrokerId, List[LogDir]](
+      values = Map.empty,
+      skipped = Map(
+        b2 -> SkipReason.Failed(ErrorCode.Timeout, "broker 2 timed out"),
+        b1 -> SkipReason.Failed(ErrorCode.Timeout, "broker 1 timed out")
+      )
+    )
+    val mixed = BatchResult[BrokerId, List[LogDir]](
+      values = Map.empty,
+      skipped = Map(
+        b2 -> SkipReason.Unsupported("describeLogDirs"),
+        b1 -> SkipReason.NotAuthorized("no DESCRIBE on broker 1")
+      )
+    )
+
+    for {
+      timeoutReading <- readDirectories(List(b1, b2), Right(uniformTimeout))
+      mixedReading <- readDirectories(List(b1, b2), Right(mixed))
+    } yield {
+      timeoutReading match {
+        case FactReading.Unreadable(error) =>
+          assertEquals(error.code, ErrorCode.Timeout)
+          assert(error.isInstanceOf[InfrastructureError], s"expected InfrastructureError, got $error")
+          assert(error.message.contains("broker 1 timed out"), error.message)
+        case other => fail(s"expected FactReading.Unreadable(Timeout), got $other")
+      }
+      mixedReading match {
+        case FactReading.Unreadable(error) =>
+          assertEquals(error.code, ErrorCode.UpstreamUnavailable)
+          assert(error.isInstanceOf[InfrastructureError], s"expected InfrastructureError, got $error")
+          assert(error.message.contains("no DESCRIBE on broker 1"), error.message)
+        case other => fail(s"expected FactReading.Unreadable(UpstreamUnavailable), got $other")
+      }
+    }
+  }
+
+  test("partial describeLogDirs success keeps readable brokers even when another broker is skipped") {
+    val b1 = BrokerId.unsafe(1)
+    val b2 = BrokerId.unsafe(2)
+    val partial = BatchResult[BrokerId, List[LogDir]](
+      values = Map(b1 -> List(LogDir("/var/lib/kafka", None, Some(1000L), Some(200L), Nil))),
+      skipped = Map(b2 -> SkipReason.NotAuthorized("no DESCRIBE on broker 2"))
+    )
+
+    readDirectories(List(b1, b2), Right(partial)).map {
+      case FactReading.Read(dirs) =>
+        assertEquals(dirs, List(LogDirectoryFact(b1, "/var/lib/kafka", Some(80))))
+      case other => fail(s"expected FactReading.Read, got $other")
     }
   }
 }

@@ -1,18 +1,18 @@
 package kui.filter
 
 import java.lang.reflect.{InvocationHandler, Method, Proxy}
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 
 import scala.concurrent.duration.*
 
-import cats.effect.{IO, Ref, Resource}
+import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
 import dev.cel.common.CelAbstractSyntaxTree
 import dev.cel.compiler.CelCompiler
 import dev.cel.runtime.CelRuntime
 
-import kui.cache.{BoundedCache, CacheMetrics}
+import kui.cache.{BoundedCache, CacheMetrics, CacheStats, TypedBoundedCache}
 import kui.kernel.ClusterId
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.testkit.KuiIOSuite
@@ -460,55 +460,88 @@ final class CelFilterEngineSuite extends KuiIOSuite {
   }
 
   test("an evaluation that outruns the deadline is a Timeout, not a hang") {
-    // W11-A1: this case used to accept `Right(_)` as well as `Left(Timeout)` — "a trivial program can
-    // legitimately finish inside a one-nanosecond window" — which made it an assertion with no failing
-    // input at all. Deleting `.timeoutTo(limits.evaluationDeadline, ...)` from `CelFilterEngine` left both
-    // `libs.filter.test` (33 cases) and `services.message.__.test` (1,442 targets) green, and with it goes
-    // the whole per-record budget: `FilterError.Timeout` becomes unreachable, `consecutiveTimeoutLimit`
-    // becomes unreachable, and a browse spends its entire deadline inside one user's expression.
-    //
-    // The repair is to stop asking one evaluation to be slow and to ask a *population* instead. A
-    // one-nanosecond deadline cannot be met fifty times in a row by anything that has to cross the
-    // scheduler; a deadline that is not applied is met every time. Both directions are asserted, so a
-    // mutation that makes everything time out fails here too.
-    val instant = FilterLimits.default.copy(evaluationDeadline = 1.nanosecond)
-    val attempts = 50
+    val deadline = FilterLimits.default.copy(evaluationDeadline = 25.millis)
+    val entered = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    val parkedDone = new CountDownLatch(1)
+    val interrupted = new AtomicBoolean(false)
 
-    def runAll(limits: FilterLimits, metrics: FilterMetrics[IO]): IO[List[Either[FilterError, Boolean]]] =
-      countedEngine(metrics, limits).use { port =>
+    val stallingRuntime = interceptingRuntime { ast =>
+      val delegateProgram = CelEnvironment.runtime.createProgram(ast)
+      val programHandler = new InvocationHandler {
+        def invoke(proxy: Object, method: Method, args: Array[Object]): Object =
+          if method.getName == "eval" then {
+            entered.countDown()
+            try {
+              val _ = release.await()
+              java.lang.Boolean.TRUE
+            } catch {
+              case _: InterruptedException =>
+                interrupted.set(true)
+                Thread.currentThread().interrupt()
+                java.lang.Boolean.FALSE
+            } finally parkedDone.countDown()
+          } else method.invoke(delegateProgram, args*)
+      }
+      Proxy
+        .newProxyInstance(
+          classOf[CelRuntime.Program].getClassLoader,
+          Array(classOf[CelRuntime.Program]),
+          programHandler
+        )
+        .asInstanceOf[CelRuntime.Program]
+    }
+
+    val testProgram = for {
+      slowCount <- counting
+      slowResult <- BoundedCache
+        .makeEither[IO, String, KuiError, CelFilterEngine.PreparedProgram](
+          "filter.programs",
+          cluster,
+          deadline.cacheSize,
+          Some(deadline.cacheTtl),
+          CacheMetrics.noop[IO]
+        )
+        .use { cache =>
+          val port = CelFilterEngine.fromCache[IO](
+            deadline,
+            slowCount.metrics,
+            cache,
+            CelEnvironment.compiler,
+            stallingRuntime
+          )
+          for {
+            id <- orFail(port.register("record.partition == 3"))
+            predicate <- orFail(port.predicate(id, None))
+            result <- predicate.test(record)
+          } yield result
+        }
+      exitedCleanly <- IO.interruptible(parkedDone.await(5L, TimeUnit.SECONDS))
+      slowCalls <- slowCount.calls.get
+      fastCount <- counting
+      fastResult <- countedEngine(fastCount.metrics, generous).use { port =>
         for {
           id <- orFail(port.register("record.partition == 3"))
           predicate <- orFail(port.predicate(id, None))
-          results <- List.fill(attempts)(()).traverse(_ => predicate.test(record))
-        } yield results
+          result <- predicate.test(record)
+        } yield result
       }
-
-    for {
-      impatientCount <- counting
-      impatient <- runAll(instant, impatientCount.metrics)
-      impatientCalls <- impatientCount.calls.get
-      patientCount <- counting
-      patient <- runAll(generous, patientCount.metrics)
-      patientCalls <- patientCount.calls.get
+      fastCalls <- fastCount.calls.get
     } yield {
-      val timedOut = impatient.collect { case Left(FilterError.Timeout(afterMs)) => afterMs }
-      assert(
-        timedOut.nonEmpty,
-        s"no evaluation of $attempts hit a one-nanosecond deadline, so no deadline is being applied"
-      )
-      // The reported figure is the deadline itself, in milliseconds, because that is what reaches the
-      // browse's `done` event and the user's screen.
-      assert(timedOut.forall(_ == 0L), timedOut.toString)
-      // Every timeout the browse sees is one the dashboard sees, and nothing else is counted as an error.
+      assertEquals(entered.getCount, 0L, "stalling program was never entered")
+      assertEquals(slowResult, Left(FilterError.Timeout(25L)))
+      assert(exitedCleanly, "interrupted evaluation thread did not exit within 5 seconds")
+      assert(interrupted.get(), "timeout must interrupt the parked evaluation thread")
       assertEquals(
-        impatientCalls.filter(_._1 == "errored"),
-        List.fill(timedOut.size)("errored" -> "timeout"),
-        "the timeout counter disagrees with the timeouts the browse observed"
+        slowCalls,
+        List("compiled" -> "success", "errored" -> "timeout"),
+        "the timeout counter must match the observed timeout exactly"
       )
-      // Nothing escapes as an exception, and nothing times out when there is time.
-      assertEquals(patient, List.fill(attempts)(Right(true)), "a generous deadline still refused a record")
-      assertEquals(patientCalls, List("compiled" -> "success"), "a successful evaluation was counted")
+      assertEquals(fastResult, Right(true), "a fast evaluation must succeed without timing out")
+      assertEquals(fastCalls, List("compiled" -> "success"), "a successful evaluation must not record errors")
     }
+
+    testProgram.guarantee(IO(release.countDown()))
   }
 
   test("cancelling a browse cancels the evaluation in flight rather than waiting it out") {
@@ -828,6 +861,7 @@ final class CelFilterEngineSuite extends KuiIOSuite {
   test("concurrent cold misses compile exactly once through single-flight cache") {
     val source = "record.partition == 3 && record.value.status == 'FAILED'"
     val id = FilterId.of(source)
+    val totalCallers = 7
     val compileCalls = new AtomicInteger(0)
     val enteredCompile = new CountDownLatch(1)
     val releaseCompile = new CountDownLatch(1)
@@ -839,8 +873,10 @@ final class CelFilterEngineSuite extends KuiIOSuite {
       CelEnvironment.compiler.compile(src)
     }
 
-    for {
+    val program = for {
       count <- counting
+      enteredCallers <- Ref.of[IO, Int](0)
+      allEntered <- Deferred[IO, Unit]
       results <- BoundedCache
         .makeEither[IO, String, KuiError, CelFilterEngine.PreparedProgram](
           "filter.programs",
@@ -850,7 +886,25 @@ final class CelFilterEngineSuite extends KuiIOSuite {
           CacheMetrics.noop[IO]
         )
         .use { cache =>
-          val port = CelFilterEngine.fromCache[IO](generous, count.metrics, cache, blockingCompiler)
+          val observedCache =
+            new TypedBoundedCache[IO, String, KuiError, CelFilterEngine.PreparedProgram] {
+              def get(key: String): IO[Option[CelFilterEngine.PreparedProgram]] = cache.get(key)
+              def getOrLoad(key: String)(
+                  load: => IO[CelFilterEngine.PreparedProgram]
+              ): IO[CelFilterEngine.PreparedProgram] = cache.getOrLoad(key)(load)
+              def getOrLoadEither(key: String)(
+                  load: => IO[Either[KuiError, CelFilterEngine.PreparedProgram]]
+              ): IO[Either[KuiError, CelFilterEngine.PreparedProgram]] =
+                enteredCallers.updateAndGet(_ + 1).flatMap { seen =>
+                  allEntered.complete(()).void.whenA(seen >= totalCallers)
+                } *> cache.getOrLoadEither(key)(load)
+              def put(key: String, value: CelFilterEngine.PreparedProgram): IO[Unit] = cache.put(key, value)
+              def invalidate(key: String): IO[Unit] = cache.invalidate(key)
+              def invalidateAll: IO[Unit] = cache.invalidateAll
+              def stats: IO[CacheStats] = cache.stats
+            }
+
+          val port = CelFilterEngine.fromCache[IO](generous, count.metrics, observedCache, blockingCompiler)
           for {
             // Kick off the leader and wait until it is inside `compiler.compile`.
             leader <- port.register(source).start
@@ -872,8 +926,9 @@ final class CelFilterEngineSuite extends KuiIOSuite {
               port.test(source, record),
               port.test(source, record)
             ).traverse(_.start)
-            // Yield so follower fibers join the in-flight Deferred before releasing the leader.
-            _ <- IO.sleep(50.millis)
+            // Wait deterministically until all 7 callers have entered `getOrLoadEither`.
+            _ <- allEntered.get
+            _ <- IO.cede
             _ <- IO(releaseCompile.countDown())
             leaderRes <- leader.joinWithNever
             followerRes <- followers.traverse(_.joinWithNever)
@@ -886,6 +941,8 @@ final class CelFilterEngineSuite extends KuiIOSuite {
       assertEquals(results._2, List.fill(6)(Right(true)))
       assertEquals(recorded, List("compiled" -> "success"))
     }
+
+    program.guarantee(IO(releaseCompile.countDown()))
   }
 
   test("compiler RuntimeException is converted to FilterCompile and never cached") {

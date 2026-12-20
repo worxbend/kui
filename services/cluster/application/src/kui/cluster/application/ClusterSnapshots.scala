@@ -318,7 +318,7 @@ object ClusterSnapshots {
       dirs: PartialResult[BrokerId, List[LogDir]]
   ): Map[BrokerId, BrokerLoad] =
     dirs.values.map { (broker, logDirs) =>
-      val replicas = logDirs.map(_.currentReplicas.size).sum
+      val replicas = logDirs.foldLeft(0)((acc, dir) => acc + dir.replicas.count(!_.isFuture))
       broker -> BrokerLoad(replicas, skewPercent = None, logDirs = logDirs)
     }
 
@@ -335,6 +335,7 @@ object ClusterSnapshots {
       partitions: SnapshotCell[F, TopicSweep],
       uptime: SeriesWindowCell[F, Boolean],
       supervisor: Supervisor[F],
+      forcedRefreshInFlight: Ref[F, Boolean],
       release: F[Unit]
   )
 
@@ -372,11 +373,23 @@ object ClusterSnapshots {
         case None => false.pure[F]
         // Sequenced, not parallel: the topology reads whatever the sweep cell holds when it runs, so a
         // sweep started beside it would land a moment too late to be in the topology it was asked for.
+        // Deduplicated per cluster across both phases so repeated refresh requests neither accumulate
+        // supervised fibers nor launch an overlapping partition sweep while topology refresh is still running.
         case Some(entry) =>
-          entry.supervisor
-            .supervise(runForcedRefresh(id, entry.partitions, entry.topology, logger))
-            .as(true)
-            .recover { case _: IllegalStateException => false }
+          Async[F].uncancelable { _ =>
+            entry.forcedRefreshInFlight.getAndSet(true).flatMap { alreadyInFlight =>
+              if alreadyInFlight then true.pure[F]
+              else
+                entry.supervisor
+                  .supervise(
+                    runForcedRefresh(id, entry.partitions, entry.topology, logger)
+                      .guarantee(entry.forcedRefreshInFlight.set(false))
+                  )
+                  .as(true)
+                  .onError(_ => entry.forcedRefreshInFlight.set(false))
+                  .recover { case _: IllegalStateException => false }
+            }
+          }
       }
 
     /** Starts cells for clusters that appeared, and cancels and drops cells for clusters that disappeared.
@@ -472,16 +485,30 @@ object ClusterSnapshots {
         )(load(profile, capsCell, sweepCell, window, wasOffline, reconnectSupervisor))
         topologyCell <- topology
         refreshSupervisor <- Supervisor[F]
-      } yield (topologyCell, capsCell, sweepCell, window, refreshSupervisor)
+        forcedRefreshInFlight <- Resource.eval(Ref.of[F, Boolean](false))
+      } yield (topologyCell, capsCell, sweepCell, window, refreshSupervisor, forcedRefreshInFlight)
 
       // Compose before allocating, then mask the handoff to the owning map.
-      handoff(resource) { case ((topologyCell, capsCell, sweepCell, window, refreshSupervisor), release) =>
-        cells.update(
-          _.updated(
-            profile.id,
-            Entry(profile, topologyCell, capsCell, sweepCell, window, refreshSupervisor, release)
+      handoff(resource) {
+        case (
+              (topologyCell, capsCell, sweepCell, window, refreshSupervisor, forcedRefreshInFlight),
+              release
+            ) =>
+          cells.update(
+            _.updated(
+              profile.id,
+              Entry(
+                profile,
+                topologyCell,
+                capsCell,
+                sweepCell,
+                window,
+                refreshSupervisor,
+                forcedRefreshInFlight,
+                release
+              )
+            )
           )
-        )
       }
     }
 

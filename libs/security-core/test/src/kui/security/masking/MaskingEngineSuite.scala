@@ -731,4 +731,72 @@ final class MaskingEngineSuite extends ScalaCheckSuite {
     val maskedText = MaskingEngine.maskText(List(scopedRule), longTopic, Target.Value, "secret")
     assert(maskedText == "******" || maskedText == "secret", s"unexpected text: $maskedText")
   }
+
+  test("MaskingRule equals and hashCode satisfy structural equality laws and respect regex flags") {
+    val _ = summon[CanEqual[MaskingRule, MaskingRule]]
+
+    val a = MaskingRule(
+      kind = MaskingKind.Remove,
+      fields = Some(NonEmptyList.of("pin", "cvv")),
+      fieldsNamePattern = Some("card.*".r),
+      topicKeysPattern = Some("keys-.*".r),
+      topicValuesPattern = Some("values-.*".r)
+    )
+    val b = MaskingRule(
+      kind = MaskingKind.Remove,
+      fields = Some(NonEmptyList.of("pin", "cvv")),
+      fieldsNamePattern = Some("card.*".r),
+      topicKeysPattern = Some("keys-.*".r),
+      topicValuesPattern = Some("values-.*".r)
+    )
+    val c = MaskingRule(
+      kind = MaskingKind.Remove,
+      fields = Some(NonEmptyList.of("pin", "cvv")),
+      fieldsNamePattern = Some("card.*".r),
+      topicKeysPattern = Some("keys-.*".r),
+      topicValuesPattern = Some("values-.*".r)
+    )
+
+    // Reflexivity, symmetry, transitivity, and hashCode consistency
+    assertEquals(a, a)
+    assertEquals(a, b)
+    assertEquals(b, a)
+    assertEquals(b, c)
+    assertEquals(a, c)
+    assertEquals(a.hashCode, b.hashCode)
+    assertEquals(b.hashCode, c.hashCode)
+
+    // Factory structural equality
+    val p1 = MaskingRule.onFieldPattern(MaskingKind.Remove, "card.*".r)
+    val p2 = MaskingRule.onFieldPattern(MaskingKind.Remove, "card.*".r)
+    assertEquals(p1, p2)
+    assertEquals(p1.hashCode, p2.hashCode)
+
+    // Regex flag distinction
+    val caseSensitive = MaskingRule.onFieldPattern(MaskingKind.Remove, "card.*".r)
+    val caseInsensitive = MaskingRule.onFieldPattern(MaskingKind.Remove, "(?i)card.*".r)
+    val caseInsensitiveCopy = MaskingRule.onFieldPattern(MaskingKind.Remove, "(?i)card.*".r)
+    val multilineFlag = MaskingRule.onFieldPattern(MaskingKind.Remove, "(?m)card.*".r)
+
+    assertEquals(caseSensitive, p1)
+    assertEquals(caseSensitive.hashCode, p1.hashCode)
+    assertEquals(caseInsensitive, caseInsensitiveCopy)
+    assertEquals(caseInsensitive.hashCode, caseInsensitiveCopy.hashCode)
+    assertNotEquals(caseSensitive, caseInsensitive)
+    assertNotEquals(caseInsensitive, caseSensitive)
+    assertNotEquals(caseInsensitive, multilineFlag)
+    assertNotEquals(caseSensitive, multilineFlag)
+
+    // Distinction on each field
+    assertNotEquals(a, a.copy(kind = stars))
+    assertNotEquals(a, a.copy(fields = Some(NonEmptyList.of("pin"))))
+    assertNotEquals(a, a.copy(fields = None))
+    assertNotEquals(a, a.copy(fieldsNamePattern = Some("other.*".r)))
+    assertNotEquals(a, a.copy(fieldsNamePattern = None))
+    assertNotEquals(a, a.copy(topicKeysPattern = Some("other-keys-.*".r)))
+    assertNotEquals(a, a.copy(topicKeysPattern = None))
+    assertNotEquals(a, a.copy(topicValuesPattern = Some("other-values-.*".r)))
+    assertNotEquals(a, a.copy(topicValuesPattern = None))
+    assert(!a.equals("not-a-masking-rule"))
+  }
 }

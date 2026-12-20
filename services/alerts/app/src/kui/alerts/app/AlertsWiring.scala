@@ -174,6 +174,7 @@ object AlertsWiring {
       cacheMetrics <- Resource.eval(CacheMetrics.otel4s[F](meter))
       adminMetrics <- Resource.eval(AdminMetrics.otel[F](telemetry))
       store <- alertStore[F](storeConfig, alerts, cacheMetrics, logger)
+      _ <- Resource.eval(logAlertThresholds[F](logger, alerts))
 
       _ <- Resource.eval(
         logger
@@ -311,6 +312,33 @@ object AlertsWiring {
         logger
       )
     } yield ()
+
+  /** Logs the alert thresholds and provenance (`kui.alerts` vs shipped defaults) so both standalone
+    * `kui-alerts` and all-in-one deployments report the exact limits the rules evaluate against.
+    */
+  def logAlertThresholds[F[_]](
+      logger: StructuredLogger[F],
+      alerts: AlertsConfig
+  ): F[Unit] = {
+    val tuned = alerts != AlertsConfig.Default
+    val thresholds = alerts.thresholds
+
+    logger.info(
+      Map(
+        "alerts.source" -> (if tuned then "kui.alerts" else "shipped defaults"),
+        "alerts.retention" -> alerts.retention.toString,
+        "alerts.evaluationInterval" -> alerts.evaluationInterval.toString,
+        "alerts.offlinePartitions" -> thresholds.offlinePartitions.toString,
+        "alerts.underReplicatedPartitions" -> thresholds.underReplicatedPartitions.toString,
+        "alerts.rebalanceDuration" -> thresholds.rebalanceDuration.toString,
+        "alerts.diskUsedWarningPercent" -> thresholds.diskUsedWarningPercent.toString,
+        "alerts.diskUsedCriticalPercent" -> thresholds.diskUsedCriticalPercent.toString
+      )
+    )(
+      if tuned then "alert thresholds taken from kui.alerts"
+      else "no kui.alerts section; the alert rules use the shipped default thresholds"
+    )
+  }
 
   /** The operator's thresholds, as the rules see them.
     *

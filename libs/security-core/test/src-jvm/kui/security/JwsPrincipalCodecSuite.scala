@@ -287,6 +287,55 @@ final class JwsPrincipalCodecSuite extends ScalaCheckSuite {
     }
   }
 
+  test("non-string iss header values are rejected even when issuer matches their toString form") {
+    val nonStringIssuers: List[(String, AnyRef)] = List(
+      "123" -> java.lang.Long.valueOf(123L),
+      "true" -> java.lang.Boolean.TRUE,
+      "[kui-gateway]" -> java.util.List.of("kui-gateway"),
+      "{a=b}" -> java.util.Map.of("a", "b")
+    )
+
+    nonStringIssuers.foreach { entry =>
+      val expectedIssuer = entry._1
+      val rawHeaderValue = entry._2
+      val targetCodec = JwsPrincipalCodec
+        .make[Attempt](NonEmptyList.of(newKey), expectedIssuer)
+        .fold(weak => fail(weak.message), identity)
+
+      // Non-string JSON iss header must be rejected even though rawHeaderValue.toString == expectedIssuer.
+      val badHeader = new JWSHeader.Builder(JWSAlgorithm.HS256)
+        .keyID(newKey.kid)
+        .customParam("iss", rawHeaderValue)
+        .build()
+      val badJws = new JWSObject(badHeader, new Payload(claims().asJson.noSpaces))
+      badJws.sign(new MACSigner(newKey.key.value))
+      val badToken = SignedPrincipal.unsafe(badJws.serialize())
+
+      assertEquals(
+        targetCodec.verify(badToken, service, digest, now),
+        Right(Left(PrincipalError.Malformed("the token was not minted by this issuer"))),
+        clue = s"expected non-string iss $rawHeaderValue to be rejected for issuer '$expectedIssuer'"
+      )
+
+      // A genuine JSON string iss matching expectedIssuer is still accepted.
+      val goodToken = sign(claims(), by = targetCodec)
+      assertEquals(
+        targetCodec.verify(goodToken, service, digest, now),
+        Right(Right(claims().principal)),
+        clue = s"expected string iss '$expectedIssuer' to be accepted"
+      )
+    }
+
+    // Missing iss header is also rejected with the exact issuer error.
+    val missingIssHeader = new JWSHeader.Builder(JWSAlgorithm.HS256).keyID(newKey.kid).build()
+    val missingIssJws = new JWSObject(missingIssHeader, new Payload(claims().asJson.noSpaces))
+    missingIssJws.sign(new MACSigner(newKey.key.value))
+    assertEquals(
+      codec.verify(SignedPrincipal.unsafe(missingIssJws.serialize()), service, digest, now),
+      Right(Left(PrincipalError.Malformed("the token was not minted by this issuer")))
+    )
+  }
+
   test("rotation: both keys verify, and the newest active key signs") {
     val token = sign(claims())
     assert(

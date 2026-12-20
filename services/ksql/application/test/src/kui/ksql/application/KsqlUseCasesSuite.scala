@@ -1,6 +1,7 @@
 package kui.ksql.application
 
-import cats.effect.IO
+import cats.effect.{Deferred, IO, Ref}
+import fs2.Stream
 import munit.CatsEffectSuite
 
 import kui.kernel.ClusterId
@@ -478,6 +479,88 @@ final class KsqlUseCasesSuite extends CatsEffectSuite {
           assertEquals(error.details.flatMap(_.restrictions), List(error.message), label)
         }
       }
+    }
+  }
+
+  test(
+    "cancelling execute while pre-dispatch client.objects is in flight writes no Unknown audit record"
+  ) {
+    for {
+      objectsStarted <- Deferred[IO, Unit]
+      executed <- Ref.of[IO, List[String]](Nil)
+      entries <- Ref.of[IO, List[KsqlStatementRecord]](Nil)
+      logger <- kui.testkit.fakes.FakeStructuredLogger[IO]
+      client = new KsqlClient[IO] {
+        def objects: IO[Either[KuiError, KsqlObjects]] =
+          objectsStarted.complete(()) >> IO.never[Either[KuiError, KsqlObjects]]
+        def execute(statement: KsqlStatement): IO[Either[KuiError, StatementOutcome]] =
+          executed.update(_ :+ statement.canonical).as(Right(created))
+        def rows(statement: KsqlStatement): Stream[IO, Either[KuiError, QueryFrame]] = Stream.empty
+      }
+      sources = new Source(Map(cluster -> client))
+      sink = new RecordingSink(entries)
+      tokens = KsqlPlanToken.make[IO](key)
+      guard = MutationGuard.make[IO](sources, sink, logger)
+      useCases = KsqlUseCases.make[IO](sources, tokens, guard)
+      fiber <- useCases.execute(alice, cluster, dropWithTopic, Some("any.token")).start
+      _ <- objectsStarted.get
+      _ <- fiber.cancel
+      sent <- executed.get
+      audited <- entries.get
+    } yield {
+      assertEquals(sent, Nil)
+      assertEquals(audited, Nil)
+    }
+  }
+
+  test("cancelling execute while client.execute is in flight writes an Unknown audit record") {
+    for {
+      executeStarted <- Deferred[IO, Unit]
+      entries <- Ref.of[IO, List[KsqlStatementRecord]](Nil)
+      logger <- kui.testkit.fakes.FakeStructuredLogger[IO]
+      client = new KsqlClient[IO] {
+        def objects: IO[Either[KuiError, KsqlObjects]] = IO.pure(Right(listing))
+        def execute(statement: KsqlStatement): IO[Either[KuiError, StatementOutcome]] =
+          executeStarted.complete(()) >> IO.never[Either[KuiError, StatementOutcome]]
+        def rows(statement: KsqlStatement): Stream[IO, Either[KuiError, QueryFrame]] = Stream.empty
+      }
+      sources = new Source(Map(cluster -> client))
+      sink = new RecordingSink(entries)
+      tokens = KsqlPlanToken.make[IO](key)
+      guard = MutationGuard.make[IO](sources, sink, logger)
+      useCases = KsqlUseCases.make[IO](sources, tokens, guard)
+      fiber <- useCases.execute(alice, cluster, "CREATE STREAM A AS SELECT * FROM ORDERS;", None).start
+      _ <- executeStarted.get
+      _ <- fiber.cancel
+      audited <- entries.get
+    } yield assertEquals(audited.map(_.outcome), List(MutationOutcome.Unknown))
+  }
+
+  test("execute resolves cluster profile only once without a redundant profileOf lookup") {
+    for {
+      profileLookups <- Ref.of[IO, Int](0)
+      executed <- Ref.of[IO, List[String]](Nil)
+      reads <- Ref.of[IO, Int](0)
+      opened <- Ref.of[IO, List[String]](Nil)
+      entries <- Ref.of[IO, List[KsqlStatementRecord]](Nil)
+      logger <- kui.testkit.fakes.FakeStructuredLogger[IO]
+      server = new CountingServer(Right(listing), Right(created), executed, reads, opened, Nil)
+      delegate = new Source(Map(cluster -> (server: KsqlClient[IO])))
+      countingSources = new ClusterKsqlSource[IO] {
+        def profileOf(id: ClusterId): IO[Either[KuiError, KsqlProfileView]] =
+          profileLookups.update(_ + 1) >> delegate.profileOf(id)
+        def all: IO[List[KsqlProfileView]] = delegate.all
+        def client(id: ClusterId): IO[Option[KsqlClient[IO]]] = delegate.client(id)
+      }
+      sink = new RecordingSink(entries)
+      tokens = KsqlPlanToken.make[IO](key)
+      guard = MutationGuard.make[IO](countingSources, sink, logger)
+      useCases = KsqlUseCases.make[IO](countingSources, tokens, guard)
+      result <- useCases.execute(alice, cluster, "CREATE STREAM A AS SELECT * FROM ORDERS;", None)
+      lookups <- profileLookups.get
+    } yield {
+      assert(result.isRight, clue = result)
+      assertEquals(lookups, 1)
     }
   }
 }

@@ -116,11 +116,11 @@ final class ProfileCompositionSuite extends KuiIOSuite {
       logger <- FakeStructuredLogger[IO]
       _ <- services(List(cluster), Nil, logger)
         .use { clients =>
-          List("alerts", "consumer", "metrics").traverse_ { name =>
+          List("alerts", "consumer", "metrics", "topic").traverse_ { name =>
             val service = client(clients, ServiceId.unsafe(name))
             service.callPublic(HealthEndpoints.capabilities, ())(AllInOneFixture.context).map { result =>
               val document = result.toOption.getOrElse(fail(s"$name capabilities failed"))
-              assertEquals(document.clusters.keySet, Set(cluster.id))
+              assertEquals(document.clusters.keySet, Set(cluster.id), s"$name capability clusters")
             }
           }
         }
@@ -596,5 +596,69 @@ final class ProfileCompositionSuite extends KuiIOSuite {
         }
       }
     } yield ()
+  }
+
+  test("liveClusterState distinguishes Unloaded, Present, and Removed based on profile health") {
+    val profile = ClusterProfile(cluster.id, cluster.name, readOnly = true, cluster.connection, 1L)
+
+    for {
+      profilesRef <- Ref.of[IO, Map[ClusterId, ClusterProfile]](Map.empty)
+      healthRef <- Ref.of[IO, ProfileClientHealth](ProfileClientHealth.initial)
+      profiles = new ClusterProfiles[IO] {
+        def all: IO[Map[ClusterId, ClusterProfile]] = profilesRef.get
+        def get(id: ClusterId): IO[Option[ClusterProfile]] = profilesRef.get.map(_.get(id))
+        def onChange(handler: ProfileChange => IO[Unit]): IO[IO[Unit]] = IO.pure(IO.unit)
+        def health: IO[ProfileClientHealth] = healthRef.get
+      }
+      beforeFetch <- AllInOneWiring.liveClusterState[IO](profiles)
+      _ <- profilesRef.set(Map(cluster.id -> profile))
+      _ <- healthRef.set(ProfileClientHealth(Some(Instant.EPOCH), None, None, subscribed = true))
+      whilePresent <- AllInOneWiring.liveClusterState[IO](profiles)
+      _ <- profilesRef.set(Map.empty)
+      afterDeletion <- AllInOneWiring.liveClusterState[IO](profiles)
+    } yield {
+      assertEquals(beforeFetch(cluster.id), LiveClusterState.Unloaded)
+      assertEquals(whilePresent(cluster.id), LiveClusterState.Present(readOnly = true))
+      assertEquals(afterDeletion(cluster.id), LiveClusterState.Removed)
+    }
+  }
+
+  test(
+    "deleting a startup readOnly=true cluster yields 404 KUI-CLUSTER-NOT-FOUND on static-list services and topic"
+  ) {
+    // Cluster is in startup bootstrap list with readOnly=true, but absent from the live resolved cluster
+    // service (deleted at runtime). Every static-list service (message, schema, connect, ksql) and
+    // profile-backed topic service must return 404 KUI-CLUSTER-NOT-FOUND instead of stale 403s.
+    val startupReadOnly = cluster.copy(readOnly = true)
+
+    def planDeleteTopic(clients: ServiceClients[IO]): IO[Either[KuiError, ?]] =
+      client(clients, TopicApi.Id)
+        .call(
+          TopicAdminEndpoints.planDeletion,
+          ("csrf", cluster.id, TopicName.unsafe("orders"))
+        )(AllInOneFixture.context)
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      answers <- services(resolved = Nil, bootstrap = List(startupReadOnly), logger).use { clients =>
+        for {
+          topic <- eventually(planDeleteTopic(clients))(_.left.exists(_.code == ErrorCode.ClusterNotFound))
+          msg <- eventually(purgeMessages(clients))(_.left.exists(_.code == ErrorCode.ClusterNotFound))
+          schema <- eventually(setGlobalCompatibility(clients))(
+            _.left.exists(_.code == ErrorCode.ClusterNotFound)
+          )
+          connect <- eventually(pauseConnector(clients))(
+            _.left.exists(_.code == ErrorCode.ClusterNotFound)
+          )
+          ksql <- eventually(planKsql(clients))(_.left.exists(_.code == ErrorCode.ClusterNotFound))
+        } yield (topic, msg, schema, connect, ksql)
+      }
+    } yield {
+      assertEquals(answers._1.left.map(_.code), Left(ErrorCode.ClusterNotFound), s"topic: ${answers._1}")
+      assertEquals(answers._2.left.map(_.code), Left(ErrorCode.ClusterNotFound), s"message: ${answers._2}")
+      assertEquals(answers._3.left.map(_.code), Left(ErrorCode.ClusterNotFound), s"schema: ${answers._3}")
+      assertEquals(answers._4.left.map(_.code), Left(ErrorCode.ClusterNotFound), s"connect: ${answers._4}")
+      assertEquals(answers._5.left.map(_.code), Left(ErrorCode.ClusterNotFound), s"ksql: ${answers._5}")
+    }
   }
 }

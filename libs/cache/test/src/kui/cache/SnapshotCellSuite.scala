@@ -433,13 +433,35 @@ final class SnapshotCellSuite extends KuiIOSuite {
 
   test("toEitherRefusesStaleDataForACallerThatCannotUseIt") {
     val online = Snapshot.online("v", Instant.EPOCH)
-    val offline = online.copy(status =
-      SnapshotStatus.Offline(InfrastructureError.Unreachable("kafka", "gone"), Instant.EPOCH)
-    )
+    val offlineError = InfrastructureError.Unreachable("kafka", "gone")
+    val offline = online.copy(status = SnapshotStatus.Offline(offlineError, Instant.EPOCH))
+    val emptyOffline = Snapshot[String](None, SnapshotStatus.Offline(offlineError, Instant.EPOCH), None)
+    val initializingWithValue = Snapshot(Some("v"), SnapshotStatus.Initializing, None)
 
     assertEquals(online.toEither, Right("v"))
-    assertEquals(offline.toEither.isLeft, true)
-    assertEquals(Snapshot.initializing[String].toEither.isLeft, true)
+    assertEquals(offline.toEither, Left(offlineError))
+    assertEquals(emptyOffline.toEither, Left(offlineError))
+    assertEquals(initializingWithValue.toEither, Right("v"))
+    assertEquals(
+      Snapshot.initializing[String].toEither,
+      Left(InfrastructureError.Unreachable("snapshot", "no value has been loaded yet"))
+    )
+  }
+
+  test("snapshotMapTransformsPresentValueAndPreservesStatusAndTimestamp") {
+    val at = Instant.parse("2026-01-02T03:04:05Z")
+    val offlineError = InfrastructureError.Unreachable("kafka", "down")
+    val online = Snapshot.online("hello", at)
+    val offline = online.copy(status = SnapshotStatus.Offline(offlineError, at.plusSeconds(10)))
+    val init = Snapshot.initializing[String]
+
+    assertEquals(online.map(_.length), Snapshot.online(5, at))
+    assertEquals(
+      offline.map(_.toUpperCase(java.util.Locale.ROOT)),
+      Snapshot(Some("HELLO"), SnapshotStatus.Offline(offlineError, at.plusSeconds(10)), Some(at))
+    )
+    assert(offline.map(_.length).isStale)
+    assertEquals(init.map(_.length), Snapshot.initializing[Int])
   }
 
   test("a refresh cancelled mid-flight still wakes the callers waiting on it") {

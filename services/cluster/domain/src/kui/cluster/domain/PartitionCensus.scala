@@ -1,5 +1,8 @@
 package kui.cluster.domain
 
+import scala.annotation.tailrec
+import scala.collection.mutable
+
 import kui.kernel.{BrokerId, TopicName}
 
 /** Where one partition lives, as `describeTopics` reports it.
@@ -98,8 +101,41 @@ object PartitionCensus {
 
   val empty: PartitionCensus = PartitionCensus(0, 0, 0, 0, Map.empty, Map.empty)
 
-  def of(placements: IterableOnce[PartitionPlacement]): PartitionCensus =
-    placements.iterator.foldLeft(empty)(_.add(_))
+  def of(placements: IterableOnce[PartitionPlacement]): PartitionCensus = {
+    val hosted = mutable.HashMap.empty[BrokerId, Int]
+    val led = mutable.HashMap.empty[BrokerId, Int]
+    val it = placements.iterator
+
+    @tailrec
+    def loop(partitions: Int, online: Int, offline: Int, underReplicated: Int): PartitionCensus =
+      if !it.hasNext then
+        PartitionCensus(
+          partitions = partitions,
+          online = online,
+          offline = offline,
+          underReplicated = underReplicated,
+          hostedByBroker = if hosted.isEmpty then Map.empty else hosted.toMap,
+          ledByBroker = if led.isEmpty then Map.empty else led.toMap
+        )
+      else {
+        val placement = it.next()
+        placement.replicas.foreach { broker =>
+          hosted(broker) = hosted.getOrElse(broker, 0) + 1
+        }
+        placement.leader.foreach { broker =>
+          led(broker) = led.getOrElse(broker, 0) + 1
+        }
+        val isOnline = placement.isOnline
+        loop(
+          partitions = partitions + 1,
+          online = online + (if isOnline then 1 else 0),
+          offline = offline + (if isOnline then 0 else 1),
+          underReplicated = underReplicated + (if placement.isUnderReplicated then 1 else 0)
+        )
+      }
+
+    loop(0, 0, 0, 0)
+  }
 
   given CanEqual[PartitionCensus, PartitionCensus] = CanEqual.derived
 }

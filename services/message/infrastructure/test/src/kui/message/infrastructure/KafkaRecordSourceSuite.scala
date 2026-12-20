@@ -1166,4 +1166,57 @@ final class KafkaRecordSourceSuite extends KuiIOSuite {
       assertEquals(backwardEvents.last, ScanEvent.Completed(ScanCompletion.End))
     }
   }
+
+  test("backward candidate batch and single-window drains are stack-safe over deep empty-poll sequences") {
+    val log = Map(FakeBrowseConsumer.partition(0, 2))
+    val deepEmptyPolls = 10_000
+
+    for {
+      closedBatch <- Ref.of[IO, Boolean](false)
+      batchSource = new KafkaRecordSource[IO](
+        FakeBrowseConsumer.openingSilentAtFirst(log, closedBatch, silentPolls = deepEmptyPolls),
+        BrowseTuning(pollTimeout = 1.milli, emptyPollsBeforeEnd = 0)
+      )
+      batchEvents <- batchSource
+        .scan(
+          request(SeekMode.Latest, Direction.Backward, limit = 2),
+          PollBudget.unsafe(100, 1L << 20, 30.seconds)
+        )
+        .compile
+        .toList
+      closedSingle <- Ref.of[IO, Boolean](false)
+      singleSource = new KafkaRecordSource[IO](
+        FakeBrowseConsumer.openingSilentAtFirst(log, closedSingle, silentPolls = deepEmptyPolls),
+        BrowseTuning(pollTimeout = 1.milli, emptyPollsBeforeEnd = 0)
+      )
+      // Tiny byte budget forces `BackwardWalker.fill` -> `readWindows` -> `drainWindow` instead of `batch`.
+      singleEvents <- singleSource
+        .scan(
+          request(SeekMode.Latest, Direction.Backward, limit = 2),
+          PollBudget.unsafe(100, 24L, 30.seconds)
+        )
+        .compile
+        .toList
+    } yield {
+      assertEquals(
+        batchEvents.collect { case ScanEvent.Record(record) => record.offset.value },
+        List(1L, 0L)
+      )
+      assertEquals(batchEvents.last, ScanEvent.Completed(ScanCompletion.End))
+      assertEquals(
+        singleEvents.collect { case ScanEvent.Record(record) => record.offset.value },
+        List(1L)
+      )
+      assertEquals(singleEvents.last, ScanEvent.Completed(ScanCompletion.ByteBudget))
+    }
+  }
+
+  test("saturatingAdd caps at Long.MaxValue without overflowing negative") {
+    IO {
+      assertEquals(KafkaRecordSource.saturatingAdd(12L, 30L), 42L)
+      assertEquals(KafkaRecordSource.saturatingAdd(Long.MaxValue - 10L, 10L), Long.MaxValue)
+      assertEquals(KafkaRecordSource.saturatingAdd(Long.MaxValue - 10L, 11L), Long.MaxValue)
+      assertEquals(KafkaRecordSource.saturatingAdd(Long.MaxValue, 1L), Long.MaxValue)
+    }
+  }
 }

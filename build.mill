@@ -412,12 +412,11 @@ object libs extends Module {
     def mvnDeps = Seq(
       mvn"org.typelevel::cats-core::${Versions.cats}",
       mvn"org.typelevel::cats-effect::${Versions.catsEffect}",
-      mvn"is.cir::ciris::${Versions.ciris}",
       mvn"io.circe::circe-core::${Versions.circe}",
       mvn"io.circe::circe-parser::${Versions.circe}",
       mvn"io.circe::circe-yaml::${Versions.circeYaml}",
       // The metadata store (ADR-042) lives here: `changes` is an fs2 stream and the adapters log what
-      // they skip at startup. Neither is used by the Ciris loader above.
+      // they skip at startup. Neither is used by the YAML/env/CLI configuration loader above.
       mvn"co.fs2::fs2-core::${Versions.fs2}",
       mvn"co.fs2::fs2-io::${Versions.fs2}",
       mvn"org.typelevel::fs2-kafka::${Versions.fs2Kafka}",
@@ -427,18 +426,52 @@ object libs extends Module {
     object test extends KuiCoverageTests {
       def moduleDeps = super.moduleDeps ++ Seq(testkit.jvm)
 
-      // The store's own broker-backed suite (STORE-009). It runs one container of its own rather
-      // than sharing `libs/testkit`'s cluster topology, because the store cluster and a managed
-      // cluster are different fixtures with different lifetimes.
+      // The store's broker-backed suite (STORE-009) uses `libs/testkit`'s `KafkaFixture` plus
+      // `kafka-clients` directly to inspect raw compacted topic records and consumer positions.
       def mvnDeps = super.mvnDeps() ++ Seq(
-        mvn"com.dimafeng::testcontainers-scala-munit::${Versions.testcontainers}",
-        mvn"com.dimafeng::testcontainers-scala-kafka::${Versions.testcontainers}",
         mvn"org.apache.kafka:kafka-clients:${Versions.kafkaClients}",
         // `TestControl` is what lets the store's replay loop be tested without a broker: a replay that
         // never reaches the log's end has to fail inside its timeout, and asserting that against real
         // time would mean a suite that waits thirty seconds to prove one line of code.
         mvn"org.typelevel::cats-effect-testkit::${Versions.catsEffect}"
       )
+
+      /** Static external repository trees/files read by the shipped-configuration, script, manifest,
+        * and masking suites outside `libs/config`.
+        */
+      def shippedConfigStaticInputs: T[Seq[PathRef]] = Task.Sources(
+        mill.api.BuildCtx.workspaceRoot / "deployment",
+        mill.api.BuildCtx.workspaceRoot / "docs" / "operations" / "masking.md"
+      )
+
+      /** Tracks only `frontend/packages/<pkg>/package.json` via `Task.Input` so
+        * `frontend/node_modules` is never walked or hashed.
+        */
+      def frontendPackageManifestInputs: T[Seq[PathRef]] = Task.Input {
+        val packagesDir = mill.api.BuildCtx.workspaceRoot / "frontend" / "packages"
+        if os.isDir(packagesDir) then
+          os.list(packagesDir)
+            .sorted
+            .map(_ / "package.json")
+            .filter(os.isFile)
+            .map(PathRef(_))
+        else Seq.empty
+      }
+
+      /** All external repository inputs stamped into `forkEnv` so edits outside `libs/config`
+        * invalidate `libs.config.test.testCached`, matching `libs.observability.test` and
+        * `build-tests.test`.
+        */
+      def shippedConfigInputs: T[Seq[PathRef]] = Task {
+        shippedConfigStaticInputs() ++ frontendPackageManifestInputs()
+      }
+
+      override def forkEnv: T[Map[String, String]] = Task {
+        val stamped = shippedConfigInputs()
+          .map(ref => s"${ref.path.relativeTo(mill.api.BuildCtx.workspaceRoot)}@${ref.sig}")
+          .mkString(" ")
+        super.forkEnv() + ("KUI_CONFIG_SHIPPED_INPUTS" -> stamped)
+      }
     }
   }
 
@@ -731,11 +764,11 @@ object libs extends Module {
       def moduleDeps = super.moduleDeps ++ Seq(testkit.jvm)
 
       def mvnDeps = super.mvnDeps() ++ Seq(
-        mvn"org.typelevel::munit-cats-effect::${Versions.munitCatsEffect}",
         // Virtual time: the whole contract of this module is about what happens after thirty
         // seconds of a failing upstream, and a suite that slept through that would be slow and
         // flaky at once.
-        mvn"org.typelevel::cats-effect-testkit::${Versions.catsEffect}"
+        mvn"org.typelevel::cats-effect-testkit::${Versions.catsEffect}",
+        mvn"org.typelevel::otel4s-oteljava-testkit::${Versions.otel4s}"
       )
     }
   }
@@ -762,7 +795,6 @@ object libs extends Module {
       mvn"org.typelevel::cats-effect::${Versions.catsEffect}",
       mvn"io.circe::circe-core::${Versions.circe}",
       mvn"io.circe::circe-parser::${Versions.circe}",
-      mvn"org.typelevel::log4cats-core::${Versions.log4cats}",
       mvn"org.typelevel::otel4s-core::${Versions.otel4s}"
     )
 
@@ -770,10 +802,7 @@ object libs extends Module {
       def moduleDeps = super.moduleDeps ++ Seq(testkit.jvm)
 
       def mvnDeps = super.mvnDeps() ++ Seq(
-        mvn"org.typelevel::munit-cats-effect::${Versions.munitCatsEffect}",
-        // The evaluation deadline is the whole contract of the CEL engine, and a suite that slept
-        // through it would be slow and flaky at once.
-        mvn"org.typelevel::cats-effect-testkit::${Versions.catsEffect}"
+        mvn"org.typelevel::otel4s-oteljava-testkit::${Versions.otel4s}"
       )
     }
   }
@@ -2029,7 +2058,16 @@ object services extends Module {
       */
     object infrastructure extends KuiJvmModule {
       def moduleDeps =
-        Seq(domain, application, libs.kafka, libs.config, libs.cache, libs.kernel.jvm, libs.observability)
+        Seq(
+          domain,
+          application,
+          libs.kafka,
+          libs.config,
+          libs.cache,
+          libs.kernel.jvm,
+          libs.observability,
+          services.cluster.client
+        )
 
       def mvnDeps = Seq(
         mvn"org.typelevel::cats-core::${Versions.cats}",
@@ -2056,7 +2094,16 @@ object services extends Module {
       */
     object app extends KuiJvmModule {
       def moduleDeps =
-        Seq(api, infrastructure, libs.cache, libs.config, libs.kafka, libs.observability, libs.http)
+        Seq(
+          api,
+          infrastructure,
+          libs.cache,
+          libs.config,
+          libs.kafka,
+          libs.observability,
+          libs.http,
+          services.cluster.client
+        )
 
       def mvnDeps = Seq(
         mvn"org.typelevel::cats-core::${Versions.cats}",
@@ -2086,6 +2133,7 @@ object services extends Module {
 
         def mvnDeps = super.mvnDeps() ++ Seq(
           mvn"org.typelevel::munit-cats-effect::${Versions.munitCatsEffect}",
+          mvn"org.typelevel::cats-effect-testkit::${Versions.catsEffect}",
           mvn"org.typelevel::otel4s-oteljava-testkit::${Versions.otel4s}",
           mvn"com.softwaremill.sttp.tapir::tapir-sttp-stub4-server::${Versions.tapir}",
           mvn"com.softwaremill.sttp.client4::core::${Versions.sttp}",

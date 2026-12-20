@@ -125,11 +125,33 @@ final case class AllInOneConfig(
   def clusterView(urlPolicy: UrlPolicy): ClusterServiceConfig =
     ClusterServiceConfig(server, telemetry, principalKeys = Nil, clusters, store, rbac, urlPolicy)
 
+  /** Reconstructs the full [[KuiConfig]] preserving every section carried by this all-in-one slice. */
+  def toKuiConfig: KuiConfig =
+    KuiConfig(
+      server = server,
+      gateway = gateway,
+      telemetry = telemetry,
+      store = store,
+      topics = topics,
+      consumers = consumers,
+      streaming = streaming,
+      clusters = clusters,
+      auth = auth,
+      rbac = rbac,
+      metrics = metrics,
+      alerts = alerts
+    )
+
   /** Whether this configuration describes upstreams that this shape will not dial. */
   def hasIgnoredServiceUrls: Boolean = gateway.services.nonEmpty
 
   /** Whether this configuration carries signing keys that this shape will not sign with. */
   def hasIgnoredPrincipalKeys: Boolean = gateway.principalKeys.nonEmpty
+
+  /** Whether this configuration carries a remote `kui.clusterProfiles.*` endpoint that this shape will not
+    * dial.
+    */
+  def hasIgnoredClusterProfiles: Boolean = topics.clusterProfiles.isDefined
 }
 
 object AllInOneConfig {

@@ -5,7 +5,7 @@ import java.time.Instant
 import scala.concurrent.duration.{DurationInt, FiniteDuration, MILLISECONDS}
 
 import cats.Applicative
-import cats.effect.kernel.{Clock, Fiber, Temporal}
+import cats.effect.kernel.{Clock, Fiber, Resource, Temporal}
 import cats.effect.std.Supervisor
 import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO, Ref}
@@ -13,6 +13,14 @@ import cats.syntax.all.*
 import fs2.Stream
 
 import kui.cache.{CacheMetrics, Snapshot, SnapshotCell, SnapshotLoadFailure, SnapshotStatus}
+import kui.cluster.client.{ClusterProfile, ClusterProfiles, ProfileChange, ProfileClientHealth}
+import kui.kernel.cluster.{
+  AdminTuning,
+  BootstrapServers,
+  ClientProperties,
+  ClusterConnection,
+  ClusterSecurity
+}
 import kui.kernel.error.{ApplicationError, InfrastructureError}
 import kui.kernel.{ClusterId, TopicName}
 import kui.testkit.KuiIOSuite
@@ -596,6 +604,120 @@ final class LiveTopicSnapshotsSuite extends KuiIOSuite {
         // tear down in parallel (~4s), not sequentially (5 * 4s = 20s > 15s DrainTimeout).
         releaseElapsed <- release.timed.map(_._1)
       } yield assertEquals(releaseElapsed, hookDuration)
+    }
+  }
+
+  test(
+    "resourceFromProfiles reconciles add, metadata update, connection change eviction, removal, and parallel teardown"
+  ) {
+    val c1 = ClusterId.unsafe("alpha")
+    val c2 = ClusterId.unsafe("beta")
+
+    def conn(id: ClusterId, port: Int): ClusterConnection =
+      ClusterConnection(
+        id = id,
+        bootstrapServers = BootstrapServers.unsafe(s"broker-$port:9092"),
+        security = ClusterSecurity.Plaintext,
+        overrides = ClientProperties.empty,
+        admin = AdminTuning.default
+      )
+
+    def profile(id: ClusterId, name: String, readOnly: Boolean, port: Int, version: Long): ClusterProfile =
+      ClusterProfile(id, name, readOnly, conn(id, port), version)
+
+    TestControl.executeEmbed {
+      for {
+        state <- Ref.of[IO, Map[ClusterId, ClusterProfile]](
+          Map(c1 -> profile(c1, "Alpha", readOnly = false, port = 9092, version = 1L))
+        )
+        handlers <- Ref.of[IO, List[ProfileChange => IO[Unit]]](Nil)
+        allocated <- Ref.of[IO, List[ClusterId]](Nil)
+        released <- Ref.of[IO, List[ClusterId]](Nil)
+        evicted <- Ref.of[IO, List[ClusterId]](Nil)
+        logger <- FakeStructuredLogger[IO]
+        profiles = new ClusterProfiles[IO] {
+          def all: IO[Map[ClusterId, ClusterProfile]] = state.get
+          def get(id: ClusterId): IO[Option[ClusterProfile]] = state.get.map(_.get(id))
+          def onChange(handler: ProfileChange => IO[Unit]): IO[IO[Unit]] =
+            handlers.update(_ :+ handler).as(handlers.update(_.filterNot(_ eq handler)))
+          def health: IO[ProfileClientHealth] =
+            IO.pure(ProfileClientHealth(Some(start), None, None, subscribed = true))
+        }
+        notifyAll = (change: ProfileChange) =>
+          handlers.get.flatMap(_.traverse_(cb => cb(change))) >> IO.sleep(10.millis)
+        snap = Snapshot.online(TopicSnapshot.empty(start), start)
+        makeCell = (id: ClusterId) =>
+          Resource.make(
+            allocated
+              .update(_ :+ id)
+              .as(
+                new SnapshotCell[IO, TopicSnapshot] {
+                  def get: IO[Snapshot[TopicSnapshot]] = IO.pure(snap)
+                  def refresh: IO[Snapshot[TopicSnapshot]] = IO.pure(snap)
+                  def invalidate: IO[Snapshot[TopicSnapshot]] = IO.pure(snap)
+                  def updates: Stream[IO, Snapshot[TopicSnapshot]] = Stream.emit(snap)
+                }
+              )
+          )(_ => IO.sleep(2.seconds) >> released.update(_ :+ id))
+
+        resource = LiveTopicSnapshots.resourceFromProfilesWith[IO](
+          profiles,
+          makeCell,
+          logger,
+          onConnectionEvict = id => evicted.update(_ :+ id)
+        )
+
+        (snapshots, shutdown) <- resource.allocated
+        c1Initial <- snapshots.of(c1)
+        c2Initial <- snapshots.of(c2)
+
+        // 1. Metadata-only change (name + readOnly): must NOT tear down cell or evict pool.
+        _ <- state.set(Map(c1 -> profile(c1, "Alpha Renamed", readOnly = true, port = 9092, version = 2L)))
+        _ <- notifyAll(ProfileChange.Updated(c1, Some(1L), 2L))
+        afterMetaAlloc <- allocated.get
+        afterMetaEvict <- evicted.get
+
+        // 2. Add cluster c2: allocates cell for c2.
+        _ <- state.update(_ + (c2 -> profile(c2, "Beta", readOnly = false, port = 9093, version = 1L)))
+        _ <- notifyAll(ProfileChange.Updated(c2, None, 1L))
+        c2AfterAdd <- snapshots.of(c2)
+
+        // 3. Change connection on c1: releases old cell, evicts pool, allocates new cell.
+        _ <- state.update(
+          _.updated(c1, profile(c1, "Alpha Renamed", readOnly = true, port = 9094, version = 3L))
+        )
+        _ <- notifyAll(ProfileChange.Updated(c1, Some(2L), 3L))
+        _ <- IO.sleep(2.seconds)
+        afterConnEvict <- evicted.get
+        afterConnAlloc <- allocated.get
+
+        // 4. Remove c2: releases c2 cell, evicts c2 pool, `of(c2)` becomes None.
+        _ <- state.update(_ - c2)
+        _ <- notifyAll(ProfileChange.Removed(c2))
+        _ <- IO.sleep(2.seconds)
+        c2AfterRemove <- snapshots.of(c2)
+        c2Refresh <- snapshots.requestRefresh(c2)
+        evictedAfterRemove <- evicted.get
+
+        // 5. Add c2 back so shutdown tears down BOTH c1 and c2 concurrently (2s, not 4s).
+        _ <- state.update(
+          _ + (c2 -> profile(c2, "Beta Readded", readOnly = false, port = 9095, version = 2L))
+        )
+        _ <- notifyAll(ProfileChange.Updated(c2, None, 2L))
+        shutdownElapsed <- shutdown.timed.map(_._1)
+      } yield {
+        assert(c1Initial.isDefined)
+        assert(c2Initial.isEmpty)
+        assertEquals(afterMetaAlloc, List(c1))
+        assertEquals(afterMetaEvict, Nil)
+        assert(c2AfterAdd.isDefined)
+        assertEquals(afterConnEvict, List(c1))
+        assertEquals(afterConnAlloc, List(c1, c2, c1))
+        assert(c2AfterRemove.isEmpty)
+        assert(!c2Refresh)
+        assertEquals(evictedAfterRemove, List(c1, c2))
+        assertEquals(shutdownElapsed, 2.seconds)
+      }
     }
   }
 }

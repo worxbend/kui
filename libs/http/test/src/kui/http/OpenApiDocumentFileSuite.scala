@@ -130,4 +130,71 @@ final class OpenApiDocumentFileSuite extends FunSuite {
       assertEquals(Files.readString(target), content)
     }
   }
+
+  test("run accepts --check before the target path without treating --check as a file path") {
+    withTempDir { dir =>
+      val target = dir.resolve("openapi.json")
+      val content = """{"openapi":"3.1.0"}"""
+      val _ = Files.writeString(target, content)
+
+      val result = OpenApiDocumentFile.run(
+        args = Array("--check", target.toString),
+        module = "services.topic.api",
+        render = content
+      )
+
+      assertEquals(result, Right(None))
+      assert(!Files.exists(Path.of("--check")), "--check must not be treated as a target file")
+    }
+  }
+
+  test("run rejects typoed flags, missing path, duplicates, blank paths, and extra args with exit 2") {
+    withTempDir { dir =>
+      val target = dir.resolve("openapi.json")
+      val original = """{"openapi":"original"}"""
+      val _ = Files.writeString(target, original)
+
+      val invalidArgSets: List[Array[String]] = List(
+        Array(target.toString, "--chek"),
+        Array("--chek", target.toString),
+        Array("-c", target.toString),
+        Array("--check"),
+        Array(target.toString, "--check", "--check"),
+        Array("--check", target.toString, "--check"),
+        Array(""),
+        Array("   "),
+        Array("   ", "--check"),
+        Array(target.toString, dir.resolve("extra.json").toString),
+        Array(target.toString, "--check", dir.resolve("extra.json").toString),
+        Array("bad\u0000path")
+      )
+
+      invalidArgSets.foreach { args =>
+        val rendered = new AtomicBoolean(false)
+        val result = OpenApiDocumentFile.run(
+          args = args,
+          module = "services.topic.api",
+          render = {
+            rendered.set(true)
+            """{"openapi":"overwritten"}"""
+          }
+        )
+        assertEquals(
+          result,
+          Left((2, OpenApiDocumentFile.UsageMessage)),
+          clue = args.mkString(" ")
+        )
+        assert(
+          !rendered.get(),
+          s"render must not be evaluated for invalid args: ${args.mkString(" ")}"
+        )
+      }
+
+      assertEquals(
+        Files.readString(target),
+        original,
+        "invalid CLI arguments must never overwrite an existing file"
+      )
+    }
+  }
 }

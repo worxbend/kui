@@ -140,7 +140,11 @@ object SchemaRegistrySerdeFactory {
                 .as((Left(reason), (_: Resource.ExitCase) => Async[F].unit))
             case Right(()) =>
               acquireParsed.allocatedCase
-                .onError(error => releaseRegistry(Resource.ExitCase.Errored(error)))
+                .guaranteeCase {
+                  case Outcome.Succeeded(_) => Async[F].unit
+                  case Outcome.Errored(error) => releaseRegistry(Resource.ExitCase.Errored(error))
+                  case Outcome.Canceled() => releaseRegistry(Resource.ExitCase.Canceled)
+                }
                 .map { (parsed, releaseParsed) =>
                   val releaseAll: Resource.ExitCase => F[Unit] =
                     exitCase => releaseParsed(exitCase).guarantee(releaseRegistry(exitCase))

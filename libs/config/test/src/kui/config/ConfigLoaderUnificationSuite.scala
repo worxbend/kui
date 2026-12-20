@@ -134,9 +134,7 @@ final class ConfigLoaderUnificationSuite extends KuiSuite {
   test("boolean parsing trims and normalizes consistently across ConfigReader, ConfigLayers, and security") {
     val _ = summon[ClusterSecurityConfig.Lookup =:= ConfigReader.Lookup]
 
-    val previous = Locale.getDefault
-    try {
-      Locale.setDefault(Locale.forLanguageTag("tr-TR"))
+    LocaleGuard.withDefaultLocale(Locale.forLanguageTag("tr-TR")) {
       List("true", " TRUE ", "yes", " YES ", "on", " On ").foreach { raw =>
         assertEquals(ConfigReader.readBoolean(raw), Right(true), clue = raw)
         assertEquals(ConfigLayers.readBoolean(raw), Right(true), clue = raw)
@@ -193,7 +191,7 @@ final class ConfigLoaderUnificationSuite extends KuiSuite {
         case kui.kernel.cluster.ClusterSecurity.Ssl(tls) => assertEquals(tls.verifyHostname, false)
         case other => fail(s"expected SSL, got $other")
       }
-    } finally Locale.setDefault(previous)
+    }
   }
 
   test("consolidated ConfigReader.denseIndices validates dense, non-zero-start, and gapped lists") {

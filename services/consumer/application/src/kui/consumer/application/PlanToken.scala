@@ -2,7 +2,7 @@ package kui.consumer.application
 
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
-import java.time.Instant
+import java.time.{DateTimeException, Instant}
 import java.util.Base64
 import java.util.regex.Pattern
 import javax.crypto.Mac
@@ -60,6 +60,9 @@ object PlanToken {
   private val UrlEncoder: Base64.Encoder = Base64.getUrlEncoder.withoutPadding
   private val UrlDecoder: Base64.Decoder = Base64.getUrlDecoder
 
+  /** Upper bound on an incoming token string before splitting, Base64-decoding, or computing HMAC-SHA256. */
+  val MaxTokenLength: Int = 65536
+
   /** Uses the existing cursor key (ADR-026): no new secret, and no new configuration for an operator to get
     * wrong. The two uses are separated by the payload's own version prefix and by the binding it carries.
     */
@@ -67,13 +70,20 @@ object PlanToken {
 
   final private class Impl[F[_]: Sync](key: Secret[Array[Byte]]) extends PlanToken[F] {
 
-    private lazy val secretKeySpec: SecretKeySpec = new SecretKeySpec(key.value, Algorithm)
+    // Snapshot key bytes eagerly at construction so later mutations to the caller's array cannot affect
+    // signing/verification and an empty key never throws an uncaught IllegalArgumentException in verify.
+    private val keySpec: Option[SecretKeySpec] =
+      Option.when(key.value.nonEmpty)(new SecretKeySpec(key.value, Algorithm))
 
     def mint(cluster: ClusterId, plan: ResetPlan, expiresAt: Instant): F[String] =
-      Sync[F].delay {
-        val payload = render(plan, cluster, expiresAt)
-        val encoded = encode(payload.getBytes(StandardCharsets.UTF_8))
-        s"$encoded$Separator${encode(sign(payload))}"
+      keySpec match {
+        case None =>
+          Sync[F].raiseError(new IllegalArgumentException("reset plan token signing key must not be empty"))
+        case Some(spec) =>
+          Sync[F].delay {
+            val payloadBytes = render(plan, cluster, expiresAt).getBytes(StandardCharsets.UTF_8)
+            s"${encode(payloadBytes)}$Separator${encode(signBytes(spec, payloadBytes))}"
+          }
       }
 
     def verify(
@@ -82,38 +92,44 @@ object PlanToken {
         token: String,
         now: Instant
     ): F[Either[KuiError, ResetPlan]] =
-      Sync[F].delay {
-        SeparatorPattern.split(token, -1) match {
-          case Array(payloadPart, signaturePart) =>
-            val payloadBytes = decode(payloadPart)
-            val signature = decode(signaturePart)
+      if token.length > MaxTokenLength then Sync[F].pure(Left(invalid))
+      else
+        keySpec match {
+          case None => Sync[F].pure(Left(invalid))
+          case Some(spec) =>
+            Sync[F].delay {
+              SeparatorPattern.split(token, -1) match {
+                case Array(payloadPart, signaturePart) =>
+                  val payloadBytes = decode(payloadPart)
+                  val signature = decode(signaturePart)
 
-            payloadBytes.zip(signature) match {
-              case Some((bytes, mac)) =>
-                val payload = new String(bytes, StandardCharsets.UTF_8)
-
-                // Constant-time, and before any parsing.
-                if !MessageDigest.isEqual(sign(payload), mac) then Left(invalid)
-                else
-                  parse(payload, cluster) match {
-                    case Some((plan, expiresAt))
-                        if plan.group == group && plan.scope.topic.value.nonEmpty && !now.isAfter(
-                          expiresAt
-                        ) =>
-                      Right(plan)
-                    case _ => Left(invalid)
+                  payloadBytes.zip(signature) match {
+                    case Some((bytes, mac)) =>
+                      // Constant-time MAC check over the raw decoded bytes, before UTF-8 decoding or parsing.
+                      if !MessageDigest.isEqual(signBytes(spec, bytes), mac) then Left(invalid)
+                      else {
+                        val payload = new String(bytes, StandardCharsets.UTF_8)
+                        parse(payload, cluster) match {
+                          case Some((plan, expiresAt))
+                              if plan.group == group && plan.scope.topic.value.nonEmpty && !now.isAfter(
+                                expiresAt
+                              ) =>
+                            Right(plan)
+                          case _ => Left(invalid)
+                        }
+                      }
+                    case None => Left(invalid)
                   }
-              case None => Left(invalid)
+
+                case _ => Left(invalid)
+              }
             }
-
-          case _ => Left(invalid)
         }
-      }
 
-    private def sign(payload: String): Array[Byte] = {
+    private def signBytes(spec: SecretKeySpec, payloadBytes: Array[Byte]): Array[Byte] = {
       val mac = Mac.getInstance(Algorithm)
-      mac.init(secretKeySpec)
-      mac.doFinal(payload.getBytes(StandardCharsets.UTF_8))
+      mac.init(spec)
+      mac.doFinal(payloadBytes)
     }
   }
 
@@ -171,7 +187,7 @@ object PlanToken {
           topicRaw <- decodeUtf8(topicEncoded)
           topicName <- TopicName.from(topicRaw).toOption
           spec <- specOf(target)
-          expiresAt <- expiry.toLongOption.map(Instant.ofEpochMilli)
+          expiresAt <- parseEpochMilli(expiry)
           planned <- parseOffsets(topicName, offsets)
         } yield (
           ResetPlan(
@@ -194,7 +210,7 @@ object PlanToken {
           group <- GroupId.from(qualified.stripPrefix(prefix)).toOption
           topicName <- TopicName.from(topic).toOption
           spec <- specOf(target)
-          expiresAt <- expiry.toLongOption.map(Instant.ofEpochMilli)
+          expiresAt <- parseEpochMilli(expiry)
           planned <- parseOffsets(topicName, offsets)
         } yield (
           ResetPlan(
@@ -211,13 +227,23 @@ object PlanToken {
       case _ => None
     }
 
+  private def parseEpochMilli(raw: String): Option[Instant] =
+    raw.toLongOption.flatMap { millis =>
+      try Some(Instant.ofEpochMilli(millis))
+      catch { case _: DateTimeException => None }
+    }
+
   private def parseOffsets(topic: TopicName, raw: String): Option[List[PlannedPartition]] =
     if raw.isEmpty then Some(Nil)
     else {
       val len = raw.length
 
       @tailrec
-      def loop(start: Int, accRev: List[PlannedPartition]): Option[List[PlannedPartition]] = {
+      def loop(
+          start: Int,
+          seen: Set[PartitionId],
+          accRev: List[PlannedPartition]
+      ): Option[List[PlannedPartition]] = {
         val comma = raw.indexOf(Entry, start)
         val end = if comma < 0 then len else comma
         val colon = raw.indexOf(Pair, start)
@@ -231,21 +257,23 @@ object PlanToken {
                 number <- raw.substring(start, colon).toIntOption
                 at <- raw.substring(colon + 1, end).toLongOption
                 id <- PartitionId.from(number).toOption
+                _ <- Option.when(!seen.contains(id))(())
                 value <- Offset.from(at).toOption
               } yield PlannedPartition(kui.kernel.TopicPartition(topic, id), None, value, None)
 
             parsed match {
               case None => None
               case Some(planned) =>
+                val nextSeen = seen + planned.partition.partition
                 val nextAcc = planned :: accRev
                 if comma < 0 then Some(nextAcc.reverse)
-                else loop(comma + 1, nextAcc)
+                else loop(comma + 1, nextSeen, nextAcc)
             }
           }
         }
       }
 
-      loop(0, Nil)
+      loop(0, Set.empty, Nil)
     }
 
   private def specOf(wire: String): Option[ResetSpec] =

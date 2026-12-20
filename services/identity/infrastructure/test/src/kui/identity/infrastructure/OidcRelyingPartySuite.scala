@@ -1512,4 +1512,163 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
       assertEquals(validResult.map(_.name.value), Right("ada@example.com"))
     }
   }
+
+  // -----------------------------------------------------------------------------------------------
+  // Transport error log redaction, discovery issuer MDC sanitization, port/C1/query-collision checks
+  // -----------------------------------------------------------------------------------------------
+
+  test("OidcHttpClient logs only error.class and oidc.operation on transport errors without leaking URLs") {
+    val secretCanary = "https://user:oidc-transport-secret@accounts.example.com/token?code=secret-code"
+    val discoveryFailure = new java.net.ConnectException(s"failed connecting to $secretCanary")
+    val tokenFailure = new java.io.IOException(s"broken pipe to $secretCanary")
+
+    val failingDiscoveryBackend = BackendStub[IO](summon)
+      .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+      .thenRespondF(_ => IO.raiseError[sttp.client4.Response[StubBody]](discoveryFailure))
+
+    val failingTokenBackend = BackendStub[IO](summon)
+      .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+      .thenRespondAdjust(discovery)
+      .whenRequestMatches(_.uri.toString.endsWith("/token"))
+      .thenRespondF(_ => IO.raiseError[sttp.client4.Response[StubBody]](tokenFailure))
+
+    for {
+      discLogger <- FakeStructuredLogger[IO]
+      discResult <- OidcRelyingParty
+        .resource[IO](config, failingDiscoveryBackend, discLogger)
+        .use(_.start("s"))
+      discEntries <- discLogger.entries
+
+      tokLogger <- FakeStructuredLogger[IO]
+      tokResult <- OidcRelyingParty
+        .resource[IO](config, failingTokenBackend, tokLogger)
+        .use(_.complete("c", pending))
+      tokEntries <- tokLogger.entries
+    } yield {
+      assert(discResult.left.exists(_.isInstanceOf[InfrastructureError.Unreachable]))
+      val discErrors = discEntries.filter(_.level == "error")
+      assertEquals(discErrors.size, 1)
+      assertEquals(discErrors.head.throwable, None)
+      assertEquals(discErrors.head.context.get("error.class"), Some("ConnectException"))
+      assertEquals(discErrors.head.context.get("oidc.operation"), Some("discovery document"))
+      assert(!discErrors.head.message.contains("accounts.example.com"), discErrors.head.message)
+      assert(!discErrors.head.message.contains("oidc-transport-secret"), discErrors.head.message)
+
+      assert(tokResult.left.exists(_.isInstanceOf[InfrastructureError.Unreachable]))
+      val tokErrors = tokEntries.filter(_.level == "error")
+      assertEquals(tokErrors.size, 1)
+      assertEquals(tokErrors.head.throwable, None)
+      assertEquals(tokErrors.head.context.get("error.class"), Some("ReadException"))
+      assertEquals(tokErrors.head.context.get("oidc.operation"), Some("token response"))
+      assert(!tokErrors.head.message.contains("oidc-transport-secret"), tokErrors.head.message)
+      assert(!tokErrors.head.message.contains("secret-code"), tokErrors.head.message)
+    }
+  }
+
+  test("mismatched discovery issuer is sanitized and length-capped in MDC logs") {
+    val forgedIssuer =
+      "https://evil.example.com/\r\nforged\u001b[31m\u0085\u2028\u2029" + ("x" * 600)
+    val badDoc = discoveryWith(issuerValue = forgedIssuer)
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      result <- OidcRelyingParty
+        .resource[IO](config.copy(usernameClaim = "sub"), provider(idToken(), badDoc), logger)
+        .use(_.start("s"))
+      entries <- logger.entries
+    } yield {
+      assertEquals(result, Left(foreignIssuer))
+      val warn = entries.find(_.level == "warn").getOrElse(fail(s"expected warn log, got $entries"))
+      val loggedDiscovered = warn.context.getOrElse("discovered", fail("missing discovered MDC"))
+      assert(loggedDiscovered.endsWith("...(truncated)"), loggedDiscovered)
+      assert(loggedDiscovered.contains("\\r\\nforged\\u001b[31m\\u0085\\u2028\\u2029"), loggedDiscovered)
+      assert(
+        !loggedDiscovered.exists(c => Character.isISOControl(c) || c == '\u2028' || c == '\u2029'),
+        loggedDiscovered
+      )
+      assertEquals(warn.context.get("configured"), Some(issuer))
+    }
+  }
+
+  test("validateDiscoveryEndpoint rejects C1 controls, Unicode line separators, and invalid/empty ports") {
+    val invalid = List(
+      s"$issuer/authorize\u0080foo",
+      s"$issuer/authorize\u0085foo",
+      s"$issuer/authorize\u009bfoo",
+      s"$issuer/authorize\u2028foo",
+      s"$issuer/authorize\u2029foo",
+      "https://accounts.example.com:0/authorize",
+      "https://accounts.example.com:65536/authorize",
+      "https://accounts.example.com:99999/authorize",
+      "https://accounts.example.com:/authorize",
+      "https://[::1]:/authorize"
+    )
+
+    invalid.foreach { raw =>
+      val validated = OidcRelyingParty.validateDiscoveryEndpoint(
+        "authorization_endpoint",
+        raw,
+        allowHttp = false,
+        allowFragment = false
+      )
+      assert(validated.isLeft, s"expected rejection for '$raw', got $validated")
+    }
+
+    val valid = List(
+      "https://accounts.example.com:8443/authorize",
+      "https://[::1]:8443/authorize",
+      "https://[::1]/authorize"
+    )
+    valid.foreach { raw =>
+      val validated = OidcRelyingParty.validateDiscoveryEndpoint(
+        "authorization_endpoint",
+        raw,
+        allowHttp = false,
+        allowFragment = false
+      )
+      assert(validated.isRight, s"expected acceptance for '$raw', got $validated")
+    }
+  }
+
+  test(
+    "discovery authorization_endpoint with pre-populated reserved OIDC query params is rejected and not cached"
+  ) {
+    val collisions = List(
+      s"$issuer/authorize?redirect_uri=https://evil.example.com/cb",
+      s"$issuer/authorize?REDIRECT_URI=https://evil.example.com/cb",
+      s"$issuer/authorize?state=fixed",
+      s"$issuer/authorize?state",
+      s"$issuer/authorize?nonce=fixed",
+      s"$issuer/authorize?client_id=other",
+      s"$issuer/authorize?response_type=token",
+      s"$issuer/authorize?scope=openid",
+      s"$issuer/authorize?code_challenge=abc",
+      s"$issuer/authorize?code_challenge_method=plain",
+      s"$issuer/authorize?tenant=acme&redirect_uri=https://evil.example.com/cb"
+    )
+
+    collisions.traverse_ { badAuth =>
+      for {
+        attempt <- IO.ref(0)
+        backend = BackendStub[IO](summon)
+          .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+          .thenRespondF(
+            attempt.getAndUpdate(_ + 1).map {
+              case 0 => ResponseStub.adjust(discoveryWith(authorization = badAuth))
+              case _ => ResponseStub.adjust(discovery)
+            }
+          )
+        results <- party(backend).use(rp => (rp.start("state-1"), rp.start("state-2")).tupled)
+      } yield {
+        results._1 match {
+          case Left(InfrastructureError.Unreachable(label, message)) =>
+            assertEquals(label, config.label, clue = badAuth)
+            assert(message.contains("authorization_endpoint"), clue = s"$badAuth -> $message")
+          case other =>
+            fail(s"expected Unreachable for reserved-param authorization_endpoint '$badAuth', got $other")
+        }
+        assert(results._2.isRight, s"poisoned authorization_endpoint '$badAuth' was cached: ${results._2}")
+      }
+    }
+  }
 }

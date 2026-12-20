@@ -1,5 +1,7 @@
 package kui.security.masking
 
+import scala.annotation.nowarn
+import scala.util.hashing.MurmurHash3
 import scala.util.matching.Regex
 
 import cats.data.NonEmptyList
@@ -98,6 +100,29 @@ final case class MaskingRule(
 ) {
   private[masking] lazy val fieldSet: Option[Set[String]] =
     fields.map(_.toList.toSet)
+
+  @nowarn("msg=unmatchable type Any")
+  override def equals(other: Any): Boolean =
+    other match {
+      case that: MaskingRule =>
+        (this eq that) || (
+          kind == that.kind &&
+            fields == that.fields &&
+            MaskingRule.sameRegexOption(fieldsNamePattern, that.fieldsNamePattern) &&
+            MaskingRule.sameRegexOption(topicKeysPattern, that.topicKeysPattern) &&
+            MaskingRule.sameRegexOption(topicValuesPattern, that.topicValuesPattern)
+        )
+      case _ => false
+    }
+
+  override def hashCode: Int = {
+    val h0 = MurmurHash3.mix(MurmurHash3.productSeed, kind.hashCode)
+    val h1 = MurmurHash3.mix(h0, fields.hashCode)
+    val h2 = MurmurHash3.mix(h1, MaskingRule.regexOptionHash(fieldsNamePattern))
+    val h3 = MurmurHash3.mix(h2, MaskingRule.regexOptionHash(topicKeysPattern))
+    val h4 = MurmurHash3.mix(h3, MaskingRule.regexOptionHash(topicValuesPattern))
+    MurmurHash3.finalizeHash(h4, 5)
+  }
 }
 
 object MaskingRule {
@@ -113,4 +138,23 @@ object MaskingRule {
   /** Fields whose names match `pattern`, at any depth, on every topic's value. */
   def onFieldPattern(kind: MaskingKind, pattern: Regex): MaskingRule =
     MaskingRule(kind, None, Some(pattern), None, None)
+
+  given CanEqual[MaskingRule, MaskingRule] = CanEqual.derived
+
+  private def sameRegexOption(left: Option[Regex], right: Option[Regex]): Boolean =
+    (left, right) match {
+      case (None, None) => true
+      case (Some(l), Some(r)) =>
+        l.pattern.pattern == r.pattern.pattern && l.pattern.flags == r.pattern.flags
+      case _ => false
+    }
+
+  private def regexOptionHash(opt: Option[Regex]): Int =
+    opt match {
+      case None => None.hashCode
+      case Some(r) =>
+        val h0 = MurmurHash3.mix(MurmurHash3.productSeed, r.pattern.pattern.hashCode)
+        val h1 = MurmurHash3.mix(h0, r.pattern.flags)
+        MurmurHash3.finalizeHash(h1, 2)
+    }
 }

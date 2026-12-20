@@ -855,6 +855,219 @@ final class RbacLawsSuite extends ScalaCheckSuite {
     }
   }
 
+  test("visible and visibilityPredicate inherit parent Connect permissions for Resource.Connector") {
+    val parentOnlyPolicy = RbacPolicy(
+      List(
+        Role(
+          RoleName.unsafe("connect-viewers"),
+          Set(Cluster),
+          Nil,
+          List(RbacPolicy.permission(Resource.Connect, Some(compile("payments")), Set(Action.ConnectView)))
+        )
+      ),
+      None
+    )
+    val principal = user(RoleName.unsafe("connect-viewers"))
+    val items = List(
+      "payments/orders-sink",
+      "payments/billing-source",
+      "orders/orders-sink",
+      "payments",
+      "/orders-sink",
+      "payments/",
+      " /orders-sink",
+      "payments/ ",
+      "payments/a/b"
+    )
+
+    val expected = List("payments/orders-sink", "payments/billing-source")
+    assertEquals(
+      Rbac.visible(
+        parentOnlyPolicy,
+        principal,
+        Writable,
+        Some(Cluster),
+        Resource.Connector,
+        Action.ConnectorView
+      )(items)(identity),
+      expected
+    )
+    val predicate = Rbac.visibilityPredicate(
+      parentOnlyPolicy,
+      principal,
+      Writable,
+      Some(Cluster),
+      Resource.Connector,
+      Action.ConnectorView
+    )
+    assertEquals(items.filter(predicate), expected)
+
+    // Direct Connector permissions still match exact names, including names without parent Connect grants.
+    val combinedPolicy = RbacPolicy(
+      List(
+        Role(
+          RoleName.unsafe("mixed-connect"),
+          Set(Cluster),
+          Nil,
+          List(
+            RbacPolicy.permission(Resource.Connect, Some(compile("payments")), Set(Action.ConnectView)),
+            RbacPolicy.permission(
+              Resource.Connector,
+              Some(compile("orders/orders-sink")),
+              Set(Action.ConnectorView)
+            )
+          )
+        )
+      ),
+      None
+    )
+    val mixedPrincipal = user(RoleName.unsafe("mixed-connect"))
+    val expectedCombined = List("payments/orders-sink", "payments/billing-source", "orders/orders-sink")
+    assertEquals(
+      Rbac.visible(
+        combinedPolicy,
+        mixedPrincipal,
+        Writable,
+        Some(Cluster),
+        Resource.Connector,
+        Action.ConnectorView
+      )(items)(identity),
+      expectedCombined
+    )
+    assertEquals(
+      items.filter(
+        Rbac.visibilityPredicate(
+          combinedPolicy,
+          mixedPrincipal,
+          Writable,
+          Some(Cluster),
+          Resource.Connector,
+          Action.ConnectorView
+        )
+      ),
+      expectedCombined
+    )
+  }
+
+  property("connector visibility matches Rbac.decide across direct, parent Connect, and malformed names") {
+    val connectNames = List("payments", "orders", "analytics")
+    val connectorSuffixes = List("sink", "orders-sink", "source")
+    val validConnectorNames = for {
+      c <- connectNames
+      n <- connectorSuffixes
+    } yield (c, n)
+    val malformedConnectorNames = List(
+      "payments",
+      "/sink",
+      "payments/",
+      " /sink",
+      "payments/ ",
+      "payments/a/b",
+      ""
+    )
+
+    val connectPatternGen: Gen[ResourcePattern] =
+      Gen
+        .oneOf(
+          "payments",
+          "orders",
+          "payments/sink",
+          "payments/.*",
+          "orders/orders-sink",
+          ".*"
+        )
+        .map(compile)
+
+    val connectorOrConnectPermission: Gen[Permission] =
+      for {
+        target <- Gen.oneOf(Resource.Connect, Resource.Connector)
+        actions <- Gen.nonEmptyListOf(Gen.oneOf(target.allActions.toList))
+        value <- Gen.option(connectPatternGen)
+      } yield RbacPolicy.permission(target, value, actions.toSet)
+
+    val connectorRole: Gen[Role] =
+      for {
+        name <- roleName
+        named <- Gen.nonEmptyListOf(cluster)
+        permissions <- Gen.nonEmptyListOf(connectorOrConnectPermission)
+      } yield Role(name, named.toSet, Nil, permissions)
+
+    val connectorPolicy: Gen[RbacPolicy] =
+      for {
+        roles <- Gen.nonEmptyListOf(connectorRole)
+        default <- Gen.option(Gen.nonEmptyListOf(connectorOrConnectPermission).map(DefaultRole.apply))
+      } yield RbacPolicy(roles, default)
+
+    val setup = for {
+      policy <- Gen.oneOf(Gen.const(RbacPolicy.Disabled), connectorPolicy)
+      principal <- principalIn(policy)
+      flags <- Gen.oneOf(Writable, ReadOnly)
+      targetCluster <- Gen.oneOf(None, Some(Cluster), Some(ClusterId.unsafe("nowhere")))
+      action <- Gen.oneOf(Resource.Connector.allActions.toList)
+    } yield (policy, principal, flags, targetCluster, action)
+
+    forAll(setup) { case (policy, principal, flags, targetCluster, action) =>
+      val predicate =
+        Rbac.visibilityPredicate(policy, principal, flags, targetCluster, Resource.Connector, action)
+
+      val validStrings = validConnectorNames.map(pair => s"${pair._1}/${pair._2}")
+      val validViaVisible = Rbac.visible(
+        policy,
+        principal,
+        flags,
+        targetCluster,
+        Resource.Connector,
+        action
+      )(validStrings)(identity)
+      val validViaPredicate = validStrings.filter(predicate)
+      val validViaDecide = validConnectorNames.collect {
+        case (connect, connector)
+            if Rbac
+              .decide(
+                policy,
+                principal,
+                flags,
+                AccessRequest(
+                  targetCluster,
+                  List(ResourceAccess.connector(connect, connector, action)),
+                  OperationName("connector.visibility.law")
+                )
+              )
+              .isAllowed =>
+          s"$connect/$connector"
+      }
+
+      val malformedViaVisible = Rbac.visible(
+        policy,
+        principal,
+        flags,
+        targetCluster,
+        Resource.Connector,
+        action
+      )(malformedConnectorNames)(identity)
+      val malformedViaPredicate = malformedConnectorNames.filter(predicate)
+      val malformedViaDecide = malformedConnectorNames.filter(item =>
+        Rbac
+          .decide(
+            policy,
+            principal,
+            flags,
+            AccessRequest(
+              targetCluster,
+              List(ResourceAccess(Resource.Connector, Some(item), Set(action), None)),
+              OperationName("connector.visibility.malformed.law")
+            )
+          )
+          .isAllowed
+      )
+
+      validViaVisible == validViaDecide &&
+      validViaPredicate == validViaDecide &&
+      malformedViaVisible == malformedViaDecide &&
+      malformedViaPredicate == malformedViaDecide
+    }
+  }
+
   // -- Coarse any-named accesses (RequestBody edge checks) ------------------------------------------
 
   test("anyNamed matches any named permission, ignores unnamed ones, and enforces read-only") {

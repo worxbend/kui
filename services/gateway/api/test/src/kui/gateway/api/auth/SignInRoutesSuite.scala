@@ -87,6 +87,7 @@ final class SignInRoutesSuite extends KuiIOSuite {
           assert(responses.init.forall(_.code.code == 200), responses.map(_.code.code).toString)
           assertEquals(responses.last.code.code, 429, responses.last.body)
           assertEquals(decode[ErrorEnvelope](responses.last.body).map(_.code), Right("KUI-AUTH-RATE-LIMITED"))
+          assertRetryAfterInRange(responses.last, minSeconds = 1, maxSeconds = 60)
         }
     }
   }
@@ -99,7 +100,9 @@ final class SignInRoutesSuite extends KuiIOSuite {
         .traverse(_ => server.getWithoutFollowing(s"$api/auth/oidc/callback?code=c&state=guessed", headers))
         .map { responses =>
           assert(responses.init.forall(_.code.code == 401), responses.map(_.code.code).toString)
+          assert(responses.init.forall(_.header("Retry-After").isEmpty))
           assertEquals(responses.last.code.code, 429, responses.last.body)
+          assertRetryAfterInRange(responses.last, minSeconds = 1, maxSeconds = 60)
         }
     }
   }
@@ -144,6 +147,7 @@ final class SignInRoutesSuite extends KuiIOSuite {
             assertEquals(problem.message, "too many pending sign-ins; try again later")
             assert(problem.correlationId.nonEmpty, problem.toString)
             assertEquals(secondStart.header(Correlation.HeaderName), Some(problem.correlationId))
+            assertRetryAfterInRange(secondStart, minSeconds = 1, maxSeconds = 600)
           }
         }
       }
@@ -171,7 +175,10 @@ final class SignInRoutesSuite extends KuiIOSuite {
               headers
             )
           }
-        } yield assertEquals(responses.map(_.code.code), List(200, 200, 200, 200, 200, 429))
+        } yield {
+          assertEquals(responses.map(_.code.code), List(200, 200, 200, 200, 200, 429))
+          assertRetryAfterInRange(responses.last, minSeconds = 1, maxSeconds = 60)
+        }
       }
     }
   }
@@ -205,7 +212,10 @@ final class SignInRoutesSuite extends KuiIOSuite {
             .obj("username" -> ("x" * 16_384).asJson, "password" -> "wrong".asJson)
             .noSpaces
           responses <- (1 to 6).toList.traverse(_ => server.postJson(s"$api/auth/login", payload, headers))
-        } yield assertEquals(responses.map(_.code.code), List(200, 200, 200, 200, 200, 429))
+        } yield {
+          assertEquals(responses.map(_.code.code), List(200, 200, 200, 200, 200, 429))
+          assertRetryAfterInRange(responses.last, minSeconds = 1, maxSeconds = 60)
+        }
       }
     }
   }
@@ -288,6 +298,21 @@ final class SignInRoutesSuite extends KuiIOSuite {
 
   private def envelope(body: String): ErrorEnvelope =
     decode[ErrorEnvelope](body).fold(error => fail(s"$body ($error)"), identity)
+
+  private def assertRetryAfterInRange(
+      response: sttp.client4.Response[String],
+      minSeconds: Int,
+      maxSeconds: Int
+  ): Unit = {
+    val parsed = response
+      .header("Retry-After")
+      .flatMap(_.toIntOption)
+      .getOrElse(fail(s"expected integer Retry-After header on 429 response, got: ${response.headers}"))
+    assert(
+      parsed >= minSeconds && parsed <= maxSeconds,
+      s"expected Retry-After in [$minSeconds, $maxSeconds], got $parsed"
+    )
+  }
 
   // -----------------------------------------------------------------------------------------------
   // The sentence a deployment with no identity service gets

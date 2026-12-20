@@ -37,7 +37,7 @@ final private[infrastructure] class OidcHttpClient[F[_]: Async](
           request = basicRequest.get(uri),
           maxBytes = maxBytes,
           what = what,
-          failureLog = s"identity: $url could not be read",
+          failureLog = s"identity: reading the OIDC $what failed",
           timeoutLog = s"identity: reading the OIDC $what timed out"
         )
     }
@@ -97,7 +97,12 @@ final private[infrastructure] class OidcHttpClient[F[_]: Async](
             .as(malformed(s"the provider's $what exceeded the $maxBytes-byte limit").asLeft[String])
         case error =>
           logger
-            .error(error)(failureLog)
+            .error(
+              Map(
+                "error.class" -> OidcHttpClient.safeFailureCause(error),
+                "oidc.operation" -> what
+              )
+            )(failureLog)
             .as(unreachable.asLeft[String])
       }
       .timeoutTo(
@@ -115,6 +120,12 @@ final private[infrastructure] class OidcHttpClient[F[_]: Async](
 }
 
 private[infrastructure] object OidcHttpClient {
+
+  /** A stable transport diagnostic that cannot copy URLs, query parameters, or credentials from an exception
+    * message into logs.
+    */
+  private[infrastructure] def safeFailureCause(error: Throwable): String =
+    Option(error.getClass.getSimpleName).filter(_.nonEmpty).getOrElse("transport failure")
 
   def exceedsLimit(body: String, maxBytes: Long): Boolean =
     if body.length.toLong > maxBytes then true

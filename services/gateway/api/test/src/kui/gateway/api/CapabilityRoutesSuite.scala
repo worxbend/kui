@@ -79,17 +79,20 @@ final class CapabilityRoutesSuite extends CatsEffectSuite {
   private def snapshotPath = s"${GatewayEndpoints.ApiPrefix}/capabilities"
   private def streamPath = s"${GatewayEndpoints.ApiPrefix}/capabilities/stream"
 
-  /** Reads frames off the live stream until `count` of them have arrived, then gives up the connection. */
-  private def frames(
+  /** Reads frames off the live stream until `count` of them have arrived, along with the HTTP response's
+    * correlation header, then gives up the connection.
+    */
+  private def framesWithCorrelationId(
       server: GatewayTestServer.Running,
       count: Int,
       onFirstFrame: IO[Unit] = IO.unit
-  ): IO[List[String]] =
+  ): IO[(Option[String], List[String])] =
     basicRequest
       .get(server.at(streamPath))
       .response(asStreamAlwaysUnsafe(sttp.capabilities.fs2.Fs2Streams[IO]))
       .send(server.backend)
-      .flatMap(response =>
+      .flatMap { response =>
+        val correlationHeader = response.header(kui.observability.Correlation.HeaderName)
         response.body
           .through(fs2.text.utf8.decode)
           .through(fs2.text.lines)
@@ -102,8 +105,17 @@ final class CapabilityRoutesSuite extends CatsEffectSuite {
           .take(count.toLong)
           .compile
           .toList
-      )
+          .map(correlationHeader -> _)
+      }
       .timeout(20.seconds)
+
+  /** Reads frames off the live stream until `count` of them have arrived, then gives up the connection. */
+  private def frames(
+      server: GatewayTestServer.Running,
+      count: Int,
+      onFirstFrame: IO[Unit] = IO.unit
+  ): IO[List[String]] =
+    framesWithCorrelationId(server, count, onFirstFrame).map(_._2)
 
   /** A session and its CSRF token.
     *
@@ -393,7 +405,7 @@ final class CapabilityRoutesSuite extends CatsEffectSuite {
 
     resource.use { (server, logger) =>
       for {
-        received <- frames(server, 2)
+        (responseCorrelationId, received) <- framesWithCorrelationId(server, 2)
         // Written before the event is sent, so it is already there once the frame has arrived.
         errors <- logger.entries.map(_.filter(_.level == "error"))
       } yield {
@@ -403,6 +415,7 @@ final class CapabilityRoutesSuite extends CatsEffectSuite {
           .fold(error => fail(s"${dataOf(received(1))} ($error)"), identity)
         assertEquals(envelope.code, "KUI-INTERNAL")
         assert(envelope.correlationId.nonEmpty, envelope.toString)
+        assertEquals(responseCorrelationId, Some(envelope.correlationId))
 
         // The route's own comment says the id has to identify *this* stream in the logs, and with the
         // non-logging form it identified nothing: the cause was dropped and no entry carried the id. Exactly
@@ -514,7 +527,7 @@ final class CapabilityRoutesSuite extends CatsEffectSuite {
         firstFiber <- frames(server, 2, onFirstFrame = firstReady.complete(()).void).start
         _ <- firstReady.get.timeout(10.seconds)
         // Second subscriber exceeds maxSubscribers = 1 and receives a terminal error event.
-        rejected <- frames(server, 1)
+        (rejectedCorrelationId, rejected) <- framesWithCorrelationId(server, 1)
         // Existing subscriber is unaffected and receives subsequent changes, then closes cleanly after frame 2.
         _ <- registry.report(clusterKey, outage)
         firstFrames <- firstFiber.joinWithNever
@@ -532,6 +545,9 @@ final class CapabilityRoutesSuite extends CatsEffectSuite {
         }
       } yield {
         assertEquals(eventNameOf(rejected.head), "error")
+        val rejectedEnvelope = decode[ErrorEnvelope](dataOf(rejected.head))
+          .fold(error => fail(s"${dataOf(rejected.head)} ($error)"), identity)
+        assertEquals(rejectedCorrelationId, Some(rejectedEnvelope.correlationId))
         assertEquals(firstFrames.size, 2)
         assertEquals(decodeChange(firstFrames(1)).entry.state, outage)
         assert(recovered)

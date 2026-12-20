@@ -202,6 +202,23 @@ final class ClusterTopologySuite extends KuiSuite {
     assert(!unprobed.has(ClusterFeature.BrokerConfigs))
   }
 
+  test("clusterFeatureTokensAreExactWireStringsAndRoundTrip") {
+    val expected = Map(
+      ClusterFeature.AuthorizedOperations -> "authorized-operations",
+      ClusterFeature.ConfigDocumentation -> "config-documentation",
+      ClusterFeature.BrokerConfigs -> "broker-configs",
+      ClusterFeature.LogDirs -> "log-dirs",
+      ClusterFeature.KRaftQuorum -> "kraft-quorum",
+      ClusterFeature.IncrementalAlterConfigs -> "incremental-alter-configs"
+    )
+
+    assertEquals(expected.keySet, ClusterFeature.All)
+    ClusterFeature.values.foreach { feature =>
+      assertEquals(feature.token, expected(feature))
+      assertEquals(ClusterFeature.fromToken(feature.token), Right(feature))
+    }
+  }
+
   property("topologyHoldsNoProfileAndNoSecret") {
     // `ClusterTopology` holds a `ClusterRef`, so there is no path from a snapshot to a bootstrap
     // string or a password. That is asserted structurally by the fact that this compiles; the

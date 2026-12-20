@@ -271,59 +271,38 @@ object BrowseUseCase {
           Stream
             .eval((Clock[F].monotonic, Ref.of[F, State](State.empty)).tupled)
             .flatMap { case (startedAt, state) =>
-              records(request, budget, state, needle, filter, mask, startedAt) ++ ending(
-                request,
-                budget,
-                state,
-                startedAt
-              )
+              val ctx = BrowseContext(request, budget, state, needle, filter, mask, startedAt)
+              records(ctx) ++ ending(ctx)
             }
       }
 
       /** The record events, and the progress events between them. */
-      private def records(
-          request: BrowseRequest,
-          budget: PollBudget,
-          state: Ref[F, State],
-          needle: Option[PreparedNeedle],
-          filter: Option[CompiledFilter[F]],
-          mask: RecordMask,
-          startedAt: FiniteDuration
-      ): Stream[F, BrowseEvent] =
+      private def records(ctx: BrowseContext[F]): Stream[F, BrowseEvent] =
         source
-          .scan(request, budget)
+          .scan(ctx.request, ctx.budget)
           .evalMap {
             case ScanEvent.Failed(error) =>
-              state.update(_.copy(failure = Some(error))).as(Step.stop)
+              ctx.state.update(_.copy(failure = Some(error))).as(Step.stop)
             case ScanEvent.Completed(reason) =>
-              state.update(_.copy(completion = Some(reason))).as(Step.stop)
+              ctx.state.update(_.copy(completion = Some(reason))).as(Step.stop)
             case ScanEvent.Record(raw) =>
-              deliver(request, budget, state, raw, needle, filter, mask, startedAt)
+              deliver(ctx, raw)
           }
           .takeThrough(_.more)
           .flatMap(step => Stream.chunk(step.events))
 
       /** One record: decode it, account for it, and decide whether it is shown. */
-      private def deliver(
-          request: BrowseRequest,
-          budget: PollBudget,
-          state: Ref[F, State],
-          raw: RawRecord,
-          needle: Option[PreparedNeedle],
-          filter: Option[CompiledFilter[F]],
-          mask: RecordMask,
-          startedAt: FiniteDuration
-      ): F[Step] =
+      private def deliver(ctx: BrowseContext[F], raw: RawRecord): F[Step] =
         for {
-          record <- decode(request, raw, mask)
+          record <- decode(ctx.request, raw, ctx.mask)
           // Both filters, in the cheap-first order: the substring is a `contains` over text already in
           // hand, and the expression is a program. A record the substring rejected is never handed to the
           // engine, which is what keeps a smart filter's cost proportional to what it is asked about.
           verdict <-
-            if matchesNeedle(needle, record) then verdictOf(filter, record)
+            if matchesNeedle(ctx.needle, record) then verdictOf(ctx.filter, record)
             else FilterVerdict.DidNotMatch.pure[F]
           matched = verdict == FilterVerdict.Matched
-          next <- state.updateAndGet(_.saw(raw, matched, failed(verdict)))
+          next <- ctx.state.updateAndGet(_.saw(raw, matched, failed(verdict)))
           progress <-
             if next.read % ProgressEvery.toLong == 0L then
               Clock[F].monotonic.map(now =>
@@ -334,8 +313,8 @@ object BrowseUseCase {
                       next.read,
                       next.delivered,
                       next.filterErrors,
-                      now - startedAt,
-                      budget
+                      now - ctx.startedAt,
+                      ctx.budget
                     )
                 )
               )
@@ -347,29 +326,24 @@ object BrowseUseCase {
           // is not finished. The bound on a tail is on the *screen* — `BrowseSession.MaxRows` keeps the
           // newest five hundred rows and drops the rest — because that is where an unbounded stream can
           // be bounded without deciding on the user's behalf that they have watched enough.
-          more = request.live || next.delivered < request.limit.toLong
+          more = ctx.request.live || next.delivered < ctx.request.limit.toLong
         )
 
       /** The terminal events: either the failure that stopped the browse, or the accounting and the cursor.
         */
-      private def ending(
-          request: BrowseRequest,
-          budget: PollBudget,
-          state: Ref[F, State],
-          startedAt: FiniteDuration
-      ): Stream[F, BrowseEvent] =
-        Stream.eval((state.get, Clock[F].monotonic).tupled).flatMap { case (finalState, now) =>
+      private def ending(ctx: BrowseContext[F]): Stream[F, BrowseEvent] =
+        Stream.eval((ctx.state.get, Clock[F].monotonic).tupled).flatMap { case (finalState, now) =>
           finalState.failure match {
             case Some(error) => Stream.emit(BrowseEvent.Failed(error))
             case None =>
-              val elapsed = now - startedAt
-              val remaining = budget.consume(
+              val elapsed = now - ctx.startedAt
+              val remaining = ctx.budget.consume(
                 records = math.min(finalState.read, Int.MaxValue.toLong).toInt,
                 bytes = finalState.bytes,
                 elapsed = elapsed
               )
               val reason =
-                if !request.live && finalState.delivered >= request.limit.toLong then BrowseEnd.Limit
+                if !ctx.request.live && finalState.delivered >= ctx.request.limit.toLong then BrowseEnd.Limit
                 else
                   finalState.completion match {
                     case Some(
@@ -379,9 +353,12 @@ object BrowseUseCase {
                     case Some(ScanCompletion.End) =>
                       BrowseEnd.Exhausted
                     case Some(ScanCompletion.Unknown) | None =>
-                      if !request.live && remaining.isExhausted then BrowseEnd.Budget
+                      if !ctx.request.live && remaining.isExhausted then BrowseEnd.Budget
                       else BrowseEnd.Exhausted
                   }
+              val startsBudget = Option
+                .unless(deadlinePassed(finalState, elapsed, ctx.budget))(remaining.timeLeft)
+                .filter(_ > Duration.Zero)
 
               Stream.emit(
                 BrowseEvent.Consumed(
@@ -390,18 +367,10 @@ object BrowseUseCase {
                   finalState.delivered,
                   finalState.filterErrors,
                   elapsed,
-                  budget
+                  ctx.budget
                 )
               ) ++ Stream
-                .eval(
-                  cursorFor(
-                    request,
-                    finalState,
-                    reason,
-                    deadlinePassed(finalState, elapsed, budget),
-                    remaining.timeLeft
-                  )
-                )
+                .eval(cursorFor(ctx, finalState, reason, startsBudget))
                 .map(BrowseEvent.Finished(reason, _))
           }
         }
@@ -414,21 +383,20 @@ object BrowseUseCase {
         * and the honest consequence is a missing button, not a failed browse.
         */
       private def cursorFor(
-          request: BrowseRequest,
+          ctx: BrowseContext[F],
           state: State,
           reason: BrowseEnd,
-          deadlinePassed: Boolean,
-          remaining: FiniteDuration
+          startsBudget: Option[FiniteDuration]
       ): F[Option[String]] =
         if (reason != BrowseEnd.Limit && reason != BrowseEnd.Budget) || state.read == 0L then
           Option.empty[String].pure[F]
         else
           Clock[F].realTimeInstant.flatMap { now =>
-            val base = request.direction match {
-              case Direction.Forward => BrowseCursor.afterForward(request, state.last, now, CursorTtl)
-              case Direction.Backward => BrowseCursor.beforeBackward(request, state.last, now, CursorTtl)
+            val base = ctx.request.direction match {
+              case Direction.Forward => BrowseCursor.afterForward(ctx.request, state.last, now, CursorTtl)
+              case Direction.Backward => BrowseCursor.beforeBackward(ctx.request, state.last, now, CursorTtl)
             }
-            withUnseenPartitions(request, base.perPartitionNext, deadlinePassed, remaining)
+            withUnseenPartitions(ctx.request, base.perPartitionNext, startsBudget)
               .flatMap(next => cursors.encode(base.copy(perPartitionNext = next)))
               .map(_.toOption)
           }
@@ -446,12 +414,11 @@ object BrowseUseCase {
       private def withUnseenPartitions(
           request: BrowseRequest,
           seen: Map[PartitionId, Offset],
-          deadlinePassed: Boolean,
-          remaining: FiniteDuration
+          startsBudget: Option[FiniteDuration]
       ): F[Map[PartitionId, Offset]] =
         if request.partitions.exists(_.toSortedSet.subsetOf(seen.keySet)) then seen.pure[F]
         else
-          resolvedStarts(request, deadlinePassed, remaining).map {
+          resolvedStarts(request, startsBudget).map {
             case None => seen
             case Some(starts) =>
               starts.foldLeft(seen) { case (acc, (partition, start)) =>
@@ -469,20 +436,19 @@ object BrowseUseCase {
         * or timeout there is treated the same as "unknown": the page already shown is correct, and the honest
         * consequence of not being able to ask is a starved partition staying omitted, not a guessed offset.
         *
-        * Once the browse's deadline has passed (`deadlinePassed || remaining <= Duration.Zero`) the broker is
-        * **not** asked. What is resolvable locally still is; otherwise the cursor carries the partitions
-        * actually seen.
+        * Once the browse's deadline has passed (`startsBudget.isEmpty`) the broker is **not** asked. What is
+        * resolvable locally still is; otherwise the cursor carries the partitions actually seen.
         */
       private def resolvedStarts(
           request: BrowseRequest,
-          deadlinePassed: Boolean,
-          remaining: FiniteDuration
+          startsBudget: Option[FiniteDuration]
       ): F[Option[Map[PartitionId, Offset]]] =
         request.partitions.flatMap(startOffsets(request.seek, _)) match {
           case resolved @ Some(_) => resolved.pure[F]
-          case None if deadlinePassed || remaining <= Duration.Zero =>
-            Option.empty[Map[PartitionId, Offset]].pure[F]
-          case None => source.assignedStartsWithin(request, remaining).map(_.toOption)
+          case None =>
+            startsBudget.fold(Option.empty[Map[PartitionId, Offset]].pure[F])(timeout =>
+              source.assignedStartsWithin(request, timeout).map(_.toOption)
+            )
         }
 
       /** The offset each named partition actually starts from, without asking anything — only possible when
@@ -637,6 +603,17 @@ object BrowseUseCase {
   val ResolvingCluster: String = "resolving the cluster"
   val ReadingRecords: String = "reading records from Kafka"
 
+  /** Immutable per-run context threaded through a single browse stream. */
+  final private case class BrowseContext[F[_]](
+      request: BrowseRequest,
+      budget: PollBudget,
+      state: Ref[F, State],
+      needle: Option[PreparedNeedle],
+      filter: Option[CompiledFilter[F]],
+      mask: RecordMask,
+      startedAt: FiniteDuration
+  )
+
   /** One record's worth of output, and whether the browse wants another. */
   final private case class Step(events: Chunk[BrowseEvent], more: Boolean)
 
@@ -673,7 +650,7 @@ object BrowseUseCase {
     def saw(raw: RawRecord, matched: Boolean, filterFailed: Boolean): State =
       copy(
         read = read + 1L,
-        bytes = bytes + raw.keySize.toLong + raw.valueSize.toLong + raw.headersSize.toLong,
+        bytes = RawRecord.saturatingAdd(bytes, raw.serialisedSize),
         delivered = if matched then delivered + 1L else delivered,
         filterErrors = if filterFailed then filterErrors + 1L else filterErrors,
         last = last.updated(raw.partition, raw.offset)

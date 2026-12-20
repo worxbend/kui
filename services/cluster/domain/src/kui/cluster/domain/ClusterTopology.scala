@@ -1,5 +1,7 @@
 package kui.cluster.domain
 
+import scala.annotation.tailrec
+
 import kui.kernel.BrokerId
 
 /** What is known about one broker beyond its address: its disk, and its share of the replicas.
@@ -35,14 +37,28 @@ final case class BrokerLoad(
     * for a broker holding a hundred records.
     */
   def usedByKafkaBytes: Option[Long] =
-    if logDirs.isEmpty then None else Some(logDirs.map(_.usedByKafkaBytes).sum)
+    if logDirs.isEmpty then None else Some(logDirs.foldLeft(0L)(_ + _.usedByKafkaBytes))
 
   def offlineDirs: List[LogDir] = logDirs.filterNot(_.isHealthy)
 
-  private def sumOf(field: LogDir => Option[Long]): Option[Long] = {
-    val reported = logDirs.flatMap(dir => field(dir))
-    if reported.isEmpty then None else Some(reported.sum)
-  }
+  private def sumOf(field: LogDir => Option[Long]): Option[Long] =
+    sumOfLoop(logDirs, field, 0L, found = false)
+
+  @tailrec
+  private def sumOfLoop(
+      remaining: List[LogDir],
+      field: LogDir => Option[Long],
+      acc: Long,
+      found: Boolean
+  ): Option[Long] =
+    remaining match {
+      case Nil => if found then Some(acc) else None
+      case head :: tail =>
+        field(head) match {
+          case Some(value) => sumOfLoop(tail, field, acc + value, found = true)
+          case None => sumOfLoop(tail, field, acc, found)
+        }
+    }
 }
 
 object BrokerLoad {
@@ -54,7 +70,7 @@ object BrokerLoad {
     * page they are shown on together.
     */
   def withSkew(perBroker: Map[BrokerId, BrokerLoad]): Map[BrokerId, BrokerLoad] = {
-    val total = perBroker.values.map(_.replicas.toLong).sum
+    val total = perBroker.valuesIterator.foldLeft(0L)(_ + _.replicas.toLong)
 
     perBroker.map { (id, load) =>
       id -> load.copy(skewPercent = skewOf(load.replicas, total, perBroker.size))
@@ -171,7 +187,8 @@ final case class ClusterTopology(
     */
   def usedByKafkaBytes: Option[Long] = sumOf(_.usedByKafkaBytes)
 
-  def offlineLogDirCount: Int = load.values.map(_.offlineDirs.size).sum
+  def offlineLogDirCount: Int =
+    load.valuesIterator.foldLeft(0)((acc, brokerLoad) => acc + brokerLoad.logDirs.count(!_.isHealthy))
 
   def has(feature: ClusterFeature): Boolean = features.has(feature)
 
@@ -181,10 +198,22 @@ final case class ClusterTopology(
     */
   def belowMinimumVersion: Boolean = version.exists(!_.meetsMinimum)
 
-  private def sumOf(field: BrokerLoad => Option[Long]): Option[Long] = {
-    val reported = load.values.toList.flatMap(load => field(load))
-    if reported.isEmpty then None else Some(reported.sum)
-  }
+  private def sumOf(field: BrokerLoad => Option[Long]): Option[Long] =
+    sumOfLoop(load.valuesIterator, field, 0L, found = false)
+
+  @tailrec
+  private def sumOfLoop(
+      it: Iterator[BrokerLoad],
+      field: BrokerLoad => Option[Long],
+      acc: Long,
+      found: Boolean
+  ): Option[Long] =
+    if !it.hasNext then if found then Some(acc) else None
+    else
+      field(it.next()) match {
+        case Some(value) => sumOfLoop(it, field, acc + value, found = true)
+        case None => sumOfLoop(it, field, acc, found)
+      }
 }
 
 object ClusterTopology {

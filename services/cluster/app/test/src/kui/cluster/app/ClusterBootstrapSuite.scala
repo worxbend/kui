@@ -4,14 +4,25 @@ import scala.concurrent.duration.*
 
 import cats.effect.IO
 import cats.effect.kernel.{Deferred, Ref}
+import cats.effect.testkit.TestControl
 import munit.CatsEffectSuite
+import org.apache.kafka.clients.admin.Admin
 
-import kui.cluster.application.RegistrySnapshot
+import kui.cluster.application.{ClusterRegistry, RegistrySnapshot}
+import kui.cluster.domain.{ClusterConfigStore, ClusterProfile, ProfileOrigin, ProfileVersion, StoreHealth}
+import kui.cluster.infrastructure.ClusterAdminClients
 import kui.config.{ClusterConfig, StoreConfig}
 import kui.http.health.HealthEndpoints
+import kui.kafka.AdminClientPool
 import kui.kernel.ClusterId
-import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, ClusterSecurity}
-import kui.kernel.error.ErrorCode
+import kui.kernel.cluster.{
+  AdminTuning,
+  BootstrapServers,
+  ClientProperties,
+  ClusterConnection,
+  ClusterSecurity
+}
+import kui.kernel.error.{ErrorCode, KuiError}
 import kui.observability.Telemetry
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -244,5 +255,141 @@ final class ClusterBootstrapSuite extends CatsEffectSuite {
         )
       }
     }
+  }
+
+  private def storedProfile(id: String): ClusterProfile =
+    ClusterProfile
+      .from(
+        id = ClusterId.unsafe(id),
+        displayName = id,
+        bootstrap = BootstrapServers.unsafe(s"$id:9092"),
+        security = ClusterSecurity.Plaintext,
+        properties = ClientProperties.empty,
+        admin = AdminTuning.default,
+        readOnly = false,
+        colour = None,
+        version = ProfileVersion.unsafe(1L),
+        origin = ProfileOrigin.Stored
+      )
+      .fold(error => fail(error.message), identity)
+
+  private def stubStore(state: Ref[IO, List[ClusterProfile]]): ClusterConfigStore[IO] =
+    new ClusterConfigStore[IO] {
+      def list: IO[Either[KuiError, List[ClusterProfile]]] = state.get.map(Right(_))
+      def get(id: ClusterId): IO[Either[KuiError, Option[ClusterProfile]]] =
+        state.get.map(all => Right(all.find(_.id == id)))
+      def put(
+          profile: ClusterProfile,
+          expected: ProfileVersion
+      ): IO[Either[KuiError, ClusterProfile]] =
+        IO.raiseError(new UnsupportedOperationException("unused"))
+      def delete(id: ClusterId, expectedVersion: ProfileVersion): IO[Either[KuiError, Unit]] =
+        IO.raiseError(new UnsupportedOperationException("unused"))
+      def onChange(handler: List[ClusterProfile] => IO[Unit]): IO[IO[Unit]] =
+        IO.pure(IO.unit)
+      def health: IO[StoreHealth] = IO.pure(StoreHealth.Online)
+    }
+
+  private def eventually[A](read: IO[A])(pred: A => Boolean): IO[A] = {
+    def loop(attempts: Int): IO[A] =
+      read.flatMap { value =>
+        if pred(value) || attempts <= 0 then IO.pure(value)
+        else IO.sleep(10.millis) >> loop(attempts - 1)
+      }
+    loop(100)
+  }
+
+  test("watchRemovedClustersEvictsDeletedClustersFromClientsAndPool") {
+    val prod = storedProfile("prod")
+    val staging = storedProfile("staging")
+
+    TestControl.executeEmbed(for {
+      logger <- FakeStructuredLogger[IO]
+      stored <- Ref.of[IO, List[ClusterProfile]](List(prod, staging))
+      evicted <- Ref.of[IO, List[String]](Nil)
+      pool = new AdminClientPool[IO] {
+        def run[A](connection: ClusterConnection, operation: String)(call: Admin => IO[A]): IO[A] =
+          IO.raiseError(new UnsupportedOperationException("unused"))
+        def invalidate(id: ClusterId): IO[Unit] = IO.unit
+        def evict(id: ClusterId): IO[Unit] = evicted.update(_ :+ id.value)
+      }
+      _ <- ClusterRegistry.make[IO](Nil, stubStore(stored), ClusterBootstrap.clock[IO], logger).use {
+        registry =>
+          ClusterAdminClients
+            .resource[IO](pool, logger, resolve = Some(id => registry.resolve(id).map(_.toOption)))
+            .use { clients =>
+              ClusterBootstrap.watchRemovedClusters[IO](registry, clients, logger).use { _ =>
+                for {
+                  _ <- clients.connectionFor(prod)
+                  _ <- clients.connectionFor(staging)
+                  openBefore <- clients.openClients
+                  _ <- stored.set(List(staging))
+                  _ <- registry.reload
+                  openAfterFirst <- eventually(clients.openClients)(_ == 1)
+                  evictedAfterFirst <- evicted.get
+                  _ <- stored.set(Nil)
+                  _ <- registry.reload
+                  openAfterSecond <- eventually(clients.openClients)(_ == 0)
+                  evictedAfterSecond <- evicted.get
+                } yield {
+                  assertEquals(openBefore, 2)
+                  assertEquals(openAfterFirst, 1)
+                  assertEquals(evictedAfterFirst, List("prod"))
+                  assertEquals(openAfterSecond, 0)
+                  assertEquals(evictedAfterSecond, List("prod", "staging"))
+                }
+              }
+            }
+      }
+    } yield ())
+  }
+
+  test("watchRemovedClustersIsolatesEvictionFailureAndContinuesEvictingRemainingClusters") {
+    val alpha = storedProfile("alpha")
+    val beta = storedProfile("beta")
+    val gamma = storedProfile("gamma")
+
+    TestControl.executeEmbed(for {
+      logger <- FakeStructuredLogger[IO]
+      stored <- Ref.of[IO, List[ClusterProfile]](List(alpha, beta, gamma))
+      evicted <- Ref.of[IO, List[String]](Nil)
+      pool = new AdminClientPool[IO] {
+        def run[A](connection: ClusterConnection, operation: String)(call: Admin => IO[A]): IO[A] =
+          IO.raiseError(new UnsupportedOperationException("unused"))
+        def invalidate(id: ClusterId): IO[Unit] = IO.unit
+        def evict(id: ClusterId): IO[Unit] =
+          if id.value == "alpha" then IO.raiseError(new RuntimeException("pool evict boom"))
+          else evicted.update(_ :+ id.value)
+      }
+      _ <- ClusterRegistry.make[IO](Nil, stubStore(stored), ClusterBootstrap.clock[IO], logger).use {
+        registry =>
+          ClusterAdminClients
+            .resource[IO](pool, logger, resolve = Some(id => registry.resolve(id).map(_.toOption)))
+            .use { clients =>
+              ClusterBootstrap.watchRemovedClusters[IO](registry, clients, logger).use { _ =>
+                for {
+                  _ <- clients.connectionFor(alpha)
+                  _ <- clients.connectionFor(beta)
+                  _ <- clients.connectionFor(gamma)
+                  _ <- stored.set(List(gamma))
+                  _ <- registry.reload
+                  _ <- eventually(evicted.get)(_.contains("beta"))
+                  _ <- stored.set(Nil)
+                  _ <- registry.reload
+                  evictedAll <- eventually(evicted.get)(_.contains("gamma"))
+                  openAfter <- clients.openClients
+                  logs <- logger.entries
+                } yield {
+                  assertEquals(evictedAll, List("beta", "gamma"))
+                  assertEquals(openAfter, 0)
+                  assert(
+                    logs.exists(e => e.level == "warn" && e.context.get("cluster.id").contains("alpha")),
+                    logs.toString
+                  )
+                }
+              }
+            }
+      }
+    } yield ())
   }
 }

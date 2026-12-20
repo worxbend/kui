@@ -328,7 +328,7 @@ final class KafkaTopicScrapeSuite extends KuiIOSuite {
       }
     } yield {
       assertEquals(scraped, Left(TopicError.Unreachable("Timeout", retryable = true)))
-      // 1200 topics = 3 batches of 500; aborting on the first batch avoids 3x timeout amplification.
+      // 1200 topics with default topicChunkSize=200 => 6 batches; aborting on batch 1 avoids timeout amplification.
       assertEquals(describeCalls, 1)
       assert(
         entries.exists(e => e.level == "warn" && e.throwable.contains(timeout)),
@@ -1097,7 +1097,7 @@ final class KafkaTopicScrapeSuite extends KuiIOSuite {
     "ClusterAuthorizationException" -> new ClusterAuthorizationException("cluster describe denied")
   ).foreach { case (label, clusterError) =>
     test(s"listOffsets and cleanupPolicies abort after batch 1 on $label") {
-      // 2500 topics => 2 offset batches (2000 + 500) and 13 config batches (200 each)
+      // 2500 topics with default chunk sizes (200) => 13 offset batches and 13 config batches
       val names = (1 to 2500).toList.map(index => f"topic-$index%04d")
       val client = StubAdmin {
         case ("listTopics", _) =>
@@ -1796,6 +1796,48 @@ final class KafkaTopicScrapeSuite extends KuiIOSuite {
       assertEquals(result.incomplete.keySet, Set(TopicName.unsafe("secret")))
       assertEquals(detailed.map(_.cleanupPolicy), Right(None))
       assertEquals(missing, Left(TopicError.NotFound(TopicName.unsafe("missing"))))
+    }
+  }
+
+  test(
+    "scrape honors per-cluster AdminTuning topicChunkSize and partitionChunkSize and clamps non-positive"
+  ) {
+    val names = (1 to 10).toList.map(index => f"topic-$index%02d")
+    val client = cluster(names, _ => Right("delete"))
+    val tuned = connection.copy(
+      admin = connection.admin.copy(topicChunkSize = 3, partitionChunkSize = 4)
+    )
+    val zeroed = connection.copy(
+      admin = connection.admin.copy(topicChunkSize = 0, partitionChunkSize = -2)
+    )
+
+    for {
+      tunedPool <- RecordingAdminPool(client)
+      logger <- FakeStructuredLogger[IO]
+      tunedAdmin = new KafkaTopicAdmin[IO](tunedPool, _ => Some(tuned), "__", logger)
+      tunedScraped <- tunedAdmin.scrape(cluster)
+      tunedDescribe <- tunedPool.runsOf("describeTopics")
+      tunedConfigs <- tunedPool.runsOf("describeConfigs.batch")
+      tunedEarliest <- tunedPool.runsOf("listOffsets.earliest")
+      tunedLatest <- tunedPool.runsOf("listOffsets.latest")
+
+      clampedPool <- RecordingAdminPool(client)
+      clampedAdmin = new KafkaTopicAdmin[IO](clampedPool, _ => Some(zeroed), "__", logger)
+      clampedScraped <- clampedAdmin.scrape(cluster)
+      clampedDescribe <- clampedPool.runsOf("describeTopics")
+      clampedConfigs <- clampedPool.runsOf("describeConfigs.batch")
+      clampedEarliest <- clampedPool.runsOf("listOffsets.earliest")
+    } yield {
+      assertEquals(tunedScraped.map(_.topics.size), Right(10))
+      assertEquals(tunedDescribe, 4)
+      assertEquals(tunedConfigs, 4)
+      assertEquals(tunedEarliest, 3)
+      assertEquals(tunedLatest, 3)
+
+      assertEquals(clampedScraped.map(_.topics.size), Right(10))
+      assertEquals(clampedDescribe, 10)
+      assertEquals(clampedConfigs, 10)
+      assertEquals(clampedEarliest, 10)
     }
   }
 }

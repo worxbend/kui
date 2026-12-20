@@ -246,4 +246,26 @@ final class MutationGuardSuite extends KuiIOSuite {
       assertEquals(written.map(_.operation), List(ConnectorOperation.Pause))
     }
   }
+
+  test("MutationGuard sanitizes control characters and caps length of resource in logger MDC") {
+    val dirtyConnect = kui.kernel.ConnectName.unsafe("pay\r\nforged\u001b[31m\u0085\u2028")
+    val dirtyConnector = kui.kernel.ConnectorName.unsafe("sink\u2029" + ("x" * 240))
+    for {
+      sink <- RecordingSink.create
+      logger <- FakeStructuredLogger[IO]
+      mutations = MutationGuard.make[IO](new Source(Map.empty), sink, logger)
+      _ <- mutations.guard(caller, readOnlyCluster, dirtyConnect, dirtyConnector, ConnectorOperation.Pause)(
+        IO.pure(().asRight[KuiError])
+      )
+      logged <- logger.entries
+    } yield {
+      assertEquals(logged.size, 1)
+      val loggedResource = logged.head.context.getOrElse("resource", fail("missing resource MDC"))
+      assert(loggedResource.contains("pay\\r\\nforged\\u001b[31m\\u0085\\u2028/sink\\u2029"), loggedResource)
+      assert(
+        !loggedResource.exists(c => Character.isISOControl(c) || c == '\u2028' || c == '\u2029'),
+        loggedResource
+      )
+    }
+  }
 }

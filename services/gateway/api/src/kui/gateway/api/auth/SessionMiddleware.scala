@@ -2,7 +2,8 @@ package kui.gateway.api.auth
 
 import java.time.Instant
 
-import scala.concurrent.duration.DurationInt
+import scala.annotation.tailrec
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 import cats.effect.kernel.{Clock, Sync}
 import cats.syntax.all.*
@@ -100,9 +101,13 @@ object SessionMiddleware {
   private val MintedAttribute: AttributeKey[Boolean] =
     new AttributeKey[Boolean]("kui.gateway.minted-session")
 
+  private val RetryAfterAttribute: AttributeKey[String] =
+    new AttributeKey[String]("kui.gateway.rate-limit-retry-after")
+
   private enum Resolution {
     case Active(session: Session)
     case Minted(session: Session)
+    case Throttled(retryAfter: String)
     case Absent, Retired
   }
 
@@ -174,7 +179,7 @@ object SessionMiddleware {
       request: ServerRequest,
       baseSegments: List[String],
       now: Instant,
-      creationBudget: () => F[Boolean]
+      creationBudget: () => F[Option[FiniteDuration]]
   ): F[Resolution] =
     cookieValue(request) match {
       case None => mint[F](store, request, baseSegments, now, creationBudget)
@@ -194,12 +199,13 @@ object SessionMiddleware {
       request: ServerRequest,
       baseSegments: List[String],
       now: Instant,
-      creationBudget: () => F[Boolean]
+      creationBudget: () => F[Option[FiniteDuration]]
   ): F[Resolution] =
     if needsSessionUnder(underBaseSegments(RequestSegments.of(request), baseSegments)) then
       creationBudget().flatMap {
-        case true => store.create(Principal.Anonymous, now).map(Resolution.Minted(_))
-        case false => (Resolution.Absent: Resolution).pure[F]
+        case None => store.create(Principal.Anonymous, now).map(Resolution.Minted(_))
+        case Some(retryAfter) =>
+          (Resolution.Throttled(EdgeRateLimiter.retryAfterSeconds(retryAfter)): Resolution).pure[F]
       }
     else (Resolution.Absent: Resolution).pure[F]
 
@@ -280,16 +286,60 @@ object SessionMiddleware {
     Option.when(routed.startsWith(baseSegments))(routed.drop(baseSegments.size))
   }
 
-  /** The `kui_session` cookie's value from the request's `Cookie` header, if present and well-formed.
+  /** The `kui_session` cookie's value from the request's `Cookie` headers, if present and well-formed.
     *
-    * Parsed with `sttp.model.headers.Cookie.parse` rather than read as a raw substring: a `Cookie` header can
-    * carry several cookies, `;`-separated, and a substring search would find the wrong one if a proxy or
-    * another application on the same domain set a cookie whose name happened to contain `kui_session`.
+    * Scans all `Cookie` headers (RFC 9113 §8.2.3 allows HTTP/2 proxies to split `Cookie` across multiple
+    * header fields) and evaluates each `;`-delimited pair independently so an unrelated malformed sibling
+    * cookie (`; ;`, `=val`, non-token name) cannot drop a valid `kui_session`. Matching pairs are validated
+    * with `Cookie.safeApply` to preserve RFC 6265 control-character rejection and exact-name matching.
     */
   def cookieValue(request: ServerRequest): Option[String] =
-    request.header("Cookie").flatMap { raw =>
-      Cookie.parse(raw).toOption.flatMap(_.find(_.name == CookieName)).map(_.value)
-    }
+    request.headers.iterator
+      .filter(_.is("Cookie"))
+      .flatMap(header => parseCookieHeaderForSession(header.value))
+      .nextOption()
+
+  private def parseCookieHeaderForSession(raw: String): Option[String] = {
+    @tailrec
+    def loop(start: Int): Option[String] =
+      if start >= raw.length then None
+      else {
+        val semi = raw.indexOf(';', start)
+        val end = if semi < 0 then raw.length else semi
+        val eq = raw.indexOf('=', start)
+        val found =
+          if eq > start && eq < end then {
+            val name = trimOws(raw, start, eq)
+            if name == CookieName then {
+              val value = trimOws(raw, eq + 1, end)
+              Cookie.safeApply(name, value).toOption.map(_.value)
+            } else None
+          } else None
+
+        found match {
+          case some @ Some(_) => some
+          case None => if semi < 0 then None else loop(semi + 1)
+        }
+      }
+
+    loop(0)
+  }
+
+  private def trimOws(raw: String, from: Int, to: Int): String = {
+    @tailrec
+    def trimLeft(i: Int): Int =
+      if i < to && isOws(raw.charAt(i)) then trimLeft(i + 1) else i
+
+    @tailrec
+    def trimRight(left: Int, i: Int): Int =
+      if i > left && isOws(raw.charAt(i - 1)) then trimRight(left, i - 1) else i
+
+    val left = trimLeft(from)
+    val right = trimRight(left, to)
+    raw.substring(left, right)
+  }
+
+  private def isOws(c: Char): Boolean = c == ' ' || c == '\t'
 
   /** The `Set-Cookie` value for a session, exactly as ADR-019 specifies it.
     *
@@ -332,10 +382,14 @@ object SessionMiddleware {
             // A sender already blocked by its own budget must not spend everybody else's allowance.
             Sync[F].defer {
               creation
-                .tryAcquire(ClientAddress.bucketOfCanonical(request, canonicalProxies), 30, 1.minute)
+                .tryAcquireWithRetryAfter(
+                  ClientAddress.bucketOfCanonical(request, canonicalProxies),
+                  30,
+                  1.minute
+                )
                 .flatMap {
-                  case false => false.pure[F]
-                  case true => creation.tryAcquire("all", 600, 1.minute)
+                  case denied @ Some(_) => denied.pure[F]
+                  case None => creation.tryAcquireWithRetryAfter("all", 600, 1.minute)
                 }
             }
         )
@@ -343,6 +397,8 @@ object SessionMiddleware {
         case Resolution.Active(active) => request.attribute(Attribute, active)
         case Resolution.Minted(minted) =>
           request.attribute(Attribute, minted).attribute(MintedAttribute, true)
+        case Resolution.Throttled(retryAfter) =>
+          request.attribute(RetryAfterAttribute, retryAfter)
         case Resolution.Retired => request.attribute(RetiredAttribute, true)
         case Resolution.Absent => request
       }
@@ -396,7 +452,8 @@ object SessionMiddleware {
             StatusCode.TooManyRequests,
             AuthRateLimitedCode,
             "too many new sessions; try again later",
-            retryable = true
+            retryable = true,
+            retryAfter = request.attribute(RetryAfterAttribute)
           )
         )
       else if signInRequired && session.forall(_.principal.kind == PrincipalKind.Anonymous) then
@@ -463,8 +520,8 @@ object SessionMiddleware {
 
   private object CsrfInterceptor {
 
-    private val forbiddenOutput: EndpointOutput[(StatusCode, ErrorEnvelope)] =
-      statusCode.and(jsonBody[ErrorEnvelope])
+    private val errorOutput: EndpointOutput[(StatusCode, ErrorEnvelope, Option[String])] =
+      statusCode.and(jsonBody[ErrorEnvelope]).and(sttp.tapir.header[Option[String]]("Retry-After"))
 
     /** How much of a `Sec-Fetch-Site` header is worth logging. The four values a browser sends are at most
       * eleven characters; anything longer was written by something that is not a browser, and the log only
@@ -508,13 +565,14 @@ object SessionMiddleware {
         status: StatusCode,
         code: String,
         message: String,
-        retryable: Boolean
+        retryable: Boolean,
+        retryAfter: Option[String] = None
     ): F[ServerResponse[B]] =
       for {
         correlationId <- ErrorInterceptor.correlationIdOf[F](request)
         at <- Clock[F].realTimeInstant
         body = ErrorEnvelope(code, message, Nil, correlationId.value, at, retryable = retryable)
-        response <- responder.apply(request, ValuedEndpointOutput(forbiddenOutput, (status, body)))
+        response <- responder.apply(request, ValuedEndpointOutput(errorOutput, (status, body, retryAfter)))
       } yield response
   }
 

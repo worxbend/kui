@@ -3,7 +3,7 @@ package kui.metrics.infrastructure.prometheus
 import java.nio.charset.StandardCharsets
 import java.time.Instant
 
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.{Duration, FiniteDuration}
 
 import cats.effect.kernel.{Async, Clock, Resource}
 import cats.effect.syntax.all.*
@@ -242,46 +242,61 @@ object PrometheusQueryClient {
         .maxResponseBodyLength(settings.maxResponseBytes.toLong)
         .response(asStringAlways)
 
-      credentials
-        .authenticate(request)
-        .flatMap {
+      // Bound credential acquisition independently and hand the remaining budget to `backend` via
+      // `readTimeout` without wrapping `authenticated.send(backend)` in a duplicate outer `timeoutTo`.
+      // An outer `timeoutTo(settings.callTimeout)` would fire before `UpstreamClient`'s own
+      // breaker-protected timeout and cancel the call as `Outcome.Canceled()`, which `CircuitBreaker`
+      // ignores for non-probe calls so consecutive timeouts would never open the circuit.
+      val call = for {
+        started <- Clock[F].monotonic
+        authResult <- credentials
+          .authenticate(request)
+          .timeoutTo(
+            settings.callTimeout,
+            Left(UpstreamCredentials.Failure.TimedOut(settings.callTimeout)).pure[F]
+          )
+        result <- authResult match {
           case Left(failure) => credentialFailure(failure).asLeft[A].pure[F]
           case Right(authenticated) =>
-            authenticated.send(backend).flatMap { response =>
-              if response.code.isSuccess &&
-                UpstreamClient.exceedsUtf8ByteLimit(response.body, settings.maxResponseBytes.toLong)
-              then
-                // Defence in depth: a backend that does not stream (a stub, or one that ignores
-                // `maxResponseBodyLength`) must still never hand an oversized body to the decoder.
-                recordResponseLimit(context).as(Left(upstreamContractFailure))
-              else if response.code.isSuccess then
-                Clock[F].realTimeInstant.flatMap { retrievedAt =>
-                  decode(response.body, retrievedAt) match {
-                    case Left(problem) =>
-                      recordLimit(context, problem).as(Left(decodeFailure(problem)))
-                    case Right(value) =>
-                      recordAccepted(context, response.body, accepted(value)).as(Right(value))
-                  }
+            Clock[F].monotonic.flatMap { now =>
+              val remaining = settings.callTimeout - (now - started)
+              if remaining <= Duration.Zero then
+                InfrastructureError
+                  .Timeout("Prometheus query", settings.callTimeout.toMillis)
+                  .asLeft[A]
+                  .pure[F]
+              else
+                authenticated.readTimeout(remaining).send(backend).flatMap { response =>
+                  if response.code.isSuccess &&
+                    UpstreamClient.exceedsUtf8ByteLimit(response.body, settings.maxResponseBytes.toLong)
+                  then
+                    // Defence in depth: a backend that does not stream (a stub, or one that ignores
+                    // `maxResponseBodyLength`) must still never hand an oversized body to the decoder.
+                    recordResponseLimit(context).as(Left(upstreamContractFailure))
+                  else if response.code.isSuccess then
+                    Clock[F].realTimeInstant.flatMap { retrievedAt =>
+                      decode(response.body, retrievedAt) match {
+                        case Left(problem) =>
+                          recordLimit(context, problem).as(Left(decodeFailure(problem)))
+                        case Right(value) =>
+                          recordAccepted(context, response.body, accepted(value)).as(Right(value))
+                      }
+                    }
+                  else statusFailure(response.code).asLeft[A].pure[F]
                 }
-              else statusFailure(response.code).asLeft[A].pure[F]
             }
         }
-        .timeoutTo(
-          settings.callTimeout,
-          InfrastructureError
-            .Timeout("Prometheus query", settings.callTimeout.toMillis)
-            .asLeft[A]
-            .pure[F]
-        )
-        .handleErrorWith {
-          case failure: Exception =>
-            val error = thrown(failure)
-            val record =
-              if isResponseLimit(failure) then recordResponseLimit(context)
-              else Async[F].unit
-            record.as(Left(error))
-          case fatal => Async[F].raiseError(fatal)
-        }
+      } yield result
+
+      call.handleErrorWith {
+        case failure: Exception =>
+          val error = thrown(failure)
+          val record =
+            if isResponseLimit(failure) then recordResponseLimit(context)
+            else Async[F].unit
+          record.as(Left(error))
+        case fatal => Async[F].raiseError(fatal)
+      }
     }
 
     private def recordResponseLimit(context: Option[PrometheusQueryContext]): F[Unit] =

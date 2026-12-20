@@ -2,6 +2,9 @@ package kui.http
 
 import java.nio.file.{Files, Path}
 
+import scala.annotation.tailrec
+import scala.util.Try
+
 /** The command-line half of every service's `OpenApiDocument`: write the rendered document to a file, or with
   * `--check` fail when the committed file no longer matches it.
   *
@@ -13,6 +16,19 @@ import java.nio.file.{Files, Path}
   * check that is quiet when it passes is a check people leave switched on.
   */
 object OpenApiDocumentFile {
+
+  private enum Mode {
+    case Write, Check
+
+    def isCheck: Boolean = this match {
+      case Write => false
+      case Check => true
+    }
+  }
+
+  final private case class CliCommand(target: Path, mode: Mode)
+
+  private val CheckFlag: String = "--check"
 
   private[http] val UsageMessage: String =
     "usage: OpenApiDocument <path to openapi.json> [--check]"
@@ -34,10 +50,40 @@ object OpenApiDocumentFile {
       module: String,
       render: => String
   ): Either[(Int, String), Option[String]] =
-    args.headOption match {
-      case None => Left((2, UsageMessage))
-      case Some(path) => execute(Path.of(path), render, args.contains("--check"), module)
+    parseArgs(args) match {
+      case Left(usage) => Left((2, usage))
+      case Right(command) => execute(command.target, render, command.mode.isCheck, module)
     }
+
+  private def parseArgs(args: Array[String]): Either[String, CliCommand] = {
+    @tailrec
+    def loop(
+        remaining: List[String],
+        target: Option[String],
+        mode: Option[Mode]
+    ): Either[String, CliCommand] =
+      remaining match {
+        case Nil =>
+          target match {
+            case Some(rawPath) =>
+              parsePath(rawPath).map(path => CliCommand(path, mode.getOrElse(Mode.Write)))
+            case None => Left(UsageMessage)
+          }
+        case CheckFlag :: tail =>
+          if mode.isDefined then Left(UsageMessage)
+          else loop(tail, target, Some(Mode.Check))
+        case flag :: _ if flag.startsWith("-") =>
+          Left(UsageMessage)
+        case rawPath :: tail =>
+          if target.isDefined || rawPath.trim.isEmpty then Left(UsageMessage)
+          else loop(tail, Some(rawPath), mode)
+      }
+
+    loop(args.toList, target = None, mode = None)
+  }
+
+  private def parsePath(rawPath: String): Either[String, Path] =
+    Try(Path.of(rawPath)).toEither.left.map(_ => UsageMessage)
 
   private[http] def execute(
       target: Path,

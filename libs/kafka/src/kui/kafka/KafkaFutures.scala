@@ -3,6 +3,7 @@ package kui.kafka
 import java.util.concurrent.{CompletionException, ExecutionException}
 
 import scala.annotation.tailrec
+import scala.util.control.NonFatal
 
 import cats.effect.{Async, Resource}
 import cats.syntax.all.*
@@ -87,13 +88,20 @@ object KafkaFutures {
   private def cancelIfPending[F[_]: Async](future: KafkaFuture[?]): F[Unit] =
     Async[F].delay(cancelOne(future))
 
-  private def cancelPending[F[_]: Async](futures: Iterable[KafkaFuture[?]]): F[Unit] =
-    Async[F].delay(futures.foreach(cancelOne))
+  private def cancelPending[F[_]: Async](futures: => Iterable[KafkaFuture[?]]): F[Unit] =
+    Async[F].delay {
+      try Option(futures).foreach(_.foreach(cancelOne))
+      catch { case NonFatal(_) => () }
+    }
 
   private def cancelOne(future: KafkaFuture[?]): Unit =
     Option(future).foreach { current =>
-      if !current.isDone then {
-        val _ = current.cancel(true)
+      try
+        if !current.isDone then {
+          val _ = current.cancel(true)
+        }
+      catch {
+        case NonFatal(_) => ()
       }
     }
 

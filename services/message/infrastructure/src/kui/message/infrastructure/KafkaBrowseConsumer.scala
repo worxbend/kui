@@ -6,8 +6,7 @@ import java.{lang as jl, util as ju}
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import scala.jdk.CollectionConverters.*
 
-import cats.effect.kernel.{Async, Ref, Resource}
-import cats.effect.std.Semaphore
+import cats.effect.kernel.{Async, Resource}
 import cats.syntax.all.*
 import fs2.io.file.Files
 import org.apache.kafka.clients.consumer.{CloseOptions, ConsumerRecord, KafkaConsumer}
@@ -190,37 +189,12 @@ object KafkaBrowseConsumer {
       maxConcurrentPerCluster: Int,
       open: (ClusterId, IsolationLevel) => Resource[F, Either[KuiError, A]],
       isKnownCluster: ClusterId => Boolean
-  ): F[(ClusterId, IsolationLevel) => Resource[F, Either[KuiError, A]]] = {
-    val limit = math.max(1, maxConcurrentPerCluster).toLong
-    (Ref.of[F, Map[ClusterId, Semaphore[F]]](Map.empty), Semaphore[F](1L)).mapN { (permits, lock) =>
-      def semaphoreFor(cluster: ClusterId): F[Semaphore[F]] =
-        permits.get.map(_.get(cluster)).flatMap {
-          case Some(sem) => sem.pure[F]
-          case None =>
-            lock.permit.use { _ =>
-              permits.get.map(_.get(cluster)).flatMap {
-                case Some(sem) => sem.pure[F]
-                case None =>
-                  Semaphore[F](limit).flatTap(sem => permits.update(_.updated(cluster, sem)))
-              }
-            }
-        }
-
-      (cluster: ClusterId, isolation: IsolationLevel) =>
-        if !isKnownCluster(cluster) then open(cluster, isolation)
-        else
-          Resource.eval(semaphoreFor(cluster)).flatMap { sem =>
-            Resource
-              .make(sem.tryAcquire)(acquired => Async[F].whenA(acquired)(sem.release))
-              .flatMap {
-                case false =>
-                  Resource.pure[F, Either[KuiError, A]](bulkheadFull(cluster).asLeft)
-                case true =>
-                  open(cluster, isolation)
-              }
-          }
-    }
-  }
+  ): F[(ClusterId, IsolationLevel) => Resource[F, Either[KuiError, A]]] =
+    ClusterBulkhead
+      .make[F](maxConcurrentPerCluster, isKnownCluster, bulkheadFull)
+      .map(bulkhead =>
+        (cluster: ClusterId, isolation: IsolationLevel) => bulkhead.acquire(cluster)(open(cluster, isolation))
+      )
 
   private def bulkheadFull(cluster: ClusterId): KuiError =
     InfrastructureError.Remote(

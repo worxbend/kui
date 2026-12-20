@@ -248,7 +248,12 @@ object OidcRelyingParty {
       parseDiscovery.flatMap {
         case Right(document) if document.issuer != config.issuer =>
           logger
-            .warn(Map("configured" -> config.issuer, "discovered" -> document.issuer))(
+            .warn(
+              Map(
+                "configured" -> OidcRelyingParty.sanitizeLogField(config.issuer),
+                "discovered" -> OidcRelyingParty.sanitizeLogField(document.issuer)
+              )
+            )(
               "identity: the OIDC discovery document names a different issuer than the one configured"
             )
             .as(malformed("the discovery document names a different issuer than the one configured").asLeft)
@@ -279,7 +284,7 @@ object OidcRelyingParty {
               ) match {
                 case (Some(issuer), Some(authorization), Some(token), Some(jwks)) =>
                   for {
-                    _ <- OidcRelyingParty
+                    authUri <- OidcRelyingParty
                       .validateDiscoveryEndpoint(
                         "authorization_endpoint",
                         authorization,
@@ -287,6 +292,13 @@ object OidcRelyingParty {
                         allowFragment = false
                       )
                       .leftMap(malformed)
+                    _ <- Either.cond(
+                      !OidcRelyingParty.hasReservedAuthorizationParam(authUri),
+                      (),
+                      malformed(
+                        "the discovery document's authorization_endpoint must not pre-populate reserved OIDC query parameters"
+                      )
+                    )
                     _ <- OidcRelyingParty
                       .validateDiscoveryEndpoint(
                         "token_endpoint",
@@ -337,7 +349,15 @@ object OidcRelyingParty {
       Uri
         .parse(provider.authorizationEndpoint)
         .leftMap(_ => malformed("the discovery document's authorization_endpoint is not a valid URL"))
-        .map(_.addParams(parameters*).toString)
+        .flatMap { uri =>
+          Either.cond(
+            !OidcRelyingParty.hasReservedAuthorizationParam(uri),
+            uri.addParams(parameters*).toString,
+            malformed(
+              "the discovery document's authorization_endpoint must not pre-populate reserved OIDC query parameters"
+            )
+          )
+        }
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -553,6 +573,65 @@ object OidcRelyingParty {
         MessageDigest.getInstance("SHA-256").digest(verifier.getBytes(StandardCharsets.UTF_8))
       )
 
+  /** OIDC authorization request parameters owned by KUI that a discovery `authorization_endpoint` must not
+    * pre-populate in its own query string.
+    */
+  private val ReservedAuthorizationParams: Set[String] = Set(
+    "redirect_uri",
+    "state",
+    "nonce",
+    "client_id",
+    "response_type",
+    "scope",
+    "code_challenge",
+    "code_challenge_method"
+  )
+
+  private val MaxLogFieldLength: Int = 512
+  private val LogTruncatedSuffix: String = "...(truncated)"
+
+  private[infrastructure] def hasReservedAuthorizationParam(uri: Uri): Boolean =
+    uri.querySegments.exists {
+      case Uri.QuerySegment.KeyValue(key, _, _, _) =>
+        ReservedAuthorizationParams.contains(key.toLowerCase(Locale.ROOT))
+      case Uri.QuerySegment.Value(key, _) =>
+        ReservedAuthorizationParams.contains(key.toLowerCase(Locale.ROOT))
+      case Uri.QuerySegment.Plain(raw, _) =>
+        raw.split('&').exists { part =>
+          val key = part.takeWhile(_ != '=')
+          ReservedAuthorizationParams.contains(key.toLowerCase(Locale.ROOT))
+        }
+    }
+
+  private[infrastructure] def sanitizeLogField(raw: String, maxLength: Int = MaxLogFieldLength): String = {
+    val truncated = raw.length > maxLength
+    val bounded =
+      if !truncated then raw
+      else {
+        val limit =
+          if maxLength > 0 && Character.isHighSurrogate(raw.charAt(maxLength - 1)) then maxLength - 1
+          else maxLength
+        raw.take(limit)
+      }
+    val escaped = if bounded.exists(isUnsafeLogChar) then escapeLogField(bounded) else bounded
+    if truncated then s"$escaped$LogTruncatedSuffix" else escaped
+  }
+
+  private def isUnsafeLogChar(ch: Char): Boolean =
+    ch < 0x20 || ch == 0x7f || (ch >= 0x80 && ch <= 0x9f) || ch == '\u2028' || ch == '\u2029'
+
+  private def escapeLogField(value: String): String = {
+    val builder = new java.lang.StringBuilder(value.length + 16)
+    value.foreach {
+      case '\r' => val _ = builder.append("\\r")
+      case '\n' => val _ = builder.append("\\n")
+      case '\t' => val _ = builder.append("\\t")
+      case c if isUnsafeLogChar(c) => val _ = builder.append(f"\\u${c.toInt}%04x")
+      case c => val _ = builder.append(c)
+    }
+    builder.toString
+  }
+
   /** Validates a URL published in an OIDC discovery document before it is cached or handed to a browser or
     * HTTP client.
     */
@@ -563,16 +642,29 @@ object OidcRelyingParty {
       allowFragment: Boolean
   ): Either[String, Uri] =
     if raw.trim.isEmpty then Left(s"the discovery document's $field is blank")
-    else if raw.exists(ch => ch <= 0x1f || ch == 0x7f || ch.isWhitespace) then
-      Left(s"the discovery document's $field contains control or whitespace characters")
+    else if raw.exists(ch =>
+        Character.isISOControl(ch) || ch == '\u2028' || ch == '\u2029' || ch.isWhitespace
+      )
+    then Left(s"the discovery document's $field contains control or whitespace characters")
     else if !allowFragment && raw.contains('#') then
       Left(s"the discovery document's $field must not contain a fragment")
     else
       for {
-        _ <- Either
+        javaUri <- Either
           .catchNonFatal(new URI(raw))
           .leftMap(_ => s"the discovery document's $field is not a valid URL")
+        _ <- Either.cond(
+          !Option(javaUri.getRawAuthority).exists(_.endsWith(":")) &&
+            (javaUri.getPort == -1 || (javaUri.getPort >= 1 && javaUri.getPort <= 65535)),
+          (),
+          s"the discovery document's $field specifies an invalid port"
+        )
         uri <- Uri.parse(raw).leftMap(_ => s"the discovery document's $field is not a valid URL")
+        _ <- Either.cond(
+          uri.port.forall(port => port >= 1 && port <= 65535),
+          (),
+          s"the discovery document's $field specifies an invalid port"
+        )
         _ <- Either.cond(
           uri.scheme.map(_.toLowerCase(Locale.ROOT)).exists {
             case "https" => true

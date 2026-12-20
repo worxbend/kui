@@ -82,15 +82,32 @@ object BrokerDetailUseCase {
         }
 
       def logDirs(cluster: ClusterId, broker: BrokerId): F[Either[KuiError, BrokerLogDirs]] =
-        logDirsAndSizes(cluster, broker).map(_.map((dirs, _) => dirs))
+        fetchLogDirs(cluster, broker).map(
+          _.map((ref, dirs, freshness) => BrokerLogDirs(ref, broker, dirs.sorted, freshness))
+        )
 
       def partitionSizes(cluster: ClusterId, broker: BrokerId): F[Either[KuiError, PartitionSizes]] =
-        logDirsAndSizes(cluster, broker).map(_.map((_, sizes) => sizes))
+        fetchLogDirs(cluster, broker).map(
+          _.map((ref, dirs, freshness) => PartitionSizes.of(ref, broker, dirs, freshness))
+        )
 
       def logDirsAndSizes(
           cluster: ClusterId,
           broker: BrokerId
       ): F[Either[KuiError, (BrokerLogDirs, PartitionSizes)]] =
+        fetchLogDirs(cluster, broker).map(
+          _.map((ref, dirs, freshness) =>
+            (
+              BrokerLogDirs(ref, broker, dirs.sorted, freshness),
+              PartitionSizes.of(ref, broker, dirs, freshness)
+            )
+          )
+        )
+
+      private def fetchLogDirs(
+          cluster: ClusterId,
+          broker: BrokerId
+      ): F[Either[KuiError, (ClusterRef, List[LogDir], SnapshotFreshness)]] =
         withBroker(cluster, broker) { (profile, view) =>
           admin
             .describeLogDirs(profile, NonEmptyList.one(broker))
@@ -117,7 +134,7 @@ object BrokerDetailUseCase {
             .flatMap {
               case Right(dirs) =>
                 Temporal[F].realTimeInstant.map { now =>
-                  shaped(profile.ref, broker, dirs, SnapshotFreshness.Fresh(now))
+                  Right((profile.ref, dirs, SnapshotFreshness.Fresh(now)))
                 }
 
               case Left(error) =>
@@ -134,9 +151,9 @@ object BrokerDetailUseCase {
                           "error.code" -> error.code.wire
                         )
                       )("the live log-directory read failed; serving the last snapshot")
-                      .as(shaped(profile.ref, broker, dirs, freshness))
+                      .as(Right((profile.ref, dirs, freshness)))
 
-                  case None => error.asLeft[(BrokerLogDirs, PartitionSizes)].pure[F]
+                  case None => error.asLeft[(ClusterRef, List[LogDir], SnapshotFreshness)].pure[F]
                 }
             }
         }
@@ -217,7 +234,7 @@ object BrokerDetailUseCase {
               totalBytes = load.flatMap(_.totalBytes),
               usableBytes = load.flatMap(_.usableBytes),
               usedByKafkaBytes = load.flatMap(_.usedByKafkaBytes),
-              offlineDirCount = load.map(_.offlineDirs.size).getOrElse(0)
+              offlineDirCount = load.map(_.logDirs.count(!_.isHealthy)).getOrElse(0)
             )
           }
         }
@@ -251,24 +268,6 @@ object BrokerDetailUseCase {
           case SnapshotFreshness.Stale(_, error, since) => SnapshotFreshness.Stale(at, error, since)
           case _ => SnapshotFreshness.Stale(at, liveFailure, at)
         }
-
-      /** Both shapes of one set of directories, carrying the same freshness.
-        *
-        * They are built together so that a caller can never end up with a fresh list of directories beside a
-        * stale list of partition sizes derived from a different read.
-        */
-      private def shaped(
-          cluster: ClusterRef,
-          broker: BrokerId,
-          dirs: List[LogDir],
-          freshness: SnapshotFreshness
-      ): Either[KuiError, (BrokerLogDirs, PartitionSizes)] =
-        Right(
-          (
-            BrokerLogDirs(cluster, broker, dirs.sorted, freshness),
-            PartitionSizes.of(cluster, broker, dirs, freshness)
-          )
-        )
 
       /** A broker id that is not in this cluster's current description.
         *

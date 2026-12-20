@@ -82,4 +82,45 @@ final class KafkaPartitionSweeperSuite extends munit.FunSuite {
   test("aTopicWithNoPartitionsCountsNothingRatherThanFailing") {
     assertEquals(KafkaPartitionSweeper.censusOf(topic("empty", Nil)).partitions, 0)
   }
+
+  test("censusOfMatchesPlacementFoldAcrossDuplicatesNullsAndSentinels") {
+    val desc = topic(
+      "edge-cases",
+      List(
+        new TopicPartitionInfo(
+          0,
+          node(1),
+          List(node(1), node(1), node(2), Node.noNode()).asJava,
+          List(node(1), node(1), Node.noNode()).asJava
+        ),
+        new TopicPartitionInfo(
+          1,
+          null,
+          List(node(2), node(3)).asJava,
+          List.empty[Node].asJava
+        ),
+        new TopicPartitionInfo(
+          2,
+          Node.noNode(),
+          List(node(3)).asJava,
+          List(node(3)).asJava
+        )
+      )
+    )
+
+    val direct = KafkaPartitionSweeper.censusOf(desc)
+    val reference = kui.cluster.domain.PartitionCensus.of(
+      desc.partitions.asScala.iterator.map(KafkaPartitionSweeper.placementOf)
+    )
+
+    assertEquals(direct, reference)
+    assertEquals(direct.partitions, 3)
+    assertEquals(direct.online, 1)
+    assertEquals(direct.offline, 2)
+    assertEquals(direct.underReplicated, 2)
+    assertEquals(direct.hosted(BrokerId.unsafe(1)), 1)
+    assertEquals(direct.hosted(BrokerId.unsafe(2)), 2)
+    assertEquals(direct.hosted(BrokerId.unsafe(3)), 2)
+    assertEquals(direct.led(BrokerId.unsafe(1)), 1)
+  }
 }

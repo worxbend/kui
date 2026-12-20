@@ -102,8 +102,47 @@ object MetricsBuffer {
       metrics: CacheMetrics[F]
   ): F[MetricsBuffer[F]] =
     SeriesWindowCell
-      .create[F, BrokerSample](Name, cluster, step, retention, maxSamples, startedAt, metrics)
+      .create[F, RetainedSample](Name, cluster, step, retention, maxSamples, startedAt, metrics)
       .map(cell => new Impl[F](cell))
+
+  /** Maximum number of distinct delayed-operation purgatory queues retained per historical sample. */
+  private[infrastructure] val MaxPurgatoryQueues: Int = 128
+
+  private[infrastructure] def compactPurgatory(queues: List[PurgatoryQueue]): List[PurgatoryQueue] =
+    if queues.isEmpty then Nil
+    else queues.distinctBy(_.operation).sortBy(_.operation).take(MaxPurgatoryQueues)
+
+  /** Compact historical sample stored inside [[SeriesWindowCell]] so every retained window entry has a strict
+    * upper bound regardless of exporter cardinality:
+    *   - `handlers.purgatory` is deduplicated by operation and capped at [[MaxPurgatoryQueues]];
+    *   - `producers` is pre-ranked to at most `TopProducers.MaxRanked` application topics plus a single
+    *     4-byte `internalTopicsExcluded` count rather than retaining every `__`-prefixed `TopicProducer`
+    *     verbatim.
+    */
+  final private[infrastructure] case class RetainedSample(
+      at: Instant,
+      throughput: ThroughputSample,
+      latency: LatencySample,
+      handlers: RequestHandlerReading,
+      producers: Option[TopProducers],
+      recordSize: RecordSizeReading
+  )
+
+  private[infrastructure] object RetainedSample {
+    def from(sample: BrokerSample): RetainedSample =
+      RetainedSample(
+        at = sample.at,
+        throughput = sample.throughput,
+        latency = sample.latency,
+        handlers = RequestHandlerReading(
+          requestHandlerIdleRatio = sample.requestHandlerIdleRatio,
+          networkProcessorIdleRatio = sample.networkProcessorIdleRatio,
+          purgatory = compactPurgatory(sample.purgatory)
+        ),
+        producers = sample.topicBytesInPerSecond.map(TopProducers.of(_, TopProducers.MaxRanked)),
+        recordSize = sample.recordSize
+      )
+  }
 
   /** The sentence a card shows when KUI has never managed to read this cluster's exporter.
     *
@@ -123,21 +162,13 @@ object MetricsBuffer {
   private def refusal(why: String): KuiError =
     InfrastructureError.Remote(ErrorCode.UpstreamUnavailable, why, Nil)
 
-  final private class Impl[F[_]: Sync](cell: SeriesWindowCell[F, BrokerSample]) extends MetricsBuffer[F] {
+  final private class Impl[F[_]: Sync](cell: SeriesWindowCell[F, RetainedSample]) extends MetricsBuffer[F] {
 
-    /** Files the sample with its per-topic list cut to what a ranking can still read.
-      *
-      * The window keeps one sample per step for the whole retention, and every one of them used to carry the
-      * broker's entire per-topic list — thousands of rows on a busy cluster, times 2,880 samples a day at the
-      * default cadence — while only the newest is ever ranked, and never past `TopProducers.MaxRanked` rows.
-      * `TopProducers.retained` keeps exactly what `TopProducers.of` reads, so no answer changes; `None` and
-      * `Some(Nil)` stay as they were, so neither refusal changes either.
+    /** Files a compact [[RetainedSample]] whose purgatory list and per-topic ranking are both strictly
+      * bounded before entering the retention window.
       */
     def record(sample: BrokerSample): F[Unit] =
-      cell.record(
-        sample.at,
-        sample.copy(topicBytesInPerSecond = sample.topicBytesInPerSecond.map(TopProducers.retained))
-      )
+      cell.record(sample.at, RetainedSample.from(sample))
 
     def throughput(range: ThroughputRange, endingAt: Instant): F[Either[KuiError, ThroughputSeries]] =
       // `read` evicts against `endingAt` before answering, so a window nobody has fed for an hour cannot
@@ -182,7 +213,9 @@ object MetricsBuffer {
       // `Some(Nil)` is an answer and not a refusal: the exporter published the family and no line carrying
       // a topic. Nothing here decides *why* — a quiet cluster and a ruleset with no per-topic rule are
       // indistinguishable in an exposition — so the empty list travels and the card's sentence names both.
-      newest(asOf, "per-topic bytes-in rate")(_.producers.map(TopProducers.of(_, count)))
+      newest(asOf, "per-topic bytes-in rate")(
+        _.producers.map(tp => tp.copy(topics = tp.topics.take(math.max(count, 0))))
+      )
 
     def recordSize(asOf: Instant): F[Either[KuiError, Observed[RecordSizeReading]]] =
       newest(asOf, "bytes-in and records-in rate to divide")(sample =>
@@ -195,7 +228,7 @@ object MetricsBuffer {
       * scraped yet clears itself, and a family that is not whitelisted never will.
       */
     private def newest[A](asOf: Instant, family: String)(
-        pick: BrokerSample => Option[A]
+        pick: RetainedSample => Option[A]
     ): F[Either[KuiError, Observed[A]]] =
       cell.read(asOf).map { window =>
         window.latest.map(_.value) match {

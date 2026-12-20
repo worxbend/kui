@@ -1,7 +1,8 @@
 package kui.contracts
 
-import java.time.format.DateTimeFormatter
-import java.time.{Instant, ZoneOffset}
+import java.time.Instant
+import java.time.format.{DateTimeFormatter, DateTimeFormatterBuilder}
+import java.util.Locale
 
 import io.circe.syntax.*
 import io.circe.{Codec, Decoder, Encoder, HCursor, Json}
@@ -68,7 +69,7 @@ object ErrorEnvelope {
     * depending on which machine produced it.
     */
   private val Rfc3339Millis: DateTimeFormatter =
-    DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC)
+    new DateTimeFormatterBuilder().appendInstant(3).toFormatter(Locale.ROOT)
 
   def formatTimestamp(at: Instant): String = Rfc3339Millis.format(at)
 

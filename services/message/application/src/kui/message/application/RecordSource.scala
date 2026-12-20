@@ -73,6 +73,10 @@ final case class RawRecord(
     headersSize: Int
 ) {
 
+  /** Total non-negative serialised byte size across key, value, and headers. */
+  def serialisedSize: Long =
+    math.max(0, keySize).toLong + math.max(0, valueSize).toLong + math.max(0, headersSize).toLong
+
   override def equals(other: Any): Boolean =
     other.asMatchable match {
       case that: RawRecord =>
@@ -108,6 +112,9 @@ final case class RawRecord(
 
 object RawRecord {
   given CanEqual[RawRecord, RawRecord] = CanEqual.derived
+
+  private[application] def saturatingAdd(left: Long, right: Long): Long =
+    if right >= Long.MaxValue - left then Long.MaxValue else left + right
 }
 
 /** Where records come from, stated so that the use case above it never sees a Kafka type.

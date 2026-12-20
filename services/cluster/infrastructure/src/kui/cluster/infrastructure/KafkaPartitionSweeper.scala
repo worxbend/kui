@@ -1,5 +1,6 @@
 package kui.cluster.infrastructure
 
+import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
 
 import cats.effect.kernel.{Async, Resource}
@@ -96,14 +97,7 @@ final class KafkaPartitionSweeper[F[_]: Async](
   ): F[Either[KuiError, TopicSweep]] =
     AdminBatch
       .chunks(names, AdminBatch.topicChunk(connection.admin))
-      .parTraverseN(math.max(1, connection.admin.parallelism))(chunk =>
-        describeChunk(connection, chunk).map { values =>
-          ChunkSummary(
-            census = values.values.foldLeft(PartitionCensus.empty)(_.combine(_)),
-            unreadable = chunk.filterNot(values.contains).toSet
-          )
-        }
-      )
+      .parTraverseN(math.max(1, connection.admin.parallelism))(chunk => describeChunk(connection, chunk))
       .map { parts =>
         val summary = parts.foldLeft(ChunkSummary.empty)(_.combine(_))
         TopicSweep(
@@ -120,14 +114,14 @@ final class KafkaPartitionSweeper[F[_]: Async](
       )
 
   /** One chunk. A topic whose own future failed with a suppressible per-topic error (such as missing ACLs or
-    * a topic deleted mid-sweep) is left out of the map and recorded as unreadable, so one unauthorized topic
-    * costs its own row and not the sweep. Non-suppressible transport/timeout/auth failures propagate so the
-    * pool invalidates the broken client and the sweep returns `Left`.
+    * a topic deleted mid-sweep) is left out of the census and recorded as unreadable, so one unauthorized
+    * topic costs its own row and not the sweep. Non-suppressible transport/timeout/auth failures propagate so
+    * the pool invalidates the broken client and the sweep returns `Left`.
     */
   private def describeChunk(
       connection: ClusterConnection,
       chunk: List[TopicName]
-  ): F[Map[TopicName, PartitionCensus]] =
+  ): F[ChunkSummary] =
     pool.run(connection, DescribeTopics) { admin =>
       Resource
         .makeCase(
@@ -138,23 +132,24 @@ final class KafkaPartitionSweeper[F[_]: Async](
             cancelPending(result)
         }
         .use { result =>
-          result.topicNameValues.asScala.toList
-            .traverse { (raw, future) =>
-              KafkaFutures
-                .fromFuture(Async[F].delay(future))
-                .map(description => Option(TopicName.unsafe(raw) -> censusOf(description)))
-                .handleErrorWith { failure =>
-                  if KafkaErrorMapper.suppressible(failure).isDefined then
-                    logger
-                      .debug(
+          Async[F].delay(new ChunkAccumulator).flatMap { acc =>
+            result.topicNameValues.entrySet.asScala.toList
+              .traverse_ { entry =>
+                val raw = entry.getKey
+                KafkaFutures
+                  .fromFuture(Async[F].delay(entry.getValue))
+                  .flatMap(description => Async[F].delay(acc.record(TopicName.unsafe(raw), description)))
+                  .handleErrorWith { failure =>
+                    if KafkaErrorMapper.suppressible(failure).isDefined then
+                      logger.debug(
                         s"topic '$raw' could not be described (${failure.getClass.getName}); " +
                           "its partitions will not be counted"
                       )
-                      .as(None)
-                  else Async[F].raiseError(failure)
-                }
-            }
-            .map(_.flatten.toMap)
+                    else Async[F].raiseError(failure)
+                  }
+              }
+              .flatMap(_ => Async[F].delay(acc.finish(chunk)))
+          }
         }
     }
 
@@ -177,8 +172,11 @@ object KafkaPartitionSweeper {
   val DescribeTopics: String = "describeTopics"
 
   /** One topic's partitions, counted. */
-  def censusOf(description: TopicDescription): PartitionCensus =
-    PartitionCensus.of(description.partitions.asScala.iterator.map(placementOf))
+  def censusOf(description: TopicDescription): PartitionCensus = {
+    val acc = new ChunkAccumulator
+    acc.recordPartitions(description)
+    acc.toCensus
+  }
 
   /** One partition's placement, out of Kafka's vocabulary.
     *
@@ -190,12 +188,90 @@ object KafkaPartitionSweeper {
   def placementOf(info: TopicPartitionInfo): PartitionPlacement =
     PartitionPlacement(
       leader = brokerOf(info.leader),
-      replicas = info.replicas.asScala.flatMap(brokerOf).toSet,
-      inSync = info.isr.asScala.flatMap(brokerOf).toSet
+      replicas = info.replicas.asScala.iterator.flatMap(brokerOf).toSet,
+      inSync = info.isr.asScala.iterator.flatMap(brokerOf).toSet
     )
 
   private def brokerOf(node: Node): Option[BrokerId] =
     Option(node).filterNot(_.isEmpty).map(found => BrokerId.unsafe(found.id))
+
+  final private class ChunkAccumulator {
+    private var partitions: Int = 0
+    private var online: Int = 0
+    private var offline: Int = 0
+    private var underReplicated: Int = 0
+    private val hosted = mutable.HashMap.empty[BrokerId, Int]
+    private val led = mutable.HashMap.empty[BrokerId, Int]
+    private val succeeded = mutable.HashSet.empty[TopicName]
+    private val seenReplicas = mutable.HashSet.empty[BrokerId]
+    private val seenIsr = mutable.HashSet.empty[BrokerId]
+
+    def record(topic: TopicName, description: TopicDescription): Unit = {
+      val _ = succeeded.add(topic)
+      recordPartitions(description)
+    }
+
+    def recordPartitions(description: TopicDescription): Unit =
+      Option(description.partitions).foreach { topicPartitions =>
+        val iter = topicPartitions.iterator()
+        while iter.hasNext do recordPartition(iter.next())
+      }
+
+    private def recordPartition(info: TopicPartitionInfo): Unit = {
+      partitions += 1
+
+      Option(info.leader) match {
+        case Some(leaderNode) if !leaderNode.isEmpty =>
+          online += 1
+          val leaderId = BrokerId.unsafe(leaderNode.id)
+          led(leaderId) = led.getOrElse(leaderId, 0) + 1
+        case _ =>
+          offline += 1
+      }
+
+      seenReplicas.clear()
+      Option(info.replicas).foreach { replicas =>
+        val iter = replicas.iterator()
+        while iter.hasNext do
+          Option(iter.next()) match {
+            case Some(node) if !node.isEmpty =>
+              val brokerId = BrokerId.unsafe(node.id)
+              if seenReplicas.add(brokerId) then hosted(brokerId) = hosted.getOrElse(brokerId, 0) + 1
+            case _ => ()
+          }
+      }
+
+      seenIsr.clear()
+      Option(info.isr).foreach { isr =>
+        val iter = isr.iterator()
+        while iter.hasNext do
+          Option(iter.next()) match {
+            case Some(node) if !node.isEmpty =>
+              val _ = seenIsr.add(BrokerId.unsafe(node.id))
+            case _ => ()
+          }
+      }
+
+      if seenIsr.size < seenReplicas.size then underReplicated += 1
+    }
+
+    def toCensus: PartitionCensus =
+      PartitionCensus(
+        partitions = partitions,
+        online = online,
+        offline = offline,
+        underReplicated = underReplicated,
+        hostedByBroker = if hosted.isEmpty then Map.empty else hosted.toMap,
+        ledByBroker = if led.isEmpty then Map.empty else led.toMap
+      )
+
+    def finish(chunk: List[TopicName]): ChunkSummary = {
+      val unreadable =
+        if succeeded.size == chunk.size && chunk.forall(succeeded.contains) then Set.empty[TopicName]
+        else chunk.iterator.filterNot(succeeded.contains).toSet
+      ChunkSummary(toCensus, unreadable)
+    }
+  }
 
   final private case class ChunkSummary(census: PartitionCensus, unreadable: Set[TopicName]) {
     def combine(other: ChunkSummary): ChunkSummary =

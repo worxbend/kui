@@ -1,6 +1,7 @@
 package kui.tools
 
 import java.nio.charset.StandardCharsets
+import java.nio.file.attribute.PosixFilePermissions
 import java.nio.file.{Files, Path, Paths}
 import java.util.Locale
 
@@ -320,6 +321,26 @@ final class BrowserConstantsSuite extends FunSuite {
       val stale = BrowserConstantsMain.run(Array(target.toString, "--check"), root)
       assertEquals(stale.status, 1, stale.message)
       assertEquals(BrowserConstantsMain.exitStatus(stale), Some(1))
+    }
+  }
+
+  test("run returns a structured non-zero outcome instead of throwing when --check target is unreadable") {
+    withTempDirs { (root, _) =>
+      val target = root.resolve("frontend/packages/api/src/constants.generated.ts")
+      val _ = Files.createDirectories(target.getParent)
+      val _ = Files.writeString(target, "// existing\n", StandardCharsets.UTF_8)
+      val _ = Files.setPosixFilePermissions(target, PosixFilePermissions.fromString("---------"))
+      try
+        if !Files.isReadable(target) then {
+          val checked = BrowserConstantsMain.run(Array(target.toString, "--check"), root)
+          assertEquals(checked.status, 1, checked.message)
+          assertEquals(BrowserConstantsMain.exitStatus(checked), Some(1))
+          assertEquals(checked.write, None)
+          assert(checked.message.contains("failed to read"), checked.message)
+        }
+      finally {
+        val _ = Files.setPosixFilePermissions(target, PosixFilePermissions.fromString("rw-r--r--"))
+      }
     }
   }
 }

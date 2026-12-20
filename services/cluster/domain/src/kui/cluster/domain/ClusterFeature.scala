@@ -7,34 +7,30 @@ import kui.kernel.ValidationError
   * A closed enum, probed at connect time and re-probed hourly, never inferred from a version number: managed
   * services advertise a modern version and then refuse `describeConfigs` outright. Only the members M1 reads
   * are declared — a member nothing reads cannot be wrong in a way anyone notices.
+  *
+  * @param token
+  *   the stable wire token: the enum name, lowercase-hyphenated. It is a contract the API encodes and the
+  *   browser reads, so it is defined once, here
   */
-enum ClusterFeature {
+enum ClusterFeature(val token: String) {
 
   /** `describeCluster(includeAuthorizedOperations)` — needs a 2.3 broker. */
-  case AuthorizedOperations
+  case AuthorizedOperations extends ClusterFeature("authorized-operations")
 
   /** `DescribeConfigsOptions.includeDocumentation` — needs a 2.6 broker. */
-  case ConfigDocumentation
+  case ConfigDocumentation extends ClusterFeature("config-documentation")
 
   /** `describeConfigs(BROKER, id)` answers at all. */
-  case BrokerConfigs
+  case BrokerConfigs extends ClusterFeature("broker-configs")
 
   /** `describeLogDirs` is neither unsupported nor refused. */
-  case LogDirs
+  case LogDirs extends ClusterFeature("log-dirs")
 
   /** `describeMetadataQuorum` succeeds — needs a 3.3 KRaft cluster. */
-  case KRaftQuorum
+  case KRaftQuorum extends ClusterFeature("kraft-quorum")
 
   /** `incrementalAlterConfigs` — needs 2.3. Probed now, first used in M5. */
-  case IncrementalAlterConfigs
-
-  /** The stable wire token: the enum name, lowercase-hyphenated. It is a contract the API encodes and the
-    * browser reads, so it is defined once, here.
-    */
-  def token: String =
-    toString
-      .replaceAll("([a-z0-9])([A-Z])", "$1-$2")
-      .toLowerCase(java.util.Locale.ROOT)
+  case IncrementalAlterConfigs extends ClusterFeature("incremental-alter-configs")
 }
 
 object ClusterFeature {

@@ -11,6 +11,7 @@ import cats.effect.Async
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import org.apache.kafka.clients.admin.{DescribeClusterOptions, DescribeConfigsOptions, DescribeLogDirsOptions}
+import org.apache.kafka.common.KafkaFuture
 import org.apache.kafka.common.config.ConfigResource
 import org.apache.kafka.common.errors.{
   ClusterAuthorizationException,
@@ -295,20 +296,27 @@ object KafkaClusterAdmin {
       */
     private def logDirsOf(connection: ClusterConnection, broker: BrokerId): F[List[LogDir]] =
       pool.run(connection, "describeLogDirs") { admin =>
-        val result =
-          admin.describeLogDirs(List(Integer.valueOf(broker.value)).asJava, new DescribeLogDirsOptions())
-
-        Option(result)
-          .flatMap(r => Option(r.descriptions))
-          .flatMap(m => Option(m.get(Integer.valueOf(broker.value)))) match {
-          case Some(future) =>
-            KafkaFutures.fromFuture(Async[F].delay(future)).map(AdminConversions.logDirs)
-          case None =>
-            Async[F].raiseError(
-              new LogDirNotFoundException(
-                s"describeLogDirs returned no entry for broker ${broker.value}"
+        KafkaFutures.withPending(
+          acquire = Async[F].delay(
+            admin.describeLogDirs(List(Integer.valueOf(broker.value)).asJava, new DescribeLogDirsOptions())
+          ),
+          pending = result =>
+            Option(result)
+              .flatMap(r => Option(r.descriptions))
+              .fold(Iterable.empty[KafkaFuture[?]])(_.values.asScala)
+        ) { result =>
+          Option(result)
+            .flatMap(r => Option(r.descriptions))
+            .flatMap(m => Option(m.get(Integer.valueOf(broker.value)))) match {
+            case Some(future) =>
+              KafkaFutures.fromFuture(Async[F].delay(future)).map(AdminConversions.logDirs)
+            case None =>
+              Async[F].raiseError(
+                new LogDirNotFoundException(
+                  s"describeLogDirs returned no entry for broker ${broker.value}"
+                )
               )
-            )
+          }
         }
       }
 

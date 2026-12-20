@@ -88,28 +88,15 @@ object BrowserConstantsMain {
     Option.when(outcome.status != 0)(outcome.status)
 
   private[tools] def run(args: Array[String], root: Path): Outcome =
-    GeneratorCli.parseArgs(args, defaultTarget) match {
-      case Left(problem) => Outcome(problem, None, 1)
-      case Right(parsed) =>
-        GeneratorCli.confineTarget(parsed.target, root) match {
-          case Left(problem) => Outcome(problem, None, 1)
-          case Right(confined) =>
-            val outcome = decide(
-              parsed.target,
-              parsed.checkOnly,
-              BrowserConstants.render(ErrorCode.values.toList),
-              GeneratorCli.readUtf8(confined)
-            )
-            outcome.write match {
-              case None => outcome
-              case Some(content) =>
-                GeneratorCli.writeUtf8(confined, root, content) match {
-                  case Right(()) => outcome
-                  case Left(problem) => Outcome(problem, None, 1)
-                }
-            }
-        }
-    }
+    GeneratorCli.run(
+      args = args,
+      root = root,
+      defaultTarget = defaultTarget,
+      decide = (target, checkOnly, committed) =>
+        decide(target, checkOnly, BrowserConstants.render(ErrorCode.values.toList), committed),
+      writeOf = _.write,
+      onError = Outcome(_, None, 1)
+    )
 
   def main(args: Array[String]): Unit = {
     val outcome = run(args, Paths.get("").toAbsolutePath)

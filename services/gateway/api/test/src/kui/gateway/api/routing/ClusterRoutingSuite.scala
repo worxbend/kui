@@ -6,17 +6,21 @@ import cats.effect.IO
 import cats.effect.kernel.{Ref, Resource}
 import cats.syntax.all.*
 import fs2.Stream
+import io.circe.parser.decode
+import io.circe.syntax.*
 import munit.CatsEffectSuite
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.tapir.{AnyEndpoint, Endpoint, PublicEndpoint}
 
-import kui.cluster.contract.ClusterEndpoints
 import kui.cluster.contract.dto.*
+import kui.cluster.contract.{ClusterEndpoints, ClusterWriteEndpoints}
 import kui.contracts.cluster.{ClusterRowDto, ClusterSecurityDto}
 import kui.contracts.{ErrorEnvelope, Section}
 import kui.gateway.api.GatewayTestServer
+import kui.gateway.api.auth.SessionMiddleware
 import kui.gateway.application.capability.{CapabilityRegistry, CapabilitySignals, RegistryConfig}
 import kui.gateway.application.client.{CallContext, ServiceClient}
+import kui.gateway.contract.dto.AuthMeResponse
 import kui.http.sse.SseEvent
 import kui.http.upstream.CircuitEvent
 import kui.kernel.error.KuiError
@@ -59,7 +63,8 @@ final class ClusterRoutingSuite extends CatsEffectSuite {
     "cluster.brokers" -> BrokersResponse(Section.Ok(Nil, at)),
     "cluster.broker.configs" -> BrokerConfigsResponse(Section.Ok(Nil, at)),
     "cluster.logDirs" -> LogDirsResponse(Section.Ok(Nil, at)),
-    "cluster.refresh" -> RefreshAcceptedDto(ClusterId.unsafe("prod-eu"), at)
+    "cluster.refresh" -> RefreshAcceptedDto(ClusterId.unsafe("prod-eu"), at),
+    "cluster.probe" -> ConnectivityDto(ConnectivityDto.Reachable, reachable = true, detail = None)
   )
 
   private def stubClient(answer: Either[KuiError, Any]): IO[(ServiceClient[IO], Ref[IO, List[Recorded]])] =
@@ -98,17 +103,26 @@ final class ClusterRoutingSuite extends CatsEffectSuite {
       built <- Resource.eval(CapabilitySignals.make[IO](RegistryConfig.Default, registry, List(service)))
     } yield built
 
-  private def routed(client: ServiceClient[IO], signal: CapabilitySignals[IO], rbac: RbacPreCheck[IO]) =
+  private def routed(
+      client: ServiceClient[IO],
+      signal: CapabilitySignals[IO],
+      rbac: RbacPreCheck[IO],
+      endpoints: List[AnyEndpoint]
+  ) =
     ContractRouting
-      .derive[IO](service, ClusterEndpoints.all, client, signal, rbac)
+      .derive[IO](service, endpoints, client, signal, rbac)
       .fold(problem => fail(problem), identity)
 
   private def serving[A](
       rbac: RbacPreCheck[IO] = RbacPreCheck.allowAll[IO],
-      answer: Either[KuiError, Any] = Right(())
+      answer: Either[KuiError, Any] = Right(()),
+      basePath: String = "/",
+      endpoints: List[AnyEndpoint] = ClusterEndpoints.all
   )(body: (GatewayTestServer.Running, Ref[IO, List[Recorded]]) => IO[A]): IO[A] =
     (signals, Resource.eval(stubClient(answer))).tupled.use { case (signal, (client, calls)) =>
-      GatewayTestServer.resource(extraRoutes = routed(client, signal, rbac)).use(body(_, calls))
+      GatewayTestServer
+        .resource(basePath = basePath, extraRoutes = routed(client, signal, rbac, endpoints))
+        .use(body(_, calls))
     }
 
   test("everyClusterEndpointIsReachableAtApiV1") {
@@ -253,5 +267,62 @@ final class ClusterRoutingSuite extends CatsEffectSuite {
     )
 
     assert(!templates.exists(_.replace("/internal/v1", "/api/v1") == "/api/v1/clusters"), templates.toString)
+  }
+
+  test("static connection-test endpoint sends no cluster header and passes cluster None to RBAC") {
+    val probeBody = ClusterWriteRequest(
+      name = "Candidate",
+      readOnly = false,
+      bootstrapServers = "broker-1.example.com:9092",
+      security = ClusterSecurityWrite("PLAINTEXT", None, None, None, None, None, verifyHostname = true),
+      properties = Map.empty,
+      admin = AdminTuningWrite(timeoutMs = 5000L, batchSize = 50, parallelism = 4)
+    ).asJson.noSpaces
+
+    Ref.of[IO, List[Option[ClusterId]]](Nil).flatMap { asked =>
+      val recording = new RbacPreCheck[IO] {
+        def check(
+            principal: Principal,
+            endpoint: AnyEndpoint,
+            cluster: Option[ClusterId],
+            requestSegments: List[String]
+        ): IO[Either[KuiError, Unit]] = asked.update(_ :+ cluster).as(Right(()))
+      }
+
+      serving(rbac = recording, endpoints = ClusterEndpoints.all ++ ClusterWriteEndpoints.all) {
+        (server, calls) =>
+          for {
+            me <- server.get("/api/v1/auth/me")
+            cookie = me.header("Set-Cookie").getOrElse(fail("missing session cookie")).takeWhile(_ != ';')
+            csrf = decode[AuthMeResponse](me.body).fold(e => fail(e.getMessage), _.csrfToken)
+            response <- server.postJson(
+              "/api/v1/clusters/connection-test",
+              probeBody,
+              Map("Cookie" -> cookie, SessionMiddleware.CsrfHeaderName -> csrf)
+            )
+            seenCalls <- calls.get
+            seenRbac <- asked.get
+          } yield {
+            assertEquals(response.code.code, 200, response.body)
+            assertEquals(seenCalls.map(_.context.cluster), List(None))
+            assertEquals(seenRbac, List(None))
+          }
+      }
+    }
+  }
+
+  test("cluster scoping remains exact when basePath itself contains /api/v1") {
+    serving(basePath = "/api/v1") { (server, calls) =>
+      for {
+        ok <- server.get("/api/v1/api/v1/clusters/prod-eu/brokers")
+        bad <- server.get("/api/v1/api/v1/clusters/NOT%20A%20SLUG/brokers")
+        seen <- calls.get
+      } yield {
+        assertEquals(ok.code.code, 200, ok.body)
+        assertEquals(bad.code.code, 400, bad.body)
+        assert(bad.body.contains("KUI-VALIDATION"), bad.body)
+        assertEquals(seen.map(_.context.cluster.map(_.value)), List(Some("prod-eu")))
+      }
+    }
   }
 }

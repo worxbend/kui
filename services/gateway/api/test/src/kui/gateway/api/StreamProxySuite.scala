@@ -478,7 +478,7 @@ final class StreamProxySuite extends CatsEffectSuite {
       _ <- Stream.emits(fragments).covary[IO].evalMap(watch.observe).compile.drain
       retained <- watch.retainedPayloadBytes
       _ <- watch.observe(chunkOf("\nevent: do"))
-      _ <- watch.observe(chunkOf("ne\n"))
+      _ <- watch.observe(chunkOf("ne\ndata: {}\n\n"))
       terminal <- watch.sawTerminal
     } yield {
       assertEquals(retained, 0, "data payload bytes must not be retained by the terminal detector")
@@ -642,6 +642,115 @@ final class StreamProxySuite extends CatsEffectSuite {
       assert(afterDone)
       assert(afterMore)
       assertEquals(retained, 0)
+    }
+  }
+
+  test("truncated terminal event frames without data or blank line do not suppress fallback error") {
+    val truncatedDone =
+      Stream.chunk(chunkOf("event: message\ndata: {\"offset\":1}\n\nevent: done\n")).covary[IO]
+    val doneWithoutData = Stream.chunk(chunkOf("event: done\n\n")).covary[IO]
+    val overriddenEvent =
+      Stream.chunk(chunkOf("event: done\nevent: message\ndata: {\"offset\":2}\n\n")).covary[IO]
+
+    for {
+      watch <- StreamProxy.TerminalWatch[IO]
+      _ <- watch.observe(chunkOf("event: done\n"))
+      afterEventLineOnly <- watch.sawTerminal
+      sepAfterEventLine <- watch.separator
+      _ <- watch.observe(chunkOf("data: {\"reason\":\"exhausted\"}\n"))
+      beforeBlankLine <- watch.sawTerminal
+      _ <- watch.observe(chunkOf("\n"))
+      afterBlankLine <- watch.sawTerminal
+      sepAfterComplete <- watch.separator
+
+      parsedTruncated <- StreamProxy
+        .withTerminalEvent(truncatedDone, envelope)
+        .through(SseWire.parse)
+        .compile
+        .toList
+      parsedNoData <- StreamProxy
+        .withTerminalEvent(doneWithoutData, envelope)
+        .through(SseWire.parse)
+        .compile
+        .toList
+      parsedOverridden <- StreamProxy
+        .withTerminalEvent(overriddenEvent, envelope)
+        .through(SseWire.parse)
+        .compile
+        .toList
+    } yield {
+      assert(!afterEventLineOnly, "event: done\\n alone must not latch sawTerminal")
+      assertEquals(new String(sepAfterEventLine, StandardCharsets.UTF_8), "\n")
+      assert(!beforeBlankLine, "terminal frame must not latch before its terminating blank line")
+      assert(afterBlankLine, "terminal frame must latch once data and blank line have both arrived")
+      assertEquals(sepAfterComplete.length, 0)
+
+      assertEquals(parsedTruncated.map(_.name), List("message", SseEventName.Error))
+      assertEquals(parsedTruncated.last.data.as[ErrorEnvelope], Right(envelope))
+
+      assertEquals(parsedNoData.map(_.name), List(SseEventName.Error))
+      assertEquals(parsedNoData.last.data.as[ErrorEnvelope], Right(envelope))
+
+      assertEquals(parsedOverridden.map(_.name), List("message", SseEventName.Error))
+      assertEquals(parsedOverridden.last.data.as[ErrorEnvelope], Right(envelope))
+    }
+  }
+
+  test("fallback error framing separates cleanly after mid-line, mid-frame, and CRLF truncation") {
+    val midLine = Stream.chunk(chunkOf("event: message\ndata: {\"offset\":1")).covary[IO]
+    val midFrameSingleLf = Stream.chunk(chunkOf("event: message\ndata: {\"offset\":1}\n")).covary[IO]
+    val midFrameSingleCr = Stream.chunk(chunkOf("event: message\r\ndata: {\"offset\":2}\r")).covary[IO]
+
+    for {
+      wMidLine <- StreamProxy.TerminalWatch[IO]
+      _ <- wMidLine.observe(chunkOf("event: message\ndata: {\"offset\":1"))
+      sepMidLine <- wMidLine.separator
+
+      wMidFrame <- StreamProxy.TerminalWatch[IO]
+      _ <- wMidFrame.observe(chunkOf("event: message\ndata: {\"offset\":1}\n"))
+      sepMidFrame <- wMidFrame.separator
+
+      wMidCr <- StreamProxy.TerminalWatch[IO]
+      _ <- wMidCr.observe(chunkOf("event: message\r\ndata: {\"offset\":2}\r"))
+      sepMidCr <- wMidCr.separator
+
+      wClean <- StreamProxy.TerminalWatch[IO]
+      sepEmpty <- wClean.separator
+      _ <- wClean.observe(chunkOf("event: message\ndata: {\"offset\":1}\n\n"))
+      sepClean <- wClean.separator
+
+      fromMidLine <- StreamProxy
+        .withTerminalEvent(midLine, envelope)
+        .through(SseWire.parse)
+        .compile
+        .toList
+      fromMidFrame <- StreamProxy
+        .withTerminalEvent(midFrameSingleLf, envelope)
+        .through(SseWire.parse)
+        .compile
+        .toList
+      fromMidCr <- StreamProxy
+        .withTerminalEvent(midFrameSingleCr, envelope)
+        .through(SseWire.parse)
+        .compile
+        .toList
+    } yield {
+      assertEquals(new String(sepMidLine, StandardCharsets.UTF_8), "\n\n")
+      assertEquals(new String(sepMidFrame, StandardCharsets.UTF_8), "\n")
+      assertEquals(new String(sepMidCr, StandardCharsets.UTF_8), "\n\n")
+      assertEquals(sepEmpty.length, 0)
+      assertEquals(sepClean.length, 0)
+
+      assertEquals(fromMidLine.last.name, SseEventName.Error)
+      assertEquals(fromMidLine.last.data.as[ErrorEnvelope], Right(envelope))
+
+      assertEquals(fromMidFrame.map(_.name), List("message", SseEventName.Error))
+      assertEquals(fromMidFrame.head.data.noSpaces, """{"offset":1}""")
+      assertEquals(fromMidFrame.last.data.as[ErrorEnvelope], Right(envelope))
+
+      assertEquals(fromMidCr.map(_.name), List("message", SseEventName.Error))
+      assertEquals(fromMidCr.head.data.noSpaces, """{"offset":2}""")
+      assertEquals(fromMidCr.last.data.as[ErrorEnvelope], Right(envelope))
     }
   }
 }

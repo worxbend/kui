@@ -3,11 +3,18 @@ package kui.message.infrastructure
 import scala.jdk.CollectionConverters.*
 import scala.util.Try
 
-import cats.effect.kernel.{Async, Outcome}
+import cats.effect.kernel.Async
 import cats.syntax.all.*
-import org.apache.kafka.clients.admin.{DescribeConfigsOptions, OffsetSpec, RecordsToDelete}
+import org.apache.kafka.clients.admin.{
+  Admin,
+  DescribeConfigsOptions,
+  OffsetSpec,
+  RecordsToDelete,
+  TopicDescription
+}
 import org.apache.kafka.common.config.ConfigResource
-import org.apache.kafka.common.{KafkaFuture, TopicPartition, Uuid}
+import org.apache.kafka.common.errors.UnknownTopicOrPartitionException
+import org.apache.kafka.common.{TopicCollection, TopicPartition, Uuid}
 import org.typelevel.log4cats.StructuredLogger
 
 import kui.kafka.{AdminClientPool, KafkaErrorMapper, KafkaFutures}
@@ -48,28 +55,17 @@ final class KafkaRecordDeleter[F[_]: Async](
       case Some(connection) =>
         pool
           .run(connection, "describeTopics.purgeIdentity") { admin =>
-            KafkaFutures
-              .fromFuture(
-                Async[F].delay(
-                  admin
-                    .describeTopics(
-                      org.apache.kafka.common.TopicCollection.ofTopicNames(List(topic.value).asJava)
-                    )
-                    .topicNameValues
-                    .get(topic.value)
+            describeTopic(admin, topic).map { described =>
+              Option(described.topicId)
+                .filterNot(_ == Uuid.ZERO_UUID)
+                .map(_.toString)
+                .toRight(
+                  ApplicationError.Refused(
+                    ErrorCode.InvalidState,
+                    "the broker did not provide a topic UUID; a purge cannot be approved safely"
+                  ): KuiError
                 )
-              )
-              .map { described =>
-                Option(described.topicId)
-                  .filterNot(_ == Uuid.ZERO_UUID)
-                  .map(_.toString)
-                  .toRight(
-                    ApplicationError.Refused(
-                      ErrorCode.InvalidState,
-                      "the broker did not provide a topic UUID; a purge cannot be approved safely"
-                    ): KuiError
-                  )
-              }
+            }
           }
           .attempt
           .map(
@@ -86,16 +82,7 @@ final class KafkaRecordDeleter[F[_]: Async](
         pool
           .run(connection, "listOffsets.purgePlan") { admin =>
             for {
-              described <- KafkaFutures.fromFuture(
-                Async[F].delay(
-                  admin
-                    .describeTopics(
-                      org.apache.kafka.common.TopicCollection.ofTopicNames(List(topic.value).asJava)
-                    )
-                    .topicNameValues
-                    .get(topic.value)
-                )
-              )
+              described <- describeTopic(admin, topic)
               // Only the partitions that have a leader. A leaderless partition cannot answer a
               // `listOffsets`, and a pair of offsets nobody could have measured must never reach a
               // screen an operator is about to confirm a deletion on.
@@ -143,8 +130,10 @@ final class KafkaRecordDeleter[F[_]: Async](
           .run(connection, "describeConfigs.cleanupPolicy") { admin =>
             val resource = new ConfigResource(ConfigResource.Type.TOPIC, topic.value)
 
-            Async[F].bracketCase(
-              Async[F].delay(admin.describeConfigs(List(resource).asJava, new DescribeConfigsOptions()))
+            KafkaFutures.withPending(
+              acquire =
+                Async[F].delay(admin.describeConfigs(List(resource).asJava, new DescribeConfigsOptions())),
+              pending = result => Option(result.values).fold(Iterable.empty)(_.values.asScala)
             ) { result =>
               KafkaFutures
                 .fromFuture(Async[F].delay(result.all()))
@@ -154,12 +143,6 @@ final class KafkaRecordDeleter[F[_]: Async](
                     .flatMap(config => Option(config.get(CleanupPolicy)))
                     .flatMap(entry => Option(entry.value))
                 )
-            } {
-              case (_, Outcome.Succeeded(_)) => Async[F].unit
-              case (result, _) =>
-                Async[F].delay {
-                  Option(result.values).foreach(_.values.asScala.foreach(cancelIfPending))
-                }
             }
           }
           // A failure here costs the *warning* and never the plan. A purge an operator is entitled to
@@ -194,7 +177,10 @@ final class KafkaRecordDeleter[F[_]: Async](
 
             // `lowWatermarks` and not `all`: `all` is one future that fails if any partition fails,
             // which would turn "seven of eight were emptied" into an error naming none of them.
-            Async[F].bracketCase(Async[F].delay(admin.deleteRecords(requested.asJava))) { result =>
+            KafkaFutures.withPending(
+              acquire = Async[F].delay(admin.deleteRecords(requested.asJava)),
+              pending = result => Option(result.lowWatermarks).fold(Iterable.empty)(_.values.asScala)
+            ) { result =>
               val lowWatermarks = Option(result.lowWatermarks)
 
               offsets.toList
@@ -236,12 +222,6 @@ final class KafkaRecordDeleter[F[_]: Async](
                   }
                 }
                 .map(answers => (collect(answers.map(_._1)), answers.flatMap(_._2).headOption))
-            } {
-              case (_, Outcome.Succeeded(_)) => Async[F].unit
-              case (result, _) =>
-                Async[F].delay {
-                  Option(result.lowWatermarks).foreach(_.values.asScala.foreach(cancelIfPending))
-                }
             }
           }
           .attempt
@@ -268,44 +248,52 @@ final class KafkaRecordDeleter[F[_]: Async](
           }
     }
 
+  private def describeTopic(admin: Admin, topic: TopicName): F[TopicDescription] =
+    KafkaFutures.withPending(
+      acquire = Async[F].delay(admin.describeTopics(TopicCollection.ofTopicNames(List(topic.value).asJava))),
+      pending = result => Option(result.topicNameValues).fold(Iterable.empty)(_.values.asScala)
+    ) { result =>
+      Option(result.topicNameValues).flatMap(values => Option(values.get(topic.value))) match {
+        case None =>
+          Async[F].raiseError(
+            new UnknownTopicOrPartitionException(s"describeTopics returned no entry for '${topic.value}'")
+          )
+        case Some(future) =>
+          KafkaFutures.fromNullableFuture(Async[F].delay(future)).flatMap {
+            case Some(described) => described.pure[F]
+            case None =>
+              Async[F].raiseError(
+                new UnknownTopicOrPartitionException(
+                  s"describeTopics returned a null description for '${topic.value}'"
+                )
+              )
+          }
+      }
+    }
+
   private def bound(
-      admin: org.apache.kafka.clients.admin.Admin,
+      admin: Admin,
       partitions: List[TopicPartition],
       spec: OffsetSpec
   ): F[Map[TopicPartition, Long]] =
     if partitions.isEmpty then Map.empty[TopicPartition, Long].pure[F]
     else
-      Async[F].bracketCase(
-        Async[F].delay(admin.listOffsets(partitions.map(_ -> spec).toMap.asJava))
+      KafkaFutures.withPending(
+        acquire = Async[F].delay(admin.listOffsets(partitions.map(_ -> spec).toMap.asJava)),
+        pending = result => partitions.flatMap(partition => Try(result.partitionResult(partition)).toOption)
       ) { result =>
         KafkaFutures
           .fromFuture(Async[F].delay(result.all()))
           .map(_.asScala.toList.map((partition, info) => partition -> info.offset).toMap)
-      } {
-        case (_, Outcome.Succeeded(_)) => Async[F].unit
-        case (result, _) =>
-          Async[F].delay {
-            partitions.foreach { partition =>
-              val _ = Try(result.partitionResult(partition)).foreach(cancelIfPending)
-            }
-          }
       }
 
   private def clusterNotFound(cluster: ClusterId): KuiError =
-    kui.kernel.error.ApplicationError
-      .NotFound("cluster", cluster.value, kui.kernel.error.ErrorCode.ClusterNotFound)
+    ApplicationError.NotFound("cluster", cluster.value, ErrorCode.ClusterNotFound)
 }
 
 object KafkaRecordDeleter {
 
   private val CleanupPolicy: String = "cleanup.policy"
-
-  private def cancelIfPending(future: KafkaFuture[?]): Unit =
-    Option(future).foreach { pending =>
-      if !pending.isDone then {
-        val _ = pending.cancel(true)
-      }
-    }
 
   private[infrastructure] enum PartitionDeleteOutcome {
     case Purged(partition: PartitionId, lowWatermark: Offset)

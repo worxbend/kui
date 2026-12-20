@@ -106,54 +106,40 @@ object TrackUseCase {
           case Right(_) =>
             Stream.eval((Ref.of[F, Progress](Progress.empty), Temporal[F].monotonic).tupled).flatMap {
               case (progress, startedAt) =>
-                scanning(query, budget, progress, startedAt)
-                  .interruptAfter(budget.deadline) ++ ending(query, progress)
+                val ctx = TrackContext(query, budget, PreparedMatch.of(query.matcher), progress, startedAt)
+                scanning(ctx).interruptAfter(budget.deadline) ++ ending(ctx)
             }
         }
 
       /** Every named topic, in the order the caller named them, until the limit is reached. */
-      private def scanning(
-          query: TrackQuery,
-          budget: PollBudget,
-          progress: Ref[F, Progress],
-          startedAt: FiniteDuration
-      ): Stream[F, TrackEvent] = {
-        val prepared = PreparedMatch.of(query.matcher)
-
+      private def scanning(ctx: TrackContext[F]): Stream[F, TrackEvent] =
         Stream
-          .emits(query.topics.toList)
-          .flatMap(topic => topicScan(query, topic, prepared, budget, progress, startedAt))
+          .emits(ctx.query.topics.toList)
+          .flatMap(topic => topicScan(ctx, topic))
           // The scan stops as soon as the limit is reached. It also stops *between* topics — `topicScan`
           // checks before it opens anything — because without that a track whose first topic filled the
           // limit would still open a consumer on the other five and read them to no purpose.
-          .through(stopAtLimit(query, progress))
-      }
+          .through(stopAtLimit(ctx))
 
-      private def topicScan(
-          query: TrackQuery,
-          topic: TopicName,
-          prepared: PreparedMatch,
-          budget: PollBudget,
-          progress: Ref[F, Progress],
-          startedAt: FiniteDuration
-      ): Stream[F, TrackEvent] =
-        requestFor(query, topic) match {
+      private def topicScan(ctx: TrackContext[F], topic: TopicName): Stream[F, TrackEvent] =
+        requestFor(ctx.query, topic) match {
           // A topic name that will not make a legal browse is reported and skipped rather than failing the
           // whole track: five topics' worth of answers is a better answer than none.
           case Left(error) => Stream.emit(TrackEvent.Failed(error))
           case Right(request) =>
-            Stream.eval((progress.get, Temporal[F].monotonic).tupled).flatMap { case (before, now) =>
-              val remaining = budget.consume(
+            Stream.eval((ctx.progress.get, Temporal[F].monotonic).tupled).flatMap { case (before, now) =>
+              val remaining = ctx.budget.consume(
                 math.min(before.read, Int.MaxValue.toLong).toInt,
                 before.bytes,
-                now - startedAt
+                now - ctx.startedAt
               )
-              if before.matched >= query.limit.toLong || remaining.isExhausted then Stream.empty
+              if before.matched >= ctx.query.limit.toLong || remaining.isExhausted then Stream.empty
               else
                 // Once per topic, not once per record, and not once per track: masking rules are scoped
                 // by topic pattern, so a track over six topics has six answers and each is constant for
                 // the whole of its topic's scan.
-                Stream.eval(masking.forTopic(query.cluster, topic)).flatMap { mask =>
+                Stream.eval(masking.forTopic(ctx.query.cluster, topic)).flatMap { mask =>
+                  val topicCtx = TopicScan(topic, mask)
                   source
                     .scan(request, remaining)
                     .takeThrough {
@@ -163,12 +149,11 @@ object TrackUseCase {
                     .evalMap {
                       case ScanEvent.Failed(error) => (TrackEvent.Failed(error): TrackEvent).some.pure[F]
                       case ScanEvent.Completed(ScanCompletion.End) =>
-                        progress
+                        ctx.progress
                           .update(now => now.copy(completedTopics = now.completedTopics + 1))
                           .as(Option.empty[TrackEvent])
                       case ScanEvent.Completed(_) => Option.empty[TrackEvent].pure[F]
-                      case ScanEvent.Record(raw) =>
-                        consider(query, topic, prepared, budget, startedAt, progress, raw, mask)
+                      case ScanEvent.Record(raw) => consider(ctx, topicCtx, raw)
                     }
                     .unNone
                 }
@@ -182,72 +167,60 @@ object TrackUseCase {
         * CreateTime timestamps can regress at later offsets, so neither endpoint is a stopping condition.
         */
       private def consider(
-          query: TrackQuery,
-          topic: TopicName,
-          prepared: PreparedMatch,
-          budget: PollBudget,
-          startedAt: FiniteDuration,
-          progress: Ref[F, Progress],
-          raw: RawRecord,
-          mask: RecordMask
+          ctx: TrackContext[F],
+          topicCtx: TopicScan,
+          raw: RawRecord
       ): F[Option[TrackEvent]] =
-        if raw.timestamp.isBefore(query.from) || raw.timestamp.isAfter(query.until) then
-          progress.update(_.saw(raw, false)).as(Option.empty[TrackEvent])
+        if raw.timestamp.isBefore(ctx.query.from) || raw.timestamp.isAfter(ctx.query.until) then
+          ctx.progress.update(_.saw(raw, false)).as(Option.empty[TrackEvent])
         else
-          decode(query, topic, raw, mask).flatMap { record =>
-            matchRecord(query, prepared, budget, startedAt, record).flatMap { matched =>
-              progress.updateAndGet(_.saw(raw, matched)).map { now =>
-                if matched && now.matched <= query.limit.toLong then
-                  Some(TrackEvent.Hit(TrackHit(topic, record)))
+          decode(ctx.query, topicCtx, raw).flatMap { record =>
+            matchRecord(ctx, record).flatMap { matched =>
+              ctx.progress.updateAndGet(_.saw(raw, matched)).map { now =>
+                if matched && now.matched <= ctx.query.limit.toLong then
+                  Some(TrackEvent.Hit(TrackHit(topicCtx.topic, record)))
                 else if now.read % ProgressEvery == 0L then
-                  Some(TrackEvent.Scanned(topic, now.read, now.matched))
+                  Some(TrackEvent.Scanned(topicCtx.topic, now.read, now.matched))
                 else None
               }
             }
           }
 
-      /** Evaluates `prepared` against one decoded record.
+      /** Evaluates `ctx.prepared` against one decoded record.
         *
         * For [[MatchOperator.Regex]], clamps the per-record CPU budget to the remaining track deadline and
         * yields cooperatively around the synchronous match so pathological patterns cannot starve compute
         * threads or delay deadline interruption.
         */
-      private def matchRecord(
-          query: TrackQuery,
-          prepared: PreparedMatch,
-          budget: PollBudget,
-          startedAt: FiniteDuration,
-          record: DecodedRecord
-      ): F[Boolean] =
-        query.matcher.operator match {
+      private def matchRecord(ctx: TrackContext[F], record: DecodedRecord): F[Boolean] =
+        ctx.query.matcher.operator match {
           case MatchOperator.Regex =>
             Temporal[F].monotonic.flatMap { now =>
-              val remaining = budget.deadline - (now - startedAt)
+              val remaining = ctx.budget.deadline - (now - ctx.startedAt)
               val allowedNanos =
                 if remaining <= Duration.Zero then 0L
                 else math.min(PreparedMatch.MatchBudget.toNanos, remaining.toNanos)
               if allowedNanos <= 0L then Temporal[F].cede.as(false)
-              else Temporal[F].cede.map(_ => prepared.matchesWithin(record, allowedNanos)) <* Temporal[F].cede
+              else
+                Temporal[F].cede
+                  .map(_ => ctx.prepared.matchesWithin(record, allowedNanos)) <* Temporal[F].cede
             }
           case _ =>
-            prepared.matches(record).pure[F]
+            ctx.prepared.matches(record).pure[F]
         }
 
       /** Ends the stream once the limit has been reached, whichever topic reached it. */
-      private def stopAtLimit(
-          query: TrackQuery,
-          progress: Ref[F, Progress]
-      ): Stream[F, TrackEvent] => Stream[F, TrackEvent] =
-        _.evalMap(event => progress.get.map(now => (event, now.matched >= query.limit.toLong)))
+      private def stopAtLimit(ctx: TrackContext[F]): Stream[F, TrackEvent] => Stream[F, TrackEvent] =
+        _.evalMap(event => ctx.progress.get.map(now => (event, now.matched >= ctx.query.limit.toLong)))
           .takeThrough((_, reached) => !reached)
           .map(_._1)
 
-      private def ending(query: TrackQuery, progress: Ref[F, Progress]): Stream[F, TrackEvent] =
-        Stream.eval(progress.get).map { now =>
+      private def ending(ctx: TrackContext[F]): Stream[F, TrackEvent] =
+        Stream.eval(ctx.progress.get).map { now =>
           TrackEvent.Finished(
             now.read,
             now.matched,
-            truncated = now.matched >= query.limit.toLong || now.completedTopics < query.topics.size
+            truncated = now.matched >= ctx.query.limit.toLong || now.completedTopics < ctx.query.topics.size
           )
         }
 
@@ -288,24 +261,32 @@ object TrackUseCase {
         */
       private def decode(
           query: TrackQuery,
-          topic: TopicName,
-          raw: RawRecord,
-          mask: RecordMask
+          topicCtx: TopicScan,
+          raw: RawRecord
       ): F[DecodedRecord] =
-        RecordDecoder.decode(serdes, query.cluster, topic, None, None, raw, mask)
+        RecordDecoder.decode(serdes, query.cluster, topicCtx.topic, None, None, raw, topicCtx.mask)
     }
+
+  /** Immutable per-run context threaded through a single track scan. */
+  final private case class TrackContext[F[_]](
+      query: TrackQuery,
+      budget: PollBudget,
+      prepared: PreparedMatch,
+      progress: Ref[F, Progress],
+      startedAt: FiniteDuration
+  )
+
+  /** Per-topic topic name and resolved mask for one topic slice of a track. */
+  final private case class TopicScan(topic: TopicName, mask: RecordMask)
 
   /** How much has been read and how much has matched, across every topic in the scan. */
   final private case class Progress(read: Long, matched: Long, bytes: Long, completedTopics: Int) {
-    def saw(record: RawRecord, hit: Boolean): Progress = {
-      val size = math.max(0, record.keySize).toLong + math.max(0, record.valueSize).toLong +
-        math.max(0, record.headersSize).toLong
+    def saw(record: RawRecord, hit: Boolean): Progress =
       copy(
         read = read + 1L,
         matched = if hit then matched + 1L else matched,
-        bytes = if size > Long.MaxValue - bytes then Long.MaxValue else bytes + size
+        bytes = RawRecord.saturatingAdd(bytes, record.serialisedSize)
       )
-    }
   }
 
   private object Progress {

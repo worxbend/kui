@@ -249,4 +249,77 @@ final class MutationGuardSuite extends CatsEffectSuite {
       assertEquals(recorded.map(_.outcome), List(MutationOutcome.Refused))
     }
   }
+
+  test("guardPrepared cancellation during prepare writes no Unknown audit record and skips dispatch") {
+    recording.flatMap { (guard, sink) =>
+      for {
+        prepareStarted <- Deferred[IO, Unit]
+        dispatched <- Ref.of[IO, Int](0)
+        fiber <- guard
+          .guardPrepared[Unit, Unit](alice, cluster, statement, "ksql.statement")(
+            prepareStarted.complete(()) >> IO.never[Either[KuiError, Unit]]
+          )(_ => dispatched.update(_ + 1).as(Right(()): Either[KuiError, Unit]))
+          .start
+        _ <- prepareStarted.get
+        _ <- fiber.cancel
+        dispatchCount <- dispatched.get
+        entries <- sink.entries.get
+      } yield {
+        assertEquals(dispatchCount, 0)
+        assertEquals(entries, Nil)
+      }
+    }
+  }
+
+  test("guardPrepared audits Left refusals and thrown failures from prepare without running dispatch") {
+    val refusal: Either[KuiError, Unit] = Left(ApplicationError.Invalid("missing confirmation token", Nil))
+    val outage: Either[KuiError, Unit] = Left(InfrastructureError.Unreachable("ksqldb", "refused"))
+
+    recording.flatMap { (guard, sink) =>
+      for {
+        dispatched <- Ref.of[IO, Int](0)
+        refused <- guard.guardPrepared[Unit, Unit](alice, cluster, statement, "ksql.statement")(
+          IO.pure(refusal)
+        )(_ => dispatched.update(_ + 1).as(Right(())))
+        failed <- guard.guardPrepared[Unit, Unit](alice, cluster, statement, "ksql.statement")(
+          IO.pure(outage)
+        )(_ => dispatched.update(_ + 1).as(Right(())))
+        thrown <- guard
+          .guardPrepared[Unit, Unit](alice, cluster, statement, "ksql.statement")(
+            IO.raiseError[Either[KuiError, Unit]](new RuntimeException("prepare boom"))
+          )(_ => dispatched.update(_ + 1).as(Right(())))
+          .attempt
+        dispatchCount <- dispatched.get
+        entries <- sink.entries.get
+      } yield {
+        assertEquals(refused.left.map(_.code), Left(ErrorCode.Validation))
+        assertEquals(failed.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+        assertEquals(thrown.left.map(_.getMessage), Left("prepare boom"))
+        assertEquals(dispatchCount, 0)
+        assertEquals(
+          entries.map(_.outcome),
+          List(MutationOutcome.Refused, MutationOutcome.Failed, MutationOutcome.Failed)
+        )
+      }
+    }
+  }
+
+  test("guardPrepared cancellation during dispatch still audits Unknown") {
+    recording.flatMap { (guard, sink) =>
+      for {
+        dispatchStarted <- Deferred[IO, Unit]
+        fiber <- guard
+          .guardPrepared[String, Unit](alice, cluster, statement, "ksql.statement")(
+            IO.pure(Right("prepared"))
+          )(_ => dispatchStarted.complete(()) >> IO.never[Either[KuiError, Unit]])
+          .start
+        _ <- dispatchStarted.get
+        _ <- fiber.cancel
+        entries <- sink.entries.get
+      } yield {
+        assertEquals(entries.map(_.outcome), List(MutationOutcome.Unknown))
+        assert(clue(entries.flatMap(_.detail.values)).exists(_.contains("cancelled")))
+      }
+    }
+  }
 }

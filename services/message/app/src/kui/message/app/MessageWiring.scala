@@ -11,7 +11,7 @@ import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.interceptor.Interceptor
 
 import kui.cache.CacheMetrics
-import kui.config.{ClusterConfig, HttpTlsConfig, UrlPolicy}
+import kui.config.{ClusterConfig, HttpTlsConfig, LiveClusterState, UrlPolicy}
 import kui.contracts.capability.ServiceCapabilities
 import kui.filter.{CelFilterEngine, FilterLimits, FilterMetrics, MessageFilterPort}
 import kui.http.health.ReadinessCheck
@@ -19,7 +19,7 @@ import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.http.sse.Sse
 import kui.http.upstream.HttpTls
 import kui.kafka.{AdminClientPool, AdminMetrics}
-import kui.kernel.error.KuiError
+import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.{ClusterId, Secret}
 import kui.message.api.{MessageApi, MessageRoutes}
 import kui.message.application.cursor.CursorCodec
@@ -206,13 +206,44 @@ object MessageWiring {
       readOnlyOf: F[ClusterId => Option[Boolean]],
       tuning: BrowseTuning = BrowseTuning.Default
   ): Resource[F, MessageServer[F]] =
+    makeWithLiveClusterState[F](
+      clusters,
+      policy,
+      rbac,
+      cursorKey,
+      telemetry,
+      principals,
+      logger,
+      clusterStateOf =
+        readOnlyOf.map(lookup => (cluster: ClusterId) => LiveClusterState.fromReadOnly(lookup(cluster))),
+      tuning = tuning
+    )
+
+  /** [[make]], overlaid with a health-aware [[LiveClusterState]] lookup so runtime `readOnly` toggles and
+    * runtime cluster deletions take effect without restarting the service.
+    *
+    * When a cluster transitions to [[LiveClusterState.Removed]], profile lookups hide it (returning 404
+    * `KUI-CLUSTER-NOT-FOUND` for reads and mutations) and RBAC cluster flags clear to writable so stale
+    * startup `readOnly=true` flags never mask 404s with 403s.
+    */
+  def makeWithLiveClusterState[F[_]: {Async, Parallel, Files}](
+      clusters: List[ClusterConfig],
+      policy: UrlPolicy,
+      rbac: RbacPolicy,
+      cursorKey: Option[Secret[String]],
+      telemetry: Telemetry[F],
+      principals: PrincipalCodec[F],
+      logger: StructuredLogger[F],
+      clusterStateOf: F[ClusterId => LiveClusterState],
+      tuning: BrowseTuning = BrowseTuning.Default
+  ): Resource[F, MessageServer[F]] =
     for {
       meter <- Resource.eval(telemetry.meter(Instrumentation))
       rejections <- Resource.eval(PrincipalVerification.rejectionCounter[F](meter))
       browseInstruments <- Resource.eval(Sse.instruments[F](telemetry, MessageRoutes.StreamName))
       interceptors <- Resource.eval(MessageApi.interceptors[F](telemetry, rejections, logger))
       configured = ConfiguredClusterProfiles.of[F](clusters)
-      profiles = liveReadOnlyProfiles[F](configured, readOnlyOf)
+      profiles = liveClusterProfiles[F](configured, clusterStateOf)
       cacheMetrics <- Resource.eval(CacheMetrics.otel4s[F](meter))
       serdes <- serdesFor[F](clusters, policy, telemetry, logger, cacheMetrics)
       signingKey <- Resource.eval(cursorKeyFor[F](cursorKey, logger))
@@ -303,7 +334,7 @@ object MessageWiring {
       // immediately whether or not the gateway was asked.
       permissions = RbacGuard.live[F](
         rbac,
-        liveClusterFlags[F](clusters, readOnlyOf),
+        liveClusterFlagsFromState[F](clusters, clusterStateOf),
         logger
       )
     } yield MessageServer(
@@ -340,16 +371,31 @@ object MessageWiring {
       underlying: ClusterProfileSource[F],
       readOnlyOf: F[ClusterId => Option[Boolean]]
   ): ClusterProfileSource[F] =
+    liveClusterProfiles[F](
+      underlying,
+      readOnlyOf.map(lookup => (cluster: ClusterId) => LiveClusterState.fromReadOnly(lookup(cluster)))
+    )
+
+  private[app] def liveClusterProfiles[F[_]: Monad](
+      underlying: ClusterProfileSource[F],
+      clusterStateOf: F[ClusterId => LiveClusterState]
+  ): ClusterProfileSource[F] =
     new ClusterProfileSource[F] {
       def cluster(id: ClusterId): F[Either[KuiError, BrowseCluster]] =
         underlying.cluster(id).flatMap {
           case left @ Left(_) => left.pure[F]
           case Right(profile) =>
-            readOnlyOf.map(lookup =>
-              lookup(profile.id)
-                .fold(profile)(readOnly => profile.copy(readOnly = readOnly))
-                .asRight[KuiError]
-            )
+            clusterStateOf.map { lookup =>
+              lookup(profile.id) match {
+                case LiveClusterState.Unloaded => profile.asRight[KuiError]
+                case LiveClusterState.Present(readOnly) =>
+                  profile.copy(readOnly = readOnly).asRight[KuiError]
+                case LiveClusterState.Removed =>
+                  ApplicationError
+                    .NotFound("cluster", id.value, ErrorCode.ClusterNotFound)
+                    .asLeft[BrowseCluster]
+              }
+            }
         }
     }
 
@@ -361,12 +407,25 @@ object MessageWiring {
   private[app] def liveClusterFlags[F[_]: Functor](
       clusters: List[ClusterConfig],
       readOnlyOf: F[ClusterId => Option[Boolean]]
+  ): F[ClusterId => ClusterFlags] =
+    liveClusterFlagsFromState[F](
+      clusters,
+      readOnlyOf.map(lookup => (cluster: ClusterId) => LiveClusterState.fromReadOnly(lookup(cluster)))
+    )
+
+  private[app] def liveClusterFlagsFromState[F[_]: Functor](
+      clusters: List[ClusterConfig],
+      clusterStateOf: F[ClusterId => LiveClusterState]
   ): F[ClusterId => ClusterFlags] = {
     val staticFlags = clusterFlagsFor(clusters)
     val configuredIds = clusters.map(_.id).toSet
-    readOnlyOf.map { lookup => (cluster: ClusterId) =>
-      if !configuredIds.contains(cluster) then ClusterFlags(readOnly = true)
-      else lookup(cluster).fold(staticFlags(cluster))(ClusterFlags(_))
+    clusterStateOf.map { lookup => (cluster: ClusterId) =>
+      lookup(cluster) match {
+        case LiveClusterState.Removed => ClusterFlags.Writable
+        case _ if !configuredIds.contains(cluster) => ClusterFlags(readOnly = true)
+        case LiveClusterState.Present(readOnly) => ClusterFlags(readOnly)
+        case LiveClusterState.Unloaded => staticFlags(cluster)
+      }
     }
   }
 

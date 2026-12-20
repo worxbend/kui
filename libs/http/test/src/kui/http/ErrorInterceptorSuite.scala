@@ -923,6 +923,117 @@ final class ErrorInterceptorSuite extends CatsEffectSuite {
     assert(kernelDetail.restrictions.head.endsWith("..."), kernelDetail.restrictions.head)
   }
 
+  test(
+    "detailOf redacts KernelDecodeFailure got values on sensitive inputs while keeping URL inputs unchanged"
+  ) {
+    val dummyEndpoint: AnyEndpoint = endpoint.post.in("kernel-redaction")
+    val secretCanary = "SECRET_KERNEL_CANARY_98765"
+
+    val formatError = kui.kernel.ValidationError.Format(
+      field = "apiToken",
+      expected = "a lowercase slug",
+      got = secretCanary
+    )
+    val rangeBoth = kui.kernel.ValidationError.Range(
+      field = "pin",
+      min = Some("1000"),
+      max = Some("9999"),
+      got = secretCanary
+    )
+    val rangeMinOnly = kui.kernel.ValidationError.Range(
+      field = "attempts",
+      min = Some("1"),
+      max = None,
+      got = secretCanary
+    )
+    val rangeMaxOnly = kui.kernel.ValidationError.Range(
+      field = "ttl",
+      min = None,
+      max = Some("3600"),
+      got = secretCanary
+    )
+    val rangeUnbounded = kui.kernel.ValidationError.Range(
+      field = "nonce",
+      min = None,
+      max = None,
+      got = secretCanary
+    )
+    val invariantError = kui.kernel.ValidationError.Invariant(
+      field = "credentials",
+      rule = "token and signature must match\r\nline"
+    )
+
+    val errorCases: List[(kui.kernel.ValidationError, String)] = List(
+      formatError -> "apiToken must be a lowercase slug",
+      rangeBoth -> "pin must be between 1000 and 9999",
+      rangeMinOnly -> "attempts must be at least 1",
+      rangeMaxOnly -> "ttl must be at most 3600",
+      rangeUnbounded -> "nonce must be a valid number",
+      invariantError -> "credentials is invalid: token and signature must match??line"
+    )
+
+    val sensitiveInputs: List[EndpointInput[?]] = List(
+      header[String]("X-Api-Token"),
+      cookie[String]("session"),
+      auth.bearer[String](),
+      auth.apiKey(query[String]("api_key")),
+      stringBody,
+      header[String]("X-Secret").and(query[String]("mode"))
+    )
+
+    sensitiveInputs.foreach { input =>
+      errorCases.foreach { (validationError, expectedMessage) =>
+        val detail = ErrorInterceptor.detailOf(
+          DecodeFailureContext(
+            failingInput = input,
+            failure = DecodeResult.Error(secretCanary, kui.contracts.KernelDecodeFailure(validationError)),
+            endpoint = dummyEndpoint,
+            request = dummyRequest
+          )
+        )
+        assertEquals(detail.field, Some(validationError.fieldName), s"$input / $validationError")
+        assertEquals(detail.restrictions, List(expectedMessage), s"$input / $validationError")
+        assert(
+          !detail.restrictions.mkString.contains(secretCanary),
+          s"canary leaked for $input: ${detail.restrictions}"
+        )
+      }
+    }
+
+    // Non-sensitive URL inputs (path and query) keep the full kernel ValidationError.message.
+    val pathDetail = ErrorInterceptor.detailOf(
+      DecodeFailureContext(
+        failingInput = path[String]("clusterId"),
+        failure = DecodeResult.Error(
+          "BAD_CLUSTER",
+          kui.contracts.KernelDecodeFailure(
+            kui.kernel.ValidationError.Format("clusterId", "a lowercase slug", "BAD_CLUSTER")
+          )
+        ),
+        endpoint = dummyEndpoint,
+        request = dummyRequest
+      )
+    )
+    assertEquals(pathDetail.field, Some("clusterId"))
+    assertEquals(pathDetail.restrictions, List("clusterId must be a lowercase slug, got 'BAD_CLUSTER'"))
+
+    val queryDetail = ErrorInterceptor.detailOf(
+      DecodeFailureContext(
+        failingInput = query[String]("limit"),
+        failure = DecodeResult.Error(
+          "999",
+          kui.contracts.KernelDecodeFailure(
+            kui.kernel.ValidationError.Range("limit", Some("1"), Some("500"), "999")
+          )
+        ),
+        endpoint = dummyEndpoint,
+        request = dummyRequest
+      )
+    )
+    assertEquals(queryDetail.field, Some("limit"))
+    assertEquals(queryDetail.restrictions, List("limit must be between 1 and 500, got '999'"))
+  }
+
   test("fieldOf extracts FixedHeader name and unwraps single-leaf MappedPair wrappers") {
     val fixedHeaderInput: EndpointIO[Unit] = header("X-Requested-With", "XMLHttpRequest")
     val singleLeafInputMapped: EndpointInput[String] =

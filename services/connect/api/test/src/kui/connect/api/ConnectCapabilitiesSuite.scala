@@ -273,4 +273,39 @@ final class ConnectCapabilitiesSuite extends CatsEffectSuite {
       }
     }
   }
+
+  test("degraded capability reasons redact userinfo, strip control chars, and cap length") {
+    val noisyError: KuiError = kui.kernel.error.InfrastructureError.Remote(
+      ErrorCode.UpstreamUnavailable,
+      "worker https://ops:secret-pw@connect.internal:8083 failed\r\n\u001b[31m\u0085\u2028\u2029" + ("x" * 2000),
+      Nil
+    )
+    val controlOnlyError: KuiError = kui.kernel.error.InfrastructureError.Remote(
+      ErrorCode.UpstreamUnavailable,
+      "\r\n\t\u0000\u0085\u2028",
+      Nil
+    )
+
+    for {
+      noisy <- report(List(profile(cluster, List(payments))), Map((cluster, payments) -> Left(noisyError)))
+      blank <- report(
+        List(profile(cluster, List(payments))),
+        Map((cluster, payments) -> Left(controlOnlyError))
+      )
+      normal <- report(List(profile(cluster, List(payments))), Map((cluster, payments) -> Left(unreachable)))
+    } yield {
+      val noisyReason = noisy(cluster).reason.getOrElse(fail("expected degraded reason"))
+      assert(!noisyReason.contains("secret-pw"), noisyReason)
+      assert(noisyReason.contains("https://***@connect.internal:8083"), noisyReason)
+      assert(noisyReason.endsWith("..."), noisyReason)
+      assert(noisyReason.length <= ConnectCapabilities.MaxWorkerReasonLength, noisyReason)
+      assert(
+        !noisyReason.exists(c => Character.isISOControl(c) || c == '\u2028' || c == '\u2029'),
+        noisyReason
+      )
+
+      assertEquals(blank(cluster).reason, Some("'payments': the Kafka Connect worker is unavailable"))
+      assertEquals(normal(cluster).reason, Some(s"'payments': ${unreachable.message}"))
+    }
+  }
 }

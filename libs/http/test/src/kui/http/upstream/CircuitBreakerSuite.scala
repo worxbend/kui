@@ -529,6 +529,147 @@ final class CircuitBreakerSuite extends CatsEffectSuite {
     }
   }
 
+  test("a late non-probe success arriving while Open does not prematurely close the circuit") {
+    val program = for {
+      b <- CircuitBreaker.make[IO](upstream, PositiveInt.unsafe(2), reset)
+      eventsRef <- Ref.of[IO, List[CircuitEvent]](Nil)
+      lateStarted <- Deferred[IO, Unit]
+      releaseLate <- Deferred[IO, Unit]
+      result <- b.subscribed.use { stream =>
+        for {
+          collector <- stream.evalMap(ev => eventsRef.update(_ :+ ev)).compile.drain.start
+          lateCall <- b
+            .protect(lateStarted.complete(()) *> releaseLate.get.as("late-ok"))
+            .attempt
+            .start
+          _ <- lateStarted.get
+          // Two failures open the circuit while `lateCall` was admitted in Closed.
+          _ <- fail(b) *> fail(b)
+          _ <- IO.sleep(10.seconds)
+          // Late non-probe call now succeeds while the circuit is Open.
+          _ <- releaseLate.complete(())
+          lateResult <- lateCall.joinWithNever
+          stateAfterLateSuccess <- b.state
+          rejectedWhileOpen <- b.protect(IO.pure("should-not-run")).attempt
+          _ <- IO.sleep(1.second)
+          eventsBeforeReset <- eventsRef.get
+          // After the original open timer elapses, a genuine probe recovers the circuit.
+          _ <- IO.sleep(reset - 10.seconds)
+          probeResult <- b.protect(IO.pure("probe-ok")).attempt
+          finalState <- b.state
+          _ <- IO.sleep(1.second)
+          allEvents <- eventsRef.get
+          _ <- collector.cancel
+        } yield (
+          lateResult,
+          stateAfterLateSuccess,
+          rejectedWhileOpen,
+          eventsBeforeReset,
+          probeResult,
+          finalState,
+          allEvents
+        )
+      }
+    } yield result
+
+    TestControl.executeEmbed(program).map {
+      case (
+            lateResult,
+            stateAfterLateSuccess,
+            rejectedWhileOpen,
+            eventsBeforeReset,
+            probeResult,
+            finalState,
+            allEvents
+          ) =>
+        assertEquals(lateResult, Right("late-ok"))
+        assertEquals(stateAfterLateSuccess, CircuitState.Open)
+        assert(rejectedWhileOpen.left.toOption.exists(_.isInstanceOf[CircuitOpenException]))
+        assertEquals(eventsBeforeReset.map(_.state), List(CircuitState.Open))
+        assertEquals(probeResult, Right("probe-ok"))
+        assertEquals(finalState, CircuitState.Closed)
+        assertEquals(
+          allEvents.map(_.state),
+          List(CircuitState.Open, CircuitState.HalfOpen, CircuitState.Closed)
+        )
+    }
+  }
+
+  test("a late non-probe success during HalfOpen does not close the circuit or clobber the active probe") {
+    val program = for {
+      b <- CircuitBreaker.make[IO](upstream, PositiveInt.unsafe(2), reset)
+      eventsRef <- Ref.of[IO, List[CircuitEvent]](Nil)
+      lateStarted <- Deferred[IO, Unit]
+      releaseLate <- Deferred[IO, Unit]
+      probeStarted <- Deferred[IO, Unit]
+      releaseProbe <- Deferred[IO, Unit]
+      result <- b.subscribed.use { stream =>
+        for {
+          collector <- stream.evalMap(ev => eventsRef.update(_ :+ ev)).compile.drain.start
+          lateCall <- b
+            .protect(lateStarted.complete(()) *> releaseLate.get.as("late-ok"))
+            .attempt
+            .start
+          _ <- lateStarted.get
+          _ <- fail(b) *> fail(b)
+          _ <- IO.sleep(reset + 1.second)
+          probe <- b
+            .protect(probeStarted.complete(()) *> releaseProbe.get *> IO.raiseError[String](boom))
+            .attempt
+            .start
+          _ <- probeStarted.get
+          // Late non-probe call succeeds while the exclusive probe is still in flight.
+          _ <- releaseLate.complete(())
+          lateResult <- lateCall.joinWithNever
+          stateWhileProbeActive <- b.state
+          concurrentCaller <- b.protect(IO.pure("should-not-run")).attempt
+          _ <- IO.sleep(1.second)
+          eventsWhileProbeActive <- eventsRef.get
+          // Now the actual probe fails: the circuit must reopen rather than have been closed by lateCall.
+          _ <- releaseProbe.complete(())
+          probeResult <- probe.joinWithNever
+          stateAfterProbeFailure <- b.state
+          _ <- IO.sleep(1.second)
+          allEvents <- eventsRef.get
+          _ <- collector.cancel
+        } yield (
+          lateResult,
+          stateWhileProbeActive,
+          concurrentCaller,
+          eventsWhileProbeActive,
+          probeResult,
+          stateAfterProbeFailure,
+          allEvents
+        )
+      }
+    } yield result
+
+    TestControl.executeEmbed(program).map {
+      case (
+            lateResult,
+            stateWhileProbeActive,
+            concurrentCaller,
+            eventsWhileProbeActive,
+            probeResult,
+            stateAfterProbeFailure,
+            allEvents
+          ) =>
+        assertEquals(lateResult, Right("late-ok"))
+        assertEquals(stateWhileProbeActive, CircuitState.HalfOpen)
+        assert(concurrentCaller.left.toOption.exists(_.isInstanceOf[CircuitOpenException]))
+        assertEquals(
+          eventsWhileProbeActive.map(_.state),
+          List(CircuitState.Open, CircuitState.HalfOpen)
+        )
+        assert(probeResult.isLeft)
+        assertEquals(stateAfterProbeFailure, CircuitState.Open)
+        assertEquals(
+          allEvents.map(_.state),
+          List(CircuitState.Open, CircuitState.HalfOpen, CircuitState.Open)
+        )
+    }
+  }
+
   test("resetTimeout uses the monotonic clock and is unaffected by wall-clock NTP steps") {
     val program = for {
       wallOffset <- Ref.of[IO, FiniteDuration](1.hour)

@@ -24,6 +24,19 @@ import kui.topic.domain as dom
   */
 private[infrastructure] object KafkaAdminSupport {
 
+  /** Distinct wrapper around an effectful cluster-connection lookup so `KafkaTopicAdmin` and
+    * `KafkaTopicWriter` can support both synchronous static lookups and live async profile lookups without
+    * JVM function-type erasure conflicts.
+    */
+  final case class ConnectionLookup[F[_]](resolve: ClusterId => F[Option[ClusterConnection]])
+
+  object ConnectionLookup {
+    def sync[F[_]: cats.Applicative](
+        connections: ClusterId => Option[ClusterConnection]
+    ): ConnectionLookup[F] =
+      ConnectionLookup(cluster => connections(cluster).pure[F])
+  }
+
   /** Resolves `cluster`, runs `call`, unwraps and logs any failure with its stack trace, and maps it to a
     * domain [[dom.TopicError]].
     */
@@ -35,17 +48,33 @@ private[infrastructure] object KafkaAdminSupport {
   )(cluster: ClusterId, topic: Option[TopicName] = None)(
       call: ClusterConnection => F[A]
   ): F[Either[dom.TopicError, A]] =
-    connections(cluster) match {
-      case None => dom.TopicError.ClusterNotFound(cluster).asLeft[A].pure[F]
-      case Some(connection) =>
-        call(connection).attempt.flatMap {
-          case Right(value) => value.asRight[dom.TopicError].pure[F]
-          case Left(failure) =>
-            val unwrapped = KafkaFutures.unwrap(failure)
-            val mapped = mapError(unwrapped, topic)
-            logFailure(logger, operationKind, cluster, topic, mapped, unwrapped).as(Left(mapped))
-        }
-    }
+    withConnectionF(ConnectionLookup.sync[F](connections), logger, operationKind, mapError)(cluster, topic)(
+      call
+    )
+
+  /** Effectful counterpart of [[withConnection]] supporting live `ClusterProfiles` lookups. */
+  def withConnectionF[F[_]: Async, A](
+      lookup: ConnectionLookup[F],
+      logger: StructuredLogger[F],
+      operationKind: String,
+      mapError: (Throwable, Option[TopicName]) => dom.TopicError
+  )(cluster: ClusterId, topic: Option[TopicName] = None)(
+      call: ClusterConnection => F[A]
+  ): F[Either[dom.TopicError, A]] =
+    lookup
+      .resolve(cluster)
+      .flatMap {
+        case None => dom.TopicError.ClusterNotFound(cluster).asLeft[A].pure[F]
+        case Some(connection) => call(connection).map(_.asRight[dom.TopicError])
+      }
+      .attempt
+      .flatMap {
+        case Right(result) => result.pure[F]
+        case Left(failure) =>
+          val unwrapped = KafkaFutures.unwrap(failure)
+          val mapped = mapError(unwrapped, topic)
+          logFailure(logger, operationKind, cluster, topic, mapped, unwrapped).as(Left(mapped))
+      }
 
   def safeLog[F[_]: Sync](write: => F[Unit]): F[Unit] =
     Sync[F].defer(write).handleError(_ => ())

@@ -1,5 +1,7 @@
 package kui.connect.api
 
+import scala.annotation.tailrec
+
 import cats.effect.kernel.Concurrent
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
@@ -61,6 +63,66 @@ object ConnectCapabilities {
     */
   private val MaxConcurrentClusters: Int = 8
 
+  private[api] val MaxWorkerReasonLength: Int = 512
+  private[api] val MaxCombinedReasonLength: Int = 1024
+
+  private val AuthorityUserInfo = "://[^/?#]+@".r
+  private val FallbackWorkerReason: String = "the Kafka Connect worker is unavailable"
+
+  /** Sanitizes and bounds a capability degradation reason served on unauthenticated `GET /capabilities`.
+    *
+    * Redacts URL authority userinfo before truncation, collapses ISO control characters (`0x00..0x1f`,
+    * `0x7f..0x9f`) and Unicode line/paragraph separators (`\u2028`, `\u2029`) to single spaces, and caps the
+    * length with `...` without splitting UTF-16 surrogate pairs.
+    */
+  private[api] def sanitizeReason(raw: String, maxLength: Int = MaxWorkerReasonLength): Option[String] = {
+    val redacted = if raw.contains("://") then AuthorityUserInfo.replaceAllIn(raw, "://***@") else raw
+    val targetLen = math.max(4, maxLength)
+    val maxBeforeEllipsis = targetLen - 3
+    val sb = new java.lang.StringBuilder(math.min(redacted.length, targetLen + 16))
+
+    @tailrec
+    def loop(index: Int, prevSpace: Boolean): Boolean =
+      if index >= redacted.length then false
+      else {
+        val ch = redacted.charAt(index)
+        val isControl = Character.isISOControl(ch) || ch == '\u2028' || ch == '\u2029'
+        if isControl || ch == ' ' then {
+          if !prevSpace && sb.length < targetLen then {
+            val _ = sb.append(' ')
+          }
+          loop(index + 1, prevSpace = true)
+        } else if sb.length < targetLen then {
+          val _ = sb.append(ch)
+          loop(index + 1, prevSpace = false)
+        } else true
+      }
+
+    @tailrec
+    def trimTrailingSpaces(): Unit =
+      if sb.length > 0 && sb.charAt(sb.length - 1) == ' ' then {
+        sb.setLength(sb.length - 1)
+        trimTrailingSpaces()
+      }
+
+    val truncated = loop(0, prevSpace = true)
+    trimTrailingSpaces()
+
+    if sb.length == 0 then None
+    else if !truncated then Some(sb.toString)
+    else {
+      val cut =
+        if maxBeforeEllipsis > 0 && maxBeforeEllipsis < sb.length &&
+          Character.isHighSurrogate(sb.charAt(maxBeforeEllipsis - 1))
+        then maxBeforeEllipsis - 1
+        else maxBeforeEllipsis
+      sb.setLength(math.min(cut, sb.length))
+      trimTrailingSpaces()
+      val _ = sb.append("...")
+      Some(sb.toString)
+    }
+  }
+
   def make[F[_]: Concurrent](
       clusters: ClusterConnectSource[F],
       logger: StructuredLogger[F]
@@ -113,7 +175,12 @@ object ConnectCapabilities {
               .map {
                 case Right(_) => None
                 case Left(error) if rebalancing(error) => None
-                case Left(error) => Some(s"'${connect.value}': ${error.message}")
+                case Left(error) =>
+                  val detail = sanitizeReason(error.message).getOrElse(FallbackWorkerReason)
+                  Some(
+                    sanitizeReason(s"'${connect.value}': $detail", MaxWorkerReasonLength)
+                      .getOrElse(FallbackWorkerReason)
+                  )
               }
               .handleErrorWith { failure =>
                 // The port promises not to throw, so this branch is a defect somewhere below rather than
@@ -139,7 +206,10 @@ object ConnectCapabilities {
       private def worst(profile: ConnectProfileView, probes: List[Option[String]]): ClusterCapability =
         probes.flatten match {
           case Nil => available(profile)
-          case reasons => degraded(profile, reasons.mkString("; "))
+          case reasons =>
+            val combined = sanitizeReason(reasons.mkString("; "), MaxCombinedReasonLength)
+              .getOrElse(FallbackWorkerReason)
+            degraded(profile, combined)
         }
     }
 

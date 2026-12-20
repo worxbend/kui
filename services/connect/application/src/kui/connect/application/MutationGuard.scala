@@ -121,7 +121,7 @@ object MutationGuard {
           "service.name" -> ConnectService.Id.value,
           "cluster.id" -> cluster.value,
           "operation" -> operation.operation,
-          "resource" -> resource
+          "resource" -> LogSanitizer.sanitize(resource)
         )
 
         // Uncancelable as a whole, so a decided refusal or outcome is recorded exactly once whatever

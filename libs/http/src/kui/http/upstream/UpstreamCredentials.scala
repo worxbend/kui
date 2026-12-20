@@ -589,36 +589,41 @@ object UpstreamCredentials {
 
     private def parse(body: String, requestedAt: FiniteDuration): Either[Failure, CachedToken] =
       parser.parse(body).leftMap(_ => Failure.Malformed(MalformedReason.InvalidJson)).flatMap { json =>
-        val cursor = json.hcursor
-        val token = cursor
-          .get[String]("access_token")
-          .leftMap(_ => Failure.Malformed(MalformedReason.MissingToken))
-          .flatMap(value =>
-            if value.trim.isEmpty then Failure.Malformed(MalformedReason.EmptyToken).asLeft
-            else if !BearerTokenPattern.matcher(value).matches() then
-              Failure.Malformed(MalformedReason.InvalidToken).asLeft
-            else Secret(value).asRight
-          )
-        val expiryCursor = cursor.downField("expires_in")
-        val expires = expiryCursor.focus match {
-          case None => Failure.Malformed(MalformedReason.MissingExpiry).asLeft
-          case Some(value) =>
-            value.asNumber.flatMap(_.toLong) match {
-              case Some(seconds) if seconds > 0L && seconds <= MaxTokenLifetime.toSeconds =>
-                seconds.seconds.asRight
-              case _ => Failure.Malformed(MalformedReason.InvalidExpiry).asLeft
-            }
-        }
+        if !json.isObject then Failure.Malformed(MalformedReason.InvalidJson).asLeft
+        else {
+          val cursor = json.hcursor
+          val token = cursor.downField("access_token").focus match {
+            case None => Failure.Malformed(MalformedReason.MissingToken).asLeft
+            case Some(value) =>
+              value.asString match {
+                case None => Failure.Malformed(MalformedReason.InvalidToken).asLeft
+                case Some(raw) if raw.trim.isEmpty =>
+                  Failure.Malformed(MalformedReason.EmptyToken).asLeft
+                case Some(raw) if !BearerTokenPattern.matcher(raw).matches() =>
+                  Failure.Malformed(MalformedReason.InvalidToken).asLeft
+                case Some(raw) => Secret(raw).asRight
+              }
+          }
+          val expires = cursor.downField("expires_in").focus match {
+            case None => Failure.Malformed(MalformedReason.MissingExpiry).asLeft
+            case Some(value) =>
+              value.asNumber.flatMap(_.toLong) match {
+                case Some(seconds) if seconds > 0L && seconds <= MaxTokenLifetime.toSeconds =>
+                  seconds.seconds.asRight
+                case _ => Failure.Malformed(MalformedReason.InvalidExpiry).asLeft
+              }
+          }
 
-        (token, expires).mapN { (value, lifetime) =>
-          val margin = settings.refreshBefore.min(lifetime / 2L)
-          val expiresAt = requestedAt + lifetime
-          CachedToken(
-            token = value,
-            authorizationHeader = s"Bearer ${value.value}",
-            refreshAt = expiresAt - margin,
-            expiresAt = expiresAt
-          )
+          (token, expires).mapN { (value, lifetime) =>
+            val margin = settings.refreshBefore.min(lifetime / 2L)
+            val expiresAt = requestedAt + lifetime
+            CachedToken(
+              token = value,
+              authorizationHeader = s"Bearer ${value.value}",
+              refreshAt = expiresAt - margin,
+              expiresAt = expiresAt
+            )
+          }
         }
       }
 

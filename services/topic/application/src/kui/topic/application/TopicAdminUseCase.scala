@@ -120,11 +120,19 @@ object TopicAdminUseCase {
       profiles: ClusterProfiles[F],
       guard: MutationGuard[F],
       tokens: TopicPlanToken[F],
+      logger: StructuredLogger[F]
+  ): TopicAdminUseCase[F] =
+    make[F](admin, writer, profiles, guard, tokens, logger, TopicError.toKui)
+
+  def make[F[_]: Temporal](
+      admin: TopicAdmin[F],
+      writer: TopicWriter[F],
+      profiles: ClusterProfiles[F],
+      guard: MutationGuard[F],
+      tokens: TopicPlanToken[F],
       logger: StructuredLogger[F],
-      /** How a `TopicError` reaches the wire. Passed in rather than imported, for the reason
-        * [[MutationGuard.make]] gives: `TopicErrors` is the product's single error-to-status table and it
-        * lives in the api module, which rule A3 forbids this layer from seeing. Taking it as a parameter is
-        * what keeps there being one table rather than a second copy here that can disagree with it.
+      /** How a `TopicError` reaches the wire. Defaults to [[TopicError.toKui]] via the 6-argument overload;
+        * retained here for source and binary compatibility with explicit-mapper callers.
         */
       toKui: TopicError => KuiError
   ): TopicAdminUseCase[F] =

@@ -1092,4 +1092,50 @@ final class ConnectHttpSuite extends KuiIOSuite {
       assert(oversized.left.exists(_.message.contains("32-byte limit")))
     }
   }
+
+  test("errorFrom redacts URL userinfo, strips control characters, and bounds huge upstream error messages") {
+    val secretMsg =
+      "failed calling https://admin:super@secret@connect.internal:8083/connectors\r\n" +
+        "\u001b[31mforged\u0085line\u2028break\u2029" + ("a" * 2000)
+    val secretJson = io.circe.Json.obj("message" -> io.circe.Json.fromString(secretMsg)).noSpaces
+    val controlOnlyJson =
+      io.circe.Json.obj("message" -> io.circe.Json.fromString("\r\n\t\u0000\u0085\u2028")).noSpaces
+
+    for {
+      from500 <- worker { case "/connectors" => (StatusCode.InternalServerError, secretJson) }.connectors
+      from409 <- worker { case "/connectors" => (StatusCode.Conflict, secretJson) }.connectors
+      controlOnly500 <- worker { case "/connectors" =>
+        (StatusCode.InternalServerError, controlOnlyJson)
+      }.connectors
+      controlOnly409 <- worker { case "/connectors" => (StatusCode.Conflict, controlOnlyJson) }.connectors
+    } yield {
+      List(from500, from409).foreach {
+        case Left(error) =>
+          assert(!error.message.contains("super@secret"), error.message)
+          assert(!error.message.contains("admin:"), error.message)
+          assert(error.message.contains("https://***@connect.internal:8083/connectors"), error.message)
+          assert(error.message.endsWith("..."), error.message)
+          assert(
+            error.message.length <= 600,
+            s"unbounded error message (${error.message.length}): ${error.message}"
+          )
+          assert(
+            !error.message.exists(c => Character.isISOControl(c) || c == '\u2028' || c == '\u2029'),
+            error.message
+          )
+        case Right(facts) => fail(s"expected error, got $facts")
+      }
+      // Control-only message is treated as absent detail rather than appending blank ": ".
+      assertEquals(controlOnly500, Left(InfrastructureError.Upstream("kafka-connect.payments", 500)))
+      assertEquals(
+        controlOnly409,
+        Left(
+          ApplicationError.Refused(
+            ErrorCode.ConnectRebalancing,
+            "the Kafka Connect cluster 'payments' is rebalancing and cannot answer yet"
+          )
+        )
+      )
+    }
+  }
 }
