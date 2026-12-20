@@ -4,6 +4,7 @@ import java.time.Instant
 
 import cats.effect.IO
 import cats.effect.kernel.{Ref, Resource}
+import cats.syntax.all.*
 
 import kui.cluster.application.fakes.FakeClusterConfigStore
 import kui.cluster.domain.*
@@ -132,5 +133,53 @@ final class UiSettingsUseCaseSuite extends KuiIOSuite {
     rig
       .use(_.putMessageBrowser(Alice, ClusterId.unsafe("unknown"), infinite))
       .map(result => assertEquals(result.left.map(_.code), Left(kui.kernel.error.ErrorCode.ClusterNotFound)))
+  }
+
+  test("message browser settings reject out-of-range pageSize without touching storage") {
+    val badSettings = List(
+      MessageBrowserSettings(0, MessageViewMode.Pages),
+      MessageBrowserSettings(-10, MessageViewMode.Infinite),
+      MessageBrowserSettings(MessageBrowserSettings.MaxPageSize + 1, MessageViewMode.Pages)
+    )
+
+    rig.use { settings =>
+      for {
+        results <- badSettings.traverse(settings.putMessageBrowser(Alice, Prod, _))
+        stored <- settings.getMessageBrowser(Alice, Prod)
+      } yield {
+        results.foreach { result =>
+          assertEquals(result.left.map(_.code), Left(kui.kernel.error.ErrorCode.Validation))
+          assertEquals(result.left.toOption.map(_.details.flatMap(_.field)), Some(List("pageSize")))
+        }
+        assertEquals(stored, Right(MessageBrowserSettings.Default))
+      }
+    }
+  }
+
+  test("fromRepository maps every PrincipalKind exhaustively onto UiPrincipalKind") {
+    for {
+      seen <- Ref.of[IO, List[UiSettingsPrincipal]](Nil)
+      repo = new UiSettingsRepository[IO] {
+        def get(cluster: ClusterId, principal: UiSettingsPrincipal) =
+          seen.update(_ :+ principal).as(Right(None))
+        def put(cluster: ClusterId, principal: UiSettingsPrincipal, appearance: UiAppearance) =
+          seen.update(_ :+ principal).as(Right(appearance))
+        def getMessageBrowser(cluster: ClusterId, principal: UiSettingsPrincipal) =
+          seen.update(_ :+ principal).as(Right(None))
+        def putMessageBrowser(
+            cluster: ClusterId,
+            principal: UiSettingsPrincipal,
+            settings: MessageBrowserSettings
+        ) = seen.update(_ :+ principal).as(Right(settings))
+      }
+      store = UiSettingsStore.fromRepository(repo)
+      _ <- PrincipalKind.values.toList.traverse_ { kind =>
+        store.get(Prod, Principal(UserName.unsafe("alice"), Set.empty, kind))
+      }
+      recorded <- seen.get
+    } yield {
+      assertEquals(recorded.map(_.kind), PrincipalKind.values.toList.map(_.wire))
+      assert(recorded.forall(_.principalKind.isDefined))
+    }
   }
 }

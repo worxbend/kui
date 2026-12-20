@@ -1,5 +1,8 @@
 package kui.metrics.application
 
+import cats.Monad
+import cats.syntax.all.*
+
 import kui.kernel.ClusterId
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.metrics.domain.MetricsSourcePort
@@ -63,6 +66,21 @@ trait ClusterSources[F[_]] {
     * the card's written sentence; only the *reason* differs, and only a person ever reads it.
     */
   def source(cluster: ClusterId): F[Option[MetricsSourcePort[F]]]
+
+  /** Atomically resolves both a cluster's profile and its readable collector in one lookup.
+    *
+    * Defaults to calling [[profile]] followed by [[source]] so custom and test implementations remain binary-
+    * and source-compatible. Live-profile adapters override this to read both from a single snapshot,
+    * preventing a concurrent cluster removal from returning `NotMeasured` instead of
+    * `404 KUI-CLUSTER-NOT-FOUND`.
+    */
+  def resolve(
+      cluster: ClusterId
+  )(using Monad[F]): F[Option[(SourceProfile, Option[MetricsSourcePort[F]])]] =
+    profile(cluster).flatMap {
+      case None => Option.empty[(SourceProfile, Option[MetricsSourcePort[F]])].pure[F]
+      case Some(found) => source(cluster).map(port => Some((found, port)))
+    }
 }
 
 /** Turning "which cluster" into "the source to ask, or the reason there is none", once.

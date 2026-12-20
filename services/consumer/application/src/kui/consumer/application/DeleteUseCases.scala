@@ -68,9 +68,11 @@ object DeleteGroupUseCase {
             before = GroupPreconditions.committedOf(found)
             safeGroup = LogSanitizer.sanitize(group.value)
             _ <- EitherT.liftF(
-              logger.info(
-                Map("cluster.id" -> cluster.value, "group.id" -> safeGroup, "operation" -> Operation)
-              )(s"deleting consumer group $safeGroup")
+              MutationGuard.safeLog(
+                logger.info(
+                  Map("cluster.id" -> cluster.value, "group.id" -> safeGroup, "operation" -> Operation)
+                )(s"deleting consumer group $safeGroup")
+              )
             )
             _ <- EitherT(port.deleteGroup(group))
           } yield AuditedOutcome((), before = AuditOffsets.of(before), after = Map.empty)).value
@@ -116,9 +118,11 @@ object DeleteOffsetsUseCase {
                 val safeGroup = LogSanitizer.sanitize(group.value)
                 for {
                   _ <- EitherT.liftF(
-                    logger.info(
-                      Map("cluster.id" -> cluster.value, "group.id" -> safeGroup, "operation" -> Operation)
-                    )(s"deleting ${partitions.size} committed offset(s) of $safeGroup for ${topic.value}")
+                    MutationGuard.safeLog(
+                      logger.info(
+                        Map("cluster.id" -> cluster.value, "group.id" -> safeGroup, "operation" -> Operation)
+                      )(s"deleting ${partitions.size} committed offset(s) of $safeGroup for ${topic.value}")
+                    )
                   )
                   _ <- EitherT(port.deleteOffsets(group, partitions))
                 } yield AuditedOutcome(

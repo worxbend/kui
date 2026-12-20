@@ -311,4 +311,84 @@ final class ClientPropertiesSuite extends KuiSuite {
       assertEquals(props.redactedValues(key), pathValue, key)
     }
   }
+
+  test("++ monotonically preserves Sensitive classification even for keys not matched by isSensitiveKey") {
+    val baseSecret = "base-cert-canary"
+    val overrideSecret = "override-cert-canary"
+    val key = "ssl.truststore.certificates"
+    assert(!ClientProperties.isSensitiveKey(key), s"precondition: '$key' is not matched by isSensitiveKey")
+
+    val left = ClientProperties(
+      key -> PropertyValue.Sensitive(Secret(baseSecret)),
+      "bootstrap.servers" -> PropertyValue.Plain("base:9092")
+    )
+    val right = ClientProperties(
+      key -> PropertyValue.Plain(overrideSecret),
+      "bootstrap.servers" -> PropertyValue.Plain("override:9092")
+    )
+
+    val merged = left ++ right
+    val connection = ClusterConnection(
+      kui.kernel.ClusterId.unsafe("prod"),
+      BootstrapServers.unsafe("override:9092"),
+      ClusterSecurity.Plaintext,
+      merged,
+      AdminTuning.default
+    )
+
+    assertEquals(merged.get(key), Some(PropertyValue.Sensitive(Secret(overrideSecret))))
+    assertEquals(merged.unsafeValues(key), overrideSecret)
+    assertEquals(merged.redactedValues(key), PropertyValue.RedactedMarker)
+    assertEquals(merged.redactedValues("bootstrap.servers"), "override:9092")
+    assert(!merged.render.contains(overrideSecret), merged.render)
+    assert(!connection.toString.contains(overrideSecret), connection.toString)
+
+    // Reverse direction: Plain on left overridden by Sensitive on right stays Sensitive.
+    val promoted = right ++ left
+    assertEquals(promoted.get(key), Some(PropertyValue.Sensitive(Secret(baseSecret))))
+    assertEquals(promoted.redactedValues(key), PropertyValue.RedactedMarker)
+  }
+
+  test("sensitiveKeyRules covers hyphenated credentials, passwd variants, and non-suffix jaas keys") {
+    val secret = "extended-credential-canary"
+    val sensitiveKeys = List(
+      "api-key",
+      "x-api-key",
+      "vendor.api-key",
+      "vendor_api-key",
+      "vendor-api-key",
+      "vendor-apikey",
+      "db-password",
+      "tls-passphrase",
+      "private-key",
+      "signing-private-key",
+      "passwd",
+      "db.passwd",
+      "db_passwd",
+      "db-passwd",
+      "jaas.config",
+      "sasl.jaas.config.override",
+      "custom.jaas.entry"
+    )
+    val plainKeys = List(
+      "ssl.truststore.location",
+      "ssl.keystore.location",
+      "sasl.oauthbearer.assertion.private.key.file",
+      "vendor.private-key.file",
+      "vendor.private-key.path",
+      "authorizer.class.name"
+    )
+
+    sensitiveKeys.foreach { key =>
+      assert(ClientProperties.isSensitiveKey(key), s"expected '$key' to be sensitive")
+      val props = ClientProperties.fromRaw(Map(key -> secret))
+      assertEquals(props.get(key), Some(PropertyValue.Sensitive(Secret(secret))), key)
+      assertEquals(props.redactedValues(key), PropertyValue.RedactedMarker, key)
+      assert(!props.render.contains(secret), props.render)
+    }
+
+    plainKeys.foreach { key =>
+      assert(!ClientProperties.isSensitiveKey(key), s"expected '$key' to stay plain")
+    }
+  }
 }

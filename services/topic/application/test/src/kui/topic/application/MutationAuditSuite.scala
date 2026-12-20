@@ -527,4 +527,73 @@ final class MutationAuditSuite extends KuiIOSuite {
       TopicMutation.values.length
     )
   }
+
+  test(
+    "a synchronously throwing logger during audit failure, read-only refusal, or refresh failure never aborts mutations"
+  ) {
+    val syncBoom = new IllegalStateException("sync logger explosion")
+    val throwingLogger = new StructuredLogger[IO] {
+      def trace(message: => String): IO[Unit] = throw syncBoom
+      def debug(message: => String): IO[Unit] = throw syncBoom
+      def info(message: => String): IO[Unit] = throw syncBoom
+      def warn(message: => String): IO[Unit] = throw syncBoom
+      def error(message: => String): IO[Unit] = throw syncBoom
+      def trace(t: Throwable)(message: => String): IO[Unit] = throw syncBoom
+      def debug(t: Throwable)(message: => String): IO[Unit] = throw syncBoom
+      def info(t: Throwable)(message: => String): IO[Unit] = throw syncBoom
+      def warn(t: Throwable)(message: => String): IO[Unit] = throw syncBoom
+      def error(t: Throwable)(message: => String): IO[Unit] = throw syncBoom
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = throw syncBoom
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = throw syncBoom
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = throw syncBoom
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = throw syncBoom
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = throw syncBoom
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = throw syncBoom
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = throw syncBoom
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = throw syncBoom
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = throw syncBoom
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = throw syncBoom
+    }
+    val failingSink = new AuditSink[IO] {
+      def record(entry: MutationRecord): IO[Unit] = IO.raiseError(new IllegalStateException("disk full"))
+    }
+    val failingSnapshots = new TopicSnapshots[IO] {
+      def of(id: ClusterId): IO[Option[SnapshotCell[IO, TopicSnapshot]]] = IO.pure(None)
+      def requestRefresh(id: ClusterId): IO[Boolean] =
+        IO.raiseError(new IllegalStateException("supervisor closed"))
+    }
+
+    for {
+      records <- Ref.of[IO, List[MutationRecord]](Nil)
+      refreshes <- Ref.of[IO, List[ClusterId]](Nil)
+      okSink = new AuditSink[IO] {
+        def record(entry: MutationRecord): IO[Unit] = records.update(_ :+ entry)
+      }
+      // 1. writeRecord audit failure + refresh failure with synchronously throwing logger.
+      failingGuard = MutationGuard.make[IO](
+        profiles(readOnly = false),
+        failingSnapshots,
+        failingSink,
+        throwingLogger
+      )
+      created <- failingGuard.guard(Caller, cluster, TopicMutation.Create, orders.value)(
+        IO.pure(Right(99): Either[TopicError, Int])
+      )
+      // 2. auditNonWritable read-only refusal with synchronously throwing logger still writes Refused record.
+      readOnlyGuard = MutationGuard.make[IO](
+        profiles(readOnly = true),
+        snapshots(refreshes),
+        okSink,
+        throwingLogger
+      )
+      refused <- readOnlyGuard.guard(Caller, cluster, TopicMutation.Delete, orders.value)(
+        IO.raiseError[Either[TopicError, Unit]](new AssertionError("op must not run"))
+      )
+      written <- records.get
+    } yield {
+      assertEquals(created, Right(99))
+      assertEquals(refused.left.map(_.code), Left(ErrorCode.ReadOnly))
+      assertEquals(written.map(_.outcome), List(MutationOutcome.Refused))
+    }
+  }
 }

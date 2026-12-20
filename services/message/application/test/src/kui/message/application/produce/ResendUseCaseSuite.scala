@@ -806,4 +806,32 @@ final class ResendUseCaseSuite extends CatsEffectSuite {
       }
     }
   }
+
+  test("read short-circuits immediately on ScanEvent.Failed without pulling trailing stream elements") {
+    val boom: KuiError = ApplicationError.NotFound("topic", Topic.value, ErrorCode.TopicNotFound)
+    for {
+      pulledAfterFailure <- Ref.of[IO, Boolean](false)
+      failingSource = new RecordSource[IO] {
+        override def scan(
+            request: BrowseRequest,
+            budget: PollBudget,
+            upperOffsets: Map[PartitionId, Offset]
+        ): Stream[IO, ScanEvent] =
+          Stream.emits(List(ScanEvent.Record(record(10L)), ScanEvent.Failed(boom))) ++
+            Stream.eval(pulledAfterFailure.set(true).as(ScanEvent.Record(record(11L))))
+        def browse(request: BrowseRequest, budget: PollBudget): Stream[IO, Either[KuiError, RawRecord]] =
+          Stream.empty
+        def assignedStarts(request: BrowseRequest): IO[Either[KuiError, Map[PartitionId, Offset]]] =
+          IO.pure(Right(Map.empty))
+      }
+      (resend, producers, _) <- rig(recordSource = Some(failingSource))
+      answer <- resend.resend(ProduceRig.Caller, requestOf())
+      pulledTrailing <- pulledAfterFailure.get
+      written <- producers.sent.get
+    } yield {
+      assertEquals(answer, Left(boom))
+      assertEquals(pulledTrailing, false, "stream must stop immediately after ScanEvent.Failed")
+      assertEquals(written, Nil)
+    }
+  }
 }

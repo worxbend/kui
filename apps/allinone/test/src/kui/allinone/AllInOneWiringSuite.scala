@@ -16,6 +16,9 @@ import cats.effect.testkit.TestControl
 import cats.syntax.all.*
 import com.sun.net.httpserver.{HttpExchange, HttpServer}
 import fs2.Stream
+import io.opentelemetry.api.trace.SpanKind as OtelSpanKind
+import io.opentelemetry.api.trace.propagation.W3CTraceContextPropagator
+import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.*
 import sttp.client4.httpclient.fs2.HttpClientFs2Backend
@@ -1119,6 +1122,102 @@ final class AllInOneWiringSuite extends KuiIOSuite {
         }
       }
     }
+  }
+
+  test(
+    "all-in-one dashboard GET /api/v1/clusters succeeds without pageSize validation error when maxPageSize < 500 and links spans"
+  ) {
+    val fastFailCluster = unmeasuredCluster.copy(
+      bootstrapServers = BootstrapServers.unsafe("127.0.0.1:1"),
+      admin = AdminTuning.default.copy(requestTimeout = 50.millis, apiTimeout = 100.millis)
+    )
+    val config = AllInOneConfig.Default.copy(
+      server = ephemeral,
+      gateway = GatewayConfig.Default.copy(readinessInterval = 1.hour),
+      clusters = List(fastFailCluster),
+      topics = TopicsConfig.Default.copy(
+        defaultPageSize = kui.kernel.PageSize.unsafe(5),
+        maxPageSize = kui.kernel.PageSize.unsafe(10)
+      )
+    )
+
+    OtelJavaTestkit
+      .inMemory[IO](_.addTextMapPropagators(W3CTraceContextPropagator.getInstance()))
+      .use { testkit =>
+        val telemetry = Telemetry.fromProviders[IO](testkit.tracerProvider, testkit.meterProvider)
+        FakeStructuredLogger[IO].flatMap { logger =>
+          (for {
+            gateway <- AllInOneWiring
+              .resource[IO](config, telemetry, logger, urlPolicy = Some(UrlPolicy.Dev))
+            binding <- KuiServer.resource[IO](
+              ephemeral,
+              gateway.routes,
+              gateway.interceptors,
+              logger,
+              gracefulShutdown = 10.millis
+            )
+            backend <- HttpClientFs2Backend.resource[IO]()
+          } yield (binding, backend)).use { case (binding, backend) =>
+            val baseUrl = s"http://localhost:${binding.port}"
+            for {
+              overview <- basicRequest
+                .get(Uri.unsafeParse(s"$baseUrl/api/v1/clusters"))
+                .response(asStringAlways)
+                .send(backend)
+              spans <- testkit.finishedSpans
+            } yield {
+              assertEquals(overview.code.code, 200, overview.body)
+              val json = io.circe.parser
+                .parse(overview.body)
+                .fold(err => fail(s"invalid dashboard JSON: $err\n${overview.body}"), identity)
+              val clusters = json.hcursor
+                .downField("clusters")
+                .downField("data")
+                .as[List[io.circe.Json]]
+                .fold(err => fail(s"missing clusters.data array: $err\n${overview.body}"), identity)
+              val row = clusters
+                .find(_.hcursor.downField("cluster").get[String]("id").contains(fastFailCluster.id.value))
+                .getOrElse(fail(s"missing cluster ${fastFailCluster.id.value} in ${overview.body}"))
+              val topicsSection = row.hcursor.downField("topics").focus.map(_.noSpaces).getOrElse("")
+              assert(
+                !topicsSection.contains("pageSize") && !topicsSection.contains("KUI-VALIDATION"),
+                s"dashboard topics section must retry without pageSize when maxPageSize < 500, got: $topicsSection"
+              )
+
+              // Verify end-to-end distributed trace continuity across gateway -> in-process services.
+              val gatewaySpan = spans
+                .find(s => s.getName.contains("gateway") && s.getKind == OtelSpanKind.SERVER)
+                .getOrElse(fail(s"missing gateway server span in ${spans.map(_.getName)}"))
+              val clusterClientSpans = spans.filter(s =>
+                s.getName == "GET cluster" && s.getKind == OtelSpanKind.CLIENT &&
+                  s.getTraceId == gatewaySpan.getTraceId
+              )
+              assert(
+                clusterClientSpans.nonEmpty,
+                s"expected in-process GET cluster client span in gateway trace ${gatewaySpan.getTraceId}"
+              )
+              val clusterServerLinked = spans.exists(s =>
+                s.getName.startsWith("kui.cluster.") && s.getKind == OtelSpanKind.SERVER &&
+                  s.getTraceId == gatewaySpan.getTraceId &&
+                  clusterClientSpans.exists(_.getSpanId == s.getParentSpanId)
+              )
+              assert(
+                clusterServerLinked,
+                s"expected downstream cluster server span parented under in-process client span in ${spans
+                    .map(s => (s.getName, s.getTraceId, s.getSpanId, s.getParentSpanId))}"
+              )
+              val topicClientSpans = spans.filter(s =>
+                s.getName == "GET topic" && s.getKind == OtelSpanKind.CLIENT &&
+                  s.getTraceId == gatewaySpan.getTraceId
+              )
+              assert(
+                topicClientSpans.size >= 2,
+                s"expected initial pageSize=500 call and fallback retry to topic service, got ${topicClientSpans.size} client spans"
+              )
+            }
+          }
+        }
+      }
   }
 
   test("warnAboutRiskyMaskingPatterns logs WARN entries without leaking raw masking patterns") {

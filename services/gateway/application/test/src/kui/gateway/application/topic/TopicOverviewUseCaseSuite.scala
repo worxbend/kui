@@ -589,4 +589,73 @@ final class TopicOverviewUseCaseSuite extends CatsEffectSuite {
       )
     }
   }
+
+  test(
+    "failing or throwing capability registry never aborts TopicOverviewUseCase or cancels sibling par4 sections"
+  ) {
+    import kui.contracts.capability.{CapabilityChange, CapabilityEntry}
+
+    def runCase(reportFail: () => IO[Unit]) =
+      for {
+        shouldFail <- Ref.of[IO, Boolean](false)
+        failingRegistry = new CapabilityRegistry[IO] {
+          def snapshot: IO[Map[CapabilityKey, CapabilityState]] = IO.pure(Map.empty)
+          def entries: IO[List[CapabilityEntry]] = IO.pure(Nil)
+          def state(key: CapabilityKey): IO[CapabilityState] = IO.pure(CapabilityState.Available)
+          def changes: Stream[IO, CapabilityChange] = Stream.empty
+          def subscribe: Resource[IO, Stream[IO, CapabilityChange]] = Resource.pure(Stream.empty)
+          def report(key: CapabilityKey, state: CapabilityState, name: Option[String]): IO[Unit] =
+            shouldFail.get.flatMap {
+              case true => reportFail()
+              case false => IO.unit
+            }
+          def probeNow(service: ServiceId): IO[Unit] = IO.unit
+          def attachProbe(probe: ServiceId => IO[Unit]): IO[Unit] = IO.unit
+        }
+        signals <- CapabilitySignals.make[IO](
+          RegistryConfig.Default,
+          failingRegistry,
+          List(topicService, consumerService)
+        )
+        _ <- shouldFail.set(true)
+        sources = Map(
+          TopicOverviewDto.ConsumerGroupsSection -> sourceOf(
+            IO.pure(Left(InfrastructureError.Unreachable("consumer", "down"))),
+            backingService = Some(consumerService)
+          ),
+          TopicOverviewDto.ConnectorsSection -> sourceOf(
+            IO.sleep(20.millis).as(Right(List(Json.obj("connector" -> Json.fromString("c1")))))
+          )
+        )
+        outcome <- TopicOverviewUseCase
+          .resource[IO](
+            stubClient[TopicDetailResponse](
+              topicService,
+              IO.pure(Left(InfrastructureError.Timeout("topic", 1000L)))
+            ),
+            signals,
+            Telemetry.noop[IO],
+            sources
+          )
+          .use(_.overview(cluster, topicName, principal, correlationId))
+      } yield outcome
+
+    val program = for {
+      asyncRes <- runCase(() => IO.raiseError(new RuntimeException("registry F-failure")))
+      syncRes <- runCase(() => throw new IllegalStateException("registry sync throw"))
+    } yield (asyncRes, syncRes)
+
+    TestControl.executeEmbed(program).map { case (asyncRes, syncRes) =>
+      List("async" -> asyncRes, "sync" -> syncRes).foreach { case (label, outcome) =>
+        val dto = outcome.fold(err => fail(s"$label expected Right, got $err"), identity)
+        assertEquals(dto.topic.status, "unavailable", label)
+        assertEquals(dto.consumerGroups.status, "unavailable", label)
+        assertEquals(
+          dto.connectors.toOption,
+          Some(List(Json.obj("connector" -> Json.fromString("c1")))),
+          label
+        )
+      }
+    }
+  }
 }

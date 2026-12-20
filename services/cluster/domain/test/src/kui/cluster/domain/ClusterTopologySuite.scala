@@ -42,6 +42,14 @@ final class ClusterTopologySuite extends KuiSuite {
     assertEquals(BrokerLoad.withSkew(Map.empty[BrokerId, BrokerLoad]), Map.empty[BrokerId, BrokerLoad])
   }
 
+  test("skewOfReturnsNoneForInvalidNegativeOrZeroInputs") {
+    assertEquals(BrokerLoad.skewOf(count = 1, total = 10L, brokers = 0), None)
+    assertEquals(BrokerLoad.skewOf(count = 1, total = 10L, brokers = -2), None)
+    assertEquals(BrokerLoad.skewOf(count = 0, total = 0L, brokers = 3), None)
+    assertEquals(BrokerLoad.skewOf(count = 1, total = -5L, brokers = 3), None)
+    assertEquals(BrokerLoad.skewOf(count = -1, total = 10L, brokers = 3), None)
+  }
+
   property("skewUsesOneDenominatorForEveryBroker") {
     // `withSkew` cannot be replaced by a per-broker computation: recovering each broker's replica
     // count from its skew and one shared mean must reproduce the real total.

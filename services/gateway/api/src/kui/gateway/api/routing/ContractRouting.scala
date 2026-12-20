@@ -1,5 +1,7 @@
 package kui.gateway.api.routing
 
+import scala.util.control.NonFatal
+
 import cats.effect.kernel.{Async, Clock}
 import cats.syntax.all.*
 import sttp.capabilities.fs2.Fs2Streams
@@ -253,7 +255,9 @@ object ContractRouting {
         case Left(error) =>
           Async[F]
             .unlessA(CapabilityReportingServiceClient.isReportingTo(target.client, target.signals))(
-              reportIfInfrastructure(target.service, target.signals, error)
+              Async[F]
+                .defer(reportIfInfrastructure(target.service, target.signals, error))
+                .recover { case NonFatal(_) => () }
             )
             .as(Left(error))
       }

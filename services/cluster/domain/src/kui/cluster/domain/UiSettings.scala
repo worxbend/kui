@@ -1,6 +1,6 @@
 package kui.cluster.domain
 
-import kui.kernel.error.KuiError
+import kui.kernel.error.{DomainError, FieldError, KuiError}
 import kui.kernel.{ClusterId, UserName}
 
 enum AppearanceTheme(val wire: String) {
@@ -71,15 +71,45 @@ object MessageBrowserSettings {
 
   def validPageSize(value: Int): Boolean = value >= MinPageSize && value <= MaxPageSize
 
+  def from(pageSize: Int, mode: MessageViewMode): Either[DomainError, MessageBrowserSettings] =
+    if validPageSize(pageSize) then Right(MessageBrowserSettings(pageSize, mode))
+    else
+      Left(
+        DomainError.InvariantViolation(
+          "message browser settings are not valid",
+          List(FieldError.of("pageSize", s"must be between $MinPageSize and $MaxPageSize"))
+        )
+      )
+
   given CanEqual[MessageBrowserSettings, MessageBrowserSettings] = CanEqual.derived
+}
+
+/** Closed domain vocabulary for the caller kind of principal-scoped UI settings, decoupled from
+  * `libs/security-core`.
+  */
+enum UiPrincipalKind(val wire: String) {
+  case Session extends UiPrincipalKind("session")
+  case Bearer extends UiPrincipalKind("bearer")
+  case System extends UiPrincipalKind("system")
+  case Anonymous extends UiPrincipalKind("anonymous")
+}
+
+object UiPrincipalKind {
+  def fromWire(raw: String): Option[UiPrincipalKind] = values.find(_.wire == raw)
+  given CanEqual[UiPrincipalKind, UiPrincipalKind] = CanEqual.derived
 }
 
 /** Domain-pure identity key for principal-scoped settings (wire kind + username, no security-library
   * coupling).
   */
-final case class UiSettingsPrincipal(kind: String, name: UserName)
+final case class UiSettingsPrincipal(kind: String, name: UserName) {
+  def principalKind: Option[UiPrincipalKind] = UiPrincipalKind.fromWire(kind)
+}
 
 object UiSettingsPrincipal {
+  def of(kind: UiPrincipalKind, name: UserName): UiSettingsPrincipal =
+    UiSettingsPrincipal(kind.wire, name)
+
   given CanEqual[UiSettingsPrincipal, UiSettingsPrincipal] = CanEqual.derived
 }
 

@@ -125,16 +125,14 @@ object KsqlUseCases {
     new KsqlUseCases[F] {
 
       def objects(principal: Principal, cluster: ClusterId): F[Either[KuiError, KsqlListing]] =
-        profiles.profileOf(cluster).flatMap {
+        profiles.resolve(cluster).flatMap {
           case Left(error) => error.asLeft[KsqlListing].pure[F]
-          case Right(profile) if !profile.configured =>
+          case Right((profile, _)) if !profile.configured =>
             KsqlListing.NotConfigured.asRight[KuiError].pure[F]
-          case Right(_) =>
-            profiles.client(cluster).flatMap {
-              case None => KsqlListing.Answered(notWired(cluster).asLeft).asRight[KuiError].pure[F]
-              case Some(client) =>
-                client.objects.map(answer => KsqlListing.Answered(answer).asRight[KuiError])
-            }
+          case Right((_, None)) =>
+            KsqlListing.Answered(notWired(cluster).asLeft).asRight[KuiError].pure[F]
+          case Right((_, Some(client))) =>
+            client.objects.map(answer => KsqlListing.Answered(answer).asRight[KuiError])
         }
 
       /** The plan, which changes nothing and is therefore **not** inside the guard.
@@ -153,12 +151,12 @@ object KsqlUseCases {
         KsqlStatement.parse(raw) match {
           case Left(problem) => invalid(problem).asLeft[StatementPlan].pure[F]
           case Right(statement) =>
-            profiles.profileOf(cluster).flatMap {
+            profiles.resolve(cluster).flatMap {
               case Left(error) => error.asLeft[StatementPlan].pure[F]
-              case Right(profile) if !profile.configured =>
+              case Right((profile, _)) if !profile.configured =>
                 notConfigured(cluster).asLeft[StatementPlan].pure[F]
-              case Right(_) =>
-                describe(cluster, statement).flatMap {
+              case Right((_, clientOpt)) =>
+                describe(cluster, statement, clientOpt).flatMap {
                   case Left(error) => error.asLeft[StatementPlan].pure[F]
                   case Right((warnings, binding)) =>
                     for {
@@ -196,7 +194,7 @@ object KsqlUseCases {
               .pure[F]
 
           case Right(statement) =>
-            guard.guardPreparedWithProfile[KsqlClient[F], ExecutedStatement](
+            guard.guardPreparedWithResolved[KsqlClient[F], ExecutedStatement](
               principal,
               cluster,
               statement,
@@ -206,16 +204,13 @@ object KsqlUseCases {
                   case StatementOutcome.Pending(_, _) => MutationOutcome.Unknown
                   case _ => MutationOutcome.Succeeded
                 }
-            )(profile =>
+            )((profile, clientOpt) =>
               if !profile.configured then notConfigured(cluster).asLeft[KsqlClient[F]].pure[F]
               else
-                confirmed(cluster, statement, token).flatMap {
+                confirmed(cluster, statement, token, clientOpt).flatMap {
                   case Left(refusal) => refusal.asLeft[KsqlClient[F]].pure[F]
                   case Right(_) =>
-                    profiles.client(cluster).map {
-                      case None => notWired(cluster).asLeft[KsqlClient[F]]
-                      case Some(client) => client.asRight[KuiError]
-                    }
+                    clientOpt.toRight(notWired(cluster)).pure[F]
                 }
             )(client =>
               client.execute(statement).flatMap {
@@ -224,7 +219,7 @@ object KsqlUseCases {
                   Clock[F].realTimeInstant
                     .map(now => ExecutedStatement(statement, outcome, now).asRight[KuiError])
               }
-            )(profiles.profileOf(cluster))
+            )(profiles.resolve(cluster))
         }
 
       def stream(
@@ -245,7 +240,7 @@ object KsqlUseCases {
               .pure[F]
 
           case Right(statement) =>
-            profiles.profileOf(cluster).flatMap {
+            profiles.resolve(cluster).flatMap {
               case Left(error) => error.asLeft[Stream[F, Either[KuiError, QueryFrame]]].pure[F]
 
               // The same refusal `MutationGuard` makes for a statement, made here because a push query is
@@ -253,7 +248,7 @@ object KsqlUseCases {
               // query, which `Action.KsqlExecute` classifies as altering, and a read-only cluster whose
               // ksqlDB anybody can set queries running on is not read-only in any sense an operator means.
               // ADR-055 §3 states the cost: a read-only cluster cannot watch a stream either.
-              case Right(profile) if profile.readOnly =>
+              case Right((profile, _)) if profile.readOnly =>
                 ApplicationError
                   .Refused(
                     ErrorCode.ReadOnly,
@@ -262,14 +257,14 @@ object KsqlUseCases {
                   .asLeft[Stream[F, Either[KuiError, QueryFrame]]]
                   .pure[F]
 
-              case Right(profile) if !profile.configured =>
+              case Right((profile, _)) if !profile.configured =>
                 notConfigured(cluster).asLeft[Stream[F, Either[KuiError, QueryFrame]]].pure[F]
 
-              case Right(_) =>
-                profiles.client(cluster).map {
-                  case None => notWired(cluster).asLeft[Stream[F, Either[KuiError, QueryFrame]]]
-                  case Some(client) => client.rows(statement).asRight[KuiError]
-                }
+              case Right((_, None)) =>
+                notWired(cluster).asLeft[Stream[F, Either[KuiError, QueryFrame]]].pure[F]
+
+              case Right((_, Some(client))) =>
+                client.rows(statement).asRight[KuiError].pure[F]
             }
         }
 
@@ -281,12 +276,13 @@ object KsqlUseCases {
         */
       private def describe(
           cluster: ClusterId,
-          statement: KsqlStatement
+          statement: KsqlStatement,
+          clientOpt: Option[KsqlClient[F]]
       ): F[Either[KuiError, (List[String], Option[String])]] =
         if !statement.destructive then
           ((if statement.push then List(PushQueryElsewhere) else Nil), none[String]).asRight[KuiError].pure[F]
         else
-          profiles.client(cluster).flatMap {
+          clientOpt match {
             case None => notWired(cluster).asLeft[(List[String], Option[String])].pure[F]
             case Some(client) =>
               client.objects.map(_.flatMap { objects =>
@@ -335,7 +331,8 @@ object KsqlUseCases {
       private def confirmed(
           cluster: ClusterId,
           statement: KsqlStatement,
-          token: Option[String]
+          token: Option[String],
+          clientOpt: Option[KsqlClient[F]]
       ): F[Either[KuiError, Unit]] =
         if !statement.destructive then ().asRight[KuiError].pure[F]
         else
@@ -349,7 +346,7 @@ object KsqlUseCases {
                 .asLeft[Unit]
                 .pure[F]
             case Some(value) =>
-              describe(cluster, statement).flatMap {
+              describe(cluster, statement, clientOpt).flatMap {
                 case Left(error) => error.asLeft[Unit].pure[F]
                 case Right((_, Some(binding))) =>
                   Clock[F].realTimeInstant.flatMap(now => tokens.verify(cluster, binding, value, now))

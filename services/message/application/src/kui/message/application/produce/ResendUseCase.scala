@@ -1,5 +1,7 @@
 package kui.message.application.produce
 
+import scala.annotation.tailrec
+
 import cats.Monad
 import cats.data.NonEmptyList
 import cats.effect.kernel.{Async, Ref}
@@ -7,7 +9,7 @@ import cats.syntax.all.*
 
 import kui.kernel.browse.{Direction, PollBudget, SeekMode}
 import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, KuiError}
-import kui.kernel.{ClusterId, Offset, PartitionId, TopicName}
+import kui.kernel.{ClusterId, Offset, OffsetRange, PartitionId, TopicName}
 import kui.message.application.{RawRecord, RecordSource, ScanCompletion, ScanEvent}
 import kui.message.domain.*
 import kui.security.Principal
@@ -267,31 +269,13 @@ object ResendUseCase {
           case Right(browse) =>
             records
               .scan(browse, budget, Map(request.source.partition -> request.source.offsets.until))
+              .takeThrough {
+                case ScanEvent.Failed(_) => false
+                case _ => true
+              }
               .compile
-              .toList
-              .map(collected =>
-                collected.collectFirst { case ScanEvent.Failed(error) => error } match {
-                  // A failure part-way through the read is the whole request's failure: copying the first
-                  // half of a range without saying so would leave the destination in a state the operator
-                  // did not ask for and cannot see.
-                  case Some(error) => error.asLeft[List[RawRecord]]
-                  case None if !collected.exists {
-                        case ScanEvent.Completed(ScanCompletion.End) => true
-                        case _ => false
-                      } =>
-                    ApplicationError
-                      .Refused(
-                        kui.kernel.error.ErrorCode.InvalidState,
-                        "the source range was not completely read; no records were written; use a smaller range"
-                      )
-                      .asLeft[List[RawRecord]]
-                  case None =>
-                    collected
-                      .collect { case ScanEvent.Record(record) => record }
-                      .filter(record => request.source.offsets.contains(record.offset))
-                      .asRight[KuiError]
-                }
-              )
+              .fold(ReadAcc.empty)((acc, event) => acc.step(event, request.source.offsets))
+              .map(_.finish)
         }
       }
 
@@ -302,15 +286,7 @@ object ResendUseCase {
       ): F[Either[KuiError, ResendResult]] =
         producer
           .send(source.map(asProduced(request, _)))
-          .map(_.map { outcomes =>
-            ResendResult(
-              read = source.length.toLong,
-              produced = outcomes.count(_.isRight).toLong,
-              failures = source.zip(outcomes).collect { case (record, Left(error)) =>
-                ResendFailure(record.offset, error)
-              }
-            )
-          })
+          .map(_.map(outcomes => summarizeWrite(source, outcomes)))
 
       /** One source record as one destination record. The bytes are the same objects, not copies of a decoded
         * form: `key`, `value` and every header value travel through untouched.
@@ -471,5 +447,95 @@ object ResendUseCase {
 
   private object BatchAcc {
     val empty: BatchAcc = BatchAcc(0L, 0L, Nil, Nil, None, completed = false)
+  }
+
+  final private case class ReadAcc(
+      recordsRev: List[RawRecord],
+      completedEnd: Boolean,
+      failed: Option[KuiError]
+  ) {
+    def step(event: ScanEvent, offsets: OffsetRange): ReadAcc =
+      if failed.isDefined then this
+      else
+        event match {
+          case ScanEvent.Record(record) =>
+            if offsets.contains(record.offset) then copy(recordsRev = record :: recordsRev)
+            else this
+          case ScanEvent.Completed(ScanCompletion.End) =>
+            copy(completedEnd = true)
+          case ScanEvent.Completed(_) =>
+            this
+          case ScanEvent.Failed(error) =>
+            // A failure part-way through the read is the whole request's failure; drop accumulated records
+            // immediately so memory is freed without waiting for completion.
+            ReadAcc(Nil, completedEnd = false, failed = Some(error))
+        }
+
+    def finish: Either[KuiError, List[RawRecord]] =
+      failed match {
+        // A failure part-way through the read is the whole request's failure: copying the first
+        // half of a range without saying so would leave the destination in a state the operator
+        // did not ask for and cannot see.
+        case Some(error) => error.asLeft[List[RawRecord]]
+        case None if !completedEnd =>
+          ApplicationError
+            .Refused(
+              ErrorCode.InvalidState,
+              "the source range was not completely read; no records were written; use a smaller range"
+            )
+            .asLeft[List[RawRecord]]
+        case None =>
+          recordsRev.reverse.asRight[KuiError]
+      }
+  }
+
+  private object ReadAcc {
+    val empty: ReadAcc = ReadAcc(Nil, completedEnd = false, failed = None)
+  }
+
+  private def summarizeWrite(
+      source: List[RawRecord],
+      outcomes: List[Either[KuiError, ProducedAt]]
+  ): ResendResult = {
+    @tailrec
+    def loop(
+        remainingSource: List[RawRecord],
+        remainingOutcomes: List[Either[KuiError, ProducedAt]],
+        read: Long,
+        produced: Long,
+        failuresRev: List[ResendFailure]
+    ): ResendResult =
+      remainingSource match {
+        case record :: sourceTail =>
+          remainingOutcomes match {
+            case Right(_) :: outcomeTail =>
+              loop(sourceTail, outcomeTail, read + 1L, produced + 1L, failuresRev)
+            case Left(error) :: outcomeTail =>
+              loop(
+                sourceTail,
+                outcomeTail,
+                read + 1L,
+                produced,
+                ResendFailure(record.offset, error) :: failuresRev
+              )
+            case Nil =>
+              loop(sourceTail, Nil, read + 1L, produced, failuresRev)
+          }
+        case Nil =>
+          remainingOutcomes match {
+            case Right(_) :: outcomeTail =>
+              loop(Nil, outcomeTail, read, produced + 1L, failuresRev)
+            case Left(_) :: outcomeTail =>
+              loop(Nil, outcomeTail, read, produced, failuresRev)
+            case Nil =>
+              ResendResult(
+                read = read,
+                produced = produced,
+                failures = if failuresRev.isEmpty then Nil else failuresRev.reverse
+              )
+          }
+      }
+
+    loop(source, outcomes, 0L, 0L, Nil)
   }
 }

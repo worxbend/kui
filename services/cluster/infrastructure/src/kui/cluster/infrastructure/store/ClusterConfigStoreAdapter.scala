@@ -215,9 +215,13 @@ final class ClusterConfigStoreAdapter[F[_]: Async] private (
   private def decodeRecord(record: StoreRecord): Either[String, ClusterProfile] =
     for {
       id <- ClusterId.from(record.key.id).leftMap(_.message)
+      version <- ProfileVersion
+        .from(record.version)
+        .leftMap(_.message)
+        .filterOrElse(!_.isStatic, "stored cluster version must be greater than 0")
       profile <- ClusterRecordCodec.decode(
         id,
-        ProfileVersion.unsafe(record.version),
+        version,
         ProfileOrigin.Stored,
         record.payload
       )

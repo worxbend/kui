@@ -1,7 +1,7 @@
 package kui.alerts.infrastructure
 
 import cats.syntax.all.*
-import cats.{Applicative, Monad}
+import cats.{Applicative, Functor, Monad}
 
 import kui.alerts.application.{ClusterProfileSource, ClusterProfileView}
 import kui.config.ClusterConfig
@@ -27,18 +27,18 @@ import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 final class ConfiguredProfileSource[F[_]: Applicative](clusters: List[ClusterConfig])
     extends ClusterProfileSource[F] {
 
-  private val views: List[ClusterProfileView] =
-    clusters
-      .map(cluster => ClusterProfileView(cluster.id, cluster.name, cluster.readOnly))
-      .sortBy(_.cluster.value)
+  private val views: List[ClusterProfileView] = ConfiguredProfileSource.viewsOf(clusters)
+
+  private val byId: Map[ClusterId, ClusterProfileView] =
+    views.map(view => view.cluster -> view).toMap
 
   private val connections: Map[ClusterId, ClusterConnection] =
     clusters.map(cluster => cluster.id -> cluster.connection).toMap
 
   def profileOf(cluster: ClusterId): F[Either[KuiError, ClusterProfileView]] =
-    views
-      .find(_.cluster == cluster)
-      .toRight(ApplicationError.NotFound("cluster", cluster.value, ErrorCode.ClusterNotFound): KuiError)
+    byId
+      .get(cluster)
+      .toRight(ConfiguredProfileSource.notFound(cluster))
       .pure[F]
 
   def all: F[List[ClusterProfileView]] = views.pure[F]
@@ -54,13 +54,44 @@ final class ConfiguredProfileSource[F[_]: Applicative](clusters: List[ClusterCon
 
 object ConfiguredProfileSource {
 
+  /** Projects one [[ClusterConfig]] into the credential-free [[ClusterProfileView]] the application sees. */
+  def viewOf(cluster: ClusterConfig): ClusterProfileView =
+    ClusterProfileView(cluster.id, cluster.name, cluster.readOnly)
+
+  /** Projects and sorts a collection of [[ClusterConfig]]s into stable id-ordered views. */
+  def viewsOf(clusters: IterableOnce[ClusterConfig]): List[ClusterProfileView] =
+    clusters.iterator.map(viewOf).toList.sortBy(_.cluster.value)
+
+  private def notFound(cluster: ClusterId): KuiError =
+    ApplicationError.NotFound("cluster", cluster.value, ErrorCode.ClusterNotFound)
+
   /** Resolve every lookup from the same owned profile snapshot as the evaluator resources. */
   def live[F[_]: Monad](current: F[List[ClusterConfig]]): ClusterProfileSource[F] =
     new ClusterProfileSource[F] {
       def all: F[List[ClusterProfileView]] =
-        current.flatMap(clusters => new ConfiguredProfileSource[F](clusters).all)
+        current.map(viewsOf)
 
       def profileOf(cluster: ClusterId): F[Either[KuiError, ClusterProfileView]] =
-        current.flatMap(clusters => new ConfiguredProfileSource[F](clusters).profileOf(cluster))
+        current.map(clusters => clusters.find(_.id == cluster).map(viewOf).toRight(notFound(cluster)))
+    }
+
+  /** Resolve every lookup from an already-indexed cluster map in O(1) without rebuilding views or connection
+    * maps per request.
+    */
+  def liveIndexed[F[_]: Functor](current: F[Map[ClusterId, ClusterConfig]]): ClusterProfileSource[F] =
+    liveIndexedBy[F, ClusterConfig](current)(identity)
+
+  /** Resolve every lookup from an indexed map whose values carry a [[ClusterConfig]], avoiding a per-request
+    * map copy when reading directly from `ClusterCollectors.current`.
+    */
+  def liveIndexedBy[F[_]: Functor, A](
+      current: F[Map[ClusterId, A]]
+  )(extract: A => ClusterConfig): ClusterProfileSource[F] =
+    new ClusterProfileSource[F] {
+      def all: F[List[ClusterProfileView]] =
+        current.map(entries => viewsOf(entries.values.iterator.map(extract)))
+
+      def profileOf(cluster: ClusterId): F[Either[KuiError, ClusterProfileView]] =
+        current.map(entries => entries.get(cluster).map(a => viewOf(extract(a))).toRight(notFound(cluster)))
     }
 }

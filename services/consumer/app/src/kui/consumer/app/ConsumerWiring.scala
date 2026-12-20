@@ -344,21 +344,34 @@ object ConsumerWiring {
       // Register before reading the initial snapshot so changes arriving during startup still wake the loop.
       _ <- Resource.make(profiles.onChange(_ => wake.tryOffer(()).void))(identity)
       _ <- Resource.eval(
-        profiles.all
+        Async[F]
+          .defer(profiles.all)
           .flatMap(initial => known.set(initial.view.mapValues(_.connection).toMap))
           .handleErrorWith(err =>
-            logger
-              .warn(err)("failed to read initial cluster connections for consumer admin-client watcher")
-              .handleError(_ => ())
+            safeLog(
+              logger.warn(err)("failed to read initial cluster connections for consumer admin-client watcher")
+            )
           )
       )
       _ <- Stream
         .fromQueueUnterminated(wake)
         .evalMap(_ => reconcileConnections(profiles, known, pool, snapshots, logger))
+        .handleErrorWith(err =>
+          Stream.eval(
+            safeLog(
+              logger.warn(err)(
+                "consumer admin-client connection watcher stream failed; stopping dynamic reconciliation"
+              )
+            )
+          )
+        )
         .compile
         .drain
         .background
     } yield ()
+
+  private def safeLog[F[_]: Async](write: => F[Unit]): F[Unit] =
+    Async[F].defer(write).handleError(_ => ())
 
   private def reconcileConnections[F[_]: Async](
       profiles: ClusterProfiles[F],
@@ -367,7 +380,8 @@ object ConsumerWiring {
       snapshots: GroupSnapshots[F],
       logger: StructuredLogger[F]
   ): F[Unit] =
-    profiles.all
+    Async[F]
+      .defer(profiles.all)
       .flatMap { current =>
         val next = current.view.mapValues(_.connection).toMap
         known.getAndSet(next).flatMap { previous =>
@@ -384,9 +398,7 @@ object ConsumerWiring {
         }
       }
       .handleErrorWith(err =>
-        logger
-          .warn(err)("failed to reconcile cluster connections for consumer admin-client pool")
-          .handleError(_ => ())
+        safeLog(logger.warn(err)("failed to reconcile cluster connections for consumer admin-client pool"))
       )
 
   private def evictQuietly[F[_]: Async](
@@ -395,14 +407,14 @@ object ConsumerWiring {
       reason: String,
       logger: StructuredLogger[F]
   ): F[Unit] =
-    pool
-      .evict(id)
+    Async[F]
+      .defer(pool.evict(id))
       .handleErrorWith(err =>
-        logger
-          .warn(Map("cluster.id" -> id.value), err)(
+        safeLog(
+          logger.warn(Map("cluster.id" -> id.value), err)(
             s"failed to evict consumer admin client for ${id.value} ($reason)"
           )
-          .handleError(_ => ())
+        )
       )
 
   private def invalidateQuietly[F[_]: Async](
@@ -411,14 +423,14 @@ object ConsumerWiring {
       reason: String,
       logger: StructuredLogger[F]
   ): F[Unit] =
-    snapshots
-      .invalidate(id, reason)
+    Async[F]
+      .defer(snapshots.invalidate(id, reason))
       .handleErrorWith(err =>
-        logger
-          .warn(Map("cluster.id" -> id.value), err)(
+        safeLog(
+          logger.warn(Map("cluster.id" -> id.value), err)(
             s"failed to invalidate consumer-group snapshot for ${id.value} ($reason)"
           )
-          .handleError(_ => ())
+        )
       )
 
   /** The cluster label the assignment cache's metrics carry.

@@ -118,8 +118,14 @@ object UpstreamCredentials {
     new HeaderCredentials[F](s"Basic $encoded", "basic")
   }
 
-  def bearer[F[_]: Async](token: Secret[String]): UpstreamCredentials[F] =
-    new HeaderCredentials[F](s"Bearer ${token.value}", "bearer")
+  def bearer[F[_]: Async](token: Secret[String]): UpstreamCredentials[F] = {
+    val raw = token.value
+    if raw.trim.isEmpty then
+      new RejectedCredentials[F](Failure.Malformed(MalformedReason.EmptyToken), "bearer")
+    else if raw.exists(c => c <= 0x20 || c >= 0x7f) then
+      new RejectedCredentials[F](Failure.Malformed(MalformedReason.InvalidToken), "bearer")
+    else new HeaderCredentials[F](s"Bearer $raw", "bearer")
+  }
 
   /** Build credentials for the static cases in [[UpstreamAuthConfig]].
     *
@@ -319,6 +325,17 @@ object UpstreamCredentials {
         .header(HeaderNames.Authorization, value, DuplicateHeaderBehavior.Replace)
         .asRight[Failure]
         .pure[F]
+  }
+
+  final private class RejectedCredentials[F[_]: Async](failure: Failure, val describe: String)
+      extends UpstreamCredentials[F] {
+    def authenticate[T](request: Request[T]): F[Either[Failure, Request[T]]] =
+      failure.asLeft[Request[T]].pure[F]
+
+    def authenticateStream[T, S](
+        request: StreamRequest[T, S]
+    ): F[Either[Failure, StreamRequest[T, S]]] =
+      failure.asLeft[StreamRequest[T, S]].pure[F]
   }
 
   /** A token and the two instants that matter about it, on the monotonic clock.

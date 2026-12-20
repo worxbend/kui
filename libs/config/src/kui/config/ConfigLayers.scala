@@ -7,8 +7,8 @@ import java.time.Instant
 import java.util.Locale
 
 import scala.concurrent.duration.{Duration, FiniteDuration}
-import scala.util.Try
 import scala.util.matching.Regex
+import scala.util.{Try, Using}
 
 import cats.data.{NonEmptyList, Validated, ValidatedNel}
 import cats.effect.kernel.Async
@@ -295,6 +295,11 @@ private[config] object ConfigLayers {
         .orElse(json.asArray.flatMap(items => items.toList.traverse(scalar).map(_.mkString(","))))
   }
 
+  /** Upper bound on bytes read from a single YAML configuration file (4 MiB). Prevents oversized or special
+    * files (e.g. `/dev/zero`, FIFOs) from blocking startup or exhausting heap memory.
+    */
+  private[config] val MaxConfigFileBytes: Int = 4 * 1024 * 1024
+
   def readAll[F[_]: Async](
       files: List[Path]
   ): F[Either[NonEmptyList[ConfigProblem], List[Document]]] =
@@ -307,12 +312,14 @@ private[config] object ConfigLayers {
 
   private def readOne[F[_]: Async](path: Path): F[Either[ConfigProblem, Document]] =
     Async[F]
-      .blocking(new String(Files.readAllBytes(path), StandardCharsets.UTF_8))
+      .blocking(readConfigFile(path, MaxConfigFileBytes))
       .attempt
       .map {
         case Left(_) =>
           Left(ConfigProblem("kui", "could not be read", ConfigSourceName.File(path.toString)))
-        case Right(text) =>
+        case Right(Left(problem)) =>
+          Left(ConfigProblem("kui", problem, ConfigSourceName.File(path.toString)))
+        case Right(Right(text)) =>
           io.circe.yaml.parser.parse(text) match {
             case Left(failure) =>
               Left(
@@ -325,6 +332,16 @@ private[config] object ConfigLayers {
             case Right(json) => Right(Document(path.toString, json))
           }
       }
+
+  private def readConfigFile(path: Path, maxBytes: Int): Either[String, String] =
+    if !Files.exists(path) then Left("could not be read")
+    else if !Files.isRegularFile(path) then Left("is not a regular file")
+    else if Files.size(path) > maxBytes.toLong then Left(s"exceeds the $maxBytes byte limit")
+    else {
+      val bytes = Using.resource(Files.newInputStream(path))(_.readNBytes(maxBytes + 1))
+      if bytes.length > maxBytes then Left(s"exceeds the $maxBytes byte limit")
+      else Right(new String(bytes, StandardCharsets.UTF_8))
+    }
 
   /** The first line of a parser message, and nothing after it, so a parse failure never echoes raw secret
     * lines into logs.

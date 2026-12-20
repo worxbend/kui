@@ -820,4 +820,86 @@ final class SnapshotCellSuite extends KuiIOSuite {
       assertEquals(seen, List(Some("old-recovered"), Some("new-after-invalidate"), Some("after-retry")))
     }
   }
+
+  test("failingLoggerDoesNotFailRefreshOrKillPeriodicRefreshLoop") {
+    def brokenLogger(action: => IO[Unit]): org.typelevel.log4cats.Logger[IO] =
+      new org.typelevel.log4cats.Logger[IO] {
+        def error(message: => String): IO[Unit] = action
+        def warn(message: => String): IO[Unit] = action
+        def info(message: => String): IO[Unit] = action
+        def debug(message: => String): IO[Unit] = action
+        def trace(message: => String): IO[Unit] = action
+        def error(t: Throwable)(message: => String): IO[Unit] = action
+        def warn(t: Throwable)(message: => String): IO[Unit] = action
+        def info(t: Throwable)(message: => String): IO[Unit] = action
+        def debug(t: Throwable)(message: => String): IO[Unit] = action
+        def trace(t: Throwable)(message: => String): IO[Unit] = action
+      }
+
+    val loggers = List(
+      "raised" -> brokenLogger(IO.raiseError(new RuntimeException("logger failed"))),
+      "sync-throw" -> brokenLogger(throw new IllegalStateException("logger threw synchronously"))
+    )
+
+    loggers.traverse_ { case (label, badLogger) =>
+      // 1. Offline transition (`warn`) and recovery transition (`info`) inside `runLoad`.
+      val runLoadProgram = for {
+        failing <- Ref.of[IO, Boolean](true)
+        result <- cellOf(
+          failing.get.flatMap(broken =>
+            if broken then IO.raiseError(new RuntimeException("upstream down")) else IO.pure("v-ok")
+          ),
+          log = Some(badLogger)
+        ).use { cell =>
+          for {
+            _ <- IO.sleep(1.second)
+            offline <- cell.get
+            _ <- failing.set(false)
+            recovered <- cell.refresh
+            // Background periodic loop must keep running after both logger failures.
+            _ <- IO.sleep(interval + 1.second)
+            afterPeriodic <- cell.get
+          } yield (offline, recovered, afterPeriodic)
+        }
+      } yield result
+
+      // 2. Unexpected periodic refresh failure handler (`handleErrorWith` -> `logger.warn(error)`).
+      val syncThrowingMetrics: CacheMetrics[IO] = new CacheMetrics[IO] {
+        def hit(cache: String, cluster: ClusterId): IO[Unit] = IO.unit
+        def miss(cache: String, cluster: ClusterId): IO[Unit] = IO.unit
+        def staleRead(cache: String, cluster: ClusterId): IO[Unit] = IO.unit
+        def refreshFailed(cache: String, cluster: ClusterId): IO[Unit] =
+          throw new RuntimeException("metrics backend crashed")
+      }
+
+      val periodicHandlerProgram = for {
+        failing <- Ref.of[IO, Boolean](true)
+        result <- cellOf(
+          failing.get.flatMap(broken =>
+            if broken then IO.raiseError(new RuntimeException("upstream down")) else IO.pure("recovered-loop")
+          ),
+          metrics = syncThrowingMetrics,
+          log = Some(badLogger)
+        ).use { cell =>
+          for {
+            _ <- IO.sleep(1.second)
+            _ <- failing.set(false)
+            _ <- IO.sleep(interval + 1.second)
+            after <- cell.get
+          } yield after
+        }
+      } yield result
+
+      TestControl.executeEmbed(runLoadProgram).map { (offline, recovered, afterPeriodic) =>
+        assert(offline.status.isOffline, s"[$label] expected Offline, got ${offline.status}")
+        assertEquals(recovered.status, SnapshotStatus.Online, clue = label)
+        assertEquals(recovered.value, Some("v-ok"), clue = label)
+        assertEquals(afterPeriodic.status, SnapshotStatus.Online, clue = label)
+        assertEquals(afterPeriodic.value, Some("v-ok"), clue = label)
+      } >> TestControl.executeEmbed(periodicHandlerProgram).map { after =>
+        assertEquals(after.status, SnapshotStatus.Online, clue = label)
+        assertEquals(after.value, Some("recovered-loop"), clue = label)
+      }
+    }
+  }
 }

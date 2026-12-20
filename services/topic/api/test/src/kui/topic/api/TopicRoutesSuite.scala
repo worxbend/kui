@@ -308,6 +308,35 @@ final class TopicRoutesSuite extends CatsEffectSuite {
     }
   }
 
+  test(
+    "omitted pageSize clamps defaultPageSize to maxPageSize while explicit oversized pageSize returns 400"
+  ) {
+    val defaults = TopicListDefaults(maxPageSize = kui.kernel.PageSize.unsafe(10))
+    assertEquals(defaults.defaultPageSize, kui.kernel.PageSize.Default)
+    assertEquals(defaults.effectiveDefaultPageSize, kui.kernel.PageSize.unsafe(10))
+
+    TopicTestServer.resource(TopicTestServer.online(snapshot), listDefaults = defaults).use { server =>
+      for {
+        omitted <- get(server, listPath())
+        atBound <- get(server, listPath("?pageSize=10"))
+        aboveBound <- get(server, listPath("?pageSize=11"))
+        atDefault <- get(server, listPath("?pageSize=25"))
+      } yield {
+        assertEquals(omitted.code, StatusCode.Ok, omitted.body.toString)
+        assertEquals(field(body(omitted), "topics", "data", "page", "pageSize"), Some(Json.fromInt(10)))
+
+        assertEquals(atBound.code, StatusCode.Ok, atBound.body.toString)
+        assertEquals(field(body(atBound), "topics", "data", "page", "pageSize"), Some(Json.fromInt(10)))
+
+        List(aboveBound, atDefault).foreach { resp =>
+          assertEquals(resp.code, StatusCode.BadRequest, resp.body.toString)
+          assertEquals(field(body(resp), "code"), Some(Json.fromString("KUI-VALIDATION")))
+          assert(resp.body.fold(identity, identity).contains("pageSize"), resp.body.toString)
+        }
+      }
+    }
+  }
+
   test("refreshAnswers202Immediately") {
     // With a cell whose refresh never completes and a virtual clock. A regression that awaited the scrape
     // fails this suite rather than merely slowing it: `TestControl.executeEmbed` raises rather than

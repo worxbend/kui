@@ -1,5 +1,7 @@
 package kui.ksql.application
 
+import cats.Monad
+import cats.syntax.all.*
 import fs2.Stream
 
 import kui.kernel.ClusterId
@@ -83,4 +85,19 @@ trait ClusterKsqlSource[F[_]] {
     * distinguishes the two by asking the profile first.
     */
   def client(cluster: ClusterId): F[Option[KsqlClient[F]]]
+
+  /** Atomically resolves both a cluster's profile view and its ksqlDB client in one lookup.
+    *
+    * Defaults to calling [[profileOf]] followed by [[client]] so custom and test implementations remain
+    * binary- and source-compatible. Live-state adapters override this to read live cluster state once,
+    * preventing a concurrent cluster removal from misclassifying `404 KUI-CLUSTER-NOT-FOUND` as
+    * `InvalidState`.
+    */
+  def resolve(
+      cluster: ClusterId
+  )(using Monad[F]): F[Either[KuiError, (KsqlProfileView, Option[KsqlClient[F]])]] =
+    profileOf(cluster).flatMap {
+      case Left(error) => error.asLeft[(KsqlProfileView, Option[KsqlClient[F]])].pure[F]
+      case Right(view) => client(cluster).map(found => (view, found).asRight[KuiError])
+    }
 }

@@ -3,7 +3,8 @@ package kui.config.store
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 
-import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.concurrent.duration.{Duration, DurationInt, FiniteDuration}
+import scala.util.control.NonFatal
 
 import cats.Parallel
 import cats.data.NonEmptySet
@@ -165,9 +166,7 @@ object KafkaConfigStore {
       consumer <- StoreClients.consumer[F](kafka, clientId, config.replayTimeout)
       log = kafkaLog(consumer, topic, partition)
       runtime = StoreRuntime(state, changes, crypto, logger)
-      endOffset <- Resource.eval(prepare(log, topic, config.replayTimeout, logger))
-      _ <- Resource.eval(replayLog(log, runtime, topic, endOffset, config.replayTimeout))
-      _ <- Resource.eval(seekAfterReplay(log, state, topic, endOffset, config.replayTimeout, logger))
+      endOffset <- Resource.eval(bootstrapReplayWith(log, runtime, topic, config.replayTimeout))
       applied <- Resource.eval(state.get.map(current => math.max(current.lastAppliedOffset, endOffset - 1L)))
       _ <- Resource.eval(waiter.advance(applied))
       // The follower is started under a supervisor owned by this resource, so releasing the resource
@@ -246,24 +245,88 @@ object KafkaConfigStore {
         )
     }
 
+  private def logSafe[F[_]: Async](effect: => F[Unit]): F[Unit] =
+    Async[F].defer(effect).recover { case NonFatal(_) => () }
+
+  /** Runs the three startup replay phases (`prepare`, `replayLog`, `seekAfterReplay`) under a single
+    * monotonic `timeout` budget so a degraded broker cannot multiply startup wait time across phases.
+    */
+  private[store] def bootstrapReplay[F[_]: Async](
+      log: StoreLog[F],
+      state: Ref[F, StoreState],
+      changes: ChangeHub[F],
+      crypto: FieldCrypto[F],
+      topic: String,
+      timeout: FiniteDuration,
+      logger: Logger[F]
+  ): F[Long] =
+    bootstrapReplayWith(log, StoreRuntime(state, changes, crypto, logger), topic, timeout)
+
+  private def bootstrapReplayWith[F[_]: Async](
+      log: StoreLog[F],
+      runtime: StoreRuntime[F],
+      topic: String,
+      timeout: FiniteDuration
+  ): F[Long] =
+    for {
+      started <- Clock[F].monotonic
+      prepareBudget <- remainingReplayBudget(topic, -1L, timeout, started, runtime)
+      endOffset <- prepareWith(log, topic, prepareBudget, runtime.logger, Some(started))
+      replayBudget <- remainingReplayBudget(topic, endOffset, timeout, started, runtime)
+      _ <- replayLog(log, runtime, topic, endOffset, replayBudget, Some(started))
+      seekBudget <- remainingReplayBudget(topic, endOffset, timeout, started, runtime)
+      _ <- seekAfterReplayWith(
+        log,
+        runtime.state,
+        topic,
+        endOffset,
+        seekBudget,
+        runtime.logger,
+        Some(started)
+      )
+    } yield endOffset
+
+  private def remainingReplayBudget[F[_]: Async](
+      topic: String,
+      endOffset: Long,
+      timeout: FiniteDuration,
+      started: FiniteDuration,
+      runtime: StoreRuntime[F]
+  ): F[FiniteDuration] =
+    Clock[F].monotonic.flatMap { now =>
+      val elapsed = now - started
+      val remaining = timeout - elapsed
+      if remaining <= Duration.Zero then
+        for {
+          reached <- runtime.state.get.map(_.lastAppliedOffset)
+          error = StoreError.ReplayTimeout(topic, reached, endOffset, elapsed.toMillis)
+          _ <- logSafe(runtime.logger.error(s"${error.code.wire}: ${error.message}"))
+          failed <- Async[F].raiseError[FiniteDuration](new StoreFailure(error))
+        } yield failed
+      else Async[F].pure(remaining)
+    }
+
   private def withReplayTimeout[F[_]: Async, A](
       topic: String,
       endOffset: Long,
       timeout: FiniteDuration,
       reachedOffset: F[Long],
-      logger: Logger[F]
+      logger: Logger[F],
+      startedAt: Option[FiniteDuration]
   )(effect: F[A]): F[(A, FiniteDuration)] =
     for {
-      started <- Clock[F].monotonic
+      phaseStarted <- Clock[F].monotonic
       outcome <- effect.timeout(timeout).attempt
-      elapsed <- Clock[F].monotonic.map(_ - started)
+      now <- Clock[F].monotonic
+      elapsed = now - phaseStarted
+      totalElapsed = startedAt.fold(elapsed)(now - _)
       value <- outcome match {
         case Right(result) => Async[F].pure(result)
         case Left(_: java.util.concurrent.TimeoutException) =>
           for {
             reached <- reachedOffset
-            error = StoreError.ReplayTimeout(topic, reached, endOffset, elapsed.toMillis)
-            _ <- logger.error(s"${error.code.wire}: ${error.message}")
+            error = StoreError.ReplayTimeout(topic, reached, endOffset, totalElapsed.toMillis)
+            _ <- logSafe(logger.error(s"${error.code.wire}: ${error.message}"))
             failed <- Async[F].raiseError[A](new StoreFailure(error))
           } yield failed
         case Left(other) => Async[F].raiseError[A](other)
@@ -276,14 +339,23 @@ object KafkaConfigStore {
       timeout: FiniteDuration,
       logger: Logger[F]
   ): F[Long] =
+    prepareWith(log, topic, timeout, logger, startedAt = None)
+
+  private def prepareWith[F[_]: Async](
+      log: StoreLog[F],
+      topic: String,
+      timeout: FiniteDuration,
+      logger: Logger[F],
+      startedAt: Option[FiniteDuration]
+  ): F[Long] =
     // Taken once, before a single record is consumed. Replay that chased a moving end offset would
     // never terminate on a busy topic, which is the other way a startup hangs. Bounded by the same
     // replay timeout so an unreachable broker cannot hang startup either.
-    withReplayTimeout(topic, endOffset = -1L, timeout, Async[F].pure(-1L), logger)(log.endOffset)
+    withReplayTimeout(topic, endOffset = -1L, timeout, Async[F].pure(-1L), logger, startedAt)(log.endOffset)
       .flatMap { case (offset, _) =>
-        logger
-          .info(s"store replay started: topic=$topic endOffset=$offset timeoutMs=${timeout.toMillis}")
-          .as(offset)
+        logSafe(
+          logger.info(s"store replay started: topic=$topic endOffset=$offset timeoutMs=${timeout.toMillis}")
+        ).as(offset)
       }
 
   /** Positions the consumer explicitly at `math.max(lastAppliedOffset + 1L, endOffset)` before
@@ -303,12 +375,28 @@ object KafkaConfigStore {
       timeout: FiniteDuration,
       logger: Logger[F]
   ): F[Unit] =
+    seekAfterReplayWith(log, state, topic, endOffset, timeout, logger, startedAt = None)
+
+  private def seekAfterReplayWith[F[_]: Async](
+      log: StoreLog[F],
+      state: Ref[F, StoreState],
+      topic: String,
+      endOffset: Long,
+      timeout: FiniteDuration,
+      logger: Logger[F],
+      startedAt: Option[FiniteDuration]
+  ): F[Unit] =
     for {
       current <- state.get
       nextOffset = math.max(current.lastAppliedOffset + 1L, endOffset)
-      _ <- withReplayTimeout(topic, endOffset, timeout, Async[F].pure(current.lastAppliedOffset), logger)(
-        log.resumeFrom(nextOffset)
-      )
+      _ <- withReplayTimeout(
+        topic,
+        endOffset,
+        timeout,
+        Async[F].pure(current.lastAppliedOffset),
+        logger,
+        startedAt
+      )(log.resumeFrom(nextOffset))
     } yield ()
 
   /** Fold the log into the state until the end offset is reached, or fail by name.
@@ -327,18 +415,21 @@ object KafkaConfigStore {
       timeout: FiniteDuration,
       logger: Logger[F]
   ): F[Unit] =
-    replayLog(log, StoreRuntime(state, changes, crypto, logger), topic, endOffset, timeout)
+    replayLog(log, StoreRuntime(state, changes, crypto, logger), topic, endOffset, timeout, startedAt = None)
 
   private def replayLog[F[_]: Async](
       log: StoreLog[F],
       runtime: StoreRuntime[F],
       topic: String,
       endOffset: Long,
-      timeout: FiniteDuration
+      timeout: FiniteDuration,
+      startedAt: Option[FiniteDuration]
   ): F[Unit] =
     if endOffset <= 0L then
-      runtime.logger.info(
-        s"store replay complete: topic=$topic records=0 beginningOffset=0 endOffset=0 (empty log)"
+      logSafe(
+        runtime.logger.info(
+          s"store replay complete: topic=$topic records=0 beginningOffset=0 endOffset=0 (empty log)"
+        )
       )
     else {
       val runReplay: F[Option[Long]] =
@@ -359,19 +450,24 @@ object KafkaConfigStore {
           endOffset,
           timeout,
           runtime.state.get.map(_.lastAppliedOffset),
-          runtime.logger
+          runtime.logger,
+          startedAt
         )(runReplay)
         current <- runtime.state.get
         _ <- timed match {
           case (Some(begin), elapsed) =>
-            runtime.logger.info(
-              s"store replay complete: topic=$topic records=0 beginningOffset=$begin " +
-                s"endOffset=$endOffset (empty compacted log) elapsedMs=${elapsed.toMillis}"
+            logSafe(
+              runtime.logger.info(
+                s"store replay complete: topic=$topic records=0 beginningOffset=$begin " +
+                  s"endOffset=$endOffset (empty compacted log) elapsedMs=${elapsed.toMillis}"
+              )
             )
           case (None, elapsed) =>
-            runtime.logger.info(
-              s"store replay complete: topic=$topic reached=${current.lastAppliedOffset} " +
-                s"endOffset=$endOffset unreadable=${current.unreadable.size} elapsedMs=${elapsed.toMillis}"
+            logSafe(
+              runtime.logger.info(
+                s"store replay complete: topic=$topic reached=${current.lastAppliedOffset} " +
+                  s"endOffset=$endOffset unreadable=${current.unreadable.size} elapsedMs=${elapsed.toMillis}"
+              )
             )
         }
       } yield ()
@@ -464,7 +560,7 @@ object KafkaConfigStore {
 
     // The log ended, which for a live topic means the client was closed under us.
     def logCompleted: F[Unit] =
-      runtime.logger.info("store tail follower completed; the store is closing").attempt.void
+      logSafe(runtime.logger.info("store tail follower completed; the store is closing"))
 
     def handleFailure(error: Throwable, attemptNumber: Int): F[Unit] = {
       val reason = StoreHealthRef.classify(error)
@@ -473,13 +569,12 @@ object KafkaConfigStore {
         settings.health.markDegraded(reason) *>
           settings.waiter.fail(StoreError.Unreachable(settings.bootstrapServers, reason))
       } *>
-        runtime.logger
-          .warn(
+        logSafe(
+          runtime.logger.warn(
             s"store tail follower failed: reason=$reason attempt=${attemptNumber + 1} delayMs=${pause.toMillis}; " +
               "reads continue from the last replayed state and writes are rejected until it recovers"
           )
-          .attempt
-          .void *>
+        ) *>
         Async[F].sleep(pause) *>
         followDegraded(attemptNumber + 1)
     }
@@ -527,10 +622,9 @@ object KafkaConfigStore {
                   settings.waiter.recover *>
                     runtime.state.get
                       .flatMap(current => settings.health.markHealthy(current.lastAppliedOffset)) *>
-                    runtime.logger
-                      .info(s"store tail follower recovered; resuming from offset $nextOffset")
-                      .attempt
-                      .void
+                    logSafe(
+                      runtime.logger.info(s"store tail follower recovered; resuming from offset $nextOffset")
+                    )
               }
           }
 
@@ -608,20 +702,18 @@ object KafkaConfigStore {
           .flatMap {
             case StoreApplied.Accepted(change) =>
               runtime.changes.publish(change) *>
-                runtime.logger
-                  .info(
+                logSafe(
+                  runtime.logger.info(
                     s"store change applied: key=${store.key.render} version=${store.version} offset=$offset"
                   )
-                  .attempt
-                  .void
+                )
             case StoreApplied.Ignored(key, recordVersion, expectedVersion) =>
-              runtime.logger
-                .warn(
+              logSafe(
+                runtime.logger.warn(
                   s"store record ignored: key=${key.render} recordVersion=$recordVersion " +
                     s"expectedVersion=$expectedVersion offset=$offset"
                 )
-                .attempt
-                .void
+              )
             case StoreApplied.Unreadable(_, _) => Async[F].unit
           }
 
@@ -629,26 +721,23 @@ object KafkaConfigStore {
         runtime.state.modify(_.applyPhysicalTombstone(key, offset)).flatMap {
           case StoreApplied.Accepted(change) =>
             runtime.changes.publish(change) *>
-              runtime.logger
-                .info(s"store physical tombstone applied: key=${key.render} offset=$offset")
-                .attempt
-                .void
+              logSafe(
+                runtime.logger.info(s"store physical tombstone applied: key=${key.render} offset=$offset")
+              )
           case StoreApplied.Ignored(_, _, _) =>
-            runtime.logger
-              .debug(
+            logSafe(
+              runtime.logger.debug(
                 s"store physical tombstone ignored for absent or deleted key: key=${key.render} offset=$offset"
               )
-              .attempt
-              .void
+            )
           case StoreApplied.Unreadable(_, _) => Async[F].unit
         }
 
       case Left((key, reason)) =>
         runtime.state.modify(_.markUnreadable(key, offset, reason)) *>
-          runtime.logger
-            .warn(s"store record unreadable: key=${key.render} offset=$offset reason=$reason")
-            .attempt
-            .void
+          logSafe(
+            runtime.logger.warn(s"store record unreadable: key=${key.render} offset=$offset reason=$reason")
+          )
     }
 
   /** Turns one Kafka record into a decrypted envelope or physical tombstone, or names the key and why it
@@ -761,9 +850,11 @@ object KafkaConfigStore {
       runtime.state.get.flatMap { current =>
         val actual = current.get(key).map(_.version)
         if actual != baseVersion then
-          runtime.logger.warn(
-            s"store write conflict: key=${key.render} baseVersion=${baseVersion.fold("none")(_.toString)} " +
-              s"currentVersion=${actual.fold("none")(_.toString)} stage=precheck"
+          logSafe(
+            runtime.logger.warn(
+              s"store write conflict: key=${key.render} baseVersion=${baseVersion.fold("none")(_.toString)} " +
+                s"currentVersion=${actual.fold("none")(_.toString)} stage=precheck"
+            )
           ) *> Async[F].pure(Left(conflict(key, baseVersion, actual)))
         else
           runtime.crypto
@@ -795,10 +886,10 @@ object KafkaConfigStore {
       write.health.get.flatMap {
         case StoreHealth.Healthy(_, _, _) => Async[F].pure(None)
         case StoreHealth.Degraded(reason, _, _, _) =>
-          runtime.logger.warn(s"store write rejected: reason=degraded ($reason)") *>
+          logSafe(runtime.logger.warn(s"store write rejected: reason=degraded ($reason)")) *>
             Async[F].pure(Some(toKuiError(StoreError.Unreachable(write.topic, reason))))
         case StoreHealth.ReadOnly(_, _) =>
-          runtime.logger.warn("store write rejected: reason=not-configured") *>
+          logSafe(runtime.logger.warn("store write rejected: reason=not-configured")) *>
             Async[F].pure(Some(ConfigStore.notConfigured))
       }
 
@@ -813,9 +904,11 @@ object KafkaConfigStore {
           // be there" — already holds, and no caller can act on the difference.
           case None => Async[F].pure(Right(()))
           case Some(existing) if existing.version != baseVersion =>
-            runtime.logger.warn(
-              s"store write conflict: key=${key.render} baseVersion=$baseVersion " +
-                s"currentVersion=${existing.version} stage=precheck"
+            logSafe(
+              runtime.logger.warn(
+                s"store write conflict: key=${key.render} baseVersion=$baseVersion " +
+                  s"currentVersion=${existing.version} stage=precheck"
+              )
             ) *> Async[F].pure(Left(conflict(key, Some(baseVersion), Some(existing.version))))
           case Some(_) =>
             now[F].flatMap(at =>
@@ -850,19 +943,23 @@ object KafkaConfigStore {
     ): F[Either[KuiError, Unit]] =
       write.waiter.await(offset, remaining).flatMap {
         case Left(error) =>
-          runtime.logger.error(s"store write timed out: key=${record.key.render} offset=$offset") *>
+          logSafe(runtime.logger.error(s"store write timed out: key=${record.key.render} offset=$offset")) *>
             Async[F].pure(Left(toKuiError(error)))
         case Right(_) =>
           runtime.state.get.map(_.outcomeAt(offset)).flatMap {
             case Some(StoreApplied.Accepted(_)) =>
-              runtime.logger.info(
-                s"store write accepted: key=${record.key.render} version=${record.version} offset=$offset " +
-                  s"updatedBy=${record.updatedBy}"
+              logSafe(
+                runtime.logger.info(
+                  s"store write accepted: key=${record.key.render} version=${record.version} offset=$offset " +
+                    s"updatedBy=${record.updatedBy}"
+                )
               ) *> Async[F].pure(Right(()))
             case Some(StoreApplied.Ignored(_, recordVersion, expectedVersion)) =>
-              runtime.logger.warn(
-                s"store write conflict: key=${record.key.render} baseVersion=${recordVersion - 1L} " +
-                  s"currentVersion=${expectedVersion - 1L} stage=readback"
+              logSafe(
+                runtime.logger.warn(
+                  s"store write conflict: key=${record.key.render} baseVersion=${recordVersion - 1L} " +
+                    s"currentVersion=${expectedVersion - 1L} stage=readback"
+                )
               ) *> Async[F].pure(
                 Left(conflict(record.key, Some(recordVersion - 1L), Some(expectedVersion - 1L)))
               )

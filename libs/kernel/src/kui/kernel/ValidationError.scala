@@ -85,7 +85,7 @@ object ValidationError {
       sb.toString
     }
 
-  private def isControlOrLineSeparator(ch: Char): Boolean =
+  private[kernel] def isControlOrLineSeparator(ch: Char): Boolean =
     Character.isISOControl(ch) || ch == '\u2028' || ch == '\u2029'
 
   @tailrec
@@ -185,6 +185,18 @@ private[kernel] object Checks {
   def bounded(field: String, max: Int)(raw: String): Either[ValidationError, String] =
     if raw.nonEmpty && raw.length <= max then Right(raw)
     else Left(ValidationError.Format(field, s"1 to $max characters", raw))
+
+  /** Non-empty, non-blank, no longer than `max` characters, and free of ISO control characters or Unicode
+    * line separators. Runs [[bounded]] first so empty and over-long errors keep the exact `1 to max` message.
+    */
+  def boundedNonBlankSingleLine(field: String, max: Int)(raw: String): Either[ValidationError, String] =
+    bounded(field, max)(raw).flatMap { value =>
+      if value.trim.isEmpty || value.forall(Character.isWhitespace) then
+        Left(ValidationError.Format(field, "a non-blank value", value))
+      else if !allCharsFrom(value, 0, value.length)(c => !ValidationError.isControlOrLineSeparator(c)) then
+        Left(ValidationError.Format(field, "free of control characters and line separators", value))
+      else Right(value)
+    }
 
   def nonNegative(field: String)(n: Int): Either[ValidationError, Int] =
     if n >= 0 then Right(n) else Left(ValidationError.Range(field, Some("0"), None, n.toString))

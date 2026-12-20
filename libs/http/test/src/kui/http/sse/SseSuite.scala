@@ -244,6 +244,25 @@ final class SseSuite extends CatsEffectSuite {
       .map((events, _) => assertEquals(events.map(_.name), List(SseEventName.Error)))
   }
 
+  test(
+    "two-argument withErrorEvent preserves typed UpstreamFailure envelopes in parity with logging overload"
+  ) {
+    val correlationId = CorrelationId.unsafe("abc123")
+    val error = InfrastructureError.Unreachable("schema-registry", "connection refused")
+
+    TestControl
+      .executeEmbed(run(Sse.withErrorEvent[IO](failingAfterOneRow(UpstreamFailure(error)), correlationId)))
+      .map { (events, _) =>
+        assertEquals(events.map(_.name), List("row", SseEventName.Error))
+        val envelope = envelopeOf(events.last)
+        assertEquals(envelope.code, error.code.wire)
+        assertNotEquals(envelope.code, "KUI-INTERNAL")
+        assertEquals(envelope.message, error.message)
+        assertEquals(envelope.retryable, error.code.retryable)
+        assertEquals(envelope.correlationId, "abc123")
+      }
+  }
+
   // ---------------------------------------------------------------------------------------------
   // withErrorEvent, with a logger: the cause reaches the log, never the wire
   // ---------------------------------------------------------------------------------------------

@@ -58,12 +58,14 @@ final class DurableAlertStore[F[_]: Async] private (
       principal: Principal,
       limit: Int,
       markRead: Option[Instant]
-  )(using functor: Functor[F]): F[Either[KuiError, AlertFeed]] =
+  )(using functor: Functor[F]): F[Either[KuiError, AlertFeed]] = {
+    val _ = functor
     readFeed(cluster, principal, limit, markRead).flatTap {
       case Left(error) =>
-        logger.error(s"${error.code.wire}: durable alert feed read failed: ${error.message}")
+        safeLog(logger.error(s"${error.code.wire}: durable alert feed read failed: ${error.message}"))
       case Right(_) => Async[F].unit
     }
+  }
 
   override def openCountResult(
       cluster: ClusterId
@@ -71,7 +73,7 @@ final class DurableAlertStore[F[_]: Async] private (
     val _ = functor
     read(cluster).map(_.map(_.openCount)).flatTap {
       case Left(error) =>
-        logger.error(s"${error.code.wire}: durable alert open-count read failed: ${error.message}")
+        safeLog(logger.error(s"${error.code.wire}: durable alert open-count read failed: ${error.message}"))
       case Right(_) => Async[F].unit
     }
   }
@@ -153,7 +155,7 @@ final class DurableAlertStore[F[_]: Async] private (
         Stream.fromOption[F](change.keyOption.flatMap(clusterFrom))
       case StoreChange.Desynchronized(missed) =>
         Stream.eval(
-          logger.warn(s"alert metadata subscriber lost $missed changes; reloading alert clusters")
+          safeLog(logger.warn(s"alert metadata subscriber lost $missed changes; reloading alert clusters"))
         ) >> Stream.evalSeq(
           store
             .list(StoreSection.Alerts)
@@ -186,12 +188,16 @@ final class DurableAlertStore[F[_]: Async] private (
   ): F[Either[KuiError, StoreRecord]] =
     store.put(keyOf(cluster), projection.asJson, version, s"kui-alerts/${cluster.value}")
 
+  private def safeLog(log: => F[Unit]): F[Unit] =
+    Async[F].defer(log).handleError(_ => ())
+
   private def lift[A](result: Either[KuiError, A]): F[A] =
     result match {
       case Right(value) => value.pure[F]
       case Left(error) =>
-        logger.error(s"${error.code.wire}: durable alert metadata operation failed: ${error.message}") *>
-          Async[F].raiseError[A](DurableAlertStoreFailure(error))
+        safeLog(
+          logger.error(s"${error.code.wire}: durable alert metadata operation failed: ${error.message}")
+        ) *> Async[F].raiseError[A](DurableAlertStoreFailure(error))
     }
 }
 

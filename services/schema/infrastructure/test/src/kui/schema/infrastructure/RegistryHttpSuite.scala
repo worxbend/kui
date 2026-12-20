@@ -14,7 +14,14 @@ import sttp.client4.testing.{BackendStub, ResponseStub, StubBody}
 import sttp.model.StatusCode
 
 import kui.config.{HttpTlsConfig, SafeUrl, UrlPolicy}
-import kui.http.upstream.{BoundedResponse, CircuitState, HttpTls, UpstreamClient, UpstreamConfig}
+import kui.http.upstream.{
+  BoundedResponse,
+  CircuitState,
+  HttpTls,
+  UpstreamClient,
+  UpstreamConfig,
+  UpstreamFailure
+}
 import kui.kernel.error.{ErrorCode, InfrastructureError}
 import kui.kernel.{ServiceId, Subject}
 import kui.observability.Telemetry
@@ -1010,6 +1017,40 @@ final class RegistryHttpSuite extends KuiIOSuite {
       assertEquals(empty.map(_.map(_.versionCount)), Right(Some(None)))
       assertEquals(nonPos.map(_.map(_.versionCount)), Right(Some(None)))
       assertEquals(deduped.map(_.map(_.versionCount)), Right(Some(Some(3))))
+    }
+  }
+
+  test(
+    "send converts raised, synchronously-thrown, and NonFatal credential failures into typed Left errors"
+  ) {
+    val okBackend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ => IO.pure(ResponseStub.adjust("[]", StatusCode.Ok): sttp.client4.Response[StubBody]))
+    val timeoutError = InfrastructureError.Timeout("schema-registry-oauth", 2000L)
+
+    def clientWith(creds: RegistryCredentials[IO]): RegistryHttp[IO] =
+      new RegistryHttp[IO](okBackend, base, creds, maxResponseBytes = 64L)
+
+    for {
+      fromRaised <- clientWith(_ => IO.raiseError(new IllegalStateException("secret=hunter2"))).subjects
+      fromSyncThrow <- clientWith(_ => throw new IllegalStateException("sync-secret=hunter2")).subjects
+      fromUpstream <- clientWith(_ => IO.raiseError(UpstreamFailure(timeoutError))).subjects
+      fromLimit <- clientWith(_ => IO.raiseError(BoundedResponse.LimitExceeded(64L))).subjects
+      fromNonFatalError <- clientWith(_ => IO.raiseError(new AssertionError("non-fatal-error"))).subjects
+    } yield {
+      assertEquals(fromRaised.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+      assert(!fromRaised.left.exists(_.message.contains("hunter2")), fromRaised.toString)
+
+      assertEquals(fromSyncThrow.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+      assert(!fromSyncThrow.left.exists(_.message.contains("hunter2")), fromSyncThrow.toString)
+
+      assertEquals(fromUpstream, Left(timeoutError))
+      fromLimit match {
+        case Left(InfrastructureError.Remote(code, message, Nil)) =>
+          assertEquals(code, ErrorCode.UpstreamUnavailable)
+          assert(message.contains("64-byte limit"), message)
+        case other => fail(s"expected responseTooLarge Remote error, got $other")
+      }
+      assertEquals(fromNonFatalError.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
     }
   }
 }

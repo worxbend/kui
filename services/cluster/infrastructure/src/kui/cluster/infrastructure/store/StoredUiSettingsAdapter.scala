@@ -10,6 +10,7 @@ import kui.cluster.domain.{
   MessageBrowserSettings as DomainMessageBrowser,
   MessageViewMode as DomainMessageViewMode,
   UiAppearance as DomainAppearance,
+  UiPrincipalKind,
   UiSettingsPrincipal,
   UiSettingsRepository
 }
@@ -69,14 +70,21 @@ final class StoredUiSettingsAdapter[F[_]: Monad](metadata: ConfigStore[F]) exten
         .map(_.map(toDomainMessageBrowser))
     )
 
+  private def toPrincipalKind(kind: UiPrincipalKind): PrincipalKind = kind match {
+    case UiPrincipalKind.Session => PrincipalKind.Session
+    case UiPrincipalKind.Bearer => PrincipalKind.Bearer
+    case UiPrincipalKind.System => PrincipalKind.System
+    case UiPrincipalKind.Anonymous => PrincipalKind.Anonymous
+  }
+
   private def withPrincipal[A](principal: UiSettingsPrincipal)(
       f: Principal => F[Either[KuiError, A]]
   ): F[Either[KuiError, A]] =
-    PrincipalKind.fromWire(principal.kind) match {
-      case Some(kind) => f(Principal(principal.name, Set.empty, kind))
+    principal.principalKind match {
+      case Some(kind) => f(Principal(principal.name, Set.empty, toPrincipalKind(kind)))
       case None =>
         (ApplicationError.Invalid(
-          s"unknown principal kind '${principal.kind}'",
+          "unknown principal kind",
           List(FieldError.of("principal.kind", "must be a known principal kind"))
         ): KuiError).asLeft[A].pure[F]
     }

@@ -13,7 +13,14 @@ final case class TopicListDefaults(
     defaultSearchMode: SearchMode = SearchMode.Default,
     defaultPageSize: PageSize = PageSize.Default,
     maxPageSize: PageSize = PageSize.Max
-)
+) {
+
+  /** Effective default page size applied when a request omits `pageSize`, clamped to `maxPageSize` so
+    * configuring `maxPageSize < defaultPageSize` never causes omitted-parameter requests to fail with 400.
+    */
+  def effectiveDefaultPageSize: PageSize =
+    if defaultPageSize.value <= maxPageSize.value then defaultPageSize else maxPageSize
+}
 
 object TopicListDefaults {
 

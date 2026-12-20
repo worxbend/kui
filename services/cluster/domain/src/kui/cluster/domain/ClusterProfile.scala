@@ -35,7 +35,7 @@ object ProfileVersion {
 
   extension (v: ProfileVersion) {
     def value: Long = v
-    def next: ProfileVersion = v + 1L
+    def next: ProfileVersion = if v == Long.MaxValue then Long.MaxValue else v + 1L
     def isStatic: Boolean = v == 0L
   }
 
@@ -240,53 +240,68 @@ object ClusterProfile {
   ): ValidatedNel[FieldError, ClientProperties] = {
     val blank = properties.keys.filter(_.trim.isEmpty)
 
-    val reserved = properties.keys
+    val hasControlKeys = properties.keys.exists(_.exists(isControl))
+
+    val controlValueErrors = properties.entries.toList
+      .sortBy(_._1)
+      .collect {
+        case (key, value) if value.unsafeValue.exists(isControl) =>
+          val message =
+            if key.exists(isControl) then "property values must not contain control characters"
+            else s"value for '$key' must not contain control characters"
+          FieldError.of("properties", message)
+      }
+
+    val reservedErrors = properties.keys
       .filter(key => isReservedPropertyKey(key.trim.toLowerCase(java.util.Locale.ROOT)))
       .toList
       .sorted
+      .map { key =>
+        val message =
+          if key.exists(isControl) then
+            "a reserved property key is rendered by KUI and cannot be overridden; " +
+              "change the cluster's security settings instead"
+          else
+            s"'$key' is rendered by KUI and cannot be overridden; " +
+              "change the cluster's security settings instead"
+        FieldError.of("properties", message)
+      }
 
-    val duplicates = properties.keys.toList
+    val duplicateErrors = properties.keys.toList
       .groupBy(_.trim)
       .toList
       .collect {
         case (trimmed, keys) if trimmed.nonEmpty && keys.size > 1 => trimmed
       }
       .sorted
+      .map { trimmed =>
+        val message =
+          if trimmed.exists(isControl) then
+            "a property name is specified more than once after trimming whitespace"
+          else s"'$trimmed' is specified more than once after trimming whitespace"
+        FieldError.of("properties", message)
+      }
 
     val blankCheck =
       if blank.isEmpty then Validated.validNel(())
       else invalid("properties", "property names must not be blank")
 
+    val controlKeyCheck =
+      if !hasControlKeys then Validated.validNel(())
+      else invalid("properties", "property names must not contain control characters")
+
+    val controlValueCheck =
+      NonEmptyList.fromList(controlValueErrors).fold(Validated.validNel(()))(Validated.invalid)
+
     val reservedCheck =
-      if reserved.isEmpty then Validated.validNel(())
-      else
-        Validated.invalid(
-          NonEmptyList.fromListUnsafe(
-            reserved.map { key =>
-              FieldError.of(
-                "properties",
-                s"'$key' is rendered by KUI and cannot be overridden; " +
-                  "change the cluster's security settings instead"
-              )
-            }
-          )
-        )
+      NonEmptyList.fromList(reservedErrors).fold(Validated.validNel(()))(Validated.invalid)
 
     val duplicateCheck =
-      if duplicates.isEmpty then Validated.validNel(())
-      else
-        Validated.invalid(
-          NonEmptyList.fromListUnsafe(
-            duplicates.map { trimmed =>
-              FieldError.of(
-                "properties",
-                s"'$trimmed' is specified more than once after trimming whitespace"
-              )
-            }
-          )
-        )
+      NonEmptyList.fromList(duplicateErrors).fold(Validated.validNel(()))(Validated.invalid)
 
-    (blankCheck, reservedCheck, duplicateCheck).mapN((_, _, _) => properties)
+    (blankCheck, controlKeyCheck, controlValueCheck, reservedCheck, duplicateCheck).mapN((_, _, _, _, _) =>
+      properties
+    )
   }
 
   private def validateAdmin(admin: AdminTuning): ValidatedNel[FieldError, AdminTuning] =

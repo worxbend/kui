@@ -11,7 +11,7 @@ import java.util.Base64
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
-import cats.effect.{Async, IO, Ref, Resource}
+import cats.effect.{Async, Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
 import fs2.Stream
 import fs2.io.file.{FileHandle, Files, Flag, Flags, Path, WriteCursor}
@@ -59,12 +59,16 @@ final class KeyStoreMaterializerSuite extends KuiIOSuite {
       )
     )
 
-  private def temporaryBase: IO[Path] =
-    IO(Path.fromNioPath(JFiles.createTempDirectory("kui-materializer-suite")))
+  private def withTemporaryBase[A](use: Path => IO[A]): IO[A] =
+    Resource
+      .make(IO(Path.fromNioPath(JFiles.createTempDirectory("kui-materializer-suite"))))(dir =>
+        Files[IO].deleteRecursively(dir).attempt.void
+      )
+      .use(use)
 
   private def loadable(path: String, kind: String): IO[Unit] = IO {
     val store = KeyStore.getInstance(kind)
-    store.load(JFiles.newInputStream(JPath.of(path)), storePassword)
+    Using.resource(JFiles.newInputStream(JPath.of(path)))(store.load(_, storePassword))
   }
 
   test("inlineJksBecomesALoadableKeyStore") {
@@ -177,24 +181,25 @@ final class KeyStoreMaterializerSuite extends KuiIOSuite {
       .newProxyInstance(classOf[Files[IO]].getClassLoader, Array(classOf[Files[IO]]), handler)
       .asInstanceOf[Files[IO]]
 
-    for {
-      base <- temporaryBase
-      during <- KeyStoreMaterializer
-        .resource[IO](connection(security), Some(base))(using Async[IO], failingKeystoreFiles)
-        .use { outcome =>
-          IO(Using.resource(JFiles.list(base.toNioPath))(_.toList.asScala.toList)).map(outcome -> _)
-        }
-      after <- IO(Using.resource(JFiles.list(base.toNioPath))(_.toList.asScala.toList))
-    } yield {
-      assert(
-        during._1.left.toOption.exists {
-          case _: InfrastructureError.Unreachable => true
-          case _ => false
-        },
-        s"expected InfrastructureError.Unreachable, got: ${during._1}"
-      )
-      assertEquals(during._2, Nil, s"partial key material outlived the failed write: ${during._2}")
-      assertEquals(after, Nil)
+    withTemporaryBase { base =>
+      for {
+        during <- KeyStoreMaterializer
+          .resource[IO](connection(security), Some(base))(using Async[IO], failingKeystoreFiles)
+          .use { outcome =>
+            IO(Using.resource(JFiles.list(base.toNioPath))(_.toList.asScala.toList)).map(outcome -> _)
+          }
+        after <- IO(Using.resource(JFiles.list(base.toNioPath))(_.toList.asScala.toList))
+      } yield {
+        assert(
+          during._1.left.toOption.exists {
+            case _: InfrastructureError.Unreachable => true
+            case _ => false
+          },
+          s"expected InfrastructureError.Unreachable, got: ${during._1}"
+        )
+        assertEquals(during._2, Nil, s"partial key material outlived the failed write: ${during._2}")
+        assertEquals(after, Nil)
+      }
     }
   }
 
@@ -217,42 +222,43 @@ final class KeyStoreMaterializerSuite extends KuiIOSuite {
      */
     val security = inlineTruststore(StoreType.Pkcs12, storeBase64("PKCS12"))
 
-    for {
-      base <- temporaryBase
-      link = base.toNioPath.resolve("witness")
-      original <- KeyStoreMaterializer
-        .resource[IO](connection(security), Some(base))
-        .use {
-          case Left(error) => IO(fail(error.message))
-          case Right(paths) =>
-            IO {
-              val file = JPath.of(paths.getOrElse(StoreRole.TrustStore, fail("no path")))
-              // A filesystem with no hard links cannot answer the question this case asks, and a
-              // failure there would be a fact about the filesystem rather than about KUI.
-              val linked =
-                try { val _ = JFiles.createLink(link, file); true }
-                catch { case _: UnsupportedOperationException => false }
+    withTemporaryBase { base =>
+      val link = base.toNioPath.resolve("witness")
+      for {
+        original <- KeyStoreMaterializer
+          .resource[IO](connection(security), Some(base))
+          .use {
+            case Left(error) => IO(fail(error.message))
+            case Right(paths) =>
+              IO {
+                val file = JPath.of(paths.getOrElse(StoreRole.TrustStore, fail("no path")))
+                // A filesystem with no hard links cannot answer the question this case asks, and a
+                // failure there would be a fact about the filesystem rather than about KUI.
+                val linked =
+                  try { val _ = JFiles.createLink(link, file); true }
+                  catch { case _: UnsupportedOperationException => false }
 
-              assume(linked, "this filesystem does not support hard links")
-              JFiles.readAllBytes(file).toList
-            }
-        }
-      survived <- IO(JFiles.readAllBytes(link).toList)
-    } yield {
-      assert(original.nonEmpty, "the fixture wrote no bytes at all, so the case would pass vacuously")
-      assert(
-        original.exists(_ != 0.toByte),
-        "an empty PKCS12 store is already all zeroes, so this case could not tell the two apart"
-      )
-      assertEquals(
-        survived.length,
-        original.length,
-        "the file was truncated rather than overwritten, which leaves the old bytes in the freed blocks"
-      )
-      assert(
-        survived.forall(_ == 0.toByte),
-        "the keystore's bytes survived the release under a second reference to the same inode"
-      )
+                assume(linked, "this filesystem does not support hard links")
+                JFiles.readAllBytes(file).toList
+              }
+          }
+        survived <- IO(JFiles.readAllBytes(link).toList)
+      } yield {
+        assert(original.nonEmpty, "the fixture wrote no bytes at all, so the case would pass vacuously")
+        assert(
+          original.exists(_ != 0.toByte),
+          "an empty PKCS12 store is already all zeroes, so this case could not tell the two apart"
+        )
+        assertEquals(
+          survived.length,
+          original.length,
+          "the file was truncated rather than overwritten, which leaves the old bytes in the freed blocks"
+        )
+        assert(
+          survived.forall(_ == 0.toByte),
+          "the keystore's bytes survived the release under a second reference to the same inode"
+        )
+      }
     }
   }
 
@@ -362,23 +368,24 @@ final class KeyStoreMaterializerSuite extends KuiIOSuite {
 
   test("filesAreDeletedWhenTheBodyFails") {
     val security = inlineTruststore(StoreType.Pkcs12, storeBase64("PKCS12"))
-    val captured = Ref.unsafe[IO, Option[String]](None)
-
-    val failing = KeyStoreMaterializer
-      .resource[IO](connection(security))
-      .use {
-        case Left(error) => IO(fail(error.message))
-        case Right(paths) =>
-          captured.set(paths.get(StoreRole.TrustStore)) >>
-            IO.raiseError[Unit](new RuntimeException("the body failed"))
-      }
 
     for {
-      outcome <- failing.attempt
+      captured <- Ref.of[IO, Option[String]](None)
+      outcome <- KeyStoreMaterializer
+        .resource[IO](connection(security))
+        .use {
+          case Left(error) => IO(fail(error.message))
+          case Right(paths) =>
+            captured.set(paths.get(StoreRole.TrustStore)) >>
+              IO.raiseError[Unit](new RuntimeException("the body failed"))
+        }
+        .attempt
       path <- captured.get
     } yield {
-      assert(outcome.isLeft)
-      assert(path.exists(p => !JFiles.exists(JPath.of(p))), "the keystore survived a failed body")
+      assertEquals(outcome.left.toOption.map(_.getMessage), Some("the body failed"))
+      val file = JPath.of(path.getOrElse(fail("no truststore path was captured")))
+      assert(!JFiles.exists(file), "the keystore survived a failed body")
+      assert(!JFiles.exists(file.getParent), s"${file.getParent} survived a failed body")
     }
   }
 
@@ -386,23 +393,25 @@ final class KeyStoreMaterializerSuite extends KuiIOSuite {
     // The release has to run on cancellation too. A cancelled client startup that left a private
     // key on disk would be a leak nobody sees until an image is inspected.
     val security = inlineTruststore(StoreType.Pkcs12, storeBase64("PKCS12"))
-    val captured = Ref.unsafe[IO, Option[String]](None)
 
     for {
+      captured <- Deferred[IO, String]
       fiber <- KeyStoreMaterializer
         .resource[IO](connection(security))
         .use {
           case Left(error) => IO(fail(error.message))
-          case Right(paths) => captured.set(paths.get(StoreRole.TrustStore)) >> IO.never[Unit]
+          case Right(paths) =>
+            val path = paths.getOrElse(StoreRole.TrustStore, fail("no path"))
+            captured.complete(path).void >> IO.never[Unit]
         }
         .start
-      _ <- captured.get.iterateUntil(_.isDefined)
-      _ <- fiber.cancel
       path <- captured.get
-    } yield assert(
-      path.exists(p => !JFiles.exists(JPath.of(p))),
-      "the keystore survived cancellation"
-    )
+      _ <- fiber.cancel
+    } yield {
+      val file = JPath.of(path)
+      assert(!JFiles.exists(file), "the keystore survived cancellation")
+      assert(!JFiles.exists(file.getParent), s"${file.getParent} survived cancellation")
+    }
   }
 
   test("theStoreIsWrittenIntoTheDirectoryItWasGiven") {
@@ -410,17 +419,17 @@ final class KeyStoreMaterializerSuite extends KuiIOSuite {
     // materialization at a mounted tmpfs. This is the test that it is honoured at all.
     val security = inlineTruststore(StoreType.Pkcs12, storeBase64("PKCS12"))
 
-    for {
-      base <- temporaryBase
-      path <- KeyStoreMaterializer
+    withTemporaryBase { base =>
+      KeyStoreMaterializer
         .resource[IO](connection(security), Some(base))
         .use {
           case Left(error) => IO(fail(error.message))
           case Right(paths) => IO.pure(paths.getOrElse(StoreRole.TrustStore, fail("no path")))
         }
-    } yield {
-      assert(path.startsWith(base.toString), s"$path is not under $base")
-      assert(!JFiles.exists(JPath.of(path)), "the store outlived its resource")
+        .map { path =>
+          assert(path.startsWith(base.toString), s"$path is not under $base")
+          assert(!JFiles.exists(JPath.of(path)), "the store outlived its resource")
+        }
     }
   }
 
@@ -477,48 +486,49 @@ final class KeyStoreMaterializerSuite extends KuiIOSuite {
     val security = inlineTruststore(StoreType.Pkcs12, storeBase64("PKCS12"))
     val expectedPrefix = KeyStoreMaterializer.directoryName(id, "")
 
-    for {
-      parent <- temporaryBase
-      nestedBase = Path.fromNioPath(parent.toNioPath.resolve("nested-tmpfs"))
-      result <- (
-        KeyStoreMaterializer.resource[IO](connection(security), Some(nestedBase)),
-        KeyStoreMaterializer.resource[IO](connection(security), Some(nestedBase))
-      ).tupled.use { (first, second) =>
-        IO {
-          val firstDir = JPath
-            .of(
-              first
-                .fold(e => fail(e.message), _.getOrElse(StoreRole.TrustStore, fail("no path")))
-            )
-            .getParent
-          val secondDir = JPath
-            .of(
-              second
-                .fold(e => fail(e.message), _.getOrElse(StoreRole.TrustStore, fail("no path")))
-            )
-            .getParent
+    withTemporaryBase { parent =>
+      val nestedBase = Path.fromNioPath(parent.toNioPath.resolve("nested-tmpfs"))
+      for {
+        result <- (
+          KeyStoreMaterializer.resource[IO](connection(security), Some(nestedBase)),
+          KeyStoreMaterializer.resource[IO](connection(security), Some(nestedBase))
+        ).tupled.use { (first, second) =>
+          IO {
+            val firstDir = JPath
+              .of(
+                first
+                  .fold(e => fail(e.message), _.getOrElse(StoreRole.TrustStore, fail("no path")))
+              )
+              .getParent
+            val secondDir = JPath
+              .of(
+                second
+                  .fold(e => fail(e.message), _.getOrElse(StoreRole.TrustStore, fail("no path")))
+              )
+              .getParent
 
-          assertEquals(firstDir.getParent, nestedBase.toNioPath)
-          assertEquals(secondDir.getParent, nestedBase.toNioPath)
-          assert(firstDir.getFileName.toString.startsWith(expectedPrefix), firstDir.toString)
-          assert(secondDir.getFileName.toString.startsWith(expectedPrefix), secondDir.toString)
-          assertNotEquals(firstDir, secondDir)
-          assertEquals(
-            JFiles.getPosixFilePermissions(firstDir).asScala.toSet,
-            Set(
-              PosixFilePermission.OWNER_READ,
-              PosixFilePermission.OWNER_WRITE,
-              PosixFilePermission.OWNER_EXECUTE
+            assertEquals(firstDir.getParent, nestedBase.toNioPath)
+            assertEquals(secondDir.getParent, nestedBase.toNioPath)
+            assert(firstDir.getFileName.toString.startsWith(expectedPrefix), firstDir.toString)
+            assert(secondDir.getFileName.toString.startsWith(expectedPrefix), secondDir.toString)
+            assertNotEquals(firstDir, secondDir)
+            assertEquals(
+              JFiles.getPosixFilePermissions(firstDir).asScala.toSet,
+              Set(
+                PosixFilePermission.OWNER_READ,
+                PosixFilePermission.OWNER_WRITE,
+                PosixFilePermission.OWNER_EXECUTE
+              )
             )
-          )
-          (firstDir, secondDir)
+            (firstDir, secondDir)
+          }
         }
+        remaining <- IO(Using.resource(JFiles.list(nestedBase.toNioPath))(_.toList.asScala.toList))
+      } yield {
+        assert(!JFiles.exists(result._1), s"${result._1} survived release")
+        assert(!JFiles.exists(result._2), s"${result._2} survived release")
+        assertEquals(remaining, Nil)
       }
-      remaining <- IO(Using.resource(JFiles.list(nestedBase.toNioPath))(_.toList.asScala.toList))
-    } yield {
-      assert(!JFiles.exists(result._1), s"${result._1} survived release")
-      assert(!JFiles.exists(result._2), s"${result._2} survived release")
-      assertEquals(remaining, Nil)
     }
   }
 
@@ -536,25 +546,26 @@ final class KeyStoreMaterializerSuite extends KuiIOSuite {
       .newProxyInstance(classOf[Files[IO]].getClassLoader, Array(classOf[Files[IO]]), handler)
       .asInstanceOf[Files[IO]]
 
-    for {
-      base <- temporaryBase
-      outcome <- KeyStoreMaterializer
-        .resource[IO](connection(security), Some(base))(using Async[IO], failingPosixFiles)
-        .use(IO.pure)
-      remaining <- IO(Using.resource(JFiles.list(base.toNioPath))(_.toList.asScala.toList))
-    } yield {
-      assert(
-        outcome.left.toOption.exists {
-          case _: InfrastructureError.Unreachable => true
-          case _ => false
-        },
-        s"expected InfrastructureError.Unreachable, got: $outcome"
-      )
-      assertEquals(
-        remaining,
-        Nil,
-        s"temp directory leaked after setPosixPermissions failure: $remaining"
-      )
+    withTemporaryBase { base =>
+      for {
+        outcome <- KeyStoreMaterializer
+          .resource[IO](connection(security), Some(base))(using Async[IO], failingPosixFiles)
+          .use(IO.pure)
+        remaining <- IO(Using.resource(JFiles.list(base.toNioPath))(_.toList.asScala.toList))
+      } yield {
+        assert(
+          outcome.left.toOption.exists {
+            case _: InfrastructureError.Unreachable => true
+            case _ => false
+          },
+          s"expected InfrastructureError.Unreachable, got: $outcome"
+        )
+        assertEquals(
+          remaining,
+          Nil,
+          s"temp directory leaked after setPosixPermissions failure: $remaining"
+        )
+      }
     }
   }
 
@@ -562,35 +573,36 @@ final class KeyStoreMaterializerSuite extends KuiIOSuite {
     val security = inlineTruststore(StoreType.Pkcs12, storeBase64("PKCS12"))
     val delegate = Files[IO]
 
-    for {
-      base <- temporaryBase
-      deleteCalled <- Ref.of[IO, Boolean](false)
-      handler: InvocationHandler = (_: Any, method: Method, args: Array[Object] | Null) =>
-        (method.getName, args) match {
-          case ("list", _) =>
-            Stream.raiseError[IO](new java.io.IOException("cannot list directory"))
-          case ("deleteRecursively", arguments: Array[Object]) =>
-            deleteCalled.set(true) >> method.invoke(delegate, arguments*).asInstanceOf[IO[Unit]]
-          case (_, arguments: Array[Object]) => method.invoke(delegate, arguments*)
-          case (_, null) => method.invoke(delegate)
-        }
-      failingListFiles: Files[IO] = Proxy
-        .newProxyInstance(classOf[Files[IO]].getClassLoader, Array(classOf[Files[IO]]), handler)
-        .asInstanceOf[Files[IO]]
-      path <- KeyStoreMaterializer
-        .resource[IO](connection(security), Some(base))(using Async[IO], failingListFiles)
-        .use {
-          case Left(error) => IO(fail(error.message))
-          case Right(paths) => IO.pure(paths.getOrElse(StoreRole.TrustStore, fail("no path")))
-        }
-      didDelete <- deleteCalled.get
-      remaining <- IO(Using.resource(JFiles.list(base.toNioPath))(_.toList.asScala.toList))
-    } yield {
-      val file = JPath.of(path)
-      assert(didDelete, "deleteRecursively did not run after Files.list failed")
-      assert(!JFiles.exists(file), s"$file survived cleanup when Files.list failed")
-      assert(!JFiles.exists(file.getParent), s"${file.getParent} survived cleanup when Files.list failed")
-      assertEquals(remaining, Nil)
+    withTemporaryBase { base =>
+      for {
+        deleteCalled <- Ref.of[IO, Boolean](false)
+        handler: InvocationHandler = (_: Any, method: Method, args: Array[Object] | Null) =>
+          (method.getName, args) match {
+            case ("list", _) =>
+              Stream.raiseError[IO](new java.io.IOException("cannot list directory"))
+            case ("deleteRecursively", arguments: Array[Object]) =>
+              deleteCalled.set(true) >> method.invoke(delegate, arguments*).asInstanceOf[IO[Unit]]
+            case (_, arguments: Array[Object]) => method.invoke(delegate, arguments*)
+            case (_, null) => method.invoke(delegate)
+          }
+        failingListFiles: Files[IO] = Proxy
+          .newProxyInstance(classOf[Files[IO]].getClassLoader, Array(classOf[Files[IO]]), handler)
+          .asInstanceOf[Files[IO]]
+        path <- KeyStoreMaterializer
+          .resource[IO](connection(security), Some(base))(using Async[IO], failingListFiles)
+          .use {
+            case Left(error) => IO(fail(error.message))
+            case Right(paths) => IO.pure(paths.getOrElse(StoreRole.TrustStore, fail("no path")))
+          }
+        didDelete <- deleteCalled.get
+        remaining <- IO(Using.resource(JFiles.list(base.toNioPath))(_.toList.asScala.toList))
+      } yield {
+        val file = JPath.of(path)
+        assert(didDelete, "deleteRecursively did not run after Files.list failed")
+        assert(!JFiles.exists(file), s"$file survived cleanup when Files.list failed")
+        assert(!JFiles.exists(file.getParent), s"${file.getParent} survived cleanup when Files.list failed")
+        assertEquals(remaining, Nil)
+      }
     }
   }
 }

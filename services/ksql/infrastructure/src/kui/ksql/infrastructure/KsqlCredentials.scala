@@ -109,7 +109,10 @@ object KsqlCredentials {
       logger: StructuredLogger[F]
   ): F[Either[KuiError, A]] =
     result.flatTap {
-      case Left(error) => logger.warn(s"the ksqlDB OAuth token could not be obtained: ${error.message}")
+      case Left(error) =>
+        Async[F]
+          .defer(logger.warn(s"the ksqlDB OAuth token could not be obtained: ${error.message}"))
+          .handleError(_ => ())
       case Right(_) => Async[F].unit
     }
 

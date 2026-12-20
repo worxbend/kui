@@ -90,7 +90,7 @@ object BrokerLoad {
     * quantity at all, where every distance from a zero mean is a division by zero rather than a figure.
     */
   def skewOf(count: Int, total: Long, brokers: Int): Option[Double] =
-    if brokers <= 0 || total == 0L then None
+    if brokers <= 0 || total <= 0L || count < 0 then None
     else {
       val mean = total.toDouble / brokers.toDouble
       Some(round1((count.toDouble - mean) / mean * 100.0))

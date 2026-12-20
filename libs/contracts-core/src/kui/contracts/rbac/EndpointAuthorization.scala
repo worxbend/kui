@@ -665,6 +665,16 @@ object EndpointAuthorization {
                 s"$endpointName names its connector with the path " +
                   s"parameter '$connectorParam', which contained a blank connector name"
               )
+            case (Some(connect), _) if connect.contains('/') =>
+              Left(
+                s"$endpointName names its connect cluster with the path " +
+                  s"parameter '$connectParam', which contained a '/' separator"
+              )
+            case (_, Some(connector)) if connector.contains('/') =>
+              Left(
+                s"$endpointName names its connector with the path " +
+                  s"parameter '$connectorParam', which contained a '/' separator"
+              )
             case (Some(connect), Some(connector)) =>
               Right(ResourceAccess.connectorSet(connect, connector, requirement.actions))
             case (None, _) =>

@@ -817,30 +817,53 @@ final class CelFilterEngineSuite extends KuiIOSuite {
   }
 
   test("failing FilterMetrics never break register, predicate, test, or runtime error reporting") {
-    val brokenMetrics: FilterMetrics[IO] = new FilterMetrics[IO] {
-      def compiled(outcome: String): IO[Unit] = IO.raiseError(new RuntimeException("metrics down"))
-      def errored(kind: String): IO[Unit] = IO.raiseError(new RuntimeException("metrics down"))
-    }
+    val shortDeadline = generous.copy(maxSourceBytes = 64, evaluationDeadline = 50.millis)
+    val oversizedSource = "record.partition == 0" + (" " * 100)
 
-    CelFilterEngine
-      .resource[IO](cluster, generous, brokenMetrics, CacheMetrics.noop[IO])
-      .use { port =>
-        for {
-          badCompile <- port.register("record.partition ==")
-          goodId <- orFail(port.register("record.partition == 3"))
-          goodPred <- orFail(port.predicate(goodId, Some("record.partition == 3")))
-          goodResult <- goodPred.test(record)
-          runtimeId <- orFail(port.register("record.value.nosuchfield == 'x'"))
-          runtimePred <- orFail(port.predicate(runtimeId, None))
-          runtimeErr <- runtimePred.test(record)
-          testOk <- port.test("record.partition == 3", record)
-        } yield {
-          assertEquals(badCompile.swap.toOption.map(_.code), Some(ErrorCode.FilterCompile))
-          assertEquals(goodResult, Right(true))
-          assert(runtimeErr.isLeft, runtimeErr.toString)
-          assertEquals(testOk, Right(true))
-        }
+    val brokenVariants: List[(String, FilterMetrics[IO])] = List(
+      "raised" -> new FilterMetrics[IO] {
+        def compiled(outcome: String): IO[Unit] = IO.raiseError(new RuntimeException("metrics down"))
+        def errored(kind: String): IO[Unit] = IO.raiseError(new RuntimeException("metrics down"))
+      },
+      "sync-throw" -> new FilterMetrics[IO] {
+        def compiled(outcome: String): IO[Unit] = throw new IllegalStateException("metrics threw sync")
+        def errored(kind: String): IO[Unit] = throw new IllegalStateException("metrics threw sync")
       }
+    )
+
+    brokenVariants.traverse_ { case (label, brokenMetrics) =>
+      val started = new java.util.concurrent.CountDownLatch(1)
+      val interrupted = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val stalling = record.copy(headers = new StallingHeaders(started, 20.seconds, interrupted))
+
+      CelFilterEngine
+        .resource[IO](cluster, shortDeadline, brokenMetrics, CacheMetrics.noop[IO])
+        .use { port =>
+          for {
+            oversizedReg <- port.register(oversizedSource)
+            oversizedTest <- port.test(oversizedSource, record)
+            badCompile <- port.register("record.partition ==")
+            goodId <- orFail(port.register("record.partition == 3"))
+            goodPred <- orFail(port.predicate(goodId, Some("record.partition == 3")))
+            goodResult <- goodPred.test(record)
+            runtimeId <- orFail(port.register("record.value.nosuchfield == 'x'"))
+            runtimePred <- orFail(port.predicate(runtimeId, None))
+            runtimeErr <- runtimePred.test(record)
+            timeoutId <- orFail(port.register("size(record.headers) > 0"))
+            timeoutPred <- orFail(port.predicate(timeoutId, None))
+            timeoutErr <- timeoutPred.test(stalling)
+            testOk <- port.test("record.partition == 3", record)
+          } yield {
+            assertEquals(oversizedReg.swap.toOption.map(_.code), Some(ErrorCode.Validation), clue = label)
+            assertEquals(oversizedTest.swap.toOption.map(_.code), Some(ErrorCode.Validation), clue = label)
+            assertEquals(badCompile.swap.toOption.map(_.code), Some(ErrorCode.FilterCompile), clue = label)
+            assertEquals(goodResult, Right(true), clue = label)
+            assert(runtimeErr.left.exists(_.kind == "runtime"), s"[$label] $runtimeErr")
+            assert(timeoutErr.left.exists(_.kind == "timeout"), s"[$label] $timeoutErr")
+            assertEquals(testOk, Right(true), clue = label)
+          }
+        }
+    }
   }
 
   private def interceptingCompiler(

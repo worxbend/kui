@@ -90,4 +90,28 @@ final class ConfiguredKsqlSourceSuite extends KuiIOSuite {
       assertEquals(unknownClient, None)
     }
   }
+
+  test("resolve returns profile and client atomically for configured, unconfigured, and unknown clusters") {
+    val clusters = List(
+      cluster(zeta, "Zeta", readOnly = true, withKsql = true),
+      cluster(alpha, "Alpha", readOnly = false, withKsql = false)
+    )
+    val source = new ConfiguredKsqlSource[IO](clusters, Map(zeta -> dummyClient))
+
+    for {
+      resolvedZeta <- source.resolve(zeta)
+      resolvedAlpha <- source.resolve(alpha)
+      resolvedUnknown <- source.resolve(ClusterId.unsafe("unknown"))
+    } yield {
+      assertEquals(
+        resolvedZeta.map { case (view, client) => (view, client.map(_ eq dummyClient)) },
+        Right((KsqlProfileView(zeta, "Zeta", readOnly = true, configured = true), Some(true)))
+      )
+      assertEquals(
+        resolvedAlpha,
+        Right((KsqlProfileView(alpha, "Alpha", readOnly = false, configured = false), None))
+      )
+      assertEquals(resolvedUnknown.left.map(_.code), Left(ErrorCode.ClusterNotFound))
+    }
+  }
 }

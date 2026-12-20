@@ -11,6 +11,9 @@ import kui.cluster.application.{BrokerListRow, SnapshotFreshness}
 import kui.cluster.contract.dto.ClusterProfileDto
 import kui.cluster.domain.{
   ClusterProfile,
+  ConfigEntry,
+  ConfigSource,
+  ConfigSynonym,
   ControllerMode,
   ControllerUptime,
   LogDirError,
@@ -441,7 +444,31 @@ final class ClusterMappingSuite extends ScalaCheckSuite {
     // Not 0.0: "perfectly balanced" and "there is nothing to measure" are different statements, and a
     // cluster with no partitions must render an em dash rather than claim balance.
     assertEquals(ClusterMapping.skewPercent(0, 0.0d), None)
+    assertEquals(ClusterMapping.skewPercent(0, -0.0d), None)
     assertEquals(ClusterMapping.skewPercent(5, -1.0d), None)
+    assertEquals(ClusterMapping.skewPercent(5, Double.NaN), None)
+    assertEquals(ClusterMapping.skewPercent(5, Double.PositiveInfinity), None)
+    assertEquals(ClusterMapping.skewPercent(5, Double.NegativeInfinity), None)
+    assertEquals(ClusterMapping.skewPercent(1, Double.MinPositiveValue), None)
+  }
+
+  test("configEntryDefensivelyOmitsValueWhenSensitive") {
+    val unsanitized = ConfigEntry(
+      name = "ssl.keystore.password",
+      value = Some(ClusterFixtures.Canary),
+      source = ConfigSource.StaticBroker,
+      isSensitive = true,
+      isReadOnly = true,
+      isDefault = false,
+      documentation = Some("Keystore password"),
+      synonyms =
+        List(ConfigSynonym("ssl.keystore.password", Some(ClusterFixtures.Canary), ConfigSource.StaticBroker))
+    )
+
+    val dto = ClusterMapping.configEntry(unsanitized)
+    assertEquals(dto.value, None)
+    assert(dto.isSensitive)
+    assert(!dto.asJson.noSpaces.contains(ClusterFixtures.Canary), dto.asJson.noSpaces)
   }
 
   property("skewPercentNeverProducesANonFiniteNumber") {

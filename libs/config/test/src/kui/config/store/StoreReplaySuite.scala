@@ -1261,4 +1261,364 @@ final class StoreReplaySuite extends KuiIOSuite {
       }
     }
   }
+
+  test("bootstrapReplayEnforcesOneTotalTimeoutBudgetAcrossPrepareReplayAndSeek") {
+    // 1. Slow prepare (4s) + slow replay (4s) + hanging seek -> fails at 10s total, not 30s.
+    val seekExceedsBudget = for {
+      state <- Ref.of[IO, StoreState](StoreState.empty)
+      changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
+      log = new KafkaConfigStore.StoreLog[IO] {
+        def beginningOffset: IO[Long] = IO.pure(0L)
+        def endOffset: IO[Long] = IO.sleep(4.seconds).as(2L)
+        def resumeFrom(nextOffset: Long): IO[Long] = IO.never
+        def records: Stream[IO, KafkaConfigStore.LogRecord] =
+          Stream.eval(IO.sleep(2.seconds).as(entry("c0", 1L, 0L))) ++
+            Stream.eval(IO.sleep(2.seconds).as(entry("c1", 1L, 1L))) ++
+            Stream.never[IO]
+      }
+      timed <- KafkaConfigStore
+        .bootstrapReplay[IO](log, state, changes, crypto, "__kui_config", 10.seconds, logger)
+        .attempt
+        .timed
+    } yield timed
+
+    // 2. Prepare consumes the entire 10s budget -> fails fast before replay or seek ever start.
+    val prepareConsumesAll = for {
+      state <- Ref.of[IO, StoreState](StoreState.empty)
+      changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
+      beginningCalls <- Ref.of[IO, Int](0)
+      resumeCalls <- Ref.of[IO, Int](0)
+      log = new KafkaConfigStore.StoreLog[IO] {
+        def beginningOffset: IO[Long] = beginningCalls.update(_ + 1).as(0L)
+        def endOffset: IO[Long] = IO.sleep(10.seconds).as(2L)
+        def resumeFrom(nextOffset: Long): IO[Long] = resumeCalls.update(_ + 1).as(2L)
+        def records: Stream[IO, KafkaConfigStore.LogRecord] = Stream.never[IO]
+      }
+      timed <- KafkaConfigStore
+        .bootstrapReplay[IO](log, state, changes, crypto, "__kui_config", 10.seconds, logger)
+        .attempt
+        .timed
+      begins <- beginningCalls.get
+      resumes <- resumeCalls.get
+    } yield (timed, begins, resumes)
+
+    // 3. Prepare takes 6s, replay stalls after 1 record -> fails at 10s total without invoking seek.
+    val replayExceedsRemaining = for {
+      state <- Ref.of[IO, StoreState](StoreState.empty)
+      changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
+      resumeCalls <- Ref.of[IO, Int](0)
+      log = new KafkaConfigStore.StoreLog[IO] {
+        def beginningOffset: IO[Long] = IO.pure(0L)
+        def endOffset: IO[Long] = IO.sleep(6.seconds).as(3L)
+        def resumeFrom(nextOffset: Long): IO[Long] = resumeCalls.update(_ + 1).as(3L)
+        def records: Stream[IO, KafkaConfigStore.LogRecord] =
+          Stream.emit(entry("c0", 1L, 0L)) ++ Stream.never[IO]
+      }
+      timed <- KafkaConfigStore
+        .bootstrapReplay[IO](log, state, changes, crypto, "__kui_config", 10.seconds, logger)
+        .attempt
+        .timed
+      resumes <- resumeCalls.get
+    } yield (timed, resumes)
+
+    // 4. All three phases complete within budget (2s + 3s + 1s = 6s <= 10s).
+    val withinBudget = for {
+      state <- Ref.of[IO, StoreState](StoreState.empty)
+      changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
+      seeks <- Ref.of[IO, List[Long]](Nil)
+      log = new KafkaConfigStore.StoreLog[IO] {
+        def beginningOffset: IO[Long] = IO.pure(0L)
+        def endOffset: IO[Long] = IO.sleep(2.seconds).as(2L)
+        def resumeFrom(nextOffset: Long): IO[Long] =
+          IO.sleep(1.second) *> seeks.update(_ :+ nextOffset).as(2L)
+        def records: Stream[IO, KafkaConfigStore.LogRecord] =
+          Stream.eval(IO.sleep(3.seconds).as(entry("c0", 1L, 0L))) ++
+            Stream.emit(entry("c1", 1L, 1L)) ++
+            Stream.never[IO]
+      }
+      timed <- KafkaConfigStore
+        .bootstrapReplay[IO](log, state, changes, crypto, "__kui_config", 10.seconds, logger)
+        .timed
+      finalState <- state.get
+      recordedSeeks <- seeks.get
+    } yield (timed, finalState, recordedSeeks)
+
+    for {
+      res1 <- TestControl.executeEmbed(seekExceedsBudget)
+      res2 <- TestControl.executeEmbed(prepareConsumesAll)
+      res3 <- TestControl.executeEmbed(replayExceedsRemaining)
+      res4 <- TestControl.executeEmbed(withinBudget)
+    } yield {
+      assertEquals(res1._1, 10.seconds)
+      res1._2 match {
+        case Left(failure: StoreFailure) =>
+          assertEquals(failure.error, StoreError.ReplayTimeout("__kui_config", 1L, 2L, 10000L))
+        case other => fail(s"expected ReplayTimeout during seek, got $other")
+      }
+
+      assertEquals(res2._1._1, 10.seconds)
+      assertEquals(res2._2, 0, "replay must not start once prepare consumed the entire budget")
+      assertEquals(res2._3, 0, "seek must not start once prepare consumed the entire budget")
+      res2._1._2 match {
+        case Left(failure: StoreFailure) =>
+          assertEquals(failure.error, StoreError.ReplayTimeout("__kui_config", -1L, 2L, 10000L))
+        case other => fail(s"expected fast ReplayTimeout after prepare, got $other")
+      }
+
+      assertEquals(res3._1._1, 10.seconds)
+      assertEquals(res3._2, 0, "seek must not start after replay timed out")
+      res3._1._2 match {
+        case Left(failure: StoreFailure) =>
+          assertEquals(failure.error, StoreError.ReplayTimeout("__kui_config", 0L, 3L, 10000L))
+        case other => fail(s"expected ReplayTimeout during replay, got $other")
+      }
+
+      assertEquals(res4._1._1, 6.seconds)
+      assertEquals(res4._1._2, 2L)
+      assertEquals(res4._2.lastAppliedOffset, 1L)
+      assertEquals(res4._2.records.size, 2)
+      assertEquals(res4._3, List(2L))
+    }
+  }
+
+  test("failingLoggerNeverFailsCommittedWritesMasksTypedErrorsOrStrandsWriteWaiter") {
+    def brokenLogger(action: => IO[Unit]): Logger[IO] =
+      new Logger[IO] {
+        def error(message: => String): IO[Unit] = action
+        def warn(message: => String): IO[Unit] = action
+        def info(message: => String): IO[Unit] = action
+        def debug(message: => String): IO[Unit] = action
+        def trace(message: => String): IO[Unit] = action
+        def error(t: Throwable)(message: => String): IO[Unit] = action
+        def warn(t: Throwable)(message: => String): IO[Unit] = action
+        def info(t: Throwable)(message: => String): IO[Unit] = action
+        def debug(t: Throwable)(message: => String): IO[Unit] = action
+        def trace(t: Throwable)(message: => String): IO[Unit] = action
+      }
+
+    val loggers = List(
+      "raised" -> brokenLogger(IO.raiseError(new RuntimeException("logger raised"))),
+      "sync-throw" -> brokenLogger(throw new IllegalStateException("logger threw synchronously"))
+    )
+
+    loggers.traverse_ { case (label, badLogger) =>
+      val program = for {
+        state <- Ref.of[IO, StoreState](StoreState.empty)
+        changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
+        waiter <- WriteWaiter.create[IO]
+        health <- StoreHealthRef.of[IO](StoreHealth.Healthy(-1L, Instant.EPOCH, Nil))
+        nextOffset <- Ref.of[IO, Long](0L)
+        producedQueue <- cats.effect.std.Queue.unbounded[IO, KafkaConfigStore.LogRecord]
+        writer = new KafkaConfigStore.StoreWriter[IO] {
+          def produceOne(topic: String, key: String, value: Option[String]): IO[IO[Long]] =
+            nextOffset.getAndUpdate(_ + 1L).flatMap { off =>
+              producedQueue.offer(KafkaConfigStore.LogRecord(key, value, off)).as(IO.pure(off))
+            }
+        }
+        store = KafkaConfigStore.writableWith[IO](
+          state,
+          changes,
+          waiter,
+          health,
+          writer,
+          crypto,
+          "__kui_config",
+          2.seconds,
+          badLogger
+        )
+
+        // 1. Replay (empty, compacted, non-empty) + replay timeout with broken logger.
+        _ <- KafkaConfigStore.bootstrapReplay[IO](
+          fakeLog(0L, Stream.empty),
+          state,
+          changes,
+          crypto,
+          "__kui_config",
+          5.seconds,
+          badLogger
+        )
+        _ <- KafkaConfigStore.bootstrapReplay[IO](
+          fakeLog(5L, Stream.never[IO], beginning = 5L),
+          state,
+          changes,
+          crypto,
+          "__kui_config",
+          5.seconds,
+          badLogger
+        )
+        replayTimedOut <- KafkaConfigStore
+          .bootstrapReplay[IO](
+            fakeLog(5L, Stream.never[IO], beginning = 0L),
+            state,
+            changes,
+            crypto,
+            "__kui_config",
+            1.second,
+            badLogger
+          )
+          .attempt
+
+        // 2. Live follower processing accepted, ignored, tombstone (accepted & ignored), unreadable, and transient failure/recovery.
+        failedOnce <- Ref.of[IO, Boolean](false)
+        liveLog = new KafkaConfigStore.StoreLog[IO] {
+          def beginningOffset: IO[Long] = IO.pure(0L)
+          def endOffset: IO[Long] = IO.pure(0L)
+          def resumeFrom(next: Long): IO[Long] = IO.pure(next)
+          def records: Stream[IO, KafkaConfigStore.LogRecord] =
+            Stream.eval(failedOnce.getAndSet(true)).flatMap { alreadyFailed =>
+              if !alreadyFailed then
+                Stream.raiseError[IO](new org.apache.kafka.common.errors.DisconnectException("transient"))
+              else Stream.fromQueueUnterminated(producedQueue)
+            }
+        }
+        follower <- KafkaConfigStore
+          .followForever[IO](
+            liveLog,
+            state,
+            changes,
+            crypto,
+            waiter,
+            health,
+            "kafka:9092",
+            badLogger,
+            StoreRetryPolicy(50.millis, 100.millis, 0.0)
+          )
+          .start
+        // Immediately after failure, store is degraded -> rejection must return typed Left(StoreUnavailable).
+        _ <- IO.sleep(10.millis)
+        degradedPut <- store.put(StoreKey(StoreSection.Cluster, "deg"), Json.obj(), None, "tester")
+        // Wait for recovery stability window -> store returns to Healthy.
+        _ <- IO.sleep(200.millis)
+
+        // 3. Committed `put` succeeds (both `applyDecoded` and `StoreApplied.Accepted` log calls fail safely).
+        key = StoreKey(StoreSection.Cluster, "c1")
+        committedPut <- store.put(key, Json.obj("ok" -> Json.fromBoolean(true)), None, "tester")
+
+        // 4. Precheck conflict on `put` and `delete` returns typed Left(ConfigVersionConflict).
+        precheckPutConflict <- store.put(key, Json.obj(), Some(99L), "tester")
+        precheckDeleteConflict <- store.delete(key, 99L, "tester")
+
+        // 5. Readback conflict (`StoreApplied.Ignored`) via colliding offset returns typed Left(ConfigVersionConflict).
+        conflictWriter = new KafkaConfigStore.StoreWriter[IO] {
+          def produceOne(topic: String, k: String, v: Option[String]): IO[IO[Long]] =
+            nextOffset.getAndUpdate(_ + 1L).flatMap { off =>
+              // Enqueue an earlier record at `off` and our colliding version 2 at `off + 1`? Simpler:
+              // enqueue a record with version 1 (already applied) at `off` so `applyDecoded` marks it Ignored.
+              val stale = StoreRecord(1, key, 1L, at, "rival", deleted = false, Json.obj())
+              producedQueue
+                .offer(KafkaConfigStore.LogRecord(key.render, Some(stale.asJson.noSpaces), off))
+                .as(IO.pure(off))
+            }
+        }
+        conflictStore = KafkaConfigStore.writableWith[IO](
+          state,
+          changes,
+          waiter,
+          health,
+          conflictWriter,
+          crypto,
+          "__kui_config",
+          2.seconds,
+          badLogger
+        )
+        readbackConflict <- conflictStore.put(key, Json.obj(), Some(1L), "tester")
+
+        // 6. Exercise physical tombstones (accepted & ignored) and unreadable record through `applyDecoded`
+        // and ensure `WriteWaiter` still advances past them.
+        tombOffset1 <- nextOffset.getAndUpdate(_ + 1L)
+        tombOffset2 <- nextOffset.getAndUpdate(_ + 1L)
+        badOffset <- nextOffset.getAndUpdate(_ + 1L)
+        _ <- producedQueue.offer(KafkaConfigStore.LogRecord(key.render, None, tombOffset1))
+        _ <- producedQueue.offer(KafkaConfigStore.LogRecord(key.render, None, tombOffset2))
+        _ <- producedQueue.offer(KafkaConfigStore.LogRecord("cluster/bad", Some("{not json"), badOffset))
+        waiterAdvanced <- waiter.await(badOffset, 2.seconds)
+
+        // 7. Readback timeout returns typed Left(Timeout).
+        stalledWriter = new KafkaConfigStore.StoreWriter[IO] {
+          def produceOne(topic: String, k: String, v: Option[String]): IO[IO[Long]] =
+            IO.pure(IO.pure(999L))
+        }
+        timeoutStore = KafkaConfigStore.writableWith[IO](
+          state,
+          changes,
+          waiter,
+          health,
+          stalledWriter,
+          crypto,
+          "__kui_config",
+          500.millis,
+          badLogger
+        )
+        writeTimedOut <- timeoutStore.put(StoreKey(StoreSection.Cluster, "t"), Json.obj(), None, "tester")
+
+        // 8. ReadOnly health rejection returns typed Left(ConfigStore.notConfigured).
+        roHealth <- StoreHealthRef.of[IO](StoreHealth.ReadOnly("ro", Nil))
+        roStore = KafkaConfigStore.writableWith[IO](
+          state,
+          changes,
+          waiter,
+          roHealth,
+          writer,
+          crypto,
+          "__kui_config",
+          2.seconds,
+          badLogger
+        )
+        roPut <- roStore.put(StoreKey(StoreSection.Cluster, "ro"), Json.obj(), None, "tester")
+
+        _ <- follower.cancel
+      } yield (
+        replayTimedOut,
+        degradedPut,
+        committedPut,
+        precheckPutConflict,
+        precheckDeleteConflict,
+        readbackConflict,
+        waiterAdvanced,
+        writeTimedOut,
+        roPut
+      )
+
+      TestControl.executeEmbed(program).map {
+        case (
+              replayTimedOut,
+              degradedPut,
+              committedPut,
+              precheckPutConflict,
+              precheckDeleteConflict,
+              readbackConflict,
+              waiterAdvanced,
+              writeTimedOut,
+              roPut
+            ) =>
+          assert(
+            replayTimedOut.left.exists {
+              case f: StoreFailure => f.error.code == ErrorCode.StoreReplayTimeout
+              case _ => false
+            },
+            s"[$label] expected StoreReplayTimeout, got $replayTimedOut"
+          )
+          assertEquals(degradedPut.left.map(_.code), Left(ErrorCode.StoreUnavailable), clue = label)
+          assert(committedPut.isRight, s"[$label] committed put failed: $committedPut")
+          assertEquals(
+            precheckPutConflict.left.map(_.code),
+            Left(ErrorCode.ConfigVersionConflict),
+            clue = label
+          )
+          assertEquals(
+            precheckDeleteConflict.left.map(_.code),
+            Left(ErrorCode.ConfigVersionConflict),
+            clue = label
+          )
+          assertEquals(
+            readbackConflict.left.map(_.code),
+            Left(ErrorCode.ConfigVersionConflict),
+            clue = label
+          )
+          assertEquals(waiterAdvanced, Right(()), clue = label)
+          assertEquals(writeTimedOut.left.map(_.code), Left(ErrorCode.Timeout), clue = label)
+          assertEquals(roPut, Left(ConfigStore.notConfigured), clue = label)
+      }
+    }
+  }
 }

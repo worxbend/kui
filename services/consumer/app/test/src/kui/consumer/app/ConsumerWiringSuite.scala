@@ -760,4 +760,158 @@ final class ConsumerWiringSuite extends CatsEffectSuite {
         .use(server => IO.pure(server.routes.size))
     } yield assertEquals(routeCount, ConsumerEndpoints.all.size + ConsumerMutationEndpoints.all.size + 3)
   }
+
+  test(
+    "watchProfileConnections survives failing/throwing loggers and throwing collaborators without dying"
+  ) {
+    import cats.effect.Ref
+    import cats.syntax.all.*
+    import org.apache.kafka.clients.admin.Admin
+    import org.typelevel.log4cats.StructuredLogger
+
+    import kui.cache.SnapshotCell
+    import kui.cluster.client.{ClusterProfile, ClusterProfiles, ProfileChange, ProfileClientHealth}
+    import kui.consumer.application.{GroupSnapshot, GroupSnapshots}
+    import kui.kafka.AdminClientPool
+    import kui.kernel.ClusterId
+    import kui.kernel.cluster.{
+      AdminTuning,
+      BootstrapServers,
+      ClientProperties,
+      ClusterConnection,
+      ClusterSecurity
+    }
+    import kui.testkit.fakes.FailingStructuredLogger
+
+    val alpha = ClusterId.unsafe("alpha")
+
+    def profile(bootstrap: String, version: Long): ClusterProfile =
+      ClusterProfile(
+        id = alpha,
+        name = "Alpha",
+        readOnly = false,
+        connection = ClusterConnection(
+          id = alpha,
+          bootstrapServers = BootstrapServers.unsafe(bootstrap),
+          security = ClusterSecurity.Plaintext,
+          overrides = ClientProperties.empty,
+          admin = AdminTuning.default
+        ),
+        version = version
+      )
+
+    def waitUntil(check: IO[Boolean]): IO[Unit] =
+      check.flatMap {
+        case true => IO.unit
+        case false => IO.cede >> waitUntil(check)
+      }
+
+    val throwingLogger: StructuredLogger[IO] = new StructuredLogger[IO] {
+      private def boom: IO[Unit] = throw new RuntimeException("sync logger crash")
+      def trace(message: => String): IO[Unit] = boom
+      def debug(message: => String): IO[Unit] = boom
+      def info(message: => String): IO[Unit] = boom
+      def warn(message: => String): IO[Unit] = boom
+      def error(message: => String): IO[Unit] = boom
+      def trace(t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(t: Throwable)(message: => String): IO[Unit] = boom
+      def info(t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(t: Throwable)(message: => String): IO[Unit] = boom
+      def error(t: Throwable)(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+    }
+
+    val loggers: List[StructuredLogger[IO]] = List(
+      new FailingStructuredLogger[IO](new RuntimeException("async logger crash")),
+      throwingLogger
+    )
+
+    loggers.traverse_ { brokenLogger =>
+      for {
+        state <- Ref.of[IO, Map[ClusterId, ClusterProfile]](Map(alpha -> profile("broker-1:9092", 1L)))
+        allCalls = new java.util.concurrent.atomic.AtomicInteger(0)
+        reconcileCalls <- Ref.of[IO, Int](0)
+        handlers <- Ref.of[IO, Map[Int, ProfileChange => IO[Unit]]](Map.empty)
+        nextId <- Ref.of[IO, Int](0)
+        events <- Ref.of[IO, List[String]](Nil)
+        throwEvict = new java.util.concurrent.atomic.AtomicBoolean(false)
+        throwInvalidate = new java.util.concurrent.atomic.AtomicBoolean(false)
+        evictThrew = new java.util.concurrent.atomic.AtomicBoolean(false)
+        invalidateThrew = new java.util.concurrent.atomic.AtomicBoolean(false)
+        profiles = new ClusterProfiles[IO] {
+          def all: IO[Map[ClusterId, ClusterProfile]] = {
+            val call = allCalls.getAndIncrement()
+            if call == 0 then throw new RuntimeException("sync throw during initial profiles.all")
+            else if call == 2 then throw new RuntimeException("sync throw during reconcile profiles.all")
+            else reconcileCalls.update(_ + 1) *> state.get
+          }
+          def get(id: ClusterId): IO[Option[ClusterProfile]] = state.get.map(_.get(id))
+          def onChange(handler: ProfileChange => IO[Unit]): IO[IO[Unit]] =
+            nextId
+              .getAndUpdate(_ + 1)
+              .flatMap(id => handlers.update(_ + (id -> handler)).as(handlers.update(_ - id)))
+          def health: IO[ProfileClientHealth] = IO.pure(ProfileClientHealth.initial)
+        }
+        emit = (change: ProfileChange) => handlers.get.flatMap(_.values.toList.traverse_(h => h(change)))
+        pool = new AdminClientPool[IO] {
+          def run[A](connection: ClusterConnection, operation: String)(call: Admin => IO[A]): IO[A] =
+            IO.raiseError(new UnsupportedOperationException("unused"))
+          def invalidate(id: ClusterId): IO[Unit] = IO.unit
+          def evict(id: ClusterId): IO[Unit] =
+            if throwEvict.get() then {
+              evictThrew.set(true)
+              throw new RuntimeException("sync throw in pool.evict")
+            } else events.update(_ :+ s"evict:${id.value}")
+        }
+        snapshots = new GroupSnapshots[IO] {
+          def of(cluster: ClusterId): IO[Option[SnapshotCell[IO, GroupSnapshot]]] = IO.pure(None)
+          def all: IO[List[(ClusterId, SnapshotCell[IO, GroupSnapshot])]] = IO.pure(Nil)
+          def previousOf(cluster: ClusterId): IO[Option[GroupSnapshot]] = IO.pure(None)
+          def requestRefresh(cluster: ClusterId): IO[Boolean] = IO.pure(false)
+          def invalidate(cluster: ClusterId, reason: String): IO[Unit] =
+            if throwInvalidate.get() then {
+              invalidateThrew.set(true)
+              throw new RuntimeException("sync throw in snapshots.invalidate")
+            } else events.update(_ :+ s"invalidate:${cluster.value}")
+        }
+        observed <- ConsumerWiring.watchProfileConnections[IO](profiles, pool, snapshots, brokenLogger).use {
+          _ =>
+            for {
+              // Call 1: establishes baseline `known` after call 0 threw synchronously during startup.
+              _ <- emit(ProfileChange.Updated(alpha, None, 1L))
+              _ <- waitUntil(reconcileCalls.get.map(_ >= 1))
+              // Call 2: synchronous throw in profiles.all must not kill the watcher.
+              _ <- emit(ProfileChange.Updated(alpha, Some(1L), 2L))
+              _ <- waitUntil(IO.delay(allCalls.get() >= 3))
+              // Call 3: connection change with synchronously throwing evict and invalidate.
+              _ <- IO.delay {
+                throwEvict.set(true)
+                throwInvalidate.set(true)
+              }
+              _ <- state.set(Map(alpha -> profile("broker-2:9092", 3L)))
+              _ <- emit(ProfileChange.Updated(alpha, Some(2L), 3L))
+              _ <- waitUntil(IO.delay(evictThrew.get() && invalidateThrew.get()))
+              // Call 4: watcher is still alive and handles subsequent removal cleanly.
+              _ <- IO.delay {
+                throwEvict.set(false)
+                throwInvalidate.set(false)
+              }
+              _ <- state.set(Map.empty)
+              _ <- emit(ProfileChange.Removed(alpha))
+              _ <- waitUntil(events.get.map(_.contains("evict:alpha")))
+              recorded <- events.get
+            } yield recorded
+        }
+      } yield assertEquals(observed, List("evict:alpha"))
+    }
+  }
 }

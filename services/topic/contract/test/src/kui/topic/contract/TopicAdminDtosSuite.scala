@@ -2,6 +2,8 @@ package kui.topic.contract
 
 import java.time.Instant
 
+import scala.collection.immutable.{ListMap, TreeMap}
+
 import io.circe.parser.parse
 import io.circe.syntax.*
 import io.circe.{Decoder, Encoder, Json}
@@ -61,6 +63,61 @@ final class TopicAdminDtosSuite extends FunSuite {
     assertEquals(
       parse("{}").flatMap(_.as[UpdateTopicConfigRequest]),
       Right(UpdateTopicConfigRequest(Map.empty, Nil))
+    )
+  }
+
+  test("CreateTopicRequest and UpdateTopicConfigRequest encode 5+ entry Maps in canonical sorted key order") {
+    val entries = List(
+      "segment.ms" -> "86400000",
+      "cleanup.policy" -> "compact",
+      "retention.ms" -> "604800000",
+      "min.insync.replicas" -> "2",
+      "compression.type" -> "zstd",
+      "max.message.bytes" -> "2097152"
+    )
+    val expectedKeys = entries.map(_._1).sorted
+
+    val maps: List[Map[String, String]] = List(
+      entries.toMap,
+      TreeMap.from(entries),
+      ListMap.from(entries),
+      ListMap.from(entries.reverse)
+    )
+
+    val createEncoded = maps.map(cfg => CreateTopicRequest(orders, Some(6), Some(3), cfg).asJson)
+    val createWire = createEncoded.map(_.noSpaces)
+    assertEquals(
+      createWire.distinct.size,
+      1,
+      s"CreateTopicRequest encoding depended on Map order: $createWire"
+    )
+    assertEquals(
+      createEncoded.head.hcursor.downField("config").focus.flatMap(_.asObject).map(_.keys.toList),
+      Some(expectedKeys)
+    )
+    createEncoded.foreach(json =>
+      assertEquals(
+        json.as[CreateTopicRequest],
+        Right(CreateTopicRequest(orders, Some(6), Some(3), entries.toMap))
+      )
+    )
+
+    val updateEncoded = maps.map(set => UpdateTopicConfigRequest(set, List("delete.retention.ms")).asJson)
+    val updateWire = updateEncoded.map(_.noSpaces)
+    assertEquals(
+      updateWire.distinct.size,
+      1,
+      s"UpdateTopicConfigRequest encoding depended on Map order: $updateWire"
+    )
+    assertEquals(
+      updateEncoded.head.hcursor.downField("set").focus.flatMap(_.asObject).map(_.keys.toList),
+      Some(expectedKeys)
+    )
+    updateEncoded.foreach(json =>
+      assertEquals(
+        json.as[UpdateTopicConfigRequest],
+        Right(UpdateTopicConfigRequest(entries.toMap, List("delete.retention.ms")))
+      )
     )
   }
 

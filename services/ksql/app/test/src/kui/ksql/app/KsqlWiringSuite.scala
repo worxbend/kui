@@ -13,6 +13,7 @@ import cats.effect.kernel.Resource
 import cats.effect.{IO, Ref}
 import cats.syntax.all.*
 import com.sun.net.httpserver.{HttpExchange, HttpServer}
+import fs2.Stream
 import io.circe.Printer
 import io.circe.parser.parse
 import io.circe.syntax.*
@@ -26,13 +27,17 @@ import sttp.client4.testing.StreamBackendStub
 import sttp.model.Uri
 import sttp.tapir.server.stub4.TapirStreamStubInterpreter
 
-import kui.config.{ClusterConfig, KsqlSettings, SafeUrl, UpstreamAuthConfig, UrlPolicy}
+import kui.config.{ClusterConfig, KsqlSettings, LiveClusterState, SafeUrl, UpstreamAuthConfig, UrlPolicy}
 import kui.contracts.{HttpHeaders, KuiEndpoint}
 import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, ClusterSecurity}
+import kui.kernel.error.{ErrorCode, KuiError}
 import kui.kernel.{ClusterId, RoleName, Secret, UserName}
 import kui.ksql.api.KsqlApi
+import kui.ksql.application.*
 import kui.ksql.contract.dto.StatementRequestDto
 import kui.ksql.contract.dto.StatementRequestDto.given
+import kui.ksql.domain.*
+import kui.ksql.infrastructure.ConfiguredKsqlSource
 import kui.observability.Telemetry
 import kui.security.*
 import kui.security.rbac.*
@@ -841,6 +846,51 @@ final class KsqlWiringSuite extends CatsEffectSuite {
             }
           }
       }
+    }
+  }
+
+  test("liveClusterSource resolves profile and client atomically under concurrent cluster removal") {
+    val stubClient: KsqlClient[IO] = new KsqlClient[IO] {
+      def objects: IO[Either[KuiError, KsqlObjects]] = IO.pure(Right(KsqlObjects.empty))
+      def execute(statement: KsqlStatement): IO[Either[KuiError, StatementOutcome]] =
+        IO.pure(Right(StatementOutcome.Status("ok", None)))
+      def rows(statement: KsqlStatement): Stream[IO, Either[KuiError, QueryFrame]] = Stream.empty
+    }
+    val underlying = new ConfiguredKsqlSource[IO](List(configOf(Some(settings))), Map(cluster -> stubClient))
+    val alice = Principal(UserName.unsafe("alice"), Set.empty, PrincipalKind.Session)
+    val tokens = KsqlPlanToken.make[IO](Secret(Array.fill[Byte](32)(9)))
+
+    // Present on read 1, Removed from read 2 onward. A split two-step `profileOf` + `client` lookup
+    // would observe Right(profile) then None(client) and return InvalidState instead of 404.
+    def runCase[A](
+        op: KsqlUseCases[IO] => IO[Either[KuiError, A]]
+    ): IO[(Either[KuiError, A], Either[KuiError, A], Int)] =
+      for {
+        reads <- Ref.of[IO, Int](0)
+        logger <- FakeStructuredLogger[IO]
+        live = KsqlWiring.liveClusterSource[IO](
+          underlying,
+          reads.getAndUpdate(_ + 1).map {
+            case 0 => (_: ClusterId) => LiveClusterState.Present(readOnly = false)
+            case _ => (_: ClusterId) => LiveClusterState.Removed
+          }
+        )
+        guard = MutationGuard.make[IO](live, KsqlStatementSink.noop[IO], logger)
+        useCases = KsqlUseCases.make[IO](live, tokens, guard)
+        first <- op(useCases)
+        second <- op(useCases)
+        totalReads <- reads.get
+      } yield (first, second, totalReads)
+
+    for {
+      objectsCase <- runCase(_.objects(alice, cluster))
+      planCase <- runCase(_.plan(alice, cluster, "CREATE STREAM S (ID STRING);"))
+      execCase <- runCase(_.execute(alice, cluster, "CREATE STREAM S (ID STRING);", None))
+      streamCase <- runCase(_.stream(alice, cluster, "SELECT * FROM S EMIT CHANGES;"))
+    } yield List(objectsCase, planCase, execCase, streamCase).foreach { case (first, second, totalReads) =>
+      assert(first.isRight, s"expected first atomic resolve to succeed, got $first")
+      assertEquals(second.left.map(_.code), Left(ErrorCode.ClusterNotFound))
+      assertEquals(totalReads, 2, "each resolve must read live cluster state exactly once")
     }
   }
 }

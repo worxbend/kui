@@ -61,6 +61,13 @@ object MaskingEngine {
     def maskHeaders(headers: Map[String, String]): Map[String, String] =
       maskHeadersApplicable(valueRules, headers)
 
+    /** Masks a single header by name against this topic's value-scoped masking rules, returning `None` when a
+      * `Remove` rule drops the header.
+      */
+    def maskHeader(name: String, value: String): Option[String] =
+      if valueRules.isEmpty then Some(value)
+      else maskHeaderApplicable(valueRules, name, value)
+
     private def rulesFor(target: Target): List[MaskingRule] = target match {
       case Target.Key => keyRules
       case Target.Value => valueRules
@@ -113,10 +120,13 @@ object MaskingEngine {
     *
     * ==The fallback, which is the part that matters==
     *
-    * A payload labelled JSON that will not parse still gets the **text** form rather than being returned
-    * untouched. That case is reachable — a serde reporting a kind it did not verify, a truncated document —
-    * and the alternative is publishing in full the field the rule exists to hide, which is the one outcome
-    * masking may never have. Masking too much is recoverable; masking nothing is not.
+    * A payload labelled JSON that will not parse (or overflows the parser stack) fails closed rather than
+    * being returned untouched: if any applicable rule is `Remove`, it yields `""`; otherwise it applies the
+    * first applicable rule with `KeepEnds.none` forced for `Mask` so zero raw JSON bytes survive when field
+    * boundaries cannot be parsed. That case is reachable — a serde reporting a kind it did not verify, a
+    * truncated or deeply nested document — and the alternative is publishing in full the field the rule
+    * exists to hide, which is the one outcome masking may never have. Masking too much is recoverable;
+    * masking nothing is not.
     */
   def maskPayload(
       rules: List[MaskingRule],
@@ -154,6 +164,20 @@ object MaskingEngine {
   private def maskTextApplicable(applicable: List[MaskingRule], text: String): String =
     applicable.headOption.fold(text)(rule => maskString(rule.kind, text))
 
+  private def maskUnparseableJson(applicable: List[MaskingRule], text: String): String =
+    if applicable.exists(_.kind == MaskingKind.Remove) then ""
+    else
+      applicable.headOption.fold(text) { rule =>
+        rule.kind match {
+          case MaskingKind.Remove => ""
+          case MaskingKind.Replace(replacement) => replacement
+          case mask @ MaskingKind.Mask(chars, keep) =>
+            val strictMask: MaskingKind.Mask =
+              if keep == KeepEnds.none then mask else MaskingKind.Mask(chars, KeepEnds.none)
+            maskKeepingEnds(text, strictMask)
+        }
+      }
+
   private def maskPayloadApplicable(
       applicable: List[MaskingRule],
       kind: PayloadKind,
@@ -168,10 +192,10 @@ object MaskingEngine {
             parser.parse(text) match {
               case Right(json) =>
                 renderNoSpacesWithCapacity(maskJsonApplicable(applicable, json), text.length)
-              case Left(_) => maskTextApplicable(applicable, text)
+              case Left(_) => maskUnparseableJson(applicable, text)
             }
           catch {
-            case _: StackOverflowError => maskTextApplicable(applicable, text)
+            case _: StackOverflowError => maskUnparseableJson(applicable, text)
           }
       }
 
@@ -335,6 +359,21 @@ object MaskingEngine {
     loop(0, 0)
   }
 
+  @tailrec
+  private def maskHeaderApplicable(
+      applicable: List[MaskingRule],
+      name: String,
+      value: String
+  ): Option[String] =
+    applicable match {
+      case Nil => Some(value)
+      case rule :: tail =>
+        if !(isWholeValueRule(rule) || fieldMatches(rule, name)) then maskHeaderApplicable(tail, name, value)
+        // `Remove` on a header drops the header entirely, matching what it does to an object key.
+        else if rule.kind == MaskingKind.Remove then None
+        else maskHeaderApplicable(tail, name, maskString(rule.kind, value))
+    }
+
   private def maskHeadersApplicable(
       applicable: List[MaskingRule],
       headers: Map[String, String]
@@ -342,18 +381,7 @@ object MaskingEngine {
     if applicable.isEmpty || headers.isEmpty then headers
     else
       headers.flatMap { (name, value) =>
-        @tailrec
-        def applyRules(remaining: List[MaskingRule], current: String): Option[String] =
-          remaining match {
-            case Nil => Some(current)
-            case rule :: tail =>
-              if !(isWholeValueRule(rule) || fieldMatches(rule, name)) then applyRules(tail, current)
-              // `Remove` on a header drops the header entirely, matching what it does to an object key.
-              else if rule.kind == MaskingKind.Remove then None
-              else applyRules(tail, maskString(rule.kind, current))
-          }
-
-        applyRules(applicable, value).map(name -> _)
+        maskHeaderApplicable(applicable, name, value).map(name -> _)
       }
 
   // -------------------------------------------------------------------------------------------

@@ -174,28 +174,25 @@ object MetricsUseCases {
       private def answer[A, B](cluster: ClusterId)(
           of: (MetricsSourcePort[F], Instant) => F[Either[KuiError, A]]
       )(measured: (A, Instant) => MetricsReading[B]): F[Either[KuiError, MetricsReading[B]]] =
-        sources.profile(cluster).flatMap {
+        sources.resolve(cluster).flatMap {
           case None => SourceAccess.unknownCluster(cluster).asLeft[MetricsReading[B]].pure[F]
 
-          case Some(profile) =>
-            sources.source(cluster).flatMap {
-              // No collector to ask. Which sentence applies is decided by what the operator configured and
-              // by what the adapter could make of it, never by this layer — see `SourceAccess.explain`.
-              case None =>
-                (MetricsReading.NotMeasured(SourceAccess.explain(profile)): MetricsReading[B])
-                  .asRight[KuiError]
-                  .pure[F]
+          // No collector to ask. Which sentence applies is decided by what the operator configured and
+          // by what the adapter could make of it, never by this layer — see `SourceAccess.explain`.
+          case Some((profile, None)) =>
+            (MetricsReading.NotMeasured(SourceAccess.explain(profile)): MetricsReading[B])
+              .asRight[KuiError]
+              .pure[F]
 
-              case Some(port) =>
-                Clock[F].realTimeInstant.flatMap { now =>
-                  of(port, now).map { got =>
-                    val reading: MetricsReading[B] = got match {
-                      case Right(value) => measured(value, now)
-                      case Left(failure) => MetricsReading.Unreadable(failure, now)
-                    }
-                    reading.asRight[KuiError]
-                  }
+          case Some((_, Some(port))) =>
+            Clock[F].realTimeInstant.flatMap { now =>
+              of(port, now).map { got =>
+                val reading: MetricsReading[B] = got match {
+                  case Right(value) => measured(value, now)
+                  case Left(failure) => MetricsReading.Unreadable(failure, now)
                 }
+                reading.asRight[KuiError]
+              }
             }
         }
     }

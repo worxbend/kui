@@ -45,48 +45,98 @@ final class PreparedMatch private (matcher: TrackMatch, compiled: Option[Pattern
     * non-positive budget returns `false` immediately without invoking the regex engine, and duplicate headers
     * share the single deadline rather than receiving a fresh budget each.
     */
-  def matchesWithin(record: DecodedRecord, maxDurationNanos: Long): Boolean = {
-    val subjects: List[String] =
-      matcher.source match {
-        case MatchSource.Value => Option.unless(record.value.absent)(record.value.text).toList
-        case MatchSource.Key => Option.unless(record.key.absent)(record.key.text).toList
-        case MatchSource.Header(name) =>
-          record.headers.collect { case RenderedHeader(key, value) if key == name => value }
-      }
+  def matchesWithin(record: DecodedRecord, maxDurationNanos: Long): Boolean =
+    matcher.source match {
+      case MatchSource.Value => matchesPayload(record.value, maxDurationNanos)
+      case MatchSource.Key => matchesPayload(record.key, maxDurationNanos)
+      case MatchSource.Header(name) => matchesHeaders(name, record.headers, maxDurationNanos)
+    }
 
+  private def matchesPayload(payload: Decoded, maxDurationNanos: Long): Boolean =
+    if payload.absent then
+      matcher.operator match {
+        case MatchOperator.NotContains | MatchOperator.NotEquals => true
+        case MatchOperator.Contains | MatchOperator.Equals | MatchOperator.Regex => false
+      }
+    else {
+      val text = payload.text
+      matcher.operator match {
+        case MatchOperator.Contains => text.contains(matcher.value)
+        case MatchOperator.NotContains => !text.contains(matcher.value)
+        case MatchOperator.Equals => text == matcher.value
+        case MatchOperator.NotEquals => text != matcher.value
+        // A pattern that failed to compile cannot happen here — `TrackQuery.of` refuses the request — and is
+        // still answered rather than thrown, because a matcher that threw would fail a scan at its millionth
+        // record with the first 999,999 already delivered.
+        case MatchOperator.Regex =>
+          if maxDurationNanos <= 0L then false
+          else
+            compiled.exists { pattern =>
+              val clampedNanos = math.min(maxDurationNanos, PreparedMatch.MaxBudgetNanos)
+              val deadline = System.nanoTime() + clampedNanos
+              if System.nanoTime() - deadline > 0L || Thread.currentThread().isInterrupted then false
+              else find(pattern, text, deadline)
+            }
+      }
+    }
+
+  private def matchesHeaders(
+      name: String,
+      headers: List[RenderedHeader],
+      maxDurationNanos: Long
+  ): Boolean =
     matcher.operator match {
-      case MatchOperator.Contains => subjects.exists(_.contains(matcher.value))
-      case MatchOperator.NotContains => !subjects.exists(_.contains(matcher.value))
-      case MatchOperator.Equals => subjects.contains(matcher.value)
-      case MatchOperator.NotEquals => !subjects.contains(matcher.value)
+      case MatchOperator.Contains => anyHeaderContains(name, headers, matcher.value)
+      case MatchOperator.NotContains => !anyHeaderContains(name, headers, matcher.value)
+      case MatchOperator.Equals => anyHeaderEquals(name, headers, matcher.value)
+      case MatchOperator.NotEquals => !anyHeaderEquals(name, headers, matcher.value)
       // A pattern that failed to compile cannot happen here — `TrackQuery.of` refuses the request — and is
       // still answered rather than thrown, because a matcher that threw would fail a scan at its millionth
       // record with the first 999,999 already delivered.
       case MatchOperator.Regex =>
-        if maxDurationNanos <= 0L then false
+        if maxDurationNanos <= 0L || headers.isEmpty then false
         else
           compiled.exists { pattern =>
             val clampedNanos = math.min(maxDurationNanos, PreparedMatch.MaxBudgetNanos)
             val deadline = System.nanoTime() + clampedNanos
-            findAny(pattern, subjects, deadline)
+            findAnyHeader(pattern, name, headers, deadline)
           }
     }
-  }
 
-  /** Evaluates `pattern` across every subject of one record under a single shared `deadline`. */
-  private def findAny(pattern: Pattern, subjects: List[String], deadline: Long): Boolean = {
-    @tailrec
-    def loop(remaining: List[String]): Boolean =
-      remaining match {
-        case Nil => false
-        case _ if System.nanoTime() - deadline > 0L || Thread.currentThread().isInterrupted => false
-        case text :: tail =>
-          if find(pattern, text, deadline) then true
-          else loop(tail)
-      }
+  @tailrec
+  private def anyHeaderContains(name: String, remaining: List[RenderedHeader], needle: String): Boolean =
+    remaining match {
+      case Nil => false
+      case header :: tail =>
+        if header.key == name && header.value.contains(needle) then true
+        else anyHeaderContains(name, tail, needle)
+    }
 
-    loop(subjects)
-  }
+  @tailrec
+  private def anyHeaderEquals(name: String, remaining: List[RenderedHeader], expected: String): Boolean =
+    remaining match {
+      case Nil => false
+      case header :: tail =>
+        if header.key == name && header.value == expected then true
+        else anyHeaderEquals(name, tail, expected)
+    }
+
+  /** Evaluates `pattern` across every matching header of one record under a single shared `deadline`. */
+  @tailrec
+  private def findAnyHeader(
+      pattern: Pattern,
+      name: String,
+      remaining: List[RenderedHeader],
+      deadline: Long
+  ): Boolean =
+    remaining match {
+      case Nil => false
+      case header :: tail =>
+        if header.key != name then findAnyHeader(pattern, name, tail, deadline)
+        else if System.nanoTime() - deadline > 0L || Thread.currentThread().isInterrupted then false
+        else if find(pattern, header.value, deadline) then true
+        else findAnyHeader(pattern, name, tail, deadline)
+    }
 
   /** Runs the match under a shared wall-clock deadline rather than trusting the pattern to terminate.
     *
@@ -170,24 +220,23 @@ object PreparedMatch {
       deadline: Long
   ) extends CharSequence {
 
-    private def guarded[A](value: => A): A =
+    private def checkDeadline(): Unit =
       if System.nanoTime() - deadline > 0L || Thread.currentThread().isInterrupted then
         break(false)(using label)
-      else value
 
     def length(): Int = len
 
-    def charAt(index: Int): Char =
-      guarded {
-        val checked = Objects.checkIndex(index, len)
-        text.charAt(offset + checked)
-      }
+    def charAt(index: Int): Char = {
+      checkDeadline()
+      val checked = Objects.checkIndex(index, len)
+      text.charAt(offset + checked)
+    }
 
-    def subSequence(start: Int, end: Int): CharSequence =
-      guarded {
-        val checkedStart = Objects.checkFromToIndex(start, end, len)
-        new DeadlineGuardedInput(text, offset + checkedStart, end - checkedStart, label, deadline)
-      }
+    def subSequence(start: Int, end: Int): CharSequence = {
+      checkDeadline()
+      val checkedStart = Objects.checkFromToIndex(start, end, len)
+      new DeadlineGuardedInput(text, offset + checkedStart, end - checkedStart, label, deadline)
+    }
 
     override def toString: String = text.substring(offset, offset + len)
   }

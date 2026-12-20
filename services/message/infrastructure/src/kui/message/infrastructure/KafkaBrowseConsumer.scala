@@ -113,21 +113,29 @@ final class KafkaBrowseConsumer[F[_]: Async] private (
 
   def poll(timeout: FiniteDuration): F[Either[KuiError, List[RawRecord]]] =
     attempt("poll") {
-      consumer
-        .poll(java.time.Duration.ofMillis(timeout.toMillis))
-        .asScala
-        .toList
-        .map(rawRecordOf)
+      val iter = consumer.poll(java.time.Duration.ofMillis(timeout.toMillis)).iterator()
+      if !iter.hasNext then Nil
+      else {
+        val builder = List.newBuilder[RawRecord]
+        while iter.hasNext do {
+          val _ = builder += rawRecordOf(iter.next())
+        }
+        builder.result()
+      }
     }
 
   def positions: F[Either[KuiError, Map[PartitionId, Long]]] =
     attempt("position") {
-      consumer
-        .assignment()
-        .asScala
-        .toList
-        .map(partition => PartitionId.unsafe(partition.partition) -> consumer.position(partition))
-        .toMap
+      val iter = consumer.assignment().iterator()
+      if !iter.hasNext then Map.empty[PartitionId, Long]
+      else {
+        val builder = Map.newBuilder[PartitionId, Long]
+        while iter.hasNext do {
+          val partition = iter.next()
+          val _ = builder += (PartitionId.unsafe(partition.partition) -> consumer.position(partition))
+        }
+        builder.result()
+      }
     }
 
   /** One blocking consumer call, woken rather than abandoned when its fiber is cancelled.
@@ -328,11 +336,25 @@ object KafkaBrowseConsumer {
     * has to be taught to read, and the absence is already visible in the payload itself.
     */
   private[infrastructure] def rawRecordOf(record: ConsumerRecord[Array[Byte], Array[Byte]]): RawRecord = {
-    val headers = record
-      .headers()
-      .asScala
-      .toList
-      .map(header => RawHeader(header.key, Option(header.value)))
+    val headerIter = record.headers().iterator()
+    var headersSize = 0
+    val headers: List[RawHeader] =
+      if !headerIter.hasNext then Nil
+      else {
+        val builder = List.newBuilder[RawHeader]
+        while headerIter.hasNext do {
+          val header = headerIter.next()
+          val headerKey = header.key
+          val headerValue = Option(header.value)
+          val valueLen = headerValue match {
+            case Some(bytes) => bytes.length
+            case None => 0
+          }
+          headersSize += Utils.utf8Length(headerKey) + valueLen
+          val _ = builder += RawHeader(headerKey, headerValue)
+        }
+        builder.result()
+      }
 
     RawRecord(
       partition = PartitionId.unsafe(record.partition),
@@ -344,7 +366,7 @@ object KafkaBrowseConsumer {
       headers = headers,
       keySize = math.max(0, record.serializedKeySize),
       valueSize = math.max(0, record.serializedValueSize),
-      headersSize = headers.map(header => Utils.utf8Length(header.key) + header.value.fold(0)(_.length)).sum
+      headersSize = headersSize
     )
   }
 

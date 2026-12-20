@@ -450,4 +450,61 @@ final class ClusterSnapshotsSuite extends munit.CatsEffectSuite {
       result <- refreshOne(admin, TopologyFixtures.allFeatures, logger)
     } yield assert(result.isRight, "a cluster that will not answer an optional call still renders")
   }
+
+  test("tuningUptimeSamplesHandlesSubMillisecondNonPositiveAndOverflowRatiosSafely") {
+    val base = ClusterSnapshots.Tuning(
+      refreshInterval = 30.seconds,
+      capabilityInterval = 1.hour,
+      sweepInterval = 1.minute,
+      uptimeWindow = 6.hours,
+      uptimeStep = 1.minute
+    )
+
+    assertEquals(base.uptimeSamples, 360)
+    assertEquals(base.copy(uptimeWindow = 61.seconds, uptimeStep = 30.seconds).uptimeSamples, 3)
+    assertEquals(base.copy(uptimeWindow = 500.microseconds, uptimeStep = 100.microseconds).uptimeSamples, 5)
+    assertEquals(base.copy(uptimeWindow = 550.microseconds, uptimeStep = 100.microseconds).uptimeSamples, 6)
+    assertEquals(base.copy(uptimeWindow = Duration.Zero, uptimeStep = 1.minute).uptimeSamples, 1)
+    assertEquals(base.copy(uptimeWindow = 6.hours, uptimeStep = Duration.Zero).uptimeSamples, 1)
+    assertEquals(
+      base.copy(uptimeWindow = 6.hours, uptimeStep = FiniteDuration(-1L, SECONDS)).uptimeSamples,
+      1
+    )
+    assertEquals(base.copy(uptimeWindow = 100.days, uptimeStep = 1.nanosecond).uptimeSamples, Int.MaxValue)
+  }
+
+  test("tuningFromValidatesPositiveDurationsAndWindowAtLeastStep") {
+    val valid = ClusterSnapshots.Tuning.from(
+      refreshInterval = 30.seconds,
+      capabilityInterval = 1.hour,
+      sweepInterval = 1.minute,
+      uptimeWindow = 6.hours,
+      uptimeStep = 1.minute
+    )
+    assert(valid.isRight, valid.toString)
+
+    val allNonPositive = ClusterSnapshots.Tuning.from(
+      refreshInterval = Duration.Zero,
+      capabilityInterval = FiniteDuration(-1L, SECONDS),
+      sweepInterval = Duration.Zero,
+      uptimeWindow = Duration.Zero,
+      uptimeStep = FiniteDuration(-5L, MILLISECONDS)
+    )
+    assertEquals(
+      allNonPositive.left.toOption.map(_.details.flatMap(_.field).toSet),
+      Some(Set("refreshInterval", "capabilityInterval", "sweepInterval", "uptimeWindow", "uptimeStep"))
+    )
+
+    val windowSmallerThanStep = ClusterSnapshots.Tuning.from(
+      refreshInterval = 30.seconds,
+      capabilityInterval = 1.hour,
+      sweepInterval = 1.minute,
+      uptimeWindow = 30.seconds,
+      uptimeStep = 1.minute
+    )
+    assertEquals(
+      windowSmallerThanStep.left.toOption.map(_.details.flatMap(_.field)),
+      Some(List("uptimeWindow"))
+    )
+  }
 }

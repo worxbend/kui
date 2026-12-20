@@ -1,6 +1,7 @@
 package kui.ksql.infrastructure
 
 import scala.concurrent.duration.{Duration, FiniteDuration}
+import scala.util.control.NonFatal
 
 import cats.effect.kernel.{Async, Resource}
 import cats.effect.syntax.all.*
@@ -127,19 +128,21 @@ final class KsqlHttp[F[_]: Async](
       .flatMap { channel =>
         Stream
           .eval(
-            credentials.authenticateStream(
-              basicRequest
-                .post(streamRoot.addPath(QueryPath))
-                .body(payloadFor(statement.canonical))
-                .contentType(MediaType)
-                .header("Accept", MediaType)
-                // Push queries may stop reading before HTTP chunk EOF (on QueryFrame.Ended, in-stream
-                // error, or downstream close); forbid keep-alive reuse so a half-read chunked socket is
-                // always shut down rather than recycled into the streaming pool.
-                .header("Connection", "close")
-                .followRedirects(false)
-                .readTimeout(Duration.Inf)
-                .response(streamResponseAs(channel))
+            Async[F].defer(
+              credentials.authenticateStream(
+                basicRequest
+                  .post(streamRoot.addPath(QueryPath))
+                  .body(payloadFor(statement.canonical))
+                  .contentType(MediaType)
+                  .header("Accept", MediaType)
+                  // Push queries may stop reading before HTTP chunk EOF (on QueryFrame.Ended, in-stream
+                  // error, or downstream close); forbid keep-alive reuse so a half-read chunked socket is
+                  // always shut down rather than recycled into the streaming pool.
+                  .header("Connection", "close")
+                  .followRedirects(false)
+                  .readTimeout(Duration.Inf)
+                  .response(streamResponseAs(channel))
+              )
             )
           )
           .flatMap {
@@ -261,42 +264,45 @@ final class KsqlHttp[F[_]: Async](
       request: Request[Either[String, String]],
       maxResponseBytes: Long
   ): F[Either[KuiError, String]] =
-    credentials
-      .authenticate(
-        request
-          .header("Accept", MediaType)
-          .followRedirects(false)
-          .maxResponseBodyLength(maxResponseBytes)
-          .response(asStringAlways)
+    Async[F]
+      .defer(
+        credentials
+          .authenticate(
+            request
+              .header("Accept", MediaType)
+              .followRedirects(false)
+              .maxResponseBodyLength(maxResponseBytes)
+              .response(asStringAlways)
+          )
+          .flatMap {
+            case Left(error) => error.asLeft[String].pure[F]
+            case Right(authenticated) =>
+              authenticated
+                .send(calls)
+                .map { response =>
+                  // Http4sBackend enforces `maxResponseBodyLength` stream-wise before materialization;
+                  // keep a defensive UTF-8 byte check for BackendStub and non-streaming transports.
+                  if UpstreamClient.exceedsUtf8ByteLimit(response.body, maxResponseBytes) then
+                    Left(responseTooLarge(maxResponseBytes))
+                  else if response.code.isSuccess then Right(response.body)
+                  else Left(errorFrom(response.code, response.body))
+                }
+          }
       )
-      .flatMap {
-        case Left(error) => error.asLeft[String].pure[F]
-        case Right(authenticated) =>
-          authenticated
-            .send(calls)
-            .map { response =>
-              // Http4sBackend enforces `maxResponseBodyLength` stream-wise before materialization;
-              // keep a defensive UTF-8 byte check for BackendStub and non-streaming transports.
-              if UpstreamClient.exceedsUtf8ByteLimit(response.body, maxResponseBytes) then
-                Left(responseTooLarge(maxResponseBytes))
-              else if response.code.isSuccess then Right(response.body)
-              else Left(errorFrom(response.code, response.body))
-            }
-            .recover {
-              // Response-limit violations wrapped by UpstreamClient carry a private marker and must be
-              // classified as ErrorCode.UpstreamKsql before the generic UpstreamFailure arm.
-              case failure: UpstreamFailure if UpstreamClient.isResponseLimitFailure(failure) =>
-                Left(responseTooLarge(maxResponseBytes))
-              case failure if UpstreamClient.isResponseLimitCause(failure) =>
-                Left(responseTooLarge(maxResponseBytes))
-              // The resilient backend carries its typed error inside this one exception rather than losing
-              // it in a message. A response past `maxResponseBytes` is reported the same way a malformed one
-              // is, because both are "ksqlDB answered something this call cannot use", not an unreachable
-              // upstream. Anything else is genuinely unexpected and is reported as an upstream that did not
-              // produce a response, which is the honest description.
-              case UpstreamFailure(error) => Left(error)
-              case failure: Exception => Left(thrown(failure))
-            }
+      .recover {
+        // Response-limit violations wrapped by UpstreamClient carry a private marker and must be
+        // classified as ErrorCode.UpstreamKsql before the generic UpstreamFailure arm.
+        case failure: UpstreamFailure if UpstreamClient.isResponseLimitFailure(failure) =>
+          Left(responseTooLarge(maxResponseBytes))
+        case failure if UpstreamClient.isResponseLimitCause(failure) =>
+          Left(responseTooLarge(maxResponseBytes))
+        // The resilient backend carries its typed error inside this one exception rather than losing
+        // it in a message. A response past `maxResponseBytes` is reported the same way a malformed one
+        // is, because both are "ksqlDB answered something this call cannot use", not an unreachable
+        // upstream. Anything else is genuinely unexpected and is reported as an upstream that did not
+        // produce a response, which is the honest description.
+        case UpstreamFailure(error) => Left(error)
+        case NonFatal(failure) => Left(thrown(failure))
       }
 
   private def responseTooLarge(limit: Long): KuiError =

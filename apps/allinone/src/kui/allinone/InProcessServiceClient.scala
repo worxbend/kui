@@ -1,12 +1,21 @@
 package kui.allinone
 
-import scala.concurrent.duration.FiniteDuration
+import java.util.concurrent.atomic.AtomicReference
 
-import cats.effect.kernel.Async
+import scala.concurrent.duration.FiniteDuration
+import scala.util.control.NonFatal
+
+import cats.effect.kernel.{Async, Outcome, Resource}
+import cats.effect.syntax.all.*
+import cats.syntax.all.*
+import org.typelevel.otel4s.Attribute
+import org.typelevel.otel4s.trace.{Span, SpanKind, Tracer}
+import sttp.capabilities.Effect
 import sttp.capabilities.fs2.Fs2Streams
-import sttp.client4.StreamBackend
 import sttp.client4.impl.cats.implicits.*
 import sttp.client4.testing.StreamBackendStub
+import sttp.client4.wrappers.DelegateBackend
+import sttp.client4.{GenericRequest, Response, StreamBackend}
 import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.interceptor.Interceptor
 import sttp.tapir.server.stub4.TapirStreamStubInterpreter
@@ -15,6 +24,7 @@ import kui.config.UpstreamServiceConfig
 import kui.gateway.api.client.SttpServiceClient
 import kui.gateway.application.client.ServiceClient
 import kui.kernel.ServiceId
+import kui.observability.{KuiInterceptors, MetricNames, Telemetry, UpstreamInstrumentation, UpstreamOutcome}
 import kui.security.PrincipalCodec
 
 /** The second `ServiceClient[F]`: one service, called without a socket.
@@ -114,4 +124,159 @@ object InProcessServiceClient {
       stubBackend[F](serverEndpoints, interceptors),
       callTimeout
     )
+
+  /** Builds an in-process client with W3C `traceparent` propagation so downstream service server spans join
+    * the active gateway trace instead of starting disconnected root traces (ADR-005 transport parity).
+    */
+  def make[F[_]: Async](
+      service: ServiceId,
+      serverEndpoints: List[ServerEndpoint[Fs2Streams[F], F]],
+      interceptors: List[Interceptor[F]],
+      principals: PrincipalCodec[F],
+      telemetry: Telemetry[F]
+  ): ServiceClient[F] =
+    make[F](
+      service,
+      serverEndpoints,
+      interceptors,
+      principals,
+      telemetry,
+      UpstreamServiceConfig.DefaultTimeout
+    )
+
+  /** Builds an in-process client with W3C `traceparent` propagation and an explicit per-call timeout. */
+  def make[F[_]: Async](
+      service: ServiceId,
+      serverEndpoints: List[ServerEndpoint[Fs2Streams[F], F]],
+      interceptors: List[Interceptor[F]],
+      principals: PrincipalCodec[F],
+      telemetry: Telemetry[F],
+      callTimeout: FiniteDuration
+  ): ServiceClient[F] =
+    SttpServiceClient.over[F](
+      service,
+      baseUrlFor(service),
+      principals,
+      tracedBackend[F](service, stubBackend[F](serverEndpoints, interceptors), telemetry),
+      callTimeout
+    )
+
+  private def tracedBackend[F[_]: Async](
+      service: ServiceId,
+      delegate: StreamBackend[F, Fs2Streams[F]],
+      telemetry: Telemetry[F]
+  ): StreamBackend[F, Fs2Streams[F]] =
+    new TracingStreamBackend[F](service, delegate, telemetry)
+
+  /** Lightweight `StreamBackend` wrapper that opens a `Client` span and injects W3C `traceparent` on outgoing
+    * in-process requests (both finite and streaming) when none is already present, while isolating telemetry
+    * failures so tracing issues never break or leak service calls.
+    */
+  final private class TracingStreamBackend[F[_]: Async](
+      service: ServiceId,
+      delegate: StreamBackend[F, Fs2Streams[F]],
+      telemetry: Telemetry[F]
+  ) extends DelegateBackend[F, Fs2Streams[F]](delegate)
+      with StreamBackend[F, Fs2Streams[F]] {
+
+    private val scope: String = s"kui.${KuiInterceptors.contextOf(service.value)}.upstream"
+    private val cachedTracer = new AtomicReference[Option[Tracer[F]]](None)
+
+    private def resolveTracer: F[Option[Tracer[F]]] =
+      Async[F].delay(cachedTracer.get()).flatMap {
+        case found @ Some(_) => Async[F].pure(found)
+        case None =>
+          Async[F].defer(telemetry.tracer(scope)).attempt.flatMap {
+            case Right(tracer) =>
+              Async[F].delay {
+                val _ = cachedTracer.compareAndSet(None, Some(tracer))
+                cachedTracer.get().orElse(Some(tracer))
+              }
+            case Left(NonFatal(_)) => Async[F].pure(None)
+            case Left(fatal) => Async[F].raiseError(fatal)
+          }
+      }
+
+    override def send[T](request: GenericRequest[T, Fs2Streams[F] & Effect[F]]): F[Response[T]] =
+      if request.headers.exists(_.is(UpstreamInstrumentation.TraceparentHeader)) then delegate.send(request)
+      else
+        resolveTracer.flatMap {
+          case None => delegate.send(request)
+          case Some(tracer) =>
+            val spanName = s"${request.method.method} ${service.value}"
+            Async[F].uncancelable { poll =>
+              Async[F]
+                .defer(
+                  tracer
+                    .spanBuilder(spanName)
+                    .withSpanKind(SpanKind.Client)
+                    .build
+                    .resource
+                    .allocatedCase
+                )
+                .attempt
+                .flatMap {
+                  case Left(NonFatal(_)) => poll(delegate.send(request))
+                  case Left(fatal) => Async[F].raiseError(fatal)
+                  case Right((spanRes, release)) =>
+                    val span = spanRes.span
+                    val propagated =
+                      try withTraceparent(request, span)
+                      catch { case NonFatal(_) => request }
+                    val call =
+                      try spanRes.trace(delegate.send(propagated))
+                      catch { case NonFatal(_) => delegate.send(propagated) }
+
+                    poll(call).guaranteeCase { exit =>
+                      val recordAttrs = Async[F]
+                        .defer(
+                          outcomeOf(exit).flatMap(value =>
+                            span.addAttributes(
+                              Attribute(MetricNames.Attr.Upstream, service.value),
+                              Attribute(MetricNames.Attr.Outcome, value.wire)
+                            )
+                          )
+                        )
+                        .recover { case NonFatal(_) => () }
+
+                      val exitCase = exit match {
+                        case Outcome.Succeeded(_) => Resource.ExitCase.Succeeded
+                        case Outcome.Errored(error) => Resource.ExitCase.Errored(error)
+                        case Outcome.Canceled() => Resource.ExitCase.Canceled
+                      }
+
+                      val releaseSpan = Async[F]
+                        .defer(release(exitCase))
+                        .recover { case NonFatal(_) => () }
+
+                      recordAttrs *> releaseSpan
+                    }
+                }
+            }
+        }
+
+    private def outcomeOf[T](exit: Outcome[F, Throwable, Response[T]]): F[UpstreamOutcome] =
+      exit match {
+        case Outcome.Succeeded(fa) =>
+          fa.map(response => UpstreamInstrumentation.outcomeOf(Right(response.code.code)))
+        case Outcome.Errored(error) =>
+          Async[F].pure(UpstreamInstrumentation.outcomeOf(Left(error)))
+        case Outcome.Canceled() =>
+          Async[F].pure(UpstreamOutcome.Canceled)
+      }
+
+    private def withTraceparent[T](
+        request: GenericRequest[T, Fs2Streams[F] & Effect[F]],
+        span: Span[F]
+    ): GenericRequest[T, Fs2Streams[F] & Effect[F]] = {
+      val context = span.context
+      if !context.isValid || request.headers.exists(_.is(UpstreamInstrumentation.TraceparentHeader)) then
+        request
+      else {
+        val flags = if context.isSampled then "01" else "00"
+        val value = s"00-${context.traceIdHex}-${context.spanIdHex}-$flags"
+        request.header(UpstreamInstrumentation.TraceparentHeader, value)
+      }
+    }
+  }
 }

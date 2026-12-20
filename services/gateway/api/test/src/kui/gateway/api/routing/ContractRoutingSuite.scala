@@ -551,4 +551,46 @@ final class ContractRoutingSuite extends CatsEffectSuite {
       )
     }
   }
+
+  test(
+    "proxy isolates failing or throwing fallback capability reporting and preserves upstream error status"
+  ) {
+    import kui.contracts.capability.{CapabilityChange, CapabilityEntry}
+
+    val down = InfrastructureError.Unreachable("cluster", "connection refused")
+
+    def runCase(reportFail: () => IO[Unit]) =
+      for {
+        shouldFail <- Ref.of[IO, Boolean](false)
+        failingRegistry = new CapabilityRegistry[IO] {
+          def snapshot: IO[Map[CapabilityKey, CapabilityState]] = IO.pure(Map.empty)
+          def entries: IO[List[CapabilityEntry]] = IO.pure(Nil)
+          def state(key: CapabilityKey): IO[CapabilityState] = IO.pure(CapabilityState.Available)
+          def changes: Stream[IO, CapabilityChange] = Stream.empty
+          def subscribe: Resource[IO, Stream[IO, CapabilityChange]] = Resource.pure(Stream.empty)
+          def report(key: CapabilityKey, state: CapabilityState, name: Option[String]): IO[Unit] =
+            shouldFail.get.flatMap {
+              case true => reportFail()
+              case false => IO.unit
+            }
+          def probeNow(service: ServiceId): IO[Unit] = IO.unit
+          def attachProbe(probe: ServiceId => IO[Unit]): IO[Unit] = IO.unit
+        }
+        signal <- CapabilitySignals.make[IO](RegistryConfig.Default, failingRegistry, List(cluster))
+        _ <- shouldFail.set(true)
+        (rawClient, _) <- stubClient(answer = Left(down))
+        response <- GatewayTestServer
+          .resource(extraRoutes = derived(rawClient, signal))
+          .use(_.get("/api/v1/clusters"))
+      } yield response
+
+    for {
+      asyncResp <- runCase(() => IO.raiseError(new RuntimeException("registry F-failure")))
+      syncResp <- runCase(() => throw new IllegalStateException("registry sync throw"))
+    } yield List("async" -> asyncResp, "sync" -> syncResp).foreach { case (label, response) =>
+      assertEquals(response.code.code, 503, s"$label -> ${response.body}")
+      val envelope = decode[ErrorEnvelope](response.body).fold(e => fail(e.getMessage), identity)
+      assertEquals(envelope.code, "KUI-UPSTREAM-UNAVAILABLE", label)
+    }
+  }
 }

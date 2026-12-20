@@ -2,6 +2,8 @@ package kui.security.rbac
 
 import java.util.Locale
 
+import scala.annotation.tailrec
+
 import kui.kernel.{ClusterId, RoleName}
 
 /** Where a role's subjects came from, so that "the group `platform`" from GitHub and "the group `platform`"
@@ -74,11 +76,52 @@ final case class Subject(provider: Provider, kind: SubjectKind, value: String, i
 
   def matches(candidate: String): Boolean =
     if isRegex then pattern.exists(_.matches(candidate))
-    else value.equalsIgnoreCase(candidate)
+    else Subject.equalsIgnoreCaseSafe(value, candidate)
 }
 
 object Subject {
   given CanEqual[Subject, Subject] = CanEqual.derived
+
+  /** Locale- and cross-script-safe case-insensitive equality.
+    *
+    * Folds ASCII letters (`'A'..'Z'` <-> `'a'..'z'`) only against ASCII letters and never folds a non-ASCII
+    * character onto an ASCII character (blocking homoglyphs such as `U+0131`, `U+0130`, `U+017F`, and
+    * `U+212A` from spoofing ASCII subjects), while preserving non-ASCII case pairs like `'Ä'`/`'ä'`.
+    */
+  private[rbac] def equalsIgnoreCaseSafe(left: String, right: String): Boolean = {
+    val len = left.length
+    if len != right.length then false
+    else {
+      @tailrec
+      def loop(index: Int): Boolean =
+        if index >= len then true
+        else if charsEqualIgnoreCase(left.charAt(index), right.charAt(index)) then loop(index + 1)
+        else false
+
+      loop(0)
+    }
+  }
+
+  private def isAscii(c: Char): Boolean = c <= 0x7f
+
+  private def foldAsciiLower(c: Char): Char =
+    if c >= 'A' && c <= 'Z' then (c + 32).toChar else c
+
+  private def charsEqualIgnoreCase(a: Char, b: Char): Boolean =
+    if a == b then true
+    else if isAscii(a) && isAscii(b) then foldAsciiLower(a) == foldAsciiLower(b)
+    else if isAscii(a) || isAscii(b) then false
+    else {
+      val upperA = Character.toUpperCase(a)
+      val upperB = Character.toUpperCase(b)
+      if isAscii(upperA) || isAscii(upperB) then false
+      else if upperA == upperB then true
+      else {
+        val lowerA = Character.toLowerCase(upperA)
+        val lowerB = Character.toLowerCase(upperB)
+        !isAscii(lowerA) && !isAscii(lowerB) && lowerA == lowerB
+      }
+    }
 }
 
 /** What one identity provider said about the person signing in: their login name, their groups, their

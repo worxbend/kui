@@ -40,7 +40,10 @@ final class CapabilityReportingServiceClient[F[_]: Async] private (
       ctx: CallContext
   ): F[Either[KuiError, O]] =
     delegate.call(endpoint, input)(ctx).flatTap {
-      case Left(infra: InfrastructureError) => signals.reportTransportFailure(service, infra)
+      case Left(infra: InfrastructureError) =>
+        Async[F]
+          .defer(signals.reportTransportFailure(service, infra))
+          .recover { case NonFatal(_) => () }
       case _ => Async[F].unit
     }
 
@@ -112,29 +115,31 @@ object CapabilityReportingServiceClient {
       service: ServiceId,
       signals: CapabilitySignals[F],
       cause: Throwable
-  ): F[Unit] = {
-    val report: F[Unit] = cause match {
-      case typed: TypedStreamRejection if typed.isLocalRefusal =>
-        Async[F].unit
-      case typed: TypedStreamRejection =>
-        signals.reportTransportFailure(service, typed.error)
-      case UpstreamFailure(typed) =>
-        signals.reportTransportFailure(service, typed)
-      case _: CancellationException =>
-        Async[F].unit
-      case other
-          if UpstreamClient.isTransportRefusalCause(other) ||
-            UpstreamClient.isAddressRejectedCause(other) =>
-        Async[F].unit
-      case NonFatal(other) =>
-        val infra =
-          if UpstreamInstrumentation.isTimeoutCause(other) then InfrastructureError.Timeout(service.value, 0L)
-          else InfrastructureError.Unreachable(service.value, UpstreamClient.safeFailureCause(other))
-        signals.reportTransportFailure(service, infra)
-      case _ =>
-        Async[F].unit
-    }
-
-    report.recover { case NonFatal(_) => () }
-  }
+  ): F[Unit] =
+    Async[F]
+      .defer {
+        cause match {
+          case typed: TypedStreamRejection if typed.isLocalRefusal =>
+            Async[F].unit
+          case typed: TypedStreamRejection =>
+            signals.reportTransportFailure(service, typed.error)
+          case UpstreamFailure(typed) =>
+            signals.reportTransportFailure(service, typed)
+          case _: CancellationException =>
+            Async[F].unit
+          case other
+              if UpstreamClient.isTransportRefusalCause(other) ||
+                UpstreamClient.isAddressRejectedCause(other) =>
+            Async[F].unit
+          case NonFatal(other) =>
+            val infra =
+              if UpstreamInstrumentation.isTimeoutCause(other) then
+                InfrastructureError.Timeout(service.value, 0L)
+              else InfrastructureError.Unreachable(service.value, UpstreamClient.safeFailureCause(other))
+            signals.reportTransportFailure(service, infra)
+          case _ =>
+            Async[F].unit
+        }
+      }
+      .recover { case NonFatal(_) => () }
 }

@@ -1,7 +1,9 @@
 package kui.connect.api
 
 import cats.effect.IO
+import cats.syntax.all.*
 import munit.CatsEffectSuite
+import org.typelevel.log4cats.StructuredLogger
 
 import kui.connect.application.{ClusterConnectSource, ConnectProfileView}
 import kui.connect.contract.ConnectEndpoints
@@ -9,7 +11,7 @@ import kui.connect.domain.*
 import kui.contracts.capability.{CapabilityState, ClusterCapability, DegradedReason, ReasonCode}
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.{ClusterId, ConnectName, ConnectorName}
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** What the gateway is told this service can do, per cluster.
   *
@@ -306,6 +308,96 @@ final class ConnectCapabilitiesSuite extends CatsEffectSuite {
 
       assertEquals(blank(cluster).reason, Some("'payments': the Kafka Connect worker is unavailable"))
       assertEquals(normal(cluster).reason, Some(s"'payments': ${unreachable.message}"))
+    }
+  }
+
+  test("sanitizeReason redacts split-authority URL credentials") {
+    val splitError: KuiError = kui.kernel.error.InfrastructureError.Remote(
+      ErrorCode.UpstreamUnavailable,
+      "worker https://ops:pa/ss?w#ord@connect.internal:8083 failed",
+      Nil
+    )
+
+    report(List(profile(cluster, List(payments))), Map((cluster, payments) -> Left(splitError))).map {
+      answer =>
+        val reason = answer(cluster).reason.getOrElse(fail("expected degraded reason"))
+        assert(!reason.contains("pa/ss"), reason)
+        assert(!reason.contains("w#ord"), reason)
+        assert(reason.contains("https://***@connect.internal:8083"), reason)
+    }
+  }
+
+  test("a failing or synchronously throwing logger during probe failure never wipes out healthy clusters") {
+    val throwingLogger: StructuredLogger[IO] = new StructuredLogger[IO] {
+      private def boom: IO[Unit] = throw new RuntimeException("sync log sink failure")
+      def trace(message: => String): IO[Unit] = boom
+      def debug(message: => String): IO[Unit] = boom
+      def info(message: => String): IO[Unit] = boom
+      def warn(message: => String): IO[Unit] = boom
+      def error(message: => String): IO[Unit] = boom
+      def trace(t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(t: Throwable)(message: => String): IO[Unit] = boom
+      def info(t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(t: Throwable)(message: => String): IO[Unit] = boom
+      def error(t: Throwable)(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+    }
+
+    val asyncFailingWorker: ConnectWorkerPort[IO] = new ConnectWorkerPort[IO] {
+      def connectors: IO[Either[KuiError, ConnectorFacts]] = IO.raiseError(new RuntimeException("boom"))
+      def operate(connector: ConnectorName, operation: ConnectorOperation): IO[Either[KuiError, Unit]] =
+        IO.pure(Right(()))
+    }
+    val syncThrowingWorker: ConnectWorkerPort[IO] = new ConnectWorkerPort[IO] {
+      def connectors: IO[Either[KuiError, ConnectorFacts]] = throw new RuntimeException("sync boom")
+      def operate(connector: ConnectorName, operation: ConnectorOperation): IO[Either[KuiError, Unit]] =
+        IO.pure(Right(()))
+    }
+
+    val loggers: List[(String, StructuredLogger[IO])] = List(
+      "F-failing logger" -> new FailingStructuredLogger[IO](new RuntimeException("async log sink failure")),
+      "sync-throwing logger" -> throwingLogger
+    )
+    val badWorkers: List[(String, ConnectWorkerPort[IO])] = List(
+      "async-failing probe" -> asyncFailingWorker,
+      "sync-throwing probe" -> syncThrowingWorker
+    )
+
+    loggers.traverse_ { (loggerLabel, brokenLogger) =>
+      badWorkers.traverse_ { (workerLabel, badWorker) =>
+        val source = new Source(
+          List(profile(cluster, List(payments)), profile(readOnly, List(analytics))),
+          Map(
+            (cluster, payments) -> badWorker,
+            (readOnly, analytics) -> new Worker(healthy)
+          )
+        )
+        ConnectCapabilities.make[IO](source, brokenLogger).report.map { answer =>
+          assertEquals(
+            answer(cluster).status,
+            degradedStatus,
+            s"$loggerLabel + $workerLabel should degrade broken cluster"
+          )
+          assert(
+            answer(cluster).reason.exists(_.contains("failed unexpectedly")),
+            s"$loggerLabel + $workerLabel: ${answer(cluster).reason}"
+          )
+          assertEquals(
+            answer(readOnly).status,
+            CapabilityState.Available.status,
+            s"$loggerLabel + $workerLabel wiped out healthy cluster"
+          )
+        }
+      }
     }
   }
 }

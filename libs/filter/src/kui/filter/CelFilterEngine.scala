@@ -5,6 +5,7 @@ import java.security.MessageDigest
 
 import scala.concurrent.duration.FiniteDuration
 import scala.jdk.CollectionConverters.*
+import scala.util.control.NonFatal
 
 import cats.Functor
 import cats.effect.syntax.all.*
@@ -156,6 +157,9 @@ trait MessageFilterPort[F[_]] {
   * of `MessagePredicate`, not the shape of the browse pipeline.
   */
 object CelFilterEngine {
+
+  private val CompileSuccess: String = "success"
+  private val CompileFailure: String = "failure"
 
   /** One compiled, ready-to-evaluate CEL program together with its original source and dynamic-field set.
     *
@@ -356,9 +360,15 @@ object CelFilterEngine {
       runtime: CelRuntime
   ) extends MessageFilterPort[F] {
 
+    private def recordCompiled(outcome: String): F[Unit] =
+      Async[F].defer(metrics.compiled(outcome)).recover { case NonFatal(_) => () }
+
+    private def recordErrored(kind: String): F[Unit] =
+      Async[F].defer(metrics.errored(kind)).recover { case NonFatal(_) => () }
+
     def register(source: String): F[Either[KuiError, FilterId]] =
       checkSourceSize(limits, source) match {
-        case Left(error) => metrics.compiled("failure").attempt.void.as(Left(error))
+        case Left(error) => recordCompiled(CompileFailure).as(Left(error))
         case Right(()) =>
           val id = FilterId.of(source)
           compiledChecked(id.value, source).map(_.as(id))
@@ -425,7 +435,7 @@ object CelFilterEngine {
       */
     private def compiled(source: String): F[Either[KuiError, PreparedProgram]] =
       checkSourceSize(limits, source) match {
-        case Left(error) => metrics.compiled("failure").attempt.void.as(Left(error))
+        case Left(error) => recordCompiled(CompileFailure).as(Left(error))
         case Right(()) => compiledChecked(FilterId.of(source).value, source)
       }
 
@@ -440,8 +450,8 @@ object CelFilterEngine {
 
     private def runPrepare(source: String): F[Either[KuiError, PreparedProgram]] =
       Sync[F].interruptible(prepare(compiler, runtime, limits, source)).flatTap {
-        case Left(_) => metrics.compiled("failure").attempt.void
-        case Right(_) => metrics.compiled("success").attempt.void
+        case Left(_) => recordCompiled(CompileFailure)
+        case Right(_) => recordCompiled(CompileSuccess)
       }
 
     private def compileAndPut(key: String, source: String): F[Either[KuiError, PreparedProgram]] =
@@ -487,7 +497,7 @@ object CelFilterEngine {
             Sync[F].pure(Left(FilterError.Timeout(limits.evaluationDeadline.toMillis)))
           )
           .flatTap {
-            case Left(error) => metrics.errored(error.kind).attempt.void
+            case Left(error) => recordErrored(error.kind)
             case Right(_) => Sync[F].unit
           }
       }

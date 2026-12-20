@@ -170,6 +170,32 @@ final class KafkaToDomainSuite extends KuiSuite {
     assertEquals(converted.head.synonyms.map(_.name), List("log.retention.hours"))
   }
 
+  test("configEntrySanitizesSensitiveValueAndSynonymsEvenIfUpstreamPopulatedThem") {
+    val raw = adm.ConfigEntry(
+      name = "ssl.keystore.password",
+      value = Some("leaked-broker-secret"),
+      source = adm.ConfigSource.StaticBrokerConfig,
+      isSensitive = true,
+      isReadOnly = true,
+      isDefault = false,
+      documentation = Some("Keystore password"),
+      synonyms = List(
+        adm.ConfigSynonym(
+          "ssl.keystore.password",
+          Some("leaked-synonym-secret"),
+          adm.ConfigSource.StaticBrokerConfig
+        )
+      )
+    )
+
+    val converted = KafkaToDomain.configEntry(raw)
+    assert(converted.isSensitive)
+    assertEquals(converted.value, None)
+    assertEquals(converted.synonyms.map(_.value), List(None))
+    assert(!converted.toString.contains("leaked-broker-secret"), converted.toString)
+    assert(!converted.toString.contains("leaked-synonym-secret"), converted.toString)
+  }
+
   test("aLoggerConfigSourceBecomesUnknownRatherThanABrokerSetting") {
     assertEquals(
       KafkaToDomain.configSource(adm.ConfigSource.DynamicBrokerLoggerConfig),

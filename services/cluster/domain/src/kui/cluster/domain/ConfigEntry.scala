@@ -53,7 +53,21 @@ final case class ConfigEntry(
     isDefault: Boolean,
     documentation: Option[String],
     synonyms: List[ConfigSynonym]
-)
+) {
+
+  /** Enforces the sensitive-entry invariant: a sensitive entry never retains a raw `value` or raw synonym
+    * values.
+    */
+  def sanitized: ConfigEntry =
+    if isSensitive then copy(value = None, synonyms = synonyms.map(_.copy(value = None)))
+    else this
+
+  override def toString: String = {
+    val shownValue = if isSensitive then None else value
+    val shownSynonyms = if isSensitive then synonyms.map(_.copy(value = None)) else synonyms
+    s"ConfigEntry($name, $shownValue, $source, $isSensitive, $isReadOnly, $isDefault, $documentation, $shownSynonyms)"
+  }
+}
 
 object ConfigEntry {
   given Ordering[ConfigEntry] = {

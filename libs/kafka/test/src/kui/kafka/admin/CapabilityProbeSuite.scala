@@ -1,18 +1,24 @@
 package kui.kafka.admin
 
+import java.lang.reflect.{InvocationHandler, Method, Proxy}
 import java.time.Instant
+import java.util.concurrent.{CompletionException, CopyOnWriteArrayList}
+import java.util.{List as JList, Map as JMap}
 
 import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 
 import cats.effect.testkit.TestControl
 import cats.effect.{IO, Ref}
 import cats.syntax.all.*
-import org.apache.kafka.clients.admin.Admin
+import org.apache.kafka.clients.admin.{Admin, KuiTestAdminResults, LogDirDescription}
+import org.apache.kafka.common.KafkaFuture
+import org.apache.kafka.common.acl.AclBindingFilter
 import org.apache.kafka.common.errors.*
 
 import kui.kafka.AdminClientPool
-import kui.kernel.ClusterId
 import kui.kernel.cluster.*
+import kui.kernel.{BrokerId, ClusterId}
 import kui.testkit.KuiIOSuite
 
 /** The probe, and the one property everything else rests on: it never fails.
@@ -36,7 +42,7 @@ final class CapabilityProbeSuite extends KuiIOSuite {
   private val at: Instant = Instant.parse("2026-01-01T00:00:00Z")
 
   private def nodes(count: Int): List[KafkaNode] =
-    (1 to count).toList.map(id => KafkaNode(kui.kernel.BrokerId.unsafe(id), "b", 9092, None))
+    (1 to count).toList.map(id => KafkaNode(BrokerId.unsafe(id), "b", 9092, None))
 
   private def described(operations: Option[Set[ClusterOperation]]): ClusterDescription =
     ClusterDescription(None, None, nodes(1), operations)
@@ -326,18 +332,26 @@ final class CapabilityProbeSuite extends KuiIOSuite {
     }
   }
 
-  test("aClusterThatCannotBeDescribedProbesNothingAndKnowsNothing") {
+  test("aClusterThatCannotBeDescribedSkipsLogDirsAndKnowsNothing") {
     // The acceptance criterion for an address with nothing behind it: total, nothing present, and
-    // crucially nothing *absent* — "could not ask" is not "does not have".
-    probeWith(
-      _ => IO.raiseError(new TimeoutException("no broker")),
-      undetected,
-      description = None,
-      topicDeletion = None
-    ).map { features =>
+    // crucially nothing *absent* — "could not ask" is not "does not have". Without a cluster
+    // description there is no broker id for `describeLogDirs`, while `describeAcls` and
+    // `describeMetadataQuorum` still run and downgrade to `unknown` on timeout.
+    for {
+      calls <- Ref.of[IO, List[String]](Nil)
+      features <- CapabilityProbe.probe[IO](
+        poolOf(_ => IO.raiseError(new TimeoutException("no broker")), Some(calls)),
+        connection,
+        undetected,
+        description = None,
+        topicDeletionEnabled = None
+      )
+      made <- calls.get
+    } yield {
       assert(features.isTotal)
       assertEquals(features.present, Set.empty[ClusterFeature])
       assertEquals(features.absent, Set.empty[ClusterFeature])
+      assertEquals(made.sorted, List("describeAcls", "describeMetadataQuorum"))
     }
   }
 
@@ -363,5 +377,202 @@ final class CapabilityProbeSuite extends KuiIOSuite {
     } yield made.sorted
 
     program.map(made => assertEquals(made, List("describeAcls", "describeLogDirs", "describeMetadataQuorum")))
+  }
+
+  private def recordingAdmin(
+      aclFilters: CopyOnWriteArrayList[AclBindingFilter],
+      logDirBrokers: CopyOnWriteArrayList[List[Integer]],
+      quorumCalls: CopyOnWriteArrayList[String],
+      onDescribeAcls: AclBindingFilter => AnyRef,
+      onDescribeLogDirs: List[Integer] => AnyRef,
+      onDescribeMetadataQuorum: () => AnyRef
+  ): Admin = {
+    val handler: InvocationHandler = (_: Any, method: Method, args: Array[AnyRef] | Null) =>
+      method.getName match {
+        case "describeAcls" =>
+          val filter = Option(args)
+            .flatMap(_.headOption)
+            .collect { case f: AclBindingFilter => f }
+            .getOrElse(throw new AssertionError("describeAcls called without AclBindingFilter"))
+          val _ = aclFilters.add(filter)
+          onDescribeAcls(filter)
+        case "describeLogDirs" =>
+          val brokers = Option(args)
+            .flatMap(_.headOption)
+            .collect { case ids: java.util.Collection[?] =>
+              ids.asScala.collect { case id: Integer => id }.toList
+            }
+            .getOrElse(throw new AssertionError("describeLogDirs called without broker collection"))
+          val _ = logDirBrokers.add(brokers)
+          onDescribeLogDirs(brokers)
+        case "describeMetadataQuorum" =>
+          val _ = quorumCalls.add("describeMetadataQuorum")
+          onDescribeMetadataQuorum()
+        case other =>
+          throw new AssertionError(s"unexpected Admin method $other")
+      }
+
+    Proxy
+      .newProxyInstance(classOf[Admin].getClassLoader, Array(classOf[Admin]), handler)
+      .asInstanceOf[Admin]
+  }
+
+  test("realAdminProbesExecuteAllThreeRpcsAndSelectLowestBrokerId") {
+    val aclFilters = new CopyOnWriteArrayList[AclBindingFilter]()
+    val logDirBrokers = new CopyOnWriteArrayList[List[Integer]]()
+    val quorumCalls = new CopyOnWriteArrayList[String]()
+    val unsortedNodes = List(7, 2, 5).map(id => KafkaNode(BrokerId.unsafe(id), s"b$id", 9092, None))
+    val description = ClusterDescription(None, None, unsortedNodes, Some(Set(ClusterOperation.Alter)))
+
+    val admin = recordingAdmin(
+      aclFilters = aclFilters,
+      logDirBrokers = logDirBrokers,
+      quorumCalls = quorumCalls,
+      onDescribeAcls = _ => KuiTestAdminResults.describeAcls(JList.of()),
+      onDescribeLogDirs = brokers =>
+        KuiTestAdminResults.describeLogDirs(
+          brokers
+            .map(id => id -> KafkaFuture.completedFuture(JMap.of[String, LogDirDescription]()))
+            .toMap
+            .asJava
+        ),
+      onDescribeMetadataQuorum = () =>
+        KuiTestAdminResults.describeMetadataQuorumCompleted(
+          KuiTestAdminResults.quorumInfo(2, 1L, 10L, JList.of(), JList.of())
+        )
+    )
+
+    CapabilityProbe
+      .probe[IO](
+        StubAdmin.pool(admin),
+        connection,
+        detected(KafkaVersion(4, 0, 0)),
+        Some(description),
+        Some(true)
+      )
+      .map { features =>
+        assertEquals(aclFilters.asScala.toList, List(AclBindingFilter.ANY))
+        assertEquals(logDirBrokers.asScala.toList, List(List(Integer.valueOf(2))))
+        assertEquals(quorumCalls.asScala.toList, List("describeMetadataQuorum"))
+        assert(features.has(ClusterFeature.AclManagement), features.toString)
+        assert(features.has(ClusterFeature.AclEdit), features.toString)
+        assert(features.has(ClusterFeature.LogDirs), features.toString)
+        assert(features.has(ClusterFeature.KRaftQuorum), features.toString)
+        assert(features.isTotal)
+      }
+  }
+
+  test("realAdminProbesSkipLogDirsWhenDescriptionIsMissingOrHasNoNodes") {
+    val cases: List[(String, Option[ClusterDescription], Boolean)] = List(
+      ("description = None", None, false),
+      ("nodes = Nil", Some(ClusterDescription(None, None, Nil, Some(Set(ClusterOperation.All)))), true)
+    )
+
+    cases.traverse_ { (label, description, expectAclEditPresent) =>
+      val aclFilters = new CopyOnWriteArrayList[AclBindingFilter]()
+      val logDirBrokers = new CopyOnWriteArrayList[List[Integer]]()
+      val quorumCalls = new CopyOnWriteArrayList[String]()
+
+      val admin = recordingAdmin(
+        aclFilters = aclFilters,
+        logDirBrokers = logDirBrokers,
+        quorumCalls = quorumCalls,
+        onDescribeAcls = _ => KuiTestAdminResults.describeAcls(JList.of()),
+        onDescribeLogDirs = _ => throw new AssertionError(s"describeLogDirs must not run for $label"),
+        onDescribeMetadataQuorum = () =>
+          KuiTestAdminResults.describeMetadataQuorumCompleted(
+            KuiTestAdminResults.quorumInfo(1, 1L, 10L, JList.of(), JList.of())
+          )
+      )
+
+      CapabilityProbe
+        .probe[IO](
+          StubAdmin.pool(admin),
+          connection,
+          detected(KafkaVersion(4, 0, 0)),
+          description,
+          Some(true)
+        )
+        .map { features =>
+          assertEquals(aclFilters.asScala.toList, List(AclBindingFilter.ANY), label)
+          assertEquals(logDirBrokers.asScala.toList, Nil, label)
+          assertEquals(quorumCalls.asScala.toList, List("describeMetadataQuorum"), label)
+          assert(features.unknown.contains(ClusterFeature.LogDirs), s"$label: $features")
+          assert(features.has(ClusterFeature.AclManagement), s"$label: $features")
+          assert(features.has(ClusterFeature.KRaftQuorum), s"$label: $features")
+          if expectAclEditPresent then assert(features.has(ClusterFeature.AclEdit), s"$label: $features")
+          else assert(features.unknown.contains(ClusterFeature.AclEdit), s"$label: $features")
+          assert(features.isTotal, label)
+        }
+    }
+  }
+
+  test("realAdminProbesUnwrapCompletionExceptionAndKafkaFutureFailures") {
+    val absentAdmin = recordingAdmin(
+      aclFilters = new CopyOnWriteArrayList[AclBindingFilter](),
+      logDirBrokers = new CopyOnWriteArrayList[List[Integer]](),
+      quorumCalls = new CopyOnWriteArrayList[String](),
+      onDescribeAcls = _ => throw new CompletionException(new SecurityDisabledException("acls disabled")),
+      onDescribeLogDirs = _ =>
+        KuiTestAdminResults.describeLogDirs(
+          Map(
+            Integer.valueOf(1) -> KuiTestAdminResults.failed[JMap[String, LogDirDescription]](
+              new CompletionException(new UnsupportedVersionException("describeLogDirs unsupported"))
+            )
+          ).asJava
+        ),
+      onDescribeMetadataQuorum = () =>
+        KuiTestAdminResults.describeMetadataQuorum(
+          new CompletionException(new ClusterAuthorizationException("not authorized"))
+        )
+    )
+
+    val mixedAdmin = recordingAdmin(
+      aclFilters = new CopyOnWriteArrayList[AclBindingFilter](),
+      logDirBrokers = new CopyOnWriteArrayList[List[Integer]](),
+      quorumCalls = new CopyOnWriteArrayList[String](),
+      onDescribeAcls = _ => KuiTestAdminResults.describeAcls(JList.of()),
+      onDescribeLogDirs = _ =>
+        KuiTestAdminResults.describeLogDirs(
+          Map(
+            Integer.valueOf(1) -> KuiTestAdminResults.failed[JMap[String, LogDirDescription]](
+              new CompletionException(new InvalidRequestException("msk serverless"))
+            )
+          ).asJava
+        ),
+      onDescribeMetadataQuorum = () =>
+        KuiTestAdminResults.describeMetadataQuorum(
+          new CompletionException(new TimeoutException("quorum timed out"))
+        )
+    )
+
+    for {
+      allAbsent <- CapabilityProbe.probe[IO](
+        StubAdmin.pool(absentAdmin),
+        connection,
+        detected(KafkaVersion(4, 0, 0)),
+        Some(described(Some(Set(ClusterOperation.All)))),
+        Some(true)
+      )
+      mixed <- CapabilityProbe.probe[IO](
+        StubAdmin.pool(mixedAdmin),
+        connection,
+        detected(KafkaVersion(4, 0, 0)),
+        Some(described(Some(Set(ClusterOperation.All)))),
+        Some(true)
+      )
+    } yield {
+      assert(allAbsent.absent.contains(ClusterFeature.AclManagement), allAbsent.toString)
+      assert(allAbsent.absent.contains(ClusterFeature.AclEdit), allAbsent.toString)
+      assert(allAbsent.absent.contains(ClusterFeature.LogDirs), allAbsent.toString)
+      assert(allAbsent.absent.contains(ClusterFeature.KRaftQuorum), allAbsent.toString)
+      assert(allAbsent.isTotal)
+
+      assert(mixed.has(ClusterFeature.AclManagement), mixed.toString)
+      assert(mixed.has(ClusterFeature.AclEdit), mixed.toString)
+      assert(mixed.absent.contains(ClusterFeature.LogDirs), mixed.toString)
+      assert(mixed.unknown.contains(ClusterFeature.KRaftQuorum), mixed.toString)
+      assert(mixed.isTotal)
+    }
   }
 }

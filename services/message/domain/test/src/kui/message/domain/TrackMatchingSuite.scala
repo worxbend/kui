@@ -322,4 +322,25 @@ final class TrackMatchingSuite extends FunSuite {
     assertEquals(result.get(), Some(false))
     assert(elapsedMs.get() < 2000L, s"interrupted regex took too long: ${elapsedMs.get()}ms")
   }
+
+  test("interrupted thread aborts regex evaluation immediately even on empty text payloads and headers") {
+    val emptyRec = carries.copy(
+      value = decoded(""),
+      headers = List(RenderedHeader("x-empty", ""))
+    )
+    val valueMatcher = PreparedMatch.of(TrackMatch(MatchSource.Value, MatchOperator.Regex, "^$"))
+    val headerMatcher = PreparedMatch.of(TrackMatch(MatchSource.Header("x-empty"), MatchOperator.Regex, "^$"))
+    val outcome = new java.util.concurrent.atomic.AtomicReference[Option[(Boolean, Boolean)]](None)
+
+    val worker = new Thread(() => {
+      Thread.currentThread().interrupt()
+      val valueHit = valueMatcher.matchesWithin(emptyRec, java.time.Duration.ofSeconds(10).toNanos)
+      val headerHit = headerMatcher.matchesWithin(emptyRec, java.time.Duration.ofSeconds(10).toNanos)
+      outcome.set(Some((valueHit, headerHit)))
+    })
+    worker.start()
+    worker.join(2000L)
+    assert(!worker.isAlive, "worker thread did not finish")
+    assertEquals(outcome.get(), Some((false, false)))
+  }
 }

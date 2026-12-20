@@ -301,7 +301,7 @@ object AllInOneWiring {
         routes: List[ServerEndpoint[Fs2Streams[F], F]],
         interceptors: List[Interceptor[F]]
     ): ServiceClient[F] =
-      InProcessServiceClient.make[F](service, routes, interceptors, principals)
+      InProcessServiceClient.make[F](service, routes, interceptors, principals, telemetry)
   }
 
   private[allinone] def composeConcurrently[F[_]: Async, A](
@@ -347,7 +347,8 @@ object AllInOneWiring {
           ClusterApi.Id,
           clusterService.routes,
           clusterService.interceptors,
-          principals
+          principals,
+          telemetry
         ),
       acquireProfiles =
         clusterService => InProcessClusterProfiles.resource(clusterService, telemetry, principals, logger),
@@ -535,9 +536,12 @@ object AllInOneWiring {
       profiles.get(cluster).flatMap {
         case Some(profile) => ClusterFlags(profile.readOnly).pure[F]
         case None =>
-          profiles.health.map { health =>
-            if health.lastSuccessAt.isDefined then ClusterFlags.Writable
-            else fallback.getOrElse(cluster, ClusterFlags.Writable)
+          profiles.health.flatMap { health =>
+            if health.lastSuccessAt.isDefined then
+              profiles
+                .get(cluster)
+                .map(_.fold(ClusterFlags.Writable)(profile => ClusterFlags(profile.readOnly)))
+            else fallback.getOrElse(cluster, ClusterFlags.Writable).pure[F]
           }
       }
   }

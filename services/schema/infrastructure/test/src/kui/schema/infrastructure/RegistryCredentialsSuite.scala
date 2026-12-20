@@ -15,7 +15,7 @@ import kui.config.{RegistryAuthConfig, SafeUrl}
 import kui.kernel.Secret
 import kui.kernel.error.ErrorCode
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** How a request to a registry proves who KUI is, and what happens when it cannot.
   *
@@ -332,6 +332,44 @@ final class RegistryCredentialsSuite extends KuiIOSuite {
         assertEquals(timedOut.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
         assertEquals(shortElapsed, 2.seconds)
       }
+    }
+  }
+
+  test("fromOAuth preserves typed UpstreamAuth errors when the logger raises or throws synchronously") {
+    val raisingLogger = new FailingStructuredLogger[IO](new RuntimeException("log disk full"))
+    val throwingLogger: org.typelevel.log4cats.StructuredLogger[IO] =
+      new org.typelevel.log4cats.StructuredLogger[IO] {
+        private def syncBoom: Nothing = throw new IllegalStateException("sync logger blowup")
+        def error(ctx: Map[String, String])(msg: => String): IO[Unit] = syncBoom
+        def error(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = syncBoom
+        def warn(ctx: Map[String, String])(msg: => String): IO[Unit] = syncBoom
+        def warn(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = syncBoom
+        def info(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def info(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def debug(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def debug(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def trace(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def trace(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def error(t: Throwable)(message: => String): IO[Unit] = syncBoom
+        def warn(t: Throwable)(message: => String): IO[Unit] = syncBoom
+        def info(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def debug(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def trace(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def error(message: => String): IO[Unit] = syncBoom
+        def warn(message: => String): IO[Unit] = syncBoom
+        def info(message: => String): IO[Unit] = IO.unit
+        def debug(message: => String): IO[Unit] = IO.unit
+        def trace(message: => String): IO[Unit] = IO.unit
+      }
+
+    for {
+      seen <- Ref.of[IO, List[sttp.client4.GenericRequest[?, ?]]](Nil)
+      backend = issuerStub(seen, StatusCode.Unauthorized, """{"error":"invalid_client"}""")
+      raised <- RegistryCredentials.oauth[IO](oauth(), backend, raisingLogger).use(_.authenticate(request))
+      thrown <- RegistryCredentials.oauth[IO](oauth(), backend, throwingLogger).use(_.authenticate(request))
+    } yield {
+      assertEquals(raised.left.map(_.code), Left(ErrorCode.UpstreamAuth))
+      assertEquals(thrown.left.map(_.code), Left(ErrorCode.UpstreamAuth))
     }
   }
 

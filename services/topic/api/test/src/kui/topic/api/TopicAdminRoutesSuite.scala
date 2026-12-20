@@ -3,6 +3,7 @@ package kui.topic.api
 import java.nio.charset.StandardCharsets
 import java.time.Instant
 
+import scala.collection.immutable.{ListMap, TreeMap}
 import scala.concurrent.duration.DurationInt
 
 import cats.effect.IO
@@ -379,6 +380,46 @@ final class TopicAdminRoutesSuite extends KuiIOSuite {
             assertEquals(resp.code, StatusCode.Unauthorized, resp.body.toString)
             assertEquals(decodeBody[ErrorEnvelope](resp).code, ErrorCode.Unauthenticated.wire)
           }
+      }
+  }
+
+  test("bodiless and bodied 5+ entry TreeMap and ListMap payloads pass ADR-020 body-bound verification") {
+    val createPath = TopicTestServer.path("/topics")
+    val configPath = TopicTestServer.path("/topics/orders/config")
+    val entries = List(
+      "segment.ms" -> "86400000",
+      "cleanup.policy" -> "compact",
+      "retention.ms" -> "604800000",
+      "min.insync.replicas" -> "2",
+      "compression.type" -> "zstd",
+      "max.message.bytes" -> "2097152"
+    )
+    val treeMap = TreeMap.from(entries)
+    val listMap = ListMap.from(entries)
+    val reversedListMap = ListMap.from(entries.reverse)
+
+    TopicTestServer
+      .resource(
+        emptySnapshot,
+        created = Right(CreatedTopic(cluster, orders, Some(6), Some(3))),
+        configured = Right(sampleConfigView)
+      )
+      .use { server =>
+        List(treeMap, listMap, reversedListMap).foldLeft(IO.unit) { (acc, cfg) =>
+          acc *> {
+            val createReq = CreateTopicRequest(orders, Some(6), Some(3), cfg)
+            val updateReq = UpdateTopicConfigRequest(cfg, List("delete.retention.ms"))
+            for {
+              tCreate <- bodyToken(createPath, "POST", createReq)
+              rCreate <- sendJson(server.backend, Method.POST, createPath, createReq, tCreate)
+              tUpdate <- bodyToken(configPath, "PATCH", updateReq)
+              rUpdate <- sendJson(server.backend, Method.PATCH, configPath, updateReq, tUpdate)
+            } yield {
+              assertEquals(rCreate.code, StatusCode.Ok, rCreate.body.toString)
+              assertEquals(rUpdate.code, StatusCode.Ok, rUpdate.body.toString)
+            }
+          }
+        }
       }
   }
 

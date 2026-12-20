@@ -1,6 +1,7 @@
 package kui.connect.application
 
 import scala.annotation.unused
+import scala.util.control.NonFatal
 
 import cats.Monad
 import cats.effect.kernel.Temporal
@@ -81,6 +82,16 @@ trait MutationGuard[F[_]] {
 
 object MutationGuard {
 
+  private def safeLog[F[_]: Temporal](effect: => F[Unit]): F[Unit] =
+    Temporal[F].unit.flatMap { _ =>
+      val fa =
+        try effect
+        catch {
+          case NonFatal(_) => Temporal[F].unit
+        }
+      fa.handleError(_ => ())
+    }
+
   def make[F[_]: Temporal](
       profiles: ClusterConnectSource[F],
       audit: ConnectorOperationSink[F],
@@ -146,11 +157,11 @@ object MutationGuard {
               }
               // The sink never fails the operation it is recording, for `LoggingAuditSink`'s reason.
               .handleErrorWith(failure =>
-                logger
-                  .error(context)(
+                safeLog(
+                  logger.error(context)(
                     s"the audit record could not be written (${MutationAuditPolicy.describeThrowable(failure)})"
                   )
-                  .handleError(_ => ())
+                )
               )
           }
 
@@ -161,7 +172,7 @@ object MutationGuard {
           case Right(profile) if profile.readOnly =>
             val refusal = MutationAuditPolicy.readOnlyRefusal(profile.displayName, operation.operation)
 
-            logger.info(context)("refused: the cluster is read-only").handleError(_ => ()) >>
+            safeLog(logger.info(context)("refused: the cluster is read-only")) >>
               write(MutationOutcome.Refused, Some(s"${refusal.code.wire}: ${refusal.message}"))
                 .as(refusal.asLeft[A])
 

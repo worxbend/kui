@@ -289,35 +289,44 @@ final class AdminClientPoolSuite extends KuiIOSuite {
   }
 
   test("evictionWaitsForAnInFlightCreationBeforeForgettingTheClient") {
-    for {
+    val program = for {
       t <- tracker
       creationStarted <- Deferred[IO, Unit]
       allowCreation <- Deferred[IO, Unit]
-      evictionStarted <- Deferred[IO, Unit]
-      factory = (
-          (_, _, rendered) =>
-            Resource.make(
-              creationStarted.complete(()).void >> allowCreation.get >>
-                t.properties.update(_ :+ rendered.unsafeValues) >>
-                t.created.update(_ + 1) >> IO(fakeAdmin())
-            )(_ => t.closed.update(_ + 1))
-      ): AdminClientPool.Factory[IO]
-      _ <- AdminClientPool.resourceWith[IO](AdminMetrics.noop[IO], factory).use { pool =>
+      evictionDone <- Deferred[IO, Unit]
+      factory: AdminClientPool.Factory[IO] = (_, _, rendered) =>
+        Resource.make(
+          creationStarted.complete(()).void >> allowCreation.get >>
+            t.properties.update(_ :+ rendered.unsafeValues) >>
+            t.created.update(_ + 1) >> IO(fakeAdmin())
+        )(_ => t.closed.update(_ + 1))
+      doneWhileCreating <- AdminClientPool.resourceWith[IO](AdminMetrics.noop[IO], factory).use { pool =>
         for {
           first <- pool.run(plaintext, "describeCluster")(succeed).start
           _ <- creationStarted.get
-          eviction <- (evictionStarted.complete(()).void >> pool.evict(id)).start
-          // Let eviction reach the cluster gate before the paused factory is allowed to finish.
-          _ <- evictionStarted.get >> IO.cede
+          eviction <- (pool.evict(id) >> evictionDone.complete(()).void).start
+          // Under TestControl, virtual time advances only when every runnable fiber has parked, so
+          // eviction is guaranteed to be waiting on the cluster gate before creation is allowed to finish.
+          _ <- IO.sleep(1.second)
+          stillBlocked <- evictionDone.tryGet
           _ <- allowCreation.complete(())
           _ <- first.joinWithNever
           _ <- eviction.joinWithNever
           _ <- pool.run(plaintext, "describeCluster")(succeed)
-        } yield ()
+        } yield stillBlocked
       }
+      doneAfter <- evictionDone.tryGet
       created <- t.created.get
       closed <- t.closed.get
-    } yield {
+    } yield (doneWhileCreating, doneAfter, created, closed)
+
+    TestControl.executeEmbed(program).map { case (doneWhileCreating, doneAfter, created, closed) =>
+      assertEquals(
+        doneWhileCreating,
+        None,
+        "eviction returned before the in-flight creation released the cluster gate"
+      )
+      assertEquals(doneAfter, Some(()))
       assertEquals(created, 2, "the client created before eviction completed was cached afterwards")
       assertEquals(closed, 2, "not every created client was closed")
     }
@@ -395,11 +404,13 @@ final class AdminClientPoolSuite extends KuiIOSuite {
     // leaves a Kafka network thread alive for the life of the process.
     for {
       t <- tracker
-      started <- Ref.of[IO, Boolean](false)
+      started <- Deferred[IO, Unit]
       fiber <- poolOf(t, AdminMetrics.noop[IO])
-        .use(pool => pool.run(plaintext, "describeCluster")(succeed) >> started.set(true) >> IO.never[Unit])
+        .use(pool =>
+          pool.run(plaintext, "describeCluster")(succeed) >> started.complete(()).void >> IO.never[Unit]
+        )
         .start
-      _ <- started.get.iterateUntil(identity)
+      _ <- started.get
       _ <- fiber.cancel
       closed <- t.closed.get
     } yield assertEquals(closed, 1)
@@ -979,10 +990,11 @@ final class AdminClientPoolSuite extends KuiIOSuite {
     val clusterA = plaintext.copy(id = ClusterId.unsafe("cluster-a"))
     val clusterB = plaintext.copy(id = ClusterId.unsafe("cluster-b"))
 
-    for {
+    val program = for {
       t <- tracker
       aStarted <- Deferred[IO, Unit]
       allowA <- Deferred[IO, Unit]
+      waiterDone <- Deferred[IO, Unit]
       factory: AdminClientPool.Factory[IO] = (conn, _, rendered) =>
         Resource.make {
           val waitA =
@@ -1011,8 +1023,10 @@ final class AdminClientPoolSuite extends KuiIOSuite {
             _ <- IO(assertEquals(gatesAfterB, 1))
 
             // A cancelled waiter on cluster A's gate must decrement waiters without leaking the gate.
-            waiterA <- pool.run(clusterA, "describeCluster")(succeed).start
-            _ <- IO.cede
+            waiterA <- (pool.run(clusterA, "describeCluster")(succeed) >> waiterDone.complete(()).void).start
+            _ <- IO.sleep(1.second)
+            waiterDoneBeforeCancel <- waiterDone.tryGet
+            _ <- IO(assertEquals(waiterDoneBeforeCancel, None))
             _ <- waiterA.cancel
 
             _ <- allowA.complete(())
@@ -1029,7 +1043,9 @@ final class AdminClientPoolSuite extends KuiIOSuite {
       }
       created <- t.created.get
       closed <- t.closed.get
-    } yield {
+    } yield (created, closed)
+
+    TestControl.executeEmbed(program).map { case (created, closed) =>
       assertEquals(created, 2)
       assertEquals(closed, 2)
     }

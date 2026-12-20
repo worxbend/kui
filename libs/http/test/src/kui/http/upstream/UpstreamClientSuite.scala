@@ -1039,6 +1039,15 @@ final class UpstreamClientSuite extends CatsEffectSuite {
 
     assertEquals(UpstreamClient.sanitizeUpstreamMessage("abc", maxLength = 0), None)
     assertEquals(UpstreamClient.sanitizeUpstreamMessage("abcdef", maxLength = 3), Some("abc"))
+    assertEquals(UpstreamClient.sanitizeUpstreamMessage("\u2028\u2028hello", maxLength = 5), Some("hello"))
+    assertEquals(UpstreamClient.sanitizeUpstreamMessage("\u2028hello", maxLength = 5), Some("hello"))
+    assertEquals(
+      UpstreamClient.sanitizeUpstreamMessage("a\u2028\u2028\u2028\u2028\u2028", maxLength = 5),
+      Some("a")
+    )
+    assertEquals(UpstreamClient.sanitizeUpstreamMessage("a\u2028\u2028\u2028bc", maxLength = 5), Some("a..."))
+    assertEquals(UpstreamClient.sanitizeUpstreamMessage(s"${emoji}abc", maxLength = 4), Some("..."))
+    assertEquals(UpstreamClient.sanitizeUpstreamMessage(s"${emoji}abc", maxLength = 1), None)
   }
 
   test("openCircuitSince reflects the breaker open window and clears once resetTimeout elapses") {

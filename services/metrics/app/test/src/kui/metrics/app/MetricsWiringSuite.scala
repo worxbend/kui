@@ -40,14 +40,26 @@ import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, Clus
 import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, PositiveInt, RoleName, Secret, UserName}
 import kui.metrics.api.MetricsApi
+import kui.metrics.application.{MetricsReading, MetricsUseCases}
 import kui.metrics.contract.MetricsEndpoints
-import kui.metrics.domain.{BrokerSample, ThroughputRange}
+import kui.metrics.domain.{
+  BrokerSample,
+  LatencySeries,
+  MetricsSourcePort,
+  Observed,
+  RecordSizeReading,
+  RequestHandlerReading,
+  ThroughputRange,
+  ThroughputSeries,
+  TopProducers
+}
 import kui.metrics.infrastructure.MetricsBuffer
 import kui.metrics.infrastructure.prometheus.{
   CompiledPromQuery,
   InstantQueryResult,
   PrometheusProbe,
   PrometheusQueryClient,
+  PrometheusQueryMetrics,
   QueryAnswer,
   RangeQueryResult
 }
@@ -1326,6 +1338,114 @@ final class MetricsWiringSuite extends KuiIOSuite {
         entries.exists(e => e.message.contains(s"circuit for $expectedTokenUpstream is now open")),
         entries.map(_.message).toString
       )
+    }
+  }
+
+  test(
+    "MetricsWiring.makeWith registers zero CacheMetrics or PrometheusQueryMetrics for unconfigured kinds"
+  ) {
+    def recordInstruments(metrics: MetricsConfig): IO[List[String]] =
+      for {
+        instruments <- IO.delay(new ConcurrentLinkedQueue[String]())
+        noop = OpenTelemetry.noop()
+        recordingMeter = new RecordingJavaMeter(noop.getMeter(MetricsWiring.Instrumentation), instruments)
+        jOtel = new OpenTelemetry {
+          def getTracerProvider: JTracerProvider = noop.getTracerProvider
+          def getPropagators: ContextPropagators = noop.getPropagators
+          override def getMeterProvider: JMeterProvider = new JMeterProvider {
+            def meterBuilder(instrumentationScopeName: String): JMeterBuilder =
+              if instrumentationScopeName == MetricsWiring.Instrumentation then
+                new JMeterBuilder {
+                  def setSchemaUrl(schemaUrl: String): JMeterBuilder = this
+                  def setInstrumentationVersion(instrumentationScopeVersion: String): JMeterBuilder = this
+                  def build(): JMeter = recordingMeter
+                }
+              else noop.getMeterProvider.meterBuilder(instrumentationScopeName)
+          }
+        }
+        otel <- OtelJava.fromJOpenTelemetry[IO](jOtel)
+        telemetry = Telemetry.fromProviders(otel.tracerProvider, otel.meterProvider)
+        logger <- FakeStructuredLogger[IO]
+        _ <- MetricsWiring
+          .makeWith[IO](List(cluster(quickstart)), metrics, UrlPolicy.Dev, telemetry, codec, logger)
+          .use(_ => IO.unit)
+      } yield instruments.asScala.toList
+
+    val promOnly =
+      metricsConfig(SafeUrl.unsafe("http://127.0.0.1:1/metrics"), kind = MetricsSourceKind.Prometheus)
+    val apiOnly = MetricsConfig.Default.copy(
+      sources = Map(quickstart -> querySettings(SafeUrl.unsafe("http://127.0.0.1:1/prometheus")))
+    )
+    val queryMetricSet = PrometheusQueryMetrics.metricNames.toSet
+
+    for {
+      noSources <- recordInstruments(MetricsConfig.Default)
+      onlyExposition <- recordInstruments(promOnly)
+      onlyQueryApi <- recordInstruments(apiOnly)
+    } yield {
+      assertEquals(noSources.filter(queryMetricSet.contains), Nil, noSources.toString)
+      assertEquals(noSources.filter(_.startsWith("kui.cache.")), Nil, noSources.toString)
+
+      assertEquals(onlyExposition.filter(queryMetricSet.contains), Nil, onlyExposition.toString)
+      assert(onlyExposition.exists(_.startsWith("kui.cache.")), onlyExposition.toString)
+
+      assertEquals(onlyQueryApi.filter(_.startsWith("kui.cache.")), Nil, onlyQueryApi.toString)
+      assertEquals(onlyQueryApi.filter(queryMetricSet.contains).toSet, queryMetricSet)
+    }
+  }
+
+  test("MetricsWiring.liveSources resolves profile and port atomically under concurrent cluster removal") {
+    val port: MetricsSourcePort[IO] = new MetricsSourcePort[IO] {
+      def throughput(range: ThroughputRange, endingAt: Instant) =
+        IO.pure(Right(ThroughputSeries.absent(range, endingAt)))
+      def latency(range: ThroughputRange, endingAt: Instant) =
+        IO.pure(Right(LatencySeries.absent(range, endingAt)))
+      def requestHandlers(asOf: Instant) = IO.pure(Right(Observed(RequestHandlerReading.Empty, asOf)))
+      def producers(count: Int, asOf: Instant) = IO.pure(Right(Observed(TopProducers.Empty, asOf)))
+      def recordSize(asOf: Instant) = IO.pure(Right(Observed(RecordSizeReading.Empty, asOf)))
+    }
+    val queryClient = new InertQueryClient
+    val cfg = cluster(quickstart)
+    val metrics = metricsConfig(SafeUrl.unsafe("http://127.0.0.1:1/metrics"))
+
+    for {
+      reads <- Ref.of[IO, Int](0)
+      // Simulate a live removal immediately after the first snapshot read: a split two-step
+      // `profile` + `source` caller would see Some(profile) then None(port) -> HTTP 200 NotMeasured.
+      flapping = reads.getAndUpdate(_ + 1).map {
+        case 0 =>
+          Map(
+            quickstart -> (
+              cfg,
+              MetricsWiring.ClusterSourceEntry[IO](Some(port), Some(queryClient))
+            )
+          )
+        case _ =>
+          Map.empty[ClusterId, (ClusterConfig, MetricsWiring.ClusterSourceEntry[IO])]
+      }
+      sources = MetricsWiring.liveSources[IO](flapping, metrics)
+      useCases = MetricsUseCases.make[IO](sources, metrics.scrapeInterval)
+      first <- useCases.throughput(quickstart, ThroughputRange.Last24Hours)
+      second <- useCases.throughput(quickstart, ThroughputRange.Last24Hours)
+      totalReads <- reads.get
+      // Also verify PrometheusQuerySources lookup works on a steady snapshot.
+      steady = MetricsWiring.liveSources[IO](
+        IO.pure(
+          Map(
+            quickstart -> (
+              cfg,
+              MetricsWiring.ClusterSourceEntry[IO](Some(port), Some(queryClient))
+            )
+          )
+        ),
+        metrics
+      )
+      gotQuery <- steady.queryClient(quickstart)
+    } yield {
+      assert(first.exists(_.isInstanceOf[MetricsReading.Measured[?]]), s"expected Measured, got $first")
+      assertEquals(second.left.map(_.code), Left(ErrorCode.ClusterNotFound))
+      assertEquals(totalReads, 2, "each resolve must read live state exactly once")
+      assertEquals(gotQuery.map(_ eq queryClient), Some(true))
     }
   }
 }

@@ -236,4 +236,42 @@ final class KuiErrorSuite extends FunSuite {
     assert(oversizedGroup.message.length < 256, oversizedGroup.message)
     assert(oversizedGroup.details.flatMap(_.restrictions).forall(_.length < 256))
   }
+
+  test("InfrastructureError.Unreachable redacts credential-bearing cause in toString while keeping .cause") {
+    val cause = "Connection refused to https://user:hunter2@registry.internal:8081"
+    val error = InfrastructureError.Unreachable("schema-registry", cause)
+
+    assertEquals(error.cause, cause)
+    assertEquals(error.toString, "Unreachable(schema-registry,Secret(***))")
+    assert(!error.toString.contains("hunter2"), error.toString)
+    assert(!s"$error".contains("hunter2"), s"$error")
+  }
+
+  test("ApplicationError.NotFound bounds oversized IDs and escapes control characters in message") {
+    // Normal printable IDs up to 128 chars remain byte-identical.
+    val boundaryId = "g" * 128
+    assertEquals(
+      ApplicationError.NotFound("Consumer group", boundaryId, ErrorCode.GroupNotFound).message,
+      s"Consumer group '$boundaryId' does not exist"
+    )
+
+    // Oversized IDs are truncated via ValidationError.preview.
+    val oversizedId = "g" * 32767
+    val oversizedMsg =
+      ApplicationError.NotFound("Consumer group", oversizedId, ErrorCode.GroupNotFound).message
+    assertEquals(
+      oversizedMsg,
+      s"Consumer group '${"g" * 128}... (32767 chars)' does not exist"
+    )
+
+    // Control characters and Unicode line separators are escaped to keep message single-line.
+    val maliciousId = "grp\r\n\u001b[31m\u0000\u2028\u2029end"
+    val maliciousMsg =
+      ApplicationError.NotFound("Consumer group", maliciousId, ErrorCode.GroupNotFound).message
+    assertEquals(
+      maliciousMsg,
+      "Consumer group 'grp\\r\\n\\u001b[31m\\u0000\\u2028\\u2029end' does not exist"
+    )
+    assert(!maliciousMsg.contains("\n") && !maliciousMsg.contains("\r"), maliciousMsg)
+  }
 }

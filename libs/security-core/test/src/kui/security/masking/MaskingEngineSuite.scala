@@ -889,4 +889,51 @@ final class MaskingEngineSuite extends ScalaCheckSuite {
       MaskingEngine.maskJson(List(onField(stars, "pin")), topic, Target.Value, primitiveArray)
     assert(unchangedPrimArr eq primitiveArray)
   }
+
+  test("TopicMask.maskHeader masks, chains, removes, and preserves unmatched references") {
+    val keyOnly = MaskingRule(
+      MaskingKind.Replace("WRONG"),
+      Some(NonEmptyList.of("trace-id", "authorization")),
+      None,
+      Some("orders".r),
+      None
+    )
+    val rules = List(
+      keyOnly,
+      onField(MaskingKind.Replace("abcdef"), "authorization"),
+      onField(MaskingKind.Mask("*", KeepEnds(0, 2)), "authorization"),
+      onField(MaskingKind.Remove, "x-drop"),
+      onField(MaskingKind.Replace("NEVER"), "x-drop"),
+      onPattern(stars, "x-secret-.*")
+    )
+
+    val ordersMask = MaskingEngine.forTopic(rules, topic)
+    val unrelatedMask = MaskingEngine.forTopic(
+      List(MaskingRule(stars, Some(NonEmptyList.of("trace-id")), None, None, Some("payments".r))),
+      topic
+    )
+
+    val untouched = new String("keep-me")
+    val keptResult = ordersMask.maskHeader("trace-id", untouched)
+    assertEquals(keptResult, Some("keep-me"))
+    assert(keptResult.exists(_ eq untouched), "unmatched header value should preserve reference identity")
+
+    val unrelatedResult = unrelatedMask.maskHeader("trace-id", untouched)
+    assertEquals(unrelatedResult, Some("keep-me"))
+    assert(unrelatedResult.exists(_ eq untouched), "empty valueRules should preserve reference identity")
+
+    assertEquals(ordersMask.maskHeader("authorization", "Bearer 123"), Some("****ef"))
+    assertEquals(ordersMask.maskHeader("x-drop", "secret"), None)
+    assertEquals(ordersMask.maskHeader("x-secret-key", "abcd"), Some("****"))
+
+    // Parity with TopicMask.maskHeaders
+    val sample = Map(
+      "trace-id" -> untouched,
+      "authorization" -> "Bearer 123",
+      "x-drop" -> "secret",
+      "x-secret-key" -> "abcd"
+    )
+    val viaSingle = sample.flatMap((k, v) => ordersMask.maskHeader(k, v).map(k -> _))
+    assertEquals(viaSingle, ordersMask.maskHeaders(sample))
+  }
 }

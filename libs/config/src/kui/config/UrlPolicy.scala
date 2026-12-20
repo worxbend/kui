@@ -148,8 +148,9 @@ object SafeUrl {
     * password caused `URI` parsing to split the authority before `@`, while preserving benign URLs with `@`
     * in path, query, or fragment (including explicit numeric ports such as `https://example.com:8443/a@b`).
     */
-  private[config] def redactUserInfo(raw: String): String =
-    AuthorityUserInfo.replaceAllIn(redactSplitAuthorityUserInfo(raw), "://***@")
+  private[kui] def redactUserInfo(raw: String): String =
+    if raw.indexOf("://") < 0 then raw
+    else AuthorityUserInfo.replaceAllIn(redactSplitAuthorityUserInfo(raw), "://***@")
 
   private def redactSplitAuthorityUserInfo(raw: String): String =
     if raw.indexOf("://") < 0 || raw.indexOf('@') < 0 then raw

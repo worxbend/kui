@@ -132,10 +132,8 @@ object SnapshotCell {
       _ <- Resource.eval(
         supervisor.supervise(
           (cell.refresh.void.handleErrorWith(error =>
-            log.traverse_(
-              _.warn(error)(
-                s"$name periodic refresh failed unexpectedly for cluster ${cluster.value}"
-              ).attempt.void
+            logBestEffort(log)(
+              _.warn(error)(s"$name periodic refresh failed unexpectedly for cluster ${cluster.value}")
             )
           ) >> Temporal[F].sleep(interval)).foreverM
         )
@@ -154,6 +152,15 @@ object SnapshotCell {
       def invalidate: F[Snapshot[A]] = snapshot.pure[F]
       override def clear(using Functor[F]): F[Unit] = Temporal[F].unit
       def updates: Stream[F, Snapshot[A]] = Stream.emit(snapshot)
+    }
+
+  private def logBestEffort[F[_]: Temporal](
+      log: Option[Logger[F]]
+  )(write: Logger[F] => F[Unit]): F[Unit] =
+    log.fold(Temporal[F].unit) { logger =>
+      Temporal[F].unit.flatMap { _ =>
+        Either.catchNonFatal(write(logger)).fold(_ => Temporal[F].unit, _.attempt.void)
+      }
     }
 
   private enum LoadCommit[A] {
@@ -271,20 +278,20 @@ object SnapshotCell {
             case Some(LoadCommit.Succeeded(updated, recoveredAfterSeconds)) =>
               recoveredAfterSeconds
                 .traverse_ { offlineSeconds =>
-                  logged(
+                  logBestEffort(log)(
                     _.info(
                       s"$name for cluster ${cluster.value} recovered after ${offlineSeconds}s offline"
                     )
-                  ).attempt.void
+                  )
                 }
                 .as(updated.some)
             case Some(LoadCommit.Failed(updated, error, wasAlreadyOffline)) =>
               metrics.refreshFailed >>
                 (if wasAlreadyOffline then Temporal[F].unit
                  else
-                   logged(
+                   logBestEffort(log)(
                      _.warn(s"$name for cluster ${cluster.value} is offline: ${error.code.wire}")
-                   ).attempt.void
+                   )
                 )
                   .as(updated.some)
           }
@@ -340,8 +347,5 @@ object SnapshotCell {
       case SnapshotLoadFailure(error) => error
       case _ => InfrastructureError.Upstream("snapshot", 502)
     }
-
-    private def logged(write: Logger[F] => F[Unit]): F[Unit] =
-      log.fold(Temporal[F].unit)(write)
   }
 }

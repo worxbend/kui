@@ -5,11 +5,15 @@ import java.util.concurrent.{Callable, Executors}
 
 import scala.jdk.CollectionConverters.*
 
-import munit.FunSuite
+import io.circe.{parser as circeParser, Json}
 import org.apache.avro.io.EncoderFactory
+import org.scalacheck.Prop.forAll
+import org.scalacheck.{Arbitrary, Gen}
+
+import kui.testkit.KuiSuite
 
 /** Avro binary in, Avro JSON out, and back again. */
-final class AvroPayloadSuite extends FunSuite {
+final class AvroPayloadSuite extends KuiSuite {
 
   private val definition: String =
     """{
@@ -366,5 +370,115 @@ final class AvroPayloadSuite extends FunSuite {
     val wrongUnion = AvroPayload.encode(schema, """{"id":"o-3","quantity":1,"note":"gift"}""")
     assert(wrongUnion.left.exists(_.contains("names the branch of a union")), wrongUnion)
     assert(wrongUnion.left.exists(_.contains("Expected start-union")), wrongUnion)
+  }
+
+  // ---------------------------------------------------------------- ScalaCheck properties
+
+  private val validUtf8StringGen: Gen[String] =
+    Gen
+      .choose(0, 24)
+      .flatMap(n =>
+        Gen.listOfN(
+          n,
+          Gen.oneOf(
+            Gen.alphaNumChar.map(_.toString),
+            Gen.oneOf("\"", "\\", "/", "\n", "\r", "\t", " ", "-", "ł", "€", "中", "🚀")
+          )
+        )
+      )
+      .map(_.mkString)
+
+  private val orderRecordJsonGen: Gen[Json] =
+    for {
+      id <- validUtf8StringGen
+      quantity <- Arbitrary.arbitrary[Int]
+      note <- Gen.option(validUtf8StringGen)
+    } yield Json.obj(
+      "id" -> Json.fromString(id),
+      "quantity" -> Json.fromInt(quantity),
+      "note" -> note.fold(Json.Null)(s => Json.obj("string" -> Json.fromString(s)))
+    )
+
+  private val nestedRecordJsonGen: Gen[Json] =
+    for {
+      id <- validUtf8StringGen
+      tags <- Gen.choose(0, 5).flatMap(n => Gen.listOfN(n, validUtf8StringGen))
+      city <- validUtf8StringGen
+      cost <- Gen.choose(-1e6, 1e6)
+    } yield Json.obj(
+      "id" -> Json.fromString(id),
+      "tags" -> Json.fromValues(tags.map(Json.fromString)),
+      "shipping" -> Json.obj(
+        "city" -> Json.fromString(city),
+        "cost" -> Json.fromDoubleOrNull(cost)
+      )
+    )
+
+  private val framingBytesGen: Gen[Array[Byte]] =
+    Gen.choose(0, 16).flatMap(n => Gen.listOfN(n, Arbitrary.arbitrary[Byte])).map(_.toArray)
+
+  property(
+    "encode, decode, and Compiled.decode round-trip generated records across arbitrary framing slices"
+  ) {
+    val compiled = AvroPayload.compile(schema)
+    forAll(orderRecordJsonGen, framingBytesGen, framingBytesGen) { (record, prefix, suffix) =>
+      val encoded = AvroPayload.encode(schema, record.noSpaces)
+      encoded match {
+        case Left(_) => false
+        case Right(body) =>
+          val framed = prefix ++ body ++ suffix
+          val direct = AvroPayload.decode(schema, body)
+          val sliced = compiled.decode(framed, prefix.length, body.length)
+          direct == sliced &&
+          direct.exists { decodedJson =>
+            circeParser.parse(decodedJson) == Right(record) &&
+            AvroPayload.encode(schema, decodedJson).flatMap(AvroPayload.decode(schema, _)) == Right(
+              decodedJson
+            )
+          }
+      }
+    }
+  }
+
+  property("encode, decode, and Compiled.decode round-trip nested records with arrays and doubles") {
+    val compiled = AvroPayload.compile(nestedSchema)
+    forAll(nestedRecordJsonGen, framingBytesGen, framingBytesGen) { (record, prefix, suffix) =>
+      val encoded = AvroPayload.encode(nestedSchema, record.noSpaces)
+      encoded match {
+        case Left(_) => false
+        case Right(body) =>
+          val framed = prefix ++ body ++ suffix
+          val direct = AvroPayload.decode(nestedSchema, body)
+          val sliced = compiled.decode(framed, prefix.length, body.length)
+          direct == sliced &&
+          direct.exists(decodedJson => circeParser.parse(decodedJson) == Right(record))
+      }
+    }
+  }
+
+  property("decode and Compiled.decode are total and equivalent across arbitrary byte arrays") {
+    val compiled = AvroPayload.compile(schema)
+    forAll(Arbitrary.arbitrary[Array[Byte]], framingBytesGen, framingBytesGen) { (body, prefix, suffix) =>
+      val framed = prefix ++ body ++ suffix
+      AvroPayload.decode(schema, body) == compiled.decode(framed, prefix.length, body.length)
+    }
+  }
+
+  property("decode and Compiled.decode reject every strict prefix of an encoded record consistently") {
+    val compiled = AvroPayload.compile(schema)
+    val truncatedCaseGen = for {
+      record <- orderRecordJsonGen
+      body = AvroPayload.encode(schema, record.noSpaces).fold(why => fail(why), identity)
+      cut <- Gen.choose(0, body.length - 1)
+      prefix <- framingBytesGen
+      suffix <- framingBytesGen
+    } yield (body.take(cut), prefix, suffix)
+
+    forAll(truncatedCaseGen) { case (truncated, prefix, suffix) =>
+      val framed = prefix ++ truncated ++ suffix
+      val direct = AvroPayload.decode(schema, truncated)
+      val sliced = compiled.decode(framed, prefix.length, truncated.length)
+      direct.isLeft && direct == sliced
+    }
   }
 }

@@ -1605,6 +1605,76 @@ final class RbacLawsSuite extends ScalaCheckSuite {
     )
   }
 
+  test("Subject.matches and Rbac.resolveRoles reject Unicode homoglyphs spoofing ASCII subjects") {
+    val adminRole = Role(
+      RoleName.unsafe("admins"),
+      Set(Cluster),
+      List(
+        Subject(Provider.Form, SubjectKind.User, "admin", isRegex = false),
+        Subject(Provider.Oauth, SubjectKind.Group, "ops", isRegex = false),
+        Subject(Provider.Oauth, SubjectKind.Group, "kafka-admins", isRegex = false)
+      ),
+      List(RbacPolicy.allPermission(Resource.Topic, Some(ResourcePattern.Everything)))
+    )
+    val policy = RbacPolicy(List(adminRole), None)
+
+    // Legitimate ASCII case-insensitive matches still succeed even under Turkish locale.
+    LocaleGuard.withDefault(Locale.forLanguageTag("tr-TR")) {
+      assertEquals(
+        Rbac.resolveRoles(
+          policy,
+          Map(Provider.Form -> IdentityAttributes(Map(SubjectKind.User -> Set("ADMIN"))))
+        ),
+        Set(RoleName.unsafe("admins"))
+      )
+      assertEquals(
+        Rbac.resolveRoles(
+          policy,
+          Map(Provider.Oauth -> IdentityAttributes(Map(SubjectKind.Group -> Set("KAFKA-ADMINS"))))
+        ),
+        Set(RoleName.unsafe("admins"))
+      )
+    }
+
+    // Homoglyphs U+0131 (dotless i), U+0130 (dotted I), U+017F (long s), U+212A (Kelvin K) must not match.
+    val spoofedUsers = List("adm\u0131n", "adm\u0130n", "ADM\u0130N")
+    spoofedUsers.foreach { spoof =>
+      assertEquals(
+        Rbac.resolveRoles(
+          policy,
+          Map(Provider.Form -> IdentityAttributes(Map(SubjectKind.User -> Set(spoof))))
+        ),
+        Set.empty[RoleName],
+        s"spoofed user '$spoof' must not match ASCII subject 'admin'"
+      )
+    }
+
+    val spoofedGroups = List("op\u017f", "\u212aafka-admins")
+    spoofedGroups.foreach { spoof =>
+      assertEquals(
+        Rbac.resolveRoles(
+          policy,
+          Map(Provider.Oauth -> IdentityAttributes(Map(SubjectKind.Group -> Set(spoof))))
+        ),
+        Set.empty[RoleName],
+        s"spoofed group '$spoof' must not match ASCII RBAC subject"
+      )
+    }
+
+    // Cross-homoglyph pairs (U+0131 vs U+0130) must not collide with each other via ASCII 'I'/'i'.
+    val dotlessSubject = Subject(Provider.Form, SubjectKind.User, "adm\u0131n", isRegex = false)
+    assert(dotlessSubject.matches("adm\u0131n"))
+    assert(!dotlessSubject.matches("adm\u0130n"))
+    assert(!dotlessSubject.matches("admin"))
+    assert(!dotlessSubject.matches("ADMIN"))
+
+    // Non-ASCII case pairs (both characters non-ASCII) continue to match case-insensitively.
+    val umlautSubject = Subject(Provider.Form, SubjectKind.User, "Äpfel", isRegex = false)
+    assert(umlautSubject.matches("äpfel"))
+    assert(umlautSubject.matches("ÄPFEL"))
+    assert(!umlautSubject.matches("apfel"))
+  }
+
   // -- Fixtures -------------------------------------------------------------------------------------
 
   private def compile(raw: String): ResourcePattern =

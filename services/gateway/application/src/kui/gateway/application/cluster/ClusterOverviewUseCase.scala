@@ -4,6 +4,7 @@ import java.time.Instant
 
 import scala.annotation.unused
 import scala.collection.immutable.TreeMap
+import scala.util.control.NonFatal
 
 import cats.Parallel
 import cats.effect.kernel.{Async, Clock, Ref, Resource}
@@ -27,7 +28,7 @@ import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.{CorrelationId, PageRequest, PageSize, PositiveInt, SortOrder}
 import kui.security.Principal
 import kui.security.rbac.{AccessRequest, ClusterFlags, Rbac, RbacPolicy}
-import kui.topic.contract.{TopicEndpoints, TopicListParams}
+import kui.topic.contract.{TopicEndpoints, TopicListParams, TopicQueryCodecs}
 
 /** The dashboard's answer, assembled from one upstream call and the gateway's own knowledge.
   *
@@ -175,6 +176,23 @@ object ClusterOverviewUseCase {
     private val context: Map[String, String] =
       Map("operation" -> "kui.gateway.clusters.overview", "upstream" -> clusters.service.value)
 
+    private val topicFallbackKeys: Set[String] =
+      Set(TopicQueryCodecs.ShowInternalParam, TopicQueryCodecs.PageParam)
+
+    private def isPageSizeValidationError(error: KuiError): Boolean =
+      error.code == ErrorCode.Validation &&
+        error.details.exists(_.field.contains(TopicQueryCodecs.PageSizeParam))
+
+    private def reportTransportFailureBestEffort(
+        client: ServiceClient[F],
+        error: KuiError
+    ): F[Unit] =
+      Async[F].unlessA(CapabilityReportingServiceClient.isReportingTo(client, signals))(
+        Async[F]
+          .defer(signals.reportTransportFailure(client.service, error))
+          .recover { case NonFatal(_) => () }
+      )
+
     def overview(principal: Principal, correlationId: CorrelationId): F[ClusterOverviewDto] =
       for {
         answer <- clusters.call(ClusterEndpoints.listClusters, ())(
@@ -207,13 +225,15 @@ object ClusterOverviewUseCase {
         now: Instant
     ): F[Section[List[ClusterRowDto]]] =
       for {
-        _ <- Async[F].unlessA(CapabilityReportingServiceClient.isReportingTo(clusters, signals))(
-          signals.reportTransportFailure(clusters.service, error)
-        )
+        _ <- reportTransportFailureBestEffort(clusters, error)
         cached <- cache.get(principal)
-        _ <- logger.warn(context ++ Map("reason" -> reasonOf(error).wire))(
-          s"the cluster list could not be fetched: ${error.message}"
-        )
+        _ <- Async[F]
+          .defer(
+            logger.warn(context ++ Map("reason" -> reasonOf(error).wire))(
+              s"the cluster list could not be fetched: ${error.message}"
+            )
+          )
+          .recover { case NonFatal(_) => () }
       } yield cached match {
         case Some((rows, fetchedAt)) =>
           Section.Stale(filterVisible(rows, principal), fetchedAt, reasonOf(error))
@@ -304,23 +324,28 @@ object ClusterOverviewUseCase {
         now: Instant
     ): F[Section[TopicTotalsDto]] =
       topics.fold(Async[F].pure(Section.NotConfigured: Section[TopicTotalsDto])) { client =>
+        val initialParams = TopicListParams.Default.copy(
+          showInternal = true,
+          page = PageRequest(PositiveInt.One, PageSize.unsafe(TopicSample))
+        )
         client
-          .call(
-            TopicEndpoints.listTopics,
-            (
-              row.id,
-              TopicListParams.Default.copy(
+          .call(TopicEndpoints.listTopics, (row.id, initialParams))(context)
+          .flatMap {
+            // When an operator configures `kui.topics.maxPageSize < TopicSample`, retry once without an
+            // explicit `pageSize` query parameter so the topic service applies its clamped
+            // `effectiveDefaultPageSize <= maxPageSize` instead of degrading every cluster row.
+            case Left(error) if isPageSizeValidationError(error) =>
+              val fallbackParams = TopicListParams.Default.copy(
                 showInternal = true,
-                page = PageRequest(PositiveInt.One, PageSize.unsafe(TopicSample))
+                page = PageRequest(PositiveInt.One, PageSize.Default)
               )
-            )
-          )(context)
+              val fallbackContext = context.copy(presentQueryKeys = Some(topicFallbackKeys))
+              client.call(TopicEndpoints.listTopics, (row.id, fallbackParams))(fallbackContext)
+            case other => Async[F].pure(other)
+          }
           .flatMap {
             case Left(error) =>
-              Async[F]
-                .unlessA(CapabilityReportingServiceClient.isReportingTo(client, signals))(
-                  signals.reportTransportFailure(client.service, error)
-                )
+              reportTransportFailureBestEffort(client, error)
                 .as(sectionOfError[TopicTotalsDto](error, now))
             // The topic service answers with its own `Section` inside a 200 when it is serving a stale or
             // failed snapshot, and that inner state is the truth about this cluster. It is carried through
@@ -374,10 +399,7 @@ object ClusterOverviewUseCase {
           )(context)
           .flatMap {
             case Left(error) =>
-              Async[F]
-                .unlessA(CapabilityReportingServiceClient.isReportingTo(client, signals))(
-                  signals.reportTransportFailure(client.service, error)
-                )
+              reportTransportFailureBestEffort(client, error)
                 .as(sectionOfError[GroupTotalsDto](error, now))
             // The consumer service's own freshness is carried through rather than replaced with `now`.
             // These totals are computed from rows that service may already have marked as coming from

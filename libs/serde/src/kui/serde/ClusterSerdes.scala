@@ -444,9 +444,11 @@ object ClusterSerdes {
       }
 
     private def unavailableIn(view: View[F], topic: TopicName, target: Target): Option[(SerdeName, String)] =
-      SerdeResolution
-        .configuredFor(profile.rules, topic, target)
-        .flatMap(name => view.unavailable.get(name).map(name -> _))
+      if view.unavailable.isEmpty then None
+      else
+        SerdeResolution
+          .configuredFor(profile.rules, topic, target)
+          .flatMap(name => view.unavailable.get(name).map(name -> _))
 
     /** The serdes as they are now, after rebuilding any configured serde whose cooldown has run out. */
     private def current: F[View[F]] =

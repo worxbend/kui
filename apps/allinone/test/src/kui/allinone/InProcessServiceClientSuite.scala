@@ -7,12 +7,22 @@ import cats.effect.IO
 import cats.effect.kernel.Deferred
 import cats.effect.testkit.TestControl
 import cats.syntax.all.*
+import fs2.Stream
+import io.opentelemetry.api.trace.SpanKind as OtelSpanKind
+import io.opentelemetry.api.trace.propagation.W3CTraceContextPropagator
+import org.typelevel.otel4s.metrics.Meter
+import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
+import org.typelevel.otel4s.trace.Tracer
 
+import kui.cluster.api.ClusterApi
 import kui.cluster.contract.ClusterEndpoints
 import kui.gateway.application.client.ServiceClient
 import kui.http.health.HealthEndpoints
-import kui.kernel.Secret
+import kui.http.principal.PrincipalVerification
+import kui.http.sse.SseEvent
 import kui.kernel.error.{ErrorCode, KuiError}
+import kui.kernel.{Secret, ServiceId}
+import kui.observability.{KuiInterceptors, Telemetry}
 import kui.security.{JwsPrincipalCodec, PrincipalCodec, SigningKey}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
@@ -191,6 +201,116 @@ final class InProcessServiceClientSuite extends KuiIOSuite {
         Left(ErrorCode.Timeout),
         s"a hung in-process call must fail with Timeout, got $result"
       )
+    }
+  }
+
+  test(
+    "in-process finite and streaming calls propagate W3C traceparent so downstream spans join gateway trace"
+  ) {
+    OtelJavaTestkit
+      .inMemory[IO](_.addTextMapPropagators(W3CTraceContextPropagator.getInstance()))
+      .use { testkit =>
+        val telemetry = Telemetry.fromProviders[IO](testkit.tracerProvider, testkit.meterProvider)
+        val streamingServiceId = ServiceId.unsafe("alerts")
+        val streamEndpoint = StreamingEndpoint.ticks
+        val streamPayload = Stream
+          .emits(List(SseEvent.done(kui.contracts.sse.DoneReason.Exhausted, None)))
+          .covary[IO]
+          .through(kui.http.sse.Sse.encode)
+
+        for {
+          logger <- FakeStructuredLogger[IO]
+          gatewayTracer <- telemetry.tracer("kui.gateway")
+
+          // 1. Finite call through real ClusterApi interceptors (including Otel4sTracing).
+          clusterMeter <- telemetry.meter("kui.cluster")
+          rejections <- PrincipalVerification.rejectionCounter[IO](clusterMeter)
+          clusterInterceptors <- ClusterApi.interceptors[IO](telemetry, rejections, logger)
+          clusterRoutes <- AllInOneFixture.cluster(logger).use(svc => IO.pure(svc.routes))
+          clusterClient = InProcessServiceClient.make[IO](
+            ClusterApi.Id,
+            clusterRoutes,
+            clusterInterceptors,
+            AllInOneFixture.principals,
+            telemetry
+          )
+          finiteResult <- gatewayTracer.span("kui.gateway.cluster.list").surround {
+            clusterClient.call(ClusterEndpoints.listClusters, ())(AllInOneFixture.context)
+          }
+
+          // 2. Streaming call through real KuiInterceptors (including Otel4sTracing).
+          streamInterceptors <- KuiInterceptors.serverInterceptors[IO](telemetry, "kui-alerts")
+          streamRoute = streamEndpoint
+            .serverSecurityLogicSuccess[Unit, IO](_ => IO.unit)
+            .serverLogicSuccess(_ => _ => IO.pure(streamPayload))
+          streamClient = InProcessServiceClient.make[IO](
+            streamingServiceId,
+            List(streamRoute),
+            streamInterceptors,
+            AllInOneFixture.principals,
+            telemetry
+          )
+          streamedEvents <- gatewayTracer.span("kui.gateway.alerts.stream").surround {
+            streamClient.stream(streamEndpoint, ())(AllInOneFixture.context).compile.toList
+          }
+
+          spans <- testkit.finishedSpans
+        } yield {
+          assert(finiteResult.isRight, s"finite call failed: $finiteResult")
+          assertEquals(streamedEvents.map(_.name), List("done"))
+
+          val gwFinite = spans
+            .find(_.getName == "kui.gateway.cluster.list")
+            .getOrElse(fail(s"missing gateway finite span in ${spans.map(_.getName)}"))
+          val clientFinite = spans
+            .find(s => s.getName == "GET cluster" && s.getKind == OtelSpanKind.CLIENT)
+            .getOrElse(fail(s"missing in-process client span in ${spans.map(_.getName)}"))
+          val downstreamFinite = spans
+            .find(s => s.getName.startsWith("kui.cluster.") && s.getKind == OtelSpanKind.SERVER)
+            .getOrElse(fail(s"missing downstream cluster server span in ${spans.map(_.getName)}"))
+
+          assertEquals(clientFinite.getTraceId, gwFinite.getTraceId)
+          assertEquals(clientFinite.getParentSpanId, gwFinite.getSpanId)
+          assertEquals(downstreamFinite.getTraceId, gwFinite.getTraceId)
+          assertEquals(downstreamFinite.getParentSpanId, clientFinite.getSpanId)
+
+          val gwStream = spans
+            .find(_.getName == "kui.gateway.alerts.stream")
+            .getOrElse(fail(s"missing gateway stream span in ${spans.map(_.getName)}"))
+          val clientStream = spans
+            .find(s => s.getName == "GET alerts" && s.getKind == OtelSpanKind.CLIENT)
+            .getOrElse(fail(s"missing in-process streaming client span in ${spans.map(_.getName)}"))
+          val downstreamStream = spans
+            .find(s => s.getName.startsWith("kui.alerts.") && s.getKind == OtelSpanKind.SERVER)
+            .getOrElse(fail(s"missing downstream streaming server span in ${spans.map(_.getName)}"))
+
+          assertEquals(clientStream.getTraceId, gwStream.getTraceId)
+          assertEquals(clientStream.getParentSpanId, gwStream.getSpanId)
+          assertEquals(downstreamStream.getTraceId, gwStream.getTraceId)
+          assertEquals(downstreamStream.getParentSpanId, clientStream.getSpanId)
+        }
+      }
+  }
+
+  test("in-process client with failing telemetry falls back cleanly without breaking calls") {
+    val brokenTelemetry = new Telemetry[IO] {
+      def tracer(name: String): IO[Tracer[IO]] = IO.raiseError(new RuntimeException("telemetry down"))
+      def meter(name: String): IO[Meter[IO]] = IO.raiseError(new RuntimeException("telemetry down"))
+    }
+
+    FakeStructuredLogger[IO].flatMap { logger =>
+      AllInOneFixture.cluster(logger).use { service =>
+        val client = InProcessServiceClient.make[IO](
+          ClusterApi.Id,
+          service.routes,
+          service.interceptors,
+          AllInOneFixture.principals,
+          brokenTelemetry
+        )
+        client.call(ClusterEndpoints.listClusters, ())(AllInOneFixture.context).map { result =>
+          assertEquals(result.map(_.items), Right(Nil))
+        }
+      }
     }
   }
 }

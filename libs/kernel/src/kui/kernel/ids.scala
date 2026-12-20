@@ -274,7 +274,8 @@ object UserName {
   private val Field: String = "userName"
   private val MaxLength: Int = 255
 
-  def from(raw: String): Either[ValidationError, UserName] = Checks.bounded(Field, MaxLength)(raw)
+  def from(raw: String): Either[ValidationError, UserName] =
+    Checks.boundedNonBlankSingleLine(Field, MaxLength)(raw)
 
   /** Wraps a value that has already been validated somewhere else. Never call it on user input. */
   def unsafe(raw: String): UserName = raw
@@ -294,7 +295,8 @@ object RoleName {
   private val Field: String = "roleName"
   private val MaxLength: Int = 255
 
-  def from(raw: String): Either[ValidationError, RoleName] = Checks.bounded(Field, MaxLength)(raw)
+  def from(raw: String): Either[ValidationError, RoleName] =
+    Checks.boundedNonBlankSingleLine(Field, MaxLength)(raw)
 
   /** Wraps a value that has already been validated somewhere else. Never call it on user input. */
   def unsafe(raw: String): RoleName = raw

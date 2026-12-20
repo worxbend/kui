@@ -10,6 +10,7 @@ import cats.effect.testkit.TestControl
 import cats.syntax.all.*
 import fs2.Stream
 import munit.CatsEffectSuite
+import org.typelevel.log4cats.StructuredLogger
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.tapir.{Endpoint, PublicEndpoint}
 
@@ -31,13 +32,14 @@ import kui.gateway.application.capability.{
 import kui.gateway.application.client.{CallContext, ServiceClient}
 import kui.http.sse.SseEvent
 import kui.http.upstream.CircuitEvent
-import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, InfrastructureError, KuiError}
 import kui.kernel.group.{GroupProtocol, GroupState}
 import kui.kernel.{ClusterId, CorrelationId, GroupId, RoleName, ServiceId, TopicName, UserName}
 import kui.observability.Telemetry
 import kui.security.rbac.{Action, RbacPolicy, Resource as RbacResource, Role}
 import kui.security.{Principal, PrincipalKind, SignedPrincipal}
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
+import kui.topic.contract.TopicQueryCodecs
 import kui.topic.contract.dto.TopicsResponse
 
 /** The milestone's headline promise, asserted where it is decided.
@@ -1100,6 +1102,276 @@ final class ClusterOverviewUseCaseSuite extends CatsEffectSuite {
       assertEquals(clusterReports, List(CapabilityKey(clusterService, None)))
       assertEquals(secondaryReports.count(_ == CapabilityKey(topicService, None)), 1)
       assertEquals(secondaryReports.count(_ == CapabilityKey(consumerService, None)), 1)
+    }
+  }
+
+  test("topicTotals retries once without pageSize when topic service enforces maxPageSize < TopicSample") {
+    val topicService = ServiceId.unsafe("topic")
+    val singleCluster = ClustersResponse(List(row("prod-eu", healthy)), at)
+    val pageSizeRejection: KuiError = ApplicationError.Remote(
+      ErrorCode.Validation,
+      "pageSize must be between 1 and 50, got 500",
+      List(FieldError(Some(TopicQueryCodecs.PageSizeParam), List("must be between 1 and 50")))
+    )
+    val otherValidation: KuiError = ApplicationError.Remote(
+      ErrorCode.Validation,
+      "bad query",
+      List(FieldError(Some(TopicQueryCodecs.QParam), List("too long")))
+    )
+    val cappedPage = TopicsResponse(
+      Section.Ok(
+        PageDto(
+          List(
+            TopicRowDto(TopicName.unsafe("orders.v1"), false, 6, Some(1), 0, 0, None, None),
+            TopicRowDto(TopicName.unsafe("payments"), false, 3, Some(1), 0, 0, None, None)
+          ),
+          PageInfo(1, 25, Some(2L), None)
+        ),
+        at
+      ),
+      incompleteTopics = 0
+    )
+
+    val program = for {
+      // 1. Rejects explicit pageSize=500 (presentQueryKeys = None), succeeds when pageSize is omitted.
+      retryCalls <- Ref.of[IO, List[Option[Set[String]]]](Nil)
+      cappedClient = new ServiceClient[IO] {
+        val service: ServiceId = topicService
+        def circuitStates: Stream[IO, CircuitEvent] = Stream.empty
+        def call[I, O](endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, O, Any], input: I)(
+            ctx: CallContext
+        ): IO[Either[KuiError, O]] =
+          retryCalls.update(_ :+ ctx.presentQueryKeys).as {
+            ctx.presentQueryKeys match {
+              case Some(keys) if !keys.contains(TopicQueryCodecs.PageSizeParam) =>
+                Right(cappedPage.asInstanceOf[O])
+              case _ => Left(pageSizeRejection)
+            }
+          }
+        def callPublic[I, O](endpoint: PublicEndpoint[I, ErrorEnvelope, O, Any], input: I)(
+            ctx: CallContext
+        ): IO[Either[KuiError, O]] = IO.raiseError(new UnsupportedOperationException)
+        def stream[I](
+            endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, Stream[IO, Byte], Fs2Streams[IO]],
+            input: I
+        )(ctx: CallContext): Stream[IO, SseEvent] = Stream.empty
+      }
+      okOutcome <- usingWithSignals(client(Right(singleCluster)), topics = Some(cappedClient)) {
+        (overview, _, signals) =>
+          for {
+            dto <- overview.overview(caller, correlationId)
+            inputs <- signals.inputs(CapabilityKey(topicService, None))
+          } yield (dto, inputs)
+      }
+      seenRetryKeys <- retryCalls.get
+
+      // 2. Non-pageSize validation errors are NOT retried.
+      nonPageSizeCalls <- Ref.of[IO, Int](0)
+      otherValidationClient = new ServiceClient[IO] {
+        val service: ServiceId = topicService
+        def circuitStates: Stream[IO, CircuitEvent] = Stream.empty
+        def call[I, O](endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, O, Any], input: I)(
+            ctx: CallContext
+        ): IO[Either[KuiError, O]] =
+          nonPageSizeCalls.update(_ + 1).as(Left(otherValidation))
+        def callPublic[I, O](endpoint: PublicEndpoint[I, ErrorEnvelope, O, Any], input: I)(
+            ctx: CallContext
+        ): IO[Either[KuiError, O]] = IO.raiseError(new UnsupportedOperationException)
+        def stream[I](
+            endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, Stream[IO, Byte], Fs2Streams[IO]],
+            input: I
+        )(ctx: CallContext): Stream[IO, SseEvent] = Stream.empty
+      }
+      otherOutcome <- using(client(Right(singleCluster)), topics = Some(otherValidationClient)) {
+        (overview, _) => overview.overview(caller, correlationId)
+      }
+      otherCallCount <- nonPageSizeCalls.get
+
+      // 3. Persistent pageSize validation error retries at most once (no loop).
+      alwaysRejectCalls <- Ref.of[IO, Int](0)
+      alwaysRejectClient = new ServiceClient[IO] {
+        val service: ServiceId = topicService
+        def circuitStates: Stream[IO, CircuitEvent] = Stream.empty
+        def call[I, O](endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, O, Any], input: I)(
+            ctx: CallContext
+        ): IO[Either[KuiError, O]] =
+          alwaysRejectCalls.update(_ + 1).as(Left(pageSizeRejection))
+        def callPublic[I, O](endpoint: PublicEndpoint[I, ErrorEnvelope, O, Any], input: I)(
+            ctx: CallContext
+        ): IO[Either[KuiError, O]] = IO.raiseError(new UnsupportedOperationException)
+        def stream[I](
+            endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, Stream[IO, Byte], Fs2Streams[IO]],
+            input: I
+        )(ctx: CallContext): Stream[IO, SseEvent] = Stream.empty
+      }
+      alwaysRejectOutcome <- using(client(Right(singleCluster)), topics = Some(alwaysRejectClient)) {
+        (overview, _) => overview.overview(caller, correlationId)
+      }
+      alwaysRejectCount <- alwaysRejectCalls.get
+    } yield (
+      okOutcome._1,
+      okOutcome._2,
+      seenRetryKeys,
+      otherOutcome,
+      otherCallCount,
+      alwaysRejectOutcome,
+      alwaysRejectCount
+    )
+
+    TestControl.executeEmbed(program).map {
+      case (dto, inputs, seenRetryKeys, otherDto, otherCallCount, alwaysRejectDto, alwaysRejectCount) =>
+        assertEquals(
+          seenRetryKeys,
+          List(None, Some(Set(TopicQueryCodecs.ShowInternalParam, TopicQueryCodecs.PageParam)))
+        )
+        val totals = dto.clusters.toOption.toList.flatten.head.topics.toOption
+          .getOrElse(fail(s"expected Ok topic totals after fallback retry, got ${dto.clusters}"))
+        assertEquals(totals.topicCount, 2L)
+        assertEquals(totals.partitionCount, Some(9))
+        assertEquals(inputs.readiness, Some(ReadinessSignal.Unknown))
+
+        assertEquals(otherCallCount, 1)
+        assertEquals(otherDto.clusters.toOption.toList.flatten.head.topics.status, "unavailable")
+
+        assertEquals(alwaysRejectCount, 2)
+        assertEquals(alwaysRejectDto.clusters.toOption.toList.flatten.head.topics.status, "unavailable")
+    }
+  }
+
+  test(
+    "failing or throwing logger and capability registry never break stale cache or cancel parallel fan-out"
+  ) {
+    import kui.contracts.capability.{CapabilityChange, CapabilityEntry}
+
+    val topicService = ServiceId.unsafe("topic")
+    val consumerService = ServiceId.unsafe("consumer")
+    val syncLoggerBoom = new IllegalStateException("sync logger failed")
+    val throwingLogger = new StructuredLogger[IO] {
+      def trace(message: => String): IO[Unit] = throw syncLoggerBoom
+      def debug(message: => String): IO[Unit] = throw syncLoggerBoom
+      def info(message: => String): IO[Unit] = throw syncLoggerBoom
+      def warn(message: => String): IO[Unit] = throw syncLoggerBoom
+      def error(message: => String): IO[Unit] = throw syncLoggerBoom
+      def trace(t: Throwable)(message: => String): IO[Unit] = throw syncLoggerBoom
+      def debug(t: Throwable)(message: => String): IO[Unit] = throw syncLoggerBoom
+      def info(t: Throwable)(message: => String): IO[Unit] = throw syncLoggerBoom
+      def warn(t: Throwable)(message: => String): IO[Unit] = throw syncLoggerBoom
+      def error(t: Throwable)(message: => String): IO[Unit] = throw syncLoggerBoom
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = throw syncLoggerBoom
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = throw syncLoggerBoom
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = throw syncLoggerBoom
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = throw syncLoggerBoom
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = throw syncLoggerBoom
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = throw syncLoggerBoom
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = throw syncLoggerBoom
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = throw syncLoggerBoom
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = throw syncLoggerBoom
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = throw syncLoggerBoom
+    }
+
+    def runCase(logger: StructuredLogger[IO], reportFail: () => IO[Unit]) =
+      for {
+        shouldFailReport <- Ref.of[IO, Boolean](false)
+        failingRegistry = new CapabilityRegistry[IO] {
+          def snapshot: IO[Map[CapabilityKey, CapabilityState]] = IO.pure(Map.empty)
+          def entries: IO[List[CapabilityEntry]] = IO.pure(Nil)
+          def state(key: CapabilityKey): IO[CapabilityState] = IO.pure(CapabilityState.Available)
+          def changes: Stream[IO, CapabilityChange] = Stream.empty
+          def subscribe: Resource[IO, Stream[IO, CapabilityChange]] = Resource.pure(Stream.empty)
+          def report(key: CapabilityKey, state: CapabilityState, name: Option[String]): IO[Unit] =
+            shouldFailReport.get.flatMap {
+              case true => reportFail()
+              case false => IO.unit
+            }
+          def probeNow(service: ServiceId): IO[Unit] = IO.unit
+          def attachProbe(probe: ServiceId => IO[Unit]): IO[Unit] = IO.unit
+        }
+        signals <- CapabilitySignals.make[IO](
+          RegistryConfig.Default,
+          failingRegistry,
+          List(clusterService, topicService, consumerService)
+        )
+        _ <- shouldFailReport.set(true)
+
+        clusterScript <- Ref.of[IO, Either[KuiError, ClustersResponse]](Right(threeClusters))
+        clusterClient = new ServiceClient[IO] {
+          val service: ServiceId = clusterService
+          def circuitStates: Stream[IO, CircuitEvent] = Stream.empty
+          def call[I, O](endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, O, Any], input: I)(
+              ctx: CallContext
+          ): IO[Either[KuiError, O]] = clusterScript.get.map(_.map(_.asInstanceOf[O]))
+          def callPublic[I, O](endpoint: PublicEndpoint[I, ErrorEnvelope, O, Any], input: I)(
+              ctx: CallContext
+          ): IO[Either[KuiError, O]] = IO.raiseError(new UnsupportedOperationException)
+          def stream[I](
+              endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, Stream[IO, Byte], Fs2Streams[IO]],
+              input: I
+          )(ctx: CallContext): Stream[IO, SseEvent] = Stream.empty
+        }
+        // Topics fails with transport error (triggers signals.reportTransportFailure inside `both`),
+        // while groups succeeds after a short sleep so any uncaught exception would cancel the sibling.
+        failingTopics = answering[TopicsResponse](
+          topicService,
+          Left(InfrastructureError.Timeout("topic", 1000L))
+        )
+        delayedGroups = new ServiceClient[IO] {
+          val service: ServiceId = consumerService
+          def circuitStates: Stream[IO, CircuitEvent] = Stream.empty
+          def call[I, O](endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, O, Any], input: I)(
+              ctx: CallContext
+          ): IO[Either[KuiError, O]] =
+            IO.sleep(20.millis).as(Right(groupPage(GroupState.Stable -> Some(5L)).asInstanceOf[O]))
+          def callPublic[I, O](endpoint: PublicEndpoint[I, ErrorEnvelope, O, Any], input: I)(
+              ctx: CallContext
+          ): IO[Either[KuiError, O]] = IO.raiseError(new UnsupportedOperationException)
+          def stream[I](
+              endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, Stream[IO, Byte], Fs2Streams[IO]],
+              input: I
+          )(ctx: CallContext): Stream[IO, SseEvent] = Stream.empty
+        }
+
+        result <- ClusterOverviewUseCase
+          .resource[IO](
+            clusterClient,
+            failingRegistry,
+            signals,
+            logger,
+            topics = Some(failingTopics),
+            groups = Some(delayedGroups)
+          )
+          .use { overview =>
+            for {
+              first <- overview.overview(caller, correlationId)
+              _ <- clusterScript.set(Left(InfrastructureError.Unreachable("cluster", "down")))
+              stale <- overview.overview(caller, correlationId)
+            } yield (first, stale)
+          }
+      } yield result
+
+    val program = for {
+      asyncCase <- runCase(
+        new FailingStructuredLogger[IO](new RuntimeException("async warn failed")),
+        () => IO.raiseError(new RuntimeException("registry F-failure"))
+      )
+      syncCase <- runCase(
+        throwingLogger,
+        () => throw new IllegalStateException("registry sync throw")
+      )
+    } yield (asyncCase, syncCase)
+
+    TestControl.executeEmbed(program).map { case ((firstAsync, staleAsync), (firstSync, staleSync)) =>
+      List("async" -> (firstAsync, staleAsync), "sync" -> (firstSync, staleSync)).foreach {
+        case (label, (first, stale)) =>
+          val firstRows = first.clusters.toOption.getOrElse(fail(s"$label first should be ok"))
+          assertEquals(firstRows.size, 3, label)
+          assertEquals(firstRows.map(_.topics.status).distinct, List("unavailable"), label)
+          assertEquals(firstRows.map(_.consumerGroups.status).distinct, List("ok"), label)
+
+          assertEquals(stale.clusters.status, "stale", label)
+          val staleRows = stale.clusters.toOption.getOrElse(fail(s"$label stale should have rows"))
+          assertEquals(staleRows.size, 3, label)
+          assertEquals(staleRows.map(_.consumerGroups.status).distinct, List("ok"), label)
+      }
     }
   }
 }

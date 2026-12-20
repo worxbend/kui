@@ -21,7 +21,7 @@ import kui.alerts.infrastructure.{
   LoggingAcknowledgementSink
 }
 import kui.cache.CacheMetrics
-import kui.cluster.client.ClusterProfiles
+import kui.cluster.client.{ClusterProfiles, RemoteClusterProfiles}
 import kui.config.store.ConfigStoreResource
 import kui.config.{AlertThresholds, AlertsConfig, ClusterConfig, KuiConfig, StoreConfig, UrlPolicy}
 import kui.contracts.capability.ServiceCapabilities
@@ -31,8 +31,8 @@ import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.http.sse.Sse
 import kui.kafka.admin.{KafkaClusterAdmin, KafkaGroupAdmin}
 import kui.kafka.{AdminClientPool, AdminMetrics}
-import kui.kernel.ClusterId
 import kui.kernel.cluster.ClusterConnection
+import kui.kernel.{ClusterId, UserName}
 import kui.observability.Telemetry
 import kui.security.PrincipalCodec
 import kui.security.rbac.{ClusterFlags, RbacPolicy}
@@ -72,6 +72,8 @@ final case class AlertsServer[F[_]](
   */
 object AlertsWiring {
 
+  private val StandaloneIdentity: UserName = UserName.unsafe("kui-alerts")
+
   /** Standalone production entry point: the remote profile resource outlives its collectors. */
   def standalone[F[_]: {Async, Parallel, Files}](
       config: KuiConfig,
@@ -80,8 +82,8 @@ object AlertsWiring {
       logger: StructuredLogger[F],
       policy: UrlPolicy = UrlPolicy.fromEnv(sys.env)
   ): Resource[F, AlertsServer[F]] =
-    ClusterProfileSource
-      .remote(config, telemetry, principals, logger, policy)
+    RemoteClusterProfiles
+      .resource(config, "alerts", StandaloneIdentity, telemetry, principals, logger, policy)
       .flatMap(profiles => fromProfiles(profiles, config, telemetry, principals, logger))
 
   /** Both deployment shapes attach an authoritative, snapshot-on-subscription source here. */
@@ -92,7 +94,7 @@ object AlertsWiring {
       principals: PrincipalCodec[F],
       logger: StructuredLogger[F]
   ): Resource[F, AlertsServer[F]] =
-    Resource.eval(ClusterProfileSource.snapshot(profiles)).flatMap { current =>
+    Resource.eval(RemoteClusterProfiles.snapshot(profiles)).flatMap { current =>
       make(
         current,
         config.alerts,
@@ -101,7 +103,7 @@ object AlertsWiring {
         telemetry,
         principals,
         logger,
-        clusterChanges = Some(ClusterProfileSource.changes(profiles))
+        clusterChanges = Some(RemoteClusterProfiles.changes(profiles))
       )
     }
 
@@ -185,13 +187,12 @@ object AlertsWiring {
           .whenA(clusters.isEmpty)
       )
 
-      collectors <- ClusterCollectors.resource[F, (ClusterId, ClusterConnection), Unit](
+      collectors <- RemoteClusterProfiles.collectors[F, (ClusterId, ClusterConnection), Unit](
         clusters,
         evaluatorKey
       )(cluster => buildEvaluator(cluster, store, adminMetrics))
       _ <- collectors.watch(clusterChanges.getOrElse(Stream.empty), logger)
-      currentClusters = collectors.current.map(_.values.toList.map(_._1))
-      profiles = ConfiguredProfileSource.live[F](currentClusters)
+      profiles = ConfiguredProfileSource.liveIndexedBy[F, (ClusterConfig, Unit)](collectors.current)(_._1)
 
       audit = LoggingAcknowledgementSink.make[F](logger)
       // Who did it is not wired here. It is a parameter of every `guard` call, threaded from the
@@ -211,7 +212,7 @@ object AlertsWiring {
       // The permission check this service runs for itself, over the same declaration on the same
       // endpoints the gateway read (ADR-021). Read-only comes from the current resolved profiles,
       // so an acknowledgement on a read-only cluster is refused here whether or not the gateway was asked.
-      permissions = permissionsOver[F](rbac, currentClusters, logger)
+      permissions = permissionsOverIndexed[F, Unit](rbac, collectors.current, logger)
     } yield AlertsServer(
       routes = AlertsApi.routes[F](
         useCases,
@@ -253,6 +254,22 @@ object AlertsWiring {
       rbac,
       currentClusters.map(current =>
         (cluster: ClusterId) => ClusterFlags(current.find(_.id == cluster).forall(_.readOnly))
+      ),
+      logger
+    )
+
+  /** O(1) map-backed variant of [[permissionsOver]] reading directly from `ClusterCollectors.current` so RBAC
+    * decisions do not flatten or scan the cluster map per request.
+    */
+  private[app] def permissionsOverIndexed[F[_]: Sync, A](
+      rbac: RbacPolicy,
+      current: F[Map[ClusterId, (ClusterConfig, A)]],
+      logger: StructuredLogger[F]
+  ): RbacGuard[F] =
+    RbacGuard.live[F](
+      rbac,
+      current.map(profiles =>
+        (cluster: ClusterId) => ClusterFlags(profiles.get(cluster).forall(_._1.readOnly))
       ),
       logger
     )

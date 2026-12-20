@@ -461,6 +461,57 @@ final class ProfileCompositionSuite extends KuiIOSuite {
   }
 
   test(
+    "liveClusterFlags does not fail open as Writable when initial snapshot commits between get and health"
+  ) {
+    val startupReadOnly = cluster.copy(readOnly = true)
+    val profile = ClusterProfile(cluster.id, cluster.name, readOnly = true, cluster.connection, 1L)
+
+    for {
+      profilesRef <- Ref.of[IO, Map[ClusterId, ClusterProfile]](Map.empty)
+      healthRef <- Ref.of[IO, ProfileClientHealth](ProfileClientHealth.initial)
+      committedOnce <- Ref.of[IO, Boolean](false)
+      racingProfiles = new ClusterProfiles[IO] {
+        def all: IO[Map[ClusterId, ClusterProfile]] = profilesRef.get
+        def get(id: ClusterId): IO[Option[ClusterProfile]] = profilesRef.get.map(_.get(id))
+        def onChange(handler: ProfileChange => IO[Unit]): IO[IO[Unit]] = IO.pure(IO.unit)
+        def health: IO[ProfileClientHealth] =
+          // Simulate the initial authoritative snapshot committing right after the first `get(cluster)`
+          // returned `None` and before `health` is read.
+          committedOnce
+            .getAndSet(true)
+            .flatMap { already =>
+              if already then IO.unit
+              else
+                profilesRef.set(Map(cluster.id -> profile)) *>
+                  healthRef.set(ProfileClientHealth(Some(Instant.EPOCH), None, None, subscribed = true))
+            } *> healthRef.get
+      }
+      lookup = AllInOneWiring.liveClusterFlags[IO](List(startupReadOnly), racingProfiles)
+      flagsDuringRace <- lookup(cluster.id)
+
+      // Conversely, if the authoritative snapshot commits without the cluster (deleted at runtime),
+      // the re-check sees None and returns Writable so downstream 404 is not masked.
+      emptyAfterCommit = new ClusterProfiles[IO] {
+        def all: IO[Map[ClusterId, ClusterProfile]] = IO.pure(Map.empty)
+        def get(id: ClusterId): IO[Option[ClusterProfile]] = IO.pure(None)
+        def onChange(handler: ProfileChange => IO[Unit]): IO[IO[Unit]] = IO.pure(IO.unit)
+        def health: IO[ProfileClientHealth] =
+          IO.pure(ProfileClientHealth(Some(Instant.EPOCH), None, None, subscribed = true))
+      }
+      flagsWhenDeleted <- AllInOneWiring.liveClusterFlags[IO](List(startupReadOnly), emptyAfterCommit)(
+        cluster.id
+      )
+    } yield {
+      assertEquals(
+        flagsDuringRace,
+        ClusterFlags(readOnly = true),
+        "startup TOCTOU race must re-check profiles.get and never fail open as Writable"
+      )
+      assertEquals(flagsWhenDeleted, ClusterFlags.Writable)
+    }
+  }
+
+  test(
     "deleting a startup readOnly cluster at runtime yields 404 downstream instead of 403 at gateway edge"
   ) {
     val telemetry = Telemetry.noop[IO]

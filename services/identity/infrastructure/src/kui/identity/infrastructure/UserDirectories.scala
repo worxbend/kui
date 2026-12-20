@@ -117,6 +117,9 @@ object StoredUserDirectory {
 
   private val HashField: String = "passwordHash"
 
+  private def safeLogError[F[_]: Sync](write: => F[Unit]): F[Unit] =
+    Sync[F].defer(write).handleError(_ => ())
+
   def make[F[_]: Sync](
       base: UserDirectory[F],
       store: ConfigStore[F],
@@ -128,34 +131,35 @@ object StoredUserDirectory {
         base.find(username).flatMap {
           case None => none[UserRecord].pure[F]
           case Some(configured) =>
-            store
-              .get(keyFor(username))
+            Sync[F]
+              .defer(store.get(keyFor(username)))
               .flatMap(record => store.health.map(health => (record, health)))
               .flatMap {
                 case (_, health) if health.unreadableKeys.contains(keyFor(username)) || (health match {
                       case StoreHealth.Degraded(_, _, _, _) => true
                       case _ => false
                     }) =>
-                  logger
-                    .error("identity: credential store view is not trustworthy; authentication refused")
-                    .as(none[UserRecord])
+                  safeLogError(
+                    logger.error("identity: credential store view is not trustworthy; authentication refused")
+                  ).as(none[UserRecord])
                 case (None, _) => configured.some.pure[F]
                 case (Some(record), _) =>
                   hashOf(record) match {
                     case Right(hash) => configured.withPassword(hash).some.pure[F]
                     case Left(_) =>
                       // An unreadable override is not an uninitialized account. Never revive an old hash.
-                      logger
-                        .error(
+                      safeLogError(
+                        logger.error(
                           "identity: a stored password could not be read; authentication refused"
                         )
-                        .as(none[UserRecord])
+                      ).as(none[UserRecord])
                   }
               }
               .handleErrorWith(error =>
-                logger
-                  .error(error)("identity: the metadata store could not be read; authentication refused")
-                  .as(none[UserRecord])
+                safeLogError(
+                  logger
+                    .error(error)("identity: the metadata store could not be read; authentication refused")
+                ).as(none[UserRecord])
               )
         }
 
@@ -164,7 +168,7 @@ object StoredUserDirectory {
 
       override def updateOutcome(record: UserRecord)(using Functor[F]): F[Either[UpdateFailure, Unit]] =
         (for {
-          existing <- store.get(keyFor(record.name.value))
+          existing <- Sync[F].defer(store.get(keyFor(record.name.value)))
           written <- store.put(
             keyFor(record.name.value),
             payloadOf(record.hash),
@@ -173,15 +177,15 @@ object StoredUserDirectory {
           )
         } yield written.bimap(classifyWriteError, _ => ()))
           .handleErrorWith(error =>
-            logger
-              .error(error)("identity: a password change could not be written to the metadata store")
-              .as(
-                Left(
-                  UpdateFailure.Unavailable(
-                    "the change could not be saved; KUI's metadata store is not available"
-                  )
+            safeLogError(
+              logger.error(error)("identity: a password change could not be written to the metadata store")
+            ).as(
+              Left(
+                UpdateFailure.Unavailable(
+                  "the change could not be saved; KUI's metadata store is not available"
                 )
               )
+            )
           )
     }
 

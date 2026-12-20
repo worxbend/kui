@@ -127,16 +127,18 @@ object KafkaToDomain {
   // ------------------------------------------------------------------ configuration
 
   def configEntry(raw: adm.ConfigEntry): dom.ConfigEntry =
-    dom.ConfigEntry(
-      name = raw.name,
-      value = raw.value,
-      source = configSource(raw.source),
-      isSensitive = raw.isSensitive,
-      isReadOnly = raw.isReadOnly,
-      isDefault = raw.isDefault,
-      documentation = raw.documentation,
-      synonyms = raw.synonyms.map(synonym)
-    )
+    dom
+      .ConfigEntry(
+        name = raw.name,
+        value = raw.value,
+        source = configSource(raw.source),
+        isSensitive = raw.isSensitive,
+        isReadOnly = raw.isReadOnly,
+        isDefault = raw.isDefault,
+        documentation = raw.documentation,
+        synonyms = raw.synonyms.map(synonym)
+      )
+      .sanitized
 
   def synonym(raw: adm.ConfigSynonym): dom.ConfigSynonym =
     dom.ConfigSynonym(raw.name, raw.value, configSource(raw.source))

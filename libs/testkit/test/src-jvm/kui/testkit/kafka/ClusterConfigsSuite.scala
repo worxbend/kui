@@ -173,4 +173,84 @@ final class ClusterConfigsSuite extends CatsEffectSuite {
       }
     }
   }
+
+  test("yamlFor quotes special YAML characters, typed literals, IPv6 addresses, and paths with spaces/#") {
+    val ipv6Bootstrap = "[::1]:19092,[2001:db8::1]:9092"
+    val numericId = ClusterId.unsafe("12345")
+    val boolId = ClusterId.unsafe("true")
+
+    val plaintextIpv6 = broker(KafkaTopology.Plaintext, bootstrap = ipv6Bootstrap)
+
+    val specialScram = broker(
+      KafkaTopology.SaslScram,
+      bootstrap = ipv6Bootstrap,
+      credentials = Some(
+        ScramCredentials(
+          username = "true",
+          password = " p@ss: #comment \"double\" 'single' \\slash null "
+        )
+      )
+    )
+    val numericScram = broker(
+      KafkaTopology.SaslScram,
+      bootstrap = "localhost:19093",
+      credentials = Some(ScramCredentials(username = "null", password = "12345"))
+    )
+
+    val specialTls = TlsMaterials(
+      truststore = Path.of("/tmp/kui test #1/trust store: a.p12"),
+      truststorePassword = "null",
+      keystore = Path.of("/tmp/kui test #2/key store: b.p12"),
+      keystorePassword = "12345",
+      keyPassword = "key: #1 \"quoted\" 's' \\end"
+    )
+    val tlsBroker = broker(KafkaTopology.MutualTls, bootstrap = ipv6Bootstrap, materials = Some(specialTls))
+
+    for {
+      loadedIpv6 <- loadYaml(ClusterConfigs.yamlFor(plaintextIpv6, numericId))
+      loadedSpecialScram <- loadYaml(ClusterConfigs.yamlFor(specialScram, boolId))
+      loadedNumericScram <- loadYaml(ClusterConfigs.yamlFor(numericScram, id))
+      loadedTls <- loadYaml(ClusterConfigs.yamlFor(tlsBroker, id))
+    } yield {
+      assertEquals(loadedIpv6.id, numericId)
+      assertEquals(loadedIpv6.name, "12345")
+      assertEquals(loadedIpv6.bootstrapServers.value, ipv6Bootstrap)
+
+      assertEquals(loadedSpecialScram.id, boolId)
+      assertEquals(loadedSpecialScram.bootstrapServers.value, ipv6Bootstrap)
+      loadedSpecialScram.security match {
+        case ClusterSecurity.Sasl(SaslProtocol.SaslPlaintext, SaslMechanism.ScramSha512(user, pass), None) =>
+          assertEquals(user, "true")
+          assertEquals(pass.value, " p@ss: #comment \"double\" 'single' \\slash null ")
+        case other => fail(s"expected SCRAM-SHA-512, got $other")
+      }
+
+      loadedNumericScram.security match {
+        case ClusterSecurity.Sasl(SaslProtocol.SaslPlaintext, SaslMechanism.ScramSha512(user, pass), None) =>
+          assertEquals(user, "null")
+          assertEquals(pass.value, "12345")
+        case other => fail(s"expected SCRAM-SHA-512, got $other")
+      }
+
+      assertEquals(loadedTls.bootstrapServers.value, ipv6Bootstrap)
+      loadedTls.security match {
+        case ClusterSecurity.Ssl(ssl) =>
+          assertEquals(
+            ssl.truststore.map(_.source),
+            Some(StoreSource.FromPath(specialTls.truststore.toAbsolutePath.toString))
+          )
+          assertEquals(ssl.truststore.flatMap(_.password).map(_.value), Some("null"))
+          assertEquals(
+            ssl.keystore.map(_.source),
+            Some(StoreSource.FromPath(specialTls.keystore.toAbsolutePath.toString))
+          )
+          assertEquals(ssl.keystore.flatMap(_.password).map(_.value), Some("12345"))
+          assertEquals(
+            ssl.keystore.flatMap(_.keyPassword).map(_.value),
+            Some("key: #1 \"quoted\" 's' \\end")
+          )
+        case other => fail(s"expected ClusterSecurity.Ssl, got $other")
+      }
+    }
+  }
 }

@@ -15,7 +15,7 @@ import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiEr
 import kui.kernel.{BrokerId, ClusterId, GroupId, UserName}
 import kui.security.{Principal, PrincipalKind}
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 final class DurableAlertStoreSuite extends KuiIOSuite {
 
@@ -1246,6 +1246,60 @@ final class DurableAlertStoreSuite extends KuiIOSuite {
       assertEquals(feed.events.headOption.flatMap(_.resolution).map(_.at), Some(event.openedAt))
       assertEquals(openCount, Right(0))
     }
+  }
+
+  test(
+    "failing or synchronously-throwing logger never corrupts feedResult, openCountResult, changes, or lift"
+  ) {
+    val badKey = StoreKey(StoreSection.Alerts, cluster.value)
+    val other = ClusterId.unsafe("staging-us")
+    val raisingLogger = new FailingStructuredLogger[IO](new RuntimeException("log disk full"))
+    val throwingLogger: org.typelevel.log4cats.StructuredLogger[IO] =
+      new org.typelevel.log4cats.StructuredLogger[IO] {
+        private def syncBoom: Nothing = throw new IllegalStateException("sync logger blowup")
+        def error(ctx: Map[String, String])(msg: => String): IO[Unit] = syncBoom
+        def error(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = syncBoom
+        def warn(ctx: Map[String, String])(msg: => String): IO[Unit] = syncBoom
+        def warn(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = syncBoom
+        def info(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def info(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def debug(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def debug(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def trace(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def trace(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def error(t: Throwable)(message: => String): IO[Unit] = syncBoom
+        def warn(t: Throwable)(message: => String): IO[Unit] = syncBoom
+        def info(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def debug(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def trace(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def error(message: => String): IO[Unit] = syncBoom
+        def warn(message: => String): IO[Unit] = syncBoom
+        def info(message: => String): IO[Unit] = IO.unit
+        def debug(message: => String): IO[Unit] = IO.unit
+        def trace(message: => String): IO[Unit] = IO.unit
+      }
+
+    def checkWith(logger: org.typelevel.log4cats.StructuredLogger[IO]): IO[Unit] =
+      for {
+        metadata <- TestConfigStore.withChanges(Stream.emit[IO, StoreChange](StoreChange.Desynchronized(7L)))
+        _ <- metadata.put(badKey, Json.obj("formatVersion" -> Json.fromInt(999)), None, "test")
+        _ <- metadata.put(StoreKey(StoreSection.Alerts, other.value), projectionJson(), None, "test")
+        store = DurableAlertStore[IO](metadata, 7.days, logger)
+        feedRes <- store.feedResult(cluster, reader, 10, None)
+        countRes <- store.openCountResult(cluster)
+        lifted <- store.feed(cluster, reader, 10, None).attempt
+        reloaded <- store.changes.compile.toList
+      } yield {
+        assertEquals(feedRes.left.map(_.code), Left(ErrorCode.StoreEnvelope))
+        assertEquals(countRes.left.map(_.code), Left(ErrorCode.StoreEnvelope))
+        assert(
+          lifted.left.exists(_.getMessage.contains("unsupported alert formatVersion")),
+          s"lift must raise DurableAlertStoreFailure instead of logger failure, got $lifted"
+        )
+        assertEquals(reloaded, List(cluster, other))
+      }
+
+    checkWith(raisingLogger) *> checkWith(throwingLogger)
   }
 }
 

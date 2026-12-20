@@ -5,6 +5,7 @@ import scala.concurrent.duration.DurationInt
 import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO, Ref}
 import cats.syntax.all.*
+import org.typelevel.log4cats.StructuredLogger
 
 import kui.connect.domain.ConnectorOperation
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
@@ -266,6 +267,52 @@ final class MutationGuardSuite extends KuiIOSuite {
         !loggedResource.exists(c => Character.isISOControl(c) || c == '\u2028' || c == '\u2029'),
         loggedResource
       )
+    }
+  }
+
+  test("a synchronously throwing logger never aborts audit fallback or read-only refusal") {
+    val throwingLogger: StructuredLogger[IO] = new StructuredLogger[IO] {
+      private def boom: IO[Unit] = throw new RuntimeException("sync logger crash")
+      def trace(message: => String): IO[Unit] = boom
+      def debug(message: => String): IO[Unit] = boom
+      def info(message: => String): IO[Unit] = boom
+      def warn(message: => String): IO[Unit] = boom
+      def error(message: => String): IO[Unit] = boom
+      def trace(t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(t: Throwable)(message: => String): IO[Unit] = boom
+      def info(t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(t: Throwable)(message: => String): IO[Unit] = boom
+      def error(t: Throwable)(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+    }
+    val brokenSink = new ConnectorOperationSink[IO] {
+      def record(entry: ConnectorOperationRecord): IO[Unit] = IO.raiseError(new RuntimeException("disk full"))
+    }
+
+    for {
+      sink <- RecordingSink.create
+      fallbackGuard = MutationGuard.make[IO](new Source(Map.empty), brokenSink, throwingLogger)
+      readOnlyGuard = MutationGuard.make[IO](new Source(Map.empty), sink, throwingLogger)
+      applied <- fallbackGuard.guard(caller, cluster, payments, elastic, ConnectorOperation.Pause)(
+        IO.pure(9.asRight[KuiError])
+      )
+      refused <- readOnlyGuard.guard(caller, readOnlyCluster, payments, elastic, ConnectorOperation.Pause)(
+        IO.raiseError[Either[KuiError, Unit]](new AssertionError("operation ran on read-only cluster"))
+      )
+      written <- sink.written.get
+    } yield {
+      assertEquals(applied, Right(9))
+      assertEquals(refused.left.map(_.code), Left(ErrorCode.ReadOnly))
+      assertEquals(written.map(_.outcome.label), List("refused"))
     }
   }
 }

@@ -151,4 +151,39 @@ final class BrokerSuite extends KuiSuite {
     assertEquals(set.size, 4)
     assertEquals(set.toSet, Set(base, diffValue, diffSource, diffSynonyms))
   }
+
+  test("configEntrySanitizedAndToStringRedactSensitiveValuesAndSynonyms") {
+    val canary = "super-secret-canary-42"
+    val synonymCanary = "old-secret-canary-99"
+    val rawSensitive = ConfigEntry(
+      name = "ssl.keystore.password",
+      value = Some(canary),
+      source = ConfigSource.StaticBroker,
+      isSensitive = true,
+      isReadOnly = true,
+      isDefault = false,
+      documentation = Some("Keystore password"),
+      synonyms = List(ConfigSynonym("ssl.keystore.password", Some(synonymCanary), ConfigSource.StaticBroker))
+    )
+
+    assert(!rawSensitive.toString.contains(canary), rawSensitive.toString)
+    assert(!rawSensitive.toString.contains(synonymCanary), rawSensitive.toString)
+
+    val cleaned = rawSensitive.sanitized
+    assertEquals(cleaned.value, None)
+    assertEquals(cleaned.synonyms.map(_.value), List(None))
+
+    val plain = ConfigEntry(
+      name = "log.retention.ms",
+      value = Some("604800000"),
+      source = ConfigSource.DynamicBroker,
+      isSensitive = false,
+      isReadOnly = false,
+      isDefault = false,
+      documentation = None,
+      synonyms = List(ConfigSynonym("log.retention.ms", Some("3600000"), ConfigSource.Default))
+    )
+    assertEquals(plain.sanitized, plain)
+    assert(plain.toString.contains("604800000"), plain.toString)
+  }
 }

@@ -77,6 +77,18 @@ object Generators {
   val validBoundedName: Gen[String] =
     Gen.chooseNum(1, 255).flatMap(n => Gen.listOfN(n, Gen.asciiPrintableChar).map(_.mkString))
 
+  private val nonSpaceAsciiPrintableChar: Gen[Char] = Gen.choose(33.toChar, 126.toChar)
+
+  /** Any non-blank, at-most-255-character string of printable ASCII: the shape of `UserName` and `RoleName`.
+    */
+  val validNonBlankBoundedName: Gen[String] =
+    for {
+      n <- Gen.chooseNum(1, 255)
+      anchor <- Gen.chooseNum(0, n - 1)
+      nonSpace <- nonSpaceAsciiPrintableChar
+      chars <- Gen.listOfN(n, Gen.asciiPrintableChar)
+    } yield chars.updated(anchor, nonSpace).mkString
+
   val invalidBoundedName: Gen[String] = Gen.oneOf(Gen.const(""), Gen.const("x" * 256))
 
   val validCorrelationId: Gen[String] =
@@ -112,8 +124,8 @@ object Generators {
   given Arbitrary[Subject] = Arbitrary(unsafely(validBoundedName)(Subject.unsafe))
   given Arbitrary[ConnectName] = Arbitrary(unsafely(validBoundedName)(ConnectName.unsafe))
   given Arbitrary[ConnectorName] = Arbitrary(unsafely(validBoundedName)(ConnectorName.unsafe))
-  given Arbitrary[UserName] = Arbitrary(unsafely(validBoundedName)(UserName.unsafe))
-  given Arbitrary[RoleName] = Arbitrary(unsafely(validBoundedName)(RoleName.unsafe))
+  given Arbitrary[UserName] = Arbitrary(unsafely(validNonBlankBoundedName)(UserName.unsafe))
+  given Arbitrary[RoleName] = Arbitrary(unsafely(validNonBlankBoundedName)(RoleName.unsafe))
   given Arbitrary[CorrelationId] = Arbitrary(unsafely(validCorrelationId)(CorrelationId.unsafe))
   given Arbitrary[Host] = Arbitrary(unsafely(validHost)(Host.unsafe))
 

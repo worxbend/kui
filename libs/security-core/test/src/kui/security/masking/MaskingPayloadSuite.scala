@@ -154,4 +154,63 @@ final class MaskingPayloadSuite extends FunSuite {
     assert(maskedDeepArr == expectedArrayJson || maskedDeepArr == failClosedArray)
     assertEquals(topicMaskedDeepArr, maskedDeepArr)
   }
+
+  test("unparseable JSON forces KeepEnds.none so raw leading or trailing JSON bytes never leak") {
+    val keepEndsRule = onField(MaskingKind.Mask("*", KeepEnds(12, 12)), "card")
+    val truncated = """{"ssn":"123-45-6789","card":"411111111111"""
+    val topicMask = MaskingEngine.forTopic(List(keepEndsRule), orders)
+
+    val masked = mask(List(keepEndsRule), PayloadKind.Json, truncated)
+    assertEquals(masked, "*" * truncated.length)
+    assertEquals(topicMask.maskPayload(Target.Value, PayloadKind.Json, truncated), masked)
+    assert(!masked.contains("123-45-6789"), masked)
+    assert(!masked.contains("4111"), masked)
+
+    // Plain-text payloads retain Kafbat KeepEnds semantics.
+    val keepLast4 = MaskingRule.everything(MaskingKind.Mask("*", KeepEnds(0, 4)))
+    assertEquals(mask(List(keepLast4), PayloadKind.Text, "4111111111111234"), "************1234")
+  }
+
+  test("unparseable JSON honors any subsequent Remove rule instead of only applying headOption") {
+    val maskFirst = onField(MaskingKind.Mask("*", KeepEnds(0, 4)), "card")
+    val replaceFirst = onField(MaskingKind.Replace("<masked>"), "card")
+    val removeSecond = onField(MaskingKind.Remove, "ssn")
+    val truncated = """{"ssn":"123-45-6789","card":"4111"""
+
+    assertEquals(mask(List(maskFirst, removeSecond), PayloadKind.Json, truncated), "")
+    assertEquals(mask(List(replaceFirst, removeSecond), PayloadKind.Json, truncated), "")
+    assertEquals(
+      MaskingEngine
+        .forTopic(List(maskFirst, removeSecond), orders)
+        .maskPayload(Target.Value, PayloadKind.Json, truncated),
+      ""
+    )
+
+    // Without any Remove rule, Replace still emits its literal replacement verbatim.
+    assertEquals(mask(List(replaceFirst), PayloadKind.Json, truncated), "<masked>")
+  }
+
+  test("deeply nested JSON fallback with KeepEnds or subsequent Remove rule fails closed without leaks") {
+    val extremeDepth = 10000
+    val deepJson = ("{\"nested\":" * extremeDepth) + """{"ssn":"999-88-7777","card":"41112222"}""" +
+      ("}" * extremeDepth)
+
+    val keepRule = onField(MaskingKind.Mask("*", KeepEnds(16, 16)), "card")
+    val maskedKeep = mask(List(keepRule), PayloadKind.Json, deepJson)
+    val expectedParsedKeep =
+      ("{\"nested\":" * extremeDepth) + """{"ssn":"999-88-7777","card":"********"}""" + ("}" * extremeDepth)
+    val expectedFallbackKeep = "*" * deepJson.length
+    assert(!maskedKeep.contains("4111"), "deep JSON must never leak masked card prefix")
+    assert(
+      maskedKeep == expectedParsedKeep || maskedKeep == expectedFallbackKeep,
+      "deep JSON must either mask cleanly or fail closed with KeepEnds.none"
+    )
+
+    val removeSecond = List(keepRule, onField(MaskingKind.Remove, "ssn"))
+    val maskedWithRemove = mask(removeSecond, PayloadKind.Json, deepJson)
+    val expectedParsedRemove =
+      ("{\"nested\":" * extremeDepth) + """{"card":"********"}""" + ("}" * extremeDepth)
+    assert(!maskedWithRemove.contains("999-88-7777"), "deep JSON must never leak removed ssn field")
+    assert(maskedWithRemove == expectedParsedRemove || maskedWithRemove == "")
+  }
 }

@@ -1,5 +1,8 @@
 package kui.schema.application
 
+import cats.Monad
+import cats.syntax.all.*
+
 import kui.kernel.ClusterId
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.schema.domain.SchemaRegistryPort
@@ -50,6 +53,20 @@ trait ClusterRegistries[F[_]] {
 
   /** The registry client for one cluster, or `None` when that cluster has none configured. */
   def registry(cluster: ClusterId): F[Option[SchemaRegistryPort[F]]]
+
+  /** Atomically resolves both a cluster's profile and its registry client in one lookup.
+    *
+    * Defaults to calling [[profile]] followed by [[registry]] so custom and test implementations remain
+    * binary- and source-compatible. Live-state adapters override this to read cluster state once, preventing
+    * a concurrent cluster removal from misclassifying `404 KUI-CLUSTER-NOT-FOUND` as `501 KUI-UNSUPPORTED`.
+    */
+  def resolve(
+      cluster: ClusterId
+  )(using Monad[F]): F[Option[(RegistryProfile, Option[SchemaRegistryPort[F]])]] =
+    profile(cluster).flatMap {
+      case None => Option.empty[(RegistryProfile, Option[SchemaRegistryPort[F]])].pure[F]
+      case Some(found) => registry(cluster).map(port => Some((found, port)))
+    }
 }
 
 /** Turning "which cluster" into "the registry to ask, or the reason there is none", once.

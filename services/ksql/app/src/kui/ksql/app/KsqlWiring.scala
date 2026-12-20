@@ -305,6 +305,28 @@ object KsqlWiring {
           if lookup(cluster) == LiveClusterState.Removed then Option.empty[KsqlClient[F]].pure[F]
           else underlying.client(cluster)
         }
+
+      override def resolve(
+          cluster: ClusterId
+      )(using monad: Monad[F]): F[Either[KuiError, (KsqlProfileView, Option[KsqlClient[F]])]] =
+        monad.flatMap(clusterStateOf) { lookup =>
+          if lookup(cluster) == LiveClusterState.Removed then
+            monad.pure(
+              ApplicationError
+                .NotFound("cluster", cluster.value, ErrorCode.ClusterNotFound)
+                .asLeft[(KsqlProfileView, Option[KsqlClient[F]])]
+            )
+          else
+            monad.map(underlying.resolve(cluster)(using monad)) {
+              case left @ Left(_) => left
+              case Right((view, clientOpt)) =>
+                overlay(lookup)(view)
+                  .toRight(
+                    ApplicationError.NotFound("cluster", cluster.value, ErrorCode.ClusterNotFound): KuiError
+                  )
+                  .map(updated => (updated, clientOpt))
+            }
+        }
     }
 
   /** Live RBAC cluster flags, preserving fail-closed read-only behavior for unknown cluster ids. */

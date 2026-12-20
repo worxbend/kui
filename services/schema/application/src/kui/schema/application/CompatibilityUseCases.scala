@@ -83,13 +83,13 @@ object CompatibilityCheckUseCase {
           version: VersionSelector,
           proposed: ProposedSchema
       ): F[Either[KuiError, CompatibilityVerdict]] =
-        registries.profile(cluster).flatMap {
+        registries.resolve(cluster).flatMap {
           case None => RegistryAccess.unknownCluster(cluster).asLeft[CompatibilityVerdict].pure[F]
-          case Some(_) =>
+          case Some((_, portOpt)) =>
             validateDefinition(proposed, "the proposed schema", "check") match {
               case Some(error) => error.asLeft[CompatibilityVerdict].pure[F]
               case None =>
-                registries.registry(cluster).flatMap {
+                portOpt match {
                   case None => RegistryAccess.notConfigured(cluster).asLeft[CompatibilityVerdict].pure[F]
                   case Some(port) =>
                     port

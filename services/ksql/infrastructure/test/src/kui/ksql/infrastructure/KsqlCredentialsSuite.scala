@@ -14,6 +14,7 @@ import kui.config.{SafeUrl, UpstreamAuthConfig}
 import kui.kernel.Secret
 import kui.kernel.error.ErrorCode
 import kui.testkit.KuiIOSuite
+import kui.testkit.fakes.FailingStructuredLogger
 
 /** How each request to a ksqlDB proves who KUI is.
   *
@@ -382,6 +383,68 @@ final class KsqlCredentialsSuite extends KuiIOSuite {
         assertEquals(timedOut.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
         assertEquals(shortElapsed, 2.seconds)
       }
+    }
+  }
+
+  test("fromOAuth preserves typed UpstreamAuth errors when the logger raises or throws synchronously") {
+    val config: UpstreamAuthConfig.OAuth = UpstreamAuthConfig.OAuth(
+      SafeUrl.unsafe("https://issuer.example/token"),
+      "client",
+      Secret("secret"),
+      None
+    )
+    val issuer: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespond(
+        ResponseStub.adjust(
+          """{"error":"invalid_client"}""",
+          StatusCode.Unauthorized
+        ): sttp.client4.Response[StubBody]
+      )
+    val req = basicRequest.get(sttp.model.Uri.unsafeParse("http://ksqldb/ksql")).response(asStringAlways)
+    val streamReq = basicRequest
+      .post(sttp.model.Uri.unsafeParse("http://ksqldb/query"))
+      .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+
+    val raisingLogger = new FailingStructuredLogger[IO](new RuntimeException("log disk full"))
+    val throwingLogger: org.typelevel.log4cats.StructuredLogger[IO] =
+      new org.typelevel.log4cats.StructuredLogger[IO] {
+        private def syncBoom: Nothing = throw new IllegalStateException("sync logger blowup")
+        def error(ctx: Map[String, String])(msg: => String): IO[Unit] = syncBoom
+        def error(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = syncBoom
+        def warn(ctx: Map[String, String])(msg: => String): IO[Unit] = syncBoom
+        def warn(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = syncBoom
+        def info(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def info(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def debug(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def debug(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def trace(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def trace(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def error(t: Throwable)(message: => String): IO[Unit] = syncBoom
+        def warn(t: Throwable)(message: => String): IO[Unit] = syncBoom
+        def info(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def debug(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def trace(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def error(message: => String): IO[Unit] = syncBoom
+        def warn(message: => String): IO[Unit] = syncBoom
+        def info(message: => String): IO[Unit] = IO.unit
+        def debug(message: => String): IO[Unit] = IO.unit
+        def trace(message: => String): IO[Unit] = IO.unit
+      }
+
+    for {
+      raisedCall <- KsqlCredentials.oauth[IO](config, issuer, raisingLogger).use(_.authenticate(req))
+      raisedStream <- KsqlCredentials
+        .oauth[IO](config, issuer, raisingLogger)
+        .use(_.authenticateStream(streamReq))
+      thrownCall <- KsqlCredentials.oauth[IO](config, issuer, throwingLogger).use(_.authenticate(req))
+      thrownStream <- KsqlCredentials
+        .oauth[IO](config, issuer, throwingLogger)
+        .use(_.authenticateStream(streamReq))
+    } yield {
+      assertEquals(raisedCall.left.map(_.code), Left(ErrorCode.UpstreamAuth))
+      assertEquals(raisedStream.left.map(_.code), Left(ErrorCode.UpstreamAuth))
+      assertEquals(thrownCall.left.map(_.code), Left(ErrorCode.UpstreamAuth))
+      assertEquals(thrownStream.left.map(_.code), Left(ErrorCode.UpstreamAuth))
     }
   }
 }

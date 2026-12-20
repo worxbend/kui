@@ -2,10 +2,10 @@ package kui.metrics.app
 
 import java.time.Instant
 
-import cats.Parallel
 import cats.data.NonEmptyList
 import cats.effect.kernel.{Async, Resource, Sync}
 import cats.syntax.all.*
+import cats.{Functor, Monad, Parallel}
 import fs2.Stream
 import org.typelevel.log4cats.StructuredLogger
 import org.typelevel.otel4s.metrics.Meter
@@ -13,18 +13,30 @@ import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.interceptor.Interceptor
 
 import kui.cache.CacheMetrics
-import kui.cluster.client.ClusterProfiles
-import kui.config.{ClusterConfig, KuiConfig, MetricsConfig, MetricsSourceSettings, UrlPolicy}
+import kui.cluster.client.{ClusterProfiles, RemoteClusterProfiles}
+import kui.config.{
+  ClusterConfig,
+  KuiConfig,
+  MetricsConfig,
+  MetricsSourceKind,
+  MetricsSourceSettings,
+  UrlPolicy
+}
 import kui.contracts.capability.ServiceCapabilities
 import kui.http.health.ReadinessCheck
 import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.http.upstream.{HttpTls, UpstreamClient, UpstreamConfig, UpstreamCredentials}
-import kui.kernel.{ClusterId, PositiveInt}
+import kui.kernel.{ClusterId, PositiveInt, UserName}
 import kui.metrics.api.{MetricsApi, MetricsCapabilities}
 import kui.metrics.application.{ClusterSources, MetricsUseCases, SourceAccess, SourceProfile}
 import kui.metrics.domain.MetricsSourcePort
 import kui.metrics.infrastructure.prometheus.{PrometheusQueryClient, PrometheusQueryMetrics}
-import kui.metrics.infrastructure.{ConfiguredClusterSources, MetricsBuffer, PrometheusBrokerScrape}
+import kui.metrics.infrastructure.{
+  ConfiguredClusterSources,
+  MetricsBuffer,
+  PrometheusBrokerScrape,
+  PrometheusQuerySources
+}
 import kui.observability.Telemetry
 import kui.security.PrincipalCodec
 import kui.security.rbac.{ClusterFlags, RbacPolicy}
@@ -66,6 +78,14 @@ final case class MetricsServer[F[_]](
   */
 object MetricsWiring {
 
+  private val StandaloneIdentity: UserName = UserName.unsafe("kui-metrics")
+
+  /** Per-cluster owned metrics handles stored in [[kui.cluster.client.ClusterCollectors]]. */
+  final private[app] case class ClusterSourceEntry[F[_]](
+      port: Option[MetricsSourcePort[F]],
+      queryClient: Option[PrometheusQueryClient[F]]
+  )
+
   /** Standalone production entry point: the remote profile resource outlives its collectors. */
   def standalone[F[_]: {Async, Parallel}](
       config: KuiConfig,
@@ -74,8 +94,8 @@ object MetricsWiring {
       logger: StructuredLogger[F],
       policy: UrlPolicy = UrlPolicy.fromEnv(sys.env)
   ): Resource[F, MetricsServer[F]] =
-    ClusterProfileSource
-      .remote(config, telemetry, principals, logger, policy)
+    RemoteClusterProfiles
+      .resource(config, "metrics", StandaloneIdentity, telemetry, principals, logger, policy)
       .flatMap(profiles => fromProfiles(profiles, config, telemetry, principals, logger, policy))
 
   /** Both deployment shapes attach an authoritative, snapshot-on-subscription source here. */
@@ -87,7 +107,7 @@ object MetricsWiring {
       logger: StructuredLogger[F],
       policy: UrlPolicy = UrlPolicy.fromEnv(sys.env)
   ): Resource[F, MetricsServer[F]] =
-    Resource.eval(ClusterProfileSource.snapshot(profiles)).flatMap { current =>
+    Resource.eval(RemoteClusterProfiles.snapshot(profiles)).flatMap { current =>
       makeWith(
         current,
         config.metrics,
@@ -95,7 +115,7 @@ object MetricsWiring {
         telemetry,
         principals,
         logger,
-        clusterChanges = Some(ClusterProfileSource.changes(profiles)),
+        clusterChanges = Some(RemoteClusterProfiles.changes(profiles)),
         rbac = config.rbac
       )
     }
@@ -204,38 +224,29 @@ object MetricsWiring {
       querySourceIds = ConfiguredClusterSources.queryable(clusters, metrics).map(_._1).toSet
       _ <- Resource.eval(startupLog[F](profiles, querySourceIds, logger))
 
-      cacheMetrics <- Resource.eval(CacheMetrics.otel4s[F](meter))
-      queryMetrics <- Resource.eval(PrometheusQueryMetrics.otel4s[F](meter))
+      cacheMetrics <- Resource.eval(
+        if metrics.sources.values.exists(_.kind == MetricsSourceKind.Prometheus) then
+          CacheMetrics.otel4s[F](meter)
+        else CacheMetrics.noop[F].pure[F]
+      )
+      queryMetrics <- Resource.eval(
+        if metrics.sources.values.exists(_.kind == MetricsSourceKind.PrometheusApi) then
+          PrometheusQueryMetrics.otel4s[F](meter)
+        else PrometheusQueryMetrics.noop[F].pure[F]
+      )
 
-      live <- ClusterCollectors.resource[F, ClusterId, ConfiguredClusterSources[F]](clusters, _.id) {
+      live <- RemoteClusterProfiles.collectors[F, ClusterId, ClusterSourceEntry[F]](clusters, _.id) {
         cluster =>
           for {
             buffers <- collectorsWith[F](List(cluster), metrics, policy, telemetry, cacheMetrics, logger)
             queries <- queryClientsWith[F](List(cluster), metrics, policy, telemetry, queryMetrics, logger)
-          } yield new ConfiguredClusterSources[F](
-            ConfiguredClusterSources.profilesOf(List(cluster), metrics),
-            buffers.toMap[ClusterId, MetricsSourcePort[F]],
-            queries
+          } yield ClusterSourceEntry[F](
+            port = buffers.get(cluster.id),
+            queryClient = queries.get(cluster.id)
           )
       }
       _ <- live.watch(clusterChanges.getOrElse(Stream.empty), logger)
-      sources = new ClusterSources[F] {
-        // Derive `SourceProfile` from the live `ClusterConfig` held beside each collector so metadata-only
-        // updates (`name`, `readOnly`, connection changes) reflect immediately without tearing down or
-        // wiping the cluster's in-memory `MetricsBuffer`.
-        def all: F[List[SourceProfile]] =
-          live.current.map(entries =>
-            ConfiguredClusterSources.profilesOf(entries.values.toList.map(_._1), metrics)
-          )
-        def profile(cluster: ClusterId): F[Option[SourceProfile]] =
-          live.current.map(
-            _.get(cluster).flatMap { case (cfg, _) =>
-              ConfiguredClusterSources.profilesOf(List(cfg), metrics).headOption
-            }
-          )
-        def source(cluster: ClusterId): F[Option[MetricsSourcePort[F]]] =
-          live.current.flatMap(_.get(cluster).traverse(_._2.source(cluster)).map(_.flatten))
-      }
+      sources = liveSources[F](live.current, metrics)
       // The stale threshold is the scrape cadence, from the same section: a point-in-time reading older
       // than the interval that should have replaced it is last-known-good and is drawn as such.
       useCases = MetricsUseCases.make[F](sources, metrics.scrapeInterval)
@@ -244,7 +255,7 @@ object MetricsWiring {
       // The permission check this service runs for itself, over the same declaration on the same
       // endpoints the gateway read (ADR-021). Read-only flags track the live resolved cluster profiles
       // and fail closed to read-only for unknown clusters, matching `AlertsWiring`.
-      permissions = permissionsOver[F, ConfiguredClusterSources[F]](rbac, live.current, logger)
+      permissions = permissionsOver[F, ClusterSourceEntry[F]](rbac, live.current, logger)
 
       // Readiness is deliberately empty. "Can this service answer" is true as soon as it is wired: every
       // route answers a `Section` whatever the state of a source, so there is nothing an upstream could
@@ -258,6 +269,48 @@ object MetricsWiring {
       readiness = readiness,
       capabilities = MetricsApi.capabilityDocument[F](capabilities, logger)
     )
+
+  /** Live cluster-source view over the owned collector map.
+    *
+    * Derives `SourceProfile` from the live `ClusterConfig` held beside each collector so metadata-only
+    * updates (`name`, `readOnly`, connection changes) reflect immediately without tearing down or wiping the
+    * cluster's in-memory `MetricsBuffer`. Overrides [[ClusterSources.resolve]] to read both profile and port
+    * from one snapshot so a concurrent cluster removal cannot produce `NotMeasured` instead of
+    * `404 KUI-CLUSTER-NOT-FOUND`.
+    */
+  private[app] def liveSources[F[_]: Functor](
+      current: F[Map[ClusterId, (ClusterConfig, ClusterSourceEntry[F])]],
+      metrics: MetricsConfig
+  ): ClusterSources[F] & PrometheusQuerySources[F] =
+    new ClusterSources[F] with PrometheusQuerySources[F] {
+      def all: F[List[SourceProfile]] =
+        current.map(entries => ConfiguredClusterSources.profilesOf(entries.values.toList.map(_._1), metrics))
+
+      def profile(cluster: ClusterId): F[Option[SourceProfile]] =
+        current.map(
+          _.get(cluster).flatMap { case (cfg, _) =>
+            ConfiguredClusterSources.profilesOf(List(cfg), metrics).headOption
+          }
+        )
+
+      def source(cluster: ClusterId): F[Option[MetricsSourcePort[F]]] =
+        current.map(_.get(cluster).flatMap(_._2.port))
+
+      override def resolve(
+          cluster: ClusterId
+      )(using monad: Monad[F]): F[Option[(SourceProfile, Option[MetricsSourcePort[F]])]] =
+        monad.map(current)(
+          _.get(cluster).flatMap { case (cfg, entry) =>
+            ConfiguredClusterSources
+              .profilesOf(List(cfg), metrics)
+              .headOption
+              .map(found => (found, entry.port))
+          }
+        )
+
+      private[metrics] def queryClient(cluster: ClusterId): F[Option[PrometheusQueryClient[F]]] =
+        current.map(_.get(cluster).flatMap(_._2.queryClient))
+    }
 
   /** This service's own permission check (ADR-021), over the cluster profiles as they are at each decision.
     *

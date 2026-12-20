@@ -138,6 +138,27 @@ final class ClusterConfigStoreAdapterSuite extends KuiIOSuite {
     }
   }
 
+  test("listSkipsAndGetRejectsStoredRecordsWithNonPositiveVersion") {
+    adapter { (a, store) =>
+      val valid = recordFor(TestProfiles.profile(id = "prod"), 2L)
+      val zeroVersion = recordFor(TestProfiles.profile(id = "zero-ver"), 0L)
+      val negVersion = recordFor(TestProfiles.profile(id = "neg-ver"), -3L)
+
+      for {
+        _ <- store.hold(valid)
+        _ <- store.hold(zeroVersion)
+        _ <- store.hold(negVersion)
+        listed <- a.list
+        zeroGot <- a.get(ClusterId.unsafe("zero-ver"))
+        negGot <- a.get(ClusterId.unsafe("neg-ver"))
+      } yield {
+        assertEquals(listed.map(_.map(_.id.value)), Right(List("prod")))
+        assertEquals(zeroGot.left.map(_.code), Left(ErrorCode.Validation))
+        assertEquals(negGot.left.map(_.code), Left(ErrorCode.Validation))
+      }
+    }
+  }
+
   test("aCreateWritesWithNoBaseVersionAndAnUpdateWritesWithTheOneItRead") {
     // `ProfileVersion.Static` is zero and means "never stored". The store spells that as "this key must not
     // exist yet"; asking it to match version 0 instead would make every create look like a conflict.

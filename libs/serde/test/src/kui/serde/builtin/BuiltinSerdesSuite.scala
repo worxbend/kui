@@ -6,6 +6,7 @@ import java.util.UUID
 
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
+import io.circe.Json
 import org.scalacheck.Prop.forAll
 import org.scalacheck.{Arbitrary, Gen}
 
@@ -34,6 +35,62 @@ final class BuiltinSerdesSuite extends KuiSuite {
   private def int32Bytes(value: Int): Array[Byte] = ByteBuffer.allocate(4).putInt(value).array()
   private def int64Bytes(value: Long): Array[Byte] = ByteBuffer.allocate(8).putLong(value).array()
 
+  private val jsonStringGen: Gen[String] =
+    Gen
+      .choose(0, 12)
+      .flatMap(n =>
+        Gen.listOfN(
+          n,
+          Gen.oneOf(
+            Gen.alphaNumChar.map(_.toString),
+            Gen.oneOf("\"", "\\", "/", "\n", "\r", "\t", "\b", "\f", "\u0000", " ", "ł", "€", "中", "🚀")
+          )
+        )
+      )
+      .map(_.mkString)
+
+  private val jsonNumberGen: Gen[Json] =
+    Gen.oneOf(
+      Arbitrary.arbitrary[Int].map(Json.fromInt),
+      Arbitrary.arbitrary[Long].map(Json.fromLong),
+      Gen.choose(-1e6, 1e6).map(Json.fromDoubleOrNull)
+    )
+
+  private def jsonValueGen(depth: Int): Gen[Json] = {
+    val leaf: Gen[Json] = Gen.oneOf(
+      Gen.const(Json.Null),
+      Gen.oneOf(Json.True, Json.False),
+      jsonNumberGen,
+      jsonStringGen.map(Json.fromString)
+    )
+    if depth <= 0 then leaf
+    else
+      Gen.frequency(
+        4 -> leaf,
+        2 -> jsonArrayGen(depth - 1),
+        2 -> jsonObjectGen(depth - 1)
+      )
+  }
+
+  private def jsonArrayGen(depth: Int): Gen[Json] =
+    Gen.choose(0, 4).flatMap(n => Gen.listOfN(n, jsonValueGen(depth))).map(Json.fromValues)
+
+  private def jsonObjectGen(depth: Int): Gen[Json] =
+    Gen
+      .choose(0, 4)
+      .flatMap(n => Gen.listOfN(n, Gen.zip(jsonStringGen, jsonValueGen(depth))))
+      .map(fields => Json.obj(fields*))
+
+  private val jsonDocumentGen: Gen[String] =
+    Gen
+      .frequency(
+        1 -> Gen.const(Json.obj()),
+        1 -> Gen.const(Json.arr()),
+        4 -> jsonObjectGen(depth = 2),
+        4 -> jsonArrayGen(depth = 2)
+      )
+      .map(_.noSpaces)
+
   // ---------------------------------------------------------------- round trips
 
   private val cases: List[(Serde[IO], Gen[String])] = List(
@@ -42,7 +99,7 @@ final class BuiltinSerdesSuite extends KuiSuite {
     NumberSerdes.uint32[IO] -> Arbitrary.arbitrary[Int].map(java.lang.Integer.toUnsignedString),
     NumberSerdes.uint64[IO] -> Arbitrary.arbitrary[Long].map(java.lang.Long.toUnsignedString),
     UuidSerde[IO] -> Gen.uuid.map(_.toString),
-    JsonSerde[IO] -> Gen.const("""{"a":1,"b":["x"]}"""),
+    JsonSerde[IO] -> jsonDocumentGen,
     StringSerde[IO] -> Arbitrary.arbitrary[String],
     Base64Serde[IO] -> Gen
       .listOf(Arbitrary.arbitrary[Byte])
@@ -105,22 +162,34 @@ final class BuiltinSerdesSuite extends KuiSuite {
   }
 
   test("the JSON serde refuses a bare number and a bare string, which are valid JSON but not documents") {
-    assert(decode(JsonSerde[IO], "123".getBytes).isLeft)
-    assert(decode(JsonSerde[IO], "\"hello\"".getBytes).isLeft)
-    assert(decode(JsonSerde[IO], "not json at all".getBytes).isLeft)
+    val bareNumber = decode(JsonSerde[IO], "123".getBytes(StandardCharsets.UTF_8))
+    assert(bareNumber.left.exists(_.cause.contains("not a JSON document")), bareNumber.toString)
+    assert(bareNumber.left.exists(_.cause.contains("only an object")), bareNumber.toString)
+
+    val bareString = decode(JsonSerde[IO], "\"hello\"".getBytes(StandardCharsets.UTF_8))
+    assert(bareString.left.exists(_.cause.contains("not a JSON document")), bareString.toString)
+    assert(bareString.left.exists(_.cause.contains("only an object")), bareString.toString)
+
+    val plainText = decode(JsonSerde[IO], "not json at all".getBytes(StandardCharsets.UTF_8))
+    assert(plainText.left.exists(_.cause.contains("has to start with `{` or `[`")), plainText.toString)
+    assert(plainText.left.exists(_.cause.contains("starts with `n`")), plainText.toString)
   }
 
   test("the JSON serde accepts an array as well as an object") {
-    assertEquals(decode(JsonSerde[IO], "[1,2]".getBytes).map(_.kind), Right(PayloadKind.Json))
+    assertEquals(
+      decode(JsonSerde[IO], "[1,2]".getBytes(StandardCharsets.UTF_8)).map(_.kind),
+      Right(PayloadKind.Json)
+    )
   }
 
   test("producing a bare number to a JSON topic is refused, so KUI can always read back what it sent") {
-    assert(encode(JsonSerde[IO], "123").isLeft)
+    val refused = encode(JsonSerde[IO], "123")
+    assert(refused.left.exists(_.cause.contains("only an object")), refused.toString)
   }
 
   // The refusal a person reads. The publish drawer shows `cause` verbatim beside the field, and it used to
   // show circe's own words — `expected null got 'not js...' (line 1, column 1)`, which describes one branch
-  // the parser tried and reads as though KUI had wanted `null`. These four cases pin the sentences instead.
+  // the parser tried and reads as though KUI had wanted `null`. These cases pin the sentences instead.
 
   private def refusal(text: String): String =
     encode(JsonSerde[IO], text).fold(_.cause, bytes => fail(s"expected a refusal, got ${bytes.length} bytes"))
@@ -148,6 +217,31 @@ final class BuiltinSerdesSuite extends KuiSuite {
     val cause = refusal("123")
     assert(cause.contains("only an object"), cause)
     assert(cause.contains("choose a different serde"), cause)
+  }
+
+  test("the JSON serde refuses invalid UTF-8 bytes with a clear UTF-8 diagnostic") {
+    assertEquals(
+      decode(JsonSerde[IO], Array[Byte](0xc3.toByte, 0x28.toByte)),
+      Left(DeserializeFailure(SerdeName.Json, "the payload is not valid UTF-8, so it cannot be JSON"))
+    )
+  }
+
+  test("the JSON serde explains leading single quotes, XML/HTML tags, and control characters") {
+    val singleQuote = refusal("'hello'")
+    assert(singleQuote.contains("starts with a single quote"), singleQuote)
+    assert(singleQuote.contains("choose the String serde instead"), singleQuote)
+
+    val xml = refusal("<order><id>1</id></order>")
+    assert(xml.contains("starts with `<`, which looks like XML or HTML rather than JSON"), xml)
+    assert(xml.contains("choose the String serde instead"), xml)
+
+    val delControl = refusal("\u007fpayload")
+    assert(delControl.contains("starts with a control character"), delControl)
+    assert(delControl.contains("choose the String serde instead"), delControl)
+
+    val nelControl = refusal("\u0085payload")
+    assert(nelControl.contains("starts with a control character"), nelControl)
+    assert(nelControl.contains("choose the String serde instead"), nelControl)
   }
 
   // ---------------------------------------------------------------- UUID
@@ -267,8 +361,11 @@ final class BuiltinSerdesSuite extends KuiSuite {
   }
 
   test("hex refuses an odd number of characters and a non-hex character") {
-    assert(encode(HexSerde[IO], "abc").isLeft)
-    assert(encode(HexSerde[IO], "zz").isLeft)
+    val odd = encode(HexSerde[IO], "abc")
+    assert(odd.left.exists(_.cause.contains("even number of characters")), odd.toString)
+
+    val nonHex = encode(HexSerde[IO], "zz")
+    assert(nonHex.left.exists(_.cause.contains("0-9, a-f and A-F")), nonHex.toString)
   }
 
   property("base64 is standard and padded, and parses back to the same bytes") {
@@ -282,7 +379,10 @@ final class BuiltinSerdesSuite extends KuiSuite {
   // ---------------------------------------------------------------- the String serde
 
   test("the String serde refuses bytes that are not valid UTF-8, which is what the fallback is for") {
-    assert(decode(StringSerde[IO], Array[Byte](0xc3.toByte, 0x28.toByte)).isLeft)
+    assertEquals(
+      decode(StringSerde[IO], Array[Byte](0xc3.toByte, 0x28.toByte)),
+      Left(DeserializeFailure(SerdeName.String, "the payload is not valid UTF-8"))
+    )
   }
 
   // ---------------------------------------------------------------- everything, together

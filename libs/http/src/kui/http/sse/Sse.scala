@@ -132,19 +132,23 @@ object Sse {
     * simply closes — and `EventSource` reconnects, re-runs the query and fails again. With it the browser is
     * told what went wrong and whether retrying is worth anything.
     *
-    * The message is the fixed `Internal error` and the cause goes nowhere near the wire, for the same reason
-    * it does not in an ordinary error response (ADR-034): a stack trace tells a reader the framework
-    * versions, the package layout and often the file paths.
+    * Like the logging overload, an [[kui.http.upstream.UpstreamFailure]] preserves its typed `KuiError`
+    * envelope (code, message, and retryability); all other causes become the fixed `Internal error` envelope
+    * and the cause goes nowhere near the wire, for the same reason it does not in an ordinary error response
+    * (ADR-034): a stack trace tells a reader the framework versions, the package layout and often the file
+    * paths.
     *
-    * This form also sends the cause nowhere else: it is not logged, so the correlation id on the event leads
-    * to no log entry. Prefer the overload that takes a logger, which keeps ADR-034's other half too.
+    * This form sends the cause nowhere else: it is not logged, so the correlation id on the event leads to no
+    * log entry. Prefer the overload that takes a logger, which keeps ADR-034's other half too.
     */
   def withErrorEvent[F[_]: Sync](
       source: Stream[F, SseEvent],
       correlationId: CorrelationId
   ): Stream[F, SseEvent] =
-    source.handleErrorWith { _ =>
-      Stream.eval(Clock[F].realTimeInstant).map(now => SseEvent.error(internalEnvelope(correlationId, now)))
+    source.handleErrorWith { cause =>
+      Stream
+        .eval(Clock[F].realTimeInstant)
+        .map(now => SseEvent.error(errorEnvelope(cause, correlationId, now)))
     }
 
   /** [[withErrorEvent]], with the cause logged once under the correlation id the event carries.
@@ -179,10 +183,7 @@ object Sse {
       Stream.eval {
         for {
           now <- Clock[F].realTimeInstant
-          envelope = cause match {
-            case UpstreamFailure(error) => ErrorEnvelope.of(error, correlationId, now)
-            case _ => internalEnvelope(correlationId, now)
-          }
+          envelope = errorEnvelope(cause, correlationId, now)
           context = Map(
             "error.code" -> envelope.code,
             ContextKeys.CorrelationId -> correlationId.value,
@@ -192,6 +193,12 @@ object Sse {
           _ <- Sync[F].defer(logger.error(context, cause)(message)).handleError(_ => ())
         } yield SseEvent.error(envelope)
       }
+    }
+
+  private def errorEnvelope(cause: Throwable, correlationId: CorrelationId, at: Instant): ErrorEnvelope =
+    cause match {
+      case UpstreamFailure(error) => ErrorEnvelope.of(error, correlationId, at)
+      case _ => internalEnvelope(correlationId, at)
     }
 
   /** The envelope a failure with no `KuiError` of its own is sent as: a fixed message, and nothing of the

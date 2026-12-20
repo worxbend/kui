@@ -1297,4 +1297,48 @@ final class KafkaRecordSourceSuite extends KuiIOSuite {
         assertEquals(byteExhausted, List(ScanEvent.Completed(ScanCompletion.ByteBudget)))
       }
     }
+
+  test("backward candidate batch preserves exact zero-byte cutoff when retainedBytes equals bytesLeft") {
+    // Three records on partition 0: offsets 0 (0 bytes), 1 (6144 bytes), 2 (6144 bytes).
+    // `prefetchAllowance` is 3 * 4096 = 12288 bytes, matching `exactBudget.bytesLeft = 12288` so `batch`
+    // runs AND hits `retainedBytes == bytesLeft`. In scan order (newest first: 2, 1, 0), records 2 and 1
+    // consume the exact 12288-byte budget, so `within` must stop before zero-byte offset 0 and report
+    // ByteBudget rather than End.
+    val halfAllowance = 6144
+    val zeroByte = FakeBrowseConsumer.record(0, 0L).copy(keySize = 0, valueSize = 0, headersSize = 0)
+    val rec1 = FakeBrowseConsumer.record(0, 1L).copy(keySize = 0, valueSize = halfAllowance, headersSize = 0)
+    val rec2 = FakeBrowseConsumer.record(0, 2L).copy(keySize = 0, valueSize = halfAllowance, headersSize = 0)
+    val sizedLog = Map(PartitionId.unsafe(0) -> Vector(zeroByte, rec1, rec2))
+    val exactBudget = PollBudget.unsafe(maxRecords = 10, maxBytes = halfAllowance.toLong * 2L, 30.seconds)
+
+    for {
+      closed <- Ref.of[IO, Boolean](false)
+      events <- sourceOver(sizedLog, closed)
+        .scan(request(SeekMode.Latest, Direction.Backward, limit = 3), exactBudget)
+        .compile
+        .toList
+      _ <- IO {
+        assertEquals(
+          events.collect { case ScanEvent.Record(r) => r.offset.value },
+          List(2L, 1L)
+        )
+        assertEquals(events.last, ScanEvent.Completed(ScanCompletion.ByteBudget))
+      }
+      // With 1 byte of headroom (`retainedBytes < bytesLeft`), all 3 records fit and complete with End.
+      closedFit <- Ref.of[IO, Boolean](false)
+      fitEvents <- sourceOver(sizedLog, closedFit)
+        .scan(
+          request(SeekMode.Latest, Direction.Backward, limit = 3),
+          PollBudget.unsafe(maxRecords = 10, maxBytes = halfAllowance.toLong * 2L + 1L, 30.seconds)
+        )
+        .compile
+        .toList
+    } yield {
+      assertEquals(
+        fitEvents.collect { case ScanEvent.Record(r) => r.offset.value },
+        List(2L, 1L, 0L)
+      )
+      assertEquals(fitEvents.last, ScanEvent.Completed(ScanCompletion.End))
+    }
+  }
 }

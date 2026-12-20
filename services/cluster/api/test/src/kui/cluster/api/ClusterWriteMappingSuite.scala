@@ -412,11 +412,25 @@ final class ClusterWriteMappingSuite extends ScalaCheckSuite {
     assertEquals(ClusterWriteMapping.versionOf("  W/\"12\"  "), Right(ProfileVersion.unsafe(12L)))
   }
 
-  test("versionOf rejects negative and malformed If-Match values with If-Match FieldError") {
+  test(
+    "versionOf rejects negative, signed, leading-zero, and malformed If-Match values with If-Match FieldError"
+  ) {
     List(
       "-1",
       "\"-1\"",
       "W/\"-5\"",
+      "-0",
+      "\"-0\"",
+      "+0",
+      "\"+0\"",
+      "+7",
+      "\"+7\"",
+      "W/\"+7\"",
+      "00",
+      "007",
+      "\"007\"",
+      "W/\"007\"",
+      "\" 7 \"",
       "",
       "   ",
       "*",
@@ -514,6 +528,44 @@ final class ClusterWriteMappingSuite extends ScalaCheckSuite {
       )
     )
     assert(badCounts.nonEmpty && badCounts.forall(_.field.contains("admin")), badCounts.toString)
+    val countMessages = badCounts.flatMap(_.restrictions)
+    assert(countMessages.exists(_.contains("admin.batchSize")), countMessages.toString)
+    assert(countMessages.exists(_.contains("admin.parallelism")), countMessages.toString)
+    assert(countMessages.forall(!_.contains("topicChunkSize")), countMessages.toString)
+  }
+
+  test("tuningOf enforces upper bounds on batchSize and parallelism and accepts boundary values") {
+    val atBounds = ClusterWriteMapping.profileOf(
+      ProdId,
+      ProfileVersion.Static,
+      validRequest(
+        admin = AdminTuningWrite(
+          timeoutMs = 15000L,
+          batchSize = ClusterWriteMapping.MaxBatchSize,
+          parallelism = ClusterWriteMapping.MaxParallelism
+        )
+      )
+    )
+    assert(atBounds.isRight, atBounds.toString)
+
+    val overBounds = invalidFields(
+      ClusterWriteMapping.profileOf(
+        ProdId,
+        ProfileVersion.Static,
+        validRequest(
+          admin = AdminTuningWrite(
+            timeoutMs = 15000L,
+            batchSize = ClusterWriteMapping.MaxBatchSize + 1,
+            parallelism = Int.MaxValue
+          )
+        )
+      )
+    )
+    assert(overBounds.size == 2 && overBounds.forall(_.field.contains("admin")), overBounds.toString)
+    val messages = overBounds.flatMap(_.restrictions)
+    assert(messages.exists(_.contains("admin.batchSize")), messages.toString)
+    assert(messages.exists(_.contains("admin.parallelism")), messages.toString)
+    assert(messages.forall(!_.contains("topicChunkSize")), messages.toString)
   }
 
   test("idMatches rejects names that slug to a different id or cannot be slugged at all") {

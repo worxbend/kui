@@ -1,6 +1,5 @@
 package kui.cluster.api
 
-import cats.data.Validated
 import cats.effect.Async
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
@@ -96,23 +95,19 @@ object UiSettingsRoutes {
   private def fromMessageBrowserWire(
       dto: MessageBrowserSettingsDto
   ): Either[KuiError, MessageBrowserSettings] = {
-    val pageSize = Validated.condNel(
-      MessageBrowserSettings.validPageSize(dto.pageSize),
-      dto.pageSize,
-      FieldError.of(
-        "pageSize",
-        s"must be between ${MessageBrowserSettings.MinPageSize} and ${MessageBrowserSettings.MaxPageSize}"
-      )
-    )
-    val mode = MessageViewMode
-      .fromWire(dto.mode)
-      .toValidNel(FieldError.of("mode", s"must be one of $AllowedModes"))
+    val pageSizeError =
+      MessageBrowserSettings.from(dto.pageSize, MessageBrowserSettings.Default.mode).swap.toOption
+    val modeResult = MessageViewMode.fromWire(dto.mode)
 
-    (pageSize, mode)
-      .mapN(MessageBrowserSettings.apply)
-      .toEither
-      .leftMap(problems =>
-        ApplicationError.Invalid("message browser settings are not valid", problems.toList)
-      )
+    (pageSizeError, modeResult) match {
+      case (None, Some(mode)) =>
+        MessageBrowserSettings.from(dto.pageSize, mode)
+      case _ =>
+        val pageErrors = pageSizeError.toList.flatMap(_.details)
+        val modeErrors =
+          if modeResult.isDefined then Nil
+          else List(FieldError.of("mode", s"must be one of $AllowedModes"))
+        Left(ApplicationError.Invalid("message browser settings are not valid", pageErrors ++ modeErrors))
+    }
   }
 }

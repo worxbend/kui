@@ -1,6 +1,7 @@
 package kui.config
 
-import java.nio.file.Path
+import java.nio.charset.StandardCharsets
+import java.nio.file.{Files, Path}
 
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
@@ -961,5 +962,60 @@ final class ValidationSuite extends KuiSuite {
       )
     )
     assert(!envProblems.map(_.render).mkString("\n").contains("env-hash-canary"))
+  }
+
+  test("config file reader rejects missing, non-regular, and oversized files while allowing symlinks") {
+    val dir = Files.createTempDirectory("kui-config-validation")
+    dir.toFile.deleteOnExit()
+
+    // Missing file preserves the "could not be read" diagnostic.
+    val missing = dir.resolve("does-not-exist.yaml")
+    val missingProblems = problems(load(List(missing)))
+    assertEquals(missingProblems.map(_.key), List("kui"))
+    assertEquals(missingProblems.head.source, ConfigSourceName.File(missing.toString))
+    assert(missingProblems.head.problem.contains("could not be read"), missingProblems.head.problem)
+
+    // Directory is rejected immediately as not a regular file.
+    val dirProblems = problems(load(List(dir)))
+    assertEquals(dirProblems.map(_.key), List("kui"))
+    assertEquals(dirProblems.head.source, ConfigSourceName.File(dir.toString))
+    assert(dirProblems.head.problem.contains("not a regular file"), dirProblems.head.problem)
+
+    // Special device nodes (e.g. /dev/zero) are rejected immediately without hanging or OOM.
+    val devZero = Path.of("/dev/zero")
+    if Files.exists(devZero) then {
+      val devProblems = problems(load(List(devZero)))
+      assertEquals(devProblems.map(_.key), List("kui"))
+      assertEquals(devProblems.head.source, ConfigSourceName.File(devZero.toString))
+      assert(devProblems.head.problem.contains("not a regular file"), devProblems.head.problem)
+    }
+
+    // Symlink to a regular YAML file (Kubernetes ConfigMap mount pattern) loads cleanly.
+    val target = dir.resolve("backing.yaml")
+    target.toFile.deleteOnExit()
+    val _ = Files.writeString(target, "kui:\n  server:\n    port: 9095\n", StandardCharsets.UTF_8)
+    val link = dir.resolve("mounted.yaml")
+    link.toFile.deleteOnExit()
+    val _ = Files.createSymbolicLink(link, target)
+    val symlinkLoaded = load(List(link)).fold(errors => fail(errors.render), identity)
+    assertEquals(symlinkLoaded.server.port.value, 9095)
+
+    // Oversized regular file (> MaxConfigFileBytes) fails cleanly without echoing file contents.
+    val canary = "oversized-config-secret-canary-12345"
+    val oversized = dir.resolve("oversized.yaml")
+    oversized.toFile.deleteOnExit()
+    val payload = new Array[Byte](ConfigLayers.MaxConfigFileBytes + 1)
+    java.util.Arrays.fill(payload, ' '.toByte)
+    val prefix = s"# $canary\nkui:\n  server:\n    port: 9090\n".getBytes(StandardCharsets.UTF_8)
+    System.arraycopy(prefix, 0, payload, 0, prefix.length)
+    val _ = Files.write(oversized, payload)
+    val oversizedProblems = problems(load(List(oversized)))
+    assertEquals(oversizedProblems.map(_.key), List("kui"))
+    assertEquals(oversizedProblems.head.source, ConfigSourceName.File(oversized.toString))
+    assert(
+      oversizedProblems.head.problem.contains(ConfigLayers.MaxConfigFileBytes.toString),
+      oversizedProblems.head.problem
+    )
+    assert(!oversizedProblems.map(_.render).mkString("\n").contains(canary))
   }
 }

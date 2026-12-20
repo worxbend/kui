@@ -1,10 +1,14 @@
 package kui.cache
 
+import java.util.concurrent.atomic.AtomicInteger
+
 import scala.jdk.CollectionConverters.*
 
 import cats.effect.IO
+import cats.syntax.all.*
 import io.opentelemetry.api.common.AttributeKey
 import io.opentelemetry.sdk.metrics.data.MetricData
+import org.typelevel.otel4s.metrics.KuiTestFailingCounterMeter
 import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
 
 import kui.kernel.ClusterId
@@ -141,5 +145,60 @@ final class CacheMetricsSuite extends KuiIOSuite {
       _ <- boundNoop.staleRead
       _ <- boundNoop.refreshFailed
     } yield ()
+  }
+
+  test("bestEffort isolates synchronous throws on direct and bound calls") {
+    val syncThrowing = new CacheMetrics[IO] {
+      def hit(cache: String, cluster: ClusterId): IO[Unit] = throw new IllegalStateException("sync hit")
+      def miss(cache: String, cluster: ClusterId): IO[Unit] = throw new IllegalStateException("sync miss")
+      def staleRead(cache: String, cluster: ClusterId): IO[Unit] =
+        throw new IllegalStateException("sync stale")
+      def refreshFailed(cache: String, cluster: ClusterId): IO[Unit] =
+        throw new IllegalStateException("sync refreshFailed")
+    }
+
+    val safe = CacheMetrics.bestEffort(syncThrowing)
+    val boundSafe = CacheMetrics.bind(safe, "custom", prodEu)
+
+    for {
+      _ <- safe.hit("c", prodEu)
+      _ <- safe.miss("c", prodEu)
+      _ <- safe.staleRead("c", prodEu)
+      _ <- safe.refreshFailed("c", prodEu)
+      _ <- boundSafe.hit
+      _ <- boundSafe.miss
+      _ <- boundSafe.staleRead
+      _ <- boundSafe.refreshFailed
+    } yield ()
+  }
+
+  test("otel4s bind defers Counter.inc lazily and isolates both raised errors and synchronous throws") {
+    List(
+      "raised" -> (() => IO.raiseError[Unit](new RuntimeException("otel raised"))),
+      "sync-throw" -> (() => throw new IllegalStateException("otel sync throw"))
+    ).traverse_ { case (label, failEffect) =>
+      val calls = new AtomicInteger(0)
+      val meter = KuiTestFailingCounterMeter {
+        val _ = calls.incrementAndGet()
+        failEffect()
+      }
+
+      for {
+        otel <- CacheMetrics.otel4s[IO](meter)
+        // Binding must not invoke Counter.inc eagerly during resource acquisition.
+        directBound = CacheMetrics.bind(otel, "topics.list", prodEu)
+        wrappedBound = CacheMetrics.bind(CacheMetrics.bestEffort(otel), "topics.list", prodEu)
+        _ <- IO(assertEquals(calls.get(), 0, s"bind eagerly evaluated Counter.inc ($label)"))
+        _ <- directBound.hit
+        _ <- directBound.miss
+        _ <- directBound.staleRead
+        _ <- directBound.refreshFailed
+        _ <- wrappedBound.hit
+        _ <- wrappedBound.miss
+        _ <- wrappedBound.staleRead
+        _ <- wrappedBound.refreshFailed
+        _ <- IO(assertEquals(calls.get(), 8, s"expected 8 lazy Counter.inc invocations ($label)"))
+      } yield ()
+    }
   }
 }

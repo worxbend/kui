@@ -178,4 +178,21 @@ final class AlertsPermissionsSuite extends KuiIOSuite {
       assertEquals(forbidden(onceReadOnly), Left("KUI-FORBIDDEN"))
     }
   }
+
+  test("permissionsOverIndexed reads the live ClusterId map directly and fails closed for unknown clusters") {
+    for {
+      logger <- FakeStructuredLogger[IO]
+      current <- Ref.of[IO, Map[ClusterId, (ClusterConfig, Unit)]](Map(prod -> (cluster(prod), ())))
+      guard = AlertsWiring.permissionsOverIndexed[IO, Unit](acknowledgeOn(prod), current.get, logger)
+      whileWritable <- acknowledge(guard)
+      _ <- current.set(Map(prod -> (cluster(prod, readOnly = true), ())))
+      onceReadOnly <- acknowledge(guard)
+      _ <- current.set(Map.empty)
+      onceRemoved <- acknowledge(guard)
+    } yield {
+      assertEquals(whileWritable, Right(()))
+      assertEquals(forbidden(onceReadOnly), Left("KUI-FORBIDDEN"))
+      assertEquals(forbidden(onceRemoved), Left("KUI-FORBIDDEN"))
+    }
+  }
 }

@@ -44,6 +44,12 @@ object ClusterWriteMapping {
   /** Maximum length of one custom Kafka client property value. */
   val MaxPropertyValueLength: Int = 4096
 
+  /** Maximum number of topics per batched Kafka admin call accepted through the write or probe endpoints. */
+  val MaxBatchSize: Int = 10_000
+
+  /** Maximum per-cluster concurrent admin requests accepted through the write or probe endpoints. */
+  val MaxParallelism: Int = 64
+
   private val MaxInlineStoreRawChars: Int = MaxInlineStoreBytes * 2
 
   private val ForbiddenPropertySuffixes: List[String] = List(
@@ -308,6 +314,7 @@ object ClusterWriteMapping {
       else Some(stripped)
 
     unquoted
+      .filter(isCanonicalNonNegativeInteger)
       .flatMap(_.toLongOption)
       .toRight(
         ApplicationError.Invalid(
@@ -326,6 +333,9 @@ object ClusterWriteMapping {
           )
       )
   }
+
+  private def isCanonicalNonNegativeInteger(raw: String): Boolean =
+    raw == "0" || (raw.nonEmpty && raw.charAt(0) != '0' && raw.forall(c => c >= '0' && c <= '9'))
 
   private def nameOf(id: ClusterId, name: String): ValidatedNel[FieldError, Unit] = {
     val slugged = ClusterId.slug(name)
@@ -403,28 +413,44 @@ object ClusterWriteMapping {
           )
         )
 
-    val validatedCounts = AdminTuning.default
-      .copy(
-        topicChunkSize = request.admin.batchSize,
-        parallelism = request.admin.parallelism
-      )
-      .validate
-      .leftMap(_.map(error => FieldError(Some("admin"), List(error.message))))
-      .toValidated
-
-    (validatedTimeout, validatedCounts).tupled.andThen { (apiTimeout, base) =>
-      base
-        .copy(
-          apiTimeout = apiTimeout,
-          // A caller sets one number: how long a whole admin call may take. The per-round-trip timeout is
-          // capped to it rather than left at its default, because a per-request bound larger than the whole
-          // call's bound can never be reached - the domain refuses that combination, and it would be refusing
-          // a number the caller never wrote.
-          requestTimeout = AdminTuning.default.requestTimeout.min(apiTimeout)
+    val validatedBatchSize =
+      if request.admin.batchSize >= 1 && request.admin.batchSize <= MaxBatchSize then
+        Validated.validNel(request.admin.batchSize)
+      else
+        Validated.invalidNel(
+          FieldError(
+            Some("admin"),
+            List(s"admin.batchSize must be between 1 and $MaxBatchSize")
+          )
         )
-        .validate
-        .leftMap(_.map(error => FieldError(Some("admin"), List(error.message))))
-        .toValidated
+
+    val validatedParallelism =
+      if request.admin.parallelism >= 1 && request.admin.parallelism <= MaxParallelism then
+        Validated.validNel(request.admin.parallelism)
+      else
+        Validated.invalidNel(
+          FieldError(
+            Some("admin"),
+            List(s"admin.parallelism must be between 1 and $MaxParallelism")
+          )
+        )
+
+    (validatedTimeout, validatedBatchSize, validatedParallelism).tupled.andThen {
+      (apiTimeout, batchSize, parallelism) =>
+        AdminTuning.default
+          .copy(
+            apiTimeout = apiTimeout,
+            // A caller sets one number: how long a whole admin call may take. The per-round-trip timeout is
+            // capped to it rather than left at its default, because a per-request bound larger than the whole
+            // call's bound can never be reached - the domain refuses that combination, and it would be refusing
+            // a number the caller never wrote.
+            requestTimeout = AdminTuning.default.requestTimeout.min(apiTimeout),
+            topicChunkSize = batchSize,
+            parallelism = parallelism
+          )
+          .validate
+          .leftMap(_.map(error => FieldError(Some("admin"), List(error.message))))
+          .toValidated
     }
   }
 

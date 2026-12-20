@@ -1,5 +1,7 @@
 package kui.consumer.application
 
+import scala.util.control.NonFatal
+
 import cats.effect.kernel.Temporal
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
@@ -83,6 +85,19 @@ trait MutationGuard[F[_]] {
 
 object MutationGuard {
 
+  /** Isolates operational or fallback logging so neither an `F`-raised logging failure nor a synchronous
+    * throw from a broken logger can abort a valid mutation or replace its original result.
+    */
+  private[application] def safeLog[F[_]: Temporal](effect: => F[Unit]): F[Unit] =
+    Temporal[F].unit.flatMap { _ =>
+      val fa =
+        try effect
+        catch {
+          case NonFatal(_) => Temporal[F].unit
+        }
+      fa.handleError(_ => ())
+    }
+
   def make[F[_]: Temporal](
       profiles: ClusterProfileSource[F],
       audit: AuditSink[F],
@@ -160,11 +175,11 @@ object MutationGuard {
               // fallback log line is itself guarded: a failing logger must not replace the mutation's
               // own result or its original error.
               .handleErrorWith(failure =>
-                logger
-                  .error(context)(
+                safeLog(
+                  logger.error(context)(
                     s"the audit record could not be written (${MutationAuditPolicy.describeThrowable(failure)})"
                   )
-                  .handleError(_ => ())
+                )
               )
           }
 
@@ -180,7 +195,7 @@ object MutationGuard {
           case Right(profile) if profile.readOnly =>
             val refusal = MutationAuditPolicy.readOnlyRefusal(profile.displayName, kind.operation)
 
-            logger.info(context)("refused: the cluster is read-only").handleError(_ => ()) >>
+            safeLog(logger.info(context)("refused: the cluster is read-only")) >>
               write(
                 MutationOutcome.Refused,
                 Some(s"${refusal.code.wire}: ${refusal.message}"),
@@ -220,12 +235,12 @@ object MutationGuard {
                       snapshots
                         .invalidate(cluster, s"${kind.operation} on $safeResource")
                         .handleErrorWith(failure =>
-                          logger
-                            .warn(context)(
+                          safeLog(
+                            logger.warn(context)(
                               "post-mutation consumer-group snapshot invalidation failed " +
                                 s"(${MutationAuditPolicy.describeThrowable(failure)})"
                             )
-                            .handleError(_ => ())
+                          )
                         )
                         .as(audited.value.asRight[KuiError])
 

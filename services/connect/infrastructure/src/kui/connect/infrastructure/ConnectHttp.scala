@@ -1,6 +1,5 @@
 package kui.connect.infrastructure
 
-import scala.annotation.tailrec
 import scala.util.control.NonFatal
 
 import cats.Functor
@@ -13,6 +12,7 @@ import sttp.model.{StatusCode, Uri}
 
 import kui.config.SafeUrl
 import kui.connect.domain.*
+import kui.http.ControlTextSanitizer
 import kui.http.upstream.{UpstreamClient, UpstreamFailure}
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{ConnectName, ConnectorName, TaskId}
@@ -507,75 +507,18 @@ object ConnectHttp {
   /** Maximum length for an upstream Kafka Connect error message reflected into a `KuiError`. */
   private[infrastructure] val MaxErrorDetailLength: Int = 512
 
-  /** Matches authority userinfo (`user@` or `user:pass@`, including passwords containing `@`) between `://`
-    * and the end of the authority component (`/`, `?`, `#`, or end of string).
-    */
-  private val AuthorityUserInfo = "://[^/?#]+@".r
-
   /** The one path segment every request in this file starts from. */
   val ConnectorsPath: String = "connectors"
 
   /** `kafka-connect.payments`, which is what appears in a metric label and in an error a screen may show. */
   def upstreamName(connect: ConnectName): String = s"$UpstreamName.${connect.value}"
 
-  /** Sanitizes an upstream Kafka Connect error `message` before embedding it into a `KuiError`:
-    *   1. redacts any URL authority userinfo before truncation so secrets straddling the length boundary are
-    *      never partially exposed;
-    *   2. collapses ISO control characters (`0x00..0x1f`, `0x7f..0x9f`) and Unicode line/paragraph separators
-    *      (`\u2028`, `\u2029`) into single spaces and trims outer whitespace;
-    *   3. bounds the resulting message to `maxLength` characters (with `...` truncation, respecting UTF-16
-    *      surrogate pairs).
-    */
+  /** Sanitizes an upstream Kafka Connect error `message` before embedding it into a `KuiError`. */
   private[infrastructure] def sanitizeDetail(
       raw: String,
       maxLength: Int = MaxErrorDetailLength
-  ): Option[String] = {
-    val redacted = if raw.contains("://") then AuthorityUserInfo.replaceAllIn(raw, "://***@") else raw
-    val targetLen = math.max(4, maxLength)
-    val maxBeforeEllipsis = targetLen - 3
-    val sb = new java.lang.StringBuilder(math.min(redacted.length, targetLen + 16))
-
-    @tailrec
-    def loop(index: Int, prevSpace: Boolean): Boolean =
-      if index >= redacted.length then false
-      else {
-        val ch = redacted.charAt(index)
-        val isControl = Character.isISOControl(ch) || ch == '\u2028' || ch == '\u2029'
-        if isControl || ch == ' ' then {
-          if !prevSpace && sb.length < targetLen then {
-            val _ = sb.append(' ')
-          }
-          loop(index + 1, prevSpace = true)
-        } else if sb.length < targetLen then {
-          val _ = sb.append(ch)
-          loop(index + 1, prevSpace = false)
-        } else true
-      }
-
-    @tailrec
-    def trimTrailingSpaces(): Unit =
-      if sb.length > 0 && sb.charAt(sb.length - 1) == ' ' then {
-        sb.setLength(sb.length - 1)
-        trimTrailingSpaces()
-      }
-
-    val truncated = loop(0, prevSpace = true)
-    trimTrailingSpaces()
-
-    if sb.length == 0 then None
-    else if !truncated then Some(sb.toString)
-    else {
-      val cut =
-        if maxBeforeEllipsis > 0 && maxBeforeEllipsis < sb.length &&
-          Character.isHighSurrogate(sb.charAt(maxBeforeEllipsis - 1))
-        then maxBeforeEllipsis - 1
-        else maxBeforeEllipsis
-      sb.setLength(math.min(cut, sb.length))
-      trimTrailingSpaces()
-      val _ = sb.append("...")
-      Some(sb.toString)
-    }
-  }
+  ): Option[String] =
+    ControlTextSanitizer.sanitizeUpstreamDetail(raw, maxLength)
 
   /** Validates that a connector name cannot alter upstream Kafka Connect path resolution or inject query,
     * fragment, or control characters when interpolated as a single path segment.

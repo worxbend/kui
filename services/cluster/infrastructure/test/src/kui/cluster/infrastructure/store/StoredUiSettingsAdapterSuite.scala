@@ -121,8 +121,9 @@ final class StoredUiSettingsAdapterSuite extends KuiIOSuite {
     }
   }
 
-  test("rejects unknown principal kinds without touching the underlying store") {
-    val invalid = UiSettingsPrincipal("invalid-kind", UserName.unsafe("alice"))
+  test("rejects unknown principal kinds without touching the underlying store or echoing raw kind") {
+    val rawKind = "invalid-kind\r\ncanary-secret"
+    val invalid = UiSettingsPrincipal(rawKind, UserName.unsafe("alice"))
 
     for {
       store <- StubConfigStore()
@@ -133,10 +134,11 @@ final class StoredUiSettingsAdapterSuite extends KuiIOSuite {
       putBrowser <- adapter.putMessageBrowser(Prod, invalid, MessageBrowserSettings.Default)
       writes <- store.writes.get
     } yield {
-      assertEquals(getAppearance.left.map(_.code), Left(ErrorCode.Validation))
-      assertEquals(putAppearance.left.map(_.code), Left(ErrorCode.Validation))
-      assertEquals(getBrowser.left.map(_.code), Left(ErrorCode.Validation))
-      assertEquals(putBrowser.left.map(_.code), Left(ErrorCode.Validation))
+      List(getAppearance, putAppearance, getBrowser, putBrowser).foreach { result =>
+        assertEquals(result.left.map(_.code), Left(ErrorCode.Validation))
+        assertEquals(result.left.map(_.message), Left("unknown principal kind"))
+        assert(result.left.toOption.forall(e => !e.message.contains("canary-secret")))
+      }
       assertEquals(writes, Nil)
     }
   }

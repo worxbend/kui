@@ -136,10 +136,23 @@ object CapabilityRegistry {
       states <- Resource.eval(Ref.of[F, Map[CapabilityKey, CapabilityEntry]](Map.empty))
       pending <- Resource.eval(Ref.of[F, Map[CapabilityKey, PendingOutage[F]]](Map.empty))
       nextPendingToken <- Resource.eval(Ref.of[F, Long](0L))
-      subscribers <- Resource.eval(Ref.of[F, Map[Long, Subscriber[F]]](Map.empty))
+      subscribers <- Resource.eval(Ref.of[F, Option[Map[Long, Subscriber[F]]]](Some(Map.empty)))
       nextId <- Resource.eval(Ref.of[F, Long](0L))
       probe <- Resource.eval(Ref.of[F, ServiceId => F[Unit]](_ => Async[F].unit))
       names <- Resource.eval(Ref.of[F, Map[CapabilityKey, String]](Map.empty))
+      // Allocated last so LIFO release closes subscribers and cancels pending debounce timers under `lock`
+      // before `supervisor` shuts down.
+      closed <- Resource.make(Ref.of[F, Boolean](false)) { flag =>
+        lock.permit.surround {
+          for {
+            _ <- flag.set(true)
+            active <- subscribers.getAndSet(None)
+            _ <- active.toList.flatMap(_.values).traverse_(_.close.recover { case NonFatal(_) => () })
+            held <- pending.getAndSet(Map.empty)
+            _ <- held.values.toList.traverse_(_.cancel.recover { case NonFatal(_) => () })
+          } yield ()
+        }
+      }
     } yield new Impl[F](
       config,
       logger,
@@ -154,7 +167,8 @@ object CapabilityRegistry {
       subscribers,
       nextId,
       probe,
-      names
+      names,
+      closed
     )
   }
 
@@ -357,10 +371,11 @@ object CapabilityRegistry {
       states: Ref[F, Map[CapabilityKey, CapabilityEntry]],
       pending: Ref[F, Map[CapabilityKey, PendingOutage[F]]],
       nextPendingToken: Ref[F, Long],
-      subscribers: Ref[F, Map[Long, Subscriber[F]]],
+      subscribers: Ref[F, Option[Map[Long, Subscriber[F]]]],
       nextId: Ref[F, Long],
       probe: Ref[F, ServiceId => F[Unit]],
-      names: Ref[F, Map[CapabilityKey, String]]
+      names: Ref[F, Map[CapabilityKey, String]],
+      closed: Ref[F, Boolean]
   ) extends CapabilityRegistry[F] {
 
     def snapshot: F[Map[CapabilityKey, CapabilityState]] = states.get.map(_.view.mapValues(_.state).toMap)
@@ -380,16 +395,20 @@ object CapabilityRegistry {
     def report(key: CapabilityKey, next: CapabilityState, name: Option[String]): F[Unit] =
       lock.permit.surround {
         Async[F].uncancelable { _ =>
-          rememberName(key, name) *> Clock[F].realTimeInstant.flatMap { now =>
-            decide(key, next).flatMap {
-              // Any report other than the outage itself cancels a pending outage and its timer fiber.
-              // Without this, a service that failed once and recovered inside the debounce window would
-              // still be published as down when the window closed -- or a stale timer could prematurely
-              // commit a subsequent transient outage before its own debounce window elapsed.
-              case Decision.Ignore => clearPending(key)
-              case Decision.Publish(previous) => commit(key, next, previous, now)
-              case Decision.Hold => hold(key, next)
-            }
+          closed.get.flatMap {
+            case true => Async[F].unit
+            case false =>
+              rememberName(key, name) *> Clock[F].realTimeInstant.flatMap { now =>
+                decide(key, next).flatMap {
+                  // Any report other than the outage itself cancels a pending outage and its timer fiber.
+                  // Without this, a service that failed once and recovered inside the debounce window would
+                  // still be published as down when the window closed -- or a stale timer could prematurely
+                  // commit a subsequent transient outage before its own debounce window elapsed.
+                  case Decision.Ignore => clearPending(key)
+                  case Decision.Publish(previous) => commit(key, next, previous, now)
+                  case Decision.Hold => hold(key, next)
+                }
+              }
           }
         }
       }
@@ -438,8 +457,13 @@ object CapabilityRegistry {
             // topic.
             for {
               token <- nextPendingToken.getAndUpdate(_ + 1L)
-              fiber <- supervisor.supervise(Async[F].sleep(config.debounce) *> confirm(key, token))
-              _ <- pending.update(_.updated(key, PendingOutage(next, token, fiber.cancel)))
+              supervised <- supervisor
+                .supervise(Async[F].sleep(config.debounce) *> confirm(key, token))
+                .map(Some(_))
+                .recover { case _: IllegalStateException => None }
+              _ <- supervised.traverse_(fiber =>
+                pending.update(_.updated(key, PendingOutage(next, token, fiber.cancel)))
+              )
             } yield ()
         }
       }
@@ -473,21 +497,25 @@ object CapabilityRegistry {
     private def confirm(key: CapabilityKey, expectedToken: Long): F[Unit] =
       lock.permit.surround {
         Async[F].uncancelable { _ =>
-          pending
-            .modify { held =>
-              held.get(key) match {
-                case Some(entry) if entry.token == expectedToken => (held - key, Some(entry.state))
-                case _ => (held, None)
-              }
-            }
-            .flatMap {
-              case Some(held) =>
-                Clock[F].realTimeInstant
-                  .flatMap(now =>
-                    states.get.flatMap(current => commit(key, held, current.get(key).map(_.state), now))
-                  )
-              case None => Async[F].unit
-            }
+          closed.get.flatMap {
+            case true => Async[F].unit
+            case false =>
+              pending
+                .modify { held =>
+                  held.get(key) match {
+                    case Some(entry) if entry.token == expectedToken => (held - key, Some(entry.state))
+                    case _ => (held, None)
+                  }
+                }
+                .flatMap {
+                  case Some(held) =>
+                    Clock[F].realTimeInstant
+                      .flatMap(now =>
+                        states.get.flatMap(current => commit(key, held, current.get(key).map(_.state), now))
+                      )
+                  case None => Async[F].unit
+                }
+          }
         }
       }
 
@@ -568,11 +596,16 @@ object CapabilityRegistry {
           subscriberSlots.tryAcquire.flatMap {
             case true => Async[F].unit
             case false =>
-              logger.warn(
-                Map("maxSubscribers" -> subscriberLimit.toString)
-              )(
-                s"capability subscriber limit ($subscriberLimit) reached; refusing new subscription"
-              ) *> Async[F].raiseError[Unit](SubscriberLimitExceeded(subscriberLimit))
+              Async[F]
+                .defer(
+                  logger.warn(
+                    Map("maxSubscribers" -> subscriberLimit.toString)
+                  )(
+                    s"capability subscriber limit ($subscriberLimit) reached; refusing new subscription"
+                  )
+                )
+                .recover { case NonFatal(_) => () } *>
+                Async[F].raiseError[Unit](SubscriberLimitExceeded(subscriberLimit))
           }
         )(_ => subscriberSlots.release)
         .flatMap { _ =>
@@ -581,12 +614,16 @@ object CapabilityRegistry {
               for {
                 id <- nextId.getAndUpdate(_ + 1)
                 subscriber <- Subscriber.make[F](config.subscriberQueueSize)
-                _ <- subscribers.update(_.updated(id, subscriber))
+                registered <- subscribers.modify {
+                  case Some(current) => (Some(current.updated(id, subscriber)), true)
+                  case None => (None, false)
+                }
+                _ <- Async[F].unlessA(registered)(subscriber.close)
               } yield (id, subscriber)
             )((id, subscriber) =>
               // `close` is lock-free and never touches queue capacity, so cancelling a backlogged
               // subscriber can never block or deadlock cleanup.
-              subscribers.update(_ - id) *> subscriber.close
+              subscribers.update(_.map(_ - id)) *> subscriber.close
             )
             .map(_._2)
         }
@@ -595,9 +632,10 @@ object CapabilityRegistry {
       * subscriber's lock-free mailbox and logging at most one aggregated drop warning per transition.
       */
     private def publish(change: CapabilityChange): F[Unit] =
-      subscribers.get.flatMap { current =>
-        if current.isEmpty then Async[F].unit
-        else
+      subscribers.get.flatMap {
+        case None => Async[F].unit
+        case Some(current) if current.isEmpty => Async[F].unit
+        case Some(current) =>
           current.values.toList
             .foldLeftM((0, 0)) { case ((totalDropped, affected), subscriber) =>
               subscriber.offer(change).map { dropped =>

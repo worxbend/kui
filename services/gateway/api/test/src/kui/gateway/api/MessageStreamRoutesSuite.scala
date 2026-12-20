@@ -1,6 +1,7 @@
 package kui.gateway.api
 
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
 import scala.concurrent.duration.DurationInt
 
@@ -17,7 +18,13 @@ import sttp.tapir.model.{ConnectionInfo, ServerRequest}
 import sttp.tapir.{AttributeKey, Endpoint, PublicEndpoint}
 
 import kui.contracts.ErrorEnvelope
-import kui.contracts.capability.{CapabilityKey, ReasonCode}
+import kui.contracts.capability.{
+  CapabilityChange,
+  CapabilityEntry,
+  CapabilityKey,
+  CapabilityState,
+  ReasonCode
+}
 import kui.gateway.api.auth.SessionMiddleware
 import kui.gateway.api.client.SttpServiceClient
 import kui.gateway.api.routing.{PolicyRbacPreCheck, RbacPreCheck}
@@ -442,5 +449,65 @@ final class MessageStreamRoutesSuite extends CatsEffectSuite {
       ),
       None
     )
+  }
+
+  test(
+    "failing or synchronously throwing CapabilityRegistry.report never suppresses terminal SSE error frame"
+  ) {
+    def runCase(failAction: () => IO[Unit]): IO[(Int, Array[Byte], Int)] = {
+      val armed = new AtomicReference[Option[() => IO[Unit]]](None)
+      val reportCalls = new AtomicInteger(0)
+      val source = Stream.emit(SseEvent.data("record", Json.obj("offset" -> Json.fromInt(42)))).covary[IO]
+
+      for {
+        failingRegistry <- IO.pure(new CapabilityRegistry[IO] {
+          def snapshot: IO[Map[CapabilityKey, CapabilityState]] = IO.pure(Map.empty)
+          def entries: IO[List[CapabilityEntry]] = IO.pure(Nil)
+          def state(key: CapabilityKey): IO[CapabilityState] = IO.pure(CapabilityState.Available)
+          def changes: Stream[IO, CapabilityChange] = Stream.empty
+          def subscribe: Resource[IO, Stream[IO, CapabilityChange]] = Resource.pure(Stream.empty)
+          def report(key: CapabilityKey, state: CapabilityState, name: Option[String]): IO[Unit] =
+            armed.get() match {
+              case None => IO.unit
+              case Some(action) =>
+                val _ = reportCalls.incrementAndGet()
+                action()
+            }
+          def probeNow(service: ServiceId): IO[Unit] = IO.unit
+          def attachProbe(probe: ServiceId => IO[Unit]): IO[Unit] = IO.unit
+        })
+        signals <- CapabilitySignals.make[IO](RegistryConfig.Default, failingRegistry, List(message))
+        _ <- IO.delay(armed.set(Some(failAction)))
+        built <- client(source)
+        upstream = built._1
+        answer <- GatewayTestServer
+          .resource(extraRoutes = MessageStreamRoutes[IO](upstream, RbacPreCheck.allowAll[IO], signals))
+          .use { server =>
+            basicRequest
+              .get(server.at(path))
+              .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+              .send(server.backend)
+              .flatMap(response => response.body.compile.to(Array).map(response.code.code -> _))
+          }
+        calls <- IO.delay(reportCalls.get())
+      } yield (answer._1, answer._2, calls)
+    }
+
+    for {
+      asyncFailed <- runCase(() => IO.raiseError(new RuntimeException("capability registry async failure")))
+      syncThrown <- runCase(() => throw new RuntimeException("capability registry sync throw"))
+    } yield List("async" -> asyncFailed, "sync" -> syncThrown).foreach {
+      case (label, (status, body, calls)) =>
+        assertEquals(status, 200, s"$label mode status")
+        assert(calls >= 1, s"$label mode expected CapabilityRegistry.report to be invoked")
+        val frames = SseFrames.parse(body)
+        assertEquals(
+          frames.map(_.name),
+          List("record", "error"),
+          s"$label mode must still emit ADR-035 terminal error frame after upstream clean close"
+        )
+        val envelope = SseFrames.terminalError(body)
+        assertEquals(envelope.code, ErrorCode.UpstreamUnavailable.wire, s"$label mode error code")
+    }
   }
 }

@@ -1542,4 +1542,61 @@ final class KsqlHttpSuite extends KuiIOSuite {
       assertEquals(headerPlusUnknown, Right(StatementOutcome.Rows(List("ID"), Nil)))
     }
   }
+
+  test(
+    "send converts raised, synchronously-thrown, and NonFatal credential failures into typed Left errors"
+  ) {
+    val calls: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ => IO.pure(ResponseStub.adjust("[]", StatusCode.Ok): sttp.client4.Response[StubBody]))
+    val streaming: StreamBackend[IO, Fs2Streams[IO]] =
+      StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ => IO.pure(ResponseStub.adjust(Stream.empty.covaryAll[IO, Byte], StatusCode.Ok)))
+
+    def credsOf(
+        auth: sttp.client4.Request[String] => IO[Either[KuiError, sttp.client4.Request[String]]]
+    ): KsqlCredentials[IO] = new KsqlCredentials[IO] {
+      def authenticate(
+          request: sttp.client4.Request[String]
+      ): IO[Either[KuiError, sttp.client4.Request[String]]] = auth(request)
+      def authenticateStream[T, S](
+          request: sttp.client4.StreamRequest[T, S]
+      ): IO[Either[KuiError, sttp.client4.StreamRequest[T, S]]] =
+        IO.pure(Right(request))
+    }
+
+    val timeoutError = InfrastructureError.Timeout("ksqldb-oauth", 2000L)
+
+    def clientWith(creds: KsqlCredentials[IO]): KsqlHttp[IO] =
+      new KsqlHttp[IO](
+        calls,
+        streaming,
+        base,
+        scala.concurrent.duration.Duration(30, "seconds"),
+        creds
+      )
+
+    for {
+      fromRaised <- clientWith(
+        credsOf(_ => IO.raiseError(new IllegalStateException("secret=hunter2")))
+      ).objects
+      fromSyncThrow <- clientWith(
+        credsOf(_ => throw new IllegalStateException("sync-secret=hunter2"))
+      ).objects
+      fromUpstream <- clientWith(credsOf(_ => IO.raiseError(UpstreamFailure(timeoutError)))).objects
+      fromLimit <- clientWith(credsOf(_ => IO.raiseError(BoundedResponse.LimitExceeded(64L)))).objects
+      fromNonFatalError <- clientWith(
+        credsOf(_ => IO.raiseError(new AssertionError("non-fatal-error")))
+      ).objects
+    } yield {
+      assertEquals(fromRaised.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+      assert(!fromRaised.left.exists(_.message.contains("hunter2")), fromRaised.toString)
+
+      assertEquals(fromSyncThrow.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+      assert(!fromSyncThrow.left.exists(_.message.contains("hunter2")), fromSyncThrow.toString)
+
+      assertEquals(fromUpstream, Left(timeoutError))
+      assertEquals(fromLimit.left.map(_.code), Left(ErrorCode.UpstreamKsql))
+      assertEquals(fromNonFatalError.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+    }
+  }
 }

@@ -72,8 +72,10 @@ object ClientProperties {
     */
   val sensitiveKeyRules: List[String] = List(
     "*sasl.jaas.config",
+    "*jaas*",
     "*.password",
     "*.passphrase",
+    "*.passwd",
     "*ssl.keystore.key",
     "*ssl.keystore.certificate.chain",
     "*secret*",
@@ -82,18 +84,29 @@ object ClientProperties {
     "*basic.auth.user.info",
     "password",
     "passphrase",
+    "passwd",
     "*_password",
     "*_passphrase",
+    "*_passwd",
+    "*-password",
+    "*-passphrase",
+    "*-passwd",
     "api.key",
     "apikey",
     "api_key",
+    "api-key",
     "*.api.key",
     "*.apikey",
     "*.api_key",
+    "*.api-key",
     "*_api_key",
     "*_apikey",
+    "*_api-key",
+    "*-api-key",
+    "*-apikey",
     "*private.key",
     "*private_key",
+    "*private-key",
     "*authorization"
   )
 
@@ -125,11 +138,12 @@ object ClientProperties {
   private val compiledSensitiveKeyMatchers: Vector[KeyMatcher] =
     sensitiveKeyRules.iterator.map(compileRule).toVector
 
-  /** `true` for a key that names a secret (ignoring surrounding whitespace and case): anything ending in
-    * `sasl.jaas.config` (so a client prefix such as `producer.override.sasl.jaas.config` is covered, not only
-    * the bare key), bare or suffixed `password`/`passphrase`, `basic.auth.user.info`, `api.key`/`apikey`/
-    * `api_key`, inline `private.key`/`private_key`, `authorization`, the PEM private key `ssl.keystore.key`
-    * and its certificate chain, and anything containing `secret`, `credential` or `token`.
+  /** `true` for a key that names a secret (ignoring surrounding whitespace and case): anything containing
+    * `jaas` (covering `sasl.jaas.config`, `producer.override.sasl.jaas.config`, `jaas.config`, etc.), bare or
+    * dot/underscore/hyphen-suffixed `password`/`passphrase`/`passwd`, `basic.auth.user.info`,
+    * `api.key`/`apikey`/`api_key`/`api-key`, inline `private.key`/`private_key`/`private-key`,
+    * `authorization`, the PEM private key `ssl.keystore.key` and its certificate chain, and anything
+    * containing `secret`, `credential` or `token`.
     *
     * Deliberately *not* true for path properties such as `ssl.truststore.location` or
     * `sasl.oauthbearer.assertion.private.key.file`: a path is what an operator needs to see in the error
@@ -145,15 +159,26 @@ object ClientProperties {
 
   extension (p: ClientProperties) {
 
-    /** Right-biased union: the argument wins on a duplicate key.
+    /** Right-biased union: the argument wins on a duplicate key while monotonically preserving sensitivity.
       *
       * This is what makes "the override layer is applied last and wins" one line of code rather than a
-      * convention every renderer has to remember.
+      * convention every renderer has to remember, without allowing a plain override to downgrade an entry
+      * already marked `Sensitive` on the left.
       */
     def ++(that: ClientProperties): ClientProperties = {
       val left: Map[String, PropertyValue] = p
       val right: Map[String, PropertyValue] = that
-      left ++ right
+      if right.isEmpty then left
+      else if left.isEmpty then right
+      else
+        right.foldLeft(left) { case (acc, (key, value)) =>
+          val merged = (acc.get(key), value) match {
+            case (Some(PropertyValue.Sensitive(_)), PropertyValue.Plain(raw)) =>
+              PropertyValue.Sensitive(Secret(raw))
+            case _ => value
+          }
+          acc.updated(key, merged)
+        }
     }
 
     def get(key: String): Option[PropertyValue] = p.get(key)

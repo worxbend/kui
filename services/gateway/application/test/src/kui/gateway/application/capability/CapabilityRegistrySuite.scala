@@ -701,4 +701,92 @@ final class CapabilityRegistrySuite extends CatsEffectSuite {
       assertEquals(at20s, outage2)
     }
   }
+
+  test(
+    "releasing CapabilityRegistry closes active subscribers, terminates post-release subscribe, and keeps report total"
+  ) {
+    val program = for {
+      logger <- FakeStructuredLogger[IO]
+      allocated <- CapabilityRegistry
+        .resource[IO](RegistryConfig.Default.copy(debounce = 10.seconds), Telemetry.noop[IO], logger)
+        .allocated
+      reg = allocated._1
+      releaseRegistry = allocated._2
+
+      // Start an active subscriber blocked waiting for changes and report an initial state.
+      subAllocated <- reg.subscribe.allocated
+      stream = subAllocated._1
+      releaseSub = subAllocated._2
+      reader <- stream.compile.toList.start
+      _ <- IO.sleep(10.millis)
+      _ <- reg.report(cluster, CapabilityState.Available)
+      // Start a pending debounced outage so shutdown also has a pending timer to cancel.
+      _ <- reg.report(cluster, outage)
+      _ <- IO.sleep(10.millis)
+
+      // Release the registry while the subscriber is still parked in `take`.
+      _ <- releaseRegistry
+
+      // The active subscriber must observe EOF cleanly instead of hanging forever.
+      received <- reader.joinWithNever.timeout(1.second)
+      _ <- releaseSub
+
+      // Post-release `report` (including Available -> Unavailable that would call `supervisor.supervise`)
+      // must remain total and never raise IllegalStateException.
+      postReportAvailable <- reg.report(topic, CapabilityState.Available).attempt
+      postReportOutage <- reg.report(topic, outage).attempt
+
+      // Post-release `subscribe` must immediately observe empty EOF without hanging.
+      postSub <- reg.subscribe.use(_.compile.toList).timeout(1.second)
+    } yield (received, postReportAvailable, postReportOutage, postSub)
+
+    TestControl.executeEmbed(program).map { case (received, postReportAvailable, postReportOutage, postSub) =>
+      assertEquals(received.map(_.entry.key), List(cluster))
+      assertEquals(received.map(_.entry.state), List(CapabilityState.Available))
+      assertEquals(postReportAvailable, Right(()))
+      assertEquals(postReportOutage, Right(()))
+      assertEquals(postSub, Nil)
+    }
+  }
+
+  test("failing or synchronously throwing warn logger never replaces SubscriberLimitExceeded") {
+    def loggerOf(onWarn: () => IO[Unit]): StructuredLogger[IO] =
+      new StructuredLogger[IO] {
+        def trace(message: => String): IO[Unit] = IO.unit
+        def debug(message: => String): IO[Unit] = IO.unit
+        def info(message: => String): IO[Unit] = IO.unit
+        def warn(message: => String): IO[Unit] = onWarn()
+        def error(message: => String): IO[Unit] = IO.unit
+        def trace(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def debug(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def info(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def warn(t: Throwable)(message: => String): IO[Unit] = onWarn()
+        def error(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def trace(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+        def debug(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+        def info(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+        def warn(ctx: Map[String, String])(message: => String): IO[Unit] = onWarn()
+        def error(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+        def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = onWarn()
+        def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+      }
+
+    val asyncFailing = loggerOf(() => IO.raiseError(new RuntimeException("warn logger F-failed")))
+    val syncThrowing = loggerOf(() => throw new IllegalStateException("warn logger sync threw"))
+
+    val program = List(asyncFailing, syncThrowing).traverse { logger =>
+      CapabilityRegistry
+        .resource[IO](RegistryConfig.Default, Telemetry.noop[IO], logger, maxSubscribers = 1)
+        .use { reg =>
+          reg.subscribe.use(_ => reg.subscribe.use(_ => IO.unit).attempt)
+        }
+    }
+
+    TestControl.executeEmbed(program).map { results =>
+      results.foreach(result => assertEquals(result, Left(CapabilityRegistry.SubscriberLimitExceeded(1))))
+    }
+  }
 }

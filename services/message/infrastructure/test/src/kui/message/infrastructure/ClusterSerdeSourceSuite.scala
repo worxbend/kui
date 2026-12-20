@@ -762,4 +762,114 @@ final class ClusterSerdeSourceSuite extends KuiIOSuite {
         assertEquals(result, Left(InfrastructureError.SerdeUnavailable(registry.value, Unreachable)))
       )
   }
+
+  test(
+    "decode does not acquire fallback deserializer on primary success or tombstone, and preserves properties"
+  ) {
+    val withPropsName = SerdeName.unsafe("WithProps")
+    val withPropsSerde = new Serde[IO] {
+      def name: SerdeName = withPropsName
+      def describe: SerdeDescription =
+        SerdeDescription(withPropsName, "Serde with properties", coveredByIntegrationTest = false)
+      def canDeserialize(t: TopicName, target: Target): IO[Boolean] = IO.pure(true)
+      def canSerialize(t: TopicName, target: Target): IO[Boolean] = IO.pure(false)
+      def preferable(t: TopicName, target: Target): IO[Boolean] = IO.pure(false)
+      def schema(t: TopicName, target: Target): IO[Option[SchemaDescription]] = IO.pure(None)
+      def parameters(t: TopicName, target: Target): IO[List[SerdeParameter]] = IO.pure(Nil)
+      def deserializer(t: TopicName, target: Target): IO[Deserializer[IO]] =
+        IO.pure(new Deserializer[IO] {
+          def serde: SerdeName = withPropsName
+          def deserialize(
+              headers: List[RawHeader],
+              bytes: Array[Byte]
+          ): IO[Either[DeserializeFailure, DeserializeResult]] =
+            if bytes.headOption.contains(0x01.toByte) then
+              IO.pure(
+                Right(
+                  DeserializeResult(
+                    text = """{"ok":true}""",
+                    kind = kui.kernel.serde.PayloadKind.Json,
+                    properties = Map(
+                      "schemaSubject" -> io.circe.Json.fromString("orders.v1-value"),
+                      "schemaId" -> io.circe.Json.fromInt(42)
+                    )
+                  )
+                )
+              )
+            else IO.pure(Left(DeserializeFailure(withPropsName, "bad magic byte")))
+        })
+      def serializer(
+          t: TopicName,
+          target: Target,
+          params: Map[String, String]
+      ): IO[Serializer[IO]] =
+        IO.raiseError(new AssertionError("unexpected serializer call"))
+    }
+
+    for {
+      fallbackDeserCalls <- Ref.of[IO, Int](0)
+      countingFallback = new Serde[IO] {
+        private val delegate = kui.serde.FallbackSerde[IO]
+        def name: SerdeName = delegate.name
+        def describe: SerdeDescription = delegate.describe
+        def canDeserialize(t: TopicName, target: Target): IO[Boolean] = delegate.canDeserialize(t, target)
+        def canSerialize(t: TopicName, target: Target): IO[Boolean] = delegate.canSerialize(t, target)
+        def preferable(t: TopicName, target: Target): IO[Boolean] = delegate.preferable(t, target)
+        def schema(t: TopicName, target: Target): IO[Option[SchemaDescription]] = delegate.schema(t, target)
+        def parameters(t: TopicName, target: Target): IO[List[SerdeParameter]] =
+          delegate.parameters(t, target)
+        def deserializer(t: TopicName, target: Target): IO[Deserializer[IO]] =
+          fallbackDeserCalls.update(_ + 1) >> delegate.deserializer(t, target)
+        def serializer(
+            t: TopicName,
+            target: Target,
+            params: Map[String, String]
+        ): IO[Serializer[IO]] = delegate.serializer(t, target, params)
+      }
+      serdes = new ClusterSerdes[IO] {
+        val all: List[Serde[IO]] = List(withPropsSerde)
+        def resolve(t: TopicName, target: Target, explicit: Option[SerdeName]) =
+          IO.pure(Right(withPropsSerde))
+        def suggest(t: TopicName, target: Target, use: kui.kernel.serde.SerdeUse) = IO.pure(Nil)
+        def unavailableChoice(t: TopicName, target: Target) = None
+        val fallback: Serde[IO] = countingFallback
+      }
+      source = new ClusterSerdeSource[IO](Map(cluster -> serdes))
+      ok <- source.decodeWithError(
+        cluster,
+        topic,
+        Target.Value,
+        requested = Some(withPropsName),
+        bytes = Some(Array[Byte](0x01))
+      )
+      tombstone <- source.decodeWithError(
+        cluster,
+        topic,
+        Target.Value,
+        requested = Some(withPropsName),
+        bytes = None
+      )
+      callsBeforeFailure <- fallbackDeserCalls.get
+      failed <- source.decodeWithError(
+        cluster,
+        topic,
+        Target.Value,
+        requested = Some(withPropsName),
+        bytes = Some("raw-text".getBytes("UTF-8"))
+      )
+      callsAfterFailure <- fallbackDeserCalls.get
+    } yield {
+      assertEquals(ok._1.serde, withPropsName)
+      assertEquals(ok._1.properties, Map("schemaSubject" -> "orders.v1-value", "schemaId" -> "42"))
+      assertEquals(ok._2, None)
+      assertEquals(tombstone._1.absent, true)
+      assertEquals(tombstone._1.properties, Map.empty[String, String])
+      assertEquals(tombstone._2, None)
+      assertEquals(callsBeforeFailure, 0, "fallback deserializer must not be acquired on primary success")
+      assertEquals(failed._1.serde, SerdeName.Fallback)
+      assertEquals(failed._1.text, "raw-text")
+      assertEquals(failed._2.map(_.cause), Some("bad magic byte"))
+      assertEquals(callsAfterFailure, 1, "fallback deserializer must be acquired once on primary failure")
+    }
+  }
 }

@@ -4,8 +4,10 @@ import java.time.Instant
 import java.util.Locale
 
 import cats.effect.{IO, Ref, SyncIO}
+import cats.syntax.all.*
 import fs2.Stream
 import io.circe.{Json, JsonObject}
+import org.typelevel.log4cats.StructuredLogger
 
 import kui.config.store.{
   ConfigStore,
@@ -20,7 +22,7 @@ import kui.identity.domain.{PasswordAlgorithm, PasswordHash, UpdateFailure, User
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{Secret, UserName}
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** The two account directories, and the three rules their comments argue for that nothing asserted.
   *
@@ -297,6 +299,85 @@ final class UserDirectoriesSuite extends KuiIOSuite {
       assertEquals(unavailable, Left(UpdateFailure.Unavailable("broker down")))
       assert(thrown.left.toOption.exists(_.isInstanceOf[UpdateFailure.Unavailable]), thrown.toString)
       assertEquals(configuredReadOnly, Left(UpdateFailure.ReadOnly(ConfiguredUserDirectory.ReadOnly.message)))
+    }
+  }
+
+  test("StoredUserDirectory fails closed cleanly even when logger.error fails in F or throws synchronously") {
+    val throwingLogger: StructuredLogger[IO] = new StructuredLogger[IO] {
+      private def boom: IO[Unit] = throw new RuntimeException("sync logger crash")
+      def trace(message: => String): IO[Unit] = boom
+      def debug(message: => String): IO[Unit] = boom
+      def info(message: => String): IO[Unit] = boom
+      def warn(message: => String): IO[Unit] = boom
+      def error(message: => String): IO[Unit] = boom
+      def trace(t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(t: Throwable)(message: => String): IO[Unit] = boom
+      def info(t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(t: Throwable)(message: => String): IO[Unit] = boom
+      def error(t: Throwable)(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+    }
+
+    val degradedStore: ConfigStore[IO] = new StubStore {
+      override def health: IO[StoreHealth] =
+        IO.pure(StoreHealth.Degraded("offline", Instant.EPOCH, 0L, Nil))
+    }
+    val unreadableKeyStore: ConfigStore[IO] = new StubStore {
+      override def health: IO[StoreHealth] =
+        IO.pure(StoreHealth.ReadOnly("unreadable", List(StoredUserDirectory.keyFor("admin"))))
+    }
+    val syncThrowingStore: ConfigStore[IO] = new StubStore {
+      override def get(key: StoreKey): IO[Option[StoreRecord]] = throw new RuntimeException("sync store boom")
+    }
+
+    val loggers: List[(String, StructuredLogger[IO])] = List(
+      "F-failing logger" -> new FailingStructuredLogger[IO](new RuntimeException("async logger crash")),
+      "sync-throwing logger" -> throwingLogger
+    )
+
+    loggers.traverse_ { (label, brokenLogger) =>
+      for {
+        fromDegraded <- StoredUserDirectory.make[IO](configured, degradedStore, brokenLogger).find("admin")
+        fromUnreadableKey <- StoredUserDirectory
+          .make[IO](configured, unreadableKeyStore, brokenLogger)
+          .find("admin")
+        fromCorruptHash <- StoredUserDirectory
+          .make[IO](configured, holding(Json.obj()), brokenLogger)
+          .find("admin")
+        fromUnreachable <- StoredUserDirectory.make[IO](configured, unreachable, brokenLogger).find("admin")
+        fromSyncStore <- StoredUserDirectory
+          .make[IO](configured, syncThrowingStore, brokenLogger)
+          .find("admin")
+        updateAsyncFail <- StoredUserDirectory
+          .make[IO](configured, unreachable, brokenLogger)
+          .updateOutcome(account.withPassword(changed))
+        updateSyncFail <- StoredUserDirectory
+          .make[IO](configured, syncThrowingStore, brokenLogger)
+          .updateOutcome(account.withPassword(changed))
+      } yield {
+        assertEquals(fromDegraded, None, s"$label degraded")
+        assertEquals(fromUnreadableKey, None, s"$label unreadableKey")
+        assertEquals(fromCorruptHash, None, s"$label corruptHash")
+        assertEquals(fromUnreachable, None, s"$label unreachable")
+        assertEquals(fromSyncStore, None, s"$label syncStore")
+        assert(
+          updateAsyncFail.left.toOption.exists(_.isInstanceOf[UpdateFailure.Unavailable]),
+          s"$label updateAsyncFail=$updateAsyncFail"
+        )
+        assert(
+          updateSyncFail.left.toOption.exists(_.isInstanceOf[UpdateFailure.Unavailable]),
+          s"$label updateSyncFail=$updateSyncFail"
+        )
+      }
     }
   }
 

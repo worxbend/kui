@@ -1,8 +1,8 @@
 package kui.gateway.api.static
 
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, TimeUnit}
 
 import scala.concurrent.duration.DurationInt
 
@@ -651,6 +651,80 @@ final class StaticRoutesSuite extends KuiIOSuite {
 
         // A quoted entity-tag containing `*` must never be misread as the unquoted wildcard `*`.
         assertEquals(quotedStar.code.code, 200, quotedStar.body)
+      }
+    }
+  }
+
+  test(
+    "concurrent cold misses coalesce into a single blocking load for assets and index, and recover on failure"
+  ) {
+    val reads = new ConcurrentHashMap[String, AtomicInteger]()
+    val assetEntered = new CountDownLatch(1)
+    val assetRelease = new CountDownLatch(1)
+    val indexEntered = new CountDownLatch(1)
+    val indexRelease = new CountDownLatch(1)
+    val failOnce = new AtomicInteger(0)
+
+    val coalescingLoader: String => Option[Array[Byte]] = path => {
+      val count = reads.computeIfAbsent(path, _ => new AtomicInteger(0)).incrementAndGet()
+      if path == "/web-test/main.js" then {
+        assetEntered.countDown()
+        val _ = assetRelease.await(5, TimeUnit.SECONDS)
+      } else if path == "/web-test/index.html" then {
+        indexEntered.countDown()
+        val _ = indexRelease.await(5, TimeUnit.SECONDS)
+      } else if path == "/web-test/styles.css" && count == 1 && failOnce.compareAndSet(0, 1) then {
+        throw new RuntimeException("transient classpath read error")
+      }
+      Option(getClass.getResourceAsStream(path)).map { stream =>
+        try stream.readAllBytes()
+        finally stream.close()
+      }
+    }
+
+    serverWithLoader(coalescingLoader).use { running =>
+      for {
+        // 1. 8 concurrent cold requests for `/ui/main.js` must load and hash once.
+        assetFibers <- List.fill(8)(running.get("/ui/main.js").start).sequence
+        _ <- IO.blocking(assert(assetEntered.await(5, TimeUnit.SECONDS), "asset loader was not entered"))
+        _ <- IO.sleep(50.millis)
+        _ <- IO.delay(assetRelease.countDown())
+        assetResponses <- assetFibers.traverse(_.joinWithNever)
+
+        // 2. 8 concurrent cold requests for `/ui/` and deep links must render and hash `index.html` once.
+        indexPaths = List(
+          "/ui/",
+          "/ui/clusters/a",
+          "/ui/clusters/b",
+          "/ui/topics",
+          "/ui/",
+          "/ui/c",
+          "/ui/d",
+          "/ui/e"
+        )
+        indexFibers <- indexPaths.traverse(p => running.get(p).start)
+        _ <- IO.blocking(assert(indexEntered.await(5, TimeUnit.SECONDS), "index loader was not entered"))
+        _ <- IO.sleep(50.millis)
+        _ <- IO.delay(indexRelease.countDown())
+        indexResponses <- indexFibers.traverse(_.joinWithNever)
+
+        // 3. A failed cold load cleans up the in-flight entry so the next request retries and succeeds.
+        failed <- running.get("/ui/styles.css")
+        recovered <- running.get("/ui/styles.css")
+      } yield {
+        assert(assetResponses.forall(_.code.code == 200), assetResponses.map(_.code.code).toString)
+        assertEquals(assetResponses.map(_.header("ETag")).distinct.size, 1)
+        assertEquals(assetResponses.map(_.body).distinct.size, 1)
+        assertEquals(Option(reads.get("/web-test/main.js")).map(_.get()), Some(1))
+
+        assert(indexResponses.forall(_.code.code == 200), indexResponses.map(_.code.code).toString)
+        assertEquals(indexResponses.map(_.header("ETag")).distinct.size, 1)
+        assertEquals(indexResponses.map(_.body).distinct.size, 1)
+        assertEquals(Option(reads.get("/web-test/index.html")).map(_.get()), Some(1))
+
+        assertEquals(failed.code.code, 500)
+        assertEquals(recovered.code.code, 200)
+        assertEquals(Option(reads.get("/web-test/styles.css")).map(_.get()), Some(2))
       }
     }
   }

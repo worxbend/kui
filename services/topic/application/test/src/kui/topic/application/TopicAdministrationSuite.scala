@@ -5,6 +5,7 @@ import java.time.Instant
 import cats.effect.{IO, Ref}
 import cats.syntax.all.*
 import fs2.Stream
+import org.typelevel.log4cats.StructuredLogger
 
 import kui.cache.{Snapshot, SnapshotCell}
 import kui.kernel.error.{ErrorCode, InfrastructureError}
@@ -945,5 +946,71 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
       spec = NewTopicSpec.of(orders, None, None, Map.empty).getOrElse(fail("spec"))
       answer <- f.admin.create(Caller, cluster, spec)
     } yield assertEquals(answer, Right(CreatedTopic(cluster, orders, Some(3), Some(1))))
+  }
+
+  test(
+    "planPartitions, planDelete, and post-commit read-back failures survive F-failing and synchronously throwing loggers"
+  ) {
+    val syncBoom = new IllegalStateException("sync logger failure")
+    val throwingLogger = new StructuredLogger[IO] {
+      def trace(message: => String): IO[Unit] = throw syncBoom
+      def debug(message: => String): IO[Unit] = throw syncBoom
+      def info(message: => String): IO[Unit] = throw syncBoom
+      def warn(message: => String): IO[Unit] = throw syncBoom
+      def error(message: => String): IO[Unit] = throw syncBoom
+      def trace(t: Throwable)(message: => String): IO[Unit] = throw syncBoom
+      def debug(t: Throwable)(message: => String): IO[Unit] = throw syncBoom
+      def info(t: Throwable)(message: => String): IO[Unit] = throw syncBoom
+      def warn(t: Throwable)(message: => String): IO[Unit] = throw syncBoom
+      def error(t: Throwable)(message: => String): IO[Unit] = throw syncBoom
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = throw syncBoom
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = throw syncBoom
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = throw syncBoom
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = throw syncBoom
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = throw syncBoom
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = throw syncBoom
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = throw syncBoom
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = throw syncBoom
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = throw syncBoom
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = throw syncBoom
+    }
+    val failingLogger = new FailingStructuredLogger[IO](new IllegalStateException("async logger failure"))
+    val readBackError = TopicError.Unreachable("Timeout", retryable = true)
+    val failingReadBackAdmin = new TopicAdmin[IO] {
+      def scrape(id: ClusterId): IO[Either[TopicError, ScrapeResult]] = IO.pure(Left(readBackError))
+      def detail(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicDetail]] =
+        IO.pure(Left(readBackError))
+      def config(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicConfigView]] =
+        IO.pure(Left(readBackError))
+    }
+
+    val spec = NewTopicSpec.of(orders, Some(4), Some(2), Map.empty).getOrElse(fail("spec"))
+    val change = TopicConfigChange.of(Map("retention.ms" -> "1000"), Set.empty).getOrElse(fail("change"))
+
+    List("F-failing" -> failingLogger, "sync-throwing" -> throwingLogger).traverse_ { case (label, logger) =>
+      for {
+        reads <- FakeTopicAdmin.of(List(topicOf(3, 5L)))
+        calls <- Ref.of[IO, List[String]](Nil)
+        records <- Ref.of[IO, List[MutationRecord]](Nil)
+        refreshes <- Ref.of[IO, List[ClusterId]](Nil)
+        writer = new FakeWriter(calls, Right(()), Some(false))
+        profileSource = profiles(readOnly = false)
+        guard = MutationGuard.make[IO](profileSource, snapshots(refreshes), sink(records), logger)
+        tokens = TopicPlanToken.make[IO](Secret("a key long enough for HMAC-SHA256".getBytes("UTF-8")))
+        planUseCase = TopicAdminUseCase.make[IO](reads, writer, profileSource, guard, tokens, logger)
+        readBackUseCase =
+          TopicAdminUseCase.make[IO](failingReadBackAdmin, writer, profileSource, guard, tokens, logger)
+
+        partPlan <- planUseCase.planPartitions(cluster, orders, 6)
+        delPlan <- planUseCase.planDelete(cluster, orders)
+        created <- readBackUseCase.create(Caller, cluster, spec)
+        altered <- readBackUseCase.alterConfigWithReadBack(Caller, cluster, orders, change)
+      } yield {
+        assertEquals(partPlan.map(_.plan.target), Right(6), label)
+        assertEquals(delPlan.map(_.plan.partitions), Right(3), label)
+        assertEquals(created, Right(CreatedTopic(cluster, orders, Some(4), None)), label)
+        assertEquals(altered, Right(Left(InfrastructureError.Timeout("kafka: Timeout", 0L))), label)
+      }
+    }
   }
 }

@@ -1,7 +1,5 @@
 package kui.message.infrastructure
 
-import java.time.Instant
-
 import cats.effect.kernel.Temporal
 import cats.syntax.all.*
 import fs2.Stream
@@ -92,17 +90,25 @@ final private[infrastructure] class BackwardWalker[F[_]: Temporal](
       readCandidateBatch(round, prefetchAllowance).map {
         case Left(error) => error.asLeft[Option[(Walk, Selected)]]
         case Right(None) => Option.empty[(Walk, Selected)].asRight[KuiError]
-        case Right(Some(candidates)) =>
-          val selected = within(
-            inScanOrder(round, candidates),
-            recordsLeft = math.min(recordsRemaining, Int.MaxValue.toLong).toInt,
-            bytesLeft = budget.bytesLeft - walk.bytes
-          )
+        case Right(Some((candidates, retainedBytes))) =>
+          val recordsLeft = math.min(recordsRemaining, Int.MaxValue.toLong).toInt
+          val bytesLeft = budget.bytesLeft - walk.bytes
+          val selected =
+            if candidates.sizeCompare(recordsLeft) <= 0 && retainedBytes < bytesLeft then
+              Selected(candidates, retainedBytes)
+            else
+              within(
+                inScanOrder(round, candidates),
+                recordsLeft = recordsLeft,
+                bytesLeft = bytesLeft
+              )
+          val selectedCount = selected.records.size
+          val truncated = (selected.records ne candidates) && selectedCount < candidates.size
           Some(
             Walk(
-              if selected.records.size < candidates.size then walk.remaining
+              if truncated then walk.remaining
               else split.flatMap((_, below) => below),
-              emitted = walk.emitted + selected.records.size,
+              emitted = walk.emitted + selectedCount,
               bytes = saturatingAdd(walk.bytes, selected.bytes)
             ) -> selected
           ).asRight[KuiError]
@@ -201,12 +207,12 @@ final private[infrastructure] class BackwardWalker[F[_]: Temporal](
   private def readCandidateBatch(
       round: List[Window],
       maxRetainedBytes: Long
-  ): F[Either[KuiError, Option[List[RawRecord]]]] = {
+  ): F[Either[KuiError, Option[(List[RawRecord], Long)]]] = {
     val roundByPartition = round.map(window => window.partition -> window).toMap
     val bounds = roundByPartition.map((partition, window) => partition -> window.high)
 
     assignAndSeek(consumer, request.topic, round.map(window => window.partition -> window.low)).flatMap {
-      case Left(error) => error.asLeft[Option[List[RawRecord]]].pure[F]
+      case Left(error) => error.asLeft[Option[(List[RawRecord], Long)]].pure[F]
       case Right(_) => drainCandidates(roundByPartition, bounds, maxRetainedBytes)
     }
   }
@@ -215,12 +221,13 @@ final private[infrastructure] class BackwardWalker[F[_]: Temporal](
       roundByPartition: Map[PartitionId, Window],
       bounds: Map[PartitionId, Long],
       maxRetainedBytes: Long
-  ): F[Either[KuiError, Option[List[RawRecord]]]] =
+  ): F[Either[KuiError, Option[(List[RawRecord], Long)]]] =
     Temporal[F].tailRecM(CandidateDrain(Progress.empty, reversed = Nil, retainedBytes = 0L)) { state =>
-      if reachedEnd(state.progress, bounds) then Right(Some(state.reversed.reverse).asRight[KuiError]).pure[F]
+      if reachedEnd(state.progress, bounds) then
+        Right(Some((state.reversed.reverse, state.retainedBytes)).asRight[KuiError]).pure[F]
       else
         pollWithPositions(consumer, tuning.pollTimeout).map {
-          case Left(error) => Right(error.asLeft[Option[List[RawRecord]]])
+          case Left(error) => Right(error.asLeft[Option[(List[RawRecord], Long)]])
           case Right((polled, positions)) =>
             val kept = polled.filter(record =>
               roundByPartition.get(record.partition).exists(_.holds(record.partition, record.offset))
@@ -228,7 +235,8 @@ final private[infrastructure] class BackwardWalker[F[_]: Temporal](
             val keptBytes =
               kept.foldLeft(0L)((total, record) => saturatingAdd(total, record.serialisedSize))
             val nextBytes = saturatingAdd(state.retainedBytes, keptBytes)
-            if nextBytes > maxRetainedBytes then Right(Option.empty[List[RawRecord]].asRight[KuiError])
+            if nextBytes > maxRetainedBytes then
+              Right(Option.empty[(List[RawRecord], Long)].asRight[KuiError])
             else
               Left(
                 CandidateDrain(
@@ -387,11 +395,18 @@ private[infrastructure] object BackwardWalker {
     */
   private def inScanOrder(round: List[Window], records: List[RawRecord]): List[RawRecord] = {
     val positions = round.zipWithIndex.map((window, index) => window.partition -> (window, index)).toMap
-
-    records.sortBy { record =>
-      val (window, partitionIndex) = positions(record.partition)
-      (math.max(0L, window.high - 1L - record.offset.value), partitionIndex)
+    val ordering: Ordering[RawRecord] = new Ordering[RawRecord] {
+      def compare(x: RawRecord, y: RawRecord): Int = {
+        val xEntry = positions(x.partition)
+        val yEntry = positions(y.partition)
+        val xDepth = math.max(0L, xEntry._1.high - 1L - x.offset.value)
+        val yDepth = math.max(0L, yEntry._1.high - 1L - y.offset.value)
+        val depthCmp = java.lang.Long.compare(xDepth, yDepth)
+        if depthCmp != 0 then depthCmp
+        else Integer.compare(xEntry._2, yEntry._2)
+      }
     }
+    records.sorted(using ordering)
   }
 
   /** The old backward read needed `limit` candidates from every partition to preserve newest-first order.
@@ -405,13 +420,11 @@ private[infrastructure] object BackwardWalker {
 
   /** Compare only partition heads; timestamps must never reorder offsets within a partition. */
   private def mergeHeads(records: List[RawRecord]): List[RawRecord] = {
-    val heads = scala.collection.mutable.PriorityQueue.empty[List[RawRecord]](using
-      Ordering.by[List[RawRecord], RawRecord](_.head)(using Newest.reverse)
-    )
+    val heads = scala.collection.mutable.PriorityQueue.empty[List[RawRecord]](using PartitionHeadMax)
     records
       .groupBy(_.partition)
       .values
-      .foreach(partition => heads.enqueue(partition.sortBy(_.offset.value)(using Ordering.Long.reverse)))
+      .foreach(partition => heads.enqueue(partition.sorted(using OffsetDescending)))
     val result = List.newBuilder[RawRecord]
     while heads.nonEmpty do {
       val next = heads.dequeue()
@@ -421,11 +434,28 @@ private[infrastructure] object BackwardWalker {
     result.result()
   }
 
-  /** Deterministic ordering between partition heads; never applied to a whole partition. */
-  private val Newest: Ordering[RawRecord] =
-    Ordering
-      .by[RawRecord, (Instant, Int, Long)](record =>
-        (record.timestamp, record.partition.value, record.offset.value)
-      )
-      .reverse
+  /** Descending offset ordering within a single partition. */
+  private val OffsetDescending: Ordering[RawRecord] = new Ordering[RawRecord] {
+    def compare(x: RawRecord, y: RawRecord): Int =
+      java.lang.Long.compare(y.offset.value, x.offset.value)
+  }
+
+  /** Deterministic ordering between partition heads (newest first); never applied to a whole partition. */
+  private val Newest: Ordering[RawRecord] = new Ordering[RawRecord] {
+    def compare(x: RawRecord, y: RawRecord): Int = {
+      val ts = y.timestamp.compareTo(x.timestamp)
+      if ts != 0 then ts
+      else {
+        val part = Integer.compare(y.partition.value, x.partition.value)
+        if part != 0 then part
+        else java.lang.Long.compare(y.offset.value, x.offset.value)
+      }
+    }
+  }
+
+  /** Ascending ordering on partition-head lists so `PriorityQueue` (a max-heap) dequeues [[Newest]] first. */
+  private val PartitionHeadMax: Ordering[List[RawRecord]] = new Ordering[List[RawRecord]] {
+    def compare(x: List[RawRecord], y: List[RawRecord]): Int =
+      Newest.compare(y.head, x.head)
+  }
 }

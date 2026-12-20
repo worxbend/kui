@@ -1,5 +1,7 @@
 package kui.schema.infrastructure
 
+import scala.util.control.NonFatal
+
 import cats.effect.kernel.Async
 import cats.syntax.all.*
 import io.circe.{parser, Decoder, HCursor, Json}
@@ -307,42 +309,45 @@ final class RegistryHttp[F[_]: Async](
       request: Request[Either[String, String]],
       rejectedField: Option[String] = None
   ): F[Either[KuiError, Option[String]]] =
-    credentials
-      .authenticate(
-        request
-          .header("Accept", AcceptHeader)
-          .followRedirects(false)
-          .maxResponseBodyLength(responseLimit)
-          .response(asStringAlways)
+    Async[F]
+      .defer(
+        credentials
+          .authenticate(
+            request
+              .header("Accept", AcceptHeader)
+              .followRedirects(false)
+              .maxResponseBodyLength(responseLimit)
+              .response(asStringAlways)
+          )
+          .flatMap {
+            case Left(error) => error.asLeft[Option[String]].pure[F]
+            case Right(authenticated) =>
+              authenticated
+                .send(backend)
+                .map { response =>
+                  // Http4sBackend enforces `maxResponseBodyLength` stream-wise before materialization;
+                  // keep a defensive UTF-8 byte check for BackendStub and non-streaming transports.
+                  if UpstreamClient.exceedsUtf8ByteLimit(response.body, responseLimit) then
+                    Left(responseTooLarge(responseLimit))
+                  else if response.code.isSuccess then Right(Some(response.body))
+                  else if response.code == StatusCode.NotFound then Right(None)
+                  else if response.code == StatusCode.Unauthorized || response.code == StatusCode.Forbidden
+                  then Left(InfrastructureError.AuthFailed(UpstreamName))
+                  else Left(errorFrom(response.code, response.body, rejectedField, request.method))
+                }
+          }
       )
-      .flatMap {
-        case Left(error) => error.asLeft[Option[String]].pure[F]
-        case Right(authenticated) =>
-          authenticated
-            .send(backend)
-            .map { response =>
-              // Http4sBackend enforces `maxResponseBodyLength` stream-wise before materialization;
-              // keep a defensive UTF-8 byte check for BackendStub and non-streaming transports.
-              if UpstreamClient.exceedsUtf8ByteLimit(response.body, responseLimit) then
-                Left(responseTooLarge(responseLimit))
-              else if response.code.isSuccess then Right(Some(response.body))
-              else if response.code == StatusCode.NotFound then Right(None)
-              else if response.code == StatusCode.Unauthorized || response.code == StatusCode.Forbidden then
-                Left(InfrastructureError.AuthFailed(UpstreamName))
-              else Left(errorFrom(response.code, response.body, rejectedField, request.method))
-            }
-            .recover {
-              case failure: UpstreamFailure if UpstreamClient.isResponseLimitFailure(failure) =>
-                Left(responseTooLarge(responseLimit))
-              case failure if UpstreamClient.isResponseLimitCause(failure) =>
-                Left(responseTooLarge(responseLimit))
-              // The resilient backend carries its typed error inside this one exception rather than losing
-              // it in a message. Anything else is genuinely unexpected and is reported as an upstream that
-              // did not produce a response, which is the honest description.
-              case UpstreamFailure(error) => Left(error)
-              case failure: Exception =>
-                Left(InfrastructureError.Unreachable(UpstreamName, UpstreamClient.safeFailureCause(failure)))
-            }
+      .recover {
+        case failure: UpstreamFailure if UpstreamClient.isResponseLimitFailure(failure) =>
+          Left(responseTooLarge(responseLimit))
+        case failure if UpstreamClient.isResponseLimitCause(failure) =>
+          Left(responseTooLarge(responseLimit))
+        // The resilient backend carries its typed error inside this one exception rather than losing
+        // it in a message. Anything else is genuinely unexpected and is reported as an upstream that
+        // did not produce a response, which is the honest description.
+        case UpstreamFailure(error) => Left(error)
+        case NonFatal(failure) =>
+          Left(InfrastructureError.Unreachable(UpstreamName, UpstreamClient.safeFailureCause(failure)))
       }
 
   // -----------------------------------------------------------------------------------------------

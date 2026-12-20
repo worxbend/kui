@@ -103,6 +103,27 @@ trait MutationGuard[F[_]] {
         case Right(profile) => prepare(profile)
       }
     )(dispatch)
+
+  /** Atomically-resolved variant of [[guardPrepared]] that hands both the writable [[KsqlProfileView]] and
+    * its [[KsqlClient]] from a single [[ClusterKsqlSource.resolve]] call to `prepare`.
+    */
+  private[application] def guardPreparedWithResolved[P, A](
+      principal: Principal,
+      cluster: ClusterId,
+      statement: KsqlStatement,
+      operation: String,
+      outcomeOf: A => MutationOutcome = (_: A) => MutationOutcome.Succeeded
+  )(prepare: (KsqlProfileView, Option[KsqlClient[F]]) => F[Either[KuiError, P]])(
+      dispatch: P => F[Either[KuiError, A]]
+  )(
+      fallback: => F[Either[KuiError, (KsqlProfileView, Option[KsqlClient[F]])]]
+  )(using Monad[F]): F[Either[KuiError, A]] =
+    guardPrepared(principal, cluster, statement, operation, outcomeOf)(
+      fallback.flatMap {
+        case Left(error) => error.asLeft[P].pure[F]
+        case Right((profile, client)) => prepare(profile, client)
+      }
+    )(dispatch)
 }
 
 object MutationGuard {
@@ -121,9 +142,15 @@ object MutationGuard {
           operation: String,
           outcomeOf: A => MutationOutcome
       )(op: F[Either[KuiError, A]]): F[Either[KuiError, A]] =
-        runPrepared(principal, cluster, statement, operation, outcomeOf)(_ =>
-          Temporal[F].pure(().asRight[KuiError])
-        )(_ => op)
+        runPrepared(
+          principal,
+          cluster,
+          statement,
+          operation,
+          outcomeOf,
+          profiles.profileOf(cluster),
+          identity
+        )(_ => Temporal[F].pure(().asRight[KuiError]))(_ => op)
 
       override def guardPrepared[P, A](
           principal: Principal,
@@ -134,7 +161,15 @@ object MutationGuard {
       )(prepare: F[Either[KuiError, P]])(dispatch: P => F[Either[KuiError, A]])(using
           @unused monad: Monad[F]
       ): F[Either[KuiError, A]] =
-        runPrepared(principal, cluster, statement, operation, outcomeOf)(_ => prepare)(dispatch)
+        runPrepared(
+          principal,
+          cluster,
+          statement,
+          operation,
+          outcomeOf,
+          profiles.profileOf(cluster),
+          identity
+        )(_ => prepare)(dispatch)
 
       override private[application] def guardPreparedWithProfile[P, A](
           principal: Principal,
@@ -145,15 +180,46 @@ object MutationGuard {
       )(prepare: KsqlProfileView => F[Either[KuiError, P]])(dispatch: P => F[Either[KuiError, A]])(
           @unused fallback: => F[Either[KuiError, KsqlProfileView]]
       )(using @unused monad: Monad[F]): F[Either[KuiError, A]] =
-        runPrepared(principal, cluster, statement, operation, outcomeOf)(prepare)(dispatch)
+        runPrepared(
+          principal,
+          cluster,
+          statement,
+          operation,
+          outcomeOf,
+          profiles.profileOf(cluster),
+          identity
+        )(prepare)(dispatch)
 
-      private def runPrepared[P, A](
+      override private[application] def guardPreparedWithResolved[P, A](
           principal: Principal,
           cluster: ClusterId,
           statement: KsqlStatement,
           operation: String,
           outcomeOf: A => MutationOutcome
-      )(prepare: KsqlProfileView => F[Either[KuiError, P]])(
+      )(prepare: (KsqlProfileView, Option[KsqlClient[F]]) => F[Either[KuiError, P]])(
+          dispatch: P => F[Either[KuiError, A]]
+      )(
+          @unused fallback: => F[Either[KuiError, (KsqlProfileView, Option[KsqlClient[F]])]]
+      )(using @unused monad: Monad[F]): F[Either[KuiError, A]] =
+        runPrepared(
+          principal,
+          cluster,
+          statement,
+          operation,
+          outcomeOf,
+          profiles.resolve(cluster),
+          _._1
+        ) { case (profile, client) => prepare(profile, client) }(dispatch)
+
+      private def runPrepared[R, P, A](
+          principal: Principal,
+          cluster: ClusterId,
+          statement: KsqlStatement,
+          operation: String,
+          outcomeOf: A => MutationOutcome,
+          lookup: F[Either[KuiError, R]],
+          profileOf: R => KsqlProfileView
+      )(prepare: R => F[Either[KuiError, P]])(
           dispatch: P => F[Either[KuiError, A]]
       ): F[Either[KuiError, A]] = {
         val resource = KsqlStatementRecord.resourceOf(cluster)
@@ -196,11 +262,12 @@ object MutationGuard {
               )
           }
 
-        profiles.profileOf(cluster).flatMap {
+        lookup.flatMap {
           case Left(error) =>
             write(MutationOutcome.Failed, Some(s"${error.code.wire}: ${error.message}")).as(error.asLeft[A])
 
-          case Right(profile) if profile.readOnly =>
+          case Right(resolved) if profileOf(resolved).readOnly =>
+            val profile = profileOf(resolved)
             val refusal = ApplicationError.Refused(
               ErrorCode.ReadOnly,
               s"cluster ${profile.displayName} is configured read-only, so no ksqlDB statement is accepted"
@@ -210,12 +277,12 @@ object MutationGuard {
               write(MutationOutcome.Refused, Some(s"${refusal.code.wire}: ${refusal.message}"))
                 .as(refusal.asLeft[A])
 
-          case Right(profile) =>
+          case Right(resolved) =>
             Temporal[F].uncancelable { poll =>
               // Pre-dispatch checks run cancelably WITHOUT `onCancel(Unknown)` because ksqlDB has not been
               // asked to execute the statement yet. Any decided refusal or failure is still audited
               // uncancelably.
-              poll(Temporal[F].unit.flatMap(_ => prepare(profile))).attempt.flatMap {
+              poll(Temporal[F].unit.flatMap(_ => prepare(resolved))).attempt.flatMap {
                 case Left(failure) =>
                   write(
                     MutationOutcome.Failed,

@@ -193,7 +193,7 @@ object ClusterMapping {
   def configEntry(entry: ConfigEntry): BrokerConfigEntryDto =
     BrokerConfigEntryDto(
       name = entry.name,
-      value = entry.value,
+      value = if entry.isSensitive then None else entry.value,
       source = entry.source.token,
       isSensitive = entry.isSensitive,
       isReadOnly = entry.isReadOnly,
@@ -368,8 +368,12 @@ object ClusterMapping {
     * `0.00%`, which would claim a perfectly balanced cluster where there is simply nothing to measure.
     */
   def skewPercent(value: Int, mean: Double): Option[Double] =
-    if mean <= 0.0d then None
-    else Some(math.round((value.toDouble - mean) / mean * 100.0d * 100.0d).toDouble / 100.0d)
+    if !mean.isFinite || mean <= 0.0d then None
+    else {
+      val ratio = (value.toDouble - mean) / mean * 100.0d
+      if !ratio.isFinite then None
+      else Some(math.round(ratio * 100.0d).toDouble / 100.0d)
+    }
 
   /** Wraps a list that came from a live call rather than from a snapshot.
     *

@@ -41,6 +41,11 @@ object FakeClock {
   private val MaxNanoSecond: Long = Long.MaxValue / NanosPerSecond
   private val MaxNanoRemainder: Long = Long.MaxValue % NanosPerSecond
   private val MinNanoSecond: Long = -MaxNanoSecond
+  private val MinSubSecondNano: Long = NanosPerSecond - MaxNanoRemainder
+  private val MaxMillis: Long = Long.MaxValue / 1_000_000L
+  private val MinMillis: Long = -MaxMillis
+  private val MaxDuration: FiniteDuration = FiniteDuration(MaxMillis, TimeUnit.MILLISECONDS)
+  private val MinDuration: FiniteDuration = FiniteDuration(MinMillis, TimeUnit.MILLISECONDS)
 
   /** The instant every KUI suite starts from unless it says otherwise. A fixed, readable value rather than
     * "now", so that a failure message is the same on every machine and every day.
@@ -53,11 +58,13 @@ object FakeClock {
   private def toFiniteDuration(instant: Instant): FiniteDuration = {
     val seconds = instant.getEpochSecond
     val nanos = instant.getNano.toLong
-    val fitsInNanos =
-      (seconds > MinNanoSecond && seconds < MaxNanoSecond) ||
-        (seconds == MaxNanoSecond && nanos <= MaxNanoRemainder) ||
-        seconds == MinNanoSecond
-    if fitsInNanos then FiniteDuration(seconds * NanosPerSecond + nanos, TimeUnit.NANOSECONDS)
-    else FiniteDuration(instant.toEpochMilli, TimeUnit.MILLISECONDS)
+    if (seconds > MinNanoSecond && seconds < MaxNanoSecond) ||
+      (seconds == MaxNanoSecond && nanos <= MaxNanoRemainder) ||
+      seconds == MinNanoSecond
+    then FiniteDuration(seconds * NanosPerSecond + nanos, TimeUnit.NANOSECONDS)
+    else if seconds == MinNanoSecond - 1L && nanos >= MinSubSecondNano then
+      FiniteDuration(MinNanoSecond * NanosPerSecond - (NanosPerSecond - nanos), TimeUnit.NANOSECONDS)
+    else if seconds >= 0L then MaxDuration
+    else MinDuration
   }
 }

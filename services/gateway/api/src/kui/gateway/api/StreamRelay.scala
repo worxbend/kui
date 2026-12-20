@@ -1,5 +1,7 @@
 package kui.gateway.api
 
+import scala.util.control.NonFatal
+
 import cats.effect.kernel.{Async, Clock}
 import cats.syntax.all.*
 import fs2.Stream
@@ -101,16 +103,20 @@ private[api] object StreamRelay {
       upstream,
       failure => {
         val terminalError = terminalErrorOf(failure, upstreamName)
-        val report = signals.traverse_ { target =>
-          failure match {
-            case None =>
-              target.reportTransportFailure(client.service, terminalError)
-            case Some(cause) if !CapabilityReportingServiceClient.isReportingTo(client, target) =>
-              CapabilityReportingServiceClient.reportStreamFailure(client.service, target, cause)
-            case Some(_) =>
-              Async[F].unit
-          }
-        }
+        val report = Async[F]
+          .defer(
+            signals.traverse_ { target =>
+              failure match {
+                case None =>
+                  target.reportTransportFailure(client.service, terminalError)
+                case Some(cause) if !CapabilityReportingServiceClient.isReportingTo(client, target) =>
+                  CapabilityReportingServiceClient.reportStreamFailure(client.service, target, cause)
+                case Some(_) =>
+                  Async[F].unit
+              }
+            }
+          )
+          .recover { case NonFatal(_) => () }
         report *> Clock[F].realTimeInstant.map(now =>
           ErrorEnvelope.of(terminalError, authorized.correlationId, now)
         )

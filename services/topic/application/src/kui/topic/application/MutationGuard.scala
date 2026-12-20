@@ -1,6 +1,7 @@
 package kui.topic.application
 
 import scala.annotation.unused
+import scala.util.control.NonFatal
 
 import cats.effect.kernel.Temporal
 import cats.effect.syntax.all.*
@@ -160,6 +161,16 @@ object MutationGuard {
           .asLeft[Unit]
     }
 
+  /** Isolates operational and fallback logging so neither an `F`-raised logging failure nor a synchronous
+    * throw from a broken logger can abort a valid plan, refusal, or committed mutation.
+    */
+  private[application] def safeLog[F[_]: Temporal](write: => F[Unit]): F[Unit] =
+    Temporal[F].unit.flatMap { _ =>
+      Either
+        .catchNonFatal(write)
+        .fold(_ => Temporal[F].unit, _.recover { case NonFatal(_) => () })
+    }
+
   def make[F[_]: Temporal](
       profiles: ClusterProfiles[F],
       snapshots: TopicSnapshots[F],
@@ -231,11 +242,11 @@ object MutationGuard {
             // described rather than dumped (a raw throwable can carry credentials), and the fallback
             // log line is itself guarded so a failing logger cannot replace the mutation's result.
             .handleErrorWith(failure =>
-              logger
-                .error(context)(
+              safeLog(
+                logger.error(context)(
                   s"the audit record could not be written (${MutationAuditPolicy.describeThrowable(failure)})"
                 )
-                .handleError(_ => ())
+              )
             )
         }
 
@@ -252,9 +263,7 @@ object MutationGuard {
           case WriteAccess.ReadOnly(clusterName) =>
             val refusal = MutationAuditPolicy.readOnlyRefusal(clusterName, kind.operation)
             Temporal[F].uncancelable { _ =>
-              logger
-                .info(context)("refused: the cluster is read-only")
-                .handleError(_ => ()) >>
+              safeLog(logger.info(context)("refused: the cluster is read-only")) >>
                 writeRecord(
                   principal,
                   cluster,
@@ -347,13 +356,12 @@ object MutationGuard {
                         // A refresh that cannot be scheduled, or a logger that cannot say so, must not
                         // turn a mutation Kafka has applied into an error.
                         .handleErrorWith(failure =>
-                          logger
-                            .warn(context)(
+                          safeLog(
+                            logger.warn(context)(
                               "post-mutation topic snapshot refresh could not be scheduled " +
                                 s"(${MutationAuditPolicy.describeThrowable(failure)})"
                             )
-                            .handleError(_ => ())
-                            .as(false)
+                          ).as(false)
                         )
                         .as(value.asRight[KuiError])
 

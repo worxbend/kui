@@ -897,4 +897,57 @@ final class ClusterSerdesSuite extends KuiIOSuite {
       assert(finalEvents.contains("b-release-2"), s"rebuilt B was not released: $finalEvents")
     }
   }
+
+  test("unavailableChoice and unavailableChoiceF skip topic regex evaluation when no serdes are down") {
+    val evaluations = new java.util.concurrent.atomic.AtomicInteger(0)
+    val countingRegex = new scala.util.matching.Regex("orders.*") {
+      override def matches(source: CharSequence): Boolean = {
+        val _ = evaluations.incrementAndGet()
+        super.matches(source)
+      }
+    }
+    val countingRules = Rules(
+      patterns = List(PatternRule(countingRegex, SerdeName.SchemaRegistry, Target.Value)),
+      defaultKey = None,
+      defaultValue = None
+    )
+
+    val healthyCheck = serdes(List(factory(Right(()))), countingRules).use { cs =>
+      for {
+        syncChoice <- IO(cs.unavailableChoice(topic, Target.Value))
+        asyncChoice <- cs.unavailableChoiceF(topic, Target.Value)
+        count <- IO(evaluations.get())
+      } yield {
+        assertEquals(syncChoice, None)
+        assertEquals(asyncChoice, None)
+        assertEquals(count, 0, "regex must not be evaluated when view.unavailable is empty")
+      }
+    }
+
+    val recoveryProgram = for {
+      probe <- scripted(downThenUp)
+      _ <- serdes(List(probe.factory), countingRules).use { cs =>
+        for {
+          whileDown <- cs.unavailableChoiceF(topic, Target.Value)
+          countWhileDown <- IO(evaluations.get())
+          _ <- IO.sleep(cooldown)
+          _ <- cs.allF
+          afterRecovery <- cs.unavailableChoiceF(topic, Target.Value)
+          countAfterRecovery <- IO(evaluations.get())
+          _ <- IO {
+            assertEquals(whileDown, Some((SerdeName.SchemaRegistry, "registry unreachable")))
+            assertEquals(countWhileDown, 1)
+            assertEquals(afterRecovery, None)
+            assertEquals(
+              countAfterRecovery,
+              1,
+              "regex must not be evaluated after all serdes recover"
+            )
+          }
+        } yield ()
+      }
+    } yield ()
+
+    healthyCheck *> TestControl.executeEmbed(recoveryProgram)
+  }
 }

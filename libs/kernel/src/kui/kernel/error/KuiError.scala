@@ -2,7 +2,7 @@ package kui.kernel.error
 
 import java.time.Instant
 
-import kui.kernel.ValidationError
+import kui.kernel.{Secret, ValidationError}
 
 /** One field of a request and everything that is wrong with it.
   *
@@ -90,7 +90,7 @@ object ApplicationError {
     * kind it was looking for.
     */
   final case class NotFound(what: String, id: String, code: ErrorCode) extends ApplicationError {
-    val message: String = s"$what '$id' does not exist"
+    val message: String = s"$what '${ValidationError.preview(id)}' does not exist"
   }
 
   /** The request collides with the current state — a concurrent change, a duplicate name. */
@@ -179,6 +179,7 @@ object InfrastructureError {
   final case class Unreachable(upstream: String, cause: String) extends InfrastructureError {
     val code: ErrorCode = ErrorCode.UpstreamUnavailable
     val message: String = s"$upstream could not be reached"
+    override def toString: String = s"Unreachable($upstream,${Secret.Redacted})"
   }
 
   final case class Timeout(operation: String, afterMs: Long) extends InfrastructureError {

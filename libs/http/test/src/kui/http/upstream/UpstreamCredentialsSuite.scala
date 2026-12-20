@@ -90,6 +90,69 @@ final class UpstreamCredentialsSuite extends KuiIOSuite {
       )
   }
 
+  test("static bearer rejects blank, whitespace, CRLF, NUL, and non-ASCII tokens without secret leakage") {
+    val streamReq = basicRequest
+      .get(uri"https://upstream.invalid/events")
+      .header("Authorization", "Bearer caller-token")
+      .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+
+    val invalidCases = List(
+      "" -> UpstreamCredentials.MalformedReason.EmptyToken,
+      "   " -> UpstreamCredentials.MalformedReason.EmptyToken,
+      "\t\r\n" -> UpstreamCredentials.MalformedReason.EmptyToken,
+      " leading-canary" -> UpstreamCredentials.MalformedReason.InvalidToken,
+      "trailing-canary " -> UpstreamCredentials.MalformedReason.InvalidToken,
+      "mid space-canary" -> UpstreamCredentials.MalformedReason.InvalidToken,
+      "token\r\nX-Injected: canary" -> UpstreamCredentials.MalformedReason.InvalidToken,
+      "token\nX-Injected: canary" -> UpstreamCredentials.MalformedReason.InvalidToken,
+      "token\u0000canary" -> UpstreamCredentials.MalformedReason.InvalidToken,
+      "token\u007fcanary" -> UpstreamCredentials.MalformedReason.InvalidToken,
+      "token\u0085canary" -> UpstreamCredentials.MalformedReason.InvalidToken,
+      "token\u00e9canary" -> UpstreamCredentials.MalformedReason.InvalidToken
+    )
+
+    invalidCases.traverse_ { case (rawToken, expectedReason) =>
+      val cred = UpstreamCredentials.bearer[IO](Secret(rawToken))
+      for {
+        unary <- cred.authenticate(request)
+        stream <- cred.authenticateStream(streamReq)
+      } yield {
+        val expected = Left(UpstreamCredentials.Failure.Malformed(expectedReason))
+        assertEquals(unary, expected, clue = rawToken.map(c => f"\\u${c.toInt}%04x").mkString)
+        assertEquals(stream, expected, clue = rawToken.map(c => f"\\u${c.toInt}%04x").mkString)
+        assertEquals(cred.describe, "bearer")
+        val diagnostics = List(
+          cred.toString,
+          cred.describe,
+          unary.left.toOption.fold("")(_.message),
+          unary.left.toOption.fold("")(_.toString),
+          stream.left.toOption.fold("")(_.message),
+          stream.left.toOption.fold("")(_.toString)
+        ).mkString("\n")
+        assert(!diagnostics.contains("canary"), diagnostics)
+        assert(!diagnostics.contains("X-Injected"), diagnostics)
+      }
+    }
+  }
+
+  test("static bearer accepts valid printable-ASCII tokens on both unary and streaming requests") {
+    val validToken = "Ab9-._~+/=:$!#&*()"
+    val cred = UpstreamCredentials.bearer[IO](Secret(validToken))
+    val streamReq = basicRequest
+      .get(uri"https://upstream.invalid/events")
+      .header("Authorization", "Bearer caller-token")
+      .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+
+    for {
+      unary <- cred.authenticate(request.header("Authorization", "Bearer caller-token"))
+      stream <- cred.authenticateStream(streamReq)
+    } yield {
+      assertEquals(unary.map(authorizationHeaders), Right(List(s"Bearer $validToken")))
+      assertEquals(stream.map(_.header("Authorization")), Right(Some(s"Bearer $validToken")))
+      assert(!cred.toString.contains(validToken), cred.toString)
+    }
+  }
+
   test("OAuth fetches one token without redirects and reuses it before early refresh") {
     val requests = scala.collection.mutable.ListBuffer.empty[GenericRequest[?, ?]]
     val issuer: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest

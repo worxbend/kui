@@ -294,6 +294,20 @@ object SchemaWiring {
           if lookup(cluster) == LiveClusterState.Removed then Option.empty[SchemaRegistryPort[F]].pure[F]
           else underlying.registry(cluster)
         }
+
+      override def resolve(
+          cluster: ClusterId
+      )(using monad: Monad[F]): F[Option[(RegistryProfile, Option[SchemaRegistryPort[F]])]] =
+        monad.flatMap(clusterStateOf) { lookup =>
+          if lookup(cluster) == LiveClusterState.Removed then
+            monad.pure(Option.empty[(RegistryProfile, Option[SchemaRegistryPort[F]])])
+          else
+            monad.map(underlying.resolve(cluster)(using monad))(
+              _.flatMap { case (found, port) =>
+                overlay(lookup)(found).map(updated => (updated, port))
+              }
+            )
+        }
     }
 
   /** Live RBAC cluster flags, preserving fail-closed read-only behavior for unknown cluster ids. */

@@ -21,7 +21,7 @@ import kui.cluster.application.*
 import kui.cluster.domain.LogDirError
 import kui.contracts.KuiEndpoint
 import kui.http.principal.RbacGuard
-import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, InfrastructureError}
+import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, FieldError, InfrastructureError}
 import kui.kernel.{BrokerId, ClusterId, UserName}
 import kui.observability.Telemetry
 import kui.security.{PrincipalClaims, PrincipalCodec, PrincipalKind, RequestDigest, SignedPrincipal}
@@ -610,6 +610,45 @@ final class ClusterRoutesSuite extends CatsEffectSuite {
         val cursor = body(response).hcursor
         assertEquals(cursor.get[String]("code"), Right(ErrorCode.Validation.wire))
         assertEquals(cursor.downField("details").downN(0).get[String]("field"), Right("brokerId"))
+      }
+    }
+  }
+
+  test("upstreamBrokerValidationErrorsBecomeTwoHundredUnavailableSectionsRatherThanFourHundred") {
+    val upstreamErrors = List(
+      DomainError.InvariantViolation(
+        "upstream broker returned malformed log dir",
+        List(FieldError.of("logDir", "must not be blank"))
+      ),
+      ApplicationError.Invalid(
+        "the cluster reported no brokers",
+        List(FieldError.of("brokers", "a cluster must have at least one broker"))
+      ),
+      ApplicationError.Remote(ErrorCode.Validation, "broker rejected describeLogDirs", Nil)
+    )
+
+    upstreamErrors.traverse_ { error =>
+      val brokers = new ClusterFixtures.StubBrokers(
+        dirs = Left(error),
+        configView = Left(error)
+      )
+
+      server(brokers = brokers).use { service =>
+        for {
+          configsResp <- get(service, "/internal/v1/clusters/prod-eu/brokers/1/configs")
+          logDirsResp <- get(service, "/internal/v1/clusters/prod-eu/log-dirs?brokerId=1")
+        } yield {
+          assertEquals(configsResp.code.code, 200, s"configs for $error: ${configsResp.body}")
+          assertEquals(
+            body(configsResp).hcursor.downField("configs").get[String]("status"),
+            Right("unavailable")
+          )
+          assertEquals(logDirsResp.code.code, 200, s"logDirs for $error: ${logDirsResp.body}")
+          assertEquals(
+            body(logDirsResp).hcursor.downField("logDirs").get[String]("status"),
+            Right("unavailable")
+          )
+        }
       }
     }
   }

@@ -49,6 +49,58 @@ final class KafkaBrowseConsumerSuite extends KuiIOSuite {
     }
   }
 
+  test("rawRecordOf handles empty headers, mixed null/non-null headers, and negative sizes in one pass") {
+    val emptyRecord = new ConsumerRecord[Array[Byte], Array[Byte]](
+      "orders.v1",
+      2,
+      7L,
+      1000L,
+      TimestampType.LOG_APPEND_TIME,
+      -1,
+      -1,
+      null,
+      null,
+      new RecordHeaders(),
+      Optional.empty[Integer]()
+    )
+    val headers = new RecordHeaders()
+      .add("alpha", Array[Byte](1, 2))
+      .add("empty-val", null)
+      .add("beta", Array.emptyByteArray)
+    val multiRecord = new ConsumerRecord[Array[Byte], Array[Byte]](
+      "orders.v1",
+      1,
+      9L,
+      2000L,
+      TimestampType.NO_TIMESTAMP_TYPE,
+      3,
+      4,
+      Array[Byte](1, 2, 3),
+      Array[Byte](4, 5, 6, 7),
+      headers,
+      Optional.empty[Integer]()
+    )
+
+    IO {
+      val emptyRaw = KafkaBrowseConsumer.rawRecordOf(emptyRecord)
+      assertEquals(emptyRaw.headers, Nil)
+      assertEquals(emptyRaw.headersSize, 0)
+      assertEquals(emptyRaw.keySize, 0)
+      assertEquals(emptyRaw.valueSize, 0)
+      assertEquals(emptyRaw.key, None)
+      assertEquals(emptyRaw.value, None)
+      assertEquals(emptyRaw.timestampType, kui.message.domain.TimestampType.LogAppendTime)
+
+      val multiRaw = KafkaBrowseConsumer.rawRecordOf(multiRecord)
+      assertEquals(multiRaw.headers.map(_.key), List("alpha", "empty-val", "beta"))
+      assertEquals(multiRaw.headers(0).value.map(_.toList), Some(List[Byte](1, 2)))
+      assertEquals(multiRaw.headers(1).value, None)
+      assertEquals(multiRaw.headers(2).value.map(_.toList), Some(Nil))
+      assertEquals(multiRaw.headersSize, "alpha".length + 2 + "empty-val".length + 0 + "beta".length + 0)
+      assertEquals(multiRaw.timestampType, kui.message.domain.TimestampType.NoTimestamp)
+    }
+  }
+
   test("cancelling a blocked call wakes it and waits for it to exit before returning") {
     for {
       started <- Deferred[IO, Unit]

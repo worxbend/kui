@@ -13,7 +13,8 @@ import java.util.{HexFormat, Locale}
 import scala.annotation.tailrec
 import scala.util.Try
 
-import cats.effect.kernel.{Async, Sync}
+import cats.effect.kernel.{Async, Deferred, Outcome}
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import sttp.model.{Header, StatusCode}
 import sttp.tapir.*
@@ -56,44 +57,98 @@ object StaticRoutes {
 
   final private case class CachedAsset(bytes: Array[Byte], contentType: String, etag: String)
 
+  private enum FlightResult {
+    case Loaded(value: Option[CachedAsset])
+    case Failed(error: Throwable)
+    case Canceled
+  }
+
   private val Hex: HexFormat = HexFormat.of()
 
-  final private class AssetCache(
+  final private class AssetCache[F[_]: Async](
       bootstrap: BootstrapConfig,
       resourcePrefix: String,
       loadResource: String => Option[Array[Byte]]
   ) {
     private val assets = new ConcurrentHashMap[String, CachedAsset]()
     private val renderedIndex = new AtomicReference[Option[CachedAsset]](None)
+    private val inFlight = new ConcurrentHashMap[String, Deferred[F, FlightResult]]()
 
-    def asset[F[_]: Sync](segments: List[String]): F[Option[CachedAsset]] = {
+    def asset(segments: List[String]): F[Option[CachedAsset]] = {
       val path = resourcePath(resourcePrefix, segments)
-      Sync[F].delay(Option(assets.get(path))).flatMap {
-        case found @ Some(_) => Sync[F].pure(found)
-        case None =>
-          Sync[F].blocking(loadResource(path)).map {
-            case Some(bytes) =>
-              val computed = CachedAsset(bytes, contentTypeOf(segments.last), etagOf(bytes))
-              val existing = Option(assets.putIfAbsent(path, computed))
-              Some(existing.getOrElse(computed))
-            case None => None
-          }
-      }
+      singleFlight(
+        key = s"asset:$path",
+        lookupCached = Option(assets.get(path)),
+        compute =
+          loadResource(path).map(bytes => CachedAsset(bytes, contentTypeOf(segments.last), etagOf(bytes))),
+        store = computed => Option(assets.putIfAbsent(path, computed)).getOrElse(computed)
+      )
     }
 
-    def index[F[_]: Sync]: F[Option[CachedAsset]] =
-      Sync[F].delay(renderedIndex.get()).flatMap {
-        case found @ Some(_) => Sync[F].pure(found)
+    def index: F[Option[CachedAsset]] = {
+      val path = resourcePath(resourcePrefix, List("index.html"))
+      singleFlight(
+        key = "index",
+        lookupCached = renderedIndex.get(),
+        compute = loadResource(path).map { template =>
+          val rendered = IndexHtml.render(new String(template, StandardCharsets.UTF_8), bootstrap)
+          val bytes = rendered.getBytes(StandardCharsets.UTF_8)
+          CachedAsset(bytes, ContentTypes("html"), etagOf(bytes))
+        },
+        store = computed => {
+          val _ = renderedIndex.compareAndSet(None, Some(computed))
+          renderedIndex.get().getOrElse(computed)
+        }
+      )
+    }
+
+    private def singleFlight(
+        key: String,
+        lookupCached: => Option[CachedAsset],
+        compute: => Option[CachedAsset],
+        store: CachedAsset => CachedAsset
+    ): F[Option[CachedAsset]] =
+      Async[F].delay(lookupCached).flatMap {
+        case found @ Some(_) => Async[F].pure(found)
         case None =>
-          val path = resourcePath(resourcePrefix, List("index.html"))
-          Sync[F].blocking(loadResource(path)).map {
-            case Some(template) =>
-              val rendered = IndexHtml.render(new String(template, StandardCharsets.UTF_8), bootstrap)
-              val bytes = rendered.getBytes(StandardCharsets.UTF_8)
-              val computed = CachedAsset(bytes, ContentTypes("html"), etagOf(bytes))
-              val _ = renderedIndex.compareAndSet(None, Some(computed))
-              renderedIndex.get().orElse(Some(computed))
-            case None => None
+          Deferred[F, FlightResult].flatMap { fresh =>
+            Async[F]
+              .uncancelable { poll =>
+                Async[F].delay(Option(inFlight.putIfAbsent(key, fresh))).flatMap {
+                  case Some(existing) =>
+                    poll(existing.get).flatMap {
+                      case FlightResult.Loaded(value) => Async[F].pure(Right(value))
+                      case FlightResult.Failed(error) => Async[F].raiseError(error)
+                      case FlightResult.Canceled => Async[F].pure(Left(()))
+                    }
+                  case None =>
+                    Async[F].delay(lookupCached).flatMap {
+                      case found @ Some(_) =>
+                        Async[F].delay(inFlight.remove(key, fresh)) *>
+                          fresh.complete(FlightResult.Loaded(found)).as(Right(found))
+                      case None =>
+                        poll(Async[F].blocking(compute.map(store)))
+                          .guaranteeCase {
+                            case Outcome.Succeeded(fa) =>
+                              fa.flatMap { result =>
+                                Async[F].delay(inFlight.remove(key, fresh)) *>
+                                  fresh.complete(FlightResult.Loaded(result)).void
+                              }
+                            case Outcome.Errored(error) =>
+                              Async[F].delay(inFlight.remove(key, fresh)) *>
+                                fresh.complete(FlightResult.Failed(error)).void
+                            case Outcome.Canceled() =>
+                              Async[F].delay(inFlight.remove(key, fresh)) *>
+                                fresh.complete(FlightResult.Canceled).void
+                          }
+                          .map(Right(_))
+                    }
+                }
+              }
+              .flatMap {
+                case Right(value) => Async[F].pure(value)
+                case Left(()) => singleFlight(key, lookupCached, compute, store)
+              }
           }
       }
   }
@@ -159,7 +214,7 @@ object StaticRoutes {
       resourcePrefix: String,
       loadResource: String => Option[Array[Byte]]
   ): List[ServerEndpoint[Any, F]] = {
-    val cache = new AssetCache(bootstrap, resourcePrefix, loadResource)
+    val cache = new AssetCache[F](bootstrap, resourcePrefix, loadResource)
     List(
       redirectToUi[F](basePath),
       serveUi[F](cache),
@@ -194,7 +249,7 @@ object StaticRoutes {
   private val ifNoneMatchHeaders: EndpointInput[List[String]] =
     extractFromRequest(_.headers.filter(_.is("If-None-Match")).map(_.value).toList)
 
-  private def serveUi[F[_]: Async](cache: AssetCache): ServerEndpoint[Any, F] =
+  private def serveUi[F[_]: Async](cache: AssetCache[F]): ServerEndpoint[Any, F] =
     endpoint.get
       .in("ui")
       .in(paths)
@@ -235,7 +290,7 @@ object StaticRoutes {
     * a `HEAD`: the headers describe the representation, the body is omitted. There is no error body either,
     * for the same reason — a `HEAD` carries no body even when it fails.
     */
-  private def headUi[F[_]: Async](cache: AssetCache): ServerEndpoint[Any, F] =
+  private def headUi[F[_]: Async](cache: AssetCache[F]): ServerEndpoint[Any, F] =
     endpoint.head
       .in("ui")
       .in(paths)
@@ -271,8 +326,8 @@ object StaticRoutes {
     * frontend being entirely absent (`503`, see [[AssetsMissingPage]]), and a missing file whose name is
     * unmistakably a static asset rather than a screen (`404`, see [[namesAnAsset]]).
     */
-  private def respond[F[_]: Sync](
-      cache: AssetCache,
+  private def respond[F[_]: Async](
+      cache: AssetCache[F],
       segments: List[String],
       ifNoneMatch: List[String]
   ): F[Either[(StatusCode, String), Served]] =
@@ -280,17 +335,17 @@ object StaticRoutes {
       case None =>
         // A traversal attempt, interior empty segment, control character, or malformed escape. Refused
         // outright before any classpath lookup.
-        Sync[F].pure(Left((StatusCode.BadRequest, "invalid path")))
+        Async[F].pure(Left((StatusCode.BadRequest, "invalid path")))
       case Some(Nil) => indexOrMissing[F](cache, ifNoneMatch)
       case Some(nonEmpty) =>
-        cache.asset[F](nonEmpty).flatMap {
+        cache.asset(nonEmpty).flatMap {
           case Some(cached) =>
-            Sync[F].pure(Right(revalidated(cached, ifNoneMatch)))
+            Async[F].pure(Right(revalidated(cached, ifNoneMatch)))
           case None if namesAnAsset(nonEmpty.last) =>
             // A miss on something that is unmistakably a static asset is a real 404, not a route
             // into the single-page application. Return a fixed body so attacker-controlled path
             // segments are never reflected into the response.
-            Sync[F].pure(Left((StatusCode.NotFound, "asset not found")))
+            Async[F].pure(Left((StatusCode.NotFound, "asset not found")))
           case None => indexOrMissing[F](cache, ifNoneMatch)
         }
     }
@@ -624,11 +679,11 @@ object StaticRoutes {
   /** What a path with no matching file resolves to: the shell, so Waypoint can decide what the path means, or
     * the "not bundled" page when there is no shell to fall back to at all.
     */
-  private def indexOrMissing[F[_]: Sync](
-      cache: AssetCache,
+  private def indexOrMissing[F[_]: Async](
+      cache: AssetCache[F],
       ifNoneMatch: List[String]
   ): F[Either[(StatusCode, String), Served]] =
-    cache.index[F].map {
+    cache.index.map {
       case Some(cached) => Right(revalidated(cached, ifNoneMatch))
       case None =>
         // The page is still given a validator, because every response on this route carries one, but this

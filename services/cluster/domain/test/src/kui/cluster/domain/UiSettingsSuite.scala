@@ -4,6 +4,7 @@ import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
 
 import kui.kernel.UserName
+import kui.kernel.error.{DomainError, ErrorCode}
 import kui.testkit.KuiSuite
 
 /** Closed wire vocabularies, defaults, and page-size boundaries for UI settings. */
@@ -90,9 +91,44 @@ final class UiSettingsSuite extends KuiSuite {
     }
   }
 
+  test("messageBrowserSettingsFromEnforcesClosedMinMaxRange") {
+    assertEquals(
+      MessageBrowserSettings.from(MessageBrowserSettings.MinPageSize, MessageViewMode.Pages),
+      Right(MessageBrowserSettings(MessageBrowserSettings.MinPageSize, MessageViewMode.Pages))
+    )
+    assertEquals(
+      MessageBrowserSettings.from(MessageBrowserSettings.MaxPageSize, MessageViewMode.Infinite),
+      Right(MessageBrowserSettings(MessageBrowserSettings.MaxPageSize, MessageViewMode.Infinite))
+    )
+
+    List(Int.MinValue, -1, 0, MessageBrowserSettings.MaxPageSize + 1, Int.MaxValue).foreach { bad =>
+      MessageBrowserSettings.from(bad, MessageViewMode.Pages) match {
+        case Left(err: DomainError.InvariantViolation) =>
+          assertEquals(err.code, ErrorCode.Validation)
+          assertEquals(err.details.flatMap(_.field), List("pageSize"))
+        case other => fail(s"expected DomainError.InvariantViolation for $bad, got $other")
+      }
+    }
+  }
+
+  test("uiPrincipalKindFromWireRoundTripsAllVariantsAndRejectsInvalidValues") {
+    assertEquals(UiPrincipalKind.values.map(_.wire).toList, List("session", "bearer", "system", "anonymous"))
+    UiPrincipalKind.values.foreach { kind =>
+      assertEquals(UiPrincipalKind.fromWire(kind.wire), Some(kind))
+      val principal = UiSettingsPrincipal.of(kind, UserName.unsafe("alice"))
+      assertEquals(principal.kind, kind.wire)
+      assertEquals(principal.principalKind, Some(kind))
+    }
+
+    List("", "token", "SESSION", " session", "session\n").foreach { invalid =>
+      assertEquals(UiPrincipalKind.fromWire(invalid), None, s"expected None for '$invalid'")
+      assertEquals(UiSettingsPrincipal(invalid, UserName.unsafe("alice")).principalKind, None)
+    }
+  }
+
   test("uiSettingsPrincipalEqualityDependsOnBothKindAndName") {
     val a = UiSettingsPrincipal("session", UserName.unsafe("alice"))
-    val same = UiSettingsPrincipal("session", UserName.unsafe("alice"))
+    val same = UiSettingsPrincipal.of(UiPrincipalKind.Session, UserName.unsafe("alice"))
     val otherKind = UiSettingsPrincipal("token", UserName.unsafe("alice"))
     val otherName = UiSettingsPrincipal("session", UserName.unsafe("bob"))
 

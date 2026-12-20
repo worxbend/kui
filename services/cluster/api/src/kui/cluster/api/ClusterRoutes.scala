@@ -16,7 +16,7 @@ import kui.contracts.Section
 import kui.contracts.cluster.{ClusterRowDto, LogDirDto}
 import kui.http.principal.RbacGuard
 import kui.kernel.ClusterId
-import kui.kernel.error.{ErrorCode, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.security.PrincipalCodec
 
 /** The six read endpoints, bound to use cases.
@@ -236,20 +236,22 @@ object ClusterRoutes {
       case Right(profile) => andThen(profile)
     }
 
-  /** A use case's failure becomes a *section* unless it is a request-level error (`ClusterNotFound` or
-    * `Validation`, such as an unknown `brokerId`).
+  /** A use case's failure becomes a *section* unless it is a request-level error (`ClusterNotFound` or an
+    * `ApplicationError.Invalid` targeting the `brokerId` request parameter).
     *
-    * The test is the error code rather than the branch of the error type, because "no such cluster" and
-    * "invalid request parameter" are failures about the request itself rather than about the cluster's
-    * health. Everything else — unreachable, refused, timed out, breaker open — is a fact about a cluster that
-    * does exist, and belongs inside a 200 where a screen can render it next to the cluster's name.
+    * Matching algebraically rather than on `ErrorCode.Validation` alone ensures upstream broker metadata
+    * failures (such as a domain invariant violation or a remote broker validation error) degrade to a 200
+    * `Section.Unavailable` instead of answering HTTP 400 as though the client's request were malformed.
     */
   private def sectionOf[A, B](result: Either[KuiError, A], at: Instant)(
       render: A => Section[B]
   ): Either[KuiError, Section[B]] =
     result match {
       case Right(value) => render(value).asRight[KuiError]
-      case Left(error) if error.code == ErrorCode.ClusterNotFound || error.code == ErrorCode.Validation =>
+      case Left(error) if error.code == ErrorCode.ClusterNotFound =>
+        error.asLeft[Section[B]]
+      case Left(error: ApplicationError.Invalid)
+          if error.details.exists(_.field.contains(ClusterEndpoints.BrokerIdParam)) =>
         error.asLeft[Section[B]]
       case Left(error) => Section.fromEither[B](error.asLeft[B], at).asRight[KuiError]
     }

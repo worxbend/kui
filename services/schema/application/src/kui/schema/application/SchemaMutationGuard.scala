@@ -129,20 +129,20 @@ private[application] object SchemaMutationGuard {
             Some(spec.errorReason.render(error))
           ).as(error.asLeft[A])
 
-        registries.profile(spec.cluster).flatMap {
+        registries.resolve(spec.cluster).flatMap {
           case None =>
             refuse(RegistryAccess.unknownCluster(spec.cluster))
 
-          case Some(profile) if profile.readOnly =>
+          case Some((profile, _)) if profile.readOnly =>
             val refusal = MutationAuditPolicy.readOnlyRefusal(profile.displayName, spec.kind.operation)
             logger.info(context)("refused: the cluster is read-only").handleError(_ => ()) >>
               refuse(refusal)
 
-          case Some(_) =>
+          case Some((_, portOpt)) =>
             spec.validate() match {
               case Some(invalid) => refuse(invalid)
               case None =>
-                registries.registry(spec.cluster).flatMap {
+                portOpt match {
                   case None =>
                     refuse(RegistryAccess.notConfigured(spec.cluster))
 

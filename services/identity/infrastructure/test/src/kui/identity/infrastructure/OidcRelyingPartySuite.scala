@@ -2129,4 +2129,50 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
       }
     }
   }
+
+  test("OidcDiscovery parses valid discovery documents, rejects fragments, and builds authorization URLs") {
+    val parsed = OidcDiscovery.parse(discovery, allowHttp = false)
+    assertEquals(
+      parsed,
+      Right(
+        OidcRelyingParty.Discovered(
+          issuer = issuer,
+          authorizationEndpoint = s"$issuer/authorize",
+          tokenEndpoint = s"$issuer/token",
+          jwksUri = "https://keys.example.com/jwks"
+        )
+      )
+    )
+
+    assert(
+      OidcDiscovery
+        .validateEndpoint("authorization_endpoint", s"$issuer/authorize#frag", allowHttp = false)
+        .isLeft
+    )
+    assert(
+      OidcDiscovery
+        .parse(discoveryWith(authorization = s"$issuer/authorize#frag"), allowHttp = false)
+        .isLeft
+    )
+
+    val builtUrl = parsed.flatMap(doc =>
+      OidcDiscovery.authorizationUrl(config, doc, state = "st-1", nonce = "n-1", challenge = "ch-1")
+    )
+    assert(builtUrl.exists(_.startsWith(s"$issuer/authorize?")), builtUrl.toString)
+    assert(builtUrl.exists(_.contains("state=st-1")), builtUrl.toString)
+    assert(builtUrl.exists(_.contains("nonce=n-1")), builtUrl.toString)
+    assert(builtUrl.exists(_.contains("code_challenge=ch-1")), builtUrl.toString)
+
+    val reservedDoc = OidcRelyingParty.Discovered(
+      issuer = issuer,
+      authorizationEndpoint = s"$issuer/authorize?state=forged",
+      tokenEndpoint = s"$issuer/token",
+      jwksUri = "https://keys.example.com/jwks"
+    )
+    assert(
+      OidcDiscovery
+        .authorizationUrl(config, reservedDoc, state = "st-1", nonce = "n-1", challenge = "ch-1")
+        .isLeft
+    )
+  }
 }

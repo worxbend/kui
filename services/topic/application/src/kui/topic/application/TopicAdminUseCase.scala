@@ -200,20 +200,22 @@ object TopicAdminUseCase {
                       detail.summary.replicationFactor
                     ).pure[F]
                   case Right(Left(error)) =>
-                    logger
-                      .warn(context(cluster, spec.name))(
-                        s"post-create detail read-back failed (${error.getClass.getSimpleName}: " +
-                          s"${error.message}); returning requested values"
+                    MutationGuard
+                      .safeLog(
+                        logger.warn(context(cluster, spec.name))(
+                          s"post-create detail read-back failed (${error.getClass.getSimpleName}: " +
+                            s"${error.message}); returning requested values"
+                        )
                       )
-                      .handleError(_ => ())
                       .as(CreatedTopic(cluster, spec.name, spec.partitions, None))
                   case Left(failure) =>
-                    logger
-                      .warn(context(cluster, spec.name))(
-                        "post-create detail read-back failed " +
-                          s"(${MutationAuditPolicy.describeThrowable(failure)}); returning requested values"
+                    MutationGuard
+                      .safeLog(
+                        logger.warn(context(cluster, spec.name))(
+                          "post-create detail read-back failed " +
+                            s"(${MutationAuditPolicy.describeThrowable(failure)}); returning requested values"
+                        )
                       )
-                      .handleError(_ => ())
                       .as(CreatedTopic(cluster, spec.name, spec.partitions, None))
                 }
                 .map(_.asRight[KuiError])
@@ -261,21 +263,23 @@ object TopicAdminUseCase {
                   // read-back failure inside `Right(Left(_))` so section-based routes can render
                   // `Section.Unavailable` instead of fabricating an empty configuration view.
                   case Right(Left(error)) =>
-                    logger
-                      .warn(context(cluster, topic))(
-                        s"post-alter config read-back failed (${error.getClass.getSimpleName}: " +
-                          s"${error.message}); returning unavailable configuration view"
+                    MutationGuard
+                      .safeLog(
+                        logger.warn(context(cluster, topic))(
+                          s"post-alter config read-back failed (${error.getClass.getSimpleName}: " +
+                            s"${error.message}); returning unavailable configuration view"
+                        )
                       )
-                      .handleError(_ => ())
                       .as(toKui(error).asLeft[TopicConfigView].asRight[KuiError])
                   case Left(failure) =>
                     val described = MutationAuditPolicy.describeThrowable(failure)
-                    logger
-                      .warn(context(cluster, topic))(
-                        s"post-alter config read-back failed ($described); " +
-                          "returning unavailable configuration view"
+                    MutationGuard
+                      .safeLog(
+                        logger.warn(context(cluster, topic))(
+                          s"post-alter config read-back failed ($described); " +
+                            "returning unavailable configuration view"
+                        )
                       )
-                      .handleError(_ => ())
                       .as(
                         InfrastructureError
                           .Unreachable("kafka", described)
@@ -304,10 +308,11 @@ object TopicAdminUseCase {
             tokens.mint(cluster, topic, TopicMutation.IncreasePartitions, plan.target.toString, expiresAt)
           )
           _ <- EitherT.liftF(
-            logger
-              .info(context(cluster, topic))(
+            MutationGuard.safeLog(
+              logger.info(context(cluster, topic))(
                 s"planned a partition increase from ${plan.current} to ${plan.target}"
               )
+            )
           )
         } yield Planned(plan, token, expiresAt)).value
 
@@ -372,10 +377,11 @@ object TopicAdminUseCase {
             tokens.mint(cluster, topic, TopicMutation.Delete, approval.render, expiresAt)
           )
           _ <- EitherT.liftF(
-            logger
-              .info(context(cluster, topic))(
+            MutationGuard.safeLog(
+              logger.info(context(cluster, topic))(
                 s"planned a delete of ${plan.partitions} partition(s), ${plan.warnings.size} warning(s)"
               )
+            )
           )
         } yield Planned(plan, token, expiresAt)).value
 

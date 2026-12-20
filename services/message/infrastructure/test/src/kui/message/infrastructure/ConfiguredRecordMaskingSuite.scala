@@ -382,4 +382,34 @@ final class ConfiguredRecordMaskingSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("maskHeaders short-circuits empty headers and reuses unchanged RenderedHeader instances") {
+    val rules = List(
+      rule(valuesPattern = Some("payments\\..*"), fields = Some(NonEmptyList.of("authorization"))),
+      rule(
+        kind = MaskingKind.Remove,
+        valuesPattern = Some("payments\\..*"),
+        fields = Some(NonEmptyList.of("x-drop"))
+      )
+    )
+    val keepA = RenderedHeader("trace-id", "t-1")
+    val keepB = RenderedHeader("x-region", "eu-west-1")
+    val toMask = RenderedHeader("authorization", "Bearer secret")
+    val toDrop = RenderedHeader("x-drop", "bye")
+
+    for {
+      mask <- masking(rules)
+      applied <- mask.forTopic(prod, payments)
+      emptyMasked = applied(record(headers = Nil))
+      mixedMasked = applied(record(headers = List(keepA, toMask, toDrop, keepB)))
+    } yield {
+      assertEquals(emptyMasked.headers, Nil)
+      assertEquals(
+        mixedMasked.headers,
+        List(keepA, RenderedHeader("authorization", "*" * "Bearer secret".length), keepB)
+      )
+      assert(mixedMasked.headers(0) eq keepA, "unchanged header should reuse the original RenderedHeader")
+      assert(mixedMasked.headers(2) eq keepB, "unchanged trailing header should reuse RenderedHeader")
+    }
+  }
 }

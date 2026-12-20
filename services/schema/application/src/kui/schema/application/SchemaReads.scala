@@ -44,13 +44,10 @@ object RegistryQuery {
   def on[F[_]: Monad, A](registries: ClusterRegistries[F], cluster: ClusterId)(
       use: SchemaRegistryPort[F] => F[Either[KuiError, A]]
   ): F[Either[KuiError, A]] =
-    registries.profile(cluster).flatMap {
+    registries.resolve(cluster).flatMap {
       case None => RegistryAccess.unknownCluster(cluster).asLeft[A].pure[F]
-      case Some(_) =>
-        registries.registry(cluster).flatMap {
-          case None => RegistryAccess.notConfigured(cluster).asLeft[A].pure[F]
-          case Some(port) => use(port)
-        }
+      case Some((_, None)) => RegistryAccess.notConfigured(cluster).asLeft[A].pure[F]
+      case Some((_, Some(port))) => use(port)
     }
 
   /** A registry answer of "there is no such thing" as the 404 a route needs.
@@ -136,25 +133,22 @@ object SubjectListUseCase {
           cluster: ClusterId,
           query: SubjectQuery
       ): F[Either[KuiError, Page[SubjectSummary]]] =
-        registries.profile(cluster).flatMap {
+        registries.resolve(cluster).flatMap {
           case None => RegistryAccess.unknownCluster(cluster).asLeft[Page[SubjectSummary]].pure[F]
-          case Some(profile) =>
-            registries.registry(cluster).flatMap {
-              case None => RegistryAccess.notConfigured(cluster).asLeft[Page[SubjectSummary]].pure[F]
-              case Some(port) =>
-                port.subjects.flatMap {
-                  case Left(error) => error.asLeft[Page[SubjectSummary]].pure[F]
-                  case Right(names) =>
-                    val visible = Rbac.visible(
-                      rbac,
-                      principal,
-                      ClusterFlags(profile.readOnly),
-                      Some(cluster),
-                      Resource.Schema,
-                      Action.SchemaView
-                    )(names)(_.value)
-                    enrich(port, cluster, SubjectCatalog.page(visible, query)).map(_.asRight[KuiError])
-                }
+          case Some((_, None)) => RegistryAccess.notConfigured(cluster).asLeft[Page[SubjectSummary]].pure[F]
+          case Some((profile, Some(port))) =>
+            port.subjects.flatMap {
+              case Left(error) => error.asLeft[Page[SubjectSummary]].pure[F]
+              case Right(names) =>
+                val visible = Rbac.visible(
+                  rbac,
+                  principal,
+                  ClusterFlags(profile.readOnly),
+                  Some(cluster),
+                  Resource.Schema,
+                  Action.SchemaView
+                )(names)(_.value)
+                enrich(port, cluster, SubjectCatalog.page(visible, query)).map(_.asRight[KuiError])
             }
         }
 

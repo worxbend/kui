@@ -22,15 +22,27 @@ import sttp.client4.testing.BackendStub
 import sttp.model.Uri
 import sttp.tapir.server.stub4.TapirStubInterpreter
 
-import kui.config.{ClusterConfig, RegistryAuthConfig, SafeUrl, SchemaRegistrySettings, UrlPolicy}
+import kui.config.{
+  ClusterConfig,
+  LiveClusterState,
+  RegistryAuthConfig,
+  SafeUrl,
+  SchemaRegistrySettings,
+  UrlPolicy
+}
 import kui.contracts.{HttpHeaders, KuiEndpoint}
 import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, ClusterSecurity}
-import kui.kernel.{ClusterId, RoleName, Secret, UserName}
+import kui.kernel.error.{ErrorCode, KuiError}
+import kui.kernel.{ClusterId, RoleName, SchemaId, Secret, Subject, UserName}
 import kui.observability.Telemetry
 import kui.schema.api.SchemaApi
+import kui.schema.application.*
 import kui.schema.contract.dto.SetCompatibilityRequest
 import kui.schema.contract.dto.SetCompatibilityRequest.given
+import kui.schema.domain.*
+import kui.schema.infrastructure.ConfiguredClusterRegistries
 import kui.security.*
+import kui.security.audit.AuditSink
 import kui.security.rbac.*
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
@@ -719,6 +731,81 @@ final class SchemaWiringSuite extends KuiIOSuite {
               }
             }
         }
+    }
+  }
+
+  test("liveClusterRegistries resolves profile and port atomically under concurrent cluster removal") {
+    val stubPort: SchemaRegistryPort[IO] = new SchemaRegistryPort[IO] {
+      def subjects: IO[Either[KuiError, List[Subject]]] = IO.pure(Right(Nil))
+      def summary(subject: Subject): IO[Either[KuiError, Option[SubjectSummary]]] = IO.pure(Right(None))
+      def versions(subject: Subject): IO[Either[KuiError, Option[List[SchemaVersion]]]] =
+        IO.pure(Right(Some(List(SchemaVersion.unsafe(1)))))
+      def schema(subject: Subject, version: VersionSelector): IO[Either[KuiError, Option[RegisteredSchema]]] =
+        IO.pure(Right(None))
+      def globalCompatibility: IO[Either[KuiError, CompatibilityLevel]] =
+        IO.pure(Right(CompatibilityLevel.Backward))
+      def subjectCompatibility(subject: Subject): IO[Either[KuiError, Option[CompatibilityLevel]]] =
+        IO.pure(Right(None))
+      def setGlobalCompatibility(level: CompatibilityLevel): IO[Either[KuiError, Unit]] = IO.pure(Right(()))
+      def setSubjectCompatibility(subject: Subject, level: CompatibilityLevel): IO[Either[KuiError, Unit]] =
+        IO.pure(Right(()))
+      def checkCompatibility(
+          subject: Subject,
+          version: VersionSelector,
+          proposed: ProposedSchema
+      ): IO[Either[KuiError, Option[CompatibilityVerdict]]] =
+        IO.pure(Right(Some(CompatibilityVerdict(compatible = true, messages = Nil))))
+      def register(subject: Subject, proposed: ProposedSchema): IO[Either[KuiError, RegisteredVersion]] =
+        IO.pure(Right(RegisteredVersion(subject, SchemaId.unsafe(1), Some(SchemaVersion.unsafe(1)))))
+    }
+
+    val underlying = new ConfiguredClusterRegistries[IO](
+      ConfiguredClusterRegistries.profilesOf(List(configured)),
+      Map(configured.id -> stubPort)
+    )
+    val subject = Subject.unsafe("orders-value")
+    val proposed = ProposedSchema(SchemaFormat.Avro, """{"type":"string"}""", Nil)
+    val alice = Principal(UserName.unsafe("alice"), Set.empty, PrincipalKind.Session)
+
+    // Each case creates a live state that is Present on read 1 and Removed from read 2 onward.
+    // A split two-step `profile` + `registry` lookup would misclassify as 501 KUI-UNSUPPORTED.
+    def runCase[A](
+        op: (ClusterRegistries[IO], FakeStructuredLogger[IO]) => IO[Either[KuiError, A]]
+    ): IO[(Either[KuiError, A], Either[KuiError, A], Int)] =
+      for {
+        reads <- Ref.of[IO, Int](0)
+        logger <- FakeStructuredLogger[IO]
+        live = SchemaWiring.liveClusterRegistries[IO](
+          underlying,
+          reads.getAndUpdate(_ + 1).map {
+            case 0 => (_: ClusterId) => LiveClusterState.Present(readOnly = false)
+            case _ => (_: ClusterId) => LiveClusterState.Removed
+          }
+        )
+        first <- op(live, logger)
+        second <- op(live, logger)
+        totalReads <- reads.get
+      } yield (first, second, totalReads)
+
+    for {
+      readCase <- runCase((reg, _) => SubjectVersionsUseCase.make[IO](reg).versions(configured.id, subject))
+      listCase <- runCase((reg, log) =>
+        SubjectListUseCase.make[IO](reg, log).list(alice, configured.id, SubjectQuery.Default)
+      )
+      checkCase <- runCase((reg, _) =>
+        CompatibilityCheckUseCase
+          .make[IO](reg)
+          .check(configured.id, subject, VersionSelector.Latest, proposed)
+      )
+      writeCase <- runCase((reg, log) =>
+        SetCompatibilityUseCase
+          .make[IO](reg, AuditSink.noop[IO], log)
+          .setGlobal(alice, configured.id, CompatibilityLevel.Full)
+      )
+    } yield List(readCase, listCase, checkCase, writeCase).foreach { case (first, second, totalReads) =>
+      assert(first.isRight, s"expected first atomic resolve to succeed, got $first")
+      assertEquals(second.left.map(_.code), Left(ErrorCode.ClusterNotFound))
+      assertEquals(totalReads, 2, "each resolve must read live cluster state exactly once")
     }
   }
 }

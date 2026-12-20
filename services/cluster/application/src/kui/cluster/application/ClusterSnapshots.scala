@@ -1,6 +1,6 @@
 package kui.cluster.application
 
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.{Duration, FiniteDuration}
 
 import cats.effect.kernel.{Async, Ref, Resource, Temporal}
 import cats.effect.std.{Semaphore, Supervisor}
@@ -10,7 +10,7 @@ import org.typelevel.log4cats.StructuredLogger
 
 import kui.cache.{CacheMetrics, SeriesWindowCell, SnapshotCell, SnapshotLoadFailure}
 import kui.cluster.domain.*
-import kui.kernel.error.KuiError
+import kui.kernel.error.{DomainError, FieldError, KuiError}
 import kui.kernel.{BrokerId, ClusterId}
 
 /** The per-cluster snapshot cells, kept in step with the registry.
@@ -158,11 +158,52 @@ object ClusterSnapshots {
     /** How many samples the uptime window retains: one per bucket of the window, and never fewer, because a
       * ring that dropped a bucket would answer a full window with a hole in it.
       */
-    def uptimeSamples: Int =
-      math.max(1, math.ceil(uptimeWindow.toMillis.toDouble / uptimeStep.toMillis.toDouble).toInt)
+    def uptimeSamples: Int = {
+      val windowNanos = uptimeWindow.toNanos
+      val stepNanos = uptimeStep.toNanos
+      if windowNanos <= 0L || stepNanos <= 0L then 1
+      else {
+        val samples = (windowNanos - 1L) / stepNanos + 1L
+        if samples >= Int.MaxValue.toLong then Int.MaxValue
+        else math.max(1, samples.toInt)
+      }
+    }
+
+    /** Validates that every cadence is strictly positive and that the uptime window covers at least one step.
+      */
+    def validate: Either[DomainError, Tuning] = {
+      val positiveChecks = List(
+        "refreshInterval" -> refreshInterval,
+        "capabilityInterval" -> capabilityInterval,
+        "sweepInterval" -> sweepInterval,
+        "uptimeWindow" -> uptimeWindow,
+        "uptimeStep" -> uptimeStep
+      ).collect {
+        case (field, duration) if duration <= Duration.Zero =>
+          FieldError.of(field, "must be greater than zero")
+      }
+
+      val windowStepCheck =
+        if uptimeWindow > Duration.Zero && uptimeStep > Duration.Zero && uptimeWindow < uptimeStep then
+          List(FieldError.of("uptimeWindow", "must be greater than or equal to uptimeStep"))
+        else Nil
+
+      val errors = positiveChecks ++ windowStepCheck
+      if errors.isEmpty then Right(this)
+      else Left(DomainError.InvariantViolation("cluster snapshot tuning is not valid", errors))
+    }
   }
 
   object Tuning {
+    def from(
+        refreshInterval: FiniteDuration,
+        capabilityInterval: FiniteDuration,
+        sweepInterval: FiniteDuration,
+        uptimeWindow: FiniteDuration,
+        uptimeStep: FiniteDuration
+    ): Either[DomainError, Tuning] =
+      Tuning(refreshInterval, capabilityInterval, sweepInterval, uptimeWindow, uptimeStep).validate
+
     given CanEqual[Tuning, Tuning] = CanEqual.derived
   }
 

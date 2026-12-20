@@ -22,6 +22,13 @@ import kui.kernel.{ClusterId, TopicName}
 // did not compute. That is the protection, and it applies to `curl` exactly as it applies to the
 // browser.
 
+private def sortedStringMapJson(entries: Map[String, String]): Json =
+  Json.fromFields(
+    entries.toList
+      .sortBy(_._1)
+      .map { case (key, value) => key -> Json.fromString(value) }
+  )
+
 /** A topic to create.
   *
   * `partitions` and `replicationFactor` are optional and an absent one is not a default this contract
@@ -62,7 +69,7 @@ object CreateTopicRequest {
         "name" -> request.name.asJson,
         "partitions" -> request.partitions.asJson,
         "replicationFactor" -> request.replicationFactor.asJson,
-        "config" -> request.config.asJson
+        "config" -> sortedStringMapJson(request.config)
       )
   )
 
@@ -144,7 +151,7 @@ object UpdateTopicConfigRequest {
         remove <- cursor.getOrElse[List[String]]("remove")(Nil)
       } yield UpdateTopicConfigRequest(set, remove),
     (request: UpdateTopicConfigRequest) =>
-      Json.obj("set" -> request.set.asJson, "remove" -> request.remove.asJson)
+      Json.obj("set" -> sortedStringMapJson(request.set), "remove" -> request.remove.asJson)
   )
 
   /** Both fields are optional on the wire: the codec above defaults each to empty. `remove` is a `List`,

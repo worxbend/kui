@@ -67,6 +67,43 @@ final class FakesSuite extends KuiIOSuite {
     }
   }
 
+  test("FakeClock clamps out-of-range instants safely and preserves exact negative nanosecond boundary") {
+    val maxMillis = Long.MaxValue / 1_000_000L
+    val expectedMax = FiniteDuration(maxMillis, TimeUnit.MILLISECONDS)
+    val expectedMin = FiniteDuration(-maxMillis, TimeUnit.MILLISECONDS)
+
+    val maxExact = Instant.ofEpochSecond(9_223_372_036L, 854_775_807L)
+    val minExact = Instant.ofEpochSecond(-9_223_372_037L, 145_224_193L)
+    val justBelowMin = Instant.ofEpochSecond(-9_223_372_037L, 145_224_192L)
+    val year2300 = Instant.parse("2300-01-01T00:00:00Z")
+    val year1600 = Instant.parse("1600-01-01T00:00:00Z")
+
+    for {
+      fake <- FakeClock[IO](maxExact)
+      atMaxExact <- fake.clock.monotonic
+      _ <- fake.set(minExact)
+      atMinExact <- fake.clock.monotonic
+      _ <- fake.set(justBelowMin)
+      atBelowMin <- fake.clock.monotonic
+      _ <- fake.set(year2300)
+      at2300 <- fake.clock.monotonic
+      _ <- fake.set(year1600)
+      at1600 <- fake.clock.monotonic
+      _ <- fake.set(Instant.MAX)
+      atInstantMax <- fake.clock.monotonic
+      _ <- fake.set(Instant.MIN)
+      atInstantMin <- fake.clock.monotonic
+    } yield {
+      assertEquals(atMaxExact, FiniteDuration(Long.MaxValue, TimeUnit.NANOSECONDS))
+      assertEquals(atMinExact, FiniteDuration(-Long.MaxValue, TimeUnit.NANOSECONDS))
+      assertEquals(atBelowMin, expectedMin)
+      assertEquals(at2300, expectedMax)
+      assertEquals(at1600, expectedMin)
+      assertEquals(atInstantMax, expectedMax)
+      assertEquals(atInstantMin, expectedMin)
+    }
+  }
+
   // -----------------------------------------------------------------------------------------------
   // FakeCapabilities
   // -----------------------------------------------------------------------------------------------

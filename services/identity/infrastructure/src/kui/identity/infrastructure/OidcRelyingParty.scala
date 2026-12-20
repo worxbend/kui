@@ -1,11 +1,11 @@
 package kui.identity.infrastructure
 
-import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.security.{MessageDigest, SecureRandom}
 import java.time.Instant
-import java.util.{Base64, Locale}
+import java.util.Base64
 
+import scala.annotation.unused
 import scala.concurrent.duration.FiniteDuration
 
 import cats.effect.kernel.{Async, Clock, Resource, Sync}
@@ -21,8 +21,8 @@ import sttp.model.{StatusCode, Uri}
 import kui.config.OidcConfig
 import kui.identity.application.{OidcProviderPort, PendingLogin}
 import kui.identity.domain.Identity
-import kui.kernel.Secret
 import kui.kernel.error.{ApplicationError, InfrastructureError, KuiError}
+import kui.kernel.{LogTextSanitizer, Secret}
 
 /** An OpenID Connect relying party, hand-rolled over sttp and nimbus-jose-jwt (ADR-015).
   *
@@ -198,9 +198,10 @@ object OidcRelyingParty {
             verifier <- randomValue
           } yield {
             val challenge = codeChallenge(verifier)
-            authorizationUrl(provider, state, nonce, challenge).map(url =>
-              (url, PendingLogin(nonce, Secret(verifier)))
-            )
+            OidcDiscovery
+              .authorizationUrl(config, provider, state, nonce, challenge)
+              .leftMap(malformed)
+              .map(url => (url, PendingLogin(nonce, Secret(verifier))))
           }
       }
 
@@ -275,95 +276,7 @@ object OidcRelyingParty {
           OidcRelyingParty.MaxDiscoveryResponseBytes,
           "discovery document"
         )
-        .map(_.flatMap { body =>
-          parser
-            .parse(body)
-            .leftMap(_ => malformed("the discovery document is not JSON"))
-            .flatMap { json =>
-              val cursor = json.hcursor
-              (
-                cursor.get[String]("issuer").toOption,
-                cursor.get[String]("authorization_endpoint").toOption,
-                cursor.get[String]("token_endpoint").toOption,
-                cursor.get[String]("jwks_uri").toOption
-              ) match {
-                case (Some(issuer), Some(authorization), Some(token), Some(jwks)) =>
-                  for {
-                    authUri <- OidcRelyingParty
-                      .validateDiscoveryEndpoint(
-                        "authorization_endpoint",
-                        authorization,
-                        allowHttp = allowHttpEndpoints,
-                        allowFragment = false
-                      )
-                      .leftMap(malformed)
-                    _ <- Either.cond(
-                      !OidcRelyingParty.hasReservedAuthorizationParam(authUri),
-                      (),
-                      malformed(
-                        "the discovery document's authorization_endpoint must not pre-populate reserved OIDC query parameters"
-                      )
-                    )
-                    _ <- OidcRelyingParty
-                      .validateDiscoveryEndpoint(
-                        "token_endpoint",
-                        token,
-                        allowHttp = allowHttpEndpoints,
-                        allowFragment = false
-                      )
-                      .leftMap(malformed)
-                    _ <- OidcRelyingParty
-                      .validateDiscoveryEndpoint(
-                        "jwks_uri",
-                        jwks,
-                        allowHttp = allowHttpEndpoints,
-                        allowFragment = false
-                      )
-                      .leftMap(malformed)
-                  } yield Discovered(issuer, authorization, token, jwks)
-                case _ =>
-                  malformed(
-                    "the discovery document is missing one of issuer, authorization_endpoint, " +
-                      "token_endpoint or jwks_uri"
-                  ).asLeft[Discovered]
-              }
-            }
-        })
-
-    // ---------------------------------------------------------------------------------------------
-    // The authorization request
-    // ---------------------------------------------------------------------------------------------
-
-    private def authorizationUrl(
-        provider: Discovered,
-        state: String,
-        nonce: String,
-        challenge: String
-    ): Either[KuiError, String] = {
-      val parameters = List(
-        "response_type" -> "code",
-        "client_id" -> config.clientId,
-        "redirect_uri" -> config.redirectUri,
-        "scope" -> config.scopes.mkString(" "),
-        "state" -> state,
-        "nonce" -> nonce,
-        "code_challenge" -> challenge,
-        "code_challenge_method" -> "S256"
-      )
-
-      Uri
-        .parse(provider.authorizationEndpoint)
-        .leftMap(_ => malformed("the discovery document's authorization_endpoint is not a valid URL"))
-        .flatMap { uri =>
-          Either.cond(
-            !OidcRelyingParty.hasReservedAuthorizationParam(uri),
-            uri.addParams(parameters*).toString,
-            malformed(
-              "the discovery document's authorization_endpoint must not pre-populate reserved OIDC query parameters"
-            )
-          )
-        }
-    }
+        .map(_.flatMap(body => OidcDiscovery.parse(body, allowHttpEndpoints).leftMap(malformed)))
 
     // ---------------------------------------------------------------------------------------------
     // The token exchange
@@ -424,22 +337,31 @@ object OidcRelyingParty {
         case Right(resolved) =>
           validator.verifySignature(resolved.value, idToken) match {
             case Right(claims) => validator.identityOf(claims, nonce, now).pure[F]
-            case Left(error) =>
-              resolved match {
-                case OidcSingleFlight.Resolution.Cached(cachedSet) =>
-                  // Key rotation recovery: if verification failed against a cached JWKS, bypass the cache
-                  // once (subject to cooldown) to fetch freshly published keys and retry verification once.
-                  forceRefreshKeys(provider).map {
-                    case Left(refreshError) => refreshError.asLeft[Identity]
-                    case Right(OidcSingleFlight.Resolution.Cached(freshKeys)) if freshKeys eq cachedSet =>
-                      error.asLeft[Identity]
-                    case Right(fresh) =>
-                      validator
-                        .verifySignature(fresh.value, idToken)
-                        .flatMap(claims => validator.identityOf(claims, nonce, now))
-                  }
-                case OidcSingleFlight.Resolution.Fresh(_) => error.asLeft[Identity].pure[F]
-              }
+            case Left(error) => retryWithFreshKeys(provider, resolved, idToken, nonce, now, error)
+          }
+      }
+
+    private def retryWithFreshKeys(
+        provider: Discovered,
+        resolved: OidcSingleFlight.Resolution[JWKSet],
+        idToken: String,
+        nonce: String,
+        now: Instant,
+        initialError: KuiError
+    ): F[Either[KuiError, Identity]] =
+      resolved match {
+        case OidcSingleFlight.Resolution.Fresh(_) => initialError.asLeft[Identity].pure[F]
+        case OidcSingleFlight.Resolution.Cached(cachedSet) =>
+          // Key rotation recovery: if verification failed against a cached JWKS, bypass the cache
+          // once (subject to cooldown) to fetch freshly published keys and retry verification once.
+          forceRefreshKeys(provider).map {
+            case Left(refreshError) => refreshError.asLeft[Identity]
+            case Right(OidcSingleFlight.Resolution.Cached(freshKeys)) if freshKeys eq cachedSet =>
+              initialError.asLeft[Identity]
+            case Right(fresh) =>
+              validator
+                .verifySignature(fresh.value, idToken)
+                .flatMap(claims => validator.identityOf(claims, nonce, now))
           }
       }
 
@@ -602,118 +524,23 @@ object OidcRelyingParty {
         MessageDigest.getInstance("SHA-256").digest(verifier.getBytes(StandardCharsets.UTF_8))
       )
 
-  /** OIDC authorization request parameters owned by KUI that a discovery `authorization_endpoint` must not
-    * pre-populate in its own query string.
-    */
-  private val ReservedAuthorizationParams: Set[String] = Set(
-    "redirect_uri",
-    "state",
-    "nonce",
-    "client_id",
-    "response_type",
-    "scope",
-    "code_challenge",
-    "code_challenge_method"
-  )
-
-  private val MaxLogFieldLength: Int = 512
-  private val LogTruncatedSuffix: String = "...(truncated)"
-
   private[infrastructure] def hasReservedAuthorizationParam(uri: Uri): Boolean =
-    uri.querySegments.exists {
-      case Uri.QuerySegment.KeyValue(key, _, _, _) =>
-        ReservedAuthorizationParams.contains(key.toLowerCase(Locale.ROOT))
-      case Uri.QuerySegment.Value(key, _) =>
-        ReservedAuthorizationParams.contains(key.toLowerCase(Locale.ROOT))
-      case Uri.QuerySegment.Plain(raw, _) =>
-        raw.split('&').exists { part =>
-          val key = part.takeWhile(_ != '=')
-          ReservedAuthorizationParams.contains(key.toLowerCase(Locale.ROOT))
-        }
-    }
+    OidcDiscovery.hasReservedAuthorizationParam(uri)
 
-  private[infrastructure] def sanitizeLogField(raw: String, maxLength: Int = MaxLogFieldLength): String = {
-    val truncated = raw.length > maxLength
-    val bounded =
-      if !truncated then raw
-      else {
-        val limit =
-          if maxLength > 0 && Character.isHighSurrogate(raw.charAt(maxLength - 1)) then maxLength - 1
-          else maxLength
-        raw.take(limit)
-      }
-    val escaped = if bounded.exists(isUnsafeLogChar) then escapeLogField(bounded) else bounded
-    if truncated then s"$escaped$LogTruncatedSuffix" else escaped
-  }
+  private[infrastructure] def sanitizeLogField(
+      raw: String,
+      maxLength: Int = LogTextSanitizer.MaxFieldLength
+  ): String =
+    LogTextSanitizer.sanitize(raw, maxLength)
 
-  private def isUnsafeLogChar(ch: Char): Boolean =
-    ch < 0x20 || ch == 0x7f || (ch >= 0x80 && ch <= 0x9f) || ch == '\u2028' || ch == '\u2029'
-
-  private def escapeLogField(value: String): String = {
-    val builder = new java.lang.StringBuilder(value.length + 16)
-    value.foreach {
-      case '\r' => val _ = builder.append("\\r")
-      case '\n' => val _ = builder.append("\\n")
-      case '\t' => val _ = builder.append("\\t")
-      case c if isUnsafeLogChar(c) => val _ = builder.append(f"\\u${c.toInt}%04x")
-      case c => val _ = builder.append(c)
-    }
-    builder.toString
-  }
-
-  /** Validates a URL published in an OIDC discovery document before it is cached or handed to a browser or
-    * HTTP client.
-    */
+  /** Compatibility shim delegating to [[OidcDiscovery.validateEndpoint]]. */
   private[infrastructure] def validateDiscoveryEndpoint(
       field: String,
       raw: String,
       allowHttp: Boolean,
-      allowFragment: Boolean
+      @unused allowFragment: Boolean = false
   ): Either[String, Uri] =
-    if raw.trim.isEmpty then Left(s"the discovery document's $field is blank")
-    else if raw.exists(ch =>
-        Character.isISOControl(ch) || ch == '\u2028' || ch == '\u2029' || ch.isWhitespace
-      )
-    then Left(s"the discovery document's $field contains control or whitespace characters")
-    else if !allowFragment && raw.contains('#') then
-      Left(s"the discovery document's $field must not contain a fragment")
-    else
-      for {
-        javaUri <- Either
-          .catchNonFatal(new URI(raw))
-          .leftMap(_ => s"the discovery document's $field is not a valid URL")
-        _ <- Either.cond(
-          !Option(javaUri.getRawAuthority).exists(_.endsWith(":")) &&
-            (javaUri.getPort == -1 || (javaUri.getPort >= 1 && javaUri.getPort <= 65535)),
-          (),
-          s"the discovery document's $field specifies an invalid port"
-        )
-        uri <- Uri.parse(raw).leftMap(_ => s"the discovery document's $field is not a valid URL")
-        _ <- Either.cond(
-          uri.port.forall(port => port >= 1 && port <= 65535),
-          (),
-          s"the discovery document's $field specifies an invalid port"
-        )
-        _ <- Either.cond(
-          uri.scheme.map(_.toLowerCase(Locale.ROOT)).exists {
-            case "https" => true
-            case "http" => allowHttp
-            case _ => false
-          },
-          (),
-          s"the discovery document's $field uses a disallowed URL scheme"
-        )
-        _ <- Either.cond(
-          uri.authority.exists(auth => auth.host.trim.nonEmpty && auth.userInfo.isEmpty),
-          (),
-          s"the discovery document's $field must have a non-empty host and no userinfo"
-        )
-        _ <- Either.cond(
-          allowFragment || uri.fragmentSegment.isEmpty,
-          (),
-          s"the discovery document's $field must not contain a fragment"
-        )
-      } yield uri
+    OidcDiscovery.validateEndpoint(field, raw, allowHttp)
 }
 
 /** The port a deployment with no provider configured gets.

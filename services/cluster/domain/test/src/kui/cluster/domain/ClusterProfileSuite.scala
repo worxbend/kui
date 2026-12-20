@@ -119,6 +119,43 @@ final class ClusterProfileSuite extends KuiSuite {
     assert(restrictions.exists(_.contains("more than once")), restrictions.toString)
   }
 
+  test("rejectsControlCharactersInPropertyKeysAndValuesWithoutEchoingRawContent") {
+    val controlKeys = List(
+      "sasl.jaas.config\u007f",
+      "sasl.jaas.config\n",
+      "metadata.max.age.ms\r",
+      "bad\u0000key",
+      "bad\tkey"
+    )
+    controlKeys.foreach { key =>
+      val result = build(properties = ClientProperties((key, PropertyValue.Plain("canary-val"))))
+      val restrictions = result.left.toOption.toList.flatMap(_.details.flatMap(_.restrictions))
+
+      assertEquals(fieldsOf(result).distinct, List("properties"), s"'$key' must be refused")
+      assert(
+        restrictions.forall(r => !r.contains(key) && !r.contains("canary-val")),
+        s"control key or value must not be echoed: $restrictions"
+      )
+    }
+
+    val controlValues = List(
+      ("metadata.max.age.ms", PropertyValue.Plain("100\ncanary")),
+      ("metadata.max.age.ms", PropertyValue.Plain("100\u007fcanary")),
+      ("ssl.truststore.password", PropertyValue.Sensitive(Secret("secret\rcanary"))),
+      ("ssl.truststore.password", PropertyValue.Sensitive(Secret("secret\u0000canary")))
+    )
+    controlValues.foreach { case (key, value) =>
+      val result = build(properties = ClientProperties((key, value)))
+      val restrictions = result.left.toOption.toList.flatMap(_.details.flatMap(_.restrictions))
+
+      assertEquals(fieldsOf(result), List("properties"), s"control value for '$key' must be refused")
+      assert(
+        restrictions.forall(r => !r.contains("canary") && !r.contains("secret")),
+        s"property value must never be echoed: $restrictions"
+      )
+    }
+  }
+
   test("acceptsANonReservedPropertyKey") {
     assert(build(properties = ClientProperties(("reconnect.backoff.ms", PropertyValue.Plain("100")))).isRight)
   }
@@ -130,6 +167,7 @@ final class ClusterProfileSuite extends KuiSuite {
 
   test("versionOrderingAndNext") {
     assertEquals(ProfileVersion.Static.next.value, 1L)
+    assertEquals(ProfileVersion.unsafe(Long.MaxValue).next.value, Long.MaxValue)
     assert(ProfileVersion.from(-1L).isLeft)
     assert(ProfileVersion.from(0L).isRight)
     assert(Ordering[ProfileVersion].lt(ProfileVersion.Static, ProfileVersion.Static.next))

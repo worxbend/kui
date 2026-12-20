@@ -4,6 +4,8 @@ import java.time.Instant
 
 import cats.effect.IO
 import cats.effect.kernel.{Deferred, Ref}
+import cats.syntax.all.*
+import org.typelevel.log4cats.StructuredLogger
 
 import kui.consumer.domain.*
 import kui.consumer.domain.fixtures.GroupFixtures
@@ -13,7 +15,7 @@ import kui.kernel.{GroupId, Offset, Secret, TopicPartition}
 import kui.security.Principal
 import kui.security.audit.{AuditPrincipal, MutationKind, MutationOutcome}
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** The first destructive operation in the product, and the three substitutes it ships with (ADR-047).
   *
@@ -907,6 +909,57 @@ final class MutationSuite extends KuiIOSuite {
       assertEquals(foreignOffsets.left.map(_.code), Left(ErrorCode.Validation))
       assertEquals(outOfScopeOffsets.left.map(_.code), Left(ErrorCode.Validation))
       assertEquals(called, 0, "offsetWindow must not be queried for invalid scopes or out-of-scope targets")
+    }
+  }
+
+  test(
+    "failing or synchronously throwing operational loggers do not abort plan, deleteGroup, or deleteOffsets"
+  ) {
+    val throwingLogger: StructuredLogger[IO] = new StructuredLogger[IO] {
+      private def boom: IO[Unit] = throw new RuntimeException("sync logger crash")
+      def trace(message: => String): IO[Unit] = boom
+      def debug(message: => String): IO[Unit] = boom
+      def info(message: => String): IO[Unit] = boom
+      def warn(message: => String): IO[Unit] = boom
+      def error(message: => String): IO[Unit] = boom
+      def trace(t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(t: Throwable)(message: => String): IO[Unit] = boom
+      def info(t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(t: Throwable)(message: => String): IO[Unit] = boom
+      def error(t: Throwable)(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+    }
+
+    val loggers: List[StructuredLogger[IO]] = List(
+      new FailingStructuredLogger[IO](new RuntimeException("async logger crash")),
+      throwingLogger
+    )
+
+    loggers.traverse_ { brokenLogger =>
+      for {
+        rigged <- rig(emptyGroup)
+        (port, _, guard, _) = rigged
+        profiles <- ConsumerRig.profiles(readOnly = false)
+        reset = OffsetResetUseCase.make[IO](_ => port, guard, profiles, tokens, brokenLogger)
+        deleteGroup = DeleteGroupUseCase.make[IO](_ => port, guard, brokenLogger)
+        deleteOffsets = DeleteOffsetsUseCase.make[IO](_ => port, guard, brokenLogger)
+        planned <- reset.plan(ConsumerRig.Cluster, group, scope, ResetSpec.ToEarliest)
+        deletedOffsets <- deleteOffsets.delete(Caller, ConsumerRig.Cluster, group, GroupFixtures.Orders)
+        deletedGroup <- deleteGroup.delete(Caller, ConsumerRig.Cluster, group)
+      } yield {
+        assert(planned.isRight, s"plan failed with broken logger: $planned")
+        assertEquals(deletedOffsets.map(_.partitions), Right(Set(GroupFixtures.partition(0))))
+        assertEquals(deletedGroup, Right(()))
+      }
     }
   }
 }

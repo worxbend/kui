@@ -3,10 +3,10 @@ package kui.cluster.application
 import cats.Monad
 import cats.syntax.all.*
 
-import kui.cluster.domain.{UiSettingsPrincipal, UiSettingsRepository}
+import kui.cluster.domain.{UiPrincipalKind, UiSettingsPrincipal, UiSettingsRepository}
 import kui.kernel.ClusterId
 import kui.kernel.error.KuiError
-import kui.security.Principal
+import kui.security.{Principal, PrincipalKind}
 
 type AppearanceTheme = kui.cluster.domain.AppearanceTheme
 val AppearanceTheme: kui.cluster.domain.AppearanceTheme.type = kui.cluster.domain.AppearanceTheme
@@ -51,8 +51,15 @@ object UiSettingsStore {
   /** Adapts the domain's pure [[UiSettingsRepository]] port to the application's `Principal` boundary. */
   def fromRepository[F[_]](repository: UiSettingsRepository[F]): UiSettingsStore[F] =
     new UiSettingsStore[F] {
+      private def kindOf(kind: PrincipalKind): UiPrincipalKind = kind match {
+        case PrincipalKind.Session => UiPrincipalKind.Session
+        case PrincipalKind.Bearer => UiPrincipalKind.Bearer
+        case PrincipalKind.System => UiPrincipalKind.System
+        case PrincipalKind.Anonymous => UiPrincipalKind.Anonymous
+      }
+
       private def keyOf(principal: Principal): UiSettingsPrincipal =
-        UiSettingsPrincipal(principal.kind.wire, principal.name)
+        UiSettingsPrincipal.of(kindOf(principal.kind), principal.name)
 
       def get(cluster: ClusterId, principal: Principal): F[Either[KuiError, Option[UiAppearance]]] =
         repository.get(cluster, keyOf(principal))
@@ -117,6 +124,10 @@ final class UiSettingsUseCase[F[_]: Monad](
   ): F[Either[KuiError, MessageBrowserSettings]] =
     registry.resolve(cluster).flatMap {
       case Left(error) => error.asLeft[MessageBrowserSettings].pure[F]
-      case Right(_) => store.putMessageBrowser(cluster, principal, settings)
+      case Right(_) =>
+        MessageBrowserSettings.from(settings.pageSize, settings.mode) match {
+          case Left(error) => (error: KuiError).asLeft[MessageBrowserSettings].pure[F]
+          case Right(valid) => store.putMessageBrowser(cluster, principal, valid)
+        }
     }
 }

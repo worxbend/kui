@@ -152,15 +152,9 @@ final class ClusterSerdeSource[F[_]](
               )
 
           case Right(primary) =>
-            for {
-              fallback <- serdes.fallback.deserializer(topic, target)
-              outcome <- Deserializers.withFallback(primary, fallback, Nil, bytes)
-              _ <- outcome match {
-                case (_, Some(_)) => record(metrics.deserializeFailed(serde.name, target, topic))
-                case (_, None) => sync.unit
-              }
-            } yield outcome match {
-              case (result, None) => (rendered(result, serde.name, absent = bytes.isEmpty), skipped)
+            Deserializers.attempt(primary, Nil, bytes).flatMap {
+              case Right(result) =>
+                (rendered(result, serde.name, absent = bytes.isEmpty), skipped).pure[F]
               // The text on the record is the fallback's, so the serde named on it is the fallback's too:
               // `serde` answers "what produced this text?", and the failure beside it answers "what did I
               // configure wrongly?" — attributing to the unavailable or failed serde, never the fallback.
@@ -169,11 +163,14 @@ final class ClusterSerdeSource[F[_]](
               // the whole point of it: "the SchemaRegistry serde is configured for this topic and could not
               // be used - the registry could not be reached" names the thing an operator can fix, while "the
               // payload is not valid UTF-8" describes the consequence and points at the data.
-              case (result, Some(failure)) =>
-                (
-                  rendered(result, serdes.fallback.name, absent = bytes.isEmpty),
-                  skipped.orElse(Some(DecodeError(target, failure.serde, failure.cause)))
-                )
+              case Left(failure) =>
+                record(metrics.deserializeFailed(serde.name, target, topic)) >>
+                  fallbackOnly(serdes, topic, target, bytes).map((decoded, _) =>
+                    (
+                      decoded,
+                      skipped.orElse(Some(DecodeError(target, failure.serde, failure.cause)))
+                    )
+                  )
             }
         }
     }
@@ -243,7 +240,9 @@ final class ClusterSerdeSource[F[_]](
       text = result.text,
       kind = result.kind,
       serde = serde,
-      properties = result.properties.map((key, value) => key -> asText(value)),
+      properties =
+        if result.properties.isEmpty then Map.empty
+        else result.properties.map((key, value) => key -> asText(value)),
       absent = absent
     )
 

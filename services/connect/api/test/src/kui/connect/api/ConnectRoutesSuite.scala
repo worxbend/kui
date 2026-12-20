@@ -3,14 +3,17 @@ package kui.connect.api
 import cats.effect.IO
 import cats.syntax.all.*
 import munit.CatsEffectSuite
+import org.typelevel.log4cats.StructuredLogger
 import org.typelevel.otel4s.metrics.MeterProvider
 
 import kui.connect.application.{ConnectUseCases, ConnectorOperationSink, MutationGuard}
 import kui.connect.contract.ConnectEndpoints
 import kui.connect.domain.{ConnectorFacts, ConnectorOperation}
+import kui.contracts.capability.{ClusterCapability, ServiceCapabilities}
 import kui.http.principal.{PrincipalVerification, RbacGuard}
+import kui.kernel.ClusterId
 import kui.security.rbac.*
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** The four routes, answered end to end: the interceptor chain, the principal check, the permission guard,
   * the use case, the worker and the mapping onto the wire.
@@ -656,6 +659,55 @@ final class ConnectRoutesSuite extends CatsEffectSuite {
         assertEquals(badPrincipal.code.code, 401, badPrincipal.body)
         assertEquals(body(badPrincipal).hcursor.get[String]("code"), Right("KUI-UNAUTHENTICATED"))
         assertEquals(asked, Nil)
+      }
+    }
+  }
+
+  test("capabilityDocument falls back to empty clusters even when report and logger both fail or throw") {
+    val throwingLogger: StructuredLogger[IO] = new StructuredLogger[IO] {
+      private def boom: IO[Unit] = throw new RuntimeException("sync log sink failure")
+      def trace(message: => String): IO[Unit] = boom
+      def debug(message: => String): IO[Unit] = boom
+      def info(message: => String): IO[Unit] = boom
+      def warn(message: => String): IO[Unit] = boom
+      def error(message: => String): IO[Unit] = boom
+      def trace(t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(t: Throwable)(message: => String): IO[Unit] = boom
+      def info(t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(t: Throwable)(message: => String): IO[Unit] = boom
+      def error(t: Throwable)(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+    }
+
+    val asyncFailCaps: ConnectCapabilities[IO] = new ConnectCapabilities[IO] {
+      def report: IO[Map[ClusterId, ClusterCapability]] = IO.raiseError(new RuntimeException("async boom"))
+    }
+    val syncThrowCaps: ConnectCapabilities[IO] = new ConnectCapabilities[IO] {
+      def report: IO[Map[ClusterId, ClusterCapability]] = throw new RuntimeException("sync boom")
+    }
+
+    val expected = ServiceCapabilities(ConnectApi.Id, Map.empty)
+    val loggers = List(
+      new FailingStructuredLogger[IO](new RuntimeException("async logger failure")),
+      throwingLogger
+    )
+
+    loggers.traverse_ { brokenLogger =>
+      for {
+        fromAsync <- ConnectApi.capabilityDocument[IO](asyncFailCaps, brokenLogger)
+        fromSync <- ConnectApi.capabilityDocument[IO](syncThrowCaps, brokenLogger)
+      } yield {
+        assertEquals(fromAsync, expected)
+        assertEquals(fromSync, expected)
       }
     }
   }

@@ -4,7 +4,7 @@ import java.time.Instant
 import java.util.concurrent.CancellationException
 
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
-import scala.util.control.NoStackTrace
+import scala.util.control.{NoStackTrace, NonFatal}
 
 import cats.data.NonEmptyList
 import cats.effect.kernel.{Async, Clock, Outcome, Poll, Ref, Resource}
@@ -572,20 +572,54 @@ object SttpServiceClient {
         case None => sendWithOpenTimeout(transport, request, poll)
         case Some(tracer) =>
           val spanName = s"${request.method.method} ${service.value}"
-          tracer
-            .spanBuilder(spanName)
-            .withSpanKind(SpanKind.Client)
-            .build
-            .use { span =>
-              val propagated = withTraceparent(request, span)
-              sendWithOpenTimeout(transport, propagated, poll).guaranteeCase { exit =>
-                streamOpenOutcome(exit).flatMap(value =>
-                  span.addAttributes(
-                    Attribute(MetricNames.Attr.Upstream, service.value),
-                    Attribute(MetricNames.Attr.Outcome, value.wire)
-                  )
-                )
-              }
+          Async[F]
+            .defer(
+              tracer
+                .spanBuilder(spanName)
+                .withSpanKind(SpanKind.Client)
+                .build
+                .resource
+                .allocatedCase
+            )
+            .attempt
+            .flatMap {
+              case Left(NonFatal(_)) =>
+                sendWithOpenTimeout(transport, request, poll)
+              case Left(fatal) =>
+                Async[F].raiseError(fatal)
+              case Right((spanRes, release)) =>
+                val span = spanRes.span
+                val propagated =
+                  try withTraceparent(request, span)
+                  catch { case NonFatal(_) => request }
+                val send =
+                  try spanRes.trace(sendWithOpenTimeout(transport, propagated, poll))
+                  catch { case NonFatal(_) => sendWithOpenTimeout(transport, propagated, poll) }
+
+                send.guaranteeCase { exit =>
+                  val recordAttrs = Async[F]
+                    .defer(
+                      streamOpenOutcome(exit).flatMap(value =>
+                        span.addAttributes(
+                          Attribute(MetricNames.Attr.Upstream, service.value),
+                          Attribute(MetricNames.Attr.Outcome, value.wire)
+                        )
+                      )
+                    )
+                    .recover { case NonFatal(_) => () }
+
+                  val exitCase = exit match {
+                    case Outcome.Succeeded(_) => Resource.ExitCase.Succeeded
+                    case Outcome.Errored(error) => Resource.ExitCase.Errored(error)
+                    case Outcome.Canceled() => Resource.ExitCase.Canceled
+                  }
+
+                  val releaseSpan = Async[F]
+                    .defer(release(exitCase))
+                    .recover { case NonFatal(_) => () }
+
+                  recordAttrs *> releaseSpan
+                }
             }
       }
 

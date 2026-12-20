@@ -1,5 +1,7 @@
 package kui.message.infrastructure
 
+import scala.annotation.tailrec
+
 import cats.Monad
 import cats.syntax.all.*
 
@@ -173,23 +175,37 @@ object ConfiguredRecordMasking {
 
   /** The record's headers, masked by name against the same field rules.
     *
-    * Rendered headers are an ordered list here and a `Map` in the engine, because the engine states the rule
-    * once for every caller and this service keeps the order a producer wrote. The conversion is by name, and
-    * a header the engine dropped — a `remove` rule matching its name — disappears from the list, which is the
-    * same thing `remove` does to an object key.
+    * Rendered headers are an ordered list here and a `Map` in the engine's bulk API, because the engine
+    * states the rule once for every caller and this service keeps the order a producer wrote. Each header is
+    * evaluated directly by name via [[MaskingEngine.TopicMask.maskHeader]], so a header the engine dropped —
+    * a `remove` rule matching its name — disappears from the list, which is the same thing `remove` does to
+    * an object key.
     *
-    * Duplicate header names are legal in Kafka and survive this: the engine is asked about the *name*, so two
-    * headers sharing one are masked identically, and neither is lost to the `Map` the engine takes because
-    * each is converted on its own.
+    * Duplicate header names are legal in Kafka and survive this: the engine is asked about each header's
+    * *name* directly, so two headers sharing one are masked identically and neither is lost.
     */
   private def maskHeaders(
       topicMask: MaskingEngine.TopicMask,
       headers: List[RenderedHeader]
   ): List[RenderedHeader] =
-    headers.flatMap { header =>
-      topicMask
-        .maskHeaders(Map(header.key -> header.value))
-        .get(header.key)
-        .map(masked => RenderedHeader(header.key, masked))
+    if headers.isEmpty then Nil
+    else {
+      val builder = List.newBuilder[RenderedHeader]
+
+      @tailrec
+      def loop(remaining: List[RenderedHeader]): List[RenderedHeader] =
+        remaining match {
+          case Nil => builder.result()
+          case header :: tail =>
+            topicMask.maskHeader(header.key, header.value) match {
+              case None => ()
+              case Some(masked) =>
+                val _ =
+                  builder += (if masked eq header.value then header else RenderedHeader(header.key, masked))
+            }
+            loop(tail)
+        }
+
+      loop(headers)
     }
 }

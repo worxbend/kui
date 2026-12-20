@@ -107,7 +107,7 @@ object TopicRoutes {
           else listDefaults.defaultSearchMode
         val effectivePageSize =
           if queryParams.contains(TopicQueryCodecs.PageSizeParam) then params.page.pageSize
-          else listDefaults.defaultPageSize
+          else listDefaults.effectiveDefaultPageSize
 
         if effectivePageSize.value > listDefaults.maxPageSize.value then {
           val max = listDefaults.maxPageSize.value

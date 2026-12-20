@@ -1,7 +1,7 @@
 package kui.ksql.infrastructure
 
-import cats.Applicative
 import cats.syntax.all.*
+import cats.{Applicative, Monad}
 
 import kui.config.ClusterConfig
 import kui.kernel.ClusterId
@@ -33,16 +33,27 @@ final class ConfiguredKsqlSource[F[_]: Applicative](
 ) extends ClusterKsqlSource[F] {
 
   private val views: List[KsqlProfileView] = ConfiguredKsqlSource.profilesOf(clusters)
+  private val byId: Map[ClusterId, KsqlProfileView] = views.map(view => view.cluster -> view).toMap
 
   def profileOf(cluster: ClusterId): F[Either[KuiError, KsqlProfileView]] =
-    views
-      .find(_.cluster == cluster)
+    byId
+      .get(cluster)
       .toRight(ApplicationError.NotFound("cluster", cluster.value, ErrorCode.ClusterNotFound): KuiError)
       .pure[F]
 
   def all: F[List[KsqlProfileView]] = views.pure[F]
 
   def client(cluster: ClusterId): F[Option[KsqlClient[F]]] = clients.get(cluster).pure[F]
+
+  override def resolve(
+      cluster: ClusterId
+  )(using monad: Monad[F]): F[Either[KuiError, (KsqlProfileView, Option[KsqlClient[F]])]] =
+    monad.pure(
+      byId
+        .get(cluster)
+        .toRight(ApplicationError.NotFound("cluster", cluster.value, ErrorCode.ClusterNotFound): KuiError)
+        .map(view => (view, clients.get(cluster)))
+    )
 }
 
 object ConfiguredKsqlSource {

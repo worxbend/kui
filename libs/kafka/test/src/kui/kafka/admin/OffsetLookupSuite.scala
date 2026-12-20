@@ -2,13 +2,13 @@ package kui.kafka.admin
 
 import java.lang.reflect.{InvocationHandler, Method, Proxy}
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.{CopyOnWriteArrayList, LinkedBlockingQueue}
+import java.util.concurrent.{CompletableFuture, ConcurrentLinkedQueue, CopyOnWriteArrayList}
 
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
-import cats.effect.{Deferred, IO, Ref, Resource}
-import cats.syntax.all.*
+import cats.effect.testkit.TestControl
+import cats.effect.{IO, Ref, Resource}
 import org.apache.kafka.clients.admin.{
   Admin,
   DescribeTopicsResult,
@@ -96,24 +96,17 @@ final class OffsetLookupSuite extends KuiIOSuite {
   private def lookupWith(
       partitions: List[TopicPartitionInfo],
       offsets: Map[KafkaTopicPartition, Long]
-  ): IO[(OffsetLookup[IO], Ref[IO, Int])] =
-    Ref.of[IO, Int](0).map { calls =>
+  ): IO[(OffsetLookup[IO], IO[Int])] =
+    IO(new AtomicInteger(0)).map { calls =>
       val admin: Admin = StubAdmin {
         case "describeTopics" => describeTopics(partitions)
         case "listOffsets" =>
-          calls.update(_ + 1).unsafeRunSyncHere()
+          val _ = calls.incrementAndGet()
           listOffsets(offsets)
       }
 
-      (OffsetLookup.make[IO](StubAdmin.pool(admin)), calls)
+      (OffsetLookup.make[IO](StubAdmin.pool(admin)), IO(calls.get()))
     }
-
-  extension (io: IO[Unit]) {
-    private def unsafeRunSyncHere(): Unit = {
-      import cats.effect.unsafe.implicits.global
-      io.unsafeRunSync()
-    }
-  }
 
   test("a leaderless partition is filtered out before the request and returned as a skip") {
     for {
@@ -123,7 +116,7 @@ final class OffsetLookupSuite extends KuiIOSuite {
       )
       (lookup, calls) = pair
       answer <- lookup.endOffsets(connection, Set(partition(0), partition(1)))
-      made <- calls.get
+      made <- calls
     } yield {
       assertEquals(answer.map(_.values), Right(Map(partition(0) -> Offset.unsafe(100L))))
       assertEquals(answer.map(_.skipped), Right(Map(partition(1) -> SkipReason.NoLeader)))
@@ -136,7 +129,7 @@ final class OffsetLookupSuite extends KuiIOSuite {
       pair <- lookupWith(List(info(0, hasLeader = false)), Map.empty)
       (lookup, calls) = pair
       answer <- lookup.endOffsets(connection, Set(partition(0)))
-      made <- calls.get
+      made <- calls
     } yield {
       assertEquals(answer.map(_.values), Right(Map.empty[TopicPartition, Offset]))
       assertEquals(answer.map(_.skipped), Right(Map(partition(0) -> SkipReason.NoLeader)))
@@ -203,7 +196,7 @@ final class OffsetLookupSuite extends KuiIOSuite {
       (lookup, calls) = pair
       offline <- lookup.leaderless(connection, Set(partition(0)))
       answer <- lookup.endOffsets(connection, Set(partition(0)))
-      made <- calls.get
+      made <- calls
     } yield {
       assertEquals(offline, Right(Set(partition(0))))
       assertEquals(answer.map(_.skipped), Right(Map(partition(0) -> SkipReason.NoLeader)))
@@ -472,7 +465,7 @@ final class OffsetLookupSuite extends KuiIOSuite {
     for {
       pending0 <- IO(new KafkaFutureImpl[ListOffsetsResult.ListOffsetsResultInfo]())
       pending1 <- IO(new KafkaFutureImpl[ListOffsetsResult.ListOffsetsResultInfo]())
-      called <- Deferred[IO, Unit]
+      called <- IO(new CompletableFuture[Unit]())
       offsets = listOffsetsMap(
         Map(
           kafkaPartition(0) -> pending0,
@@ -483,11 +476,11 @@ final class OffsetLookupSuite extends KuiIOSuite {
         case "describeTopics" =>
           describeTopics(List(info(0, hasLeader = true), info(1, hasLeader = true)))
         case "listOffsets" =>
-          called.complete(()).void.unsafeRunSyncHere()
+          val _ = called.complete(())
           offsets
       }
       fiber <- OffsetLookup.make[IO](StubAdmin.pool(admin)).endOffsets(serialConn, Set(p0, p1)).start
-      _ <- called.get
+      _ <- IO.fromCompletableFuture(IO.pure(called))
       _ <- fiber.cancel
       p0Cancelled <- IO(pending0.isCancelled)
       p1Cancelled <- IO(pending1.isCancelled)
@@ -511,8 +504,8 @@ final class OffsetLookupSuite extends KuiIOSuite {
   // ---------------------------------------------------------------- shared-metadata multi-spec queries
 
   private def multiSpecAdmin(
-      describeCalls: Ref[IO, Int],
-      listCalls: Ref[IO, Int],
+      describeCalls: AtomicInteger,
+      listCalls: AtomicInteger,
       partitions: List[TopicPartitionInfo],
       earliest: Map[KafkaTopicPartition, Long],
       latest: Map[KafkaTopicPartition, Long],
@@ -525,10 +518,10 @@ final class OffsetLookupSuite extends KuiIOSuite {
         new InvocationHandler {
           def invoke(proxy: Any, method: Method, args: Array[AnyRef] | Null): AnyRef =
             if method.getName == "describeTopics" then {
-              describeCalls.update(_ + 1).unsafeRunSyncHere()
+              val _ = describeCalls.incrementAndGet()
               describeTopics(partitions)
             } else if method.getName == "listOffsets" then {
-              listCalls.update(_ + 1).unsafeRunSyncHere()
+              val _ = listCalls.incrementAndGet()
               val request = Option(args)
                 .flatMap(_.headOption)
                 .collect { case map: java.util.Map[?, ?] => map.asScala.toMap }
@@ -552,8 +545,8 @@ final class OffsetLookupSuite extends KuiIOSuite {
 
   test("offsetBounds runs describeTopics once and shares metadata across end and beginning lookups") {
     for {
-      describeCalls <- Ref.of[IO, Int](0)
-      listCalls <- Ref.of[IO, Int](0)
+      describeCalls <- IO(new AtomicInteger(0))
+      listCalls <- IO(new AtomicInteger(0))
       admin = multiSpecAdmin(
         describeCalls = describeCalls,
         listCalls = listCalls,
@@ -563,8 +556,8 @@ final class OffsetLookupSuite extends KuiIOSuite {
       )
       lookup = OffsetLookup.make[IO](StubAdmin.pool(admin))
       bounds <- lookup.offsetBounds(connection, Set(partition(0), partition(1)))
-      describes <- describeCalls.get
-      lists <- listCalls.get
+      describes <- IO(describeCalls.get())
+      lists <- IO(listCalls.get())
     } yield {
       assertEquals(describes, 1, "offsetBounds must issue exactly one describeTopics sweep")
       assertEquals(lists, 2, "offsetBounds must issue one latest and one earliest listOffsets sweep")
@@ -577,8 +570,8 @@ final class OffsetLookupSuite extends KuiIOSuite {
 
   test("offsetBounds makes no calls for empty partitions and no listOffsets when all are leaderless") {
     for {
-      describeCalls <- Ref.of[IO, Int](0)
-      listCalls <- Ref.of[IO, Int](0)
+      describeCalls <- IO(new AtomicInteger(0))
+      listCalls <- IO(new AtomicInteger(0))
       admin = multiSpecAdmin(
         describeCalls = describeCalls,
         listCalls = listCalls,
@@ -588,10 +581,10 @@ final class OffsetLookupSuite extends KuiIOSuite {
       )
       lookup = OffsetLookup.make[IO](StubAdmin.pool(admin))
       emptyBounds <- lookup.offsetBounds(connection, Set.empty)
-      describesAfterEmpty <- describeCalls.get
+      describesAfterEmpty <- IO(describeCalls.get())
       offlineBounds <- lookup.offsetBounds(connection, Set(partition(0)))
-      describesAfterOffline <- describeCalls.get
-      listsAfterOffline <- listCalls.get
+      describesAfterOffline <- IO(describeCalls.get())
+      listsAfterOffline <- IO(listCalls.get())
     } yield {
       assertEquals(describesAfterEmpty, 0)
       assertEquals(emptyBounds._1.map(_.isEmpty), Right(true))
@@ -650,8 +643,8 @@ final class OffsetLookupSuite extends KuiIOSuite {
 
   test("offsetWindow runs describeTopics once across leaderless, beginning, end, and optional timestamp") {
     for {
-      describeCalls <- Ref.of[IO, Int](0)
-      listCalls <- Ref.of[IO, Int](0)
+      describeCalls <- IO(new AtomicInteger(0))
+      listCalls <- IO(new AtomicInteger(0))
       admin = multiSpecAdmin(
         describeCalls = describeCalls,
         listCalls = listCalls,
@@ -662,15 +655,15 @@ final class OffsetLookupSuite extends KuiIOSuite {
       )
       lookup = OffsetLookup.make[IO](StubAdmin.pool(admin))
       withoutTs <- lookup.offsetWindow(connection, Set(partition(0), partition(1), partition(2)), None)
-      describesAfterNoTs <- describeCalls.get
-      listsAfterNoTs <- listCalls.get
+      describesAfterNoTs <- IO(describeCalls.get())
+      listsAfterNoTs <- IO(listCalls.get())
       withTs <- lookup.offsetWindow(
         connection,
         Set(partition(0), partition(1), partition(2)),
         Some(1700000000000L)
       )
-      describesAfterTs <- describeCalls.get
-      listsAfterTs <- listCalls.get
+      describesAfterTs <- IO(describeCalls.get())
+      listsAfterTs <- IO(listCalls.get())
     } yield {
       assertEquals(describesAfterNoTs, 1, "offsetWindow(None) must run describeTopics once")
       assertEquals(listsAfterNoTs, 2, "offsetWindow(None) must run earliest and latest listOffsets only")
@@ -706,8 +699,8 @@ final class OffsetLookupSuite extends KuiIOSuite {
 
   test("offsetWindow makes no listOffsets calls when every partition is leaderless") {
     for {
-      describeCalls <- Ref.of[IO, Int](0)
-      listCalls <- Ref.of[IO, Int](0)
+      describeCalls <- IO(new AtomicInteger(0))
+      listCalls <- IO(new AtomicInteger(0))
       admin = multiSpecAdmin(
         describeCalls = describeCalls,
         listCalls = listCalls,
@@ -718,8 +711,8 @@ final class OffsetLookupSuite extends KuiIOSuite {
       )
       lookup = OffsetLookup.make[IO](StubAdmin.pool(admin))
       window <- lookup.offsetWindow(connection, Set(partition(0)), Some(1700000000000L))
-      describes <- describeCalls.get
-      lists <- listCalls.get
+      describes <- IO(describeCalls.get())
+      lists <- IO(listCalls.get())
     } yield {
       assertEquals(describes, 1)
       assertEquals(lists, 0)
@@ -778,77 +771,97 @@ final class OffsetLookupSuite extends KuiIOSuite {
       admin = connection.admin.copy(partitionChunkSize = 1, parallelism = 2)
     )
 
-    def runCapped[A](expectedRpcCount: Int)(invoke: OffsetLookup[IO] => IO[A]): IO[(A, Int)] = {
-      val inFlight = new AtomicInteger(0)
-      val peak = new AtomicInteger(0)
-      val pending = new LinkedBlockingQueue[() => Unit]()
+    def runCapped[A](expectedRpcCount: Int)(invoke: OffsetLookup[IO] => IO[A]): IO[(A, Int)] =
+      TestControl.executeEmbed {
+        val inFlight = new AtomicInteger(0)
+        val peak = new AtomicInteger(0)
+        val pending = new ConcurrentLinkedQueue[() => Unit]()
 
-      val admin = Proxy
-        .newProxyInstance(
-          getClass.getClassLoader,
-          Array(classOf[Admin]),
-          new InvocationHandler {
-            def invoke(proxy: Any, method: Method, args: Array[AnyRef] | Null): AnyRef =
-              if method.getName == "describeTopics" then describeTopics(infos)
-              else if method.getName == "listOffsets" then {
-                val now = inFlight.incrementAndGet()
-                val _ = peak.accumulateAndGet(now, math.max)
-                val request = Option(args)
-                  .flatMap(_.headOption)
-                  .collect { case map: java.util.Map[?, ?] => map.asScala.toMap }
-                  .getOrElse(Map.empty)
-                val futures = request.toList.collect { case (tp: KafkaTopicPartition, spec: OffsetSpec) =>
-                  val future = new KafkaFutureImpl[ListOffsetsResult.ListOffsetsResultInfo]()
-                  val offsetValue = spec match {
-                    case _: OffsetSpec.EarliestSpec => tp.partition.toLong * 10L
-                    case _: OffsetSpec.LatestSpec => tp.partition.toLong * 100L + 50L
-                    case _: OffsetSpec.TimestampSpec => tp.partition.toLong * 50L + 5L
-                    case _ => 0L
+        val admin = Proxy
+          .newProxyInstance(
+            getClass.getClassLoader,
+            Array(classOf[Admin]),
+            new InvocationHandler {
+              def invoke(proxy: Any, method: Method, args: Array[AnyRef] | Null): AnyRef =
+                if method.getName == "describeTopics" then describeTopics(infos)
+                else if method.getName == "listOffsets" then {
+                  val now = inFlight.incrementAndGet()
+                  val _ = peak.accumulateAndGet(now, math.max)
+                  val request = Option(args)
+                    .flatMap(_.headOption)
+                    .collect { case map: java.util.Map[?, ?] => map.asScala.toMap }
+                    .getOrElse(Map.empty)
+                  val futures = request.toList.collect { case (tp: KafkaTopicPartition, spec: OffsetSpec) =>
+                    val future = new KafkaFutureImpl[ListOffsetsResult.ListOffsetsResultInfo]()
+                    val offsetValue = spec match {
+                      case _: OffsetSpec.EarliestSpec => tp.partition.toLong * 10L
+                      case _: OffsetSpec.LatestSpec => tp.partition.toLong * 100L + 50L
+                      case _: OffsetSpec.TimestampSpec => tp.partition.toLong * 50L + 5L
+                      case _ => 0L
+                    }
+                    (tp, future, offsetValue)
                   }
-                  (tp, future, offsetValue)
-                }
-                val _ = pending.offer { () =>
-                  val _ = inFlight.decrementAndGet()
-                  futures.foreach { case (_, future, offsetValue) =>
-                    val _ = future.complete(
-                      new ListOffsetsResult.ListOffsetsResultInfo(
-                        offsetValue,
-                        -1L,
-                        java.util.Optional.empty()
+                  val _ = pending.offer { () =>
+                    val _ = inFlight.decrementAndGet()
+                    futures.foreach { case (_, future, offsetValue) =>
+                      val _ = future.complete(
+                        new ListOffsetsResult.ListOffsetsResultInfo(
+                          offsetValue,
+                          -1L,
+                          java.util.Optional.empty()
+                        )
                       )
-                    )
+                    }
                   }
-                }
-                listOffsetsMap(futures.map { case (tp, future, _) =>
-                  tp -> (future: KafkaFuture[ListOffsetsResult.ListOffsetsResultInfo])
-                }.toMap)
-              } else throw new AssertionError(s"unexpected Admin method ${method.getName}")
-          }
-        )
-        .asInstanceOf[Admin]
+                  listOffsetsMap(futures.map { case (tp, future, _) =>
+                    tp -> (future: KafkaFuture[ListOffsetsResult.ListOffsetsResultInfo])
+                  }.toMap)
+                } else throw new AssertionError(s"unexpected Admin method ${method.getName}")
+            }
+          )
+          .asInstanceOf[Admin]
 
-      val lookup = OffsetLookup.make[IO](StubAdmin.pool(admin))
+        val lookup = OffsetLookup.make[IO](StubAdmin.pool(admin))
 
-      def drain(remaining: Int, held: List[() => Unit]): IO[Unit] =
-        if remaining == 0 then held.traverse_(complete => IO(complete()))
-        else
-          IO.blocking(pending.take()).flatMap { next =>
-            val nextHeld = next :: held
-            if nextHeld.size == 2 then
-              // Hold 2 concurrent RPCs open briefly to verify no 3rd RPC slips past the bulkhead.
-              IO.sleep(15.millis) >>
-                IO(assertEquals(inFlight.get(), 2, "bulkhead allowed more than parallelism=2 RPCs")) >>
-                IO(nextHeld.last()) >>
-                drain(remaining - 1, nextHeld.init)
-            else drain(remaining - 1, nextHeld)
-          }
+        def pollAll(): List[() => Unit] =
+          Iterator.continually(pending.poll()).takeWhile(_ != null).toList
 
-      for {
-        fiber <- invoke(lookup).start
-        _ <- drain(expectedRpcCount, Nil)
-        result <- fiber.joinWithNever
-      } yield (result, peak.get())
-    }
+        def drain(completed: Int, held: List[() => Unit]): IO[Unit] =
+          if completed == expectedRpcCount then
+            IO {
+              assertEquals(held, Nil, "unexpected leftover held RPCs")
+              assert(pending.isEmpty, "unexpected leftover queued RPCs")
+            }
+          else
+            // Under TestControl, virtual time advances only once every runnable fiber has parked
+            // (either awaiting a KafkaFuture or blocked on the shared bulkhead semaphore), proving
+            // deterministically that no 3rd RPC slips past parallelism = 2 in zero wall-clock time.
+            IO.sleep(1.second) >> IO(pollAll()).flatMap { arrived =>
+              val active = held ++ arrived
+              val remaining = expectedRpcCount - completed
+              val expectedActive = math.min(2, remaining)
+              IO {
+                assertEquals(
+                  active.size,
+                  expectedActive,
+                  s"expected $expectedActive active RPCs with $remaining remaining, got ${active.size}"
+                )
+                assertEquals(
+                  inFlight.get(),
+                  expectedActive,
+                  s"bulkhead allowed ${inFlight.get()} concurrent RPCs (limit=2)"
+                )
+              } >>
+                IO(active.head()) >>
+                drain(completed + 1, active.tail)
+            }
+
+        for {
+          fiber <- invoke(lookup).start
+          _ <- drain(completed = 0, held = Nil)
+          result <- fiber.joinWithNever
+        } yield (result, peak.get())
+      }
 
     for {
       boundsOutcome <- runCapped(expectedRpcCount = 8)(_.offsetBounds(cappedConn, parts))

@@ -1,5 +1,7 @@
 package kui.testkit.kafka
 
+import io.circe.Json
+
 import kui.config.ClusterConfig
 import kui.kernel.cluster.*
 import kui.kernel.{ClusterId, Secret}
@@ -36,8 +38,8 @@ object ClusterConfigs {
         s"""      security:
            |        protocol: SASL_PLAINTEXT
            |        mechanism: SCRAM-SHA-512
-           |        username: ${user.username}
-           |        password: ${user.password}
+           |        username: ${yamlScalar(user.username)}
+           |        password: ${yamlScalar(user.password)}
            |""".stripMargin
 
       case KafkaTopology.MutualTls =>
@@ -47,25 +49,27 @@ object ClusterConfigs {
              |        ssl:
              |          verifyHostname: true
              |          truststore:
-             |            location: ${tls.truststore.toAbsolutePath}
-             |            password: ${tls.truststorePassword}
+             |            location: ${yamlScalar(tls.truststore.toAbsolutePath.toString)}
+             |            password: ${yamlScalar(tls.truststorePassword)}
              |            type: PKCS12
              |          keystore:
-             |            location: ${tls.keystore.toAbsolutePath}
-             |            password: ${tls.keystorePassword}
+             |            location: ${yamlScalar(tls.keystore.toAbsolutePath.toString)}
+             |            password: ${yamlScalar(tls.keystorePassword)}
              |            type: PKCS12
-             |          keyPassword: ${tls.keyPassword}
+             |          keyPassword: ${yamlScalar(tls.keyPassword)}
              |""".stripMargin
         }
     }
 
     s"""kui:
        |  clusters:
-       |    - name: ${id.value}
-       |      id: ${id.value}
-       |      bootstrapServers: ${broker.bootstrapServers}
+       |    - name: ${yamlScalar(id.value)}
+       |      id: ${yamlScalar(id.value)}
+       |      bootstrapServers: ${yamlScalar(broker.bootstrapServers)}
        |$security""".stripMargin
   }
+
+  private def yamlScalar(value: String): String = Json.fromString(value).noSpaces
 
   /** ADR-022's typed model for whichever mode the broker is running.
     *

@@ -567,4 +567,80 @@ final class CapabilityReportingServiceClientSuite extends CatsEffectSuite {
       }
     }
   }
+
+  test(
+    "call and reportStreamFailure isolate both F-failing and synchronously throwing reporting errors"
+  ) {
+    val infraErr: KuiError = InfrastructureError.Timeout("cluster", 2000L)
+    val streamErr = new IOException("upstream socket closed")
+    val eagerThrowingRejection = new Exception("bad rejection") with TypedStreamRejection {
+      def error: KuiError = throw new IllegalStateException("sync throw from TypedStreamRejection.error")
+    }
+
+    def runWithRegistryFailure(
+        failEffect: () => IO[Unit]
+    ): IO[
+      (
+          Either[KuiError, ClustersResponse],
+          String,
+          Either[Throwable, Unit],
+          Either[Throwable, Unit],
+          Either[Throwable, Unit],
+          Int
+      )
+    ] =
+      for {
+        shouldFail <- IO(new java.util.concurrent.atomic.AtomicBoolean(false))
+        attempts <- IO(new java.util.concurrent.atomic.AtomicInteger(0))
+        failingRegistry = new CapabilityRegistry[IO] {
+          def snapshot: IO[Map[CapabilityKey, CapabilityState]] = IO.pure(Map.empty)
+          def entries: IO[List[CapabilityEntry]] = IO.pure(Nil)
+          def state(key: CapabilityKey): IO[CapabilityState] = IO.pure(CapabilityState.Available)
+          def changes: Stream[IO, CapabilityChange] = Stream.empty
+          def subscribe: Resource[IO, Stream[IO, CapabilityChange]] = Resource.pure(Stream.empty)
+          def report(key: CapabilityKey, state: CapabilityState, name: Option[String]): IO[Unit] =
+            if shouldFail.get() then {
+              val _ = attempts.incrementAndGet()
+              failEffect()
+            } else IO.unit
+          def probeNow(service: ServiceId): IO[Unit] = IO.unit
+          def attachProbe(probe: ServiceId => IO[Unit]): IO[Unit] = IO.unit
+        }
+        signals <- CapabilitySignals.make[IO](RegistryConfig.Default, failingRegistry, List(serviceId))
+        _ <- IO(shouldFail.set(true))
+        raw = makeRawClient(
+          callAnswer = IO.pure(Left(infraErr)),
+          streamSource = Stream.raiseError[IO](streamErr),
+          streamBytesSource = Some(Stream.raiseError[IO](streamErr))
+        )
+        wrapped = CapabilityReportingServiceClient.wrap[IO](raw, signals)
+        paired <- IO.both(
+          wrapped.call(ClusterEndpoints.listClusters, ())(ctx),
+          IO.sleep(10.millis).as("sibling-ok")
+        )
+        streamOutcome <- wrapped.stream(dummyStreamEndpoint, ())(ctx).compile.drain.attempt
+        bytesOutcome <- wrapped.streamBytes(dummyStreamEndpoint, ())(ctx).compile.drain.attempt
+        eagerOutcome <- CapabilityReportingServiceClient
+          .reportStreamFailure[IO](serviceId, signals, eagerThrowingRejection)
+          .attempt
+        count <- IO(attempts.get())
+      } yield (paired._1, paired._2, streamOutcome, bytesOutcome, eagerOutcome, count)
+
+    val program = for {
+      asyncRes <- runWithRegistryFailure(() => IO.raiseError(new RuntimeException("registry F-failure")))
+      syncRes <- runWithRegistryFailure(() => throw new IllegalStateException("registry sync throw"))
+    } yield (asyncRes, syncRes)
+
+    TestControl.executeEmbed(program).map { case (asyncRes, syncRes) =>
+      List("F-failure" -> asyncRes, "sync-throw" -> syncRes).foreach {
+        case (label, (callAnswer, sibling, streamOutcome, bytesOutcome, eagerOutcome, count)) =>
+          assertEquals(callAnswer, Left(infraErr), label)
+          assertEquals(sibling, "sibling-ok", label)
+          assertSameThrowable(streamOutcome, streamErr)
+          assertSameThrowable(bytesOutcome, streamErr)
+          assertEquals(eagerOutcome, Right(()), label)
+          assertEquals(count, 3, s"$label must attempt reporting on call, stream, and streamBytes")
+      }
+    }
+  }
 }

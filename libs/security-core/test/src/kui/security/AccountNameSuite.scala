@@ -29,4 +29,24 @@ final class AccountNameSuite extends ScalaCheckSuite {
       assertEquals(AccountName.canonical(once), once)
     }
   }
+
+  test("canonical never folds non-ASCII homoglyphs into ASCII while preserving non-ASCII case folding") {
+    // Kelvin sign (U+212A), Turkish dotted I (U+0130), dotless i (U+0131), long s (U+017F)
+    // must remain distinct from ASCII 'k', 'i', 's'.
+    assertEquals(AccountName.canonical("\u212aafka"), "\u212aafka")
+    assertNotEquals(AccountName.canonical("\u212aafka"), AccountName.canonical("kafka"))
+
+    assertEquals(AccountName.canonical("adm\u0130n"), "adm\u0130n")
+    assertNotEquals(AccountName.canonical("adm\u0130n"), AccountName.canonical("admin"))
+
+    assertEquals(AccountName.canonical("adm\u0131n"), "adm\u0131n")
+    assertNotEquals(AccountName.canonical("adm\u0131n"), AccountName.canonical("admin"))
+
+    assertEquals(AccountName.canonical("op\u017f"), "op\u017f")
+    assertNotEquals(AccountName.canonical("op\u017f"), AccountName.canonical("ops"))
+
+    // Ordinary non-ASCII case pairs stay case-folded.
+    assertEquals(AccountName.canonical("  Äpfel  "), "äpfel")
+    assertEquals(AccountName.canonical("ÜBER"), "über")
+  }
 }

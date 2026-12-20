@@ -144,6 +144,11 @@ object TopicOverviewUseCase {
       } yield document
     }
 
+    private def reportTransportFailureBestEffort(service: ServiceId, error: KuiError): F[Unit] =
+      Async[F]
+        .defer(signals.reportTransportFailure(service, error))
+        .recover { case NonFatal(_) => () }
+
     /** The topic section from the upstream answer, the other four from whatever is registered, fetched in
       * parallel so one slow secondary service does not add its timeout onto the others.
       */
@@ -160,7 +165,7 @@ object TopicOverviewUseCase {
           case Left(error) =>
             Async[F]
               .unlessA(CapabilityReportingServiceClient.isReportingTo(topics, signals))(
-                signals.reportTransportFailure(topics.service, error)
+                reportTransportFailureBestEffort(topics.service, error)
               )
               .as(sectionOfError[TopicDetailDto](error, now))
         }
@@ -204,7 +209,7 @@ object TopicOverviewUseCase {
             case Left(error) =>
               Async[F]
                 .unlessA(source.isReportingTo(signals))(
-                  source.service.traverse_(signals.reportTransportFailure(_, error))
+                  source.service.traverse_(reportTransportFailureBestEffort(_, error))
                 )
                 .as(sectionOfError[List[Json]](error, now))
           }

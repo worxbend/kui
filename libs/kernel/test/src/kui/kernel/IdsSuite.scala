@@ -338,4 +338,39 @@ final class IdsSuite extends ScalaCheckSuite {
       assert(ServiceId.from(bad).isLeft, clue = bad)
     }
   }
+
+  test("UserName and RoleName reject blank strings, control characters, and Unicode line separators") {
+    val rejected = List(
+      " ",
+      "   ",
+      "\t",
+      "\u3000",
+      "ada\n",
+      "ada\r\nbob",
+      "ada\u0000bob",
+      "\u001b[31mada",
+      "ada\u2028bob",
+      "ada\u2029bob"
+    )
+
+    rejected.foreach { bad =>
+      UserName.from(bad) match {
+        case Left(ValidationError.Format(field, _, got)) =>
+          assertEquals(field, "userName")
+          assertEquals(got, bad)
+        case other => fail(s"expected UserName rejection for '$bad', got $other")
+      }
+      RoleName.from(bad) match {
+        case Left(ValidationError.Format(field, _, got)) =>
+          assertEquals(field, "roleName")
+          assertEquals(got, bad)
+        case other => fail(s"expected RoleName rejection for '$bad', got $other")
+      }
+    }
+
+    List("ada", "Ada Lovelace", "Platform Admin", "Änne", "role:prod/ops").foreach { ok =>
+      assertEquals(UserName.from(ok).map(_.value), Right(ok), clue = ok)
+      assertEquals(RoleName.from(ok).map(_.value), Right(ok), clue = ok)
+    }
+  }
 }

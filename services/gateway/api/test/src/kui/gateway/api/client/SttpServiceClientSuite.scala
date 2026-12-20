@@ -7,7 +7,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration.{Duration, DurationInt}
 
 import cats.effect.IO
-import cats.effect.kernel.{Deferred, Ref}
+import cats.effect.kernel.{Deferred, Ref, Resource}
 import cats.effect.testkit.TestControl
 import cats.syntax.all.*
 import fs2.Stream
@@ -15,7 +15,9 @@ import io.circe.parser.decode
 import io.circe.{Decoder, Encoder, Json}
 import io.opentelemetry.api.trace.SpanKind as OtelSpanKind
 import munit.CatsEffectSuite
+import org.typelevel.otel4s.metrics.{Meter, MeterProvider}
 import org.typelevel.otel4s.oteljava.testkit.trace.TracesTestkit
+import org.typelevel.otel4s.trace.{KuiTestFailingTracer, Tracer}
 import sttp.capabilities.Effect
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.impl.cats.implicits.*
@@ -1416,6 +1418,197 @@ final class SttpServiceClientSuite extends CatsEffectSuite {
         assertEquals(attemptsWhileOpen, 0, "streamBytes must not call transport while circuit is open")
         assertEquals(afterReset, rawWire)
         assertEquals(attemptsAfterReset, 1)
+    }
+  }
+
+  private def telemetryWithTracer(t: Tracer[IO]): Telemetry[IO] = new Telemetry[IO] {
+    def tracer(name: String): IO[Tracer[IO]] = IO.pure(t)
+    def meter(name: String): IO[Meter[IO]] = MeterProvider.noop[IO].get(name)
+  }
+
+  test(
+    "openStreamResponse isolates failing Tracer/Span lifecycle, prevents body leaks, and preserves primary UpstreamRejection"
+  ) {
+    val endpoint = AlertsStreamEndpoint.endpoint[IO]
+    val rawWire = "event: done\ndata: {\"reason\":\"exhausted\",\"cursor\":null}\n\n"
+    val openTimeout = 200.millis
+
+    def runSuccessWithTelemetry(telemetry: Telemetry[IO]): IO[(String, Int)] =
+      for {
+        bodyFinalized <- Ref.of[IO, Int](0)
+        backend = StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+          .thenRespondF { _ =>
+            val body: Stream[IO, Byte] =
+              Stream
+                .emits(rawWire.getBytes(StandardCharsets.UTF_8).toList)
+                .covary[IO]
+                .onFinalize(bodyFinalized.update(_ + 1))
+            IO.pure(ResponseStub.adjust(body, StatusCode.Ok))
+          }
+        logger <- kui.testkit.fakes.FakeStructuredLogger[IO]
+        bytes <- SttpServiceClient
+          .resource[IO](
+            Fixture.Cluster,
+            Fixture.config(timeout = openTimeout),
+            PrincipalCodec.inProcess[IO],
+            telemetry,
+            logger,
+            backend
+          )
+          .use(_.streamBytes(endpoint, cluster)(Fixture.context(Some(cluster))).compile.to(Array))
+        finalized <- bodyFinalized.get
+      } yield (new String(bytes, StandardCharsets.UTF_8), finalized)
+
+    def runUnconsumedLeakCheck(telemetry: Telemetry[IO]): IO[(Either[Throwable, Unit], Int)] =
+      for {
+        bodyFinalized <- Ref.of[IO, Int](0)
+        backend = StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+          .thenRespondF { _ =>
+            val body: Stream[IO, Byte] =
+              (Stream.emit[IO, Byte]('x'.toByte) ++ Stream.never[IO]).onFinalize(bodyFinalized.update(_ + 1))
+            IO.pure(ResponseStub.adjust(body, StatusCode.Ok))
+          }
+        logger <- kui.testkit.fakes.FakeStructuredLogger[IO]
+        outcome <- SttpServiceClient
+          .resource[IO](
+            Fixture.Cluster,
+            Fixture.config(timeout = openTimeout),
+            PrincipalCodec.inProcess[IO],
+            telemetry,
+            logger,
+            backend
+          )
+          .use(
+            _.streamBytes(endpoint, cluster)(Fixture.context(Some(cluster)))
+              .interruptAfter(50.millis)
+              .compile
+              .drain
+              .attempt
+          )
+        finalized <- bodyFinalized.get
+      } yield (outcome, finalized)
+
+    val program = for {
+      attrAttempts <- Ref.of[IO, Int](0)
+      releaseAttempts <- Ref.of[IO, Int](0)
+
+      // 1. Span acquisition fails (async IO.raiseError and sync throw).
+      asyncAcquireFail = telemetryWithTracer(
+        KuiTestFailingTracer.withSpanOps(() =>
+          KuiTestFailingTracer.spanOps(() =>
+            Resource.eval(IO.raiseError(new RuntimeException("otel acquire failed")))
+          )
+        )
+      )
+      syncAcquireFail = telemetryWithTracer(
+        KuiTestFailingTracer.withSpanOps(() =>
+          throw new RuntimeException("otel spanBuilder threw synchronously")
+        )
+      )
+
+      // 2. Span addAttributes and release both fail (async and sync) after send succeeds.
+      failingAttrAndReleaseTelemetry = telemetryWithTracer(
+        KuiTestFailingTracer.withSpanOps(() =>
+          KuiTestFailingTracer.spanOps(() =>
+            Resource.make(
+              IO.pure(
+                KuiTestFailingTracer.spanRes(
+                  KuiTestFailingTracer.failingSpan(() =>
+                    attrAttempts.update(_ + 1) *> IO.raiseError(new RuntimeException("addAttributes failed"))
+                  )
+                )
+              )
+            )(_ =>
+              releaseAttempts.update(_ + 1) *> IO.raiseError(new RuntimeException("span release failed"))
+            )
+          )
+        )
+      )
+      syncFailingAttrAndReleaseTelemetry = telemetryWithTracer(
+        KuiTestFailingTracer.withSpanOps(() =>
+          KuiTestFailingTracer.spanOps(() =>
+            Resource.make(
+              IO.pure(
+                KuiTestFailingTracer.spanRes(
+                  KuiTestFailingTracer.failingSpan(() =>
+                    throw new RuntimeException("sync addAttributes boom")
+                  )
+                )
+              )
+            )(_ => throw new RuntimeException("sync span release boom"))
+          )
+        )
+      )
+
+      resAsyncAcquire <- runSuccessWithTelemetry(asyncAcquireFail)
+      resSyncAcquire <- runSuccessWithTelemetry(syncAcquireFail)
+      resAsyncAttrRelease <- runSuccessWithTelemetry(failingAttrAndReleaseTelemetry)
+      resSyncAttrRelease <- runSuccessWithTelemetry(syncFailingAttrAndReleaseTelemetry)
+      leakCheck <- runUnconsumedLeakCheck(failingAttrAndReleaseTelemetry)
+
+      // 3. When sendWithOpenTimeout fails with UpstreamRejection (timeout), failing span addAttributes &
+      //    release must NOT mask the primary UpstreamRejection.
+      timeoutBackend = StreamBackendStub[IO, Fs2Streams[IO]](
+        summon[sttp.monad.MonadError[IO]]
+      ).whenAnyRequest
+        .thenRespondF(_ => IO.raiseError(new TimeoutException("upstream open timed out")))
+      logger <- kui.testkit.fakes.FakeStructuredLogger[IO]
+      primaryRejection <- SttpServiceClient
+        .resource[IO](
+          Fixture.Cluster,
+          Fixture.config(timeout = openTimeout),
+          PrincipalCodec.inProcess[IO],
+          failingAttrAndReleaseTelemetry,
+          logger,
+          timeoutBackend
+        )
+        .use(_.streamBytes(endpoint, cluster)(Fixture.context(Some(cluster))).compile.drain.attempt)
+
+      attrsCalled <- attrAttempts.get
+      releasesCalled <- releaseAttempts.get
+    } yield (
+      resAsyncAcquire,
+      resSyncAcquire,
+      resAsyncAttrRelease,
+      resSyncAttrRelease,
+      leakCheck,
+      primaryRejection,
+      attrsCalled,
+      releasesCalled
+    )
+
+    TestControl.executeEmbed(program).map {
+      case (
+            resAsyncAcquire,
+            resSyncAcquire,
+            resAsyncAttrRelease,
+            resSyncAttrRelease,
+            leakCheck,
+            primaryRejection,
+            attrsCalled,
+            releasesCalled
+          ) =>
+        assertEquals(resAsyncAcquire, (rawWire, 1))
+        assertEquals(resSyncAcquire, (rawWire, 1))
+        assertEquals(resAsyncAttrRelease, (rawWire, 1))
+        assertEquals(resSyncAttrRelease, (rawWire, 1))
+        assertEquals(leakCheck._1, Right(()))
+        assertEquals(
+          leakCheck._2,
+          1,
+          "unconsumed streaming body must still be finalized when span addAttributes/release fail"
+        )
+        assertEquals(
+          primaryRejection,
+          Left(
+            SttpServiceClient.UpstreamRejection(
+              InfrastructureError.Timeout(Fixture.Cluster.value, openTimeout.toMillis)
+            )
+          ),
+          "failing telemetry finalizers must never mask the primary UpstreamRejection"
+        )
+        assert(attrsCalled >= 3, s"expected failing addAttributes to be exercised, got $attrsCalled")
+        assert(releasesCalled >= 3, s"expected failing span release to be exercised, got $releasesCalled")
     }
   }
 }

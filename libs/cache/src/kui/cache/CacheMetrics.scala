@@ -1,5 +1,7 @@
 package kui.cache
 
+import scala.util.control.NonFatal
+
 import cats.effect.Async
 import cats.syntax.all.*
 import cats.{Applicative, ApplicativeError}
@@ -73,7 +75,18 @@ object CacheMetrics {
   )(using ApplicativeError[F, Throwable]): Bound[F] =
     metrics match {
       case otel: Otel[F] => otel.bindBestEffort(name, cluster)
-      case wrapped: BestEffort[F] => bind(wrapped.underlying, name, cluster)
+      case wrapped: BestEffort[F] =>
+        wrapped.underlying match {
+          case otel: Otel[F] => otel.bindBestEffort(name, cluster)
+          case _: Noop[F] => new BoundNoop[F]
+          case _ =>
+            new Bound[F] {
+              def hit: F[Unit] = wrapped.hit(name, cluster)
+              def miss: F[Unit] = wrapped.miss(name, cluster)
+              def staleRead: F[Unit] = wrapped.staleRead(name, cluster)
+              def refreshFailed: F[Unit] = wrapped.refreshFailed(name, cluster)
+            }
+        }
       case _: Noop[F] => new BoundNoop[F]
       case other =>
         new Bound[F] {
@@ -112,22 +125,26 @@ object CacheMetrics {
 
   final private class BestEffort[F[_]](
       val underlying: CacheMetrics[F]
-  )(using ApplicativeError[F, Throwable])
+  )(using F: ApplicativeError[F, Throwable])
       extends CacheMetrics[F] {
+    private def safe(effect: => F[Unit]): F[Unit] =
+      Either.catchNonFatal(effect).fold(_ => F.unit, _.attempt.void)
+
     def hit(cache: String, cluster: ClusterId): F[Unit] =
-      underlying.hit(cache, cluster).attempt.void
+      safe(underlying.hit(cache, cluster))
 
     def miss(cache: String, cluster: ClusterId): F[Unit] =
-      underlying.miss(cache, cluster).attempt.void
+      safe(underlying.miss(cache, cluster))
 
     def staleRead(cache: String, cluster: ClusterId): F[Unit] =
-      underlying.staleRead(cache, cluster).attempt.void
+      safe(underlying.staleRead(cache, cluster))
 
     def refreshFailed(cache: String, cluster: ClusterId): F[Unit] =
-      underlying.refreshFailed(cache, cluster).attempt.void
+      safe(underlying.refreshFailed(cache, cluster))
   }
 
-  final private class Otel[F[_]](hits: Counter[F, Long], misses: Counter[F, Long]) extends CacheMetrics[F] {
+  final private class Otel[F[_]: Async](hits: Counter[F, Long], misses: Counter[F, Long])
+      extends CacheMetrics[F] {
 
     def hit(cache: String, cluster: ClusterId): F[Unit] =
       hits.inc(attributes(cache, cluster, FreshOutcome))
@@ -144,17 +161,18 @@ object CacheMetrics {
     private[CacheMetrics] def bindBestEffort(
         cache: String,
         cluster: ClusterId
-    )(using ApplicativeError[F, Throwable]): Bound[F] = {
+    ): Bound[F] = {
       val hitAttrs = attributes(cache, cluster, FreshOutcome)
       val missAttrs = attributes(cache, cluster, FreshOutcome)
       val staleAttrs = attributes(cache, cluster, StaleOutcome)
       val failedAttrs = attributes(cache, cluster, FailedOutcome)
 
       new Bound[F] {
-        val hit: F[Unit] = hits.inc(hitAttrs).attempt.void
-        val miss: F[Unit] = misses.inc(missAttrs).attempt.void
-        val staleRead: F[Unit] = hits.inc(staleAttrs).attempt.void
-        val refreshFailed: F[Unit] = misses.inc(failedAttrs).attempt.void
+        val hit: F[Unit] = Async[F].defer(hits.inc(hitAttrs)).recover { case NonFatal(_) => () }
+        val miss: F[Unit] = Async[F].defer(misses.inc(missAttrs)).recover { case NonFatal(_) => () }
+        val staleRead: F[Unit] = Async[F].defer(hits.inc(staleAttrs)).recover { case NonFatal(_) => () }
+        val refreshFailed: F[Unit] =
+          Async[F].defer(misses.inc(failedAttrs)).recover { case NonFatal(_) => () }
       }
     }
 

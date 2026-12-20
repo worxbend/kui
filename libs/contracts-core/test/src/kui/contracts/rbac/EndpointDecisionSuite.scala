@@ -1567,6 +1567,40 @@ final class EndpointDecisionSuite extends FunSuite {
     }
   }
 
+  test("NameSource.ConnectorPath rejects '/' in connect or connector path captures even under wildcards") {
+    val wildcardConnect = policyGranting(".*", Action.ConnectOperate)
+    val wildcardConnector = policyGranting(".*", Action.ConnectorOperate)
+    val compiledOperate = EndpointAuthorization.compile(operateConnector)
+
+    val smuggledSegments = List(
+      List("api", "v1", "clusters", "local", "connect", "payments/a", "connectors", "b", "restart"),
+      List("api", "v1", "clusters", "local", "connect", "payments", "connectors", "a/b", "restart"),
+      List("api", "v1", "clusters", "local", "connect", "/payments", "connectors", "sink", "restart"),
+      List("api", "v1", "clusters", "local", "connect", "payments", "connectors", "sink/", "restart")
+    )
+
+    smuggledSegments.foreach { segments =>
+      assert(
+        compiledOperate.accessRequest(Some(cluster), segments).isLeft,
+        s"expected ConnectorPath with '/' to fail closed in accessRequest: $segments"
+      )
+      List(wildcardConnect, wildcardConnector).foreach { policy =>
+        val outcome = EndpointDecision.decide(
+          policy,
+          principal("reader"),
+          ClusterFlags.Writable,
+          operateConnector,
+          Some(cluster),
+          segments
+        )
+        assert(
+          outcome.isLeft,
+          s"expected ConnectorPath with '/' to fail closed under wildcard policy, got $outcome"
+        )
+      }
+    }
+  }
+
   test(
     "EndpointAuthorization.Compiled matches AnyEndpoint behavior across pathValue, decide, and decideWithBody"
   ) {

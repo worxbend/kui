@@ -1,11 +1,17 @@
 package kui.serde.confluent
 
-import munit.FunSuite
+import java.nio.charset.StandardCharsets
+
+import io.circe.{parser as circeParser, Json}
+import org.scalacheck.Prop.forAll
+import org.scalacheck.{Arbitrary, Gen}
+
+import kui.testkit.KuiSuite
 
 /** JSON Schema payloads: decode passes plain JSON through unjudged, encode refuses whatever the schema
   * refuses and explains every violation, not just the first.
   */
-final class JsonSchemaPayloadSuite extends FunSuite {
+final class JsonSchemaPayloadSuite extends KuiSuite {
 
   private val definition: String =
     """{
@@ -183,12 +189,26 @@ final class JsonSchemaPayloadSuite extends FunSuite {
         |}""".stripMargin
 
     val parsed07 = JsonSchemaPayload.parse(draft07WithDefs).fold(why => fail(why), identity)
-    assert(JsonSchemaPayload.encode(parsed07, """{"sku":"AB"}""").isRight)
-    assert(JsonSchemaPayload.encode(parsed07, """{"sku":"A"}""").isLeft)
+    assertEquals(
+      JsonSchemaPayload.encode(parsed07, """{"sku":"AB"}""").map(new String(_, StandardCharsets.UTF_8)),
+      Right("""{"sku":"AB"}""")
+    )
+    val shortSku = JsonSchemaPayload.encode(parsed07, """{"sku":"A"}""")
+    assertEquals(
+      shortSku,
+      Left("this does not match the topic's JSON Schema: must be at least 2 characters long")
+    )
 
     val parsedBare = JsonSchemaPayload.parse(bareSchemaWithDefs).fold(why => fail(why), identity)
-    assert(JsonSchemaPayload.encode(parsedBare, """{"count":3}""").isRight)
-    assert(JsonSchemaPayload.encode(parsedBare, """{"count":0}""").isLeft)
+    assertEquals(
+      JsonSchemaPayload.encode(parsedBare, """{"count":3}""").map(new String(_, StandardCharsets.UTF_8)),
+      Right("""{"count":3}""")
+    )
+    val zeroCount = JsonSchemaPayload.encode(parsedBare, """{"count":0}""")
+    assertEquals(
+      zeroCount,
+      Left("this does not match the topic's JSON Schema: must have a minimum value of 1")
+    )
   }
 
   test("encode rejects empty, whitespace, trailing-garbage, and concatenated JSON even on typeless schemas") {
@@ -246,5 +266,87 @@ final class JsonSchemaPayloadSuite extends FunSuite {
     assert(decodedBad.left.exists(_.contains("not valid JSON")), decodedBad)
     val encodedBad = JsonSchemaPayload.encode(schema, withTrailing)
     assert(encodedBad.left.exists(_.contains("unexpected trailing content")), encodedBad)
+  }
+
+  // ---------------------------------------------------------------- ScalaCheck properties
+
+  private val validUtf8StringGen: Gen[String] =
+    Gen
+      .choose(0, 20)
+      .flatMap(n =>
+        Gen.listOfN(
+          n,
+          Gen.oneOf(
+            Gen.alphaNumChar.map(_.toString),
+            Gen.oneOf("\"", "\\", "/", "\n", "\r", "\t", " ", "-", "ł", "€", "中", "🚀")
+          )
+        )
+      )
+      .map(_.mkString)
+
+  private val validOrderJsonGen: Gen[String] =
+    for {
+      id <- validUtf8StringGen
+      quantity <- Gen.choose(1, 100000)
+      itemCount <- Gen.choose(0, 5)
+      items <- Gen.listOfN(
+        itemCount,
+        for {
+          sku <- validUtf8StringGen
+          price <- Gen.choose(0.0, 10000.0)
+        } yield Json.obj(
+          "sku" -> Json.fromString(sku),
+          "price" -> Json.fromDoubleOrNull(price)
+        )
+      )
+    } yield Json
+      .obj(
+        "id" -> Json.fromString(id),
+        "quantity" -> Json.fromInt(quantity),
+        "items" -> Json.fromValues(items)
+      )
+      .noSpaces
+
+  private val framingBytesGen: Gen[Array[Byte]] =
+    Gen.choose(0, 16).flatMap(n => Gen.listOfN(n, Arbitrary.arbitrary[Byte])).map(_.toArray)
+
+  private val bodySamplesGen: Gen[Array[Byte]] = Gen.oneOf(
+    validOrderJsonGen.map(_.getBytes(StandardCharsets.UTF_8)),
+    Arbitrary.arbitrary[Array[Byte]],
+    validUtf8StringGen.map(_.getBytes(StandardCharsets.UTF_8)),
+    Gen.const(Array[Byte](0xc3.toByte, 0x28.toByte)),
+    Gen.const("""{"unclosed": 1""".getBytes(StandardCharsets.UTF_8)),
+    Gen.const(Array.emptyByteArray)
+  )
+
+  property("decodeSlice ignores surrounding prefix and suffix bytes and matches decode") {
+    forAll(framingBytesGen, bodySamplesGen, framingBytesGen) { (prefix, body, suffix) =>
+      val framed = prefix ++ body ++ suffix
+      JsonSchemaPayload.decodeSlice(framed, prefix.length, body.length) == JsonSchemaPayload.decode(body)
+    }
+  }
+
+  property("decode is total on arbitrary byte arrays and only accepts valid UTF-8 RFC 8259 JSON") {
+    forAll(bodySamplesGen) { bytes =>
+      JsonSchemaPayload.decode(bytes) match {
+        case Left(message) => message.nonEmpty
+        case Right(text) =>
+          text.getBytes(StandardCharsets.UTF_8).sameElements(bytes) &&
+          circeParser.parse(text).isRight
+      }
+    }
+  }
+
+  property("encode and decode round-trip generated schema-valid payloads across framed slices") {
+    forAll(validOrderJsonGen, framingBytesGen, framingBytesGen) { (json, prefix, suffix) =>
+      JsonSchemaPayload.encode(schema, json) match {
+        case Left(_) => false
+        case Right(encoded) =>
+          val framed = prefix ++ encoded ++ suffix
+          encoded.sameElements(json.getBytes(StandardCharsets.UTF_8)) &&
+          JsonSchemaPayload.decode(encoded) == Right(json) &&
+          JsonSchemaPayload.decodeSlice(framed, prefix.length, encoded.length) == Right(json)
+      }
+    }
   }
 }

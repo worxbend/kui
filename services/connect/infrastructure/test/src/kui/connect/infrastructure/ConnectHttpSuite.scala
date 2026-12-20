@@ -1301,4 +1301,15 @@ final class ConnectHttpSuite extends KuiIOSuite {
 
     okCase *> invalidTasksCases
   }
+
+  test("sanitizeDetail redacts split-authority URL credentials while preserving benign @ paths") {
+    val splitCredential = "failed calling https://ops:pa/ss?w#ord@connect.internal:8083/connectors"
+    val sanitized = ConnectHttp.sanitizeDetail(splitCredential).getOrElse(fail("expected detail"))
+    assert(!sanitized.contains("pa/ss"), sanitized)
+    assert(!sanitized.contains("w#ord"), sanitized)
+    assertEquals(sanitized, "failed calling https://***@connect.internal:8083/connectors")
+
+    val benign = "https://connect.internal:8083/connectors/a@b"
+    assertEquals(ConnectHttp.sanitizeDetail(benign), Some(benign))
+  }
 }

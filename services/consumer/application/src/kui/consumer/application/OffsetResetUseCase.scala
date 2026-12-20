@@ -120,9 +120,11 @@ object OffsetResetUseCase {
           expiresAt = now.plusMillis(TokenTtl.toMillis)
           token <- EitherT.liftF(tokens.mint(cluster, planned, expiresAt))
           _ <- EitherT.liftF(
-            logger.info(context(cluster, group))(
-              s"planned a ${planned.spec.target.wire} reset over ${planned.partitions.size} partition(s), " +
-                s"${planned.warnings.size} warning(s)"
+            MutationGuard.safeLog(
+              logger.info(context(cluster, group))(
+                s"planned a ${planned.spec.target.wire} reset over ${planned.partitions.size} partition(s), " +
+                  s"${planned.warnings.size} warning(s)"
+              )
             )
           )
         } yield PlannedReset(planned, token, expiresAt)).value
