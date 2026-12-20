@@ -216,6 +216,9 @@ object EndpointAuthorization {
   def pathValue(endpoint: AnyEndpoint, param: String, requestSegments: List[String]): Option[String] =
     pathValueFrom(slots(endpoint.input), param, requestSegments)
 
+  private def normalizeSegments(requestSegments: List[String]): List[String] =
+    if requestSegments.exists(_.isEmpty) then requestSegments.filter(_.nonEmpty) else requestSegments
+
   private def pathValueFrom(
       declared: Vector[Slot],
       param: String,
@@ -228,9 +231,10 @@ object EndpointAuthorization {
 
     if index < 0 then None
     else {
-      val segLen = requestSegments.length
+      val normalized = normalizeSegments(requestSegments)
+      val segLen = normalized.length
       if segLen < declared.length then None
-      else requestSegments.drop(segLen - declared.length + index).headOption
+      else normalized.drop(segLen - declared.length + index).headOption
     }
   }
 
@@ -273,8 +277,9 @@ object EndpointAuthorization {
       requestSegments: List[String]
   ): Either[String, ResolvedAuthorization] = {
     lazy val declared = slots(endpoint.input)
+    val normalized = normalizeSegments(requestSegments)
     buildRequest(endpoint, cluster)(requirement =>
-      access(endpoint, declared, requirement, requestSegments).map(List(_))
+      access(endpoint, declared, requirement, normalized).map(List(_))
     )
   }
 
@@ -285,8 +290,9 @@ object EndpointAuthorization {
       bodyResources: Map[String, List[String]]
   ): Either[String, ResolvedAuthorization] = {
     lazy val declared = slots(endpoint.input)
+    val normalized = normalizeSegments(requestSegments)
     buildRequest(endpoint, cluster)(requirement =>
-      accessWithBody(endpoint, declared, requirement, requestSegments, bodyResources)
+      accessWithBody(endpoint, declared, requirement, normalized, bodyResources)
     )
   }
 
@@ -317,6 +323,16 @@ object EndpointAuthorization {
   ): Either[String, AccessRequest] =
     resolveForDecisionWithBody(endpoint, cluster, requestSegments, bodyResources).map(_.request)
 
+  private def parseConnectorName(value: String): Option[(String, String)] = {
+    val slash = value.indexOf('/')
+    if slash <= 0 || slash >= value.length - 1 || value.indexOf('/', slash + 1) >= 0 then None
+    else {
+      val connect = value.substring(0, slash)
+      val connector = value.substring(slash + 1)
+      Option.when(connect.trim.nonEmpty && connector.trim.nonEmpty)((connect, connector))
+    }
+  }
+
   private def accessWithBody(
       endpoint: AnyEndpoint,
       declared: => Vector[Slot],
@@ -326,14 +342,35 @@ object EndpointAuthorization {
   ): Either[String, List[ResourceAccess]] =
     requirement.name match {
       case NameSource.RequestBody(field) =>
+        val endpointName = endpoint.info.name.getOrElse(endpoint.showShort)
         bodyResources.get(field) match {
           case Some(names) if names.nonEmpty =>
-            Right(
-              names.map(value => ResourceAccess(requirement.resource, Some(value), requirement.actions, None))
-            )
+            if names.exists(_.trim.isEmpty) then
+              Left(
+                s"$endpointName names its resource with the body " +
+                  s"field '$field', which contained a blank resource name"
+              )
+            else if requirement.resource == Resource.Connector then
+              names.traverse { value =>
+                parseConnectorName(value) match {
+                  case Some((connect, connector)) =>
+                    Right(ResourceAccess.connector(connect, connector, requirement.actions.toSeq*))
+                  case None =>
+                    Left(
+                      s"$endpointName names its connector with the body field '$field', " +
+                        "which must have '<connect>/<connector>' form"
+                    )
+                }
+              }
+            else
+              Right(
+                names.map(value =>
+                  ResourceAccess(requirement.resource, Some(value), requirement.actions, None)
+                )
+              )
           case _ =>
             Left(
-              s"${endpoint.info.name.getOrElse(endpoint.showShort)} names its resource with the body " +
+              s"$endpointName names its resource with the body " +
                 s"field '$field', which was not supplied for authorization"
             )
         }

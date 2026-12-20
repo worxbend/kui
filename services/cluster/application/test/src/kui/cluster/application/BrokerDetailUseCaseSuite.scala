@@ -1,9 +1,12 @@
 package kui.cluster.application
 
+import java.time.Instant
+
 import scala.concurrent.duration.*
 
 import cats.effect.IO
 import cats.effect.testkit.TestControl
+import cats.syntax.all.*
 
 import kui.cluster.domain.*
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
@@ -102,7 +105,43 @@ final class BrokerDetailUseCaseSuite extends munit.CatsEffectSuite {
 
   test("unreportedBrokerIsUnavailableRatherThanFreshEmpty") {
     rig(logDirs = Right(PartialResult.empty)).use { built =>
-      built.brokers.logDirs(prod.id, broker1).map(result => assert(result.isLeft))
+      built.brokers.logDirs(prod.id, broker1).map { result =>
+        assertEquals(
+          result,
+          Left(
+            InfrastructureError.Unreachable(prod.label, "no log directories were reported for this broker")
+          )
+        )
+      }
+    }
+  }
+
+  test("skippedUnsupportedLogDirsReturnsApplicationUnsupported") {
+    rig(logDirs = Right(PartialResult.empty)).use { built =>
+      for {
+        _ <- built.admin.set(
+          _.copy(logDirs = Right(PartialResult(Map.empty, Map(broker1 -> SkipReason.Unsupported))))
+        )
+        result <- built.brokers.logDirsAndSizes(prod.id, broker1)
+      } yield assertEquals(result, Left(ApplicationError.Unsupported("log directories")))
+    }
+  }
+
+  test("skippedNotFoundLogDirsReturnsApplicationInvalidState") {
+    rig(logDirs = Right(PartialResult.empty)).use { built =>
+      for {
+        _ <- built.admin.set(
+          _.copy(logDirs = Right(PartialResult(Map.empty, Map(broker1 -> SkipReason.NotFound))))
+        )
+        result <- built.brokers.logDirsAndSizes(prod.id, broker1)
+      } yield assertEquals(
+        result,
+        Left(
+          ApplicationError.InvalidState(
+            s"broker '${broker1.value}' is no longer present on cluster '${prod.label}'"
+          )
+        )
+      )
     }
   }
 
@@ -310,11 +349,35 @@ final class BrokerDetailUseCaseSuite extends munit.CatsEffectSuite {
           _ <- ClusterRig.settled(built)
           _ <- IO.sleep(31.seconds)
           result <- built.brokers.logDirs(prod.id, broker1)
-        } yield assert(
-          result.left.toOption.exists(_.isInstanceOf[InfrastructureError]),
-          s"expected an InfrastructureError, got $result"
-        )
+        } yield assertEquals(result, Left(unreachable))
       }
+
+    TestControl.executeEmbed(scenario)
+  }
+
+  test("brokerLookupOnUnavailableClusterPreservesTypedFailureAcrossErrorCases") {
+    val failures: List[KuiError] = List(
+      InfrastructureError.AuthFailed("prod"),
+      InfrastructureError.Timeout("describeCluster", 5000L),
+      InfrastructureError.CircuitOpen("prod", Instant.EPOCH),
+      ApplicationError.Forbidden("no DESCRIBE on cluster")
+    )
+
+    val scenario = failures.traverse_ { failure =>
+      ClusterRig
+        .resource(List(prod), setup = _.set(_.copy(description = Left(failure))))
+        .use { built =>
+          for {
+            _ <- ClusterRig.settled(built)
+            _ <- IO.sleep(31.seconds)
+            dirs <- built.brokers.logDirs(prod.id, broker1)
+            configs <- built.brokers.configs(prod.id, broker1, includeDocs = false)
+          } yield {
+            assertEquals(dirs, Left(failure))
+            assertEquals(configs, Left(failure))
+          }
+        }
+    }
 
     TestControl.executeEmbed(scenario)
   }

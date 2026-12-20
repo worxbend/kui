@@ -3,6 +3,7 @@ package kui.kafka.auth
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 
+import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
 
 import kui.kernel.cluster.*
@@ -272,7 +273,20 @@ final class ClientPropertyRendererSuite extends KuiSuite {
   }
 
   test("everyRenderedSensitiveKeyIsMarkedSensitive") {
-    val everything = ClusterSecurity.Sasl(
+    def inlinePem(text: String): StoreSource.Inline =
+      StoreSource.Inline(
+        Secret(Base64.getEncoder.encodeToString(text.getBytes(StandardCharsets.UTF_8)))
+      )
+
+    def sensitiveKeysOf(properties: ClientProperties): Set[String] =
+      properties.keys.filter { key =>
+        properties.get(key).exists {
+          case PropertyValue.Sensitive(_) => true
+          case PropertyValue.Plain(_) => false
+        }
+      }
+
+    val pkcs12FromPath = ClusterSecurity.Sasl(
       SaslProtocol.SaslSsl,
       SaslMechanism.ScramSha512("u", password),
       Some(
@@ -299,23 +313,63 @@ final class ClientPropertyRendererSuite extends KuiSuite {
       )
     )
 
-    val properties =
-      render(everything).fold(errors => fail(errors.mkString(", ")), identity)
-
-    val markedSensitive = properties.keys.filter { key =>
-      properties.get(key).exists {
-        case PropertyValue.Sensitive(_) => true
-        case PropertyValue.Plain(_) => false
-      }
-    }
-
-    assertEquals(
-      markedSensitive,
-      Set("sasl.jaas.config", "ssl.truststore.password", "ssl.keystore.password", "ssl.key.password")
+    val certificate = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"
+    val privateKey = "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----"
+    val inlinePemSecurity = ClusterSecurity.Sasl(
+      SaslProtocol.SaslSsl,
+      SaslMechanism.ScramSha512("u", password),
+      Some(
+        TlsConfig(
+          truststore = Some(
+            TrustStoreRef(
+              inlinePem(certificate),
+              Some(Secret("kUiS3cr3t-pem-truststore")),
+              StoreType.Pem
+            )
+          ),
+          keystore = Some(
+            KeyStoreRef(
+              inlinePem(s"$privateKey\n$certificate"),
+              Some(Secret("kUiS3cr3t-pem-keystore")),
+              Some(Secret("kUiS3cr3t-pem-key")),
+              StoreType.Pem
+            )
+          ),
+          verifyHostname = true,
+          enabledProtocols = None,
+          cipherSuites = None
+        )
+      )
     )
 
-    // Everything marked sensitive is on the documented list, in both directions.
-    assert(markedSensitive.subsetOf(ClientPropertyRenderer.sensitiveKeys))
+    val pkcs12Properties =
+      render(pkcs12FromPath).fold(errors => fail(errors.mkString(", ")), identity)
+    val pemProperties =
+      render(inlinePemSecurity).fold(errors => fail(errors.mkString(", ")), identity)
+
+    val pkcs12Sensitive = sensitiveKeysOf(pkcs12Properties)
+    val pemSensitive = sensitiveKeysOf(pemProperties)
+
+    assertEquals(
+      pkcs12Sensitive,
+      Set("sasl.jaas.config", "ssl.truststore.password", "ssl.keystore.password", "ssl.key.password")
+    )
+    assert(
+      pemSensitive.contains("ssl.keystore.key"),
+      s"inline PEM private key was not marked sensitive: $pemSensitive"
+    )
+    assert(
+      pemSensitive.contains("ssl.truststore.certificates"),
+      s"inline PEM truststore certificates were not marked sensitive: $pemSensitive"
+    )
+    assert(
+      pemSensitive.contains("ssl.keystore.certificate.chain"),
+      s"inline PEM keystore certificate chain was not marked sensitive: $pemSensitive"
+    )
+
+    // Everything marked sensitive matches the documented set in both directions.
+    val markedSensitive = pkcs12Sensitive ++ pemSensitive
+    assertEquals(markedSensitive, ClientPropertyRenderer.sensitiveKeys)
   }
 
   test("overrideLayerWinsOverTheKeysKuiComputesItself") {
@@ -350,9 +404,95 @@ final class ClientPropertyRendererSuite extends KuiSuite {
     }
   }
 
+  private val genPemBodySecret: Gen[String] =
+    Gen
+      .chooseNum(8, 24)
+      .flatMap(n =>
+        Gen.listOfN(n, Gen.alphaNumChar).map(chars => ClusterGenerators.SecretMarker + chars.mkString)
+      )
+
+  private def encodeInlinePem(text: String): StoreSource.Inline =
+    StoreSource.Inline(
+      Secret(Base64.getEncoder.encodeToString(text.getBytes(StandardCharsets.UTF_8)))
+    )
+
+  private val genRenderableTrustStoreRef: Gen[(TrustStoreRef, List[String])] =
+    for {
+      password <- Gen.option(ClusterGenerators.genSecretString)
+      entry <- Gen.oneOf(
+        for {
+          certSecret <- genPemBodySecret
+          pem = s"-----BEGIN CERTIFICATE-----\n$certSecret\n-----END CERTIFICATE-----"
+          source = encodeInlinePem(pem)
+        } yield (TrustStoreRef(source, password, StoreType.Pem), List(certSecret, pem)),
+        for {
+          storeType <- Gen.oneOf(StoreType.Jks, StoreType.Pkcs12)
+          secret <- ClusterGenerators.genSecretString
+        } yield (TrustStoreRef(StoreSource.Inline(secret), password, storeType), Nil),
+        for {
+          storeType <- ClusterGenerators.genStoreType
+          host <- ClusterGenerators.genHost
+        } yield (TrustStoreRef(StoreSource.FromPath(s"/etc/kui/$host.store"), password, storeType), Nil)
+      )
+    } yield entry
+
+  private val genRenderableKeyStoreRef: Gen[(KeyStoreRef, List[String])] =
+    for {
+      password <- Gen.option(ClusterGenerators.genSecretString)
+      keyPassword <- Gen.option(ClusterGenerators.genSecretString)
+      entry <- Gen.oneOf(
+        for {
+          keySecret <- genPemBodySecret
+          certSecret <- genPemBodySecret
+          keyBlock = s"-----BEGIN PRIVATE KEY-----\n$keySecret\n-----END PRIVATE KEY-----"
+          certBlock = s"-----BEGIN CERTIFICATE-----\n$certSecret\n-----END CERTIFICATE-----"
+          source = encodeInlinePem(s"$keyBlock\n$certBlock")
+        } yield (
+          KeyStoreRef(source, password, keyPassword, StoreType.Pem),
+          List(keySecret, certSecret, keyBlock, certBlock)
+        ),
+        for {
+          storeType <- Gen.oneOf(StoreType.Jks, StoreType.Pkcs12)
+          secret <- ClusterGenerators.genSecretString
+        } yield (KeyStoreRef(StoreSource.Inline(secret), password, keyPassword, storeType), Nil),
+        for {
+          storeType <- ClusterGenerators.genStoreType
+          host <- ClusterGenerators.genHost
+        } yield (
+          KeyStoreRef(StoreSource.FromPath(s"/etc/kui/$host.store"), password, keyPassword, storeType),
+          Nil
+        )
+      )
+    } yield entry
+
+  private val genRenderableTlsConfig: Gen[(TlsConfig, List[String])] =
+    for {
+      trust <- Gen.option(genRenderableTrustStoreRef)
+      key <- Gen.option(genRenderableKeyStoreRef)
+      verifyHostname <- Gen.oneOf(true, false)
+      protocols <- Gen.option(Gen.const(List("TLSv1.3", "TLSv1.2")))
+      ciphers <- Gen.option(Gen.const(List("TLS_AES_128_GCM_SHA256")))
+    } yield (
+      TlsConfig(trust.map(_._1), key.map(_._1), verifyHostname, protocols, ciphers),
+      trust.toList.flatMap(_._2) ++ key.toList.flatMap(_._2)
+    )
+
+  private val genRenderableSecurity: Gen[(ClusterSecurity, List[String])] = Gen.oneOf(
+    Gen.const((ClusterSecurity.Plaintext, Nil)),
+    genRenderableTlsConfig.map((tls, decodedSecrets) => (ClusterSecurity.Ssl(tls), decodedSecrets)),
+    for {
+      protocol <- ClusterGenerators.genSaslProtocol
+      mechanism <- ClusterGenerators.genSaslMechanism
+      tls <- Gen.option(genRenderableTlsConfig)
+    } yield (
+      ClusterSecurity.Sasl(protocol, mechanism, tls.map(_._1)),
+      tls.toList.flatMap(_._2)
+    )
+  )
+
   property("noSecretAppearsInRenderOrRedactedValues") {
-    forAll(ClusterGenerators.genClusterSecurity) { security =>
-      val properties = ClientPropertyRenderer
+    forAll(genRenderableSecurity) { (security, decodedPemSecrets) =>
+      val rendered = ClientPropertyRenderer
         .render(
           connection(security),
           ClientPurpose.Admin,
@@ -362,14 +502,90 @@ final class ClientPropertyRendererSuite extends KuiSuite {
             ClientPropertyRenderer.StoreRole.KeyStore -> "/tmp/k"
           )
         )
-        .toOption
+        .fold(errors => fail(s"expected valid render, got: ${errors.toList.mkString(", ")}"), identity)
 
-      properties.foreach { rendered =>
-        val printed = rendered.render + rendered.redactedValues.mkString(",")
+      val printed = rendered.render + "\n" + rendered.redactedValues.mkString(",")
+      val allSecrets = ClusterGenerators.secretsOfSecurity(security) ++ decodedPemSecrets
 
-        ClusterGenerators
-          .secretsOfSecurity(security)
-          .foreach(secret => RedactionAssertions.assertNoLeak(printed, secret))
+      allSecrets.foreach(secret => RedactionAssertions.assertNoLeak(printed, secret))
+
+      if rendered.keys.exists(ClientPropertyRenderer.sensitiveKeys.contains) then
+        RedactionAssertions.assertRedacted(printed)
+    }
+  }
+
+  private val genInvalidSecurityWithSecrets: Gen[(ClusterSecurity, List[String])] = Gen.oneOf(
+    // Non-Base64 inline PEM truststore and keystore carrying secrets
+    for {
+      secret <- ClusterGenerators.genAwkwardSecretString
+      trust = TrustStoreRef(
+        StoreSource.Inline(Secret(s"!not-base64-$secret")),
+        Some(Secret(secret)),
+        StoreType.Pem
+      )
+      key = KeyStoreRef(
+        StoreSource.Inline(Secret(s"!not-base64-key-$secret")),
+        Some(Secret(secret)),
+        Some(Secret(secret)),
+        StoreType.Pem
+      )
+    } yield (
+      ClusterSecurity.Ssl(TlsConfig.default.copy(truststore = Some(trust), keystore = Some(key))),
+      List(secret, s"!not-base64-$secret", s"!not-base64-key-$secret")
+    ),
+    // Valid Base64 inline PEM keystore missing a private key or certificate while carrying secrets
+    for {
+      secret <- genPemBodySecret
+      certOnly = s"-----BEGIN CERTIFICATE-----\n$secret\n-----END CERTIFICATE-----"
+      keyOnly = s"-----BEGIN PRIVATE KEY-----\n$secret\n-----END PRIVATE KEY-----"
+      missingKey = KeyStoreRef(encodeInlinePem(certOnly), Some(Secret(secret)), None, StoreType.Pem)
+      missingCert = TrustStoreRef(encodeInlinePem(keyOnly), Some(Secret(secret)), StoreType.Pem)
+    } yield (
+      ClusterSecurity.Ssl(
+        TlsConfig.default.copy(truststore = Some(missingCert), keystore = Some(missingKey))
+      ),
+      List(secret, certOnly, keyOnly)
+    ),
+    // Inline non-PEM stores with no materialized paths
+    for {
+      secret <- ClusterGenerators.genAwkwardSecretString
+      storeType <- Gen.oneOf(StoreType.Jks, StoreType.Pkcs12)
+      trust = TrustStoreRef(StoreSource.Inline(Secret(secret)), Some(Secret(secret)), storeType)
+      key = KeyStoreRef(
+        StoreSource.Inline(Secret(secret)),
+        Some(Secret(secret)),
+        Some(Secret(secret)),
+        storeType
+      )
+    } yield (
+      ClusterSecurity.Ssl(TlsConfig.default.copy(truststore = Some(trust), keystore = Some(key))),
+      List(secret)
+    ),
+    // SASL password containing a forbidden control character (newline)
+    for {
+      secret <- genPemBodySecret
+      badPassword = s"$secret\ninjected"
+    } yield (
+      ClusterSecurity.Sasl(
+        SaslProtocol.SaslSsl,
+        SaslMechanism.ScramSha512("user", Secret(badPassword)),
+        None
+      ),
+      List(secret, badPassword)
+    )
+  )
+
+  property("validationErrorsNeverLeakSecrets") {
+    forAll(genInvalidSecurityWithSecrets) { (security, extraSecrets) =>
+      ClientPropertyRenderer.render(connection(security), ClientPurpose.Admin, "kui-admin-prod") match {
+        case Right(properties) =>
+          fail(s"expected validation error for invalid security config, got ${properties.render}")
+        case Left(errors) =>
+          val renderedErrors = errors.toList
+            .map(error => s"${error.fieldName}: ${error.message} (${error.toString})")
+            .mkString("\n")
+          val allSecrets = (ClusterGenerators.secretsOfSecurity(security) ++ extraSecrets).distinct
+          allSecrets.foreach(secret => RedactionAssertions.assertNoLeak(renderedErrors, secret))
       }
     }
   }

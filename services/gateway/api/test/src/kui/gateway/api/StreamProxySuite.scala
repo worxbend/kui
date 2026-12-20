@@ -587,4 +587,32 @@ final class StreamProxySuite extends CatsEffectSuite {
       }
     }
   }
+
+  test(
+    "relay and withTerminalEvent finish cleanly without deadlock when upstream terminates by cancellation"
+  ) {
+    val cancelledUpstream: Stream[IO, Byte] =
+      render(List(messageEvent(1))) ++ Stream.eval(IO.canceled).drain
+
+    val program = for {
+      relayed <- StreamProxy
+        .relay(cancelledUpstream)
+        .through(SseWire.parse)
+        .compile
+        .toList
+        .timeout(5.seconds)
+      withError <- StreamProxy
+        .withTerminalEvent(cancelledUpstream, envelope)
+        .through(SseWire.parse)
+        .compile
+        .toList
+        .timeout(5.seconds)
+    } yield (relayed, withError)
+
+    TestControl.executeEmbed(program).map { case (relayed, withError) =>
+      assertEquals(relayed.map(_.name), List("message"))
+      assertEquals(withError.map(_.name), List("message", SseEventName.Error))
+      assert(withError.last.data.noSpaces.contains(envelope.code), withError.last.data.noSpaces)
+    }
+  }
 }

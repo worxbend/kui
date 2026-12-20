@@ -156,7 +156,8 @@ final class KafkaGroupAdminPortSuite extends KuiIOSuite {
       beginsSkipped: Map[TopicPartition, SkipReason] = Map.empty,
       offline: Set[TopicPartition] = Set.empty,
       times: Option[BatchResult[TopicPartition, Option[Offset]]] = None,
-      metadataFailure: Option[KuiError] = None
+      metadataFailure: Option[KuiError] = None,
+      loggerOverride: Option[FakeStructuredLogger[IO]] = None
   ): IO[(kui.consumer.domain.GroupAdminPort[IO], FakeAdmin)] =
     for {
       listing <- Ref.of[IO, Either[KuiError, GroupListingResult]](
@@ -179,7 +180,7 @@ final class KafkaGroupAdminPortSuite extends KuiIOSuite {
         times,
         metadataFailure
       )
-      logger <- FakeStructuredLogger[IO]
+      logger <- loggerOverride.fold(FakeStructuredLogger[IO])(IO.pure)
     } yield (KafkaGroupAdminPort.make[IO](admin, lookup, connection, logger), admin)
 
   test("a skipped commit lookup is unknown on reads and refused for reset windows") {
@@ -685,10 +686,13 @@ final class KafkaGroupAdminPortSuite extends KuiIOSuite {
   }
 
   test("log starts KUI cannot read leave begin unknown on reads, without failing the page or the lag") {
+    val error = InfrastructureError.Unreachable("kafka", "log start unavailable")
     for {
-      rigged <- rig(begins = Left(InfrastructureError.Unreachable("kafka", "log start unavailable")))
+      logger <- FakeStructuredLogger[IO]
+      rigged <- rig(begins = Left(error), loggerOverride = Some(logger))
       (port, _) = rigged
       described <- port.describe(List(orders))
+      entries <- logger.entries
     } yield {
       val group = described.getOrElse(fail(s"describe failed: $described"))(orders)
       val held = group.partitions.find(_.partition.value == 0).getOrElse(fail("partition 0 is missing"))
@@ -697,6 +701,17 @@ final class KafkaGroupAdminPortSuite extends KuiIOSuite {
       assertEquals(held.lag.anomalies, Set.empty[LagAnomaly])
       assertEquals(group.lagTotal.value, Some(10L))
       assert(group.completeness.endOffsetsKnown)
+      assert(
+        entries.exists(entry =>
+          entry.level == "debug" &&
+            entry.context.get("cluster.id").contains(connection.id.value) &&
+            entry.context.get("component").contains(GroupAdmin.Component) &&
+            entry.context.get("error.code").contains(error.code.wire) &&
+            entry.message.contains("log beginning offsets are not available") &&
+            entry.message.contains(error.message)
+        ),
+        clue = entries.map(e => s"${e.level} ${e.context}: ${e.message}").mkString("\n")
+      )
     }
   }
 

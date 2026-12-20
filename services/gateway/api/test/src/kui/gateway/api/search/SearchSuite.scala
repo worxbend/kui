@@ -1,7 +1,10 @@
 package kui.gateway.api.search
 
+import scala.concurrent.duration.DurationInt
+
 import cats.effect.IO
-import cats.effect.kernel.Ref
+import cats.effect.kernel.{Ref, Resource}
+import cats.effect.testkit.TestControl
 import io.circe.parser.parse
 import munit.CatsEffectSuite
 
@@ -440,6 +443,57 @@ final class SearchSuite extends CatsEffectSuite {
           )
         )
       }
+    }
+  }
+
+  test("searchUseCase bounds concurrent fan-out calls to MaxFanOutConcurrency") {
+    val clusters = (1 to 12).toList.map(n => ClusterId.unsafe(f"cluster-$n%02d"))
+
+    def meteredSource(
+        serviceId: ServiceId,
+        total: Ref[IO, Int],
+        tracker: Ref[IO, (Int, Int)]
+    ): SearchSource[IO] =
+      new SearchSource[IO] {
+        val service: ServiceId = serviceId
+        def find(
+            cluster: ClusterId,
+            query: SearchQuery,
+            ctx: CallContext
+        ): IO[Either[kui.kernel.error.KuiError, SearchResultsDto]] =
+          Resource
+            .make(
+              total.update(_ + 1) *>
+                tracker.update((live, peak) => (live + 1, math.max(peak, live + 1)))
+            )(_ => tracker.update((live, peak) => (live - 1, peak)))
+            .use(_ => IO.sleep(50.millis).as(Right(SearchResultsDto.Empty)))
+      }
+
+    val program = for {
+      calls <- Ref.of[IO, List[Call]](Nil)
+      tracker <- Ref.of[IO, (Int, Int)]((0, 0))
+      total <- Ref.of[IO, Int](0)
+      clusterClient = SearchRig.client(SearchRig.ClusterService, Data(clusters = clusters), calls)
+      useCase = SearchUseCase.of[IO](
+        clusterClient,
+        List(
+          meteredSource(SearchUseCase.TopicService, total, tracker),
+          meteredSource(SearchUseCase.ConsumerService, total, tracker),
+          meteredSource(SearchUseCase.SchemaService, total, tracker)
+        )
+      )
+      answer <- useCase.search(SearchQuery("orders", 10), Principal.Anonymous, context.correlationId)
+      peak <- tracker.get.map(_._2)
+      count <- total.get
+    } yield (answer, peak, count)
+
+    TestControl.executeEmbed(program).map { case (answer, peak, count) =>
+      assertEquals(answer.partial, Nil)
+      assertEquals(count, 36)
+      assert(
+        peak > 1 && peak <= SearchUseCase.MaxFanOutConcurrency,
+        s"search fan-out peak $peak must be bounded by ${SearchUseCase.MaxFanOutConcurrency}"
+      )
     }
   }
 }

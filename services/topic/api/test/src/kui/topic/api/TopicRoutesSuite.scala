@@ -225,7 +225,8 @@ final class TopicRoutesSuite extends CatsEffectSuite {
         "?sort=name" -> "sort",
         "?mode=whatever" -> "mode",
         "?page=0" -> "page",
-        s"?pageSize=${kui.kernel.PageSize.Max.value + 1}" -> "pageSize"
+        s"?pageSize=${kui.kernel.PageSize.Max.value + 1}" -> "pageSize",
+        s"?q=${"a" * (kui.topic.contract.TopicQueryCodecs.MaxQueryLength + 1)}" -> "q"
       )
 
       cases.traverse { case (query, field0) =>
@@ -327,6 +328,97 @@ final class TopicRoutesSuite extends CatsEffectSuite {
         assertEquals(field(body(response), "topic", "reason"), Some(Json.fromString("UPSTREAM_TIMEOUT")))
       }
     }
+  }
+
+  test("snapshot fallback with empty partitions for a non-empty topic reports Unavailable on partitions") {
+    val summaryOnly = TopicDetail(
+      summary = summary("orders", internal = false, partitions = 6),
+      partitions = Nil,
+      cleanupPolicy = Some("delete"),
+      segmentCount = None
+    )
+    val disconnect: TopicError.Unreachable = TopicError.Unreachable("Disconnect", retryable = true)
+    val fallback = Right(Fresh.FromSnapshot.of(summaryOnly, at, disconnect))
+
+    TopicTestServer.resource(TopicTestServer.online(snapshot), detail = fallback).use { server =>
+      for {
+        detailResp <- get(server, listPath("/orders"))
+        partsResp <- get(server, listPath("/orders/partitions"))
+      } yield {
+        // Detail page keeps Stale over the snapshot summary and preserves retryable UPSTREAM_TIMEOUT.
+        assertEquals(detailResp.code, StatusCode.Ok, detailResp.body.toString)
+        val detailJson = body(detailResp)
+        assertEquals(field(detailJson, "topic", "status"), Some(Json.fromString("stale")))
+        assertEquals(field(detailJson, "topic", "reason"), Some(Json.fromString("UPSTREAM_TIMEOUT")))
+
+        // Partitions endpoint must never fabricate Stale([]) when the snapshot has no partition rows.
+        assertEquals(partsResp.code, StatusCode.Ok, partsResp.body.toString)
+        val partsJson = body(partsResp)
+        assertEquals(field(partsJson, "partitions", "status"), Some(Json.fromString("unavailable")))
+        assertEquals(field(partsJson, "partitions", "reason"), Some(Json.fromString("UPSTREAM_TIMEOUT")))
+        assertEquals(field(partsJson, "partitions", "data"), None)
+        assertEquals(field(partsJson, "partitions", "message"), Some(Json.fromString(disconnect.message)))
+      }
+    }
+  }
+
+  test("unreachable broker on detail, partitions, and config returns 200 Section.Unavailable, not 5xx") {
+    val retryable = TopicError.Unreachable("Disconnect", retryable = true)
+    val permanent = TopicError.Unreachable("connection refused", retryable = false)
+
+    val retryableCheck = TopicTestServer
+      .resource(TopicTestServer.online(snapshot), detail = Left(retryable), config = Left(retryable))
+      .use { server =>
+        for {
+          detailResp <- get(server, listPath("/orders"))
+          partsResp <- get(server, listPath("/orders/partitions"))
+          cfgResp <- get(server, listPath("/orders/config"))
+        } yield {
+          assertEquals(detailResp.code, StatusCode.Ok, detailResp.body.toString)
+          assertEquals(field(body(detailResp), "topic", "status"), Some(Json.fromString("unavailable")))
+          assertEquals(field(body(detailResp), "topic", "reason"), Some(Json.fromString("UPSTREAM_TIMEOUT")))
+          assertEquals(field(body(detailResp), "partitionsTruncated"), Some(Json.fromBoolean(false)))
+
+          assertEquals(partsResp.code, StatusCode.Ok, partsResp.body.toString)
+          assertEquals(field(body(partsResp), "partitions", "status"), Some(Json.fromString("unavailable")))
+          assertEquals(
+            field(body(partsResp), "partitions", "reason"),
+            Some(Json.fromString("UPSTREAM_TIMEOUT"))
+          )
+
+          assertEquals(cfgResp.code, StatusCode.Ok, cfgResp.body.toString)
+          assertEquals(field(body(cfgResp), "config", "status"), Some(Json.fromString("unavailable")))
+          assertEquals(field(body(cfgResp), "config", "reason"), Some(Json.fromString("UPSTREAM_TIMEOUT")))
+        }
+      }
+
+    val permanentCheck = TopicTestServer
+      .resource(TopicTestServer.online(snapshot), detail = Left(permanent), config = Left(permanent))
+      .use { server =>
+        for {
+          detailResp <- get(server, listPath("/orders"))
+          partsResp <- get(server, listPath("/orders/partitions"))
+          cfgResp <- get(server, listPath("/orders/config"))
+        } yield {
+          assertEquals(detailResp.code, StatusCode.Ok, detailResp.body.toString)
+          assertEquals(
+            field(body(detailResp), "topic", "reason"),
+            Some(Json.fromString("UPSTREAM_UNAVAILABLE"))
+          )
+          assertEquals(partsResp.code, StatusCode.Ok, partsResp.body.toString)
+          assertEquals(
+            field(body(partsResp), "partitions", "reason"),
+            Some(Json.fromString("UPSTREAM_UNAVAILABLE"))
+          )
+          assertEquals(cfgResp.code, StatusCode.Ok, cfgResp.body.toString)
+          assertEquals(
+            field(body(cfgResp), "config", "reason"),
+            Some(Json.fromString("UPSTREAM_UNAVAILABLE"))
+          )
+        }
+      }
+
+    retryableCheck *> permanentCheck
   }
 
   test("a settings tab the caller may not read is a 200 with not_permitted, never a 403") {

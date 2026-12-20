@@ -14,23 +14,49 @@ import kui.topic.domain.{TopicAdmin, TopicDetail, TopicError, TopicSnapshot, Top
   * `api` layer infer it from a timestamp stops that layer from guessing, and a guess there is how a page ends
   * up either claiming stale data is current or refusing to show data it has.
   */
-enum Fresh[+A] {
-  case Live[A](value: A) extends Fresh[A]
-  case FromSnapshot[A](value: A, scrapedAt: Instant, reason: String) extends Fresh[A]
+sealed trait Fresh[+A] {
 
   /** The value itself, whichever way it was obtained.
     *
     * Named `get` and not `value`, because both cases already have a field of that name and a method of the
-    * same name on the enum would clash with them.
+    * same name on the type would clash with them.
     */
   def get: A = this match {
-    case Live(value) => value
-    case FromSnapshot(value, _, _) => value
+    case Fresh.Live(value) => value
+    case Fresh.FromSnapshot(value, _, _) => value
   }
 
   def isLive: Boolean = this match {
-    case Live(_) => true
-    case FromSnapshot(_, _, _) => false
+    case Fresh.Live(_) => true
+    case Fresh.FromSnapshot(_, _, _) => false
+  }
+
+  /** The typed reachability failure that caused a snapshot fallback, when known. */
+  def cause: Option[TopicError.Unreachable] = this match {
+    case Fresh.Live(_) => None
+    case from: Fresh.FromSnapshot[?] => from.failure
+  }
+
+  /** Whether the reachability failure behind a snapshot fallback is worth retrying, when known. */
+  def retryable: Option[Boolean] = cause.map(_.retryable)
+}
+
+object Fresh {
+  final case class Live[A](value: A) extends Fresh[A]
+
+  final case class FromSnapshot[A](value: A, scrapedAt: Instant, reason: String)(
+      val failure: Option[TopicError.Unreachable] = None
+  ) extends Fresh[A]
+
+  object FromSnapshot {
+
+    /** Preserves 3-arg callers when only a rendered reason string is available. */
+    def apply[A](value: A, scrapedAt: Instant, reason: String): FromSnapshot[A] =
+      new FromSnapshot(value, scrapedAt, reason)(None)
+
+    /** Constructs a snapshot fallback carrying the typed reachability failure that caused it. */
+    def of[A](value: A, scrapedAt: Instant, failure: TopicError.Unreachable): FromSnapshot[A] =
+      new FromSnapshot(value, scrapedAt, failure.message)(Some(failure))
   }
 }
 
@@ -89,7 +115,7 @@ object TopicDetailUseCase {
               (snapshot.value, snapshot.scrapedAt) match {
                 case (Some(taken), Some(at)) =>
                   rowOf(taken, topic) match {
-                    case Some(row) => Right(Fresh.FromSnapshot(detailOf(row), at, failure.message))
+                    case Some(row) => Right(Fresh.FromSnapshot.of(detailOf(row), at, failure))
                     // The snapshot saw this topic during listTopics but could not describe it, so it has no
                     // row to fall back to. Mapping it to NotFound would be a false 404; surface the live
                     // reachability failure instead.

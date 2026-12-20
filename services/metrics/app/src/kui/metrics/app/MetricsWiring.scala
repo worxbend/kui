@@ -203,23 +203,32 @@ object MetricsWiring {
       cacheMetrics <- Resource.eval(CacheMetrics.otel4s[F](meter))
       queryMetrics <- Resource.eval(PrometheusQueryMetrics.otel4s[F](meter))
 
-      live <- ClusterCollectors.resource[F, ConfiguredClusterSources[F]](clusters) { cluster =>
-        for {
-          buffers <- collectorsWith[F](List(cluster), metrics, policy, telemetry, cacheMetrics, logger)
-          queries <- queryClientsWith[F](List(cluster), metrics, policy, telemetry, queryMetrics, logger)
-        } yield new ConfiguredClusterSources[F](
-          ConfiguredClusterSources.profilesOf(List(cluster), metrics),
-          buffers.toMap[ClusterId, MetricsSourcePort[F]],
-          queries
-        )
+      live <- ClusterCollectors.resource[F, ClusterId, ConfiguredClusterSources[F]](clusters, _.id) {
+        cluster =>
+          for {
+            buffers <- collectorsWith[F](List(cluster), metrics, policy, telemetry, cacheMetrics, logger)
+            queries <- queryClientsWith[F](List(cluster), metrics, policy, telemetry, queryMetrics, logger)
+          } yield new ConfiguredClusterSources[F](
+            ConfiguredClusterSources.profilesOf(List(cluster), metrics),
+            buffers.toMap[ClusterId, MetricsSourcePort[F]],
+            queries
+          )
       }
       _ <- live.watch(clusterChanges.getOrElse(Stream.empty), logger)
       sources = new ClusterSources[F] {
-        def all: F[List[SourceProfile]] = live.current
-          .flatMap(_.values.toList.traverse(_._2.all))
-          .map(_.flatten.sortBy(_.cluster.value))
+        // Derive `SourceProfile` from the live `ClusterConfig` held beside each collector so metadata-only
+        // updates (`name`, `readOnly`, connection changes) reflect immediately without tearing down or
+        // wiping the cluster's in-memory `MetricsBuffer`.
+        def all: F[List[SourceProfile]] =
+          live.current.map(entries =>
+            ConfiguredClusterSources.profilesOf(entries.values.toList.map(_._1), metrics)
+          )
         def profile(cluster: ClusterId): F[Option[SourceProfile]] =
-          live.current.flatMap(_.get(cluster).traverse(_._2.profile(cluster)).map(_.flatten))
+          live.current.map(
+            _.get(cluster).flatMap { case (cfg, _) =>
+              ConfiguredClusterSources.profilesOf(List(cfg), metrics).headOption
+            }
+          )
         def source(cluster: ClusterId): F[Option[MetricsSourcePort[F]]] =
           live.current.flatMap(_.get(cluster).traverse(_._2.source(cluster)).map(_.flatten))
       }
@@ -443,7 +452,11 @@ object MetricsWiring {
   ): Resource[F, PrometheusQueryClient[F]] =
     for {
       transport <- HttpTls.resource[F](settings.tls, policy)
-      credentials <- UpstreamCredentials.resource[F](settings.auth, policy = policy)
+      credentials <- UpstreamCredentials.resource[F](
+        settings.auth,
+        settings = UpstreamCredentials.Settings(requestTimeout = settings.callTimeout),
+        policy = policy
+      )
       upstream <- UpstreamClient.resource[F](
         queryUpstreamConfig(cluster, settings, policy),
         transport,

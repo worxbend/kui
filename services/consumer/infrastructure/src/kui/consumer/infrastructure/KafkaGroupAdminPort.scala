@@ -47,6 +47,14 @@ object KafkaGroupAdminPort {
     case TopicPartition extends MissingResource("topic partition", ErrorCode.TopicNotFound)
   }
 
+  final private case class OffsetSnapshot(
+      endOffsetsKnown: Boolean,
+      endOffsets: Map[TopicPartition, Offset],
+      beginOffsets: Map[TopicPartition, Offset],
+      skipped: Map[TopicPartition, SkipReason],
+      observedAt: Instant
+  )
+
   final private class Impl[F[_]: Async](
       admin: GroupAdmin[F],
       offsets: OffsetLookup[F],
@@ -145,12 +153,20 @@ object KafkaGroupAdminPort {
             s"log end offsets are not available: ${error.message}"
           )
         )
+        _ <- begins.left.toOption.traverse_(error =>
+          logger.debug(context ++ Map("error.code" -> error.code.wire))(
+            s"log beginning offsets are not available: ${error.message}"
+          )
+        )
         now <- Async[F].realTimeInstant
       } yield {
-        val endOffsets = ends.map(_.values).getOrElse(Map.empty)
-        val beginOffsets = begins.map(_.values).getOrElse(Map.empty)
-        val allSkipped = ends.map(_.skipped).getOrElse(Map.empty)
-        val endOffsetsKnown = ends.isRight
+        val snapshot = OffsetSnapshot(
+          endOffsetsKnown = ends.isRight,
+          endOffsets = ends.map(_.values).getOrElse(Map.empty),
+          beginOffsets = begins.map(_.values).getOrElse(Map.empty),
+          skipped = ends.map(_.skipped).getOrElse(Map.empty),
+          observedAt = now
+        )
 
         described.values
           .map { (id, description) =>
@@ -158,11 +174,7 @@ object KafkaGroupAdminPort {
               description = description,
               commits = commitsByGroup.getOrElse(id, Nil),
               committedKnown = committed.exists(requireResult(_, id, MissingResource.Group).isRight),
-              endOffsetsKnown = endOffsetsKnown,
-              endOffsets = endOffsets,
-              beginOffsets = beginOffsets,
-              allSkipped = allSkipped,
-              at = now
+              offsets = snapshot
             )
           }
           .asRight[KuiError]
@@ -284,11 +296,7 @@ object KafkaGroupAdminPort {
         description: GroupDescription,
         commits: List[CommittedOffset],
         committedKnown: Boolean,
-        endOffsetsKnown: Boolean,
-        endOffsets: Map[TopicPartition, Offset],
-        beginOffsets: Map[TopicPartition, Offset],
-        allSkipped: Map[TopicPartition, SkipReason],
-        at: Instant
+        offsets: OffsetSnapshot
     ): ConsumerGroup = {
       val committed = commits.iterator.map(offset => offset.partition -> offset.offset).toMap
       val holder = description.members.iterator
@@ -297,33 +305,15 @@ object KafkaGroupAdminPort {
 
       val groupPartitions = committed.keySet ++ holder.keySet
       val groupSkipped =
-        if allSkipped.isEmpty then Map.empty[TopicPartition, SkipReason]
-        else groupPartitions.iterator.flatMap(tp => allSkipped.get(tp).map(tp -> _)).toMap
+        if offsets.skipped.isEmpty then Map.empty[TopicPartition, SkipReason]
+        else groupPartitions.iterator.flatMap(tp => offsets.skipped.get(tp).map(tp -> _)).toMap
 
       val subscriptions = groupPartitions
         .groupBy(_.topic)
         .iterator
         .map { (topic, topicPartitions) =>
           val states = topicPartitions.iterator
-            .map { partition =>
-              val member = holder.get(partition)
-              val committedOffset = committed.get(partition)
-              val beginOffset = beginOffsets.get(partition)
-              val endOffset = endOffsets.get(partition)
-              val lag =
-                if groupSkipped.get(partition).contains(SkipReason.NoLeader) then PartitionLag.noLeader
-                else LagMath.lagOf(committedOffset, beginOffset, endOffset)
-
-              PartitionState(
-                partition = partition.partition,
-                committed = committedOffset,
-                begin = beginOffset,
-                end = endOffset,
-                memberId = member.map(_.memberId),
-                host = member.map(_.host),
-                lag = lag
-              )
-            }
+            .map(partitionStateOf(_, committed, holder, offsets, groupSkipped))
             .toList
             .sortBy(_.partition.value)
 
@@ -334,7 +324,7 @@ object KafkaGroupAdminPort {
 
       val completeness = groupSkipped.foldLeft(
         GroupCompleteness.Complete
-          .copy(committedOffsetsKnown = committedKnown, endOffsetsKnown = endOffsetsKnown)
+          .copy(committedOffsetsKnown = committedKnown, endOffsetsKnown = offsets.endOffsetsKnown)
       ) { case (acc, (partition, reason)) =>
         acc.excluding(partition, reason.message)
       }
@@ -349,7 +339,33 @@ object KafkaGroupAdminPort {
         coordinator = description.coordinator.map(c => GroupCoordinatorRef(c.id, c.host, c.port)),
         subscriptions = subscriptions,
         completeness = completeness,
-        observedAt = at
+        observedAt = offsets.observedAt
+      )
+    }
+
+    private def partitionStateOf(
+        partition: TopicPartition,
+        committed: Map[TopicPartition, Offset],
+        holder: Map[TopicPartition, KafkaGroupMember],
+        offsets: OffsetSnapshot,
+        groupSkipped: Map[TopicPartition, SkipReason]
+    ): PartitionState = {
+      val member = holder.get(partition)
+      val committedOffset = committed.get(partition)
+      val beginOffset = offsets.beginOffsets.get(partition)
+      val endOffset = offsets.endOffsets.get(partition)
+      val lag =
+        if groupSkipped.get(partition).contains(SkipReason.NoLeader) then PartitionLag.noLeader
+        else LagMath.lagOf(committedOffset, beginOffset, endOffset)
+
+      PartitionState(
+        partition = partition.partition,
+        committed = committedOffset,
+        begin = beginOffset,
+        end = endOffset,
+        memberId = member.map(_.memberId),
+        host = member.map(_.host),
+        lag = lag
       )
     }
 

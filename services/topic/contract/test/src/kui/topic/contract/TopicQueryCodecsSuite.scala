@@ -130,6 +130,29 @@ final class TopicQueryCodecsSuite extends ScalaCheckSuite {
     )
   }
 
+  test("a search term longer than MaxQueryLength is rejected naming q while exact boundary is accepted") {
+    val atLimit = "a" * TopicQueryCodecs.MaxQueryLength
+    assertEquals(
+      TopicQueryCodecs.decodeParams(Some(s"  $atLimit  "), SearchMode.Fts, false, None, 1, 25),
+      DecodeResult.Value(TopicListParams.Default.copy(q = Some(atLimit), mode = SearchMode.Fts))
+    )
+
+    val blankLong = " " * (TopicQueryCodecs.MaxQueryLength + 100)
+    assertEquals(
+      TopicQueryCodecs.decodeParams(Some(blankLong), SearchMode.Fts, false, None, 1, 25),
+      DecodeResult.Value(TopicListParams.Default.copy(mode = SearchMode.Fts))
+    )
+
+    val tooLong = "x" * (TopicQueryCodecs.MaxQueryLength + 1)
+    TopicQueryCodecs.decodeParams(Some(tooLong), SearchMode.Fts, false, None, 1, 25) match {
+      case DecodeResult.Error(_, KernelDecodeFailure(error)) =>
+        assertEquals(error.fieldName, TopicQueryCodecs.QParam)
+        assert(!error.message.contains(tooLong), "error message must not echo oversized query text")
+      case other =>
+        fail(s"expected KernelDecodeFailure for oversized q, got $other")
+    }
+  }
+
   property("every valid page and size is accepted and reaches the request unchanged") {
     forAll(Gen.choose(1, 100_000), Gen.choose(1, PageSize.Max.value)) { (page: Int, size: Int) =>
       params(page, size) match {

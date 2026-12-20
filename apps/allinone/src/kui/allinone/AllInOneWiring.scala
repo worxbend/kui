@@ -4,7 +4,7 @@ import java.time.Instant
 
 import cats.effect.kernel.{Async, Resource}
 import cats.syntax.all.*
-import cats.{Functor, Parallel}
+import cats.{FlatMap, Functor, Parallel}
 import fs2.io.file.Files
 import org.typelevel.log4cats.StructuredLogger
 import sttp.capabilities.fs2.Fs2Streams
@@ -406,18 +406,24 @@ object AllInOneWiring {
   ): F[ClusterId => Option[Boolean]] =
     profiles.all.map(current => (cluster: ClusterId) => current.get(cluster).map(_.readOnly))
 
-  /** Live gateway edge `ClusterFlags` derived from `profiles`, falling back to startup `clusters` before the
-    * first snapshot arrives or for clusters absent from the snapshot.
+  /** Live gateway edge `ClusterFlags` derived from `profiles`, falling back to startup `clusters` only before
+    * the first authoritative snapshot succeeds. Once `profiles.health.lastSuccessAt` is defined, a cluster
+    * absent from `profiles` (unknown or deleted at runtime) resolves to [[ClusterFlags.Writable]] so the
+    * gateway does not mask a downstream 404 `KUI-CLUSTER-NOT-FOUND` with a stale startup 403 `KUI-FORBIDDEN`.
     */
-  private[allinone] def liveClusterFlags[F[_]: Functor](
+  private[allinone] def liveClusterFlags[F[_]: FlatMap](
       startupClusters: List[ClusterConfig],
       profiles: ClusterProfiles[F]
   ): ClusterId => F[ClusterFlags] = {
     val fallback = startupClusters.map(cluster => cluster.id -> ClusterFlags(cluster.readOnly)).toMap
     cluster =>
-      profiles.get(cluster).map {
-        case Some(profile) => ClusterFlags(profile.readOnly)
-        case None => fallback.getOrElse(cluster, ClusterFlags.Writable)
+      profiles.health.flatMap { health =>
+        profiles.get(cluster).map {
+          case Some(profile) => ClusterFlags(profile.readOnly)
+          case None =>
+            if health.lastSuccessAt.isDefined then ClusterFlags.Writable
+            else fallback.getOrElse(cluster, ClusterFlags.Writable)
+        }
       }
   }
 

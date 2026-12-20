@@ -1,5 +1,7 @@
 package kui.topic.api
 
+import java.time.Instant
+
 import cats.effect.kernel.{Async, Clock}
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
@@ -163,7 +165,7 @@ object TopicRoutes {
       secured: TopicApi.Securing[F]
   ): ServerEndpoint[Any, F] =
     secured(TopicEndpoints.getTopic) { _ => (cluster, topic) =>
-      detailOf(detail, cluster, topic) { (fresh, now) =>
+      detailOf(detail, cluster, topic)(TopicDetailResponse(_, partitionsTruncated = false)) { (fresh, now) =>
         // The cap and its flag are decided together, by the mapping, so that they cannot disagree.
         val detailed = TopicMapping.detail(fresh.get)
         TopicDetailResponse(
@@ -181,8 +183,18 @@ object TopicRoutes {
       secured: TopicApi.Securing[F]
   ): ServerEndpoint[Any, F] =
     secured(TopicEndpoints.topicPartitions) { _ => (cluster, topic) =>
-      detailOf(detail, cluster, topic) { (fresh, now) =>
-        PartitionsResponse(TopicSections.ofFresh(fresh, now)(TopicMapping.partitions))
+      detailOf(detail, cluster, topic)(PartitionsResponse(_)) { (fresh, now) =>
+        val section = fresh match {
+          // `TopicSnapshot` never caches partition rows; when a live read falls back to a snapshot row for a
+          // topic with partitions, returning `Section.Stale(Nil, ...)` would fabricate an empty partition
+          // table. Report the partition section unavailable with the fallback cause instead.
+          case snapshot @ Fresh.FromSnapshot(value, _, reason)
+              if value.partitions.isEmpty && value.summary.partitionCount > 0 =>
+            Section.Unavailable(TopicSections.fallbackReason(snapshot), reason, Some(now))
+          case other =>
+            TopicSections.ofFresh(other, now)(TopicMapping.partitions)
+        }
+        PartitionsResponse(section)
       }
     }
 
@@ -199,10 +211,19 @@ object TopicRoutes {
       for {
         answer <- config.config(cluster, topic)
         now <- Clock[F].realTimeInstant
-      } yield answer.bimap(
-        TopicErrors.toKui,
-        view => TopicConfigResponse(Section.Ok(TopicMapping.configView(view), now))
-      )
+      } yield answer match {
+        case Right(view) =>
+          TopicConfigResponse(Section.Ok(TopicMapping.configView(view), now)).asRight[KuiError]
+        case Left(unreachable: TopicError.Unreachable) =>
+          TopicConfigResponse(unavailableSection(unreachable, now)).asRight[KuiError]
+        case Left(
+              definitive @ (
+                _: TopicError.NotFound | _: TopicError.ClusterNotFound | _: TopicError.Forbidden |
+                _: TopicError.AlreadyExists | _: TopicError.Rejected
+              )
+            ) =>
+          TopicErrors.toKui(definitive).asLeft[TopicConfigResponse]
+      }
     }
 
   /** Asks for this cluster's topics to be read now, and answers immediately.
@@ -254,14 +275,32 @@ object TopicRoutes {
         cell.get.flatMap(body).map(_.asRight[KuiError])
     }
 
-  /** The shared shape of the three per-topic reads: resolve, read, stamp. */
+  private def unavailableSection(error: TopicError.Unreachable, now: Instant): Section[Nothing] = {
+    val kui = TopicErrors.toKui(error)
+    Section.Unavailable(TopicSections.reasonOf(kui), kui.message, Some(now))
+  }
+
+  /** The shared shape of the per-topic detail reads: resolve, read, stamp. */
   private def detailOf[F[_]: Async, A](
       detail: TopicDetailUseCase[F],
       cluster: ClusterId,
       topic: TopicName
-  )(render: (Fresh[kui.topic.domain.TopicDetail], java.time.Instant) => A): F[Either[KuiError, A]] =
+  )(
+      onUnavailable: Section[Nothing] => A
+  )(render: (Fresh[kui.topic.domain.TopicDetail], Instant) => A): F[Either[KuiError, A]] =
     for {
       answer <- detail.detail(cluster, topic)
       now <- Clock[F].realTimeInstant
-    } yield answer.bimap(TopicErrors.toKui, fresh => render(fresh, now))
+    } yield answer match {
+      case Right(fresh) => render(fresh, now).asRight[KuiError]
+      case Left(unreachable: TopicError.Unreachable) =>
+        onUnavailable(unavailableSection(unreachable, now)).asRight[KuiError]
+      case Left(
+            definitive @ (
+              _: TopicError.NotFound | _: TopicError.ClusterNotFound | _: TopicError.Forbidden |
+              _: TopicError.AlreadyExists | _: TopicError.Rejected
+            )
+          ) =>
+        TopicErrors.toKui(definitive).asLeft[A]
+    }
 }

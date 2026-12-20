@@ -5,6 +5,7 @@ import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import cats.effect.kernel.{Clock, Resource}
 import cats.effect.{ExitCode, IO}
 import org.typelevel.log4cats.StructuredLogger
+import org.typelevel.otel4s.trace.Tracer
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.interceptor.Interceptor
@@ -19,7 +20,7 @@ import kui.config.{
   UrlPolicy
 }
 import kui.http.principal.ProcessPrincipalCodec
-import kui.observability.{KuiLogger, LogbackSelection, Telemetry}
+import kui.observability.{KuiInterceptors, KuiLogger, LogbackSelection, Telemetry}
 import kui.security.PrincipalCodec
 
 /** The startup sequence every KUI service process runs, written once.
@@ -138,17 +139,21 @@ object ServiceMain {
       // in one place to anyone auditing the process (ADR-019, `ARCHITECTURE.md` §14).
       KuiConfigSource.loadFrom[IO](args, files = Nil, environment, UrlPolicy.fromEnv(environment)).flatMap {
         case Left(errors) => refuseToStart(configProblems(serviceName, errors))
-        case Right(loaded) => start(serviceName, loaded, wiring)
+        case Right(loaded) => start(serviceName, loaded, environment, wiring)
       }
     }
 
-  private def start(serviceName: String, loaded: KuiConfig, wiring: Wiring): IO[ExitCode] = {
+  private def start(
+      serviceName: String,
+      loaded: KuiConfig,
+      environment: Map[String, String],
+      wiring: Wiring
+  ): IO[ExitCode] = {
     val process = ProcessConfig.from(loaded)
 
     for {
       _ <- LogbackSelection[IO](process.telemetry.logFormat)
       logger <- KuiLogger.make[IO](serviceName)
-      environment <- IO.delay(sys.env)
       exit <- ProcessPrincipalCodec.make[IO](process.principalKeys, environment, logger) match {
         case Left(problem) => refuseToStart(s"$serviceName cannot start; $problem")
         case Right(codec) =>
@@ -168,11 +173,36 @@ object ServiceMain {
     for {
       codec <- principals
       telemetry <- Telemetry.resource[IO](serviceName, process.telemetry)
-      serving <- wiring(loaded, telemetry, codec, logger)
+      binding <- serverWithTelemetry(serviceName, process, loaded, codec, telemetry, wiring, logger)
+    } yield binding
+
+  private[http] def serverWithTelemetry(
+      serviceName: String,
+      process: ProcessConfig,
+      loaded: KuiConfig,
+      codec: PrincipalCodec[IO],
+      telemetry: Telemetry[IO],
+      wiring: Wiring,
+      logger: StructuredLogger[IO],
+      drainTimeout: FiniteDuration = DrainTimeout
+  ): Resource[IO, KuiServer.ServerBinding] =
+    for {
+      tracer <- Resource.eval(telemetry.tracer(s"kui.${KuiInterceptors.contextOf(serviceName)}"))
+      tracedLogger = {
+        given Tracer[IO] = tracer
+        KuiLogger.spanAware[IO](logger)
+      }
+      serving <- wiring(loaded, telemetry, codec, tracedLogger)
       binding <- drainLogged(
         serviceName,
-        KuiServer.resource[IO](process.server, serving.routes, serving.interceptors, logger, DrainTimeout),
-        logger
+        KuiServer.resource[IO](
+          process.server,
+          serving.routes,
+          serving.interceptors,
+          tracedLogger,
+          drainTimeout
+        ),
+        tracedLogger
       )
     } yield binding
 

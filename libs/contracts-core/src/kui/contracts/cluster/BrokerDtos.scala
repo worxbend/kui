@@ -9,7 +9,7 @@ import sttp.tapir.Schema
 import kui.contracts.ErrorEnvelope.given
 import kui.contracts.KernelCodecs.given
 import kui.contracts.KernelSchemas.given
-import kui.kernel.BrokerId
+import kui.kernel.{BrokerId, Secret}
 
 /** One node of a cluster, as the brokers list page shows it.
   *
@@ -124,7 +124,13 @@ final case class BrokerConfigEntryDto(
     isReadOnly: Boolean,
     documentation: Option[String],
     synonyms: List[String]
-)
+) {
+
+  override def toString: String = {
+    val renderedValue = if isSensitive then Secret.Redacted else value.toString
+    s"BrokerConfigEntryDto($name,$renderedValue,$source,$isSensitive,$isReadOnly,$documentation,$synonyms)"
+  }
+}
 
 object BrokerConfigEntryDto {
 
@@ -138,7 +144,15 @@ object BrokerConfigEntryDto {
         isReadOnly <- cursor.getOrElse[Boolean]("isReadOnly")(false)
         documentation <- cursor.get[Option[String]]("documentation")
         synonyms <- cursor.getOrElse[List[String]]("synonyms")(Nil)
-      } yield BrokerConfigEntryDto(name, value, source, isSensitive, isReadOnly, documentation, synonyms),
+      } yield BrokerConfigEntryDto(
+        name,
+        if isSensitive then None else value,
+        source,
+        isSensitive,
+        isReadOnly,
+        documentation,
+        synonyms
+      ),
     (dto: BrokerConfigEntryDto) =>
       Json.obj(
         "name" -> dto.name.asJson,

@@ -3,7 +3,7 @@ package kui.consumer.application
 import java.time.Instant
 
 import cats.effect.kernel.Resource
-import cats.effect.std.Queue
+import cats.effect.std.{Queue, Supervisor}
 import cats.effect.{Deferred, IO, Ref}
 import fs2.Stream
 
@@ -218,13 +218,14 @@ final class GroupSnapshotLifecycleSuite extends KuiIOSuite {
     }
   }
 
-  test("requestRefresh isolates failing cell.refresh and handles closed supervisor safely") {
+  test("requestRefresh isolates and logs failing cell.refresh and supervisor.supervise failures") {
     val clusterA = ClusterId.unsafe("cluster-a")
     val viewA = ClusterProfileView(clusterA, "Cluster A", readOnly = false)
+    val refreshError = new RuntimeException("refresh boom")
     val failingCell = new SnapshotCell[IO, GroupSnapshot] {
       private val snap = Snapshot.online(GroupSnapshot.empty(ConsumerRig.At), ConsumerRig.At)
       def get: IO[Snapshot[GroupSnapshot]] = IO.pure(snap)
-      def refresh: IO[Snapshot[GroupSnapshot]] = IO.raiseError(new RuntimeException("refresh boom"))
+      def refresh: IO[Snapshot[GroupSnapshot]] = IO.raiseError(refreshError)
       def invalidate: IO[Snapshot[GroupSnapshot]] = IO.pure(snap)
       def updates: Stream[IO, Snapshot[GroupSnapshot]] = Stream.empty
     }
@@ -233,19 +234,59 @@ final class GroupSnapshotLifecycleSuite extends KuiIOSuite {
       def all = IO.pure(List(viewA))
       def changes = Stream.empty
     }
+    val makeCell = (_: ClusterId) =>
+      Resource.eval(Ref.of[IO, Option[GroupSnapshot]](None).map(previous => (failingCell, previous)))
 
     for {
-      logger <- FakeStructuredLogger[IO]
-      makeCell = (_: ClusterId) =>
-        Resource.eval(Ref.of[IO, Option[GroupSnapshot]](None).map(previous => (failingCell, previous)))
-      captured <- GroupSnapshots.resourceWithCellFactory[IO](profiles, makeCell, logger).use { snapshots =>
-        snapshots.requestRefresh(clusterA).map(accepted => (accepted, snapshots))
+      refreshLogger <- FakeStructuredLogger[IO]
+      captured <- GroupSnapshots.resourceWithCellFactory[IO](profiles, makeCell, refreshLogger).use {
+        snapshots =>
+          for {
+            accepted <- snapshots.requestRefresh(clusterA)
+            _ <- waitUntil(
+              refreshLogger.entries.map(_.exists(entry => entry.level == "warn"))
+            )
+          } yield (accepted, snapshots)
       }
       (acceptedWhileOpen, closedSnapshots) = captured
       acceptedAfterClose <- closedSnapshots.requestRefresh(clusterA)
+      refreshEntries <- refreshLogger.entries
+
+      supervisorLogger <- FakeStructuredLogger[IO]
+      closedSupervisor <- Supervisor[IO].use(IO.pure)
+      acceptedWithClosedSupervisor <- GroupSnapshots
+        .resourceWithSupervisor[IO](
+          profiles,
+          makeCell,
+          Resource.pure[IO, Supervisor[IO]](closedSupervisor),
+          supervisorLogger
+        )
+        .use(_.requestRefresh(clusterA))
+      supervisorEntries <- supervisorLogger.entries
     } yield {
       assertEquals(acceptedWhileOpen, true)
       assertEquals(acceptedAfterClose, false)
+      assert(
+        refreshEntries.exists(entry =>
+          entry.level == "warn" &&
+            entry.context.get("cluster.id").contains(clusterA.value) &&
+            entry.throwable.contains(refreshError) &&
+            entry.message.contains("refresh failed")
+        ),
+        clue = refreshEntries.map(e => s"${e.level} ${e.context} ${e.throwable}: ${e.message}").mkString("\n")
+      )
+
+      assertEquals(acceptedWithClosedSupervisor, false)
+      assert(
+        supervisorEntries.exists(entry =>
+          entry.level == "warn" &&
+            entry.context.get("cluster.id").contains(clusterA.value) &&
+            entry.throwable.isDefined &&
+            entry.message.contains("failed to schedule")
+        ),
+        clue =
+          supervisorEntries.map(e => s"${e.level} ${e.context} ${e.throwable}: ${e.message}").mkString("\n")
+      )
     }
   }
 

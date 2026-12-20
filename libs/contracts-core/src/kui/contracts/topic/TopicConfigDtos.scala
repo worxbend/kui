@@ -49,7 +49,8 @@ final case class TopicConfigEntryDto(
 
   override def toString: String = {
     val renderedValue = if sensitive then Secret.Redacted else value.toString
-    s"TopicConfigEntryDto($name,$renderedValue,$defaultValue,$source,$sensitive,$readOnly,$documentation)"
+    val renderedDefault = if sensitive then Secret.Redacted else defaultValue.toString
+    s"TopicConfigEntryDto($name,$renderedValue,$renderedDefault,$source,$sensitive,$readOnly,$documentation)"
   }
 }
 
@@ -65,15 +66,23 @@ object TopicConfigEntryDto {
         sensitive <- cursor.getOrElse[Boolean]("sensitive")(false)
         readOnly <- cursor.getOrElse[Boolean]("readOnly")(false)
         documentation <- cursor.get[Option[String]]("documentation")
-      } yield TopicConfigEntryDto(name, value, defaultValue, source, sensitive, readOnly, documentation),
+      } yield TopicConfigEntryDto(
+        name,
+        if sensitive then None else value,
+        if sensitive then None else defaultValue,
+        source,
+        sensitive,
+        readOnly,
+        documentation
+      ),
     (dto: TopicConfigEntryDto) =>
       Json.obj(
         "name" -> dto.name.asJson,
-        // A sensitive entry's value never reaches the wire, whatever the producer put in the field.
+        // A sensitive entry's value and default never reach the wire, whatever the producer put in the field.
         // Enforcing it in the encoder rather than at the call sites means one place to read and one
         // place to get right, and `TopicDtosSuite` asserts it on the JSON text.
         "value" -> (if dto.sensitive then Json.Null else dto.value.asJson),
-        "defaultValue" -> dto.defaultValue.asJson,
+        "defaultValue" -> (if dto.sensitive then Json.Null else dto.defaultValue.asJson),
         "source" -> dto.source.asJson,
         "sensitive" -> dto.sensitive.asJson,
         "readOnly" -> dto.readOnly.asJson,

@@ -1,8 +1,8 @@
 package kui.gateway.api
 
 import cats.effect.kernel.{Async, Ref}
-import cats.effect.std.Queue
 import cats.syntax.all.*
+import fs2.concurrent.Channel
 import fs2.{Chunk, Stream}
 
 import kui.contracts.ErrorEnvelope
@@ -65,32 +65,31 @@ object StreamProxy {
     Stream
       .eval(
         (
-          Queue.bounded[F, Option[Chunk[Byte]]](math.max(1, queueSize)),
+          Channel.bounded[F, Chunk[Byte]](math.max(1, queueSize)),
           Ref.of[F, Option[Throwable]](None)
         ).tupled
       )
-      .flatMap { (queue, failure) =>
-        // The failure is recorded rather than raised out of the producer, and the end marker follows it into
-        // the queue, so the consumer drains every chunk that arrived before the failure and only then raises
-        // it. Raised from the producer, `concurrently` interrupted the consumer at once and whatever was still
-        // queued was lost — a race, so the last records before an upstream died sometimes never arrived.
-        //
-        // The marker is an ordinary step rather than a finaliser, because a finaliser cannot be cancelled: a
-        // producer offering into a full queue while the consumer is being cancelled must stop, not wait for a
-        // reader that has already gone.
+      .flatMap { (channel, failure) =>
+        // The failure is recorded rather than raised out of the producer, and `channel.close` runs in
+        // `onFinalize` after `handleErrorWith`, so:
+        //   1. the consumer drains every chunk that arrived before an upstream failure and only then raises
+        //      it (ADR-032);
+        //   2. `channel.close` is non-blocking even when the buffer is full, so cancelling the consumer with
+        //      a full buffer never deadlocks producer cleanup;
+        //   3. if `upstream` itself terminates by cancellation, `onFinalize` still closes the channel so
+        //      `drained` finishes cleanly and `withTerminalEvent` can append ADR-035's terminal error frame.
         val producer =
           upstream.chunks
-            .evalMap(chunk => queue.offer(Some(chunk)))
-            .handleErrorWith(cause => Stream.exec(failure.set(Some(cause)))) ++
-            Stream.exec(queue.offer(None))
+            .evalMap(chunk => channel.send(chunk).void)
+            .handleErrorWith(cause => Stream.exec(failure.set(Some(cause))))
+            .onFinalize(channel.close.void)
 
         val drained =
-          Stream.fromQueueNoneTerminatedChunk(queue) ++
+          channel.stream.unchunks ++
             Stream.eval(failure.get).flatMap(_.fold(Stream.empty.covaryAll[F, Byte])(Stream.raiseError[F]))
 
-        // `concurrently` is what gives all three rules at once: the producer is cancelled when the consumer
-        // finishes or is cancelled, and the consumer is never left waiting on a queue nobody will fill again,
-        // because the producer always ends by offering the marker.
+        // `concurrently` cancels the producer when the consumer finishes or is cancelled, and `onFinalize`
+        // guarantees the channel is always closed so the consumer never hangs waiting on a dead producer.
         drained.concurrently(producer)
       }
 

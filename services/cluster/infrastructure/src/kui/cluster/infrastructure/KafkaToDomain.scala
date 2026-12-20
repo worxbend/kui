@@ -7,7 +7,7 @@ import cats.syntax.all.*
 
 import kui.cluster.domain as dom
 import kui.kafka.{admin as adm, SkipReason as KafkaSkipReason}
-import kui.kernel.error.{ApplicationError, FieldError, KuiError}
+import kui.kernel.error.{ApplicationError, DomainError, FieldError, KuiError}
 import kui.kernel.{BrokerId, Host, Port, TopicPartition}
 
 /** The translation between `libs/kafka`'s vocabulary and the cluster domain's.
@@ -154,15 +154,16 @@ object KafkaToDomain {
     * broker's whole disk table.
     */
   def logDir(raw: adm.LogDir): Either[KuiError, dom.LogDir] =
-    dom.LogDir
-      .from(
-        path = dom.LogDirPath.from(raw.path).getOrElse(dom.LogDirPath.unsafe(raw.path)),
+    for {
+      path <- dom.LogDirPath.from(raw.path).leftMap(DomainError.fromValidation)
+      dir <- dom.LogDir.from(
+        path = path,
         error = raw.error.map(logDirError),
         totalBytes = raw.totalBytes,
         usableBytes = raw.usableBytes,
         replicas = raw.replicas.map(replica)
       )
-      .leftMap(identity[KuiError])
+    } yield dir
 
   /** Every per-directory error a broker actually reports is a storage failure.
     *
@@ -195,9 +196,7 @@ object KafkaToDomain {
     case KafkaSkipReason.Unsupported(_) => dom.SkipReason.Unsupported
     case KafkaSkipReason.NoLeader => dom.SkipReason.Unsupported
     case failed @ KafkaSkipReason.Failed(code, _) =>
-      dom.SkipReason.Failed(
-        ApplicationError.Remote(code, failed.message, Nil)
-      )
+      dom.SkipReason.Failed(KuiError.remote(code, failed.message, Nil))
   }
 
   /** The batch answer, built through `PartialResult.from` so that a broker which is in neither map is

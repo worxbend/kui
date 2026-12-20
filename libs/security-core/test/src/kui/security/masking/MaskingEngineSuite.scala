@@ -585,4 +585,36 @@ final class MaskingEngineSuite extends ScalaCheckSuite {
       headers
     )
   }
+
+  test("whole-value rules mask, replace, and remove all headers on matching topics") {
+    val headers = Map("authorization" -> "Bearer secret", "trace-id" -> "xyz")
+
+    val removeAll = List(MaskingRule.everything(MaskingKind.Remove))
+    assertEquals(MaskingEngine.maskHeaders(removeAll, topic, headers), Map.empty)
+    assertEquals(MaskingEngine.forTopic(removeAll, topic).maskHeaders(headers), Map.empty)
+
+    val replaceAll = List(MaskingRule(MaskingKind.Replace("REDACTED"), None, None, None, Some("orders".r)))
+    assertEquals(
+      MaskingEngine.maskHeaders(replaceAll, topic, headers),
+      Map("authorization" -> "REDACTED", "trace-id" -> "REDACTED")
+    )
+    assertEquals(
+      MaskingEngine.forTopic(replaceAll, topic).maskHeaders(headers),
+      Map("authorization" -> "REDACTED", "trace-id" -> "REDACTED")
+    )
+    assertEquals(
+      MaskingEngine.maskHeaders(replaceAll, TopicName.unsafe("other"), headers),
+      headers
+    )
+
+    val maskAll = List(MaskingRule.everything(MaskingKind.Mask("*", KeepEnds(0, 2))))
+    assertEquals(
+      MaskingEngine.maskHeaders(maskAll, topic, headers),
+      Map("authorization" -> "***********et", "trace-id" -> "*yz")
+    )
+
+    val keyOnlyWhole = List(MaskingRule(MaskingKind.Remove, None, None, Some("orders".r), None))
+    assertEquals(MaskingEngine.maskHeaders(keyOnlyWhole, topic, headers), headers)
+    assertEquals(MaskingEngine.forTopic(keyOnlyWhole, topic).maskHeaders(headers), headers)
+  }
 }

@@ -101,6 +101,41 @@ final class TopicAdministrationSuite extends KuiSuite {
     )
   }
 
+  test("newTopicSpecEnforcesConfigEntryKeyValueAndControlCharacterBounds") {
+    val maxEntries = (1 to NewTopicSpec.MaxConfigEntries).map(i => s"k.$i" -> "v").toMap
+    assert(NewTopicSpec.of(orders, None, None, maxEntries).isRight)
+
+    val tooManyEntries = maxEntries + (s"k.${NewTopicSpec.MaxConfigEntries + 1}" -> "v")
+    val _ = assertValidationError(
+      NewTopicSpec.of(orders, None, None, tooManyEntries),
+      "config",
+      "entry count above MaxConfigEntries"
+    )
+
+    val maxKey = "a" * NewTopicSpec.MaxConfigKeyLength
+    val maxValue = "b" * NewTopicSpec.MaxConfigValueLength
+    assert(NewTopicSpec.of(orders, None, None, Map(maxKey -> maxValue)).isRight)
+
+    val _ = assertValidationError(
+      NewTopicSpec.of(orders, None, None, Map((maxKey + "x") -> "1")),
+      "config",
+      "key length above MaxConfigKeyLength"
+    )
+    val _ = assertValidationError(
+      NewTopicSpec.of(orders, None, None, Map("retention.ms" -> (maxValue + "x"))),
+      "config",
+      "value length above MaxConfigValueLength"
+    )
+
+    List("a\u0000b", "a\u001fb", "a\u007fb", "a\nb", "a\rb", "a\tb").foreach { badKey =>
+      val _ = assertValidationError(
+        NewTopicSpec.of(orders, None, None, Map(badKey -> "1")),
+        "config",
+        s"control character key $badKey"
+      )
+    }
+  }
+
   property("newTopicSpecAcceptsAllInBoundDimensionsAndNonBlankConfig") {
     val gen = for {
       name <- TopicGenerators.topicName
@@ -165,6 +200,69 @@ final class TopicAdministrationSuite extends KuiSuite {
 
   test("aChangeThatChangesNothingIsRefused") {
     val _ = assertValidationError(TopicConfigChange.of(Map.empty, Set.empty), "config")
+  }
+
+  test("topicConfigChangeEnforcesConfigEntryKeyValueAndControlCharacterBounds") {
+    val half = TopicConfigChange.MaxConfigEntries / 2
+    val exactSet = (1 to half).map(i => s"set.$i" -> "v").toMap
+    val exactRemove = (1 to (TopicConfigChange.MaxConfigEntries - half)).map(i => s"rem.$i").toSet
+    assert(TopicConfigChange.of(exactSet, exactRemove).isRight)
+
+    val _ = assertValidationError(
+      TopicConfigChange.of(exactSet, exactRemove + "rem.extra"),
+      "config",
+      "combined set + remove above MaxConfigEntries"
+    )
+    val _ = assertValidationError(
+      TopicConfigChange.of(
+        (1 to (TopicConfigChange.MaxConfigEntries + 1)).map(i => s"s.$i" -> "v").toMap,
+        Set.empty
+      ),
+      "config",
+      "set entries above MaxConfigEntries"
+    )
+    val _ = assertValidationError(
+      TopicConfigChange.of(
+        Map.empty,
+        (1 to (TopicConfigChange.MaxConfigEntries + 1)).map(i => s"r.$i").toSet
+      ),
+      "config",
+      "remove entries above MaxConfigEntries"
+    )
+
+    val maxKey = "k" * TopicConfigChange.MaxConfigKeyLength
+    val maxValue = "v" * TopicConfigChange.MaxConfigValueLength
+    assert(TopicConfigChange.of(Map(maxKey -> maxValue), Set.empty).isRight)
+    assert(TopicConfigChange.of(Map.empty, Set(maxKey)).isRight)
+
+    val _ = assertValidationError(
+      TopicConfigChange.of(Map((maxKey + "x") -> "1"), Set.empty),
+      "config",
+      "set key above MaxConfigKeyLength"
+    )
+    val _ = assertValidationError(
+      TopicConfigChange.of(Map.empty, Set(maxKey + "x")),
+      "config",
+      "remove key above MaxConfigKeyLength"
+    )
+    val _ = assertValidationError(
+      TopicConfigChange.of(Map("retention.ms" -> (maxValue + "x")), Set.empty),
+      "config",
+      "set value above MaxConfigValueLength"
+    )
+
+    List("a\u0000b", "a\nb", "a\tb", "a\u007fb").foreach { badKey =>
+      val _ = assertValidationError(
+        TopicConfigChange.of(Map(badKey -> "1"), Set.empty),
+        "config",
+        s"control char in set key $badKey"
+      )
+      val _ = assertValidationError(
+        TopicConfigChange.of(Map.empty, Set(badKey)),
+        "config",
+        s"control char in remove key $badKey"
+      )
+    }
   }
 
   property("topicConfigChangeAcceptsDisjointNonEmptyChangesAndRefusesOverlapsOrBlanks") {

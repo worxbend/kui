@@ -560,6 +560,44 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
     }
   }
 
+  test("alterConfigWithReadBack surfaces post-write read-back failures inside Right(Left(error))") {
+    val readBackError = TopicError.Unreachable("Timeout", retryable = true)
+    val failingReadBack = new TopicAdmin[IO] {
+      def scrape(id: ClusterId): IO[Either[TopicError, ScrapeResult]] = IO.pure(Left(readBackError))
+      def detail(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicDetail]] =
+        IO.pure(Left(readBackError))
+      def config(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicConfigView]] =
+        IO.pure(Left(readBackError))
+    }
+
+    for {
+      f <- fixture(adminOverride = Some(failingReadBack))
+      change = TopicConfigChange.of(Map("retention.ms" -> "1000"), Set.empty).getOrElse(fail("change"))
+      answer <- f.admin.alterConfigWithReadBack(Caller, cluster, orders, change)
+      calls <- f.writer.calls.get
+      entries <- f.logger.entries
+    } yield {
+      assertEquals(calls, List(s"alterConfig:${orders.value}"))
+      assertEquals(answer, Right(Left(toKui(readBackError))))
+      val warns = entries.filter(_.level == "warn")
+      assertEquals(warns.size, 1)
+      assert(warns.exists(_.message.contains("post-alter config read-back failed")), warns.toString)
+    }
+  }
+
+  test("alterConfigWithReadBack returns Right(Right(view)) on read-back success and Left on write failure") {
+    for {
+      ok <- fixture()
+      change = TopicConfigChange.of(Map("retention.ms" -> "1000"), Set.empty).getOrElse(fail("change"))
+      succeeded <- ok.admin.alterConfigWithReadBack(Caller, cluster, orders, change)
+      ro <- fixture(readOnly = true)
+      refused <- ro.admin.alterConfigWithReadBack(Caller, cluster, orders, change)
+    } yield {
+      assert(succeeded.exists(_.isRight), succeeded.toString)
+      assertEquals(refused.left.map(_.code), Left(ErrorCode.ReadOnly))
+    }
+  }
+
   test("applyPartitions and applyDelete refuse and audit before touching Kafka if cluster turns read-only") {
     for {
       planning <- fixture(topics = List(topicOf(3, 5L)), autoCreate = Some(false))

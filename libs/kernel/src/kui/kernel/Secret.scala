@@ -100,7 +100,8 @@ object Secret {
       if index >= length then diff
       else loop(index + 1, diff | xorAt(left, compared, index))
 
-    !lengthsDiffer && loop(0, 0) == 0
+    val diff = loop(0, if lengthsDiffer then 1 else 0)
+    diff == 0
   }
 
   given [A] => CanEqual[Secret[A], Secret[A]] = CanEqual.derived

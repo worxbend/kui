@@ -2,7 +2,7 @@ package kui.alerts.application
 
 import java.time.Instant
 
-import cats.Functor
+import cats.{Functor, Monad}
 import fs2.Stream
 
 import kui.alerts.domain.*
@@ -116,6 +116,19 @@ trait AlertStore[F[_]] {
 
   /** What the rules remembered last pass. Empty for a cluster that has never been evaluated. */
   def ruleState(cluster: ClusterId): F[AlertRuleState]
+
+  /** Reads the open-event history and rule state needed by one evaluation pass in a single store read.
+    *
+    * Durable and in-memory adapters override this to read their projection once without consulting
+    * per-principal read markers or recomputing feed counts. The default delegates to [[ruleState]] and
+    * [[feed]] so custom implementations remain source- and binary-compatible.
+    */
+  def evaluationSnapshot(cluster: ClusterId)(using monad: Monad[F]): F[(List[AlertEvent], AlertRuleState)] =
+    monad.flatMap(ruleState(cluster))(state =>
+      monad.map(feed(cluster, Principal.Anonymous, EvaluateAlerts.OpenEventsPage, None))(current =>
+        (current.events, state)
+      )
+    )
 
   /** A cluster id whenever its feed changed — an event opened, closed or acknowledged.
     *

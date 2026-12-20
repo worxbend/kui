@@ -6,7 +6,6 @@ import cats.syntax.all.*
 
 import kui.alerts.domain.{AlertLimits, AlertRules, ClusterFactsPort, Evaluation}
 import kui.kernel.ClusterId
-import kui.security.Principal
 
 /** One evaluation pass, for one cluster.
   *
@@ -40,11 +39,8 @@ object EvaluateAlerts {
         for {
           now <- Clock[F].realTimeInstant
           read <- facts.read(cluster)
-          state <- store.ruleState(cluster)
-          // The whole feed rather than the open events alone: `limit` of zero is the store's own "counts
-          // only" read, so this asks for what it needs and the page size stays the browser's business.
-          current <- store.feed(cluster, EvaluatingPrincipal, OpenEventsPage, None)
-          evaluation = AlertRules.evaluate(now, limits, read, current.events, state)
+          snapshot <- store.evaluationSnapshot(cluster)
+          evaluation = AlertRules.evaluate(now, limits, read, snapshot._1, snapshot._2)
           _ <- store.record(cluster, evaluation, now)
         } yield evaluation
     }
@@ -56,12 +52,4 @@ object EvaluateAlerts {
     * a constant here and a bound there, and `InMemoryAlertStoreSuite` is what holds the two together.
     */
   val OpenEventsPage: Int = 1000
-
-  /** Who the pass reads the feed as.
-    *
-    * A pass is not a person, and the read marker it would otherwise move belongs to whoever is watching. It
-    * asks with `markRead = None`, so no marker moves whatever principal is named — this value only ever
-    * reaches the unread *count*, which the pass discards.
-    */
-  private val EvaluatingPrincipal: Principal = Principal.Anonymous
 }

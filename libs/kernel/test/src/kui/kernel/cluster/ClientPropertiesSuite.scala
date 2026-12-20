@@ -125,4 +125,66 @@ final class ClientPropertiesSuite extends KuiSuite {
     assert(ClientProperties.empty.isEmpty)
     assertEquals(ClientProperties.empty.render, "")
   }
+
+  test("isSensitiveKeyTrimsWhitespaceAndCoversAdditionalSecretKeys") {
+    val sensitive = List(
+      " ssl.key.password ",
+      "\tsasl.jaas.config\n",
+      "basic.auth.user.info",
+      "schema.registry.basic.auth.user.info",
+      " basic.auth.user.info ",
+      "password",
+      "PASSWORD",
+      "passphrase",
+      "db_password",
+      "signing_passphrase",
+      "confluent.api.key",
+      "vendor.apikey",
+      "authorization",
+      "http.authorization"
+    )
+    val notSensitive = List(
+      " bootstrap.servers ",
+      "ssl.truststore.location",
+      "authorizer.class.name"
+    )
+
+    sensitive.foreach { key =>
+      assert(ClientProperties.isSensitiveKey(key), key)
+      val props = ClientProperties.fromRaw(Map(key -> "top-secret"))
+      assertEquals(props.get(key).map(_.redacted), Some(PropertyValue.RedactedMarker), key)
+      assertEquals(props.redactedValues(key), PropertyValue.RedactedMarker, key)
+    }
+    notSensitive.foreach(key => assert(!ClientProperties.isSensitiveKey(key), key))
+  }
+
+  test("redactedValuesAndRenderEnforceKeyRedactionEvenForPlainValues") {
+    val secret = "leaked-plain-secret"
+    val properties = ClientProperties.fromMap(
+      Map(
+        "ssl.key.password" -> PropertyValue.Plain(secret),
+        " basic.auth.user.info " -> PropertyValue.Plain(secret),
+        "password" -> PropertyValue.Plain(secret),
+        "http.authorization" -> PropertyValue.Plain(secret),
+        "bootstrap.servers" -> PropertyValue.Plain("broker:9092")
+      )
+    )
+    val connection = ClusterConnection(
+      kui.kernel.ClusterId.unsafe("prod"),
+      BootstrapServers.unsafe("broker:9092"),
+      ClusterSecurity.Plaintext,
+      properties,
+      AdminTuning.default
+    )
+
+    assertEquals(properties.redactedValues("ssl.key.password"), PropertyValue.RedactedMarker)
+    assertEquals(properties.redactedValues(" basic.auth.user.info "), PropertyValue.RedactedMarker)
+    assertEquals(properties.redactedValues("password"), PropertyValue.RedactedMarker)
+    assertEquals(properties.redactedValues("http.authorization"), PropertyValue.RedactedMarker)
+    assertEquals(properties.redactedValues("bootstrap.servers"), "broker:9092")
+
+    val rendered = properties.render + properties.redactedValues.mkString(",") + connection.toString
+    assert(!rendered.contains(secret), rendered)
+    assert(properties.render.contains("bootstrap.servers=broker:9092"), properties.render)
+  }
 }

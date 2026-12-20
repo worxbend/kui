@@ -5,6 +5,7 @@ import java.security.MessageDigest
 
 import scala.concurrent.duration.FiniteDuration
 import scala.jdk.CollectionConverters.*
+import scala.util.control.NoStackTrace
 
 import cats.effect.syntax.all.*
 import cats.effect.{Async, Resource, Sync}
@@ -127,6 +128,13 @@ trait MessageFilterPort[F[_]] {
   */
 object CelFilterEngine {
 
+  /** Internal control-flow carrier so compile failures travel through `BoundedCache.getOrLoad` without being
+    * cached and without allocating a stack trace.
+    */
+  final private class CompileFailure(val error: KuiError)
+      extends RuntimeException(error.message)
+      with NoStackTrace
+
   /** One compiled, ready-to-evaluate CEL program together with its original source and dynamic-field set.
     *
     * Both `CelRuntime.Program` and `neededDynamicFields` are immutable and thread-safe, so caching this
@@ -215,15 +223,24 @@ object CelFilterEngine {
       )
     else
       validated(compiler, source).flatMap { ast =>
-        val nodes = CelNavigableAst.fromAst(ast).getRoot.allNodes().count()
-        if nodes > limits.maxAstNodes then
-          Left(
-            ApplicationError.Invalid(
-              s"the filter has $nodes expression nodes and the limit is ${limits.maxAstNodes}",
-              List(FieldError.of("filterSource", s"at most ${limits.maxAstNodes} expression nodes"))
+        Either
+          .catchNonFatal(CelNavigableAst.fromAst(ast).getRoot.allNodes().count())
+          .leftMap(t =>
+            ApplicationError.FilterCompile(
+              Option(t.getMessage).getOrElse("the filter could not be compiled"),
+              Nil
             )
           )
-        else Right(ast)
+          .flatMap { nodes =>
+            if nodes > limits.maxAstNodes then
+              Left(
+                ApplicationError.Invalid(
+                  s"the filter has $nodes expression nodes and the limit is ${limits.maxAstNodes}",
+                  List(FieldError.of("filterSource", s"at most ${limits.maxAstNodes} expression nodes"))
+                )
+              )
+            else Right(ast)
+          }
       }
   }
 
@@ -235,32 +252,40 @@ object CelFilterEngine {
   private def validated(
       compiler: dev.cel.compiler.CelCompiler,
       source: String
-  ): Either[KuiError, CelAbstractSyntaxTree] = {
-    val result = compiler.compile(source)
-    if result.hasError then {
-      val issues = result.getErrors.asScala.toList
-      Left(
+  ): Either[KuiError, CelAbstractSyntaxTree] =
+    Either
+      .catchNonFatal(compiler.compile(source))
+      .leftMap(t =>
         ApplicationError.FilterCompile(
-          issues.headOption.fold("the filter could not be compiled")(_.getMessage),
-          issues.map { issue =>
-            val at = issue.getSourceLocation
-            FieldError(
-              Some("filterSource"),
-              List(s"line ${at.getLine}, column ${at.getColumn}: ${issue.getMessage}")
-            )
-          }
+          Option(t.getMessage).getOrElse("the filter could not be compiled"),
+          Nil
         )
       )
-    } else
-      Either
-        .catchNonFatal(result.getAst)
-        .leftMap(t =>
-          ApplicationError.FilterCompile(
-            Option(t.getMessage).getOrElse("the filter could not be compiled"),
-            Nil
+      .flatMap { result =>
+        if result.hasError then {
+          val issues = result.getErrors.asScala.toList
+          Left(
+            ApplicationError.FilterCompile(
+              issues.headOption.fold("the filter could not be compiled")(_.getMessage),
+              issues.map { issue =>
+                val at = issue.getSourceLocation
+                FieldError(
+                  Some("filterSource"),
+                  List(s"line ${at.getLine}, column ${at.getColumn}: ${issue.getMessage}")
+                )
+              }
+            )
           )
-        )
-  }
+        } else
+          Either
+            .catchNonFatal(result.getAst)
+            .leftMap(t =>
+              ApplicationError.FilterCompile(
+                Option(t.getMessage).getOrElse("the filter could not be compiled"),
+                Nil
+              )
+            )
+      }
 
   private def prepare(
       compiler: dev.cel.compiler.CelCompiler,
@@ -312,20 +337,13 @@ object CelFilterEngine {
               )
             )
           )
-        case verifiedSource =>
-          cache.get(id.value).flatMap {
-            case Some(cached) if verifiedSource.forall(_ == cached.source) =>
-              Sync[F].pure(Right(program(cached)))
-            case _ =>
-              verifiedSource match {
-                case Some(text) => compileAndCache(id.value, text).map(_.map(program))
-                case None =>
-                  Sync[F].pure(
-                    Left(
-                      ApplicationError.NotFound("filter", id.value, ErrorCode.Validation)
-                    )
-                  )
-              }
+        case Some(text) =>
+          compiled(text).map(_.map(program))
+        case None =>
+          cache.get(id.value).map {
+            case Some(cached) => Right(program(cached))
+            case None =>
+              Left(ApplicationError.NotFound("filter", id.value, ErrorCode.Validation))
           }
       }
 
@@ -341,17 +359,35 @@ object CelFilterEngine {
           }
       }
 
-    /** The prepared program for a source, from the cache or freshly compiled, counted either way. */
+    /** The prepared program for a source, single-flight compiled through `BoundedCache.getOrLoad` on a cold
+      * miss, with 64-bit `FilterId` collision verification.
+      */
     private def compiled(source: String): F[Either[KuiError, PreparedProgram]] = {
       val key = FilterId.of(source).value
-      cache.get(key).flatMap {
-        case Some(cached) if cached.source == source => Sync[F].pure(Right(cached))
-        case _ => compileAndCache(key, source)
-      }
+      cache
+        .getOrLoad(key)(compileLoad(source))
+        .attempt
+        .flatMap {
+          case Left(failure: CompileFailure) => Async[F].pure(Left(failure.error))
+          case Left(other) => Async[F].raiseError(other)
+          case Right(cached) if cached.source == source => Async[F].pure(Right(cached))
+          case Right(_) =>
+            // Rare 64-bit `FilterId` collision: recompile and overwrite with the requested source.
+            compileAndPut(key, source)
+        }
     }
 
-    private def compileAndCache(key: String, source: String): F[Either[KuiError, PreparedProgram]] =
-      Sync[F].delay(prepare(compiler, runtime, limits, source)).flatMap {
+    private def compileLoad(source: String): F[PreparedProgram] =
+      Sync[F].interruptible(prepare(compiler, runtime, limits, source)).flatMap {
+        case Left(error) =>
+          metrics.compiled("failure").attempt.void *>
+            Async[F].raiseError[PreparedProgram](new CompileFailure(error))
+        case Right(preparedProgram) =>
+          metrics.compiled("success").attempt.void.as(preparedProgram)
+      }
+
+    private def compileAndPut(key: String, source: String): F[Either[KuiError, PreparedProgram]] =
+      Sync[F].interruptible(prepare(compiler, runtime, limits, source)).flatMap {
         case Left(error) => metrics.compiled("failure").attempt.void.as(Left(error))
         case Right(preparedProgram) =>
           cache.put(key, preparedProgram) >>

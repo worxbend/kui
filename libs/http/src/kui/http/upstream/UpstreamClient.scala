@@ -72,6 +72,12 @@ trait UpstreamClient[F[_]] {
   /** Circuit transitions, for the capability registry. */
   def circuitStates: Stream[F, CircuitEvent]
 
+  /** The same transition stream, acquired as a `Resource` whose subscription is already registered before the
+    * resource yields, closing startup races where a breaker trips before a background consumer subscribes.
+    */
+  def subscribedCircuitStates: Resource[F, Stream[F, CircuitEvent]] =
+    Resource.pure(circuitStates)
+
   def currentState: F[CircuitState]
 }
 
@@ -136,6 +142,7 @@ object UpstreamClient {
       val backend: Backend[F] = instrumented
 
       def circuitStates: Stream[F, CircuitEvent] = breaker.events
+      override def subscribedCircuitStates: Resource[F, Stream[F, CircuitEvent]] = breaker.subscribed
       def currentState: F[CircuitState] = breaker.state
     }
 

@@ -761,6 +761,30 @@ final class UpstreamClientSuite extends CatsEffectSuite {
     }
   }
 
+  test(
+    "subscribedCircuitStates registers the topic subscription before yielding so immediate trips are observed"
+  ) {
+    val config = UpstreamFixture.single().copy(failureThreshold = PositiveInt.unsafe(2), maxRetries = 0)
+
+    val program = UpstreamFixture.recording(ResponseKind.Refused).flatMap { stub =>
+      UpstreamFixture.client(config, stub.backend).use { client =>
+        client.subscribedCircuitStates.use { transitions =>
+          for {
+            collected <- transitions.take(1).compile.toList.start
+            // No sleep before tripping: subscription was already registered synchronously by the Resource.
+            _ <- request(Method.POST).send(client.backend).attempt.replicateA_(2)
+            events <- collected.joinWithNever
+          } yield events
+        }
+      }
+    }
+
+    TestControl.executeEmbed(program).map { events =>
+      assertEquals(events.map(_.state), List(CircuitState.Open))
+      assertEquals(events.map(_.upstream), List("registry"))
+    }
+  }
+
   test("an open circuit refuses without touching the network") {
     val config = UpstreamFixture.single().copy(failureThreshold = PositiveInt.unsafe(2), maxRetries = 0)
 

@@ -5,7 +5,8 @@ import java.util.Date
 
 import scala.concurrent.duration.*
 
-import cats.effect.kernel.Resource
+import cats.effect.kernel.{Clock, Fiber, Resource}
+import cats.effect.std.Supervisor
 import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO}
 import cats.syntax.all.*
@@ -14,6 +15,7 @@ import com.nimbusds.jose.jwk.gen.RSAKeyGenerator
 import com.nimbusds.jose.jwk.{JWKSet, RSAKey}
 import com.nimbusds.jose.{JWSAlgorithm, JWSHeader}
 import com.nimbusds.jwt.{JWTClaimsSet, SignedJWT}
+import org.typelevel.log4cats.StructuredLogger
 import sttp.capabilities.StreamMaxLengthExceededException
 import sttp.client4.Backend
 import sttp.client4.impl.cats.implicits.*
@@ -1211,6 +1213,196 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
         assertEquals(jwksElapsed, OidcRelyingParty.CallTimeout)
         assert(jwksResult.left.exists(_.isInstanceOf[InfrastructureError.Unreachable]))
       }
+    }
+  }
+
+  private def failingWarnLogger(
+      delegate: FakeStructuredLogger[IO],
+      failure: Throwable
+  ): StructuredLogger[IO] =
+    new StructuredLogger[IO] {
+      def trace(message: => String): IO[Unit] = delegate.trace(message)
+      def debug(message: => String): IO[Unit] = delegate.debug(message)
+      def info(message: => String): IO[Unit] = delegate.info(message)
+      def warn(message: => String): IO[Unit] = IO.raiseError(failure)
+      def error(message: => String): IO[Unit] = delegate.error(message)
+      def trace(t: Throwable)(message: => String): IO[Unit] = delegate.trace(t)(message)
+      def debug(t: Throwable)(message: => String): IO[Unit] = delegate.debug(t)(message)
+      def info(t: Throwable)(message: => String): IO[Unit] = delegate.info(t)(message)
+      def warn(t: Throwable)(message: => String): IO[Unit] = IO.raiseError(failure)
+      def error(t: Throwable)(message: => String): IO[Unit] = delegate.error(t)(message)
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.trace(ctx)(message)
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.debug(ctx)(message)
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.info(ctx)(message)
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = IO.raiseError(failure)
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.error(ctx)(message)
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+        delegate.trace(ctx, t)(message)
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+        delegate.debug(ctx, t)(message)
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+        delegate.info(ctx, t)(message)
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.raiseError(failure)
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+        delegate.error(ctx, t)(message)
+    }
+
+  private def failingSupervisorOnCall(
+      failOnCall: Int,
+      failure: Throwable
+  ): Resource[IO, Supervisor[IO]] =
+    for {
+      delegate <- Supervisor[IO]
+      calls <- Resource.eval(IO.ref(0))
+    } yield new Supervisor[IO] {
+      def supervise[A](fa: IO[A]): IO[Fiber[IO, Throwable, A]] =
+        calls.updateAndGet(_ + 1).flatMap { n =>
+          if n == failOnCall then IO.raiseError(failure)
+          else delegate.supervise(fa)
+        }
+    }
+
+  test(
+    "unexpected errors in supervised discovery and JWKS fetches are logged before completing unreachable"
+  ) {
+    val subConfig = config.copy(usernameClaim = "sub")
+    val discoveryBoom = new RuntimeException("discovery warn sink failed")
+    val jwksBoom = new RuntimeException("jwks warn sink failed")
+
+    val badIssuerBackend = provider(idToken(), discoveryNaming("https://evil.example.com"))
+    val limitJwksBackend = BackendStub[IO](summon)
+      .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+      .thenRespondAdjust(discovery)
+      .whenRequestMatches(_.uri.toString.endsWith("/token"))
+      .thenRespondAdjust(s"""{"access_token":"opaque","id_token":"${idToken()}"}""")
+      .whenRequestMatches(_.uri.toString.contains("jwks"))
+      .thenRespondF(_ =>
+        IO.raiseError[sttp.client4.Response[StubBody]](new StreamMaxLengthExceededException(1024L))
+      )
+
+    for {
+      discDelegate <- FakeStructuredLogger[IO]
+      discOutcome <- OidcRelyingParty
+        .resource[IO](subConfig, badIssuerBackend, failingWarnLogger(discDelegate, discoveryBoom))
+        .use(_.start("state-1"))
+      discEntries <- discDelegate.entries
+
+      jwksDelegate <- FakeStructuredLogger[IO]
+      jwksOutcome <- OidcRelyingParty
+        .resource[IO](subConfig, limitJwksBackend, failingWarnLogger(jwksDelegate, jwksBoom))
+        .use(_.complete("code-1", pending))
+      jwksEntries <- jwksDelegate.entries
+    } yield {
+      assert(discOutcome.left.exists(_.isInstanceOf[InfrastructureError.Unreachable]), discOutcome.toString)
+      assert(
+        discEntries.exists(entry =>
+          entry.level == "error" &&
+            entry.throwable.contains(discoveryBoom) &&
+            entry.message.contains("OIDC discovery fetch failed unexpectedly")
+        ),
+        clue = discEntries.map(e => s"${e.level} ${e.throwable}: ${e.message}").mkString("\n")
+      )
+
+      assert(jwksOutcome.left.exists(_.isInstanceOf[InfrastructureError.Unreachable]), jwksOutcome.toString)
+      assert(
+        jwksEntries.exists(entry =>
+          entry.level == "error" &&
+            entry.throwable.contains(jwksBoom) &&
+            entry.message.contains("OIDC JWKS fetch failed unexpectedly")
+        ),
+        clue = jwksEntries.map(e => s"${e.level} ${e.throwable}: ${e.message}").mkString("\n")
+      )
+    }
+  }
+
+  test("supervisor failures starting discovery and JWKS fetches are logged before completing unreachable") {
+    val discSupError = new IllegalStateException("discovery supervisor closed")
+    val jwksSupError = new IllegalStateException("jwks supervisor closed")
+
+    for {
+      discLogger <- FakeStructuredLogger[IO]
+      discOutcome <- OidcRelyingParty
+        .resourceWithSupervisor[IO](
+          config,
+          provider(idToken()),
+          Clock[IO],
+          failingSupervisorOnCall(1, discSupError),
+          discLogger
+        )
+        .use(_.start("state-1"))
+      discEntries <- discLogger.entries
+
+      jwksLogger <- FakeStructuredLogger[IO]
+      jwksOutcome <- OidcRelyingParty
+        .resourceWithSupervisor[IO](
+          config,
+          provider(idToken()),
+          Clock[IO],
+          failingSupervisorOnCall(2, jwksSupError),
+          jwksLogger
+        )
+        .use(_.complete("code-1", pending))
+      jwksEntries <- jwksLogger.entries
+    } yield {
+      assert(discOutcome.left.exists(_.isInstanceOf[InfrastructureError.Unreachable]), discOutcome.toString)
+      assert(
+        discEntries.exists(entry =>
+          entry.level == "error" &&
+            entry.throwable.contains(discSupError) &&
+            entry.message.contains("failed to start OIDC discovery fetch")
+        ),
+        clue = discEntries.map(e => s"${e.level} ${e.throwable}: ${e.message}").mkString("\n")
+      )
+
+      assert(jwksOutcome.left.exists(_.isInstanceOf[InfrastructureError.Unreachable]), jwksOutcome.toString)
+      assert(
+        jwksEntries.exists(entry =>
+          entry.level == "error" &&
+            entry.throwable.contains(jwksSupError) &&
+            entry.message.contains("failed to start OIDC JWKS fetch")
+        ),
+        clue = jwksEntries.map(e => s"${e.level} ${e.throwable}: ${e.message}").mkString("\n")
+      )
+    }
+  }
+
+  test("canceled supervised discovery and JWKS fetches stay quiet and complete as unreachable") {
+    for {
+      discStarted <- Deferred[IO, Unit]
+      discLogger <- FakeStructuredLogger[IO]
+      hungDiscovery = BackendStub[IO](summon)
+        .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+        .thenRespondF(discStarted.complete(()) *> IO.never[sttp.client4.Response[StubBody]])
+      discAllocated <- OidcRelyingParty.resource[IO](config, hungDiscovery, discLogger).allocated
+      (discParty, releaseDisc) = discAllocated
+      discFiber <- discParty.start("s1").start
+      _ <- discStarted.get
+      _ <- releaseDisc
+      discOutcome <- discFiber.joinWithNever
+      discEntries <- discLogger.entries
+
+      jwksStarted <- Deferred[IO, Unit]
+      jwksLogger <- FakeStructuredLogger[IO]
+      hungJwks = BackendStub[IO](summon)
+        .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+        .thenRespondAdjust(discovery)
+        .whenRequestMatches(_.uri.toString.endsWith("/token"))
+        .thenRespondAdjust(s"""{"access_token":"opaque","id_token":"${idToken()}"}""")
+        .whenRequestMatches(_.uri.toString.contains("jwks"))
+        .thenRespondF(jwksStarted.complete(()) *> IO.never[sttp.client4.Response[StubBody]])
+      jwksAllocated <- OidcRelyingParty.resource[IO](config, hungJwks, jwksLogger).allocated
+      (jwksParty, releaseJwks) = jwksAllocated
+      jwksFiber <- jwksParty.complete("c1", pending).start
+      _ <- jwksStarted.get
+      _ <- releaseJwks
+      jwksOutcome <- jwksFiber.joinWithNever
+      jwksEntries <- jwksLogger.entries
+    } yield {
+      assert(discOutcome.left.exists(_.isInstanceOf[InfrastructureError.Unreachable]), discOutcome.toString)
+      assertEquals(discEntries.filter(_.level == "error"), Nil)
+
+      assert(jwksOutcome.left.exists(_.isInstanceOf[InfrastructureError.Unreachable]), jwksOutcome.toString)
+      assertEquals(jwksEntries.filter(_.level == "error"), Nil)
     }
   }
 }

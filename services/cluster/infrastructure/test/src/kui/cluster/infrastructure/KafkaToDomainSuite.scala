@@ -5,6 +5,7 @@ import org.scalacheck.Prop.forAll
 import kui.cluster.domain as dom
 import kui.kafka.{admin as adm, BatchResult, SkipReason as KafkaSkipReason}
 import kui.kernel.BrokerId
+import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, InfrastructureError}
 import kui.testkit.KuiSuite
 
 /** The seam between `libs/kafka`'s vocabulary and the cluster domain's, asserted without a broker.
@@ -177,6 +178,69 @@ final class KafkaToDomainSuite extends KuiSuite {
     assertEquals(dirs.count(_.isHealthy), 1)
     assertEquals(dirs.find(!_.isHealthy).flatMap(_.error), Some(dom.LogDirError.Offline))
     assertEquals(dirs.find(_.isHealthy).map(_.usedByKafkaBytes), Some(512L))
+  }
+
+  test("logDirRejectsBlankAndOverlongPathsAndTrimsValidPaths") {
+    val blank = KafkaFixtures.healthyDir.copy(path = "   ")
+    val empty = KafkaFixtures.healthyDir.copy(path = "")
+    val overlong = KafkaFixtures.healthyDir.copy(path = "/" + "a" * dom.LogDirPath.MaxLength)
+    val padded = KafkaFixtures.healthyDir.copy(path = "  /var/lib/kafka/data  ")
+
+    List(blank, empty, overlong).foreach { bad =>
+      KafkaToDomain.logDir(bad) match {
+        case Left(violation: DomainError.InvariantViolation) =>
+          assertEquals(violation.details.flatMap(_.field), List("logDir"))
+        case other => fail(s"expected DomainError.InvariantViolation for '${bad.path.take(20)}', got $other")
+      }
+    }
+
+    KafkaToDomain.logDir(padded) match {
+      case Right(dir) => assertEquals(dir.path.value, "/var/lib/kafka/data")
+      case Left(error) => fail(s"expected valid trimmed logDir, got $error")
+    }
+
+    val batch = BatchResult[BrokerId, List[adm.LogDir]](
+      values = Map(BrokerId.unsafe(1) -> List(blank, KafkaFixtures.healthyDir)),
+      skipped = Map.empty
+    )
+    val converted = KafkaToDomain.logDirsByBroker(Set(BrokerId.unsafe(1)), batch)
+    assertEquals(
+      converted.get(BrokerId.unsafe(1)).map(_.map(_.path.value)),
+      Some(List(KafkaFixtures.healthyDir.path))
+    )
+  }
+
+  test("skipReasonClassifiesInfrastructureAndApplicationFailureCodes") {
+    val infraCodes = List(
+      ErrorCode.Timeout,
+      ErrorCode.UpstreamUnavailable,
+      ErrorCode.UpstreamAuth,
+      ErrorCode.UpstreamUnusable
+    )
+
+    infraCodes.foreach { code =>
+      val raw = KafkaSkipReason.Failed(code, "broker failure")
+      KafkaToDomain.skipReason(raw) match {
+        case dom.SkipReason.Failed(remote: InfrastructureError.Remote) =>
+          assertEquals(remote.code, code)
+          assertEquals(remote.message, raw.message)
+          assertEquals(remote.details, Nil)
+        case other => fail(s"expected InfrastructureError.Remote for ${code.wire}, got $other")
+      }
+    }
+
+    val appCodes = List(ErrorCode.InvalidState, ErrorCode.Validation, ErrorCode.Forbidden)
+
+    appCodes.foreach { code =>
+      val raw = KafkaSkipReason.Failed(code, "request failure")
+      KafkaToDomain.skipReason(raw) match {
+        case dom.SkipReason.Failed(remote: ApplicationError.Remote) =>
+          assertEquals(remote.code, code)
+          assertEquals(remote.message, raw.message)
+          assertEquals(remote.details, Nil)
+        case other => fail(s"expected ApplicationError.Remote for ${code.wire}, got $other")
+      }
+    }
   }
 
   test("aRequestedBrokerThatAnsweredNothingIsASkippedKeyNotAMissingOne") {

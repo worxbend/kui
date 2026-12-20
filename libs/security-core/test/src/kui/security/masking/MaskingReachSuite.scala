@@ -66,6 +66,19 @@ final class MaskingReachSuite extends FunSuite {
     )
   }
 
+  test("aWholeValueRuleReachesEveryHeaderWhenValueScopedButNeverWhenKeyScoped") {
+    val wholeValueScoped = MaskingRule(stars, None, None, None, Some("orders".r))
+    val wholeKeyScoped = MaskingRule(stars, None, None, Some("orders".r), None)
+    val wholeRemove = MaskingRule(MaskingKind.Remove, None, None, None, Some("orders".r))
+
+    assertEquals(
+      MaskingEngine.maskHeaders(List(wholeValueScoped), orders, headers),
+      Map("authorization" -> "**********", "trace-id" -> "***")
+    )
+    assertEquals(MaskingEngine.maskHeaders(List(wholeRemove), orders, headers), Map.empty)
+    assertEquals(MaskingEngine.maskHeaders(List(wholeKeyScoped), orders, headers), headers)
+  }
+
   test("aKeyScopedRuleStillMasksTheKeyItWasWrittenFor") {
     // And the rule itself is a working rule, so "never reaches a header" is about the header and not about
     // a rule that matches nothing at all.

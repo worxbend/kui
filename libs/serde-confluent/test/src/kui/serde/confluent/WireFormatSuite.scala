@@ -1,13 +1,18 @@
 package kui.serde.confluent
 
-import munit.FunSuite
+import java.util.Arrays
+
+import org.scalacheck.Gen
+import org.scalacheck.Prop.forAll
+
+import kui.testkit.KuiSuite
 
 /** The five-byte header, in both directions and in every way it can be wrong.
   *
   * This is the one part of the module that decides whether a record is "ours" at all, and it runs against
   * every payload of every browse. Everything it can misread is here.
   */
-final class WireFormatSuite extends FunSuite {
+final class WireFormatSuite extends KuiSuite {
 
   private val body: Array[Byte] = Array[Byte](10, 20, 30)
 
@@ -102,6 +107,66 @@ final class WireFormatSuite extends FunSuite {
     )
     samples.foreach { bytes =>
       assertEquals(WireFormat.readHeader(bytes), WireFormat.read(bytes).map(_.schemaId))
+    }
+  }
+
+  private val genBytes: Gen[Array[Byte]] =
+    Gen.chooseNum(0, 64).flatMap(n => Gen.listOfN(n, Gen.choose(Byte.MinValue, Byte.MaxValue)).map(_.toArray))
+
+  private val genPositiveId: Gen[Int] =
+    Gen.frequency(
+      1 -> Gen.const(1),
+      1 -> Gen.const(Int.MaxValue),
+      8 -> Gen.posNum[Int]
+    )
+
+  private val genCandidatePayload: Gen[Array[Byte]] =
+    Gen.oneOf(
+      genBytes,
+      for {
+        id <- Gen.chooseNum(Int.MinValue, Int.MaxValue)
+        tail <- genBytes
+      } yield WireFormat.frame(id, tail)
+    )
+
+  property("frameAndReadRoundTripForEveryPositiveSchemaIdAndArbitraryBody") {
+    forAll(genPositiveId, genBytes) { (id, payload) =>
+      val framed = WireFormat.frame(id, payload)
+      assertEquals(framed.length, WireFormat.HeaderSize + payload.length)
+      assertEquals(WireFormat.read(framed), Right(Framed(id, payload)))
+      assertEquals(WireFormat.readHeader(framed), Right(id))
+      assertEquals(WireFormat.looksLikeRegistryPayload(framed), payload.nonEmpty)
+    }
+  }
+
+  property("readHeaderMatchesReadOnArbitraryBytesAndNeverThrows") {
+    forAll(genCandidatePayload) { bytes =>
+      assertEquals(WireFormat.readHeader(bytes), WireFormat.read(bytes).map(_.schemaId))
+      val looksLike = WireFormat.looksLikeRegistryPayload(bytes)
+      if bytes.length <= WireFormat.HeaderSize || bytes(0) != WireFormat.MagicByte then assert(!looksLike)
+      else assert(looksLike)
+    }
+  }
+
+  property("framedObeysEqualityHashCodeAndToStringLaws") {
+    forAll(
+      Gen.chooseNum(Int.MinValue, Int.MaxValue),
+      genBytes,
+      Gen.chooseNum(Int.MinValue, Int.MaxValue),
+      genBytes
+    ) { (id1, body1, id2, body2) =>
+      val a = Framed(id1, body1.clone())
+      val b = Framed(id1, body1.clone())
+      val c = Framed(id1, body1.clone())
+      val other = Framed(id2, body2.clone())
+
+      assert(a == a)
+      assert(a == b && b == a)
+      assert(a == b && b == c && a == c)
+      assertEquals(a.hashCode, b.hashCode)
+      assertEquals(a == other, id1 == id2 && Arrays.equals(body1, body2))
+      assertEquals(a.toString, s"Framed($id1, ${body1.length} bytes)")
+      assert(!a.toString.contains("[B@"), a.toString)
     }
   }
 }

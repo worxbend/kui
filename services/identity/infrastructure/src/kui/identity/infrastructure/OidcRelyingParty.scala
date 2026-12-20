@@ -7,29 +7,24 @@ import java.time.Instant
 import java.util.{Base64, Locale}
 
 import scala.annotation.tailrec
-import scala.jdk.CollectionConverters.*
 
 import cats.effect.kernel.{Async, Clock, Deferred, Outcome, Ref, Resource, Sync}
 import cats.effect.std.Supervisor
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
-import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.jwk.JWKSet
-import com.nimbusds.jose.jwk.source.ImmutableJWKSet
-import com.nimbusds.jose.proc.{JWSVerificationKeySelector, SecurityContext}
 import com.nimbusds.jwt.JWTClaimsSet
-import com.nimbusds.jwt.proc.DefaultJWTProcessor
 import io.circe.parser
 import org.typelevel.log4cats.StructuredLogger
 import sttp.capabilities.StreamMaxLengthExceededException
-import sttp.client4.{asStringAlways, basicRequest, Backend}
+import sttp.client4.{asStringAlways, basicRequest, Backend, Request}
 import sttp.model.{MediaType, Uri}
 
 import kui.config.OidcConfig
 import kui.identity.application.{OidcProviderPort, PendingLogin}
 import kui.identity.domain.Identity
+import kui.kernel.Secret
 import kui.kernel.error.{ApplicationError, InfrastructureError, KuiError}
-import kui.kernel.{Secret, UserName}
 
 /** An OpenID Connect relying party, hand-rolled over sttp and nimbus-jose-jwt (ADR-015).
   *
@@ -153,10 +148,26 @@ object OidcRelyingParty {
     final case class Fetch[F[_]](gate: Deferred[F, Either[KuiError, JWKSet]]) extends JwksStep[F]
   }
 
+  private enum KeyOrigin {
+    case Cached
+    case Fresh
+  }
+
+  final private case class ResolvedKeys(keySet: JWKSet, origin: KeyOrigin)
+
   private[infrastructure] def resourceWithClock[F[_]: Async](
       config: OidcConfig,
       backend: Backend[F],
       clock: Clock[F],
+      logger: StructuredLogger[F]
+  ): Resource[F, OidcProviderPort[F]] =
+    resourceWithSupervisor[F](config, backend, clock, Supervisor[F], logger)
+
+  private[infrastructure] def resourceWithSupervisor[F[_]: Async](
+      config: OidcConfig,
+      backend: Backend[F],
+      clock: Clock[F],
+      makeSupervisor: Resource[F, Supervisor[F]],
       logger: StructuredLogger[F]
   ): Resource[F, OidcProviderPort[F]] =
     for {
@@ -164,7 +175,7 @@ object OidcRelyingParty {
       random <- Resource.eval(Sync[F].delay(new SecureRandom()))
       discovery <- Resource.eval(Ref.of[F, DiscoveryState[F]](DiscoveryState(None, None)))
       jwks <- Resource.eval(Ref.of[F, JwksState[F]](JwksState(None, None, None)))
-      supervisor <- Supervisor[F]
+      supervisor <- makeSupervisor
       _ <- Resource.onFinalize {
         val closedError =
           InfrastructureError.Unreachable(config.label, "the provider could not be reached")
@@ -204,6 +215,8 @@ object OidcRelyingParty {
       clock: Clock[F],
       logger: StructuredLogger[F]
   ) extends OidcProviderPort[F] {
+
+    private val validator: OidcTokenValidator = new OidcTokenValidator(config)
 
     def start(state: String): F[Either[KuiError, (String, PendingLogin)]] =
       discovered.flatMap {
@@ -275,13 +288,19 @@ object OidcRelyingParty {
           supervisor
             .supervise(runDiscovery(gate))
             .void
-            .handleErrorWith(_ => completeDiscovery(gate, unreachable.asLeft))
+            .handleErrorWith(error =>
+              logUnexpectedError("identity: failed to start OIDC discovery fetch", error) >>
+                completeDiscovery(gate, unreachable.asLeft)
+            )
       }
 
     private def runDiscovery(gate: Deferred[F, Either[KuiError, Discovered]]): F[Unit] =
       fetchDiscovery.guaranteeCase {
         case Outcome.Succeeded(result) => result.flatMap(completeDiscovery(gate, _))
-        case Outcome.Errored(_) | Outcome.Canceled() => completeDiscovery(gate, unreachable.asLeft)
+        case Outcome.Errored(error) =>
+          logUnexpectedError("identity: OIDC discovery fetch failed unexpectedly", error) >>
+            completeDiscovery(gate, unreachable.asLeft)
+        case Outcome.Canceled() => completeDiscovery(gate, unreachable.asLeft)
       }.void
 
     private def completeDiscovery(
@@ -428,56 +447,22 @@ object OidcRelyingParty {
       Uri.parse(provider.tokenEndpoint) match {
         case Left(_) => malformed("the provider's token endpoint is not a URL").asLeft[String].pure[F]
         case Right(uri) =>
-          basicRequest
-            .post(uri)
-            .body(form)
-            .contentType(MediaType.ApplicationXWwwFormUrlencoded)
-            .readTimeout(CallTimeout)
-            .maxResponseBodyLength(OidcRelyingParty.MaxTokenResponseBytes)
-            .response(asStringAlways)
-            .send(backend)
-            .map { response =>
-              if OidcRelyingParty.exceedsLimit(response.body, OidcRelyingParty.MaxTokenResponseBytes) then
-                malformed(
-                  s"the provider's token response exceeded the ${OidcRelyingParty.MaxTokenResponseBytes}-byte limit"
-                ).asLeft[String]
-              else if !response.code.isSuccess then
-                // The provider's error body is deliberately not read into the answer: it routinely
-                // echoes the request, client id included, and this string reaches a browser.
-                InfrastructureError
-                  .Upstream(config.label, response.code.code)
-                  .asLeft[String]
-              else
-                parser
-                  .parse(response.body)
-                  .toOption
-                  .flatMap(_.hcursor.get[String]("id_token").toOption)
-                  .toRight(malformed("the provider's token response carried no id_token"))
-            }
-            .handleErrorWith {
-              case error if OidcRelyingParty.isResponseLimitCause(error) =>
-                logger
-                  .warn(Map("limit.bytes" -> OidcRelyingParty.MaxTokenResponseBytes.toString))(
-                    "identity: the OIDC token response exceeded the configured size limit"
-                  )
-                  .as(
-                    malformed(
-                      s"the provider's token response exceeded the ${OidcRelyingParty.MaxTokenResponseBytes}-byte limit"
-                    ).asLeft[String]
-                  )
-              case error =>
-                logger
-                  .error(error)("identity: the OIDC token exchange failed")
-                  .as(unreachable.asLeft[String])
-            }
-            .timeoutTo(
-              CallTimeout,
-              logger
-                .warn(Map("timeout" -> CallTimeout.toString))(
-                  "identity: the OIDC token exchange timed out"
-                )
-                .as(unreachable.asLeft[String])
-            )
+          sendBounded(
+            request = basicRequest
+              .post(uri)
+              .body(form)
+              .contentType(MediaType.ApplicationXWwwFormUrlencoded),
+            maxBytes = OidcRelyingParty.MaxTokenResponseBytes,
+            what = "token response",
+            failureLog = "identity: the OIDC token exchange failed",
+            timeoutLog = "identity: the OIDC token exchange timed out"
+          ).map(_.flatMap { body =>
+            parser
+              .parse(body)
+              .toOption
+              .flatMap(_.hcursor.get[String]("id_token").toOption)
+              .toRight(malformed("the provider's token response carried no id_token"))
+          })
       }
     }
 
@@ -491,68 +476,97 @@ object OidcRelyingParty {
         nonce: String,
         now: Instant
     ): F[Either[KuiError, Identity]] =
-      keys(provider, now, forceRefresh = false).flatMap {
+      cachedKeys(provider, now).flatMap {
         case Left(error) => error.asLeft[Identity].pure[F]
-        case Right((keySet, fromCache)) =>
-          verifySignature(keySet, idToken) match {
-            case Right(claims) => identityOf(claims, nonce, now).pure[F]
-            case Left(error) if fromCache =>
+        case Right(resolved) =>
+          validator.verifySignature(resolved.keySet, idToken) match {
+            case Right(claims) => validator.identityOf(claims, nonce, now).pure[F]
+            case Left(error) if resolved.origin == KeyOrigin.Cached =>
               // Key rotation recovery: if verification failed against a cached JWKS, bypass the cache once
               // (subject to cooldown) to fetch freshly published keys and retry verification a single time.
-              keys(provider, now, forceRefresh = true).map {
+              forceRefreshKeys(provider, now).map {
                 case Left(refreshError) => refreshError.asLeft[Identity]
-                case Right((freshKeys, true)) if freshKeys eq keySet => error.asLeft[Identity]
-                case Right((freshKeys, _)) =>
-                  verifySignature(freshKeys, idToken).flatMap(claims => identityOf(claims, nonce, now))
+                case Right(ResolvedKeys(freshKeys, KeyOrigin.Cached)) if freshKeys eq resolved.keySet =>
+                  error.asLeft[Identity]
+                case Right(ResolvedKeys(freshKeys, _)) =>
+                  validator
+                    .verifySignature(freshKeys, idToken)
+                    .flatMap(claims => validator.identityOf(claims, nonce, now))
               }
             case Left(error) => error.asLeft[Identity].pure[F]
           }
       }
 
-    private def keys(
-        provider: Discovered,
-        now: Instant,
-        forceRefresh: Boolean
-    ): F[Either[KuiError, (JWKSet, Boolean)]] =
+    private def cachedKeys(provider: Discovered, now: Instant): F[Either[KuiError, ResolvedKeys]] =
+      resolveJwks(provider)(planCachedStep(_, _, now))
+
+    private def forceRefreshKeys(provider: Discovered, now: Instant): F[Either[KuiError, ResolvedKeys]] =
+      resolveJwks(provider)(planForceRefreshStep(_, _, now))
+
+    private def resolveJwks(provider: Discovered)(
+        plan: (JwksState[F], Deferred[F, Either[KuiError, JWKSet]]) => (JwksState[F], JwksStep[F])
+    ): F[Either[KuiError, ResolvedKeys]] =
       Async[F].uncancelable { poll =>
         Deferred[F, Either[KuiError, JWKSet]].flatMap { candidate =>
           jwks
-            .modify[JwksStep[F]] { current =>
-              if current.closed then (current, JwksStep.Closed[F]())
-              else {
-                val warm = current.cached.filter(cached => !isExpired(cached.fetchedAt, now))
-                warm match {
-                  case Some(cached) if !forceRefresh =>
-                    // Warm reads never block on an in-flight refresh.
-                    (current, JwksStep.Serve[F](cached.keySet))
-                  case Some(cached) =>
-                    current.inFlight match {
-                      case Some(running) => (current, JwksStep.Await[F](running))
-                      case None if isForceRefreshCoolingDown(current.lastForceRefreshAt, now) =>
-                        (current, JwksStep.Serve[F](cached.keySet))
-                      case None =>
-                        (
-                          current.copy(inFlight = Some(candidate), lastForceRefreshAt = Some(now)),
-                          JwksStep.Fetch[F](candidate)
-                        )
-                    }
-                  case None =>
-                    current.inFlight match {
-                      case Some(running) => (current, JwksStep.Await[F](running))
-                      case None =>
-                        (current.copy(inFlight = Some(candidate)), JwksStep.Fetch[F](candidate))
-                    }
-                }
-              }
-            }
+            .modify[JwksStep[F]](current => plan(current, candidate))
             .flatMap {
-              case JwksStep.Closed() => unreachable.asLeft[(JWKSet, Boolean)].pure[F]
-              case JwksStep.Serve(keySet) => (keySet, true).asRight[KuiError].pure[F]
-              case JwksStep.Await(running) => poll(running.get).map(_.map(ks => (ks, false)))
+              case JwksStep.Closed() => unreachable.asLeft[ResolvedKeys].pure[F]
+              case JwksStep.Serve(keySet) =>
+                ResolvedKeys(keySet, KeyOrigin.Cached).asRight[KuiError].pure[F]
+              case JwksStep.Await(running) =>
+                poll(running.get).map(_.map(ResolvedKeys(_, KeyOrigin.Fresh)))
               case JwksStep.Fetch(mine) =>
-                startJwksFetch(provider, mine) >> poll(mine.get).map(_.map(ks => (ks, false)))
+                startJwksFetch(provider, mine) >>
+                  poll(mine.get).map(_.map(ResolvedKeys(_, KeyOrigin.Fresh)))
             }
         }
+      }
+
+    private def planCachedStep(
+        current: JwksState[F],
+        candidate: Deferred[F, Either[KuiError, JWKSet]],
+        now: Instant
+    ): (JwksState[F], JwksStep[F]) =
+      if current.closed then (current, JwksStep.Closed[F]())
+      else
+        warmJwks(current, now) match {
+          // Warm reads never block on an in-flight refresh.
+          case Some(cached) => (current, JwksStep.Serve[F](cached.keySet))
+          case None => awaitOrFetch(current, candidate, forceRefreshAt = None)
+        }
+
+    private def planForceRefreshStep(
+        current: JwksState[F],
+        candidate: Deferred[F, Either[KuiError, JWKSet]],
+        now: Instant
+    ): (JwksState[F], JwksStep[F]) =
+      if current.closed then (current, JwksStep.Closed[F]())
+      else
+        warmJwks(current, now) match {
+          case Some(cached)
+              if current.inFlight.isEmpty && isForceRefreshCoolingDown(current.lastForceRefreshAt, now) =>
+            (current, JwksStep.Serve[F](cached.keySet))
+          case Some(_) => awaitOrFetch(current, candidate, forceRefreshAt = Some(now))
+          case None => awaitOrFetch(current, candidate, forceRefreshAt = None)
+        }
+
+    private def warmJwks(current: JwksState[F], now: Instant): Option[CachedJwks] =
+      current.cached.filter(cached => !isExpired(cached.fetchedAt, now))
+
+    private def awaitOrFetch(
+        current: JwksState[F],
+        candidate: Deferred[F, Either[KuiError, JWKSet]],
+        forceRefreshAt: Option[Instant]
+    ): (JwksState[F], JwksStep[F]) =
+      current.inFlight match {
+        case Some(running) => (current, JwksStep.Await[F](running))
+        case None =>
+          val next = forceRefreshAt match {
+            case Some(at) => current.copy(inFlight = Some(candidate), lastForceRefreshAt = Some(at))
+            case None => current.copy(inFlight = Some(candidate))
+          }
+          (next, JwksStep.Fetch[F](candidate))
       }
 
     private def startJwksFetch(
@@ -565,7 +579,10 @@ object OidcRelyingParty {
           supervisor
             .supervise(runJwksFetch(provider, gate))
             .void
-            .handleErrorWith(_ => completeJwks(gate, unreachable.asLeft))
+            .handleErrorWith(error =>
+              logUnexpectedError("identity: failed to start OIDC JWKS fetch", error) >>
+                completeJwks(gate, unreachable.asLeft)
+            )
       }
 
     private def runJwksFetch(
@@ -574,7 +591,10 @@ object OidcRelyingParty {
     ): F[Unit] =
       fetchKeys(provider).guaranteeCase {
         case Outcome.Succeeded(result) => result.flatMap(completeJwks(gate, _))
-        case Outcome.Errored(_) | Outcome.Canceled() => completeJwks(gate, unreachable.asLeft)
+        case Outcome.Errored(error) =>
+          logUnexpectedError("identity: OIDC JWKS fetch failed unexpectedly", error) >>
+            completeJwks(gate, unreachable.asLeft)
+        case Outcome.Canceled() => completeJwks(gate, unreachable.asLeft)
       }.void
 
     private def completeJwks(
@@ -623,130 +643,6 @@ object OidcRelyingParty {
           .leftMap(_ => malformed("the provider's key set could not be read"))
       })
 
-    /** Signature check (RS256) against `keySet`; claims and expiry are checked explicitly in [[checkClaims]]
-      * using `Clock[F].realTimeInstant` rather than Nimbus's wall-clock default verifier.
-      */
-    private def verifySignature(
-        keySet: JWKSet,
-        idToken: String
-    ): Either[KuiError, JWTClaimsSet] =
-      Either
-        .catchNonFatal {
-          val processor = new DefaultJWTProcessor[SecurityContext]()
-          processor.setJWSKeySelector(
-            new JWSVerificationKeySelector[SecurityContext](
-              // RS256 is what essentially every provider signs with; a provider that signs with something
-              // else is refused rather than trusted, because an algorithm this process did not expect is
-              // the shape of the classic "alg: none" family of attacks.
-              JWSAlgorithm.RS256,
-              new ImmutableJWKSet[SecurityContext](keySet)
-            )
-          )
-          processor.setJWTClaimsSetVerifier((_, _) => ())
-          // Nimbus's `SecurityContext` is its hook for callers that select keys per request; this process
-          // selects one fixed key set, so there is nothing to pass and the library's own documented value
-          // for "no context" is `null`. There is no Option-shaped overload to use instead.
-          // scalafix:off DisableSyntax.null
-          processor.process(idToken, null)
-          // scalafix:on DisableSyntax.null
-        }
-        .leftMap(_ => OidcRelyingParty.Invalid)
-
-    /** [[checkClaims]], with nothing allowed to escape as a raised error.
-      *
-      * Every claim is read from its raw value, so nothing below is expected to throw; this is the net under
-      * that expectation rather than a substitute for it. A nimbus getter that throws for a shape it did not
-      * expect would otherwise become a raised `F` error: no `Left`, so no refused-sign-in audit record, the
-      * single-use `state` already redeemed, and a 500 in the browser. A token this process cannot read is a
-      * token it could not verify, and it is answered exactly as one.
-      */
-    private def identityOf(
-        claims: JWTClaimsSet,
-        nonce: String,
-        now: Instant
-    ): Either[KuiError, Identity] =
-      Either.catchNonFatal(checkClaims(claims, nonce, now)).leftMap(_ => OidcRelyingParty.Invalid).flatten
-
-    /** Issuer, audience, expiry, not-before, nonce, `email_verified`, username and groups — all checked
-      * against `now`.
-      *
-      * The nonce and the username are read from the raw claim value rather than with `getStringClaim`, which
-      * throws `ParseException` for anything but a string: a numeric `preferred_username`, or the array a
-      * multi-valued mapper emits, would otherwise escape as an exception (see [[identityOf]]). A nonce that
-      * is not a string cannot equal the one this process sent, so it is [[OidcRelyingParty.Invalid]]; a
-      * username claim that is not a string is not a valid username, and is refused saying so.
-      */
-    private def checkClaims(
-        claims: JWTClaimsSet,
-        nonce: String,
-        now: Instant
-    ): Either[KuiError, Identity] = {
-      val audiences = Option(claims.getAudience).map(_.toArray.toList.map(String.valueOf)).getOrElse(Nil)
-      val expiry = Option(claims.getExpirationTime).map(_.toInstant)
-      val notBefore = Option(claims.getNotBeforeTime).map(_.toInstant)
-      val presentedNonce = OidcRelyingParty.stringClaim(claims, "nonce")
-
-      // The configured issuer, not the discovered one: discovery is trusted only once it has agreed with it.
-      if Option(claims.getIssuer).forall(_ != config.issuer) then OidcRelyingParty.Invalid.asLeft
-      else if !audiences.contains(config.clientId) then OidcRelyingParty.Invalid.asLeft
-      else if expiry.forall(_.isBefore(now)) then OidcRelyingParty.Invalid.asLeft
-      else if notBefore.exists(_.isAfter(now)) then OidcRelyingParty.Invalid.asLeft
-      else if !presentedNonce.contains(nonce) then OidcRelyingParty.Invalid.asLeft
-      else if !OidcRelyingParty.emailVerificationAllows(config, claims) then
-        OidcRelyingParty.UnverifiedEmail.asLeft
-      else usernameOf(claims).flatMap(name => groupsOf(claims).map(groups => Identity(name, groups)))
-    }
-
-    /** The configured username claim as a `UserName`, or the refusal that names the claim to fix. */
-    private def usernameOf(claims: JWTClaimsSet): Either[KuiError, UserName] = {
-      val claim = config.usernameClaim
-      val absent: KuiError =
-        ApplicationError.Unauthenticated(
-          s"the provider's token carries no '$claim' claim to use as a username"
-        )
-      val invalid: KuiError =
-        ApplicationError.Unauthenticated(s"the provider's '$claim' claim is not a valid username")
-
-      Option(claims.getClaim(claim)) match {
-        case None => absent.asLeft
-        case Some(raw: String) =>
-          Some(raw.trim)
-            .filter(_.nonEmpty)
-            .toRight(absent)
-            .flatMap(trimmed => UserName.from(trimmed).leftMap(_ => invalid))
-        case Some(_) => invalid.asLeft
-      }
-    }
-
-    /** The groups claim, decoded from the raw claim value rather than through nimbus's typed getters, which
-      * throw on every shape but the one each of them expects.
-      *
-      * Three shapes are accepted, the ones providers actually emit: a JSON array of strings, a single string,
-      * and a comma-separated string. An absent claim and an empty array both yield no groups, which is a
-      * deployment whose roles name users rather than groups — not an error. Anything else — a number, an
-      * object, an array holding something other than strings — refuses the sign-in with a message naming the
-      * claim, because guessing at the groups of a token we cannot read is guessing at somebody's permissions.
-      */
-    private def groupsOf(claims: JWTClaimsSet): Either[KuiError, Set[String]] =
-      config.groupsClaim.fold(Set.empty[String].asRight[KuiError]) { claim =>
-        val refused: KuiError = ApplicationError.Unauthenticated(
-          s"the provider's '$claim' claim is neither a list of group names nor a comma-separated string"
-        )
-
-        val names: Either[KuiError, List[String]] = Option(claims.getClaim(claim)) match {
-          case None => Nil.asRight
-          case Some(single: String) => single.split(',').toList.asRight
-          case Some(listed: java.util.List[?]) =>
-            listed.asScala.toList.traverse {
-              case name: String => name.asRight[KuiError]
-              case _ => refused.asLeft[String]
-            }
-          case Some(_) => refused.asLeft
-        }
-
-        names.map(_.map(_.trim).filter(_.nonEmpty).toSet)
-      }
-
     // ---------------------------------------------------------------------------------------------
 
     private def get(url: String, maxBytes: Long, what: String): F[Either[KuiError, String]] =
@@ -754,40 +650,57 @@ object OidcRelyingParty {
         case Left(_) =>
           malformed("the provider published an address KUI cannot parse").asLeft[String].pure[F]
         case Right(uri) =>
-          basicRequest
-            .get(uri)
-            .readTimeout(CallTimeout)
-            .maxResponseBodyLength(maxBytes)
-            .response(asStringAlways)
-            .send(backend)
-            .map { response =>
-              if OidcRelyingParty.exceedsLimit(response.body, maxBytes) then
-                malformed(s"the provider's $what exceeded the $maxBytes-byte limit").asLeft[String]
-              else if !response.code.isSuccess then
-                InfrastructureError.Upstream(config.label, response.code.code).asLeft[String]
-              else response.body.asRight[KuiError]
-            }
-            .handleErrorWith {
-              case error if OidcRelyingParty.isResponseLimitCause(error) =>
-                logger
-                  .warn(Map("limit.bytes" -> maxBytes.toString))(
-                    s"identity: the OIDC $what exceeded the configured size limit"
-                  )
-                  .as(malformed(s"the provider's $what exceeded the $maxBytes-byte limit").asLeft[String])
-              case error =>
-                logger
-                  .error(error)(s"identity: $url could not be read")
-                  .as(unreachable.asLeft[String])
-            }
-            .timeoutTo(
-              CallTimeout,
-              logger
-                .warn(Map("timeout" -> CallTimeout.toString))(
-                  s"identity: reading the OIDC $what timed out"
-                )
-                .as(unreachable.asLeft[String])
-            )
+          sendBounded(
+            request = basicRequest.get(uri),
+            maxBytes = maxBytes,
+            what = what,
+            failureLog = s"identity: $url could not be read",
+            timeoutLog = s"identity: reading the OIDC $what timed out"
+          )
       }
+
+    private def sendBounded(
+        request: Request[Either[String, String]],
+        maxBytes: Long,
+        what: String,
+        failureLog: String,
+        timeoutLog: String
+    ): F[Either[KuiError, String]] =
+      request
+        .readTimeout(CallTimeout)
+        .maxResponseBodyLength(maxBytes)
+        .response(asStringAlways)
+        .send(backend)
+        .map { response =>
+          if OidcRelyingParty.exceedsLimit(response.body, maxBytes) then
+            malformed(s"the provider's $what exceeded the $maxBytes-byte limit").asLeft[String]
+          else if !response.code.isSuccess then
+            // The provider's error body is deliberately not read into the answer: it routinely
+            // echoes the request, client id included, and this string reaches a browser.
+            InfrastructureError.Upstream(config.label, response.code.code).asLeft[String]
+          else response.body.asRight[KuiError]
+        }
+        .handleErrorWith {
+          case error if OidcRelyingParty.isResponseLimitCause(error) =>
+            logger
+              .warn(Map("limit.bytes" -> maxBytes.toString))(
+                s"identity: the OIDC $what exceeded the configured size limit"
+              )
+              .as(malformed(s"the provider's $what exceeded the $maxBytes-byte limit").asLeft[String])
+          case error =>
+            logger
+              .error(error)(failureLog)
+              .as(unreachable.asLeft[String])
+        }
+        .timeoutTo(
+          CallTimeout,
+          logger
+            .warn(Map("timeout" -> CallTimeout.toString))(timeoutLog)
+            .as(unreachable.asLeft[String])
+        )
+
+    private def logUnexpectedError(message: String, error: Throwable): F[Unit] =
+      logger.error(error)(message).handleError(_ => ())
 
     private def randomValue: F[String] =
       Sync[F].delay {
@@ -835,7 +748,7 @@ object OidcRelyingParty {
 
   /** Whether the operator chose the `email` claim as the username, compared without regard to case. */
   private[infrastructure] def usernameIsEmail(config: OidcConfig): Boolean =
-    config.usernameClaim.trim.toLowerCase(Locale.ROOT) == EmailClaim
+    OidcTokenValidator.usernameIsEmail(config)
 
   /** Whether `claims` may sign in as far as `email_verified` is concerned.
     *
@@ -849,18 +762,13 @@ object OidcRelyingParty {
     *     verification; a value this process cannot read as one is not.
     */
   private[infrastructure] def emailVerificationAllows(config: OidcConfig, claims: JWTClaimsSet): Boolean =
-    !usernameIsEmail(config) || (Option(claims.getClaim(EmailVerifiedClaim)) match {
-      case None => true
-      case Some(flag: java.lang.Boolean) => flag.booleanValue
-      case Some(flag: String) => flag.trim.equalsIgnoreCase("true")
-      case Some(_) => false
-    })
+    OidcTokenValidator.emailVerificationAllows(config, claims)
 
   /** A claim's value when it is a string, and `None` for an absent claim or one of any other shape. Never
     * throws, unlike `JWTClaimsSet.getStringClaim`.
     */
   private[infrastructure] def stringClaim(claims: JWTClaimsSet, name: String): Option[String] =
-    Option(claims.getClaim(name)).collect { case value: String => value }
+    OidcTokenValidator.stringClaim(claims, name)
 
   /** The PKCE code challenge: base64url of the SHA-256 of the verifier, unpadded (RFC 7636 §4.2). */
   def codeChallenge(verifier: String): String =

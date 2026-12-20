@@ -4,7 +4,15 @@ import scala.concurrent.duration.*
 
 import cats.effect.testkit.TestControl
 import cats.effect.{IO, Ref}
-import org.apache.kafka.common.errors.{TopicAuthorizationException, TopicExistsException}
+import org.apache.kafka.common.errors.{
+  ClusterAuthorizationException,
+  DisconnectException,
+  SaslAuthenticationException,
+  SslAuthenticationException,
+  TimeoutException as KafkaTimeoutException,
+  TopicAuthorizationException,
+  TopicExistsException
+}
 import org.typelevel.log4cats.{LoggerFactory, SelfAwareStructuredLogger}
 
 import kui.config.StoreConfig
@@ -315,5 +323,122 @@ final class StoreBootstrapSuite extends KuiIOSuite {
         warnEntries.toString
       )
     }
+  }
+
+  test("ensureTopicsWithTimesOutWhenDescribeHangs") {
+    val program = for {
+      logger <- FakeStructuredLogger[IO]
+      given LoggerFactory[IO] = loggerFactory(logger)
+      hangingAdmin = new StoreBootstrap.BootstrapAdmin[IO] {
+        def describeTopic(name: String): IO[Option[StoreBootstrap.TopicShape]] = IO.never
+        def createTopic(topic: StoreTopic, replicationFactor: Short): IO[Unit] = IO.unit
+        def describeConfigs(names: List[String]): IO[Map[String, Map[String, String]]] = IO.pure(validConfigs)
+      }
+      timed <- StoreBootstrap
+        .ensureTopicsWith[IO](hangingAdmin, topics, replicationFactor, bootstrapServers, timeout = 5.seconds)
+        .timed
+      entries <- logger.entries
+    } yield (timed, entries)
+
+    TestControl.executeEmbed(program).map { case ((elapsed, result), entries) =>
+      assertEquals(elapsed, 5.seconds)
+      assertEquals(result, Left(StoreError.Unreachable(bootstrapServers, "connection timed out")))
+      assert(entries.exists(_.level == "error"), entries.toString)
+    }
+  }
+
+  test("ensureTopicsWithTimesOutWhenVisibilityLoopExceedsBudget") {
+    val program = for {
+      logger <- FakeStructuredLogger[IO]
+      given LoggerFactory[IO] = loggerFactory(logger)
+      unsettledAdmin = new StoreBootstrap.BootstrapAdmin[IO] {
+        def describeTopic(name: String): IO[Option[StoreBootstrap.TopicShape]] = IO.pure(None)
+        def createTopic(topic: StoreTopic, replicationFactor: Short): IO[Unit] = IO.unit
+        def describeConfigs(names: List[String]): IO[Map[String, Map[String, String]]] = IO.pure(validConfigs)
+      }
+      timed <- StoreBootstrap
+        .ensureTopicsWith[IO](unsettledAdmin, topics, replicationFactor, bootstrapServers, timeout = 1.second)
+        .timed
+    } yield timed
+
+    TestControl.executeEmbed(program).map { case (elapsed, result) =>
+      assertEquals(elapsed, 1.second)
+      assertEquals(result, Left(StoreError.Unreachable(bootstrapServers, "connection timed out")))
+    }
+  }
+
+  test("ensureTopicsWithTimesOutWhenDescribeConfigsHangs") {
+    val shapes = topics.managedNow.map(_.name -> validShape).toMap
+    val program = for {
+      logger <- FakeStructuredLogger[IO]
+      given LoggerFactory[IO] = loggerFactory(logger)
+      hangingValidateAdmin = new StoreBootstrap.BootstrapAdmin[IO] {
+        def describeTopic(name: String): IO[Option[StoreBootstrap.TopicShape]] = IO.pure(shapes.get(name))
+        def createTopic(topic: StoreTopic, replicationFactor: Short): IO[Unit] = IO.unit
+        def describeConfigs(names: List[String]): IO[Map[String, Map[String, String]]] = IO.never
+      }
+      timed <- StoreBootstrap
+        .ensureTopicsWith[IO](
+          hangingValidateAdmin,
+          topics,
+          replicationFactor,
+          bootstrapServers,
+          timeout = 3.seconds
+        )
+        .timed
+    } yield timed
+
+    TestControl.executeEmbed(program).map { case (elapsed, result) =>
+      assertEquals(elapsed, 3.seconds)
+      assertEquals(result, Left(StoreError.Unreachable(bootstrapServers, "connection timed out")))
+    }
+  }
+
+  test("classifyUnwrapsCauseChainsForAuthTimeoutAndDisconnectErrors") {
+    val wrappedTopicAuth =
+      new java.util.concurrent.ExecutionException(new TopicAuthorizationException("denied"))
+    val wrappedClusterAuth =
+      new RuntimeException("outer", new ClusterAuthorizationException("cluster denied"))
+    val wrappedSasl =
+      new RuntimeException("outer", new SaslAuthenticationException("bad creds"))
+    val wrappedSsl =
+      new RuntimeException("outer", new SslAuthenticationException("bad cert"))
+    val wrappedKafkaTimeout =
+      new RuntimeException("outer", new KafkaTimeoutException("broker timed out"))
+    val wrappedJavaTimeout =
+      new RuntimeException("outer", new java.util.concurrent.TimeoutException("effect timed out"))
+    val wrappedDisconnect =
+      new RuntimeException("outer", new DisconnectException("refused"))
+
+    val cycleA = new IllegalStateException("a")
+    val cycleB = new IllegalStateException("b", cycleA)
+    val _ = cycleA.initCause(cycleB)
+
+    assert(StoreBootstrap.classify(wrappedTopicAuth, bootstrapServers).message.contains("not authorized"))
+    assert(StoreBootstrap.classify(wrappedClusterAuth, bootstrapServers).message.contains("not authorized"))
+    assertEquals(
+      StoreBootstrap.classify(wrappedSasl, bootstrapServers),
+      StoreError.Unreachable(bootstrapServers, "authentication failed")
+    )
+    assertEquals(
+      StoreBootstrap.classify(wrappedSsl, bootstrapServers),
+      StoreError.Unreachable(bootstrapServers, "authentication failed")
+    )
+    assertEquals(
+      StoreBootstrap.classify(wrappedKafkaTimeout, bootstrapServers),
+      StoreError.Unreachable(bootstrapServers, "connection timed out")
+    )
+    assertEquals(
+      StoreBootstrap.classify(wrappedJavaTimeout, bootstrapServers),
+      StoreError.Unreachable(bootstrapServers, "connection timed out")
+    )
+    assertEquals(
+      StoreBootstrap.classify(wrappedDisconnect, bootstrapServers),
+      StoreError.Unreachable(bootstrapServers, "connection refused")
+    )
+    assertEquals(
+      StoreBootstrap.classify(cycleA, bootstrapServers),
+      StoreError.Unreachable(bootstrapServers, "the admin client failed with IllegalStateException")
+    )
   }
 }

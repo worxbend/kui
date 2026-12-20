@@ -9,7 +9,7 @@ import cats.syntax.all.*
 import cats.{Functor, Monad, Parallel}
 import org.typelevel.log4cats.StructuredLogger
 import sttp.capabilities.fs2.Fs2Streams
-import sttp.client4.{Backend, StreamBackend}
+import sttp.client4.Backend
 import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.interceptor.Interceptor
 
@@ -122,6 +122,16 @@ object KsqlWiring {
       finite = MaxConcurrentPerServer.value,
       streaming = MaxPushQueriesPerServer.value,
       queuedPerPool = MaxQueuedPerServer
+    )
+
+  /** Dedicated small connection pool for an OAuth token issuer so stalled ksqlDB requests never starve token
+    * refreshes and slow token refreshes never consume ksqlDB slots.
+    */
+  val TokenTransportCapacity: HttpTls.Capacity =
+    HttpTls.Capacity(
+      finite = 2,
+      streaming = 1,
+      queuedPerPool = 2
     )
 
   /** Builds everything except the listener.
@@ -304,8 +314,13 @@ object KsqlWiring {
         KsqlApi.Id,
         logger
       )
-      tokenBackend <- tokenBackendFor[F](cluster, settings, pooled, policy, telemetry, logger)
-      credentials <- KsqlCredentials.fromConfig[F](settings.auth, tokenBackend, logger)
+      tokenBackend <- tokenBackendFor[F](cluster, settings, policy, telemetry, logger)
+      credentials <- KsqlCredentials.fromConfig[F](
+        settings.auth,
+        tokenBackend,
+        logger,
+        settings.callTimeout
+      )
       // The first URL only decides how each path is joined; which server a *call* actually goes to is the
       // resilient backend's decision, because failover may send it to the second address. A push query
       // goes to the first address and stays there, because it does not go through that backend at all —
@@ -348,11 +363,8 @@ object KsqlWiring {
     *
     * That one fails over between the ksqlDB cluster's own addresses; a token request routed to a ksqlDB
     * because the issuer was briefly slow would be a request carrying a client secret, sent to the wrong
-    * system. It gets its own upstream client, with the same protections and its own name.
-    *
-    * Its connections come from *this server's* pool. A token refresh is single-flight, so it borrows at most
-    * one of them at a time, and an issuer that stalls can only ever hold a connection belonging to the
-    * cluster whose token it is — never one another cluster's calls were waiting for.
+    * system. It gets its own upstream client and its own dedicated connection pool
+    * ([[TokenTransportCapacity]]), so stalled ksqlDB requests can never starve an OAuth refresh.
     *
     * `None` for the two mechanisms that need no issuer, so a deployment using basic or no authentication
     * opens nothing.
@@ -360,22 +372,25 @@ object KsqlWiring {
   private def tokenBackendFor[F[_]: Async](
       cluster: ClusterId,
       settings: KsqlSettings,
-      transport: StreamBackend[F, Fs2Streams[F]],
       policy: UrlPolicy,
       telemetry: Telemetry[F],
       logger: StructuredLogger[F]
   ): Resource[F, Option[Backend[F]]] =
     settings.auth match {
       case UpstreamAuthConfig.OAuth(endpoint, _, _, _) =>
-        UpstreamClient
-          .resource[F](
-            tokenUpstreamConfig(cluster, settings, endpoint, policy),
-            transport,
-            telemetry,
-            KsqlApi.Id,
-            logger
+        HttpTls
+          .resource[F](HttpTlsConfig.Default, policy, TokenTransportCapacity)
+          .flatMap(tokenTransport =>
+            UpstreamClient
+              .resource[F](
+                tokenUpstreamConfig(cluster, settings, endpoint, policy),
+                tokenTransport,
+                telemetry,
+                KsqlApi.Id,
+                logger
+              )
+              .map(client => Some(client.backend))
           )
-          .map(client => Some(client.backend))
       case _ => Resource.pure(None)
     }
 
@@ -396,7 +411,7 @@ object KsqlWiring {
       name = s"${KsqlCredentials.TokenUpstreamName}.${cluster.value}",
       urls = NonEmptyList.one(endpoint),
       callTimeout = settings.callTimeout,
-      maxConcurrent = MaxConcurrentPerServer,
+      maxConcurrent = PositiveInt.unsafe(TokenTransportCapacity.finite),
       // A token request is a POST, and a duplicate one costs an extra token rather than an extra side
       // effect: issuers treat client-credentials grants as repeatable.
       maxRetries = 1,

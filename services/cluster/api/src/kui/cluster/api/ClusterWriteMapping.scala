@@ -50,6 +50,10 @@ object ClusterWriteMapping {
 
   private val HostnameVerificationKey: String = "ssl.endpoint.identification.algorithm"
 
+  private enum WriteSaslMechanism {
+    case Plain, ScramSha256, ScramSha512
+  }
+
   /** Builds the profile, or reports every problem at once.
     *
     * @param id
@@ -67,7 +71,7 @@ object ClusterWriteMapping {
       securityOf(request.security),
       propertiesOf(request.properties, request.security.verifyHostname),
       tuningOf(request),
-      idMatches(id, request.name)
+      nameOf(id, request.name)
     ).mapN((bootstrap, security, properties, admin, _) => (bootstrap, security, properties, admin))
 
     checked.toEither
@@ -89,7 +93,13 @@ object ClusterWriteMapping {
             // make an operator's edit lose to the configuration file it was meant to override.
             origin = ProfileOrigin.Stored
           )
-          .leftMap(error => ApplicationError.Invalid(error.message, error.details): KuiError)
+          .leftMap { error =>
+            val remapped = error.details.map { detail =>
+              if detail.field.contains("displayName") then detail.copy(field = Some("name"))
+              else detail
+            }
+            ApplicationError.Invalid(error.message, remapped): KuiError
+          }
       }
   }
 
@@ -166,9 +176,17 @@ object ClusterWriteMapping {
     * meant is how a lost update happens.
     */
   def versionOf(ifMatch: String): Either[KuiError, ProfileVersion] = {
-    val cleaned = ifMatch.trim.stripPrefix("W/").replace("\"", "")
+    val stripped = ifMatch.trim.stripPrefix("W/")
+    val unquoted: Option[String] =
+      if stripped.contains('"') then
+        if stripped.length >= 2 && stripped.startsWith("\"") && stripped.endsWith("\"") then {
+          val inner = stripped.substring(1, stripped.length - 1)
+          if inner.contains('"') then None else Some(inner)
+        } else None
+      else Some(stripped)
 
-    cleaned.toLongOption
+    unquoted
+      .flatMap(_.toLongOption)
       .toRight(
         ApplicationError.Invalid(
           "the If-Match header is not a version",
@@ -178,9 +196,34 @@ object ClusterWriteMapping {
       .flatMap(
         ProfileVersion
           .from(_)
-          .leftMap(error => ApplicationError.Invalid(error.message, Nil): KuiError)
+          .leftMap(_ =>
+            ApplicationError.Invalid(
+              "the If-Match header is not a version",
+              List(FieldError.of("If-Match", "must be 0 or a positive version number"))
+            ): KuiError
+          )
       )
   }
+
+  private def nameOf(id: ClusterId, name: String): ValidatedNel[FieldError, Unit] = {
+    val slugProblems = idMatches(id, name) match {
+      case Validated.Valid(_) => Nil
+      case Validated.Invalid(errors) => errors.toList.flatMap(_.restrictions)
+    }
+    val lengthProblem =
+      if name.trim.length > ClusterProfile.MaxDisplayNameLength then
+        List(s"must be 1 to ${ClusterProfile.MaxDisplayNameLength} non-blank characters")
+      else Nil
+    val controlProblem =
+      if name.exists(isControl) then List("must not contain control characters")
+      else Nil
+
+    val restrictions = slugProblems ++ lengthProblem ++ controlProblem
+    if restrictions.isEmpty then Validated.validNel(())
+    else Validated.invalidNel(FieldError(Some("name"), restrictions))
+  }
+
+  private def isControl(c: Char): Boolean = c < ' ' || c == '\u007f'
 
   private def idMatches(id: ClusterId, name: String): ValidatedNel[FieldError, Unit] =
     kui.config.ClusterConfig.slug(name) match {
@@ -254,8 +297,8 @@ object ClusterWriteMapping {
     */
   private def securityOf(request: ClusterSecurityWrite): ValidatedNel[FieldError, ClusterSecurity] =
     request.protocol.toUpperCase(Locale.ROOT) match {
-      case Plaintext => Validated.validNel(ClusterSecurity.Plaintext)
-      case Ssl => tlsOf(request).map(ClusterSecurity.Ssl.apply)
+      case Plaintext => rejectMechanism(request, Plaintext).as(ClusterSecurity.Plaintext)
+      case Ssl => (rejectMechanism(request, Ssl), tlsOf(request)).mapN((_, tls) => ClusterSecurity.Ssl(tls))
       case SaslPlaintext =>
         mechanismOf(request).map(ClusterSecurity.Sasl(SaslProtocol.SaslPlaintext, _, None))
       case SaslSsl =>
@@ -267,6 +310,22 @@ object ClusterWriteMapping {
           FieldError(
             Some("security.protocol"),
             List(s"'$other' is not one of $Plaintext, $Ssl, $SaslPlaintext, $SaslSsl")
+          )
+        )
+    }
+
+  private def rejectMechanism(
+      request: ClusterSecurityWrite,
+      protocol: String
+  ): ValidatedNel[FieldError, Unit] =
+    request.mechanism.map(_.trim).filter(_.nonEmpty) match {
+      case None => Validated.validNel(())
+      case Some(mechanism) =>
+        Validated.invalidNel(
+          FieldError.of(
+            "security.mechanism",
+            s"'$mechanism' is only meaningful for a SASL protocol, and protocol is $protocol; " +
+              s"set protocol to $SaslPlaintext or $SaslSsl, or remove the mechanism"
           )
         )
     }
@@ -326,26 +385,47 @@ object ClusterWriteMapping {
     */
   private def mechanismOf(request: ClusterSecurityWrite): ValidatedNel[FieldError, SaslMechanism] = {
     val credentials = (request.username, request.password) match {
-      case (Some(user), Some(password)) => Validated.validNel((user, password))
+      case (Some(user), Some(password)) =>
+        (validateSaslUsername(user), validateSaslPassword(password)).tupled
       case _ =>
         Validated.invalidNel[FieldError, (String, Secret[String])](
           FieldError(Some("security.username"), List("a username and a password are required for SASL"))
         )
     }
 
-    (credentials, mechanismName(request)).mapN { case ((user, password), name) =>
-      name match {
-        case "PLAIN" => SaslMechanism.Plain(user, password)
-        case "SCRAM-SHA-256" => SaslMechanism.ScramSha256(user, password)
-        case _ => SaslMechanism.ScramSha512(user, password)
+    (credentials, mechanismName(request)).mapN { case ((user, password), mechanism) =>
+      mechanism match {
+        case WriteSaslMechanism.Plain => SaslMechanism.Plain(user, password)
+        case WriteSaslMechanism.ScramSha256 => SaslMechanism.ScramSha256(user, password)
+        case WriteSaslMechanism.ScramSha512 => SaslMechanism.ScramSha512(user, password)
       }
     }
   }
 
-  private def mechanismName(request: ClusterSecurityWrite): ValidatedNel[FieldError, String] =
-    request.mechanism.map(_.toUpperCase(java.util.Locale.ROOT)) match {
-      case Some(name) if name == "PLAIN" || name == "SCRAM-SHA-256" || name == "SCRAM-SHA-512" =>
-        Validated.validNel(name)
+  private def validateSaslUsername(username: String): ValidatedNel[FieldError, String] = {
+    val restrictions =
+      (if username.trim.isEmpty then List("must not be blank") else Nil) ++
+        (if username.exists(isControl) then List("must not contain control characters") else Nil)
+
+    if restrictions.isEmpty then Validated.validNel(username)
+    else Validated.invalidNel(FieldError(Some("security.username"), restrictions))
+  }
+
+  private def validateSaslPassword(password: Secret[String]): ValidatedNel[FieldError, Secret[String]] = {
+    val raw = password.value
+    val restrictions =
+      (if raw.isEmpty then List("must not be empty") else Nil) ++
+        (if raw.exists(isControl) then List("must not contain control characters") else Nil)
+
+    if restrictions.isEmpty then Validated.validNel(password)
+    else Validated.invalidNel(FieldError(Some("security.password"), restrictions))
+  }
+
+  private def mechanismName(request: ClusterSecurityWrite): ValidatedNel[FieldError, WriteSaslMechanism] =
+    request.mechanism.map(_.trim).filter(_.nonEmpty).map(_.toUpperCase(Locale.ROOT)) match {
+      case Some("PLAIN") => Validated.validNel(WriteSaslMechanism.Plain)
+      case Some("SCRAM-SHA-256") => Validated.validNel(WriteSaslMechanism.ScramSha256)
+      case Some("SCRAM-SHA-512") => Validated.validNel(WriteSaslMechanism.ScramSha512)
       case Some(other) =>
         Validated.invalidNel(
           FieldError(

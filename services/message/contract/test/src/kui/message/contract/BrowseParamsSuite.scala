@@ -143,6 +143,26 @@ final class BrowseParamsSuite extends FunSuite {
     assert(partitions("0", "0").isInstanceOf[DecodeResult.Failure])
     assert(partitions("0,1,0").isInstanceOf[DecodeResult.Failure])
     assert(partitions("banana").isInstanceOf[DecodeResult.Failure])
+
+    partitions("2", "0", "2") match {
+      case DecodeResult.Error(raw, error) =>
+        assertEquals(raw, "2")
+        assertEquals(error.getMessage, "partition 2 is named twice")
+      case other => fail(s"expected Error for duplicate partition, got $other")
+    }
+  }
+
+  test("largeUnsortedPartitionListDecodesInSortedOrder") {
+    val count = 5000
+    val reversed = (count - 1 to 0 by -1).map(_.toString).toList
+    val decoded = BrowseParams.partitionsCodec.decode(reversed)
+    decoded match {
+      case DecodeResult.Value(Some(set)) =>
+        assertEquals(set.toSortedSet.size, count)
+        assertEquals(set.toSortedSet.head, partition(0))
+        assertEquals(set.toSortedSet.last, partition(count - 1))
+      case other => fail(s"expected Value(Some(NonEmptySet)), got $other")
+    }
   }
 
   test("anAbsentPartitionListMeansEveryPartitionButAnEmptyOrBlankEntryIsAFailure") {

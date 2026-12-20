@@ -94,8 +94,8 @@ object SchemaWiring {
   /** How many requests may wait for one of a registry's connections before the transport refuses.
     *
     * Small, because almost nothing waits: the bulkhead admits no more calls than the pool has connections
-    * (see [[TransportCapacity]]), so the queue only ever holds the occasional OAuth token refresh, which is
-    * single-flight.
+    * (see [[TransportCapacity]]), and OAuth token refreshes use their own dedicated pool
+    * ([[TokenTransportCapacity]]).
     */
   val MaxQueuedPerRegistry: Int = 4
 
@@ -110,6 +110,16 @@ object SchemaWiring {
       finite = MaxConcurrentPerRegistry.value,
       streaming = 1,
       queuedPerPool = MaxQueuedPerRegistry
+    )
+
+  /** Dedicated small connection pool for an OAuth token issuer so stalled registry requests never starve
+    * token refreshes and slow token refreshes never consume registry slots.
+    */
+  val TokenTransportCapacity: HttpTls.Capacity =
+    HttpTls.Capacity(
+      finite = 2,
+      streaming = 1,
+      queuedPerPool = 2
     )
 
   /** Builds everything except the listener.
@@ -297,8 +307,13 @@ object SchemaWiring {
         SchemaApi.Id,
         logger
       )
-      tokenBackend <- tokenBackendFor[F](cluster, settings, transport, policy, telemetry, logger)
-      credentials <- RegistryCredentials.fromConfig[F](settings.auth, tokenBackend, logger)
+      tokenBackend <- tokenBackendFor[F](cluster, settings, policy, telemetry, logger)
+      credentials <- RegistryCredentials.fromConfig[F](
+        settings.auth,
+        tokenBackend,
+        logger,
+        settings.callTimeout
+      )
       // The first URL only decides how each path is joined; which host a request actually goes to is the
       // resilient backend's decision, because failover may send it to the second address.
     } yield new RegistryHttp[F](upstream.backend, settings.urls.head, credentials)
@@ -328,11 +343,8 @@ object SchemaWiring {
     *
     * That one fails over between the registry's own addresses; a token request routed to a registry replica
     * because the issuer was briefly slow would be a request carrying a client secret, sent to the wrong
-    * system. It gets its own upstream client, with the same protections and its own name.
-    *
-    * Its connections come from *this registry's* pool. A token refresh is single-flight, so it borrows at
-    * most one of them at a time, and an issuer that stalls can only ever hold a connection belonging to the
-    * cluster whose token it is — never one another cluster's calls were waiting for.
+    * system. It gets its own upstream client and its own dedicated connection pool
+    * ([[TokenTransportCapacity]]), so stalled registry requests can never starve an OAuth refresh.
     *
     * `None` for the two mechanisms that need no issuer, so a deployment using basic or no authentication
     * opens nothing.
@@ -340,22 +352,25 @@ object SchemaWiring {
   private def tokenBackendFor[F[_]: Async](
       cluster: ClusterId,
       settings: SchemaRegistrySettings,
-      transport: Backend[F],
       policy: UrlPolicy,
       telemetry: Telemetry[F],
       logger: StructuredLogger[F]
   ): Resource[F, Option[Backend[F]]] =
     settings.auth match {
       case RegistryAuthConfig.OAuth(endpoint, _, _, _) =>
-        UpstreamClient
-          .resource[F](
-            tokenUpstreamConfig(cluster, settings, endpoint, policy),
-            transport,
-            telemetry,
-            SchemaApi.Id,
-            logger
+        HttpTls
+          .resource[F](HttpTlsConfig.Default, policy, TokenTransportCapacity)
+          .flatMap(tokenTransport =>
+            UpstreamClient
+              .resource[F](
+                tokenUpstreamConfig(cluster, settings, endpoint, policy),
+                tokenTransport,
+                telemetry,
+                SchemaApi.Id,
+                logger
+              )
+              .map(client => Some(client.backend))
           )
-          .map(client => Some(client.backend))
       case _ => Resource.pure(None)
     }
 
@@ -376,7 +391,7 @@ object SchemaWiring {
       name = s"${RegistryCredentials.TokenUpstreamName}.${cluster.value}",
       urls = NonEmptyList.one(endpoint),
       callTimeout = settings.callTimeout,
-      maxConcurrent = MaxConcurrentPerRegistry,
+      maxConcurrent = PositiveInt.unsafe(TokenTransportCapacity.finite),
       // A token request is a POST, and a duplicate one costs an extra token rather than an extra
       // side effect: issuers treat client-credentials grants as repeatable.
       maxRetries = 1,

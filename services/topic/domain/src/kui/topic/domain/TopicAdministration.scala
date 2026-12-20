@@ -94,6 +94,15 @@ object NewTopicSpec {
   /** Kafka's own ceiling on a replication factor, which is a `short` on the wire. */
   val MaxReplicationFactor: Int = Short.MaxValue.toInt
 
+  /** Maximum number of configuration entries accepted on a single topic create or alter request. */
+  val MaxConfigEntries: Int = 256
+
+  /** Maximum length of a single Kafka configuration key accepted at the API boundary. */
+  val MaxConfigKeyLength: Int = 256
+
+  /** Maximum length of a single Kafka configuration value accepted at the API boundary. */
+  val MaxConfigValueLength: Int = 16 * 1024
+
   def of(
       name: TopicName,
       partitions: Option[Int],
@@ -115,17 +124,25 @@ object NewTopicSpec {
         "replicationFactor",
         s"between 1 and $MaxReplicationFactor, or absent to use the broker's default.replication.factor"
       )
-    else if config.keys.exists(_.isBlank) then
-      refuse("a configuration entry has no key", "config", "a non-empty key for every entry")
     else
-      Right(
-        NewTopicSpec(
-          name = name,
-          partitions = partitions,
-          replicationFactor = replicationFactor.map(_.toShort),
-          config = config
-        )
-      )
+      validateConfigEntries(
+        set = config,
+        remove = Set.empty,
+        maxEntries = MaxConfigEntries,
+        maxKeyLength = MaxConfigKeyLength,
+        maxValueLength = MaxConfigValueLength
+      ) match {
+        case Some(error) => Left(error)
+        case None =>
+          Right(
+            NewTopicSpec(
+              name = name,
+              partitions = partitions,
+              replicationFactor = replicationFactor.map(_.toShort),
+              config = config
+            )
+          )
+      }
   }
 
   given CanEqual[NewTopicSpec, NewTopicSpec] = CanEqual.derived
@@ -156,36 +173,77 @@ final case class TopicConfigChange private (set: Map[String, String], remove: Se
 
 object TopicConfigChange {
 
-  def of(set: Map[String, String], remove: Set[String]): Either[KuiError, TopicConfigChange] = {
-    val overlap = set.keySet.intersect(remove)
+  val MaxConfigEntries: Int = NewTopicSpec.MaxConfigEntries
+  val MaxConfigKeyLength: Int = NewTopicSpec.MaxConfigKeyLength
+  val MaxConfigValueLength: Int = NewTopicSpec.MaxConfigValueLength
 
-    if set.keys.exists(_.isBlank) || remove.exists(_.isBlank) then
-      Left(
-        DomainError.InvariantViolation(
-          "a configuration entry has no key",
-          List(FieldError.of("config", "a non-empty key for every entry"))
-        )
-      )
-    else if overlap.nonEmpty then
-      // Sending both to Kafka in one `incrementalAlterConfigs` is an error whose message names neither
-      // the key nor the caller's mistake. Refusing here names both.
-      Left(
-        DomainError.InvariantViolation(
-          s"${overlap.toList.sorted.mkString(", ")} is both set and removed by the same change",
-          List(FieldError.of("config", "a key in either 'set' or 'remove', not both"))
-        )
-      )
-    else if set.isEmpty && remove.isEmpty then
-      Left(
-        DomainError.InvariantViolation(
-          "the change alters nothing",
-          List(FieldError.of("config", "at least one key to set or to remove"))
-        )
-      )
-    else Right(TopicConfigChange(set, remove))
-  }
+  def of(set: Map[String, String], remove: Set[String]): Either[KuiError, TopicConfigChange] =
+    validateConfigEntries(
+      set = set,
+      remove = remove,
+      maxEntries = MaxConfigEntries,
+      maxKeyLength = MaxConfigKeyLength,
+      maxValueLength = MaxConfigValueLength
+    ) match {
+      case Some(error) => Left(error)
+      case None =>
+        val overlap = set.keySet.intersect(remove)
+        if overlap.nonEmpty then
+          // Sending both to Kafka in one `incrementalAlterConfigs` is an error whose message names neither
+          // the key nor the caller's mistake. Refusing here names both.
+          Left(
+            DomainError.InvariantViolation(
+              s"${overlap.toList.sorted.mkString(", ")} is both set and removed by the same change",
+              List(FieldError.of("config", "a key in either 'set' or 'remove', not both"))
+            )
+          )
+        else if set.isEmpty && remove.isEmpty then
+          Left(
+            DomainError.InvariantViolation(
+              "the change alters nothing",
+              List(FieldError.of("config", "at least one key to set or to remove"))
+            )
+          )
+        else Right(TopicConfigChange(set, remove))
+    }
 
   given CanEqual[TopicConfigChange, TopicConfigChange] = CanEqual.derived
+}
+
+private def validateConfigEntries(
+    set: Map[String, String],
+    remove: Set[String],
+    maxEntries: Int,
+    maxKeyLength: Int,
+    maxValueLength: Int
+): Option[KuiError] = {
+  def refuse(rule: String, expected: String): Option[KuiError] =
+    Some(DomainError.InvariantViolation(rule, List(FieldError.of("config", expected))))
+
+  if set.size.toLong + remove.size.toLong > maxEntries.toLong then
+    refuse(
+      s"a configuration may specify at most $maxEntries entries",
+      s"at most $maxEntries entries"
+    )
+  else if set.keys.exists(_.isBlank) || remove.exists(_.isBlank) then
+    refuse("a configuration entry has no key", "a non-empty key for every entry")
+  else if set.keys.exists(_.exists(Character.isISOControl)) || remove.exists(_.exists(Character.isISOControl))
+  then
+    refuse(
+      "a configuration key contains control characters",
+      "no control characters in any key"
+    )
+  else if set.keys.exists(_.length > maxKeyLength) || remove.exists(_.length > maxKeyLength) then
+    refuse(
+      s"a configuration key exceeds $maxKeyLength characters",
+      s"at most $maxKeyLength characters per key"
+    )
+  else if set.values.exists(_.length > maxValueLength) then
+    refuse(
+      s"a configuration value exceeds $maxValueLength characters",
+      s"at most $maxValueLength characters per value"
+    )
+  else None
 }
 
 /** One reason an operator should read the rest of a plan before confirming it.

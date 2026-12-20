@@ -1,9 +1,14 @@
 package kui.filter
 
+import java.lang.reflect.{InvocationHandler, Method, Proxy}
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+
 import scala.concurrent.duration.*
 
 import cats.effect.{IO, Ref, Resource}
 import cats.syntax.all.*
+import dev.cel.compiler.CelCompiler
 
 import kui.cache.{BoundedCache, CacheMetrics}
 import kui.kernel.ClusterId
@@ -739,5 +744,121 @@ final class CelFilterEngineSuite extends KuiIOSuite {
           assertEquals(testOk, Right(true))
         }
       }
+  }
+
+  private def interceptingCompiler(
+      onCompile: String => dev.cel.common.CelValidationResult
+  ): CelCompiler = {
+    val delegate = CelEnvironment.compiler
+    val handler = new InvocationHandler {
+      def invoke(proxy: Object, method: Method, args: Array[Object]): Object =
+        if method.getName == "compile" && args != null && args.length == 1 && args(0).isInstanceOf[String]
+        then onCompile(args(0).asInstanceOf[String])
+        else method.invoke(delegate, args*)
+    }
+    Proxy
+      .newProxyInstance(classOf[CelCompiler].getClassLoader, Array(classOf[CelCompiler]), handler)
+      .asInstanceOf[CelCompiler]
+  }
+
+  test("concurrent cold misses compile exactly once through single-flight cache") {
+    val source = "record.partition == 3 && record.value.status == 'FAILED'"
+    val id = FilterId.of(source)
+    val compileCalls = new AtomicInteger(0)
+    val enteredCompile = new CountDownLatch(1)
+    val releaseCompile = new CountDownLatch(1)
+
+    val blockingCompiler = interceptingCompiler { src =>
+      val _ = compileCalls.incrementAndGet()
+      enteredCompile.countDown()
+      val _ = releaseCompile.await()
+      CelEnvironment.compiler.compile(src)
+    }
+
+    for {
+      count <- counting
+      results <- BoundedCache
+        .make[IO, String, CelFilterEngine.PreparedProgram](
+          "filter.programs",
+          cluster,
+          generous.cacheSize,
+          Some(generous.cacheTtl),
+          CacheMetrics.noop[IO]
+        )
+        .use { cache =>
+          val port = CelFilterEngine.fromCache[IO](generous, count.metrics, cache, blockingCompiler)
+          for {
+            // Kick off the leader and wait until it is inside `compiler.compile`.
+            leader <- port.register(source).start
+            _ <- IO.interruptible(enteredCompile.await())
+            // Launch concurrent cold-miss callers across register, predicate(_, Some), and test.
+            followers <- List(
+              port.register(source).map(_.map(_ => true)),
+              port.register(source).map(_.map(_ => true)),
+              port.predicate(id, Some(source)).flatMap {
+                case Left(e) => IO.pure(Left(e))
+                case Right(p) =>
+                  p.test(record).map(_.leftMap(fe => ApplicationError.Invalid(fe.describe, Nil)))
+              },
+              port.predicate(id, Some(source)).flatMap {
+                case Left(e) => IO.pure(Left(e))
+                case Right(p) =>
+                  p.test(record).map(_.leftMap(fe => ApplicationError.Invalid(fe.describe, Nil)))
+              },
+              port.test(source, record),
+              port.test(source, record)
+            ).traverse(_.start)
+            // Yield so follower fibers join the in-flight Deferred before releasing the leader.
+            _ <- IO.sleep(50.millis)
+            _ <- IO(releaseCompile.countDown())
+            leaderRes <- leader.joinWithNever
+            followerRes <- followers.traverse(_.joinWithNever)
+          } yield (leaderRes, followerRes)
+        }
+      recorded <- count.calls.get
+    } yield {
+      assertEquals(compileCalls.get(), 1, "concurrent cold misses must invoke compiler.compile once")
+      assertEquals(results._1, Right(id))
+      assertEquals(results._2, List.fill(6)(Right(true)))
+      assertEquals(recorded, List("compiled" -> "success"))
+    }
+  }
+
+  test("compiler RuntimeException is converted to FilterCompile and never cached") {
+    val source = "record.partition == 3"
+    val compileCalls = new AtomicInteger(0)
+    val shouldThrow = new AtomicBoolean(true)
+
+    val flakyCompiler = interceptingCompiler { src =>
+      val _ = compileCalls.incrementAndGet()
+      if shouldThrow.get() then throw new IllegalStateException("unexpected antlr defect")
+      else CelEnvironment.compiler.compile(src)
+    }
+
+    for {
+      count <- counting
+      outcome <- BoundedCache
+        .make[IO, String, CelFilterEngine.PreparedProgram](
+          "filter.programs",
+          cluster,
+          generous.cacheSize,
+          Some(generous.cacheTtl),
+          CacheMetrics.noop[IO]
+        )
+        .use { cache =>
+          val port = CelFilterEngine.fromCache[IO](generous, count.metrics, cache, flakyCompiler)
+          for {
+            first <- port.register(source)
+            _ <- IO(shouldThrow.set(false))
+            second <- port.register(source)
+          } yield (first, second)
+        }
+      recorded <- count.calls.get
+    } yield {
+      assertEquals(outcome._1.swap.toOption.map(_.code), Some(ErrorCode.FilterCompile))
+      assertEquals(outcome._2, Right(FilterId.of(source)))
+      assertEquals(compileCalls.get(), 2, "failed compilation must not be cached")
+      assertEquals(recorded, List("compiled" -> "failure", "compiled" -> "success"))
+    }
   }
 }

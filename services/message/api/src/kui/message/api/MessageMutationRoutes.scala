@@ -165,25 +165,72 @@ object MessageMutationRoutes {
           case Left(error) => error.asLeft[ResendResultDto].pure[F]
           case Right(requests) =>
             requests
-              .foldLeftM((ResendResultDto(request.toTopic, 0L, 0L), Option.empty[KuiError], false)) {
-                case ((sofar, firstError, completed), one) =>
-                  resend.resend(principal, one).map { result =>
-                    (
-                      resendOutcome(sofar, one, result),
-                      firstError.orElse(result.swap.toOption),
-                      completed || result.isRight
-                    )
-                  }
+              .foldLeftM(ResendAcc.empty) { (acc, one) =>
+                resend.resend(principal, one).map(acc.record(one, _))
               }
-              .map { (receipt, firstError, completed) =>
+              .map { acc =>
+                val receipt = acc.toDto(request.toTopic)
                 // A zero-written result still carries per-record failures or a completed empty range.
                 // Only all-Left requests have no receipt to lose; never decide this from written alone.
-                if completed then receipt.asRight[KuiError] else firstError.toLeft(receipt)
+                if acc.completed then receipt.asRight[KuiError] else acc.firstError.toLeft(receipt)
               }
         }
     }
 
   // -----------------------------------------------------------------------------------------------
+
+  final private case class ResendAcc(
+      read: Long,
+      written: Long,
+      failuresRev: List[ResendFailureDto],
+      rangeFailuresRev: List[ResendRangeFailureDto],
+      firstError: Option[KuiError],
+      completed: Boolean
+  ) {
+    def record(request: ResendRequest, result: Either[KuiError, ResendResult]): ResendAcc =
+      result match {
+        case Right(done) =>
+          copy(
+            read = read + done.read,
+            written = written + done.produced,
+            failuresRev = done.failures.foldLeft(failuresRev)((acc, failure) =>
+              ResendFailureDto(
+                request.source.partition,
+                failure.sourceOffset,
+                failure.error.code.wire,
+                failure.error.message
+              ) :: acc
+            ),
+            completed = true
+          )
+        case Left(error) =>
+          copy(
+            rangeFailuresRev = ResendRangeFailureDto(
+              OffsetRangeDto(
+                request.source.partition,
+                request.source.offsets.from,
+                request.source.offsets.until
+              ),
+              error.code.wire,
+              error.message
+            ) :: rangeFailuresRev,
+            firstError = firstError.orElse(Some(error))
+          )
+      }
+
+    def toDto(toTopic: TopicName): ResendResultDto =
+      ResendResultDto(
+        toTopic = toTopic,
+        read = read,
+        written = written,
+        failures = failuresRev.reverse,
+        rangeFailures = rangeFailuresRev.reverse
+      )
+  }
+
+  private object ResendAcc {
+    val empty: ResendAcc = ResendAcc(0L, 0L, Nil, Nil, None, completed = false)
+  }
 
   /** Preserve both per-record and whole-range failures beside writes that cannot be undone. */
   private[api] def resendOutcome(

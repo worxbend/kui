@@ -388,6 +388,21 @@ final class KsqlWiringSuite extends CatsEffectSuite {
     // The invariant that matters: the pool never has fewer connections than the bulkhead admits calls,
     // so a call the bulkhead let in never waits for a connection another of this server's calls holds.
     assertEquals(KsqlWiring.TransportCapacity.finite, KsqlWiring.MaxConcurrentPerServer.value)
+    assertEquals(KsqlWiring.TokenTransportCapacity.finite, 2)
+    assertEquals(KsqlWiring.TokenTransportCapacity.streaming, 1)
+    assertEquals(KsqlWiring.TokenTransportCapacity.queuedPerPool, 2)
+    assertEquals(
+      KsqlWiring
+        .tokenUpstreamConfig(
+          cluster,
+          settings,
+          SafeUrl.unsafe("https://issuer.example/token"),
+          UrlPolicy.Strict
+        )
+        .maxConcurrent
+        .value,
+      KsqlWiring.TokenTransportCapacity.finite
+    )
   }
 
   test("ksqlDB servers that stop answering hold only their own connections, so a healthy one still answers") {
@@ -637,6 +652,148 @@ final class KsqlWiringSuite extends CatsEffectSuite {
         // Flipping back to readOnly=true blocks mutations immediately.
         assertEquals(afterRelock.code.code, 403, afterRelock.body)
         assertEquals(codeOf(afterRelock), Right("KUI-FORBIDDEN"))
+    }
+  }
+
+  final private class OAuthIssuer(val url: SafeUrl, val requests: AtomicInteger)
+
+  private def oauthIssuer(expiresInSeconds: Int): Resource[IO, OAuthIssuer] =
+    for {
+      pool <- Resource.make(IO.delay(Executors.newCachedThreadPool()))(pool =>
+        IO.blocking(pool.shutdownNow()).void
+      )
+      requests <- Resource.eval(IO.delay(new AtomicInteger(0)))
+      server <- Resource.make(
+        IO.blocking {
+          val running = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+          running.setExecutor(pool)
+          running.createContext(
+            "/oauth/token",
+            (exchange: HttpExchange) => {
+              val _ = exchange.getRequestBody.readAllBytes()
+              val n = requests.incrementAndGet()
+              val body = s"""{"access_token":"tok-$n","expires_in":$expiresInSeconds}"""
+                .getBytes(StandardCharsets.UTF_8)
+              exchange.getResponseHeaders.add("Content-Type", "application/json")
+              exchange.sendResponseHeaders(200, body.length.toLong)
+              exchange.getResponseBody.write(body)
+              exchange.close()
+            }
+          )
+          running.start()
+          running
+        }
+      )(running => IO.blocking(running.stop(0)))
+    } yield new OAuthIssuer(
+      SafeUrl.unsafe(s"http://127.0.0.1:${server.getAddress.getPort}/oauth/token"),
+      requests
+    )
+
+  test("OAuth token refreshes use a dedicated pool and are not starved when all ksqlDB slots are stalled") {
+    val oauthId = ClusterId.unsafe("oauth-stalled")
+    (loopback(answer = None), oauthIssuer(expiresInSeconds = 1)).tupled.use { (stalled, tokenServer) =>
+      val oauthSettings = KsqlSettings(
+        urls = NonEmptyList.one(stalled.url),
+        auth = UpstreamAuthConfig.OAuth(tokenServer.url, "kui", Secret("s3cret"), None),
+        callTimeout = 30.seconds,
+        streamTimeout = 1.minute
+      )
+      FakeStructuredLogger[IO].flatMap { logger =>
+        KsqlWiring
+          .make[IO](
+            clusters = List(loopbackCluster(oauthId, oauthSettings)),
+            policy = UrlPolicy.Dev,
+            rbac = RbacPolicy.Disabled,
+            cursorKey = Some(Secret("test-cursor-key")),
+            telemetry = Telemetry.noop[IO],
+            principals = loopbackCodec,
+            logger = logger
+          )
+          .use { server =>
+            val backend = TapirStreamStubInterpreter(
+              server.interceptors,
+              StreamBackendStub[IO, Fs2Streams[IO]](summon)
+            )
+              .whenServerEndpointsRunLogic(server.routes)
+              .backend()
+
+            def objects: IO[Response[String]] = {
+              val at = s"/internal/v1/clusters/${oauthId.value}/ksql/objects"
+              signedFor("GET", at).flatMap(principal =>
+                basicRequest
+                  .get(Uri.unsafeParse(s"http://ksql$at"))
+                  .header(KuiEndpoint.PrincipalHeader, principal.value)
+                  .response(asStringAlways)
+                  .send(backend)
+              )
+            }
+
+            for {
+              stalledCalls <- List
+                .fill(KsqlWiring.TransportCapacity.finite)(objects)
+                .traverse(_.start)
+              _ <- eventually(IO(stalled.arrived.get()))(_ >= KsqlWiring.TransportCapacity.finite)
+              _ = assertEquals(tokenServer.requests.get(), 1)
+              _ <- IO.sleep(700.millis)
+              refreshingCall <- objects.start
+              tokenCount <- eventually(IO(tokenServer.requests.get()))(_ >= 2)
+              _ <- refreshingCall.cancel
+              _ <- stalledCalls.traverse_(_.cancel)
+            } yield assert(tokenCount >= 2, s"expected OAuth refresh on dedicated pool, got $tokenCount")
+          }
+      }
+    }
+  }
+
+  test("KsqlWiring propagates settings.callTimeout to OAuth token requests instead of truncating to 5s") {
+    val oauthId = ClusterId.unsafe("oauth-timeout")
+    (loopback(answer = Some("[]")), loopback(answer = None)).tupled.use { (serving, stalledIssuer) =>
+      val shortTimeout = 400.millis
+      val oauthSettings = KsqlSettings(
+        urls = NonEmptyList.one(serving.url),
+        auth = UpstreamAuthConfig.OAuth(stalledIssuer.url, "kui", Secret("s3cret"), None),
+        callTimeout = shortTimeout,
+        streamTimeout = 1.minute
+      )
+      FakeStructuredLogger[IO].flatMap { logger =>
+        KsqlWiring
+          .make[IO](
+            clusters = List(loopbackCluster(oauthId, oauthSettings)),
+            policy = UrlPolicy.Dev,
+            rbac = RbacPolicy.Disabled,
+            cursorKey = Some(Secret("test-cursor-key")),
+            telemetry = Telemetry.noop[IO],
+            principals = loopbackCodec,
+            logger = logger
+          )
+          .use { server =>
+            val backend = TapirStreamStubInterpreter(
+              server.interceptors,
+              StreamBackendStub[IO, Fs2Streams[IO]](summon)
+            )
+              .whenServerEndpointsRunLogic(server.routes)
+              .backend()
+            val at = s"/internal/v1/clusters/${oauthId.value}/ksql/objects"
+
+            for {
+              started <- IO.monotonic
+              response <- signedFor("GET", at)
+                .flatMap(principal =>
+                  basicRequest
+                    .get(Uri.unsafeParse(s"http://ksql$at"))
+                    .header(KuiEndpoint.PrincipalHeader, principal.value)
+                    .response(asStringAlways)
+                    .send(backend)
+                )
+                .timeout(3.seconds)
+              elapsed <- IO.monotonic.map(_ - started)
+            } yield {
+              assertEquals(response.code.code, 200, response.body)
+              assert(elapsed < 2.seconds, s"OAuth call took $elapsed instead of honoring $shortTimeout")
+              assert(stalledIssuer.arrived.get() >= 1)
+            }
+          }
+      }
     }
   }
 }

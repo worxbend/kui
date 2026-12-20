@@ -72,16 +72,16 @@ trait CircuitBreaker[F[_]] {
     * than "did it throw", because an upstream that answers `503` to everything is as down as one that refuses
     * connections, and a breaker that only noticed exceptions would never open for it.
     */
-  def protect[A](call: F[A])(succeeded: A => Boolean): F[A] =
-    protectClassified(call)(succeeded)(_ => true)
+  def protect[A](call: F[A])(succeeded: A => Boolean): F[A]
 
   /** The shared HTTP transport uses this form for terminal local contract failures, such as a response body
     * crossing its configured byte ceiling. Such a failure proves that the upstream answered, so it must not
     * contribute to opening an availability circuit.
     */
   private[upstream] def protectClassified[A](call: F[A])(succeeded: A => Boolean)(
-      countsAsFailure: Throwable => Boolean
-  ): F[A]
+      @scala.annotation.unused countsAsFailure: Throwable => Boolean
+  ): F[A] =
+    protect(call)(succeeded)
 
   /** [[protect]] where any value that comes back counts as a success. */
   def protect[A](call: F[A]): F[A] = protect(call)(_ => true)
@@ -118,7 +118,8 @@ trait CircuitBreaker[F[_]] {
 
 /** Thrown by [[CircuitBreaker.protect]] when the circuit is open.
   *
-  * It carries the `KuiError` that a caller will eventually return, so nothing has to translate it twice.
+  * Carries the failing upstream's name and the instant the circuit opened, so a caller can translate it
+  * directly into `InfrastructureError.CircuitOpen(upstream, since)`.
   */
 final case class CircuitOpenException(upstream: String, since: Instant)
     extends Exception(s"calls to $upstream are suspended while it recovers")
@@ -173,7 +174,10 @@ object CircuitBreaker {
     // mean dropping the very line this exists to guarantee.
     def subscribed: Resource[F, Stream[F, CircuitEvent]] = topic.subscribeAwait(Int.MaxValue)
 
-    def protectClassified[A](call: F[A])(succeeded: A => Boolean)(
+    def protect[A](call: F[A])(succeeded: A => Boolean): F[A] =
+      protectClassified(call)(succeeded)(_ => true)
+
+    override private[upstream] def protectClassified[A](call: F[A])(succeeded: A => Boolean)(
         countsAsFailure: Throwable => Boolean
     ): F[A] =
       Temporal[F].uncancelable { poll =>

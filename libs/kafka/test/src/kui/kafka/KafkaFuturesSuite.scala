@@ -1,10 +1,9 @@
 package kui.kafka
 
-import java.util.concurrent.{CompletionException, ExecutionException}
-
-import scala.concurrent.duration.*
+import java.util.concurrent.{CompletableFuture, CompletionException, ExecutionException}
 
 import cats.effect.{Deferred, IO, Ref}
+import org.apache.kafka.common.KafkaFuture
 import org.apache.kafka.common.errors.TimeoutException
 import org.apache.kafka.common.internals.KafkaFutureImpl
 
@@ -18,7 +17,21 @@ import kui.testkit.KuiIOSuite
   */
 final class KafkaFuturesSuite extends KuiIOSuite {
 
+  final private class ObservableKafkaFuture[A] extends KafkaFutureImpl[A] {
+    val registered: CompletableFuture[Unit] = new CompletableFuture[Unit]()
+
+    override def whenComplete(
+        biConsumer: KafkaFuture.BiConsumer[? >: A, ? >: Throwable]
+    ): KafkaFuture[A] = {
+      val next = super.whenComplete(biConsumer)
+      val _ = registered.complete(())
+      next
+    }
+  }
+
   private def pending[A]: IO[KafkaFutureImpl[A]] = IO(new KafkaFutureImpl[A]())
+
+  private def observablePending[A]: IO[ObservableKafkaFuture[A]] = IO(new ObservableKafkaFuture[A]())
 
   test("unwrapsCompletionException") {
     val cause = new TimeoutException("timed out")
@@ -81,9 +94,9 @@ final class KafkaFuturesSuite extends KuiIOSuite {
     // Without this, a caller that gave up leaves a request holding a slot on the admin client's
     // single I/O thread until `request.timeout.ms` fires.
     for {
-      future <- pending[String]
+      future <- observablePending[String]
       fiber <- KafkaFutures.fromFuture[IO, String](IO.pure(future)).start
-      _ <- IO.sleep(50.millis)
+      _ <- IO.fromCompletableFuture(IO.pure(future.registered))
       _ <- fiber.cancel
       cancelled <- IO(future.isCancelled)
     } yield assert(cancelled, "the KafkaFuture was left pending after the effect was cancelled")
@@ -95,12 +108,12 @@ final class KafkaFuturesSuite extends KuiIOSuite {
     val observed = Ref.unsafe[IO, Option[String]](None)
 
     for {
-      future <- pending[String]
+      future <- observablePending[String]
       fiber <- KafkaFutures
         .fromFuture[IO, String](IO.pure(future))
         .flatMap(_ => IO(Thread.currentThread.getName).flatMap(name => observed.set(Some(name))))
         .start
-      _ <- IO.sleep(50.millis)
+      _ <- IO.fromCompletableFuture(IO.pure(future.registered))
       _ <- IO {
         val completer = new Thread(() => { val _ = future.complete("value") }, "kafka-admin-io")
         completer.start()

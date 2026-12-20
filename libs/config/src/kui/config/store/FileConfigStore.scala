@@ -11,6 +11,8 @@ import cats.syntax.all.*
 import io.circe.parser.parse
 import org.typelevel.log4cats.LoggerFactory
 
+import kui.config.StoreConfig
+
 /** The read-only adapter over a directory: a mounted ConfigMap, a mounted Secret, a folder checked into a
   * GitOps repository.
   *
@@ -28,6 +30,11 @@ import org.typelevel.log4cats.LoggerFactory
   */
 object FileConfigStore {
 
+  /** Default per-file read limit matching `kui.store.maxFileBytes`. Prevents oversized files or special files
+    * from exhausting heap or blocking startup.
+    */
+  val DefaultMaxFileBytes: Long = StoreConfig.DefaultMaxFileBytes
+
   /** Reads the tree once, at construction, and serves it from memory afterwards.
     *
     * There is no watcher. ADR-036 keeps the static file as the canonical base that Ciris loads at startup,
@@ -39,12 +46,15 @@ object FileConfigStore {
     * and recorded in `health.unreadableKeys`. One bad file must not stop KUI from starting.
     */
   def resource[F[_]: {Async, LoggerFactory}](root: Path): Resource[F, ConfigStore[F]] =
-    Resource.eval(load(root))
+    resource(root, DefaultMaxFileBytes)
 
-  private def load[F[_]: {Async, LoggerFactory}](root: Path): F[ConfigStore[F]] = {
+  def resource[F[_]: {Async, LoggerFactory}](root: Path, maxFileBytes: Long): Resource[F, ConfigStore[F]] =
+    Resource.eval(load(root, math.max(1L, maxFileBytes)))
+
+  private def load[F[_]: {Async, LoggerFactory}](root: Path, maxFileBytes: Long): F[ConfigStore[F]] = {
     val logger = LoggerFactory[F].getLogger
     for {
-      scanned <- Async[F].blocking(scan(root))
+      scanned <- Async[F].blocking(scan(root, maxFileBytes))
       _ <- scanned.skipped.traverse_((path, why) => logger.warn(s"skipping store file $path: $why"))
       _ <- logger.info(
         s"metadata store read from $root: ${scanned.records.size} records, ${scanned.skipped.size} skipped"
@@ -61,43 +71,76 @@ object FileConfigStore {
       unreadable: List[StoreKey]
   )
 
+  private val UnreadableRootKey: StoreKey = StoreKey(StoreSection.Other("unreadable"), "root")
+
   /** Walks `<root>/<section>/<id>.json`. Blocking, and called once inside `Sync.blocking`.
     *
     * Only two levels are looked at. A deeper tree is not an error and is not read: `StoreKey` has exactly two
     * segments, so a third level of directory could not name a key anyway.
     */
-  private def scan(root: Path): Scanned =
-    if !Files.isDirectory(root) then Scanned(Map.empty, Nil, Nil)
-    else {
-      val files =
-        listing(root).filter(Files.isDirectory(_)).flatMap(listing).filter(_.toString.endsWith(".json"))
-      files.sortBy(_.toString).foldLeft(Scanned(Map.empty, Nil, Nil)) { (acc, path) =>
-        readOne(root, path) match {
-          case Right(record) if SecretJson.cipherPaths(record.payload).nonEmpty =>
-            // Decision 1's second half: a ciphertext in a file adapter is unusable, and pretending
-            // otherwise defers the failure to a connection attempt that cannot explain itself.
-            acc.copy(
-              skipped =
-                acc.skipped :+ (path, "it holds an encrypted field, which the file adapter cannot decrypt"),
-              unreadable = acc.unreadable :+ record.key
-            )
-          case Right(record) => acc.copy(records = acc.records.updated(record.key, record))
-          case Left((why, key)) =>
-            acc.copy(skipped = acc.skipped :+ (path, why), unreadable = acc.unreadable ++ key.toList)
-        }
+  private def scan(root: Path, maxFileBytes: Long): Scanned =
+    if !Files.exists(root) then Scanned(Map.empty, Nil, Nil)
+    else if !Files.isDirectory(root) then
+      Scanned(
+        Map.empty,
+        List((root, "the configured store path is not a directory")),
+        List(UnreadableRootKey)
+      )
+    else
+      listing(root) match {
+        case Left(why) =>
+          Scanned(Map.empty, List((root, why)), List(UnreadableRootKey))
+        case Right(entries) =>
+          val sectionDirs = entries.filter(Files.isDirectory(_)).sortBy(_.toString)
+          sectionDirs.foldLeft(Scanned(Map.empty, Nil, Nil)) { (acc, sectionDir) =>
+            listing(sectionDir) match {
+              case Left(why) =>
+                val sectionName = Option(sectionDir.getFileName).map(_.toString).getOrElse("section")
+                val marker = StoreKey(StoreSection.fromName(sectionName), "directory")
+                acc.copy(
+                  skipped = acc.skipped :+ (sectionDir, why),
+                  unreadable = acc.unreadable :+ marker
+                )
+              case Right(sectionEntries) =>
+                val candidates = sectionEntries
+                  .filter(path => Option(path.getFileName).exists(_.toString.endsWith(".json")))
+                  .sortBy(_.toString)
+                candidates.foldLeft(acc) { (inner, path) =>
+                  readOne(root, path, maxFileBytes) match {
+                    case Right(record) if SecretJson.cipherPaths(record.payload).nonEmpty =>
+                      // Decision 1's second half: a ciphertext in a file adapter is unusable, and pretending
+                      // otherwise defers the failure to a connection attempt that cannot explain itself.
+                      inner.copy(
+                        skipped = inner.skipped :+
+                          (path, "it holds an encrypted field, which the file adapter cannot decrypt"),
+                        unreadable = inner.unreadable :+ record.key
+                      )
+                    case Right(record) => inner.copy(records = inner.records.updated(record.key, record))
+                    case Left((why, key)) =>
+                      inner.copy(
+                        skipped = inner.skipped :+ (path, why),
+                        unreadable = inner.unreadable ++ key.toList
+                      )
+                  }
+                }
+            }
+          }
       }
-    }
 
   /** Reads one file. The `Left` carries why it was skipped and, when the path named a usable key, that key,
     * so that an operator sees which piece of their configuration went missing.
     */
-  private def readOne(root: Path, path: Path): Either[(String, Option[StoreKey]), StoreRecord] = {
+  private def readOne(
+      root: Path,
+      path: Path,
+      maxFileBytes: Long
+  ): Either[(String, Option[StoreKey]), StoreRecord] = {
     val relative = root.relativize(path)
     val pathKey =
       StoreKey.parse(s"${relative.getParent.toString}/${stripExtension(relative.getFileName.toString)}")
     for {
       expected <- pathKey.left.map(error => (error.message, None))
-      text <- readText(path).toRight(("the file could not be read", Some(expected)))
+      text <- readText(path, maxFileBytes).left.map(why => (why, Some(expected)))
       json <- parse(text).left.map(failure => (s"it is not valid JSON (${failure.message})", Some(expected)))
       record <- StoreRecord.fromJson(json).left.map(error => (error.message, Some(expected)))
       _ <- Either.cond(
@@ -108,16 +151,34 @@ object FileConfigStore {
     } yield record
   }
 
-  private def readText(path: Path): Option[String] =
-    try Some(new String(Files.readAllBytes(path), StandardCharsets.UTF_8))
-    catch { case NonFatal(_) => None }
+  private def readText(path: Path, maxBytes: Long): Either[String, String] =
+    if !Files.isRegularFile(path) then Left("it is not a regular file")
+    else
+      try {
+        val size = Files.size(path)
+        if size > maxBytes then Left(s"the file is $size bytes, exceeding the limit of $maxBytes bytes")
+        else {
+          val cap = math.min(maxBytes, Int.MaxValue.toLong - 1L).toInt
+          val in = Files.newInputStream(path)
+          try {
+            val bytes = in.readNBytes(cap + 1)
+            if bytes.length.toLong > maxBytes then Left(s"the file exceeds the limit of $maxBytes bytes")
+            else Right(new String(bytes, StandardCharsets.UTF_8))
+          } finally in.close()
+        }
+      } catch {
+        case NonFatal(error) => Left(s"the file could not be read (${error.getClass.getSimpleName})")
+      }
 
-  private def listing(directory: Path): List[Path] =
+  private def listing(directory: Path): Either[String, List[Path]] =
     try {
       val stream = Files.list(directory)
-      try stream.iterator().asScala.toList
+      try Right(stream.iterator().asScala.toList)
       finally stream.close()
-    } catch { case NonFatal(_) => Nil }
+    } catch {
+      case NonFatal(error) =>
+        Left(s"the directory could not be listed (${error.getClass.getSimpleName})")
+    }
 
   private def stripExtension(name: String): String = name.stripSuffix(".json")
 }

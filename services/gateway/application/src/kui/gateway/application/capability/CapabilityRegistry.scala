@@ -2,7 +2,7 @@ package kui.gateway.application.capability
 
 import java.time.Instant
 
-import scala.util.control.NoStackTrace
+import scala.util.control.{NoStackTrace, NonFatal}
 
 import cats.effect.kernel.{Async, Clock, Ref, Resource}
 import cats.effect.std.{Queue, Semaphore, Supervisor}
@@ -197,15 +197,17 @@ object CapabilityRegistry {
 
     def report(key: CapabilityKey, next: CapabilityState, name: Option[String]): F[Unit] =
       lock.permit.surround {
-        rememberName(key, name) *> Clock[F].realTimeInstant.flatMap { now =>
-          decide(key, next).flatMap {
-            // Any report other than the outage itself cancels a pending outage. Without this, a service
-            // that failed once and recovered inside the debounce window would still be published as down
-            // when the window closed -- the sidebar would go red for a service that was already fine
-            // again, which is precisely the flicker the debounce exists to remove.
-            case Decision.Ignore => pending.update(_ - key)
-            case Decision.Publish(previous) => commit(key, next, previous, now)
-            case Decision.Hold => hold(key, next)
+        Async[F].uncancelable { _ =>
+          rememberName(key, name) *> Clock[F].realTimeInstant.flatMap { now =>
+            decide(key, next).flatMap {
+              // Any report other than the outage itself cancels a pending outage. Without this, a service
+              // that failed once and recovered inside the debounce window would still be published as down
+              // when the window closed -- the sidebar would go red for a service that was already fine
+              // again, which is precisely the flicker the debounce exists to remove.
+              case Decision.Ignore => pending.update(_ - key)
+              case Decision.Publish(previous) => commit(key, next, previous, now)
+              case Decision.Hold => hold(key, next)
+            }
           }
         }
       }
@@ -280,13 +282,15 @@ object CapabilityRegistry {
       */
     private def confirm(key: CapabilityKey): F[Unit] =
       lock.permit.surround {
-        pending.modify(held => (held - key, held.get(key))).flatMap {
-          case Some(held) =>
-            Clock[F].realTimeInstant
-              .flatMap(now =>
-                states.get.flatMap(current => commit(key, held, current.get(key).map(_.state), now))
-              )
-          case None => Async[F].unit
+        Async[F].uncancelable { _ =>
+          pending.modify(held => (held - key, held.get(key))).flatMap {
+            case Some(held) =>
+              Clock[F].realTimeInstant
+                .flatMap(now =>
+                  states.get.flatMap(current => commit(key, held, current.get(key).map(_.state), now))
+                )
+            case None => Async[F].unit
+          }
         }
       }
 
@@ -305,8 +309,8 @@ object CapabilityRegistry {
 
         states.update(_.updated(key, entry)) *>
           pending.update(_ - key) *>
-          record(key, previous, next) *>
-          log(key, previous, next) *>
+          Async[F].defer(record(key, previous, next)).recover { case NonFatal(_) => () } *>
+          Async[F].defer(log(key, previous, next)).recover { case NonFatal(_) => () } *>
           publish(CapabilityChange(entry, previous))
       }
 
@@ -431,14 +435,18 @@ object CapabilityRegistry {
         offered <- collapsed.traverse(pending => subscriber.queue.tryOffer(Some(pending)))
         dropped = offered.count(!_)
         _ <- Async[F].whenA(dropped > 0)(
-          logger.warn(
-            Map(
-              MetricNames.Attr.Service -> change.entry.key.service.value,
-              "dropped" -> dropped.toString
+          Async[F]
+            .defer(
+              logger.warn(
+                Map(
+                  MetricNames.Attr.Service -> change.entry.key.service.value,
+                  "dropped" -> dropped.toString
+                )
+              )(
+                "a capability subscriber is not keeping up; changes were dropped from its mailbox"
+              )
             )
-          )(
-            "a capability subscriber is not keeping up; changes were dropped from its mailbox"
-          )
+            .recover { case NonFatal(_) => () }
         )
       } yield ()
 

@@ -1,6 +1,6 @@
 package kui.config.store
 
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 import cats.Parallel
 import cats.data.NonEmptySet
@@ -64,6 +64,27 @@ object KafkaConfigStore {
     /** Every record from the current position onward. Does not complete while the log is open. */
     def records: Stream[F, LogRecord]
   }
+
+  /** The subset of Kafka producer operations the write path uses.
+    *
+    * Mirrors `StoreLog[F]` so producer enqueue/ack timeouts, total `writeTimeout` budgeting across produce
+    * and readback, and cancellation can be tested deterministically with `TestControl` without Docker.
+    */
+  private[store] trait StoreWriter[F[_]] {
+
+    /** Enqueues a record for production and returns an inner effect that completes with the broker-assigned
+      * offset once acknowledged.
+      */
+    def produceOne(topic: String, key: String, value: Option[String]): F[F[Long]]
+  }
+
+  private def kafkaWriter[F[_]: Async](
+      producer: KafkaProducer[F, String, Option[String]]
+  ): StoreWriter[F] =
+    new StoreWriter[F] {
+      def produceOne(topic: String, key: String, value: Option[String]): F[F[Long]] =
+        producer.produceOne_(topic, key, value).map(_.map(_.offset))
+    }
 
   /** Non-blocking bounded broadcast hub for `StoreChange` subscribers.
     *
@@ -229,7 +250,7 @@ object KafkaConfigStore {
       health <- Resource.eval(
         StoreHealthRef.of[F](StoreHealth.Healthy(-1L, java.time.Instant.EPOCH, Nil))
       )
-      producer <- StoreClients.producer[F](kafka, clientId)
+      producer <- StoreClients.producer[F](kafka, clientId, config.writeTimeout)
       consumer <- StoreClients.consumer[F](kafka, clientId)
       log = kafkaLog(consumer, topic, partition)
       endOffset <- Resource.eval(prepare(log, topic, config.replayTimeout, logger))
@@ -244,7 +265,17 @@ object KafkaConfigStore {
       supervisor <- Supervisor[F]
       _ <- Resource.eval(
         supervisor.supervise(
-          followForever(log, state, changes, crypto, waiter, health, kafka.bootstrapServers.value, logger)
+          followForever(
+            log,
+            state,
+            changes,
+            crypto,
+            waiter,
+            health,
+            kafka.bootstrapServers.value,
+            logger,
+            resumeTimeout = config.replayTimeout
+          )
         )
       )
     } yield writable(state, changes, waiter, health, producer, crypto, topic, config.writeTimeout, logger)
@@ -371,7 +402,7 @@ object KafkaConfigStore {
             if begin >= endOffset then Async[F].pure(Some(begin))
             else
               log.records
-                .through(applyEach(state, changes, crypto, None, logger, replaying = true))
+                .through(applyEach(state, changes, crypto, None, logger, replaying = true, Async[F].unit))
                 .takeThrough(offset => offset < endOffset - 1L)
                 .compile
                 .drain
@@ -407,6 +438,14 @@ object KafkaConfigStore {
     * its own record to come back around through this loop, which is what makes read-your-writes a real read
     * of the log rather than a hopeful local mutation.
     */
+  private enum RecoveryGate {
+    case Pending, Recovered, Closed
+  }
+
+  private object RecoveryGate {
+    given CanEqual[RecoveryGate, RecoveryGate] = CanEqual.derived
+  }
+
   private[store] def follow[F[_]: Async](
       log: StoreLog[F],
       state: Ref[F, StoreState],
@@ -415,8 +454,19 @@ object KafkaConfigStore {
       waiter: Option[WriteWaiter[F]],
       logger: Logger[F]
   ): F[Unit] =
+    followWith(log, state, changes, crypto, waiter, logger, Async[F].unit)
+
+  private def followWith[F[_]: Async](
+      log: StoreLog[F],
+      state: Ref[F, StoreState],
+      changes: ChangeHub[F],
+      crypto: FieldCrypto[F],
+      waiter: Option[WriteWaiter[F]],
+      logger: Logger[F],
+      onRecord: F[Unit]
+  ): F[Unit] =
     log.records
-      .through(applyEach(state, changes, crypto, waiter, logger, replaying = false))
+      .through(applyEach(state, changes, crypto, waiter, logger, replaying = false, onRecord = onRecord))
       .compile
       .drain
 
@@ -429,8 +479,11 @@ object KafkaConfigStore {
     * — and every parked writer is freed at once instead of each waiting out its own timeout.
     *
     * Every step is cancellable, including the sleep: a shutdown must not have to wait out a thirty-second
-    * backoff. On recovery, `resumeFrom` verifies broker liveness and seeks to `lastAppliedOffset + 1L` before
-    * restoring `Healthy` health and clearing the sticky failure in `WriteWaiter`.
+    * backoff. On recovery, `resumeFrom` (bounded by `resumeTimeout`) verifies broker liveness and seeks to
+    * `lastAppliedOffset + 1L`, and `Healthy` status / `WriteWaiter` recovery / backoff reset only occur once
+    * `follow` either applies at least one record or stays alive past `retryPolicy.initialDelay` — preventing
+    * immediate fetch failures after a successful `endOffsets` from resetting backoff to 1s forever or
+    * flapping `Degraded.since`.
     */
   private[store] def followForever[F[_]: Async](
       log: StoreLog[F],
@@ -441,8 +494,11 @@ object KafkaConfigStore {
       health: StoreHealthRef[F],
       bootstrapServers: String,
       logger: Logger[F],
-      retryPolicy: StoreRetryPolicy = StoreRetryPolicy.Default
+      retryPolicy: StoreRetryPolicy = StoreRetryPolicy.Default,
+      resumeTimeout: FiniteDuration = StoreConfig.DefaultReplayTimeout
   ): F[Unit] = {
+    val stabilityWindow = retryPolicy.initialDelay
+
     def handleFailure(error: Throwable, attemptNumber: Int): F[Unit] = {
       val reason = StoreHealthRef.classify(error)
       val pause = retryPolicy.delay(attemptNumber, scala.util.Random.nextDouble())
@@ -461,35 +517,78 @@ object KafkaConfigStore {
         attempt(attemptNumber + 1, degraded = true)
     }
 
-    def attempt(number: Int, degraded: Boolean): F[Unit] = {
-      val prepareResume: F[Either[Throwable, Int]] =
-        if !degraded then Async[F].pure(Right(number))
-        else
-          (for {
-            nextOffset <- state.get.map(_.lastAppliedOffset + 1L)
-            _ <- log.resumeFrom(nextOffset)
-            _ <- Async[F].uncancelable { _ =>
-              waiter.recover *>
-                state.get.flatMap(current => health.markHealthy(current.lastAppliedOffset))
-            }
-            _ <- logger
-              .info(s"store tail follower recovered; resuming from offset $nextOffset")
-              .attempt
-              .void
-          } yield 0).attempt
-
-      prepareResume.flatMap {
-        case Left(error) => handleFailure(error, number)
-        case Right(effectiveAttempt) =>
-          follow(log, state, changes, crypto, Some(waiter), logger).attempt.flatMap {
+    def attempt(number: Int, degraded: Boolean): F[Unit] =
+      if !degraded then
+        for {
+          started <- Clock[F].monotonic
+          beforeOffset <- state.get.map(_.lastAppliedOffset)
+          outcome <- follow(log, state, changes, crypto, Some(waiter), logger).attempt
+          _ <- outcome match {
             case Right(_) =>
               // The log ended, which for a live topic means the client was closed under us.
               logger.info("store tail follower completed; the store is closing").attempt.void
             case Left(error) =>
-              handleFailure(error, effectiveAttempt)
+              for {
+                elapsed <- Clock[F].monotonic.map(_ - started)
+                afterOffset <- state.get.map(_.lastAppliedOffset)
+                nextAttempt = if afterOffset > beforeOffset || elapsed >= stabilityWindow then 0 else number
+                _ <- handleFailure(error, nextAttempt)
+              } yield ()
           }
-      }
-    }
+        } yield ()
+      else
+        (for {
+          nextOffset <- state.get.map(_.lastAppliedOffset + 1L)
+          _ <- log.resumeFrom(nextOffset).timeout(resumeTimeout)
+        } yield nextOffset).attempt.flatMap {
+          case Left(error) => handleFailure(error, number)
+          case Right(nextOffset) =>
+            Ref.of[F, RecoveryGate](RecoveryGate.Pending).flatMap { gate =>
+              val markRecovered: F[Unit] =
+                Async[F].uncancelable { _ =>
+                  gate
+                    .modify {
+                      case RecoveryGate.Pending => (RecoveryGate.Recovered, true)
+                      case other => (other, false)
+                    }
+                    .flatMap {
+                      case false => Async[F].unit
+                      case true =>
+                        waiter.recover *>
+                          state.get.flatMap(current => health.markHealthy(current.lastAppliedOffset)) *>
+                          logger
+                            .info(s"store tail follower recovered; resuming from offset $nextOffset")
+                            .attempt
+                            .void
+                    }
+                }
+
+              val stabilityTimer: F[Unit] =
+                Async[F].sleep(stabilityWindow) *> markRecovered
+
+              Async[F]
+                .background(stabilityTimer)
+                .use(_ =>
+                  followWith(log, state, changes, crypto, Some(waiter), logger, markRecovered).attempt
+                    .flatTap(_ =>
+                      gate.update {
+                        case RecoveryGate.Pending => RecoveryGate.Closed
+                        case other => other
+                      }
+                    )
+                )
+                .flatMap {
+                  case Right(_) =>
+                    // The log ended, which for a live topic means the client was closed under us.
+                    logger.info("store tail follower completed; the store is closing").attempt.void
+                  case Left(error) =>
+                    gate.get.flatMap { status =>
+                      val nextAttempt = if status == RecoveryGate.Recovered then 0 else number
+                      handleFailure(error, nextAttempt)
+                    }
+                }
+            }
+        }
 
     attempt(0, degraded = false).guarantee(
       waiter.fail(StoreError.Unreachable(bootstrapServers, "the store is closing"))
@@ -513,7 +612,8 @@ object KafkaConfigStore {
       crypto: FieldCrypto[F],
       waiter: Option[WriteWaiter[F]],
       logger: Logger[F],
-      replaying: Boolean
+      replaying: Boolean,
+      onRecord: F[Unit]
   ): fs2.Pipe[F, LogRecord, Long] =
     _.evalMap { record =>
       val offset = record.offset
@@ -575,7 +675,7 @@ object KafkaConfigStore {
             }
             // The waiter is advanced *after* the state has been updated, so a writer that is woken and
             // then reads the state cannot see a moment in which its own record has not landed yet.
-            folded *> waiter.traverse_(_.advance(offset))
+            folded *> waiter.traverse_(_.advance(offset)) *> onRecord
           }
           .as(offset)
       }
@@ -629,6 +729,29 @@ object KafkaConfigStore {
       waiter: WriteWaiter[F],
       healthRef: StoreHealthRef[F],
       producer: KafkaProducer[F, String, Option[String]],
+      crypto: FieldCrypto[F],
+      topic: String,
+      writeTimeout: FiniteDuration,
+      logger: Logger[F]
+  ): ConfigStore[F] =
+    writableWith(
+      state,
+      changeHub,
+      waiter,
+      healthRef,
+      kafkaWriter(producer),
+      crypto,
+      topic,
+      writeTimeout,
+      logger
+    )
+
+  private[store] def writableWith[F[_]: Async](
+      state: Ref[F, StoreState],
+      changeHub: ChangeHub[F],
+      waiter: WriteWaiter[F],
+      healthRef: StoreHealthRef[F],
+      writer: StoreWriter[F],
       crypto: FieldCrypto[F],
       topic: String,
       writeTimeout: FiniteDuration,
@@ -755,54 +878,72 @@ object KafkaConfigStore {
         * I produced", and the answer is a fact rather than an inference.
         */
       private def send(record: StoreRecord): F[Either[KuiError, Unit]] =
-        produce(record).flatMap {
-          case Left(error) => Async[F].pure(Left(toKuiError(error)))
-          case Right(offset) =>
-            waiter.await(offset, writeTimeout).flatMap {
-              case Left(error) =>
-                logger.error(s"store write timed out: key=${record.key.render} offset=$offset") *>
-                  Async[F].pure(Left(toKuiError(error)))
-              case Right(_) =>
-                state.get.map(_.outcomeAt(offset)).flatMap {
-                  case Some(StoreApplied.Accepted(_)) =>
-                    logger.info(
-                      s"store write accepted: key=${record.key.render} version=${record.version} offset=$offset " +
-                        s"updatedBy=${record.updatedBy}"
-                    ) *> Async[F].pure(Right(()))
-                  case Some(StoreApplied.Ignored(_, recordVersion, expectedVersion)) =>
-                    logger.warn(
-                      s"store write conflict: key=${record.key.render} baseVersion=${recordVersion - 1L} " +
-                        s"currentVersion=${expectedVersion - 1L} stage=readback"
-                    ) *> Async[F].pure(
-                      Left(conflict(record.key, Some(recordVersion - 1L), Some(expectedVersion - 1L)))
-                    )
-                  case Some(StoreApplied.Unreadable(_, reason)) =>
-                    Async[F].pure(Left(toKuiError(StoreError.MalformedRecord(record.key.render, reason))))
-                  // The outcome window rolled past this offset while the writer was waiting. Only
-                  // possible under a write rate this store will never see, and reported honestly as
-                  // "may have been applied, go and re-read" rather than guessed at.
-                  case None =>
-                    Async[F].pure(Left(toKuiError(StoreError.WriteTimeout(offset, writeTimeout.toMillis))))
-                }
-            }
-        }
+        for {
+          started <- Clock[F].monotonic
+          produced <- produce(record)
+          elapsed <- Clock[F].monotonic.map(_ - started)
+          result <- produced match {
+            case Left(error) => Async[F].pure(Left(toKuiError(error)))
+            case Right(offset) =>
+              val remaining = (writeTimeout - elapsed).max(1.millis)
+              waiter.await(offset, remaining).flatMap {
+                case Left(error) =>
+                  logger.error(s"store write timed out: key=${record.key.render} offset=$offset") *>
+                    Async[F].pure(Left(toKuiError(error)))
+                case Right(_) =>
+                  state.get.map(_.outcomeAt(offset)).flatMap {
+                    case Some(StoreApplied.Accepted(_)) =>
+                      logger.info(
+                        s"store write accepted: key=${record.key.render} version=${record.version} offset=$offset " +
+                          s"updatedBy=${record.updatedBy}"
+                      ) *> Async[F].pure(Right(()))
+                    case Some(StoreApplied.Ignored(_, recordVersion, expectedVersion)) =>
+                      logger.warn(
+                        s"store write conflict: key=${record.key.render} baseVersion=${recordVersion - 1L} " +
+                          s"currentVersion=${expectedVersion - 1L} stage=readback"
+                      ) *> Async[F].pure(
+                        Left(conflict(record.key, Some(recordVersion - 1L), Some(expectedVersion - 1L)))
+                      )
+                    case Some(StoreApplied.Unreadable(_, reason)) =>
+                      Async[F].pure(Left(toKuiError(StoreError.MalformedRecord(record.key.render, reason))))
+                    // The outcome window rolled past this offset while the writer was waiting. Only
+                    // possible under a write rate this store will never see, and reported honestly as
+                    // "may have been applied, go and re-read" rather than guessed at.
+                    case None =>
+                      Async[F].pure(Left(toKuiError(StoreError.WriteTimeout(offset, writeTimeout.toMillis))))
+                  }
+              }
+          }
+        } yield result
 
-      /** The send and its acknowledgement are one step: a cancellation between them would leave a record on
-        * the log that nobody is waiting for and nobody knows about.
+      /** Enqueues the record and awaits broker acknowledgement within `writeTimeout`, keeping the ack wait
+        * pollable so a partitioned broker or lost ISR under `acks=all` never wedges the caller past
+        * `kui.store.writeTimeout`.
         */
       private def produce(record: StoreRecord): F[Either[StoreError, Long]] =
         Async[F]
-          .uncancelable(_ =>
-            producer
-              .produceOne_(topic, record.key.render, Some(record.asJson.noSpaces))
-              .flatten
-              .map(metadata => metadata.offset)
-          )
+          .uncancelable { poll =>
+            for {
+              started <- Clock[F].monotonic
+              ack <- poll(
+                writer
+                  .produceOne(topic, record.key.render, Some(record.asJson.noSpaces))
+                  .timeout(writeTimeout)
+              )
+              elapsed <- Clock[F].monotonic.map(_ - started)
+              ackBudget = (writeTimeout - elapsed).max(1.millis)
+              offset <- poll(ack.timeout(ackBudget))
+            } yield offset
+          }
           .attempt
           .map {
             case Right(offset) => Right(offset)
             case Left(error) =>
-              Left(StoreError.Unreachable(topic, s"the producer failed with ${error.getClass.getSimpleName}"))
+              val reason = StoreHealthRef.classify(error)
+              val detail =
+                if reason != "unknown" then reason
+                else s"the producer failed with ${error.getClass.getSimpleName}"
+              Left(StoreError.Unreachable(topic, detail))
           }
     }
 

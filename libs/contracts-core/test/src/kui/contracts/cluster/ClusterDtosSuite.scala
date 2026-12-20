@@ -384,9 +384,9 @@ final class ClusterDtosSuite extends ScalaCheckSuite {
     forAll(configEntries)(dto => assertEquals(dto.asJson.as[BrokerConfigEntryDto], Right(dto)))
   }
 
-  test("aSensitiveConfigEntryHasNoValueOnTheWire") {
-    // Mirrors `TopicDtosSuite.aSensitiveConfigEntryHasNoValueOnTheWire`: a sensitive broker setting never
-    // leaks its plaintext value onto the wire, even if a caller populates `value`.
+  test("aSensitiveConfigEntryHasNoValueOnTheWireAndRedactsToStringAndDecode") {
+    // Mirrors `TopicDtosSuite.aSensitiveConfigEntryHasNoValueOnTheWireAndRedactsToString`: a sensitive
+    // broker setting never leaks its plaintext value onto the wire, in `toString`, or on JSON decode.
     val sensitive = configEntry.copy(
       name = "ssl.key.password",
       value = Some("hunter2"),
@@ -396,6 +396,18 @@ final class ClusterDtosSuite extends ScalaCheckSuite {
     assert(json.contains("\"value\":null"), json)
     assert(!json.contains("hunter2"), json)
     assertEquals(parse(json).flatMap(_.as[BrokerConfigEntryDto]).map(_.value), Right(None))
+
+    val rendered = sensitive.toString
+    assert(!rendered.contains("hunter2"), s"toString leaked sensitive value: $rendered")
+    assert(rendered.contains(kui.kernel.Secret.Redacted), rendered)
+    assert(configEntry.toString.contains("168"), configEntry.toString)
+
+    val rogueJson =
+      """{"name":"ssl.key.password","value":"hunter2","source":"DYNAMIC_BROKER_CONFIG",
+        |"isSensitive":true,"isReadOnly":true,"documentation":null,"synonyms":[]}""".stripMargin
+    val decoded = parse(rogueJson).flatMap(_.as[BrokerConfigEntryDto])
+    assertEquals(decoded.map(_.value), Right(None))
+    assertEquals(decoded.map(_.isSensitive), Right(true))
   }
 
   property("everyDtoRoundTrips: a log directory survives the wire") {

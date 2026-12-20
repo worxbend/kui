@@ -2,8 +2,11 @@ package kui.gateway.application.cluster
 
 import java.time.Instant
 
+import scala.annotation.unused
+
 import cats.Parallel
 import cats.effect.kernel.{Async, Clock, Ref, Resource}
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
 
@@ -81,7 +84,12 @@ object ClusterOverviewUseCase {
   /** Maximum number of distinct principal scopes retained in the stale-overview fallback cache. */
   val MaxCachedScopes: Int = 1024
 
-  def resource[F[_]: {Async, Parallel}](
+  /** Maximum number of clusters whose per-cluster topic and consumer totals are fetched concurrently in one
+    * overview request. Bounds burst fan-out against upstream bulkheads and HTTP pools.
+    */
+  val MaxFanOutConcurrency: Int = 8
+
+  def resource[F[_]](
       clusters: ServiceClient[F],
       registry: CapabilityRegistry[F],
       signals: CapabilitySignals[F],
@@ -89,7 +97,7 @@ object ClusterOverviewUseCase {
       topics: Option[ServiceClient[F]] = None,
       groups: Option[ServiceClient[F]] = None,
       rbac: RbacPolicy = RbacPolicy.Disabled
-  ): Resource[F, ClusterOverviewUseCase[F]] =
+  )(using async: Async[F], @unused parallel: Parallel[F]): Resource[F, ClusterOverviewUseCase[F]] =
     Resource
       .eval(ScopedCache.of[F](MaxCachedScopes))
       .map(cache => new Impl[F](clusters, registry, signals, logger, cache, topics, groups, rbac))
@@ -149,7 +157,7 @@ object ClusterOverviewUseCase {
         .map(new ScopedCache[F](_, math.max(1, maxEntries)))
   }
 
-  final private class Impl[F[_]: {Async, Parallel}](
+  final private class Impl[F[_]: Async](
       clusters: ServiceClient[F],
       registry: CapabilityRegistry[F],
       signals: CapabilitySignals[F],
@@ -240,10 +248,11 @@ object ClusterOverviewUseCase {
 
     /** Every row, with its capability, its topic totals and its group totals.
       *
-      * `parTraverse` and not `traverse`, over rows *and* over the two calls each row makes. The dashboard's
-      * standing risk is that it serialises per-cluster work and stalls on the dead cluster (M1 risk R-8); in
-      * parallel the whole response is bounded by the slowest single call rather than by their sum, and each
-      * client already bounds that with its own timeout and circuit breaker.
+      * Bounded `parTraverseN` over rows and `both` over the two per-cluster calls. The dashboard's standing
+      * risk is that it serialises per-cluster work and stalls on a dead cluster (M1 risk R-8), while
+      * unbounded fan-out on multi-cluster deployments can saturate upstream bulkheads and HTTP pools;
+      * bounding per-request cluster concurrency prevents self-inflicted bulkhead rejections without
+      * serialising rows.
       *
       * Neither of the two calls can fail this method. Each becomes its own `Section`, so a consumer service
       * that is down costs the dashboard its consumer panel and nothing else — which is the argument the
@@ -255,13 +264,15 @@ object ClusterOverviewUseCase {
         correlationId: CorrelationId,
         now: Instant
     ): F[List[ClusterOverviewRow]] =
-      rows.parTraverse { row =>
+      rows.parTraverseN(MaxFanOutConcurrency) { row =>
         val context = CallContext(principal, correlationId, Some(row.id))
-        (
-          capabilityOf(row),
-          topicTotals(row, context, now),
-          groupTotals(row, context, now)
-        ).parMapN(ClusterOverviewRow.apply(row, _, _, _))
+        capabilityOf(row).flatMap { capability =>
+          Async[F]
+            .both(topicTotals(row, context, now), groupTotals(row, context, now))
+            .map { case (topicSection, groupSection) =>
+              ClusterOverviewRow(row, capability, topicSection, groupSection)
+            }
+        }
       }
 
     private def capabilityOf(row: ClusterRowDto): F[CapabilityState] =

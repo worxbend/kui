@@ -63,6 +63,72 @@ object AlertsApi {
     * that had to remember to serve a second list is a composition root that one day does not, and the
     * endpoint that goes missing is the one nothing else calls.
     */
+  /** Use-case-only overload of [[routes]]: SSE streaming delegates through [[AlertUseCases.changeStream]] so
+    * the API boundary does not reach directly into [[AlertStore]].
+    */
+  def routes[F[_]: {Async, Parallel}](
+      alerts: AlertUseCases[F],
+      readiness: List[ReadinessCheck[F]],
+      capabilities: AlertsCapabilities[F],
+      principals: PrincipalCodec[F],
+      rejections: Counter[F, Long],
+      telemetry: Telemetry[F],
+      logger: StructuredLogger[F],
+      guard: RbacGuard[F],
+      sse: SseConfig
+  ): List[ServerEndpoint[Fs2Streams[F], F]] = {
+    val secured = Securing[F](principals, rejections, logger, guard)
+
+    HealthEndpoints.make[F](readiness, capabilityDocument[F](capabilities, logger)) ++
+      AlertsRoutes[F](alerts, secured) ++
+      AlertsRoutes.stream[F](alerts, secured, telemetry, logger, sse)
+  }
+
+  /** Same as [[routes]], reusing pre-allocated SSE [[Sse.Instruments]] without taking [[AlertStore]]. */
+  def routes[F[_]: {Async, Parallel}](
+      alerts: AlertUseCases[F],
+      readiness: List[ReadinessCheck[F]],
+      capabilities: AlertsCapabilities[F],
+      principals: PrincipalCodec[F],
+      rejections: Counter[F, Long],
+      instruments: Sse.Instruments[F],
+      logger: StructuredLogger[F],
+      guard: RbacGuard[F]
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    routes[F](
+      alerts,
+      readiness,
+      capabilities,
+      principals,
+      rejections,
+      instruments,
+      logger,
+      guard,
+      SseConfig.default
+    )
+
+  /** Same as [[routes]], reusing pre-allocated SSE [[Sse.Instruments]] with explicit [[SseConfig]]. */
+  def routes[F[_]: {Async, Parallel}](
+      alerts: AlertUseCases[F],
+      readiness: List[ReadinessCheck[F]],
+      capabilities: AlertsCapabilities[F],
+      principals: PrincipalCodec[F],
+      rejections: Counter[F, Long],
+      instruments: Sse.Instruments[F],
+      logger: StructuredLogger[F],
+      guard: RbacGuard[F],
+      sse: SseConfig
+  ): List[ServerEndpoint[Fs2Streams[F], F]] = {
+    val secured = Securing[F](principals, rejections, logger, guard)
+
+    HealthEndpoints.make[F](readiness, capabilityDocument[F](capabilities, logger)) ++
+      AlertsRoutes[F](alerts, secured) ++
+      AlertsRoutes.stream[F](alerts, secured, instruments, logger, sse)
+  }
+
+  /** Compatibility overload preserving the legacy [[AlertStore]] parameter while delegating through
+    * [[AlertUseCases.changeStream]].
+    */
   def routes[F[_]: {Async, Parallel}](
       alerts: AlertUseCases[F],
       store: AlertStore[F],
@@ -75,11 +141,8 @@ object AlertsApi {
       guard: RbacGuard[F],
       sse: SseConfig = SseConfig.default
   ): List[ServerEndpoint[Fs2Streams[F], F]] = {
-    val secured = Securing[F](principals, rejections, logger, guard)
-
-    HealthEndpoints.make[F](readiness, capabilityDocument[F](capabilities, logger)) ++
-      AlertsRoutes[F](alerts, secured) ++
-      AlertsRoutes.stream[F](alerts, store, secured, telemetry, logger, sse)
+    val _ = store
+    routes[F](alerts, readiness, capabilities, principals, rejections, telemetry, logger, guard, sse)
   }
 
   /** Same as [[routes]], reusing pre-allocated SSE [[Sse.Instruments]] across change-stream connections. */
@@ -93,10 +156,10 @@ object AlertsApi {
       instruments: Sse.Instruments[F],
       logger: StructuredLogger[F],
       guard: RbacGuard[F]
-  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+  ): List[ServerEndpoint[Fs2Streams[F], F]] = {
+    val _ = store
     routes[F](
       alerts,
-      store,
       readiness,
       capabilities,
       principals,
@@ -106,6 +169,7 @@ object AlertsApi {
       guard,
       SseConfig.default
     )
+  }
 
   /** Same as [[routes]], reusing pre-allocated SSE [[Sse.Instruments]] with explicit [[SseConfig]]. */
   def routes[F[_]: {Async, Parallel}](
@@ -120,11 +184,8 @@ object AlertsApi {
       guard: RbacGuard[F],
       sse: SseConfig
   ): List[ServerEndpoint[Fs2Streams[F], F]] = {
-    val secured = Securing[F](principals, rejections, logger, guard)
-
-    HealthEndpoints.make[F](readiness, capabilityDocument[F](capabilities, logger)) ++
-      AlertsRoutes[F](alerts, secured) ++
-      AlertsRoutes.stream[F](alerts, store, secured, instruments, logger, sse)
+    val _ = store
+    routes[F](alerts, readiness, capabilities, principals, rejections, instruments, logger, guard, sse)
   }
 
   /** The cross-cutting chain, outermost first, in the order `libs/http`'s server wants it: principal, then

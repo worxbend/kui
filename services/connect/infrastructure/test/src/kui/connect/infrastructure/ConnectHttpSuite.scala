@@ -17,7 +17,14 @@ import sttp.model.{Method, StatusCode}
 
 import kui.config.{HttpTlsConfig, SafeUrl, UrlPolicy}
 import kui.connect.domain.*
-import kui.http.upstream.{CircuitState, HttpTls, UpstreamClient, UpstreamConfig, UpstreamFailure}
+import kui.http.upstream.{
+  BoundedResponse,
+  CircuitState,
+  HttpTls,
+  UpstreamClient,
+  UpstreamConfig,
+  UpstreamFailure
+}
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError}
 import kui.kernel.{ConnectName, ConnectorName, ServiceId}
 import kui.observability.Telemetry
@@ -794,6 +801,26 @@ final class ConnectHttpSuite extends KuiIOSuite {
         assert(message.contains("payments"), message)
         assert(message.contains("64-byte limit"), message)
       case other => fail(s"expected size-limit Remote failure, got $other")
+    }
+  }
+
+  test("BoundedResponse.LimitExceeded from the backend becomes a size-limit Remote failure") {
+    val failures: List[Throwable] = List(
+      BoundedResponse.LimitExceeded(64L),
+      new RuntimeException("bounded reader failed", BoundedResponse.LimitExceeded(64L))
+    )
+
+    failures.traverse_ { failure =>
+      val backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ => IO.raiseError[sttp.client4.Response[StubBody]](failure))
+
+      new ConnectHttp[IO](backend, base, payments, ConnectCredentials.anonymous[IO], 64L).connectors.map {
+        case Left(InfrastructureError.Remote(code, message, Nil)) =>
+          assertEquals(code, ErrorCode.UpstreamUnavailable)
+          assert(message.contains("payments"), message)
+          assert(message.contains("64-byte limit"), message)
+        case other => fail(s"expected size-limit Remote failure for $failure, got $other")
+      }
     }
   }
 

@@ -1,6 +1,7 @@
 package kui.observability.audit
 
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicInteger
 
 import cats.effect.IO
 import cats.effect.kernel.Ref
@@ -74,6 +75,41 @@ final class LoggingAuthAuditSinkSuite extends CatsEffectSuite {
       def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
     }
 
+  /** A logger whose every method throws synchronously before returning an `IO`, catching any sink that
+    * constructs the log effect outside `Sync.defer`.
+    */
+  private def eagerThrowingLogger(attempts: AtomicInteger): StructuredLogger[IO] =
+    new StructuredLogger[IO] {
+      private def boom: IO[Unit] = {
+        val _ = attempts.incrementAndGet()
+        throw new RuntimeException("eager logger boom")
+      }
+
+      def trace(message: => String): IO[Unit] = boom
+      def debug(message: => String): IO[Unit] = boom
+      def info(message: => String): IO[Unit] = boom
+      def warn(message: => String): IO[Unit] = boom
+      def error(message: => String): IO[Unit] = boom
+
+      def trace(t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(t: Throwable)(message: => String): IO[Unit] = boom
+      def info(t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(t: Throwable)(message: => String): IO[Unit] = boom
+      def error(t: Throwable)(message: => String): IO[Unit] = boom
+
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+    }
+
   test("a sink whose log write fails does not fail the sign-in it is recording") {
     Ref.of[IO, Int](0).flatMap { attempts =>
       LoggingAuthAuditSink
@@ -87,6 +123,17 @@ final class LoggingAuthAuditSinkSuite extends CatsEffectSuite {
           assertEquals(tried, 1)
           assert(outcome.isRight, s"the sink propagated a failure: $outcome")
         }
+    }
+  }
+
+  test("a sink whose logger throws synchronously does not throw on construction or fail the sign-in") {
+    val attempts = new AtomicInteger(0)
+    val effect = LoggingAuthAuditSink.make[IO](eagerThrowingLogger(attempts)).record(refusal)
+    assertEquals(attempts.get(), 0, "record must defer logger invocation until the effect runs")
+
+    effect.attempt.map { outcome =>
+      assertEquals(attempts.get(), 1)
+      assert(outcome.isRight, s"the sink propagated a synchronous logger throw: $outcome")
     }
   }
 

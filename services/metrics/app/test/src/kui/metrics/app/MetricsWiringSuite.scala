@@ -920,6 +920,99 @@ final class MetricsWiringSuite extends KuiIOSuite {
       )
     }
   }
+
+  test("metadata-only profile updates preserve MetricsBuffer history while updating capabilities") {
+    val firstRate = 424200.0
+    val serveFirst = new AtomicInteger(1)
+    for {
+      log <- FakeStructuredLogger[IO]
+      applyRename <- Deferred[IO, Unit]
+      renamed <- Deferred[IO, Unit]
+      result <- exporter(
+        body = _ =>
+          if serveFirst.getAndSet(0) == 1 then exposition(firstRate)
+          else "# no metrics on subsequent scrapes\n"
+      ).use { serving =>
+        val initial = cluster(quickstart)
+        val changes =
+          Stream.exec(applyRename.get) ++
+            Stream.emit(List(initial.copy(name = "Quickstart Renamed", readOnly = true))) ++
+            Stream.exec(renamed.complete(()).void) ++
+            Stream.never[IO]
+        MetricsWiring
+          .makeWith[IO](
+            List(initial),
+            metricsConfig(serving.url, interval = 100.millis),
+            UrlPolicy.Dev,
+            Telemetry.noop[IO],
+            codec,
+            log,
+            Some(changes)
+          )
+          .use { server =>
+            for {
+              before <- untilNonEmpty(
+                throughputOf(server, quickstart).map(measuredRates),
+                within = 10.seconds
+              )
+              _ <- applyRename.complete(())
+              _ <- renamed.get
+              caps <- server.capabilities
+              after <- throughputOf(server, quickstart).map(measuredRates)
+            } yield (before, after, caps)
+          }
+      }
+    } yield {
+      val (before, after, caps) = result
+      assertEquals(before.distinct, List(firstRate))
+      assertEquals(
+        after.distinct,
+        List(firstRate),
+        "metadata-only update must not wipe MetricsBuffer history"
+      )
+      assertEquals(caps.clusters(quickstart).name, Some("Quickstart Renamed"))
+    }
+  }
+
+  test("MetricsWiring.queryClients threads settings.callTimeout to OAuth token requests") {
+    for {
+      log <- FakeStructuredLogger[IO]
+      result <- (
+        exporter(_ => """{"status":"success","data":{"resultType":"vector","result":[]}}"""),
+        exporter(_ => """{"access_token":"tok","expires_in":3600}""", delay = 2.seconds)
+      ).tupled.use { case (prom, slowIssuer) =>
+        val shortBudget = 350.millis
+        val settings = querySettings(
+          prom.url,
+          UpstreamAuthConfig.OAuth(slowIssuer.url, "kui", Secret("secret"), None)
+        ).copy(callTimeout = shortBudget)
+        val metrics = MetricsConfig.Default.copy(sources = Map(quickstart -> settings))
+        Resource
+          .eval(MeterProvider.noop[IO].get("kui.metrics"))
+          .flatMap(meter =>
+            MetricsWiring.queryClients[IO](
+              List(cluster(quickstart)),
+              metrics,
+              UrlPolicy.Dev,
+              Telemetry.noop[IO],
+              meter,
+              log
+            )
+          )
+          .use { clients =>
+            for {
+              started <- IO.monotonic
+              answer <- clients(quickstart).probe(Instant.parse("2026-09-20T12:00:00Z")).timeout(3.seconds)
+              elapsed <- IO.monotonic.map(_ - started)
+            } yield (answer, elapsed)
+          }
+      }
+    } yield {
+      val (answer, elapsed) = result
+      assert(answer.isLeft, s"expected OAuth timeout failure, got $answer")
+      assert(elapsed < 1500.millis, s"OAuth token call took $elapsed instead of honoring 350ms callTimeout")
+    }
+  }
 }
 
 final private class RecordingJavaMeter(

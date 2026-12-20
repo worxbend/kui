@@ -2,6 +2,7 @@ package kui.kafka.admin
 
 import java.lang.reflect.{InvocationHandler, Method, Proxy}
 import java.time.Instant
+import java.util.concurrent.{CompletionException, CopyOnWriteArrayList}
 import java.util.{List as JList, Map as JMap, Set as JSet}
 
 import scala.concurrent.duration.*
@@ -13,6 +14,9 @@ import org.apache.kafka.clients.admin.{
   Admin,
   Config,
   ConfigEntry as JConfigEntry,
+  DescribeClusterOptions,
+  DescribeConfigsOptions,
+  FinalizedVersionRange,
   KuiTestAdminResults,
   LogDirDescription
 }
@@ -25,8 +29,9 @@ import org.apache.kafka.common.{KafkaFuture, Node}
 import kui.kafka.{AdminClientPool, SkipReason}
 import kui.kernel.cluster.*
 import kui.kernel.error.{ErrorCode, InfrastructureError}
-import kui.kernel.{BrokerId, ClusterId}
+import kui.kernel.{BrokerId, ClusterId, KafkaClusterId}
 import kui.testkit.KuiIOSuite
+import kui.testkit.fakes.FakeStructuredLogger
 
 /** Unit tests for `KafkaClusterAdmin`'s `describeLogDirs` partial-failure propagation and `capabilities`
   * deadline/short-circuit behavior.
@@ -453,6 +458,346 @@ final class KafkaClusterAdminSuite extends KuiIOSuite {
       assert(controllerCancelled, "pending controller future was not cancelled on nodes failure")
       assert(clusterIdCancelled, "pending clusterId future was not cancelled on nodes failure")
       assert(opsCancelled, "pending authorizedOperations future was not cancelled on nodes failure")
+    }
+  }
+
+  // ---------------------------------------------------------------- describeCluster downgrades
+
+  test("describeClusterRetriesWithoutAuthorizedOperationsOnPre23UnsupportedVersion") {
+    val node1 = new Node(1, "b1", 9092)
+    val seenFlags = new CopyOnWriteArrayList[Boolean]()
+
+    val admin = adminWith { case ("describeCluster", (opts: DescribeClusterOptions) :: Nil) =>
+      val includeOps = opts.includeAuthorizedOperations()
+      val _ = seenFlags.add(includeOps)
+      if includeOps then
+        KuiTestAdminResults.describeClusterFutures(
+          KuiTestAdminResults.failed[java.util.Collection[Node]](
+            new UnsupportedVersionException("pre-2.3 broker")
+          ),
+          KuiTestAdminResults.failed[Node](new UnsupportedVersionException("pre-2.3 broker")),
+          KuiTestAdminResults.failed[String](new UnsupportedVersionException("pre-2.3 broker")),
+          KuiTestAdminResults.failed[JSet[AclOperation]](
+            new UnsupportedVersionException("pre-2.3 broker")
+          )
+        )
+      else KuiTestAdminResults.describeCluster(JList.of(node1), node1, "cluster-pre23", null)
+    }
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      calls <- Ref.of[IO, List[String]](Nil)
+      pool = recordingPool(calls, (_, call) => call(admin))
+      result <- KafkaClusterAdmin[IO](pool, Some(logger)).describeCluster(connection())
+      made <- calls.get
+      logs <- logger.entries
+    } yield {
+      assertEquals(made, List("describeCluster", "describeCluster"))
+      assertEquals(seenFlags.asScala.toList, List(true, false))
+      assertEquals(
+        result,
+        Right(
+          ClusterDescription(
+            kafkaClusterId = Some(KafkaClusterId.unsafe("cluster-pre23")),
+            controller = Some(KafkaNode(broker1, "b1", 9092, None)),
+            nodes = List(KafkaNode(broker1, "b1", 9092, None)),
+            authorizedOperations = None
+          )
+        )
+      )
+      assert(
+        logs.exists(e => e.level == "debug" && e.message.contains("does not support authorized operations")),
+        s"expected debug downgrade log, got $logs"
+      )
+    }
+  }
+
+  test("describeClusterDoesNotRetryOnNonUnsupportedFailure") {
+    val admin = adminWith { case ("describeCluster", _) =>
+      KuiTestAdminResults.describeClusterFutures(
+        KuiTestAdminResults.failed[java.util.Collection[Node]](new BrokerNotAvailableException("down")),
+        KafkaFuture.completedFuture(null),
+        KafkaFuture.completedFuture(null),
+        KafkaFuture.completedFuture(null)
+      )
+    }
+
+    for {
+      calls <- Ref.of[IO, List[String]](Nil)
+      pool = recordingPool(calls, (_, call) => call(admin))
+      result <- KafkaClusterAdmin[IO](pool).describeCluster(connection())
+      made <- calls.get
+    } yield {
+      assertEquals(made, List("describeCluster"))
+      assertEquals(result.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+    }
+  }
+
+  // ---------------------------------------------------------------- version
+
+  test("versionResolvesKnownMetadataVersionFeatureWithoutFallingBackToBrokerConfig") {
+    val admin = adminWith { case ("describeFeatures", _) =>
+      KuiTestAdminResults.describeFeatures(
+        JMap.of("metadata.version", new FinalizedVersionRange(21.toShort, 21.toShort))
+      )
+    }
+
+    for {
+      calls <- Ref.of[IO, List[String]](Nil)
+      logger <- FakeStructuredLogger[IO]
+      pool = recordingPool(calls, (_, call) => call(admin))
+      result <- KafkaClusterAdmin[IO](pool, Some(logger)).version(connection())
+      made <- calls.get
+      logs <- logger.entries
+    } yield {
+      assertEquals(made, List("describeFeatures"))
+      assertEquals(
+        result,
+        Right(BrokerVersion(Some(KafkaVersion(3, 9, 0)), Some("level 21"), VersionSource.Features))
+      )
+      assert(logs.exists(e => e.level == "info" && e.message.contains("3.9")), logs.toString)
+      assert(!logs.exists(_.level == "warn"), s"unexpected WARN log: $logs")
+    }
+  }
+
+  test("versionFloorsAboveTableMetadataLevelAndLogsWarnWithoutFallingBack") {
+    val futureLevel: Short = (MetadataVersions.highestKnownLevel + 5).toShort
+    val expectedFloor = MetadataVersions.table(MetadataVersions.highestKnownLevel)
+
+    val admin = adminWith { case ("describeFeatures", _) =>
+      KuiTestAdminResults.describeFeatures(
+        JMap.of("metadata.version", new FinalizedVersionRange(futureLevel, futureLevel))
+      )
+    }
+
+    for {
+      calls <- Ref.of[IO, List[String]](Nil)
+      logger <- FakeStructuredLogger[IO]
+      pool = recordingPool(calls, (_, call) => call(admin))
+      result <- KafkaClusterAdmin[IO](pool, Some(logger)).version(connection())
+      made <- calls.get
+      logs <- logger.entries
+    } yield {
+      assertEquals(made, List("describeFeatures"))
+      assertEquals(
+        result,
+        Right(
+          BrokerVersion(Some(expectedFloor), Some(s"level $futureLevel"), VersionSource.FeaturesAtLeast)
+        )
+      )
+      assert(
+        logs.exists(e =>
+          e.level == "warn" &&
+            e.message.contains(s"level $futureLevel") &&
+            e.message.contains("newer than this build of KUI knows about")
+        ),
+        s"expected WARN for future metadata.version, got $logs"
+      )
+      assert(logs.exists(e => e.level == "info" && e.message.contains(expectedFloor.render)), logs.toString)
+    }
+  }
+
+  test("versionFallsBackToLowestBrokerConfigOnPre30ClusterWhenControllerIsAbsent") {
+    val node1 = new Node(1, "b1", 9092)
+    val node2 = new Node(2, "b2", 9092)
+    val broker1Resource = new ConfigResource(ConfigResource.Type.BROKER, "1")
+    val broker1Config = new Config(JList.of(new JConfigEntry("inter.broker.protocol.version", "3.5-IV2")))
+
+    val admin = adminWith {
+      case ("describeFeatures", _) =>
+        KuiTestAdminResults.describeFeaturesFailed(new UnsupportedVersionException("pre-3.0"))
+      case ("describeCluster", _) =>
+        KuiTestAdminResults.describeCluster(JList.of(node2, node1), null, "cluster-zk", null)
+      case ("describeConfigs", (resources: java.util.Collection[?]) :: _) =>
+        assertEquals(resources.asScala.toList, List[Any](broker1Resource))
+        KuiTestAdminResults.describeConfigs(
+          JMap.of(broker1Resource, KafkaFuture.completedFuture(broker1Config))
+        )
+    }
+
+    for {
+      calls <- Ref.of[IO, List[String]](Nil)
+      logger <- FakeStructuredLogger[IO]
+      pool = recordingPool(calls, (_, call) => call(admin))
+      result <- KafkaClusterAdmin[IO](pool, Some(logger)).version(connection())
+      made <- calls.get
+      logs <- logger.entries
+    } yield {
+      assertEquals(made, List("describeFeatures", "describeCluster", "describeConfigs"))
+      assertEquals(
+        result,
+        Right(
+          BrokerVersion(Some(KafkaVersion(3, 5, 0)), Some("3.5-IV2"), VersionSource.InterBrokerProtocol)
+        )
+      )
+      assert(logs.exists(e => e.level == "info" && e.message.contains("3.5")), logs.toString)
+      assert(!logs.exists(_.level == "warn"), s"unexpected WARN log: $logs")
+    }
+  }
+
+  test("versionFallsBackWhenMetadataVersionFeatureIsAbsentAndWarnsWhenBelowMinimum") {
+    val node1 = new Node(1, "b1", 9092)
+    val broker1Resource = new ConfigResource(ConfigResource.Type.BROKER, "1")
+    val broker1Config = new Config(JList.of(new JConfigEntry("inter.broker.protocol.version", "2.7")))
+
+    val admin = adminWith {
+      case ("describeFeatures", _) =>
+        KuiTestAdminResults.describeFeatures(JMap.of())
+      case ("describeCluster", _) =>
+        KuiTestAdminResults.describeCluster(JList.of(node1), node1, "cluster-27", null)
+      case ("describeConfigs", _) =>
+        KuiTestAdminResults.describeConfigs(
+          JMap.of(broker1Resource, KafkaFuture.completedFuture(broker1Config))
+        )
+    }
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      result <- KafkaClusterAdmin[IO](StubAdmin.pool(admin), Some(logger)).version(connection())
+      logs <- logger.entries
+    } yield {
+      assertEquals(
+        result,
+        Right(BrokerVersion(Some(KafkaVersion(2, 7, 0)), Some("2.7"), VersionSource.InterBrokerProtocol))
+      )
+      assertEquals(result.toOption.flatMap(_.meetsMinimum), Some(false))
+      assert(
+        logs.exists(e => e.level == "warn" && e.message.contains("below the supported minimum")),
+        s"expected below-minimum WARN log, got $logs"
+      )
+    }
+  }
+
+  test("versionReturnsUnknownWhenBrokerConfigDowngradesOnManagedService") {
+    val node1 = new Node(1, "b1", 9092)
+    val broker1Resource = new ConfigResource(ConfigResource.Type.BROKER, "1")
+
+    val admin = adminWith {
+      case ("describeFeatures", _) =>
+        KuiTestAdminResults.describeFeaturesFailed(new UnsupportedVersionException("no features"))
+      case ("describeCluster", _) =>
+        KuiTestAdminResults.describeCluster(JList.of(node1), node1, "cluster-msk", null)
+      case ("describeConfigs", _) =>
+        KuiTestAdminResults.describeConfigs(
+          JMap.of(broker1Resource, KuiTestAdminResults.failed[Config](new InvalidRequestException("msk")))
+        )
+    }
+
+    KafkaClusterAdmin[IO](StubAdmin.pool(admin))
+      .version(connection())
+      .map(result => assertEquals(result, Right(BrokerVersion(None, None, VersionSource.Unknown))))
+  }
+
+  test("versionShortCircuitsOnReconnectClassFeaturesFailureWithoutFallback") {
+    val failures: List[(Throwable, ErrorCode)] = List(
+      new TimeoutException("timed out") -> ErrorCode.Timeout,
+      new CompletionException(new BrokerNotAvailableException("down")) -> ErrorCode.UpstreamUnavailable,
+      new SaslAuthenticationException("bad auth") -> ErrorCode.UpstreamAuth
+    )
+
+    failures.foldLeft(IO.unit) { case (acc, (failure, expectedCode)) =>
+      acc >> {
+        val admin = adminWith { case ("describeFeatures", _) =>
+          KuiTestAdminResults.describeFeaturesFailed(failure)
+        }
+        for {
+          calls <- Ref.of[IO, List[String]](Nil)
+          pool = recordingPool(calls, (_, call) => call(admin))
+          result <- KafkaClusterAdmin[IO](pool).version(connection(apiTimeout = 15.seconds))
+          made <- calls.get
+        } yield {
+          assertEquals(made, List("describeFeatures"))
+          assertEquals(result.left.map(_.code), Left(expectedCode))
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- brokerConfigs
+
+  test("brokerConfigsForwardsIncludeDocsAndConvertsEntries") {
+    val broker1Resource = new ConfigResource(ConfigResource.Type.BROKER, "1")
+    val broker1Config = new Config(JList.of(new JConfigEntry("delete.topic.enable", "true")))
+
+    List(false, true).foldLeft(IO.unit) { (acc, includeDocs) =>
+      acc >> {
+        val admin = adminWith { case ("describeConfigs", _ :: (opts: DescribeConfigsOptions) :: Nil) =>
+          assertEquals(opts.includeSynonyms(), true)
+          assertEquals(opts.includeDocumentation(), includeDocs)
+          KuiTestAdminResults.describeConfigs(
+            JMap.of(broker1Resource, KafkaFuture.completedFuture(broker1Config))
+          )
+        }
+
+        KafkaClusterAdmin[IO](StubAdmin.pool(admin))
+          .brokerConfigs(connection(), broker1, includeDocs = includeDocs)
+          .map {
+            case Left(error) => fail(s"expected Right entries, got Left($error)")
+            case Right(entries) =>
+              assertEquals(entries.map(e => e.name -> e.value), List("delete.topic.enable" -> Some("true")))
+          }
+      }
+    }
+  }
+
+  test("brokerConfigsDowngradesManagedServiceRefusalsToEmptyListAtDebugLevel") {
+    val broker1Resource = new ConfigResource(ConfigResource.Type.BROKER, "1")
+    val downgrades: List[Throwable] = List(
+      new InvalidRequestException("MSK Serverless"),
+      new UnknownTopicOrPartitionException("Azure Event Hubs"),
+      new ClusterAuthorizationException("missing DESCRIBE_CONFIGS"),
+      new CompletionException(new InvalidRequestException("wrapped downgrade"))
+    )
+
+    downgrades.foldLeft(IO.unit) { (acc, failure) =>
+      acc >> {
+        val admin = adminWith { case ("describeConfigs", _) =>
+          KuiTestAdminResults.describeConfigs(
+            JMap.of(broker1Resource, KuiTestAdminResults.failed[Config](failure))
+          )
+        }
+
+        for {
+          logger <- FakeStructuredLogger[IO]
+          result <- KafkaClusterAdmin[IO](StubAdmin.pool(admin), Some(logger))
+            .brokerConfigs(connection(), broker1, includeDocs = false)
+          logs <- logger.entries
+        } yield {
+          assertEquals(result, Right(Nil))
+          assert(
+            logs.exists(e =>
+              e.level == "debug" && e.message.contains("does not expose broker configuration")
+            ),
+            s"expected debug log for $failure, got $logs"
+          )
+          assert(!logs.exists(e => e.level == "warn" || e.level == "error"), s"unexpected warn/error: $logs")
+        }
+      }
+    }
+  }
+
+  test("brokerConfigsMapsNonDowngradeFailuresToLeft") {
+    val broker1Resource = new ConfigResource(ConfigResource.Type.BROKER, "1")
+    val conn = connection(apiTimeout = 33.seconds)
+    val cases: List[(Throwable, InfrastructureError)] = List(
+      new TimeoutException("timed out") -> InfrastructureError.Timeout("describeConfigs", 33000L),
+      new BrokerNotAvailableException("down") ->
+        InfrastructureError.Unreachable("kafka", "the broker is not available for describeConfigs"),
+      new SaslAuthenticationException("bad creds") -> InfrastructureError.AuthFailed("kafka")
+    )
+
+    cases.foldLeft(IO.unit) { case (acc, (failure, expected)) =>
+      acc >> {
+        val admin = adminWith { case ("describeConfigs", _) =>
+          KuiTestAdminResults.describeConfigs(
+            JMap.of(broker1Resource, KuiTestAdminResults.failed[Config](failure))
+          )
+        }
+
+        KafkaClusterAdmin[IO](StubAdmin.pool(admin))
+          .brokerConfigs(conn, broker1, includeDocs = false)
+          .map(result => assertEquals(result, Left(expected)))
+      }
     }
   }
 }

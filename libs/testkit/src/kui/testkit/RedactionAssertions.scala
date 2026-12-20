@@ -15,20 +15,26 @@ object RedactionAssertions {
   /** How much of the haystack the failure message describes, in characters either side. */
   private val Context: Int = 40
 
+  private val Placeholder: String = "<the secret>"
+
   /** Fails when `haystack` contains `needle`, naming the offset and nothing else.
     *
     * The failure message is deliberately unhelpful about the *content*: it says a value was found at a
-    * position, in a haystack of a certain length, with the first few characters of the surrounding text
-    * replaced. Whoever is debugging has the fixture in front of them and knows what the needle was; a reader
-    * of the CI log does not, and should not learn it here.
+    * position, in a haystack of a certain length, with every occurrence of the secret replaced before slicing
+    * the surrounding text so a nearby second occurrence can never be truncated into a partial leak. Whoever
+    * is debugging has the fixture in front of them and knows what the needle was; a reader of the CI log does
+    * not, and should not learn it here.
     */
   def assertNoLeak(haystack: String, needle: String)(using munit.Location): Unit = {
+    if needle.isEmpty then munit.Assertions.fail("secret needle must not be empty")
+
     val at = haystack.indexOf(needle)
 
     if at >= 0 then {
+      val redacted = haystack.replace(needle, Placeholder)
       val from = math.max(0, at - Context)
-      val until = math.min(haystack.length, at + needle.length + Context)
-      val region = haystack.substring(from, until).replace(needle, "<the secret>")
+      val until = math.min(redacted.length, at + Placeholder.length + Context)
+      val region = redacted.substring(from, until)
 
       munit.Assertions.fail(
         s"a secret leaked at character $at of ${haystack.length}. " +

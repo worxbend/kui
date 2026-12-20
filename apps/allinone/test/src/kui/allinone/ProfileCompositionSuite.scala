@@ -25,6 +25,8 @@ import kui.cluster.domain.{
 import kui.config.*
 import kui.connect.api.ConnectApi
 import kui.connect.contract.ConnectEndpoints
+import kui.consumer.api.ConsumerApi
+import kui.consumer.app.ConsumerWiring
 import kui.gateway.app.GatewayWiring
 import kui.gateway.application.client.{ServiceClient, ServiceClients}
 import kui.http.KuiServer
@@ -43,7 +45,7 @@ import kui.schema.api.SchemaApi
 import kui.schema.contract.SchemaMutationEndpoints
 import kui.schema.contract.dto.SetCompatibilityRequest
 import kui.security.PrincipalCodec
-import kui.security.rbac.RbacPolicy
+import kui.security.rbac.{ClusterFlags, RbacPolicy}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 import kui.topic.api.TopicApi
@@ -413,6 +415,184 @@ final class ProfileCompositionSuite extends KuiIOSuite {
           assert(whenReadOnly.body.contains("KUI-FORBIDDEN"), whenReadOnly.body)
           assertNotEquals(afterReopen.code.code, 403, afterReopen.body)
           assert(afterReopen.body.contains("KUI-UNSUPPORTED"), afterReopen.body)
+        }
+      }
+    } yield ()
+  }
+
+  test(
+    "liveClusterFlags falls back to startup readOnly only before initial fetch and clears after deletion"
+  ) {
+    val startupReadOnly = cluster.copy(readOnly = true)
+    val profile = ClusterProfile(cluster.id, cluster.name, readOnly = true, cluster.connection, 1L)
+
+    for {
+      profilesRef <- Ref.of[IO, Map[ClusterId, ClusterProfile]](Map.empty)
+      healthRef <- Ref.of[IO, ProfileClientHealth](ProfileClientHealth.initial)
+      profiles = new ClusterProfiles[IO] {
+        def all: IO[Map[ClusterId, ClusterProfile]] = profilesRef.get
+        def get(id: ClusterId): IO[Option[ClusterProfile]] = profilesRef.get.map(_.get(id))
+        def onChange(handler: ProfileChange => IO[Unit]): IO[IO[Unit]] = IO.pure(IO.unit)
+        def health: IO[ProfileClientHealth] = healthRef.get
+      }
+      lookup = AllInOneWiring.liveClusterFlags[IO](List(startupReadOnly), profiles)
+      beforeInitialFetch <- lookup(cluster.id)
+      _ <- profilesRef.set(Map(cluster.id -> profile))
+      _ <- healthRef.set(ProfileClientHealth(Some(Instant.EPOCH), None, None, subscribed = true))
+      whilePresent <- lookup(cluster.id)
+      _ <- profilesRef.set(Map.empty)
+      afterDeletion <- lookup(cluster.id)
+    } yield {
+      assertEquals(beforeInitialFetch, ClusterFlags(readOnly = true))
+      assertEquals(whilePresent, ClusterFlags(readOnly = true))
+      assertEquals(afterDeletion, ClusterFlags.Writable)
+    }
+  }
+
+  test(
+    "deleting a startup readOnly cluster at runtime yields 404 downstream instead of 403 at gateway edge"
+  ) {
+    val telemetry = Telemetry.noop[IO]
+    val principals = PrincipalCodec.inProcess[IO]
+
+    def domainProfile(readOnly: Boolean, version: Long): DomainClusterProfile =
+      DomainClusterProfile
+        .from(
+          cluster.id,
+          cluster.name,
+          cluster.bootstrapServers,
+          cluster.security,
+          cluster.properties,
+          cluster.admin,
+          readOnly,
+          None,
+          ProfileVersion.unsafe(version),
+          ProfileOrigin.Stored
+        )
+        .getOrElse(fail("invalid test cluster profile"))
+
+    val startupReadOnly = cluster.copy(readOnly = true)
+    val allInOneConfig = AllInOneConfig.Default.copy(
+      server = ServerConfig(Host.unsafe("127.0.0.1"), Port.unsafe(0), "/"),
+      gateway = GatewayConfig.Default.copy(readinessInterval = 1.hour),
+      clusters = List(startupReadOnly)
+    )
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      state <- SignallingRef[IO, RegistrySnapshot](
+        RegistrySnapshot(
+          Map(cluster.id -> domainProfile(readOnly = true, version = 1L)),
+          RegistryVersion.Initial.next,
+          StoreHealth.Online,
+          Instant.EPOCH
+        )
+      )
+      registry = new ClusterRegistry[IO] {
+        def snapshot = state.get
+        def list: IO[List[DomainClusterProfile]] = state.get.map(_.profiles.values.toList)
+        def refs: IO[List[DomainClusterRef]] = state.get.map(_.refs)
+        def registryVersion = state.get.map(_.version)
+        def reload = state.get
+        def resolve(id: ClusterId): IO[Either[KuiError, DomainClusterProfile]] =
+          state.get.map(
+            _.get(id).toRight(ApplicationError.NotFound("cluster", id.value, ErrorCode.ClusterNotFound))
+          )
+        def changes = state.discrete
+      }
+      meter <- telemetry.meter("allinone-deleted-readonly-test")
+      rejections <- PrincipalVerification.rejectionCounter[IO](meter)
+      clusterInterceptors <- ClusterApi.interceptors[IO](telemetry, rejections, logger)
+      clusterRoutes = ClusterApi.routes[IO](
+        registry,
+        EmptyClusterUseCases.topology,
+        EmptyClusterUseCases.brokers,
+        EmptyClusterUseCases.writes,
+        EmptyClusterUseCases.probe,
+        EmptyClusterUseCases.uiSettings,
+        CapabilityReportUseCase.constant[IO](Set.empty),
+        Nil,
+        principals,
+        rejections,
+        telemetry,
+        logger,
+        RbacGuard.allowAll[IO]
+      )
+      clusterServer = ClusterServer[IO](
+        clusterRoutes,
+        clusterInterceptors,
+        Nil,
+        IO.raiseError(new IllegalStateException("capabilities unused"))
+      )
+      _ <- (for {
+        profiles <- InProcessClusterProfiles.resource(clusterServer, telemetry, principals, logger)
+        consumerService <- ConsumerWiring.fromProfiles[IO](
+          profiles,
+          RbacPolicy.Disabled,
+          ConsumersConfig.Default.refreshInterval,
+          StreamingConfig.Default.cursorKey,
+          telemetry,
+          principals,
+          logger
+        )
+        clients = ServiceClients.of[IO](
+          List(
+            InProcessServiceClient
+              .make[IO](ConsumerApi.Id, consumerService.routes, consumerService.interceptors, principals)
+          )
+        )
+        gateway <- GatewayWiring.over[IO](
+          allInOneConfig.gatewayView,
+          telemetry,
+          logger,
+          cats.effect.kernel.Resource.pure(clients),
+          clusterFlagsFor = Some(AllInOneWiring.liveClusterFlags[IO](allInOneConfig.clusters, profiles))
+        )
+        binding <- KuiServer.resource[IO](
+          allInOneConfig.server,
+          gateway.routes,
+          gateway.interceptors,
+          logger,
+          gracefulShutdown = 10.millis
+        )
+        backend <- HttpClientFs2Backend.resource[IO]()
+      } yield (binding, backend, profiles)).use { case (binding, backend, profiles) =>
+        val baseUrl = s"http://127.0.0.1:${binding.port}"
+        val deleteUrl = Uri.unsafeParse(s"$baseUrl/api/v1/clusters/${cluster.id.value}/consumer-groups/cg-1")
+
+        def deleteGroup(cookie: String, csrf: String): IO[Response[String]] =
+          basicRequest
+            .delete(deleteUrl)
+            .header("Cookie", cookie)
+            .header(kui.contracts.HttpHeaders.Csrf, csrf)
+            .response(asStringAlways)
+            .send(backend)
+
+        for {
+          _ <- eventually(profiles.get(cluster.id))(_.exists(_.readOnly))
+          seed <- basicRequest
+            .get(Uri.unsafeParse(s"$baseUrl/api/v1/auth/me"))
+            .response(asStringAlways)
+            .send(backend)
+          cookieHeader = seed
+            .headers("Set-Cookie")
+            .map(_.takeWhile(_ != ';'))
+            .find(_.startsWith("kui_session="))
+            .getOrElse(fail(s"missing session cookie: ${seed.headers("Set-Cookie")}"))
+          csrf = io.circe.parser
+            .parse(seed.body)
+            .flatMap(_.hcursor.get[String]("csrfToken"))
+            .fold(err => fail(s"missing csrfToken in ${seed.body}: $err"), identity)
+          beforeDelete <- deleteGroup(cookieHeader, csrf)
+          // Delete the startup readOnly=true cluster at runtime.
+          _ <- state.update(prev => prev.copy(profiles = Map.empty, version = prev.version.next))
+          _ <- eventually(profiles.get(cluster.id))(_.isEmpty)
+          afterDelete <- deleteGroup(cookieHeader, csrf)
+        } yield {
+          assertEquals(beforeDelete.code.code, 403, beforeDelete.body)
+          assert(beforeDelete.body.contains("KUI-FORBIDDEN"), beforeDelete.body)
+          assertEquals(afterDelete.code.code, 404, afterDelete.body)
+          assert(afterDelete.body.contains("KUI-CLUSTER-NOT-FOUND"), afterDelete.body)
         }
       }
     } yield ()

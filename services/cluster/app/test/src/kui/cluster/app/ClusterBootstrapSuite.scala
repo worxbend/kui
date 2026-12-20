@@ -117,15 +117,26 @@ final class ClusterBootstrapSuite extends CatsEffectSuite {
   test("configurationThatCannotBecomeAProfileStopsTheProcess, with every failure named") {
     // The one failure in the chain that is about what the operator *wrote*. ADR-013's rule applies: an
     // operator who made two mistakes is told about both, in one message, rather than one restart at a time.
+    val secretCanary = "super-secret-jaas-canary-value"
     val broken = List(
-      cluster("one", "localhost:9092").copy(name = ""),
+      cluster("one", "localhost:9092").copy(
+        name = "",
+        properties = ClientProperties.fromRaw(Map("sasl.jaas.config" -> secretCanary)),
+        admin = AdminTuning.default.copy(topicChunkSize = 0)
+      ),
       cluster("two", "localhost:9093").copy(name = " ")
     )
 
     ClusterBootstrap.profilesOf[IO](broken).attempt.map {
       case Left(failure) =>
-        assert(failure.getMessage.contains("one"), failure.getMessage)
-        assert(failure.getMessage.contains("two"), failure.getMessage)
+        val msg = failure.getMessage
+        assert(msg.contains("one"), msg)
+        assert(msg.contains("two"), msg)
+        assert(msg.contains("displayName"), msg)
+        assert(msg.contains("properties"), msg)
+        assert(msg.contains("sasl.jaas.config"), msg)
+        assert(msg.contains("topicChunkSize"), msg)
+        assert(!msg.contains(secretCanary), s"secret value must not appear in startup failure: $msg")
       case Right(profiles) => fail(s"a blank display name must not produce a profile: $profiles")
     }
   }

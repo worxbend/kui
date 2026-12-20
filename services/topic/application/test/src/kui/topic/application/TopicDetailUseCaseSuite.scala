@@ -69,12 +69,48 @@ final class TopicDetailUseCaseSuite extends munit.CatsEffectSuite {
   }
 
   test("aFailedLiveReadFallsBackToTheSnapshotAndSaysSo") {
+    val expected: TopicError.Unreachable = TopicError.Unreachable("timed out", retryable = true)
     TopicDetailUseCase.make[IO](unreachable, snapshotsOf(Some(withStaleRow))).detail(cluster, orders).map {
-      case Right(Fresh.FromSnapshot(detail, taken, reason)) =>
+      case Right(fresh @ Fresh.FromSnapshot(detail, taken, reason)) =>
         assertEquals(detail.summary.name, orders)
         assertEquals(taken, at, "the badge shows when the data was seen, not when the request was made")
         assert(reason.contains("timed out"), s"the reason must survive to the screen: $reason")
+        assertEquals(fresh.cause, Some(expected))
+        assertEquals(fresh.retryable, Some(true))
       case other => fail(s"expected a snapshot fallback, got $other")
+    }
+  }
+
+  test("snapshotFallbackPreservesTypedRetryableAndNonRetryableClassification") {
+    val disconnect: TopicError.Unreachable = TopicError.Unreachable("Disconnect", retryable = true)
+    val badConfig: TopicError.Unreachable = TopicError.Unreachable("Config", retryable = false)
+
+    for {
+      retryableResult <- TopicDetailUseCase
+        .make[IO](failingWith(disconnect), snapshotsOf(Some(withStaleRow)))
+        .detail(cluster, orders)
+      permanentResult <- TopicDetailUseCase
+        .make[IO](failingWith(badConfig), snapshotsOf(Some(withStaleRow)))
+        .detail(cluster, orders)
+    } yield {
+      retryableResult match {
+        case Right(fresh: Fresh.FromSnapshot[TopicDetail]) =>
+          assertEquals(fresh.cause, Some(disconnect))
+          assertEquals(fresh.retryable, Some(true))
+          assertEquals(fresh.reason, disconnect.message)
+        case other => fail(s"expected retryable snapshot fallback, got $other")
+      }
+      permanentResult match {
+        case Right(fresh: Fresh.FromSnapshot[TopicDetail]) =>
+          assertEquals(fresh.cause, Some(badConfig))
+          assertEquals(fresh.retryable, Some(false))
+          assertEquals(fresh.reason, badConfig.message)
+        case other => fail(s"expected non-retryable snapshot fallback, got $other")
+      }
+
+      val legacy = Fresh.FromSnapshot(live, at, "rendered reason only")
+      assertEquals(legacy.cause, None)
+      assertEquals(legacy.retryable, None)
     }
   }
 

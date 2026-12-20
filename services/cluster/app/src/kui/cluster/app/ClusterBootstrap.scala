@@ -35,6 +35,7 @@ import kui.http.health.ReadinessCheck
 import kui.kafka.admin.KafkaClusterAdmin
 import kui.kafka.{AdminClientPool, AdminMetrics}
 import kui.kernel.ClusterId
+import kui.kernel.error.DomainError
 import kui.observability.Telemetry
 
 /** The ordered startup of ADR-042, as one `Resource`.
@@ -296,7 +297,19 @@ object ClusterBootstrap {
         version = ProfileVersion.Static,
         origin = ProfileOrigin.Static
       )
-      .leftMap(error => s"  - ${cluster.id.value}: ${error.message}")
+      .leftMap(error => s"  - ${cluster.id.value}: ${formatDomainError(error)}")
+
+  private def formatDomainError(error: DomainError): String =
+    if error.details.isEmpty then error.message
+    else {
+      val details = error.details
+        .map { detail =>
+          val rendered = detail.restrictions.mkString(", ")
+          detail.field.fold(rendered)(field => s"$field: $rendered")
+        }
+        .mkString("; ")
+      s"${error.message}: $details"
+    }
 
   /** The store's contribution to a resolved snapshot: every cluster that did not come from configuration
     * alone, at its stored version. This is what a change listener must already know when it starts.

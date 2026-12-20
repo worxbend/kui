@@ -82,9 +82,17 @@ object TopicSections {
     */
   def ofFresh[A, B](fresh: Fresh[A], at: Instant)(render: A => B): Section[B] = fresh match {
     case Fresh.Live(value) => Section.Ok(render(value), at)
-    case Fresh.FromSnapshot(value, scrapedAt, reason) =>
-      Section.Stale(render(value), scrapedAt, reasonFor(reason))
+    case snapshot @ Fresh.FromSnapshot(value, scrapedAt, _) =>
+      Section.Stale(render(value), scrapedAt, fallbackReason(snapshot))
   }
+
+  /** Classifies a snapshot fallback's failure, preferring the typed retryability classification over text
+    * matching so retryable Kafka failures such as `Disconnect` or `Network` are reported as
+    * [[ReasonCode.UpstreamTimeout]] rather than collapsed to [[ReasonCode.UpstreamUnavailable]].
+    */
+  def fallbackReason(snapshot: Fresh.FromSnapshot[?]): ReasonCode =
+    if snapshot.retryable.contains(true) then ReasonCode.UpstreamTimeout
+    else reasonFor(snapshot.reason)
 
   /** Why a section is not `Ok`, from the error that made it so.
     *

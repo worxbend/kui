@@ -29,12 +29,10 @@ final class CachingSchemaRegistrySuite extends KuiIOSuite {
   private val schema: RegistrySchema =
     RegistrySchema(42, SchemaType.Avro, """{"type":"string"}""")
 
-  /** Short enough that the case costs a fraction of a second, long enough that the two lookups before the
-    * sleep cannot straddle it. The margin is an order of magnitude in both directions: expiry is decided
-    * against `Clock[IO].monotonic`, which only moves forwards, so the failure this case can produce is a true
-    * one.
+  /** Realistic TTL driven under `TestControl`, so expiry boundary assertions take virtual time rather than
+    * sleeping on the wall clock or risking GC-pause flakes.
     */
-  private val ttl: FiniteDuration = 50.millis
+  private val ttl: FiniteDuration = 30.seconds
 
   private def config: SchemaRegistryConfig =
     SchemaRegistryConfig(
@@ -80,42 +78,53 @@ final class CachingSchemaRegistrySuite extends KuiIOSuite {
     CachingSchemaRegistry.resource[IO](new Counting(calls), config, cluster, CacheMetrics.noop[IO])
 
   test("the latest version of a subject is asked for again once its TTL has passed") {
-    for {
+    val program = for {
       calls <- Ref.of[IO, Int](0)
-      _ <- cached(calls).use { registry =>
+      counts <- cached(calls).use { registry =>
         for {
           _ <- registry.latestForSubject("orders-value")
+          _ <- IO.sleep(ttl - 1.milli)
           _ <- registry.latestForSubject("orders-value")
-          served <- calls.get
-          _ <- IO.sleep(ttl * 10)
+          beforeExpiry <- calls.get
+          _ <- IO.sleep(2.millis)
           _ <- registry.latestForSubject("orders-value")
-          renewed <- calls.get
-        } yield {
-          assertEquals(served, 1, clue = "the second lookup inside the TTL was not served from the cache")
-          assertEquals(
-            renewed,
-            2,
-            clue = "the latest version of a subject was reused after its TTL: a produce form would " +
-              "keep validating against a schema the topic has moved past"
-          )
-        }
+          afterExpiry <- calls.get
+        } yield (beforeExpiry, afterExpiry)
       }
-    } yield ()
+    } yield counts
+
+    TestControl.executeEmbed(program).map { (beforeExpiry, afterExpiry) =>
+      assertEquals(
+        beforeExpiry,
+        1,
+        clue = "the lookup just before the TTL boundary was not served from the cache"
+      )
+      assertEquals(
+        afterExpiry,
+        2,
+        clue = "the latest version of a subject was reused after its TTL: a produce form would " +
+          "keep validating against a schema the topic has moved past"
+      )
+    }
   }
 
   test("a schema fetched by its id is never re-fetched, because an id is immutable") {
     // The other side of the asymmetry, so the case above cannot be satisfied by expiring both caches.
-    for {
+    val program = for {
       calls <- Ref.of[IO, Int](0)
-      _ <- cached(calls).use { registry =>
+      made <- cached(calls).use { registry =>
         for {
           _ <- registry.schemaById(42)
           _ <- IO.sleep(ttl * 10)
           _ <- registry.schemaById(42)
-          made <- calls.get
-        } yield assertEquals(made, 1, clue = "a schema id was asked about twice")
+          callsMade <- calls.get
+        } yield callsMade
       }
-    } yield ()
+    } yield made
+
+    TestControl.executeEmbed(program).map { made =>
+      assertEquals(made, 1, clue = "a schema id was asked about twice")
+    }
   }
 
   test("concurrent cache misses for one schema make one registry call") {

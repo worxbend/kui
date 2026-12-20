@@ -1,5 +1,6 @@
 package kui.gateway.application.client
 
+import cats.effect.kernel.Resource
 import fs2.Stream
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.tapir.{Endpoint, PublicEndpoint}
@@ -106,4 +107,14 @@ trait ServiceClient[F[_]] {
     * truthful answer rather than a stub.
     */
   def circuitStates: Stream[F, CircuitEvent]
+
+  /** The same circuit-breaker transition stream, acquired as a `Resource` whose subscription is registered
+    * before the resource yields.
+    *
+    * Defaults to wrapping [[circuitStates]] for backwards compatibility with test fakes and custom
+    * implementations. Transport implementations such as `SttpServiceClient` override this to register their
+    * `Topic` subscription synchronously during startup so early `Open` transitions cannot be missed.
+    */
+  def subscribedCircuitStates: Resource[F, Stream[F, CircuitEvent]] =
+    Resource.pure(circuitStates)
 }

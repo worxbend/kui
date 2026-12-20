@@ -61,9 +61,13 @@ object TrackRoutes {
                 case Right(query) =>
                   track
                     .track(query, budget)
+                    .takeThrough {
+                      case TrackEvent.Failed(_) => false
+                      case _ => true
+                    }
                     .compile
-                    .toList
-                    .map(collect)
+                    .fold(CollectAcc.empty)(_.step(_))
+                    .map(_.toResult)
               }
           }
       }
@@ -76,21 +80,49 @@ object TrackRoutes {
     * engineer who is told "not found" by a scan that actually broke will go and look in the wrong place.
     */
   private[api] def collect(events: List[TrackEvent]): Either[KuiError, TrackResultDto] =
-    events.collectFirst { case TrackEvent.Failed(error) => error } match {
-      case Some(error) => Left(error)
-      case None =>
-        val hits = events.collect { case TrackEvent.Hit(hit) => hit }
-        val ending = events.collectFirst { case finished: TrackEvent.Finished => finished }
+    events.foldLeft(CollectAcc.empty)(_.step(_)).toResult
 
-        Right(
-          TrackResultDto(
-            hits = hits.map(hit => TrackHitDto(hit.topic, MessageMapping.message(hit.record))),
-            scanned = ending.fold(0L)(_.read),
-            matched = ending.fold(hits.size.toLong)(_.matched),
-            truncated = ending.exists(_.truncated)
+  final private case class CollectAcc(
+      hitsRev: List[TrackHitDto],
+      hitCount: Long,
+      finished: Option[TrackEvent.Finished],
+      failed: Option[KuiError]
+  ) {
+    def step(event: TrackEvent): CollectAcc =
+      if failed.isDefined then this
+      else
+        event match {
+          case TrackEvent.Failed(error) =>
+            copy(hitsRev = Nil, hitCount = 0L, finished = None, failed = Some(error))
+          case TrackEvent.Hit(hit) =>
+            copy(
+              hitsRev = TrackHitDto(hit.topic, MessageMapping.message(hit.record)) :: hitsRev,
+              hitCount = hitCount + 1L
+            )
+          case done: TrackEvent.Finished =>
+            if finished.isDefined then this else copy(finished = Some(done))
+          case _: TrackEvent.Scanned =>
+            this
+        }
+
+    def toResult: Either[KuiError, TrackResultDto] =
+      failed match {
+        case Some(error) => Left(error)
+        case None =>
+          Right(
+            TrackResultDto(
+              hits = hitsRev.reverse,
+              scanned = finished.fold(0L)(_.read),
+              matched = finished.fold(hitCount)(_.matched),
+              truncated = finished.exists(_.truncated)
+            )
           )
-        )
-    }
+      }
+  }
+
+  private object CollectAcc {
+    val empty: CollectAcc = CollectAcc(Nil, 0L, None, None)
+  }
 
   /** The request document, as the domain's bounded query. */
   private def queryFor(cluster: ClusterId, request: TrackQueryDto): Either[KuiError, TrackQuery] =

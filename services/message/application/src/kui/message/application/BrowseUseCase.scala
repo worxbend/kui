@@ -2,6 +2,7 @@ package kui.message.application
 
 import java.util.Locale
 
+import scala.annotation.tailrec
 import scala.concurrent.duration.{Duration, FiniteDuration}
 
 import cats.data.NonEmptySet
@@ -251,24 +252,27 @@ object BrowseUseCase {
           budget: PollBudget,
           filter: Option[CompiledFilter[F]],
           mask: RecordMask
-      ): Stream[F, BrowseEvent] =
+      ): Stream[F, BrowseEvent] = {
+        val needle = request.stringFilter.map(PreparedNeedle.of)
         Stream.emit(BrowseEvent.Phase(ReadingRecords)) ++
           Stream
             .eval((Clock[F].monotonic, Ref.of[F, State](State.empty)).tupled)
             .flatMap { case (startedAt, state) =>
-              records(request, budget, state, filter, mask, startedAt) ++ ending(
+              records(request, budget, state, needle, filter, mask, startedAt) ++ ending(
                 request,
                 budget,
                 state,
                 startedAt
               )
             }
+      }
 
       /** The record events, and the progress events between them. */
       private def records(
           request: BrowseRequest,
           budget: PollBudget,
           state: Ref[F, State],
+          needle: Option[PreparedNeedle],
           filter: Option[CompiledFilter[F]],
           mask: RecordMask,
           startedAt: FiniteDuration
@@ -281,7 +285,7 @@ object BrowseUseCase {
             case ScanEvent.Completed(reason) =>
               state.update(_.copy(completion = Some(reason))).as(Step.stop)
             case ScanEvent.Record(raw) =>
-              deliver(request, budget, state, raw, filter, mask, startedAt)
+              deliver(request, budget, state, raw, needle, filter, mask, startedAt)
           }
           .takeThrough(_.more)
           .flatMap(step => Stream.chunk(step.events))
@@ -292,6 +296,7 @@ object BrowseUseCase {
           budget: PollBudget,
           state: Ref[F, State],
           raw: RawRecord,
+          needle: Option[PreparedNeedle],
           filter: Option[CompiledFilter[F]],
           mask: RecordMask,
           startedAt: FiniteDuration
@@ -302,7 +307,7 @@ object BrowseUseCase {
           // hand, and the expression is a program. A record the substring rejected is never handed to the
           // engine, which is what keeps a smart filter's cost proportional to what it is asked about.
           verdict <-
-            if matches(request, record) then verdictOf(filter, record)
+            if matchesNeedle(needle, record) then verdictOf(filter, record)
             else FilterVerdict.DidNotMatch.pure[F]
           matched = verdict == FilterVerdict.Matched
           next <- state.updateAndGet(_.saw(raw, matched, failed(verdict)))
@@ -519,17 +524,85 @@ object BrowseUseCase {
     * which is most of them.
     */
   def matches(request: BrowseRequest, record: DecodedRecord): Boolean =
-    request.stringFilter match {
+    matchesNeedle(request.stringFilter.map(PreparedNeedle.of), record)
+
+  private def matchesNeedle(needle: Option[PreparedNeedle], record: DecodedRecord): Boolean =
+    needle match {
       case None => true
-      case Some(needle) =>
-        val wanted = needle.toLowerCase(Locale.ROOT)
-        record.key.text.toLowerCase(Locale.ROOT).contains(wanted) ||
-        record.value.text.toLowerCase(Locale.ROOT).contains(wanted) ||
-        record.headers.exists(header =>
-          header.key.toLowerCase(Locale.ROOT).contains(wanted) ||
-            header.value.toLowerCase(Locale.ROOT).contains(wanted)
-        )
+      case Some(prepared) =>
+        prepared.matches(record.key.text) ||
+        prepared.matches(record.value.text) ||
+        record.headers.exists(header => prepared.matches(header.key) || prepared.matches(header.value))
     }
+
+  /** Precomputed case-insensitive needle for a browse.
+    *
+    * Most needles and payloads are pure ASCII, where scanning in place avoids allocating lowercased copies of
+    * every key, value, and header on the hot path. Whenever either side contains a non-ASCII character (`>=
+    * 128`), matching falls back to `toLowerCase(Locale.ROOT).contains` so full Unicode case folding (such as
+    * `\u0130`, `\u212a`, and `\u00df`) stays exact.
+    */
+  final private case class PreparedNeedle(lower: String, ascii: Boolean) {
+    def matches(haystack: String): Boolean =
+      if ascii then containsAsciiIgnoreCase(haystack, lower)
+      else haystack.toLowerCase(Locale.ROOT).contains(lower)
+  }
+
+  private object PreparedNeedle {
+    def of(needle: String): PreparedNeedle = {
+      val lower = needle.toLowerCase(Locale.ROOT)
+      PreparedNeedle(lower, isAscii(lower))
+    }
+  }
+
+  private def isAscii(value: String): Boolean = {
+    @tailrec
+    def loop(index: Int): Boolean =
+      if index >= value.length then true
+      else if value.charAt(index) >= 128 then false
+      else loop(index + 1)
+
+    loop(0)
+  }
+
+  private def asciiLower(c: Char): Char =
+    if c >= 'A' && c <= 'Z' then (c + 32).toChar else c
+
+  private def containsAsciiIgnoreCase(haystack: String, lowerNeedle: String): Boolean = {
+    val needleLength = lowerNeedle.length
+    if needleLength == 0 then true
+    else {
+      val haystackLength = haystack.length
+      val first = lowerNeedle.charAt(0)
+
+      @tailrec
+      def matchAt(start: Int, offset: Int): Int =
+        if offset == needleLength then 1
+        else {
+          val c = haystack.charAt(start + offset)
+          if c >= 128 then -1
+          else if asciiLower(c) == lowerNeedle.charAt(offset) then matchAt(start, offset + 1)
+          else 0
+        }
+
+      @tailrec
+      def scan(index: Int): Boolean =
+        if index >= haystackLength then false
+        else {
+          val c = haystack.charAt(index)
+          if c >= 128 then haystack.toLowerCase(Locale.ROOT).contains(lowerNeedle)
+          else if index <= haystackLength - needleLength && asciiLower(c) == first then
+            matchAt(index, 1) match {
+              case 1 => true
+              case -1 => haystack.toLowerCase(Locale.ROOT).contains(lowerNeedle)
+              case _ => scan(index + 1)
+            }
+          else scan(index + 1)
+        }
+
+      scan(0)
+    }
+  }
 
   /** A header's bytes as text.
     *

@@ -7,7 +7,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration.{Duration, DurationInt}
 
 import cats.effect.IO
-import cats.effect.kernel.Ref
+import cats.effect.kernel.{Deferred, Ref}
 import cats.effect.testkit.TestControl
 import cats.syntax.all.*
 import fs2.Stream
@@ -15,9 +15,12 @@ import io.circe.parser.decode
 import io.circe.{Decoder, Encoder, Json}
 import munit.CatsEffectSuite
 import org.typelevel.otel4s.oteljava.testkit.trace.TracesTestkit
+import sttp.capabilities.Effect
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.impl.cats.implicits.*
 import sttp.client4.testing.{ResponseStub, StreamBackendStub}
+import sttp.client4.wrappers.DelegateBackend
+import sttp.client4.{GenericRequest, Response, StreamBackend}
 import sttp.model.StatusCode
 import sttp.tapir.*
 import sttp.tapir.json.circe.jsonBody
@@ -858,6 +861,113 @@ final class SttpServiceClientSuite extends CatsEffectSuite {
         assertEquals(cause, "ConnectException")
         assert(!cause.contains("service-secret"), cause)
       case other => fail(s"expected Left(InfrastructureError.Unreachable(\"topic\", ...)), got $other")
+    }
+  }
+
+  test("streamBytes closes an unconsumed streaming body when header open races with timeout") {
+    val endpoint = AlertsStreamEndpoint.endpoint[IO]
+    val openTimeout = 200.millis
+
+    val program = for {
+      closed <- Ref.of[IO, Int](0)
+      baseBackend =
+        StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+          .thenRespondF { _ =>
+            val body: Stream[IO, Byte] = Stream.never[IO].onFinalize(closed.update(_ + 1))
+            IO.pure(ResponseStub.adjust(body, StatusCode.Ok))
+          }
+      // Wrap `send` itself in `uncancelable` so the response completes with `Outcome.Succeeded` even after
+      // the timeout timer wins the race, exercising the raced-response cleanup path deterministically.
+      racingBackend = new DelegateBackend[IO, Fs2Streams[IO]](baseBackend)
+        with StreamBackend[IO, Fs2Streams[IO]] {
+        override def send[T](request: GenericRequest[T, Fs2Streams[IO] & Effect[IO]]): IO[Response[T]] =
+          IO.uncancelable(_ => IO.sleep(openTimeout + 50.millis) *> baseBackend.send(request))
+      }
+      client = SttpServiceClient.over[IO](
+        Fixture.Cluster,
+        "http://cluster.in-process",
+        PrincipalCodec.inProcess[IO],
+        racingBackend,
+        callTimeout = openTimeout
+      )
+      outcome <- client.streamBytes(endpoint, cluster)(Fixture.context(Some(cluster))).compile.drain.attempt
+      closeCount <- closed.get
+    } yield (outcome, closeCount)
+
+    TestControl.executeEmbed(program).map { case (outcome, closeCount) =>
+      assertEquals(
+        outcome,
+        Left(
+          SttpServiceClient.UpstreamRejection(
+            InfrastructureError.Timeout(Fixture.Cluster.value, openTimeout.toMillis)
+          )
+        )
+      )
+      assertEquals(closeCount, 1, "raced streaming response body must be finalized exactly once")
+    }
+  }
+
+  test(
+    "streamBytes closes an unconsumed body on cancel-before-pull and avoids double-close on normal cancel"
+  ) {
+    val endpoint = AlertsStreamEndpoint.endpoint[IO]
+
+    val program = for {
+      cancelBeforePullClosed <- Ref.of[IO, Int](0)
+      sendEntered <- Deferred[IO, Unit]
+      baseCancelBackend =
+        StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+          .thenRespondF { _ =>
+            val body: Stream[IO, Byte] =
+              Stream.never[IO].onFinalize(cancelBeforePullClosed.update(_ + 1))
+            IO.pure(ResponseStub.adjust(body, StatusCode.Ok))
+          }
+      cancelBeforePullBackend = new DelegateBackend[IO, Fs2Streams[IO]](baseCancelBackend)
+        with StreamBackend[IO, Fs2Streams[IO]] {
+        override def send[T](request: GenericRequest[T, Fs2Streams[IO] & Effect[IO]]): IO[Response[T]] =
+          IO.uncancelable(_ =>
+            sendEntered.complete(()) *> IO.sleep(50.millis) *> baseCancelBackend.send(request)
+          )
+      }
+      client1 = SttpServiceClient.over[IO](
+        Fixture.Cluster,
+        "http://cluster.in-process",
+        PrincipalCodec.inProcess[IO],
+        cancelBeforePullBackend,
+        callTimeout = 5.seconds
+      )
+      fiber <- client1.streamBytes(endpoint, cluster)(Fixture.context(Some(cluster))).compile.drain.start
+      _ <- sendEntered.get
+      _ <- fiber.cancel
+      beforePullCount <- cancelBeforePullClosed.get
+
+      normalClosed <- Ref.of[IO, Int](0)
+      normalBackend =
+        StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+          .thenRespondF { _ =>
+            val body: Stream[IO, Byte] =
+              (Stream.emit[IO, Byte]('a'.toByte) ++ Stream.never[IO]).onFinalize(normalClosed.update(_ + 1))
+            IO.pure(ResponseStub.adjust(body, StatusCode.Ok))
+          }
+      client2 = SttpServiceClient.over[IO](
+        Fixture.Cluster,
+        "http://cluster.in-process",
+        PrincipalCodec.inProcess[IO],
+        normalBackend,
+        callTimeout = 5.seconds
+      )
+      pulled <- client2
+        .streamBytes(endpoint, cluster)(Fixture.context(Some(cluster)))
+        .take(1)
+        .compile
+        .toList
+      normalCount <- normalClosed.get
+    } yield (beforePullCount, pulled, normalCount)
+
+    TestControl.executeEmbed(program).map { case (beforePullCount, pulled, normalCount) =>
+      assertEquals(beforePullCount, 1, "unconsumed streaming body must be finalized on cancel-before-pull")
+      assertEquals(pulled, List('a'.toByte))
+      assertEquals(normalCount, 1, "consumed streaming body must be finalized exactly once")
     }
   }
 }

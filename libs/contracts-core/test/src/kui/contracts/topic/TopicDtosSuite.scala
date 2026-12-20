@@ -111,16 +111,33 @@ final class TopicDtosSuite extends FunSuite {
 
   test("aSensitiveConfigEntryHasNoValueOnTheWireAndRedactsToString") {
     // Not masked — absent. A mask on the wire is still a value a proxy has written to a log.
-    val sensitive = configEntry.copy(name = "ssl.key.password", value = Some("hunter2"), sensitive = true)
+    val sensitive = configEntry.copy(
+      name = "ssl.key.password",
+      value = Some("hunter2"),
+      defaultValue = Some("default-hunter2"),
+      sensitive = true
+    )
     val json = sensitive.asJson.noSpaces
     assert(json.contains("\"value\":null"), json)
+    assert(json.contains("\"defaultValue\":null"), json)
     assert(!json.contains("hunter2"), json)
+    assert(!json.contains("default-hunter2"), json)
     assertEquals(parse(json).flatMap(_.as[TopicConfigEntryDto]).map(_.value), Right(None))
+    assertEquals(parse(json).flatMap(_.as[TopicConfigEntryDto]).map(_.defaultValue), Right(None))
 
     val rendered = sensitive.toString
     assert(!rendered.contains("hunter2"), s"toString leaked sensitive value: $rendered")
+    assert(!rendered.contains("default-hunter2"), s"toString leaked sensitive defaultValue: $rendered")
     assert(rendered.contains(kui.kernel.Secret.Redacted), rendered)
     assert(configEntry.toString.contains("604800000"), configEntry.toString)
+
+    val rogueJson =
+      """{"name":"ssl.key.password","value":"hunter2","defaultValue":"default-hunter2",
+        |"source":"dynamic-topic","sensitive":true,"readOnly":true,"documentation":null}""".stripMargin
+    val decoded = parse(rogueJson).flatMap(_.as[TopicConfigEntryDto])
+    assertEquals(decoded.map(_.value), Right(None))
+    assertEquals(decoded.map(_.defaultValue), Right(None))
+    assertEquals(decoded.map(_.sensitive), Right(true))
   }
 
   test("unknownConfigSourceStringsDecode") {

@@ -1,14 +1,24 @@
 package kui.alerts.application
 
+import java.time.Instant
+
 import cats.effect.kernel.Clock
 import cats.syntax.all.*
 import cats.{Applicative, Monad}
+import fs2.Stream
 
 import kui.alerts.domain.{AlertEvent, AlertEventId}
 import kui.kernel.ClusterId
 import kui.kernel.error.KuiError
 import kui.security.Principal
 import kui.security.audit.AuditPrincipal
+
+/** One change notification for a cluster's alert feed, carrying the open count read back at `at`. */
+final case class AlertChange(cluster: ClusterId, openCount: Int, at: Instant)
+
+object AlertChange {
+  given CanEqual[AlertChange, AlertChange] = CanEqual.derived
+}
 
 /** What an acknowledgement answers.
   *
@@ -57,6 +67,20 @@ trait AlertUseCases[F[_]] {
   def validateCluster(cluster: ClusterId)(using applicative: Applicative[F]): F[Either[KuiError, Unit]] = {
     val _ = cluster
     applicative.pure(().asRight[KuiError])
+  }
+
+  /** Validates `cluster` and opens its change notification stream for `principal`.
+    *
+    * Each emitted element is either the cluster's current open count read back with `markRead = None` (so
+    * watching the stream never clears a principal's bell) or a typed [[KuiError]] from the backing store.
+    * Unknown clusters fail before opening the stream.
+    */
+  def changeStream(
+      principal: Principal,
+      cluster: ClusterId
+  )(using applicative: Applicative[F]): F[Either[KuiError, Stream[F, Either[KuiError, AlertChange]]]] = {
+    val _ = (principal, cluster)
+    applicative.pure(Stream.empty.asRight[KuiError])
   }
 }
 
@@ -114,5 +138,23 @@ object AlertUseCases {
           cluster: ClusterId
       )(using applicative: Applicative[F]): F[Either[KuiError, Unit]] =
         applicative.map(profiles.profileOf(cluster))(_.void)
+
+      override def changeStream(
+          principal: Principal,
+          cluster: ClusterId
+      )(using applicative: Applicative[F]): F[Either[KuiError, Stream[F, Either[KuiError, AlertChange]]]] =
+        applicative.map(profiles.profileOf(cluster)) {
+          case Left(error) => error.asLeft[Stream[F, Either[KuiError, AlertChange]]]
+          case Right(_) =>
+            store.changes
+              .filter(_ == cluster)
+              .evalMap(changed =>
+                for {
+                  now <- Clock[F].realTimeInstant
+                  feed <- store.feedResult(changed, principal, 0, None)
+                } yield feed.map(answer => AlertChange(changed, answer.openCount, now))
+              )
+              .asRight[KuiError]
+        }
     }
 }

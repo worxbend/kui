@@ -340,6 +340,54 @@ final class ResendRoutesSuite extends KuiIOSuite {
     }
   }
 
+  test("multi-range resend preserves exact order of per-record failures and range failures") {
+    val count = 40
+    val outcomes: List[Either[KuiError, ResendResult]] = (0 until count).toList.map { index =>
+      if index % 2 == 0 then
+        Right(
+          ResendResult(
+            read = 3L,
+            produced = 1L,
+            failures = List(
+              ResendFailure(
+                Offset.unsafe(10L),
+                ApplicationError.Refused(ErrorCode.InvalidState, s"rec-$index-a")
+              ),
+              ResendFailure(
+                Offset.unsafe(12L),
+                ApplicationError.Refused(ErrorCode.InvalidState, s"rec-$index-b")
+              )
+            )
+          )
+        )
+      else Left(ApplicationError.Refused(ErrorCode.InvalidState, s"range-$index"))
+    }
+
+    run(outcomes).map { (response, calls) =>
+      assertEquals(response.code.code, 200, response.body)
+      assertEquals(calls, (0 until count).toList)
+      val receipt = decode[ResendResultDto](response.body).toOption.get
+      assertEquals(receipt.read, (count / 2) * 3L)
+      assertEquals(receipt.written, (count / 2).toLong)
+      val expectedRecordFailures = (0 until count by 2).toList.flatMap(index =>
+        List(
+          (PartitionId.unsafe(index), Offset.unsafe(10L), s"rec-$index-a"),
+          (PartitionId.unsafe(index), Offset.unsafe(12L), s"rec-$index-b")
+        )
+      )
+      assertEquals(
+        receipt.failures.map(f => (f.partition, f.offset, f.error)),
+        expectedRecordFailures
+      )
+      val expectedRangeFailures =
+        (1 until count by 2).toList.map(index => (PartitionId.unsafe(index), s"range-$index"))
+      assertEquals(
+        receipt.rangeFailures.map(f => (f.range.partition, f.error)),
+        expectedRangeFailures
+      )
+    }
+  }
+
   test("MessageApi.routes enforces custom RouteLimits.resend and shares application DefaultBudget") {
     assertEquals(MessageRoutes.DefaultBudget, BrowseUseCase.DefaultBudget)
     assertEquals(TrackRoutes.DefaultBudget, BrowseUseCase.DefaultBudget)

@@ -46,27 +46,29 @@ final class CapabilitySignals[F[_]: Async] private (
     */
   def update(key: CapabilityKey)(observe: CapabilityInputs => CapabilityInputs): F[Unit] =
     lock.permit.surround {
-      for {
-        inputs <- store.updateAndGet(current =>
-          current.updated(key, observe(current.getOrElse(key, CapabilityInputs.unknown)))
-        )
-        now <- Clock[F].realTimeInstant
-        previous <- registry.snapshot.map(_.get(key))
-        current = inputs.getOrElse(key, CapabilityInputs.unknown)
-        folded = CapabilityFold.fold(
-          previous,
-          current,
-          now,
-          config.degradedP95Threshold
-        )
-        // The name travels with the state because the registry is where the browser reads both. A cluster
-        // key's name is the display name the owning service reported for it; a service-wide key has none.
-        _ <- registry.report(
-          key,
-          folded,
-          current.serviceReport.flatMap(_.name)
-        )
-      } yield ()
+      Async[F].uncancelable { _ =>
+        for {
+          inputs <- store.updateAndGet(current =>
+            current.updated(key, observe(current.getOrElse(key, CapabilityInputs.unknown)))
+          )
+          now <- Clock[F].realTimeInstant
+          previous <- registry.snapshot.map(_.get(key))
+          current = inputs.getOrElse(key, CapabilityInputs.unknown)
+          folded = CapabilityFold.fold(
+            previous,
+            current,
+            now,
+            config.degradedP95Threshold
+          )
+          // The name travels with the state because the registry is where the browser reads both. A cluster
+          // key's name is the display name the owning service reported for it; a service-wide key has none.
+          _ <- registry.report(
+            key,
+            folded,
+            current.serviceReport.flatMap(_.name)
+          )
+        } yield ()
+      }
     }
 
   /** The service-wide key of one service, for the callers that only ever mean that one. */

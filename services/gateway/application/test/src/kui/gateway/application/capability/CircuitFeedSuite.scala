@@ -19,9 +19,9 @@ import kui.contracts.capability.{
 }
 import kui.gateway.application.client.{CallContext, ServiceClient, ServiceClients, StubServiceClient}
 import kui.http.sse.SseEvent
-import kui.http.upstream.{CircuitEvent, CircuitState}
-import kui.kernel.ServiceId
+import kui.http.upstream.{CircuitBreaker, CircuitEvent, CircuitState}
 import kui.kernel.error.KuiError
+import kui.kernel.{PositiveInt, ServiceId}
 import kui.testkit.fakes.FakeStructuredLogger
 
 /** That an open circuit reaches the user.
@@ -191,6 +191,129 @@ final class CircuitFeedSuite extends CatsEffectSuite {
     TestControl.executeEmbed(program).map { warnings =>
       assertEquals(warnings.size, 1, warnings.toString)
       assertEquals(warnings.head.throwable.map(_.getMessage), Some("circuit stream died"))
+    }
+  }
+
+  test("a failing client circuit stream is isolated and never cancels sibling client feeds") {
+    val topic = ServiceId.unsafe("topic")
+    val topicKey = CapabilityKey(topic, None)
+    val failingClient = new ServiceClient[IO] {
+      val service: ServiceId = cluster
+      def circuitStates: Stream[IO, CircuitEvent] =
+        Stream.raiseError[IO](new RuntimeException("cluster feed failed"))
+      def call[I, O](
+          endpoint: sttp.tapir.Endpoint[kui.security.SignedPrincipal, I, kui.contracts.ErrorEnvelope, O, Any],
+          input: I
+      )(ctx: CallContext): IO[Either[KuiError, O]] =
+        IO.raiseError(new UnsupportedOperationException("unused"))
+      def callPublic[I, O](
+          endpoint: sttp.tapir.PublicEndpoint[I, kui.contracts.ErrorEnvelope, O, Any],
+          input: I
+      )(ctx: CallContext): IO[Either[KuiError, O]] =
+        IO.raiseError(new UnsupportedOperationException("unused"))
+      def stream[I](
+          endpoint: sttp.tapir.Endpoint[
+            kui.security.SignedPrincipal,
+            I,
+            kui.contracts.ErrorEnvelope,
+            Stream[IO, Byte],
+            sttp.capabilities.fs2.Fs2Streams[IO]
+          ],
+          input: I
+      )(ctx: CallContext): Stream[IO, SseEvent] = Stream.empty
+    }
+
+    val program = StubServiceClient[IO](topic).flatMap { healthyTopic =>
+      for {
+        logger <- FakeStructuredLogger[IO]
+        outcome <- (for {
+          registry <- CapabilityRegistry.resource[IO](
+            RegistryConfig.Default.copy(debounce = 1.millisecond),
+            kui.observability.Telemetry.noop[IO],
+            logger
+          )
+          signals <- Resource.eval(
+            CapabilitySignals.make[IO](RegistryConfig.Default, registry, List(cluster, topic))
+          )
+          _ <- CircuitFeed.resource[IO](ServiceClients.of(List(failingClient, healthyTopic)), signals, logger)
+        } yield registry).use { registry =>
+          for {
+            _ <- IO.sleep(100.millis)
+            _ <- healthyTopic.circuit(
+              CircuitEvent(topic.value, CircuitState.Open, Instant.EPOCH, Some("connection refused"))
+            )
+            _ <- IO.sleep(1.second)
+            topicState <- registry.state(topicKey)
+            warnings <- logger.entries.map(_.filter(_.level == "warn"))
+          } yield (topicState, warnings)
+        }
+      } yield outcome
+    }
+
+    TestControl.executeEmbed(program).map { case (topicState, warnings) =>
+      topicState match {
+        case CapabilityState.Unavailable(reason, _, _) => assertEquals(reason, ReasonCode.CircuitOpen)
+        case other => fail(s"sibling topic feed was killed by cluster feed failure: $other")
+      }
+      assertEquals(warnings.size, 1, warnings.toString)
+      assertEquals(warnings.head.context.get("service"), Some(cluster.value))
+    }
+  }
+
+  test("Topic-backed subscribedCircuitStates receives an Open transition emitted immediately after startup") {
+    val program = for {
+      logger <- FakeStructuredLogger[IO]
+      breaker <- CircuitBreaker.make[IO](cluster.value, PositiveInt.unsafe(1), 30.seconds)
+      topicBackedClient = new ServiceClient[IO] {
+        val service: ServiceId = cluster
+        def circuitStates: Stream[IO, CircuitEvent] = breaker.events
+        override def subscribedCircuitStates: Resource[IO, Stream[IO, CircuitEvent]] = breaker.subscribed
+        def call[I, O](
+            endpoint: sttp.tapir.Endpoint[
+              kui.security.SignedPrincipal,
+              I,
+              kui.contracts.ErrorEnvelope,
+              O,
+              Any
+            ],
+            input: I
+        )(ctx: CallContext): IO[Either[KuiError, O]] =
+          IO.raiseError(new UnsupportedOperationException("unused"))
+        def callPublic[I, O](
+            endpoint: sttp.tapir.PublicEndpoint[I, kui.contracts.ErrorEnvelope, O, Any],
+            input: I
+        )(ctx: CallContext): IO[Either[KuiError, O]] =
+          IO.raiseError(new UnsupportedOperationException("unused"))
+        def stream[I](
+            endpoint: sttp.tapir.Endpoint[
+              kui.security.SignedPrincipal,
+              I,
+              kui.contracts.ErrorEnvelope,
+              Stream[IO, Byte],
+              sttp.capabilities.fs2.Fs2Streams[IO]
+            ],
+            input: I
+        )(ctx: CallContext): Stream[IO, SseEvent] = Stream.empty
+      }
+      state <- (for {
+        registry <- CapabilityRegistry.resource[IO](
+          RegistryConfig.Default.copy(debounce = 1.millisecond),
+          kui.observability.Telemetry.noop[IO],
+          logger
+        )
+        signals <- Resource.eval(CapabilitySignals.make[IO](RegistryConfig.Default, registry, List(cluster)))
+        _ <- CircuitFeed.resource[IO](ServiceClients.of(List(topicBackedClient)), signals, logger)
+      } yield registry).use { registry =>
+        // Trip the breaker immediately with zero sleep: subscription must already be registered.
+        breaker.protect(IO.raiseError[Unit](new RuntimeException("upstream down"))).attempt *>
+          IO.sleep(1.second) *>
+          registry.state(key)
+      }
+    } yield state
+
+    TestControl.executeEmbed(program).map {
+      case CapabilityState.Unavailable(reason, _, _) => assertEquals(reason, ReasonCode.CircuitOpen)
+      case other => fail(s"early Topic Open transition was lost during startup: $other")
     }
   }
 }

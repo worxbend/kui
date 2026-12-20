@@ -303,15 +303,18 @@ final class KafkaRecordSource[F[_]: Temporal](
       live: Boolean,
       completion: Ref[F, ScanCompletion]
   ): Stream[F, Either[KuiError, RawRecord]] = {
-    val bounds = windows.map(window => window.partition -> window.high).toMap
+    val windowsByPartition = windows.map(window => window.partition -> window).toMap
+    val bounds = windowsByPartition.map((partition, window) => partition -> window.high)
 
     Stream
       .unfoldLoopEval(Progress.empty) { progress =>
         pollWithPositions(consumer).flatMap {
           case Left(error) => (List(Left(error)), Option.empty[Progress]).pure[F]
           case Right((polled, positions)) =>
-            val next = progress.after(polled).copy(next = positions)
-            val candidates = polled.filter(record => windows.exists(_.holds(record.partition, record.offset)))
+            val next = progress.copy(next = positions)
+            val candidates = polled.filter(record =>
+              windowsByPartition.get(record.partition).exists(_.holds(record.partition, record.offset))
+            )
             val selected =
               if live then Selected(candidates, bytes = 0L)
               else
@@ -320,24 +323,20 @@ final class KafkaRecordSource[F[_]: Temporal](
                   recordsLeft = budget.recordsLeft - progress.emitted,
                   bytesLeft = budget.bytesLeft - progress.bytes
                 )
+            val selectedCount = selected.records.size
             val advanced = next.copy(
-              emitted = next.emitted + selected.records.size,
+              emitted = next.emitted + selectedCount,
               bytes = addBytes(next.bytes, selected.bytes)
             )
-            val done =
-              !live && (
-                exhausted(advanced.emitted, advanced.bytes, budget) ||
+            val atEnd = !live && reachedEnd(advanced, bounds)
+            val done = !live && (exhausted(advanced.emitted, advanced.bytes, budget) || atEnd)
 
-                  reachedEnd(advanced, bounds)
-              )
-
-            val reason =
-              if reachedEnd(advanced, bounds) && selected.records.size == candidates.size then
-                ScanCompletion.End
-              else if advanced.emitted >= budget.recordsLeft then ScanCompletion.RecordBudget
-              else ScanCompletion.ByteBudget
             Option
-              .when(done)(reason)
+              .when(done) {
+                if atEnd && candidates.sizeCompare(selectedCount) == 0 then ScanCompletion.End
+                else if advanced.emitted >= budget.recordsLeft then ScanCompletion.RecordBudget
+                else ScanCompletion.ByteBudget
+              }
               .traverse_(completion.set)
               .as(
                 (selected.records.map(_.asRight[KuiError]), Option.unless(done)(advanced))
@@ -518,7 +517,8 @@ final class KafkaRecordSource[F[_]: Temporal](
       round: List[Window],
       maxRetainedBytes: Long
   ): F[Either[KuiError, Option[List[RawRecord]]]] = {
-    val bounds = round.map(window => window.partition -> window.high).toMap
+    val roundByPartition = round.map(window => window.partition -> window).toMap
+    val bounds = roundByPartition.map((partition, window) => partition -> window.high)
 
     def drain(
         progress: Progress,
@@ -530,11 +530,13 @@ final class KafkaRecordSource[F[_]: Temporal](
         pollWithPositions(consumer).flatMap {
           case Left(error) => error.asLeft[Option[List[RawRecord]]].pure[F]
           case Right((polled, positions)) =>
-            val kept = polled.filter(record => round.exists(_.holds(record.partition, record.offset)))
+            val kept = polled.filter(record =>
+              roundByPartition.get(record.partition).exists(_.holds(record.partition, record.offset))
+            )
             val keptBytes = kept.foldLeft(0L)((total, record) => addBytes(total, serialisedSize(record)))
             val nextBytes = addBytes(retainedBytes, keptBytes)
             if nextBytes > maxRetainedBytes then Option.empty[List[RawRecord]].asRight[KuiError].pure[F]
-            else drain(progress.after(polled).copy(next = positions), kept.reverse ::: reversed, nextBytes)
+            else drain(progress.copy(next = positions), kept.reverse ::: reversed, nextBytes)
         }
 
     assignAndSeek(consumer, topic, round.map(window => window.partition -> window.low)).flatMap {
@@ -576,7 +578,7 @@ final class KafkaRecordSource[F[_]: Temporal](
                 include = record => window.holds(record.partition, record.offset)
               )
               drain(
-                progress.after(polled).copy(next = positions),
+                progress.copy(next = positions),
                 selected.records.reverse ::: reversed,
                 addBytes(bytes, selected.bytes)
               )
@@ -707,25 +709,11 @@ object KafkaRecordSource {
       bytes: Long
   )
 
-  /** How far each partition has been read, how many polls returned nothing, and the raw input consumed. */
-  final private case class Progress(next: Map[PartitionId, Long], empties: Int, emitted: Int, bytes: Long) {
-
-    def after(polled: List[RawRecord]): Progress =
-      Progress(
-        next = polled.foldLeft(next)((seen, record) =>
-          seen.updated(
-            record.partition,
-            math.max(seen.getOrElse(record.partition, 0L), record.offset.value + 1L)
-          )
-        ),
-        empties = if polled.isEmpty then empties + 1 else 0,
-        emitted = emitted,
-        bytes = bytes
-      )
-  }
+  /** How far each partition has been read, and the raw input consumed. */
+  final private case class Progress(next: Map[PartitionId, Long], emitted: Int, bytes: Long)
 
   private object Progress {
-    val empty: Progress = Progress(Map.empty, 0, 0, 0L)
+    val empty: Progress = Progress(Map.empty, 0, 0L)
   }
 
   /** A raw prefix that fits the record budget and reaches (or stays below) the byte budget.

@@ -160,4 +160,39 @@ final class StoreHealthSuite extends KuiIOSuite {
       case other => fail(s"a read-only store must stay read-only, got $other")
     }
   }
+
+  test("classifyUnwrapsCauseChainsMapsJavaTimeoutAndGuardsAgainstCycles") {
+    assertEquals(
+      StoreHealthRef.classify(new java.util.concurrent.TimeoutException("timed out")),
+      "connection timed out"
+    )
+    assertEquals(
+      StoreHealthRef.classify(
+        new RuntimeException("outer", new java.util.concurrent.TimeoutException("inner"))
+      ),
+      "connection timed out"
+    )
+    assertEquals(
+      StoreHealthRef.classify(
+        new java.util.concurrent.ExecutionException(
+          new org.apache.kafka.common.errors.ClusterAuthorizationException("denied")
+        )
+      ),
+      "not authorized"
+    )
+    assertEquals(
+      StoreHealthRef.classify(
+        new RuntimeException(
+          "l1",
+          new RuntimeException("l2", new org.apache.kafka.common.errors.SaslAuthenticationException("bad"))
+        )
+      ),
+      "authentication failed"
+    )
+
+    val cycleA = new IllegalStateException("a")
+    val cycleB = new IllegalStateException("b", cycleA)
+    val _ = cycleA.initCause(cycleB)
+    assertEquals(StoreHealthRef.classify(cycleA), "unknown")
+  }
 }

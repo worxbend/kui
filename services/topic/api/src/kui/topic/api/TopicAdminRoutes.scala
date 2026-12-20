@@ -6,6 +6,7 @@ import sttp.tapir.server.ServerEndpoint
 
 import kui.contracts.Section
 import kui.http.principal.SecuredRoutes
+import kui.kernel.error.{DomainError, FieldError}
 import kui.topic.application.{Planned, TopicAdminUseCase}
 import kui.topic.contract.TopicAdminEndpoints
 import kui.topic.contract.dto.*
@@ -86,13 +87,34 @@ object TopicAdminRoutes {
     secured.withBody(TopicAdminEndpoints.updateConfig)((_, _, _, request) =>
       SecuredRoutes.bodyBytes(request)
     ) { principal => (_, cluster, topic, request) =>
-      TopicConfigChange.of(request.set, request.remove.toSet) match {
+      val validated =
+        if request.remove.sizeIs > TopicConfigChange.MaxConfigEntries then
+          Left(
+            DomainError.InvariantViolation(
+              s"a configuration may specify at most ${TopicConfigChange.MaxConfigEntries} entries",
+              List(FieldError.of("config", s"at most ${TopicConfigChange.MaxConfigEntries} entries"))
+            )
+          )
+        else TopicConfigChange.of(request.set, request.remove.toSet)
+
+      validated match {
         case Left(error) => error.asLeft[TopicConfigResponse].pure[F]
         case Right(change) =>
           for {
-            answer <- admin.alterConfig(principal, cluster, topic, change)
+            answer <- admin.alterConfigWithReadBack(principal, cluster, topic, change)
             now <- Clock[F].realTimeInstant
-          } yield answer.map(view => TopicConfigResponse(Section.Ok(TopicMapping.configView(view), now)))
+          } yield answer.map {
+            case Right(view) =>
+              TopicConfigResponse(Section.Ok(TopicMapping.configView(view), now))
+            case Left(readBackError) =>
+              TopicConfigResponse(
+                Section.Unavailable(
+                  TopicSections.reasonOf(readBackError),
+                  readBackError.message,
+                  Some(now)
+                )
+              )
+          }
       }
     }
 

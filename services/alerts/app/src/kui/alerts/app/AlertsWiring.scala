@@ -32,6 +32,7 @@ import kui.http.sse.Sse
 import kui.kafka.admin.{KafkaClusterAdmin, KafkaGroupAdmin}
 import kui.kafka.{AdminClientPool, AdminMetrics}
 import kui.kernel.ClusterId
+import kui.kernel.cluster.ClusterConnection
 import kui.observability.Telemetry
 import kui.security.PrincipalCodec
 import kui.security.rbac.{ClusterFlags, RbacPolicy}
@@ -132,6 +133,35 @@ object AlertsWiring {
       principals: PrincipalCodec[F],
       logger: StructuredLogger[F],
       clusterChanges: Option[Stream[F, List[ClusterConfig]]] = None
+  ): Resource[F, AlertsServer[F]] =
+    makeWithEvaluator[F](
+      clusters,
+      alerts,
+      storeConfig,
+      rbac,
+      telemetry,
+      principals,
+      logger,
+      clusterChanges
+    )((cluster, store, adminMetrics) => evaluatorFor[F](cluster, alerts, store, adminMetrics, logger))
+
+  /** The rebuild key for alert evaluators: metadata-only updates (`name`, `readOnly`) update profile views
+    * and RBAC flags in place without tearing down `AdminClientPool` or `AlertEvaluationLoop`.
+    */
+  private[app] def evaluatorKey(cluster: ClusterConfig): (ClusterId, ClusterConnection) =
+    (cluster.id, cluster.connection)
+
+  private[app] def makeWithEvaluator[F[_]: {Async, Parallel, Files}](
+      clusters: List[ClusterConfig],
+      alerts: AlertsConfig,
+      storeConfig: StoreConfig,
+      rbac: RbacPolicy,
+      telemetry: Telemetry[F],
+      principals: PrincipalCodec[F],
+      logger: StructuredLogger[F],
+      clusterChanges: Option[Stream[F, List[ClusterConfig]]] = None
+  )(
+      buildEvaluator: (ClusterConfig, AlertStore[F], AdminMetrics[F]) => Resource[F, Unit]
   ): Resource[F, AlertsServer[F]] = {
     given LoggerFactory[F] = ProcessLoggerFactory.of(logger)
 
@@ -154,9 +184,10 @@ object AlertsWiring {
           .whenA(clusters.isEmpty)
       )
 
-      collectors <- ClusterCollectors.resource[F, Unit](clusters)(cluster =>
-        evaluatorFor[F](cluster, alerts, store, adminMetrics, logger)
-      )
+      collectors <- ClusterCollectors.resource[F, (ClusterId, ClusterConnection), Unit](
+        clusters,
+        evaluatorKey
+      )(cluster => buildEvaluator(cluster, store, adminMetrics))
       _ <- collectors.watch(clusterChanges.getOrElse(Stream.empty), logger)
       currentClusters = collectors.current.map(_.values.toList.map(_._1))
       profiles = ConfiguredProfileSource.live[F](currentClusters)
@@ -183,7 +214,6 @@ object AlertsWiring {
     } yield AlertsServer(
       routes = AlertsApi.routes[F](
         useCases,
-        store,
         readiness,
         capabilities,
         principals,

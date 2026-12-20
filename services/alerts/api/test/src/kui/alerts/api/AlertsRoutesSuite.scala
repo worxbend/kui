@@ -1,13 +1,27 @@
 package kui.alerts.api
 
-import cats.effect.IO
+import cats.effect.{IO, Ref}
+import fs2.Stream
 import munit.CatsEffectSuite
+import org.typelevel.otel4s.metrics.MeterProvider
+import sttp.capabilities.fs2.Fs2Streams
+import sttp.client4.*
+import sttp.client4.impl.cats.implicits.*
+import sttp.client4.testing.StreamBackendStub
+import sttp.tapir.server.stub4.TapirStreamStubInterpreter
 
+import kui.alerts.application.{AcknowledgedAlert, AlertChange, AlertFeed, AlertUseCases}
 import kui.alerts.contract.AlertsEndpoints
-import kui.alerts.domain.{AlertRule, RuleOutcome, RuleReport}
-import kui.kernel.RoleName
-import kui.kernel.error.InfrastructureError
+import kui.alerts.domain.{AlertEventId, AlertRule, RuleOutcome, RuleReport}
+import kui.contracts.KuiEndpoint
+import kui.http.principal.{PrincipalVerification, RbacGuard}
+import kui.http.sse.SseConfig
+import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
+import kui.kernel.{ClusterId, RoleName}
+import kui.observability.Telemetry
+import kui.security.Principal
 import kui.security.rbac.*
+import kui.testkit.fakes.FakeStructuredLogger
 
 /** The two routes, answered end to end: the interceptor chain, the principal check, the permission guard, the
   * use case, the store and the mapping onto the wire.
@@ -257,6 +271,82 @@ final class AlertsRoutesSuite extends CatsEffectSuite {
       post(rig, acknowledgePath(cluster, open.id.value), Set.empty[RoleName]).map { response =>
         assertEquals(response.code.code, 403, response.body)
       }
+    }
+  }
+
+  test(
+    "AlertsRoutes.stream delegates SSE notifications through AlertUseCases.changeStream without AlertStore"
+  ) {
+    val streamPath = s"/internal/v1/clusters/${cluster.value}/alerts/stream"
+    for {
+      logger <- FakeStructuredLogger[IO]
+      meter <- MeterProvider.noop[IO].get("kui.alerts")
+      rejections <- PrincipalVerification.rejectionCounter[IO](meter)
+      interceptors <- AlertsApi.interceptors[IO](Telemetry.noop[IO], rejections, logger)
+      seenCalls <- Ref.of[IO, List[(Principal, ClusterId)]](Nil)
+      useCases = new AlertUseCases[IO] {
+        def feed(
+            principal: Principal,
+            id: ClusterId,
+            limit: Int,
+            markRead: Boolean
+        ): IO[Either[KuiError, AlertFeed]] =
+          IO.raiseError(new IllegalStateException("not under test"))
+
+        def acknowledge(
+            principal: Principal,
+            id: ClusterId,
+            eventId: AlertEventId
+        ): IO[Either[KuiError, AcknowledgedAlert]] =
+          IO.raiseError(new IllegalStateException("not under test"))
+
+        override def changeStream(principal: Principal, id: ClusterId)(using
+            applicative: cats.Applicative[IO]
+        ): IO[Either[KuiError, Stream[IO, Either[KuiError, AlertChange]]]] = {
+          val _ = applicative
+          seenCalls
+            .update(_ :+ (principal, id))
+            .as(
+              Right(
+                Stream.emits(
+                  List(
+                    Right(AlertChange(id, 4, at)),
+                    Left(InfrastructureError.Remote(ErrorCode.StoreEnvelope, "corrupt", Nil))
+                  )
+                )
+              )
+            )
+        }
+      }
+      routes = AlertsApi.routes[IO](
+        useCases,
+        Nil,
+        AlertsCapabilities.make[IO](new AlertsTestServer.Profiles),
+        codec,
+        rejections,
+        Telemetry.noop[IO],
+        logger,
+        RbacGuard.allowAll[IO],
+        SseConfig.default
+      )
+      backend = TapirStreamStubInterpreter(interceptors, StreamBackendStub[IO, Fs2Streams[IO]](summon))
+        .whenServerEndpointsRunLogic(routes)
+        .backend()
+      signed <- token("GET", streamPath)
+      response <- basicRequest
+        .get(address(streamPath))
+        .header(KuiEndpoint.PrincipalHeader, signed.value)
+        .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+        .send(backend)
+      wire <- response.body.through(fs2.text.utf8.decode).compile.string
+      calls <- seenCalls.get
+    } yield {
+      assertEquals(response.code.code, 200, wire)
+      assertEquals(calls.map(_._2), List(cluster))
+      assert(clue(wire).contains("event: alerts\n"), wire)
+      assert(clue(wire).contains("\"openCount\":4"), wire)
+      assert(clue(wire).contains("event: error\n"), wire)
+      assert(clue(wire).contains("KUI-STORE-ENVELOPE"), wire)
     }
   }
 }

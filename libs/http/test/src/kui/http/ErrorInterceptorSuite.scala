@@ -614,6 +614,124 @@ final class ErrorInterceptorSuite extends CatsEffectSuite {
     def withUnderlying(underlying: Any): ServerRequest = this
   }
 
+  test("detailOf redacts sensitive InvalidValue inputs, bounds >20 validation errors, and names OneOfBody") {
+    val dummyEndpoint: AnyEndpoint = endpoint.post.in("test")
+    def contextFor(input: EndpointInput[?], errors: List[ValidationError[?]]): DecodeFailureContext =
+      DecodeFailureContext(
+        failingInput = input,
+        failure = DecodeResult.InvalidValue(errors),
+        endpoint = dummyEndpoint,
+        request = dummyRequest
+      )
+
+    val oneOf = oneOfBody(
+      jsonBody[ErrorInterceptorSuite.Shaped],
+      stringBody.map(ErrorInterceptorSuite.Shaped(_))(_.name)
+    )
+    assertEquals(ErrorInterceptor.fieldOf(oneOf), Some("body"))
+
+    val secretCanary = "SECRET_VALIDATOR_CANARY_42"
+    val customMessageCanary = s"rejected value $secretCanary"
+    val sensitiveErrors: List[ValidationError[?]] = List(
+      ValidationError(
+        Validator.minLength[String](32),
+        secretCanary,
+        List(FieldName("password")),
+        Some(customMessageCanary)
+      ),
+      ValidationError(Validator.maxLength[String](8), secretCanary, List(FieldName("token"))),
+      ValidationError(Validator.pattern[String]("^[a-z]+$"), secretCanary, List(FieldName("code"))),
+      ValidationError(Validator.min(10, exclusive = true), 5, List(FieldName("pin"))),
+      ValidationError(Validator.max(99, exclusive = false), 100, List(FieldName("retry"))),
+      ValidationError(
+        Validator.minSize[String, List](2),
+        List(secretCanary),
+        List(FieldName("keys"))
+      ),
+      ValidationError(
+        Validator.maxSize[String, List](1),
+        List(secretCanary, "extra"),
+        List(FieldName("scopes"))
+      ),
+      ValidationError(
+        Validator.enumeration(List("a", "b")),
+        secretCanary,
+        List(FieldName("kind"))
+      ),
+      ValidationError(
+        Validator
+          .Custom[String](_ => ValidationResult.Invalid(customMessageCanary), Some("must be valid")),
+        secretCanary,
+        List(FieldName("secret")),
+        Some(customMessageCanary)
+      ),
+      ValidationError(
+        Validator.Custom[String](_ => ValidationResult.Invalid(customMessageCanary), None),
+        secretCanary,
+        Nil,
+        Some(customMessageCanary)
+      )
+    )
+
+    val sensitiveInputs: List[(EndpointInput[?], Option[String])] = List(
+      stringBody -> Some("body"),
+      oneOf -> Some("body"),
+      header[String]("X-Api-Key") -> Some("X-Api-Key"),
+      cookie[String]("session") -> Some("session")
+    )
+
+    sensitiveInputs.foreach { (input, expectedField) =>
+      val detail = ErrorInterceptor.detailOf(contextFor(input, sensitiveErrors))
+      assertEquals(detail.field, expectedField)
+      assertEquals(
+        detail.restrictions,
+        List(
+          "password: expected length to be greater than or equal to 32",
+          "token: expected length to be less than or equal to 8",
+          "code: expected to match pattern ^[a-z]+$",
+          "pin: expected to be greater than 10",
+          "retry: expected to be less than or equal to 99",
+          "keys: expected size to be greater than or equal to 2",
+          "scopes: expected size to be less than or equal to 1",
+          "kind: expected to be one of: a, b",
+          "secret: must be valid",
+          "is not a valid value"
+        )
+      )
+      assert(!detail.restrictions.mkString.contains(secretCanary), detail.restrictions.toString)
+    }
+
+    // Empty InvalidValue falls back to "is not a valid value" on both sensitive and non-sensitive inputs.
+    assertEquals(
+      ErrorInterceptor.detailOf(contextFor(stringBody, Nil)).restrictions,
+      List("is not a valid value")
+    )
+    assertEquals(
+      ErrorInterceptor.detailOf(contextFor(query[String]("q"), Nil)).restrictions,
+      List("is not a valid value")
+    )
+
+    // >20 errors are capped to 20 + "and N more" on both sensitive and non-sensitive inputs,
+    // and control characters in non-sensitive validation messages are sanitized.
+    val twentyFiveSensitive = 1.to(25).toList.map { i =>
+      ValidationError(Validator.minLength[String](8), s"$secretCanary-$i", List(FieldName(s"f$i")))
+    }
+    val cappedSensitive = ErrorInterceptor.detailOf(contextFor(oneOf, twentyFiveSensitive))
+    assertEquals(cappedSensitive.field, Some("body"))
+    assertEquals(cappedSensitive.restrictions.size, 21, cappedSensitive.restrictions.toString)
+    assertEquals(cappedSensitive.restrictions.last, "and 5 more")
+    assert(!cappedSensitive.restrictions.mkString.contains(secretCanary))
+
+    val twentyFiveQuery = 1.to(25).toList.map { i =>
+      ValidationError(Validator.minLength[String](8), s"bad\r\nval-$i", List(FieldName(s"q$i")))
+    }
+    val cappedQuery = ErrorInterceptor.detailOf(contextFor(query[String]("q"), twentyFiveQuery))
+    assertEquals(cappedQuery.field, Some("q"))
+    assertEquals(cappedQuery.restrictions.size, 21, cappedQuery.restrictions.toString)
+    assertEquals(cappedQuery.restrictions.last, "and 5 more")
+    assert(cappedQuery.restrictions.forall(r => !r.contains('\r') && !r.contains('\n')))
+  }
+
   test("FixedPath decode failures fall through to subsequent endpoints and to 404") {
     val alpha: ServerEndpoint[Fs2Streams[IO], IO] =
       endpoint.get

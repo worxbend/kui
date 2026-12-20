@@ -1,6 +1,9 @@
 package kui.ksql.infrastructure
 
+import scala.concurrent.duration.DurationInt
+
 import cats.effect.IO
+import cats.effect.testkit.TestControl
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.impl.cats.implicits.*
 import sttp.client4.testing.{BackendStub, ResponseStub, StubBody}
@@ -338,6 +341,47 @@ final class KsqlCredentialsSuite extends KuiIOSuite {
           assert(!clue(body).contains("hunter2"), "the client secret reached the request body")
           assert(!clue(body).contains("client_secret"), "the client secret reached the request body")
         }
+    }
+  }
+
+  test("fromConfig and oauth propagate custom requestTimeout above and below the 5s default") {
+    TestControl.executeEmbed {
+      val config: UpstreamAuthConfig.OAuth = UpstreamAuthConfig.OAuth(
+        SafeUrl.unsafe("https://issuer.example/token"),
+        "client",
+        Secret("secret"),
+        None
+      )
+      val slowIssuer: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ =>
+          IO.sleep(7.seconds)
+            .as(
+              ResponseStub.adjust(
+                """{"access_token":"slow-token","expires_in":3600}""",
+                StatusCode.Ok
+              ): sttp.client4.Response[StubBody]
+            )
+        )
+
+      for {
+        logger <- kui.testkit.fakes.FakeStructuredLogger[IO]
+        accepted <- KsqlCredentials
+          .fromConfig[IO](config, Some(slowIssuer), logger, 12.seconds)
+          .use(headerOf)
+        startShort <- IO.monotonic
+        timedOut <- KsqlCredentials
+          .oauth[IO](config, slowIssuer, logger, 2.seconds)
+          .use(
+            _.authenticate(
+              basicRequest.get(sttp.model.Uri.unsafeParse("http://ksqldb/ksql")).response(asStringAlways)
+            )
+          )
+        shortElapsed <- IO.monotonic.map(_ - startShort)
+      } yield {
+        assertEquals(accepted, Some("Bearer slow-token"))
+        assertEquals(timedOut.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+        assertEquals(shortElapsed, 2.seconds)
+      }
     }
   }
 }

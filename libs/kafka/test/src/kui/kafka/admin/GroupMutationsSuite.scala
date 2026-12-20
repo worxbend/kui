@@ -8,7 +8,12 @@ import scala.jdk.CollectionConverters.*
 import cats.effect.unsafe.implicits.global
 import cats.effect.{IO, Ref, Resource}
 import munit.ScalaCheckSuite
-import org.apache.kafka.clients.admin.{Admin, AlterConsumerGroupOffsetsResult, DeleteConsumerGroupsResult}
+import org.apache.kafka.clients.admin.{
+  Admin,
+  AlterConsumerGroupOffsetsResult,
+  DeleteConsumerGroupOffsetsResult,
+  DeleteConsumerGroupsResult
+}
 import org.apache.kafka.common.errors.*
 import org.apache.kafka.common.protocol.Errors
 import org.apache.kafka.common.{KafkaFuture, TopicPartition as KafkaTopicPartition}
@@ -25,6 +30,7 @@ import kui.kernel.cluster.{
 }
 import kui.kernel.error.{ErrorCode, InfrastructureError}
 import kui.kernel.{ClusterId, GroupId, Offset, PartitionId, TopicName, TopicPartition}
+import kui.testkit.fakes.FakeStructuredLogger
 
 /** What the three mutations do, and — mostly — what they say when the cluster refuses.
   *
@@ -68,6 +74,37 @@ final class GroupMutationsSuite extends ScalaCheckSuite {
     KafkaGroupAdmin[IO](
       StubAdmin.pool(StubAdmin { case "alterConsumerGroupOffsets" => alterResult(failure) })
     )
+
+  private def deleteOffsetsResult(
+      partitions: Set[KafkaTopicPartition],
+      failure: Option[Throwable]
+  ): DeleteConsumerGroupOffsetsResult = {
+    val outcome: KafkaFuture[java.util.Map[KafkaTopicPartition, Errors]] = failure match {
+      case None =>
+        KafkaFuture.completedFuture(partitions.iterator.map(_ -> Errors.NONE).toMap.asJava)
+      case Some(error) =>
+        val future =
+          new org.apache.kafka.common.internals.KafkaFutureImpl[java.util.Map[KafkaTopicPartition, Errors]]
+        val _ = future.completeExceptionally(error)
+        future
+    }
+
+    val constructor = classOf[DeleteConsumerGroupOffsetsResult].getDeclaredConstructors.head
+    constructor.setAccessible(true)
+    constructor.newInstance(outcome, partitions.asJava).asInstanceOf[DeleteConsumerGroupOffsetsResult]
+  }
+
+  private def deleteOffsetsPort(
+      partitions: Set[TopicPartition],
+      failure: Option[Throwable]
+  ) = {
+    val kafkaPartitions = partitions.map(p => new KafkaTopicPartition(p.topic.value, p.partition.value))
+    KafkaGroupAdmin[IO](
+      StubAdmin.pool(StubAdmin { case "deleteConsumerGroupOffsets" =>
+        deleteOffsetsResult(kafkaPartitions, failure)
+      })
+    )
+  }
 
   test("altering no offsets makes no call and is not a failure") {
     val exploding = KafkaGroupAdmin[IO](StubAdmin.pool(StubAdmin(PartialFunction.empty)))
@@ -301,6 +338,142 @@ final class GroupMutationsSuite extends ScalaCheckSuite {
     )
     assert(first.left.exists(!_.message.contains("within 0ms")), first.toString)
     assertEquals(second.map(_.values.keySet), Right(Set(orders)))
+    assertEquals(totalCreated, 2)
+    assertEquals(totalClosed, 2)
+    assertEquals(recorded.map(_.succeeded), List(false, true))
+  }
+
+  // ---------------------------------------------------------------- deleteOffsets
+
+  test("deleting no offsets makes no call and is not a failure") {
+    val exploding = KafkaGroupAdmin[IO](StubAdmin.pool(StubAdmin(PartialFunction.empty)))
+    assertEquals(exploding.deleteOffsets(connection, orders, Set.empty).unsafeRunSync(), Right(()))
+  }
+
+  test("deleting offsets forwards requested group and partitions and logs before and after") {
+    val requested = new CopyOnWriteArrayList[(String, Set[KafkaTopicPartition])]()
+    val targets = Set(partition(0), partition(2))
+    val expectedKafka = targets.map(p => new KafkaTopicPartition(p.topic.value, p.partition.value))
+
+    val admin = Proxy
+      .newProxyInstance(
+        getClass.getClassLoader,
+        Array(classOf[Admin]),
+        new InvocationHandler {
+          def invoke(proxy: Any, method: Method, args: Array[AnyRef] | Null): AnyRef =
+            if method.getName == "deleteConsumerGroupOffsets" then {
+              val argList = Option(args).map(_.toList).getOrElse(Nil)
+              val group = argList.head.asInstanceOf[String]
+              val parts = argList(1).asInstanceOf[java.util.Set[KafkaTopicPartition]].asScala.toSet
+              val _ = requested.add((group, parts))
+              deleteOffsetsResult(parts, None)
+            } else throw new AssertionError(s"this test's Admin does not answer ${method.getName}")
+        }
+      )
+      .asInstanceOf[Admin]
+
+    val program = for {
+      logger <- FakeStructuredLogger[IO]
+      result <- KafkaGroupAdmin[IO](StubAdmin.pool(admin), Some(logger))
+        .deleteOffsets(connection, orders, targets)
+      logs <- logger.entries
+    } yield (result, logs)
+
+    val (result, logs) = program.unsafeRunSync()
+    assertEquals(result, Right(()))
+    assertEquals(requested.asScala.toList, List((orders.value, expectedKafka)))
+    assertEquals(logs.count(_.level == "info"), 2)
+    assert(logs.exists(_.message.contains("over 2 partition(s)")), logs.toString)
+    assert(logs.exists(_.message.contains("succeeded")), logs.toString)
+  }
+
+  test("deleteOffsets maps group-specific refusal exceptions through KafkaErrorMapper.mapGroupError") {
+    val targets = Set(partition(0))
+    val cases: List[(Throwable, ErrorCode, String)] = List(
+      (
+        new GroupSubscribedToTopicException("subscribed"),
+        ErrorCode.InvalidState,
+        "still subscribed"
+      ),
+      (
+        new GroupNotEmptyException("active members"),
+        ErrorCode.GroupNotEmpty,
+        "stop its consumers"
+      ),
+      (
+        new GroupIdNotFoundException("missing"),
+        ErrorCode.GroupNotFound,
+        "consumer group"
+      ),
+      (
+        new GroupAuthorizationException("denied"),
+        ErrorCode.Forbidden,
+        "not permitted to change this consumer group"
+      ),
+      (
+        new TopicAuthorizationException("topic denied"),
+        ErrorCode.Forbidden,
+        "not permitted to read"
+      ),
+      (
+        new UnknownTopicOrPartitionException("no topic"),
+        ErrorCode.TopicNotFound,
+        "topic or partition"
+      )
+    )
+
+    cases.foreach { (failure, expectedCode, expectedSnippet) =>
+      val answer = deleteOffsetsPort(targets, Some(failure))
+        .deleteOffsets(connection, orders, targets)
+        .unsafeRunSync()
+
+      assertEquals(answer.left.map(_.code), Left(expectedCode), s"wrong code for $failure: $answer")
+      assert(
+        answer.left.exists(_.message.contains(expectedSnippet)),
+        s"expected '$expectedSnippet' in $answer for $failure"
+      )
+    }
+  }
+
+  test("deleteOffsets reconnect-class failure invalidates the pooled client and reports apiTimeout") {
+    val targets = Set(partition(0))
+    val kafkaTargets = targets.map(p => new KafkaTopicPartition(p.topic.value, p.partition.value))
+
+    val program = for {
+      created <- Ref.of[IO, Int](0)
+      closed <- Ref.of[IO, Int](0)
+      metrics <- FakeAdminMetrics.create[IO]
+      factory: AdminClientPool.Factory[IO] = (_, _, _) =>
+        Resource.make(
+          created.updateAndGet(_ + 1).map { generation =>
+            val result =
+              if generation == 1 then
+                deleteOffsetsResult(kafkaTargets, Some(new TimeoutException("timed out")))
+              else deleteOffsetsResult(kafkaTargets, None)
+            StubAdmin { case "deleteConsumerGroupOffsets" => result }
+          }
+        )(_ => closed.update(_ + 1))
+      outcomes <- AdminClientPool.resourceWith[IO](metrics, factory).use { pool =>
+        val admin = KafkaGroupAdmin[IO](pool)
+        for {
+          first <- admin.deleteOffsets(connection, orders, targets)
+          second <- admin.deleteOffsets(connection, orders, targets)
+        } yield (first, second)
+      }
+      totalCreated <- created.get
+      totalClosed <- closed.get
+      recorded <- metrics.entries
+    } yield (outcomes, totalCreated, totalClosed, recorded)
+
+    val ((first, second), totalCreated, totalClosed, recorded) = program.unsafeRunSync()
+    assertEquals(
+      first,
+      Left(
+        InfrastructureError.Timeout(GroupAdmin.Operation.DeleteOffsets, connection.admin.apiTimeout.toMillis)
+      )
+    )
+    assert(first.left.exists(!_.message.contains("within 0ms")), first.toString)
+    assertEquals(second, Right(()))
     assertEquals(totalCreated, 2)
     assertEquals(totalClosed, 2)
     assertEquals(recorded.map(_.succeeded), List(false, true))

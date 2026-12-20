@@ -4,10 +4,21 @@ import java.time.Instant
 
 import scala.concurrent.duration.DurationInt
 
-import munit.FunSuite
+import cats.effect.{IO, Ref, Resource}
+import cats.syntax.all.*
+import munit.CatsEffectSuite
+import org.typelevel.log4cats.SelfAwareStructuredLogger
+import org.typelevel.otel4s.metrics.MeterProvider
+import org.typelevel.otel4s.oteljava.testkit.trace.TracesTestkit
+import sttp.client4.httpclient.fs2.HttpClientFs2Backend
+import sttp.client4.{asStringAlways, basicRequest}
+import sttp.model.Uri
+import sttp.tapir.*
 
-import kui.config.{ConfigErrors, ConfigProblem, ConfigSourceName, KuiConfig, PrincipalKeyConfig}
-import kui.kernel.Secret
+import kui.config.{ConfigErrors, ConfigProblem, ConfigSourceName, KuiConfig, PrincipalKeyConfig, ServerConfig}
+import kui.kernel.{Host, Port, Secret}
+import kui.observability.{ContextKeys, KuiInterceptors, Telemetry}
+import kui.security.PrincipalCodec
 
 /** The slice of a loaded configuration the process shell reads, and the one field in it that is a
   * deployment-wide contract rather than a local setting.
@@ -23,7 +34,7 @@ import kui.kernel.Secret
   * deployment — the gateway signs with the newest key whose `notBefore` has passed and every service accepts
   * any key in the set, which is what makes a rotation a rolling change rather than an outage.
   */
-final class ServiceMainConfigSuite extends FunSuite {
+final class ServiceMainConfigSuite extends CatsEffectSuite {
 
   private val keys: List[PrincipalKeyConfig] = List(
     PrincipalKeyConfig("k-2025", Secret("older"), Instant.parse("2025-01-01T00:00:00Z")),
@@ -48,7 +59,7 @@ final class ServiceMainConfigSuite extends FunSuite {
     // The other two fields, so that the case above cannot be satisfied by a `from` that returns the
     // configuration wholesale in one field and defaults in the rest.
     val narrowed = KuiConfig.Default.copy(
-      server = KuiConfig.Default.server.copy(port = kui.kernel.Port.unsafe(9099))
+      server = KuiConfig.Default.server.copy(port = Port.unsafe(9099))
     )
 
     assertEquals(ServiceMain.ProcessConfig.from(narrowed).server.port.value, 9099)
@@ -93,4 +104,124 @@ final class ServiceMainConfigSuite extends FunSuite {
       s"${ServiceMain.DrainTimeout} is not longer than ${KuiServer.DefaultGracefulShutdown}"
     )
   }
+
+  test(
+    "server wraps the process logger with spanAware so logs inside a server span carry trace_id and span_id"
+  ) {
+    val serviceName = "kui-topic"
+    val serverConfig = ServerConfig(Host.unsafe("localhost"), Port.unsafe(0), "/")
+    val loaded = KuiConfig.Default.copy(server = serverConfig)
+    val process = ServiceMain.ProcessConfig.from(loaded)
+
+    TracesTestkit.inMemory[IO]().use { testkit =>
+      val telemetry = Telemetry.fromProviders(testkit.tracerProvider, MeterProvider.noop[IO])
+
+      (for {
+        recorded <- Ref.of[IO, List[(String, Map[String, String], String)]](Nil)
+        wiredSelfAware <- Ref.of[IO, Boolean](false)
+        baseLogger = recordingSelfAwareLogger(recorded)
+        wiring: ServiceMain.Wiring = (_, tel, _, logger) =>
+          Resource.eval {
+            for {
+              _ <- wiredSelfAware.set(logger.isInstanceOf[SelfAwareStructuredLogger[?]])
+              interceptors <- KuiInterceptors.serverInterceptors[IO](tel, serviceName)
+              ping = endpoint.get
+                .name("ping")
+                .in("ping")
+                .out(stringBody)
+                .serverLogicSuccess[IO](_ => logger.info(Map("op" -> "ping"))("inside-request").as("pong"))
+            } yield ServiceMain.Serving(
+              routes = List(ping),
+              interceptors = interceptors ++ ErrorInterceptor.interceptors[IO](logger)
+            )
+          }
+        result <- (
+          ServiceMain.serverWithTelemetry(
+            serviceName = serviceName,
+            process = process,
+            loaded = loaded,
+            codec = PrincipalCodec.unsigned[IO],
+            telemetry = telemetry,
+            wiring = wiring,
+            logger = baseLogger,
+            drainTimeout = 10.millis
+          ),
+          HttpClientFs2Backend.resource[IO]()
+        ).tupled.use { (binding, backend) =>
+          for {
+            response <- basicRequest
+              .get(Uri.unsafeParse(s"http://localhost:${binding.port}/ping"))
+              .response(asStringAlways)
+              .send(backend)
+            spans <- testkit.finishedSpans
+            entries <- recorded.get
+            keptSelfAware <- wiredSelfAware.get
+          } yield (response, spans, entries, keptSelfAware)
+        }
+      } yield result).map { case (response, spans, entries, keptSelfAware) =>
+        assertEquals(response.code.code, 200)
+        assertEquals(response.body, "pong")
+        assert(
+          keptSelfAware,
+          "ServiceMain must preserve SelfAwareStructuredLogger when wrapping with spanAware"
+        )
+
+        val requestLog = entries
+          .find(_._3 == "inside-request")
+          .getOrElse(fail(s"expected inside-request log entry in: $entries"))
+        val requestCtx = requestLog._2
+        val span = spans
+          .find(_.getName == "kui.topic.ping")
+          .getOrElse(fail(s"expected kui.topic.ping span in: ${spans.map(_.getName)}"))
+
+        assertEquals(requestCtx.get(ContextKeys.TraceId), Some(span.getTraceId))
+        assertEquals(requestCtx.get(ContextKeys.SpanId), Some(span.getSpanId))
+        assertEquals(requestCtx.get("op"), Some("ping"))
+
+        val startupLog = entries
+          .find(_._3.startsWith("listening on"))
+          .getOrElse(fail(s"expected startup listening log in: $entries"))
+        assert(!startupLog._2.contains(ContextKeys.TraceId), startupLog._2.toString)
+        assert(!startupLog._2.contains(ContextKeys.SpanId), startupLog._2.toString)
+      }
+    }
+  }
+
+  private def recordingSelfAwareLogger(
+      recorded: Ref[IO, List[(String, Map[String, String], String)]]
+  ): SelfAwareStructuredLogger[IO] =
+    new SelfAwareStructuredLogger[IO] {
+      def isTraceEnabled: IO[Boolean] = IO.pure(false)
+      def isDebugEnabled: IO[Boolean] = IO.pure(false)
+      def isInfoEnabled: IO[Boolean] = IO.pure(true)
+      def isWarnEnabled: IO[Boolean] = IO.pure(true)
+      def isErrorEnabled: IO[Boolean] = IO.pure(true)
+
+      private def record(level: String, ctx: Map[String, String], msg: String): IO[Unit] =
+        recorded.update(_ :+ ((level, ctx, msg)))
+
+      def trace(ctx: Map[String, String])(msg: => String): IO[Unit] = record("trace", ctx, msg)
+      def debug(ctx: Map[String, String])(msg: => String): IO[Unit] = record("debug", ctx, msg)
+      def info(ctx: Map[String, String])(msg: => String): IO[Unit] = record("info", ctx, msg)
+      def warn(ctx: Map[String, String])(msg: => String): IO[Unit] = record("warn", ctx, msg)
+      def error(ctx: Map[String, String])(msg: => String): IO[Unit] = record("error", ctx, msg)
+
+      def trace(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = record("trace", ctx, msg)
+      def debug(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = record("debug", ctx, msg)
+      def info(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = record("info", ctx, msg)
+      def warn(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = record("warn", ctx, msg)
+      def error(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = record("error", ctx, msg)
+
+      def trace(msg: => String): IO[Unit] = record("trace", Map.empty, msg)
+      def debug(msg: => String): IO[Unit] = record("debug", Map.empty, msg)
+      def info(msg: => String): IO[Unit] = record("info", Map.empty, msg)
+      def warn(msg: => String): IO[Unit] = record("warn", Map.empty, msg)
+      def error(msg: => String): IO[Unit] = record("error", Map.empty, msg)
+
+      def trace(t: Throwable)(msg: => String): IO[Unit] = record("trace", Map.empty, msg)
+      def debug(t: Throwable)(msg: => String): IO[Unit] = record("debug", Map.empty, msg)
+      def info(t: Throwable)(msg: => String): IO[Unit] = record("info", Map.empty, msg)
+      def warn(t: Throwable)(msg: => String): IO[Unit] = record("warn", Map.empty, msg)
+      def error(t: Throwable)(msg: => String): IO[Unit] = record("error", Map.empty, msg)
+    }
 }

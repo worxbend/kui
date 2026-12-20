@@ -1,14 +1,16 @@
 package kui.config.store
 
+import java.nio.file.attribute.PosixFilePermissions
 import java.nio.file.{Files, Path}
 
 import scala.concurrent.duration.*
 
 import cats.effect.IO
-import org.typelevel.log4cats.LoggerFactory
 import org.typelevel.log4cats.noop.NoOpFactory
+import org.typelevel.log4cats.{LoggerFactory, SelfAwareStructuredLogger}
 
 import kui.testkit.KuiIOSuite
+import kui.testkit.fakes.FakeStructuredLogger
 
 /** That KUI runs with no Kafka store at all: a mounted directory is the whole truth, reads work, writes say
   * `NotConfigured` rather than failing, and one unreadable file costs one key instead of the store.
@@ -262,5 +264,162 @@ final class FileConfigStoreSuite extends KuiIOSuite {
     storeAt(root)
       .flatMap(_.list(StoreSection.Cluster))
       .map(records => assertEquals(records.map(_.key.render), List("cluster/local")))
+  }
+
+  private def capturingFactory(logger: FakeStructuredLogger[IO]): LoggerFactory[IO] = {
+    val selfAware: SelfAwareStructuredLogger[IO] = new SelfAwareStructuredLogger[IO] {
+      def isTraceEnabled: IO[Boolean] = IO.pure(true)
+      def isDebugEnabled: IO[Boolean] = IO.pure(true)
+      def isInfoEnabled: IO[Boolean] = IO.pure(true)
+      def isWarnEnabled: IO[Boolean] = IO.pure(true)
+      def isErrorEnabled: IO[Boolean] = IO.pure(true)
+      def trace(message: => String): IO[Unit] = logger.trace(message)
+      def debug(message: => String): IO[Unit] = logger.debug(message)
+      def info(message: => String): IO[Unit] = logger.info(message)
+      def warn(message: => String): IO[Unit] = logger.warn(message)
+      def error(message: => String): IO[Unit] = logger.error(message)
+      def trace(t: Throwable)(message: => String): IO[Unit] = logger.trace(t)(message)
+      def debug(t: Throwable)(message: => String): IO[Unit] = logger.debug(t)(message)
+      def info(t: Throwable)(message: => String): IO[Unit] = logger.info(t)(message)
+      def warn(t: Throwable)(message: => String): IO[Unit] = logger.warn(t)(message)
+      def error(t: Throwable)(message: => String): IO[Unit] = logger.error(t)(message)
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = logger.trace(ctx)(message)
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = logger.debug(ctx)(message)
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = logger.info(ctx)(message)
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = logger.warn(ctx)(message)
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = logger.error(ctx)(message)
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+        logger.trace(ctx, t)(message)
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+        logger.debug(ctx, t)(message)
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+        logger.info(ctx, t)(message)
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+        logger.warn(ctx, t)(message)
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+        logger.error(ctx, t)(message)
+    }
+    new LoggerFactory[IO] {
+      def getLoggerFromName(name: String): SelfAwareStructuredLogger[IO] = selfAware
+      def fromName(name: String): IO[SelfAwareStructuredLogger[IO]] = IO.pure(selfAware)
+    }
+  }
+
+  test("unreadableSectionAndRootDirectoriesAreWarnedAndMarkedUnreadable") {
+    val root = StoreFixtures.fileStoreRoot(List("cluster/local.json", "settings/global.json"))
+    val clusterDir = root.resolve("cluster")
+    val restore755 = PosixFilePermissions.fromString("rwxr-xr-x")
+    val noPerms = PosixFilePermissions.fromString("---------")
+
+    IO.blocking(Files.setPosixFilePermissions(clusterDir, noPerms))
+      .bracket { _ =>
+        IO.blocking(Files.isReadable(clusterDir)).flatMap { stillReadable =>
+          // Skip permission-denial assertions only when running as a superuser that bypasses POSIX mode 000.
+          if stillReadable then IO.unit
+          else
+            for {
+              logger <- FakeStructuredLogger[IO]
+              store <- FileConfigStore
+                .resource[IO](root)(using IO.asyncForIO, capturingFactory(logger))
+                .allocated
+                .map(_._1)
+              settings <- store.get(StoreKey.SettingsGlobal)
+              health <- store.health
+              entries <- logger.entries
+            } yield {
+              assert(settings.isDefined, "other readable sections must still load")
+              assertEquals(health.unreadableKeys, List(StoreKey(StoreSection.Cluster, "directory")))
+              assert(
+                entries.exists(e => e.level == "warn" && e.message.contains("could not be listed")),
+                entries.toString
+              )
+            }
+        }
+      }(_ => IO.blocking(Files.setPosixFilePermissions(clusterDir, restore755)).void) >>
+      IO.blocking(Files.setPosixFilePermissions(root, noPerms))
+        .bracket { _ =>
+          IO.blocking(Files.isReadable(root)).flatMap { stillReadable =>
+            if stillReadable then IO.unit
+            else
+              for {
+                logger <- FakeStructuredLogger[IO]
+                store <- FileConfigStore
+                  .resource[IO](root)(using IO.asyncForIO, capturingFactory(logger))
+                  .allocated
+                  .map(_._1)
+                health <- store.health
+                entries <- logger.entries
+              } yield {
+                assertEquals(health.unreadableKeys, List(StoreKey(StoreSection.Other("unreadable"), "root")))
+                assert(
+                  entries.exists(e => e.level == "warn" && e.message.contains("could not be listed")),
+                  entries.toString
+                )
+              }
+          }
+        }(_ => IO.blocking(Files.setPosixFilePermissions(root, restore755)).void)
+  }
+
+  test("nonRegularJsonPathAndOversizedFileAreSkippedAndMarkedUnreadable") {
+    val root = StoreFixtures.fileStoreRoot(List("settings/global.json"))
+    val _ = Files.createDirectories(root.resolve("cluster/not-a-file.json"))
+    val padding = "x" * 512
+    StoreFixtures.writeInto(
+      root,
+      "cluster/oversized.json",
+      s"""{"envelopeVersion":1,"key":"cluster/oversized","version":1,"updatedAt":"2026-09-03T09:00:00Z","updatedBy":"gitops","deleted":false,"payload":{"pad":"$padding"}}"""
+    )
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      store <- FileConfigStore
+        .resource[IO](root, maxFileBytes = 256L)(using IO.asyncForIO, capturingFactory(logger))
+        .allocated
+        .map(_._1)
+      settings <- store.get(StoreKey.SettingsGlobal)
+      oversized <- store.get(StoreKey(StoreSection.Cluster, "oversized"))
+      health <- store.health
+      entries <- logger.entries
+    } yield {
+      assert(settings.isDefined, "normal files within cap must still load")
+      assertEquals(oversized, None)
+      assertEquals(
+        health.unreadableKeys.toSet,
+        Set(
+          StoreKey(StoreSection.Cluster, "not-a-file"),
+          StoreKey(StoreSection.Cluster, "oversized")
+        )
+      )
+      assert(
+        entries.exists(e => e.level == "warn" && e.message.contains("not a regular file")),
+        entries.toString
+      )
+      assert(
+        entries.exists(e => e.level == "warn" && e.message.contains("exceeding the limit")),
+        entries.toString
+      )
+    }
+  }
+
+  test("symlinkToRegularFileRemainsReadableForConfigMapMounts") {
+    val root = StoreFixtures.fileStoreRoot(List("settings/global.json"))
+    val backing = Files.createTempFile("kui-configmap-target", ".json")
+    backing.toFile.deleteOnExit()
+    val _ = Files.writeString(
+      backing,
+      """{"envelopeVersion":1,"key":"cluster/linked","version":2,"updatedAt":"2026-09-03T09:00:00Z","updatedBy":"gitops","deleted":false,"payload":{}}"""
+    )
+    val clusterDir = root.resolve("cluster")
+    val _ = Files.createDirectories(clusterDir)
+    val _ = Files.createSymbolicLink(clusterDir.resolve("linked.json"), backing)
+
+    for {
+      store <- storeAt(root)
+      linked <- store.get(StoreKey(StoreSection.Cluster, "linked"))
+      health <- store.health
+    } yield {
+      assertEquals(linked.map(_.version), Some(2L))
+      assertEquals(health.unreadableKeys, Nil)
+    }
   }
 }

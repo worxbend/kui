@@ -1,7 +1,10 @@
 package kui.gateway.application.search
 
+import scala.annotation.unused
+
 import cats.Parallel
 import cats.effect.kernel.Async
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
 
 import kui.cluster.contract.ClusterEndpoints
@@ -90,6 +93,9 @@ object SearchUseCase {
 
   val Services: List[ServiceId] = List(TopicService, ConsumerService, SchemaService)
 
+  /** Maximum number of upstream search calls kept in flight concurrently per search request. */
+  val MaxFanOutConcurrency: Int = 8
+
   /** @param clusters
     *   the cluster service's client. Required rather than optional, exactly as the dashboard's aggregation
     *   requires it: without it the gateway does not know which clusters exist, so there is nothing to search
@@ -99,12 +105,12 @@ object SearchUseCase {
     *   one per service this deployment can actually ask. A service in [[Services]] with no source here is
     *   what `partial` reports.
     */
-  def of[F[_]: {Async, Parallel}](
+  def of[F[_]](
       clusters: ServiceClient[F],
       sources: List[SearchSource[F]]
-  ): SearchUseCase[F] = new Impl[F](clusters, sources)
+  )(using async: Async[F], @unused parallel: Parallel[F]): SearchUseCase[F] = new Impl[F](clusters, sources)
 
-  final private class Impl[F[_]: {Async, Parallel}](
+  final private class Impl[F[_]: Async](
       clusters: ServiceClient[F],
       sources: List[SearchSource[F]]
   ) extends SearchUseCase[F] {
@@ -130,12 +136,11 @@ object SearchUseCase {
         case Right(response) => fanOut(response.items.map(_.id), query, principal, correlationId)
       }
 
-    /** One call per cluster per source, all at once.
+    /** One call per cluster per source, bounded to [[MaxFanOutConcurrency]] in flight at once.
       *
-      * `parSequence` and not `sequence`: the response is then bounded by the slowest single call rather than
-      * by the sum of them, and each client already bounds that with its own timeout and circuit breaker. This
-      * is the dashboard's risk R-8 in a smaller shape — a dead cluster must cost the search one timeout, not
-      * one timeout per service per cluster.
+      * Bounded `parTraverseN` avoids both serialising across dead clusters (M1 risk R-8) and unbounded
+      * fan-out bursts that saturate upstream bulkheads and HTTP connection pools on multi-cluster
+      * deployments.
       */
     private def fanOut(
         ids: List[ClusterId],
@@ -143,24 +148,28 @@ object SearchUseCase {
         principal: Principal,
         correlationId: CorrelationId
     ): F[SearchAnswerDto] = {
-      val calls = for {
+      val targets = for {
         cluster <- ids
         source <- sources
-      } yield source
-        .find(cluster, query, CallContext(principal, correlationId, Some(cluster)))
-        .map(source.service -> _)
+      } yield (cluster, source)
 
-      calls.parSequence.map { outcomes =>
-        val failed = outcomes.collect { case (service, Left(_)) => service }
-        val succeeded = outcomes.collect { case (_, Right(results)) => results }
-        val bounded = SearchResultsDto(
-          topics = takeBounded(succeeded.map(_.topics), query.limit),
-          groups = takeBounded(succeeded.map(_.groups), query.limit),
-          subjects = takeBounded(succeeded.map(_.subjects), query.limit)
-        )
+      targets
+        .parTraverseN(MaxFanOutConcurrency) { case (cluster, source) =>
+          source
+            .find(cluster, query, CallContext(principal, correlationId, Some(cluster)))
+            .map(source.service -> _)
+        }
+        .map { outcomes =>
+          val failed = outcomes.collect { case (service, Left(_)) => service }
+          val succeeded = outcomes.collect { case (_, Right(results)) => results }
+          val bounded = SearchResultsDto(
+            topics = takeBounded(succeeded.map(_.topics), query.limit),
+            groups = takeBounded(succeeded.map(_.groups), query.limit),
+            subjects = takeBounded(succeeded.map(_.subjects), query.limit)
+          )
 
-        SearchAnswerDto(bounded, partialOf(unrouted ++ failed))
-      }
+          SearchAnswerDto(bounded, partialOf(unrouted ++ failed))
+        }
     }
 
     /** Collects up to `limit` hits across ordered category chunks without quadratic `List ++ List` copying.

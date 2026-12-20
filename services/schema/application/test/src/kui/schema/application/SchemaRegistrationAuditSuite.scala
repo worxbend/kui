@@ -206,4 +206,44 @@ final class SchemaRegistrationAuditSuite extends KuiIOSuite {
       } yield assertEquals(written.map(_.outcome), List(MutationOutcome.Succeeded))
     }
   }
+
+  test("pre-dispatch cancellation during cluster or registry lookup does not falsely audit Unknown") {
+    for {
+      profileEntered <- Deferred[IO, Unit]
+      registryEntered <- Deferred[IO, Unit]
+      records <- Ref.of[IO, List[MutationRecord]](Nil)
+      logger <- SchemaRig.logger
+      blockingProfile = new ClusterRegistries[IO] {
+        def all: IO[List[RegistryProfile]] = IO.pure(SchemaRig.profiles)
+        def profile(id: kui.kernel.ClusterId): IO[Option[RegistryProfile]] =
+          profileEntered.complete(()) >> IO.never
+        def registry(id: kui.kernel.ClusterId): IO[Option[SchemaRegistryPort[IO]]] = IO.pure(None)
+      }
+      blockingRegistry = new ClusterRegistries[IO] {
+        def all: IO[List[RegistryProfile]] = IO.pure(SchemaRig.profiles)
+        def profile(id: kui.kernel.ClusterId): IO[Option[RegistryProfile]] =
+          IO.pure(SchemaRig.profiles.find(_.cluster == id))
+        def registry(id: kui.kernel.ClusterId): IO[Option[SchemaRegistryPort[IO]]] =
+          registryEntered.complete(()) >> IO.never
+      }
+      audit = new RecordingAudit(records)
+      profileFiber <- RegisterSchemaUseCase
+        .make[IO](blockingProfile, audit, logger)
+        .register(Principal.Anonymous, SchemaRig.WithRegistry, subject, proposed)
+        .start
+      _ <- profileEntered.get
+      _ <- profileFiber.cancel
+      registryFiber <- RegisterSchemaUseCase
+        .make[IO](blockingRegistry, audit, logger)
+        .register(Principal.Anonymous, SchemaRig.WithRegistry, subject, proposed)
+        .start
+      _ <- registryEntered.get
+      _ <- registryFiber.cancel
+      written <- records.get
+    } yield assertEquals(
+      written,
+      Nil,
+      "pre-dispatch cancellation must never record Unknown claiming the registry may have applied the write"
+    )
+  }
 }

@@ -1,9 +1,12 @@
 package kui.gateway.api.client
 
-import scala.concurrent.duration.FiniteDuration
+import java.util.concurrent.CancellationException
+
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 import cats.data.NonEmptyList
-import cats.effect.kernel.{Async, Clock, Resource}
+import cats.effect.kernel.{Async, Clock, Outcome, Poll, Ref, Resource}
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import fs2.Stream
 import org.typelevel.log4cats.StructuredLogger
@@ -60,6 +63,10 @@ object SttpServiceClient {
 
   val ClusterHeader: String = "X-Kui-Cluster-Id"
 
+  /** Bounded grace window for closing an unconsumed unsafe streaming response body before abandoning reads.
+    */
+  private val CloseUnconsumedTimeout: FiniteDuration = 100.milliseconds
+
   /** Builds a client for one service.
     *
     * `underlying` is the raw transport, supplied rather than constructed here so that a suite can hand in a
@@ -93,6 +100,7 @@ object SttpServiceClient {
           calls = upstream.backend,
           streaming = underlying,
           circuits = upstream.circuitStates,
+          subscribedCircuits = upstream.subscribedCircuitStates,
           // `UpstreamClient` already bounds the call, retries inside that bound and trips a breaker on it.
           // A second timeout here would only be a slower copy of the first.
           callTimeout = None,
@@ -155,6 +163,7 @@ object SttpServiceClient {
       calls = backend,
       streaming = backend,
       circuits = Stream.empty,
+      subscribedCircuits = Resource.pure(Stream.empty),
       callTimeout = Some(callTimeout),
       streamOpenTimeout = callTimeout
     )
@@ -241,6 +250,7 @@ object SttpServiceClient {
       calls: Backend[F],
       streaming: StreamBackend[F, Fs2Streams[F]],
       circuits: Stream[F, CircuitEvent],
+      subscribedCircuits: Resource[F, Stream[F, CircuitEvent]],
       callTimeout: Option[FiniteDuration],
       streamOpenTimeout: FiniteDuration
   ) extends ServiceClient[F] {
@@ -251,6 +261,8 @@ object SttpServiceClient {
     private val streamInterpreter: StreamSttpClientInterpreter = StreamSttpClientInterpreter()
 
     def circuitStates: Stream[F, CircuitEvent] = circuits
+
+    override def subscribedCircuitStates: Resource[F, Stream[F, CircuitEvent]] = subscribedCircuits
 
     def call[I, O](endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, O, Any], input: I)(
         ctx: CallContext
@@ -329,30 +341,89 @@ object SttpServiceClient {
           val openRequest = decorate(ready, ctx).readTimeout(streamOpenTimeout)
           val timeoutRejection =
             UpstreamRejection(InfrastructureError.Timeout(service.value, streamOpenTimeout.toMillis))
-          val openResponse = Async[F]
-            .timeoutTo(
-              streaming.send(openRequest),
-              streamOpenTimeout,
-              Async[F].raiseError(timeoutRejection)
-            )
-            .adaptError {
-              case rejection: UpstreamRejection => rejection
-              case error if UpstreamInstrumentation.isTimeoutCause(error) => timeoutRejection
+
+          type StreamResponse = Response[DecodeResult[Either[ErrorEnvelope, Stream[F, Byte]]]]
+
+          def openResponse(poll: Poll[F]): F[StreamResponse] =
+            Async[F]
+              .start(Async[F].defer(streaming.send(openRequest)))
+              .flatMap { sendFiber =>
+                def cleanupSend: F[Unit] =
+                  sendFiber.cancel *> sendFiber.join.flatMap {
+                    case Outcome.Succeeded(fa) => fa.flatMap(closeUnconsumed)
+                    case Outcome.Errored(_) | Outcome.Canceled() => Async[F].unit
+                  }
+
+                poll(Async[F].racePair(sendFiber.join, Async[F].sleep(streamOpenTimeout)))
+                  .onCancel(cleanupSend)
+                  .flatMap {
+                    case Left((joinOutcome, timerFiber)) =>
+                      timerFiber.cancel *> (joinOutcome match {
+                        case Outcome.Succeeded(fa) =>
+                          fa.flatMap {
+                            case Outcome.Succeeded(fb) => fb
+                            case Outcome.Errored(error) => Async[F].raiseError(error)
+                            case Outcome.Canceled() =>
+                              poll(Async[F].canceled) *> Async[F].raiseError(
+                                new CancellationException("stream open canceled")
+                              )
+                          }
+                        case Outcome.Errored(error) => Async[F].raiseError(error)
+                        case Outcome.Canceled() =>
+                          poll(Async[F].canceled) *> Async[F].raiseError(
+                            new CancellationException("stream open canceled")
+                          )
+                      })
+                    case Right((joinFiber, _)) =>
+                      joinFiber.cancel *> cleanupSend *> Async[F].raiseError(timeoutRejection)
+                  }
+              }
+              .adaptError {
+                case rejection: UpstreamRejection => rejection
+                case error if UpstreamInstrumentation.isTimeoutCause(error) => timeoutRejection
+              }
+
+          val openStreamResource =
+            Resource.makeFull[F, (StreamResponse, Ref[F, Boolean])] { poll =>
+              Ref.of[F, Boolean](false).flatMap { bodyFinalized =>
+                openResponse(poll).map(response => (response, bodyFinalized))
+              }
+            } { case (response, bodyFinalized) =>
+              bodyFinalized.get.flatMap {
+                case true => Async[F].unit
+                case false => closeUnconsumed(response)
+              }
             }
+
           Stream
-            .eval(openResponse)
-            .flatMap(response =>
+            .resource(openStreamResource)
+            .flatMap { case (response, bodyFinalized) =>
               decoded(
                 response.code.code,
                 response.body,
                 failureContext = "the stream could not be opened"
               ) match {
-                case Right(bytes) => bytes
+                case Right(bytes) => bytes.onFinalize(bodyFinalized.set(true))
                 case Left(error) => Stream.raiseError[F](UpstreamRejection(error))
               }
-            )
+            }
         }
     }
+
+    /** Closes an unconsumed `asStreamUnsafe` response body so its transport socket and streaming pool slot
+      * are released even when header open races with a timeout or downstream cancels before pulling the body.
+      */
+    private def closeUnconsumed(
+        response: Response[DecodeResult[Either[ErrorEnvelope, Stream[F, Byte]]]]
+    ): F[Unit] =
+      response.body match {
+        case DecodeResult.Value(Right(bytes)) =>
+          Async[F]
+            .defer(bytes.take(1).compile.drain)
+            .timeoutTo(CloseUnconsumedTimeout, Async[F].unit)
+            .handleError(_ => ())
+        case _ => Async[F].unit
+      }
 
     private def withSignedPrincipal[O, R](
         draft: GenericRequest[O, R],

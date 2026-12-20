@@ -124,6 +124,14 @@ object GroupSnapshots {
       makeCell: ClusterId => Resource[F, (SnapshotCell[F, GroupSnapshot], Ref[F, Option[GroupSnapshot]])],
       logger: StructuredLogger[F]
   ): Resource[F, GroupSnapshots[F]] =
+    resourceWithSupervisor[F](profiles, makeCell, Supervisor[F], logger)
+
+  private[application] def resourceWithSupervisor[F[_]: Temporal](
+      profiles: ClusterProfileSource[F],
+      makeCell: ClusterId => Resource[F, (SnapshotCell[F, GroupSnapshot], Ref[F, Option[GroupSnapshot]])],
+      makeSupervisor: Resource[F, Supervisor[F]],
+      logger: StructuredLogger[F]
+  ): Resource[F, GroupSnapshots[F]] =
     for {
       cells <- Resource.eval(Ref.of[F, Map[ClusterId, Entry[F]]](Map.empty))
       gate <- Resource.eval(Semaphore[F](1L))
@@ -137,7 +145,7 @@ object GroupSnapshots {
           }
         )
       )
-      supervisor <- Supervisor[F]
+      supervisor <- makeSupervisor
       impl = new Impl[F](makeCell, logger, supervisor, cells, gate)
       _ <- Resource.eval(profiles.all.flatMap(impl.sync))
       _ <- profiles.changes
@@ -310,9 +318,24 @@ object GroupSnapshots {
         case None => false.pure[F]
         case Some(cell) =>
           supervisor
-            .supervise(cell.refresh.void.handleErrorWith(_ => Temporal[F].unit))
+            .supervise(
+              cell.refresh.void.handleErrorWith(err =>
+                logger
+                  .warn(Map("cluster.id" -> cluster.value), err)(
+                    s"consumer-group snapshot refresh failed for ${cluster.value}"
+                  )
+                  .handleError(_ => ())
+              )
+            )
             .as(true)
-            .handleError(_ => false)
+            .handleErrorWith(err =>
+              logger
+                .warn(Map("cluster.id" -> cluster.value), err)(
+                  s"failed to schedule consumer-group snapshot refresh for ${cluster.value}"
+                )
+                .handleError(_ => ())
+                .as(false)
+            )
       }
 
     def invalidate(cluster: ClusterId, reason: String): F[Unit] =

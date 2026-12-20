@@ -81,27 +81,28 @@ object LoggingAuditSink {
 
   def make[F[_]: Sync](logger: StructuredLogger[F]): AuditSink[F] = new AuditSink[F] {
 
-    def record(entry: MutationRecord): F[Unit] = {
-      val resource = AuditLogSanitizer.sanitize(entry.resource)
-      val principal = AuditLogSanitizer.sanitize(AuditPrincipal.render(entry.principal))
-      val fields =
-        Map(
-          Field.Operation -> entry.kind.operation,
-          Field.Cluster -> entry.cluster.value,
-          Field.Resource -> resource,
-          Field.Principal -> principal,
-          Field.PrincipalKind -> AuditPrincipal.kindOf(entry.principal),
-          Field.Outcome -> entry.outcome.label
-        ) ++
-          entry.before.map(value => Field.Before -> AuditLogSanitizer.sanitize(value)) ++
-          entry.after.map(value => Field.After -> AuditLogSanitizer.sanitize(value)) ++
-          entry.detail.map((key, value) =>
-            s"$DetailPrefix${AuditLogSanitizer.sanitize(key)}" -> AuditLogSanitizer.sanitize(value)
-          )
+    def record(entry: MutationRecord): F[Unit] =
+      Sync[F]
+        .defer {
+          val resource = AuditLogSanitizer.sanitize(entry.resource)
+          val principal = AuditLogSanitizer.sanitize(AuditPrincipal.render(entry.principal))
+          val fields =
+            Map(
+              Field.Operation -> entry.kind.operation,
+              Field.Cluster -> entry.cluster.value,
+              Field.Resource -> resource,
+              Field.Principal -> principal,
+              Field.PrincipalKind -> AuditPrincipal.kindOf(entry.principal),
+              Field.Outcome -> entry.outcome.label
+            ) ++
+              entry.before.map(value => Field.Before -> AuditLogSanitizer.sanitize(value)) ++
+              entry.after.map(value => Field.After -> AuditLogSanitizer.sanitize(value)) ++
+              entry.detail.map((key, value) =>
+                s"$DetailPrefix${AuditLogSanitizer.sanitize(key)}" -> AuditLogSanitizer.sanitize(value)
+              )
 
-      logger
-        .info(fields)(s"${entry.kind.operation} on $resource: ${entry.outcome.label}")
+          logger.info(fields)(s"${entry.kind.operation} on $resource: ${entry.outcome.label}")
+        }
         .handleError(_ => ())
-    }
   }
 }

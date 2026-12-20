@@ -5,10 +5,27 @@ import java.time.Instant
 import scala.concurrent.duration.DurationInt
 
 import cats.effect.IO
-import cats.effect.kernel.Ref
+import cats.effect.kernel.{Deferred, Ref}
 import cats.effect.testkit.TestControl
 import cats.syntax.all.*
+import io.opentelemetry.api.OpenTelemetry
+import io.opentelemetry.api.common.Attributes
+import io.opentelemetry.api.metrics.{
+  DoubleGaugeBuilder,
+  DoubleHistogramBuilder,
+  LongCounterBuilder,
+  LongUpDownCounter,
+  LongUpDownCounterBuilder,
+  Meter as JMeter,
+  MeterBuilder as JMeterBuilder,
+  MeterProvider as JMeterProvider
+}
+import io.opentelemetry.api.trace.TracerProvider as JTracerProvider
+import io.opentelemetry.context.Context
+import io.opentelemetry.context.propagation.ContextPropagators
 import munit.CatsEffectSuite
+import org.typelevel.log4cats.StructuredLogger
+import org.typelevel.otel4s.oteljava.OtelJava
 
 import kui.contracts.capability.{CapabilityChange, CapabilityKey, CapabilityState, ReasonCode}
 import kui.kernel.ServiceId
@@ -415,6 +432,177 @@ final class CapabilityRegistrySuite extends CatsEffectSuite {
       assertEquals(admitted, Right("ok"))
       assertEquals(warnings.size, 1, warnings.toString)
       assertEquals(warnings.head.context.get("maxSubscribers"), Some("2"))
+    }
+  }
+
+  test(
+    "canceling report during commit finishes atomically, delivers SSE, and leaves waiting callers cancelable"
+  ) {
+    val program = for {
+      delegate <- FakeStructuredLogger[IO]
+      inCommitLog <- Deferred[IO, Unit]
+      releaseCommitLog <- Deferred[IO, Unit]
+      pausedOnce <- Ref.of[IO, Boolean](false)
+      gatingLogger = new StructuredLogger[IO] {
+        def trace(message: => String): IO[Unit] = delegate.trace(message)
+        def debug(message: => String): IO[Unit] = delegate.debug(message)
+        def info(message: => String): IO[Unit] = delegate.info(message)
+        def warn(message: => String): IO[Unit] = delegate.warn(message)
+        def error(message: => String): IO[Unit] = delegate.error(message)
+        def trace(t: Throwable)(message: => String): IO[Unit] = delegate.trace(t)(message)
+        def debug(t: Throwable)(message: => String): IO[Unit] = delegate.debug(t)(message)
+        def info(t: Throwable)(message: => String): IO[Unit] = delegate.info(t)(message)
+        def warn(t: Throwable)(message: => String): IO[Unit] = delegate.warn(t)(message)
+        def error(t: Throwable)(message: => String): IO[Unit] = delegate.error(t)(message)
+        def trace(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.trace(ctx)(message)
+        def debug(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.debug(ctx)(message)
+        def info(ctx: Map[String, String])(message: => String): IO[Unit] =
+          pausedOnce.getAndSet(true).flatMap {
+            case false => inCommitLog.complete(()) *> releaseCommitLog.get *> delegate.info(ctx)(message)
+            case true => delegate.info(ctx)(message)
+          }
+        def warn(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.warn(ctx)(message)
+        def error(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.error(ctx)(message)
+        def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+          delegate.trace(ctx, t)(message)
+        def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+          delegate.debug(ctx, t)(message)
+        def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+          delegate.info(ctx, t)(message)
+        def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+          delegate.warn(ctx, t)(message)
+        def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+          delegate.error(ctx, t)(message)
+      }
+      outcome <- CapabilityRegistry
+        .resource[IO](RegistryConfig.Default, Telemetry.noop[IO], gatingLogger)
+        .use { registry =>
+          registry.subscribe.use { stream =>
+            for {
+              seen <- Ref.of[IO, Vector[CapabilityChange]](Vector.empty)
+              reader <- stream.evalMap(change => seen.update(_ :+ change)).compile.drain.start
+              // Start a commit that pauses inside `log(...)`; while locked, a waiter must stay cancelable.
+              committing <- registry.report(cluster, CapabilityState.Available).start
+              _ <- inCommitLog.get
+              waiter <- registry.report(topic, CapabilityState.Available).start
+              _ <- IO.sleep(10.millis)
+              _ <- waiter.cancel.timeout(1.second)
+              // Cancel the committing fiber mid-commit, then release the log gate.
+              cancelCommit <- committing.cancel.start
+              _ <- IO.sleep(10.millis)
+              _ <- releaseCommitLog.complete(())
+              _ <- cancelCommit.joinWithNever
+              _ <- IO.sleep(10.millis)
+              committedState <- registry.state(cluster)
+              waiterState <- registry.state(topic)
+              changes <- seen.get
+              _ <- reader.cancel
+            } yield (committedState, waiterState, changes.toList)
+          }
+        }
+    } yield outcome
+
+    TestControl.executeEmbed(program).map { case (committedState, waiterState, changes) =>
+      assertEquals(committedState, CapabilityState.Available)
+      assertEquals(waiterState, CapabilityState.NotConfigured)
+      assertEquals(changes.map(_.entry.key), List(cluster))
+      assertEquals(changes.map(_.entry.state), List(CapabilityState.Available))
+    }
+  }
+
+  test("best-effort gauge and logger failures inside commit never prevent SSE publication") {
+    val noop = OpenTelemetry.noop()
+    val failingCounter = new LongUpDownCounter {
+      def add(value: Long): Unit = throw new RuntimeException("gauge failed")
+      def add(value: Long, attributes: Attributes): Unit = throw new RuntimeException("gauge failed")
+      def add(value: Long, attributes: Attributes, context: Context): Unit =
+        throw new RuntimeException("gauge failed")
+    }
+    val failingMeter = new JMeter {
+      private val delegate = noop.getMeter("kui.gateway.capability")
+      def counterBuilder(name: String): LongCounterBuilder = delegate.counterBuilder(name)
+      def upDownCounterBuilder(name: String): LongUpDownCounterBuilder =
+        new LongUpDownCounterBuilder {
+          def ofDoubles(): io.opentelemetry.api.metrics.DoubleUpDownCounterBuilder =
+            delegate.upDownCounterBuilder(name).ofDoubles()
+          def setDescription(description: String): LongUpDownCounterBuilder = this
+          def setUnit(unit: String): LongUpDownCounterBuilder = this
+          def build(): LongUpDownCounter = failingCounter
+          def buildWithCallback(
+              callback: java.util.function.Consumer[io.opentelemetry.api.metrics.ObservableLongMeasurement]
+          ): io.opentelemetry.api.metrics.ObservableLongUpDownCounter =
+            delegate.upDownCounterBuilder(name).buildWithCallback(callback)
+          override def buildObserver(): io.opentelemetry.api.metrics.ObservableLongMeasurement =
+            delegate.upDownCounterBuilder(name).buildObserver()
+        }
+      def histogramBuilder(name: String): DoubleHistogramBuilder = delegate.histogramBuilder(name)
+      def gaugeBuilder(name: String): DoubleGaugeBuilder = delegate.gaugeBuilder(name)
+    }
+    val jOtel = new OpenTelemetry {
+      def getTracerProvider: JTracerProvider = noop.getTracerProvider
+      def getPropagators: ContextPropagators = noop.getPropagators
+      override def getMeterProvider: JMeterProvider = new JMeterProvider {
+        def meterBuilder(instrumentationScopeName: String): JMeterBuilder =
+          new JMeterBuilder {
+            def setSchemaUrl(schemaUrl: String): JMeterBuilder = this
+            def setInstrumentationVersion(instrumentationScopeVersion: String): JMeterBuilder = this
+            def build(): JMeter = failingMeter
+          }
+      }
+    }
+
+    val program = for {
+      otel <- OtelJava.fromJOpenTelemetry[IO](jOtel)
+      failingTelemetry = Telemetry.fromProviders(otel.tracerProvider, otel.meterProvider)
+      delegate <- FakeStructuredLogger[IO]
+      failingLogger = new StructuredLogger[IO] {
+        def trace(message: => String): IO[Unit] = delegate.trace(message)
+        def debug(message: => String): IO[Unit] = delegate.debug(message)
+        def info(message: => String): IO[Unit] = delegate.info(message)
+        def warn(message: => String): IO[Unit] = delegate.warn(message)
+        def error(message: => String): IO[Unit] = delegate.error(message)
+        def trace(t: Throwable)(message: => String): IO[Unit] = delegate.trace(t)(message)
+        def debug(t: Throwable)(message: => String): IO[Unit] = delegate.debug(t)(message)
+        def info(t: Throwable)(message: => String): IO[Unit] = delegate.info(t)(message)
+        def warn(t: Throwable)(message: => String): IO[Unit] = delegate.warn(t)(message)
+        def error(t: Throwable)(message: => String): IO[Unit] = delegate.error(t)(message)
+        def trace(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.trace(ctx)(message)
+        def debug(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.debug(ctx)(message)
+        def info(ctx: Map[String, String])(message: => String): IO[Unit] =
+          IO.raiseError(new RuntimeException("logger failed"))
+        def warn(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.warn(ctx)(message)
+        def error(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.error(ctx)(message)
+        def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+          delegate.trace(ctx, t)(message)
+        def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+          delegate.debug(ctx, t)(message)
+        def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+          delegate.info(ctx, t)(message)
+        def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+          delegate.warn(ctx, t)(message)
+        def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+          delegate.error(ctx, t)(message)
+      }
+      outcome <- CapabilityRegistry
+        .resource[IO](RegistryConfig.Default, failingTelemetry, failingLogger)
+        .use { registry =>
+          registry.subscribe.use { stream =>
+            for {
+              seen <- Ref.of[IO, Vector[CapabilityChange]](Vector.empty)
+              reader <- stream.evalMap(change => seen.update(_ :+ change)).compile.drain.start
+              _ <- registry.report(cluster, CapabilityState.Available)
+              _ <- IO.sleep(10.millis)
+              state <- registry.state(cluster)
+              changes <- seen.get
+              _ <- reader.cancel
+            } yield (state, changes.toList)
+          }
+        }
+    } yield outcome
+
+    TestControl.executeEmbed(program).map { case (state, changes) =>
+      assertEquals(state, CapabilityState.Available)
+      assertEquals(changes.map(_.entry.state), List(CapabilityState.Available))
     }
   }
 }

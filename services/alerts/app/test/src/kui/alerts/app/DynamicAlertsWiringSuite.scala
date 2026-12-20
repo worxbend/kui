@@ -3,7 +3,7 @@ package kui.alerts.app
 import java.time.Instant
 
 import cats.data.NonEmptyList
-import cats.effect.{Deferred, IO, Ref}
+import cats.effect.{Deferred, IO, Ref, Resource}
 import fs2.Stream
 import org.typelevel.otel4s.metrics.{Meter, MeterProvider}
 import org.typelevel.otel4s.trace.{Tracer, TracerProvider}
@@ -121,5 +121,81 @@ final class DynamicAlertsWiringSuite extends KuiIOSuite {
         clue = entries.map(_.message)
       )
     }
+  }
+
+  test("metadata-only profile updates retain the running evaluator while connection changes rebuild it") {
+    val cluster = ClusterConfig(
+      ClusterId.unsafe("dynamic"),
+      "Dynamic",
+      BootstrapServers.unsafe("127.0.0.1:9092"),
+      ClusterSecurity.Plaintext,
+      ClientProperties.empty,
+      false,
+      AdminTuning.default
+    )
+    val key = SigningKey("test", Secret(Array.fill[Byte](32)(7)), Instant.parse("2020-01-01T00:00:00Z"))
+    val codec = JwsPrincipalCodec.make[IO](NonEmptyList.one(key), "kui-gateway").toOption.get
+
+    for {
+      metaDone <- Deferred[IO, Unit]
+      connReady <- Deferred[IO, Unit]
+      connDone <- Deferred[IO, Unit]
+      events <- Ref.of[IO, List[String]](Nil)
+      logger <- FakeStructuredLogger[IO]
+      changes =
+        Stream.emit(List(cluster.copy(name = "Renamed", readOnly = true))) ++
+          Stream.exec(metaDone.complete(()).void *> connReady.get) ++
+          Stream.emit(
+            List(
+              cluster.copy(
+                name = "Renamed",
+                readOnly = true,
+                bootstrapServers = BootstrapServers.unsafe("127.0.0.1:9093")
+              )
+            )
+          ) ++
+          Stream.exec(connDone.complete(()).void) ++
+          Stream.never[IO]
+      _ <- AlertsWiring
+        .makeWithEvaluator[IO](
+          List(cluster),
+          AlertsConfig.Default,
+          StoreConfig.Default,
+          RbacPolicy.Disabled,
+          Telemetry.noop[IO],
+          codec,
+          logger,
+          Some(changes)
+        ) { (cfg, _, _) =>
+          Resource.make(events.update(_ :+ s"open:${cfg.bootstrapServers.value}"))(_ =>
+            events.update(_ :+ s"close:${cfg.bootstrapServers.value}")
+          )
+        }
+        .use { service =>
+          for {
+            _ <- metaDone.get
+            afterMetaCaps <- service.capabilities
+            afterMetaEvents <- events.get
+            _ = assertEquals(afterMetaCaps.clusters(cluster.id).name, Some("Renamed"))
+            _ = assert(!afterMetaCaps.clusters(cluster.id).features.contains("alerts.acknowledge"))
+            _ = assertEquals(
+              afterMetaEvents,
+              List("open:127.0.0.1:9092"),
+              "metadata-only updates must not tear down or rebuild the alert evaluator"
+            )
+            _ <- connReady.complete(())
+            _ <- connDone.get
+            afterConnEvents <- events.get
+            _ = assertEquals(
+              afterConnEvents,
+              List("open:127.0.0.1:9092", "close:127.0.0.1:9092", "open:127.0.0.1:9093")
+            )
+          } yield ()
+        }
+      finalEvents <- events.get
+    } yield assertEquals(
+      finalEvents,
+      List("open:127.0.0.1:9092", "close:127.0.0.1:9092", "open:127.0.0.1:9093", "close:127.0.0.1:9093")
+    )
   }
 }

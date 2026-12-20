@@ -2,6 +2,8 @@ package kui.message.contract
 
 import java.util.Locale
 
+import scala.collection.immutable.SortedSet
+
 import cats.Order
 import cats.data.NonEmptySet
 import sttp.tapir.CodecFormat.TextPlain
@@ -186,17 +188,18 @@ object BrowseParams {
         )
       else
         entries
-          .foldLeft[DecodeResult[List[PartitionId]]](DecodeResult.Value(Nil)) { (acc, entry) =>
+          .foldLeft[DecodeResult[SortedSet[PartitionId]]](
+            DecodeResult.Value(SortedSet.empty[PartitionId](using Order[PartitionId].toOrdering))
+          ) { (acc, entry) =>
             acc.flatMap { seen =>
               nonNegativeInt(entry, entry).flatMap { id =>
                 val partition = PartitionId.unsafe(id)
                 if seen.contains(partition) then failure(entry, s"partition $id is named twice")
-                else DecodeResult.Value(seen :+ partition)
+                else DecodeResult.Value(seen + partition)
               }
             }
           }
-          .map(ids => NonEmptySet.of(ids.head, ids.tail*))
-          .map(Some(_))
+          .map(NonEmptySet.fromSet)
     }
 
   private def encodePartitions(partitions: Option[NonEmptySet[PartitionId]]): List[String] =

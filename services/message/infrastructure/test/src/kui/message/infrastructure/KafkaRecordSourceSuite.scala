@@ -1063,4 +1063,43 @@ final class KafkaRecordSourceSuite extends KuiIOSuite {
       )
     }
   }
+
+  test("multi-partition forward and backward scans respect per-partition windows and exact completion") {
+    val partitionCount = 64
+    val log = (0 until partitionCount).map(p => FakeBrowseConsumer.partition(p, 4)).toMap
+
+    for {
+      closedForward <- Ref.of[IO, Boolean](false)
+      forwardEvents <- sourceOver(log, closedForward)
+        .scan(
+          request(SeekMode.AtOffset(Offset.unsafe(1L)), Direction.Forward, limit = 500),
+          budget,
+          upperOffsets = (0 until partitionCount).map(p => PartitionId.unsafe(p) -> Offset.unsafe(3L)).toMap
+        )
+        .compile
+        .toList
+      closedBackward <- Ref.of[IO, Boolean](false)
+      backwardEvents <- sourceOver(log, closedBackward)
+        .scan(
+          request(SeekMode.AtOffset(Offset.unsafe(3L)), Direction.Backward, limit = 2),
+          budget
+        )
+        .compile
+        .toList
+    } yield {
+      val forwardRecords = forwardEvents.collect { case ScanEvent.Record(r) =>
+        (r.partition.value, r.offset.value)
+      }
+      assertEquals(forwardRecords.size, partitionCount * 2)
+      assert(forwardRecords.forall((_, off) => off == 1L || off == 2L))
+      assertEquals(forwardEvents.last, ScanEvent.Completed(ScanCompletion.End))
+
+      val backwardRecords = backwardEvents.collect { case ScanEvent.Record(r) =>
+        (r.partition.value, r.offset.value)
+      }
+      assertEquals(backwardRecords.size, partitionCount * 3)
+      assert(backwardRecords.forall((_, off) => off >= 0L && off < 3L))
+      assertEquals(backwardEvents.last, ScanEvent.Completed(ScanCompletion.End))
+    }
+  }
 }

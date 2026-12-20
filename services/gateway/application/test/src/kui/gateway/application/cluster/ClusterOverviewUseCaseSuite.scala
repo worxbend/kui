@@ -791,4 +791,60 @@ final class ClusterOverviewUseCaseSuite extends CatsEffectSuite {
       }
     }
   }
+
+  test("overview bounds concurrent per-cluster topic and consumer fan-out to MaxFanOutConcurrency") {
+    val manyClusters =
+      ClustersResponse((1 to 24).toList.map(n => row(f"cluster-$n%02d", healthy)), at)
+    val topicService = ServiceId.unsafe("topic")
+    val consumerService = ServiceId.unsafe("consumer")
+
+    def metered[R](id: ServiceId, answer: R, tracker: Ref[IO, (Int, Int)]): ServiceClient[IO] =
+      new ServiceClient[IO] {
+        val service: ServiceId = id
+        def circuitStates: Stream[IO, CircuitEvent] = Stream.empty
+
+        def call[I, O](endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, O, Any], input: I)(
+            ctx: CallContext
+        ): IO[Either[KuiError, O]] =
+          Resource
+            .make(tracker.update((live, peak) => (live + 1, math.max(peak, live + 1))))(_ =>
+              tracker.update((live, peak) => (live - 1, peak))
+            )
+            .use(_ => IO.sleep(50.millis).as(Right(answer.asInstanceOf[O])))
+
+        def callPublic[I, O](endpoint: PublicEndpoint[I, ErrorEnvelope, O, Any], input: I)(
+            ctx: CallContext
+        ): IO[Either[KuiError, O]] = IO.raiseError(new UnsupportedOperationException)
+
+        def stream[I](
+            endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, Stream[IO, Byte], Fs2Streams[IO]],
+            input: I
+        )(ctx: CallContext): Stream[IO, SseEvent] = Stream.empty
+      }
+
+    val program = for {
+      topicTracker <- Ref.of[IO, (Int, Int)]((0, 0))
+      groupTracker <- Ref.of[IO, (Int, Int)]((0, 0))
+      dto <- using(
+        client(Right(manyClusters)),
+        topics = Some(metered(topicService, topicPage("orders.v1" -> 3), topicTracker)),
+        groups = Some(metered(consumerService, groupPage(GroupState.Stable -> Some(0L)), groupTracker))
+      )((overview, _) => overview.overview(caller, correlationId))
+      topicPeak <- topicTracker.get.map(_._2)
+      groupPeak <- groupTracker.get.map(_._2)
+    } yield (dto, topicPeak, groupPeak)
+
+    TestControl.executeEmbed(program).map { case (dto, topicPeak, groupPeak) =>
+      val rows = dto.clusters.toOption.getOrElse(fail("outer section should be ok"))
+      assertEquals(rows.map(_.cluster.id.value), (1 to 24).toList.map(n => f"cluster-$n%02d"))
+      assert(
+        topicPeak > 1 && topicPeak <= ClusterOverviewUseCase.MaxFanOutConcurrency,
+        s"topic fan-out peak $topicPeak must be bounded by ${ClusterOverviewUseCase.MaxFanOutConcurrency}"
+      )
+      assert(
+        groupPeak > 1 && groupPeak <= ClusterOverviewUseCase.MaxFanOutConcurrency,
+        s"consumer fan-out peak $groupPeak must be bounded by ${ClusterOverviewUseCase.MaxFanOutConcurrency}"
+      )
+    }
+  }
 }

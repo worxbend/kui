@@ -14,43 +14,56 @@ object ProcessLoggerFactory {
   def of[F[_]: cats.Applicative](logger: StructuredLogger[F]): LoggerFactory[F] =
     new SingleLoggerFactory[F](SelfAware.of(logger))
 
-    /** Wraps a plain structured logger as a self-aware one, which is the shape log4cats' factory produces.
-      *
-      * Every level answers "enabled": the actual filtering is Logback's, configured by the XML in
-      * `libs/observability`, and a second filter here would be a second place to look when a line is missing.
-      */
+  /** Adapts a `StructuredLogger` to `SelfAwareStructuredLogger`, which is the shape log4cats' factory
+    * produces.
+    *
+    * When `logger` is already a `SelfAwareStructuredLogger` — as every logger from `KuiLogger.make` and
+    * `KuiLogger.spanAware` is — it is returned unchanged so its real level checks (`isTraceEnabled`,
+    * `isDebugEnabled`, ...) and `MdcBridge` span-lookup short-circuiting are preserved. Only a plain
+    * non-self-aware `StructuredLogger` falls back to an always-enabled wrapper so the underlying logger
+    * remains in charge of filtering.
+    */
   private object SelfAware {
     def of[F[_]: cats.Applicative](logger: StructuredLogger[F]): SelfAwareStructuredLogger[F] =
-      new SelfAwareStructuredLogger[F] {
-        def isTraceEnabled: F[Boolean] = cats.Applicative[F].pure(true)
-        def isDebugEnabled: F[Boolean] = cats.Applicative[F].pure(true)
-        def isInfoEnabled: F[Boolean] = cats.Applicative[F].pure(true)
-        def isWarnEnabled: F[Boolean] = cats.Applicative[F].pure(true)
-        def isErrorEnabled: F[Boolean] = cats.Applicative[F].pure(true)
+      logger match {
+        case selfAware: SelfAwareStructuredLogger[F] => selfAware
+        case plain =>
+          new SelfAwareStructuredLogger[F] {
+            def isTraceEnabled: F[Boolean] = cats.Applicative[F].pure(true)
+            def isDebugEnabled: F[Boolean] = cats.Applicative[F].pure(true)
+            def isInfoEnabled: F[Boolean] = cats.Applicative[F].pure(true)
+            def isWarnEnabled: F[Boolean] = cats.Applicative[F].pure(true)
+            def isErrorEnabled: F[Boolean] = cats.Applicative[F].pure(true)
 
-        def trace(ctx: Map[String, String])(msg: => String): F[Unit] = logger.trace(ctx)(msg)
-        def debug(ctx: Map[String, String])(msg: => String): F[Unit] = logger.debug(ctx)(msg)
-        def info(ctx: Map[String, String])(msg: => String): F[Unit] = logger.info(ctx)(msg)
-        def warn(ctx: Map[String, String])(msg: => String): F[Unit] = logger.warn(ctx)(msg)
-        def error(ctx: Map[String, String])(msg: => String): F[Unit] = logger.error(ctx)(msg)
+            def trace(ctx: Map[String, String])(msg: => String): F[Unit] = plain.trace(ctx)(msg)
+            def debug(ctx: Map[String, String])(msg: => String): F[Unit] = plain.debug(ctx)(msg)
+            def info(ctx: Map[String, String])(msg: => String): F[Unit] = plain.info(ctx)(msg)
+            def warn(ctx: Map[String, String])(msg: => String): F[Unit] = plain.warn(ctx)(msg)
+            def error(ctx: Map[String, String])(msg: => String): F[Unit] = plain.error(ctx)(msg)
 
-        def trace(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] = logger.trace(ctx, t)(msg)
-        def debug(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] = logger.debug(ctx, t)(msg)
-        def info(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] = logger.info(ctx, t)(msg)
-        def warn(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] = logger.warn(ctx, t)(msg)
-        def error(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] = logger.error(ctx, t)(msg)
+            def trace(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] =
+              plain.trace(ctx, t)(msg)
+            def debug(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] =
+              plain.debug(ctx, t)(msg)
+            def info(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] =
+              plain.info(ctx, t)(msg)
+            def warn(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] =
+              plain.warn(ctx, t)(msg)
+            def error(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] =
+              plain.error(ctx, t)(msg)
 
-        def trace(msg: => String): F[Unit] = logger.trace(msg)
-        def debug(msg: => String): F[Unit] = logger.debug(msg)
-        def info(msg: => String): F[Unit] = logger.info(msg)
-        def warn(msg: => String): F[Unit] = logger.warn(msg)
-        def error(msg: => String): F[Unit] = logger.error(msg)
+            def trace(msg: => String): F[Unit] = plain.trace(msg)
+            def debug(msg: => String): F[Unit] = plain.debug(msg)
+            def info(msg: => String): F[Unit] = plain.info(msg)
+            def warn(msg: => String): F[Unit] = plain.warn(msg)
+            def error(msg: => String): F[Unit] = plain.error(msg)
 
-        def trace(t: Throwable)(msg: => String): F[Unit] = logger.trace(t)(msg)
-        def debug(t: Throwable)(msg: => String): F[Unit] = logger.debug(t)(msg)
-        def info(t: Throwable)(msg: => String): F[Unit] = logger.info(t)(msg)
-        def warn(t: Throwable)(msg: => String): F[Unit] = logger.warn(t)(msg)
-        def error(t: Throwable)(msg: => String): F[Unit] = logger.error(t)(msg)
+            def trace(t: Throwable)(msg: => String): F[Unit] = plain.trace(t)(msg)
+            def debug(t: Throwable)(msg: => String): F[Unit] = plain.debug(t)(msg)
+            def info(t: Throwable)(msg: => String): F[Unit] = plain.info(t)(msg)
+            def warn(t: Throwable)(msg: => String): F[Unit] = plain.warn(t)(msg)
+            def error(t: Throwable)(msg: => String): F[Unit] = plain.error(t)(msg)
+          }
       }
   }
 

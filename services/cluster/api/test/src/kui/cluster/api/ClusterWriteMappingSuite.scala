@@ -276,6 +276,123 @@ final class ClusterWriteMappingSuite extends ScalaCheckSuite {
     assertEquals(bothMissing.flatMap(_.field).toSet, Set("security.username", "security.mechanism"))
   }
 
+  test("securityOf rejects non-blank mechanism on PLAINTEXT and SSL while allowing blank or absent") {
+    List("PLAINTEXT", "SSL").foreach { protocol =>
+      val rejected = invalidFields(
+        ClusterWriteMapping.profileOf(
+          ProdId,
+          ProfileVersion.Static,
+          validRequest(security = plainSecurity.copy(protocol = protocol, mechanism = Some("SCRAM-SHA-512")))
+        )
+      )
+      assertEquals(rejected.flatMap(_.field), List("security.mechanism"), protocol)
+      assert(rejected.head.restrictions.exists(_.contains("SCRAM-SHA-512")), rejected.toString)
+
+      val blankAllowed = ClusterWriteMapping.profileOf(
+        ProdId,
+        ProfileVersion.Static,
+        validRequest(security = plainSecurity.copy(protocol = protocol, mechanism = Some("   ")))
+      )
+      assert(blankAllowed.isRight, s"$protocol with blank mechanism must be accepted: $blankAllowed")
+    }
+  }
+
+  test(
+    "mechanismOf rejects blank username, empty password, and C0/DEL control characters without echoing secrets"
+  ) {
+    val blankUser = invalidFields(
+      ClusterWriteMapping.profileOf(
+        ProdId,
+        ProfileVersion.Static,
+        validRequest(
+          security = plainSecurity.copy(
+            protocol = "SASL_PLAINTEXT",
+            mechanism = Some("PLAIN"),
+            username = Some("   "),
+            password = Some(Secret("valid-pw"))
+          )
+        )
+      )
+    )
+    assertEquals(blankUser.flatMap(_.field), List("security.username"))
+
+    val emptyPassword = invalidFields(
+      ClusterWriteMapping.profileOf(
+        ProdId,
+        ProfileVersion.Static,
+        validRequest(
+          security = plainSecurity.copy(
+            protocol = "SASL_SSL",
+            mechanism = Some("SCRAM-SHA-256"),
+            username = Some("alice"),
+            password = Some(Secret(""))
+          )
+        )
+      )
+    )
+    assertEquals(emptyPassword.flatMap(_.field), List("security.password"))
+
+    List("alice\nbob", "alice\rbob", "alice\tbob", "alice\u0000bob", "alice\u007fbob").foreach { badUser =>
+      val fields = invalidFields(
+        ClusterWriteMapping.profileOf(
+          ProdId,
+          ProfileVersion.Static,
+          validRequest(
+            security = plainSecurity.copy(
+              protocol = "SASL_PLAINTEXT",
+              mechanism = Some("SCRAM-SHA-512"),
+              username = Some(badUser),
+              password = Some(Secret("valid-pw"))
+            )
+          )
+        )
+      )
+      assertEquals(fields.flatMap(_.field), List("security.username"))
+    }
+
+    List("canary\nsecret", "canary\rsecret", "canary\tsecret", "canary\u0000secret", "canary\u007fsecret")
+      .foreach { badPassword =>
+        val result = ClusterWriteMapping.profileOf(
+          ProdId,
+          ProfileVersion.Static,
+          validRequest(
+            security = plainSecurity.copy(
+              protocol = "SASL_SSL",
+              mechanism = Some("SCRAM-SHA-512"),
+              username = Some("alice"),
+              password = Some(Secret(badPassword))
+            )
+          )
+        )
+        val fields = invalidFields(result)
+        assertEquals(fields.flatMap(_.field), List("security.password"))
+        assert(
+          fields.forall(_.restrictions.forall(r => !r.contains("canary") && !r.contains("secret"))),
+          s"password content must never be echoed: $fields"
+        )
+      }
+
+    // Accumulates username, password, and mechanism failures together.
+    val allBad = invalidFields(
+      ClusterWriteMapping.profileOf(
+        ProdId,
+        ProfileVersion.Static,
+        validRequest(
+          security = plainSecurity.copy(
+            protocol = "SASL_PLAINTEXT",
+            mechanism = Some("OAUTHBEARER"),
+            username = Some("  "),
+            password = Some(Secret("bad\npw"))
+          )
+        )
+      )
+    )
+    assertEquals(
+      allBad.flatMap(_.field).toSet,
+      Set("security.username", "security.password", "security.mechanism")
+    )
+  }
+
   // ---------------------------------------------------------------------------------------------
   // versionOf
   // ---------------------------------------------------------------------------------------------
@@ -290,12 +407,34 @@ final class ClusterWriteMappingSuite extends ScalaCheckSuite {
     assertEquals(ClusterWriteMapping.versionOf("  W/\"12\"  "), Right(ProfileVersion.unsafe(12L)))
   }
 
-  test("versionOf rejects negative and malformed If-Match values") {
-    List("-1", "\"-1\"", "W/\"-5\"", "", "   ", "*", "abc", "\"1.5\"", "W/\"\"").foreach { raw =>
+  test("versionOf rejects negative and malformed If-Match values with If-Match FieldError") {
+    List(
+      "-1",
+      "\"-1\"",
+      "W/\"-5\"",
+      "",
+      "   ",
+      "*",
+      "abc",
+      "\"1.5\"",
+      "W/\"\"",
+      "\"1\"2\"",
+      "\"1",
+      "1\"",
+      "W/\"1",
+      "\"\"1\"\"",
+      "1\"2",
+      "\""
+    ).foreach { raw =>
       ClusterWriteMapping.versionOf(raw) match {
         case Right(version) => fail(s"expected '$raw' to be rejected, got $version")
         case Left(invalid: ApplicationError.Invalid) =>
-          assertEquals(invalid.code, ErrorCode.Validation)
+          assertEquals(invalid.code, ErrorCode.Validation, raw)
+          assertEquals(
+            invalid.details.flatMap(_.field),
+            List("If-Match"),
+            s"missing If-Match FieldError for '$raw'"
+          )
         case Left(other) => fail(s"expected ApplicationError.Invalid for '$raw', got $other")
       }
     }
@@ -385,6 +524,36 @@ final class ClusterWriteMappingSuite extends ScalaCheckSuite {
       )
       assertEquals(fields.flatMap(_.field), List("name"))
     }
+  }
+
+  test("profileOf accumulates name length and control-char errors using wire field name") {
+    val controlNameFields = invalidFields(
+      ClusterWriteMapping.profileOf(
+        ProdId,
+        ProfileVersion.Static,
+        validRequest(
+          name = "prod\neu",
+          bootstrapServers = "not-a-host"
+        )
+      )
+    )
+    assertEquals(controlNameFields.flatMap(_.field).toSet, Set("name", "bootstrapServers"))
+    assert(!controlNameFields.flatMap(_.field).contains("displayName"), controlNameFields.toString)
+
+    val longName = "a" * (kui.cluster.domain.ClusterProfile.MaxDisplayNameLength + 1)
+    val longId = kui.config.ClusterConfig.slug(longName).fold(err => fail(err), identity)
+    val overlongFields = invalidFields(
+      ClusterWriteMapping.profileOf(
+        longId,
+        ProfileVersion.Static,
+        validRequest(
+          name = longName,
+          bootstrapServers = "not-a-host"
+        )
+      )
+    )
+    assertEquals(overlongFields.flatMap(_.field).toSet, Set("name", "bootstrapServers"))
+    assert(!overlongFields.flatMap(_.field).contains("displayName"), overlongFields.toString)
   }
 
   test("profileOf accumulates bootstrap, security, admin, and name errors in a single response") {

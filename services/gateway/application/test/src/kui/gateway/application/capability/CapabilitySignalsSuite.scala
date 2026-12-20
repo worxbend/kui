@@ -212,4 +212,67 @@ final class CapabilitySignalsSuite extends CatsEffectSuite {
       assertEquals(sequence(1), CapabilityState.Available)
     }
   }
+
+  test("canceling update mid-critical-section completes registry report so store and registry stay in sync") {
+    val program = for {
+      logger <- FakeStructuredLogger[IO]
+      snapshotCalls <- Ref.of[IO, Int](0)
+      enteredSnapshot <- Deferred[IO, Unit]
+      releaseSnapshot <- Deferred[IO, Unit]
+      result <- CapabilityRegistry
+        .resource[IO](
+          RegistryConfig.Default.copy(debounce = 1.millisecond),
+          Telemetry.noop[IO],
+          logger
+        )
+        .use { backing =>
+          val gating = new CapabilityRegistry[IO] {
+            def snapshot: IO[Map[CapabilityKey, CapabilityState]] =
+              snapshotCalls.updateAndGet(_ + 1).flatMap { call =>
+                if call == 2 then enteredSnapshot.complete(()) *> releaseSnapshot.get *> backing.snapshot
+                else backing.snapshot
+              }
+
+            def entries: IO[List[CapabilityEntry]] = backing.entries
+            def state(key: CapabilityKey): IO[CapabilityState] = backing.state(key)
+            def changes: Stream[IO, CapabilityChange] = backing.changes
+            def subscribe: Resource[IO, Stream[IO, CapabilityChange]] = backing.subscribe
+            def report(key: CapabilityKey, state: CapabilityState, name: Option[String]): IO[Unit] =
+              backing.report(key, state, name)
+            def probeNow(service: ServiceId): IO[Unit] = backing.probeNow(service)
+            def attachProbe(probe: ServiceId => IO[Unit]): IO[Unit] = backing.attachProbe(probe)
+          }
+
+          for {
+            signals <- CapabilitySignals.make[IO](RegistryConfig.Default, gating, List(cluster))
+            writer <- signals
+              .updateService(cluster)(_.copy(readiness = Some(ReadinessSignal.Ready)))
+              .start
+            _ <- enteredSnapshot.get
+            // A second waiter blocked on `lock.permit` remains cancelable while writer holds the lock.
+            waiter <- signals
+              .updateService(cluster)(
+                _.copy(readiness =
+                  Some(ReadinessSignal.NotReady(ReasonCode.UpstreamUnavailable, "refused", at))
+                )
+              )
+              .start
+            _ <- IO.sleep(10.millis)
+            _ <- waiter.cancel.timeout(1.second)
+            // Canceling writer after `store` was updated must let `registry.report` finish atomically.
+            cancelWriter <- writer.cancel.start
+            _ <- IO.sleep(10.millis)
+            _ <- releaseSnapshot.complete(())
+            _ <- cancelWriter.joinWithNever
+            finalInputs <- signals.inputs(clusterKey)
+            finalState <- backing.state(clusterKey)
+          } yield (finalInputs.readiness, finalState)
+        }
+    } yield result
+
+    TestControl.executeEmbed(program).map { case (finalReadiness, finalState) =>
+      assertEquals(finalReadiness, Some(ReadinessSignal.Ready))
+      assertEquals(finalState, CapabilityState.Available)
+    }
+  }
 }

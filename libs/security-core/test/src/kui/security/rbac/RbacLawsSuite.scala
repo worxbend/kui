@@ -870,6 +870,51 @@ final class RbacLawsSuite extends ScalaCheckSuite {
     )
   }
 
+  test("connector and anyNamed omit parent Connect fallback when any action lacks onParentConnect") {
+    val connectPolicy = RbacPolicy(
+      List(
+        Role(
+          RoleName.unsafe("connect-admins"),
+          Set(Cluster),
+          Nil,
+          List(RbacPolicy.permission(Resource.Connect, Some(compile("payments")), Set(Action.ConnectEdit)))
+        )
+      ),
+      None
+    )
+
+    val mixedConnector =
+      ResourceAccess.connector("payments", "sink", Action.ConnectorEdit, Action.TopicDelete)
+    assertEquals(mixedConnector.fallback, None)
+    assert(
+      !Rbac
+        .decide(
+          connectPolicy,
+          user(RoleName.unsafe("connect-admins")),
+          Writable,
+          AccessRequest(Cluster, "mixedConnector", mixedConnector)
+        )
+        .isAllowed
+    )
+
+    val mixedAnyNamed =
+      ResourceAccess.anyNamed(Resource.Connector, Action.ConnectorEdit, Action.TopicDelete)
+    assertEquals(mixedAnyNamed.fallback, None)
+    assert(
+      !Rbac
+        .decide(
+          connectPolicy,
+          user(RoleName.unsafe("connect-admins")),
+          Writable,
+          AccessRequest(Cluster, "mixedAnyNamed", mixedAnyNamed)
+        )
+        .isAllowed
+    )
+
+    assertEquals(ResourceAccess.connector("payments", "sink").fallback, None)
+    assertEquals(ResourceAccess.anyNamed(Resource.Connector).fallback, None)
+  }
+
   // -- Role resolution ------------------------------------------------------------------------------
 
   test("aSubjectMatchesItsOwnProviderOnly") {

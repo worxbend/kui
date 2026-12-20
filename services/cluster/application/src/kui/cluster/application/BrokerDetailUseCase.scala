@@ -101,10 +101,16 @@ object BrokerDetailUseCase {
                   case Some(SkipReason.Failed(error)) => error
                   case Some(SkipReason.Unauthorized) =>
                     ApplicationError.Forbidden("KUI is not authorized to read log directories")
-                  case reason =>
+                  case Some(SkipReason.Unsupported) =>
+                    ApplicationError.Unsupported("log directories")
+                  case Some(SkipReason.NotFound) =>
+                    ApplicationError.InvalidState(
+                      s"broker '${broker.value}' is no longer present on cluster '${profile.label}'"
+                    )
+                  case None =>
                     InfrastructureError.Unreachable(
                       profile.label,
-                      reason.fold("no log directories were reported for this broker")(_.describe)
+                      "no log directories were reported for this broker"
                     )
                 })
             })
@@ -282,9 +288,9 @@ object BrokerDetailUseCase {
 
       private def unreachable(view: TopologyView): KuiError =
         view.freshness match {
-          case SnapshotFreshness.Unavailable(error, _) =>
-            InfrastructureError.Unreachable(view.cluster.displayName, error.message)
-          case _ =>
+          case SnapshotFreshness.Unavailable(error, _) => error
+          case SnapshotFreshness.Stale(_, error, _) => error
+          case SnapshotFreshness.Loading | SnapshotFreshness.Fresh(_) =>
             InfrastructureError.Unreachable(
               view.cluster.displayName,
               "no topology has been read from this cluster yet"

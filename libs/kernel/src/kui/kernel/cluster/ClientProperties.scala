@@ -74,21 +74,33 @@ object ClientProperties {
     "*ssl.keystore.certificate.chain",
     "*secret*",
     "*credential*",
-    "*token*"
+    "*token*",
+    "*basic.auth.user.info",
+    "password",
+    "passphrase",
+    "*_password",
+    "*_passphrase",
+    "*.api.key",
+    "*.apikey",
+    "*authorization"
   )
 
-  /** `true` for a key that names a secret: anything ending in `sasl.jaas.config` (so a client prefix such as
-    * `producer.override.sasl.jaas.config` is covered, not only the bare key), anything ending in `.password`
-    * or `.passphrase`, the PEM private key `ssl.keystore.key` and its certificate chain, and anything
+  /** `true` for a key that names a secret (ignoring surrounding whitespace and case): anything ending in
+    * `sasl.jaas.config` (so a client prefix such as `producer.override.sasl.jaas.config` is covered, not only
+    * the bare key), bare or suffixed `password`/`passphrase`, `basic.auth.user.info`, `api.key`/`apikey`,
+    * `authorization`, the PEM private key `ssl.keystore.key` and its certificate chain, and anything
     * containing `secret`, `credential` or `token`.
     *
     * Deliberately *not* true for `ssl.truststore.location`: a path is what an operator needs to see in the
     * error message that says the file is missing.
     */
   def isSensitiveKey(key: String): Boolean = {
-    val lowered = key.toLowerCase(java.util.Locale.ROOT)
+    val lowered = key.trim.toLowerCase(java.util.Locale.ROOT)
     sensitiveKeyRules.exists(matchesRule(_, lowered))
   }
+
+  private def redactedEntry(key: String, value: PropertyValue): String =
+    if isSensitiveKey(key) then PropertyValue.RedactedMarker else value.redacted
 
   private def matchesRule(rule: String, key: String): Boolean = {
     val startsWildcard = rule.startsWith("*")
@@ -132,13 +144,13 @@ object ClientProperties {
     def unsafeValues: Map[String, String] = p.map((key, value) => key -> value.unsafeValue)
 
     /** For logs, error messages and DTOs. */
-    def redactedValues: Map[String, String] = p.map((key, value) => key -> value.redacted)
+    def redactedValues: Map[String, String] = p.map((key, value) => key -> redactedEntry(key, value))
 
     /** `k=v, k2=***`, sorted by key. Stable, so two renderings of the same map compare equal, and safe, so it
       * is what `toString` shows.
       */
     def render: String =
-      p.toList.sortBy(_._1).map((key, value) => s"$key=${value.redacted}").mkString(", ")
+      p.toList.sortBy(_._1).map((key, value) => s"$key=${redactedEntry(key, value)}").mkString(", ")
   }
 
   given CanEqual[ClientProperties, ClientProperties] = CanEqual.derived

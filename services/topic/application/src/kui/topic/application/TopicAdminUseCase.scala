@@ -2,6 +2,7 @@ package kui.topic.application
 
 import java.time.Instant
 
+import cats.Functor
 import cats.data.EitherT
 import cats.effect.kernel.Temporal
 import cats.syntax.all.*
@@ -62,6 +63,17 @@ trait TopicAdminUseCase[F[_]] {
       topic: TopicName,
       change: TopicConfigChange
   ): F[Either[KuiError, TopicConfigView]]
+
+  /** Like [[alterConfig]], but preserves a failed post-write read-back as `Right(Left(error))` instead of
+    * collapsing it to an empty configuration view.
+    */
+  def alterConfigWithReadBack(
+      principal: Principal,
+      cluster: ClusterId,
+      topic: TopicName,
+      change: TopicConfigChange
+  )(using Functor[F]): F[Either[KuiError, Either[KuiError, TopicConfigView]]] =
+    alterConfig(principal, cluster, topic, change).map(_.map(_.asRight[KuiError]))
 
   /** What raising the partition count to `target` would do. Changes nothing. */
   def planPartitions(
@@ -203,6 +215,16 @@ object TopicAdminUseCase {
           topic: TopicName,
           change: TopicConfigChange
       ): F[Either[KuiError, TopicConfigView]] =
+        alterConfigWithReadBack(principal, cluster, topic, change).map(
+          _.map(_.getOrElse(TopicConfigView.Entries(Nil)))
+        )
+
+      override def alterConfigWithReadBack(
+          principal: Principal,
+          cluster: ClusterId,
+          topic: TopicName,
+          change: TopicConfigChange
+      )(using Functor[F]): F[Either[KuiError, Either[KuiError, TopicConfigView]]] =
         guard
           .guard(
             principal,
@@ -215,19 +237,21 @@ object TopicAdminUseCase {
             )
           )(writer.alterConfig(cluster, topic, change))
           .flatMap {
-            case Left(error) => error.asLeft[TopicConfigView].pure[F]
+            case Left(error) => error.asLeft[Either[KuiError, TopicConfigView]].pure[F]
             case Right(_) =>
               admin.config(cluster, topic).flatMap {
-                case Right(view) => view.asRight[KuiError].pure[F]
+                case Right(view) => view.asRight[KuiError].asRight[KuiError].pure[F]
                 // The change was made. Failing the response now would tell the operator their edit did
-                // not happen, which is false and would have them make it a second time.
+                // not happen, which is false and would have them make it a second time. Surface the
+                // read-back failure inside `Right(Left(_))` so section-based routes can render
+                // `Section.Unavailable` instead of fabricating an empty configuration view.
                 case Left(error) =>
                   logger
                     .warn(context(cluster, topic))(
                       s"post-alter config read-back failed (${error.getClass.getSimpleName}: " +
-                        s"${error.message}); returning empty configuration view"
+                        s"${error.message}); returning unavailable configuration view"
                     )
-                    .as(TopicConfigView.Entries(Nil).asRight[KuiError])
+                    .as(toKui(error).asLeft[TopicConfigView].asRight[KuiError])
               }
           }
 

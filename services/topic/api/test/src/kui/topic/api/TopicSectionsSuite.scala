@@ -10,6 +10,7 @@ import kui.contracts.Section
 import kui.contracts.capability.ReasonCode
 import kui.kernel.error.{ApplicationError, InfrastructureError}
 import kui.topic.application.Fresh
+import kui.topic.domain.TopicError
 
 /** The staleness table, one row per snapshot state.
   *
@@ -119,5 +120,35 @@ final class TopicSectionsSuite extends FunSuite {
       assertEquals(TopicSections.reasonFor("UPSTREAM TIMEOUT"), ReasonCode.UpstreamTimeout)
       assertEquals(TopicSections.reasonFor("CIRCUIT BREAKER OPEN"), ReasonCode.CircuitOpen)
     } finally Locale.setDefault(previous)
+  }
+
+  test("ofFresh classifies typed retryable fallbacks as UpstreamTimeout even without 'timeout' text") {
+    val disconnect =
+      Fresh.FromSnapshot.of("old", scrapedAt, TopicError.Unreachable("Disconnect", retryable = true))
+    val network =
+      Fresh.FromSnapshot.of("old", scrapedAt, TopicError.Unreachable("Network", retryable = true))
+    val auth =
+      Fresh.FromSnapshot.of("old", scrapedAt, TopicError.Unreachable("SaslAuthentication", retryable = false))
+    val config =
+      Fresh.FromSnapshot.of("old", scrapedAt, TopicError.Unreachable("Config", retryable = false))
+
+    assertEquals(
+      TopicSections.ofFresh(disconnect, now)(identity),
+      Section.Stale("old", scrapedAt, ReasonCode.UpstreamTimeout)
+    )
+    assertEquals(
+      TopicSections.ofFresh(network, now)(identity),
+      Section.Stale("old", scrapedAt, ReasonCode.UpstreamTimeout)
+    )
+    assertEquals(
+      TopicSections.ofFresh(auth, now)(identity),
+      Section.Stale("old", scrapedAt, ReasonCode.UpstreamAuth)
+    )
+    assertEquals(
+      TopicSections.ofFresh(config, now)(identity),
+      Section.Stale("old", scrapedAt, ReasonCode.UpstreamUnavailable)
+    )
+    assertEquals(TopicSections.fallbackReason(disconnect), ReasonCode.UpstreamTimeout)
+    assertEquals(TopicSections.fallbackReason(config), ReasonCode.UpstreamUnavailable)
   }
 }

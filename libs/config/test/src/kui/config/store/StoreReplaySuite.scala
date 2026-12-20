@@ -1,5 +1,6 @@
 package kui.config.store
 
+import java.nio.charset.StandardCharsets
 import java.time.Instant
 
 import scala.concurrent.duration.*
@@ -7,12 +8,14 @@ import scala.concurrent.duration.*
 import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO, Ref}
 import cats.syntax.all.*
+import fs2.kafka.Headers
 import fs2.{Chunk, Stream}
 import io.circe.Json
 import io.circe.syntax.*
 import org.typelevel.log4cats.Logger
 import org.typelevel.log4cats.noop.NoOpFactory
 
+import kui.kernel.error.ErrorCode
 import kui.testkit.KuiIOSuite
 
 /** That replay terminates, that it fails by name when it cannot, and that cancelling it leaves nothing
@@ -457,6 +460,8 @@ final class StoreReplaySuite extends KuiIOSuite {
       // Allow retries to proceed through one failed resumeFrom and then a healthy resumeFrom.
       _ <- allowRecovery.complete(())
       _ <- recoveredGate.get
+      // An idle resume stays degraded until it either applies a record or survives the stability window.
+      _ <- IO.sleep(policy.initialDelay + 1.milli)
       recoveredHealth <- health.get
       // Now a writer can park on offset 1 and be woken once the recovered follower applies it.
       waitingWriter <- waiter.await(1L, 10.seconds).start
@@ -607,6 +612,305 @@ final class StoreReplaySuite extends KuiIOSuite {
           case other => fail(s"expected ReplayTimeout, got $other")
         }
       case other => fail(s"expected StoreFailure(ReplayTimeout), got $other")
+    }
+  }
+
+  test("nullKeyDeserializesToEmptyStringAndIsIsolatedDuringReplay") {
+    val deserializer = StoreClients.keyDeserializer[IO]
+    val validBytes = "cluster/prod".getBytes(StandardCharsets.UTF_8)
+    for {
+      fromNull <- deserializer.deserialize("__kui_config", Headers.empty, null)
+      fromValid <- deserializer.deserialize("__kui_config", Headers.empty, validBytes)
+      replayed <- TestControl.executeEmbed(
+        run(
+          3L,
+          Stream.emits(
+            List(
+              entry("first", 1L, 0L),
+              KafkaConfigStore.LogRecord(fromNull, Some("""{"envelopeVersion":1}"""), 1L),
+              entry("second", 1L, 2L)
+            )
+          )
+        )
+      )
+    } yield {
+      assertEquals(fromNull, "")
+      assertEquals(fromValid, "cluster/prod")
+      assert(replayed._1.isRight, replayed._1.toString)
+      val state = replayed._2
+      assertEquals(state.lastAppliedOffset, 2L)
+      assertEquals(state.get(StoreKey(StoreSection.Cluster, "first")).map(_.version), Some(1L))
+      assertEquals(state.get(StoreKey(StoreSection.Cluster, "second")).map(_.version), Some(1L))
+      assertEquals(state.unreadableKeys, List(StoreKey(StoreSection.Other("unparseable"), "key")))
+    }
+  }
+
+  test("storeClientTimeoutDefaultsPreserveUserOverridesAndKafkaProducerInvariant") {
+    val defaultProducer = StoreClients.producerTimeoutDefaults(Map.empty, 10.seconds)
+    assertEquals(defaultProducer("max.block.ms"), "10000")
+    assertEquals(defaultProducer("request.timeout.ms"), "9995")
+    assertEquals(defaultProducer("delivery.timeout.ms"), "10000")
+
+    val customLinger = StoreClients.producerTimeoutDefaults(Map("linger.ms" -> "100"), 10.seconds)
+    assertEquals(customLinger("request.timeout.ms"), "9900")
+    assertEquals(customLinger("delivery.timeout.ms"), "10000")
+
+    val customRequest = StoreClients.producerTimeoutDefaults(Map("request.timeout.ms" -> "30000"), 10.seconds)
+    assertEquals(customRequest("request.timeout.ms"), "30000")
+    assert(customRequest("delivery.timeout.ms").toLong >= 30005L, customRequest.toString)
+
+    val customDelivery =
+      StoreClients.producerTimeoutDefaults(Map("delivery.timeout.ms" -> "5000"), 10.seconds)
+    assertEquals(customDelivery("delivery.timeout.ms"), "5000")
+    assert(customDelivery("request.timeout.ms").toLong + 5L <= 5000L, customDelivery.toString)
+
+    val explicitAll = StoreClients.producerTimeoutDefaults(
+      Map("max.block.ms" -> "2000", "request.timeout.ms" -> "3000", "delivery.timeout.ms" -> "4000"),
+      10.seconds
+    )
+    assertEquals(explicitAll("max.block.ms"), "2000")
+    assertEquals(explicitAll("request.timeout.ms"), "3000")
+    assertEquals(explicitAll("delivery.timeout.ms"), "4000")
+
+    val defaultAdmin = StoreClients.adminTimeoutDefaults(Map.empty, 15.seconds)
+    assertEquals(defaultAdmin("request.timeout.ms"), "15000")
+    assertEquals(defaultAdmin("default.api.timeout.ms"), "15000")
+
+    val customAdmin = StoreClients.adminTimeoutDefaults(Map("request.timeout.ms" -> "45000"), 15.seconds)
+    assertEquals(customAdmin("request.timeout.ms"), "45000")
+    assertEquals(customAdmin("default.api.timeout.ms"), "45000")
+  }
+
+  test("writableWriteTimesOutAndIsCancelableWhenProducerAckHangs") {
+    val hangingWriter = new KafkaConfigStore.StoreWriter[IO] {
+      def produceOne(topic: String, key: String, value: Option[String]): IO[IO[Long]] =
+        IO.pure(IO.never)
+    }
+
+    val program = for {
+      state <- Ref.of[IO, StoreState](StoreState.empty)
+      changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
+      waiter <- WriteWaiter.create[IO]
+      health <- StoreHealthRef.of[IO](StoreHealth.Healthy(-1L, Instant.EPOCH, Nil))
+      store = KafkaConfigStore.writableWith[IO](
+        state,
+        changes,
+        waiter,
+        health,
+        hangingWriter,
+        crypto,
+        "__kui_config",
+        7.seconds,
+        logger
+      )
+      timed <- store.put(StoreKey(StoreSection.Cluster, "c1"), Json.obj(), None, "tester").timed
+      started <- Deferred[IO, Unit]
+      cancelableWriter = new KafkaConfigStore.StoreWriter[IO] {
+        def produceOne(topic: String, key: String, value: Option[String]): IO[IO[Long]] =
+          IO.pure(started.complete(()) *> IO.never)
+      }
+      cancelStore = KafkaConfigStore.writableWith[IO](
+        state,
+        changes,
+        waiter,
+        health,
+        cancelableWriter,
+        crypto,
+        "__kui_config",
+        30.seconds,
+        logger
+      )
+      fiber <- cancelStore.put(StoreKey(StoreSection.Cluster, "c2"), Json.obj(), None, "tester").start
+      _ <- started.get
+      cancelTimed <- fiber.cancel.timed
+    } yield (timed, cancelTimed._1)
+
+    TestControl.executeEmbed(program).map { case ((elapsed, result), cancelElapsed) =>
+      assertEquals(elapsed, 7.seconds)
+      assertEquals(cancelElapsed, Duration.Zero)
+      result match {
+        case Left(error) =>
+          assertEquals(error.code, ErrorCode.StoreUnavailable)
+          assert(error.message.contains("connection timed out"), error.message)
+        case Right(record) => fail(s"expected producer timeout error, got $record")
+      }
+    }
+  }
+
+  test("writableWriteBudgetsProduceAndReadbackWithinTotalWriteTimeout") {
+    val slowAckWriter = new KafkaConfigStore.StoreWriter[IO] {
+      def produceOne(topic: String, key: String, value: Option[String]): IO[IO[Long]] =
+        IO.pure(IO.sleep(6.seconds).as(5L))
+    }
+
+    val program = for {
+      state <- Ref.of[IO, StoreState](StoreState.empty)
+      changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
+      waiter <- WriteWaiter.create[IO]
+      health <- StoreHealthRef.of[IO](StoreHealth.Healthy(-1L, Instant.EPOCH, Nil))
+      store = KafkaConfigStore.writableWith[IO](
+        state,
+        changes,
+        waiter,
+        health,
+        slowAckWriter,
+        crypto,
+        "__kui_config",
+        10.seconds,
+        logger
+      )
+      timed <- store.put(StoreKey(StoreSection.Cluster, "slow"), Json.obj(), None, "tester").timed
+    } yield timed
+
+    TestControl.executeEmbed(program).map { case (elapsed, result) =>
+      // 6s in produce ack + 4s remaining in waiter.await = 10s total, not 16s.
+      assertEquals(elapsed, 10.seconds)
+      result match {
+        case Left(error) => assertEquals(error.code, ErrorCode.Timeout)
+        case Right(record) => fail(s"expected readback timeout, got $record")
+      }
+    }
+  }
+
+  test("followForeverTimesOutHungResumeFromAndClassifiesAsConnectionTimedOut") {
+    val program = for {
+      state <- Ref.of[IO, StoreState](StoreState.empty)
+      changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
+      waiter <- WriteWaiter.create[IO]
+      health <- StoreHealthRef.of[IO](StoreHealth.Healthy(-1L, Instant.EPOCH, Nil))
+      resumeAttempts <- Ref.of[IO, Int](0)
+      log = new KafkaConfigStore.StoreLog[IO] {
+        def beginningOffset: IO[Long] = IO.pure(0L)
+        def endOffset: IO[Long] = IO.pure(0L)
+        def resumeFrom(nextOffset: Long): IO[Long] =
+          resumeAttempts.update(_ + 1) *> IO.never
+        def records: Stream[IO, KafkaConfigStore.LogRecord] =
+          Stream.raiseError[IO](new org.apache.kafka.common.errors.DisconnectException("lost"))
+      }
+      policy = StoreRetryPolicy(1.second, 8.seconds, 0.0)
+      fiber <- KafkaConfigStore
+        .followForever[IO](
+          log,
+          state,
+          changes,
+          crypto,
+          waiter,
+          health,
+          "kafka:9092",
+          logger,
+          policy,
+          resumeTimeout = 5.seconds
+        )
+        .start
+      // Initial fail at 0s -> 1s sleep -> resumeFrom hangs 5s -> fails at 6s -> 2s sleep -> second resumeFrom at 8s.
+      _ <- IO.sleep(6500.millis)
+      rejectedAfterResumeTimeout <- waiter.await(0L, 1.minute)
+      _ <- IO.sleep(2.seconds)
+      attempts <- resumeAttempts.get
+      _ <- fiber.cancel
+    } yield (rejectedAfterResumeTimeout, attempts)
+
+    TestControl.executeEmbed(program).map { case (rejectedAfterResumeTimeout, attempts) =>
+      assertEquals(
+        rejectedAfterResumeTimeout,
+        Left(StoreError.Unreachable("kafka:9092", "connection timed out"))
+      )
+      assertEquals(attempts, 2)
+    }
+  }
+
+  test("followForeverDoesNotResetBackoffOrFlapDegradedSinceOnImmediateFetchFailures") {
+    val program = for {
+      state <- Ref.of[IO, StoreState](StoreState.empty)
+      changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
+      waiter <- WriteWaiter.create[IO]
+      health <- StoreHealthRef.of[IO](StoreHealth.Healthy(-1L, Instant.EPOCH, Nil))
+      resumeTimestamps <- Ref.of[IO, List[FiniteDuration]](Nil)
+      observedHealth <- Ref.of[IO, List[StoreHealth]](Nil)
+      log = new KafkaConfigStore.StoreLog[IO] {
+        def beginningOffset: IO[Long] = IO.pure(0L)
+        def endOffset: IO[Long] = IO.pure(0L)
+        def resumeFrom(nextOffset: Long): IO[Long] =
+          for {
+            now <- IO.monotonic
+            _ <- resumeTimestamps.update(_ :+ now)
+            h <- health.get
+            _ <- observedHealth.update(_ :+ h)
+          } yield 0L
+        def records: Stream[IO, KafkaConfigStore.LogRecord] =
+          Stream.raiseError[IO](new org.apache.kafka.common.errors.DisconnectException("fetch denied"))
+      }
+      policy = StoreRetryPolicy(1.second, 8.seconds, 0.0)
+      fiber <- KafkaConfigStore
+        .followForever[IO](log, state, changes, crypto, waiter, health, "kafka:9092", logger, policy)
+        .start
+      // Attempts at t=0s (initial), t=1s (+1s), t=3s (+2s), t=7s (+4s), t=15s (+8s).
+      _ <- IO.sleep(100.millis)
+      initialHealth <- health.get
+      _ <- IO.sleep(15.seconds)
+      finalHealth <- health.get
+      _ <- fiber.cancel
+      timestamps <- resumeTimestamps.get
+      healthDuringResumes <- observedHealth.get
+    } yield (initialHealth, finalHealth, timestamps, healthDuringResumes)
+
+    TestControl.executeEmbed(program).map {
+      case (initialHealth, finalHealth, timestamps, healthDuringResumes) =>
+        val initialSince = initialHealth match {
+          case StoreHealth.Degraded(_, since, _, _) => since
+          case other => fail(s"expected initial Degraded, got $other")
+        }
+        val finalSince = finalHealth match {
+          case StoreHealth.Degraded(_, since, _, _) => since
+          case other => fail(s"expected final Degraded, got $other")
+        }
+        assertEquals(
+          finalSince,
+          initialSince,
+          "Degraded.since must stay sticky across immediate fetch failures"
+        )
+        assert(
+          healthDuringResumes.forall(!_.writable),
+          s"health must never flap to Healthy before follow succeeds: $healthDuringResumes"
+        )
+        // Backoff must grow exponentially: 1s, +2s (=3s), +4s (=7s), +8s (=15s).
+        assertEquals(timestamps, List(1.second, 3.seconds, 7.seconds, 15.seconds))
+    }
+  }
+
+  test("followForeverRecoversImmediatelyWhenRecordAppliesBeforeStabilityWindow") {
+    val program = for {
+      state <- Ref.of[IO, StoreState](StoreState.empty)
+      changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
+      waiter <- WriteWaiter.create[IO]
+      health <- StoreHealthRef.of[IO](StoreHealth.Healthy(-1L, Instant.EPOCH, Nil))
+      firstAttempt <- Ref.of[IO, Boolean](true)
+      log = new KafkaConfigStore.StoreLog[IO] {
+        def beginningOffset: IO[Long] = IO.pure(0L)
+        def endOffset: IO[Long] = IO.pure(1L)
+        def resumeFrom(nextOffset: Long): IO[Long] = IO.pure(1L)
+        def records: Stream[IO, KafkaConfigStore.LogRecord] =
+          Stream.eval(firstAttempt.getAndSet(false)).flatMap { isFirst =>
+            if isFirst then
+              Stream.raiseError[IO](new org.apache.kafka.common.errors.DisconnectException("blip"))
+            else Stream.eval(IO.sleep(50.millis).as(entry("recovered", 1L, 0L))) ++ Stream.never[IO]
+          }
+      }
+      // Large initialDelay (5s) proves recovery happened via applied record at 5.05s, not the 5s window (10s).
+      policy = StoreRetryPolicy(5.seconds, 30.seconds, 0.0)
+      fiber <- KafkaConfigStore
+        .followForever[IO](log, state, changes, crypto, waiter, health, "kafka:9092", logger, policy)
+        .start
+      _ <- IO.sleep(5200.millis)
+      recoveredHealth <- health.get
+      _ <- fiber.cancel
+    } yield recoveredHealth
+
+    TestControl.executeEmbed(program).map { recoveredHealth =>
+      assert(
+        recoveredHealth.writable,
+        s"expected immediate Healthy recovery after applying a record, got $recoveredHealth"
+      )
     }
   }
 }

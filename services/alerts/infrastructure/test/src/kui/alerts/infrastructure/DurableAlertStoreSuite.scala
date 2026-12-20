@@ -839,6 +839,45 @@ final class DurableAlertStoreSuite extends KuiIOSuite {
       viaResult <- store.feedResult(cluster, reader, 10, None)
     } yield assertEquals(viaResult, Right(viaFeed))
   }
+
+  test("evaluationSnapshot reads AlertProjection once without touching UserStateStore") {
+    val group = GroupId.unsafe("orders-consumer")
+    val state = AlertRuleState(Map(group -> at.minusSeconds(120)))
+
+    for {
+      metadata <- TestConfigStore.create
+      reads <- Ref.of[IO, List[StoreKey]](Nil)
+      counting = new ConfigStore[IO] {
+        def get(key: StoreKey): IO[Option[StoreRecord]] =
+          reads.update(_ :+ key) *> metadata.get(key)
+        def list(section: StoreSection): IO[List[StoreRecord]] = metadata.list(section)
+        def put(
+            key: StoreKey,
+            payload: Json,
+            baseVersion: Option[Long],
+            updatedBy: String
+        ): IO[Either[KuiError, StoreRecord]] = metadata.put(key, payload, baseVersion, updatedBy)
+        def delete(key: StoreKey, version: Long, by: String): IO[Either[KuiError, Unit]] =
+          metadata.delete(key, version, by)
+        def changes: Stream[IO, StoreChange] = metadata.changes
+        def health: IO[StoreHealth] = metadata.health
+      }
+      logger <- FakeStructuredLogger[IO]
+      store = DurableAlertStore[IO](counting, 7.days, logger)
+      _ <- store.record(
+        cluster,
+        Evaluation(List(event), Nil, Nil, state, AlertRule.All.map(RuleReport(_, RuleOutcome.evaluated))),
+        at
+      )
+      _ <- reads.set(Nil)
+      snapshot <- store.evaluationSnapshot(cluster)
+      keysRead <- reads.get
+    } yield {
+      assertEquals(snapshot._1.map(_.id), List(event.id))
+      assertEquals(snapshot._2, state)
+      assertEquals(keysRead, List(StoreKey(StoreSection.Alerts, cluster.value)))
+    }
+  }
 }
 
 final private class TestConfigStore private (

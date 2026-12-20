@@ -503,7 +503,8 @@ object libs extends Module {
 
       def mvnDeps = super.mvnDeps() ++ Seq(
         mvn"org.typelevel::munit-cats-effect::${Versions.munitCatsEffect}",
-        mvn"org.typelevel::cats-effect-testkit::${Versions.catsEffect}"
+        mvn"org.typelevel::cats-effect-testkit::${Versions.catsEffect}",
+        mvn"org.typelevel::otel4s-oteljava-testkit::${Versions.otel4s}"
       )
     }
   }
@@ -602,7 +603,8 @@ object libs extends Module {
         mvn"org.typelevel::munit-cats-effect::${Versions.munitCatsEffect}",
         // Virtual time: a serde that was down at startup is rebuilt after a thirty-second cooldown, and
         // the suite that proves it should neither take thirty seconds per case nor read the wall clock.
-        mvn"org.typelevel::cats-effect-testkit::${Versions.catsEffect}"
+        mvn"org.typelevel::cats-effect-testkit::${Versions.catsEffect}",
+        mvn"org.typelevel::otel4s-oteljava-testkit::${Versions.otel4s}"
       )
     }
   }

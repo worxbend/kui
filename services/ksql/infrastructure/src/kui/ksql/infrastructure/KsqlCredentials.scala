@@ -1,5 +1,7 @@
 package kui.ksql.infrastructure
 
+import scala.concurrent.duration.FiniteDuration
+
 import cats.effect.kernel.{Async, Resource}
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
@@ -37,8 +39,16 @@ object KsqlCredentials {
       backend: Backend[F],
       logger: StructuredLogger[F]
   ): Resource[F, KsqlCredentials[F]] =
+    oauth(config, backend, logger, UpstreamCredentials.DefaultRequestTimeout)
+
+  def oauth[F[_]: Async](
+      config: UpstreamAuthConfig.OAuth,
+      backend: Backend[F],
+      logger: StructuredLogger[F],
+      requestTimeout: FiniteDuration
+  ): Resource[F, KsqlCredentials[F]] =
     UpstreamCredentials
-      .withBackend(config, backend)
+      .withBackend(config, backend, UpstreamCredentials.Settings(requestTimeout = requestTimeout))
       .map(shared => fromOAuth(shared, logger))
 
   def fromConfig[F[_]: Async](
@@ -46,12 +56,20 @@ object KsqlCredentials {
       tokenBackend: Option[Backend[F]],
       logger: StructuredLogger[F]
   ): Resource[F, KsqlCredentials[F]] =
+    fromConfig(auth, tokenBackend, logger, UpstreamCredentials.DefaultRequestTimeout)
+
+  def fromConfig[F[_]: Async](
+      auth: UpstreamAuthConfig,
+      tokenBackend: Option[Backend[F]],
+      logger: StructuredLogger[F],
+      requestTimeout: FiniteDuration
+  ): Resource[F, KsqlCredentials[F]] =
     auth match {
       case UpstreamAuthConfig.Anonymous => Resource.pure(anonymous[F])
       case UpstreamAuthConfig.Basic(username, password) => Resource.pure(basic[F](username, password))
       case UpstreamAuthConfig.Bearer(_) => Resource.pure(unsupportedBearer[F])
       case oauthConfig: UpstreamAuthConfig.OAuth =>
-        tokenBackend.fold(Resource.pure(misconfigured[F]))(oauth(oauthConfig, _, logger))
+        tokenBackend.fold(Resource.pure(misconfigured[F]))(oauth(oauthConfig, _, logger, requestTimeout))
     }
 
   private def fromShared[F[_]: Async](shared: UpstreamCredentials[F]): KsqlCredentials[F] =

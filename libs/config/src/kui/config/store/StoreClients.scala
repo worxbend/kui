@@ -1,11 +1,13 @@
 package kui.config.store
 
+import scala.concurrent.duration.FiniteDuration
+
 import cats.Parallel
 import cats.effect.{Async, Resource}
 import fs2.io.file.Files
 import fs2.kafka.*
 
-import kui.config.StoreKafkaConfig
+import kui.config.{StoreConfig, StoreKafkaConfig}
 import kui.kafka.auth.{ClientPurpose, ConnectionProperties}
 import kui.kernel.ClusterId
 import kui.kernel.cluster.{AdminTuning, ClientProperties, ClusterConnection}
@@ -57,13 +59,87 @@ object StoreClients {
         )
     }
 
+  /** Kafka 4.x's default `linger.ms` (KIP-1030). Used as the baseline when deriving default producer timeout
+    * properties so `delivery.timeout.ms >= linger.ms + request.timeout.ms` always holds regardless of whether
+    * the broker client defaults `linger.ms` to 0 or 5 ms.
+    */
+  private val DefaultKafkaLingerMs: Long = 5L
+
+  /** Null-safe key deserializer for the metadata store consumer.
+    *
+    * A hand-produced or malformed Kafka record with a `null` key would otherwise make `Deserializer.string`
+    * throw `NullPointerException` inside `consumer.records`, crashing replay or wedging `followForever` in an
+    * infinite retry loop. Mapping `null` keys to `""` lets `KafkaConfigStore.decode` reject the key cleanly
+    * via `StoreKey.parse` and advance `lastAppliedOffset`, preserving ADR-042 §8 single-record isolation.
+    */
+  private[store] def keyDeserializer[F[_]: Async]: Deserializer[F, String] =
+    Deserializer.string[F].option.map(_.getOrElse(""))
+
+  private[store] def adminTimeoutDefaults(
+      rendered: Map[String, String],
+      timeout: FiniteDuration
+  ): Map[String, String] = {
+    val timeoutMs = math.max(1L, timeout.toMillis).min(Int.MaxValue.toLong)
+    val configuredRequestMs =
+      rendered.get("request.timeout.ms").flatMap(_.toLongOption).filter(_ >= 0L)
+    val configuredApiMs =
+      rendered.get("default.api.timeout.ms").flatMap(_.toLongOption).filter(_ >= 0L)
+    val defaultRequestMs =
+      configuredApiMs.fold(timeoutMs)(api => math.min(timeoutMs, math.max(1L, api))).min(Int.MaxValue.toLong)
+    val defaultApiMs =
+      configuredRequestMs.fold(timeoutMs)(req => math.max(timeoutMs, req)).min(Int.MaxValue.toLong)
+    val defaults = Map(
+      "request.timeout.ms" -> defaultRequestMs.toString,
+      "default.api.timeout.ms" -> defaultApiMs.toString
+    )
+    defaults ++ rendered
+  }
+
+  private[store] def producerTimeoutDefaults(
+      rendered: Map[String, String],
+      writeTimeout: FiniteDuration
+  ): Map[String, String] = {
+    val timeoutMs = math.max(1L, writeTimeout.toMillis).min(Int.MaxValue.toLong)
+    val lingerMs =
+      rendered.get("linger.ms").flatMap(_.toLongOption).filter(_ >= 0L).getOrElse(DefaultKafkaLingerMs)
+    val configuredDeliveryMs =
+      rendered.get("delivery.timeout.ms").flatMap(_.toLongOption).filter(_ >= 0L)
+    val configuredRequestMs =
+      rendered.get("request.timeout.ms").flatMap(_.toLongOption).filter(_ >= 0L)
+
+    val defaultRequestMs = {
+      val base = if timeoutMs > lingerMs then timeoutMs - lingerMs else timeoutMs
+      val bounded =
+        configuredDeliveryMs.fold(base)(delivery => math.min(base, math.max(1L, delivery - lingerMs)))
+      math.max(1L, bounded).min(Int.MaxValue.toLong)
+    }
+    val effectiveRequestMs = configuredRequestMs.getOrElse(defaultRequestMs)
+    val defaultDeliveryMs =
+      math.max(timeoutMs, lingerMs + effectiveRequestMs).min(Int.MaxValue.toLong)
+
+    val defaults = Map(
+      "max.block.ms" -> timeoutMs.toString,
+      "request.timeout.ms" -> defaultRequestMs.toString,
+      "delivery.timeout.ms" -> defaultDeliveryMs.toString
+    )
+    defaults ++ rendered
+  }
+
   def admin[F[_]: {Async, Files}](
       config: StoreKafkaConfig,
       clientId: String
   ): Resource[F, KafkaAdminClient[F]] =
+    admin[F](config, clientId, StoreConfig.DefaultReplayTimeout)
+
+  def admin[F[_]: {Async, Files}](
+      config: StoreKafkaConfig,
+      clientId: String,
+      timeout: FiniteDuration
+  ): Resource[F, KafkaAdminClient[F]] =
     properties[F](config, ClientPurpose.Admin, clientId).flatMap { rendered =>
       KafkaAdminClient.resource[F](
-        AdminClientSettings(config.bootstrapServers.value).withProperties(rendered)
+        AdminClientSettings(config.bootstrapServers.value)
+          .withProperties(adminTimeoutDefaults(rendered, timeout))
       )
     }
 
@@ -75,7 +151,8 @@ object StoreClients {
     * see half the records.
     *
     * A `null` value is a physical tombstone, so the value deserializer produces `Option[String]` and `None`
-    * means "this key was deleted".
+    * means "this key was deleted". A `null` key is mapped to `""` so a malformed record cannot crash the
+    * consumer stream before `KafkaConfigStore.decode` isolates it.
     */
   def consumer[F[_]: {Async, Files}](
       config: StoreKafkaConfig,
@@ -83,7 +160,7 @@ object StoreClients {
   ): Resource[F, KafkaConsumer[F, String, Option[String]]] =
     properties[F](config, ClientPurpose.Consumer, clientId).flatMap { rendered =>
       KafkaConsumer.resource(
-        ConsumerSettings[F, String, Option[String]]
+        ConsumerSettings(keyDeserializer[F], Deserializer.string[F].option)
           .withBootstrapServers(config.bootstrapServers.value)
           .withProperties(rendered)
           .withAutoOffsetReset(AutoOffsetReset.Earliest)
@@ -102,11 +179,18 @@ object StoreClients {
       config: StoreKafkaConfig,
       clientId: String
   ): Resource[F, KafkaProducer[F, String, Option[String]]] =
+    producer[F](config, clientId, StoreConfig.DefaultWriteTimeout)
+
+  def producer[F[_]: {Async, Files, Parallel}](
+      config: StoreKafkaConfig,
+      clientId: String,
+      writeTimeout: FiniteDuration
+  ): Resource[F, KafkaProducer[F, String, Option[String]]] =
     properties[F](config, ClientPurpose.Producer, clientId).flatMap { rendered =>
       KafkaProducer.resource(
         ProducerSettings[F, String, Option[String]]
           .withBootstrapServers(config.bootstrapServers.value)
-          .withProperties(rendered)
+          .withProperties(producerTimeoutDefaults(rendered, writeTimeout))
           .withAcks(Acks.All)
           .withEnableIdempotence(true)
       )

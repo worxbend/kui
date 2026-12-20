@@ -92,6 +92,24 @@ object StoreHealthRef {
   def of[F[_]: Async](initial: StoreHealth): F[StoreHealthRef[F]] =
     Ref.of[F, StoreHealth](initial).map(new StoreHealthRef(_))
 
+  private val MaxCauseDepth: Int = 32
+
+  /** Walks `error` and its `getCause` chain in outermost-to-innermost order with a reference-identity cycle
+    * guard and depth cap.
+    */
+  private[store] def causeChain(error: Throwable): List[Throwable] = {
+    @scala.annotation.tailrec
+    def loop(current: Option[Throwable], acc: List[Throwable], remaining: Int): List[Throwable] =
+      current match {
+        case None => acc.reverse
+        case Some(_) if remaining <= 0 => acc.reverse
+        case Some(t) if acc.exists(_ eq t) => acc.reverse
+        case Some(t) => loop(Option(t.getCause), t :: acc, remaining - 1)
+      }
+
+    loop(Some(error), Nil, MaxCauseDepth)
+  }
+
   /** Turns a consumer or producer failure into a short, stable classification.
     *
     * It reaches a user through a capability banner, so it must be short, stable and free of hosts, ports and
@@ -99,15 +117,19 @@ object StoreHealthRef {
     * either: `org.apache.kafka.common.errors.SaslAuthenticationException` is not an explanation.
     */
   def classify(error: Throwable): String =
-    error match {
-      case _: org.apache.kafka.common.errors.SaslAuthenticationException => "authentication failed"
-      case _: org.apache.kafka.common.errors.SslAuthenticationException => "authentication failed"
-      case _: org.apache.kafka.common.errors.TopicAuthorizationException => "not authorized"
-      case _: org.apache.kafka.common.errors.GroupAuthorizationException => "not authorized"
-      case _: org.apache.kafka.common.errors.UnknownTopicOrPartitionException => "topic deleted"
-      case _: org.apache.kafka.common.errors.TimeoutException => "connection timed out"
-      case _: org.apache.kafka.common.errors.DisconnectException => "connection refused"
-      case _: java.net.ConnectException => "connection refused"
-      case _ => "unknown"
-    }
+    causeChain(error)
+      .collectFirst {
+        case _: org.apache.kafka.common.errors.SaslAuthenticationException => "authentication failed"
+        case _: org.apache.kafka.common.errors.SslAuthenticationException => "authentication failed"
+        case _: org.apache.kafka.common.errors.AuthenticationException => "authentication failed"
+        case _: org.apache.kafka.common.errors.TopicAuthorizationException => "not authorized"
+        case _: org.apache.kafka.common.errors.GroupAuthorizationException => "not authorized"
+        case _: org.apache.kafka.common.errors.ClusterAuthorizationException => "not authorized"
+        case _: org.apache.kafka.common.errors.UnknownTopicOrPartitionException => "topic deleted"
+        case _: org.apache.kafka.common.errors.TimeoutException => "connection timed out"
+        case _: java.util.concurrent.TimeoutException => "connection timed out"
+        case _: org.apache.kafka.common.errors.DisconnectException => "connection refused"
+        case _: java.net.ConnectException => "connection refused"
+      }
+      .getOrElse("unknown")
 }

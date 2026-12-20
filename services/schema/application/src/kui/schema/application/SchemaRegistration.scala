@@ -1,15 +1,14 @@
 package kui.schema.application
 
-import cats.effect.kernel.{Outcome, Temporal}
-import cats.effect.syntax.all.*
+import cats.effect.kernel.Temporal
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
 
-import kui.kernel.error.{ErrorCode, KuiError}
+import kui.kernel.error.KuiError
 import kui.kernel.{ClusterId, Subject}
 import kui.schema.domain.*
 import kui.security.Principal
-import kui.security.audit.{AuditSink, MutationAuditPolicy, MutationKind, MutationOutcome, MutationRecord}
+import kui.security.audit.{AuditSink, MutationKind}
 
 /** Registering a schema under a subject: the only thing KUI does that adds to a registry's contents.
   *
@@ -70,7 +69,9 @@ object RegisterSchemaUseCase {
       registries: ClusterRegistries[F],
       audit: AuditSink[F],
       logger: StructuredLogger[F]
-  ): RegisterSchemaUseCase[F] =
+  ): RegisterSchemaUseCase[F] = {
+    val guard = SchemaMutationGuard.make[F](registries, audit, logger)
+
     new RegisterSchemaUseCase[F] {
 
       def register(
@@ -79,120 +80,21 @@ object RegisterSchemaUseCase {
           subject: Subject,
           proposed: ProposedSchema
       ): F[Either[KuiError, RegisteredVersion]] =
-        run(principal, cluster, subject, proposed).guaranteeCase {
-          case Outcome.Succeeded(result) =>
-            result.flatMap {
-              case Right(registered) =>
-                val after =
-                  s"schemaId=${registered.id.value};version=${registered.version.fold("unknown")(_.value.toString)}"
-                record(principal, cluster, subject, MutationOutcome.Succeeded, Some(after), None)
-              case Left(error) =>
-                val outcome = MutationAuditPolicy.outcomeFor(error)
-                record(principal, cluster, subject, outcome, None, Some(error.code.wire))
-            }
-          case Outcome.Errored(failure) =>
-            record(
-              principal,
-              cluster,
-              subject,
-              MutationOutcome.Failed,
-              None,
-              Some(s"${ErrorCode.Internal.wire}: ${MutationAuditPolicy.describeThrowable(failure)}")
-            )
-          case Outcome.Canceled() =>
-            record(
-              principal,
-              cluster,
-              subject,
-              MutationOutcome.Unknown,
-              None,
-              Some("the registration was cancelled; the registry may have applied it")
-            )
-        }
-
-      private def record(
-          principal: Principal,
-          cluster: ClusterId,
-          subject: Subject,
-          outcome: MutationOutcome,
-          after: Option[String],
-          reason: Option[String]
-      ): F[Unit] =
-        Temporal[F].realTimeInstant
-          .flatMap { at =>
-            audit.record(
-              MutationRecord(
-                at,
-                principal,
-                cluster,
-                MutationKind.RegisterSchema,
-                subject.value,
-                None,
-                after,
-                outcome,
-                reason.map("reason" -> _).toMap
-              )
-            )
-          }
-          .handleErrorWith(failure =>
-            logger
-              .error(context(cluster, subject, principal))(
-                s"the registration audit record could not be written (${MutationAuditPolicy.describeThrowable(failure)})"
-              )
-              .handleError(_ => ())
-          )
-
-      private def run(
-          principal: Principal,
-          cluster: ClusterId,
-          subject: Subject,
-          proposed: ProposedSchema
-      ): F[Either[KuiError, RegisteredVersion]] =
-        registries.profile(cluster).flatMap {
-          case None =>
-            RegistryAccess.unknownCluster(cluster).asLeft[RegisteredVersion].pure[F]
-
-          // Before the registry is contacted, and before the port is even resolved: a read-only
-          // deployment that opened a connection to say no would still have said no in the registry's
-          // access log, which is the thing an operator then has to explain.
-          case Some(profile) if profile.readOnly =>
-            val refusal = MutationAuditPolicy.readOnlyRefusal(profile.displayName, Operation)
-            logger
-              .info(context(cluster, subject, principal))("refused: the cluster is read-only")
-              .handleError(_ => ())
-              .as(refusal.asLeft[RegisteredVersion])
-
-          // The document is checked once the cluster is known to be one this deployment writes to, so
-          // that the answer to a bad link is "no such cluster" rather than a complaint about the body.
-          case Some(_) =>
-            CompatibilityCheckUseCase.validateDefinition(proposed, "the schema", "register") match {
-              case Some(error) => error.asLeft[RegisteredVersion].pure[F]
-              case None =>
-                registries.registry(cluster).flatMap {
-                  case None =>
-                    RegistryAccess.notConfigured(cluster).asLeft[RegisteredVersion].pure[F]
-                  case Some(port) => through(port, cluster, subject, principal, proposed)
-                }
-            }
-        }
-
-      /** The registry call and its operational log line, in addition to the structured audit finalizer.
-        *
-        * Both outcomes are logged, for the reason ADR-047 gives about records: what somebody *tried* to
-        * register on a production cluster is often the more interesting half.
-        */
-      private def through(
-          port: SchemaRegistryPort[F],
-          cluster: ClusterId,
-          subject: Subject,
-          principal: Principal,
-          proposed: ProposedSchema
-      ): F[Either[KuiError, RegisteredVersion]] =
-        Temporal[F].uncancelable { poll =>
-          poll(port.register(subject, proposed)).flatTap(outcome =>
-            logOutcome(cluster, subject, principal, outcome).handleError(_ => ())
-          )
-        }
+        guard.guard[RegisteredVersion](
+          principal = principal,
+          cluster = cluster,
+          kind = MutationKind.RegisterSchema,
+          resource = subject.value,
+          defaultAfter = None,
+          afterOnSuccess = registered =>
+            Some(
+              s"schemaId=${registered.id.value};version=${registered.version.fold("unknown")(_.value.toString)}"
+            ),
+          errorReason = SchemaMutationGuard.ErrorReasonFormat.CodeOnly,
+          cancelReason = "the registration was cancelled; the registry may have applied it",
+          validate = CompatibilityCheckUseCase.validateDefinition(proposed, "the schema", "register"),
+          onOutcome = Some(outcome => logOutcome(cluster, subject, principal, outcome))
+        )(port => port.register(subject, proposed).map(SchemaMutationGuard.Dispatched(None, _)))
 
       private def logOutcome(
           cluster: ClusterId,
@@ -229,6 +131,7 @@ object RegisterSchemaUseCase {
           "principal" -> principal.name.value
         )
     }
+  }
 
   /** The operation name, in the one place the use case and its log lines read it from.
     *

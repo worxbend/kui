@@ -46,20 +46,24 @@ object CircuitFeed {
       signals: CapabilitySignals[F],
       logger: Option[StructuredLogger[F]]
   ): Resource[F, Unit] =
-    clients.circuitStates
-      .evalMap(event =>
-        report(event, signals).recoverWith { case NonFatal(error) =>
-          logEventFailure(logger, event, error)
-        }
+    for {
+      subscriptions <- clients.all.traverse(client =>
+        client.subscribedCircuitStates.map(stream => (client.service, stream))
       )
-      .handleErrorWith {
-        case NonFatal(error) => Stream.exec(logStreamFailure(logger, error))
-        case fatal => Stream.raiseError[F](fatal)
+      isolated = subscriptions.map { case (service, stream) =>
+        stream
+          .evalMap(event =>
+            report(event, signals).recoverWith { case NonFatal(error) =>
+              logEventFailure(logger, event, error)
+            }
+          )
+          .handleErrorWith {
+            case NonFatal(error) => Stream.exec(logStreamFailure(logger, service, error))
+            case fatal => Stream.raiseError[F](fatal)
+          }
       }
-      .compile
-      .drain
-      .background
-      .void
+      _ <- Stream.emits(isolated).parJoinUnbounded.compile.drain.background.void
+    } yield ()
 
   private def logEventFailure[F[_]: Async](
       logger: Option[StructuredLogger[F]],
@@ -80,10 +84,16 @@ object CircuitFeed {
 
   private def logStreamFailure[F[_]: Async](
       logger: Option[StructuredLogger[F]],
+      service: ServiceId,
       error: Throwable
   ): F[Unit] =
     logger
-      .traverse_(_.warn(error)("circuit state feed terminated with an error"))
+      .traverse_(
+        _.warn(
+          Map(MetricNames.Attr.Service -> service.value),
+          error
+        )(s"circuit state feed for ${service.value} terminated with an error")
+      )
       .handleError(_ => ())
 
   /** The breaker names its upstream by the service id, which is how `SttpServiceClient` configures it. An

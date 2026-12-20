@@ -145,4 +145,30 @@ final class SectionMappingSuite extends FunSuite {
       ReasonCode.Unknown
     )
   }
+
+  test("reasonOfPreservesRemoteRefusedAndSerdeUnavailableErrorsInParityWithReasonCodeOf") {
+    val cases = List(
+      ApplicationError.Remote(ErrorCode.Forbidden, "denied", Nil) -> ReasonCode.Forbidden,
+      ApplicationError.Remote(ErrorCode.Unsupported, "unsupported", Nil) -> ReasonCode.NotConfigured,
+      ApplicationError.Remote(ErrorCode.ClusterNotFound, "missing", Nil) -> ReasonCode.Unknown,
+      InfrastructureError.Remote(ErrorCode.Timeout, "timed out", Nil) -> ReasonCode.UpstreamTimeout,
+      InfrastructureError.Remote(ErrorCode.UpstreamAuth, "rejected", Nil) -> ReasonCode.UpstreamAuth,
+      InfrastructureError.Remote(ErrorCode.UpstreamUnavailable, "down", Nil) ->
+        ReasonCode.UpstreamUnavailable,
+      ApplicationError.Refused(ErrorCode.Forbidden, "not allowed") -> ReasonCode.Forbidden,
+      ApplicationError.Refused(ErrorCode.ConnectRebalancing, "rebalancing") -> ReasonCode.Starting,
+      ApplicationError.Refused(ErrorCode.GroupNotEmpty, "group active") -> ReasonCode.Unknown,
+      InfrastructureError.SerdeUnavailable("avro", "schema registry down") -> ReasonCode.UpstreamUnavailable
+    )
+
+    cases.foreach { (error, expected) =>
+      assertEquals(SectionMapping.reasonOf(error), expected, s"reasonOf(${error.code.wire})")
+      assertEquals(SectionMapping.reasonOf(error), ReasonCode.of(error), s"parity(${error.code.wire})")
+      assertEquals(
+        of(Some("v"), SnapshotFreshness.Stale(scrapedAt, error, since)),
+        Section.Stale("v", scrapedAt, expected),
+        s"stale(${error.code.wire})"
+      )
+    }
+  }
 }

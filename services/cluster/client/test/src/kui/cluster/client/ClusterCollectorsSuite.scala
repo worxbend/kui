@@ -1,0 +1,175 @@
+package kui.cluster.client
+
+import cats.effect.{Deferred, IO, Ref, Resource}
+import cats.syntax.all.*
+import fs2.Stream
+
+import kui.kernel.ClusterId
+import kui.kernel.cluster.{
+  AdminTuning,
+  BootstrapServers,
+  ClientProperties,
+  ClusterConnection,
+  ClusterSecurity
+}
+import kui.testkit.KuiIOSuite
+import kui.testkit.fakes.FakeStructuredLogger
+
+final class ClusterCollectorsSuite extends KuiIOSuite {
+  final private case class SampleProfile(
+      id: ClusterId,
+      name: String,
+      readOnly: Boolean,
+      endpoint: String
+  )
+
+  private def sample(id: String, name: String = "", readOnly: Boolean = false, endpoint: String = "b:9092") =
+    SampleProfile(ClusterId.unsafe(id), if name.isEmpty then id else name, readOnly, endpoint)
+
+  test("rebuildKey updates stored profile metadata in place without tearing down or rebuilding resources") {
+    for {
+      events <- Ref.of[IO, List[String]](Nil)
+      build = (p: SampleProfile) =>
+        Resource.make(events.update(_ :+ s"open:${p.id.value}:${p.endpoint}").as(s"res:${p.endpoint}"))(r =>
+          events.update(_ :+ s"close:${p.id.value}:$r")
+        )
+      _ <- ClusterCollectors
+        .resource[IO, SampleProfile, (ClusterId, String), String](
+          List(sample("a", name = "Alpha", readOnly = false, endpoint = "b1:9092")),
+          _.id,
+          p => (p.id, p.endpoint)
+        )(build)
+        .use { live =>
+          for {
+            // Metadata-only update: name and readOnly change, rebuildKey stays identical.
+            _ <- live.reconcile(
+              List(sample("a", name = "Alpha Renamed", readOnly = true, endpoint = "b1:9092"))
+            )
+            afterMeta <- live.current
+            logAfterMeta <- events.get
+            _ = assertEquals(afterMeta(ClusterId.unsafe("a"))._1.name, "Alpha Renamed")
+            _ = assertEquals(afterMeta(ClusterId.unsafe("a"))._1.readOnly, true)
+            _ = assertEquals(afterMeta(ClusterId.unsafe("a"))._2, "res:b1:9092")
+            _ = assertEquals(logAfterMeta, List("open:a:b1:9092"))
+
+            // Connection endpoint changes -> rebuildKey changes -> old resource closes before new opens.
+            _ <- live.reconcile(
+              List(sample("a", name = "Alpha Renamed", readOnly = true, endpoint = "b2:9092"))
+            )
+            afterConn <- live.current
+            logAfterConn <- events.get
+            _ = assertEquals(afterConn(ClusterId.unsafe("a"))._2, "res:b2:9092")
+            _ = assertEquals(
+              logAfterConn,
+              List("open:a:b1:9092", "close:a:res:b1:9092", "open:a:b2:9092")
+            )
+          } yield ()
+        }
+      finalLog <- events.get
+    } yield assertEquals(
+      finalLog,
+      List("open:a:b1:9092", "close:a:res:b1:9092", "open:a:b2:9092", "close:a:res:b2:9092")
+    )
+  }
+
+  test("default identity overload tears down and rebuilds on any profile field change") {
+    for {
+      events <- Ref.of[IO, List[String]](Nil)
+      build = (p: SampleProfile) =>
+        Resource.make(events.update(_ :+ s"open:${p.name}").as(p.name))(name =>
+          events.update(_ :+ s"close:$name")
+        )
+      _ <- ClusterCollectors.resource[IO, SampleProfile, String](List(sample("a")), _.id)(build).use { live =>
+        for {
+          _ <- live.reconcile(List(sample("a", name = "renamed")))
+          snapshot <- live.current
+          _ = assertEquals(snapshot(ClusterId.unsafe("a"))._2, "renamed")
+        } yield ()
+      }
+      log <- events.get
+    } yield assertEquals(log, List("open:a", "close:a", "open:renamed", "close:renamed"))
+  }
+
+  test("cancelled acquisition releases partial resources and leaves current untouched") {
+    for {
+      entered <- Deferred[IO, Unit]
+      released <- Ref.of[IO, Int](0)
+      build = (_: SampleProfile) =>
+        Resource.make(IO.unit)(_ => released.update(_ + 1)) *>
+          Resource.eval(entered.complete(()).void *> IO.never[String])
+      _ <- ClusterCollectors.resource[IO, SampleProfile, String](Nil, _.id)(build).use { live =>
+        for {
+          fiber <- live.reconcile(List(sample("a"))).start
+          _ <- entered.get
+          _ <- fiber.cancel
+          snapshot <- live.current
+          _ = assertEquals(snapshot.size, 0)
+        } yield ()
+      }
+      count <- released.get
+    } yield assertEquals(count, 1)
+  }
+
+  test("ClusterProfileSnapshots emits initial sorted snapshot, reacts to updates, and unsubscribes") {
+    val beta = ClusterProfile(
+      ClusterId.unsafe("beta"),
+      "Beta",
+      readOnly = false,
+      ClusterConnection(
+        ClusterId.unsafe("beta"),
+        BootstrapServers.unsafe("b:9092"),
+        ClusterSecurity.Plaintext,
+        ClientProperties.empty,
+        AdminTuning.default
+      ),
+      1L
+    )
+    val alpha = beta.copy(
+      id = ClusterId.unsafe("alpha"),
+      name = "Alpha",
+      connection = beta.connection.copy(id = ClusterId.unsafe("alpha"))
+    )
+
+    for {
+      state <- Ref.of[IO, Map[ClusterId, ClusterProfile]](Map(beta.id -> beta, alpha.id -> alpha))
+      callback <- Ref.of[IO, Option[ProfileChange => IO[Unit]]](None)
+      unsubscribed <- Ref.of[IO, Int](0)
+      profiles = new ClusterProfiles[IO] {
+        def all: IO[Map[ClusterId, ClusterProfile]] = state.get
+        def get(id: ClusterId): IO[Option[ClusterProfile]] = state.get.map(_.get(id))
+        def health: IO[ProfileClientHealth] = IO.pure(ProfileClientHealth.initial)
+        def onChange(handler: ProfileChange => IO[Unit]): IO[IO[Unit]] =
+          callback.set(Some(handler)).as(callback.set(None) *> unsubscribed.update(_ + 1))
+      }
+      logger <- FakeStructuredLogger[IO]
+      initial <- ClusterProfileSnapshots.snapshot(profiles)(_.name)
+      _ = assertEquals(initial, List("Alpha", "Beta"))
+      seen <- Ref.of[IO, List[List[String]]](Nil)
+      firstSeen <- Deferred[IO, Unit]
+      secondSeen <- Deferred[IO, Unit]
+      stream = ClusterProfileSnapshots.changes(profiles)(_.name).evalTap { names =>
+        seen.update(_ :+ names) *>
+          (if names == List("Alpha", "Beta") then firstSeen.complete(()).void
+           else secondSeen.complete(()).void)
+      }
+      _ <- stream.compile.drain.background.use { _ =>
+        for {
+          _ <- firstSeen.get
+          _ <- state.set(Map(alpha.id -> alpha.copy(name = "Alpha 2")))
+          _ <- callback.get.flatMap(_.traverse_(_(ProfileChange.Updated(alpha.id, Some(1L), 2L))))
+          _ <- secondSeen.get
+        } yield ()
+      }
+      allSeen <- seen.get
+      unsubCount <- unsubscribed.get
+      cbAfter <- callback.get
+      _ = assertEquals(allSeen, List(List("Alpha", "Beta"), List("Alpha 2")))
+      _ = assertEquals(unsubCount, 1)
+      _ = assertEquals(cbAfter, None)
+      // Verify watch handles errors gracefully without stopping.
+      _ <- ClusterCollectors.resource[IO, SampleProfile, String](Nil, _.id)(p => Resource.pure(p.name)).use {
+        live => live.watch(Stream.emit(List(sample("a"))), logger).use(_ => IO.unit)
+      }
+    } yield ()
+  }
+}

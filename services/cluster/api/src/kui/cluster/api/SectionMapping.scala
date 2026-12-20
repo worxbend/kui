@@ -5,7 +5,7 @@ import java.time.Instant
 import kui.cluster.application.SnapshotFreshness
 import kui.contracts.Section
 import kui.contracts.capability.ReasonCode
-import kui.kernel.error.*
+import kui.kernel.error.KuiError
 
 /** The staleness contract, in one place: how "how fresh is this?" becomes a section of a response.
   *
@@ -68,16 +68,7 @@ object SectionMapping {
     * `Section.fromEither` performs, by failure *case* rather than by error code, because "could not connect"
     * and "the breaker is open" share a code and mean different things on a screen.
     */
-  def reasonOf(error: KuiError): ReasonCode = error match {
-    case ApplicationError.Forbidden(_) => ReasonCode.Forbidden
-    case ApplicationError.Unsupported(_) => ReasonCode.NotConfigured
-    case InfrastructureError.CircuitOpen(_, _) => ReasonCode.CircuitOpen
-    case InfrastructureError.Timeout(_, _) => ReasonCode.UpstreamTimeout
-    case InfrastructureError.AuthFailed(_) => ReasonCode.UpstreamAuth
-    case InfrastructureError.Unreachable(_, _) | InfrastructureError.Upstream(_, _) =>
-      ReasonCode.UpstreamUnavailable
-    case _ => ReasonCode.Unknown
-  }
+  def reasonOf(error: KuiError): ReasonCode = ReasonCode.of(error)
 
   /** The reason reported for a failure whose cause is not known at all.
     *

@@ -34,6 +34,7 @@ import kui.message.domain.{
   Decoded,
   DecodedRecord,
   FilterRef,
+  RenderedHeader,
   TimestampType
 }
 import kui.testkit.KuiIOSuite
@@ -879,6 +880,83 @@ final class BrowseUseCaseSuite extends KuiIOSuite {
       .map { produced =>
         assertEquals(delivered(produced), List("invoice"))
       }
+  }
+
+  test("matches preserves exact Locale.ROOT semantics for ASCII and non-ASCII Unicode characters") {
+    def recordWith(
+        key: String = "",
+        value: String = "",
+        headers: List[RenderedHeader] = Nil
+    ): DecodedRecord =
+      DecodedRecord(
+        partition = PartitionId.unsafe(0),
+        offset = Offset.unsafe(0L),
+        timestamp = Instant.EPOCH,
+        timestampType = TimestampType.CreateTime,
+        key = Decoded(key, PayloadKind.Text, SerdeName.String, Map.empty),
+        value = Decoded(value, PayloadKind.Text, SerdeName.String, Map.empty),
+        headers = headers,
+        keySize = key.length,
+        valueSize = value.length,
+        headersSize = 0,
+        decodeErrors = Nil
+      )
+
+    val cases: List[(String, String, Boolean)] = List(
+      // Pure ASCII: start, middle, end, mismatch, empty needle, needle longer than haystack
+      ("Order-4711", "order-4711", true),
+      ("prefix-ORDER-4711-suffix", "order-4711", true),
+      ("abc", "ABC", true),
+      ("abc", "abcd", false),
+      ("", "a", false),
+      ("anything", "", true),
+      // U+0130 (LATIN CAPITAL LETTER I WITH DOT ABOVE) lowercases to "i\u0307" under Locale.ROOT
+      ("\u0130stanbul", "i", true),
+      ("prefix-\u0130", "i", true),
+      ("\u0130", "i\u0307", true),
+      ("i\u0307", "\u0130", true),
+      ("i", "\u0130", false),
+      // U+212A (KELVIN SIGN) lowercases to ASCII "k" under Locale.ROOT
+      ("temp=300\u212a", "k", true),
+      ("temp=300\u212a", "300k", true),
+      ("temp=300K", "\u212a", true),
+      ("temp=300k", "\u212a", true),
+      // U+00DF (LATIN SMALL LETTER SHARP S) and U+1E9E (LATIN CAPITAL LETTER SHARP S)
+      ("stra\u00dfe", "\u00df", true),
+      ("stra\u00dfe", "\u1e9e", true),
+      ("STRA\u1e9eE", "\u00df", true),
+      ("strasse", "\u00df", false),
+      ("stra\u00dfe", "ss", false),
+      // ASCII match appearing before a non-ASCII character
+      ("ORDER-1 \u212a", "order-1", true)
+    )
+
+    cases.foreach { case (haystack, needle, expected) =>
+      val oracle = haystack.toLowerCase(Locale.ROOT).contains(needle.toLowerCase(Locale.ROOT))
+      assertEquals(oracle, expected, s"oracle mismatch for haystack='$haystack', needle='$needle'")
+
+      val req = request(10, Some(needle))
+      assertEquals(
+        BrowseUseCase.matches(req, recordWith(value = haystack)),
+        expected,
+        s"value match failed for haystack='$haystack', needle='$needle'"
+      )
+      assertEquals(
+        BrowseUseCase.matches(req, recordWith(key = haystack)),
+        expected,
+        s"key match failed for haystack='$haystack', needle='$needle'"
+      )
+      assertEquals(
+        BrowseUseCase.matches(req, recordWith(headers = List(RenderedHeader("_", haystack)))),
+        expected,
+        s"header value match failed for haystack='$haystack', needle='$needle'"
+      )
+      assertEquals(
+        BrowseUseCase.matches(req, recordWith(headers = List(RenderedHeader(haystack, "_")))),
+        expected,
+        s"header key match failed for haystack='$haystack', needle='$needle'"
+      )
+    }
   }
 
   test("progress elapsed time uses the same origin as terminal elapsed time") {

@@ -17,7 +17,16 @@ import sttp.tapir.server.interceptor.decodefailure.{
 import sttp.tapir.server.interceptor.exception.{ExceptionHandler, ExceptionInterceptor}
 import sttp.tapir.server.interceptor.reject.{RejectHandler, RejectInterceptor}
 import sttp.tapir.server.model.ValuedEndpointOutput
-import sttp.tapir.{header, statusCode, DecodeResult, EndpointIO, EndpointInput, EndpointOutput}
+import sttp.tapir.{
+  header,
+  statusCode,
+  DecodeResult,
+  EndpointIO,
+  EndpointInput,
+  EndpointOutput,
+  ValidationError,
+  Validator
+}
 
 import kui.contracts.ErrorEnvelope.given
 import kui.contracts.{ErrorDetail, ErrorEnvelope, KernelDecodeFailure}
@@ -314,10 +323,12 @@ object ErrorInterceptor {
         ErrorDetail(fieldOf(ctx.failingInput), List("is required"))
 
       case DecodeResult.InvalidValue(errors) =>
+        val restrictions =
+          if isSensitiveInput(ctx.failingInput) then errors.map(describeValidationFailure)
+          else errors.map(DefaultDecodeFailureHandler.ValidationMessages.validationErrorMessage)
         ErrorDetail(
           fieldOf(ctx.failingInput),
-          if errors.isEmpty then List("is not a valid value")
-          else errors.map(DefaultDecodeFailureHandler.ValidationMessages.validationErrorMessage)
+          boundedRestrictions(restrictions, fallback = IsNotAValidValue)
         )
 
       case DecodeResult.Mismatch(expected, actual) =>
@@ -344,10 +355,12 @@ object ErrorInterceptor {
       case headerInput: EndpointIO.Header[?] => Some(headerInput.name)
       case _: EndpointIO.Body[?, ?] => Some("body")
       case _: EndpointIO.StreamBodyWrapper[?, ?] => Some("body")
+      case _: EndpointIO.OneOfBody[?, ?] => Some("body")
       case _ => None
     }
 
   private val CouldNotBeDecoded: String = "could not be decoded"
+  private val IsNotAValidValue: String = "is not a valid value"
 
   /** How many restrictions a body failure lists before it summarises the rest. An accumulating decoder
     * reports every bad element of an array, and a ten-thousand-element array of the wrong type is not a
@@ -388,9 +401,46 @@ object ErrorInterceptor {
         if at.isEmpty then what else s"$at: $what"
     }
 
+  /** One validation failure on a sensitive input, described from its path and validator rule without ever
+    * reading `error.invalidValue`.
+    */
+  private def describeValidationFailure(error: ValidationError[?]): String = {
+    val what = error.validator match {
+      case min: Validator.Min[?] =>
+        if min.exclusive then s"expected to be greater than ${min.value}"
+        else s"expected to be greater than or equal to ${min.value}"
+      case max: Validator.Max[?] =>
+        if max.exclusive then s"expected to be less than ${max.value}"
+        else s"expected to be less than or equal to ${max.value}"
+      case pat: Validator.Pattern[?] =>
+        s"expected to match pattern ${pat.value}"
+      case minLen: Validator.MinLength[?] =>
+        s"expected length to be greater than or equal to ${minLen.value}"
+      case maxLen: Validator.MaxLength[?] =>
+        s"expected length to be less than or equal to ${maxLen.value}"
+      case minSize: Validator.MinSize[?, ?] =>
+        s"expected size to be greater than or equal to ${minSize.value}"
+      case maxSize: Validator.MaxSize[?, ?] =>
+        s"expected size to be less than or equal to ${maxSize.value}"
+      case enumVal: Validator.Enumeration[?] =>
+        val rendered = enumVal.possibleValues.flatMap(v =>
+          enumVal.encode.fold(Some(v.toString))(f => f(v).map(_.toString))
+        )
+        if rendered.isEmpty then IsNotAValidValue
+        else s"expected to be one of: ${rendered.mkString(", ")}"
+      case custom: Validator.Custom[?] =>
+        custom.showMessage.filter(_.nonEmpty).getOrElse(IsNotAValidValue)
+    }
+    val at = error.path.map(_.encodedName).mkString(".")
+    if at.isEmpty then what else s"$at: $what"
+  }
+
   /** At most [[MaxBodyRestrictions]] restrictions, each one line of bounded length, and never none. */
-  private def boundedRestrictions(restrictions: List[String]): List[String] =
-    if restrictions.isEmpty then List(CouldNotBeDecoded)
+  private def boundedRestrictions(
+      restrictions: List[String],
+      fallback: String = CouldNotBeDecoded
+  ): List[String] =
+    if restrictions.isEmpty then List(fallback)
     else {
       val shown = restrictions.take(MaxBodyRestrictions).map(sanitizeLogValue)
       val hidden = restrictions.size - MaxBodyRestrictions

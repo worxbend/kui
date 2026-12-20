@@ -178,6 +178,7 @@ object TopicTestServer {
   final class StubAdmin(
       created: Either[KuiError, CreatedTopic],
       configured: Either[KuiError, TopicConfigView],
+      configuredReadBack: Option[Either[KuiError, Either[KuiError, TopicConfigView]]],
       partitionPlan: Either[KuiError, Planned[PartitionPlan]],
       partitionsApplied: Either[KuiError, PartitionPlan],
       deletionPlan: Either[KuiError, Planned[DeletionPlan]],
@@ -196,6 +197,14 @@ object TopicTestServer {
         topic: TopicName,
         change: TopicConfigChange
     ): IO[Either[KuiError, TopicConfigView]] = IO.pure(configured)
+
+    override def alterConfigWithReadBack(
+        principal: Principal,
+        cluster: ClusterId,
+        topic: TopicName,
+        change: TopicConfigChange
+    )(using cats.Functor[IO]): IO[Either[KuiError, Either[KuiError, TopicConfigView]]] =
+      configuredReadBack.fold(super.alterConfigWithReadBack(principal, cluster, topic, change))(IO.pure)
 
     def planPartitions(
         cluster: ClusterId,
@@ -238,6 +247,7 @@ object TopicTestServer {
       refreshBlocks: Option[Deferred[IO, Unit]] = None,
       created: Either[KuiError, CreatedTopic] = Left(NotConfigured),
       configured: Either[KuiError, TopicConfigView] = Left(NotConfigured),
+      configuredReadBack: Option[Either[KuiError, Either[KuiError, TopicConfigView]]] = None,
       partitionPlan: Either[KuiError, Planned[PartitionPlan]] = Left(NotConfigured),
       partitionsApplied: Either[KuiError, PartitionPlan] = Left(NotConfigured),
       deletionPlan: Either[KuiError, Planned[DeletionPlan]] = Left(NotConfigured),
@@ -261,7 +271,15 @@ object TopicTestServer {
           new StubSnapshots(snapshot, refreshes, refreshBlocks),
           new StubDetail(detail),
           new StubConfig(config),
-          new StubAdmin(created, configured, partitionPlan, partitionsApplied, deletionPlan, deleted),
+          new StubAdmin(
+            created,
+            configured,
+            configuredReadBack,
+            partitionPlan,
+            partitionsApplied,
+            deletionPlan,
+            deleted
+          ),
           new StubCapabilities(capabilities),
           Nil,
           codec,

@@ -61,12 +61,18 @@ object ResourceAccess {
   def anyNamed(resource: Resource, actions: Action*): ResourceAccess = {
     val actionSet = actions.toSet
     val fallback =
-      if resource == Resource.Connector then {
-        val onConnect = actionSet.flatMap(_.onParentConnect)
-        Option.when(onConnect.nonEmpty)(
-          ResourceAccess(Resource.Connect, None, onConnect, None, anyNamed = true)
+      if resource == Resource.Connector && actionSet.nonEmpty && actionSet.forall(_.onParentConnect.isDefined)
+      then
+        Some(
+          ResourceAccess(
+            Resource.Connect,
+            None,
+            actionSet.flatMap(_.onParentConnect),
+            None,
+            anyNamed = true
+          )
         )
-      } else None
+      else None
 
     ResourceAccess(resource, None, actionSet, fallback, anyNamed = true)
   }
@@ -77,15 +83,17 @@ object ResourceAccess {
     * against; the fallback is named with the connect cluster alone.
     */
   def connector(connect: String, connector: String, actions: Action*): ResourceAccess = {
-    val onConnect = actions.flatMap(_.onParentConnect).toSet
+    val actionSet = actions.toSet
+    val fallback =
+      if actionSet.nonEmpty && actionSet.forall(_.onParentConnect.isDefined) then
+        Some(ResourceAccess(Resource.Connect, Some(connect), actionSet.flatMap(_.onParentConnect), None))
+      else None
 
     ResourceAccess(
       resource = Resource.Connector,
       name = Some(s"$connect/$connector"),
-      actions = actions.toSet,
-      fallback =
-        if onConnect.isEmpty then None
-        else Some(ResourceAccess(Resource.Connect, Some(connect), onConnect, None))
+      actions = actionSet,
+      fallback = fallback
     )
   }
 

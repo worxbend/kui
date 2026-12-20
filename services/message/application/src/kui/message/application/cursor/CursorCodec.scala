@@ -4,10 +4,10 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.time.{DateTimeException, Instant}
 import java.util.Base64
-import java.util.regex.Pattern
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
+import scala.annotation.tailrec
 import scala.util.control.NonFatal
 
 import cats.effect.Sync
@@ -56,12 +56,10 @@ object CursorCodec {
   private val Field: Char = '|'
   private val Pair: Char = ':'
   private val Entry: Char = ','
-  private val SeparatorPattern: String = Pattern.quote(Separator.toString)
-  private val FieldPattern: String = Pattern.quote(Field.toString)
-  private val PairPattern: String = Pattern.quote(Pair.toString)
-  private val EntryPattern: String = Pattern.quote(Entry.toString)
   private val Absent: String = ""
   private val Algorithm: String = "HmacSHA256"
+  private val UrlEncoder: Base64.Encoder = Base64.getUrlEncoder.withoutPadding
+  private val UrlDecoder: Base64.Decoder = Base64.getUrlDecoder
 
   /** @param key
     *   the shared signing key, `kui.streaming.cursorKey`. Every replica of the service must have the same
@@ -72,15 +70,14 @@ object CursorCodec {
   def hmacSha256[F[_]: Sync](key: Secret[Array[Byte]], maxBytes: Int = DefaultMaxBytes): CursorCodec[F] =
     new CursorCodec[F] {
 
-      private val encoder = Base64.getUrlEncoder.withoutPadding
-      private val decoder = Base64.getUrlDecoder
+      private lazy val keySpec = new SecretKeySpec(key.value, Algorithm)
 
       def encode(cursor: BrowseCursor): F[Either[KuiError, String]] =
         Sync[F].delay {
           validateForEncode(cursor).flatMap { _ =>
             val payload = render(cursor).getBytes(StandardCharsets.UTF_8)
             val encoded =
-              s"${encoder.encodeToString(payload)}$Separator${encoder.encodeToString(sign(payload))}"
+              s"${UrlEncoder.encodeToString(payload)}$Separator${UrlEncoder.encodeToString(sign(payload))}"
             if encoded.length > maxBytes then
               Left(
                 ApplicationError.Refused(
@@ -115,12 +112,12 @@ object CursorCodec {
         else verifiedWithinLimit(raw)
 
       private def verifiedWithinLimit(raw: String): Either[KuiError, String] = {
-        val parts = raw.split(SeparatorPattern, -1).toList
+        val parts = splitLiteral(raw, Separator)
         parts match {
           case encodedPayload :: encodedSignature :: Nil =>
             try {
-              val payload = decoder.decode(encodedPayload)
-              val signature = decoder.decode(encodedSignature)
+              val payload = UrlDecoder.decode(encodedPayload)
+              val signature = UrlDecoder.decode(encodedSignature)
               if MessageDigest.isEqual(sign(payload), signature) then
                 Right(new String(payload, StandardCharsets.UTF_8))
               else Left(invalid("its signature does not match"))
@@ -135,7 +132,7 @@ object CursorCodec {
         // A `Mac` is not thread-safe and this is the hottest path in the service, so one is created per
         // call rather than shared behind a lock that every browse would queue on.
         val mac = Mac.getInstance(Algorithm)
-        mac.init(new SecretKeySpec(key.value, Algorithm))
+        mac.init(keySpec)
         mac.doFinal(payload)
       }
     }
@@ -187,9 +184,9 @@ object CursorCodec {
   }
 
   private[cursor] def parse(payload: String): Either[KuiError, BrowseCursor] = {
-    // `Pattern.quote`, because `String.split` takes a *regular expression* and a bare "|" is the
-    // alternation operator: it matches the empty string between every character and shreds the payload.
-    val fields = payload.split(FieldPattern, -1).toList
+    // Literal character splitting preserves trailing empty segments (matching `split(..., -1)`) without
+    // compiling a regular expression on every decode.
+    val fields = splitLiteral(payload, Field)
     fields match {
       case List(
             version,
@@ -257,11 +254,9 @@ object CursorCodec {
   private def offsetsOf(raw: String): Either[KuiError, Map[PartitionId, Offset]] =
     if raw.isEmpty then Right(Map.empty)
     else
-      raw
-        .split(EntryPattern, -1)
-        .toList
+      splitLiteral(raw, Entry)
         .foldLeftM(Map.empty[PartitionId, Offset]) { (acc, pair) =>
-          pair.split(PairPattern, -1).toList match {
+          splitLiteral(pair, Pair) match {
             case partition :: offset :: Nil =>
               for {
                 p <- partition.toIntOption.toRight(invalid("its partition is not a valid integer"))
@@ -311,6 +306,24 @@ object CursorCodec {
     val (cluster, topic) = expected
     if cursor.cluster == cluster && cursor.topic == topic then Right(())
     else Left(invalid("it was issued for a different cluster or topic"))
+  }
+
+  private def splitLiteral(raw: String, separator: Char): List[String] = {
+    val out = List.newBuilder[String]
+
+    @tailrec
+    def loop(start: Int): List[String] = {
+      val at = raw.indexOf(separator.toInt, start)
+      if at < 0 then {
+        val _ = out += raw.substring(start)
+        out.result()
+      } else {
+        val _ = out += raw.substring(start, at)
+        loop(at + 1)
+      }
+    }
+
+    loop(0)
   }
 
   private def invalid(why: String): KuiError =

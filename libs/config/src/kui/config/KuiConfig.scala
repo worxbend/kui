@@ -105,7 +105,17 @@ final case class KuiConfig(
     rbac: RbacPolicy,
     metrics: MetricsConfig = MetricsConfig.Default,
     alerts: AlertsConfig = AlertsConfig.Default
-)
+) {
+
+  /** Top-level accessor for the shared `kui.clusterProfiles.*` configuration block.
+    *
+    * Historically stored on `topics.clusterProfiles` when only the topic service consumed live cluster
+    * profiles; delegating here preserves binary and source compatibility while allowing other standalone
+    * services (`alerts`, `metrics`, ...) to read the top-level section without coupling to topic config
+    * ownership.
+    */
+  def clusterProfiles: Option[ProfileClientConfig] = topics.clusterProfiles
+}
 
 object KuiConfig {
 

@@ -4,7 +4,7 @@ import java.time.Instant
 
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
-import cats.effect.kernel.{Async, Clock, Deferred, Outcome, Ref, Resource}
+import cats.effect.kernel.{Async, Clock, Deferred, Outcome, Poll, Ref, Resource}
 import cats.effect.std.{Random, Semaphore, Supervisor}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
@@ -167,29 +167,31 @@ object ReadinessPoller {
       * one more.
       */
     def pollNow: F[Unit] =
-      Deferred[F, ProbeResult].flatMap { mine =>
-        queued.modify {
-          case Some(waiting) => (Some(waiting), join(waiting))
-          case None => (Some(mine), lead(mine))
-        }.flatten
-      }
-
-    /** Waits for the queued probe and answers as it does. A probe abandoned before it polled — its caller
-      * went away while it waited for the permit — answered nobody, so its followers ask again.
-      */
-    private def join(waiting: Deferred[F, ProbeResult]): F[Unit] =
-      waiting.get.flatMap {
-        case Some(result) => Async[F].fromEither(result)
-        case None => pollNow
-      }
+      Async[F]
+        .uncancelable { pollCancel =>
+          Deferred[F, ProbeResult].flatMap { mine =>
+            queued
+              .modify {
+                case Some(waiting) => (Some(waiting), Left(waiting))
+                case None => (Some(mine), Right(mine))
+              }
+              .flatMap {
+                case Left(waiting) => pollCancel(waiting.get)
+                case Right(owned) => lead(owned, pollCancel).as(Some(Right(())): ProbeResult)
+              }
+          }
+        }
+        .flatMap {
+          case Some(result) => Async[F].fromEither(result)
+          case None => pollNow
+        }
 
     /** Runs the queued probe: waits for the poll in flight, closes the queue, polls, and hands every caller
       * who joined the same outcome. The queue is closed again on every exit, so a cancelled or failed probe
       * can never leave later callers waiting on a result that is not coming.
       */
-    private def lead(mine: Deferred[F, ProbeResult]): F[Unit] =
-      inFlight.permit
-        .use(_ => close(mine) *> poll)
+    private def lead(mine: Deferred[F, ProbeResult], pollCancel: Poll[F]): F[Unit] =
+      pollCancel(inFlight.permit.use(_ => close(mine) *> poll))
         .guaranteeCase { outcome =>
           val result: ProbeResult = outcome match {
             case Outcome.Succeeded(_) => Some(Right(()))
@@ -207,8 +209,8 @@ object ReadinessPoller {
       }
 
     private def pollIfFree: F[Unit] =
-      inFlight.tryAcquire.flatMap {
-        case true => poll.guarantee(inFlight.release)
+      inFlight.tryPermit.use {
+        case true => poll
         case false => Async[F].unit
       }
 

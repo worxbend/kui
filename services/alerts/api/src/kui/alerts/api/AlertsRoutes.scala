@@ -104,8 +104,35 @@ object AlertsRoutes {
       Sse.stream(source, config, AlertsStreamEndpoint.EventName, instruments, logger)
     )
 
+  /** Use-case-backed overload of [[stream]]: delegates cluster validation and change notifications through
+    * [[AlertUseCases.changeStream]] without bypassing the application boundary into [[AlertStore]].
+    */
+  def stream[F[_]: Async](
+      alerts: AlertUseCases[F],
+      secured: AlertsApi.Securing[F],
+      telemetry: Telemetry[F],
+      logger: StructuredLogger[F],
+      config: SseConfig
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    useCaseStreamWith[F](alerts, secured, logger)(source =>
+      Sse.stream(source, config, AlertsStreamEndpoint.EventName, telemetry, logger)
+    )
+
+  /** Use-case-backed overload of [[stream]] reusing pre-allocated [[Sse.Instruments]] across connections. */
+  def stream[F[_]: Async](
+      alerts: AlertUseCases[F],
+      secured: AlertsApi.Securing[F],
+      instruments: Sse.Instruments[F],
+      logger: StructuredLogger[F],
+      config: SseConfig
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    useCaseStreamWith[F](alerts, secured, logger)(source =>
+      Sse.stream(source, config, AlertsStreamEndpoint.EventName, instruments, logger)
+    )
+
   /** Cluster-validating overload of [[stream]]: rejects unknown clusters with `404 KUI-CLUSTER-NOT-FOUND`
-    * before opening an SSE subscription.
+    * before opening an SSE subscription. Preserved for binary/source compatibility; delegates through
+    * [[AlertUseCases.changeStream]].
     */
   def stream[F[_]: Async](
       alerts: AlertUseCases[F],
@@ -114,12 +141,13 @@ object AlertsRoutes {
       telemetry: Telemetry[F],
       logger: StructuredLogger[F],
       config: SseConfig
-  ): List[ServerEndpoint[Fs2Streams[F], F]] =
-    validatedStreamWith[F](alerts, store, secured, logger)(source =>
-      Sse.stream(source, config, AlertsStreamEndpoint.EventName, telemetry, logger)
-    )
+  ): List[ServerEndpoint[Fs2Streams[F], F]] = {
+    val _ = store
+    stream[F](alerts, secured, telemetry, logger, config)
+  }
 
   /** Cluster-validating overload of [[stream]] reusing pre-allocated [[Sse.Instruments]] across connections.
+    * Preserved for binary/source compatibility; delegates through [[AlertUseCases.changeStream]].
     */
   def stream[F[_]: Async](
       alerts: AlertUseCases[F],
@@ -128,10 +156,10 @@ object AlertsRoutes {
       instruments: Sse.Instruments[F],
       logger: StructuredLogger[F],
       config: SseConfig
-  ): List[ServerEndpoint[Fs2Streams[F], F]] =
-    validatedStreamWith[F](alerts, store, secured, logger)(source =>
-      Sse.stream(source, config, AlertsStreamEndpoint.EventName, instruments, logger)
-    )
+  ): List[ServerEndpoint[Fs2Streams[F], F]] = {
+    val _ = store
+    stream[F](alerts, secured, instruments, logger, config)
+  }
 
   private def streamWith[F[_]: Async](
       store: AlertStore[F],
@@ -144,18 +172,41 @@ object AlertsRoutes {
       }
     )
 
-  private def validatedStreamWith[F[_]: Async](
+  private def useCaseStreamWith[F[_]: Async](
       alerts: AlertUseCases[F],
-      store: AlertStore[F],
       secured: AlertsApi.Securing[F],
       logger: StructuredLogger[F]
   )(wrap: Stream[F, SseEvent] => Stream[F, SseEvent]): List[ServerEndpoint[Fs2Streams[F], F]] =
     List(
       secured.stream(AlertsStreamEndpoint.endpoint[F]) { principal => ctx => cluster =>
-        alerts.validateCluster(cluster).flatMap {
+        alerts.changeStream(principal, cluster).flatMap {
           case Left(error) => error.asLeft[Stream[F, Byte]].pure[F]
-          case Right(()) =>
-            openStream[F](store, cluster, principal, ctx.correlationId, logger, wrap)
+          case Right(events) =>
+            ctx.correlationId
+              .fold(Correlation.newRandom[F])(_.pure[F])
+              .map { correlationId =>
+                val rendered = events
+                  .evalMap {
+                    case Right(change) => frame(change.cluster, change.openCount, change.at).pure[F]
+                    case Left(error) =>
+                      Clock[F].realTimeInstant
+                        .map(now => SseEvent.error(ErrorEnvelope.of(error, correlationId, now)))
+                  }
+                  .takeThrough(!_.isTerminal)
+
+                Sse
+                  .encode(
+                    wrap(
+                      Sse.withErrorEvent(
+                        rendered,
+                        correlationId,
+                        logger,
+                        AlertsStreamEndpoint.EventName
+                      )
+                    )
+                  )
+                  .asRight[KuiError]
+              }
         }
       }
     )

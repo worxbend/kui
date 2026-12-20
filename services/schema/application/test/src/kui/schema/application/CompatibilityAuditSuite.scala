@@ -206,4 +206,38 @@ final class CompatibilityAuditSuite extends CatsEffectSuite {
       assertEquals(written.map(_.outcome), List(MutationOutcome.Refused))
     }
   }
+
+  test("an unknown cluster is audited as Refused rather than Failed") {
+    for {
+      registry <- SchemaRig.registry()
+      audit <- Ref.of[IO, List[MutationRecord]](Nil).map(new RecordingAudit(_))
+      logger <- FakeStructuredLogger[IO]
+      useCase = SetCompatibilityUseCase.make[IO](SchemaRig.registries(registry), audit, logger)
+      result <- useCase.setGlobal(Caller, SchemaRig.Unknown, CompatibilityLevel.Full)
+      written <- audit.records.get
+    } yield {
+      assertEquals(result.left.map(_.code), Left(ErrorCode.ClusterNotFound))
+      assertEquals(written.map(_.outcome), List(MutationOutcome.Refused))
+    }
+  }
+
+  test("pre-dispatch cancellation during profile lookup does not audit Unknown") {
+    for {
+      entered <- Deferred[IO, Unit]
+      audit <- Ref.of[IO, List[MutationRecord]](Nil).map(new RecordingAudit(_))
+      logger <- FakeStructuredLogger[IO]
+      blocking = new ClusterRegistries[IO] {
+        def all: IO[List[RegistryProfile]] = IO.pure(SchemaRig.profiles)
+        def profile(cluster: ClusterId): IO[Option[RegistryProfile]] = entered.complete(()) >> IO.never
+        def registry(cluster: ClusterId): IO[Option[SchemaRegistryPort[IO]]] = IO.pure(None)
+      }
+      fiber <- SetCompatibilityUseCase
+        .make[IO](blocking, audit, logger)
+        .setGlobal(Caller, SchemaRig.WithRegistry, CompatibilityLevel.Full)
+        .start
+      _ <- entered.get
+      _ <- fiber.cancel
+      written <- audit.records.get
+    } yield assertEquals(written, Nil)
+  }
 }

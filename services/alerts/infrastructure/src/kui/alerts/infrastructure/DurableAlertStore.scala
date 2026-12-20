@@ -4,10 +4,10 @@ import java.time.Instant
 
 import scala.concurrent.duration.FiniteDuration
 
-import cats.Functor
 import cats.data.EitherT
 import cats.effect.Async
 import cats.syntax.all.*
+import cats.{Functor, Monad}
 import fs2.Stream
 import io.circe.syntax.*
 import io.circe.{Codec, Decoder, DecodingFailure, Encoder, HCursor, Json}
@@ -127,6 +127,13 @@ final class DurableAlertStore[F[_]: Async] private (
 
   def ruleState(cluster: ClusterId): F[AlertRuleState] =
     read(cluster).flatMap(lift).map(_.ruleState)
+
+  override def evaluationSnapshot(cluster: ClusterId)(using
+      monad: Monad[F]
+  ): F[(List[AlertEvent], AlertRuleState)] = {
+    val _ = monad
+    read(cluster).flatMap(lift).map(held => (held.events.toList, held.ruleState))
+  }
 
   /** Store changes include this process's own read-back and writes from every other replica. */
   def changes: Stream[F, ClusterId] =

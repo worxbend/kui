@@ -102,6 +102,13 @@ object TopicQueryCodecs {
   val PageParam: String = "page"
   val PageSizeParam: String = "pageSize"
 
+  /** Upper bound on the trimmed `q` search query length.
+    *
+    * Kafka `TopicName` values are capped at 249 characters; bounding `q` here prevents oversized queries up
+    * to the server request-line limit from causing trigram CPU/heap amplification under `mode=fts`.
+    */
+  val MaxQueryLength: Int = 256
+
   /** The separator of `sort=<field>:<direction>` (ADR-026).
     *
     * One parameter rather than two. Two would admit the state "direction given, field not", and a codec would
@@ -170,6 +177,20 @@ object TopicQueryCodecs {
       case Left(error) => refuse(raw.toString, error)
     }
 
+  private def queryOf(raw: Option[String]): DecodeResult[Option[String]] =
+    raw.map(_.trim).filter(_.nonEmpty) match {
+      case Some(trimmed) if trimmed.length > MaxQueryLength =>
+        refuse(
+          trimmed.take(MaxQueryLength),
+          ValidationError.Format(
+            QParam,
+            s"1 to $MaxQueryLength characters",
+            s"${trimmed.length} characters"
+          )
+        )
+      case normalized => DecodeResult.Value(normalized)
+    }
+
   /** Combines the six decoded parameters into the query the use case is stated in terms of.
     *
     * Separate from [[listParams]] and public, because it is the half worth testing: a Tapir `EndpointInput`
@@ -188,10 +209,11 @@ object TopicQueryCodecs {
       pageSize: Int
   ): DecodeResult[TopicListParams] =
     for {
+      validQuery <- queryOf(q)
       validPage <- pageOf(page)
       validSize <- pageSizeOf(pageSize)
     } yield TopicListParams(
-      q.map(_.trim).filter(_.nonEmpty),
+      validQuery,
       mode,
       showInternal,
       sort,

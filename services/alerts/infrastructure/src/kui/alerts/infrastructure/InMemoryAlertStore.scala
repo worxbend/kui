@@ -4,6 +4,7 @@ import java.time.Instant
 
 import scala.concurrent.duration.FiniteDuration
 
+import cats.Monad
 import cats.effect.kernel.{Async, Deferred, Ref, Resource}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
@@ -106,6 +107,16 @@ final class InMemoryAlertStore[F[_]: Async] private (
 
   def ruleState(cluster: ClusterId): F[AlertRuleState] =
     state.get.map(_.get(cluster).fold(AlertRuleState.empty)(_.ruleState))
+
+  override def evaluationSnapshot(cluster: ClusterId)(using
+      monad: Monad[F]
+  ): F[(List[AlertEvent], AlertRuleState)] = {
+    val _ = monad
+    state.get.map { clusters =>
+      val held = clusters.getOrElse(cluster, AlertProjection.empty)
+      (held.events.toList, held.ruleState)
+    }
+  }
 
   def changes: Stream[F, ClusterId] = updates.subscribe
 }

@@ -71,7 +71,10 @@ final class SecretSuite extends ScalaCheckSuite {
   test("constant-time comparison handles empty, prefix, boundary, and negative byte values") {
     assertEquals(Secret("") == Secret(""), true)
     assertEquals(Secret("") == Secret("a"), false)
+    assertEquals(Secret("a") == Secret(""), false)
     assertEquals(Secret("abc") == Secret("ab"), false)
+    assertEquals(Secret("ab") == Secret("abc"), false)
+    assertEquals(Secret("abc") == Secret("abcd"), false)
     assertEquals(Secret("abc") == Secret("xbc"), false)
     assertEquals(Secret("abc") == Secret("axc"), false)
     assertEquals(Secret("abc") == Secret("abx"), false)
@@ -79,10 +82,13 @@ final class SecretSuite extends ScalaCheckSuite {
     val signed = Array[Byte](-128, -1, 0, 1, 127)
     assertEquals(Secret(Array.emptyByteArray) == Secret(Array.emptyByteArray), true)
     assertEquals(Secret(Array.emptyByteArray) == Secret(Array[Byte](0)), false)
+    assertEquals(Secret(Array[Byte](0)) == Secret(Array.emptyByteArray), false)
     assertEquals(Secret(signed) == Secret(signed.clone()), true)
     assertEquals(Secret(signed) == Secret(Array[Byte](-127, -1, 0, 1, 127)), false)
     assertEquals(Secret(signed) == Secret(Array[Byte](-128, -1, 0, 1, 126)), false)
     assertEquals(Secret(signed) == Secret(signed.init), false)
+    assertEquals(Secret(signed.init) == Secret(signed), false)
+    assertEquals(Secret(signed) == Secret(signed :+ 0.toByte), false)
   }
 
   test("a secret is never equal to its bare value") {

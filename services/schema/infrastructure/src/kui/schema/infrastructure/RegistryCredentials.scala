@@ -1,5 +1,7 @@
 package kui.schema.infrastructure
 
+import scala.concurrent.duration.FiniteDuration
+
 import cats.effect.kernel.{Async, Resource}
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
@@ -35,8 +37,16 @@ object RegistryCredentials {
       backend: Backend[F],
       logger: StructuredLogger[F]
   ): Resource[F, RegistryCredentials[F]] =
+    oauth(config, backend, logger, UpstreamCredentials.DefaultRequestTimeout)
+
+  def oauth[F[_]: Async](
+      config: RegistryAuthConfig.OAuth,
+      backend: Backend[F],
+      logger: StructuredLogger[F],
+      requestTimeout: FiniteDuration
+  ): Resource[F, RegistryCredentials[F]] =
     UpstreamCredentials
-      .withBackend(toShared(config), backend)
+      .withBackend(toShared(config), backend, UpstreamCredentials.Settings(requestTimeout = requestTimeout))
       .map(shared => fromOAuth(shared, logger))
 
   def fromConfig[F[_]: Async](
@@ -44,11 +54,19 @@ object RegistryCredentials {
       tokenBackend: Option[Backend[F]],
       logger: StructuredLogger[F]
   ): Resource[F, RegistryCredentials[F]] =
+    fromConfig(auth, tokenBackend, logger, UpstreamCredentials.DefaultRequestTimeout)
+
+  def fromConfig[F[_]: Async](
+      auth: RegistryAuthConfig,
+      tokenBackend: Option[Backend[F]],
+      logger: StructuredLogger[F],
+      requestTimeout: FiniteDuration
+  ): Resource[F, RegistryCredentials[F]] =
     auth match {
       case RegistryAuthConfig.Anonymous => Resource.pure(anonymous[F])
       case RegistryAuthConfig.Basic(username, password) => Resource.pure(basic[F](username, password))
       case oauthConfig: RegistryAuthConfig.OAuth =>
-        tokenBackend.fold(Resource.pure(misconfigured[F]))(oauth(oauthConfig, _, logger))
+        tokenBackend.fold(Resource.pure(misconfigured[F]))(oauth(oauthConfig, _, logger, requestTimeout))
     }
 
   private def toShared(config: RegistryAuthConfig.OAuth): UpstreamAuthConfig.OAuth =

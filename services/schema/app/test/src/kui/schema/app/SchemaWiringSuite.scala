@@ -75,9 +75,12 @@ final class SchemaWiringSuite extends KuiIOSuite {
     val token = SchemaWiring.tokenUpstreamConfig(cluster, oauthSettings, issuer, UrlPolicy.Dev)
 
     assertEquals(registry.maxConcurrent.value, 16)
-    // The token endpoint is capped too: it is a separate upstream, so its own bulkhead is the only
-    // thing bounding how many client-credentials grants KUI has in flight at once.
-    assertEquals(token.maxConcurrent.value, 16)
+    // The token endpoint has its own dedicated small pool and matching bulkhead so stalled registry calls
+    // never starve token refreshes.
+    assertEquals(token.maxConcurrent.value, SchemaWiring.TokenTransportCapacity.finite)
+    assertEquals(SchemaWiring.TokenTransportCapacity.finite, 2)
+    assertEquals(SchemaWiring.TokenTransportCapacity.streaming, 1)
+    assertEquals(SchemaWiring.TokenTransportCapacity.queuedPerPool, 2)
   }
 
   test("a refused connection is retried, because everything this service sends is idempotent") {
@@ -574,6 +577,141 @@ final class SchemaWiringSuite extends KuiIOSuite {
         // Flipping back to readOnly=true blocks mutations immediately.
         assertEquals(afterRelock.code.code, 403, afterRelock.body)
         assertEquals(codeOf(afterRelock), Right("KUI-FORBIDDEN"))
+    }
+  }
+
+  final private class OAuthIssuer(val url: SafeUrl, val requests: AtomicInteger)
+
+  private def oauthIssuer(expiresInSeconds: Int): Resource[IO, OAuthIssuer] =
+    for {
+      pool <- Resource.make(IO.delay(Executors.newCachedThreadPool()))(pool =>
+        IO.blocking(pool.shutdownNow()).void
+      )
+      requests <- Resource.eval(IO.delay(new AtomicInteger(0)))
+      server <- Resource.make(
+        IO.blocking {
+          val running = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+          running.setExecutor(pool)
+          running.createContext(
+            "/oauth/token",
+            (exchange: HttpExchange) => {
+              val _ = exchange.getRequestBody.readAllBytes()
+              val n = requests.incrementAndGet()
+              val body = s"""{"access_token":"tok-$n","expires_in":$expiresInSeconds}"""
+                .getBytes(StandardCharsets.UTF_8)
+              exchange.getResponseHeaders.add("Content-Type", "application/json")
+              exchange.sendResponseHeaders(200, body.length.toLong)
+              exchange.getResponseBody.write(body)
+              exchange.close()
+            }
+          )
+          running.start()
+          running
+        }
+      )(running => IO.blocking(running.stop(0)))
+    } yield new OAuthIssuer(
+      SafeUrl.unsafe(s"http://127.0.0.1:${server.getAddress.getPort}/oauth/token"),
+      requests
+    )
+
+  test("OAuth token refreshes use a dedicated pool and are not starved when all registry slots are stalled") {
+    val oauthId = ClusterId.unsafe("oauth-stalled")
+    (loopback(answer = None), oauthIssuer(expiresInSeconds = 1)).tupled.use { (stalled, tokenServer) =>
+      val settings = SchemaRegistrySettings(
+        urls = NonEmptyList.one(stalled.url),
+        auth = RegistryAuthConfig.OAuth(tokenServer.url, "kui", Secret("s3cret"), None),
+        callTimeout = 30.seconds
+      )
+      FakeStructuredLogger[IO].flatMap { logger =>
+        SchemaWiring
+          .make[IO](
+            List(clusterConfig(oauthId.value, Some(settings))),
+            UrlPolicy.Dev,
+            RbacPolicy.Disabled,
+            Telemetry.noop[IO],
+            loopbackCodec,
+            logger
+          )
+          .use { server =>
+            val backend = TapirStubInterpreter(server.interceptors, BackendStub[IO](summon))
+              .whenServerEndpointsRunLogic(server.routes)
+              .backend()
+
+            def compatibility: IO[Response[String]] = {
+              val at = s"/internal/v1/clusters/${oauthId.value}/schemas/compatibility"
+              signedFor("GET", at).flatMap(principal =>
+                basicRequest
+                  .get(Uri.unsafeParse(s"http://schema$at"))
+                  .header(KuiEndpoint.PrincipalHeader, principal.value)
+                  .response(asStringAlways)
+                  .send(backend)
+              )
+            }
+
+            for {
+              stalledCalls <- List
+                .fill(SchemaWiring.TransportCapacity.finite)(compatibility)
+                .traverse(_.start)
+              _ <- eventually(IO(stalled.arrived.get()))(_ >= SchemaWiring.TransportCapacity.finite)
+              _ = assertEquals(tokenServer.requests.get(), 1)
+              _ <- IO.sleep(700.millis)
+              refreshingCall <- compatibility.start
+              tokenCount <- eventually(IO(tokenServer.requests.get()))(_ >= 2)
+              _ <- refreshingCall.cancel
+              _ <- stalledCalls.traverse_(_.cancel)
+            } yield assert(tokenCount >= 2, s"expected OAuth refresh on dedicated pool, got $tokenCount")
+          }
+      }
+    }
+  }
+
+  test("SchemaWiring propagates settings.callTimeout to OAuth token requests instead of truncating to 5s") {
+    val oauthId = ClusterId.unsafe("oauth-timeout")
+    (loopback(answer = Some("""{"compatibilityLevel":"BACKWARD"}""")), loopback(answer = None)).tupled.use {
+      (serving, stalledIssuer) =>
+        val shortTimeout = 400.millis
+        val settings = SchemaRegistrySettings(
+          urls = NonEmptyList.one(serving.url),
+          auth = RegistryAuthConfig.OAuth(stalledIssuer.url, "kui", Secret("s3cret"), None),
+          callTimeout = shortTimeout
+        )
+        FakeStructuredLogger[IO].flatMap { logger =>
+          SchemaWiring
+            .make[IO](
+              List(clusterConfig(oauthId.value, Some(settings))),
+              UrlPolicy.Dev,
+              RbacPolicy.Disabled,
+              Telemetry.noop[IO],
+              loopbackCodec,
+              logger
+            )
+            .use { server =>
+              val backend = TapirStubInterpreter(server.interceptors, BackendStub[IO](summon))
+                .whenServerEndpointsRunLogic(server.routes)
+                .backend()
+              val at = s"/internal/v1/clusters/${oauthId.value}/schemas/compatibility"
+
+              for {
+                started <- IO.monotonic
+                response <- signedFor("GET", at)
+                  .flatMap(principal =>
+                    basicRequest
+                      .get(Uri.unsafeParse(s"http://schema$at"))
+                      .header(KuiEndpoint.PrincipalHeader, principal.value)
+                      .response(asStringAlways)
+                      .send(backend)
+                  )
+                  .timeout(3.seconds)
+                elapsed <- IO.monotonic.map(_ - started)
+              } yield {
+                assertEquals(response.code.code, 503, response.body)
+                assert(response.body.contains("KUI-UPSTREAM-UNAVAILABLE"), response.body)
+                assert(response.body.contains("schema-registry-oauth"), response.body)
+                assert(elapsed < 2.seconds, s"OAuth call took $elapsed instead of honoring $shortTimeout")
+                assert(stalledIssuer.arrived.get() >= 1)
+              }
+            }
+        }
     }
   }
 }

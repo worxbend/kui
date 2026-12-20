@@ -1,0 +1,175 @@
+package kui.cluster.client
+
+import cats.Functor
+import cats.effect.kernel.{Async, Deferred, Ref, Resource}
+import cats.effect.std.{Queue, Semaphore}
+import cats.effect.syntax.all.*
+import cats.syntax.all.*
+import fs2.Stream
+import org.typelevel.log4cats.StructuredLogger
+
+import kui.kernel.ClusterId
+
+/** Owns one resource per resolved cluster profile, keyed by [[ClusterId]].
+  *
+  * Replacement closes the old collector before opening the new one when [[rebuildKey]] changes; profiles
+  * whose [[rebuildKey]] is unchanged atomically update their stored metadata `P` in place without releasing
+  * or rebuilding resource `A`. Each collector is owned by a dedicated `Resource#use` fiber so cancelling
+  * acquisition at any boundary — including right as acquisition completes — deterministically releases the
+  * resource. Any watcher registered via [[watch]] must be released before this owner's drain.
+  */
+final class ClusterCollectors[F[_]: Async, P, K, A] private (
+    entries: Ref[F, Map[ClusterId, (P, K, A, F[Unit])]],
+    gate: Semaphore[F],
+    idOf: P => ClusterId,
+    rebuildKey: P => K,
+    build: P => Resource[F, A]
+) {
+  def current: F[Map[ClusterId, (P, A)]] =
+    entries.get.map(_.view.mapValues { case (profile, _, value, _) => (profile, value) }.toMap)
+
+  def reconcile(profiles: List[P]): F[Unit] = gate.permit.use { _ =>
+    val wanted = profiles.map(profile => idOf(profile) -> profile).toMap
+    for {
+      held <- entries.get
+      stale = held.toList.filterNot { case (id, (_, heldKey, _, _)) =>
+        wanted.get(id).exists(next => rebuildKey(next) == heldKey)
+      }
+      staleOutcomes <- stale.traverse { case (id, (_, _, _, release)) =>
+        Async[F].uncancelable(_ => entries.update(_ - id) *> release.attempt)
+      }
+      _ <- Async[F].uncancelable { _ =>
+        entries.update { current =>
+          current.map { case (id, entry @ (heldProfile, heldKey, value, release)) =>
+            wanted.get(id) match {
+              case Some(nextProfile) if rebuildKey(nextProfile) == heldKey && nextProfile != heldProfile =>
+                id -> (nextProfile, heldKey, value, release)
+              case _ =>
+                id -> entry
+            }
+          }
+        }
+      }
+      remaining <- entries.get
+      missing = wanted.values.toList.filterNot(profile => remaining.contains(idOf(profile)))
+      _ <- missing.traverse_(registerOwned)
+      _ <- staleOutcomes.collectFirst { case Left(error) => error }.traverse_(Async[F].raiseError[Unit])
+    } yield ()
+  }
+
+  private def registerOwned(profile: P): F[Unit] = {
+    val id = idOf(profile)
+    val key = rebuildKey(profile)
+    Async[F].uncancelable { poll =>
+      for {
+        ready <- Deferred[F, Option[Either[Throwable, A]]]
+        stop <- Deferred[F, Unit]
+        fiber <- build(profile)
+          .use(value => ready.complete(Some(Right(value))) *> stop.get)
+          .onError(error => ready.complete(Some(Left(error))).void)
+          .onCancel(ready.complete(None).void)
+          .start
+        outcome <- poll(ready.get).onCancel(fiber.cancel)
+        _ <- outcome match {
+          case Some(Right(value)) =>
+            val release: F[Unit] =
+              Async[F].uncancelable(_ => stop.complete(()) *> fiber.join.flatMap(_.embed(Async[F].unit)))
+            entries
+              .modify { current =>
+                val previous = current.get(id).map(_._4)
+                (current.updated(id, (profile, key, value, release)), previous)
+              }
+              .flatMap(_.traverse_(_.attempt.void))
+          case Some(Left(error)) =>
+            fiber.join *> Async[F].raiseError[Unit](error)
+          case None =>
+            fiber.join *> poll(Async[F].canceled)
+        }
+      } yield ()
+    }
+  }
+
+  def watch(changes: Stream[F, List[P]], logger: StructuredLogger[F]): Resource[F, Unit] =
+    changes
+      .evalMap(profiles =>
+        reconcile(profiles).handleErrorWith(error =>
+          logger.error(error)("could not reconcile cluster collectors")
+        )
+      )
+      .compile
+      .drain
+      .background
+      .void
+
+  private def close: F[Unit] = gate.permit.use { _ =>
+    entries
+      .getAndSet(Map.empty)
+      .flatMap(_.values.toList.foldLeft(Async[F].unit) { (release, entry) =>
+        release.guarantee(entry._4)
+      })
+  }
+}
+
+object ClusterCollectors {
+
+  /** Allocates a [[ClusterCollectors]] owner keyed by `idOf` that rebuilds an entry only when `rebuildKey`
+    * changes. Metadata-only updates sharing the same `rebuildKey` update the stored `P` in place without
+    * releasing or rebuilding `A`.
+    */
+  def resource[F[_]: Async, P, K, A](
+      initial: List[P],
+      idOf: P => ClusterId,
+      rebuildKey: P => K
+  )(
+      build: P => Resource[F, A]
+  ): Resource[F, ClusterCollectors[F, P, K, A]] =
+    for {
+      entries <- Resource.eval(Ref.of[F, Map[ClusterId, (P, K, A, F[Unit])]](Map.empty))
+      gate <- Resource.eval(Semaphore[F](1))
+      owner <- Resource.make(Async[F].pure(new ClusterCollectors(entries, gate, idOf, rebuildKey, build)))(
+        _.close
+      )
+      _ <- Resource.eval(owner.reconcile(initial))
+    } yield owner
+
+  /** Compatibility overload using full profile equality (`identity`) as the rebuild key. */
+  def resource[F[_]: Async, P, A](
+      initial: List[P],
+      idOf: P => ClusterId
+  )(
+      build: P => Resource[F, A]
+  ): Resource[F, ClusterCollectors[F, P, P, A]] =
+    resource[F, P, P, A](initial, idOf, identity)(build)
+}
+
+/** Snapshot and change-stream adapter over [[ClusterProfiles]].
+  *
+  * Registers its invalidation callback before reading the initial snapshot and coalesces rapid notifications
+  * through a bounded 1-element wake queue so consumers always reconcile against the latest state rather than
+  * stale intermediate snapshots.
+  */
+object ClusterProfileSnapshots {
+
+  def snapshot[F[_]: Functor](profiles: ClusterProfiles[F]): F[List[ClusterProfile]] =
+    snapshot(profiles)(identity)
+
+  def snapshot[F[_]: Functor, P](
+      profiles: ClusterProfiles[F]
+  )(convert: ClusterProfile => P): F[List[P]] =
+    profiles.all.map(_.values.toList.sortBy(_.id.value).map(convert))
+
+  def changes[F[_]: Async](profiles: ClusterProfiles[F]): Stream[F, List[ClusterProfile]] =
+    changes(profiles)(identity)
+
+  def changes[F[_]: Async, P](
+      profiles: ClusterProfiles[F]
+  )(convert: ClusterProfile => P): Stream[F, List[P]] =
+    Stream.eval(Queue.bounded[F, Unit](1)).flatMap { wake =>
+      Stream
+        .resource(Resource.make(profiles.onChange(_ => wake.tryOffer(()).void))(identity))
+        .flatMap { _ =>
+          Stream.eval(snapshot(profiles)(convert)) ++
+            Stream.fromQueueUnterminated(wake).evalMap(_ => snapshot(profiles)(convert))
+        }
+    }
+}

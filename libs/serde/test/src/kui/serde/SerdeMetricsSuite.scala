@@ -1,0 +1,119 @@
+package kui.serde
+
+import scala.jdk.CollectionConverters.*
+
+import cats.effect.IO
+import io.opentelemetry.api.common.AttributeKey
+import io.opentelemetry.sdk.metrics.data.MetricData
+import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
+
+import kui.kernel.TopicName
+import kui.observability.MetricNames
+import kui.testkit.KuiIOSuite
+
+/** Behavioral coverage of [[SerdeMetrics.otel4s]] and [[SerdeMetrics.noop]]. */
+final class SerdeMetricsSuite extends KuiIOSuite {
+
+  private val SerdeKey: AttributeKey[String] = AttributeKey.stringKey(MetricNames.Attr.Serde)
+  private val TargetKey: AttributeKey[String] = AttributeKey.stringKey(MetricNames.Attr.Target)
+  private val TopicKey: AttributeKey[String] = AttributeKey.stringKey(MetricNames.Attr.Topic)
+  private val ReasonKey: AttributeKey[String] = AttributeKey.stringKey(MetricNames.Attr.Reason)
+
+  private val topicOrders: TopicName = TopicName.unsafe("orders")
+  private val topicEvents: TopicName = TopicName.unsafe("events")
+
+  private def longSumPoints(metrics: List[MetricData], name: String) =
+    metrics
+      .filter(_.getName == name)
+      .flatMap(_.getLongSumData.getPoints.asScala.toList)
+
+  test("otel4s records deserializeFailed counter with serde, target, and topic attributes") {
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      for {
+        meter <- testkit.meterProvider.get("kui.serde")
+        metrics <- SerdeMetrics.otel4s[IO](meter)
+        _ <- metrics.deserializeFailed(SerdeName.Json, Target.Value, topicOrders)
+        _ <- metrics.deserializeFailed(SerdeName.Json, Target.Value, topicOrders)
+        _ <- metrics.deserializeFailed(SerdeName.String, Target.Key, topicEvents)
+        collected <- testkit.collectMetrics
+      } yield {
+        val counts = longSumPoints(collected, MetricNames.SerdeDeserializeFailures).map { point =>
+          val attrs = point.getAttributes
+          (attrs.get(SerdeKey), attrs.get(TargetKey), attrs.get(TopicKey)) -> point.getValue
+        }.toMap
+
+        assertEquals(
+          counts,
+          Map(
+            (SerdeName.Json.value, Target.Value.label, topicOrders.value) -> 2L,
+            (SerdeName.String.value, Target.Key.label, topicEvents.value) -> 1L
+          )
+        )
+      }
+    }
+  }
+
+  test("otel4s records autodetected counter with serde attribute") {
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      for {
+        meter <- testkit.meterProvider.get("kui.serde")
+        metrics <- SerdeMetrics.otel4s[IO](meter)
+        _ <- metrics.autodetected(SerdeName.Json)
+        _ <- metrics.autodetected(SerdeName.Json)
+        _ <- metrics.autodetected(SerdeName.Uuid)
+        collected <- testkit.collectMetrics
+      } yield {
+        val counts = longSumPoints(collected, MetricNames.SerdeAutodetected).map { point =>
+          point.getAttributes.get(SerdeKey) -> point.getValue
+        }.toMap
+
+        assertEquals(
+          counts,
+          Map(
+            SerdeName.Json.value -> 2L,
+            SerdeName.Uuid.value -> 1L
+          )
+        )
+      }
+    }
+  }
+
+  test(
+    "otel4s records serializeFailed counter for every SerializeFailureReason with serde, topic, and reason attributes"
+  ) {
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      for {
+        meter <- testkit.meterProvider.get("kui.serde")
+        metrics <- SerdeMetrics.otel4s[IO](meter)
+        _ <- metrics.serializeFailed(SerdeName.SchemaRegistry, topicOrders, SerializeFailureReason.Validation)
+        _ <- metrics.serializeFailed(SerdeName.SchemaRegistry, topicOrders, SerializeFailureReason.Registry)
+        _ <- metrics.serializeFailed(SerdeName.SchemaRegistry, topicOrders, SerializeFailureReason.Registry)
+        _ <- metrics.serializeFailed(SerdeName.Json, topicEvents, SerializeFailureReason.Encode)
+        collected <- testkit.collectMetrics
+      } yield {
+        val counts = longSumPoints(collected, MetricNames.SerdeSerializeFailures).map { point =>
+          val attrs = point.getAttributes
+          (attrs.get(SerdeKey), attrs.get(TopicKey), attrs.get(ReasonKey)) -> point.getValue
+        }.toMap
+
+        assertEquals(
+          counts,
+          Map(
+            (SerdeName.SchemaRegistry.value, topicOrders.value, "validation") -> 1L,
+            (SerdeName.SchemaRegistry.value, topicOrders.value, "registry") -> 2L,
+            (SerdeName.Json.value, topicEvents.value, "encode") -> 1L
+          )
+        )
+      }
+    }
+  }
+
+  test("noop executes every counter hook cleanly") {
+    val noop = SerdeMetrics.noop[IO]
+    for {
+      _ <- noop.deserializeFailed(SerdeName.Json, Target.Value, topicOrders)
+      _ <- noop.autodetected(SerdeName.String)
+      _ <- noop.serializeFailed(SerdeName.Json, topicOrders, SerializeFailureReason.Validation)
+    } yield ()
+  }
+}

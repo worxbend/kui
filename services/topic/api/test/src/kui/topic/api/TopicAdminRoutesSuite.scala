@@ -16,7 +16,8 @@ import sttp.client4.testing.BackendStub
 import sttp.model.{Method, StatusCode}
 import sttp.tapir.server.stub4.TapirStubInterpreter
 
-import kui.contracts.{ErrorEnvelope, HttpHeaders, KuiEndpoint}
+import kui.contracts.capability.ReasonCode
+import kui.contracts.{ErrorEnvelope, HttpHeaders, KuiEndpoint, Section}
 import kui.http.principal.{RbacGuard, SecuredRoutes}
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.{ClusterId, RoleName, TopicName, UserName}
@@ -446,6 +447,102 @@ final class TopicAdminRoutesSuite extends KuiIOSuite {
         }
       }
     }
+  }
+
+  test(
+    "oversized config maps, remove lists, keys, values, or control chars return 400 without invoking use case"
+  ) {
+    val createPath = TopicTestServer.path("/topics")
+    val configPath = TopicTestServer.path("/topics/orders/config")
+
+    val tooManyCreate = CreateTopicRequest(
+      orders,
+      None,
+      None,
+      (1 to (NewTopicSpec.MaxConfigEntries + 1)).map(i => s"k.$i" -> "v").toMap
+    )
+    val ctrlKeyCreate = CreateTopicRequest(orders, None, None, Map("bad\nkey" -> "v"))
+    val duplicateTooManyRemove =
+      UpdateTopicConfigRequest(Map.empty, List.fill(TopicConfigChange.MaxConfigEntries + 1)("retention.ms"))
+    val tooLongValueConfig = UpdateTopicConfigRequest(
+      Map("retention.ms" -> ("v" * (TopicConfigChange.MaxConfigValueLength + 1))),
+      Nil
+    )
+
+    Ref.of[IO, Int](0).flatMap { calls =>
+      spyBackend(calls).use { backend =>
+        for {
+          tCreateMany <- bodyToken(createPath, "POST", tooManyCreate)
+          rCreateMany <- sendJson(backend, Method.POST, createPath, tooManyCreate, tCreateMany)
+
+          tCreateCtrl <- bodyToken(createPath, "POST", ctrlKeyCreate)
+          rCreateCtrl <- sendJson(backend, Method.POST, createPath, ctrlKeyCreate, tCreateCtrl)
+
+          tRemoveMany <- bodyToken(configPath, "PATCH", duplicateTooManyRemove)
+          rRemoveMany <- sendJson(backend, Method.PATCH, configPath, duplicateTooManyRemove, tRemoveMany)
+
+          tLongVal <- bodyToken(configPath, "PATCH", tooLongValueConfig)
+          rLongVal <- sendJson(backend, Method.PATCH, configPath, tooLongValueConfig, tLongVal)
+
+          invocations <- calls.get
+        } yield {
+          assertEquals(invocations, 0, "oversized config payloads must never reach TopicAdminUseCase")
+          List(rCreateMany, rCreateCtrl, rRemoveMany, rLongVal).foreach { resp =>
+            assertEquals(resp.code, StatusCode.BadRequest, resp.body.toString)
+            val env = decodeBody[ErrorEnvelope](resp)
+            assertEquals(env.code, ErrorCode.Validation.wire)
+            assertEquals(env.details.flatMap(_.field), List("config"))
+          }
+        }
+      }
+    }
+  }
+
+  test("PATCH /config returns 200 Section.Unavailable when post-write read-back fails") {
+    val configPath = TopicTestServer.path("/topics/orders/config")
+    val configReq = UpdateTopicConfigRequest(Map("retention.ms" -> "1000"), Nil)
+    val timeoutErr = TopicErrors.toKui(TopicError.Unreachable("timed out", retryable = true))
+    val unreachableErr = TopicErrors.toKui(TopicError.Unreachable("connection refused", retryable = false))
+
+    val timeoutCheck = TopicTestServer
+      .resource(emptySnapshot, configuredReadBack = Some(Right(Left(timeoutErr))))
+      .use { server =>
+        for {
+          token <- bodyToken(configPath, "PATCH", configReq)
+          resp <- sendJson(server.backend, Method.PATCH, configPath, configReq, token)
+        } yield {
+          assertEquals(resp.code, StatusCode.Ok, resp.body.toString)
+          decodeBody[TopicConfigResponse](resp).config match {
+            case Section.Unavailable(reason, message, since) =>
+              assertEquals(reason, ReasonCode.UpstreamTimeout)
+              assertEquals(message, timeoutErr.message)
+              assert(since.isDefined)
+            case other =>
+              fail(s"expected Section.Unavailable on read-back timeout, got $other")
+          }
+        }
+      }
+
+    val unreachableCheck = TopicTestServer
+      .resource(emptySnapshot, configuredReadBack = Some(Right(Left(unreachableErr))))
+      .use { server =>
+        for {
+          token <- bodyToken(configPath, "PATCH", configReq)
+          resp <- sendJson(server.backend, Method.PATCH, configPath, configReq, token)
+        } yield {
+          assertEquals(resp.code, StatusCode.Ok, resp.body.toString)
+          decodeBody[TopicConfigResponse](resp).config match {
+            case Section.Unavailable(reason, message, since) =>
+              assertEquals(reason, ReasonCode.UpstreamUnavailable)
+              assertEquals(message, unreachableErr.message)
+              assert(since.isDefined)
+            case other =>
+              fail(s"expected Section.Unavailable on read-back failure, got $other")
+          }
+        }
+      }
+
+    timeoutCheck *> unreachableCheck
   }
 
   // ------------------------------------------------------------------ RBAC and read-only refusals

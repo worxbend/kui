@@ -1,14 +1,9 @@
 package kui.connect.infrastructure
 
-import java.nio.charset.StandardCharsets
-
-import scala.annotation.tailrec
-
 import cats.effect.kernel.{Async, Ref}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import io.circe.{parser, Json}
-import sttp.capabilities.StreamMaxLengthExceededException
 import sttp.client4.*
 import sttp.model.{StatusCode, Uri}
 
@@ -355,14 +350,14 @@ final class ConnectHttp[F[_]: Async](
           authenticated
             .send(backend)
             .map { response =>
-              if exceedsLimit(response.body, responseLimit) then Left(responseTooLarge)
+              if UpstreamClient.exceedsUtf8ByteLimit(response.body, responseLimit) then Left(responseTooLarge)
               else if response.code.isSuccess then Right(response.body)
               else Left(errorFrom(response.code, response.body, connector, requestLine))
             }
             .recover {
               case failure: UpstreamFailure if UpstreamClient.isResponseLimitFailure(failure) =>
                 Left(responseTooLarge)
-              case failure if isResponseLimitCause(failure) =>
+              case failure if UpstreamClient.isResponseLimitCause(failure) =>
                 Left(responseTooLarge)
               // The resilient backend carries its typed error inside this one exception rather than losing
               // it in a message. Anything else is genuinely unexpected and is reported as an upstream that
@@ -476,25 +471,4 @@ object ConnectHttp {
     ConnectorNames
       .parseSegment(raw)
       .bimap(error => ApplicationError.Invalid(error.message, error.details), _.value)
-
-  private def exceedsLimit(body: String, maxBytes: Long): Boolean =
-    if body.length.toLong > maxBytes then true
-    else if body.length.toLong * 3L <= maxBytes then false
-    else body.getBytes(StandardCharsets.UTF_8).length.toLong > maxBytes
-
-  private def isResponseLimitCause(error: Throwable): Boolean = {
-    @tailrec
-    def loop(current: Throwable, remaining: Int): Boolean =
-      current match {
-        case _: StreamMaxLengthExceededException => true
-        case _ if remaining <= 0 => false
-        case _ =>
-          Option(current.getCause) match {
-            case Some(cause) if cause ne current => loop(cause, remaining - 1)
-            case _ => false
-          }
-      }
-
-    loop(error, 16)
-  }
 }

@@ -26,13 +26,15 @@ object ConfigStoreResource {
       case Some(kafka) =>
         for {
           keyring <- Resource.eval(keyringOf[F](config))
-          _ <- runBootstrap(StoreClients.admin[F](kafka, s"$clientId-bootstrap"))(admin =>
-            StoreBootstrap.ensureTopics[F](
-              admin,
-              StoreTopics.of(config),
-              config.replicationFactor,
-              kafka.bootstrapServers.value
-            )
+          _ <- runBootstrap(StoreClients.admin[F](kafka, s"$clientId-bootstrap", config.replayTimeout))(
+            admin =>
+              StoreBootstrap.ensureTopics[F](
+                admin,
+                StoreTopics.of(config),
+                config.replicationFactor,
+                kafka.bootstrapServers.value,
+                config.replayTimeout
+              )
           )
           store <- KafkaConfigStore.resource[F](config, kafka, FieldCrypto[F](keyring), clientId)
           _ <- Resource.eval(
@@ -42,7 +44,7 @@ object ConfigStoreResource {
 
       case None =>
         config.dir match {
-          case Some(dir) => FileConfigStore.resource[F](dir)
+          case Some(dir) => FileConfigStore.resource[F](dir, config.maxFileBytes)
           case None =>
             Resource.eval(
               logger

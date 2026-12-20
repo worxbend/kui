@@ -129,12 +129,14 @@ object MaskingEngine {
         maskPayloadApplicable(rules.filter(scopeMatches(_, topic, target)), kind, text)
     }
 
-  /** Header values, masked by header name against the same field rules.
+  /** Header values, masked by header name against the same field rules, or against every header when a
+    * whole-value rule (neither `fields` nor `fieldsNamePattern`) applies.
     *
     * Header names are matched the way field names are, because a header called `authorization` is exactly as
-    * sensitive as a field called `authorization` and an operator should not have to say so twice. A rule
-    * scoped to `topicKeysPattern` does not apply: headers belong to the record, not to its key or its value,
-    * so only value-scoped and unscoped rules reach them.
+    * sensitive as a field called `authorization` and an operator should not have to say so twice. Whole-value
+    * rules fail closed on record headers as well as payloads. A rule scoped to `topicKeysPattern` does not
+    * apply: headers belong to the record, not to its key or its value, so only value-scoped and unscoped
+    * rules reach them.
     */
   def maskHeaders(
       rules: List[MaskingRule],
@@ -178,7 +180,7 @@ object MaskingEngine {
           remaining match {
             case Nil => Some(current)
             case rule :: tail =>
-              if !fieldMatches(rule, name) then applyRules(tail, current)
+              if !(isWholeValueRule(rule) || fieldMatches(rule, name)) then applyRules(tail, current)
               // `Remove` on a header drops the header entirely, matching what it does to an object key.
               else if rule.kind == MaskingKind.Remove then None
               else applyRules(tail, maskString(rule.kind, current))

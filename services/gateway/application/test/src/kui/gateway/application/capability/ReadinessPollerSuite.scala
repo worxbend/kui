@@ -3,7 +3,7 @@ package kui.gateway.application.capability
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 import cats.effect.IO
-import cats.effect.kernel.{Ref, Resource}
+import cats.effect.kernel.{Deferred, Ref, Resource}
 import cats.effect.testkit.TestControl
 import cats.syntax.all.*
 import munit.CatsEffectSuite
@@ -677,6 +677,54 @@ final class ReadinessPollerSuite extends CatsEffectSuite {
         CapabilityState.Available,
         "timed-out polls must not pollute LatencyWindow and keep a recovered service Degraded"
       )
+    }
+  }
+
+  test("canceling an active probe or queued leader releases inFlight and never strands followers") {
+    val program = for {
+      firstEntered <- Deferred[IO, Unit]
+      releaseFirst <- Deferred[IO, Unit]
+      activeEntered <- Deferred[IO, Unit]
+      calls <- Ref.of[IO, Int](0)
+      client = scripted(
+        cluster,
+        calls.updateAndGet(_ + 1).flatMap {
+          case 1 => firstEntered.complete(()) *> releaseFirst.get.as(Right(ready))
+          case 2 => activeEntered.complete(()) *> IO.never
+          case _ => IO.pure(Right(ready))
+        },
+        IO.pure(Right(kui.contracts.capability.ServiceCapabilities(cluster, Map.empty)))
+      )
+      outcome <- fixtureOf(List(client)).use { (registry, _, trigger) =>
+        for {
+          // 1. Occupy inFlight with call #1, then storm-cancel queued pollNow leaders while a follower waits.
+          inFlight <- trigger.probe(cluster).start
+          _ <- firstEntered.get
+          leader <- trigger.probe(cluster).start
+          _ <- IO.sleep(10.millis)
+          follower <- trigger.probe(cluster).start
+          _ <- IO.sleep(10.millis)
+          _ <- leader.cancel
+          // Immediately start and cancel additional queued callers across scheduling boundaries.
+          _ <- (1 to 10).toList.traverse_ { _ =>
+            trigger.probe(cluster).start.flatMap(f => f.cancel)
+          }
+          // Release call #1; call #2 begins and blocks, so cancel the active probe holding inFlight.
+          _ <- releaseFirst.complete(())
+          _ <- inFlight.joinWithNever
+          _ <- activeEntered.get
+          _ <- follower.cancel
+          // 2. Subsequent probeNow must acquire inFlight immediately and succeed without hanging.
+          _ <- trigger.probe(cluster).timeout(1.second)
+          finalState <- registry.state(keyOf(cluster))
+          totalCalls <- calls.get
+        } yield (finalState, totalCalls)
+      }
+    } yield outcome
+
+    TestControl.executeEmbed(program).map { case (finalState, totalCalls) =>
+      assertEquals(finalState, CapabilityState.Available)
+      assert(totalCalls >= 3, s"expected at least 3 readiness calls, got $totalCalls")
     }
   }
 }

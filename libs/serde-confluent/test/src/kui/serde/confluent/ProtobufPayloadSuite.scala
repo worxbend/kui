@@ -4,7 +4,10 @@ import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 
 import io.circe.parser
-import munit.FunSuite
+import org.scalacheck.Gen
+import org.scalacheck.Prop.forAll
+
+import kui.testkit.KuiSuite
 
 /** Protobuf bytes in, JSON out — against bytes this suite writes itself.
   *
@@ -13,7 +16,7 @@ import munit.FunSuite
   * be made twice in two different shapes. A decoder tested only against its own encoder proves nothing; the
   * final check in this file is against bytes produced by `protoc` itself and pasted in as literals.
   */
-final class ProtobufPayloadSuite extends FunSuite {
+final class ProtobufPayloadSuite extends KuiSuite {
 
   private val definition: String =
     """syntax = "proto3";
@@ -584,6 +587,310 @@ final class ProtobufPayloadSuite extends FunSuite {
     assert(ProtobufPayload.decode(schema, trunc32).left.exists(_.contains("4-byte value")))
     val trunc64 = framed(Nil, Array[Byte](((3 << 3) | 1).toByte, 1, 2, 3, 4))
     assert(ProtobufPayload.decode(schema, trunc64).left.exists(_.contains("8-byte value")))
+  }
+
+  test("nonFiniteFloatAndDoubleValuesRenderAsCanonicalJsonStrings") {
+    val schema = ProtoSchema
+      .parse("""syntax = "proto3";
+        |message NonFinite {
+        |  float f_nan = 1;
+        |  float f_pos = 2;
+        |  float f_neg = 3;
+        |  double d_nan = 4;
+        |  double d_pos = 5;
+        |  double d_neg = 6;
+        |  repeated float packed_f = 7;
+        |  repeated double packed_d = 8;
+        |}
+        |""".stripMargin)
+      .fold(fail(_), identity)
+
+    val out = new ByteArrayOutputStream()
+    writeVarint(out, (1L << 3) | 5L)
+    writeFixed32(out, java.lang.Float.floatToIntBits(Float.NaN))
+    writeVarint(out, (2L << 3) | 5L)
+    writeFixed32(out, java.lang.Float.floatToIntBits(Float.PositiveInfinity))
+    writeVarint(out, (3L << 3) | 5L)
+    writeFixed32(out, java.lang.Float.floatToIntBits(Float.NegativeInfinity))
+    writeVarint(out, (4L << 3) | 1L)
+    writeFixed64(out, java.lang.Double.doubleToLongBits(Double.NaN))
+    writeVarint(out, (5L << 3) | 1L)
+    writeFixed64(out, java.lang.Double.doubleToLongBits(Double.PositiveInfinity))
+    writeVarint(out, (6L << 3) | 1L)
+    writeFixed64(out, java.lang.Double.doubleToLongBits(Double.NegativeInfinity))
+    writeVarint(out, (7L << 3) | 2L)
+    writeVarint(out, 12L)
+    writeFixed32(out, java.lang.Float.floatToIntBits(Float.NaN))
+    writeFixed32(out, java.lang.Float.floatToIntBits(Float.PositiveInfinity))
+    writeFixed32(out, java.lang.Float.floatToIntBits(Float.NegativeInfinity))
+    writeVarint(out, (8L << 3) | 2L)
+    writeVarint(out, 24L)
+    writeFixed64(out, java.lang.Double.doubleToLongBits(Double.NaN))
+    writeFixed64(out, java.lang.Double.doubleToLongBits(Double.PositiveInfinity))
+    writeFixed64(out, java.lang.Double.doubleToLongBits(Double.NegativeInfinity))
+
+    val json = ProtobufPayload
+      .decode(schema, framed(Nil, out.toByteArray))
+      .flatMap(text => parser.parse(text).left.map(_.getMessage))
+      .fold(fail(_), identity)
+
+    assertEquals(json.hcursor.get[String]("f_nan"), Right("NaN"))
+    assertEquals(json.hcursor.get[String]("f_pos"), Right("Infinity"))
+    assertEquals(json.hcursor.get[String]("f_neg"), Right("-Infinity"))
+    assertEquals(json.hcursor.get[String]("d_nan"), Right("NaN"))
+    assertEquals(json.hcursor.get[String]("d_pos"), Right("Infinity"))
+    assertEquals(json.hcursor.get[String]("d_neg"), Right("-Infinity"))
+    assertEquals(json.hcursor.get[List[String]]("packed_f"), Right(List("NaN", "Infinity", "-Infinity")))
+    assertEquals(json.hcursor.get[List[String]]("packed_d"), Right(List("NaN", "Infinity", "-Infinity")))
+  }
+
+  test("wireTypes3And4ReportProto2GroupsAndWireTypes6And7ReportInvalidWireType") {
+    List(3, 4).foreach { wireType =>
+      val payload = framed(Nil, Array[Byte](((1 << 3) | wireType).toByte))
+      val refused = ProtobufPayload.decode(file, payload)
+      assert(refused.left.exists(_.contains("proto2 group")), s"wireType=$wireType -> $refused")
+    }
+
+    List(6, 7).foreach { wireType =>
+      val payload = framed(Nil, Array[Byte](((1 << 3) | wireType).toByte))
+      val refused = ProtobufPayload.decode(file, payload)
+      assert(refused.left.exists(_.contains(s"wire type $wireType")), s"wireType=$wireType -> $refused")
+    }
+  }
+
+  test("overflowing10And11ByteVarintsAreRejectedWhileMax10ByteVarintSucceeds") {
+    val schema = ProtoSchema
+      .parse("""syntax = "proto3"; message V { uint64 big = 1; }""")
+      .fold(fail(_), identity)
+
+    val tag = ((1 << 3) | 0).toByte
+    val maxValid10Byte = Array.fill[Byte](9)(0xff.toByte) :+ 0x01.toByte
+    val decodedMax = ProtobufPayload
+      .decode(schema, framed(Nil, tag +: maxValid10Byte))
+      .flatMap(text => parser.parse(text).left.map(_.getMessage))
+      .fold(fail(_), identity)
+    assertEquals(decodedMax.hcursor.get[String]("big"), Right("18446744073709551615"))
+
+    val overflow10thBit2 = Array.fill[Byte](9)(0x80.toByte) :+ 0x02.toByte
+    val overflow10thMax = Array.fill[Byte](9)(0x80.toByte) :+ 0x7f.toByte
+    val elevenBytes = Array.fill[Byte](10)(0x80.toByte) :+ 0x01.toByte
+
+    List(overflow10thBit2, overflow10thMax, elevenBytes).foreach { badVarint =>
+      val refused = ProtobufPayload.decode(schema, framed(Nil, tag +: badVarint))
+      assert(refused.left.exists(_.contains("ten-byte number")), s"${badVarint.toList} -> $refused")
+    }
+  }
+
+  test("invalidConfluentMessageIndexPrefixesReturnLeft") {
+    val empty = ProtobufPayload.decode(file, Array.emptyByteArray)
+    assert(empty.left.exists(_.contains("no body")), empty)
+
+    // ZigZag(1) == -1
+    val negativeDepth = ProtobufPayload.decode(file, Array[Byte](0x01))
+    assert(negativeDepth.left.exists(_.contains("-1 levels deep")), negativeDepth)
+
+    // Depth 101 (> MaxIndexDepth = 100), zigzag-encoded as 202
+    val deepOut = new ByteArrayOutputStream()
+    writeVarint(deepOut, 101L << 1)
+    val tooDeep = ProtobufPayload.decode(file, deepOut.toByteArray)
+    assert(tooDeep.left.exists(_.contains("101 levels deep")), tooDeep)
+
+    // Count = 1 (zigzag 2), element = -1 (zigzag 1)
+    val negativeIndex = ProtobufPayload.decode(file, Array[Byte](0x02, 0x01))
+    assert(negativeIndex.left.exists(_.contains("not a message number")), negativeIndex)
+
+    // Count = 1 (zigzag 2), element = Int.MaxValue.toLong + 1L
+    val hugeOut = new ByteArrayOutputStream()
+    writeVarint(hugeOut, 1L << 1)
+    writeVarint(hugeOut, (Int.MaxValue.toLong + 1L) << 1)
+    val hugeIndex = ProtobufPayload.decode(file, hugeOut.toByteArray)
+    assert(hugeIndex.left.exists(_.contains("not a message number")), hugeIndex)
+
+    // Count = 2 (zigzag 4), only one index element present
+    val truncatedIndex = ProtobufPayload.decode(file, Array[Byte](0x04, 0x00))
+    assert(truncatedIndex.left.exists(_.contains("truncated")), truncatedIndex)
+  }
+
+  test("protoSchemaHandlesAllowAliasServiceEditionImportModifiersAndRejectsGroupsAndLabeledMaps") {
+    val source =
+      """edition = "2023";
+        |package shop.v2;
+        |import public "common/id.proto";
+        |import weak "common/meta.proto";
+        |
+        |service OrderService {
+        |  rpc GetOrder (Outer) returns (Outer) {
+        |    option idempotency_level = NO_SIDE_EFFECTS;
+        |  }
+        |}
+        |
+        |enum Priority {
+        |  option allow_alias = true;
+        |  UNSPECIFIED = 0;
+        |  PRIMARY = 1;
+        |  ALIAS = 1;
+        |}
+        |
+        |message Outer {
+        |  map<string, int32> meta = 1;
+        |  Priority priority = 2;
+        |  message Inner {
+        |    string note = 1;
+        |  }
+        |}
+        |""".stripMargin
+
+    val parsed = ProtoSchema.parse(source).fold(fail(_), identity)
+    assertEquals(parsed.packageName, Some("shop.v2"))
+    assertEquals(parsed.imports, List("common/id.proto", "common/meta.proto"))
+    assertEquals(parsed.enumsByName("shop.v2.Priority").values.get(1), Some("PRIMARY"))
+
+    // Decoding enum value 1 renders the first declaration, not the later alias.
+    val withEnum = ProtobufPayload
+      .decode(parsed, framed(Nil, Encoder().varint(2, 1).result()))
+      .flatMap(text => parser.parse(text).left.map(_.getMessage))
+      .fold(fail(_), identity)
+    assertEquals(withEnum.hcursor.get[String]("priority"), Right("PRIMARY"))
+
+    // Synthetic map entry is appended after declared nested messages, so [0, 0] selects Inner.
+    val nestedSelected = ProtobufPayload
+      .decode(parsed, framed(List(0, 0), Encoder().string(1, "hello").result()))
+      .flatMap(text => parser.parse(text).left.map(_.getMessage))
+      .fold(fail(_), identity)
+    assertEquals(nestedSelected.hcursor.get[String]("note"), Right("hello"))
+
+    val withGroup =
+      ProtoSchema.parse("""syntax = "proto2"; message M { group G = 1 { optional string x = 2; } }""")
+    assert(withGroup.left.exists(_.contains("proto2 'group'")), withGroup)
+
+    List("repeated", "optional", "required").foreach { label =>
+      val labeledMap =
+        ProtoSchema.parse(s"""syntax = "proto3"; message M { $label map<string, string> m = 1; }""")
+      assert(
+        labeledMap.left.exists(_.contains("'map' field may not carry a label")),
+        s"label=$label -> $labeledMap"
+      )
+    }
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // Property / fuzz checks
+  // -------------------------------------------------------------------------------------------
+
+  private val genArbitraryBytes: Gen[Array[Byte]] =
+    Gen.chooseNum(0, 64).flatMap(n => Gen.listOfN(n, Gen.choose(Byte.MinValue, Byte.MaxValue)).map(_.toArray))
+
+  private val genPayloadBytes: Gen[Array[Byte]] =
+    Gen.oneOf(
+      genArbitraryBytes,
+      genArbitraryBytes.map(tail => 0.toByte +: tail)
+    )
+
+  private val genValidOrderBody: Gen[Array[Byte]] =
+    for {
+      id <- Gen.alphaNumStr.map(_.take(16))
+      qty <- Gen.chooseNum(-1000, 1000)
+      placedAt <- Gen.chooseNum(Long.MinValue, Long.MaxValue)
+      express <- Gen.oneOf(true, false)
+      weight <- Gen.oneOf(
+        Gen.choose(-1000.0, 1000.0),
+        Gen.const(Double.NaN),
+        Gen.const(Double.PositiveInfinity)
+      )
+      adj <- Gen.chooseNum(-10000, 10000)
+    } yield framed(
+      Nil,
+      Encoder()
+        .string(1, id)
+        .varint(2, qty.toLong)
+        .varint(3, placedAt)
+        .varint(4, if express then 1L else 0L)
+        .double(10, weight)
+        .zigZag(12, adj.toLong)
+        .result()
+    )
+
+  private val genProtoLikeSource: Gen[String] = {
+    val token = Gen.oneOf(
+      "syntax",
+      "edition",
+      "package",
+      "import",
+      "public",
+      "weak",
+      "option",
+      "service",
+      "rpc",
+      "message",
+      "enum",
+      "oneof",
+      "map",
+      "group",
+      "reserved",
+      "extensions",
+      "repeated",
+      "optional",
+      "required",
+      "string",
+      "int32",
+      "bool",
+      "M",
+      "E",
+      "f",
+      "1",
+      "0",
+      "-1",
+      "{",
+      "}",
+      "<",
+      ">",
+      "[",
+      "]",
+      "=",
+      ";",
+      ",",
+      "// comment\n",
+      "/* block */",
+      "\"proto3\""
+    )
+    Gen.oneOf(
+      Gen.asciiStr,
+      Gen.chooseNum(0, 40).flatMap(n => Gen.listOfN(n, token).map(_.mkString(" ")))
+    )
+  }
+
+  property("decodeAndReadIndexesAreTotalOnArbitraryBytes") {
+    forAll(genPayloadBytes) { bytes =>
+      val _ = ProtobufPayload.readIndexes(bytes)
+      ProtobufPayload.decode(file, bytes) match {
+        case Left(message) => assert(message.nonEmpty)
+        case Right(jsonText) =>
+          assert(parser.parse(jsonText).isRight, s"decoder returned invalid JSON: $jsonText")
+      }
+    }
+  }
+
+  property("decodeSliceMatchesDecodeAtAnyOffsetForBothValidAndArbitraryBytes") {
+    forAll(genArbitraryBytes, Gen.oneOf(genValidOrderBody, genPayloadBytes), genArbitraryBytes) {
+      (prefix, body, suffix) =>
+        val padded = prefix ++ body ++ suffix
+        val direct = ProtobufPayload.decode(file, body)
+        val sliced = ProtobufPayload.decodeSlice(file, padded, prefix.length, prefix.length + body.length)
+        assertEquals(sliced, direct)
+    }
+  }
+
+  property("protoSchemaParseIsTotalOnArbitraryAndProtoShapedStrings") {
+    forAll(genProtoLikeSource) { source =>
+      ProtoSchema.parse(source) match {
+        case Left(message) => assert(message.nonEmpty)
+        case Right(parsed) =>
+          val resolved = parsed.resolved
+          val _ = resolved.messagesByName
+          val _ = resolved.enumsByName
+          val _ = resolved.messageAt(Nil)
+      }
+    }
   }
 
   private def writeFixed32(out: ByteArrayOutputStream, value: Int): Unit =

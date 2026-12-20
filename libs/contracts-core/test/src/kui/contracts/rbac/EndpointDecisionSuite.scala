@@ -870,4 +870,144 @@ final class EndpointDecisionSuite extends FunSuite {
       )
     )
   }
+
+  test("trailing and duplicate slashes do not shift right-aligned RBAC path captures") {
+    val withTrailingAndDuplicates =
+      List("api", "v1", "", "clusters", "local", "", "topics", "secrets", "")
+    assertEquals(
+      EndpointAuthorization.pathValue(readTopic, "topicName", withTrailingAndDuplicates),
+      Some("secrets")
+    )
+    assertEquals(
+      EndpointAuthorization.pathValue(readTopic, "clusterId", withTrailingAndDuplicates),
+      Some("local")
+    )
+
+    val policy = policyGranting("payments\\..*", Action.TopicView)
+    assertEquals(
+      EndpointDecision.decide(
+        policy,
+        principal("reader"),
+        ClusterFlags.Writable,
+        readTopic,
+        Some(cluster),
+        withTrailingAndDuplicates
+      ),
+      Right(
+        Decision.Denied(DenialReason.MissingActions(Resource.Topic, Some("secrets"), Set(Action.TopicView)))
+      )
+    )
+
+    val allowedWithSlashes =
+      List("", "api", "v1", "", "clusters", "local", "topics", "payments.orders", "", "")
+    assertEquals(
+      EndpointDecision.decide(
+        policy,
+        principal("reader"),
+        ClusterFlags.Writable,
+        readTopic,
+        Some(cluster),
+        allowedWithSlashes
+      ),
+      Right(Decision.Allowed)
+    )
+
+    // Padding a short path with empty segments must still fail closed rather than meeting pathLength.
+    val shortPadded = List("v1", "clusters", "local", "topics", "orders", "", "")
+    assertEquals(EndpointAuthorization.pathValue(readTopic, "topicName", shortPadded), None)
+    assert(
+      EndpointDecision
+        .decide(policy, principal("reader"), ClusterFlags.Writable, readTopic, Some(cluster), shortPadded)
+        .isLeft
+    )
+  }
+
+  test("decideWithBody fails closed on empty or whitespace-only resource names even under wildcard grants") {
+    val wildcardPolicy = policyGranting(".*", Action.TopicCreate)
+    val segments = List("internal", "v1", "clusters", "local", "topics")
+
+    List(List(""), List("   "), List("\t\n"), List("payments.orders", "  ")).foreach { badNames =>
+      val outcome = EndpointDecision.decideWithBody(
+        wildcardPolicy,
+        principal("reader"),
+        ClusterFlags.Writable,
+        createTopic,
+        Some(cluster),
+        segments,
+        Map("name" -> badNames)
+      )
+      assert(outcome.isLeft, s"expected blank body names $badNames to fail closed, got $outcome")
+    }
+  }
+
+  test("decideWithBody for Connector attaches parent Connect fallback and rejects malformed names") {
+    val createConnector: Endpoint[?, ?, ErrorEnvelope, ?, Any] =
+      KuiEndpoint.internal.post
+        .in("internal" / "v1" / "clusters" / path[String]("clusterId") / "connectors")
+        .name("connector.create")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization.one(
+            "connector.create",
+            ResourceRequirement.inBody(Resource.Connector, "name", Action.ConnectorCreate)
+          )
+        )
+
+    val segments = List("internal", "v1", "clusters", "local", "connectors")
+    val parentConnectGrant = policyGranting("payments", Action.ConnectCreate)
+    val otherConnectGrant = policyGranting("analytics", Action.ConnectCreate)
+    val exactConnectorGrant = policyGranting("payments/orders-sink", Action.ConnectorCreate)
+
+    assertEquals(
+      EndpointDecision.decideWithBody(
+        parentConnectGrant,
+        principal("reader"),
+        ClusterFlags.Writable,
+        createConnector,
+        Some(cluster),
+        segments,
+        Map("name" -> List("payments/orders-sink"))
+      ),
+      Right(Decision.Allowed)
+    )
+    assertEquals(
+      EndpointDecision.decideWithBody(
+        exactConnectorGrant,
+        principal("reader"),
+        ClusterFlags.Writable,
+        createConnector,
+        Some(cluster),
+        segments,
+        Map("name" -> List("payments/orders-sink"))
+      ),
+      Right(Decision.Allowed)
+    )
+    assert(
+      EndpointDecision
+        .decideWithBody(
+          otherConnectGrant,
+          principal("reader"),
+          ClusterFlags.Writable,
+          createConnector,
+          Some(cluster),
+          segments,
+          Map("name" -> List("payments/orders-sink"))
+        )
+        .exists(!_.isAllowed)
+    )
+
+    List("orders-sink", "/orders-sink", "payments/", " /orders-sink", "payments/ ", "payments/a/b").foreach {
+      malformed =>
+        val outcome = EndpointDecision.decideWithBody(
+          parentConnectGrant,
+          principal("reader"),
+          ClusterFlags.Writable,
+          createConnector,
+          Some(cluster),
+          segments,
+          Map("name" -> List(malformed))
+        )
+        assert(outcome.isLeft, s"expected malformed connector '$malformed' to fail closed, got $outcome")
+    }
+  }
 }

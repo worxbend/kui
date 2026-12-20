@@ -304,6 +304,37 @@ final class RegistryCredentialsSuite extends KuiIOSuite {
     }
   }
 
+  test("fromConfig and oauth propagate custom requestTimeout above and below the 5s default") {
+    TestControl.executeEmbed {
+      val slowIssuer: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ =>
+          IO.sleep(7.seconds)
+            .as(
+              ResponseStub.adjust(
+                """{"access_token":"slow-token","expires_in":3600}""",
+                StatusCode.Ok
+              )
+            )
+        )
+
+      for {
+        logger <- FakeStructuredLogger[IO]
+        accepted <- RegistryCredentials
+          .fromConfig[IO](oauth(), Some(slowIssuer), logger, 12.seconds)
+          .use(_.authenticate(request))
+        startShort <- IO.monotonic
+        timedOut <- RegistryCredentials
+          .oauth[IO](oauth(), slowIssuer, logger, 2.seconds)
+          .use(_.authenticate(request))
+        shortElapsed <- IO.monotonic.map(_ - startShort)
+      } yield {
+        assertEquals(accepted.map(header(_, "Authorization")), Right("Bearer slow-token"))
+        assertEquals(timedOut.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+        assertEquals(shortElapsed, 2.seconds)
+      }
+    }
+  }
+
   /** An issuer that answers a different token each time and records what it was sent.
     *
     * The token *changes* on purpose: a cache that never expired and one that renewed correctly are
