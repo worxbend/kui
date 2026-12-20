@@ -19,6 +19,7 @@ import org.typelevel.log4cats.Logger
 import kui.kernel.cluster.*
 import kui.kernel.{ClusterId, Secret}
 import kui.testkit.KuiIOSuite
+import kui.testkit.fakes.FailingStructuredLogger
 
 /** The pool's own behaviour, without a broker.
   *
@@ -636,6 +637,25 @@ final class AdminClientPoolSuite extends KuiIOSuite {
     } yield {
       assert(outcome.left.exists(_ eq boom), s"expected the broker's exception, got $outcome")
       assertEquals(created, 2, "a failing log line stopped the dead client from being replaced")
+    }
+  }
+
+  test("evict still closes and forgets the client when debug logging fails") {
+    val failingLog = new FailingStructuredLogger[IO](new IllegalStateException("appender full"))
+
+    for {
+      t <- tracker
+      _ <- AdminClientPool.resourceWith[IO](AdminMetrics.noop[IO], factoryOf(t), Some(failingLog)).use {
+        pool =>
+          pool.run(plaintext, "describeCluster")(succeed) >>
+            pool.evict(id) >>
+            pool.run(plaintext, "describeCluster")(succeed)
+      }
+      created <- t.created.get
+      closed <- t.closed.get
+    } yield {
+      assertEquals(created, 2)
+      assertEquals(closed, 2)
     }
   }
 

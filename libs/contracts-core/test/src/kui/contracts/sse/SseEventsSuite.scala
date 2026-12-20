@@ -77,6 +77,17 @@ final class SseEventsSuite extends FunSuite {
   test("a heartbeat is an empty object, so a client parses every event the same way") {
     assertEquals(HeartbeatEvent().asJson.noSpaces, "{}")
     assertEquals(decode[HeartbeatEvent]("{}"), Right(HeartbeatEvent()))
+    assertEquals(decode[HeartbeatEvent]("""{"ts":123}"""), Right(HeartbeatEvent()))
+  }
+
+  test("HeartbeatEvent rejects non-object JSON with DecodingFailure") {
+    List("null", "42", "true", "false", "[]", """""""", """"heartbeat"""").foreach { nonObject =>
+      decode[HeartbeatEvent](nonObject) match {
+        case Left(_: io.circe.DecodingFailure) => ()
+        case other =>
+          fail(s"expected DecodingFailure for non-object heartbeat '$nonObject', got $other")
+      }
+    }
   }
 
   test("the error event is the ordinary error envelope, not a second error shape") {

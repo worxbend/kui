@@ -208,6 +208,48 @@ final class ConnectCapabilitiesSuite extends CatsEffectSuite {
     assert(!ConnectCapabilities.rebalancing(unreachable))
   }
 
+  test("capability polling calls port.probe rather than port.connectors") {
+    for {
+      logger <- FakeStructuredLogger[IO]
+      probeCalls <- cats.effect.Ref.of[IO, Int](0)
+      connectorsCalls <- cats.effect.Ref.of[IO, Int](0)
+      probeOnlyWorker = new ConnectWorkerPort[IO] {
+        def connectors: IO[Either[KuiError, ConnectorFacts]] =
+          connectorsCalls.update(_ + 1) *> IO.raiseError(new AssertionError("connectors must not be called"))
+
+        override def probe(using cats.Functor[IO]): IO[Either[KuiError, Unit]] =
+          probeCalls.update(_ + 1).as(Right(()))
+
+        def operate(connector: ConnectorName, operation: ConnectorOperation): IO[Either[KuiError, Unit]] =
+          IO.pure(Right(()))
+      }
+      source = new Source(
+        List(profile(cluster, List(payments))),
+        Map((cluster, payments) -> probeOnlyWorker)
+      )
+      answer <- ConnectCapabilities.make[IO](source, logger).report
+      probed <- probeCalls.get
+      fetched <- connectorsCalls.get
+    } yield {
+      assertEquals(answer(cluster).status, CapabilityState.Available.status)
+      assertEquals(probed, 1)
+      assertEquals(fetched, 0)
+    }
+  }
+
+  test("ConnectWorkerPort default probe delegates to connectors for backwards compatibility") {
+    val okWorker: ConnectWorkerPort[IO] = new Worker(healthy)
+    val failWorker: ConnectWorkerPort[IO] = new Worker(Left(rebalancing))
+
+    for {
+      ok <- okWorker.probe
+      failResult <- failWorker.probe
+    } yield {
+      assertEquals(ok, Right(()))
+      assertEquals(failResult, Left(rebalancing))
+    }
+  }
+
   test("the composition root's route list is the published contract plus the three health probes") {
     // `ConnectTestServer.resource` used to assemble `HealthEndpoints.make ++ ConnectRoutes` itself, so an
     // endpoint dropped from `ConnectApi.routes` — the list the process actually serves — left every route

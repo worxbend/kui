@@ -759,6 +759,99 @@ final class ErrorInterceptorSuite extends CatsEffectSuite {
       }
     }
   }
+
+  test(
+    "detailOf redacts Auth, MappedPair, Pair, and unknown/cookies inputs fail-closed, and fieldOf unwraps Auth"
+  ) {
+    val dummyEndpoint: AnyEndpoint = endpoint.post.in("auth-test")
+    val secretCanary = "SECRET_AUTH_CANARY_999"
+    val cause = new IllegalArgumentException(s"failed to parse '$secretCanary'")
+    val validationErrors: List[ValidationError[?]] = List(
+      ValidationError(
+        Validator.minLength[String](32),
+        secretCanary,
+        List(FieldName("credential")),
+        Some(s"invalid credential $secretCanary")
+      )
+    )
+
+    val bearerAuth: EndpointInput[String] = auth.bearer[String]()
+    val queryApiKeyAuth: EndpointInput[String] = auth.apiKey(query[String]("api_key"))
+    val headerQueryPair: EndpointInput[(String, String)] =
+      header[String]("X-Secret").and(query[String]("mode"))
+    val mappedHeaderQueryPair: EndpointInput[String] =
+      headerQueryPair.map { case (h, q) => s"$h:$q" }(s => (s, s))
+    val ioPair: EndpointIO[(String, String)] =
+      header[String]("X-Token").and(stringBody)
+    val mappedIoPair: EndpointIO[String] =
+      ioPair.map { case (h, b) => s"$h:$b" }(s => (s, s))
+    val cookiesInput: EndpointInput[List[sttp.model.headers.Cookie]] = cookies
+
+    assertEquals(ErrorInterceptor.fieldOf(bearerAuth), Some("Authorization"))
+    assertEquals(ErrorInterceptor.fieldOf(queryApiKeyAuth), Some("api_key"))
+
+    val sensitiveInputs: List[EndpointInput[?]] = List(
+      bearerAuth,
+      queryApiKeyAuth,
+      headerQueryPair,
+      mappedHeaderQueryPair,
+      ioPair,
+      mappedIoPair,
+      cookiesInput
+    )
+
+    sensitiveInputs.foreach { input =>
+      val errorDetail = ErrorInterceptor.detailOf(
+        DecodeFailureContext(
+          failingInput = input,
+          failure = DecodeResult.Error(secretCanary, cause),
+          endpoint = dummyEndpoint,
+          request = dummyRequest
+        )
+      )
+      assertEquals(errorDetail.restrictions, List("could not be decoded"), input.toString)
+      assert(!errorDetail.restrictions.mkString.contains(secretCanary), errorDetail.toString)
+
+      val mismatchDetail = ErrorInterceptor.detailOf(
+        DecodeFailureContext(
+          failingInput = input,
+          failure = DecodeResult.Mismatch("expected-token", secretCanary),
+          endpoint = dummyEndpoint,
+          request = dummyRequest
+        )
+      )
+      assertEquals(mismatchDetail.restrictions, List("expected 'expected-token'"), input.toString)
+      assert(!mismatchDetail.restrictions.mkString.contains(secretCanary), mismatchDetail.toString)
+
+      val invalidDetail = ErrorInterceptor.detailOf(
+        DecodeFailureContext(
+          failingInput = input,
+          failure = DecodeResult.InvalidValue(validationErrors),
+          endpoint = dummyEndpoint,
+          request = dummyRequest
+        )
+      )
+      assertEquals(
+        invalidDetail.restrictions,
+        List("credential: expected length to be greater than or equal to 32"),
+        input.toString
+      )
+      assert(!invalidDetail.restrictions.mkString.contains(secretCanary), invalidDetail.toString)
+    }
+
+    // A composite pair made solely of public URL inputs remains non-sensitive.
+    val publicPair: EndpointInput[String] =
+      query[String]("from").and(query[String]("to")).map { case (a, b) => s"$a:$b" }(s => (s, s))
+    val publicDetail = ErrorInterceptor.detailOf(
+      DecodeFailureContext(
+        failingInput = publicPair,
+        failure = DecodeResult.Mismatch("2026-01-01", "not-a-date"),
+        endpoint = dummyEndpoint,
+        request = dummyRequest
+      )
+    )
+    assertEquals(publicDetail.restrictions, List("expected '2026-01-01', got 'not-a-date'"))
+  }
 }
 
 object ErrorInterceptorSuite {

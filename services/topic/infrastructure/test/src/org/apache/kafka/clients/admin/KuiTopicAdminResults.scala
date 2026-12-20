@@ -24,6 +24,9 @@ object KuiTopicAdminResults {
   def listTopics(listings: JMap[String, TopicListing]): ListTopicsResult =
     new ListTopicsResult(KafkaFuture.completedFuture(listings))
 
+  def listTopicsFuture(future: KafkaFuture[JMap[String, TopicListing]]): ListTopicsResult =
+    new ListTopicsResult(future)
+
   def describeTopics(values: JMap[String, KafkaFuture[TopicDescription]]): DescribeTopicsResult =
     DescribeTopicsResult.ofTopicNames(values)
 

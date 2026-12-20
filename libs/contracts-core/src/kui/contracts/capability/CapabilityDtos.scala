@@ -4,10 +4,11 @@ import java.time.Instant
 
 import io.circe.syntax.*
 import io.circe.{Codec, Decoder, Encoder, HCursor, Json, KeyDecoder, KeyEncoder}
-import sttp.tapir.{FieldName, Schema, SchemaType, Validator}
+import sttp.tapir.{FieldName, Schema, SchemaType}
 
 import kui.contracts.ErrorEnvelope.given
 import kui.contracts.KernelCodecs.given
+import kui.contracts.KernelSchemas
 import kui.contracts.KernelSchemas.given
 import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, ServiceId, ValidationError}
@@ -208,22 +209,27 @@ enum CapabilityState {
     * switches on and what the `kui.capability.state` metric is labelled with.
     */
   def status: String = this match {
-    case Available => "available"
-    case Degraded(_) => "degraded"
-    case Unavailable(_, _, _) => "unavailable"
-    case NotConfigured => "not_configured"
+    case Available => CapabilityState.AvailableStatus
+    case Degraded(_) => CapabilityState.DegradedStatus
+    case Unavailable(_, _, _) => CapabilityState.UnavailableStatus
+    case NotConfigured => CapabilityState.NotConfiguredStatus
   }
 }
 
 object CapabilityState {
 
+  val AvailableStatus: String = "available"
+  val DegradedStatus: String = "degraded"
+  val UnavailableStatus: String = "unavailable"
+  val NotConfiguredStatus: String = "not_configured"
+
   given Codec[CapabilityState] = Codec.from(
     (cursor: HCursor) =>
       cursor.get[String]("status").flatMap {
-        case "available" => Right(Available)
-        case "not_configured" => Right(NotConfigured)
-        case "degraded" => cursor.get[DegradedReason]("reason").map(Degraded.apply)
-        case "unavailable" =>
+        case AvailableStatus => Right(Available)
+        case NotConfiguredStatus => Right(NotConfigured)
+        case DegradedStatus => cursor.get[DegradedReason]("reason").map(Degraded.apply)
+        case UnavailableStatus =>
           for {
             reason <- cursor.get[ReasonCode]("reason")
             message <- cursor.get[String]("message")
@@ -253,75 +259,50 @@ object CapabilityState {
       }
   )
 
-  private val AvailableStatus: String = "available"
-  private val DegradedStatus: String = "degraded"
-  private val UnavailableStatus: String = "unavailable"
-  private val NotConfiguredStatus: String = "not_configured"
-
-  private def statusField[T <: CapabilityState](wireStatus: String): SchemaType.SProductField[T] =
-    SchemaType.SProductField[T, String](
-      FieldName("status"),
-      Schema.string.validate(Validator.enumeration(List(wireStatus), Some(_))),
-      state => Some(state.status)
-    )
-
-  private def withStatusField[T <: CapabilityState](
-      schema: Schema[T],
-      wireStatus: String
-  ): Schema[T] =
-    schema.schemaType match {
-      case product: SchemaType.SProduct[T] =>
-        schema.copy(schemaType = product.copy(fields = statusField[T](wireStatus) :: product.fields))
-      case _ => schema
-    }
-
   given Schema[CapabilityState] = {
-    val available = withStatusField(
+    val statusField = FieldName("status")
+    val available = KernelSchemas.withDiscriminatorField(
       Schema[Available.type](
         SchemaType.SProduct(Nil),
         name = Some(Schema.SName("kui.contracts.capability.CapabilityState.Available"))
       ),
+      statusField,
       AvailableStatus
     )
-    val degraded = withStatusField(
+    val degraded = KernelSchemas.withDiscriminatorField(
       Schema.derived[Degraded].name(Schema.SName("kui.contracts.capability.CapabilityState.Degraded")),
+      statusField,
       DegradedStatus
     )
-    val notConfigured = withStatusField(
+    val notConfigured = KernelSchemas.withDiscriminatorField(
       Schema[NotConfigured.type](
         SchemaType.SProduct(Nil),
         name = Some(Schema.SName("kui.contracts.capability.CapabilityState.NotConfigured"))
       ),
+      statusField,
       NotConfiguredStatus
     )
-    val unavailable = withStatusField(
+    val unavailable = KernelSchemas.withDiscriminatorField(
       Schema.derived[Unavailable].name(Schema.SName("kui.contracts.capability.CapabilityState.Unavailable")),
+      statusField,
       UnavailableStatus
     )
 
-    val variants: List[(String, Schema[?])] = List(
-      AvailableStatus -> available,
-      DegradedStatus -> degraded,
-      NotConfiguredStatus -> notConfigured,
-      UnavailableStatus -> unavailable
-    )
-
-    val mapping: Map[String, SchemaType.SRef[?]] = variants.flatMap { (wireStatus, schema) =>
-      schema.name.map(sname => wireStatus -> SchemaType.SRef[Any](sname))
-    }.toMap
-
-    Schema[CapabilityState](
-      schemaType = SchemaType.SCoproduct[CapabilityState](
-        subtypes = variants.map(_._2),
-        discriminator = Some(SchemaType.SDiscriminator(FieldName("status"), mapping))
-      ) {
-        case v: Available.type => Some(SchemaType.SchemaWithValue(available, v))
-        case v: Degraded => Some(SchemaType.SchemaWithValue(degraded, v))
-        case v: NotConfigured.type => Some(SchemaType.SchemaWithValue(notConfigured, v))
-        case v: Unavailable => Some(SchemaType.SchemaWithValue(unavailable, v))
-      },
-      name = Some(Schema.SName("kui.contracts.capability.CapabilityState"))
-    )
+    KernelSchemas.discriminatedCoproduct[CapabilityState](
+      name = "kui.contracts.capability.CapabilityState",
+      discriminatorField = statusField,
+      variants = List(
+        AvailableStatus -> available,
+        DegradedStatus -> degraded,
+        NotConfiguredStatus -> notConfigured,
+        UnavailableStatus -> unavailable
+      )
+    ) {
+      case v: Available.type => Some(SchemaType.SchemaWithValue(available, v))
+      case v: Degraded => Some(SchemaType.SchemaWithValue(degraded, v))
+      case v: NotConfigured.type => Some(SchemaType.SchemaWithValue(notConfigured, v))
+      case v: Unavailable => Some(SchemaType.SchemaWithValue(unavailable, v))
+    }
   }
 
   given CanEqual[CapabilityState, CapabilityState] = CanEqual.derived

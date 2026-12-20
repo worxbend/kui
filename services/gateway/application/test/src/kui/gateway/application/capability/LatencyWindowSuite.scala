@@ -103,13 +103,64 @@ final class LatencyWindowSuite extends KuiSuite {
     }
   }
 
+  private val smallWindowGen: Gen[LatencyWindow] =
+    for {
+      size <- Gen.chooseNum(1, 4)
+      count <- Gen.chooseNum(0, 5)
+      values <- Gen.listOfN(count, Gen.oneOf(10.millis, 1000.millis, 1.second, 2500.millis))
+    } yield windowOf(values, size)
+
+  private val independentWindowGen: Gen[LatencyWindow] =
+    Gen.frequency(2 -> smallWindowGen, 1 -> windowGen)
+
   property("equalityIsSymmetricAndTransitive") {
-    Prop.forAll(samples, Gen.chooseNum(1, 20)) { (values, size) =>
-      val a = windowOf(values, size)
-      val b = windowOf(values, size)
-      val c = windowOf(values, size)
-      (a == b) == (b == a) && (!(a == b && b == c) || a == c)
+    Prop.forAll(independentWindowGen, independentWindowGen, independentWindowGen) { (a, b, c) =>
+      val symmetric = (a == b) == (b == a) && (b == c) == (c == b) && (a == c) == (c == a)
+      val transitive = !(a == b && b == c) || a == c
+      val hashConsistent = !(a == b) || a.hashCode() == b.hashCode()
+      symmetric && transitive && hashConsistent
     }
+  }
+
+  property("percentileIsMonotonicAcrossRanks") {
+    val rankGen = Gen.chooseNum(-50, 150)
+    Prop.forAll(samples.suchThat(_.nonEmpty), Gen.chooseNum(1, 20), rankGen, rankGen) {
+      (values, size, r1, r2) =>
+        val low = math.min(r1, r2)
+        val high = math.max(r1, r2)
+        val window = windowOf(values, size)
+        (window.percentile(low), window.percentile(high)) match {
+          case (Some(vLow), Some(vHigh)) => vLow <= vHigh
+          case _ => false
+        }
+    }
+  }
+
+  property("percentileClampsOutOfRangeRanksToMinAndMaxAndReturnsNoneWhenEmpty") {
+    Prop.forAll(
+      samples.suchThat(_.nonEmpty),
+      Gen.chooseNum(1, 20),
+      Gen.chooseNum(-100, 0),
+      Gen.chooseNum(100, 200)
+    ) { (values, size, lowRank, highRank) =>
+      val window = windowOf(values, size)
+      val empty = LatencyWindow.empty(size)
+      window.percentile(lowRank) == Some(window.values.min) &&
+      window.percentile(highRank) == Some(window.values.max) &&
+      empty.percentile(lowRank).isEmpty &&
+      empty.percentile(50).isEmpty &&
+      empty.percentile(highRank).isEmpty
+    }
+  }
+
+  test("emptyClampsNonPositiveWindowSizesToOne") {
+    val zeroWindow = LatencyWindow.empty(0).record(10.millis).record(25.millis)
+    val negativeWindow = LatencyWindow.empty(-5).record(42.millis).record(99.millis)
+
+    assertEquals(zeroWindow.size, 1)
+    assertEquals(zeroWindow.values, List(25.millis))
+    assertEquals(negativeWindow.size, 1)
+    assertEquals(negativeWindow.values, List(99.millis))
   }
 
   test("windowsWithDifferentSizeOrSamplesAreNotEqual") {

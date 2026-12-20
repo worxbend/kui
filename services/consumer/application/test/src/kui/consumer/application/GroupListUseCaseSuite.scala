@@ -206,4 +206,33 @@ final class GroupListUseCaseSuite extends FunSuite {
       )
     )
   }
+
+  test("an empty search match short-circuits to an empty page with totalItems = 0") {
+    val page = GroupListUseCase.applyQuery(
+      rows,
+      GroupQuery.Default.copy(
+        states = Set(GroupState.Stable),
+        search = Some("definitely-no-match"),
+        sort = GroupSortField.Lag
+      ),
+      index
+    )
+
+    assertEquals(page.items, Nil)
+    assertEquals(page.totalItems, Some(0L))
+  }
+
+  test("combined state and search filters intersect both criteria before paging") {
+    val page = GroupListUseCase.applyQuery(
+      rows,
+      GroupQuery.Default.copy(
+        states = Set(GroupState.Stable, GroupState.Dead),
+        search = Some("ing")
+      ),
+      index
+    )
+
+    assertEquals(page.items.map(_.groupId.value), List("shipping"))
+    assertEquals(page.totalItems, Some(1L))
+  }
 }

@@ -456,4 +456,174 @@ final class KsqlRoutesSuite extends CatsEffectSuite {
       assert(errorLogs.head.context.get(ContextKeys.CorrelationId).exists(_.nonEmpty))
     }
   }
+
+  test("KsqlRoutes.frames emits at most one terminal event and never appends a duplicate budget done") {
+    val correlationId = kui.kernel.CorrelationId.unsafe("corr-ksql-terminal-1")
+    val upstreamErr = kui.kernel.error.InfrastructureError.Remote(
+      kui.kernel.error.ErrorCode.UpstreamKsql,
+      "query terminated",
+      Nil
+    )
+
+    for {
+      endedExhausted <- KsqlRoutes
+        .frames[IO](
+          Stream.emits(
+            List(
+              Right(QueryFrame.Header(List("ID"))),
+              Right(QueryFrame.Ended(exhausted = true)),
+              Right(QueryFrame.Row(QueryRow(List(Some("ignored")))))
+            )
+          ),
+          correlationId
+        )
+        .compile
+        .toList
+      endedBudget <- KsqlRoutes
+        .frames[IO](Stream.emit(Right(QueryFrame.Ended(exhausted = false))), correlationId)
+        .compile
+        .toList
+      errored <- KsqlRoutes
+        .frames[IO](
+          Stream.emits(
+            List(
+              Right(QueryFrame.Header(List("ID"))),
+              Left(upstreamErr),
+              Right(QueryFrame.Row(QueryRow(List(Some("ignored")))))
+            )
+          ),
+          correlationId
+        )
+        .compile
+        .toList
+      unterminated <- KsqlRoutes
+        .frames[IO](Stream.emit(Right(QueryFrame.Header(List("ID")))), correlationId)
+        .compile
+        .toList
+    } yield {
+      assertEquals(endedExhausted.map(_.name), List("phase", "done"))
+      assertEquals(
+        endedExhausted.last.data.hcursor.get[String]("reason"),
+        Right(kui.contracts.sse.DoneReason.Exhausted.wire)
+      )
+      assertEquals(endedBudget.map(_.name), List("done"))
+      assertEquals(
+        endedBudget.head.data.hcursor.get[String]("reason"),
+        Right(kui.contracts.sse.DoneReason.Budget.wire)
+      )
+      assertEquals(errored.map(_.name), List("phase", "error"))
+      assertEquals(errored.count(_.isTerminal), 1)
+      assertEquals(unterminated.map(_.name), List("phase", "done"))
+      assertEquals(
+        unterminated.last.data.hcursor.get[String]("reason"),
+        Right(kui.contracts.sse.DoneReason.Budget.wire)
+      )
+    }
+  }
+
+  test(
+    "typed mid-stream Left(KuiError) logs correlated error (5xx) / warn (4xx) and survives logger failure"
+  ) {
+    val err5xx: KuiError = kui.kernel.error.InfrastructureError.Remote(
+      kui.kernel.error.ErrorCode.UpstreamKsql,
+      "ksql crashed",
+      Nil
+    )
+    val err4xx: KuiError = kui.kernel.error.ApplicationError.Invalid("bad push query", Nil)
+
+    def runTypedFailure(
+        failure: KuiError,
+        customLogger: Option[org.typelevel.log4cats.StructuredLogger[IO]] = None
+    ): IO[(Int, String, List[kui.testkit.fakes.LogEntry])] = {
+      val failingClient: KsqlClient[IO] = new KsqlClient[IO] {
+        def objects: IO[Either[KuiError, KsqlObjects]] = IO.pure(Right(listing))
+        def execute(statement: KsqlStatement): IO[Either[KuiError, StatementOutcome]] =
+          IO.pure(Right(StatementOutcome.Status("ok", None)))
+        def rows(statement: KsqlStatement): Stream[IO, Either[KuiError, QueryFrame]] =
+          Stream.emits(List(Right(QueryFrame.Header(List("ID"))), Left(failure)))
+      }
+
+      for {
+        fakeLogger <- FakeStructuredLogger[IO]
+        activeLogger = customLogger.getOrElse(fakeLogger)
+        meter <- MeterProvider.noop[IO].get("kui.ksql")
+        rejections <- PrincipalVerification.rejectionCounter[IO](meter)
+        interceptors <- KsqlApi.interceptors[IO](Telemetry.noop[IO], rejections, activeLogger)
+        sources = new Source(Map(cluster -> failingClient))
+        tokens = KsqlPlanToken.make[IO](Secret(Array.fill[Byte](32)(3)))
+        guard = MutationGuard.make[IO](sources, KsqlStatementSink.noop[IO], activeLogger)
+        useCases = KsqlUseCases.make[IO](sources, tokens, guard)
+        routes = KsqlApi.routes[IO](
+          useCases,
+          Nil,
+          KsqlCapabilities.make[IO](sources, activeLogger),
+          codec,
+          rejections,
+          activeLogger,
+          RbacGuard.allowAll[IO],
+          Telemetry.noop[IO]
+        )
+        backend = TapirStreamStubInterpreter(interceptors, StreamBackendStub[IO, Fs2Streams[IO]](summon))
+          .whenServerEndpointsRunLogic(routes)
+          .backend()
+        executed <- Ref.of[IO, List[String]](Nil)
+        reads <- Ref.of[IO, Int](0)
+        opened <- Ref.of[IO, List[String]](Nil)
+        rig = Rig(backend, new CountingServer(executed, reads, opened))
+        answer <- stream(rig, s"${streamPath(cluster)}?statement=$pushQuery")
+        entries <- fakeLogger.entries
+      } yield (answer._1, answer._2, entries)
+    }
+
+    val throwingLogger: org.typelevel.log4cats.StructuredLogger[IO] =
+      new org.typelevel.log4cats.StructuredLogger[IO] {
+        private def boom: IO[Unit] = IO.raiseError(new RuntimeException("logger broken"))
+        def error(ctx: Map[String, String])(msg: => String): IO[Unit] = boom
+        def error(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = boom
+        def warn(ctx: Map[String, String])(msg: => String): IO[Unit] = boom
+        def warn(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = boom
+        def info(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def info(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def debug(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def debug(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def trace(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def trace(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def error(t: Throwable)(message: => String): IO[Unit] = boom
+        def warn(t: Throwable)(message: => String): IO[Unit] = boom
+        def info(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def debug(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def trace(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def error(message: => String): IO[Unit] = boom
+        def warn(message: => String): IO[Unit] = boom
+        def info(message: => String): IO[Unit] = IO.unit
+        def debug(message: => String): IO[Unit] = IO.unit
+        def trace(message: => String): IO[Unit] = IO.unit
+      }
+
+    for {
+      res5xx <- runTypedFailure(err5xx)
+      res4xx <- runTypedFailure(err4xx)
+      resBrokenLog <- runTypedFailure(err5xx, Some(throwingLogger))
+    } yield {
+      assertEquals(res5xx._1, 200)
+      assert(clue(res5xx._2).contains("KUI-UPSTREAM-KSQL"))
+      assertEquals(res5xx._2.linesIterator.count(_.startsWith("event: done")), 0)
+      val logs5xx = res5xx._3.filter(_.context.get("error.code").contains("KUI-UPSTREAM-KSQL"))
+      assertEquals(logs5xx.map(_.level), List("error"))
+      assertEquals(logs5xx.flatMap(_.context.get(MetricNames.Attr.Stream)), List(KsqlApi.StreamName))
+      assert(logs5xx.head.context.get(ContextKeys.CorrelationId).exists(_.nonEmpty))
+
+      assertEquals(res4xx._1, 200)
+      assert(clue(res4xx._2).contains("KUI-VALIDATION"))
+      assertEquals(res4xx._2.linesIterator.count(_.startsWith("event: done")), 0)
+      val logs4xx = res4xx._3.filter(_.context.get("error.code").contains("KUI-VALIDATION"))
+      assertEquals(logs4xx.map(_.level), List("warn"))
+      assertEquals(logs4xx.flatMap(_.context.get(MetricNames.Attr.Stream)), List(KsqlApi.StreamName))
+      assert(logs4xx.head.context.get(ContextKeys.CorrelationId).exists(_.nonEmpty))
+
+      assertEquals(resBrokenLog._1, 200)
+      assert(clue(resBrokenLog._2).contains("event: error"))
+      assert(clue(resBrokenLog._2).contains("KUI-UPSTREAM-KSQL"))
+    }
+  }
 }

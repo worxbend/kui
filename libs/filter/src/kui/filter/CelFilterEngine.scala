@@ -5,7 +5,6 @@ import java.security.MessageDigest
 
 import scala.concurrent.duration.FiniteDuration
 import scala.jdk.CollectionConverters.*
-import scala.util.control.NoStackTrace
 
 import cats.effect.syntax.all.*
 import cats.effect.{Async, Resource, Sync}
@@ -14,7 +13,7 @@ import dev.cel.common.CelAbstractSyntaxTree
 import dev.cel.common.navigation.CelNavigableAst
 import dev.cel.runtime.CelRuntime
 
-import kui.cache.{BoundedCache, CacheMetrics}
+import kui.cache.{BoundedCache, CacheMetrics, TypedBoundedCache}
 import kui.kernel.ClusterId
 import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, KuiError}
 
@@ -128,13 +127,6 @@ trait MessageFilterPort[F[_]] {
   */
 object CelFilterEngine {
 
-  /** Internal control-flow carrier so compile failures travel through `BoundedCache.getOrLoad` without being
-    * cached and without allocating a stack trace.
-    */
-  final private class CompileFailure(val error: KuiError)
-      extends RuntimeException(error.message)
-      with NoStackTrace
-
   /** One compiled, ready-to-evaluate CEL program together with its original source and dynamic-field set.
     *
     * Both `CelRuntime.Program` and `neededDynamicFields` are immutable and thread-safe, so caching this
@@ -159,7 +151,7 @@ object CelFilterEngine {
       cacheMetrics: CacheMetrics[F]
   ): Resource[F, MessageFilterPort[F]] =
     for {
-      cache <- BoundedCache.make[F, String, PreparedProgram](
+      cache <- BoundedCache.makeEither[F, String, KuiError, PreparedProgram](
         "filter.programs",
         cluster,
         limits.cacheSize,
@@ -185,7 +177,7 @@ object CelFilterEngine {
   private[filter] def fromCache[F[_]: Async](
       limits: FilterLimits,
       metrics: FilterMetrics[F],
-      cache: BoundedCache[F, String, PreparedProgram],
+      cache: TypedBoundedCache[F, String, KuiError, PreparedProgram],
       compiler: dev.cel.compiler.CelCompiler = CelEnvironment.compiler,
       runtime: CelRuntime = CelEnvironment.runtime
   ): MessageFilterPort[F] =
@@ -301,7 +293,7 @@ object CelFilterEngine {
   final private class Impl[F[_]: Async](
       limits: FilterLimits,
       metrics: FilterMetrics[F],
-      cache: BoundedCache[F, String, PreparedProgram],
+      cache: TypedBoundedCache[F, String, KuiError, PreparedProgram],
       compiler: dev.cel.compiler.CelCompiler,
       runtime: CelRuntime
   ) extends MessageFilterPort[F] {
@@ -345,34 +337,24 @@ object CelFilterEngine {
           }
       }
 
-    /** The prepared program for a source, single-flight compiled through `BoundedCache.getOrLoad` on a cold
-      * miss, with 64-bit `FilterId` collision verification.
+    /** The prepared program for a source, single-flight compiled through `TypedBoundedCache.getOrLoadEither`
+      * on a cold miss, with 64-bit `FilterId` collision verification.
       */
     private def compiled(source: String): F[Either[KuiError, PreparedProgram]] = {
       val key = FilterId.of(source).value
-      cache
-        .getOrLoad(key)(compileLoad(source))
-        .attempt
-        .flatMap {
-          case Left(failure: CompileFailure) => Async[F].pure(Left(failure.error))
-          case Left(other) => Async[F].raiseError(other)
-          case Right(cached) if cached.source == source => Async[F].pure(Right(cached))
-          case Right(_) =>
-            // Rare 64-bit `FilterId` collision: recompile and overwrite with the requested source.
-            compileAndPut(key, source)
-        }
+      cache.getOrLoadEither(key)(runPrepare(source)).flatMap {
+        case Left(error) => Async[F].pure(Left(error))
+        case Right(cached) if cached.source == source => Async[F].pure(Right(cached))
+        case Right(_) =>
+          // Rare 64-bit `FilterId` collision: recompile and overwrite with the requested source.
+          compileAndPut(key, source)
+      }
     }
 
     private def runPrepare(source: String): F[Either[KuiError, PreparedProgram]] =
       Sync[F].interruptible(prepare(compiler, runtime, limits, source)).flatTap {
         case Left(_) => metrics.compiled("failure").attempt.void
         case Right(_) => metrics.compiled("success").attempt.void
-      }
-
-    private def compileLoad(source: String): F[PreparedProgram] =
-      runPrepare(source).flatMap {
-        case Left(error) => Async[F].raiseError[PreparedProgram](new CompileFailure(error))
-        case Right(preparedProgram) => Async[F].pure(preparedProgram)
       }
 
     private def compileAndPut(key: String, source: String): F[Either[KuiError, PreparedProgram]] =

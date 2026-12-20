@@ -70,6 +70,7 @@ final class PurgeUseCaseSuite extends KuiIOSuite {
   private case class Rig(
       purge: PurgeUseCase[IO],
       deleter: FakeDeleter,
+      tokens: PurgeToken[IO],
       records: Ref[IO, List[MutationRecord]]
   )
 
@@ -85,7 +86,12 @@ final class PurgeUseCaseSuite extends KuiIOSuite {
       profiles = new ProduceRig.Profiles(readOnly, known)
       guard = MutationGuard.make[IO](profiles, audit, logger)
       tokens = PurgeToken.make[IO](Secret("a key long enough for HMAC-SHA256".getBytes("UTF-8")))
-    } yield Rig(PurgeUseCase.make[IO](deleter, profiles, guard, tokens, logger), deleter, audit.entries)
+    } yield Rig(
+      PurgeUseCase.make[IO](deleter, profiles, guard, tokens, logger),
+      deleter,
+      tokens,
+      audit.entries
+    )
 
   test("recreating a topic with identical offsets invalidates its purge token") {
     for {
@@ -308,5 +314,52 @@ final class PurgeUseCaseSuite extends KuiIOSuite {
       built <- rig(manyPartitions)
       offer <- built.purge.plan(ProduceRig.Cluster, ProduceRig.Topic)
     } yield assertEquals(offer.left.map(_.code), Left(ErrorCode.InvalidState))
+  }
+
+  test(
+    "a signed token containing only zero-width partitions is refused without calling deleteBefore or auditing"
+  ) {
+    for {
+      built <- rig(List(planned(0, 40L, 40L), planned(1, 12L, 12L)))
+      now <- IO.realTimeInstant
+      zeroWidthToken <- built.tokens.mint(
+        ProduceRig.Cluster,
+        ProduceRig.Topic,
+        List(planned(0, 40L, 40L), planned(1, 12L, 12L)),
+        now.plus(PurgeToken.Ttl),
+        "original-topic-uuid"
+      )
+      applied <- built.purge.apply(Caller, ProduceRig.Cluster, ProduceRig.Topic, zeroWidthToken)
+      asked <- built.deleter.asked.get
+      records <- built.records.get
+    } yield {
+      assertEquals(applied.left.map(_.code), Left(ErrorCode.InvalidState))
+      assertEquals(asked, Nil)
+      assertEquals(records, Nil)
+    }
+  }
+
+  test("a signed token mixing empty and non-empty partitions audits only the partitions actually deleted") {
+    for {
+      built <- rig(List(planned(0, 40L, 40L), planned(1, 10L, 60L)))
+      now <- IO.realTimeInstant
+      mixedToken <- built.tokens.mint(
+        ProduceRig.Cluster,
+        ProduceRig.Topic,
+        List(planned(0, 40L, 40L), planned(1, 10L, 60L)),
+        now.plus(PurgeToken.Ttl),
+        "original-topic-uuid"
+      )
+      applied <- built.purge.apply(Caller, ProduceRig.Cluster, ProduceRig.Topic, mixedToken)
+      asked <- built.deleter.asked.get
+      records <- built.records.get
+    } yield {
+      assert(applied.isRight, s"expected mixed purge to succeed: $applied")
+      assertEquals(asked, List(Map(PartitionId.unsafe(1) -> Offset.unsafe(60L))))
+      assertEquals(records.map(_.outcome), List(MutationOutcome.Succeeded))
+      assertEquals(records.head.detail.get("partitions"), Some("1"))
+      assertEquals(records.head.detail.get("records"), Some("50"))
+      assertEquals(records.head.detail.get("deletedBefore"), Some("1:60"))
+    }
   }
 }

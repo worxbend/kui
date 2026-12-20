@@ -43,7 +43,7 @@ import kui.kernel.cluster.{
 import kui.kernel.error.InfrastructureError
 import kui.kernel.{ClusterId, TopicName}
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 import kui.topic.domain.TopicError
 
 /** The batched cleanup-policy read, driven through the adapter rather than around it.
@@ -1632,6 +1632,170 @@ final class KafkaTopicScrapeSuite extends KuiIOSuite {
       assertEquals(missing, None)
       assertEquals(present, Some("ok"))
       assert(pending.isCancelled, "cancelling awaitOptionalFuture must cancel the underlying KafkaFuture")
+    }
+  }
+
+  test("cancelling scrape during listTopics cancels the underlying namesToListings KafkaFuture") {
+    val pendingListings = new KafkaFutureImpl[java.util.Map[String, TopicListing]]()
+    val called = new CompletableFuture[Unit]()
+    val client = StubAdmin { case ("listTopics", _) =>
+      val _ = called.complete(())
+      KuiTopicAdminResults.listTopicsFuture(pendingListings)
+    }
+
+    for {
+      (admin, _) <- adminOver(client)
+      fiber <- admin.scrape(cluster).start
+      _ <- IO.fromCompletableFuture(IO.pure(called))
+      _ <- fiber.cancel
+    } yield assert(
+      pendingListings.isCancelled,
+      "cancelling scrape during listTopics left the underlying namesToListings future pending"
+    )
+  }
+
+  test("cancelling scrape during listOffsets cancels every underlying per-partition KafkaFuture") {
+    val names = List("orders", "payments", "shipments")
+    val pendingOffsets = names.map { name =>
+      new TopicPartition(name, 0) -> new KafkaFutureImpl[ListOffsetsResult.ListOffsetsResultInfo]()
+    }.toMap
+    val called = new CompletableFuture[Unit]()
+
+    val client = StubAdmin {
+      case ("listTopics", _) =>
+        KuiTopicAdminResults.listTopics(
+          names.map(name => name -> new TopicListing(name, Uuid.randomUuid(), false)).toMap.asJava
+        )
+      case ("describeTopics", (asked: TopicCollection.TopicNameCollection) :: _) =>
+        KuiTopicAdminResults.describeTopics(
+          asked.topicNames.asScala.toList
+            .map(name => name -> KafkaFuture.completedFuture(description(name, Uuid.ZERO_UUID)))
+            .toMap
+            .asJava
+        )
+      case ("listOffsets", _) =>
+        val _ = called.complete(())
+        new ListOffsetsResult(
+          pendingOffsets.map { case (tp, fut) =>
+            tp -> (fut: KafkaFuture[ListOffsetsResult.ListOffsetsResultInfo])
+          }.asJava
+        )
+    }
+
+    for {
+      (admin, _) <- adminOver(client)
+      fiber <- admin.scrape(cluster).start
+      _ <- IO.fromCompletableFuture(IO.pure(called))
+      _ <- fiber.cancel
+    } yield assert(
+      pendingOffsets.values.forall(_.isCancelled),
+      s"cancelling scrape during listOffsets left per-partition futures pending: $pendingOffsets"
+    )
+  }
+
+  test("cancelling config cancels the underlying describeConfigs per-resource KafkaFuture") {
+    val pendingConfig = new KafkaFutureImpl[Config]()
+    val called = new CompletableFuture[Unit]()
+    val resource = new ConfigResource(ConfigResource.Type.TOPIC, "orders")
+
+    val client = StubAdmin { case ("describeConfigs", _) =>
+      val _ = called.complete(())
+      KuiTopicAdminResults.describeConfigs(
+        Map(resource -> (pendingConfig: KafkaFuture[Config])).asJava
+      )
+    }
+
+    for {
+      (admin, _) <- adminOver(client)
+      fiber <- admin.config(cluster, TopicName.unsafe("orders")).start
+      _ <- IO.fromCompletableFuture(IO.pure(called))
+      _ <- fiber.cancel
+    } yield assert(
+      pendingConfig.isCancelled,
+      "cancelling config left the underlying describeConfigs resource future pending"
+    )
+  }
+
+  test("failing logger does not break KafkaTopicAdmin totality or diagnostic/fallback paths") {
+    val failingLogger = new FailingStructuredLogger[IO](new IllegalStateException("log disk full"))
+    val broker2 = new Node(2, "broker-2.example", 9092)
+    val malformedOrders = new TopicDescription(
+      "orders",
+      false,
+      List(
+        new org.apache.kafka.common.TopicPartitionInfo(0, broker, List(broker).asJava, List(broker).asJava),
+        new org.apache.kafka.common.TopicPartitionInfo(
+          1,
+          broker,
+          List(broker).asJava,
+          List(broker, broker2).asJava
+        )
+      ).asJava,
+      java.util.Set.of[org.apache.kafka.common.acl.AclOperation](),
+      Uuid.ZERO_UUID
+    )
+
+    val scrapeClient = StubAdmin {
+      case ("listTopics", _) =>
+        KuiTopicAdminResults.listTopics(
+          Map(
+            "orders" -> new TopicListing("orders", Uuid.randomUuid(), false),
+            "secret" -> new TopicListing("secret", Uuid.randomUuid(), false),
+            "bad/topic" -> new TopicListing("bad/topic", Uuid.randomUuid(), false)
+          ).asJava
+        )
+      case ("describeTopics", (asked: TopicCollection.TopicNameCollection) :: _) =>
+        KuiTopicAdminResults.describeTopics(
+          asked.topicNames.asScala.toList
+            .map {
+              case "secret" =>
+                "secret" -> KuiTopicAdminResults.failed[TopicDescription](
+                  new TopicAuthorizationException("no acl")
+                )
+              case _ => "orders" -> KafkaFuture.completedFuture(malformedOrders)
+            }
+            .toMap
+            .asJava
+        )
+      case ("listOffsets", _) =>
+        throw new TimeoutException("listOffsets unavailable")
+      case ("describeLogDirs", _) =>
+        throw new TimeoutException("logDirs unavailable")
+      case ("describeConfigs", (asked: java.util.Collection[?]) :: _) =>
+        KuiTopicAdminResults.describeConfigs(
+          asked.asScala.toList
+            .collect { case resource: ConfigResource => resource }
+            .map(r => r -> KuiTopicAdminResults.failed[Config](new TopicAuthorizationException("no acl")))
+            .toMap
+            .asJava
+        )
+    }
+
+    val failingClient = StubAdmin { case ("describeTopics", _) =>
+      KuiTopicAdminResults.describeTopics(
+        Map(
+          "missing" -> KuiTopicAdminResults.failed[TopicDescription](
+            new UnknownTopicOrPartitionException("x")
+          )
+        ).asJava
+      )
+    }
+
+    for {
+      scrapePool <- RecordingAdminPool(scrapeClient)
+      scrapeAdmin = new KafkaTopicAdmin[IO](scrapePool, _ => Some(connection), "__", failingLogger)
+      scraped <- scrapeAdmin.scrape(cluster)
+      detailed <- scrapeAdmin.detail(cluster, TopicName.unsafe("orders"))
+      failPool <- RecordingAdminPool(failingClient)
+      failAdmin = new KafkaTopicAdmin[IO](failPool, _ => Some(connection), "__", failingLogger)
+      missing <- failAdmin.detail(cluster, TopicName.unsafe("missing"))
+    } yield {
+      val result = scraped.toOption.getOrElse(fail(s"scrape failed under failing logger: $scraped"))
+      assertEquals(result.topics.map(_.name), List(TopicName.unsafe("orders")))
+      assertEquals(result.topics.head.cleanupPolicy, None)
+      assertEquals(result.incomplete.keySet, Set(TopicName.unsafe("secret")))
+      assertEquals(detailed.map(_.cleanupPolicy), Right(None))
+      assertEquals(missing, Left(TopicError.NotFound(TopicName.unsafe("missing"))))
     }
   }
 }

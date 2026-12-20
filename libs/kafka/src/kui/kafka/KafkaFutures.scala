@@ -31,25 +31,29 @@ object KafkaFutures {
     * request holding a slot on that single thread.
     */
   def fromFuture[F[_]: Async, A](make: F[KafkaFuture[A]]): F[A] =
-    make.flatMap { future =>
-      Async[F].async[A] { callback =>
-        Async[F].delay {
-          // `whenComplete` returns a new future; the callback is registered on `future` itself,
-          // which is the one cancellation has to reach.
-          val _ = future.whenComplete { (value, failure) =>
-            Option(failure) match {
-              case Some(thrown) => callback(Left(unwrap(thrown)))
-              case None => callback(Right(value))
+    Resource
+      .makeCase(make) {
+        case (_, Resource.ExitCase.Succeeded) => Async[F].unit
+        case (future, Resource.ExitCase.Errored(_) | Resource.ExitCase.Canceled) =>
+          cancelIfPending(future)
+      }
+      .use { future =>
+        Async[F].async[A] { callback =>
+          Async[F].delay {
+            // `whenComplete` returns a new future; the callback is registered on `future` itself,
+            // which is the one cancellation has to reach.
+            val _ = future.whenComplete { (value, failure) =>
+              Option(failure) match {
+                case Some(thrown) => callback(Left(unwrap(thrown)))
+                case None => callback(Right(value))
+              }
             }
-          }
 
-          // The finaliser cats-effect runs if the fiber is cancelled while the future is pending.
-          Some(Async[F].delay {
-            val _ = future.cancel(true)
-          })
+            // The finaliser cats-effect runs if the fiber is cancelled while the future is pending.
+            Some(cancelIfPending(future))
+          }
         }
       }
-    }
 
   /** As `fromFuture`, but a `null` result becomes `None` rather than a `NullPointerException` three frames
     * away.
@@ -80,14 +84,16 @@ object KafkaFutures {
       }
       .use(use)
 
+  private def cancelIfPending[F[_]: Async](future: KafkaFuture[?]): F[Unit] =
+    Async[F].delay(cancelOne(future))
+
   private def cancelPending[F[_]: Async](futures: Iterable[KafkaFuture[?]]): F[Unit] =
-    Async[F].delay {
-      futures.foreach { future =>
-        Option(future).foreach { current =>
-          if !current.isDone then {
-            val _ = current.cancel(true)
-          }
-        }
+    Async[F].delay(futures.foreach(cancelOne))
+
+  private def cancelOne(future: KafkaFuture[?]): Unit =
+    Option(future).foreach { current =>
+      if !current.isDone then {
+        val _ = current.cancel(true)
       }
     }
 

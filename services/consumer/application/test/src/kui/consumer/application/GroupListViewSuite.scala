@@ -226,4 +226,39 @@ final class GroupListViewSuite extends KuiIOSuite {
     assertEquals(page.items.map(_.groupId.value), List("shipping", "orders"))
     assertEquals(page.totalItems, Some(4L))
   }
+
+  test("unfilteredAndFilteredIdPagingThroughUseCaseMatchesApplyQueryInBothDirections") {
+    val snapshotRows =
+      rows.map(r => r.copy(completeness = r.completeness.withoutMembers.withoutCommittedOffsets))
+    val queries = List(
+      GroupQuery.Default.copy(page = 1, pageSize = 2),
+      GroupQuery.Default.copy(page = 2, pageSize = 2),
+      GroupQuery.Default.copy(page = 3, pageSize = 2),
+      GroupQuery.Default.copy(descending = true, page = 1, pageSize = 2),
+      GroupQuery.Default.copy(descending = true, page = 2, pageSize = 2),
+      GroupQuery.Default.copy(descending = true, page = 1, pageSize = 3),
+      GroupQuery.Default.copy(descending = true, page = 2, pageSize = 3),
+      GroupQuery.Default.copy(sort = GroupSortField.Members, descending = true, page = 1, pageSize = 2),
+      GroupQuery.Default.copy(states = Set(GroupState.Stable), descending = true, page = 1, pageSize = 1)
+    )
+
+    queries.foldLeft(IO.unit) { (acc, q) =>
+      acc >>
+        viewOf(q).map { view =>
+          assertEquals(
+            view.page,
+            GroupListUseCase.applyQuery(snapshotRows, q, index),
+            clue = s"unfiltered $q"
+          )
+        } >>
+        viewOf(q, Some(notShipping)).map { view =>
+          val visibleRows = snapshotRows.filter(r => notShipping(r.groupId.value))
+          assertEquals(
+            view.page,
+            GroupListUseCase.applyQuery(visibleRows, q, index),
+            clue = s"filtered $q"
+          )
+        }
+    }
+  }
 }

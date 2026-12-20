@@ -4,7 +4,7 @@ import cats.data.NonEmptyList
 import cats.effect.{IO, Ref, Resource}
 import cats.syntax.all.*
 
-import kui.cache.{BoundedCache, CacheMetrics}
+import kui.cache.{BoundedCache, CacheMetrics, TypedBoundedCache}
 import kui.config.SafeUrl
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, TopicName}
@@ -70,7 +70,13 @@ final class SchemaRegistrySerdeSuite extends KuiIOSuite {
 
   private def serde(registry: SchemaRegistry[IO]): Resource[IO, Serde[IO]] =
     BoundedCache
-      .make[IO, java.lang.Integer, ParsedSchema]("test.parsed", cluster, 64L, None, CacheMetrics.noop[IO])
+      .makeEither[IO, java.lang.Integer, String, ParsedSchema](
+        "test.parsed",
+        cluster,
+        64L,
+        None,
+        CacheMetrics.noop[IO]
+      )
       .map(parsed => SchemaRegistrySerde[IO](registry, parsed))
 
   private def avroRecord(id: String): Array[Byte] = {
@@ -114,7 +120,7 @@ final class SchemaRegistrySerdeSuite extends KuiIOSuite {
         )
         .flatMap(cached =>
           BoundedCache
-            .make[IO, java.lang.Integer, ParsedSchema](
+            .makeEither[IO, java.lang.Integer, String, ParsedSchema](
               "test.parsed",
               cluster,
               64L,
@@ -182,27 +188,32 @@ final class SchemaRegistrySerdeSuite extends KuiIOSuite {
     }
   }
 
-  /** A parsed-schema cache that counts the loads it actually runs, and refuses `get`/`put` outright: the
-    * serde must read through `getOrLoad`, which is the only path that coalesces concurrent misses.
+  /** A parsed-schema cache that counts the loads it actually runs, and refuses `get`/`put`/`getOrLoad`
+    * outright: the serde must read through `getOrLoadEither`, which coalesces concurrent misses with typed
+    * parse failures.
     */
   private def countingCache(
-      underlying: BoundedCache[IO, java.lang.Integer, ParsedSchema],
+      underlying: TypedBoundedCache[IO, java.lang.Integer, String, ParsedSchema],
       loads: Ref[IO, Int]
-  ): BoundedCache[IO, java.lang.Integer, ParsedSchema] =
-    new BoundedCache[IO, java.lang.Integer, ParsedSchema] {
+  ): TypedBoundedCache[IO, java.lang.Integer, String, ParsedSchema] =
+    new TypedBoundedCache[IO, java.lang.Integer, String, ParsedSchema] {
       def get(key: java.lang.Integer): IO[Option[ParsedSchema]] =
-        IO.raiseError(new AssertionError("the serde used get instead of getOrLoad"))
+        IO.raiseError(new AssertionError("the serde used get instead of getOrLoadEither"))
       def getOrLoad(key: java.lang.Integer)(load: => IO[ParsedSchema]): IO[ParsedSchema] =
-        underlying.getOrLoad(key)(loads.update(_ + 1) *> load)
+        IO.raiseError(new AssertionError("the serde used getOrLoad instead of getOrLoadEither"))
+      def getOrLoadEither(key: java.lang.Integer)(
+          load: => IO[Either[String, ParsedSchema]]
+      ): IO[Either[String, ParsedSchema]] =
+        underlying.getOrLoadEither(key)(loads.update(_ + 1) *> load)
       def put(key: java.lang.Integer, value: ParsedSchema): IO[Unit] =
-        IO.raiseError(new AssertionError("the serde used put instead of getOrLoad"))
+        IO.raiseError(new AssertionError("the serde used put instead of getOrLoadEither"))
       def invalidate(key: java.lang.Integer): IO[Unit] = underlying.invalidate(key)
       def invalidateAll: IO[Unit] = underlying.invalidateAll
       def stats: IO[kui.cache.CacheStats] = underlying.stats
     }
 
-  private def parsedCache: Resource[IO, BoundedCache[IO, java.lang.Integer, ParsedSchema]] =
-    BoundedCache.make[IO, java.lang.Integer, ParsedSchema](
+  private def parsedCache: Resource[IO, TypedBoundedCache[IO, java.lang.Integer, String, ParsedSchema]] =
+    BoundedCache.makeEither[IO, java.lang.Integer, String, ParsedSchema](
       "test.parsed",
       cluster,
       64L,
@@ -540,6 +551,35 @@ final class SchemaRegistrySerdeSuite extends KuiIOSuite {
       assertEquals(compatApply.reason, SerializeFailureReason.Validation)
       assertEquals(compatApply.toKuiError, ApplicationError.Invalid("bad payload", Nil))
       assertEquals(compatApply.copy(cause = "updated").toKuiError, ApplicationError.Invalid("updated", Nil))
+    }
+  }
+
+  test("SchemaRegistrySerde remains source-compatible with a plain BoundedCache without caching failures") {
+    val broken =
+      RegistrySchema(25, SchemaType.Avro, """{"type":"record","name":"Broken","fields":[{"name":1}]}""")
+    val badRecord = WireFormat.frame(25, Array[Byte](2, 'x'.toByte))
+
+    for {
+      calls <- Ref.of[IO, Int](0)
+      reg = fake(Map(11 -> avroSchema, 25 -> broken), Map.empty, calls)
+      outcome <- BoundedCache
+        .make[IO, java.lang.Integer, ParsedSchema]("test.plain", cluster, 64L, None, CacheMetrics.noop[IO])
+        .use { plainCache =>
+          val compatSerde = SchemaRegistrySerde[IO](reg, plainCache)
+          compatSerde.deserializer(topic, Target.Value).flatMap { decoder =>
+            for {
+              ok <- decoder.deserialize(Nil, avroRecord("compat-1"))
+              bad <- decoder.deserialize(Nil, badRecord)
+              cachedGood <- plainCache.get(java.lang.Integer.valueOf(11))
+              cachedBad <- plainCache.get(java.lang.Integer.valueOf(25))
+            } yield (ok, bad, cachedGood, cachedBad)
+          }
+        }
+    } yield {
+      assertEquals(outcome._1.map(_.text), Right("""{"id":"compat-1"}"""))
+      assert(outcome._2.isLeft, outcome._2.toString)
+      assert(outcome._3.isDefined)
+      assertEquals(outcome._4, None)
     }
   }
 }

@@ -13,11 +13,12 @@ import sttp.tapir.server.ServerEndpoint
 import kui.alerts.application.{AlertStore, AlertUseCases}
 import kui.alerts.contract.dto.*
 import kui.alerts.contract.{AlertsEndpoints, AlertsStreamEndpoint}
+import kui.contracts.sse.SseEventName
 import kui.contracts.{ErrorEnvelope, Section}
 import kui.http.sse.{Sse, SseConfig, SseEvent}
 import kui.kernel.error.KuiError
 import kui.kernel.{ClusterId, CorrelationId}
-import kui.observability.{Correlation, Telemetry}
+import kui.observability.{ContextKeys, Correlation, MetricNames, Telemetry}
 import kui.security.Principal
 
 /** The two JSON routes, bound to use cases.
@@ -189,8 +190,9 @@ object AlertsRoutes {
                   .evalMap {
                     case Right(change) => frame(change.cluster, change.openCount, change.at).pure[F]
                     case Left(error) =>
-                      Clock[F].realTimeInstant
-                        .map(now => SseEvent.error(ErrorEnvelope.of(error, correlationId, now)))
+                      logStreamError(logger, correlationId, error) *>
+                        Clock[F].realTimeInstant
+                          .map(now => SseEvent.error(ErrorEnvelope.of(error, correlationId, now)))
                   }
                   .takeThrough(!_.isTerminal)
 
@@ -229,7 +231,13 @@ object AlertsRoutes {
           .encode(
             wrap(
               Sse.withErrorEvent(
-                changes[F](store, cluster, principal, correlationId),
+                changesWith[F](
+                  store,
+                  cluster,
+                  principal,
+                  correlationId,
+                  logStreamError(logger, correlationId, _)
+                ),
                 correlationId,
                 logger,
                 AlertsStreamEndpoint.EventName
@@ -274,6 +282,15 @@ object AlertsRoutes {
       cluster: ClusterId,
       principal: Principal,
       correlationId: CorrelationId
+  ): Stream[F, SseEvent] =
+    changesWith[F](store, cluster, principal, correlationId, _ => Async[F].unit)
+
+  private def changesWith[F[_]: Async](
+      store: AlertStore[F],
+      cluster: ClusterId,
+      principal: Principal,
+      correlationId: CorrelationId,
+      onError: KuiError => F[Unit]
   ): Stream[F, SseEvent] = {
     val _ = principal
     store.changes
@@ -282,12 +299,36 @@ object AlertsRoutes {
         for {
           now <- Clock[F].realTimeInstant
           openCount <- store.openCountResult(changed)
-        } yield openCount.fold(
-          error => SseEvent.error(ErrorEnvelope.of(error, correlationId, now)),
-          count => frame(changed, count, now)
-        )
+          event <- openCount match {
+            case Left(error) =>
+              onError(error).as(SseEvent.error(ErrorEnvelope.of(error, correlationId, now)))
+            case Right(count) =>
+              frame(changed, count, now).pure[F]
+          }
+        } yield event
       )
       .takeThrough(!_.isTerminal)
+  }
+
+  private def logStreamError[F[_]: Async](
+      logger: StructuredLogger[F],
+      correlationId: CorrelationId,
+      error: KuiError
+  ): F[Unit] = {
+    val context = Map(
+      "error.code" -> error.code.wire,
+      ContextKeys.CorrelationId -> correlationId.value,
+      MetricNames.Attr.Stream -> AlertsStreamEndpoint.EventName
+    )
+    val message =
+      s"the ${AlertsStreamEndpoint.EventName} stream failed with ${error.code.wire} and was ended with an " +
+        s"${SseEventName.Error} event"
+    Async[F]
+      .defer(
+        if error.code.httpStatus >= 500 then logger.error(context)(message)
+        else logger.warn(context)(message)
+      )
+      .handleError(_ => ())
   }
 
   private def frame(cluster: ClusterId, openCount: Int, at: Instant): SseEvent =

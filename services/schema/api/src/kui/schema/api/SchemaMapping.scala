@@ -164,6 +164,35 @@ object SchemaMapping {
     else Right(subject)
   }
 
+  private val MaxReflectedInputLength: Int = 64
+
+  private val SupportedLevels: String = CompatibilityLevel.values.map(_.wire).mkString(", ")
+
+  private def isControlChar(c: Char): Boolean =
+    Character.isISOControl(c) || c == '\u2028' || c == '\u2029'
+
+  /** Bounds and sanitizes raw user input before reflecting it into a validation error message. */
+  private def sanitizeReflectedInput(raw: String): String = {
+    val truncated = raw.length > MaxReflectedInputLength
+    val needsSanitize = truncated || raw.exists(isControlChar)
+    if !needsSanitize then raw
+    else {
+      val rawLimit = if truncated then MaxReflectedInputLength - 3 else raw.length
+      val limit =
+        if truncated && rawLimit > 0 && Character.isHighSurrogate(raw.charAt(rawLimit - 1)) then rawLimit - 1
+        else rawLimit
+      val sb = new java.lang.StringBuilder(if truncated then MaxReflectedInputLength else limit)
+      0.until(limit).foreach { i =>
+        val c = raw.charAt(i)
+        val _ = sb.append(if isControlChar(c) then '?' else c)
+      }
+      if truncated then {
+        val _ = sb.append("...")
+      }
+      sb.toString
+    }
+  }
+
   /** The version path segment as a selector.
     *
     * A segment that is neither a number nor `latest` is a `400` naming both, and deliberately not a silent
@@ -171,7 +200,16 @@ object SchemaMapping {
     * wrong document with nothing anywhere saying so.
     */
   def version(raw: String): Either[KuiError, VersionSelector] =
-    VersionSelector.parse(raw).left.map(message => ApplicationError.Invalid(message, Nil))
+    VersionSelector.parse(raw).left.map { domainMessage =>
+      val trimmed = raw.trim
+      val message =
+        if trimmed.toIntOption.isDefined then domainMessage
+        else s"'${sanitizeReflectedInput(trimmed)}' is neither a version number nor the word 'latest'"
+      ApplicationError.Invalid(
+        message,
+        List(FieldError.of("version", "must be a positive integer or 'latest'"))
+      )
+    }
 
   /** A requested compatibility level, refused with the list of the seven KUI knows.
     *
@@ -181,13 +219,13 @@ object SchemaMapping {
   def level(raw: String): Either[KuiError, CompatibilityLevel] =
     CompatibilityLevel
       .fromWire(raw)
-      .toRight(
+      .toRight {
+        val rendered = sanitizeReflectedInput(raw)
         ApplicationError.Invalid(
-          s"'$raw' is not a compatibility level; the levels are " +
-            CompatibilityLevel.values.map(_.wire).mkString(", "),
-          Nil
+          s"'$rendered' is not a compatibility level; the levels are $SupportedLevels",
+          List(FieldError.of("level", s"must be one of $SupportedLevels"))
         )
-      )
+      }
 
   /** Validates every schema reference in a request body instead of silently dropping malformed entries. */
   def references(dtos: List[SchemaReferenceDto]): Either[KuiError, List[SchemaReference]] =

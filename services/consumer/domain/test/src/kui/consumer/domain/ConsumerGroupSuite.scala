@@ -67,8 +67,25 @@ final class ConsumerGroupSuite extends FunSuite {
   test("a topic subscription totals its own partitions and says how many it left out") {
     val subscription = TopicSubscription(Orders, List(state(0, Some(90L)), state(1, None)))
 
+    assertEquals(subscription.lagTotal, LagMath.LagTotal(Some(10L), counted = 1, excluded = 1))
     assertEquals(subscription.totalLag, Some(10L))
     assertEquals(subscription.excludedPartitions, 1)
+  }
+
+  test("ConsumerGroup.summary counts partitions across multiple topics and excludes unknown lags") {
+    val payments = kui.kernel.TopicName.unsafe("payments")
+    val multiTopic = stableGroup.copy(
+      subscriptions = List(
+        TopicSubscription(Orders, List(state(0, Some(90L)), state(1, None))),
+        TopicSubscription(payments, List(state(0, Some(75L)), state(1, Some(100L)), state(2, None)))
+      )
+    )
+    val summary = multiTopic.summary
+
+    assertEquals(multiTopic.lagTotal, LagMath.LagTotal(Some(35L), counted = 3, excluded = 2))
+    assertEquals(summary.topicCount, 2)
+    assertEquals(summary.partitionCount, 5)
+    assertEquals(summary.totalLag, Some(35L))
   }
 
   test("completeness distinguishes an empty answer from a refused question") {

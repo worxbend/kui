@@ -10,12 +10,17 @@ import scala.concurrent.duration.DurationInt
 
 import cats.data.NonEmptyList
 import cats.effect.IO
-import cats.effect.kernel.Resource
+import cats.effect.kernel.{Ref, Resource}
+import cats.effect.std.CyclicBarrier
+import cats.effect.testkit.TestControl
 import cats.syntax.all.*
 import com.sun.net.httpserver.{HttpExchange, HttpServer}
+import fs2.Stream
+import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.*
 import sttp.client4.httpclient.fs2.HttpClientFs2Backend
 import sttp.model.Uri
+import sttp.tapir.{Endpoint, PublicEndpoint}
 
 import kui.cluster.api.ClusterApi
 import kui.cluster.app.ClusterServiceConfig
@@ -42,19 +47,23 @@ import kui.config.{
   UpstreamServiceConfig,
   UrlPolicy
 }
+import kui.contracts.ErrorEnvelope
 import kui.gateway.api.routing.ContractRouting
 import kui.gateway.app.GatewayServer
+import kui.gateway.application.client.{CallContext, ServiceClient}
 import kui.http.KuiServer
+import kui.http.sse.SseEvent
+import kui.http.upstream.CircuitEvent
 import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, ClusterSecurity}
-import kui.kernel.error.ErrorCode
+import kui.kernel.error.{ErrorCode, KuiError}
 import kui.kernel.{ClusterId, Host, Port, PositiveInt, Secret, ServiceId, Subject, TopicName}
 import kui.message.api.MessageApi
 import kui.message.contract.{MessageMutationEndpoints, ProduceRequestDto}
 import kui.observability.Telemetry
 import kui.schema.api.SchemaApi
 import kui.schema.contract.SchemaEndpoints
-import kui.security.PrincipalCodec
 import kui.security.rbac.{DefaultRole, RbacPolicy}
+import kui.security.{PrincipalCodec, SignedPrincipal}
 import kui.serde.SerdeName
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
@@ -901,6 +910,113 @@ final class AllInOneWiringSuite extends KuiIOSuite {
           assert(devOutcome._2 > 0)
           assert(devOutcome._3 > 0)
         }
+    }
+  }
+
+  test(
+    "assembleWithProfiles tears down all 9 sibling services concurrently while preserving outer lifecycle order"
+  ) {
+    val siblingIds = AllInOneWiring.Services.filterNot(_ == ClusterApi.Id)
+    assertEquals(siblingIds.size, 9)
+
+    def dummyClient(id: ServiceId): ServiceClient[IO] =
+      new ServiceClient[IO] {
+        val service: ServiceId = id
+        def circuitStates: Stream[IO, CircuitEvent] = Stream.empty
+        def call[I, O](endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, O, Any], input: I)(
+            ctx: CallContext
+        ): IO[Either[KuiError, O]] = IO.raiseError(new UnsupportedOperationException)
+        def callPublic[I, O](endpoint: PublicEndpoint[I, ErrorEnvelope, O, Any], input: I)(
+            ctx: CallContext
+        ): IO[Either[KuiError, O]] = IO.raiseError(new UnsupportedOperationException)
+        def stream[I](
+            endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, Stream[IO, Byte], Fs2Streams[IO]],
+            input: I
+        )(ctx: CallContext): Stream[IO, SseEvent] = Stream.empty
+      }
+
+    val perServiceRelease = 5.seconds
+
+    val program = for {
+      events <- Ref.of[IO, List[String]](Nil)
+      barrier <- CyclicBarrier[IO](siblingIds.size)
+      record = (event: String) => events.update(_ :+ event)
+      clusterRes = Resource.make(record("cluster:acquire").as(ClusterApi.Id))(_ =>
+        record("cluster:release-start") *> record("cluster:released")
+      )
+      profilesRes = (_: ServiceId) =>
+        Resource.make(record("profiles:acquire").as("profiles"))(_ =>
+          record("profiles:release-start") *> record("profiles:released")
+        )
+      siblingsRes = (_: String) =>
+        siblingIds.map { id =>
+          Resource.make(record(s"sibling:${id.value}:acquire").as(dummyClient(id)))(_ =>
+            record(s"sibling:${id.value}:release-start") *>
+              // All 9 sibling finalizers must run concurrently to cross this barrier;
+              // sequential teardown would deadlock and exceed AllInOne.DrainTimeout (15s).
+              barrier.await *>
+              IO.sleep(perServiceRelease) *>
+              record(s"sibling:${id.value}:released")
+          )
+        }
+      wired = AllInOneWiring
+        .assembleWithProfiles[IO, ServiceId, String](
+          acquireCluster = clusterRes,
+          clusterClientOf = dummyClient,
+          acquireProfiles = profilesRes,
+          siblingResources = siblingsRes
+        )
+        .flatMap { case (clients, _) =>
+          Resource.make(record("gateway:acquire").as(clients))(_ =>
+            record("gateway:release-start") *> record("gateway:released")
+          )
+        }
+      startShutdown <- Ref.of[IO, scala.concurrent.duration.FiniteDuration](0.seconds)
+      wiredIds <- wired.use(clients => IO.monotonic.flatMap(startShutdown.set).as(clients.all.map(_.service)))
+      endShutdown <- IO.monotonic
+      startedAt <- startShutdown.get
+      log <- events.get
+    } yield (wiredIds, endShutdown - startedAt, log)
+
+    TestControl.executeEmbed(program).map { case (wiredIds, teardownElapsed, log) =>
+      assertEquals(wiredIds, AllInOneWiring.Services)
+      assertEquals(
+        teardownElapsed,
+        perServiceRelease,
+        s"parallel teardown of 9 siblings must take max(release_i)=$perServiceRelease (< ${AllInOne.DrainTimeout}), got $teardownElapsed"
+      )
+      assert(teardownElapsed < AllInOne.DrainTimeout)
+
+      val gatewayReleased = log.indexOf("gateway:released")
+      val siblingReleaseStarts = siblingIds.map(id => log.indexOf(s"sibling:${id.value}:release-start"))
+      val siblingReleased = siblingIds.map(id => log.indexOf(s"sibling:${id.value}:released"))
+      val profilesReleaseStart = log.indexOf("profiles:release-start")
+      val profilesReleased = log.indexOf("profiles:released")
+      val clusterReleaseStart = log.indexOf("cluster:release-start")
+
+      assert(gatewayReleased >= 0, s"missing gateway:released in $log")
+      assert(
+        siblingReleaseStarts.forall(_ > gatewayReleased),
+        s"gateway must finish stopping before any sibling starts stopping: $log"
+      )
+      assert(
+        siblingReleased.forall(_ < profilesReleaseStart),
+        s"all 9 siblings must finish stopping before collectorProfiles stops: $log"
+      )
+      assert(
+        profilesReleased < clusterReleaseStart,
+        s"collectorProfiles must finish stopping before clusterService stops: $log"
+      )
+    }
+  }
+
+  test("composeConcurrently handles empty and singleton resource lists cleanly") {
+    for {
+      empty <- AllInOneWiring.composeConcurrently[IO, Int](Nil).use(IO.pure)
+      single <- AllInOneWiring.composeConcurrently[IO, Int](List(Resource.pure[IO, Int](42))).use(IO.pure)
+    } yield {
+      assertEquals(empty, Nil)
+      assertEquals(single, List(42))
     }
   }
 }

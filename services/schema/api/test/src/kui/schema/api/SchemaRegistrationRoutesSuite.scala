@@ -959,4 +959,80 @@ final class SchemaRegistrationRoutesSuite extends KuiIOSuite {
       }
     }
   }
+
+  test(
+    "invalid compatibility level and version bound reflected input, strip controls, and populate FieldErrors"
+  ) {
+    val hugeLevel = "L" * 120
+    val ctrlLevel = "BAD\r\n\u001b\u2028\u2029LEVEL"
+    val hugeVersion = "v" * 120
+    val proposal = CompatibilityCheckRequest(
+      schemaType = "AVRO",
+      definition = request.definition,
+      references = Nil
+    )
+
+    val surrLevel = SchemaMapping.level(("a" * 60) + "\uD83D\uDE00" + "trailing")
+    val surrMsg = surrLevel.left.toOption.map(_.message).getOrElse(fail("expected Left"))
+    assert(surrMsg.contains("..."), surrMsg)
+    0.until(surrMsg.length).foreach { i =>
+      if Character.isHighSurrogate(surrMsg.charAt(i)) then
+        assert(i + 1 < surrMsg.length && Character.isLowSurrogate(surrMsg.charAt(i + 1)))
+    }
+
+    server().use { (backend, _, _) =>
+      for {
+        hugeCompat <- putCompat(backend, globalCompatPath(cluster), hugeLevel, roles = Set.empty)
+        ctrlCompat <- putCompat(backend, subjectCompatPath(cluster), ctrlLevel, roles = Set.empty)
+        hugeVerCheck <- checkPost(
+          backend,
+          s"/internal/v1/clusters/${cluster.value}/schemas/subjects/${orders.value}/versions/$hugeVersion/compatibility",
+          proposal
+        )
+        emptyDefCheck <- checkPost(
+          backend,
+          compatibilityPath(cluster),
+          proposal.copy(definition = "   ")
+        )
+      } yield {
+        assertEquals(hugeCompat.code.code, 400, hugeCompat.body)
+        val hugeCompatCursor = body(hugeCompat).hcursor
+        val hugeCompatMsg = hugeCompatCursor.get[String]("message").getOrElse(fail(hugeCompat.body))
+        assertEquals(
+          hugeCompatCursor.downField("details").downN(0).get[Option[String]]("field"),
+          Right(Some("level"))
+        )
+        assert(!hugeCompatMsg.contains(hugeLevel), hugeCompatMsg)
+        assert(hugeCompatMsg.contains(("L" * 61) + "..."), hugeCompatMsg)
+
+        assertEquals(ctrlCompat.code.code, 400, ctrlCompat.body)
+        val ctrlCompatCursor = body(ctrlCompat).hcursor
+        val ctrlCompatMsg = ctrlCompatCursor.get[String]("message").getOrElse(fail(ctrlCompat.body))
+        assertEquals(
+          ctrlCompatCursor.downField("details").downN(0).get[Option[String]]("field"),
+          Right(Some("level"))
+        )
+        assert(
+          !ctrlCompatMsg.exists(c => Character.isISOControl(c) || c == '\u2028' || c == '\u2029'),
+          ctrlCompatMsg
+        )
+
+        assertEquals(hugeVerCheck.code.code, 400, hugeVerCheck.body)
+        val hugeVerCursor = body(hugeVerCheck).hcursor
+        val hugeVerMsg = hugeVerCursor.get[String]("message").getOrElse(fail(hugeVerCheck.body))
+        assertEquals(
+          hugeVerCursor.downField("details").downN(0).get[Option[String]]("field"),
+          Right(Some("version"))
+        )
+        assert(!hugeVerMsg.contains(hugeVersion), hugeVerMsg)
+        assert(hugeVerMsg.contains(("v" * 61) + "..."), hugeVerMsg)
+
+        assertEquals(emptyDefCheck.code.code, 400, emptyDefCheck.body)
+        assertEquals(
+          body(emptyDefCheck).hcursor.downField("details").downN(0).get[Option[String]]("field"),
+          Right(Some("definition"))
+        )
+      }
+    }
+  }
 }

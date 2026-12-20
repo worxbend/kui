@@ -2,7 +2,7 @@ package kui.topic.infrastructure
 
 import java.time.Instant
 
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 import cats.effect.kernel.{Clock, Concurrent, Outcome, Ref, Resource, Temporal}
 import cats.effect.std.Supervisor
@@ -45,6 +45,11 @@ object LiveTopicSnapshots {
     */
   val Name: String = "topic.list"
 
+  /** Upper bound for how long `onTimeout` recovery work may run inside `scrapeWithTimeoutHook` so a stuck
+    * invalidation or logger cannot stall a scrape loop or shutdown teardown beyond `DrainTimeout`.
+    */
+  private[infrastructure] val MaxTimeoutHookBudget: FiniteDuration = 5.seconds
+
   private[infrastructure] enum RefreshState {
     case Idle
     case Running
@@ -86,7 +91,7 @@ object LiveTopicSnapshots {
       onScrapeTimeout: ClusterId => F[Unit]
   ): Resource[F, TopicSnapshots[F]] =
     for {
-      cells <- clusters.traverse(cluster =>
+      cells <- allocateCellsConcurrently(clusters.toVector)(cluster =>
         // One previous-scrape reference per cluster, created with the cell and released with it. It is what
         // the produce rate is differenced against, and it is a `Ref` beside the cell rather than a read of
         // the cell itself because the load runs *inside* the cell's own construction: at the moment the
@@ -134,6 +139,27 @@ object LiveTopicSnapshots {
       supervisor <- Supervisor[F]
       states <- Resource.eval(Ref.of[F, Map[ClusterId, RefreshState]](Map.empty))
     } yield makeWith[F](cells.toMap, supervisor, states)
+
+  /** Composes per-cluster `SnapshotCell` resources concurrently via `Resource.both` so shutdown tears down
+    * every cluster's background cell in parallel rather than serializing `N` teardown waits.
+    */
+  private def allocateCellsConcurrently[F[_]: Temporal, A](
+      items: Vector[ClusterId]
+  )(
+      allocate: ClusterId => Resource[F, A]
+  ): Resource[F, List[A]] =
+    items.size match {
+      case 0 => Resource.pure[F, List[A]](Nil)
+      case 1 => allocate(items.head).map(List(_))
+      case n =>
+        val split = items.splitAt(n / 2)
+        Resource
+          .both(
+            allocateCellsConcurrently(split._1)(allocate),
+            allocateCellsConcurrently(split._2)(allocate)
+          )
+          .map { case (left, right) => left ++ right }
+    }
 
   /** The registry over cells that already exist, so a test can hand in `SnapshotCell.constant`.
     *
@@ -246,8 +272,9 @@ object LiveTopicSnapshots {
   ): F[TopicSnapshot] =
     scrapeWithTimeoutHook[F](cluster, admin, previous, scrapeTimeout, onTimeout = Temporal[F].unit)
 
-  /** Like [[scrape]], executing `onTimeout` uncancelably and best-effort when `scrapeTimeout` fires before
-    * raising `SnapshotLoadFailure(InfrastructureError.Timeout("kafka.scrape", budget.toMillis))`.
+  /** Like [[scrape]], executing `onTimeout` uncancelably, best-effort, and bounded by
+    * `budget.min(MaxTimeoutHookBudget)` when `scrapeTimeout` fires before raising
+    * `SnapshotLoadFailure(InfrastructureError.Timeout("kafka.scrape", budget.toMillis))`.
     */
   def scrapeWithTimeoutHook[F[_]: {Temporal, Clock}](
       cluster: ClusterId,
@@ -257,16 +284,19 @@ object LiveTopicSnapshots {
       onTimeout: F[Unit]
   ): F[TopicSnapshot] = {
     val rawScrape = admin.scrape(cluster)
-    val boundedScrape = scrapeTimeout.fold(rawScrape)(budget =>
+    val boundedScrape = scrapeTimeout.fold(rawScrape) { budget =>
+      val hookBudget = budget.min(MaxTimeoutHookBudget)
       Temporal[F].timeoutTo(
         rawScrape,
         budget,
-        Temporal[F].uncancelable(_ => onTimeout.attempt.void) >>
+        Temporal[F].uncancelable(_ =>
+          Temporal[F].timeoutTo(onTimeout, hookBudget, Temporal[F].unit).attempt.void
+        ) >>
           Temporal[F].raiseError(
             SnapshotLoadFailure(InfrastructureError.Timeout("kafka.scrape", budget.toMillis))
           )
       )
-    )
+    }
 
     boundedScrape.flatMap {
       case Left(failure) =>

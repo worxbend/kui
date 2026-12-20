@@ -16,7 +16,7 @@ import sttp.tapir.server.stub4.TapirStubInterpreter
 import kui.contracts.message.DecodedPayloadDto
 import kui.contracts.{ErrorEnvelope, KuiEndpoint}
 import kui.http.principal.{PrincipalVerification, RbacGuard, SecuredRoutes}
-import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
+import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, FieldError, KuiError}
 import kui.kernel.{ClusterId, Offset, PartitionId, RoleName, Secret, UserName}
 import kui.message.application.FilterUseCase
 import kui.message.contract.{
@@ -295,6 +295,80 @@ final class FilterRoutesSuite extends KuiIOSuite {
       assertEquals(forbiddenResp.code.code, 403, forbiddenResp.body)
       assertEquals(decode[ErrorEnvelope](forbiddenResp.body).map(_.code), Right(ErrorCode.Forbidden.wire))
       assertEquals(totalCalls, 1)
+    }
+  }
+
+  test(
+    "normalizeWireFields remaps filterSource to source on Invalid, FilterCompile, and InvariantViolation"
+  ) {
+    val invalid = ApplicationError.Invalid(
+      "too large",
+      List(FieldError.of("filterSource", "at most 8192 bytes"), FieldError.of("other", "unchanged"))
+    )
+    val compile = ApplicationError.FilterCompile(
+      "syntax error",
+      List(FieldError.of("filterSource", "line 1, column 10"))
+    )
+    val invariant = DomainError.InvariantViolation(
+      "bad expression",
+      List(FieldError.of("filterSource", "non-empty"))
+    )
+    val untouched = ApplicationError.NotFound("cluster", "ghost", ErrorCode.ClusterNotFound)
+
+    assertEquals(
+      FilterRoutes.normalizeWireFields(invalid).details,
+      List(FieldError.of("source", "at most 8192 bytes"), FieldError.of("other", "unchanged"))
+    )
+    assertEquals(
+      FilterRoutes.normalizeWireFields(compile).details,
+      List(FieldError.of("source", "line 1, column 10"))
+    )
+    assertEquals(
+      FilterRoutes.normalizeWireFields(invariant).details,
+      List(FieldError.of("source", "non-empty"))
+    )
+    assertEquals(FilterRoutes.normalizeWireFields(untouched), untouched)
+  }
+
+  test("registerRoute and testRoute emit JSON body field 'source' instead of internal 'filterSource'") {
+    val compileErr = ApplicationError.FilterCompile(
+      "syntax error",
+      List(FieldError.of("filterSource", "line 1, column 14: syntax error"))
+    )
+    val guardrailErr = ApplicationError.Invalid(
+      "too long",
+      List(FieldError.of("filterSource", "at most 8192 bytes"))
+    )
+    val regDto = FilterRegistrationDto("record.value.==", None)
+    val testDto = FilterTestDto("record.value.==", messageAt(Instant.parse("2026-09-06T10:00:00Z")))
+
+    val filters = new FilterUseCase[IO] {
+      def register(cluster: ClusterId, source: String): IO[Either[KuiError, String]] =
+        IO.pure(Left(compileErr))
+      def test(
+          cluster: ClusterId,
+          source: String,
+          record: FilterSample
+      ): IO[Either[KuiError, FilterVerdict]] =
+        IO.pure(Left(guardrailErr))
+    }
+
+    for {
+      backend <- backendWith(filters)
+      regResp <- signedPost(backend, registerPath, SecuredRoutes.bodyBytes(regDto), regDto.asJson.noSpaces)
+      testResp <- signedPost(backend, path, SecuredRoutes.bodyBytes(testDto), testDto.asJson.noSpaces)
+    } yield {
+      assertEquals(regResp.code.code, 400, regResp.body)
+      val regEnv = decode[ErrorEnvelope](regResp.body)
+        .fold(err => fail(s"expected ErrorEnvelope JSON: $err"), identity)
+      assertEquals(regEnv.code, ErrorCode.FilterCompile.wire)
+      assertEquals(regEnv.details.flatMap(_.field), List("source"))
+
+      assertEquals(testResp.code.code, 400, testResp.body)
+      val testEnv = decode[ErrorEnvelope](testResp.body)
+        .fold(err => fail(s"expected ErrorEnvelope JSON: $err"), identity)
+      assertEquals(testEnv.code, ErrorCode.Validation.wire)
+      assertEquals(testEnv.details.flatMap(_.field), List("source"))
     }
   }
 }

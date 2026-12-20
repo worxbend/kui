@@ -2,9 +2,9 @@ package kui.contracts.consumer
 
 import io.circe.{Codec, Decoder, Encoder}
 import sttp.tapir.CodecFormat.TextPlain
-import sttp.tapir.{Codec as TapirCodec, DecodeResult, Schema}
+import sttp.tapir.{Codec as TapirCodec, Schema}
 
-import kui.contracts.KernelDecodeFailure
+import kui.contracts.KernelSchemas
 import kui.kernel.ValidationError
 import kui.kernel.group.{GroupProtocol, GroupState, LagAnomaly, ResetTarget}
 
@@ -27,15 +27,6 @@ import kui.kernel.group.{GroupProtocol, GroupState, LagAnomaly, ResetTarget}
   */
 object GroupCodecs {
 
-  /** Turns a kernel smart constructor's answer into Tapir's, keeping the message so that `libs/http` renders
-    * the refusal as a `KUI-VALIDATION` envelope naming the parameter, rather than as a bare 400.
-    */
-  private def decoded[A](raw: String, result: Either[ValidationError, A]): DecodeResult[A] =
-    result match {
-      case Right(value) => DecodeResult.Value(value)
-      case Left(error) => DecodeResult.Error(raw, KernelDecodeFailure(error))
-    }
-
   private def circe[A](
       from: String => Either[ValidationError, A],
       wire: A => String
@@ -45,15 +36,9 @@ object GroupCodecs {
       Encoder.encodeString.contramap(wire)
     )
 
-  private def tapir[A](
-      from: String => Either[ValidationError, A],
-      wire: A => String
-  ): TapirCodec[String, A, TextPlain] =
-    TapirCodec.string.mapDecode(raw => decoded(raw, from(raw)))(wire)
-
   given Codec[GroupState] = circe(GroupState.from, _.wire)
 
-  given TapirCodec[String, GroupState, TextPlain] = tapir(GroupState.from, _.wire)
+  given TapirCodec[String, GroupState, TextPlain] = KernelSchemas.stringCodec(GroupState.from, _.wire)
 
   /** The accepted values are listed from `GroupState.All`, never typed out, so a state added to the enum is
     * documented by the act of adding it.
@@ -64,7 +49,7 @@ object GroupCodecs {
 
   given Codec[GroupProtocol] = circe(GroupProtocol.from, _.wire)
 
-  given TapirCodec[String, GroupProtocol, TextPlain] = tapir(GroupProtocol.from, _.wire)
+  given TapirCodec[String, GroupProtocol, TextPlain] = KernelSchemas.stringCodec(GroupProtocol.from, _.wire)
 
   given Schema[GroupProtocol] = Schema
     .string[GroupProtocol]
@@ -74,7 +59,7 @@ object GroupCodecs {
 
   given Codec[ResetTarget] = circe(ResetTarget.from, _.wire)
 
-  given TapirCodec[String, ResetTarget, TextPlain] = tapir(ResetTarget.from, _.wire)
+  given TapirCodec[String, ResetTarget, TextPlain] = KernelSchemas.stringCodec(ResetTarget.from, _.wire)
 
   given Schema[ResetTarget] = Schema
     .string[ResetTarget]
@@ -82,7 +67,7 @@ object GroupCodecs {
 
   given Codec[LagAnomaly] = circe(LagAnomaly.from, _.wire)
 
-  given TapirCodec[String, LagAnomaly, TextPlain] = tapir(LagAnomaly.from, _.wire)
+  given TapirCodec[String, LagAnomaly, TextPlain] = KernelSchemas.stringCodec(LagAnomaly.from, _.wire)
 
   given Schema[LagAnomaly] = Schema
     .string[LagAnomaly]

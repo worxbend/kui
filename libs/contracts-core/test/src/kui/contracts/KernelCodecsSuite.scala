@@ -399,4 +399,51 @@ final class KernelCodecsSuite extends ScalaCheckSuite {
       case other => fail(s"expected DecodingFailure for control-char SortOrder, got $other")
     }
   }
+
+  test("KernelSchemas helpers wrap validation errors and build computed/discriminated Tapir schemas") {
+    import sttp.tapir.{FieldName, Schema, SchemaType}
+
+    val err = ValidationError.Format("field", "expected", "bad")
+    assertEquals(KernelSchemas.decodeResult("ok", Right(42)), DecodeResult.Value(42))
+    assertEquals(
+      KernelSchemas.decodeResult("bad", Left(err)),
+      DecodeResult.Error("bad", KernelDecodeFailure(err))
+    )
+
+    // Non-product schemas pass through unchanged.
+    val primitive = Schema.string
+    assertEquals(
+      KernelSchemas.withComputedField(primitive, FieldName("extra"), Schema.schemaForInt)(_ => Some(1)),
+      primitive
+    )
+    assertEquals(
+      KernelSchemas.withDiscriminatorField(primitive, FieldName("status"), "active"),
+      primitive
+    )
+
+    // Discriminated coproduct builds mapping and required discriminator field.
+    final case class VariantA(value: Int)
+    val variantSchema = KernelSchemas.withDiscriminatorField(
+      Schema.derived[VariantA].name(Schema.SName("kui.test.VariantA")),
+      FieldName("kind"),
+      "a"
+    )
+    val coproductSchema = KernelSchemas.discriminatedCoproduct[VariantA](
+      name = "kui.test.Union",
+      discriminatorField = FieldName("kind"),
+      variants = List("a" -> variantSchema)
+    )(v => Some(SchemaType.SchemaWithValue(variantSchema, v)))
+
+    coproductSchema.schemaType match {
+      case cp: SchemaType.SCoproduct[VariantA] =>
+        val disc = cp.discriminator.getOrElse(fail("expected discriminator"))
+        assertEquals(disc.name, FieldName("kind"))
+        assertEquals(disc.mapping.keySet, Set("a"))
+        assertEquals(
+          cp.subtypeSchema(VariantA(1)).flatMap(_.schema.name),
+          Some(Schema.SName("kui.test.VariantA"))
+        )
+      case other => fail(s"expected SCoproduct, got $other")
+    }
+  }
 }

@@ -422,77 +422,104 @@ object ResourcePattern {
       completedBranches: List[String]
   )
 
+  final private case class Quantifier(
+      nextIndex: Int,
+      isInnerRepetition: Boolean,
+      isOuterRepetition: Boolean
+  )
+
+  private enum ScanStep {
+    case Catastrophic
+    case Continue(nextIndex: Int, stack: List[GroupFrame])
+  }
+
   private def hasCatastrophicBacktracking(raw: String): Boolean = {
     val len = raw.length
 
     @tailrec
-    def scan(index: Int, inCharClass: Boolean, classStart: Int, stack: List[GroupFrame]): Boolean =
+    def scan(index: Int, stack: List[GroupFrame]): Boolean =
       if index >= len then false
-      else if inCharClass then
-        raw.charAt(index) match {
-          case '\\' => scan(skipEscape(raw, index), inCharClass = true, classStart, stack)
-          case '^' if index == classStart => scan(index + 1, inCharClass = true, classStart + 1, stack)
-          case ']' if index > classStart => scan(index + 1, inCharClass = false, -1, stack)
-          case _ => scan(index + 1, inCharClass = true, classStart, stack)
-        }
       else
         raw.charAt(index) match {
-          case '\\' => scan(skipEscape(raw, index), inCharClass = false, -1, stack)
-          case '[' => scan(index + 1, inCharClass = true, index + 1, stack)
+          case '\\' => scan(skipEscape(raw, index), stack)
+          case '[' => scan(scanCharClass(raw, index + 1), stack)
           case '(' =>
             val bodyStart = skipGroupHeader(raw, index + 1)
             val frame = GroupFrame(hasRiskyInner = false, branchStart = bodyStart, completedBranches = Nil)
-            scan(bodyStart, inCharClass = false, -1, frame :: stack)
+            scan(bodyStart, frame :: stack)
           case '|' =>
-            stack match {
-              case top :: rest =>
-                val branch = raw.substring(top.branchStart, index)
-                val updated =
-                  top.copy(branchStart = index + 1, completedBranches = branch :: top.completedBranches)
-                scan(index + 1, inCharClass = false, -1, updated :: rest)
-              case Nil =>
-                scan(index + 1, inCharClass = false, -1, Nil)
-            }
+            scan(index + 1, onAlternation(raw, index, stack))
           case ')' =>
-            stack match {
-              case Nil => scan(index + 1, inCharClass = false, -1, Nil)
-              case top :: rest =>
-                val branches =
-                  if top.completedBranches.isEmpty then Nil
-                  else raw.substring(top.branchStart, index) :: top.completedBranches
-                val groupRisky = top.hasRiskyInner || hasOverlappingBranches(branches)
-                parseQuantifier(raw, index + 1) match {
-                  case Some(quantifier) =>
-                    val nextIndex = quantifier._1
-                    val isInnerRep = quantifier._2
-                    val isOuterRep = quantifier._3
-                    if groupRisky && isOuterRep then true
-                    else {
-                      val updatedRest =
-                        if groupRisky || isInnerRep then markTopRisky(rest) else rest
-                      scan(nextIndex, inCharClass = false, -1, updatedRest)
-                    }
-                  case None =>
-                    val updatedRest = if groupRisky then markTopRisky(rest) else rest
-                    scan(index + 1, inCharClass = false, -1, updatedRest)
-                }
+            onGroupClose(raw, index, stack) match {
+              case ScanStep.Catastrophic => true
+              case ScanStep.Continue(nextIndex, nextStack) => scan(nextIndex, nextStack)
             }
           case '*' | '+' | '?' | '{' =>
-            parseQuantifier(raw, index) match {
-              case Some(quantifier) =>
-                val nextIndex = quantifier._1
-                val isInnerRep = quantifier._2
-                val updatedStack = if isInnerRep then markTopRisky(stack) else stack
-                scan(nextIndex, inCharClass = false, -1, updatedStack)
-              case None =>
-                scan(index + 1, inCharClass = false, -1, stack)
-            }
+            val step = onQuantifier(raw, index, stack)
+            scan(step.nextIndex, step.stack)
           case _ =>
-            scan(index + 1, inCharClass = false, -1, stack)
+            scan(index + 1, stack)
         }
 
-    scan(0, inCharClass = false, -1, Nil)
+    scan(0, Nil)
   }
+
+  private def scanCharClass(raw: String, start: Int): Int = {
+    val len = raw.length
+
+    @tailrec
+    def loop(index: Int, classStart: Int): Int =
+      if index >= len then len
+      else
+        raw.charAt(index) match {
+          case '\\' => loop(skipEscape(raw, index), classStart)
+          case '^' if index == classStart => loop(index + 1, classStart + 1)
+          case ']' if index > classStart => index + 1
+          case _ => loop(index + 1, classStart)
+        }
+
+    loop(start, start)
+  }
+
+  private def onAlternation(raw: String, index: Int, stack: List[GroupFrame]): List[GroupFrame] =
+    stack match {
+      case top :: rest =>
+        val branch = raw.substring(top.branchStart, index)
+        val updated =
+          top.copy(branchStart = index + 1, completedBranches = branch :: top.completedBranches)
+        updated :: rest
+      case Nil =>
+        Nil
+    }
+
+  private def onGroupClose(raw: String, index: Int, stack: List[GroupFrame]): ScanStep =
+    stack match {
+      case Nil => ScanStep.Continue(index + 1, Nil)
+      case top :: rest =>
+        val branches =
+          if top.completedBranches.isEmpty then Nil
+          else raw.substring(top.branchStart, index) :: top.completedBranches
+        val groupRisky = top.hasRiskyInner || hasOverlappingBranches(branches)
+        parseQuantifier(raw, index + 1) match {
+          case Some(q) if groupRisky && q.isOuterRepetition =>
+            ScanStep.Catastrophic
+          case Some(q) =>
+            val updatedRest = if groupRisky || q.isInnerRepetition then markTopRisky(rest) else rest
+            ScanStep.Continue(q.nextIndex, updatedRest)
+          case None =>
+            val updatedRest = if groupRisky then markTopRisky(rest) else rest
+            ScanStep.Continue(index + 1, updatedRest)
+        }
+    }
+
+  private def onQuantifier(raw: String, index: Int, stack: List[GroupFrame]): ScanStep.Continue =
+    parseQuantifier(raw, index) match {
+      case Some(q) =>
+        val updatedStack = if q.isInnerRepetition then markTopRisky(stack) else stack
+        ScanStep.Continue(q.nextIndex, updatedStack)
+      case None =>
+        ScanStep.Continue(index + 1, stack)
+    }
 
   private def markTopRisky(stack: List[GroupFrame]): List[GroupFrame] =
     stack match {
@@ -545,16 +572,28 @@ object ResourcePattern {
     if index < raw.length && (raw.charAt(index) == '?' || raw.charAt(index) == '+') then index + 1
     else index
 
-  /** Parses a quantifier at `index`, returning `(nextIndex, isInnerRepetition, isOuterRepetition)`. */
-  private def parseQuantifier(raw: String, index: Int): Option[(Int, Boolean, Boolean)] = {
+  /** Parses a quantifier at `index`, classifying whether it repeats inside or outside a group. */
+  private def parseQuantifier(raw: String, index: Int): Option[Quantifier] = {
     val len = raw.length
     if index >= len then None
     else
       raw.charAt(index) match {
         case '*' | '+' =>
-          Some((consumeQuantifierModifier(raw, index + 1), true, true))
+          Some(
+            Quantifier(
+              nextIndex = consumeQuantifierModifier(raw, index + 1),
+              isInnerRepetition = true,
+              isOuterRepetition = true
+            )
+          )
         case '?' =>
-          Some((consumeQuantifierModifier(raw, index + 1), false, false))
+          Some(
+            Quantifier(
+              nextIndex = consumeQuantifierModifier(raw, index + 1),
+              isInnerRepetition = false,
+              isOuterRepetition = false
+            )
+          )
         case '{' =>
           parseBraceQuantifier(raw, index + 1)
         case _ =>
@@ -574,7 +613,7 @@ object ResourcePattern {
       parseCappedDigits(raw, index + 1, next)
     } else (index, acc)
 
-  private def parseBraceQuantifier(raw: String, start: Int): Option[(Int, Boolean, Boolean)] = {
+  private def parseBraceQuantifier(raw: String, start: Int): Option[Quantifier] = {
     val len = raw.length
     if start >= len || !isAsciiDigit(raw.charAt(start)) then None
     else {
@@ -585,18 +624,36 @@ object ResourcePattern {
       else
         raw.charAt(afterMin) match {
           case '}' =>
-            Some((consumeQuantifierModifier(raw, afterMin + 1), false, min > 1))
+            Some(
+              Quantifier(
+                nextIndex = consumeQuantifierModifier(raw, afterMin + 1),
+                isInnerRepetition = false,
+                isOuterRepetition = min > 1
+              )
+            )
           case ',' =>
             val afterComma = afterMin + 1
             if afterComma >= len then None
             else if raw.charAt(afterComma) == '}' then
-              Some((consumeQuantifierModifier(raw, afterComma + 1), true, true))
+              Some(
+                Quantifier(
+                  nextIndex = consumeQuantifierModifier(raw, afterComma + 1),
+                  isInnerRepetition = true,
+                  isOuterRepetition = true
+                )
+              )
             else if isAsciiDigit(raw.charAt(afterComma)) then {
               val second = parseCappedDigits(raw, afterComma, 0)
               val afterMax = second._1
               val max = second._2
               if afterMax < len && raw.charAt(afterMax) == '}' && max >= min then
-                Some((consumeQuantifierModifier(raw, afterMax + 1), max > 1 && max > min, max > 1))
+                Some(
+                  Quantifier(
+                    nextIndex = consumeQuantifierModifier(raw, afterMax + 1),
+                    isInnerRepetition = max > 1 && max > min,
+                    isOuterRepetition = max > 1
+                  )
+                )
               else None
             } else None
           case _ =>

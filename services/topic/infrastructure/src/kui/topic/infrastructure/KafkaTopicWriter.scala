@@ -100,11 +100,11 @@ final class KafkaTopicWriter[F[_]: Async](
               new AlterConfigOp(new ConfigEntry(key, ""), AlterConfigOp.OpType.DELETE)
             )
 
-        KafkaFutures
-          .fromFuture(
-            Async[F].delay(admin.incrementalAlterConfigs(Map(resource -> operations.asJava).asJava).all())
-          )
-          .void
+        KafkaFutures.withPending(
+          acquire = Async[F].delay(admin.incrementalAlterConfigs(Map(resource -> operations.asJava).asJava)),
+          pending =
+            result => Option(result).flatMap(r => Option(r.values)).fold(Iterable.empty)(_.values.asScala)
+        )(result => KafkaFutures.fromFuture(Async[F].delay(result.all())).void)
       }
     }
 
@@ -115,28 +115,27 @@ final class KafkaTopicWriter[F[_]: Async](
   ): F[Either[dom.TopicError, Unit]] =
     withConnection(cluster, Some(topic)) { connection =>
       pool.run(connection, "createPartitions") { admin =>
-        KafkaFutures
-          .fromFuture(
-            Async[F].delay(
-              admin.createPartitions(Map(topic.value -> NewPartitions.increaseTo(target)).asJava).all()
-            )
-          )
-          .void
+        KafkaFutures.withPending(
+          acquire = Async[F].delay(
+            admin.createPartitions(Map(topic.value -> NewPartitions.increaseTo(target)).asJava)
+          ),
+          pending =
+            result => Option(result).flatMap(r => Option(r.values)).fold(Iterable.empty)(_.values.asScala)
+        )(result => KafkaFutures.fromFuture(Async[F].delay(result.all())).void)
       }
     }
 
   def delete(cluster: ClusterId, topic: TopicName): F[Either[dom.TopicError, Unit]] =
     withConnection(cluster, Some(topic)) { connection =>
       pool.run(connection, "deleteTopics") { admin =>
-        KafkaFutures
-          .fromFuture(
-            Async[F].delay(
-              admin
-                .deleteTopics(org.apache.kafka.common.TopicCollection.ofTopicNames(List(topic.value).asJava))
-                .all()
-            )
-          )
-          .void
+        KafkaFutures.withPending(
+          acquire = Async[F].delay(
+            admin
+              .deleteTopics(org.apache.kafka.common.TopicCollection.ofTopicNames(List(topic.value).asJava))
+          ),
+          pending = result =>
+            Option(result).flatMap(r => Option(r.topicNameValues)).fold(Iterable.empty)(_.values.asScala)
+        )(result => KafkaFutures.fromFuture(Async[F].delay(result.all())).void)
       }
     }
 
@@ -149,13 +148,13 @@ final class KafkaTopicWriter[F[_]: Async](
           parsed
         }
         _ <- pool.run(connection, "deleteTopics") { admin =>
-          KafkaFutures
-            .fromFuture(
-              Async[F].delay(
-                admin.deleteTopics(org.apache.kafka.common.TopicCollection.ofTopicIds(List(id).asJava)).all()
-              )
-            )
-            .void
+          KafkaFutures.withPending(
+            acquire = Async[F].delay(
+              admin.deleteTopics(org.apache.kafka.common.TopicCollection.ofTopicIds(List(id).asJava))
+            ),
+            pending = result =>
+              Option(result).flatMap(r => Option(r.topicIdValues)).fold(Iterable.empty)(_.values.asScala)
+          )(result => KafkaFutures.fromFuture(Async[F].delay(result.all())).void)
         }
       } yield ()
     }
@@ -175,35 +174,49 @@ final class KafkaTopicWriter[F[_]: Async](
         pool
           .run(connection, "describeConfigs.broker") { admin =>
             for {
-              nodes <- KafkaFutures.fromFuture(Async[F].delay(admin.describeCluster().nodes()))
-              answer <- nodes.asScala.headOption match {
+              nodes <- KafkaFutures.withPending(
+                acquire = Async[F].delay(admin.describeCluster()),
+                pending = result =>
+                  Option(result).toList
+                    .flatMap(r => List(r.nodes, r.controller, r.clusterId, r.authorizedOperations))
+              ) { result =>
+                Option(result).flatMap(r => Option(r.nodes)) match {
+                  case None => Async[F].pure(Option.empty[java.util.Collection[org.apache.kafka.common.Node]])
+                  case Some(future) => KafkaFutures.fromNullableFuture(Async[F].pure(future))
+                }
+              }
+              answer <- nodes.flatMap(_.asScala.headOption) match {
                 case None => Option.empty[Boolean].pure[F]
                 case Some(node) =>
                   val resource = new ConfigResource(ConfigResource.Type.BROKER, node.idString)
 
-                  KafkaFutures
-                    .fromFuture(
-                      Async[F].delay(
-                        admin
-                          .describeConfigs(List(resource).asJava, new DescribeConfigsOptions())
-                          .all()
+                  KafkaFutures.withPending(
+                    acquire = Async[F].delay(
+                      admin.describeConfigs(List(resource).asJava, new DescribeConfigsOptions())
+                    ),
+                    pending = result =>
+                      Option(result).flatMap(r => Option(r.values)).fold(Iterable.empty)(_.values.asScala)
+                  ) { result =>
+                    KafkaFutures
+                      .fromFuture(Async[F].delay(result.all()))
+                      .map(
+                        _.asScala
+                          .get(resource)
+                          .flatMap(config => Option(config.get(AutoCreateTopics)))
+                          .flatMap(entry => Option(entry.value))
+                          .flatMap(_.toBooleanOption)
                       )
-                    )
-                    .map(
-                      _.asScala
-                        .get(resource)
-                        .flatMap(config => Option(config.get(AutoCreateTopics)))
-                        .flatMap(entry => Option(entry.value))
-                        .flatMap(_.toBooleanOption)
-                    )
+                  }
               }
             } yield answer
           }
           .handleErrorWith(failure =>
-            logger
-              .debug(failure)(
-                s"cluster ${cluster.value} did not answer describeConfigs for $AutoCreateTopics; a " +
-                  "deletion plan will report that it does not know whether the topic can be recreated"
+            KafkaAdminSupport
+              .safeLog(
+                logger.debug(failure)(
+                  s"cluster ${cluster.value} did not answer describeConfigs for $AutoCreateTopics; a " +
+                    "deletion plan will report that it does not know whether the topic can be recreated"
+                )
               )
               .as(Option.empty[Boolean])
           )

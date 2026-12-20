@@ -15,6 +15,7 @@ import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO, Ref}
 import cats.syntax.all.*
 import com.sun.net.httpserver.{HttpExchange, HttpServer}
+import sttp.capabilities.StreamMaxLengthExceededException
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.*
 import sttp.client4.impl.cats.implicits.*
@@ -22,6 +23,7 @@ import sttp.client4.testing.{BackendStub, ResponseStub, StubBody}
 import sttp.model.StatusCode
 
 import kui.config.{SafeUrl, UpstreamAuthConfig, UrlPolicy}
+import kui.kernel.error.{ErrorCode, InfrastructureError}
 import kui.kernel.{Secret, ServiceId}
 import kui.observability.Telemetry
 import kui.testkit.KuiIOSuite
@@ -843,6 +845,106 @@ final class UpstreamCredentialsSuite extends KuiIOSuite {
         assertEquals(defAfter, defBefore, "fresh hits must not allocate Deferred")
         assertEquals(uncAfter, uncBefore, "fresh hits must not enter uncancelable")
         assertEquals(writesAfter, writesBefore, "fresh hits must not trigger Ref CAS writes")
+    }
+  }
+
+  test(
+    "OAuth over UpstreamClient.resource classifies wrapped response-limit failures as ResponseTooLarge without stale fallback"
+  ) {
+    val settings = UpstreamCredentials.Settings(
+      requestTimeout = 5.seconds,
+      maxResponseBytes = 64L,
+      refreshBefore = 20.seconds
+    )
+    val endpointUrl = oauthConfig.tokenEndpoint
+    val upstreamConfig = UpstreamCredentials.tokenUpstreamConfig(
+      upstreamName = "oauth-limit-test",
+      endpoint = endpointUrl,
+      callTimeout = settings.requestTimeout,
+      policy = UrlPolicy.Strict,
+      maxRetries = 0
+    )
+
+    val program = for {
+      calls <- Ref.of[IO, Int](0)
+      logger <- FakeStructuredLogger[IO]
+      underlying: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF { _ =>
+          calls.updateAndGet(_ + 1).flatMap { n =>
+            if n == 1 then IO.pure(tokenResponse("token-1", 100L))
+            else IO.raiseError(new StreamMaxLengthExceededException(settings.maxResponseBytes))
+          }
+        }
+      observed <- UpstreamClient
+        .resource[IO](upstreamConfig, underlying, Telemetry.noop[IO], ServiceId.unsafe("schema"), logger)
+        .flatMap(client => UpstreamCredentials.withBackend[IO](oauthConfig, client.backend, settings))
+        .use { credential =>
+          for {
+            initial <- credential.authenticate(request)
+            _ <- IO.sleep(81.seconds)
+            refreshed <- credential.authenticate(request)
+          } yield (initial, refreshed)
+        }
+    } yield observed
+
+    TestControl.executeEmbed(program).map { case (initial, refreshed) =>
+      assertEquals(initial.map(authorizationHeaders), Right(List("Bearer token-1")))
+      assertEquals(
+        refreshed.left.toOption,
+        Some(UpstreamCredentials.Failure.ResponseTooLarge(settings.maxResponseBytes))
+      )
+      val kuiError = UpstreamCredentials.toKuiError(
+        "oauth-limit-test",
+        refreshed.left.toOption.getOrElse(fail("expected ResponseTooLarge"))
+      )
+      kuiError match {
+        case remote: InfrastructureError.Remote =>
+          assertEquals(remote.code, ErrorCode.UpstreamAuth)
+        case other =>
+          fail(s"expected InfrastructureError.Remote(UpstreamAuth), got $other")
+      }
+    }
+  }
+
+  test("OAuth over UpstreamClient.resource classifies wrapped UpstreamFailure(Timeout) as Failure.TimedOut") {
+    val settings = UpstreamCredentials.Settings(requestTimeout = 5.seconds)
+    val endpointUrl = oauthConfig.tokenEndpoint
+    val upstreamConfig = UpstreamCredentials.tokenUpstreamConfig(
+      upstreamName = "oauth-timeout-test",
+      endpoint = endpointUrl,
+      callTimeout = 2.seconds,
+      policy = UrlPolicy.Strict,
+      maxRetries = 0
+    )
+
+    def runTimeout(
+        underlying: Backend[IO]
+    ): IO[Either[UpstreamCredentials.Failure, Request[Either[String, String]]]] =
+      for {
+        logger <- FakeStructuredLogger[IO]
+        result <- UpstreamClient
+          .resource[IO](upstreamConfig, underlying, Telemetry.noop[IO], ServiceId.unsafe("schema"), logger)
+          .flatMap(client => UpstreamCredentials.withBackend[IO](oauthConfig, client.backend, settings))
+          .use(_.authenticate(request))
+      } yield result
+
+    val socketTimeoutBackend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenThrow(new SocketTimeoutException("read timed out"))
+    val hangingBackend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ => IO.never)
+
+    for {
+      fromSocketTimeout <- runTimeout(socketTimeoutBackend)
+      fromUpstreamDeadline <- TestControl.executeEmbed(runTimeout(hangingBackend))
+    } yield {
+      assertEquals(
+        fromSocketTimeout.left.toOption,
+        Some(UpstreamCredentials.Failure.TimedOut(settings.requestTimeout))
+      )
+      assertEquals(
+        fromUpstreamDeadline.left.toOption,
+        Some(UpstreamCredentials.Failure.TimedOut(settings.requestTimeout))
+      )
     }
   }
 

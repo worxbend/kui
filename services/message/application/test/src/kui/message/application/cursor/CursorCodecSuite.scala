@@ -215,6 +215,9 @@ final class CursorCodecSuite extends ScalaCheckSuite {
       fields.updated(10, Long.MinValue.toString).mkString("|"),
       fields.updated(1, "INVALID CLUSTER!").mkString("|"),
       fields.updated(2, "..").mkString("|"),
+      fields.updated(5, "not-a-hex-id").mkString("|"),
+      fields.updated(5, "0123456789ABCDEF").mkString("|"),
+      fields.updated(5, "0123456789abcde").mkString("|"),
       fields.updated(6, "123-bad-serde").mkString("|"),
       fields.updated(7, "bad serde").mkString("|")
     )
@@ -308,7 +311,10 @@ final class CursorCodecSuite extends ScalaCheckSuite {
       "limit=0" -> valid.copy(limit = 0),
       "limit=-1" -> valid.copy(limit = -1),
       "filterId with delimiter" -> valid.copy(filterId = Some("abc|def")),
-      "empty filterId" -> valid.copy(filterId = Some(""))
+      "empty filterId" -> valid.copy(filterId = Some("")),
+      "non-hex filterId" -> valid.copy(filterId = Some("not-a-hex-id")),
+      "uppercase hex filterId" -> valid.copy(filterId = Some("0123456789ABCDEF")),
+      "short hex filterId" -> valid.copy(filterId = Some("0123456789abcde"))
     )
 
     invalidCases.foreach { (label, badCursor) =>

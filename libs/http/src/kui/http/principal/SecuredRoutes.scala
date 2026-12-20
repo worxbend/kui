@@ -51,10 +51,11 @@ import kui.security.{Principal, PrincipalCodec, RequestDigest, RequestDigests, S
   * print with circe's `Printer.noSpaces` over a hand-written field order (ADR-007). [[bodyBytes]] is that
   * printer, and it is shared for the same reason this class is — two printers is two hashes.
   *
-  * The cost is stated plainly: the body of an unauthenticated request is decoded before the token is checked.
-  * It is bounded — a few hundred bytes of JSON through a codec that refuses anything it does not recognise —
-  * and it buys back the binding that stops a token minted for one call from being replayed with a different
-  * body, which is the property that actually matters on a mutating endpoint.
+  * To keep forged or expired tokens from reaching body decoding or triggering `400 KUI-VALIDATION` schema
+  * oracles, [[withBody]] runs a pre-body check (`PrincipalVerification.verifyBeforeBody`) in the security
+  * stage first — verifying token syntax, signature, issuer, audience, and expiry before Tapir reads the
+  * request body — and only defers the body-bound digest comparison to the endpoint's logic once the decoded
+  * input is in hand.
   *
   * ==Authentication, then authorization==
   *
@@ -224,11 +225,19 @@ final class SecuredRoutes[F[_]: Async](
       .securityIn(SecuredRoutes.requestInfo)
       .errorOut(statusCode)
       .errorOut(header[String](Correlation.HeaderName))
-      // Carries the token through unverified. Nothing downstream can forget to check it: the only thing
-      // that can be done with the pair below is to verify it, which either yields a `Principal` or
-      // renders the refusal.
+      // Verifies token syntax, signature, issuer, audience, and expiry before Tapir decodes the request body,
+      // while deferring the body-bound request digest check to `serverLogic` once the decoded input is in
+      // hand.
       .serverSecurityLogic[(SignedPrincipal, RequestInfo), F] { case (token, info) =>
-        (token, info).asRight[WiredFailure].pure[F]
+        PrincipalVerification
+          .verifyBeforeBody[F](principals, service, logger, rejections)(token, info.context)
+          .flatMap {
+            case Right(_) => (token, info).asRight[WiredFailure].pure[F]
+            case Left(error) =>
+              SecuredRoutes
+                .renderFailure[F](error, info.context)
+                .map(_.asLeft[(SignedPrincipal, RequestInfo)])
+          }
       }
       .serverLogic { case (token, info) =>
         input =>

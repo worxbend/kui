@@ -11,14 +11,24 @@ import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
 import cats.effect.testkit.TestControl
-import cats.effect.{Deferred, IO}
+import cats.effect.{Deferred, IO, Ref, Resource}
 import io.opentelemetry.api.common.AttributeKey
 import io.opentelemetry.sdk.metrics.data.MetricData
 import org.apache.kafka.common.config.ConfigException
 import org.apache.kafka.common.errors.*
+import org.typelevel.otel4s.metrics.{KuiTestFailingMeter, Meter}
 import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
+import org.typelevel.otel4s.trace.Tracer
 
+import kui.kafka.admin.StubAdmin
 import kui.kernel.ClusterId
+import kui.kernel.cluster.{
+  AdminTuning,
+  BootstrapServers,
+  ClientProperties,
+  ClusterConnection,
+  ClusterSecurity
+}
 import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, InfrastructureError, KuiError}
 import kui.observability.{MetricNames, Telemetry, UpstreamOutcome}
 import kui.testkit.KuiIOSuite
@@ -276,6 +286,63 @@ final class AdminMetricsSuite extends KuiIOSuite {
 
     TestControl.executeEmbed(program).map { collected =>
       assertEquals(durationCounts(collected), Map.empty[(String, String, String), Long])
+    }
+  }
+
+  private def failingHistogramTelemetry(onRecord: => IO[Unit]): Telemetry[IO] =
+    new Telemetry[IO] {
+      def tracer(name: String): IO[Tracer[IO]] = IO.pure(Tracer.noop[IO])
+      def meter(name: String): IO[Meter[IO]] = IO.pure(KuiTestFailingMeter(onRecord))
+    }
+
+  test("otel preserves succeeded results and reconnect failures when histogram recording fails") {
+    val boom = new TimeoutException("broker unreachable")
+    val telemetryFailure = new IllegalStateException("otel collector exploded")
+
+    val checkWith = (telemetry: Telemetry[IO]) =>
+      for {
+        metrics <- AdminMetrics.otel[IO](telemetry)
+        ok <- metrics.timed(cluster, "createTopics")(IO.pure("committed"))
+        failed <- metrics.timed(cluster, "describeCluster")(IO.raiseError[String](boom)).attempt
+      } yield {
+        assertEquals(ok, "committed")
+        assert(failed.left.exists(_ eq boom), s"expected original Kafka error, got $failed")
+      }
+
+    checkWith(failingHistogramTelemetry(IO.raiseError(telemetryFailure))) >>
+      checkWith(failingHistogramTelemetry(throw telemetryFailure))
+  }
+
+  test("otel histogram failure does not suppress AdminClientPool dead-client invalidation") {
+    val conn = ClusterConnection(
+      id = cluster,
+      bootstrapServers = BootstrapServers.unsafe("broker:9092"),
+      security = ClusterSecurity.Plaintext,
+      overrides = ClientProperties.empty,
+      admin = AdminTuning.default
+    )
+    val timeout = new TimeoutException("timed out")
+    val telemetry = failingHistogramTelemetry(IO.raiseError(new RuntimeException("histogram broke")))
+
+    for {
+      metrics <- AdminMetrics.otel[IO](telemetry)
+      created <- Ref.of[IO, Int](0)
+      closed <- Ref.of[IO, Int](0)
+      factory: AdminClientPool.Factory[IO] = (_, _, _) =>
+        Resource.make(created.update(_ + 1).as(StubAdmin(PartialFunction.empty)))(_ => closed.update(_ + 1))
+      outcomes <- AdminClientPool.resourceWith[IO](metrics, factory).use { pool =>
+        for {
+          first <- pool.run(conn, "describeCluster")(_ => IO.raiseError[String](timeout)).attempt
+          second <- pool.run(conn, "describeCluster")(_ => IO.pure("recovered"))
+        } yield (first, second)
+      }
+      totalCreated <- created.get
+      totalClosed <- closed.get
+    } yield {
+      assert(outcomes._1.left.exists(_ eq timeout), s"expected original TimeoutException, got ${outcomes._1}")
+      assertEquals(outcomes._2, "recovered")
+      assertEquals(totalCreated, 2, "histogram failure prevented dead client generation invalidation")
+      assertEquals(totalClosed, 2)
     }
   }
 }

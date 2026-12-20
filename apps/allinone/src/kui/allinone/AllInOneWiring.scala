@@ -300,6 +300,34 @@ object AllInOneWiring {
       InProcessServiceClient.make[F](service, routes, interceptors, principals)
   }
 
+  private[allinone] def composeConcurrently[F[_]: Async, A](
+      resources: List[Resource[F, A]]
+  ): Resource[F, List[A]] =
+    resources match {
+      case Nil => Resource.pure(Nil)
+      case single :: Nil => single.map(List(_))
+      case many =>
+        val half = many.size / 2
+        val left = many.take(half)
+        val right = many.drop(half)
+        Resource
+          .both(composeConcurrently(left), composeConcurrently(right))
+          .map { case (l, r) => l ++ r }
+    }
+
+  private[allinone] def assembleWithProfiles[F[_]: Async, C, P](
+      acquireCluster: Resource[F, C],
+      clusterClientOf: C => ServiceClient[F],
+      acquireProfiles: C => Resource[F, P],
+      siblingResources: P => List[Resource[F, ServiceClient[F]]]
+  ): Resource[F, (ServiceClients[F], P)] =
+    for {
+      cluster <- acquireCluster
+      profiles <- acquireProfiles(cluster)
+      siblings <- composeConcurrently(siblingResources(profiles))
+      clusterClient = clusterClientOf(cluster)
+    } yield (ServiceClients.of[F](clusterClient :: siblings), profiles)
+
   private def wireServicesWithProfiles[F[_]: {Async, Parallel, Files}](
       cluster: ClusterServiceConfig,
       config: AllInOneConfig,
@@ -308,130 +336,157 @@ object AllInOneWiring {
       principals: PrincipalCodec[F],
       logger: StructuredLogger[F]
   ): Resource[F, WiredServices[F]] =
-    for {
-      clusterService <- ClusterWiring.make[F](cluster, telemetry, principals, logger)
-      collectorProfiles <- InProcessClusterProfiles.resource(clusterService, telemetry, principals, logger)
-      ctx = ServiceWiringContext(config, policy, collectorProfiles, telemetry, principals, logger)
-      staticClients <- wireStaticReadOnlyServices[F](ctx)
-      profileClients <- wireProfileBackedServices[F](ctx)
-      identityService <- IdentityWiring.make[F](
-        config.auth,
-        config.rbac,
-        config.store,
-        policy,
-        telemetry,
-        principals,
-        logger
-      )
-      clusterClient = ctx.inProcess(ClusterApi.Id, clusterService.routes, clusterService.interceptors)
-      identityClient = ctx.inProcess(IdentityApi.Id, identityService.routes, identityService.interceptors)
-    } yield WiredServices(
-      clients = ServiceClients.of[F](clusterClient :: identityClient :: staticClients ++ profileClients),
-      profiles = collectorProfiles
-    )
+    assembleWithProfiles(
+      acquireCluster = ClusterWiring.make[F](cluster, telemetry, principals, logger),
+      clusterClientOf = clusterService =>
+        InProcessServiceClient.make[F](
+          ClusterApi.Id,
+          clusterService.routes,
+          clusterService.interceptors,
+          principals
+        ),
+      acquireProfiles =
+        clusterService => InProcessClusterProfiles.resource(clusterService, telemetry, principals, logger),
+      siblingResources = collectorProfiles => {
+        val ctx = ServiceWiringContext(config, policy, collectorProfiles, telemetry, principals, logger)
+        staticReadOnlyServiceResources[F](ctx) ++
+          profileBackedServiceResources[F](ctx) :+
+          identityServiceResource[F](ctx)
+      }
+    ).map { case (clients, profiles) => WiredServices(clients, profiles) }
 
-  /** Wires the static-list services (`topic`, `message`, `schema`, `connect`, `ksql`) whose read-only
-    * refusals follow the cluster service's live profiles so UI read-only toggles take effect immediately.
-    */
-  private def wireStaticReadOnlyServices[F[_]: {Async, Parallel, Files}](
+  private def identityServiceResource[F[_]: {Async, Parallel}](
       ctx: ServiceWiringContext[F]
-  ): Resource[F, List[ServiceClient[F]]] =
-    for {
-      topicService <- TopicWiring.makeWithLiveReadOnly[F](
-        ctx.config.clusters,
+  ): Resource[F, ServiceClient[F]] =
+    IdentityWiring
+      .make[F](
+        ctx.config.auth,
         ctx.config.rbac,
-        ctx.config.topics.refreshInterval,
-        ctx.config.topics.internalPrefix,
-        ctx.config.streaming.cursorKey,
-        ctx.telemetry,
-        ctx.principals,
-        ctx.logger,
-        readOnlyOf = ctx.liveReadOnlyLookup,
-        scrapeTimeout = Some(ctx.config.topics.scrapeTimeout)
-      )
-      messageService <- MessageWiring.makeWithLiveReadOnly[F](
-        ctx.config.clusters,
+        ctx.config.store,
         ctx.policy,
-        ctx.config.rbac,
-        ctx.config.streaming.cursorKey,
-        ctx.telemetry,
-        ctx.principals,
-        ctx.logger,
-        readOnlyOf = ctx.liveReadOnlyLookup
-      )
-      schemaService <- SchemaWiring.makeWithLiveReadOnly[F](
-        ctx.config.clusters,
-        ctx.policy,
-        ctx.config.rbac,
-        ctx.telemetry,
-        ctx.principals,
-        ctx.logger,
-        readOnlyOf = ctx.liveReadOnlyLookup
-      )
-      connectService <- ConnectWiring.makeWithLiveReadOnly[F](
-        ctx.config.clusters,
-        ctx.policy,
-        ctx.config.rbac,
-        ctx.telemetry,
-        ctx.principals,
-        ctx.logger,
-        readOnlyOf = ctx.liveReadOnlyLookup
-      )
-      ksqlService <- KsqlWiring.makeWithLiveReadOnly[F](
-        ctx.config.clusters,
-        ctx.policy,
-        ctx.config.rbac,
-        ctx.config.streaming.cursorKey,
-        ctx.telemetry,
-        ctx.principals,
-        ctx.logger,
-        readOnlyOf = ctx.liveReadOnlyLookup
-      )
-    } yield List(
-      ctx.inProcess(TopicApi.Id, topicService.routes, topicService.interceptors),
-      ctx.inProcess(MessageApi.Id, messageService.routes, messageService.interceptors),
-      ctx.inProcess(SchemaApi.Id, schemaService.routes, schemaService.interceptors),
-      ctx.inProcess(ConnectApi.Id, connectService.routes, connectService.interceptors),
-      ctx.inProcess(KsqlApi.Id, ksqlService.routes, ksqlService.interceptors)
-    )
-
-  /** Wires services (`consumer`, `metrics`, `alerts`) that subscribe directly to the cluster service's live
-    * resolved profiles so dynamic cluster additions, updates, removals, and read-only toggles arrive without
-    * restart.
-    */
-  private def wireProfileBackedServices[F[_]: {Async, Parallel, Files}](
-      ctx: ServiceWiringContext[F]
-  ): Resource[F, List[ServiceClient[F]]] =
-    for {
-      consumerService <- ConsumerWiring.fromProfiles[F](
-        ctx.profiles,
-        ctx.config.rbac,
-        ctx.config.consumers.refreshInterval,
-        ctx.config.streaming.cursorKey,
         ctx.telemetry,
         ctx.principals,
         ctx.logger
       )
-      metricsService <- MetricsWiring.fromProfiles[F](
-        ctx.profiles,
-        ctx.collectorConfig,
-        ctx.telemetry,
-        ctx.principals,
-        ctx.logger,
-        ctx.policy
+      .map(identityService =>
+        ctx.inProcess(IdentityApi.Id, identityService.routes, identityService.interceptors)
       )
-      _ <- Resource.eval(logAlertThresholds[F](ctx.logger, ctx.config.alerts))
-      alertsService <- AlertsWiring.fromProfiles[F](
-        ctx.profiles,
-        ctx.collectorConfig,
-        ctx.telemetry,
-        ctx.principals,
-        ctx.logger
-      )
-    } yield List(
-      ctx.inProcess(ConsumerApi.Id, consumerService.routes, consumerService.interceptors),
-      ctx.inProcess(MetricsApi.Id, metricsService.routes, metricsService.interceptors),
-      ctx.inProcess(AlertsApi.Id, alertsService.routes, alertsService.interceptors)
+
+  /** Independent `Resource`s for the static-list services (`topic`, `message`, `schema`, `connect`, `ksql`)
+    * whose read-only refusals follow the cluster service's live profiles so UI read-only toggles take effect
+    * immediately.
+    */
+  private def staticReadOnlyServiceResources[F[_]: {Async, Parallel, Files}](
+      ctx: ServiceWiringContext[F]
+  ): List[Resource[F, ServiceClient[F]]] =
+    List(
+      TopicWiring
+        .makeWithLiveReadOnly[F](
+          ctx.config.clusters,
+          ctx.config.rbac,
+          ctx.config.topics.refreshInterval,
+          ctx.config.topics.internalPrefix,
+          ctx.config.streaming.cursorKey,
+          ctx.telemetry,
+          ctx.principals,
+          ctx.logger,
+          readOnlyOf = ctx.liveReadOnlyLookup,
+          scrapeTimeout = Some(ctx.config.topics.scrapeTimeout)
+        )
+        .map(topicService => ctx.inProcess(TopicApi.Id, topicService.routes, topicService.interceptors)),
+      MessageWiring
+        .makeWithLiveReadOnly[F](
+          ctx.config.clusters,
+          ctx.policy,
+          ctx.config.rbac,
+          ctx.config.streaming.cursorKey,
+          ctx.telemetry,
+          ctx.principals,
+          ctx.logger,
+          readOnlyOf = ctx.liveReadOnlyLookup
+        )
+        .map(messageService =>
+          ctx.inProcess(MessageApi.Id, messageService.routes, messageService.interceptors)
+        ),
+      SchemaWiring
+        .makeWithLiveReadOnly[F](
+          ctx.config.clusters,
+          ctx.policy,
+          ctx.config.rbac,
+          ctx.telemetry,
+          ctx.principals,
+          ctx.logger,
+          readOnlyOf = ctx.liveReadOnlyLookup
+        )
+        .map(schemaService => ctx.inProcess(SchemaApi.Id, schemaService.routes, schemaService.interceptors)),
+      ConnectWiring
+        .makeWithLiveReadOnly[F](
+          ctx.config.clusters,
+          ctx.policy,
+          ctx.config.rbac,
+          ctx.telemetry,
+          ctx.principals,
+          ctx.logger,
+          readOnlyOf = ctx.liveReadOnlyLookup
+        )
+        .map(connectService =>
+          ctx.inProcess(ConnectApi.Id, connectService.routes, connectService.interceptors)
+        ),
+      KsqlWiring
+        .makeWithLiveReadOnly[F](
+          ctx.config.clusters,
+          ctx.policy,
+          ctx.config.rbac,
+          ctx.config.streaming.cursorKey,
+          ctx.telemetry,
+          ctx.principals,
+          ctx.logger,
+          readOnlyOf = ctx.liveReadOnlyLookup
+        )
+        .map(ksqlService => ctx.inProcess(KsqlApi.Id, ksqlService.routes, ksqlService.interceptors))
+    )
+
+  /** Independent `Resource`s for services (`consumer`, `metrics`, `alerts`) that subscribe directly to the
+    * cluster service's live resolved profiles so dynamic cluster additions, updates, removals, and read-only
+    * toggles arrive without restart.
+    */
+  private def profileBackedServiceResources[F[_]: {Async, Parallel, Files}](
+      ctx: ServiceWiringContext[F]
+  ): List[Resource[F, ServiceClient[F]]] =
+    List(
+      ConsumerWiring
+        .fromProfiles[F](
+          ctx.profiles,
+          ctx.config.rbac,
+          ctx.config.consumers.refreshInterval,
+          ctx.config.streaming.cursorKey,
+          ctx.telemetry,
+          ctx.principals,
+          ctx.logger
+        )
+        .map(consumerService =>
+          ctx.inProcess(ConsumerApi.Id, consumerService.routes, consumerService.interceptors)
+        ),
+      MetricsWiring
+        .fromProfiles[F](
+          ctx.profiles,
+          ctx.collectorConfig,
+          ctx.telemetry,
+          ctx.principals,
+          ctx.logger,
+          ctx.policy
+        )
+        .map(metricsService =>
+          ctx.inProcess(MetricsApi.Id, metricsService.routes, metricsService.interceptors)
+        ),
+      (Resource.eval(logAlertThresholds[F](ctx.logger, ctx.config.alerts)) *>
+        AlertsWiring.fromProfiles[F](
+          ctx.profiles,
+          ctx.collectorConfig,
+          ctx.telemetry,
+          ctx.principals,
+          ctx.logger
+        )).map(alertsService => ctx.inProcess(AlertsApi.Id, alertsService.routes, alertsService.interceptors))
     )
 
   /** Each cluster's `readOnly` as the cluster service currently resolves it, for the static-list services.

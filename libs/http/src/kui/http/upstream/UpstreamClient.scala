@@ -507,13 +507,13 @@ object UpstreamClient {
       }
 
       SafeUrl.from(rebased.toString, config.urlPolicy) match {
-        case Left(violation) =>
+        case Left(_) =>
           // A redirect, or a caller, that would take KUI somewhere it may not go. This is a policy
           // violation and not a transport failure, so it is not retried and not failed over: the
           // next address would be refused for the same reason.
           Async[F].raiseError(
             UpstreamFailure(
-              InfrastructureError.Unreachable(config.name, s"refused by the URL policy: ${violation.message}")
+              InfrastructureError.Unreachable(config.name, "refused by the URL policy")
             )
           )
 

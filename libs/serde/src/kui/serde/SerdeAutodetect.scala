@@ -69,23 +69,31 @@ object SerdeAutodetect {
       target: Target,
       sample: Option[Array[Byte]]
   ): F[Option[Option[DeserializeResult]]] =
-    serde.canDeserialize(topic, target).flatMap {
-      case false => none[Option[DeserializeResult]].pure[F]
-      case true =>
-        sample match {
-          case None =>
-            serde.preferable(topic, target).map(yes => Option.when(yes)(none[DeserializeResult]))
-          case Some(bytes) =>
-            serde match {
-              case detector: SampleDetector if detector.claims(bytes) =>
-                decodeSample(serde, topic, target, bytes).map(_.map(Some(_)))
-              // A serde that cannot look at bytes is never auto-detected. `Base64` and `Hex` are the
-              // reason: they render any payload, so a rule that ranked whatever decodes successfully would
-              // rank them for everything and rank them first for nothing anyone wanted.
-              case _ => none[Option[DeserializeResult]].pure[F]
-            }
-        }
-    }
+    Sync[F]
+      .defer(serde.canDeserialize(topic, target))
+      .flatMap {
+        case false => none[Option[DeserializeResult]].pure[F]
+        case true =>
+          sample match {
+            case None =>
+              Sync[F]
+                .defer(serde.preferable(topic, target))
+                .map(yes => Option.when(yes)(none[DeserializeResult]))
+            case Some(bytes) =>
+              serde match {
+                case detector: SampleDetector =>
+                  Sync[F].delay(detector.claims(bytes)).flatMap {
+                    case true => decodeSample(serde, topic, target, bytes).map(_.map(Some(_)))
+                    case false => none[Option[DeserializeResult]].pure[F]
+                  }
+                // A serde that cannot look at bytes is never auto-detected. `Base64` and `Hex` are the
+                // reason: they render any payload, so a rule that ranked whatever decodes successfully would
+                // rank them for everything and rank them first for nothing anyone wanted.
+                case _ => none[Option[DeserializeResult]].pure[F]
+              }
+          }
+      }
+      .handleError(_ => none[Option[DeserializeResult]])
 
   /** The claim, verified. `claims` is a cheap look at the bytes; this is the decode itself, and the two can
     * disagree — a JSON payload that starts with `{` but fails to parse or exceeds a nesting limit, say. Where
@@ -101,8 +109,8 @@ object SerdeAutodetect {
       target: Target,
       bytes: Array[Byte]
   ): F[Option[DeserializeResult]] =
-    serde
-      .deserializer(topic, target)
+    Sync[F]
+      .defer(serde.deserializer(topic, target))
       .flatMap(d => Deserializers.attempt(d, Nil, Some(bytes)))
       .map(_.toOption)
 }

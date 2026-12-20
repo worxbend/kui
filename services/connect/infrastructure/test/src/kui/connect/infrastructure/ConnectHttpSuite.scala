@@ -1019,4 +1019,77 @@ final class ConnectHttpSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("probe sends a single unexpanded GET /connectors with no expand params and no per-connector fan-out") {
+    for {
+      asked <- Ref.of[IO, List[String]](Nil)
+      backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF { request =>
+          val line = s"${request.method.method} ${request.uri.toString}"
+          asked
+            .update(_ :+ line)
+            .as(
+              ResponseStub.adjust(
+                """["elastic-sink","orders-source","archive-sink"]""",
+                StatusCode.Ok
+              ): sttp.client4.Response[StubBody]
+            )
+        }
+      client = new ConnectHttp[IO](
+        backend,
+        SafeUrl.unsafe("http://gateway.internal/connect"),
+        payments,
+        ConnectCredentials.anonymous[IO]
+      )
+      result <- client.probe
+      calls <- asked.get
+    } yield {
+      assertEquals(result, Right(()))
+      assertEquals(calls.size, 1, clue = calls)
+      assert(calls.head.startsWith("GET "), clue = calls)
+      assert(calls.head.endsWith("/connectors"), clue = calls)
+      assert(!calls.head.contains("expand="), clue = calls)
+    }
+  }
+
+  test("probe accepts empty array and JSON object responses and rejects non-JSON or primitive bodies") {
+    for {
+      emptyArray <- worker { case "/connectors" => (StatusCode.Ok, "[]") }.probe
+      objDoc <- worker { case "/connectors" => (StatusCode.Ok, "{}") }.probe
+      notJson <- worker { case "/connectors" => (StatusCode.Ok, "<html>bad gateway</html>") }.probe
+      primitive <- worker { case "/connectors" => (StatusCode.Ok, "\"yes\"") }.probe
+      number <- worker { case "/connectors" => (StatusCode.Ok, "42") }.probe
+    } yield {
+      assertEquals(emptyArray, Right(()))
+      assertEquals(objDoc, Right(()))
+      assertEquals(notJson.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+      assertEquals(primitive.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+      assertEquals(number.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+    }
+  }
+
+  test("probe classifies 409 rebalancing, 401 auth, 404 wrong address, and oversized responses") {
+    for {
+      rebal <- worker { case "/connectors" => (StatusCode.Conflict, rebalanceBody) }.probe
+      unauth <- worker { case "/connectors" => (StatusCode.Unauthorized, "") }.probe
+      missing <- worker { case "/never" => (StatusCode.Ok, "[]") }.probe
+      oversized <- {
+        val backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+          .thenRespondF(_ =>
+            IO.pure(
+              ResponseStub
+                .adjust("[" + "\"a\"," * 50 + "\"b\"]", StatusCode.Ok): sttp.client4.Response[StubBody]
+            )
+          )
+        new ConnectHttp[IO](backend, base, payments, ConnectCredentials.anonymous[IO], 32L).probe
+      }
+    } yield {
+      assertEquals(rebal.left.map(_.code), Left(ErrorCode.ConnectRebalancing))
+      assertEquals(unauth.left.map(_.code), Left(ErrorCode.UpstreamAuth))
+      assertEquals(missing.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+      assert(missing.left.exists(_.message.contains("GET /connectors")))
+      assertEquals(oversized.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+      assert(oversized.left.exists(_.message.contains("32-byte limit")))
+    }
+  }
 }

@@ -279,6 +279,15 @@ object MaskingEngine {
   // scope
   // -------------------------------------------------------------------------------------------
 
+  /** Matches `regex` against `input`, failing closed (`true`, toward masking) if the JVM regex engine
+    * exhausts its call stack on a long input against a recursive alternation pattern.
+    */
+  private def matchesFailClosed(regex: Regex, input: String): Boolean =
+    try regex.matches(input)
+    catch {
+      case _: StackOverflowError => true
+    }
+
   /** Which topics and which half of a record a rule reaches.
     *
     * The two patterns behave as a pair, not independently:
@@ -292,15 +301,6 @@ object MaskingEngine {
     *     hard-to-notice kind of wrong.
     *   - **Both set** — each half is scoped by its own pattern.
     */
-  /** Matches `regex` against `input`, failing closed (`true`, toward masking) if the JVM regex engine
-    * exhausts its call stack on a long input against a recursive alternation pattern.
-    */
-  private def matchesFailClosed(regex: Regex, input: String): Boolean =
-    try regex.matches(input)
-    catch {
-      case _: StackOverflowError => true
-    }
-
   private def scopeMatches(rule: MaskingRule, topic: TopicName, target: Target): Boolean = {
     val unscoped = rule.topicKeysPattern.isEmpty && rule.topicValuesPattern.isEmpty
     val pattern = target match {
@@ -346,62 +346,60 @@ object MaskingEngine {
       jsonObject = obj => walkObject(rule, obj, json)
     )
 
+  final private case class CopyOnWriteState[A](changed: Boolean, reversed: List[A])
+
+  private def advanceCopyOnWrite[A](
+      items: Vector[A],
+      index: Int,
+      state: CopyOnWriteState[A],
+      unchanged: Boolean,
+      replacement: => Option[A]
+  ): CopyOnWriteState[A] =
+    if !state.changed && unchanged then state
+    else {
+      val base = if state.changed then state.reversed else prependPrefix(items, 0, index, Nil)
+      CopyOnWriteState(changed = true, reversed = replacement.fold(base)(_ :: base))
+    }
+
   private def walkArray(rule: MaskingRule, values: Vector[Json], original: Json): Eval[Json] = {
     val len = values.length
-    def loop(index: Int, changed: Boolean, reversed: List[Json]): Eval[Json] =
+    def loop(index: Int, state: CopyOnWriteState[Json]): Eval[Json] =
       if index >= len then
-        if !changed then Eval.now(original)
-        else Eval.now(Json.fromValues(reversed.reverse))
+        Eval.now(if state.changed then Json.fromValues(state.reversed.reverse) else original)
       else {
         val current = values(index)
         Eval.defer(walk(rule, current)).flatMap { walked =>
-          if changed then loop(index + 1, changed = true, walked :: reversed)
-          else if walked eq current then loop(index + 1, changed = false, reversed)
-          else loop(index + 1, changed = true, walked :: prependPrefix(values, 0, index, Nil))
+          val next = advanceCopyOnWrite(values, index, state, walked eq current, Some(walked))
+          loop(index + 1, next)
         }
       }
-    loop(0, changed = false, Nil)
+    loop(0, CopyOnWriteState(changed = false, Nil))
   }
+
+  private def walkObjectEntry(rule: MaskingRule, name: String, value: Json): Eval[Option[Json]] =
+    if fieldMatches(rule, name) then maskLeaf(rule.kind, value)
+    else walk(rule, value).map(Some(_))
 
   private def walkObject(rule: MaskingRule, obj: JsonObject, original: Json): Eval[Json] = {
     val entries = obj.toVector
     val len = entries.length
-    def loop(index: Int, changed: Boolean, reversed: List[(String, Json)]): Eval[Json] =
+    def loop(index: Int, state: CopyOnWriteState[(String, Json)]): Eval[Json] =
       if index >= len then
-        if !changed then Eval.now(original)
-        else Eval.now(Json.fromJsonObject(JsonObject.fromIterable(reversed.reverse)))
+        Eval.now(
+          if state.changed then Json.fromJsonObject(JsonObject.fromIterable(state.reversed.reverse))
+          else original
+        )
       else {
         val entry = entries(index)
         val name = entry._1
         val value = entry._2
-        if fieldMatches(rule, name) then
-          Eval.defer(maskLeaf(rule.kind, value)).flatMap {
-            case Some(masked) =>
-              if changed then loop(index + 1, changed = true, (name -> masked) :: reversed)
-              else if masked eq value then loop(index + 1, changed = false, reversed)
-              else
-                loop(
-                  index + 1,
-                  changed = true,
-                  (name -> masked) :: prependPrefix(entries, 0, index, Nil)
-                )
-            case None =>
-              val base = if changed then reversed else prependPrefix(entries, 0, index, Nil)
-              loop(index + 1, changed = true, base)
-          }
-        else
-          Eval.defer(walk(rule, value)).flatMap { walked =>
-            if changed then loop(index + 1, changed = true, (name -> walked) :: reversed)
-            else if walked eq value then loop(index + 1, changed = false, reversed)
-            else
-              loop(
-                index + 1,
-                changed = true,
-                (name -> walked) :: prependPrefix(entries, 0, index, Nil)
-              )
-          }
+        Eval.defer(walkObjectEntry(rule, name, value)).flatMap { updated =>
+          val unchanged = updated.exists(_ eq value)
+          val next = advanceCopyOnWrite(entries, index, state, unchanged, updated.map(name -> _))
+          loop(index + 1, next)
+        }
       }
-    loop(0, changed = false, Nil)
+    loop(0, CopyOnWriteState(changed = false, Nil))
   }
 
   @tailrec

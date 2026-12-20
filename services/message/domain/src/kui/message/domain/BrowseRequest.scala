@@ -144,6 +144,8 @@ object BrowseRequest {
     for {
       chosen <- partitionSubset(partitions)
       _ <- liveModeHasNoStartPosition(live, seek)
+      _ <- validSeek(seek)
+      _ <- seekMatchesPartitions(seek, chosen)
     } yield BrowseRequest(
       cluster = cluster,
       topic = topic,
@@ -220,6 +222,50 @@ object BrowseRequest {
             List(FieldError.of("seek", "one of BEGINNING or LATEST when live is true"))
           )
         )
+    }
+
+  private def validSeek(seek: SeekMode): Either[KuiError, Unit] =
+    seek match {
+      case SeekMode.AtOffsets(perPartition) if perPartition.isEmpty =>
+        Left(
+          DomainError.InvariantViolation(
+            "a per-partition seek must name at least one partition offset",
+            List(FieldError.of("seek", "at least one partition offset"))
+          )
+        )
+      case SeekMode.AtTimestamp(millis) if millis < 0L =>
+        // Kafka treats negative timestamps (e.g. -1, -2) as sentinel offset constants rather than epoch
+        // milliseconds, so a negative timestamp must never reach `offsetsForTimes`.
+        Left(
+          DomainError.InvariantViolation(
+            "a timestamp seek cannot be negative",
+            List(FieldError.of("seek", "a non-negative epoch millisecond timestamp"))
+          )
+        )
+      case _ => Right(())
+    }
+
+  private def seekMatchesPartitions(
+      seek: SeekMode,
+      chosen: Option[NonEmptySet[PartitionId]]
+  ): Either[KuiError, Unit] =
+    (seek, chosen) match {
+      case (SeekMode.AtOffsets(perPartition), Some(subset)) =>
+        val missing = subset.toSortedSet.filterNot(perPartition.contains)
+        if missing.isEmpty then Right(())
+        else
+          Left(
+            DomainError.InvariantViolation(
+              s"selected partitions (${missing.map(_.value).mkString(", ")}) have no start offset in seek",
+              List(
+                FieldError.of(
+                  "partitions",
+                  "only partitions that have a start offset in the per-partition seek"
+                )
+              )
+            )
+          )
+      case _ => Right(())
     }
 
   given CanEqual[BrowseRequest, BrowseRequest] = CanEqual.derived

@@ -214,7 +214,29 @@ object ClusterSerdes {
     * from an HTTP client or parser may contain credentials, URLs, or payloads (ADR-023).
     */
   private def startupFailureReason(name: SerdeName, error: Throwable): String =
-    s"the '${name.value}' serde failed to initialize (${error.getClass.getSimpleName})"
+    s"the '${name.value}' serde failed to initialize (${errorClassName(error)})"
+
+  /** A safe user-facing reason when a serde throws while building picker suggestions.
+    *
+    * Names only the serde and exception class — never `error.getMessage` — because an unexpected exception
+    * from an HTTP client or parser may contain credentials, URLs, or payloads (ADR-023).
+    */
+  private def suggestFailureReason(name: SerdeName, error: Throwable): String =
+    s"the '${name.value}' serde failed to inspect this topic (${errorClassName(error)})"
+
+  private def errorClassName(error: Throwable): String =
+    Option(error.getClass.getSimpleName).filter(_.nonEmpty).getOrElse(error.getClass.getName)
+
+  private enum SuggestEntry[F[_]] {
+    case Available(
+        serde: Serde[F],
+        description: String,
+        schema: Option[SchemaDescription],
+        parameters: List[SerdeParameter]
+    )
+    case Unavailable(suggestion: SerdeSuggestion)
+    case Excluded()
+  }
 
   /** What one configured serde is right now. */
   sealed private trait Slot[F[_]]
@@ -404,19 +426,24 @@ object ClusterSerdes {
 
     def suggest(topic: TopicName, target: Target, use: SerdeUse): F[List[SerdeSuggestion]] =
       current.flatMap { view =>
-        for {
-          // Only serdes that say they can do the thing being asked about. A Schema-Registry serde can read a
-          // topic whose subject exists and cannot write to one whose subject does not, and offering the
-          // wrong half of that is offering a choice that fails on submit.
-          capable <- view.all.filterA(serde =>
-            use match {
-              case SerdeUse.Deserialize => serde.canDeserialize(topic, target)
-              case SerdeUse.Serialize => serde.canSerialize(topic, target)
-            }
-          )
-          preferredName = preferred(capable, topic, target)
-          rows <- capable.traverse(serde => row(serde, topic, target, preferredName.contains(serde.name)))
-        } yield view.disabled ++ rows
+        view.all.traverse(serde => inspectForSuggest(serde, topic, target, use)).map { entries =>
+          val available = entries.collect { case SuggestEntry.Available(serde, _, _, _) => serde }
+          val preferredName = preferred(available, topic, target)
+          val rows = entries.collect {
+            case SuggestEntry.Available(serde, description, schema, parameters) =>
+              SerdeSuggestion(
+                serde.name,
+                description,
+                preferred = preferredName.contains(serde.name),
+                schema = schema,
+                parameters = parameters,
+                available = true,
+                unavailableReason = None
+              )
+            case SuggestEntry.Unavailable(suggestion) => suggestion
+          }
+          view.disabled ++ rows
+        }
       }
 
     private def unavailableIn(view: View[F], topic: TopicName, target: Target): Option[(SerdeName, String)] =
@@ -505,23 +532,41 @@ object ClusterSerdes {
         .toOption
         .filter(name => capable.exists(_.name == name))
 
-    private def row(
+    /** Inspects one serde for the picker, isolating failures into an unavailable row so one broken candidate
+      * cannot abort the entire picker while fiber cancellation still propagates normally.
+      */
+    private def inspectForSuggest(
         serde: Serde[F],
         topic: TopicName,
         target: Target,
-        isPreferred: Boolean
-    ): F[SerdeSuggestion] =
-      for {
-        schema <- serde.schema(topic, target)
-        parameters <- serde.parameters(topic, target)
-      } yield SerdeSuggestion(
+        use: SerdeUse
+    ): F[SuggestEntry[F]] =
+      F.defer {
+        use match {
+          case SerdeUse.Deserialize => serde.canDeserialize(topic, target)
+          case SerdeUse.Serialize => serde.canSerialize(topic, target)
+        }
+      }.flatMap {
+        case false => F.pure(SuggestEntry.Excluded[F](): SuggestEntry[F])
+        case true =>
+          for {
+            schema <- F.defer(serde.schema(topic, target))
+            parameters <- F.defer(serde.parameters(topic, target))
+            description <- F.delay(serde.describe.description)
+          } yield SuggestEntry.Available(serde, description, schema, parameters): SuggestEntry[F]
+      }.handleError(error => SuggestEntry.Unavailable(unavailableRow(serde, error)))
+
+    private def unavailableRow(serde: Serde[F], error: Throwable): SerdeSuggestion = {
+      val description = Either.catchNonFatal(serde.describe.description).getOrElse("")
+      SerdeSuggestion(
         serde.name,
-        serde.describe.description,
-        preferred = isPreferred,
-        schema = schema,
-        parameters = parameters,
-        available = true,
-        unavailableReason = None
+        description,
+        preferred = false,
+        schema = None,
+        parameters = Nil,
+        available = false,
+        unavailableReason = Some(suggestFailureReason(serde.name, error))
       )
+    }
   }
 }

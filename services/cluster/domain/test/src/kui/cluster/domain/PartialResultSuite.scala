@@ -1,5 +1,6 @@
 package kui.cluster.domain
 
+import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
 
 import kui.kernel.error.InfrastructureError
@@ -14,12 +15,53 @@ final class PartialResultSuite extends KuiSuite {
 
   private val failure = InfrastructureError.Timeout("describeLogDirs", 30_000L)
 
-  test("everyRequestedKeyAppearsExactlyOnce") {
-    forAll { (requested: Set[Int], values: Map[Int, String]) =>
-      val result = PartialResult.from(requested, values, Map.empty[Int, SkipReason])
+  private val genKey: Gen[Int] = Gen.choose(0, 8)
+
+  private val genValue: Gen[String] = Gen.alphaNumStr.map(_.take(8))
+
+  private val genSkipReason: Gen[SkipReason] = Gen.oneOf(
+    SkipReason.Unauthorized,
+    SkipReason.NotFound,
+    SkipReason.Unsupported,
+    SkipReason.Failed(failure),
+    SkipReason.Failed(InfrastructureError.Unreachable("broker-1", "connection reset"))
+  )
+
+  private val genValues: Gen[Map[Int, String]] =
+    Gen.mapOf(Gen.zip(genKey, genValue))
+
+  private val genSkipped: Gen[Map[Int, SkipReason]] =
+    Gen.mapOf(Gen.zip(genKey, genSkipReason))
+
+  private val genPartialResult: Gen[PartialResult[Int, String]] =
+    for {
+      values <- genValues
+      skipped <- genSkipped
+    } yield PartialResult(values, skipped -- values.keySet)
+
+  property("everyRequestedKeyAppearsExactlyOnce") {
+    forAll(Gen.containerOf[Set, Int](genKey), genValues, genSkipped) { (requested, values, skipped) =>
+      val result = PartialResult.from(requested, values, skipped)
 
       assertEquals(result.values.keySet ++ result.skipped.keySet, requested)
       assert(result.values.keySet.intersect(result.skipped.keySet).isEmpty)
+
+      requested.foreach { key =>
+        values.get(key) match {
+          case Some(value) =>
+            assertEquals(result.values.get(key), Some(value))
+            assert(!result.skipped.contains(key), s"value must win over skip for key $key")
+          case None =>
+            skipped.get(key) match {
+              case Some(reason) => assertEquals(result.skipped.get(key), Some(reason))
+              case None =>
+                assert(
+                  result.skipped.get(key).exists(_.isInstanceOf[SkipReason.Failed]),
+                  s"unaccounted key $key must become SkipReason.Failed"
+                )
+            }
+        }
+      }
     }
   }
 
@@ -51,14 +93,24 @@ final class PartialResultSuite extends KuiSuite {
     assert(first.merge(second).isComplete)
   }
 
-  test("mergeIsAssociativeOverDisjointKeys") {
-    forAll { (a: Map[Int, String], b: Map[Int, String], c: Map[Int, String]) =>
+  property("mergeIsAssociativeOverDisjointKeys") {
+    forAll(genPartialResult, genPartialResult, genPartialResult) { (a, b, c) =>
       val (left, middle, right) = disjoint(a, b, c)
 
-      assertEquals(
-        left.merge(middle).merge(right).values,
-        left.merge(middle.merge(right)).values
-      )
+      assertEquals(left.merge(middle).merge(right), left.merge(middle.merge(right)))
+    }
+  }
+
+  property("mergeIsAssociativeOverOverlappingKeys") {
+    forAll(genPartialResult, genPartialResult, genPartialResult) { (left, middle, right) =>
+      assertEquals(left.merge(middle).merge(right), left.merge(middle.merge(right)))
+    }
+  }
+
+  property("mergeHasEmptyIdentity") {
+    forAll(genPartialResult) { result =>
+      assertEquals(PartialResult.empty[Int, String].merge(result), result)
+      assertEquals(result.merge(PartialResult.empty[Int, String]), result)
     }
   }
 
@@ -73,14 +125,15 @@ final class PartialResultSuite extends KuiSuite {
   }
 
   private def disjoint(
-      a: Map[Int, String],
-      b: Map[Int, String],
-      c: Map[Int, String]
+      a: PartialResult[Int, String],
+      b: PartialResult[Int, String],
+      c: PartialResult[Int, String]
   ): (PartialResult[Int, String], PartialResult[Int, String], PartialResult[Int, String]) = {
-    val first = a
-    val second = b -- first.keySet
-    val third = c -- first.keySet -- second.keySet
+    val firstKeys = a.keys
+    val second = PartialResult(b.values -- firstKeys, b.skipped -- firstKeys)
+    val usedKeys = firstKeys ++ second.keys
+    val third = PartialResult(c.values -- usedKeys, c.skipped -- usedKeys)
 
-    (PartialResult.complete(first), PartialResult.complete(second), PartialResult.complete(third))
+    (a, second, third)
   }
 }

@@ -435,4 +435,50 @@ final class SchemaReadRoutesSuite extends KuiIOSuite {
       }
     }
   }
+
+  test(
+    "invalid version segments carry FieldError on version, bound reflection at 64 chars, and strip controls"
+  ) {
+    val oversized = "v" * 120
+    val withControls = "bad\r\n\u001b\u2028\u2029ver"
+
+    val directZero = SchemaMapping.version("0")
+    assertEquals(directZero.left.toOption.map(_.details.map(_.field)), Some(List(Some("version"))))
+
+    val directCtrl = SchemaMapping.version(withControls)
+    val ctrlMsg = directCtrl.left.toOption.map(_.message).getOrElse(fail("expected Left"))
+    assert(!ctrlMsg.exists(c => Character.isISOControl(c) || c == '\u2028' || c == '\u2029'), ctrlMsg)
+    assertEquals(directCtrl.left.toOption.map(_.details.map(_.field)), Some(List(Some("version"))))
+
+    val directSurrogate = SchemaMapping.version(("a" * 60) + "\uD83D\uDE00" + "trailing")
+    val surrMsg = directSurrogate.left.toOption.map(_.message).getOrElse(fail("expected Left"))
+    assert(surrMsg.contains("..."), surrMsg)
+    0.until(surrMsg.length).foreach { i =>
+      if Character.isHighSurrogate(surrMsg.charAt(i)) then
+        assert(i + 1 < surrMsg.length && Character.isLowSurrogate(surrMsg.charAt(i + 1)))
+    }
+
+    server.use { backend =>
+      for {
+        typo <- get(backend, s"${base()}/subjects/${orders.value}/versions/lastest")
+        huge <- get(backend, s"${base()}/subjects/${orders.value}/versions/$oversized")
+      } yield {
+        assertEquals(typo.code.code, 400, typo.body)
+        assertEquals(
+          body(typo).hcursor.downField("details").downN(0).get[Option[String]]("field"),
+          Right(Some("version"))
+        )
+
+        assertEquals(huge.code.code, 400, huge.body)
+        val hugeCursor = body(huge).hcursor
+        val hugeMsg = hugeCursor.get[String]("message").getOrElse(fail(huge.body))
+        assertEquals(
+          hugeCursor.downField("details").downN(0).get[Option[String]]("field"),
+          Right(Some("version"))
+        )
+        assert(!hugeMsg.contains(oversized), hugeMsg)
+        assert(hugeMsg.contains(("v" * 61) + "..."), hugeMsg)
+      }
+    }
+  }
 }

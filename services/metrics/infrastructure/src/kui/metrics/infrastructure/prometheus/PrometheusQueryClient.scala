@@ -400,11 +400,11 @@ object PrometheusQueryClient {
 
     private def thrown(failure: Throwable): KuiError =
       failure match {
-        case UpstreamFailure(error) => sanitize(error)
-        case other if UpstreamClient.isResponseLimitCause(other) =>
+        case other if isResponseLimit(other) =>
           // A body ceiling is a contract failure of this response, not a transient transport fault:
           // it must not be served stale or retried as if the upstream were merely unreachable.
           upstreamContractFailure
+        case UpstreamFailure(error) => sanitize(error)
         case other if UpstreamInstrumentation.isTimeoutCause(other) =>
           InfrastructureError.Timeout("Prometheus query", settings.callTimeout.toMillis)
         case other => InfrastructureError.Unreachable(UpstreamName, other.getClass.getSimpleName)

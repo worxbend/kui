@@ -1,9 +1,9 @@
 package kui.contracts.consumer
 
 import sttp.tapir.CodecFormat.TextPlain
-import sttp.tapir.{Codec as TapirCodec, DecodeResult, Schema}
+import sttp.tapir.{Codec as TapirCodec, Schema}
 
-import kui.contracts.KernelDecodeFailure
+import kui.contracts.KernelSchemas
 import kui.kernel.ValidationError
 
 /** What the consumer-group list can be sorted by.
@@ -41,13 +41,7 @@ object GroupSortField {
         Left(ValidationError.Format("sort", s"one of ${All.map(_.wire).mkString(", ")}", wire))
     }
 
-  given TapirCodec[String, GroupSortField, TextPlain] =
-    TapirCodec.string.mapDecode(raw =>
-      from(raw) match {
-        case Right(field) => DecodeResult.Value(field)
-        case Left(error) => DecodeResult.Error(raw, KernelDecodeFailure(error))
-      }
-    )(_.wire)
+  given TapirCodec[String, GroupSortField, TextPlain] = KernelSchemas.stringCodec(from, _.wire)
 
   given Schema[GroupSortField] =
     Schema.string[GroupSortField].description(s"Sort by one of: ${All.map(_.wire).mkString(", ")}")

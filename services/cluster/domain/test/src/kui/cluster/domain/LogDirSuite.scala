@@ -1,5 +1,7 @@
 package kui.cluster.domain
 
+import scala.collection.immutable.TreeSet
+
 import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
 
@@ -85,5 +87,49 @@ final class LogDirSuite extends KuiSuite {
 
     assertEquals(load.totalBytes, None)
     assertEquals(load.usableBytes, None)
+  }
+
+  private val genLogDirForOrder: Gen[LogDir] =
+    for {
+      dirPath <- Gen.oneOf("/data-0", "/data-1")
+      error <- Gen.oneOf(None, Some(LogDirError.Offline), Some(LogDirError.other("java.io.IOException")))
+      total <- Gen.oneOf(None, Some(100L), Some(200L))
+      usable <- total match {
+        case None => Gen.oneOf(None, Some(50L))
+        case Some(max) => Gen.oneOf(None, Some(0L), Some(max))
+      }
+      replicaCount <- Gen.choose(0, 2)
+      replicas <- Gen.listOfN(
+        replicaCount,
+        for {
+          topic <- Gen.oneOf("orders", "payments")
+          partition <- Gen.choose(0, 1)
+          size <- Gen.oneOf(0L, 100L)
+          lag <- Gen.oneOf(0L, 5L)
+          future <- Gen.oneOf(true, false)
+        } yield replica(topic, partition, size, future).copy(offsetLag = lag)
+      )
+    } yield logDir(dirPath, replicas, error, total, usable)
+
+  property("logDirOrderingSatisfiesAntisymmetryTransitivityAndEqualsConsistency") {
+    val ord = summon[Ordering[LogDir]]
+    forAll(genLogDirForOrder, genLogDirForOrder, genLogDirForOrder) { (a, b, c) =>
+      assertEquals(ord.compare(a, a), 0)
+      assertEquals(math.signum(ord.compare(a, b)), -math.signum(ord.compare(b, a)))
+      assertEquals(ord.compare(a, b) == 0, a == b)
+      if ord.lteq(a, b) && ord.lteq(b, c) then assert(ord.lteq(a, c))
+    }
+  }
+
+  test("logDirTreeSetDoesNotCollapseDistinctDirsWithSamePath") {
+    val a = logDir("/data", List(replica("orders", 0, 100L)), None, Some(1000L), Some(500L))
+    val b = logDir("/data", List(replica("orders", 0, 200L)), None, Some(1000L), Some(500L))
+    val c =
+      logDir("/data", List(replica("orders", 0, 100L)), Some(LogDirError.Offline), Some(1000L), Some(500L))
+    val d = logDir("/data", List(replica("orders", 0, 100L)), None, Some(1000L), Some(400L))
+
+    val set = TreeSet(a, b, c, d)
+    assertEquals(set.size, 4)
+    assertEquals(set.toSet, Set(a, b, c, d))
   }
 }

@@ -1,10 +1,12 @@
 package kui.serde.confluent
 
+import java.io.{ByteArrayOutputStream, OutputStream}
 import java.util.concurrent.{Callable, Executors}
 
 import scala.jdk.CollectionConverters.*
 
 import munit.FunSuite
+import org.apache.avro.io.EncoderFactory
 
 /** Avro binary in, Avro JSON out, and back again. */
 final class AvroPayloadSuite extends FunSuite {
@@ -145,5 +147,173 @@ final class AvroPayloadSuite extends FunSuite {
       compiled.decode(framedValid(0), WireFormat.HeaderSize, framedValid(0).length - WireFormat.HeaderSize),
       Right(expectedJsons(0))
     )
+  }
+
+  private def zigzagVarint(value: Long): Array[Byte] = {
+    val out = new ByteArrayOutputStream()
+    val enc = EncoderFactory.get().binaryEncoder(out, null)
+    enc.writeLong(value)
+    enc.flush()
+    out.toByteArray
+  }
+
+  test("5-byte array-of-nulls OOM bomb is rejected immediately in both decode and Compiled.decode") {
+    val arrayOfNulls = AvroPayload.parse("""{"type":"array","items":"null"}""").fold(fail(_), identity)
+    // 5-byte Avro binary array block declaring 50,000,000 null elements followed by terminating 0 block.
+    val bomb = zigzagVarint(50_000_000L) ++ Array[Byte](0)
+    assert(bomb.length <= 6, s"expected tiny bomb payload, got ${bomb.length} bytes")
+
+    val direct = AvroPayload.decode(arrayOfNulls, bomb)
+    assert(direct.left.exists(_.contains("collection limit")), direct.toString)
+
+    val compiled = AvroPayload.compile(arrayOfNulls)
+    val pooled = compiled.decode(bomb, 0, bomb.length)
+    assert(pooled.left.exists(_.contains("collection limit")), pooled.toString)
+
+    // A normal array-of-nulls within the bound still decodes cleanly.
+    val valid = zigzagVarint(3L) ++ Array[Byte](0)
+    assertEquals(AvroPayload.decode(arrayOfNulls, valid), Right("[null,null,null]"))
+    assertEquals(compiled.decode(valid, 0, valid.length), Right("[null,null,null]"))
+  }
+
+  test("nested array-of-nulls multiplication bomb is rejected by cumulative collection element budget") {
+    val nestedNulls =
+      AvroPayload
+        .parse("""{"type":"array","items":{"type":"array","items":"null"}}""")
+        .fold(fail(_), identity)
+    // 20 outer elements, each declaring 100,000 null elements = 2,000,000 > MaxCollectionElements (1,000,000).
+    val out = new ByteArrayOutputStream()
+    val enc = EncoderFactory.get().binaryEncoder(out, null)
+    enc.writeArrayStart()
+    enc.setItemCount(20L)
+    (1 to 20).foreach { _ =>
+      enc.startItem()
+      enc.writeLong(100_000L)
+      enc.writeLong(0L)
+    }
+    enc.writeArrayEnd()
+    enc.flush()
+    val bomb = out.toByteArray
+
+    assert(AvroPayload.decode(nestedNulls, bomb).left.exists(_.contains("collection limit")))
+    assert(
+      AvroPayload
+        .compile(nestedNulls)
+        .decode(bomb, 0, bomb.length)
+        .left
+        .exists(_.contains("collection limit"))
+    )
+  }
+
+  test(
+    "decode, Compiled.decode, and encode enforce exact collection and output byte limits for arrays and maps"
+  ) {
+    val mapSchema = AvroPayload.parse("""{"type":"map","values":"string"}""").fold(fail(_), identity)
+    val mapJson = """{"a":"one","b":"two","c":"three"}"""
+    val mapBytes = AvroPayload.encode(mapSchema, mapJson).fold(fail(_), identity)
+    assertEquals(AvroPayload.decode(mapSchema, mapBytes), Right(mapJson))
+
+    // Exact collection element boundary: 3 entries pass at limit=3, fail at limit=2.
+    assertEquals(
+      AvroPayload.decodeBounded(mapSchema, mapBytes, maxDecodedBytes = 1024, maxCollectionElements = 3L),
+      Right(mapJson)
+    )
+    assert(
+      AvroPayload
+        .decodeBounded(mapSchema, mapBytes, maxDecodedBytes = 1024, maxCollectionElements = 2L)
+        .left
+        .exists(_.contains("collection limit"))
+    )
+    assert(
+      AvroPayload
+        .compileBounded(mapSchema, maxDecodedBytes = 1024, maxCollectionElements = 2L)
+        .decode(mapBytes, 0, mapBytes.length)
+        .left
+        .exists(_.contains("collection limit"))
+    )
+    assert(
+      AvroPayload
+        .encodeBounded(mapSchema, mapJson, maxEncodedBytes = 1024, maxCollectionElements = 2L)
+        .left
+        .exists(_.contains("collection limit"))
+    )
+
+    // Exact output byte boundary: decoded JSON passes at exact length, fails at length - 1.
+    val exactJsonLen = mapJson.getBytes("UTF-8").length
+    assertEquals(
+      AvroPayload
+        .decodeBounded(mapSchema, mapBytes, maxDecodedBytes = exactJsonLen, maxCollectionElements = 10L),
+      Right(mapJson)
+    )
+    assert(
+      AvroPayload
+        .decodeBounded(mapSchema, mapBytes, maxDecodedBytes = exactJsonLen - 1, maxCollectionElements = 10L)
+        .left
+        .exists(_.contains("output limit"))
+    )
+    assert(
+      AvroPayload
+        .compileBounded(mapSchema, maxDecodedBytes = exactJsonLen - 1, maxCollectionElements = 10L)
+        .decode(mapBytes, 0, mapBytes.length)
+        .left
+        .exists(_.contains("output limit"))
+    )
+
+    // Encoded payload output byte boundary.
+    assert(
+      AvroPayload
+        .encodeBounded(mapSchema, mapJson, maxEncodedBytes = mapBytes.length - 1, maxCollectionElements = 10L)
+        .left
+        .exists(_.contains("output limit"))
+    )
+    assertEquals(
+      AvroPayload
+        .encodeBounded(mapSchema, mapJson, maxEncodedBytes = mapBytes.length, maxCollectionElements = 10L)
+        .map(_.toSeq),
+      Right(mapBytes.toSeq)
+    )
+  }
+
+  test(
+    "Compiled.decode unconditionally detaches input and output buffers from pooled slots even for small payloads"
+  ) {
+    val compiled = AvroPayload.compile(schema)
+    val smallId = "a" * 4096
+    val smallJson = s"""{"id":"$smallId","quantity":1,"note":null}"""
+    val smallBody = AvroPayload.encode(schema, smallJson).fold(fail(_), identity)
+    assert(smallBody.length > 4096 && smallBody.length < 64 * 1024, s"unexpected size ${smallBody.length}")
+
+    assertEquals(compiled.decode(smallBody, 0, smallBody.length), Right(smallJson))
+
+    val slot = compiled.peekSlotForTest.getOrElse(fail("expected a pooled slot after decode"))
+    val decoder = slot._1
+    val encoder = slot._2
+
+    // Verify BinaryDecoder no longer references the caller's `smallBody` array (Avro's ByteArrayByteSource
+    // pads empty arrays to its 16-byte MIN_SIZE scratch array rather than retaining the 4 KiB payload).
+    val bufField = classOf[org.apache.avro.io.BinaryDecoder].getDeclaredField("buf")
+    bufField.setAccessible(true)
+    val retainedBuf = bufField.get(decoder).asInstanceOf[Array[Byte]]
+    assert(!(retainedBuf eq smallBody), "pooled BinaryDecoder still pins caller input byte[]")
+    assert(
+      retainedBuf.length <= 16,
+      s"pooled BinaryDecoder retained ${retainedBuf.length}-byte buffer instead of detaching"
+    )
+
+    // Verify JsonEncoder's underlying JsonGenerator is bound to OutputStream.nullOutputStream(), not a BAOS.
+    val outField = classOf[org.apache.avro.io.JsonEncoder].getDeclaredField("out")
+    outField.setAccessible(true)
+    val generator = outField.get(encoder).asInstanceOf[com.fasterxml.jackson.core.JsonGenerator]
+    val target = generator.getOutputTarget
+    assert(
+      !target.isInstanceOf[ByteArrayOutputStream],
+      s"pooled JsonEncoder still pins ByteArrayOutputStream: $target"
+    )
+    assertEquals(target.getClass, OutputStream.nullOutputStream().getClass)
+
+    // Slot remains reusable for subsequent decodes after detachment.
+    val secondJson = """{"id":"small-2","quantity":2,"note":{"string":"ok"}}"""
+    val secondBody = AvroPayload.encode(schema, secondJson).fold(fail(_), identity)
+    assertEquals(compiled.decode(secondBody, 0, secondBody.length), Right(secondJson))
   }
 }

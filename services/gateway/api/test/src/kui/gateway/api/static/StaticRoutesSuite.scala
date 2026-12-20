@@ -14,6 +14,7 @@ import sttp.client4.httpclient.fs2.HttpClientFs2Backend
 import sttp.model.Uri
 
 import kui.config.ServerConfig
+import kui.gateway.api.LocaleGuard
 import kui.http.{ErrorInterceptor, KuiServer}
 import kui.kernel.{Host, Port}
 import kui.testkit.KuiIOSuite
@@ -183,15 +184,24 @@ final class StaticRoutesSuite extends KuiIOSuite {
   }
 
   test("asset extensions are recognized independently of the host locale") {
-    val turkishLocale = Resource.make(
-      IO {
-        val previous = Locale.getDefault
-        Locale.setDefault(Locale.forLanguageTag("tr-TR"))
-        previous
+    val result =
+      LocaleGuard.withDefaultLocale(Locale.forLanguageTag("tr-TR")) {
+        (
+          StaticRoutes.extensionOf("MISSING.ICO"),
+          StaticRoutes.namesAnAsset("MISSING.ICO"),
+          StaticRoutes.contentTypeOf("FAVICON.ICO"),
+          StaticRoutes.extensionOf("orders.v1"),
+          StaticRoutes.namesAnAsset("orders.v1")
+        )
       }
-    )(previous => IO(Locale.setDefault(previous)))
 
-    turkishLocale.flatMap(_ => server()).use(_.get("/ui/MISSING.ICO")).map { response =>
+    assertEquals(result._1, Some("ico"))
+    assert(result._2, "MISSING.ICO must be recognized as an asset under tr-TR locale")
+    assertEquals(result._3, "image/x-icon")
+    assertEquals(result._4, Some("v1"))
+    assert(!result._5, "orders.v1 must remain a SPA route")
+
+    server().use(_.get("/ui/MISSING.ICO")).map { response =>
       assertEquals(response.code.code, 404, response.body)
       assert(!response.body.contains(IndexHtml.BootstrapElementId), response.body)
     }

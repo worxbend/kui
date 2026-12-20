@@ -284,6 +284,8 @@ final class MessageWiringSuite extends KuiIOSuite {
     val codec = testPrincipalCodec
     val registerPath = "/internal/v1/clusters/prod/messages/filters"
     val testPath = "/internal/v1/clusters/prod/messages/filters/test"
+    val unknownRegisterPath = "/internal/v1/clusters/ghost/messages/filters"
+    val unknownTestPath = "/internal/v1/clusters/ghost/messages/filters/test"
     val validFilter = FilterRegistrationDto("record.value.ok == true", Some("ok-only"))
     val invalidFilter = FilterRegistrationDto("record.value.==", None)
     val matchingSample = FilterTestDto(
@@ -383,6 +385,16 @@ final class MessageWiringSuite extends KuiIOSuite {
                   SecuredRoutes.bodyBytes(validFilter),
                   invalidFilter.asJson.noSpaces
                 )
+                unknownReg <- postSigned(
+                  unknownRegisterPath,
+                  SecuredRoutes.bodyBytes(validFilter),
+                  validFilter.asJson.noSpaces
+                )
+                unknownTest <- postSigned(
+                  unknownTestPath,
+                  SecuredRoutes.bodyBytes(matchingSample),
+                  matchingSample.asJson.noSpaces
+                )
                 collected <- testkit.collectMetrics
               } yield {
                 assertEquals(reg1.code.code, 200, reg1.body)
@@ -393,9 +405,23 @@ final class MessageWiringSuite extends KuiIOSuite {
                 assert(id1.matches("^[0-9a-f]{16}$"), s"unexpected filter id: $id1")
 
                 assertEquals(badReg.code.code, 400, badReg.body)
+                val badRegEnv = decode[ErrorEnvelope](badReg.body)
+                  .fold(e => fail(s"bad ErrorEnvelope: $e"), identity)
+                assertEquals(badRegEnv.code, ErrorCode.FilterCompile.wire)
+                assert(
+                  badRegEnv.details.nonEmpty && badRegEnv.details.flatMap(_.field).forall(_ == "source"),
+                  s"expected compile error fields to be 'source', got ${badRegEnv.details}"
+                )
+
+                assertEquals(unknownReg.code.code, 404, unknownReg.body)
                 assertEquals(
-                  decode[ErrorEnvelope](badReg.body).map(_.code),
-                  Right(ErrorCode.FilterCompile.wire)
+                  decode[ErrorEnvelope](unknownReg.body).map(_.code),
+                  Right(ErrorCode.ClusterNotFound.wire)
+                )
+                assertEquals(unknownTest.code.code, 404, unknownTest.body)
+                assertEquals(
+                  decode[ErrorEnvelope](unknownTest.body).map(_.code),
+                  Right(ErrorCode.ClusterNotFound.wire)
                 )
 
                 assertEquals(matched.code.code, 200, matched.body)

@@ -28,6 +28,25 @@ final class KafkaVersionSuite extends KuiSuite {
     List("", "x", "3", "three.nine", "-1.2", "3.", "..", "IV1").foreach(raw =>
       assertEquals(KafkaVersion.parse(raw), None, raw)
     )
+    assertEquals(KafkaVersion.parse(null), None)
+  }
+
+  test("handlesLongWhitespaceNearMissesInLinearTimeWithoutBacktracking") {
+    // Regression guard for Sonar S5852: overlapping `.*` and `\s*$` caused O(N^2) backtracking
+    // (~650ms on 20k spaces). Trimming before matching makes this strictly linear.
+    val nearMisses = List(
+      "3.9-" + " " * 20_000 + "\n!",
+      "3.9." + " " * 20_000 + "\n!",
+      " " * 20_000 + "3.9-bad\n!"
+    )
+    val startNanos = System.nanoTime()
+    nearMisses.foreach(raw => assertEquals(KafkaVersion.parse(raw), None))
+    assertEquals(
+      KafkaVersion.parse(" " * 10_000 + "3.9.1-IV0" + " " * 10_000),
+      Some(KafkaVersion(3, 9, 1))
+    )
+    val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L
+    assert(elapsedMs < 500L, s"KafkaVersion.parse took ${elapsedMs}ms on long near-misses")
   }
 
   test("minimumSupportedIsTwoEight") {

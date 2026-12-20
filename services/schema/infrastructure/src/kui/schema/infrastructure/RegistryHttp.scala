@@ -310,6 +310,7 @@ final class RegistryHttp[F[_]: Async](
       .authenticate(
         request
           .header("Accept", AcceptHeader)
+          .followRedirects(false)
           .maxResponseBodyLength(responseLimit)
           .response(asStringAlways)
       )
@@ -412,12 +413,13 @@ final class RegistryHttp[F[_]: Async](
               .flatMap(raw =>
                 CompatibilityLevel
                   .fromWire(raw)
-                  .toRight(
+                  .toRight {
+                    val safeRaw = sanitizeUpstreamMessage(raw).getOrElse("<empty>")
                     malformed(
-                      s"it names the compatibility level '$raw', which is not one of " +
+                      s"it names the compatibility level '$safeRaw', which is not one of " +
                         CompatibilityLevel.values.map(_.wire).mkString(", ")
                     )
-                  )
+                  }
                   .map(Some(_))
               )
         }
@@ -489,8 +491,7 @@ final class RegistryHttp[F[_]: Async](
       .parse(body)
       .toOption
       .flatMap(_.hcursor.get[String]("message").toOption)
-      .map(_.trim)
-      .filter(_.nonEmpty)
+      .flatMap(sanitizeUpstreamMessage)
 
     if status == StatusCode.UnprocessableEntity || status == StatusCode.BadRequest ||
       (status == StatusCode.Conflict && method != Method.GET)
@@ -559,6 +560,41 @@ object RegistryHttp {
 
   /** Default ceiling for one Schema Registry HTTP response body. */
   val DefaultMaxResponseBytes: Long = 10L * 1024L * 1024L
+
+  private val MaxUpstreamMessageLength: Int = 1024
+
+  private def isControlChar(c: Char): Boolean =
+    Character.isISOControl(c) || c == '\u2028' || c == '\u2029'
+
+  /** Bounds and sanitizes an upstream JSON error message before it enters error envelopes or `/capabilities`
+    * reasons. Truncates to [[MaxUpstreamMessageLength]] characters with `"..."` without splitting UTF-16
+    * surrogate pairs, and replaces ISO control characters and U+2028/U+2029.
+    */
+  private[infrastructure] def sanitizeUpstreamMessage(raw: String): Option[String] = {
+    val trimmed = raw.trim
+    if trimmed.isEmpty then None
+    else {
+      val truncated = trimmed.length > MaxUpstreamMessageLength
+      val needsSanitize = truncated || trimmed.exists(isControlChar)
+      if !needsSanitize then Some(trimmed)
+      else {
+        val rawLimit = if truncated then MaxUpstreamMessageLength - 3 else trimmed.length
+        val limit =
+          if truncated && rawLimit > 0 && Character.isHighSurrogate(trimmed.charAt(rawLimit - 1)) then
+            rawLimit - 1
+          else rawLimit
+        val sb = new java.lang.StringBuilder(if truncated then MaxUpstreamMessageLength else limit)
+        0.until(limit).foreach { i =>
+          val c = trimmed.charAt(i)
+          val _ = sb.append(if isControlChar(c) then ' ' else c)
+        }
+        val cleaned = sb.toString
+        if cleaned.trim.isEmpty then None
+        else if truncated then Some(cleaned + "...")
+        else Some(cleaned.trim)
+      }
+    }
+  }
 
   /** Validates that a subject name cannot alter upstream Schema Registry path resolution or inject query,
     * fragment, or control characters when interpolated as a single path segment.

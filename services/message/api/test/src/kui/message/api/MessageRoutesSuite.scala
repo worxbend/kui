@@ -706,4 +706,25 @@ final class MessageRoutesSuite extends KuiIOSuite {
       List(MessageEndpoints.SeekParam, MessageEndpoints.PartitionParam)
     )
   }
+
+  test("contradictory per-partition seekTo and partition subset returns 400 naming partition") {
+    List(
+      "seekTo=0::10&partition=1",
+      "seekTo=0::10&partition=0,1"
+    ).traverse_ { query =>
+      requestStream(query).map { response =>
+        assertEquals(response.code.code, 400, s"query '$query': ${response.body}")
+        val envelope = decode[ErrorEnvelope](response.body).fold(
+          err => fail(s"expected ErrorEnvelope JSON for '$query', got ${response.body}: $err"),
+          identity
+        )
+        assertEquals(envelope.code, ErrorCode.Validation.wire, s"query '$query'")
+        assertEquals(
+          envelope.details.flatMap(_.field),
+          List(MessageEndpoints.PartitionParam),
+          s"query '$query'"
+        )
+      }
+    }
+  }
 }

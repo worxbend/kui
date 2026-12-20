@@ -5,6 +5,7 @@ import java.util.Locale
 import munit.FunSuite
 
 import kui.contracts.HttpHeaders
+import kui.gateway.api.LocaleGuard
 import kui.security.PrincipalKind
 
 /** The full matrix ADR-019 specifies, and the specification itself: {GET, POST} × {cookie, bearer, anonymous}
@@ -128,14 +129,12 @@ final class CsrfCheckSuite extends FunSuite {
   }
 
   test("safe method matching is independent of the default locale") {
-    val previousLocale = Locale.getDefault
-    try {
-      Locale.setDefault(Locale.forLanguageTag("tr-TR"))
+    LocaleGuard.withDefaultLocale(Locale.forLanguageTag("tr-TR")) {
       assertEquals(
         CsrfCheck.verdict("options", PrincipalKind.Session, None, Some(secret), Some("cross-site")),
         allowed
       )
-    } finally Locale.setDefault(previousLocale)
+    }
   }
 
   test("theComparisonIsCaseSensitive") {

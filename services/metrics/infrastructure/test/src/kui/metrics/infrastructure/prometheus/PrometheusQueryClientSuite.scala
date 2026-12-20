@@ -964,6 +964,68 @@ final class PrometheusQueryClientSuite extends CatsEffectSuite {
     }
   }
 
+  test(
+    "response-size overflow through UpstreamClient returns fixed upstreamContractFailure without upstream label"
+  ) {
+    val upstreamLabel = "prometheus-query-prod"
+    val expectedMessage = "Prometheus answered with a query response KUI could not safely use"
+    val causes: List[Throwable] = List(
+      new StreamMaxLengthExceededException(64L),
+      kui.http.upstream.BoundedResponse.LimitExceeded(64L)
+    )
+
+    causes.traverse_ { cause =>
+      val backend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ => IO.raiseError(cause))
+      val configured = settingsFor("http://prometheus.example/base", 2.seconds).copy(maxResponseBytes = 64)
+      val credentials = UpstreamCredentials.static[IO](configured.auth).get
+
+      for {
+        logger <- FakeStructuredLogger[IO]
+        recorded <- RecordingMetrics.create
+        result <- UpstreamClient
+          .resource[IO](
+            UpstreamConfig(
+              name = upstreamLabel,
+              urls = NonEmptyList.one(configured.url),
+              callTimeout = configured.callTimeout,
+              maxConcurrent = PositiveInt.unsafe(configured.maxConcurrentQueries),
+              maxRetries = 0,
+              urlPolicy = UrlPolicy.Dev
+            ),
+            backend,
+            Telemetry.noop[IO],
+            ServiceId.unsafe("metrics"),
+            logger
+          )
+          .flatMap(resilient =>
+            PrometheusQueryClient.resource[IO](
+              resilient,
+              configured,
+              credentials,
+              ClusterId.unsafe("prod"),
+              recorded
+            )
+          )
+          .use(_.instant(query, at))
+        events <- recorded.events
+      } yield {
+        result match {
+          case Left(InfrastructureError.Remote(code, message, Nil)) =>
+            assertEquals(code, ErrorCode.UpstreamUnavailable)
+            assertEquals(message, expectedMessage)
+            assert(!message.contains("prometheus-query-"), message)
+          case other =>
+            fail(s"expected fixed upstreamContractFailure for $cause, got $other")
+        }
+        assertEquals(
+          events.collect { case RecordedMetric.Limit(value) => value },
+          Vector(QueryLimit.ResponseBytes)
+        )
+      }
+    }
+  }
+
   private def client(
       settings: MetricsSourceSettings,
       metrics: PrometheusQueryMetrics[IO] = PrometheusQueryMetrics.noop[IO]

@@ -2,6 +2,8 @@ package kui.http
 
 import java.time.Instant
 
+import scala.annotation.tailrec
+
 import cats.effect.kernel.{Clock, Sync}
 import cats.syntax.all.*
 import io.circe.{CursorOp, DecodingFailure, Error as CirceError, Errors as CirceErrors, ParsingFailure}
@@ -346,6 +348,7 @@ object ErrorInterceptor {
     * A body has no name of its own, so it is called `body`: `"field": "body"` is what tells a caller the
     * problem is in what they sent rather than in the URL.
     */
+  @tailrec
   def fieldOf(input: EndpointInput[?]): Option[String] =
     input match {
       case EndpointInput.PathCapture(name, _, _) => name.orElse(Some("path"))
@@ -353,6 +356,7 @@ object ErrorInterceptor {
       case query: EndpointInput.Query[?] => Some(query.name)
       case cookie: EndpointInput.Cookie[?] => Some(cookie.name)
       case headerInput: EndpointIO.Header[?] => Some(headerInput.name)
+      case EndpointInput.Auth(wrapped, _, _, _) => fieldOf(wrapped)
       case _: EndpointIO.Body[?, ?] => Some("body")
       case _: EndpointIO.StreamBodyWrapper[?, ?] => Some("body")
       case _: EndpointIO.OneOfBody[?, ?] => Some("body")
@@ -473,14 +477,28 @@ object ErrorInterceptor {
     }
   }
 
-  private def isSensitiveInput(input: EndpointInput[?]): Boolean =
-    input match {
-      case _: EndpointIO.Header[?] | _: EndpointIO.FixedHeader[?] | _: EndpointIO.Headers[?] |
-          _: EndpointInput.Cookie[?] | _: EndpointIO.Body[?, ?] | _: EndpointIO.StreamBodyWrapper[?, ?] |
-          _: EndpointIO.OneOfBody[?, ?] =>
-        true
-      case _ => false
-    }
+  private def isSensitiveInput(input: EndpointInput[?]): Boolean = {
+    @tailrec
+    def loop(worklist: List[EndpointInput[?]]): Boolean =
+      worklist match {
+        case Nil => false
+        case head :: tail =>
+          head match {
+            case _: EndpointInput.FixedMethod[?] | _: EndpointInput.FixedPath[?] |
+                _: EndpointInput.PathCapture[?] | _: EndpointInput.PathsCapture[?] |
+                _: EndpointInput.Query[?] | _: EndpointInput.QueryParams[?] | _: EndpointIO.Empty[?] =>
+              loop(tail)
+            case _: EndpointInput.Auth[?, ?] => true
+            case EndpointInput.MappedPair(wrapped, _) => loop(wrapped :: tail)
+            case EndpointIO.MappedPair(wrapped, _) => loop(wrapped :: tail)
+            case EndpointInput.Pair(left, right, _, _) => loop(left :: right :: tail)
+            case EndpointIO.Pair(left, right, _, _) => loop(left :: right :: tail)
+            case _ => true
+          }
+      }
+
+    loop(List(input))
+  }
 
   private def routeOf(endpoint: sttp.tapir.AnyEndpoint): String =
     s"${endpoint.method.map(_.method).getOrElse("*")} ${endpoint.showPathTemplate()}"

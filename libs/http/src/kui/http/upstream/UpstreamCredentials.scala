@@ -561,8 +561,12 @@ object UpstreamCredentials {
             .send(backend)
             .attempt
             .flatMap {
-              case Left(error) if UpstreamClient.isResponseLimitCause(error) =>
+              case Left(error)
+                  if UpstreamClient.isResponseLimitCause(error) ||
+                    UpstreamClient.isResponseLimitFailure(error) =>
                 Failure.ResponseTooLarge(settings.maxResponseBytes).asLeft[CachedToken].pure[F]
+              case Left(UpstreamFailure(_: InfrastructureError.Timeout)) =>
+                Failure.TimedOut(settings.requestTimeout).asLeft[CachedToken].pure[F]
               case Left(error) if Failover.isTimeoutCause(error) =>
                 Failure.TimedOut(settings.requestTimeout).asLeft[CachedToken].pure[F]
               case Left(_) =>

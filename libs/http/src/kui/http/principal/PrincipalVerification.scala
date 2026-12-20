@@ -13,6 +13,7 @@ import org.typelevel.otel4s.metrics.{Counter, Meter}
 
 import kui.kernel.error.{ApplicationError, KuiError}
 import kui.kernel.{CorrelationId, ServiceId}
+import kui.observability.audit.LoggingAuditSink
 import kui.observability.{ContextKeys, MetricNames}
 import kui.security.{Principal, PrincipalCodec, PrincipalError, RequestDigest, SignedPrincipal}
 
@@ -88,6 +89,31 @@ object PrincipalVerification {
       result <- outcome match {
         case Right(principal) => accept[F](logger, service, ctx, principal)
         case Left(failure) => reject[F](logger, rejections, service, ctx, failure)
+      }
+    } yield result
+
+  /** Pre-body verification for bodied endpoints: checks token syntax, signature, issuer, audience, and expiry
+    * before Tapir decodes the request body.
+    *
+    * Because the request body has not been decoded yet, `ctx.digest` covers the request line alone. A
+    * `PrincipalError.RequestMismatch` is therefore expected for a genuinely body-bound token and is allowed
+    * through to the post-body [[verify]] call, which completes the binding check against the reconstructed
+    * body bytes. Every earlier failure (`Malformed`, `UnknownKeyId`, `BadSignature`, `WrongAudience`,
+    * `Expired`) is logged once, counted once, and refused immediately with `401` before body or parameter
+    * decoding runs.
+    */
+  private[principal] def verifyBeforeBody[F[_]: {Monad, Clock}](
+      codec: PrincipalCodec[F],
+      service: ServiceId,
+      logger: StructuredLogger[F],
+      rejections: Counter[F, Long]
+  )(token: SignedPrincipal, ctx: RequestContext): F[Either[KuiError, Unit]] =
+    for {
+      now <- Clock[F].realTimeInstant
+      outcome <- codec.verify(token, service, ctx.digest, now)
+      result <- outcome match {
+        case Right(_) | Left(PrincipalError.RequestMismatch) => ().asRight[KuiError].pure[F]
+        case Left(failure) => reject[F](logger, rejections, service, ctx, failure).map(_.void)
       }
     } yield result
 
@@ -184,18 +210,20 @@ object PrincipalVerification {
         )
         .as(Unauthenticated.asLeft[Principal])
 
-  private def context(service: ServiceId, ctx: RequestContext): Map[String, String] =
+  private def context(service: ServiceId, ctx: RequestContext): Map[String, String] = {
+    val operation = LoggingAuditSink.sanitize(s"${ctx.digest.method} ${ctx.digest.path}")
     ctx.correlationId match {
       case Some(id) =>
         Map(
           ContextKeys.ServiceName -> service.value,
-          ContextKeys.Operation -> s"${ctx.digest.method} ${ctx.digest.path}",
+          ContextKeys.Operation -> operation,
           ContextKeys.CorrelationId -> id.value
         )
       case None =>
         Map(
           ContextKeys.ServiceName -> service.value,
-          ContextKeys.Operation -> s"${ctx.digest.method} ${ctx.digest.path}"
+          ContextKeys.Operation -> operation
         )
     }
+  }
 }

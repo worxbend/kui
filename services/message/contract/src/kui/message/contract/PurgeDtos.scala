@@ -4,10 +4,11 @@ import java.time.Instant
 
 import io.circe.syntax.*
 import io.circe.{Codec, DecodingFailure, HCursor, Json}
-import sttp.tapir.{FieldName, Schema, SchemaType}
+import sttp.tapir.{FieldName, Schema}
 
 import kui.contracts.ErrorEnvelope.given
 import kui.contracts.KernelCodecs.given
+import kui.contracts.KernelSchemas
 import kui.contracts.KernelSchemas.given
 import kui.kernel.{Offset, PartitionId, TopicName}
 
@@ -55,7 +56,7 @@ object PurgePartitionPlanDto {
       )
   )
 
-  given Schema[PurgePartitionPlanDto] = withComputedField(
+  given Schema[PurgePartitionPlanDto] = KernelSchemas.withComputedField(
     Schema
       .derived[PurgePartitionPlanDto]
       .description(
@@ -148,7 +149,7 @@ object PurgePlanDto {
       )
   )
 
-  given Schema[PurgePlanDto] = withComputedField(
+  given Schema[PurgePlanDto] = KernelSchemas.withComputedField(
     Schema
       .derived[PurgePlanDto]
       .description("What emptying this topic would destroy, and the token that confirms it"),
@@ -206,18 +207,3 @@ object PurgeReceiptDto {
 
   given CanEqual[PurgeReceiptDto, PurgeReceiptDto] = CanEqual.derived
 }
-
-private def withComputedField[T, F](
-    schema: Schema[T],
-    name: FieldName,
-    fieldSchema: Schema[F]
-)(get: T => Option[F]): Schema[T] =
-  schema.schemaType match {
-    case product: SchemaType.SProduct[T] =>
-      schema.copy(
-        schemaType = product.copy(
-          fields = product.fields :+ SchemaType.SProductField[T, F](name, fieldSchema, get)
-        )
-      )
-    case _ => schema
-  }

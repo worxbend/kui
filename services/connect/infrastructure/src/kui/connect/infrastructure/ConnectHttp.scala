@@ -1,5 +1,6 @@
 package kui.connect.infrastructure
 
+import cats.Functor
 import cats.effect.kernel.Async
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
@@ -82,6 +83,18 @@ final class ConnectHttp[F[_]: Async](
     */
   private val root: Uri =
     Uri.parse(baseUrl.value).getOrElse(uri"http://kafka-connect.invalid").withWholePath("")
+
+  override def probe(using F: Functor[F]): F[Either[KuiError, Unit]] =
+    F.map(get(root.addPath(ConnectorsPath))) {
+      case Left(error) => Left(error)
+      case Right(body) =>
+        parser.parse(body) match {
+          case Left(_) => Left(malformed("it is not JSON"))
+          case Right(json) if json.isArray || json.isObject => Right(())
+          case Right(_) =>
+            Left(malformed("it is neither a connector list nor an expanded connector document"))
+        }
+    }
 
   def connectors: F[Either[KuiError, ConnectorFacts]] =
     get(root.addPath(ConnectorsPath).addParam("expand", "status").addParam("expand", "info")).flatMap {

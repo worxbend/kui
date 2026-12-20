@@ -2,6 +2,8 @@ package kui.consumer.application
 
 import java.time.Instant
 
+import scala.annotation.tailrec
+import scala.collection.mutable
 import scala.concurrent.duration.FiniteDuration
 
 import cats.effect.kernel.{Ref, Resource, Temporal}
@@ -16,7 +18,7 @@ import kui.consumer.domain.*
 import kui.kernel.error.KuiError
 import kui.kernel.group.GroupState
 import kui.kernel.search.NameIndex
-import kui.kernel.{ClusterId, GroupId}
+import kui.kernel.{ClusterId, GroupId, TopicName, TopicPartition}
 
 /** One cluster's consumer groups, as of one refresh pass.
   *
@@ -42,7 +44,7 @@ final case class GroupSnapshot(
   /** Built once per pass, because the search box queries it on every keystroke and rebuilding a ten-thousand
     * name index per request is the difference between a list that responds and one that does not.
     */
-  lazy val index: NameIndex = NameIndex.of(summaries.map(_.groupId.value).toList)
+  lazy val index: NameIndex = NameIndex.of(summaries.iterator.map(_.groupId.value).toList)
 
   /** Built once per pass so filtered lag polls look up requested groups in O(|groups|) instead of scanning
     * the entire snapshot on every poll.
@@ -50,15 +52,89 @@ final case class GroupSnapshot(
   private[application] lazy val summariesById: Map[GroupId, GroupSummary] =
     summaries.iterator.map(summary => summary.groupId -> summary).toMap
 
+  /** Built once per pass so default `Id`-sorted group-list requests slice in O(pageSize) without re-sorting
+    * the full snapshot on every request.
+    */
+  private[application] lazy val summariesByIdAsc: Vector[GroupSummary] =
+    summaries.sortBy(_.groupId.value)
+
   /** Built once per pass so group-list requests read invariant per-state counts in O(1). */
   private[application] lazy val stateCounts: Map[GroupState, Int] =
     summaries.groupMapReduce(_.state)(_ => 1)(_ + _)
 
-  def groupsOf(topic: kui.kernel.TopicName): List[ConsumerGroup] =
-    groups.values.filter(_.subscriptions.exists(_.topic == topic)).toList.sortBy(_.groupId.value)
+  /** Inverted index of consuming groups per topic, built once lazily on first topic query in ascending group
+    * id order.
+    */
+  private lazy val groupsByTopic: Map[TopicName, List[ConsumerGroup]] = {
+    val byTopic = mutable.HashMap.empty[TopicName, mutable.ListBuffer[ConsumerGroup]]
+    groups.values.toList.sortBy(_.groupId.value).foreach { group =>
+      val seen = mutable.HashSet.empty[TopicName]
+      group.subscriptions.foreach { sub =>
+        if seen.add(sub.topic) then {
+          val _ = byTopic.getOrElseUpdate(sub.topic, mutable.ListBuffer.empty).addOne(group)
+        }
+      }
+    }
+    val result = Map.newBuilder[TopicName, List[ConsumerGroup]]
+    byTopic.foreach { (topic, list) =>
+      val _ = result.addOne(topic -> list.toList)
+    }
+    result.result()
+  }
+
+  /** Inverted index of consuming summaries (in snapshot `summaries` order) and per-topic subscriptions, built
+    * once lazily on first topic-overview query.
+    */
+  private[application] lazy val topicConsumersIndex: Map[TopicName, GroupSnapshot.TopicConsumersEntry] = {
+    val subsByTopic =
+      mutable.HashMap
+        .empty[TopicName, mutable.Builder[(GroupId, TopicSubscription), Map[GroupId, TopicSubscription]]]
+    val topicsByGroup = mutable.HashMap.empty[GroupId, mutable.ListBuffer[TopicName]]
+
+    groups.values.foreach { group =>
+      val seen = mutable.HashSet.empty[TopicName]
+      group.subscriptions.foreach { sub =>
+        if seen.add(sub.topic) then {
+          val _ = subsByTopic
+            .getOrElseUpdate(sub.topic, Map.newBuilder[GroupId, TopicSubscription])
+            .addOne(group.groupId -> sub)
+          val _ = topicsByGroup
+            .getOrElseUpdate(group.groupId, mutable.ListBuffer.empty)
+            .addOne(sub.topic)
+        }
+      }
+    }
+
+    val summariesByTopic = mutable.HashMap.empty[TopicName, mutable.ListBuffer[GroupSummary]]
+    summaries.foreach { row =>
+      topicsByGroup.get(row.groupId).foreach { topics =>
+        topics.foreach { topic =>
+          val _ = summariesByTopic.getOrElseUpdate(topic, mutable.ListBuffer.empty).addOne(row)
+        }
+      }
+    }
+
+    val result = Map.newBuilder[TopicName, GroupSnapshot.TopicConsumersEntry]
+    subsByTopic.foreach { (topic, subsBuilder) =>
+      val rows = summariesByTopic.get(topic).fold(List.empty[GroupSummary])(_.toList)
+      val _ = result.addOne(topic -> GroupSnapshot.TopicConsumersEntry(rows, subsBuilder.result()))
+    }
+    result.result()
+  }
+
+  def groupsOf(topic: TopicName): List[ConsumerGroup] =
+    groupsByTopic.getOrElse(topic, Nil)
 }
 
 object GroupSnapshot {
+
+  final private[application] case class TopicConsumersEntry(
+      groups: List[GroupSummary],
+      subscriptions: Map[GroupId, TopicSubscription]
+  )
+
+  private[application] val EmptyTopicConsumers: TopicConsumersEntry =
+    TopicConsumersEntry(Nil, Map.empty)
 
   def empty(at: Instant): GroupSnapshot = GroupSnapshot(0L, Vector.empty, Map.empty, Map.empty, 0, at)
 }
@@ -295,26 +371,29 @@ object GroupSnapshots {
           }
           .flatMap { described =>
             Temporal[F].realTimeInstant.map { now =>
-              val summaries = listing.groups.map { row =>
+              val paceSamples =
+                described.iterator.map((id, group) => id -> paceSampleOf(group, now)).toMap
+              val previousPaceSamples = previous.map(_.paceSamples)
+              val summaries = listing.groups.iterator.map { row =>
                 described.get(row.groupId) match {
                   // The described group knows its members, its lag and its topics; the listing row
                   // knows only that the group exists. Falling back to the row rather than dropping
                   // it is what keeps a group KUI may not describe on the screen, with a
                   // completeness record saying which half is missing.
                   case Some(group) =>
-                    val sample = paceSampleOf(group, now)
+                    val sample = paceSamples.getOrElse(row.groupId, paceSampleOf(group, now))
                     group.summary
-                      .copy(pace = LagMath.pace(previous.flatMap(_.paceSamples.get(group.groupId)), sample))
+                      .copy(pace = LagMath.pace(previousPaceSamples.flatMap(_.get(group.groupId)), sample))
                   case None =>
                     row.copy(completeness = row.completeness.withoutMembers.withoutCommittedOffsets)
                 }
-              }
+              }.toVector
 
               GroupSnapshot(
                 version = previous.fold(1L)(_.version + 1L),
-                summaries = summaries.toVector,
+                summaries = summaries,
                 groups = described,
-                paceSamples = described.map((id, group) => id -> paceSampleOf(group, now)),
+                paceSamples = paceSamples,
                 incompleteCoordinators = listing.incompleteCoordinators,
                 takenAt = now
               ).asRight[KuiError]
@@ -325,17 +404,39 @@ object GroupSnapshots {
 
   /** Where this group's commits were, as one number, for the next pass to compare against. */
   private def paceSampleOf(group: ConsumerGroup, at: Instant): LagMath.PaceSample = {
-    val committed = group.partitions.flatMap(_.committed.map(_.value))
+    val partitions = Set.newBuilder[TopicPartition]
 
-    LagMath.PaceSample(
-      at = at,
-      committedTotal = Option.when(committed.nonEmpty)(committed.sum),
-      partitions = group.subscriptions
-        .flatMap(subscription =>
-          subscription.partitions.map(state => kui.kernel.TopicPartition(subscription.topic, state.partition))
-        )
-        .toSet
-    )
+    @tailrec
+    def loop(
+        topic: TopicName,
+        remaining: List[PartitionState],
+        sum: Long,
+        hasCommitted: Boolean,
+        nextSubscriptions: List[TopicSubscription]
+    ): LagMath.PaceSample =
+      remaining match {
+        case state :: tail =>
+          val _ = partitions.addOne(TopicPartition(topic, state.partition))
+          state.committed match {
+            case Some(offset) => loop(topic, tail, sum + offset.value, true, nextSubscriptions)
+            case None => loop(topic, tail, sum, hasCommitted, nextSubscriptions)
+          }
+        case Nil =>
+          nextSubscriptions match {
+            case sub :: tailSubs => loop(sub.topic, sub.partitions, sum, hasCommitted, tailSubs)
+            case Nil =>
+              LagMath.PaceSample(
+                at = at,
+                committedTotal = Option.when(hasCommitted)(sum),
+                partitions = partitions.result()
+              )
+          }
+      }
+
+    group.subscriptions match {
+      case Nil => LagMath.PaceSample(at = at, committedTotal = None, partitions = Set.empty)
+      case first :: rest => loop(first.topic, first.partitions, 0L, false, rest)
+    }
   }
 
   final private case class Entry[F[_]](

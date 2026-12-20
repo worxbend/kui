@@ -466,11 +466,21 @@ object MetricsWiring {
       telemetry: Telemetry[F],
       metrics: PrometheusQueryMetrics[F],
       logger: StructuredLogger[F]
-  ): Resource[F, PrometheusQueryClient[F]] =
+  ): Resource[F, PrometheusQueryClient[F]] = {
+    val capacity = queryTransportCapacity(settings)
     for {
-      transport <- HttpTls.finiteResource[F](settings.tls, policy)
-      credentials <- UpstreamCredentials.resource[F](
-        settings.auth,
+      transport <- HttpTls.finiteResource[F](
+        settings.tls,
+        policy,
+        maxConcurrent = capacity._1,
+        maxQueued = capacity._2
+      )
+      credentials <- UpstreamCredentials.resilientResource[F](
+        config = settings.auth,
+        upstreamName = queryTokenUpstreamName(cluster),
+        telemetry = telemetry,
+        serviceName = MetricsApi.Id,
+        logger = logger,
         settings = UpstreamCredentials.Settings(requestTimeout = settings.callTimeout),
         policy = policy
       )
@@ -483,6 +493,18 @@ object MetricsWiring {
       )
       client <- PrometheusQueryClient.resource[F](upstream, settings, credentials, cluster, metrics)
     } yield client
+  }
+
+  /** Finite pool sizing for one Prometheus query API source, aligned with its configured bulkhead so admitted
+    * queries never queue behind an undersized default pool.
+    */
+  private[app] def queryTransportCapacity(settings: MetricsSourceSettings): (Int, Int) = {
+    val maxConcurrent = math.max(1, settings.maxConcurrentQueries)
+    (maxConcurrent, math.max(2, maxConcurrent))
+  }
+
+  private[app] def queryTokenUpstreamName(cluster: ClusterId): String =
+    s"${PrometheusQueryClient.UpstreamName}-query-token-${cluster.value}"
 
   /** The resilience an exporter is called behind. One address, one call at a time, no retry — see the two
     * constants above for why each of those is the number it is.

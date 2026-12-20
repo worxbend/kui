@@ -2,7 +2,7 @@ package kui.ksql.api
 
 import cats.effect.kernel.{Async, Clock}
 import cats.syntax.all.*
-import fs2.Stream
+import fs2.{Pull, Stream}
 import io.circe.syntax.*
 import org.typelevel.log4cats.StructuredLogger
 import sttp.capabilities.fs2.Fs2Streams
@@ -17,7 +17,7 @@ import kui.ksql.application.KsqlUseCases
 import kui.ksql.contract.dto.*
 import kui.ksql.contract.{KsqlEndpoints, KsqlStreamEndpoint}
 import kui.ksql.domain.QueryFrame
-import kui.observability.{Correlation, Telemetry}
+import kui.observability.{ContextKeys, Correlation, MetricNames, Telemetry}
 
 /** The three JSON routes and the one stream, bound to use cases.
   *
@@ -133,7 +133,7 @@ object KsqlRoutes {
           Sse.encode(
             wrap(
               Sse.withErrorEvent(
-                frames(rows, correlationId),
+                framesOf(rows, correlationId, logStreamError(logger, correlationId, _)),
                 correlationId,
                 logger,
                 KsqlApi.StreamName
@@ -162,8 +162,15 @@ object KsqlRoutes {
   def frames[F[_]: Async](
       rows: Stream[F, Either[KuiError, QueryFrame]],
       correlationId: CorrelationId
+  ): Stream[F, SseEvent] =
+    framesOf(rows, correlationId, _ => Async[F].unit)
+
+  private def framesOf[F[_]: Async](
+      rows: Stream[F, Either[KuiError, QueryFrame]],
+      correlationId: CorrelationId,
+      onError: KuiError => F[Unit]
   ): Stream[F, SseEvent] = {
-    val body = rows.evalMap {
+    val body: Stream[F, SseEvent] = rows.evalMap {
       case Right(QueryFrame.Header(columns)) =>
         SseEvent.data(SseEventName.Phase, KsqlMapping.header(columns).asJson).pure[F]
       case Right(QueryFrame.Row(row)) =>
@@ -172,13 +179,45 @@ object KsqlRoutes {
         SseEvent
           .done(if exhausted then DoneReason.Exhausted else DoneReason.Budget, None)
           .pure[F]
-      case Left(error) => KsqlApi.errorEvent[F](error, correlationId)
+      case Left(error) =>
+        onError(error) *> KsqlApi.errorEvent[F](error, correlationId)
     }
 
-    // Appended rather than emitted by the source, because the source ends in three ways — the budget
-    // expiring, the client disconnecting, and ksqlDB finishing the query — and only the third produces a
-    // frame of its own. `Sse.atMostOneTerminal` drops this one when an `error` or an `exhausted` `done`
-    // came first, so the two paths cannot both terminate the stream.
-    body ++ Stream.emit(SseEvent.done(DoneReason.Budget, None))
+    // Emit up to and including the first terminal event (`done` or `error`) without pulling further.
+    // Append `DoneReason.Budget` only when the source ends without having emitted a terminal of its own
+    // (for example when `ksql.streamTimeout` interrupts an open push query).
+    def emitUntilTerminal(remaining: Stream[F, SseEvent]): Pull[F, SseEvent, Unit] =
+      remaining.pull.uncons.flatMap {
+        case None =>
+          Pull.output1(SseEvent.done(DoneReason.Budget, None))
+        case Some((chunk, tail)) =>
+          chunk.indexWhere(_.isTerminal) match {
+            case Some(at) => Pull.output(chunk.take(at + 1))
+            case None => Pull.output(chunk) >> emitUntilTerminal(tail)
+          }
+      }
+
+    emitUntilTerminal(body).stream
+  }
+
+  private def logStreamError[F[_]: Async](
+      logger: StructuredLogger[F],
+      correlationId: CorrelationId,
+      error: KuiError
+  ): F[Unit] = {
+    val context = Map(
+      "error.code" -> error.code.wire,
+      ContextKeys.CorrelationId -> correlationId.value,
+      MetricNames.Attr.Stream -> KsqlApi.StreamName
+    )
+    val message =
+      s"the ${KsqlApi.StreamName} stream failed with ${error.code.wire} and was ended with an " +
+        s"${SseEventName.Error} event"
+    Async[F]
+      .defer(
+        if error.code.httpStatus >= 500 then logger.error(context)(message)
+        else logger.warn(context)(message)
+      )
+      .handleError(_ => ())
   }
 }

@@ -38,7 +38,7 @@ object MessageGenerators {
       Gen.const(SeekMode.Beginning),
       Gen.const(SeekMode.Latest),
       offset.map(SeekMode.AtOffset(_)),
-      Gen.mapOf(Gen.zip(partitionId, offset)).map(SeekMode.AtOffsets(_)),
+      Gen.nonEmptyMap(Gen.zip(partitionId, offset)).map(SeekMode.AtOffsets(_)),
       Gen.chooseNum(1600000000000L, 1900000000000L).map(SeekMode.AtTimestamp(_))
     )
 

@@ -117,7 +117,13 @@ final class BrowseRequestSuite extends ScalaCheckSuite {
     val rejections = Gen.oneOf(
       build(partitions = Some(Set.empty)),
       build(seek = SeekMode.AtOffset(Offset.unsafe(1)), live = true),
-      build(seek = SeekMode.AtTimestamp(1L), live = true)
+      build(seek = SeekMode.AtTimestamp(1L), live = true),
+      build(seek = SeekMode.AtOffsets(Map.empty)),
+      build(seek = SeekMode.AtTimestamp(-1L)),
+      build(
+        seek = SeekMode.AtOffsets(Map(PartitionId.unsafe(0) -> Offset.unsafe(10L))),
+        partitions = Some(Set(PartitionId.unsafe(1)))
+      )
     )
 
     forAll(rejections) { attempt =>
@@ -193,5 +199,49 @@ final class BrowseRequestSuite extends ScalaCheckSuite {
       val effectiveMax = math.max(1, maxLimit)
       assert(clamped >= 1 && clamped <= effectiveMax, s"clamped=$clamped outside [1, $effectiveMax]")
     }
+  }
+
+  test("emptyAtOffsetsSeekIsRejected") {
+    build(seek = SeekMode.AtOffsets(Map.empty)) match {
+      case Left(error) =>
+        assertEquals(error.code, ErrorCode.Validation)
+        assertEquals(error.details.flatMap(_.field), List("seek"))
+      case Right(request) => fail(s"expected empty AtOffsets rejection, got $request")
+    }
+  }
+
+  test("negativeAtTimestampSeekIsRejectedWhileZeroIsAccepted") {
+    List(-1L, -2L, Long.MinValue).foreach { negative =>
+      build(seek = SeekMode.AtTimestamp(negative)) match {
+        case Left(error) =>
+          assertEquals(error.code, ErrorCode.Validation, s"timestamp=$negative")
+          assertEquals(error.details.flatMap(_.field), List("seek"), s"timestamp=$negative")
+        case Right(request) => fail(s"expected negative timestamp rejection for $negative, got $request")
+      }
+    }
+
+    assert(build(seek = SeekMode.AtTimestamp(0L)).isRight)
+  }
+
+  test("atOffsetsRejectsPartitionSubsetsNotCoveredByPerPartitionOffsets") {
+    val p0 = PartitionId.unsafe(0)
+    val p1 = PartitionId.unsafe(1)
+    val p2 = PartitionId.unsafe(2)
+    val seek = SeekMode.AtOffsets(Map(p0 -> Offset.unsafe(10L), p1 -> Offset.unsafe(20L)))
+
+    // Disjoint partition subset and partially missing partition subset are both refused.
+    List(Set(p2), Set(p0, p2)).foreach { subset =>
+      build(seek = seek, partitions = Some(subset)) match {
+        case Left(error) =>
+          assertEquals(error.code, ErrorCode.Validation, s"subset=$subset")
+          assertEquals(error.details.flatMap(_.field), List("partitions"), s"subset=$subset")
+        case Right(request) => fail(s"expected contradiction rejection for $subset, got $request")
+      }
+    }
+
+    // Absent subset, strict subset, and exact match are allowed.
+    assert(build(seek = seek, partitions = None).isRight)
+    assert(build(seek = seek, partitions = Some(Set(p0))).isRight)
+    assert(build(seek = seek, partitions = Some(Set(p0, p1))).isRight)
   }
 }

@@ -1,6 +1,9 @@
 package kui.consumer.application
 
-import scala.annotation.unused
+import java.util.Arrays
+
+import scala.annotation.{tailrec, unused}
+import scala.collection.mutable
 
 import cats.effect.kernel.Temporal
 import cats.syntax.all.*
@@ -131,12 +134,19 @@ object GroupListUseCase {
     new GroupListUseCase[F] {
 
       def list(cluster: ClusterId, query: GroupQuery): F[Either[KuiError, GroupListView]] =
-        list(cluster, query, _ => true)
+        listWith(cluster, query, None)
 
       override def list(
           cluster: ClusterId,
           query: GroupQuery,
           visible: String => Boolean
+      ): F[Either[KuiError, GroupListView]] =
+        listWith(cluster, query, Some(visible))
+
+      private def listWith(
+          cluster: ClusterId,
+          query: GroupQuery,
+          visible: Option[String => Boolean]
       ): F[Either[KuiError, GroupListView]] =
         snapshots.of(cluster).flatMap {
           case None =>
@@ -158,21 +168,43 @@ object GroupListUseCase {
               )
               // Visibility is the first filter, ahead of the state filter, the search and the page cut, so
               // every number below is a number about groups the caller may see.
-              val rows = held.summaries.filter(row => visible(row.groupId.value))
-              val everyRowVisible = rows.sizeIs == held.summaries.size
+              val sortedRows = held.summariesByIdAsc
+              val (rows, stateCounts) = visible match {
+                case None => (sortedRows, held.stateCounts)
+                case Some(predicate) =>
+                  filterVisibleWithStateCounts(sortedRows, predicate, held.stateCounts)
+              }
 
               GroupListView(
-                page = applyQuery(rows, normalised, held.index),
+                page = applyQueryInternal(rows, normalised, held.index, sortedByIdAsc = true),
                 freshness = freshness,
                 incompleteCoordinators = held.incompleteCoordinators,
                 // The snapshot's cached counts when nothing was hidden, which is every request on a
                 // deployment without roles; recounted over the visible rows otherwise.
-                stateCounts = if everyRowVisible then held.stateCounts else stateCountsOf(rows),
+                stateCounts = stateCounts,
                 notes = notes
               ).asRight[KuiError]
             }
         }
     }
+
+  private def filterVisibleWithStateCounts(
+      rows: Vector[GroupSummary],
+      visible: String => Boolean,
+      fullStateCounts: Map[GroupState, Int]
+  ): (Vector[GroupSummary], Map[GroupState, Int]) = {
+    val kept = Vector.newBuilder[GroupSummary]
+    val counts = mutable.HashMap.empty[GroupState, Int]
+    rows.foreach { row =>
+      if visible(row.groupId.value) then {
+        val _ = kept.addOne(row)
+        val _ = counts.put(row.state, counts.getOrElse(row.state, 0) + 1)
+      }
+    }
+    val filtered = kept.result()
+    if filtered.sizeIs == rows.size then (rows, fullStateCounts)
+    else (filtered, counts.toMap)
+  }
 
   /** How many of `rows` are in each state, for the filter chips. Only states that occur are keys. */
   private[application] def stateCountsOf(rows: Vector[GroupSummary]): Map[GroupState, Int] =
@@ -189,36 +221,100 @@ object GroupListUseCase {
       rows: Vector[GroupSummary],
       query: GroupQuery,
       index: NameIndex
+  ): Page[GroupSummary] =
+    applyQueryInternal(rows, query, index, sortedByIdAsc = false)
+
+  private def applyQueryInternal(
+      rows: Vector[GroupSummary],
+      query: GroupQuery,
+      index: NameIndex,
+      sortedByIdAsc: Boolean
   ): Page[GroupSummary] = {
-    val byState =
-      if query.states.isEmpty then rows else rows.filter(row => query.states.contains(row.state))
-
-    val searched = query.search match {
-      case None => byState
-      case Some(needle) =>
-        val matching = index.search(needle, SearchMode.Plain).toSet
-        byState.filter(row => matching.contains(row.groupId.value))
-    }
-
-    val sorted = sortRows(searched, query)
     val request = PageRequest(PositiveInt.unsafe(query.page), PageSize.unsafe(query.pageSize))
     val offset = request.offset
-    val end = math.min(offset.toLong + request.pageSize.value.toLong, sorted.size.toLong).toInt
+    val pageSize = request.pageSize.value
 
-    Page(
-      items = sorted.slice(offset, end).toList,
-      page = request.page.value,
-      pageSize = request.pageSize.value,
-      totalItems = Some(sorted.size.toLong),
-      nextPageToken = None
-    )
+    if rows.isEmpty then emptyPage(request, 0L)
+    else {
+      val searchMatches: Option[Set[String]] = query.search.map { needle =>
+        val hits = index.search(needle, SearchMode.Plain)
+        if hits.isEmpty then Set.empty[String] else hits.toSet
+      }
+
+      if searchMatches.exists(_.isEmpty) then emptyPage(request, 0L)
+      else {
+        val filtered = (query.states.nonEmpty, searchMatches) match {
+          case (false, None) => rows
+          case (true, None) => rows.filter(row => query.states.contains(row.state))
+          case (false, Some(ids)) => rows.filter(row => ids.contains(row.groupId.value))
+          case (true, Some(ids)) =>
+            rows.filter(row => query.states.contains(row.state) && ids.contains(row.groupId.value))
+        }
+
+        val total = filtered.size
+        if offset >= total then emptyPage(request, total.toLong)
+        else {
+          val end = math.min(offset.toLong + pageSize.toLong, total.toLong).toInt
+          val items =
+            if sortedByIdAsc && query.sort == GroupSortField.Id then
+              if !query.descending then sliceForward(filtered, end - 1, offset, Nil)
+              else sliceBackward(filtered, total - end, total - 1 - offset, Nil)
+            else {
+              val arr = filtered.toArray
+              Arrays.sort(arr, orderingFor(query.sort, query.descending))
+              sliceArray(arr, end - 1, offset, Nil)
+            }
+
+          Page(
+            items = items,
+            page = request.page.value,
+            pageSize = pageSize,
+            totalItems = Some(total.toLong),
+            nextPageToken = None
+          )
+        }
+      }
+    }
   }
 
-  /** Every sort is stable and ties break on the group id, so page 2 of two identical requests holds the same
-    * rows and paging does not silently duplicate or skip one.
-    */
-  private def sortRows(rows: Vector[GroupSummary], query: GroupQuery): Vector[GroupSummary] =
-    rows.sorted(using orderingFor(query.sort, query.descending))
+  private def emptyPage(request: PageRequest, total: Long): Page[GroupSummary] =
+    Page(
+      items = Nil,
+      page = request.page.value,
+      pageSize = request.pageSize.value,
+      totalItems = Some(total),
+      nextPageToken = None
+    )
+
+  @tailrec
+  private def sliceForward(
+      rows: Vector[GroupSummary],
+      idx: Int,
+      stop: Int,
+      acc: List[GroupSummary]
+  ): List[GroupSummary] =
+    if idx < stop then acc
+    else sliceForward(rows, idx - 1, stop, rows(idx) :: acc)
+
+  @tailrec
+  private def sliceBackward(
+      rows: Vector[GroupSummary],
+      idx: Int,
+      stop: Int,
+      acc: List[GroupSummary]
+  ): List[GroupSummary] =
+    if idx > stop then acc
+    else sliceBackward(rows, idx + 1, stop, rows(idx) :: acc)
+
+  @tailrec
+  private def sliceArray(
+      rows: Array[GroupSummary],
+      idx: Int,
+      stop: Int,
+      acc: List[GroupSummary]
+  ): List[GroupSummary] =
+    if idx < stop then acc
+    else sliceArray(rows, idx - 1, stop, rows(idx) :: acc)
 
   private def orderingFor(sort: GroupSortField, descending: Boolean): Ordering[GroupSummary] =
     (sort, descending) match {

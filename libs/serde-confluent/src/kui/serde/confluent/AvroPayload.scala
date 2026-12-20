@@ -1,14 +1,23 @@
 package kui.serde.confluent
 
-import java.io.{ByteArrayOutputStream, OutputStream}
+import java.io.{ByteArrayOutputStream, EOFException, OutputStream}
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.atomic.AtomicLong
 
-import scala.util.control.NonFatal
+import scala.annotation.tailrec
+import scala.util.control.{NoStackTrace, NonFatal}
 
 import org.apache.avro.Schema
-import org.apache.avro.generic.{GenericDatumReader, GenericDatumWriter}
-import org.apache.avro.io.{BinaryDecoder, DecoderFactory, EncoderFactory, JsonEncoder}
+import org.apache.avro.generic.{GenericData, GenericDatumReader, GenericDatumWriter}
+import org.apache.avro.io.{
+  BinaryDecoder,
+  Decoder,
+  DecoderFactory,
+  EncoderFactory,
+  JsonEncoder,
+  ResolvingDecoder
+}
 
 /** Avro binary to JSON text and back, against a schema the registry supplied.
   *
@@ -33,6 +42,19 @@ import org.apache.avro.io.{BinaryDecoder, DecoderFactory, EncoderFactory, JsonEn
   */
 object AvroPayload {
 
+  /** Maximum size of decoded Avro JSON output (and encoded Avro binary output), bounding heap growth from
+    * small payloads that expand dramatically when rendered as JSON.
+    */
+  val MaxDecodedJsonBytes: Int = 16 * 1024 * 1024
+
+  /** Maximum cumulative number of elements across all arrays and maps in a single Avro datum. Prevents
+    * zero-byte-element schemas (such as `{"type":"array","items":"null"}`) from turning a 5-byte varint into
+    * tens of millions of heap allocations before JSON encoding even begins.
+    */
+  val MaxCollectionElements: Long = 1_000_000L
+
+  private val MaxInitialOutputBytes: Int = 64 * 1024
+
   /** Parses schema text into the form the codec needs.
     *
     * Separate from decoding because parsing is the expensive half and the result is reusable: one schema
@@ -53,6 +75,9 @@ object AvroPayload {
     * always available, and schema *resolution* — reading old bytes through a newer reader schema — is a
     * producer/consumer concern that a viewer has no reason to impose.
     */
+  def decode(schema: Schema, body: Array[Byte]): Either[String, String] =
+    decodeBounded(schema, body, MaxDecodedJsonBytes, MaxCollectionElements)
+
   // scalafix:off DisableSyntax.null
   //
   // Avro's reader and writer factories take a *reuse* argument: an object to decode into, or an encoder to
@@ -60,18 +85,25 @@ object AvroPayload {
   // and there is no overload that omits it. Wrapping it in an `Option` would not remove the `null` - it
   // would only move it one line further from the call that needs it - so the ban is lifted for exactly
   // these arguments and turned back on immediately below.
-  def decode(schema: Schema, body: Array[Byte]): Either[String, String] =
+  private[confluent] def decodeBounded(
+      schema: Schema,
+      body: Array[Byte],
+      maxDecodedBytes: Int,
+      maxCollectionElements: Long
+  ): Either[String, String] =
     try {
-      val reader = new GenericDatumReader[Any](schema)
+      val reader = new BoundedGenericDatumReader(schema, maxCollectionElements)
       val decoder = DecoderFactory.get().binaryDecoder(body, null)
       val datum = reader.read(null, decoder)
-      val out = new ByteArrayOutputStream(initialOutputSize(body.length))
+      val out =
+        new BoundedByteArrayOutputStream(initialOutputSize(body.length), maxDecodedBytes, "decoded JSON")
       val encoder = EncoderFactory.get().jsonEncoder(schema, out)
-      val writer = new GenericDatumWriter[Any](schema)
+      val writer = new GenericDatumWriter[Object](schema)
       writer.write(datum, encoder)
       encoder.flush()
       Right(out.toString(StandardCharsets.UTF_8))
     } catch {
+      case limit: DecodeLimitExceeded => Left(limit.getMessage)
       case NonFatal(failure) => Left(decodeFailure(failure))
     }
 
@@ -79,18 +111,24 @@ object AvroPayload {
     *
     * Avro's `JsonEncoder` compiles a `JsonGrammarGenerator` grammar and allocates a Jackson `JsonFactory` on
     * construction, which dominates per-record cost if rebuilt for every message on a browse page. Sharing one
-    * immutable `GenericDatumWriter` and pooling a bounded number of `(GenericDatumReader, BinaryDecoder,
-    * JsonEncoder)` slots avoids recompiling the grammar while keeping concurrent decodes isolated. Slots are
-    * only returned to the pool after `flush()` succeeds so a malformed payload can never poison a reused
-    * encoder.
+    * immutable `GenericDatumWriter` and pooling a bounded number of `(BoundedGenericDatumReader,
+    * BinaryDecoder, JsonEncoder)` slots avoids recompiling the grammar while keeping concurrent decodes
+    * isolated. Slots are only returned to the pool after `flush()` succeeds and both buffers are
+    * unconditionally detached so a malformed payload can never poison a reused encoder and idle slots never
+    * pin input or JSON buffers on the heap.
     */
-  final private[confluent] class Compiled(schema: Schema) {
-    private val writer = new GenericDatumWriter[Any](schema)
+  final private[confluent] class Compiled(
+      schema: Schema,
+      maxDecodedBytes: Int = MaxDecodedJsonBytes,
+      maxCollectionElements: Long = MaxCollectionElements
+  ) {
+    private val writer = new GenericDatumWriter[Object](schema)
     private val pool = new ArrayBlockingQueue[DecodeSlot](SlotPoolCapacity)
 
     def decode(bytes: Array[Byte], offset: Int, length: Int): Either[String, String] =
       try {
-        val out = new ByteArrayOutputStream(initialOutputSize(length))
+        val out =
+          new BoundedByteArrayOutputStream(initialOutputSize(length), maxDecodedBytes, "decoded JSON")
         val slot = Option(pool.poll()) match {
           case Some(existing) =>
             val decoder = DecoderFactory.get().binaryDecoder(bytes, offset, length, existing.binaryDecoder)
@@ -99,7 +137,7 @@ object AvroPayload {
             else DecodeSlot(existing.reader, decoder, encoder)
           case None =>
             DecodeSlot(
-              reader = new GenericDatumReader[Any](schema),
+              reader = new BoundedGenericDatumReader(schema, maxCollectionElements),
               binaryDecoder = DecoderFactory.get().binaryDecoder(bytes, offset, length, null),
               jsonEncoder = EncoderFactory.get().jsonEncoder(schema, out)
             )
@@ -108,24 +146,32 @@ object AvroPayload {
         writer.write(datum, slot.jsonEncoder)
         slot.jsonEncoder.flush()
         val result = out.toString(StandardCharsets.UTF_8)
-        // Detach oversized input/output buffers before returning the slot to the pool.
-        if bytes.length > MaxRetainedBufferBytes then {
-          val _ = DecoderFactory.get().binaryDecoder(Array.emptyByteArray, 0, 0, slot.binaryDecoder)
-        }
-        if out.size() > MaxRetainedBufferBytes then {
-          val _ = slot.jsonEncoder.configure(OutputStream.nullOutputStream())
-        }
+        // Unconditionally detach caller input bytes and per-call output stream before returning the
+        // slot to the pool so idle slots never pin payload or JSON buffers on the heap.
+        val _ = DecoderFactory.get().binaryDecoder(Array.emptyByteArray, 0, 0, slot.binaryDecoder)
+        val _ = slot.jsonEncoder.configure(OutputStream.nullOutputStream())
         val _ = pool.offer(slot)
         Right(result)
       } catch {
+        case limit: DecodeLimitExceeded => Left(limit.getMessage)
         case NonFatal(failure) => Left(decodeFailure(failure))
       }
+
+    private[confluent] def peekSlotForTest: Option[(BinaryDecoder, JsonEncoder)] =
+      Option(pool.peek()).map(slot => (slot.binaryDecoder, slot.jsonEncoder))
   }
 
   private[confluent] def compile(schema: Schema): Compiled = new Compiled(schema)
 
+  private[confluent] def compileBounded(
+      schema: Schema,
+      maxDecodedBytes: Int,
+      maxCollectionElements: Long
+  ): Compiled =
+    new Compiled(schema, maxDecodedBytes, maxCollectionElements)
+
   final private case class DecodeSlot(
-      reader: GenericDatumReader[Any],
+      reader: BoundedGenericDatumReader,
       binaryDecoder: BinaryDecoder,
       jsonEncoder: JsonEncoder
   )
@@ -133,10 +179,8 @@ object AvroPayload {
   private val SlotPoolCapacity: Int =
     math.max(4, math.min(32, Runtime.getRuntime.availableProcessors * 2))
 
-  private val MaxRetainedBufferBytes: Int = 64 * 1024
-
   private def initialOutputSize(inputLength: Int): Int =
-    math.max(64, math.min(inputLength.toLong * 2L, 64L * 1024L * 1024L).toInt)
+    math.max(64, math.min(inputLength.toLong * 2L, MaxInitialOutputBytes.toLong).toInt)
 
   private def decodeFailure(failure: Throwable): String =
     "these bytes do not match the schema the record says wrote them " +
@@ -148,17 +192,27 @@ object AvroPayload {
     * send it" works, and that round trip is the single most common thing anyone does with a produce form.
     */
   def encode(schema: Schema, json: String): Either[String, Array[Byte]] =
+    encodeBounded(schema, json, MaxDecodedJsonBytes, MaxCollectionElements)
+
+  private[confluent] def encodeBounded(
+      schema: Schema,
+      json: String,
+      maxEncodedBytes: Int,
+      maxCollectionElements: Long
+  ): Either[String, Array[Byte]] =
     try {
-      val reader = new GenericDatumReader[Any](schema)
+      val reader = new BoundedGenericDatumReader(schema, maxCollectionElements)
       val decoder = DecoderFactory.get().jsonDecoder(schema, json)
       val datum = reader.read(null, decoder)
-      val out = new ByteArrayOutputStream()
+      val out =
+        new BoundedByteArrayOutputStream(initialOutputSize(json.length), maxEncodedBytes, "encoded payload")
       val encoder = EncoderFactory.get().binaryEncoder(out, null)
-      val writer = new GenericDatumWriter[Any](schema)
+      val writer = new GenericDatumWriter[Object](schema)
       writer.write(datum, encoder)
       encoder.flush()
       Right(out.toByteArray)
     } catch {
+      case limit: DecodeLimitExceeded => Left(limit.getMessage)
       case NonFatal(failure) =>
         Left(
           "this does not match the topic's Avro schema. Note that Avro's JSON encoding names the branch " +
@@ -166,6 +220,140 @@ object AvroPayload {
             s"`\"hello\"`. Avro's complaint: ${message(failure)}"
         )
     }
+
+  /** Shared `GenericData` with Avro's fast-reader path disabled so `BoundedGenericDatumReader`'s `readArray`
+    * and `readMap` bounds cannot be bypassed even when `-Dorg.apache.avro.fastread=true` is set on the JVM.
+    */
+  private val NoFastReadData: GenericData = new GenericData {
+    override def isFastReaderEnabled(): Boolean = false
+  }
+
+  final private class DecodeLimitExceeded(reason: String) extends RuntimeException(reason) with NoStackTrace
+
+  /** Java overrides (`OutputStream.write`, `GenericDatumReader.readArray`/`readMap`) communicate abort by
+    * throwing; every throw is private to this object and caught immediately in `decode`/`Compiled.decode`
+    * /`encode` and turned into `Left(...)`.
+    */
+  private def failLimit(reason: String): Nothing =
+    // scalafix:off DisableSyntax.throw
+    throw new DecodeLimitExceeded(reason)
+    // scalafix:on DisableSyntax.throw
+
+  private def failEof(reason: String): Nothing =
+    // scalafix:off DisableSyntax.throw
+    throw new EOFException(reason)
+    // scalafix:on DisableSyntax.throw
+
+  final private class BoundedByteArrayOutputStream(initialSize: Int, maxBytes: Int, kind: String)
+      extends ByteArrayOutputStream(math.max(1, math.min(initialSize, math.max(1, maxBytes)))) {
+
+    override def write(b: Int): Unit = {
+      if size().toLong + 1L > maxBytes.toLong then
+        failLimit(s"Avro $kind exceeded the $maxBytes-byte output limit")
+      super.write(b)
+    }
+
+    override def write(b: Array[Byte], off: Int, len: Int): Unit = {
+      if len > 0 && size().toLong + len.toLong > maxBytes.toLong then
+        failLimit(s"Avro $kind exceeded the $maxBytes-byte output limit")
+      super.write(b, off, len)
+    }
+  }
+
+  /** `GenericDatumReader` enforcing a cumulative element budget across all arrays and maps read in one `read`
+    * invocation, preventing small payloads with zero-byte element schemas (e.g. `array<null>`) from
+    * triggering unbounded heap allocation.
+    */
+  final private class BoundedGenericDatumReader(schema: Schema, maxElements: Long)
+      extends GenericDatumReader[Object](schema, schema, NoFastReadData) {
+
+    private val elementsRead = new AtomicLong(0L)
+
+    override def read(reuse: Object, in: Decoder): Object = {
+      elementsRead.set(0L)
+      super.read(reuse, in)
+    }
+
+    private def recordElements(count: Long): Unit = {
+      if count < 0L then failLimit(s"Avro payload declared negative collection size $count")
+      val prev = elementsRead.get()
+      if count > maxElements - prev then
+        failLimit(s"Avro payload exceeded the $maxElements-element collection limit")
+      elementsRead.set(prev + count)
+    }
+
+    private def ensureAvailableMapBytes(in: Decoder, count: Long, valueType: Schema): Unit = {
+      GenericDatumReader.ensureAvailableCollectionBytes(in, count, valueType)
+      val remaining = in.remainingBytes()
+      if remaining >= 0 && count > remaining.toLong then
+        failEof(s"map declares $count entries but only $remaining bytes remain in payload")
+    }
+
+    override protected def readArray(old: Object, expected: Schema, in: ResolvingDecoder): Object = {
+      val expectedType = expected.getElementType
+      val initial = in.readArrayStart()
+      if initial > 0L then {
+        recordElements(initial)
+        GenericDatumReader.ensureAvailableCollectionBytes(in, initial, expectedType)
+        val array = newArray(old, GenericDatumReader.initialCollectionCapacity(initial), expected)
+
+        @tailrec
+        def readItems(base: Long, index: Long, limit: Long): Unit =
+          if index < limit then {
+            val elem = read(peekArray(array), expectedType, in)
+            addToArray(array, base + index, elem)
+            readItems(base, index + 1L, limit)
+          }
+
+        @tailrec
+        def readBlocks(blockSize: Long, total: Long): Unit = {
+          readItems(total, 0L, blockSize)
+          val next = in.arrayNext()
+          if next > 0L then {
+            recordElements(next)
+            GenericDatumReader.ensureAvailableCollectionBytes(in, next, expectedType)
+            readBlocks(next, total + blockSize)
+          }
+        }
+
+        readBlocks(initial, 0L)
+        array
+      } else newArray(old, 0, expected)
+    }
+
+    override protected def readMap(old: Object, expected: Schema, in: ResolvingDecoder): Object = {
+      val valueType = expected.getValueType
+      val initial = in.readMapStart()
+      if initial > 0L then {
+        recordElements(initial)
+        ensureAvailableMapBytes(in, initial, valueType)
+        val map = newMap(old, GenericDatumReader.initialCollectionCapacity(initial))
+
+        @tailrec
+        def readEntries(index: Long, limit: Long): Unit =
+          if index < limit then {
+            val key = readMapKey(null, expected, in)
+            val value = read(null, valueType, in)
+            addToMap(map, key, value)
+            readEntries(index + 1L, limit)
+          }
+
+        @tailrec
+        def readBlocks(blockSize: Long): Unit = {
+          readEntries(0L, blockSize)
+          val next = in.mapNext()
+          if next > 0L then {
+            recordElements(next)
+            ensureAvailableMapBytes(in, next, valueType)
+            readBlocks(next)
+          }
+        }
+
+        readBlocks(initial)
+        map
+      } else newMap(old, 0)
+    }
+  }
 
   // scalafix:on DisableSyntax.null
 

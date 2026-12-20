@@ -11,6 +11,7 @@ import sttp.tapir.{Endpoint, PublicEndpoint}
 import kui.cluster.contract.dto.ClustersResponse
 import kui.consumer.contract.GroupListParams
 import kui.consumer.contract.dto.GroupsResponse
+import kui.contracts.capability.ReasonCode
 import kui.contracts.cluster.{ClusterRowDto, ClusterSecurityDto}
 import kui.contracts.consumer.GroupSummaryDto
 import kui.contracts.paging.{PageDto, PageInfo}
@@ -57,10 +58,16 @@ object SearchRig {
       subjects: List[String] = Nil
   )
 
-  /** How a stubbed service behaves. `Down` is the case the `partial` rule exists for. */
+  /** How a stubbed service behaves. `Down` is a transport failure; the section cases answer HTTP 200 carrying
+    * that inner [[Section]] state on section-wrapped endpoints (`topic.names`, `consumer.list`).
+    */
   enum Behaviour {
     case Answers
     case Down
+    case Stale
+    case Unavailable
+    case Forbidden
+    case NotConfigured
   }
 
   /** One recorded upstream call: which operation, on which cluster, and what it asked *for*.
@@ -123,19 +130,31 @@ object SearchRig {
         behaviour match {
           case Behaviour.Down =>
             IO.pure(Left(InfrastructureError.Unreachable(id.value, "connection refused")))
-          case Behaviour.Answers => IO.pure(Right(body(operation, input).asInstanceOf[O]))
+          case other => IO.pure(Right(body(operation, input, other).asInstanceOf[O]))
         }
+
+      private def wrapSection[A](value: A, mode: Behaviour): Section[A] = mode match {
+        case Behaviour.Stale => Section.Stale(value, At, ReasonCode.UpstreamTimeout)
+        case Behaviour.Unavailable =>
+          Section.Unavailable(ReasonCode.UpstreamUnavailable, "snapshot unavailable", Some(At))
+        case Behaviour.Forbidden => Section.Forbidden
+        case Behaviour.NotConfigured => Section.NotConfigured
+        case _ => Section.Ok(value, At)
+      }
 
       /** The answer each of the four operations gives, dispatched on the operation id rather than on the
         * input's type: the kernel's identifiers are opaque `String`s, so a type test on one would be
         * unchecked at runtime and would match the wrong tuple half as readily as the right one.
         */
-      private def body(operation: String, input: Any): Any = operation match {
+      private def body(operation: String, input: Any, mode: Behaviour): Any = operation match {
         case "cluster.list" => ClustersResponse(data.clusters.map(row), At)
-        case "topic.names" => TopicNamesResponse(Section.Ok(data.topics.map(TopicName.unsafe), At))
+        case "topic.names" => TopicNamesResponse(wrapSection(data.topics.map(TopicName.unsafe), mode))
         case "consumer.list" =>
           val params = input.asInstanceOf[(ClusterId, GroupListParams)]._2
-          GroupsResponse(Section.Ok(page(matching(data.groups, params.q, params.pageSize).map(group)), At), 0)
+          GroupsResponse(
+            wrapSection(page(matching(data.groups, params.q, params.pageSize).map(group)), mode),
+            0
+          )
         case "schema.subjects" =>
           val params = input.asInstanceOf[(ClusterId, SubjectListParams)]._2
           page(matching(data.subjects, params.q, params.pageSize).map(subject))

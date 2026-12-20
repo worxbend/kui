@@ -109,6 +109,6 @@ object KafkaVersion {
       List(FieldError.of("version", "must start with <major>.<minor>, such as '3.9' or '3.9-IV0'"))
     )
 
-  given Ordering[KafkaVersion] = Ordering.by(v => (v.major, v.minor))
+  given Ordering[KafkaVersion] = Ordering.by(v => (v.major, v.minor, v.raw, v.source.ordinal))
   given CanEqual[KafkaVersion, KafkaVersion] = CanEqual.derived
 }

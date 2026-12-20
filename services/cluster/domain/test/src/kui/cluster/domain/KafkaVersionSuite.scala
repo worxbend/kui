@@ -1,5 +1,8 @@
 package kui.cluster.domain
 
+import scala.collection.immutable.TreeSet
+
+import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
 
 import kui.testkit.KuiSuite
@@ -63,5 +66,42 @@ final class KafkaVersionSuite extends KuiSuite {
         case Left(_) => ()
       }
     }
+  }
+
+  private val genKafkaVersion: Gen[KafkaVersion] =
+    for {
+      major <- Gen.choose(2, 4)
+      minor <- Gen.choose(0, 2)
+      suffix <- Gen.oneOf("", "-IV0", ".1", " (level 20)")
+      source <- Gen.oneOf(VersionSource.values.toIndexedSeq)
+    } yield KafkaVersion
+      .resolved(major, minor, s"$major.$minor$suffix", source)
+      .fold(error => fail(error.message), identity)
+
+  property("orderingSatisfiesAntisymmetryTransitivityAndEqualsConsistency") {
+    val ord = summon[Ordering[KafkaVersion]]
+    forAll(genKafkaVersion, genKafkaVersion, genKafkaVersion) { (a, b, c) =>
+      assertEquals(ord.compare(a, a), 0)
+      assertEquals(math.signum(ord.compare(a, b)), -math.signum(ord.compare(b, a)))
+      assertEquals(ord.compare(a, b) == 0, a == b)
+      if ord.lteq(a, b) && ord.lteq(b, c) then assert(ord.lteq(a, c))
+    }
+  }
+
+  test("treeSetDoesNotCollapseDistinctVersionsWithSameMajorAndMinor") {
+    val versions = List(
+      parsed("3.9-IV0"),
+      parsed("3.9.1"),
+      KafkaVersion
+        .parse("3.9", VersionSource.InterBrokerProtocol)
+        .fold(error => fail(error.message), identity),
+      KafkaVersion
+        .resolved(3, 9, "level 20", VersionSource.MetadataVersionAtLeast)
+        .fold(error => fail(error.message), identity)
+    )
+
+    val set = TreeSet.from(versions)
+    assertEquals(set.size, versions.size)
+    assertEquals(set.toSet, versions.toSet)
   }
 }

@@ -347,4 +347,42 @@ final class CompatibilityCheckSuite extends KuiIOSuite {
       result <- useCase.check(SchemaRig.WithRegistry, orders, VersionSelector.Latest, proposal("anything"))
     } yield assertEquals(result.left.map(_.code), Left(ErrorCode.SchemaNotFound))
   }
+
+  test("an unknown cluster is refused with 404 before body validation, matching RegisterSchemaUseCase") {
+    val oversized = "x" * (SchemaRegistrationSuite.OneMebibyte + 1)
+
+    for {
+      registry <- SchemaRig.registry()
+      useCase = CompatibilityCheckUseCase.make[IO](SchemaRig.registries(registry))
+      emptyOnUnknown <- useCase.check(SchemaRig.Unknown, orders, VersionSelector.Latest, proposal("   "))
+      hugeOnUnknown <- useCase.check(SchemaRig.Unknown, orders, VersionSelector.Latest, proposal(oversized))
+    } yield {
+      assertEquals(emptyOnUnknown.left.map(_.code), Left(ErrorCode.ClusterNotFound))
+      assertEquals(hugeOnUnknown.left.map(_.code), Left(ErrorCode.ClusterNotFound))
+    }
+  }
+
+  test("definition validation enforces UTF-8 byte size and attaches FieldError on definition") {
+    // 400,000 Euro signs = 400,000 UTF-16 code units (<= 1 MiB) but 1,200,000 UTF-8 bytes (> 1 MiB).
+    val multibyteOverLimit = "\u20ac" * 400000
+
+    for {
+      registry <- SchemaRig.registry(subjects = Map("orders-value" -> List(1)))
+      useCase = CompatibilityCheckUseCase.make[IO](SchemaRig.registries(registry))
+      empty <- useCase.check(SchemaRig.WithRegistry, orders, VersionSelector.Latest, proposal("   "))
+      multibyte <- useCase.check(
+        SchemaRig.WithRegistry,
+        orders,
+        VersionSelector.Latest,
+        proposal(multibyteOverLimit)
+      )
+    } yield {
+      assertEquals(empty.left.map(_.code), Left(ErrorCode.Validation))
+      assertEquals(empty.left.toOption.map(_.details.map(_.field)), Some(List(Some("definition"))))
+
+      assertEquals(multibyte.left.map(_.code), Left(ErrorCode.Validation))
+      assertEquals(multibyte.left.toOption.map(_.details.map(_.field)), Some(List(Some("definition"))))
+      assert(multibyte.left.toOption.exists(_.message.contains("1200000 bytes")))
+    }
+  }
 }

@@ -670,4 +670,105 @@ final class ClusterSerdesSuite extends KuiIOSuite {
 
     TestControl.executeEmbed(zeroRetryProgram) *> TestControl.executeEmbed(staggeredProgram)
   }
+
+  test(
+    "suggest isolates throwing candidates into unavailable rows with redacted reasons while preserving healthy rows"
+  ) {
+    val secret = "token=top-secret-credential"
+
+    def brokenSerdeFactory(
+        serdeName: SerdeName,
+        failCanDeserialize: Option[() => IO[Boolean]] = None,
+        failCanSerialize: Option[() => IO[Boolean]] = None,
+        failSchema: Option[() => IO[Option[SchemaDescription]]] = None,
+        failParameters: Option[() => IO[List[SerdeParameter]]] = None
+    ): SerdeFactory[IO] = new SerdeFactory[IO] {
+      val name: SerdeName = serdeName
+      val describe: SerdeDescription = SerdeDescription(name, s"desc-${serdeName.value}", false)
+      def create(profile: SerdeProfile): Resource[IO, Either[String, Serde[IO]]] =
+        Resource.pure(
+          Right(new SimpleSerde[IO] {
+            val name: SerdeName = serdeName
+            val summary: String = s"desc-${serdeName.value}"
+            def decode(h: List[RawHeader], b: Array[Byte]): Either[DeserializeFailure, DeserializeResult] =
+              Right(DeserializeResult.text("unused"))
+            def encode(i: String, h: List[RawHeader]): Either[SerializeFailure, Array[Byte]] =
+              Right(Array.emptyByteArray)
+            def claims(sample: Array[Byte]): Boolean = false
+            override def canDeserialize(t: TopicName, target: Target): IO[Boolean] =
+              failCanDeserialize.fold(IO.pure(true))(_())
+            override def canSerialize(t: TopicName, target: Target): IO[Boolean] =
+              failCanSerialize.fold(IO.pure(true))(_())
+            override def schema(t: TopicName, target: Target): IO[Option[SchemaDescription]] =
+              failSchema.fold(IO.pure(None))(_())
+            override def parameters(t: TopicName, target: Target): IO[List[SerdeParameter]] =
+              failParameters.fold(IO.pure(Nil))(_())
+          })
+        )
+    }
+
+    val badCanDeser = brokenSerdeFactory(
+      SerdeName.SchemaRegistry,
+      failCanDeserialize = Some(() => throw new IllegalStateException(secret))
+    )
+    val badCanSer = brokenSerdeFactory(
+      SerdeName.unsafe("BadCanSer"),
+      failCanSerialize = Some(() => IO.raiseError(new IllegalArgumentException(secret)))
+    )
+    val badSchema = brokenSerdeFactory(
+      SerdeName.unsafe("BadSchema"),
+      failSchema = Some(() => IO.raiseError(new IllegalStateException(secret)))
+    )
+    val badParams = brokenSerdeFactory(
+      SerdeName.unsafe("BadParams"),
+      failParameters = Some(() => throw new UnsupportedOperationException(secret))
+    )
+
+    serdes(List(badCanDeser, badCanSer, badSchema, badParams), rules).use { cs =>
+      for {
+        readRows <- cs.suggest(topic, Target.Value, SerdeUse.Deserialize)
+        writeRows <- cs.suggest(topic, Target.Value, SerdeUse.Serialize)
+      } yield {
+        // Deserialize: badCanDeser, badSchema, badParams fail; built-ins stay available and String is preferred.
+        val readByName = readRows.map(r => r.name -> r).toMap
+        assertEquals(readByName(SerdeName.SchemaRegistry).available, false)
+        assertEquals(readByName(SerdeName.SchemaRegistry).preferred, false)
+        assert(
+          readByName(SerdeName.SchemaRegistry).unavailableReason.exists(_.contains("IllegalStateException"))
+        )
+        assertEquals(readByName(SerdeName.unsafe("BadSchema")).available, false)
+        assert(
+          readByName(SerdeName.unsafe("BadSchema")).unavailableReason
+            .exists(_.contains("IllegalStateException"))
+        )
+        assertEquals(readByName(SerdeName.unsafe("BadParams")).available, false)
+        assert(
+          readByName(SerdeName.unsafe("BadParams")).unavailableReason
+            .exists(_.contains("UnsupportedOperationException"))
+        )
+        assertEquals(readRows.count(_.preferred), 1)
+        assertEquals(readRows.find(_.preferred).map(_.name), Some(SerdeName.String))
+        assert(
+          readRows.forall(_.unavailableReason.forall(!_.contains(secret))),
+          s"exception message leaked into suggest rows: $readRows"
+        )
+
+        // Serialize: badCanSer, badSchema, badParams fail; healthy serdes remain available.
+        val writeByName = writeRows.map(r => r.name -> r).toMap
+        assertEquals(writeByName(SerdeName.unsafe("BadCanSer")).available, false)
+        assert(
+          writeByName(SerdeName.unsafe("BadCanSer")).unavailableReason
+            .exists(_.contains("IllegalArgumentException"))
+        )
+        assertEquals(writeByName(SerdeName.unsafe("BadSchema")).available, false)
+        assertEquals(writeByName(SerdeName.unsafe("BadParams")).available, false)
+        assertEquals(writeRows.count(_.preferred), 1)
+        assert(writeByName(SerdeName.String).available)
+        assert(
+          writeRows.forall(_.unavailableReason.forall(!_.contains(secret))),
+          s"exception message leaked into serialize suggest rows: $writeRows"
+        )
+      }
+    }
+  }
 }

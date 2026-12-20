@@ -129,6 +129,36 @@ final class ConsumerMappingSuite extends FunSuite {
     assertEquals(dto.rows.head.dormant, false)
   }
 
+  test("subscriptionMappingUsesSingleLagTotalForLagAndExcludedCount") {
+    val topic = kui.kernel.TopicName.unsafe("orders")
+    val p1 = kui.consumer.domain.PartitionState(
+      partition = kui.kernel.PartitionId.unsafe(1),
+      committed = None,
+      begin = Some(kui.kernel.Offset.unsafe(0L)),
+      end = Some(kui.kernel.Offset.unsafe(100L)),
+      memberId = None,
+      host = None,
+      lag = kui.consumer.domain.PartitionLag.noCommit
+    )
+    val p0 = kui.consumer.domain.PartitionState(
+      partition = kui.kernel.PartitionId.unsafe(0),
+      committed = Some(kui.kernel.Offset.unsafe(70L)),
+      begin = Some(kui.kernel.Offset.unsafe(0L)),
+      end = Some(kui.kernel.Offset.unsafe(100L)),
+      memberId = Some("m-1"),
+      host = Some("10.0.0.1"),
+      lag = kui.consumer.domain.PartitionLag(Some(30L), Set.empty)
+    )
+    val sub = kui.consumer.domain.TopicSubscription(topic, List(p1, p0))
+
+    val dto = ConsumerMapping.subscription(sub)
+
+    assertEquals(dto.topic, topic)
+    assertEquals(dto.lag, Some(30L))
+    assertEquals(dto.excludedPartitions, 1)
+    assertEquals(dto.partitions.map(_.partition), List(0, 1))
+  }
+
   test(
     "ConsumerReasons.of delegates exhaustively and preserves Remote, Refused, and SerdeUnavailable reasons"
   ) {

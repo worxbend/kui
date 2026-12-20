@@ -214,6 +214,89 @@ final class ResetPlannerSuite extends ScalaCheckSuite {
     assertEquals(first.map(_.partitions.map(_.partition.partition.value)), Right(List(0, 1)))
   }
 
+  test("warnings preserve per-partition order followed by NoChange warnings in partition order") {
+    val outOfOrder = scala.collection.immutable.ListSet(partition(2), partition(0), partition(1))
+    val multiScope = ResetScope(GroupFixtures.Orders, outOfOrder)
+    val multiWindow = OffsetWindow(
+      begin = offsets(0 -> 10L, 1 -> 0L, 2 -> 5L),
+      end = offsets(0 -> 20L, 1 -> 10L, 2 -> 50L),
+      // p0: uncommitted -> ShiftedFromBeginning + Clamped (10 - 100 -> 10), no current -> no NoChange
+      // p1: committed at 0 -> Clamped (0 - 100 -> 0) AND NoChange (current == proposed == 0)
+      // p2: committed at 5 -> Clamped (5 - 100 -> 5) AND NoChange (current == proposed == 5)
+      committed = offsets(1 -> 0L, 2 -> 5L),
+      atTimestamp = Map.empty,
+      leaderless = Set.empty
+    )
+
+    val result = ResetPlanner.plan(group, multiScope, ResetSpec.ShiftBy(-100L), multiWindow, now)
+    val plan = result.fold(r => fail(s"expected plan, got refusal: ${r.message}"), identity)
+
+    assertEquals(plan.partitions.map(_.partition.partition.value), List(0, 1, 2))
+    assertEquals(
+      plan.warnings,
+      List(
+        ResetWarning.ShiftedFromBeginning(partition(0)),
+        ResetWarning.Clamped(partition(0), Offset.unsafe(0L), Offset.unsafe(10L)),
+        ResetWarning.Clamped(partition(1), Offset.unsafe(0L), Offset.unsafe(0L)),
+        ResetWarning.Clamped(partition(2), Offset.unsafe(0L), Offset.unsafe(5L)),
+        ResetWarning.NoChange(partition(1)),
+        ResetWarning.NoChange(partition(2))
+      )
+    )
+  }
+
+  test("a refusal on an early partition short-circuits multi-partition planning") {
+    val multiScope = ResetScope(GroupFixtures.Orders, Set(partition(0), partition(1), partition(2)))
+    val multiWindow = OffsetWindow(
+      begin = offsets(0 -> 0L, 1 -> 0L, 2 -> 0L),
+      end = offsets(0 -> 100L, 1 -> 100L, 2 -> 100L),
+      committed = offsets(0 -> 10L, 1 -> 20L, 2 -> 30L),
+      atTimestamp = Map.empty,
+      leaderless = Set.empty
+    )
+    val badOffsets = ResetSpec.ToOffsets(offsets(0 -> -5L, 1 -> -10L, 2 -> 50L))
+
+    assertEquals(
+      ResetPlanner.plan(group, multiScope, badOffsets, multiWindow, now),
+      Left(ResetRefusal.NegativeResult(partition(0)))
+    )
+  }
+
+  test("large partition counts plan linearly with exact partition and warning order") {
+    val count = 5000
+    val tps = (0 until count).map(partition).toList
+    val largeScope = ResetScope(GroupFixtures.Orders, tps.toSet)
+    val largeWindow = OffsetWindow(
+      begin = tps.map(_ -> Offset.unsafe(0L)).toMap,
+      end = tps.map(_ -> Offset.unsafe(100L)).toMap,
+      committed = tps.zipWithIndex.collect { case (tp, i) if i % 2 == 0 => tp -> Offset.unsafe(100L) }.toMap,
+      atTimestamp = Map.empty,
+      leaderless = Set.empty
+    )
+
+    val result = ResetPlanner.plan(group, largeScope, ResetSpec.ShiftBy(50L), largeWindow, now)
+    val plan = result.fold(r => fail(s"expected plan, got refusal: ${r.message}"), identity)
+
+    assertEquals(plan.partitions.size, count)
+    assertEquals(plan.partitions.map(_.partition.partition.value), (0 until count).toList)
+    // Even partitions (2500): committed=100, shift +50 -> Clamped + NoChange.
+    // Odd partitions (2500): uncommitted, shift from 0 +50 -> ShiftedFromBeginning (proposed 50).
+    assertEquals(plan.warnings.size, count + count / 2)
+    val (perPartitionWarnings, noChangeWarnings) = plan.warnings.splitAt(count)
+    assertEquals(
+      perPartitionWarnings.map {
+        case ResetWarning.Clamped(tp, _, _) => tp.partition.value
+        case ResetWarning.ShiftedFromBeginning(tp) => tp.partition.value
+        case other => fail(s"unexpected warning: $other")
+      },
+      (0 until count).toList
+    )
+    assertEquals(
+      noChangeWarnings,
+      (0 until count by 2).map(i => ResetWarning.NoChange(partition(i))).toList
+    )
+  }
+
   // ------------------------------------------------------------------ properties
 
   private val anyOffset: Gen[Long] = Gen.choose(-1000L, 1000000L)

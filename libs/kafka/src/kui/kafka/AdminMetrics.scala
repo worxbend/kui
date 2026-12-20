@@ -92,11 +92,15 @@ object AdminMetrics {
         outcome: UpstreamOutcome,
         seconds: Double
     ): F[Unit] =
-      histogram.record(
-        seconds,
-        Attribute(MetricNames.Attr.Cluster, cluster.value),
-        Attribute(MetricNames.Attr.Operation, operation),
-        Attribute(MetricNames.Attr.Outcome, outcome.wire)
-      )
+      Async[F]
+        .defer(
+          histogram.record(
+            seconds,
+            Attribute(MetricNames.Attr.Cluster, cluster.value),
+            Attribute(MetricNames.Attr.Operation, operation),
+            Attribute(MetricNames.Attr.Outcome, outcome.wire)
+          )
+        )
+        .handleError(_ => ())
   }
 }

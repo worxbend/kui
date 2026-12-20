@@ -2,6 +2,8 @@ package kui.consumer.domain
 
 import java.time.Instant
 
+import scala.annotation.tailrec
+
 import kui.kernel.{GroupId, Offset, TopicPartition}
 
 /** Every rule of KIP-122, and every rule the reference products learned, in one pure function.
@@ -32,31 +34,43 @@ object ResetPlanner {
     if partitions.isEmpty then Left(ResetRefusal.NoPartitionsInScope)
     else if offline.nonEmpty then Left(ResetRefusal.Leaderless(offline))
     else if unknown.nonEmpty then Left(ResetRefusal.UnknownPartition(unknown -- offline))
-    else
+    else {
       // Sorted, so that the same inputs produce a byte-identical plan: the plan is signed into a
       // token (ADR-045), and a set's iteration order would make the same reset produce two tokens.
-      partitions.toList.sorted
-        .foldLeft[Either[ResetRefusal, (List[PlannedPartition], List[ResetWarning])]](Right((Nil, Nil))) {
-          case (Left(refusal), _) => Left(refusal)
-          case (Right((planned, warnings)), partition) =>
-            planOne(partition, spec, window).map { (one, said) =>
-              (planned :+ one, warnings ++ said)
+      @tailrec
+      def loop(
+          remaining: List[TopicPartition],
+          plannedRev: List[PlannedPartition],
+          warningsRev: List[ResetWarning],
+          settledRev: List[ResetWarning]
+      ): Either[ResetRefusal, ResetPlan] =
+        remaining match {
+          case Nil =>
+            Right(
+              ResetPlan(
+                group = group,
+                scope = scope,
+                spec = spec,
+                partitions = plannedRev.reverse,
+                warnings = prependReversed(warningsRev, settledRev.reverse),
+                computedAt = now
+              )
+            )
+          case partition :: tail =>
+            planOne(partition, spec, window) match {
+              case Left(refusal) => Left(refusal)
+              case Right((one, said)) =>
+                val nextWarningsRev = prependReversed(said, warningsRev)
+                val nextSettledRev =
+                  if one.current.contains(one.proposed) then
+                    ResetWarning.NoChange(one.partition) :: settledRev
+                  else settledRev
+                loop(tail, one :: plannedRev, nextWarningsRev, nextSettledRev)
             }
         }
-        .map { (planned, warnings) =>
-          val settled = planned
-            .filter(one => one.current.contains(one.proposed))
-            .map(one => ResetWarning.NoChange(one.partition))
 
-          ResetPlan(
-            group = group,
-            scope = scope,
-            spec = spec,
-            partitions = planned,
-            warnings = warnings ++ settled,
-            computedAt = now
-          )
-        }
+      loop(partitions.toList.sorted, Nil, Nil, Nil)
+    }
   }
 
   /** One partition, one mode. Every branch ends in a clamp, so nothing below can propose an offset the
@@ -115,6 +129,13 @@ object ResetPlanner {
             ResetWarning.Clamped(partition, Offset.unsafe(reportedRequested), Offset.unsafe(clamped))
           }
 
+        val combinedWarnings = clampWarning match {
+          case None => warnings
+          case Some(clampedWarning) =>
+            if warnings.isEmpty then clampedWarning :: Nil
+            else warnings ::: (clampedWarning :: Nil)
+        }
+
         Right(
           (
             PlannedPartition(
@@ -123,7 +144,7 @@ object ResetPlanner {
               proposed = Offset.unsafe(clamped),
               delta = current.map(at => clamped - at.value)
             ),
-            warnings ++ clampWarning.toList
+            combinedWarnings
           )
         )
       }
@@ -141,4 +162,11 @@ object ResetPlanner {
     case ResetSpec.ByDuration(back) => Some(now.minusMillis(back.toMillis))
     case ResetSpec.ToEarliest | ResetSpec.ToLatest | ResetSpec.ToOffsets(_) | ResetSpec.ShiftBy(_) => None
   }
+
+  @tailrec
+  private def prependReversed[A](prefix: List[A], suffix: List[A]): List[A] =
+    prefix match {
+      case Nil => suffix
+      case head :: tail => prependReversed(tail, head :: suffix)
+    }
 }

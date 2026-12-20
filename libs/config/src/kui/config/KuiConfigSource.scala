@@ -4,14 +4,12 @@ import java.nio.file.Path
 import java.time.Instant
 import java.util.Locale
 
-import scala.concurrent.duration.FiniteDuration
-
 import cats.data.{NonEmptyList, Validated}
 import cats.effect.kernel.Async
 import cats.syntax.all.*
 
 import kui.config.ConfigLayers.*
-import kui.kernel.{Host, Port, PositiveInt, ServiceId}
+import kui.kernel.ServiceId
 
 /** Loads [[KuiConfig]] from the command line, the environment and YAML files.
   *
@@ -43,6 +41,30 @@ import kui.kernel.{Host, Port, PositiveInt, ServiceId}
   * }}}
   */
 object KuiConfigSource {
+
+  /** Path patterns for the core sections (`kui.server.*`, `kui.gateway.*`, `kui.telemetry.*`) decoded
+    * directly by `KuiConfigSource`.
+    */
+  private[config] val keys: List[List[String]] = List(
+    List("kui", "server", "host"),
+    List("kui", "server", "port"),
+    List("kui", "server", "basePath"),
+    List("kui", "server", "devInsecureCookies"),
+    List("kui", "gateway", "services", "*", "url"),
+    List("kui", "gateway", "services", "*", "timeout"),
+    List("kui", "gateway", "services", "*", "maxConcurrent"),
+    List("kui", "gateway", "readinessIntervalMs"),
+    List("kui", "gateway", "principalKeys", "*", "kid"),
+    List("kui", "gateway", "principalKeys", "*", "key"),
+    List("kui", "gateway", "principalKeys", "*", "notBefore"),
+    List("kui", "gateway", "cors", "enabled"),
+    List("kui", "gateway", "cors", "origins"),
+    List("kui", "gateway", "cors", "origins", "*"),
+    List("kui", "telemetry", "otlpEndpoint"),
+    List("kui", "telemetry", "prometheusPort"),
+    List("kui", "telemetry", "logFormat"),
+    List("kui", "telemetry", "hashUserIds")
+  )
 
   /** Loads the configuration with the documented precedence.
     *
@@ -87,24 +109,26 @@ object KuiConfigSource {
     } yield result.toEither.leftMap(ConfigErrors.apply)
   }
 
-  private def decode[F[_]: Async](layers: Layers, policy: UrlPolicy): F[Problems[KuiConfig]] =
+  private def decode[F[_]: Async](layers: Layers, policy: UrlPolicy): F[Problems[KuiConfig]] = {
+    val unknown = UnknownKeysCheck.check(layers.documents)
+    val server = decodeServer(layers)
+    val telemetry = decodeTelemetry(layers, policy)
+    val clusterProfiles = ProfileClientConfigSection.decode(layers, policy)
+    val topics = TopicsAndAlertsConfigSection.decodeTopics(layers, clusterProfiles)
+    val consumers = TopicsAndAlertsConfigSection.decodeConsumers(layers)
+    val alerts = TopicsAndAlertsConfigSection.decodeAlerts(layers)
+    val rbac = RbacConfigSection.decode(layers.first, layers.indicesOf)
+
     for {
-      unknown <- Async[F].pure(UnknownKeysCheck.check(layers.documents))
-      server <- decodeServer[F](layers)
       gateway <- decodeGateway[F](layers, policy)
-      telemetry <- decodeTelemetry[F](layers, policy)
       store <- StoreConfigSection.decode[F](layers, policy)
-      topics <- TopicsAndAlertsConfigSection.decodeTopics[F](layers, policy)
-      consumers <- TopicsAndAlertsConfigSection.decodeConsumers[F](layers)
       streaming <- TopicsAndAlertsConfigSection.decodeStreaming[F](layers)
       metrics <- MetricsConfigSection.decode[F](layers, policy)
-      alerts <- TopicsAndAlertsConfigSection.decodeAlerts[F](layers)
       clusters <- ClusterConfigSection.decodeClusters[F](layers, policy)
       auth <- AuthConfigSection
         .decode(layers.first, layers.indicesOf, policy)
         .traverse(draft => AuthConfigSection.resolve[F](draft, layers.env, layers.first))
         .map(_.andThen(identity))
-      rbac <- Async[F].pure(RbacConfigSection.decode(layers.first, layers.indicesOf))
     } yield (
       unknown,
       server,
@@ -127,6 +151,7 @@ object KuiConfigSource {
         devInsecureCookiesMatchesScheme(config, layers)
       ).mapN((_, _) => config)
     )
+  }
 
   /** CFG-001: refuse `kui.server.devInsecureCookies: true` when `kui.auth.oidc.redirectUri` uses `https://`
     * so a production HTTPS OIDC deployment cannot accidentally emit non-`Secure` session cookies.
@@ -173,99 +198,98 @@ object KuiConfigSource {
       }
   }
 
-  private def decodeServer[F[_]: Async](layers: Layers): F[Problems[ServerConfig]] =
-    for {
-      host <- read[F, Host](
-        field("kui.server.host", "a host name or IP address", readHost, ServerConfig.Default.host),
-        layers
-      )
-      port <- read[F, Port](
-        field("kui.server.port", "a port between 1 and 65535", readPort, ServerConfig.Default.port),
-        layers
-      )
-      basePath <- read[F, String](
-        field("kui.server.basePath", "a path such as / or /kui", readBasePath, ServerConfig.Default.basePath),
-        layers
-      )
-    } yield (host, port, basePath).mapN(ServerConfig.apply)
+  private def decodeServer(layers: Layers): Problems[ServerConfig] = {
+    val host = readPure(
+      field("kui.server.host", "a host name or IP address", readHost, ServerConfig.Default.host),
+      layers
+    )
+    val port = readPure(
+      field("kui.server.port", "a port between 1 and 65535", readPort, ServerConfig.Default.port),
+      layers
+    )
+    val basePath = readPure(
+      field("kui.server.basePath", "a path such as / or /kui", readBasePath, ServerConfig.Default.basePath),
+      layers
+    )
+    (host, port, basePath).mapN(ServerConfig.apply)
+  }
 
   private def decodeGateway[F[_]: Async](
       layers: Layers,
       policy: UrlPolicy
-  ): F[Problems[GatewayConfig]] =
-    for {
-      services <- decodeServices[F](layers, policy)
-      readiness <- read[F, FiniteDuration](
-        field(
-          "kui.gateway.readinessIntervalMs",
-          "a positive number of milliseconds",
-          readMillis,
-          GatewayConfig.DefaultReadinessInterval
-        ),
-        layers
-      )
-      keys <- decodePrincipalKeys[F](layers)
-      cors <- decodeCors[F](layers)
-      devInsecureCookies <- read[F, Boolean](
-        field(
-          "kui.server.devInsecureCookies",
-          "true or false",
-          readBoolean,
-          GatewayConfig.Default.devInsecureCookies
-        ),
-        layers
-      )
-    } yield (services, readiness, keys, cors, devInsecureCookies).mapN(GatewayConfig.apply)
+  ): F[Problems[GatewayConfig]] = {
+    val services = decodeServices(layers, policy)
+    val readiness = readPure(
+      field(
+        "kui.gateway.readinessIntervalMs",
+        "a positive number of milliseconds",
+        readMillis,
+        GatewayConfig.DefaultReadinessInterval
+      ),
+      layers
+    )
+    val cors = decodeCors(layers)
+    val devInsecureCookies = readPure(
+      field(
+        "kui.server.devInsecureCookies",
+        "true or false",
+        readBoolean,
+        GatewayConfig.Default.devInsecureCookies
+      ),
+      layers
+    )
+    decodePrincipalKeys[F](layers).map(keys =>
+      (services, readiness, keys, cors, devInsecureCookies).mapN(GatewayConfig.apply)
+    )
+  }
 
-  private def decodeServices[F[_]: Async](
+  private def decodeServices(
       layers: Layers,
       policy: UrlPolicy
-  ): F[Problems[Map[ServiceId, UpstreamServiceConfig]]] =
+  ): Problems[Map[ServiceId, UpstreamServiceConfig]] =
     layers
       .childrenOf("kui.gateway.services")
       .toList
       .sorted
-      .traverse(name => decodeService[F](layers, policy, name))
-      .map(_.sequence.map(_.toMap))
+      .map(name => decodeService(layers, policy, name))
+      .sequence
+      .map(_.toMap)
 
-  private def decodeService[F[_]: Async](
+  private def decodeService(
       layers: Layers,
       policy: UrlPolicy,
       name: String
-  ): F[Problems[(ServiceId, UpstreamServiceConfig)]] = {
+  ): Problems[(ServiceId, UpstreamServiceConfig)] = {
     val prefix = s"kui.gateway.services.$name"
-    for {
-      url <- read[F, SafeUrl](
-        field(s"$prefix.url", "an http or https URL this deployment is allowed to call", readUrl(policy)),
-        layers
-      )
-      timeout <- read[F, FiniteDuration](
-        field(
-          s"$prefix.timeout",
-          "a duration such as 10s",
-          readDuration,
-          UpstreamServiceConfig.DefaultTimeout
-        ),
-        layers
-      )
-      concurrency <- read[F, PositiveInt](
-        field(
-          s"$prefix.maxConcurrent",
-          "a positive whole number",
-          readPositiveInt,
-          UpstreamServiceConfig.DefaultMaxConcurrent
-        ),
-        layers
-      )
-      id = ServiceId
-        .from(name)
-        .leftMap(error =>
-          NonEmptyList.one(ConfigProblem(prefix, error.message, sourceOf(layers, s"$prefix.url")))
-        )
-        .toValidated
-    } yield (id, url, timeout, concurrency).mapN((serviceId, u, t, c) =>
-      serviceId -> UpstreamServiceConfig(u, t, c)
+    val url = readPure(
+      field(s"$prefix.url", "an http or https URL this deployment is allowed to call", readUrl(policy)),
+      layers
     )
+    val timeout = readPure(
+      field(
+        s"$prefix.timeout",
+        "a duration such as 10s",
+        readDuration,
+        UpstreamServiceConfig.DefaultTimeout
+      ),
+      layers
+    )
+    val concurrency = readPure(
+      field(
+        s"$prefix.maxConcurrent",
+        "a positive whole number",
+        readPositiveInt,
+        UpstreamServiceConfig.DefaultMaxConcurrent
+      ),
+      layers
+    )
+    val id = ServiceId
+      .from(name)
+      .leftMap(error =>
+        NonEmptyList.one(ConfigProblem(prefix, error.message, sourceOf(layers, s"$prefix.url")))
+      )
+      .toValidated
+    (id, url, timeout, concurrency).mapN((serviceId, u, t, c) => serviceId -> UpstreamServiceConfig(u, t, c))
   }
 
   private def decodePrincipalKeys[F[_]: Async](layers: Layers): F[Problems[List[PrincipalKeyConfig]]] = {
@@ -298,67 +322,68 @@ object KuiConfigSource {
   ): F[Problems[PrincipalKeyConfig]] = {
     val prefix = s"kui.gateway.principalKeys.$index"
     val keyPath = s"$prefix.key"
-    for {
-      kid <- read[F, String](field(s"$prefix.kid", "a non-empty key id", readNonEmpty), layers)
-      key <- read[F, SecretRef](
-        Field(
-          keyPath,
-          "a literal secret, env:NAME or file:/path",
-          raw => readNonEmpty(raw).map(SecretRef.parse),
-          None,
-          secret = true
-        ),
-        layers
-      ).flatMap(resolveSecretRef[F](layers, keyPath, _))
-      notBefore <- read[F, Instant](
-        field(s"$prefix.notBefore", "an RFC 3339 instant", readInstant, Instant.EPOCH),
-        layers
-      )
-    } yield (kid, key, notBefore).mapN(PrincipalKeyConfig.apply)
+    val kid = readPure(field(s"$prefix.kid", "a non-empty key id", readNonEmpty), layers)
+    val keyRef = readPure(
+      Field(
+        keyPath,
+        "a literal secret, env:NAME or file:/path",
+        raw => readNonEmpty(raw).map(SecretRef.parse),
+        None,
+        secret = true
+      ),
+      layers
+    )
+    val notBefore = readPure(
+      field(s"$prefix.notBefore", "an RFC 3339 instant", readInstant, Instant.EPOCH),
+      layers
+    )
+    resolveSecretRef[F](layers, keyPath, keyRef).map(key =>
+      (kid, key, notBefore).mapN(PrincipalKeyConfig.apply)
+    )
   }
 
-  private def decodeCors[F[_]: Async](layers: Layers): F[Problems[CorsConfig]] =
-    for {
-      enabled <- read[F, Boolean](
-        field("kui.gateway.cors.enabled", "true or false", readBoolean, CorsConfig.Default.enabled),
-        layers
-      )
-      origins <- read[F, List[String]](
-        field(
-          "kui.gateway.cors.origins",
-          "a comma-separated list of origins",
-          readOrigins,
-          CorsConfig.Default.origins
-        ),
-        layers
-      )
-    } yield (enabled, origins).mapN(CorsConfig.apply)
+  private def decodeCors(layers: Layers): Problems[CorsConfig] = {
+    val enabled = readPure(
+      field("kui.gateway.cors.enabled", "true or false", readBoolean, CorsConfig.Default.enabled),
+      layers
+    )
+    val origins = readPure(
+      field(
+        "kui.gateway.cors.origins",
+        "a comma-separated list of origins",
+        readOrigins,
+        CorsConfig.Default.origins
+      ),
+      layers
+    )
+    (enabled, origins).mapN(CorsConfig.apply)
+  }
 
-  private def decodeTelemetry[F[_]: Async](
+  private def decodeTelemetry(
       layers: Layers,
       policy: UrlPolicy
-  ): F[Problems[TelemetryConfig]] =
-    for {
-      otlp <- readOptional[F, SafeUrl](
-        field("kui.telemetry.otlpEndpoint", "an http or https URL", readUrl(policy)),
-        layers
-      )
-      prometheus <- readOptional[F, Port](
-        field("kui.telemetry.prometheusPort", "a port between 1 and 65535", readPort),
-        layers
-      )
-      format <- read[F, LogFormat](
-        field("kui.telemetry.logFormat", "json or text", readLogFormat, TelemetryConfig.Default.logFormat),
-        layers
-      )
-      hash <- read[F, Boolean](
-        field(
-          "kui.telemetry.hashUserIds",
-          "true or false",
-          readBoolean,
-          TelemetryConfig.Default.hashUserIds
-        ),
-        layers
-      )
-    } yield (otlp, prometheus, format, hash).mapN(TelemetryConfig.apply)
+  ): Problems[TelemetryConfig] = {
+    val otlp = readOptionalPure(
+      field("kui.telemetry.otlpEndpoint", "an http or https URL", readUrl(policy)),
+      layers
+    )
+    val prometheus = readOptionalPure(
+      field("kui.telemetry.prometheusPort", "a port between 1 and 65535", readPort),
+      layers
+    )
+    val format = readPure(
+      field("kui.telemetry.logFormat", "json or text", readLogFormat, TelemetryConfig.Default.logFormat),
+      layers
+    )
+    val hash = readPure(
+      field(
+        "kui.telemetry.hashUserIds",
+        "true or false",
+        readBoolean,
+        TelemetryConfig.Default.hashUserIds
+      ),
+      layers
+    )
+    (otlp, prometheus, format, hash).mapN(TelemetryConfig.apply)
+  }
 }

@@ -26,6 +26,7 @@ import kui.kernel.cluster.{
 import kui.kernel.error.{ErrorCode, InfrastructureError}
 import kui.kernel.{ClusterId, Offset, PartitionId, TopicName, TopicPartition}
 import kui.testkit.KuiIOSuite
+import kui.testkit.fakes.FailingStructuredLogger
 
 /** The sixty-second timeout, and the code that stops it happening.
   *
@@ -503,6 +504,17 @@ final class OffsetLookupSuite extends KuiIOSuite {
     } yield {
       assert(p0Cancelled, "awaited partition 0 listOffsets future was not cancelled")
       assert(p1Cancelled, "unawaited sibling partition 1 listOffsets future was not cancelled")
+    }
+  }
+
+  test("all-leaderless short-circuit survives a failing logger") {
+    val failingLog = new FailingStructuredLogger[IO](new IllegalStateException("appender failed"))
+    val admin = StubAdmin { case "describeTopics" => describeTopics(List(info(0, hasLeader = false))) }
+    val lookup = OffsetLookup.make[IO](StubAdmin.pool(admin), Some(failingLog))
+
+    lookup.endOffsets(connection, Set(partition(0))).map { answer =>
+      assertEquals(answer.map(_.values), Right(Map.empty[TopicPartition, Offset]))
+      assertEquals(answer.map(_.skipped), Right(Map(partition(0) -> SkipReason.NoLeader)))
     }
   }
 }

@@ -109,7 +109,7 @@ final case class HeartbeatEvent()
 object HeartbeatEvent {
 
   given Codec[HeartbeatEvent] =
-    Codec.from(Decoder.const(HeartbeatEvent()), Encoder.instance(_ => Json.obj()))
+    Codec.from(Decoder.decodeJsonObject.map(_ => HeartbeatEvent()), Encoder.instance(_ => Json.obj()))
 
   given Schema[HeartbeatEvent] = Schema.derived[HeartbeatEvent]
 

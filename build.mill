@@ -1782,6 +1782,32 @@ object services extends Module {
           mvn"ch.qos.logback:logback-classic:${Versions.logback}",
           mvn"net.logstash.logback:logstash-logback-encoder:${Versions.logstash}"
         )
+
+        /** Out-of-module repository files and trees inspected by `ArchitectureDocumentSuite` and
+          * `BrowserProjectionSuite`.
+          *
+          * Stamped into `forkEnv` as `path@sig` pairs (matching `libs.observability.test` and
+          * `build-tests.test`) so edits to any of these files invalidate `services.gateway.api.test.testCached`,
+          * and paired with `KUI_WORKSPACE_ROOT` so the suites never depend on upward cwd walks.
+          */
+        def gatewayDocInputs: T[Seq[PathRef]] = Task.Sources(
+          mill.api.BuildCtx.workspaceRoot / "ARCHITECTURE.md",
+          mill.api.BuildCtx.workspaceRoot / "build.mill",
+          mill.api.BuildCtx.workspaceRoot / "build-tests" / "src" / "kui" / "build" / "ArchitectureRules.scala",
+          mill.api.BuildCtx.workspaceRoot / "docs" / "api" / "openapi.json",
+          mill.api.BuildCtx.workspaceRoot / "docs" / "api" / "openapi.browser.json",
+          mill.api.BuildCtx.workspaceRoot / "services"
+        )
+
+        override def forkEnv: T[Map[String, String]] = Task {
+          val stamped = gatewayDocInputs()
+            .map(ref => s"${ref.path.relativeTo(mill.api.BuildCtx.workspaceRoot)}@${ref.sig}")
+            .mkString(" ")
+          super.forkEnv() ++ Map(
+            "KUI_WORKSPACE_ROOT" -> mill.api.BuildCtx.workspaceRoot.toString,
+            "KUI_GATEWAY_DOC_INPUTS" -> stamped
+          )
+        }
       }
     }
 

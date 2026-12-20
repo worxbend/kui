@@ -99,4 +99,32 @@ final class CapabilityMappingSuite extends FunSuite {
     // `features` is a set on one side and a list on the other, and the conversion is the mapping's.
     assertEquals(wire.clusters.get(cluster).map(_.features), Some(List("log-dirs")))
   }
+
+  test("an unconfigured cluster with a degraded internal state never leaks its reason onto the wire") {
+    val unconfiguredDegraded = report(
+      configured = false,
+      ApplicationCapabilityState.Degraded("the first scrape has not finished")
+    )
+
+    assertEquals(CapabilityMapping.statusOf(unconfiguredDegraded), CapabilityState.NotConfigured.status)
+    assertEquals(CapabilityMapping.reasonOf(unconfiguredDegraded), None)
+
+    val wire = CapabilityMapping.toWire(CapabilityReport(clusters = Map(cluster -> unconfiguredDegraded)))
+    assertEquals(wire.clusters.get(cluster).map(_.status), Some("not_configured"))
+    assertEquals(wire.clusters.get(cluster).flatMap(_.reason), None)
+  }
+
+  test("features are emitted in deterministic sorted order regardless of Set order") {
+    val unsortedA = report(configured = true, ApplicationCapabilityState.Available)
+      .copy(features = Set("quorum", "acls", "log-dirs", "configs"))
+    val unsortedB = report(configured = true, ApplicationCapabilityState.Available)
+      .copy(features = Set("configs", "log-dirs", "acls", "quorum"))
+
+    val wireA = CapabilityMapping.toWire(CapabilityReport(clusters = Map(cluster -> unsortedA)))
+    val wireB = CapabilityMapping.toWire(CapabilityReport(clusters = Map(cluster -> unsortedB)))
+
+    val expected = List("acls", "configs", "log-dirs", "quorum")
+    assertEquals(wireA.clusters.get(cluster).map(_.features), Some(expected))
+    assertEquals(wireB.clusters.get(cluster).map(_.features), Some(expected))
+  }
 }

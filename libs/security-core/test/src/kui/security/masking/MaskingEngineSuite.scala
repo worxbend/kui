@@ -538,6 +538,27 @@ final class MaskingEngineSuite extends ScalaCheckSuite {
     assertEquals(masked.hcursor.get[String]("secret").toOption, Some("****"))
     val maskedSafe = masked.asObject.flatMap(_("safe")).getOrElse(fail("missing safe branch"))
     assert(maskedSafe eq untouchedBranch, "expected untouched sibling subtree to keep identical reference")
+
+    val removed =
+      MaskingEngine.maskJson(List(onField(MaskingKind.Remove, "secret")), topic, Target.Value, withSecret)
+    assertEquals(removed.asObject.map(_.keys.toList), Some(List("safe")))
+    val removedSafe = removed.asObject.flatMap(_("safe")).getOrElse(fail("missing safe branch"))
+    assert(removedSafe eq untouchedBranch, "expected untouched sibling to keep reference after key removal")
+
+    val withNullSecret = Json.obj("safe" -> untouchedBranch, "secret" -> Json.Null)
+    val maskedNull =
+      MaskingEngine.maskJson(List(onField(stars, "secret")), topic, Target.Value, withNullSecret)
+    assert(maskedNull eq withNullSecret, "expected masking a Json.Null leaf to keep object reference")
+
+    val arrayDoc = Json.arr(untouchedBranch, withSecret, untouchedBranch)
+    val unchangedArray =
+      MaskingEngine.maskJson(List(onField(stars, "nonexistent")), topic, Target.Value, arrayDoc)
+    assert(unchangedArray eq arrayDoc, "expected unchanged JSON array to keep identical reference")
+    val maskedArray = MaskingEngine.maskJson(List(onField(stars, "secret")), topic, Target.Value, arrayDoc)
+    val elements = maskedArray.asArray.getOrElse(fail("expected JSON array"))
+    assert(elements(0) eq untouchedBranch, "expected unchanged prefix array element to keep reference")
+    assert(elements(2) eq untouchedBranch, "expected unchanged suffix array element to keep reference")
+    assertEquals(elements(1).hcursor.get[String]("secret").toOption, Some("****"))
   }
 
   test("multi-field rule and empty replacement chars mask all named fields correctly") {

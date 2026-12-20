@@ -28,7 +28,7 @@ import kui.kernel.cluster.*
 object ClusterSecurityConfig {
 
   /** What was configured at one dotted key, and which layer supplied it. */
-  type Lookup = String => Option[(ConfigSourceName, String)]
+  type Lookup = ConfigReader.Lookup
 
   private type Problems[A] = ValidatedNel[ConfigProblem, A]
 
@@ -167,6 +167,13 @@ object ClusterSecurityConfig {
       "ssl.keystore.password",
       "ssl.keystore.type"
     ).map(leaf => s"$prefix.$leaf")
+
+  /** Path patterns for every security key under `prefix`, accepting both scalar values and YAML lists. */
+  private[config] def keyPatterns(prefix: String): List[List[String]] =
+    keysUnder(prefix).flatMap { key =>
+      val path = key.split('.').toList
+      List(path, path :+ "*")
+    }
 
   /** Reads `<prefix>.protocol` and everything the chosen protocol and mechanism require.
     *
@@ -423,11 +430,13 @@ object ClusterSecurityConfig {
       raw(leaf).filter(_.nonEmpty).map(value => key(leaf) -> SecretRef.parse(value))
 
     def boolean(leaf: String, default: Boolean): Problems[Boolean] =
-      raw(leaf).map(_.trim.toLowerCase(Locale.ROOT)) match {
+      raw(leaf) match {
         case None => default.validNel
-        case Some("true" | "yes" | "on") => true.validNel
-        case Some("false" | "no" | "off") => false.validNel
-        case Some(other) => problem(leaf, s"'$other' is not a boolean").invalidNel
+        case Some(value) =>
+          ConfigReader.readBoolean(value) match {
+            case Right(parsed) => parsed.validNel
+            case Left(reason) => problem(leaf, reason).invalidNel
+          }
       }
 
     def enumerated(leaf: String, allowed: List[String], default: String): Problems[String] =

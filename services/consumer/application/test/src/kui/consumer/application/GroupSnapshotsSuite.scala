@@ -204,4 +204,125 @@ final class GroupSnapshotsSuite extends KuiIOSuite {
       assertEquals(resolved.subscriptions(orders.groupId).totalLag, Some(10L))
     }
   }
+
+  test("GroupSnapshot inverted indices preserve summaries order for forTopic and id order for groupsOf") {
+    val payments = kui.kernel.TopicName.unsafe("payments")
+    val gZeta = ConsumerRig.group("zeta", committed = 80L, end = 100L)
+    val gAlpha = ConsumerRig
+      .group("alpha", committed = 50L, end = 100L)
+      .copy(subscriptions =
+        List(
+          kui.consumer.domain.TopicSubscription(
+            GroupFixtures.Orders,
+            List(GroupFixtures.state(0, Some(50L)))
+          ),
+          kui.consumer.domain.TopicSubscription(
+            payments,
+            List(GroupFixtures.state(0, Some(25L)))
+          )
+        )
+      )
+    val gBeta = ConsumerRig
+      .group("beta", committed = 10L, end = 100L)
+      .copy(subscriptions =
+        List(
+          kui.consumer.domain.TopicSubscription(payments, List(GroupFixtures.state(0, Some(10L))))
+        )
+      )
+
+    // Deliberately non-alphabetical summaries order: zeta, beta, alpha.
+    val snapshot = GroupSnapshot(
+      version = 1L,
+      summaries = Vector(gZeta.summary, gBeta.summary, gAlpha.summary),
+      groups = Map(gZeta.groupId -> gZeta, gAlpha.groupId -> gAlpha, gBeta.groupId -> gBeta),
+      paceSamples = Map.empty,
+      incompleteCoordinators = 0,
+      takenAt = ConsumerRig.At
+    )
+
+    assertEquals(snapshot.groupsOf(GroupFixtures.Orders).map(_.groupId.value), List("alpha", "zeta"))
+    assertEquals(snapshot.groupsOf(payments).map(_.groupId.value), List("alpha", "beta"))
+    assertEquals(snapshot.groupsOf(kui.kernel.TopicName.unsafe("unused")), Nil)
+    assertEquals(snapshot.summariesByIdAsc.map(_.groupId.value), Vector("alpha", "beta", "zeta"))
+
+    val cell = new kui.cache.SnapshotCell[IO, GroupSnapshot] {
+      private val current =
+        kui.cache.Snapshot(Some(snapshot), kui.cache.SnapshotStatus.Online, Some(snapshot.takenAt))
+      def get = IO.pure(current)
+      def refresh = IO.pure(current)
+      def invalidate = IO.pure(current)
+      def updates = fs2.Stream.emit(current)
+    }
+    val snapshots = new GroupSnapshots[IO] {
+      def of(cluster: kui.kernel.ClusterId) = IO.pure(Option.when(cluster == ConsumerRig.Cluster)(cell))
+      def all = IO.pure(List(ConsumerRig.Cluster -> cell))
+      def previousOf(cluster: kui.kernel.ClusterId) = IO.pure(None)
+      def requestRefresh(cluster: kui.kernel.ClusterId) = IO.pure(false)
+      def invalidate(cluster: kui.kernel.ClusterId, reason: String) = IO.unit
+    }
+    val useCase = GroupsForTopicUseCase.make[IO](snapshots)
+
+    for {
+      ordersView <- useCase.forTopic(ConsumerRig.Cluster, GroupFixtures.Orders)
+      paymentsView <- useCase.forTopic(ConsumerRig.Cluster, payments)
+      unusedView <- useCase.forTopic(ConsumerRig.Cluster, kui.kernel.TopicName.unsafe("unused"))
+    } yield {
+      val resolvedOrders = ordersView.getOrElse(fail(s"orders failed: $ordersView"))
+      // Preserves exact `summaries` order (zeta before alpha), NOT alphabetical!
+      assertEquals(resolvedOrders.groups.map(_.groupId.value), List("zeta", "alpha"))
+      assertEquals(resolvedOrders.subscriptions.keySet, Set(gZeta.groupId, gAlpha.groupId))
+
+      val resolvedPayments = paymentsView.getOrElse(fail(s"payments failed: $paymentsView"))
+      assertEquals(resolvedPayments.groups.map(_.groupId.value), List("beta", "alpha"))
+      assertEquals(resolvedPayments.subscriptions(gAlpha.groupId).totalLag, Some(75L))
+      assertEquals(resolvedPayments.subscriptions(gBeta.groupId).totalLag, Some(90L))
+
+      val resolvedUnused = unusedView.getOrElse(fail(s"unused failed: $unusedView"))
+      assertEquals(resolvedUnused.groups, Nil)
+      assertEquals(resolvedUnused.subscriptions, Map.empty)
+    }
+  }
+
+  test("refreshOne records paceSample committedTotal for multi-topic, zero-commit, and uncommitted groups") {
+    val payments = kui.kernel.TopicName.unsafe("payments")
+    val multiTopic = orders.copy(
+      subscriptions = List(
+        kui.consumer.domain.TopicSubscription(
+          GroupFixtures.Orders,
+          List(GroupFixtures.state(0, Some(0L)), GroupFixtures.state(1, None))
+        ),
+        kui.consumer.domain.TopicSubscription(
+          payments,
+          List(GroupFixtures.state(0, Some(0L)))
+        )
+      )
+    )
+    val uncommitted = GroupFixtures.neverCommittedGroup
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      port <- ConsumerRig.port(
+        ConsumerRig.PortState.Empty.copy(
+          listing = Right(ConsumerRig.listingOf(List(multiTopic, uncommitted))),
+          described = Right(Map(multiTopic.groupId -> multiTopic, uncommitted.groupId -> uncommitted))
+        )
+      )
+      result <- GroupSnapshots.refreshOne[IO](port, None, logger, ConsumerRig.Cluster)
+    } yield {
+      val snap = result.getOrElse(fail(s"refresh failed: $result"))
+      val multiSample = snap.paceSamples(multiTopic.groupId)
+      assertEquals(multiSample.committedTotal, Some(0L))
+      assertEquals(
+        multiSample.partitions,
+        Set(
+          kui.kernel.TopicPartition(GroupFixtures.Orders, kui.kernel.PartitionId.unsafe(0)),
+          kui.kernel.TopicPartition(GroupFixtures.Orders, kui.kernel.PartitionId.unsafe(1)),
+          kui.kernel.TopicPartition(payments, kui.kernel.PartitionId.unsafe(0))
+        )
+      )
+      val uncommittedSample = snap.paceSamples(uncommitted.groupId)
+      assertEquals(uncommittedSample.committedTotal, None)
+      assertEquals(uncommittedSample.partitions.size, 2)
+    }
+  }
 }

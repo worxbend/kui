@@ -9,6 +9,9 @@ import munit.ScalaCheckSuite
 import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
 
+import kui.contracts.Section
+import kui.contracts.capability.CapabilityState
+import kui.contracts.cluster.{ClusterRowDto, ClusterSecurityDto}
 import kui.gateway.contract.dto.*
 import kui.kernel.group.GroupState
 import kui.kernel.{ClusterId, GroupId, ServiceId, Subject, TopicName}
@@ -215,6 +218,24 @@ final class GatewayContractPropertiesSuite extends ScalaCheckSuite {
     assertEquals(emptyTruncated.partitionCount, None)
   }
 
+  property("TopicTotalsDto.from matches TopicTotalsDto.of and defaults totalItems=None to row count") {
+    val genInput = for {
+      rawRows <- Gen.choose(0, 20).flatMap(n => Gen.listOfN(n, Gen.zip(genTopicName, Gen.choose(0, 5000))))
+      extra <- Gen.oneOf(Gen.const(0L), Gen.choose(1L, 200L))
+    } yield (rawRows, rawRows.size.toLong + extra)
+
+    forAll(genInput) { case (rawRows, explicitTotal) =>
+      val magnitudes = rawRows.map { case (name, partitions) => TopicMagnitudeDto(name, partitions) }
+      val withExplicit = TopicTotalsDto.from(rawRows, Some(explicitTotal))(_._1, _._2)
+      val withNone = TopicTotalsDto.from(rawRows, None)(_._1, _._2)
+
+      withExplicit == TopicTotalsDto.of(magnitudes, explicitTotal) &&
+      withNone == TopicTotalsDto.of(magnitudes, rawRows.size.toLong) &&
+      withNone.topicCount == rawRows.size.toLong &&
+      withNone.partitionCount == Some(rawRows.map(_._2).sum)
+    }
+  }
+
   // --- GroupTotalsDto.of properties and boundaries ---------------------------------------------
 
   property("GroupTotalsDto.of preserves GroupState.All ordering, omits zeroes, and guards totalLag") {
@@ -266,6 +287,63 @@ final class GatewayContractPropertiesSuite extends ScalaCheckSuite {
     assertEquals(emptyComplete.byState, Nil)
     assertEquals(emptyComplete.totalLag, Some(0L))
     assertEquals(emptyComplete.groupsWithoutLag, 0)
+  }
+
+  property("GroupTotalsDto.from matches GroupTotalsDto.of and defaults totalItems=None to row count") {
+    val genInput = for {
+      rows <- Gen
+        .choose(0, 25)
+        .flatMap(n => Gen.listOfN(n, Gen.zip(genGroupState, Gen.option(Gen.choose(0L, 100000L)))))
+      extra <- Gen.oneOf(Gen.const(0L), Gen.choose(1L, 200L))
+    } yield (rows, rows.size.toLong + extra)
+
+    forAll(genInput) { case (rows, explicitTotal) =>
+      val states = rows.map(_._1)
+      val lags = rows.map(_._2)
+      val withExplicit = GroupTotalsDto.from(rows, Some(explicitTotal))(_._1, _._2)
+      val withNone = GroupTotalsDto.from(rows, None)(_._1, _._2)
+      val expectedCompleteLag = lags.forall(_.isDefined)
+
+      withExplicit == GroupTotalsDto.of(states, lags, explicitTotal) &&
+      withNone == GroupTotalsDto.of(states, lags, rows.size.toLong) &&
+      withNone.groupCount == rows.size.toLong &&
+      withNone.totalLag == Option.when(expectedCompleteLag)(lags.flatten.sum)
+    }
+  }
+
+  // --- SearchResultsDto Monoid and truncation laws ---------------------------------------------
+
+  property("SearchResultsDto.combine and Empty satisfy Monoid identity and associativity laws") {
+    forAll(genSearchResultsDto, genSearchResultsDto, genSearchResultsDto) { (a, b, c) =>
+      SearchResultsDto.combine(SearchResultsDto.Empty, a) == a &&
+      SearchResultsDto.combine(a, SearchResultsDto.Empty) == a &&
+      SearchResultsDto.combine(SearchResultsDto.combine(a, b), c) ==
+        SearchResultsDto.combine(a, SearchResultsDto.combine(b, c))
+    }
+  }
+
+  property("SearchResultsDto.take caps each kind independently, composes by min, and empties for limit <= 0") {
+    forAll(genSearchResultsDto, Gen.choose(-10, 12), Gen.choose(-10, 12)) { (results, limitA, limitB) =>
+      val takenA = SearchResultsDto.take(results, limitA)
+      val nonPositiveOk =
+        if limitA <= 0 then takenA == SearchResultsDto.Empty
+        else
+          takenA.topics == results.topics.take(limitA) &&
+          takenA.groups == results.groups.take(limitA) &&
+          takenA.subjects == results.subjects.take(limitA) &&
+          takenA.topics.size <= limitA &&
+          takenA.groups.size <= limitA &&
+          takenA.subjects.size <= limitA
+
+      val composed = SearchResultsDto.take(takenA, limitB)
+      val expectedMin = math.max(0, math.min(math.max(0, limitA), math.max(0, limitB)))
+      val compositionOk = composed == SearchResultsDto.take(results, expectedMin)
+
+      val maxLen = results.topics.size.max(results.groups.size).max(results.subjects.size)
+      val fullTakeOk = SearchResultsDto.take(results, maxLen) == results
+
+      nonPositiveOk && compositionOk && fullTakeOk
+    }
   }
 
   // --- Circe codec round-trip properties -------------------------------------------------------
@@ -342,6 +420,52 @@ final class GatewayContractPropertiesSuite extends ScalaCheckSuite {
     assertEquals(
       decode[GroupTotalsDto](minimalGroups),
       Right(GroupTotalsDto(2L, Nil, None, 0))
+    )
+  }
+
+  test("ClusterOverviewRow decodes older payloads omitting topics and consumerGroups as NotConfigured") {
+    val cluster = ClusterRowDto(
+      id = ClusterId.unsafe("prod-eu"),
+      name = "Production EU",
+      readOnly = false,
+      bootstrapServers = "broker-1.example.com:9092",
+      security = ClusterSecurityDto("PLAINTEXT", None, false, false),
+      summary = Section.NotConfigured
+    )
+    val legacyRowJson = io.circe.Json
+      .obj(
+        "cluster" -> cluster.asJson,
+        "capability" -> (CapabilityState.Available: CapabilityState).asJson
+      )
+      .noSpaces
+
+    assertEquals(
+      decode[ClusterOverviewRow](legacyRowJson),
+      Right(
+        ClusterOverviewRow(cluster, CapabilityState.Available, Section.NotConfigured, Section.NotConfigured)
+      )
+    )
+
+    val topicsOnly = TopicTotalsDto.of(List(TopicMagnitudeDto(TopicName.unsafe("orders"), 6)), 1L)
+    val at = Instant.parse("2026-09-03T10:11:12Z")
+    val partialLegacyJson = io.circe.Json
+      .obj(
+        "cluster" -> cluster.asJson,
+        "capability" -> (CapabilityState.Available: CapabilityState).asJson,
+        "topics" -> (Section.Ok(topicsOnly, at): Section[TopicTotalsDto]).asJson
+      )
+      .noSpaces
+
+    assertEquals(
+      decode[ClusterOverviewRow](partialLegacyJson),
+      Right(
+        ClusterOverviewRow(
+          cluster,
+          CapabilityState.Available,
+          Section.Ok(topicsOnly, at),
+          Section.NotConfigured
+        )
+      )
     )
   }
 }

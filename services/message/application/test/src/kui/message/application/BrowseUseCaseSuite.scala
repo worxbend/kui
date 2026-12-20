@@ -306,31 +306,61 @@ final class BrowseUseCaseSuite extends KuiIOSuite {
     )
   }
 
-  test("a cursor with an invalid filterId fails closed rather than resuming unfiltered") {
+  test("a cursor with an invalid filterId fails closed with CursorInvalid rather than Validation") {
     val program = for {
       now <- IO.realTimeInstant
-      cursor <- CursorCodec
-        .hmacSha256[IO](key)
-        .encode(
-          BrowseCursor(
-            v = BrowseCursor.Version,
-            cluster = cluster,
-            topic = topic,
-            direction = Direction.Forward,
-            perPartitionNext = Map(PartitionId.unsafe(0) -> Offset.unsafe(1L)),
-            filterId = Some("not-a-hex-id"),
-            keySerde = None,
-            valueSerde = None,
-            limit = 50,
-            isolation = kui.kernel.browse.IsolationLevel.Default,
-            expiresAt = now.plusSeconds(600)
-          )
-        )
-        .map(_.getOrElse(fail("the cursor under test could not be signed")))
-      resumed <- useCase(Nil).resume(cluster, topic, cursor, None, BrowseLimits.Default)
-    } yield assertEquals(resumed.left.map(_.code), Left(ErrorCode.Validation))
+      malformedCursor = BrowseCursor(
+        v = BrowseCursor.Version,
+        cluster = cluster,
+        topic = topic,
+        direction = Direction.Forward,
+        perPartitionNext = Map(PartitionId.unsafe(0) -> Offset.unsafe(1L)),
+        filterId = Some("not-a-hex-id"),
+        keySerde = None,
+        valueSerde = None,
+        limit = 50,
+        isolation = kui.kernel.browse.IsolationLevel.Default,
+        expiresAt = now.plusSeconds(600)
+      )
+      // Even if a custom codec yields an unvalidated BrowseCursor, BrowseUseCase.resume must classify
+      // the failure as KUI-CURSOR-INVALID rather than KUI-VALIDATION.
+      stubCodec = new CursorCodec[IO] {
+        def encode(cursor: BrowseCursor): IO[Either[KuiError, String]] =
+          IO.raiseError(new AssertionError("encode should not be called"))
+        def decode(
+            raw: String,
+            expected: (ClusterId, TopicName),
+            at: Instant
+        ): IO[Either[KuiError, BrowseCursor]] =
+          IO.pure(Right(malformedCursor))
+      }
+      browse = BrowseUseCase.make[IO](
+        clusters,
+        serdes("<nothing fails>"),
+        source(Nil),
+        stubCodec,
+        FilterSource.unsupported[IO],
+        RecordMasking.none[IO]
+      )
+      resumed <- browse.resume(cluster, topic, "opaque-token", None, BrowseLimits.Default)
+    } yield {
+      assertEquals(resumed.left.map(_.code), Left(ErrorCode.CursorInvalid))
+      assertEquals(resumed.left.map(_.details), Left(Nil))
+    }
 
     TestControl.executeEmbed(program)
+  }
+
+  test("a signed cursor with empty perPartitionNext fails with CursorInvalid rather than Validation") {
+    TestControl.executeEmbed(
+      for {
+        emptyCursor <- cursorFor(Map.empty)
+        resumed <- useCase(Nil).resume(cluster, topic, emptyCursor, None, BrowseLimits.Default)
+      } yield {
+        assertEquals(resumed.left.map(_.code), Left(ErrorCode.CursorInvalid))
+        assertEquals(resumed.left.map(_.details), Left(Nil))
+      }
+    )
   }
 
   test("a tampered cursor is refused rather than read as if the change were absent") {

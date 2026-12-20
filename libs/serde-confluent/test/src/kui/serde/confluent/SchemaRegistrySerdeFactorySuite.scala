@@ -225,7 +225,7 @@ final class SchemaRegistrySerdeFactorySuite extends KuiIOSuite {
       acquireParsed = Resource
         .make(events.update(_ :+ "parsed:acquire"))(_ => events.update(_ :+ "parsed:release"))
         .flatMap(_ =>
-          BoundedCache.make[IO, java.lang.Integer, ParsedSchema](
+          BoundedCache.makeEither[IO, java.lang.Integer, String, ParsedSchema](
             "serde.registry.parsed",
             cluster,
             16L,
@@ -270,7 +270,7 @@ final class SchemaRegistrySerdeFactorySuite extends KuiIOSuite {
       acquireParsed = Resource
         .make(events.update(_ :+ "parsed:acquire"))(_ => events.update(_ :+ "parsed:release"))
         .flatMap(_ =>
-          BoundedCache.make[IO, java.lang.Integer, ParsedSchema](
+          BoundedCache.makeEither[IO, java.lang.Integer, String, ParsedSchema](
             "serde.registry.parsed",
             cluster,
             16L,
@@ -294,7 +294,7 @@ final class SchemaRegistrySerdeFactorySuite extends KuiIOSuite {
       acquireParsed = Resource
         .make(events.update(_ :+ "parsed:acquire"))(_ => events.update(_ :+ "parsed:release"))
         .flatMap(_ =>
-          BoundedCache.make[IO, java.lang.Integer, ParsedSchema](
+          BoundedCache.makeEither[IO, java.lang.Integer, String, ParsedSchema](
             "serde.registry.parsed",
             cluster,
             16L,

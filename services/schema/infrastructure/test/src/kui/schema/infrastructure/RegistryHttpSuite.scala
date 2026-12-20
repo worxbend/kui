@@ -848,4 +848,97 @@ final class RegistryHttpSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("RegistryHttp disables followRedirects on GET, POST, and PUT and maps 302/307 to typed errors") {
+    val proposed = ProposedSchema(SchemaFormat.Avro, "{}", Nil)
+
+    for {
+      seenRedirects <- Ref.of[IO, List[Boolean]](Nil)
+      statusRef <- Ref.of[IO, StatusCode](StatusCode.Found)
+      backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF { request =>
+          seenRedirects.update(_ :+ request.options.followRedirects) *>
+            statusRef.get.map(code => ResponseStub.adjust("", code): sttp.client4.Response[StubBody])
+        }
+      client = new RegistryHttp[IO](backend, base, RegistryCredentials.anonymous[IO])
+      get302 <- client.subjects
+      post302 <- client.register(orders, proposed)
+      put302 <- client.setGlobalCompatibility(CompatibilityLevel.Full)
+      _ <- statusRef.set(StatusCode.TemporaryRedirect)
+      get307 <- client.subjects
+      redirects <- seenRedirects.get
+    } yield {
+      assertEquals(redirects, List(false, false, false, false))
+      assertEquals(get302.left.toOption.map(_.code), Some(ErrorCode.UpstreamUnusable))
+      assertEquals(post302.left.toOption.map(_.code), Some(ErrorCode.UpstreamUnusable))
+      assertEquals(put302.left.toOption.map(_.code), Some(ErrorCode.UpstreamUnusable))
+      assertEquals(get307.left.toOption.map(_.code), Some(ErrorCode.UpstreamUnusable))
+    }
+  }
+
+  test("errorFrom bounds upstream messages at 1024 chars without splitting surrogates and strips controls") {
+    val exact1024 = "a" * 1024
+    val over1025 = "b" * 1025
+    val surrogateAtBoundary = ("c" * 1020) + "\uD83D\uDE00" + "trailing"
+    val withControls = "bad\r\nschema\u0000\u001b[31m\u007f\u0085\u2028\u2029tail"
+    val controlOnly = "\u0085\u2028\u2029"
+    val proposed = ProposedSchema(SchemaFormat.Avro, "{}", Nil)
+
+    def jsonBody(msg: String): String =
+      io.circe.Json.obj("message" -> io.circe.Json.fromString(msg)).noSpaces
+
+    def assertNoControls(text: String): Unit =
+      assert(
+        !text.exists(c => Character.isISOControl(c) || c == '\u2028' || c == '\u2029'),
+        s"unexpected control char in: $text"
+      )
+
+    def assertValidUtf16(text: String): Unit =
+      0.until(text.length).foreach { i =>
+        val c = text.charAt(i)
+        if Character.isHighSurrogate(c) then
+          assert(
+            i + 1 < text.length && Character.isLowSurrogate(text.charAt(i + 1)),
+            s"unpaired high surrogate at $i"
+          )
+      }
+
+    for {
+      exact409 <- registry { case "/subjects/orders-value/versions" =>
+        (StatusCode.Conflict, jsonBody(exact1024))
+      }.register(orders, proposed)
+      over409 <- registry { case "/subjects/orders-value/versions" =>
+        (StatusCode.Conflict, jsonBody(over1025))
+      }.register(orders, proposed)
+      surr409 <- registry { case "/subjects/orders-value/versions" =>
+        (StatusCode.Conflict, jsonBody(surrogateAtBoundary))
+      }.register(orders, proposed)
+      ctrl500 <- registry { case "/subjects" =>
+        (StatusCode.InternalServerError, jsonBody(withControls))
+      }.subjects
+      ctrlOnly409 <- registry { case "/subjects/orders-value/versions" =>
+        (StatusCode.Conflict, jsonBody(controlOnly))
+      }.register(orders, proposed)
+    } yield {
+      assertEquals(exact409.left.toOption.map(_.details.flatMap(_.restrictions)), Some(List(exact1024)))
+
+      val overRestriction =
+        over409.left.toOption.flatMap(_.details.flatMap(_.restrictions).headOption).getOrElse(fail("detail"))
+      assertEquals(overRestriction.length, 1024)
+      assert(overRestriction.endsWith("..."), overRestriction)
+      assert(over409.left.toOption.exists(_.message.endsWith("...")))
+
+      val surrRestriction =
+        surr409.left.toOption.flatMap(_.details.flatMap(_.restrictions).headOption).getOrElse(fail("detail"))
+      assert(surrRestriction.length <= 1024 && surrRestriction.endsWith("..."), surrRestriction)
+      assertValidUtf16(surrRestriction)
+
+      val ctrlMsg = ctrl500.left.toOption.map(_.message).getOrElse(fail("expected Left"))
+      assertNoControls(ctrlMsg)
+      assert(ctrlMsg.contains("bad") && ctrlMsg.contains("tail"), ctrlMsg)
+
+      assertEquals(ctrlOnly409.left.toOption.map(_.code), Some(ErrorCode.Validation))
+      assertEquals(ctrlOnly409.left.toOption.map(_.details), Some(Nil))
+    }
+  }
 }

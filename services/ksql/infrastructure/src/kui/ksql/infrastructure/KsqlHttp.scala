@@ -170,6 +170,7 @@ final class KsqlHttp[F[_]: Async](
                 .body(payloadFor(statement.canonical))
                 .contentType(MediaType)
                 .header("Accept", MediaType)
+                .followRedirects(false)
                 .readTimeout(Duration.Inf)
                 .response(responseAs)
             )
@@ -274,6 +275,7 @@ final class KsqlHttp[F[_]: Async](
       .authenticate(
         request
           .header("Accept", MediaType)
+          .followRedirects(false)
           .maxResponseBodyLength(maxResponseBytes)
           .response(asStringAlways)
       )
@@ -351,8 +353,7 @@ final class KsqlHttp[F[_]: Async](
           .toOption
           .orElse(json.hcursor.downField("error").get[String]("message").toOption)
       )
-      .map(_.trim)
-      .filter(_.nonEmpty)
+      .flatMap(sanitizeUpstreamMessage)
 
     if status == StatusCode.BadRequest then
       ApplicationError.Invalid(
@@ -759,7 +760,10 @@ object KsqlHttp {
           case Some("SUCCESS" | "TERMINATED") => Right(StatementOutcome.Status(message, id))
           case Some("QUEUED" | "PARSING" | "EXECUTING" | "RUNNING") =>
             Right(StatementOutcome.Pending(message, id))
-          case Some("ERROR") => Left(InfrastructureError.Remote(ErrorCode.UpstreamKsql, message, Nil))
+          case Some("ERROR") =>
+            val safeMessage =
+              sanitizeUpstreamMessage(message).getOrElse("the command has not reported a result")
+            Left(InfrastructureError.Remote(ErrorCode.UpstreamKsql, safeMessage, Nil))
           case _ =>
             Left(
               InfrastructureError.Remote(
@@ -771,7 +775,10 @@ object KsqlHttp {
         }
       else
         errorIn(entity) match {
-          case Some(error) => Left(InfrastructureError.Remote(ErrorCode.UpstreamKsql, error, Nil))
+          case Some(error) =>
+            val safeError =
+              sanitizeUpstreamMessage(error).getOrElse("the ksqlDB cluster reported a command error")
+            Left(InfrastructureError.Remote(ErrorCode.UpstreamKsql, safeError, Nil))
           case None => Right(statusFrom(List(entity)))
         }
     }
@@ -813,9 +820,46 @@ object KsqlHttp {
 
   private def decodeFrame(json: Json): Option[Either[KuiError, QueryFrame]] =
     json.hcursor.get[String]("errorMessage").toOption.orElse(errorIn(json)) match {
-      case Some(message) => Some(Left(InfrastructureError.Remote(ErrorCode.UpstreamKsql, message, Nil)))
+      case Some(raw) =>
+        val message = sanitizeUpstreamMessage(raw).getOrElse("the ksqlDB cluster reported a query error")
+        Some(Left(InfrastructureError.Remote(ErrorCode.UpstreamKsql, message, Nil)))
       case None => frameOfJson(json).map(Right(_))
     }
+
+  private val MaxUpstreamMessageLength: Int = 1024
+
+  private def isControlChar(c: Char): Boolean =
+    Character.isISOControl(c) || c == '\u2028' || c == '\u2029'
+
+  /** Bounds and sanitizes an upstream JSON error message before it enters error envelopes, SSE frames,
+    * `/capabilities` reasons, or audit details. Truncates to [[MaxUpstreamMessageLength]] characters with
+    * `"..."` without splitting UTF-16 surrogate pairs, and replaces ISO control characters and U+2028/U+2029.
+    */
+  private[infrastructure] def sanitizeUpstreamMessage(raw: String): Option[String] = {
+    val trimmed = raw.trim
+    if trimmed.isEmpty then None
+    else {
+      val truncated = trimmed.length > MaxUpstreamMessageLength
+      val needsSanitize = truncated || trimmed.exists(isControlChar)
+      if !needsSanitize then Some(trimmed)
+      else {
+        val rawLimit = if truncated then MaxUpstreamMessageLength - 3 else trimmed.length
+        val limit =
+          if truncated && rawLimit > 0 && Character.isHighSurrogate(trimmed.charAt(rawLimit - 1)) then
+            rawLimit - 1
+          else rawLimit
+        val sb = new java.lang.StringBuilder(if truncated then MaxUpstreamMessageLength else limit)
+        0.until(limit).foreach { i =>
+          val c = trimmed.charAt(i)
+          val _ = sb.append(if isControlChar(c) then ' ' else c)
+        }
+        val cleaned = sb.toString
+        if cleaned.trim.isEmpty then None
+        else if truncated then Some(cleaned + "...")
+        else Some(cleaned.trim)
+      }
+    }
+  }
 
   private def errorIn(json: Json): Option[String] =
     json.hcursor

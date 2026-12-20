@@ -8,7 +8,7 @@ import cats.effect.kernel.Async
 import cats.syntax.all.*
 
 import kui.config.ConfigLayers.*
-import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, PropertyValue}
+import kui.kernel.cluster.{AdminTuning, ClientProperties, PropertyValue}
 import kui.kernel.serde.SerdeName
 import kui.kernel.{ClusterId, ConnectName, Secret}
 import kui.security.masking.MaskingRule
@@ -25,6 +25,57 @@ private[config] object ClusterConfigSection {
   private val MaxChunkSize: Int = 1000
   private val MaxParallelism: Int = 32
 
+  val keys: List[List[String]] = List(
+    List("kui", "clusters", "*", "name"),
+    List("kui", "clusters", "*", "id"),
+    List("kui", "clusters", "*", "bootstrapServers"),
+    List("kui", "clusters", "*", "bootstrapServers", "*"),
+    List("kui", "clusters", "*", "readOnly"),
+    List("kui", "clusters", "*", "admin", "requestTimeout"),
+    List("kui", "clusters", "*", "admin", "apiTimeout"),
+    List("kui", "clusters", "*", "admin", "chunkSize"),
+    List("kui", "clusters", "*", "admin", "groupChunkSize"),
+    List("kui", "clusters", "*", "admin", "parallelism"),
+    List("kui", "clusters", "*", "properties", "**"),
+    List("kui", "clusters", "*", "schemaRegistry", "url"),
+    List("kui", "clusters", "*", "schemaRegistry", "url", "*"),
+    List("kui", "clusters", "*", "schemaRegistry", "callTimeout"),
+    List("kui", "clusters", "*", "connect", "*", "name"),
+    List("kui", "clusters", "*", "connect", "*", "url"),
+    List("kui", "clusters", "*", "connect", "*", "url", "*"),
+    List("kui", "clusters", "*", "connect", "*", "callTimeout"),
+    List("kui", "clusters", "*", "ksql", "url"),
+    List("kui", "clusters", "*", "ksql", "url", "*"),
+    List("kui", "clusters", "*", "ksql", "callTimeout"),
+    List("kui", "clusters", "*", "ksql", "streamTimeout"),
+    List("kui", "clusters", "*", "serde", "defaultKey"),
+    List("kui", "clusters", "*", "serde", "defaultValue"),
+    List("kui", "clusters", "*", "serde", "schemaCacheSize"),
+    List("kui", "clusters", "*", "serde", "subjectCacheTtl"),
+    List("kui", "clusters", "*", "serde", "patterns", "*", "serde"),
+    List("kui", "clusters", "*", "serde", "patterns", "*", "topicKeysPattern"),
+    List("kui", "clusters", "*", "serde", "patterns", "*", "topicValuesPattern"),
+    List("kui", "clusters", "*", "masking", "*", "kind"),
+    List("kui", "clusters", "*", "masking", "*", "fields"),
+    List("kui", "clusters", "*", "masking", "*", "fields", "*"),
+    List("kui", "clusters", "*", "masking", "*", "fieldsNamePattern"),
+    List("kui", "clusters", "*", "masking", "*", "topicKeysPattern"),
+    List("kui", "clusters", "*", "masking", "*", "topicValuesPattern"),
+    List("kui", "clusters", "*", "masking", "*", "replacement"),
+    List("kui", "clusters", "*", "masking", "*", "maskingCharsReplacement"),
+    List("kui", "clusters", "*", "masking", "*", "keep", "prefix"),
+    List("kui", "clusters", "*", "masking", "*", "keep", "suffix")
+  ) ++ UpstreamAuthConfig
+    .keysUnder("kui.clusters.*.schemaRegistry.auth")
+    .map(_.split('.').toList)
+    ++ UpstreamAuthConfig
+      .keysUnder("kui.clusters.*.connect.*.auth")
+      .map(_.split('.').toList)
+    ++ UpstreamAuthConfig
+      .keysUnder("kui.clusters.*.ksql.auth")
+      .map(_.split('.').toList)
+    ++ ClusterSecurityConfig.keyPatterns("kui.clusters.*.security")
+
   def decodeClusters[F[_]: Async](
       layers: Layers,
       policy: UrlPolicy
@@ -36,7 +87,7 @@ private[config] object ClusterConfigSection {
       .map { drafts =>
         (
           drafts.andThen(rejectDuplicateIds),
-          denseListIndex(ClustersPrefix, "clusters", indices),
+          ConfigReader.denseIndices(ClustersPrefix, "clusters", indices),
           rejectEnvironmentProperties(layers, indices)
         ).mapN((list, _, _) => list)
       }
@@ -86,42 +137,43 @@ private[config] object ClusterConfigSection {
       policy: UrlPolicy
   ): F[Problems[ClusterConfig]] = {
     val prefix = s"$ClustersPrefix.$index"
+    val name = readPure(
+      field(
+        s"$prefix.name",
+        s"a display name of 1 to ${ClusterConfig.MaxNameLength} characters",
+        readClusterName
+      ),
+      layers
+    )
+    val servers = readPure(
+      field(
+        s"$prefix.bootstrapServers",
+        "a comma-separated list of host:port entries",
+        readBootstrapServers
+      ),
+      layers
+    )
+    val readOnly = readPure(field(s"$prefix.readOnly", "true or false", readBoolean, false), layers)
+    val admin = decodeAdminTuning(layers, index)
+    val serde = decodeClusterSerde(layers, s"$prefix.serde")
+    val masking = decodeMasking(layers, s"$prefix.masking")
+    val properties = ClientProperties.fromMap(
+      propertiesUnder(layers, s"$prefix.properties").map { (key, value) =>
+        key -> (
+          if ClientPropertyOverrides.isSecretKey(key) then PropertyValue.Sensitive(Secret(value))
+          else PropertyValue.Plain(value)
+        )
+      }
+    )
+
     for {
-      name <- read[F, String](
-        field(
-          s"$prefix.name",
-          s"a display name of 1 to ${ClusterConfig.MaxNameLength} characters",
-          readClusterName
-        ),
-        layers
-      )
-      servers <- read[F, BootstrapServers](
-        field(
-          s"$prefix.bootstrapServers",
-          "a comma-separated list of host:port entries",
-          readBootstrapServers
-        ),
-        layers
-      )
-      readOnly <- read[F, Boolean](field(s"$prefix.readOnly", "true or false", readBoolean, false), layers)
       security <- ClusterSecurityConfig
         .decode(s"$prefix.security", layers.first, policy)
         .traverse(draft => ClusterSecurityConfig.resolve[F](draft, layers.env, layers.first))
         .map(_.andThen(identity))
-      admin <- decodeAdminTuning[F](layers, index)
       registry <- decodeSchemaRegistry[F](layers, s"$prefix.schemaRegistry", policy)
       connect <- decodeConnectClusters[F](layers, s"$prefix.connect", policy)
       ksql <- decodeKsql[F](layers, s"$prefix.ksql", policy)
-      serde <- decodeClusterSerde[F](layers, s"$prefix.serde")
-      masking <- decodeMasking[F](layers, s"$prefix.masking")
-      properties = ClientProperties.fromMap(
-        propertiesUnder(layers, s"$prefix.properties").map { (key, value) =>
-          key -> (
-            if ClientPropertyOverrides.isSecretKey(key) then PropertyValue.Sensitive(Secret(value))
-            else PropertyValue.Plain(value)
-          )
-        }
-      )
     } yield (name, servers, readOnly, security, admin, registry, connect, ksql, serde, masking).tupled
       .andThen {
         (
@@ -166,33 +218,57 @@ private[config] object ClusterConfigSection {
   ): F[Problems[Option[SchemaRegistrySettings]]] = {
     val urlKey = s"$prefix.url"
     if layers.first(urlKey).isEmpty then Async[F].pure(none[SchemaRegistrySettings].validNel)
-    else
-      for {
-        urls <- read[F, NonEmptyList[SafeUrl]](
-          field(
-            urlKey,
-            "one or more http or https URLs this deployment is allowed to call, separated by commas",
-            readUpstreamUrls(policy)
-          ),
-          layers
-        )
-        callTimeout <- read[F, FiniteDuration](
-          field(
-            s"$prefix.callTimeout",
-            s"a duration between ${SchemaRegistrySettings.MinCallTimeout} and " +
-              s"${SchemaRegistrySettings.MaxCallTimeout}",
-            readBoundedDuration(
-              SchemaRegistrySettings.MinCallTimeout,
-              SchemaRegistrySettings.MaxCallTimeout
-            ),
-            SchemaRegistrySettings.DefaultCallTimeout
-          ),
-          layers
-        )
-        auth <- decodeLegacyAuth[F](layers, s"$prefix.auth", "Schema Registry", policy)
-      } yield (urls, callTimeout, auth).mapN((addresses, timeout, credentials) =>
-        Some(SchemaRegistrySettings(addresses, credentials, timeout))
+    else {
+      val urls = readPure(
+        field(
+          urlKey,
+          "one or more http or https URLs this deployment is allowed to call, separated by commas",
+          readUpstreamUrls(policy)
+        ),
+        layers
       )
+      val callTimeout = readPure(
+        field(
+          s"$prefix.callTimeout",
+          s"a duration between ${SchemaRegistrySettings.MinCallTimeout} and " +
+            s"${SchemaRegistrySettings.MaxCallTimeout}",
+          readBoundedDuration(
+            SchemaRegistrySettings.MinCallTimeout,
+            SchemaRegistrySettings.MaxCallTimeout
+          ),
+          SchemaRegistrySettings.DefaultCallTimeout
+        ),
+        layers
+      )
+      decodeUpstreamAuth[F](
+        layers,
+        s"$prefix.auth",
+        "Schema Registry",
+        policy,
+        UpstreamAuthConfig.Mechanism.LegacyHttp
+      ).map(_.andThen(toRegistryAuth(layers, s"$prefix.auth.type", _))).map { auth =>
+        (urls, callTimeout, auth).mapN((addresses, timeout, credentials) =>
+          Some(SchemaRegistrySettings(addresses, credentials, timeout))
+        )
+      }
+    }
+  }
+
+  private def toRegistryAuth(
+      layers: Layers,
+      typeKey: String,
+      auth: UpstreamAuthConfig
+  ): Problems[RegistryAuthConfig] = auth match {
+    case UpstreamAuthConfig.Anonymous => RegistryAuthConfig.Anonymous.validNel
+    case UpstreamAuthConfig.Basic(username, password) => RegistryAuthConfig.Basic(username, password).validNel
+    case UpstreamAuthConfig.OAuth(endpoint, clientId, clientSecret, scope) =>
+      RegistryAuthConfig.OAuth(endpoint, clientId, clientSecret, scope).validNel
+    case UpstreamAuthConfig.Bearer(_) =>
+      ConfigProblem(
+        typeKey,
+        "is 'bearer', which is not supported for this Schema Registry",
+        sourceOf(layers, typeKey)
+      ).invalidNel
   }
 
   // -------------------------------------------------------------------------------------------
@@ -211,7 +287,7 @@ private[config] object ClusterConfigSection {
       .map { entries =>
         (
           entries.andThen(rejectDuplicateConnectNames(prefix, _)),
-          denseListIndex(prefix, "Connect clusters", indices)
+          ConfigReader.denseIndices(prefix, "Connect clusters", indices)
         ).mapN((connect, _) => connect)
       }
   }
@@ -223,42 +299,47 @@ private[config] object ClusterConfigSection {
       policy: UrlPolicy
   ): F[Problems[ConnectClusterSettings]] = {
     val entry = s"$prefix.$index"
-    for {
-      name <- read[F, ConnectName](
-        field(
-          s"$entry.name",
-          "a name for this Connect cluster, which is what URLs and RBAC rules address it by",
-          readConnectName,
-          ConnectClusterSettings.defaultName(index)
-        ),
-        layers
-      )
-      urls <- read[F, NonEmptyList[SafeUrl]](
-        field(
-          s"$entry.url",
-          "one or more http or https URLs this deployment is allowed to call, separated by commas",
-          readUpstreamUrls(policy)
-        ),
-        layers
-      )
-      callTimeout <- read[F, FiniteDuration](
-        field(
-          s"$entry.callTimeout",
-          s"a duration between ${ConnectClusterSettings.MinCallTimeout} and " +
-            s"${ConnectClusterSettings.MaxCallTimeout}",
-          readBoundedDuration(
-            ConnectClusterSettings.MinCallTimeout,
-            ConnectClusterSettings.MaxCallTimeout
-          ),
-          ConnectClusterSettings.DefaultCallTimeout
-        ),
-        layers
-      )
-      auth <- decodeLegacyAuth[F](layers, s"$entry.auth", "Kafka Connect cluster", policy)
-        .map(_.map(toUpstreamAuth))
-    } yield (name, urls, callTimeout, auth).mapN((connectName, addresses, timeout, credentials) =>
-      ConnectClusterSettings(connectName, addresses, credentials, timeout)
+    val name = readPure(
+      field(
+        s"$entry.name",
+        "a name for this Connect cluster, which is what URLs and RBAC rules address it by",
+        readConnectName,
+        ConnectClusterSettings.defaultName(index)
+      ),
+      layers
     )
+    val urls = readPure(
+      field(
+        s"$entry.url",
+        "one or more http or https URLs this deployment is allowed to call, separated by commas",
+        readUpstreamUrls(policy)
+      ),
+      layers
+    )
+    val callTimeout = readPure(
+      field(
+        s"$entry.callTimeout",
+        s"a duration between ${ConnectClusterSettings.MinCallTimeout} and " +
+          s"${ConnectClusterSettings.MaxCallTimeout}",
+        readBoundedDuration(
+          ConnectClusterSettings.MinCallTimeout,
+          ConnectClusterSettings.MaxCallTimeout
+        ),
+        ConnectClusterSettings.DefaultCallTimeout
+      ),
+      layers
+    )
+    decodeUpstreamAuth[F](
+      layers,
+      s"$entry.auth",
+      "Kafka Connect cluster",
+      policy,
+      UpstreamAuthConfig.Mechanism.LegacyHttp
+    ).map { auth =>
+      (name, urls, callTimeout, auth).mapN((connectName, addresses, timeout, credentials) =>
+        ConnectClusterSettings(connectName, addresses, credentials, timeout)
+      )
+    }
   }
 
   private def rejectDuplicateConnectNames(
@@ -298,59 +379,57 @@ private[config] object ClusterConfigSection {
   ): F[Problems[Option[KsqlSettings]]] = {
     val urlKey = s"$prefix.url"
     if layers.first(urlKey).isEmpty then Async[F].pure(none[KsqlSettings].validNel)
-    else
-      for {
-        urls <- read[F, NonEmptyList[SafeUrl]](
-          field(
-            urlKey,
-            "one or more http or https URLs this deployment is allowed to call, separated by commas",
-            readUpstreamUrls(policy)
-          ),
-          layers
-        )
-        callTimeout <- read[F, FiniteDuration](
-          field(
-            s"$prefix.callTimeout",
-            s"a duration between ${KsqlSettings.MinCallTimeout} and ${KsqlSettings.MaxCallTimeout}",
-            readBoundedDuration(KsqlSettings.MinCallTimeout, KsqlSettings.MaxCallTimeout),
-            KsqlSettings.DefaultCallTimeout
-          ),
-          layers
-        )
-        streamTimeout <- read[F, FiniteDuration](
-          field(
-            s"$prefix.streamTimeout",
-            s"a duration between ${KsqlSettings.MinStreamTimeout} and ${KsqlSettings.MaxStreamTimeout}",
-            readBoundedDuration(KsqlSettings.MinStreamTimeout, KsqlSettings.MaxStreamTimeout),
-            KsqlSettings.DefaultStreamTimeout
-          ),
-          layers
-        )
-        auth <- decodeLegacyAuth[F](layers, s"$prefix.auth", "ksqlDB cluster", policy)
-          .map(_.map(toUpstreamAuth))
-      } yield (urls, callTimeout, streamTimeout, auth, checkKsqlTimeouts(layers, prefix)).mapN(
-        (addresses, call, stream, credentials, _) => Some(KsqlSettings(addresses, credentials, call, stream))
+    else {
+      val urls = readPure(
+        field(
+          urlKey,
+          "one or more http or https URLs this deployment is allowed to call, separated by commas",
+          readUpstreamUrls(policy)
+        ),
+        layers
       )
+      val callTimeout = readPure(
+        field(
+          s"$prefix.callTimeout",
+          s"a duration between ${KsqlSettings.MinCallTimeout} and ${KsqlSettings.MaxCallTimeout}",
+          readBoundedDuration(KsqlSettings.MinCallTimeout, KsqlSettings.MaxCallTimeout),
+          KsqlSettings.DefaultCallTimeout
+        ),
+        layers
+      )
+      val streamTimeout = readPure(
+        field(
+          s"$prefix.streamTimeout",
+          s"a duration between ${KsqlSettings.MinStreamTimeout} and ${KsqlSettings.MaxStreamTimeout}",
+          readBoundedDuration(KsqlSettings.MinStreamTimeout, KsqlSettings.MaxStreamTimeout),
+          KsqlSettings.DefaultStreamTimeout
+        ),
+        layers
+      )
+      val timeoutRule = checkKsqlTimeouts(layers, prefix, callTimeout, streamTimeout)
+      decodeUpstreamAuth[F](
+        layers,
+        s"$prefix.auth",
+        "ksqlDB cluster",
+        policy,
+        UpstreamAuthConfig.Mechanism.LegacyHttp
+      ).map { auth =>
+        (urls, callTimeout, streamTimeout, auth, timeoutRule).mapN(
+          (addresses, call, stream, credentials, _) =>
+            Some(KsqlSettings(addresses, credentials, call, stream))
+        )
+      }
+    }
   }
 
-  private def checkKsqlTimeouts(layers: Layers, prefix: String): Problems[Unit] = {
-    val call = effectiveDuration(
-      layers,
-      s"$prefix.callTimeout",
-      KsqlSettings.MinCallTimeout,
-      KsqlSettings.MaxCallTimeout,
-      KsqlSettings.DefaultCallTimeout
-    )
-    val stream = effectiveDuration(
-      layers,
-      s"$prefix.streamTimeout",
-      KsqlSettings.MinStreamTimeout,
-      KsqlSettings.MaxStreamTimeout,
-      KsqlSettings.DefaultStreamTimeout
-    )
-
-    (call, stream) match {
-      case (Some(ordinary), Some(push)) if push < ordinary =>
+  private def checkKsqlTimeouts(
+      layers: Layers,
+      prefix: String,
+      callTimeout: Problems[FiniteDuration],
+      streamTimeout: Problems[FiniteDuration]
+  ): Problems[Unit] =
+    check2(callTimeout, streamTimeout) { (ordinary, push) =>
+      if push < ordinary then {
         val origin =
           if layers.first(s"$prefix.callTimeout").isDefined then "" else ", which is the default"
         ConfigProblem(
@@ -359,86 +438,82 @@ private[config] object ClusterConfigSection {
             "push query is the request that is meant to outlive an ordinary one",
           sourceOf(layers, s"$prefix.streamTimeout")
         ).invalidNel
-      case _ => ().validNel
+      } else ().validNel
     }
-  }
 
   // -------------------------------------------------------------------------------------------
   // `kui.clusters.<n>.serde`
   // -------------------------------------------------------------------------------------------
 
-  private def decodeClusterSerde[F[_]: Async](
+  private def decodeClusterSerde(
       layers: Layers,
       prefix: String
-  ): F[Problems[ClusterSerdeConfig]] =
-    for {
-      defaultKey <- readOptional[F, SerdeName](
-        field(s"$prefix.defaultKey", "a serde name such as String or SchemaRegistry", readSerdeName),
-        layers
-      )
-      defaultValue <- readOptional[F, SerdeName](
-        field(s"$prefix.defaultValue", "a serde name such as String or SchemaRegistry", readSerdeName),
-        layers
-      )
-      schemaCacheSize <- read[F, Long](
-        field(
-          s"$prefix.schemaCacheSize",
-          s"a whole number between ${ClusterSerdeConfig.MinSchemaCacheSize} and " +
-            s"${ClusterSerdeConfig.MaxSchemaCacheSize}",
-          readBoundedLong(ClusterSerdeConfig.MinSchemaCacheSize, ClusterSerdeConfig.MaxSchemaCacheSize),
-          ClusterSerdeConfig.DefaultSchemaCacheSize
+  ): Problems[ClusterSerdeConfig] = {
+    val defaultKey = readOptionalPure(
+      field(s"$prefix.defaultKey", "a serde name such as String or SchemaRegistry", readSerdeName),
+      layers
+    )
+    val defaultValue = readOptionalPure(
+      field(s"$prefix.defaultValue", "a serde name such as String or SchemaRegistry", readSerdeName),
+      layers
+    )
+    val schemaCacheSize = readPure(
+      field(
+        s"$prefix.schemaCacheSize",
+        s"a whole number between ${ClusterSerdeConfig.MinSchemaCacheSize} and " +
+          s"${ClusterSerdeConfig.MaxSchemaCacheSize}",
+        readBoundedLong(ClusterSerdeConfig.MinSchemaCacheSize, ClusterSerdeConfig.MaxSchemaCacheSize),
+        ClusterSerdeConfig.DefaultSchemaCacheSize
+      ),
+      layers
+    )
+    val subjectCacheTtl = readPure(
+      field(
+        s"$prefix.subjectCacheTtl",
+        s"a duration between ${ClusterSerdeConfig.MinSubjectCacheTtl} and " +
+          s"${ClusterSerdeConfig.MaxSubjectCacheTtl}",
+        readBoundedDuration(
+          ClusterSerdeConfig.MinSubjectCacheTtl,
+          ClusterSerdeConfig.MaxSubjectCacheTtl
         ),
-        layers
-      )
-      subjectCacheTtl <- read[F, FiniteDuration](
-        field(
-          s"$prefix.subjectCacheTtl",
-          s"a duration between ${ClusterSerdeConfig.MinSubjectCacheTtl} and " +
-            s"${ClusterSerdeConfig.MaxSubjectCacheTtl}",
-          readBoundedDuration(
-            ClusterSerdeConfig.MinSubjectCacheTtl,
-            ClusterSerdeConfig.MaxSubjectCacheTtl
-          ),
-          ClusterSerdeConfig.DefaultSubjectCacheTtl
-        ),
-        layers
-      )
-      patterns <- decodeSerdePatterns[F](layers, s"$prefix.patterns")
-    } yield (defaultKey, defaultValue, schemaCacheSize, subjectCacheTtl, patterns).mapN(
+        ClusterSerdeConfig.DefaultSubjectCacheTtl
+      ),
+      layers
+    )
+    val patterns = decodeSerdePatterns(layers, s"$prefix.patterns")
+    (defaultKey, defaultValue, schemaCacheSize, subjectCacheTtl, patterns).mapN(
       (key, value, cacheSize, ttl, rules) => ClusterSerdeConfig(key, value, rules, cacheSize, ttl)
     )
-
-  private def decodeSerdePatterns[F[_]: Async](
-      layers: Layers,
-      prefix: String
-  ): F[Problems[List[SerdePatternConfig]]] = {
-    val indices = layers.indicesOf(prefix)
-    indices
-      .traverse(index => decodeSerdePattern[F](layers, prefix, index))
-      .map(_.sequence)
-      .map(entries => (entries, denseListIndex(prefix, "serde patterns", indices)).mapN((rules, _) => rules))
   }
 
-  private def decodeSerdePattern[F[_]: Async](
+  private def decodeSerdePatterns(
+      layers: Layers,
+      prefix: String
+  ): Problems[List[SerdePatternConfig]] = {
+    val indices = layers.indicesOf(prefix)
+    val entries = indices.map(index => decodeSerdePattern(layers, prefix, index)).sequence
+    (entries, ConfigReader.denseIndices(prefix, "serde patterns", indices)).mapN((rules, _) => rules)
+  }
+
+  private def decodeSerdePattern(
       layers: Layers,
       prefix: String,
       index: Int
-  ): F[Problems[SerdePatternConfig]] = {
+  ): Problems[SerdePatternConfig] = {
     val entry = s"$prefix.$index"
-    for {
-      serde <- read[F, SerdeName](
-        field(s"$entry.serde", "a serde name such as String or SchemaRegistry", readSerdeName),
-        layers
-      )
-      keys <- readOptional[F, Regex](
-        field(s"$entry.topicKeysPattern", "a regular expression matching whole topic names", readPattern),
-        layers
-      )
-      values <- readOptional[F, Regex](
-        field(s"$entry.topicValuesPattern", "a regular expression matching whole topic names", readPattern),
-        layers
-      )
-    } yield (serde, keys, values)
+    val serde = readPure(
+      field(s"$entry.serde", "a serde name such as String or SchemaRegistry", readSerdeName),
+      layers
+    )
+    val keys = readOptionalPure(
+      field(s"$entry.topicKeysPattern", "a regular expression matching whole topic names", readPattern),
+      layers
+    )
+    val values = readOptionalPure(
+      field(s"$entry.topicValuesPattern", "a regular expression matching whole topic names", readPattern),
+      layers
+    )
+    (serde, keys, values)
       .mapN(SerdePatternConfig.apply)
       .andThen(rule =>
         SerdePatternConfig.validate(index, rule) match {
@@ -457,87 +532,84 @@ private[config] object ClusterConfigSection {
   // `kui.clusters.<n>.masking`
   // -------------------------------------------------------------------------------------------
 
-  private def decodeMasking[F[_]: Async](
+  private def decodeMasking(
       layers: Layers,
       prefix: String
-  ): F[Problems[MaskingConfig]] = {
+  ): Problems[MaskingConfig] = {
     val indices = layers.indicesOf(prefix)
-    indices
-      .traverse(index => decodeMaskingRule[F](layers, prefix, index))
-      .map(_.sequence)
-      .map(entries =>
-        (entries, denseListIndex(prefix, "masking rules", indices)).mapN((rules, _) => MaskingConfig(rules))
-      )
+    val entries = indices.map(index => decodeMaskingRule(layers, prefix, index)).sequence
+    (entries, ConfigReader.denseIndices(prefix, "masking rules", indices)).mapN((rules, _) =>
+      MaskingConfig(rules)
+    )
   }
 
-  private def decodeMaskingRule[F[_]: Async](
+  private def decodeMaskingRule(
       layers: Layers,
       prefix: String,
       index: Int
-  ): F[Problems[MaskingRule]] = {
+  ): Problems[MaskingRule] = {
     val entry = s"$prefix.$index"
-    for {
-      kind <- read[F, MaskingConfig.Kind](
-        field(s"$entry.kind", "one of remove, mask or replace", MaskingConfig.readKind),
-        layers
-      )
-      fields <- readOptional[F, NonEmptyList[String]](
-        field(s"$entry.fields", "a list of field names", MaskingConfig.readFields),
-        layers
-      )
-      fieldsPattern <- readOptional[F, Regex](
-        field(
-          s"$entry.fieldsNamePattern",
-          "a regular expression matching whole field names",
-          MaskingConfig.readPattern
-        ),
-        layers
-      )
-      keys <- readOptional[F, Regex](
-        field(
-          s"$entry.topicKeysPattern",
-          "a regular expression matching whole topic names",
-          MaskingConfig.readPattern
-        ),
-        layers
-      )
-      values <- readOptional[F, Regex](
-        field(
-          s"$entry.topicValuesPattern",
-          "a regular expression matching whole topic names",
-          MaskingConfig.readPattern
-        ),
-        layers
-      )
-      replacement <- readOptional[F, String](
-        field(s"$entry.replacement", "the literal a matched field becomes", readNonEmpty),
-        layers
-      )
-      replacementChars <- readOptional[F, String](
-        field(
-          s"$entry.maskingCharsReplacement",
-          "the characters a mask cycles through, such as *",
-          readNonEmpty
-        ),
-        layers
-      )
-      keepPrefix <- readOptional[F, Int](
-        field(
-          s"$entry.keep.prefix",
-          s"a whole number between 0 and ${MaskingConfig.MaxKeep}",
-          MaskingConfig.readKeep
-        ),
-        layers
-      )
-      keepSuffix <- readOptional[F, Int](
-        field(
-          s"$entry.keep.suffix",
-          s"a whole number between 0 and ${MaskingConfig.MaxKeep}",
-          MaskingConfig.readKeep
-        ),
-        layers
-      )
-    } yield (
+    val kind = readPure(
+      field(s"$entry.kind", "one of remove, mask or replace", MaskingConfig.readKind),
+      layers
+    )
+    val fields = readOptionalPure(
+      field(s"$entry.fields", "a list of field names", MaskingConfig.readFields),
+      layers
+    )
+    val fieldsPattern = readOptionalPure(
+      field(
+        s"$entry.fieldsNamePattern",
+        "a regular expression matching whole field names",
+        MaskingConfig.readPattern
+      ),
+      layers
+    )
+    val keys = readOptionalPure(
+      field(
+        s"$entry.topicKeysPattern",
+        "a regular expression matching whole topic names",
+        MaskingConfig.readPattern
+      ),
+      layers
+    )
+    val values = readOptionalPure(
+      field(
+        s"$entry.topicValuesPattern",
+        "a regular expression matching whole topic names",
+        MaskingConfig.readPattern
+      ),
+      layers
+    )
+    val replacement = readOptionalPure(
+      field(s"$entry.replacement", "the literal a matched field becomes", readNonEmpty),
+      layers
+    )
+    val replacementChars = readOptionalPure(
+      field(
+        s"$entry.maskingCharsReplacement",
+        "the characters a mask cycles through, such as *",
+        readNonEmpty
+      ),
+      layers
+    )
+    val keepPrefix = readOptionalPure(
+      field(
+        s"$entry.keep.prefix",
+        s"a whole number between 0 and ${MaskingConfig.MaxKeep}",
+        MaskingConfig.readKeep
+      ),
+      layers
+    )
+    val keepSuffix = readOptionalPure(
+      field(
+        s"$entry.keep.suffix",
+        s"a whole number between 0 and ${MaskingConfig.MaxKeep}",
+        MaskingConfig.readKeep
+      ),
+      layers
+    )
+    (
       kind,
       fields,
       fieldsPattern,
@@ -560,87 +632,89 @@ private[config] object ClusterConfigSection {
   // `kui.clusters.<n>.admin`
   // -------------------------------------------------------------------------------------------
 
-  private def decodeAdminTuning[F[_]: Async](layers: Layers, index: Int): F[Problems[AdminTuning]] = {
+  private def decodeAdminTuning(layers: Layers, index: Int): Problems[AdminTuning] = {
     val prefix = s"$ClustersPrefix.$index.admin"
     val defaults = AdminTuning.default
-    for {
-      requestTimeout <- read[F, FiniteDuration](
-        field(
-          s"$prefix.requestTimeout",
-          s"a duration between $MinAdminTimeout and $MaxRequestTimeout",
-          readBoundedDuration(MinAdminTimeout, MaxRequestTimeout),
-          defaults.requestTimeout
-        ),
-        layers
-      )
-      apiTimeout <- read[F, FiniteDuration](
-        field(
-          s"$prefix.apiTimeout",
-          s"a duration between $MinAdminTimeout and $MaxApiTimeout",
-          readBoundedDuration(MinAdminTimeout, MaxApiTimeout),
-          defaults.apiTimeout
-        ),
-        layers
-      )
-      chunkSize <- read[F, Int](
-        field(
-          s"$prefix.chunkSize",
-          s"a whole number between 1 and $MaxChunkSize",
-          readBoundedInt(1, MaxChunkSize),
-          defaults.topicChunkSize
-        ),
-        layers
-      )
-      groupChunkSize <- read[F, Int](
-        field(
-          s"$prefix.groupChunkSize",
-          s"a whole number between 1 and $MaxChunkSize",
-          readBoundedInt(1, MaxChunkSize),
-          defaults.groupChunkSize
-        ),
-        layers
-      )
-      parallelism <- read[F, Int](
-        field(
-          s"$prefix.parallelism",
-          s"a whole number between 1 and $MaxParallelism",
-          readBoundedInt(1, MaxParallelism),
-          defaults.parallelism
-        ),
-        layers
-      )
-    } yield (requestTimeout, apiTimeout, chunkSize, groupChunkSize, parallelism).tupled.andThen {
-      (request, api, chunk, groupChunk, concurrency) =>
-        checkApiTimeout(layers, prefix, request, api).map { _ =>
-          AdminTuning(
-            requestTimeout = request,
-            apiTimeout = api,
-            topicChunkSize = chunk,
-            partitionChunkSize = chunk,
-            groupChunkSize = groupChunk,
-            parallelism = concurrency,
-            metadataRefresh = defaults.metadataRefresh,
-            capabilityRefresh = defaults.capabilityRefresh
-          )
-        }
+    val requestTimeout = readPure(
+      field(
+        s"$prefix.requestTimeout",
+        s"a duration between $MinAdminTimeout and $MaxRequestTimeout",
+        readBoundedDuration(MinAdminTimeout, MaxRequestTimeout),
+        defaults.requestTimeout
+      ),
+      layers
+    )
+    val apiTimeout = readPure(
+      field(
+        s"$prefix.apiTimeout",
+        s"a duration between $MinAdminTimeout and $MaxApiTimeout",
+        readBoundedDuration(MinAdminTimeout, MaxApiTimeout),
+        defaults.apiTimeout
+      ),
+      layers
+    )
+    val chunkSize = readPure(
+      field(
+        s"$prefix.chunkSize",
+        s"a whole number between 1 and $MaxChunkSize",
+        readBoundedInt(1, MaxChunkSize),
+        defaults.topicChunkSize
+      ),
+      layers
+    )
+    val groupChunkSize = readPure(
+      field(
+        s"$prefix.groupChunkSize",
+        s"a whole number between 1 and $MaxChunkSize",
+        readBoundedInt(1, MaxChunkSize),
+        defaults.groupChunkSize
+      ),
+      layers
+    )
+    val parallelism = readPure(
+      field(
+        s"$prefix.parallelism",
+        s"a whole number between 1 and $MaxParallelism",
+        readBoundedInt(1, MaxParallelism),
+        defaults.parallelism
+      ),
+      layers
+    )
+    val timeoutRule = checkApiTimeout(layers, prefix, requestTimeout, apiTimeout)
+
+    (requestTimeout, apiTimeout, chunkSize, groupChunkSize, parallelism, timeoutRule).mapN {
+      (request, api, chunk, groupChunk, concurrency, _) =>
+        AdminTuning(
+          requestTimeout = request,
+          apiTimeout = api,
+          topicChunkSize = chunk,
+          partitionChunkSize = chunk,
+          groupChunkSize = groupChunk,
+          parallelism = concurrency,
+          metadataRefresh = defaults.metadataRefresh,
+          capabilityRefresh = defaults.capabilityRefresh
+        )
     }
   }
 
   private def checkApiTimeout(
       layers: Layers,
       prefix: String,
-      requestTimeout: FiniteDuration,
-      apiTimeout: FiniteDuration
+      requestTimeout: Problems[FiniteDuration],
+      apiTimeout: Problems[FiniteDuration]
   ): Problems[Unit] =
-    if apiTimeout >= requestTimeout then ().validNel
-    else {
-      val origin = if layers.first(s"$prefix.requestTimeout").isDefined then "" else ", which is the default"
-      ConfigProblem(
-        s"$prefix.apiTimeout",
-        s"expected a duration at least as long as $prefix.requestTimeout " +
-          s"($requestTimeout$origin); got $apiTimeout",
-        sourceOf(layers, s"$prefix.apiTimeout")
-      ).invalidNel
+    check2(requestTimeout, apiTimeout) { (request, api) =>
+      if api >= request then ().validNel
+      else {
+        val origin =
+          if layers.first(s"$prefix.requestTimeout").isDefined then "" else ", which is the default"
+        ConfigProblem(
+          s"$prefix.apiTimeout",
+          s"expected a duration at least as long as $prefix.requestTimeout " +
+            s"($request$origin); got $api",
+          sourceOf(layers, s"$prefix.apiTimeout")
+        ).invalidNel
+      }
     }
 
   private def clusterId(layers: Layers, prefix: String, name: String): Problems[ClusterId] =

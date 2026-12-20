@@ -220,4 +220,30 @@ final class UrlPolicySuite extends CatsEffectSuite {
       assert(SafeUrl.from("ftp://registry", policy).isLeft, policy.toString)
     }
   }
+
+  test("URL policy refusal never leaks target host, port, path, or query strings in Unreachable errors") {
+    val secretToken = "SECRET_QUERY_TOKEN_CANARY"
+    val config = clientFor("http://169.254.169.254:8080/internal-admin", UrlPolicy.Strict)
+
+    UpstreamFixture.recording(ResponseKind.Ok).flatMap { stub =>
+      UpstreamFixture.client(config, stub.backend).use { client =>
+        basicRequest
+          .get(uri"http://ignored/latest/meta-data?token=$secretToken")
+          .send(client.backend)
+          .attempt
+          .map {
+            case Left(UpstreamFailure(error: InfrastructureError.Unreachable)) =>
+              assertEquals(error.upstream, "registry")
+              assertEquals(error.cause, "refused by the URL policy")
+              val rendered = s"${error.cause}\n${error.message}"
+              List("169.254.169.254", "8080", "internal-admin", "meta-data", "token", secretToken).foreach {
+                canary =>
+                  assert(!rendered.contains(canary), s"canary '$canary' leaked into: $rendered")
+              }
+            case other =>
+              fail(s"expected Left(UpstreamFailure(InfrastructureError.Unreachable)), got $other")
+          }
+      }
+    }
+  }
 }

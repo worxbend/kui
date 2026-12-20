@@ -1,6 +1,6 @@
 package kui.topic.infrastructure
 
-import cats.effect.kernel.{Async, Outcome}
+import cats.effect.kernel.{Async, Outcome, Sync}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import org.apache.kafka.common.KafkaFuture
@@ -47,7 +47,10 @@ private[infrastructure] object KafkaAdminSupport {
         }
     }
 
-  def logFailure[F[_]](
+  def safeLog[F[_]: Sync](write: => F[Unit]): F[Unit] =
+    Sync[F].defer(write).handleError(_ => ())
+
+  def logFailure[F[_]: Sync](
       logger: StructuredLogger[F],
       operationKind: String,
       cluster: ClusterId,
@@ -59,9 +62,11 @@ private[infrastructure] object KafkaAdminSupport {
       s"topic '${name.value}' on cluster '${cluster.value}'"
     )
     val message = s"Kafka admin $operationKind failed for $target (${mapped.getClass.getSimpleName})"
-    mapped match {
-      case _: dom.TopicError.Unreachable => logger.warn(unwrapped)(message)
-      case _ => logger.debug(unwrapped)(message)
+    safeLog {
+      mapped match {
+        case _: dom.TopicError.Unreachable => logger.warn(unwrapped)(message)
+        case _ => logger.debug(unwrapped)(message)
+      }
     }
   }
 

@@ -263,4 +263,97 @@ final class SerdeAutodetectSuite extends KuiSuite {
     assertEquals(matched.map(_._1.name), Some(preferred.name))
     assertEquals(matched.flatMap(_._2), None)
   }
+
+  test(
+    "rank and detectFirst skip candidates that throw or fail in canDeserialize, preferable, claims, or deserializer"
+  ) {
+    def brokenCandidate(
+        label: String,
+        failCanDeserialize: () => IO[Boolean] = () => IO.pure(true),
+        failPreferable: () => IO[Boolean] = () => IO.pure(false),
+        failClaims: () => Boolean = () => true,
+        failDeserializer: Option[() => IO[Deserializer[IO]]] = None
+    ): Serde[IO] = new Serde[IO] with SampleDetector {
+      val name: SerdeName = SerdeName.unsafe(label)
+      val describe: SerdeDescription = SerdeDescription(name, s"broken $label", false)
+      def canDeserialize(t: TopicName, target: Target): IO[Boolean] = failCanDeserialize()
+      def canSerialize(t: TopicName, target: Target): IO[Boolean] = IO.pure(false)
+      def preferable(t: TopicName, target: Target): IO[Boolean] = failPreferable()
+      def schema(t: TopicName, target: Target): IO[Option[SchemaDescription]] = IO.pure(None)
+      def parameters(t: TopicName, target: Target): IO[List[SerdeParameter]] = IO.pure(Nil)
+      def claims(sample: Array[Byte]): Boolean = failClaims()
+      def deserializer(t: TopicName, target: Target): IO[Deserializer[IO]] =
+        failDeserializer.fold(
+          IO.pure(new Deserializer[IO] {
+            val serde: SerdeName = name
+            def deserialize(
+                h: List[RawHeader],
+                b: Array[Byte]
+            ): IO[Either[DeserializeFailure, DeserializeResult]] =
+              IO.pure(Right(DeserializeResult.text("unused")))
+          }: Deserializer[IO])
+        )(_())
+      def serializer(t: TopicName, target: Target, p: Map[String, String]): IO[Serializer[IO]] =
+        IO.raiseError(new UnsupportedOperationException)
+    }
+
+    val healthyPreferred = new Serde[IO] {
+      val name: SerdeName = SerdeName.unsafe("HealthyPreferred")
+      val describe: SerdeDescription = SerdeDescription(name, "healthy preferred", false)
+      def canDeserialize(t: TopicName, target: Target): IO[Boolean] = IO.pure(true)
+      def canSerialize(t: TopicName, target: Target): IO[Boolean] = IO.pure(false)
+      def preferable(t: TopicName, target: Target): IO[Boolean] = IO.pure(true)
+      def schema(t: TopicName, target: Target): IO[Option[SchemaDescription]] = IO.pure(None)
+      def parameters(t: TopicName, target: Target): IO[List[SerdeParameter]] = IO.pure(Nil)
+      def deserializer(t: TopicName, target: Target): IO[Deserializer[IO]] =
+        IO.raiseError(new AssertionError("deserializer should not be called without sample"))
+      def serializer(t: TopicName, target: Target, p: Map[String, String]): IO[Serializer[IO]] =
+        IO.raiseError(new UnsupportedOperationException)
+    }
+
+    val badSampleCandidates: List[Serde[IO]] = List(
+      brokenCandidate("SyncCanDeser", failCanDeserialize = () => throw new IllegalStateException("boom")),
+      brokenCandidate(
+        "AsyncCanDeser",
+        failCanDeserialize = () => IO.raiseError(new RuntimeException("boom"))
+      ),
+      brokenCandidate("SyncClaims", failClaims = () => throw new IllegalArgumentException("boom")),
+      brokenCandidate("SyncDeser", failDeserializer = Some(() => throw new IllegalStateException("boom"))),
+      brokenCandidate(
+        "AsyncDeser",
+        failDeserializer = Some(() => IO.raiseError(new RuntimeException("boom")))
+      )
+    )
+
+    val jsonSample = utf8("""{"ok":true}""")
+    assertEquals(
+      SerdeAutodetect
+        .rank(badSampleCandidates ++ candidates, topic, Target.Value, Some(jsonSample))
+        .unsafeRunSync(),
+      List(SerdeName.Json, SerdeName.String)
+    )
+    val firstWithSample =
+      SerdeAutodetect
+        .detectFirst(badSampleCandidates ++ candidates, topic, Target.Value, Some(jsonSample))
+        .unsafeRunSync()
+    assertEquals(firstWithSample.map(_._1.name), Some(SerdeName.Json))
+    assertEquals(firstWithSample.flatMap(_._2).map(_.text), Some("""{"ok":true}"""))
+
+    val badNoSampleCandidates: List[Serde[IO]] = List(
+      brokenCandidate("SyncPreferable", failPreferable = () => throw new IllegalStateException("boom")),
+      brokenCandidate("AsyncPreferable", failPreferable = () => IO.raiseError(new RuntimeException("boom"))),
+      healthyPreferred
+    )
+    assertEquals(
+      SerdeAutodetect.rank(badNoSampleCandidates, topic, Target.Value, None).unsafeRunSync(),
+      List(healthyPreferred.name)
+    )
+    assertEquals(
+      SerdeAutodetect
+        .detectFirst(badNoSampleCandidates, topic, Target.Value, None)
+        .unsafeRunSync()
+        .map(_._1.name),
+      Some(healthyPreferred.name)
+    )
+  }
 }

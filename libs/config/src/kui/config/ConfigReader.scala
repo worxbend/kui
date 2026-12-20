@@ -1,5 +1,7 @@
 package kui.config
 
+import java.util.Locale
+
 import cats.data.ValidatedNel
 import cats.syntax.all.*
 
@@ -46,13 +48,25 @@ object ConfigReader {
   def withDefault(lookup: Lookup, key: String, fallback: String): String =
     optional(lookup, key).getOrElse(fallback)
 
-  /** `true` or `false`, defaulting when absent and reporting anything else. */
+  /** Parses a boolean token (`true`/`yes`/`on` or `false`/`no`/`off`), trimming whitespace and normalizing
+    * case using `Locale.ROOT` so parsing is independent of the host locale.
+    */
+  def readBoolean(raw: String): Either[String, Boolean] =
+    raw.trim.toLowerCase(Locale.ROOT) match {
+      case "true" | "yes" | "on" => Right(true)
+      case "false" | "no" | "off" => Right(false)
+      case other => Left(s"'$other' is not a boolean")
+    }
+
+  /** `true`/`yes`/`on` or `false`/`no`/`off`, defaulting when absent and reporting anything else. */
   def boolean(lookup: Lookup, key: String, fallback: Boolean): Problems[Boolean] =
     optional(lookup, key) match {
       case None => fallback.validNel
-      case Some("true") => true.validNel
-      case Some("false") => false.validNel
-      case Some(other) => problem(lookup, key, s"expected true or false (found '$other')").invalidNel
+      case Some(raw) =>
+        readBoolean(raw) match {
+          case Right(value) => value.validNel
+          case Left(reason) => problem(lookup, key, reason).invalidNel
+        }
     }
 
   /** A comma-separated list, which is how a YAML sequence of scalars and an environment variable both arrive.
@@ -75,12 +89,18 @@ object ConfigReader {
     * applies, stated once so a third list-shaped section does not have to restate it.
     */
   def denseIndices(prefix: String, indices: List[Int]): Problems[Unit] =
+    denseIndices(prefix, "the list", indices)
+
+  /** D-3's rule: numeric list indices must be dense and start at zero, naming the section in `what`. */
+  def denseIndices(prefix: String, what: String, indices: List[Int]): Problems[Unit] =
     indices.zipWithIndex.collectFirst {
       case (configured, expected) if configured != expected =>
+        val detail =
+          if expected == 0 then s"the list starts at 0, not at $configured"
+          else s"$configured follows ${expected - 1}"
         ConfigProblem(
           s"$prefix.$configured",
-          if expected == 0 then s"expected the list to start at 0, not at $configured"
-          else s"expected the list to be numbered from 0 with no gaps; $configured follows ${expected - 1}",
+          s"expected $what to be numbered from 0 with no gaps; $detail",
           ConfigSourceName.Default
         )
     } match {

@@ -27,17 +27,18 @@ object KafkaVersion {
   val minimumSupported: KafkaVersion = KafkaVersion(2, 8, 0)
 
   /** `<major>.<minor>[.<patch>]`, with anything after it — `-IV1`, `-SNAPSHOT`, `-ccs` — ignored. */
-  private val Pattern: Regex = """^\s*(\d+)\.(\d+)(?:\.(\d+))?(?:[-.].*)?\s*$""".r
+  private val Pattern: Regex = """^(\d+)\.(\d+)(?:\.(\d+))?(?:[-.].*)?$""".r
 
-  def parse(raw: String): Option[KafkaVersion] = raw match {
-    case Pattern(major, minor, patch) =>
-      for {
-        maj <- major.toIntOption
-        min <- minor.toIntOption
-        pat <- Option(patch).fold(Option(0))(_.toIntOption)
-      } yield KafkaVersion(maj, min, pat)
-    case _ => None
-  }
+  def parse(raw: String): Option[KafkaVersion] =
+    Option(raw).map(_.trim).flatMap {
+      case Pattern(major, minor, patch) =>
+        for {
+          maj <- major.toIntOption
+          min <- minor.toIntOption
+          pat <- Option(patch).fold(Option(0))(_.toIntOption)
+        } yield KafkaVersion(maj, min, pat)
+      case _ => None
+    }
 
   given Ordering[KafkaVersion] = Ordering.fromLessThan(_ < _)
   given CanEqual[KafkaVersion, KafkaVersion] = CanEqual.derived

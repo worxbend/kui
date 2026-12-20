@@ -7,7 +7,7 @@ import cats.syntax.all.*
 import sttp.tapir.server.ServerEndpoint
 
 import kui.http.principal.SecuredRoutes
-import kui.kernel.error.{ApplicationError, FieldError, KuiError}
+import kui.kernel.error.{ApplicationError, DomainError, FieldError, KuiError}
 import kui.message.application.FilterUseCase
 import kui.message.contract.{FilterEndpoints, FilterIdDto, FilterTestResultDto, MessageDto}
 import kui.message.domain.ports.{FilterSample, FilterVerdict}
@@ -30,6 +30,9 @@ import kui.message.domain.ports.{FilterSample, FilterVerdict}
   */
 object FilterRoutes {
 
+  private val SourceField: String = "source"
+  private val FilterSourceField: String = "filterSource"
+
   def apply[F[_]: Async](
       filters: FilterUseCase[F],
       secured: MessageApi.Securing[F]
@@ -46,7 +49,7 @@ object FilterRoutes {
         // (MS-007's second half), and refusing the field would make every client that sends one fail on
         // the day the list arrives. Registering is idempotent, so re-registering under a name later costs
         // nothing.
-        filters.register(cluster, request.source).map(_.map(FilterIdDto.apply))
+        filters.register(cluster, request.source).map(_.bimap(normalizeWireFields, FilterIdDto.apply))
     }
 
   private def testRoute[F[_]: Async](
@@ -57,9 +60,32 @@ object FilterRoutes {
       _ => (cluster, request) =>
         sample(request.record) match {
           case Left(error) => error.asLeft[FilterTestResultDto].pure[F]
-          case Right(value) => filters.test(cluster, request.source, value).map(_.map(result))
+          case Right(value) =>
+            filters.test(cluster, request.source, value).map(_.bimap(normalizeWireFields, result))
         }
     }
+
+  /** Remaps the browse query-parameter field name (`filterSource`) used inside `CelFilterEngine` to the JSON
+    * body field name (`source`) declared by `FilterRegistrationDto` and `FilterTestDto`.
+    */
+  private[api] def normalizeWireFields(error: KuiError): KuiError = {
+    def remap(fields: List[FieldError]): List[FieldError] =
+      fields.map {
+        case FieldError(Some(field), restrictions) if field == FilterSourceField =>
+          FieldError(Some(SourceField), restrictions)
+        case other => other
+      }
+
+    error match {
+      case ApplicationError.Invalid(message, fields) =>
+        ApplicationError.Invalid(message, remap(fields))
+      case ApplicationError.FilterCompile(message, fields) =>
+        ApplicationError.FilterCompile(message, remap(fields))
+      case DomainError.InvariantViolation(rule, fields) =>
+        DomainError.InvariantViolation(rule, remap(fields))
+      case other => other
+    }
+  }
 
   /** The record the caller sent, as the filter sees it.
     *

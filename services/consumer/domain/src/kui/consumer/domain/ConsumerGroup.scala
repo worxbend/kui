@@ -14,10 +14,13 @@ import kui.kernel.{GroupId, TopicName}
   */
 final case class TopicSubscription(topic: TopicName, partitions: List[PartitionState]) {
 
-  /** The lag of this topic, summing only the partitions that have one. */
-  def totalLag: Option[Long] = LagMath.total(partitions.map(_.lag)).value
+  /** The lag total for this topic's partitions, computed in a single pass without intermediate lists. */
+  def lagTotal: LagMath.LagTotal = LagMath.total(partitions.view.map(_.lag))
 
-  def excludedPartitions: Int = LagMath.total(partitions.map(_.lag)).excluded
+  /** The lag of this topic, summing only the partitions that have one. */
+  def totalLag: Option[Long] = lagTotal.value
+
+  def excludedPartitions: Int = lagTotal.excluded
 }
 
 object TopicSubscription {
@@ -72,9 +75,10 @@ final case class ConsumerGroup(
 
   def partitions: List[PartitionState] = subscriptions.flatMap(_.partitions)
 
-  def lagTotal: LagMath.LagTotal = LagMath.total(partitions.map(_.lag))
+  def lagTotal: LagMath.LagTotal = LagMath.total(subscriptions.view.flatMap(_.partitions.view.map(_.lag)))
 
-  def summary: GroupSummary =
+  def summary: GroupSummary = {
+    val total = lagTotal
     GroupSummary(
       groupId = groupId,
       state = state,
@@ -82,14 +86,15 @@ final case class ConsumerGroup(
       isSimple = isSimple,
       memberCount = members.size,
       topicCount = subscriptions.size,
-      partitionCount = partitions.size,
+      partitionCount = total.counted + total.excluded,
       coordinator = coordinator,
-      totalLag = lagTotal.value,
+      totalLag = total.value,
       // A summary built from one observation cannot know a rate; the snapshot fills this in from
       // the previous pass (`GroupSnapshots`), which is the only place both observations exist.
       pace = None,
       completeness = completeness
     )
+  }
 
   /** The group is moving: either the broker says so, or some member is not yet where it is being sent. */
   def isRebalancing: Boolean =

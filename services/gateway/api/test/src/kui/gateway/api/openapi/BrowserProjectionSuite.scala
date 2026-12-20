@@ -31,24 +31,56 @@ import kui.gateway.api.EdgeHeaders
   */
 final class BrowserProjectionSuite extends FunSuite {
 
-  private def workspaceRoot: Path = {
-    // The test's working directory is the module's output directory under `out/`, so the repository root is
-    // found by walking up to the directory that has `docs/api` in it rather than by counting `..`s.
-    def upwards(from: Path): Path =
-      if Files.isDirectory(from.resolve("docs").resolve("api")) then from
-      else Option(from.getParent).map(upwards).getOrElse(fail("no docs/api above the working directory"))
-    upwards(Path.of("").toAbsolutePath)
+  private val WorkspaceRootEnv: String = "KUI_WORKSPACE_ROOT"
+  private val GatewayDocInputsEnv: String = "KUI_GATEWAY_DOC_INPUTS"
+
+  private lazy val declaredDocInputs: Set[String] = {
+    val raw = sys.env.getOrElse(
+      GatewayDocInputsEnv,
+      fail(
+        s"$GatewayDocInputsEnv is not set, so build.mill no longer declares the committed OpenAPI files " +
+          "BrowserProjectionSuite reads as inputs of services.gateway.api.test. Restore " +
+          "`gatewayDocInputs` and the `forkEnv` override on services.gateway.api.test."
+      )
+    )
+    val entries = raw.split(' ').filter(_.nonEmpty)
+    entries.foreach { entry =>
+      if !entry.contains('@') || entry.endsWith("@") then
+        fail(s"$GatewayDocInputsEnv entry '$entry' is missing its '@<sig>' content hash")
+    }
+    entries.map(_.takeWhile(_ != '@')).toSet
+  }
+
+  private lazy val workspaceRoot: Path = {
+    val raw = sys.env.getOrElse(
+      WorkspaceRootEnv,
+      fail(
+        s"$WorkspaceRootEnv is not set; configure services.gateway.api.test.forkEnv in build.mill " +
+          "so committed OpenAPI document reads stay tracked and never depend on upward cwd walks."
+      )
+    )
+    val root = Path.of(raw).toAbsolutePath.normalize()
+    if Files.isDirectory(root.resolve("docs").resolve("api")) then root
+    else fail(s"$WorkspaceRootEnv='$root' does not contain docs/api")
+  }
+
+  private def readCommittedJson(relative: String): io.circe.Json = {
+    assert(
+      declaredDocInputs.contains(relative),
+      clue = s"$relative is outside services/gateway/api and is not declared in " +
+        s"$GatewayDocInputsEnv (${declaredDocInputs.toList.sorted.mkString(", ")}); " +
+        "add it to services.gateway.api.test.gatewayDocInputs in build.mill so testCached invalidates."
+    )
+    parser
+      .parse(Files.readString(workspaceRoot.resolve(relative)))
+      .fold(failure => fail(s"$relative is not JSON: $failure"), identity)
   }
 
   private val browserDocument: io.circe.Json =
-    parser
-      .parse(Files.readString(workspaceRoot.resolve("docs/api/openapi.browser.json")))
-      .fold(failure => fail(s"docs/api/openapi.browser.json is not JSON: $failure"), identity)
+    readCommittedJson("docs/api/openapi.browser.json")
 
   private val serviceDocument: io.circe.Json =
-    parser
-      .parse(Files.readString(workspaceRoot.resolve("docs/api/openapi.json")))
-      .fold(failure => fail(s"docs/api/openapi.json is not JSON: $failure"), identity)
+    readCommittedJson("docs/api/openapi.json")
 
   private val Methods = Set("get", "put", "post", "delete", "options", "head", "patch", "trace")
 
@@ -304,5 +336,12 @@ final class BrowserProjectionSuite extends FunSuite {
       projected.components.map(_.schemas.keys.toList),
       fresh.components.map(_.schemas.keys.toList)
     )
+  }
+
+  test("committed OpenAPI documents read by this suite are stamped in KUI_GATEWAY_DOC_INPUTS") {
+    val stamps = sys.env.getOrElse(GatewayDocInputsEnv, "")
+    assert(stamps.nonEmpty, s"$GatewayDocInputsEnv must be populated by services.gateway.api.test.forkEnv")
+    assert(declaredDocInputs.contains("docs/api/openapi.json"), declaredDocInputs.toString)
+    assert(declaredDocInputs.contains("docs/api/openapi.browser.json"), declaredDocInputs.toString)
   }
 }

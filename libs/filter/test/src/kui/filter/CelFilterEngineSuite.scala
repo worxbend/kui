@@ -691,7 +691,7 @@ final class CelFilterEngineSuite extends KuiIOSuite {
     val id = FilterId.of(realSource)
 
     BoundedCache
-      .make[IO, String, CelFilterEngine.PreparedProgram](
+      .makeEither[IO, String, KuiError, CelFilterEngine.PreparedProgram](
         "filter.programs",
         cluster,
         generous.cacheSize,
@@ -780,7 +780,7 @@ final class CelFilterEngineSuite extends KuiIOSuite {
     for {
       count <- counting
       results <- BoundedCache
-        .make[IO, String, CelFilterEngine.PreparedProgram](
+        .makeEither[IO, String, KuiError, CelFilterEngine.PreparedProgram](
           "filter.programs",
           cluster,
           generous.cacheSize,
@@ -840,7 +840,7 @@ final class CelFilterEngineSuite extends KuiIOSuite {
     for {
       count <- counting
       outcome <- BoundedCache
-        .make[IO, String, CelFilterEngine.PreparedProgram](
+        .makeEither[IO, String, KuiError, CelFilterEngine.PreparedProgram](
           "filter.programs",
           cluster,
           generous.cacheSize,
@@ -895,7 +895,7 @@ final class CelFilterEngineSuite extends KuiIOSuite {
     for {
       count <- counting
       outcome <- BoundedCache
-        .make[IO, String, CelFilterEngine.PreparedProgram](
+        .makeEither[IO, String, KuiError, CelFilterEngine.PreparedProgram](
           "filter.programs",
           cluster,
           generous.cacheSize,

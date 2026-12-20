@@ -235,7 +235,7 @@ object MessageWiring {
         filterSource,
         masking
       )
-      filters = FilterUseCase.make[F](filterSource)
+      filters = FilterUseCase.make[F](profiles, filterSource)
       // A track reads through the same record source a browse does, so the seek arithmetic and the
       // decoding have one implementation: what a track matches on is exactly what the browse screen would
       // have shown for the same record.

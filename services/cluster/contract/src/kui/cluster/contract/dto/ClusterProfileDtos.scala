@@ -2,8 +2,10 @@ package kui.cluster.contract.dto
 
 import java.time.Instant
 
+import scala.annotation.tailrec
+
 import io.circe.syntax.*
-import io.circe.{Codec, HCursor, Json}
+import io.circe.{Codec, Decoder, DecodingFailure, HCursor, Json}
 import sttp.tapir.Schema
 
 import kui.cluster.contract.dto.ClusterConnectionCodecs.given
@@ -75,13 +77,23 @@ object ClusterProfileDto {
     */
   def etagOf(version: Long): String = s"\"$version\""
 
+  private[dto] def decodeVersion(cursor: HCursor): Decoder.Result[Long] = {
+    val fieldCursor = cursor.downField("version")
+    fieldCursor.as[Long].flatMap { value =>
+      if value >= 0L then Right(value)
+      else Left(DecodingFailure(s"version must not be negative, got $value", fieldCursor.history))
+    }
+  }
+
   given Codec[ClusterProfileDto] = Codec.from(
     (cursor: HCursor) =>
       for {
         id <- cursor.get[ClusterId]("id")
         name <- cursor.get[String]("name")
-        version <- cursor.get[Long]("version")
-        readOnly <- cursor.getOrElse[Boolean]("readOnly")(false)
+        version <- decodeVersion(cursor)
+        // No default. Defaulting an omitted `readOnly` flag to `false` would fail open to writable
+        // on downstream Kafka-facing services.
+        readOnly <- cursor.get[Boolean]("readOnly")
         bootstrapServers <- cursor.get[BootstrapServers]("bootstrapServers")
         security <- cursor.get[ClusterSecurity]("security")
         properties <- cursor.getOrElse[ClientProperties]("properties")(ClientProperties.empty)
@@ -151,7 +163,7 @@ object ClusterChangeDto {
     (cursor: HCursor) =>
       for {
         id <- cursor.get[ClusterId]("id")
-        version <- cursor.get[Long]("version")
+        version <- ClusterProfileDto.decodeVersion(cursor)
         change <- cursor.get[String]("change")
         at <- cursor.get[Instant]("at")
       } yield ClusterChangeDto(id, version, change, at),
@@ -204,15 +216,46 @@ object ProfileResult {
 
   /** Whether a caller's `If-None-Match` header means "I already have version `version`".
     *
-    * Quotes are trimmed before comparing, because a proxy may or may not preserve them, and `*` means "send
-    * it regardless" — the wildcard is about preconditions on writes, and on a read the useful reading is
+    * Supports RFC 9110 comma-separated entity-tag lists and optional `W/` weak prefixes, and tolerates a
+    * proxy stripping outer quotes while rejecting unbalanced or internal quotes. `*` means "send it
+    * regardless" — the wildcard is about preconditions on writes, and on a read the useful reading is
     * "unconditional".
     */
   def isCurrent(ifNoneMatch: Option[String], version: Long): Boolean =
-    ifNoneMatch.map(_.trim) match {
+    ifNoneMatch match {
       case None => false
-      case Some("*") => false
-      case Some(tag) => tag.stripPrefix("W/").replace("\"", "") == version.toString
+      case Some(header) =>
+        val expected = version.toString
+        val candidates = splitTags(header)
+        if candidates.contains("*") then false
+        else candidates.exists(matchesTag(_, expected))
+    }
+
+  private def splitTags(header: String): List[String] = {
+    @tailrec
+    def loop(index: Int, start: Int, inQuotes: Boolean, acc: List[String]): List[String] =
+      if index >= header.length then (header.substring(start).trim :: acc).reverse
+      else {
+        val ch = header.charAt(index)
+        if ch == '"' then loop(index + 1, start, !inQuotes, acc)
+        else if ch == ',' && !inQuotes then
+          loop(index + 1, index + 1, false, header.substring(start, index).trim :: acc)
+        else loop(index + 1, start, inQuotes, acc)
+      }
+
+    loop(0, 0, inQuotes = false, Nil)
+  }
+
+  private def matchesTag(candidate: String, expected: String): Boolean =
+    if candidate.isEmpty then false
+    else {
+      val withoutWeak = candidate.stripPrefix("W/")
+      val unwrapped =
+        if withoutWeak.length >= 2 && withoutWeak.startsWith("\"") && withoutWeak.endsWith("\"") then
+          Some(withoutWeak.substring(1, withoutWeak.length - 1))
+        else if !withoutWeak.contains('"') then Some(withoutWeak)
+        else None
+      unwrapped.exists(tag => !tag.contains('"') && tag == expected)
     }
 
   given CanEqual[ProfileResult, ProfileResult] = CanEqual.derived

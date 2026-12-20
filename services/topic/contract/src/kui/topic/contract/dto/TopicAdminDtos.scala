@@ -4,10 +4,11 @@ import java.time.Instant
 
 import io.circe.syntax.*
 import io.circe.{Codec, HCursor, Json}
-import sttp.tapir.{FieldName, Schema, SchemaType}
+import sttp.tapir.{FieldName, Schema}
 
 import kui.contracts.ErrorEnvelope.given
 import kui.contracts.KernelCodecs.given
+import kui.contracts.KernelSchemas
 import kui.contracts.KernelSchemas.given
 import kui.kernel.{ClusterId, TopicName}
 
@@ -244,7 +245,7 @@ object PartitionPlanDto {
     * cannot see it. It is appended as a required field so the published document describes every field the
     * server emits.
     */
-  given Schema[PartitionPlanDto] = withComputedField(
+  given Schema[PartitionPlanDto] = KernelSchemas.withComputedField(
     Schema
       .derived[PartitionPlanDto]
       .description("What raising this topic's partition count would do, and the token that confirms it"),
@@ -341,19 +342,3 @@ object ConfirmRequest {
 
   given CanEqual[ConfirmRequest, ConfirmRequest] = CanEqual.derived
 }
-
-/** Appends a field to a product schema whose value is derived rather than stored. */
-private def withComputedField[T, F](
-    schema: Schema[T],
-    name: FieldName,
-    fieldSchema: Schema[F]
-)(get: T => Option[F]): Schema[T] =
-  schema.schemaType match {
-    case product: SchemaType.SProduct[T] =>
-      schema.copy(
-        schemaType = product.copy(
-          fields = product.fields :+ SchemaType.SProductField[T, F](name, fieldSchema, get)
-        )
-      )
-    case _ => schema
-  }

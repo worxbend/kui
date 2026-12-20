@@ -157,8 +157,9 @@ object TopicApi {
     capabilities.report
       .map(TopicCapabilityMapping.toWire)
       .handleErrorWith(error =>
-        logger
-          .error(error)("the capability report failed; answering that nothing is available")
+        Sync[F]
+          .defer(logger.error(error)("the capability report failed; answering that nothing is available"))
+          .handleError(_ => ())
           .as(ServiceCapabilities(Id, Map.empty))
       )
 

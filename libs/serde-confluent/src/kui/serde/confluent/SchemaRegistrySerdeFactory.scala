@@ -6,7 +6,7 @@ import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
 import sttp.client4.Backend
 
-import kui.cache.{BoundedCache, CacheMetrics}
+import kui.cache.{BoundedCache, CacheMetrics, TypedBoundedCache}
 import kui.http.upstream.{UpstreamClient, UpstreamCredentials}
 import kui.kernel.ServiceId
 import kui.observability.Telemetry
@@ -108,7 +108,7 @@ object SchemaRegistrySerdeFactory {
           direct = SchemaRegistry.httpWithCredentials[F](upstream.backend, config.urls.head, credentials)
           cached <- CachingSchemaRegistry.resource[F](direct, config, profile.cluster, metrics)
         } yield cached,
-        acquireParsed = BoundedCache.make[F, java.lang.Integer, ParsedSchema](
+        acquireParsed = BoundedCache.makeEither[F, java.lang.Integer, String, ParsedSchema](
           "serde.registry.parsed",
           profile.cluster,
           config.schemaCacheSize,
@@ -124,7 +124,7 @@ object SchemaRegistrySerdeFactory {
     */
   private[confluent] def assemble[F[_]: Async](
       acquireRegistry: Resource[F, SchemaRegistry[F]],
-      acquireParsed: Resource[F, BoundedCache[F, java.lang.Integer, ParsedSchema]]
+      acquireParsed: Resource[F, TypedBoundedCache[F, java.lang.Integer, String, ParsedSchema]]
   ): Resource[F, Either[String, Serde[F]]] =
     Resource.applyFull[F, Either[String, Serde[F]]] { poll =>
       acquireRegistry.allocatedCase.flatMap { (cached, releaseRegistry) =>

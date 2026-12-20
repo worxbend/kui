@@ -896,4 +896,137 @@ final class ClusterOverviewUseCaseSuite extends CatsEffectSuite {
       }
     }
   }
+
+  test(
+    "inner Stale, Unavailable, Forbidden, and NotConfigured topic and consumer sections preserve timestamps and reasons"
+  ) {
+    val topicService = ServiceId.unsafe("topic")
+    val consumerService = ServiceId.unsafe("consumer")
+    val staleTopicsAt = Instant.parse("2026-09-03T08:30:00Z")
+    val staleGroupsAt = Instant.parse("2026-09-03T08:45:00Z")
+    val downSince = Instant.parse("2026-09-03T09:15:00Z")
+
+    val sampleTopicPage = topicPage("orders.v1" -> 6, "payments" -> 3).topics.toOption
+      .getOrElse(fail("topic page must be ok"))
+    val sampleGroupPage =
+      groupPage(GroupState.Stable -> Some(12L), GroupState.Empty -> Some(0L)).groups.toOption
+        .getOrElse(fail("group page must be ok"))
+
+    val singleCluster = ClustersResponse(List(row("prod-eu", healthy)), at)
+
+    for {
+      _ <- using(
+        client(Right(singleCluster)),
+        topics = Some(
+          answering(
+            topicService,
+            Right(
+              TopicsResponse(
+                Section.Stale(sampleTopicPage, staleTopicsAt, ReasonCode.UpstreamTimeout),
+                incompleteTopics = 0
+              )
+            )
+          )
+        ),
+        groups = Some(
+          answering(
+            consumerService,
+            Right(
+              GroupsResponse(
+                Section.Stale(sampleGroupPage, staleGroupsAt, ReasonCode.UpstreamUnavailable),
+                incompleteCoordinators = 0
+              )
+            )
+          )
+        )
+      ) { (overview, _) =>
+        overview.overview(caller, correlationId).map { dto =>
+          val rowDto = dto.clusters.toOption.toList.flatten.head
+          rowDto.topics match {
+            case Section.Stale(totals, when, reason) =>
+              assertEquals(when, staleTopicsAt)
+              assertEquals(reason, ReasonCode.UpstreamTimeout)
+              assertEquals(totals.topicCount, 2L)
+              assertEquals(totals.partitionCount, Some(9))
+            case other => fail(s"expected Stale topic totals, got $other")
+          }
+          rowDto.consumerGroups match {
+            case Section.Stale(totals, when, reason) =>
+              assertEquals(when, staleGroupsAt)
+              assertEquals(reason, ReasonCode.UpstreamUnavailable)
+              assertEquals(totals.groupCount, 2L)
+              assertEquals(totals.totalLag, Some(12L))
+            case other => fail(s"expected Stale group totals, got $other")
+          }
+        }
+      }
+      _ <- using(
+        client(Right(singleCluster)),
+        topics = Some(
+          answering(
+            topicService,
+            Right(
+              TopicsResponse(
+                Section.Unavailable(ReasonCode.CircuitOpen, "topic breaker open", Some(downSince)),
+                incompleteTopics = 0
+              )
+            )
+          )
+        ),
+        groups = Some(
+          answering(
+            consumerService,
+            Right(
+              GroupsResponse(
+                Section.Unavailable(ReasonCode.UpstreamTimeout, "consumer scrape timed out", Some(downSince)),
+                incompleteCoordinators = 0
+              )
+            )
+          )
+        )
+      ) { (overview, _) =>
+        overview.overview(caller, correlationId).map { dto =>
+          val rowDto = dto.clusters.toOption.toList.flatten.head
+          assertEquals(
+            rowDto.topics,
+            Section.Unavailable(ReasonCode.CircuitOpen, "topic breaker open", Some(downSince))
+          )
+          assertEquals(
+            rowDto.consumerGroups,
+            Section.Unavailable(ReasonCode.UpstreamTimeout, "consumer scrape timed out", Some(downSince))
+          )
+        }
+      }
+      _ <- using(
+        client(Right(singleCluster)),
+        topics = Some(
+          answering(topicService, Right(TopicsResponse(Section.Forbidden, incompleteTopics = 0)))
+        ),
+        groups = Some(
+          answering(consumerService, Right(GroupsResponse(Section.Forbidden, incompleteCoordinators = 0)))
+        )
+      ) { (overview, _) =>
+        overview.overview(caller, correlationId).map { dto =>
+          val rowDto = dto.clusters.toOption.toList.flatten.head
+          assertEquals(rowDto.topics, Section.Forbidden)
+          assertEquals(rowDto.consumerGroups, Section.Forbidden)
+        }
+      }
+      _ <- using(
+        client(Right(singleCluster)),
+        topics = Some(
+          answering(topicService, Right(TopicsResponse(Section.NotConfigured, incompleteTopics = 0)))
+        ),
+        groups = Some(
+          answering(consumerService, Right(GroupsResponse(Section.NotConfigured, incompleteCoordinators = 0)))
+        )
+      ) { (overview, _) =>
+        overview.overview(caller, correlationId).map { dto =>
+          val rowDto = dto.clusters.toOption.toList.flatten.head
+          assertEquals(rowDto.topics, Section.NotConfigured)
+          assertEquals(rowDto.consumerGroups, Section.NotConfigured)
+        }
+      }
+    } yield ()
+  }
 }

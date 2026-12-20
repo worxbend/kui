@@ -1,5 +1,8 @@
 package kui.connect.domain
 
+import cats.Functor
+import cats.syntax.all.*
+
 import kui.kernel.ConnectorName
 import kui.kernel.error.KuiError
 
@@ -25,6 +28,14 @@ trait ConnectWorkerPort[F[_]] {
     * failing the whole call would replace four usable rows with one red panel.
     */
   def connectors: F[Either[KuiError, ConnectorFacts]]
+
+  /** Lightweight readiness probe against the worker's connector-listing surface.
+    *
+    * Defaults to [[connectors]] for source and binary compatibility with existing implementations; HTTP
+    * adapters override this with an unexpanded `GET /connectors` so periodic capability polling does not
+    * transfer full expanded status/stack-trace payloads or trigger pre-2.3 per-connector status fan-outs.
+    */
+  def probe(using Functor[F]): F[Either[KuiError, Unit]] = connectors.map(_.void)
 
   /** Ask the worker to apply one operation to one connector.
     *

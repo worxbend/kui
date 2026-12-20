@@ -31,7 +31,7 @@ import kui.kernel.cluster.*
 import kui.kernel.error.{ErrorCode, InfrastructureError}
 import kui.kernel.{BrokerId, ClusterId, KafkaClusterId}
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** Unit tests for `KafkaClusterAdmin`'s `describeLogDirs` partial-failure propagation and `capabilities`
   * deadline/short-circuit behavior.
@@ -860,6 +860,76 @@ final class KafkaClusterAdminSuite extends KuiIOSuite {
           .brokerConfigs(conn, broker1, includeDocs = false)
           .map(result => assertEquals(result, Left(expected)))
       }
+    }
+  }
+
+  test("failing logger does not break capabilities, version, or downgrade paths") {
+    val failingLog = new FailingStructuredLogger[IO](new IllegalStateException("disk full"))
+    val node1 = new Node(1, "b1", 9092)
+    val broker1Resource = new ConfigResource(ConfigResource.Type.BROKER, "1")
+    val seenOpsFlags = new CopyOnWriteArrayList[Boolean]()
+
+    val admin = adminWith {
+      case ("describeCluster", (opts: DescribeClusterOptions) :: Nil) =>
+        val includeOps = opts.includeAuthorizedOperations()
+        val _ = seenOpsFlags.add(includeOps)
+        if includeOps then
+          KuiTestAdminResults.describeClusterFutures(
+            KuiTestAdminResults.failed[java.util.Collection[Node]](
+              new UnsupportedVersionException("pre-2.3")
+            ),
+            KuiTestAdminResults.failed[Node](new UnsupportedVersionException("pre-2.3")),
+            KuiTestAdminResults.failed[String](new UnsupportedVersionException("pre-2.3")),
+            KuiTestAdminResults.failed[JSet[AclOperation]](new UnsupportedVersionException("pre-2.3"))
+          )
+        else KuiTestAdminResults.describeCluster(JList.of(node1), node1, "cluster-1", null)
+      case ("describeFeatures", _) =>
+        KuiTestAdminResults.describeFeatures(
+          JMap.of("metadata.version", new FinalizedVersionRange(21.toShort, 21.toShort))
+        )
+      case ("describeConfigs", _) =>
+        KuiTestAdminResults.describeConfigs(
+          JMap.of(broker1Resource, KuiTestAdminResults.failed[Config](new InvalidRequestException("msk")))
+        )
+      case ("describeAcls", _) =>
+        KuiTestAdminResults.describeAcls(JList.of())
+      case ("describeLogDirs", _) =>
+        KuiTestAdminResults.describeLogDirs(
+          JMap.of(Integer.valueOf(1), KafkaFuture.completedFuture(emptyLogDirMap))
+        )
+      case ("describeMetadataQuorum", _) =>
+        KuiTestAdminResults.describeMetadataQuorum(new ClusterAuthorizationException("denied"))
+    }
+
+    val unreachableAdmin = adminWith { case ("describeCluster", _) =>
+      KuiTestAdminResults.describeClusterFutures(
+        KuiTestAdminResults.failed[java.util.Collection[Node]](new BrokerNotAvailableException("down")),
+        KafkaFuture.completedFuture(null),
+        KafkaFuture.completedFuture(null),
+        KafkaFuture.completedFuture(null)
+      )
+    }
+
+    val clusterAdmin = KafkaClusterAdmin[IO](StubAdmin.pool(admin), Some(failingLog))
+    val unreachableClusterAdmin = KafkaClusterAdmin[IO](StubAdmin.pool(unreachableAdmin), Some(failingLog))
+
+    for {
+      described <- clusterAdmin.describeCluster(connection())
+      ver <- clusterAdmin.version(connection())
+      configs <- clusterAdmin.brokerConfigs(connection(), broker1, includeDocs = false)
+      quorum <- clusterAdmin.describeQuorum(connection())
+      probed <- clusterAdmin.capabilities(connection())
+      unprobed <- unreachableClusterAdmin.capabilities(connection())
+    } yield {
+      assert(described.isRight, s"describeCluster downgrade failed under failing logger: $described")
+      assertEquals(
+        ver,
+        Right(BrokerVersion(Some(KafkaVersion(3, 9, 0)), Some("level 21"), VersionSource.Features))
+      )
+      assertEquals(configs, Right(Nil))
+      assertEquals(quorum, Right(None))
+      assert(probed.isTotal, s"capabilities failed to stay total: $probed")
+      assertEquals(unprobed.unknown, ClusterFeature.all)
     }
   }
 }

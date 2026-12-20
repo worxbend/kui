@@ -1,11 +1,8 @@
 package kui.serde.confluent
 
-import scala.util.control.NoStackTrace
-
 import cats.effect.{Async, Resource}
-import cats.syntax.all.*
 
-import kui.cache.{BoundedCache, CacheMetrics}
+import kui.cache.{BoundedCache, CacheMetrics, TypedBoundedCache}
 import kui.kernel.ClusterId
 import kui.kernel.error.KuiError
 
@@ -29,10 +26,6 @@ import kui.kernel.error.KuiError
   */
 object CachingSchemaRegistry {
 
-  final private class LookupFailure(val error: KuiError)
-      extends RuntimeException("schema registry lookup failed")
-      with NoStackTrace
-
   /** The `cache` metric attribute for the by-id cache: one short stable string per *kind* of cache, never a
     * per-cluster value (`BoundedCache`'s own rule — the cluster is its own attribute).
     */
@@ -47,14 +40,14 @@ object CachingSchemaRegistry {
       metrics: CacheMetrics[F]
   ): Resource[F, SchemaRegistry[F]] =
     for {
-      schemas <- BoundedCache.make[F, java.lang.Integer, RegistrySchema](
+      schemas <- BoundedCache.makeEither[F, java.lang.Integer, KuiError, RegistrySchema](
         SchemaCacheName,
         cluster,
         config.schemaCacheSize,
         ttl = None,
         metrics
       )
-      subjects <- BoundedCache.make[F, String, Option[RegistrySchema]](
+      subjects <- BoundedCache.makeEither[F, String, KuiError, Option[RegistrySchema]](
         SubjectCacheName,
         cluster,
         // Bounded by the number of topics an operator browses in a TTL window, which is small. The bound is
@@ -66,32 +59,16 @@ object CachingSchemaRegistry {
       )
     } yield new Impl[F](underlying, schemas, subjects)
 
-  final private class Impl[F[_]: Async](
+  final private class Impl[F[_]](
       underlying: SchemaRegistry[F],
-      schemas: BoundedCache[F, java.lang.Integer, RegistrySchema],
-      subjects: BoundedCache[F, String, Option[RegistrySchema]]
+      schemas: TypedBoundedCache[F, java.lang.Integer, KuiError, RegistrySchema],
+      subjects: TypedBoundedCache[F, String, KuiError, Option[RegistrySchema]]
   ) extends SchemaRegistry[F] {
 
     def schemaById(id: Int): F[Either[KuiError, RegistrySchema]] =
-      cached(schemas, java.lang.Integer.valueOf(id))(underlying.schemaById(id))
+      schemas.getOrLoadEither(java.lang.Integer.valueOf(id))(underlying.schemaById(id))
 
     def latestForSubject(subject: String): F[Either[KuiError, Option[RegistrySchema]]] =
-      cached(subjects, subject)(underlying.latestForSubject(subject))
-
-    /** Read through once under concurrency, storing only success.
-      *
-      * The in-flight map is not a second cache: an entry exists only while its lookup is running and is
-      * removed on success, failure and cancellation. Current waiters share either answer, while a later
-      * caller retries a failure because only successful values reach `BoundedCache`.
-      */
-    private def cached[K <: AnyRef, V <: AnyRef](cache: BoundedCache[F, K, V], key: K)(
-        load: F[Either[KuiError, V]]
-    ): F[Either[KuiError, V]] =
-      cache
-        .getOrLoad(key)(
-          load.flatMap(_.fold(error => Async[F].raiseError[V](new LookupFailure(error)), _.pure[F]))
-        )
-        .map(_.asRight[KuiError])
-        .recover { case failure: LookupFailure => Left(failure.error) }
+      subjects.getOrLoadEither(subject)(underlying.latestForSubject(subject))
   }
 }

@@ -4,8 +4,9 @@ import scala.concurrent.duration.{DurationLong, FiniteDuration}
 
 import io.circe.syntax.*
 import io.circe.{Codec, Decoder, DecodingFailure, Encoder, HCursor, Json}
-import sttp.tapir.{FieldName, Schema, SchemaType, Validator}
+import sttp.tapir.{FieldName, Schema}
 
+import kui.contracts.KernelSchemas
 import kui.kernel.Secret
 import kui.kernel.cluster.{
   AdminTuning,
@@ -546,22 +547,11 @@ object ClusterConnectionCodecs {
   }
 
   private def kindConstraint(value: String): Schema[String] => Schema[String] =
-    _.validate(Validator.enumeration(List(value), Some(_)))
+    KernelSchemas.discriminatorConstraint(value)
 
   private def discriminatedCoproduct[A](
       name: String,
       variants: List[(String, Schema[?])]
-  ): Schema[A] = {
-    val mapping: Map[String, SchemaType.SRef[?]] = variants.flatMap { (kind, schema) =>
-      schema.name.map(sname => kind -> SchemaType.SRef[Any](sname))
-    }.toMap
-
-    Schema[A](
-      schemaType = SchemaType.SCoproduct[A](
-        subtypes = variants.map(_._2),
-        discriminator = Some(SchemaType.SDiscriminator(FieldName("kind"), mapping))
-      )(_ => None),
-      name = Some(Schema.SName(name))
-    )
-  }
+  ): Schema[A] =
+    KernelSchemas.discriminatedCoproduct[A](name, FieldName("kind"), variants)(_ => None)
 }

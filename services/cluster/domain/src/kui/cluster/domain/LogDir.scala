@@ -59,6 +59,10 @@ object LogDirError {
   def other(exceptionClass: String): LogDirError =
     if ClassName.matches(exceptionClass) then Other(exceptionClass) else Other("unknown")
 
+  given Ordering[LogDirError] = Ordering.by {
+    case LogDirError.Offline => (0, "")
+    case LogDirError.Other(exceptionClass) => (1, exceptionClass)
+  }
   given CanEqual[LogDirError, LogDirError] = CanEqual.derived
 }
 
@@ -75,6 +79,8 @@ final case class ReplicaInfo(
 )
 
 object ReplicaInfo {
+  given Ordering[ReplicaInfo] =
+    Ordering.by(r => (r.partition, r.sizeBytes, r.offsetLag, r.isFuture))
   given CanEqual[ReplicaInfo, ReplicaInfo] = CanEqual.derived
 }
 
@@ -153,6 +159,9 @@ object LogDir {
       )
   }
 
-  given Ordering[LogDir] = Ordering.by(_.path.value)
+  given Ordering[LogDir] = {
+    given Ordering[List[ReplicaInfo]] = Ordering.Implicits.seqOrdering[List, ReplicaInfo]
+    Ordering.by(d => (d.path, d.error, d.totalBytes, d.usableBytes, d.replicas))
+  }
   given CanEqual[LogDir, LogDir] = CanEqual.derived
 }

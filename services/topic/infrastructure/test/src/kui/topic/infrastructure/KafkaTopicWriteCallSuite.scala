@@ -1,5 +1,6 @@
 package kui.topic.infrastructure
 
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicReference
 
 import scala.jdk.CollectionConverters.*
@@ -21,6 +22,7 @@ import org.apache.kafka.common.errors.{
   TimeoutException,
   TopicAuthorizationException
 }
+import org.apache.kafka.common.internals.KafkaFutureImpl
 import org.apache.kafka.common.{KafkaFuture, Node}
 
 import kui.kernel.cluster.{
@@ -32,7 +34,7 @@ import kui.kernel.cluster.{
 }
 import kui.kernel.{ClusterId, TopicName}
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 import kui.topic.domain.{NewTopicSpec, TopicConfigChange, TopicError}
 
 /** What `KafkaTopicWriter` actually asks the broker for, rather than what it does with the answer.
@@ -473,6 +475,157 @@ final class KafkaTopicWriteCallSuite extends KuiIOSuite {
       assertEquals(configResult, None)
       assert(clusterEntries.exists(e => e.level == "debug" && e.throwable.isDefined), clusterEntries.toString)
       assert(configEntries.exists(e => e.level == "debug" && e.throwable.isDefined), configEntries.toString)
+    }
+  }
+
+  // ------------------------------------------------------------------ cancellation & failing logger
+
+  test("cancelling write operations cancels underlying per-resource AdminClient KafkaFutures") {
+    val topicId = org.apache.kafka.common.Uuid.fromString("AAAAAAAAAAAAAAAAAAAAAQ")
+    val change = TopicConfigChange
+      .of(set = Map("retention.ms" -> "60000"), remove = Set.empty)
+      .getOrElse(fail("valid config change"))
+    val brokerNode = new Node(1, "broker-1.example", 9092)
+
+    def assertCancels(
+        adminFor: (CompletableFuture[Unit], KafkaFutureImpl[?]) => Admin,
+        invoke: KafkaTopicWriter[IO] => IO[Any],
+        label: String
+    ): IO[Unit] = {
+      val pending = new KafkaFutureImpl[java.lang.Void]()
+      val called = new CompletableFuture[Unit]()
+      for {
+        writer <- writerOver(adminFor(called, pending))
+        fiber <- invoke(writer).start
+        _ <- IO.fromCompletableFuture(IO.pure(called))
+        _ <- fiber.cancel
+      } yield assert(pending.isCancelled, s"$label left its underlying KafkaFuture pending on cancel")
+    }
+
+    val alterCheck = assertCancels(
+      (called, pending) =>
+        StubAdmin { case ("incrementalAlterConfigs", _) =>
+          val _ = called.complete(())
+          KuiTopicAdminResults.alterConfigs(
+            Map(
+              new ConfigResource(ConfigResource.Type.TOPIC, orders.value) ->
+                pending.asInstanceOf[KafkaFuture[java.lang.Void]]
+            ).asJava
+          )
+        },
+      _.alterConfig(cluster, orders, change),
+      "alterConfig"
+    )
+
+    val partitionsCheck = assertCancels(
+      (called, pending) =>
+        StubAdmin { case ("createPartitions", _) =>
+          val _ = called.complete(())
+          KuiTopicAdminResults.createPartitions(
+            Map(orders.value -> pending.asInstanceOf[KafkaFuture[java.lang.Void]]).asJava
+          )
+        },
+      _.increasePartitions(cluster, orders, 12),
+      "increasePartitions"
+    )
+
+    val deleteCheck = assertCancels(
+      (called, pending) =>
+        StubAdmin { case ("deleteTopics", _) =>
+          val _ = called.complete(())
+          KuiTopicAdminResults.deleteTopicNames(
+            Map(orders.value -> pending.asInstanceOf[KafkaFuture[java.lang.Void]]).asJava
+          )
+        },
+      _.delete(cluster, orders),
+      "delete"
+    )
+
+    val deleteByIdCheck = assertCancels(
+      (called, pending) =>
+        StubAdmin { case ("deleteTopics", _) =>
+          val _ = called.complete(())
+          KuiTopicAdminResults.deleteTopicIds(
+            Map(topicId -> pending.asInstanceOf[KafkaFuture[java.lang.Void]]).asJava
+          )
+        },
+      _.deleteById(cluster, orders, topicId.toString),
+      "deleteById"
+    )
+
+    val autoCreateNodesCheck = {
+      val pendingNodes = new KafkaFutureImpl[java.util.Collection[Node]]()
+      val called = new CompletableFuture[Unit]()
+      val admin = StubAdmin { case ("describeCluster", _) =>
+        val _ = called.complete(())
+        KuiTopicAdminResults.describeCluster(pendingNodes)
+      }
+      for {
+        writer <- writerOver(admin)
+        fiber <- writer.autoCreateEnabled(cluster).start
+        _ <- IO.fromCompletableFuture(IO.pure(called))
+        _ <- fiber.cancel
+      } yield assert(
+        pendingNodes.isCancelled,
+        "autoCreateEnabled left describeCluster().nodes() future pending on cancel"
+      )
+    }
+
+    val autoCreateConfigsCheck = {
+      val pendingConfig = new KafkaFutureImpl[Config]()
+      val called = new CompletableFuture[Unit]()
+      val brokerResource = new ConfigResource(ConfigResource.Type.BROKER, "1")
+      val admin = StubAdmin {
+        case ("describeCluster", _) =>
+          KuiTopicAdminResults.describeCluster(
+            KafkaFuture.completedFuture(List(brokerNode).asJava: java.util.Collection[Node])
+          )
+        case ("describeConfigs", _) =>
+          val _ = called.complete(())
+          KuiTopicAdminResults.describeConfigs(
+            Map(brokerResource -> (pendingConfig: KafkaFuture[Config])).asJava
+          )
+      }
+      for {
+        writer <- writerOver(admin)
+        fiber <- writer.autoCreateEnabled(cluster).start
+        _ <- IO.fromCompletableFuture(IO.pure(called))
+        _ <- fiber.cancel
+      } yield assert(
+        pendingConfig.isCancelled,
+        "autoCreateEnabled left describeConfigs resource future pending on cancel"
+      )
+    }
+
+    alterCheck >> partitionsCheck >> deleteCheck >> deleteByIdCheck >>
+      autoCreateNodesCheck >> autoCreateConfigsCheck
+  }
+
+  test("failing logger does not replace primary TopicError or autoCreateEnabled None") {
+    val failingLogger = new FailingStructuredLogger[IO](new IllegalStateException("log appender full"))
+    val admin = StubAdmin {
+      case ("deleteTopics", _) =>
+        KuiTopicAdminResults.deleteTopicNames(
+          Map(
+            orders.value -> KuiTopicAdminResults.failed[java.lang.Void](
+              new TopicAuthorizationException("no delete acl")
+            )
+          ).asJava
+        )
+      case ("describeCluster", _) =>
+        KuiTopicAdminResults.describeCluster(
+          KuiTopicAdminResults.failed[java.util.Collection[Node]](new TimeoutException("cluster down"))
+        )
+    }
+
+    for {
+      pool <- RecordingAdminPool(admin)
+      writer = new KafkaTopicWriter[IO](pool, id => Option.when(id == cluster)(connection), failingLogger)
+      deleted <- writer.delete(cluster, orders)
+      autoCreate <- writer.autoCreateEnabled(cluster)
+    } yield {
+      assertEquals(deleted, Left(TopicError.Forbidden("TopicAuthorization")))
+      assertEquals(autoCreate, None)
     }
   }
 }

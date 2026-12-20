@@ -3,6 +3,7 @@ package kui.topic.infrastructure
 import scala.annotation.tailrec
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
+import scala.util.Try
 
 import cats.effect.kernel.Async
 import cats.effect.syntax.all.*
@@ -166,9 +167,15 @@ final class KafkaTopicAdmin[F[_]: Async](
   private def listTopics(connection: ClusterConnection): F[Map[TopicName, Boolean]] =
     pool
       .run(connection, "listTopics") { admin =>
-        KafkaFutures
-          .fromFuture(Async[F].delay(admin.listTopics(new ListTopicsOptions().listInternal(true)).listings()))
-          .map(_.asScala.toList)
+        KafkaAdminSupport
+          .awaitOptionalFuture {
+            val result = admin.listTopics(new ListTopicsOptions().listInternal(true))
+            Option(result).flatMap(r => Option(r.namesToListings()))
+          }
+          .map(
+            _.flatMap(Option(_))
+              .fold(List.empty[org.apache.kafka.clients.admin.TopicListing])(_.values.asScala.toList)
+          )
       }
       .flatMap { listings =>
         val valid = Map.newBuilder[TopicName, Boolean]
@@ -217,11 +224,11 @@ final class KafkaTopicAdmin[F[_]: Async](
                     .map(_.map(name -> _))
                     .handleErrorWith { failure =>
                       if KafkaErrorMapper.suppressible(failure).isDefined then
-                        logger
-                          .debug(KafkaFutures.unwrap(failure))(
+                        safeLog(
+                          logger.debug(KafkaFutures.unwrap(failure))(
                             s"topic '${name.value}' could not be described and is reported as incomplete"
                           )
-                          .as(None)
+                        ).as(None)
                       else Async[F].raiseError(failure)
                     }
                 case Left(reason) =>
@@ -283,27 +290,37 @@ final class KafkaTopicAdmin[F[_]: Async](
     KafkaAdminSupport.runBatched(partitions, OffsetBatch)(
       runBatch = batch =>
         pool.run(connection, operation) { admin =>
-          KafkaFutures
-            .fromFuture(
-              Async[F].delay {
-                val request =
-                  new java.util.HashMap[TopicPartition, OffsetSpec](math.max(16, (batch.size * 4) / 3 + 1))
-                batch.foreach { partition =>
-                  val _ = request.put(partition, spec)
-                }
-                admin.listOffsets(request).all()
+          KafkaFutures.withPending(
+            acquire = Async[F].delay {
+              val request =
+                new java.util.HashMap[TopicPartition, OffsetSpec](math.max(16, (batch.size * 4) / 3 + 1))
+              batch.foreach { partition =>
+                val _ = request.put(partition, spec)
               }
-            )
-            .map(_.asScala.iterator.map { case (partition, info) => partition -> info.offset }.toList)
+              admin.listOffsets(request)
+            },
+            pending = result =>
+              Option(result).toList.flatMap(r =>
+                batch.flatMap(partition => Try(r.partitionResult(partition)).toOption)
+              )
+          ) { result =>
+            KafkaFutures
+              .fromFuture(Async[F].delay(result.all()))
+              .map(_.asScala.iterator.map { case (partition, info) => partition -> info.offset }.toList)
+          }
         },
       onAbort = (unwrapped, remaining) =>
-        logger.warn(unwrapped)(
-          s"cluster ${connection.id.value} did not answer $operation; " +
-            s"aborting remaining $remaining batch(es) so message counts will be absent"
+        safeLog(
+          logger.warn(unwrapped)(
+            s"cluster ${connection.id.value} did not answer $operation; " +
+              s"aborting remaining $remaining batch(es) so message counts will be absent"
+          )
         ),
       onBatchFailure = (unwrapped, _) =>
-        logger.warn(unwrapped)(
-          s"cluster ${connection.id.value} did not answer $operation; message counts will be absent"
+        safeLog(
+          logger.warn(unwrapped)(
+            s"cluster ${connection.id.value} did not answer $operation; message counts will be absent"
+          )
         )
     )
 
@@ -383,14 +400,18 @@ final class KafkaTopicAdmin[F[_]: Async](
     def brokerList: String = unreadable.toList.map(_.value).sorted.mkString(", ")
     abortCause match {
       case Some(cause) =>
-        logger.warn(KafkaFutures.unwrap(cause))(
-          s"cluster ${cluster.value} aborted describeLogDirs after a cluster-wide failure; " +
-            s"brokers $brokerList will report no size"
+        safeLog(
+          logger.warn(KafkaFutures.unwrap(cause))(
+            s"cluster ${cluster.value} aborted describeLogDirs after a cluster-wide failure; " +
+              s"brokers $brokerList will report no size"
+          )
         )
       case None if unreadable.nonEmpty =>
-        logger.warn(
-          s"cluster ${cluster.value} did not report log directories for brokers " +
-            s"$brokerList; the topics stored there will report no size"
+        safeLog(
+          logger.warn(
+            s"cluster ${cluster.value} did not report log directories for brokers " +
+              s"$brokerList; the topics stored there will report no size"
+          )
         )
       case None => Async[F].unit
     }
@@ -428,21 +449,24 @@ final class KafkaTopicAdmin[F[_]: Async](
       val resource = new ConfigResource(ConfigResource.Type.TOPIC, topic.value)
       val options = new DescribeConfigsOptions().includeSynonyms(true).includeDocumentation(true)
 
-      KafkaFutures
-        .fromFuture(Async[F].delay(admin.describeConfigs(List(resource).asJava, options).all()))
-        .map(_.asScala.get(resource).toList.flatMap(_.entries.asScala.toList.map(configEntry)))
+      KafkaAdminSupport
+        .awaitOptionalFuture {
+          val result = admin.describeConfigs(List(resource).asJava, options)
+          Option(result).flatMap(r => Option(r.values)).flatMap(map => Option(map.get(resource)))
+        }
+        .map(_.flatMap(Option(_)).toList.flatMap(_.entries.asScala.toList.map(configEntry)))
     }
 
   private def cleanupPolicy(connection: ClusterConnection, topic: TopicName): F[Option[String]] =
     describeConfigs(connection, topic)
       .map(_.find(_.name == CleanupPolicy).flatMap(_.value))
       .handleErrorWith { failure =>
-        logger
-          .debug(KafkaFutures.unwrap(failure))(
+        safeLog(
+          logger.debug(KafkaFutures.unwrap(failure))(
             s"cluster ${connection.id.value} could not read $CleanupPolicy for topic '${topic.value}'; " +
               "detail header will report none"
           )
-          .as(None)
+        ).as(None)
       }
 
   /** Every topic's `cleanup.policy`, batched, for the topics the batch could cover.
@@ -484,11 +508,11 @@ final class KafkaTopicAdmin[F[_]: Async](
                       .handleErrorWith { failure =>
                         if KafkaAdminSupport.isClusterWideAbort(failure) then Async[F].raiseError(failure)
                         else
-                          logger
-                            .debug(KafkaFutures.unwrap(failure))(
+                          safeLog(
+                            logger.debug(KafkaFutures.unwrap(failure))(
                               s"the cleanup policy of '${name.value}' could not be read; its row reports none"
                             )
-                            .as(None)
+                          ).as(None)
                       }
                   case Left(reason) =>
                     warnMalformedTopicNames(connection.id, "describeConfigs.batch", List(rawName -> reason))
@@ -498,14 +522,18 @@ final class KafkaTopicAdmin[F[_]: Async](
             }
             .map(_.flatten),
         onAbort = (unwrapped, remaining) =>
-          logger.warn(unwrapped)(
-            s"cluster ${connection.id.value} did not answer describeConfigs; " +
-              s"aborting remaining $remaining batch(es) so rows report no cleanup policy"
+          safeLog(
+            logger.warn(unwrapped)(
+              s"cluster ${connection.id.value} did not answer describeConfigs; " +
+                s"aborting remaining $remaining batch(es) so rows report no cleanup policy"
+            )
           ),
         onBatchFailure = (unwrapped, batchSize) =>
-          logger.debug(unwrapped)(
-            s"cluster ${connection.id.value} did not answer describeConfigs for a batch of " +
-              s"$batchSize topics; those rows report no cleanup policy"
+          safeLog(
+            logger.debug(unwrapped)(
+              s"cluster ${connection.id.value} did not answer describeConfigs for a batch of " +
+                s"$batchSize topics; those rows report no cleanup policy"
+            )
           )
       )
       .map(_._1)
@@ -528,13 +556,15 @@ final class KafkaTopicAdmin[F[_]: Async](
 
   private def warnMalformed(cluster: ClusterId, warnings: List[MalformedPartition]): F[Unit] =
     warnings.traverse_ { warning =>
-      logger.warn(
-        Map(
-          "cluster.id" -> cluster.value,
-          "topic" -> warning.topic.value,
-          "partition" -> warning.partitionId.toString
-        )
-      )(s"dropping malformed partition metadata reported by broker: ${warning.error.message}")
+      safeLog(
+        logger.warn(
+          Map(
+            "cluster.id" -> cluster.value,
+            "topic" -> warning.topic.value,
+            "partition" -> warning.partitionId.toString
+          )
+        )(s"dropping malformed partition metadata reported by broker: ${warning.error.message}")
+      )
     }
 
   private def warnMalformedTopicNames(
@@ -543,14 +573,18 @@ final class KafkaTopicAdmin[F[_]: Async](
       malformed: List[(Option[String], String)]
   ): F[Unit] =
     malformed.traverse_ { case (raw, reason) =>
-      logger.warn(
-        Map(
-          "cluster.id" -> cluster.value,
-          "operation" -> operation,
-          "topic.raw" -> sanitizeTopicDiagnostic(raw)
-        )
-      )(s"dropping malformed topic name reported by broker: $reason")
+      safeLog(
+        logger.warn(
+          Map(
+            "cluster.id" -> cluster.value,
+            "operation" -> operation,
+            "topic.raw" -> sanitizeTopicDiagnostic(raw)
+          )
+        )(s"dropping malformed topic name reported by broker: $reason")
+      )
     }
+
+  private def safeLog(write: => F[Unit]): F[Unit] = KafkaAdminSupport.safeLog(write)
 
   /** Resolves the cluster, runs the call, logs the original exception with its stack trace, and turns
     * anything thrown into a `TopicError`.

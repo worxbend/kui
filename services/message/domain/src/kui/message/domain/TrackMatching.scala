@@ -34,23 +34,24 @@ final class PreparedMatch private (matcher: TrackMatch, compiled: Option[Pattern
     * missing something.
     */
   def matches(record: DecodedRecord): Boolean = {
-    val subject: Option[String] =
+    val subjects: List[String] =
       matcher.source match {
-        case MatchSource.Value => Option.unless(record.value.absent)(record.value.text)
-        case MatchSource.Key => Option.unless(record.key.absent)(record.key.text)
-        case MatchSource.Header(name) => record.headers.find(_.key == name).map(_.value)
+        case MatchSource.Value => Option.unless(record.value.absent)(record.value.text).toList
+        case MatchSource.Key => Option.unless(record.key.absent)(record.key.text).toList
+        case MatchSource.Header(name) =>
+          record.headers.collect { case RenderedHeader(key, value) if key == name => value }
       }
 
     matcher.operator match {
-      case MatchOperator.Contains => subject.exists(_.contains(matcher.value))
-      case MatchOperator.NotContains => !subject.exists(_.contains(matcher.value))
-      case MatchOperator.Equals => subject.contains(matcher.value)
-      case MatchOperator.NotEquals => !subject.contains(matcher.value)
+      case MatchOperator.Contains => subjects.exists(_.contains(matcher.value))
+      case MatchOperator.NotContains => !subjects.exists(_.contains(matcher.value))
+      case MatchOperator.Equals => subjects.contains(matcher.value)
+      case MatchOperator.NotEquals => !subjects.contains(matcher.value)
       // A pattern that failed to compile cannot happen here — `TrackQuery.of` refuses the request — and is
       // still answered rather than thrown, because a matcher that threw would fail a scan at its millionth
       // record with the first 999,999 already delivered.
       case MatchOperator.Regex =>
-        compiled.exists(pattern => subject.exists(text => find(pattern, text)))
+        compiled.exists(pattern => subjects.exists(text => find(pattern, text)))
     }
   }
 

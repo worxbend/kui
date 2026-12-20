@@ -1,13 +1,11 @@
 package kui.serde.confluent
 
-import scala.util.control.NoStackTrace
-
 import cats.effect.Async
 import cats.syntax.all.*
 import com.networknt.schema.Schema as JsonSchemaDocument
 import io.circe.Json
 
-import kui.cache.BoundedCache
+import kui.cache.{BoundedCache, CacheStats, TypedBoundedCache}
 import kui.kernel.TopicName
 import kui.serde.*
 
@@ -66,21 +64,46 @@ object SchemaRegistrySerde {
       "and Protobuf all decode. Schemas are cached by id, which is safe because a registry never " +
       "reissues an id."
 
-  /** A schema that could not be parsed, carried through `BoundedCache.getOrLoad` as a failure so that it is
-    * shared with concurrent waiters but never stored.
-    */
-  final private class ParseError(val why: String)
-      extends RuntimeException("schema could not be parsed")
-      with NoStackTrace
+  def apply[F[_]: Async](
+      registry: SchemaRegistry[F],
+      parsed: TypedBoundedCache[F, java.lang.Integer, String, ParsedSchema]
+  ): Serde[F] = new Impl[F](registry, parsed)
 
+  /** Source/binary-compatible overload accepting a plain [[BoundedCache]]. Callers that want single-flight
+    * coalescing of typed parse errors should pass a [[TypedBoundedCache]] from [[BoundedCache.makeEither]].
+    */
   def apply[F[_]: Async](
       registry: SchemaRegistry[F],
       parsed: BoundedCache[F, java.lang.Integer, ParsedSchema]
-  ): Serde[F] = new Impl[F](registry, parsed)
+  ): Serde[F] = new Impl[F](registry, adaptCache(parsed))
+
+  private def adaptCache[F[_]: Async](
+      underlying: BoundedCache[F, java.lang.Integer, ParsedSchema]
+  ): TypedBoundedCache[F, java.lang.Integer, String, ParsedSchema] =
+    new TypedBoundedCache[F, java.lang.Integer, String, ParsedSchema] {
+      def get(key: java.lang.Integer): F[Option[ParsedSchema]] = underlying.get(key)
+      def getOrLoad(key: java.lang.Integer)(load: => F[ParsedSchema]): F[ParsedSchema] =
+        underlying.getOrLoad(key)(load)
+      def getOrLoadEither(key: java.lang.Integer)(
+          load: => F[Either[String, ParsedSchema]]
+      ): F[Either[String, ParsedSchema]] =
+        underlying.get(key).flatMap {
+          case Some(cached) => Async[F].pure(Right(cached))
+          case None =>
+            load.flatTap {
+              case Right(value) => underlying.put(key, value)
+              case Left(_) => Async[F].unit
+            }
+        }
+      def put(key: java.lang.Integer, value: ParsedSchema): F[Unit] = underlying.put(key, value)
+      def invalidate(key: java.lang.Integer): F[Unit] = underlying.invalidate(key)
+      def invalidateAll: F[Unit] = underlying.invalidateAll
+      def stats: F[CacheStats] = underlying.stats
+    }
 
   final private class Impl[F[_]: Async](
       registry: SchemaRegistry[F],
-      parsed: BoundedCache[F, java.lang.Integer, ParsedSchema]
+      parsed: TypedBoundedCache[F, java.lang.Integer, String, ParsedSchema]
   ) extends Serde[F]
       with SampleDetector {
 
@@ -254,19 +277,12 @@ object SchemaRegistrySerde {
       * parse is a schema whose failure text has to be re-derived if the registry is ever fixed, and caching
       * the failure would keep showing the old message after a corrected version was registered.
       *
-      * Read through `getOrLoad`, so a page of five hundred records naming one unseen schema id parses it once
-      * rather than once per concurrent record. A parse failure travels through the cache as a `ParseError` —
-      * which `BoundedCache` never stores — and comes back out as the `Left` it started as.
+      * Read through `getOrLoadEither`, so a page of five hundred records naming one unseen schema id parses
+      * it once rather than once per concurrent record while propagating parse failures as typed `Left` values
+      * without caching them.
       */
     private def parseAndCache(found: RegistrySchema): F[Either[String, ParsedSchema]] =
-      parsed
-        .getOrLoad(java.lang.Integer.valueOf(found.id))(
-          Async[F]
-            .delay(parseSchema(found))
-            .flatMap(_.fold(why => Async[F].raiseError[ParsedSchema](new ParseError(why)), _.pure[F]))
-        )
-        .map(_.asRight[String])
-        .recover { case failure: ParseError => Left(failure.why) }
+      parsed.getOrLoadEither(java.lang.Integer.valueOf(found.id))(Async[F].delay(parseSchema(found)))
 
     private def parseSchema(found: RegistrySchema): Either[String, ParsedSchema] =
       found.schemaType match {

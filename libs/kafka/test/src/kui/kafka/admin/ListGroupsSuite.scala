@@ -30,6 +30,7 @@ import kui.kernel.error.ErrorCode
 import kui.kernel.group.GroupState
 import kui.kernel.{ClusterId, GroupId}
 import kui.testkit.KuiIOSuite
+import kui.testkit.fakes.FailingStructuredLogger
 
 /** What `listGroups` does with what a cluster actually sends back.
   *
@@ -294,5 +295,23 @@ final class ListGroupsSuite extends KuiIOSuite {
           assert(listed.isComplete)
         case Left(error) => fail(s"expected a listing, got $error")
       }
+  }
+
+  test("listGroups survives a failing logger on both normal and filter-downgrade paths") {
+    val failingLog = new FailingStructuredLogger[IO](new IllegalStateException("appender down"))
+
+    for {
+      normal <- KafkaGroupAdmin[IO](StubAdmin.pool(admin(List(stable, empty))), Some(failingLog))
+        .listGroups(connection, Set.empty)
+      downgradePool <- StubAdmin.failingOnce(
+        new UnsupportedVersionException("no state filter"),
+        admin(List(stable, empty))
+      )
+      downgraded <- KafkaGroupAdmin[IO](downgradePool, Some(failingLog))
+        .listGroups(connection, Set(GroupState.Empty))
+    } yield {
+      assertEquals(normal.map(_.groups.map(_.groupId.value)), Right(List("audit", "orders")))
+      assertEquals(downgraded.map(_.groups.map(_.groupId.value)), Right(List("audit")))
+    }
   }
 }

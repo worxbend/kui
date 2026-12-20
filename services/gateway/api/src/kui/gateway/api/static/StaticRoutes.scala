@@ -296,7 +296,7 @@ object StaticRoutes {
     * for a KUI route — except `html`, which is excluded so that a hand-typed `/ui/index.html` still reaches
     * the shell.
     */
-  private def namesAnAsset(name: String): Boolean =
+  private[static] def namesAnAsset(name: String): Boolean =
     extensionOf(name).exists(extension => extension != "html" && ContentTypes.contains(extension))
 
   /** The path segments a request is safe to resolve against the classpath, or `None` when it is not.
@@ -328,7 +328,7 @@ object StaticRoutes {
       finally stream.close()
     }
 
-  private def contentTypeOf(name: String): String =
+  private[static] def contentTypeOf(name: String): String =
     extensionOf(name).flatMap(ContentTypes.get).getOrElse {
       // A name this table has never heard of. `URLConnection`'s platform-dependent guess is still better
       // than always answering `application/octet-stream`, which would make an image in an unlisted format
@@ -437,7 +437,7 @@ object StaticRoutes {
   private def stripWeak(candidate: String): String =
     if candidate.startsWith("W/") then candidate.substring(2) else candidate
 
-  private def extensionOf(name: String): Option[String] =
+  private[static] def extensionOf(name: String): Option[String] =
     Option.when(name.contains('.'))(name.substring(name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT))
 
   /** What a path with no matching file resolves to: the shell, so Waypoint can decide what the path means, or

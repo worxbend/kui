@@ -129,10 +129,11 @@ object PurgeUseCase {
           )
           plan = PurgePlan.of(topic, planned, None, now)
           _ <- EitherT.fromEither[F](
-            // A token over no partitions is a plan for a topic that was already empty. Applying it would
-            // ask Kafka to delete nothing, which is a call that can still fail and can never help.
+            // A token over no partitions or only zero-width partitions is a plan for a topic that was
+            // already empty. Applying it would ask Kafka to delete nothing, which is a call that can still
+            // fail and can never help.
             Either.cond(
-              planned.nonEmpty,
+              !plan.isNoOp,
               (),
               ApplicationError.Refused(
                 ErrorCode.InvalidState,
@@ -140,6 +141,7 @@ object PurgeUseCase {
               ): KuiError
             )
           )
+          nonEmptyPartitions = plan.partitions.filterNot(_.isEmpty)
           result <- EitherT(
             guard.guard(
               principal = principal,
@@ -150,9 +152,9 @@ object PurgeUseCase {
               // is the question this trail exists to answer. No record content: an audit log is read
               // by more people than the topic it describes (ADR-023).
               detail = Map(
-                "partitions" -> planned.size.toString,
+                "partitions" -> plan.deletions.size.toString,
                 "records" -> plan.records.toString,
-                "deletedBefore" -> planned
+                "deletedBefore" -> nonEmptyPartitions
                   .sortBy(_.partition.value)
                   .map(one => s"${one.partition.value}:${one.deleteBefore.value}")
                   .mkString(",")

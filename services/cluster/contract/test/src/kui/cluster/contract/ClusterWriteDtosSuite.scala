@@ -109,6 +109,41 @@ final class ClusterWriteDtosSuite extends FunSuite {
     assertEquals(roundTripped, Right(withSecrets))
   }
 
+  test("encoding properties is deterministic regardless of Map insertion order") {
+    val smallUnsorted = request.copy(
+      properties = Map(
+        "z.prop" -> "4",
+        "a.prop" -> "1",
+        "m.prop" -> "3",
+        "b.prop" -> "2"
+      )
+    )
+    val smallSorted = request.copy(
+      properties = Map(
+        "a.prop" -> "1",
+        "b.prop" -> "2",
+        "m.prop" -> "3",
+        "z.prop" -> "4"
+      )
+    )
+    assertEquals(smallUnsorted, smallSorted)
+    assertEquals(smallUnsorted.asJson.noSpaces, smallSorted.asJson.noSpaces)
+    assertEquals(
+      smallUnsorted.asJson.hcursor.downField("properties").keys.map(_.toList),
+      Some(List("a.prop", "b.prop", "m.prop", "z.prop"))
+    )
+
+    val entries = (1 to 10).map(i => f"prop.$i%02d" -> s"val-$i").toList
+    val forward = request.copy(properties = entries.toMap)
+    val reverse = request.copy(properties = entries.reverse.toMap)
+    assertEquals(forward, reverse)
+    assertEquals(forward.asJson.noSpaces, reverse.asJson.noSpaces)
+    assertEquals(
+      forward.asJson.hcursor.downField("properties").keys.map(_.toList),
+      Some(entries.map(_._1))
+    )
+  }
+
   test("the write reads back the internal profile, on the internal channel and nowhere else") {
     // In M1 this asserted that the response had no field a credential could travel back in. ADR-046
     // changed that: the write endpoint is on `/internal/v1`, it answers with the same credential-bearing

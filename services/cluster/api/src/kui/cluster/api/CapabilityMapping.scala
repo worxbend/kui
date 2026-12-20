@@ -66,10 +66,12 @@ object CapabilityMapping {
 
   /** The reason a cluster is degraded, for the entry that carries one. `None` when it is not degraded. */
   def reasonOf(report: ClusterCapabilityReport): Option[String] =
-    report.state match {
-      case ApplicationCapabilityState.Available => None
-      case ApplicationCapabilityState.Degraded(reason) => Some(reason)
-    }
+    if !report.configured then None
+    else
+      report.state match {
+        case ApplicationCapabilityState.Available => None
+        case ApplicationCapabilityState.Degraded(reason) => Some(reason)
+      }
 
   /** The `degraded` discriminator, read off the enum rather than typed out.
     *
@@ -87,8 +89,10 @@ object CapabilityMapping {
       .define[ClusterCapabilityReport, ClusterCapability]
       .withFieldComputed(_.status, statusOf)
       // `name` is a field on both sides and Chimney copies it; `reason` is computed, because on this
-      // side it lives inside the state rather than beside it.
+      // side it lives inside the state rather than beside it; `features` is sorted for deterministic wire
+      // order regardless of Scala `Set` iteration order.
       .withFieldComputed(_.reason, reasonOf)
+      .withFieldComputed(_.features, _.features.toList.sorted)
       .buildTransformer
 
   /** The document `GET /capabilities` answers with.

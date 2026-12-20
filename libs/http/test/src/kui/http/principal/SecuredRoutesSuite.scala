@@ -5,6 +5,7 @@ import java.time.Instant
 
 import scala.jdk.CollectionConverters.*
 
+import cats.data.NonEmptyList
 import cats.effect.{IO, Ref}
 import cats.syntax.all.*
 import fs2.Stream
@@ -29,7 +30,7 @@ import kui.contracts.rbac.{EndpointAuthorization, ResourceRequirement}
 import kui.contracts.{ErrorEnvelope, KuiEndpoint}
 import kui.http.ErrorInterceptor
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
-import kui.kernel.{ClusterId, RoleName, ServiceId, UserName}
+import kui.kernel.{ClusterId, RoleName, Secret, ServiceId, UserName}
 import kui.observability.{Correlation, MetricNames}
 import kui.security.*
 import kui.security.rbac.*
@@ -905,6 +906,163 @@ final class SecuredRoutesSuite extends CatsEffectSuite {
       IO {
         assert(visible("payments.orders"))
         assert(!visible("secrets.payroll"))
+      }
+    }
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Pre-body verification on bodied routes (withBody / withBodyAuthorized)
+  // -----------------------------------------------------------------------------------------------
+
+  test(
+    "withBody rejects forged, unknown-kid, bad-signature, wrong-audience, and expired tokens before body decoding"
+  ) {
+    val activeKeyBytes = "0123456789abcdef0123456789abcdef".getBytes(StandardCharsets.UTF_8)
+    val wrongKeyBytes = "fedcba9876543210fedcba9876543210".getBytes(StandardCharsets.UTF_8)
+    val issuer = "kui-gateway"
+
+    val verifierCodec = JwsPrincipalCodec
+      .make[IO](NonEmptyList.one(SigningKey("k1", Secret(activeKeyBytes), Instant.EPOCH)), issuer)
+      .fold(w => fail(w.message), identity)
+    val unknownKidCodec = JwsPrincipalCodec
+      .make[IO](NonEmptyList.one(SigningKey("k-unknown", Secret(activeKeyBytes), Instant.EPOCH)), issuer)
+      .fold(w => fail(w.message), identity)
+    val wrongSecretSameKidCodec = JwsPrincipalCodec
+      .make[IO](NonEmptyList.one(SigningKey("k1", Secret(wrongKeyBytes), Instant.EPOCH)), issuer)
+      .fold(w => fail(w.message), identity)
+
+    def signWith(
+        codec: PrincipalCodec[IO],
+        audience: ServiceId,
+        issuedAt: Instant,
+        expiresAt: Instant,
+        digest: RequestDigest
+    ): IO[SignedPrincipal] =
+      codec.sign(
+        PrincipalClaims(
+          subject = UserName.unsafe("operator"),
+          roles = Set(ReaderRole),
+          kind = PrincipalKind.Session,
+          sessionRef = None,
+          issuedAt = issuedAt,
+          expiresAt = expiresAt,
+          audience = audience,
+          requestDigest = digest
+        )
+      )
+
+    def runCase(headerValue: String, expectedReason: String): IO[Unit] =
+      withTestkit { (testkit, counter, logger) =>
+        val corrId = s"corr-prebody-${expectedReason.replace('_', '-')}"
+        val secured = new SecuredRoutes[IO](verifierCodec, Service, counter, logger)
+        val interceptors = PrincipalInterceptor.interceptor[IO](logger, counter) ::
+          ErrorInterceptor.interceptors[IO](logger)
+        for {
+          invocations <- Ref.of[IO, Int](0)
+          backend = TapirStreamStubInterpreter[IO, Fs2Streams[IO]](
+            interceptors,
+            StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]])
+          )
+            .whenServerEndpointsRunLogic(
+              List(
+                secured.withBody(echoEndpoint)(SecuredRoutes.bodyBytes[Echo]) { _ => input =>
+                  invocations.update(_ + 1).as(input.asRight[KuiError])
+                }
+              )
+            )
+            .backend()
+          response <- basicRequest
+            .post(Uri.unsafeParse(s"http://message$Path"))
+            .header(KuiEndpoint.PrincipalHeader, headerValue)
+            .header(Correlation.HeaderName, corrId)
+            .header("Content-Type", "application/json")
+            .body("""{not valid json at all""")
+            .response(asStringAlways)
+            .send(backend)
+          calls <- invocations.get
+          rejections <- rejectionCounts(testkit)
+          logs <- logger.entries
+        } yield {
+          assertEquals(
+            response.code.code,
+            401,
+            s"$expectedReason returned ${response.code}: ${response.body}"
+          )
+          assertEquals(code(response), Some("KUI-UNAUTHENTICATED"))
+          assertEquals(messageOf(response), Some("Unauthenticated"))
+          assertEquals(response.header(Correlation.HeaderName), Some(corrId))
+          assertEquals(calls, 0, s"handler logic must not run for $expectedReason")
+          assertEquals(
+            rejections,
+            Map(expectedReason -> 1L),
+            s"expected single rejection for $expectedReason"
+          )
+          val warns = logs.filter(_.level == "warn")
+          assertEquals(warns.size, 1, s"expected single warn log for $expectedReason: $warns")
+          assertEquals(warns.head.context.get(MetricNames.Attr.Reason), Some(expectedReason))
+        }
+      }
+
+    for {
+      now <- IO.realTimeInstant
+      bodyDigest = bound(Echo("orders"))
+      unknownKid <- signWith(unknownKidCodec, Service, now, now.plusSeconds(60L), bodyDigest)
+      badSig <- signWith(wrongSecretSameKidCodec, Service, now, now.plusSeconds(60L), bodyDigest)
+      wrongAud <- signWith(verifierCodec, ServiceId.unsafe("topic"), now, now.plusSeconds(60L), bodyDigest)
+      expired <- signWith(verifierCodec, Service, Instant.EPOCH, Instant.EPOCH.plusSeconds(60L), bodyDigest)
+      _ <- runCase("x", "malformed")
+      _ <- runCase(unknownKid.value, "unknown_key_id")
+      _ <- runCase(badSig.value, "bad_signature")
+      _ <- runCase(wrongAud.value, "wrong_audience")
+      _ <- runCase(expired.value, "expired")
+    } yield ()
+  }
+
+  test("withBodyAuthorized rejects forged token before decoding invalid body while valid token gets 400") {
+    val reqPath = s"/internal/v1/clusters/${Cluster.value}/topics"
+
+    withTestkit { (testkit, counter, logger) =>
+      val secured = new SecuredRoutes[IO](PrincipalCodec.unsigned[IO], Service, counter, logger)
+      val interceptors = PrincipalInterceptor.interceptor[IO](logger, counter) ::
+        ErrorInterceptor.interceptors[IO](logger)
+      val backend = TapirStreamStubInterpreter[IO, Fs2Streams[IO]](
+        interceptors,
+        StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]])
+      )
+        .whenServerEndpointsRunLogic(
+          List(
+            secured.withBodyAuthorized(createTopicEndpoint)(input => SecuredRoutes.bodyBytes(input._2))(
+              input => Map("name" -> List(input._2.text))
+            ) { _ => input =>
+              input._2.asRight[KuiError].pure[IO]
+            }
+          )
+        )
+        .backend()
+
+      for {
+        validToken <- token(RequestDigests.of("POST", reqPath, SecuredRoutes.bodyBytes(Echo("orders"))))
+        forgedResp <- basicRequest
+          .post(Uri.unsafeParse(s"http://message$reqPath"))
+          .header(KuiEndpoint.PrincipalHeader, "forged-not-json")
+          .header("Content-Type", "application/json")
+          .body("""{"unexpected": 123}""")
+          .response(asStringAlways)
+          .send(backend)
+        authedInvalidBody <- basicRequest
+          .post(Uri.unsafeParse(s"http://message$reqPath"))
+          .header(KuiEndpoint.PrincipalHeader, validToken.value)
+          .header("Content-Type", "application/json")
+          .body("""{"unexpected": 123}""")
+          .response(asStringAlways)
+          .send(backend)
+        rejections <- rejectionCounts(testkit)
+      } yield {
+        assertEquals(forgedResp.code.code, 401)
+        assertEquals(code(forgedResp), Some("KUI-UNAUTHENTICATED"))
+        assertEquals(authedInvalidBody.code.code, 400)
+        assertEquals(code(authedInvalidBody), Some("KUI-VALIDATION"))
+        assertEquals(rejections, Map("malformed" -> 1L))
       }
     }
   }

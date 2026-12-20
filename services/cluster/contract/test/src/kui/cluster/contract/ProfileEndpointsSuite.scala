@@ -238,6 +238,65 @@ final class ProfileEndpointsSuite extends ScalaCheckSuite {
     }
   }
 
+  test("clusterProfileDecoderRequiresExplicitReadOnlyField") {
+    val withoutReadOnly = profile.asJson.mapObject(_.remove("readOnly"))
+    val decoded = withoutReadOnly.as[ClusterProfileDto]
+    assert(decoded.isLeft, s"omitting readOnly must fail decoding, got $decoded")
+
+    val readOnlyTrue = profile.copy(readOnly = true)
+    assertEquals(readOnlyTrue.asJson.as[ClusterProfileDto], Right(readOnlyTrue))
+  }
+
+  test("clusterProfileAndChangeDecodersRejectNegativeVersionsAndAcceptZero") {
+    val zeroProfile = profile.copy(version = 0L)
+    assertEquals(zeroProfile.asJson.as[ClusterProfileDto], Right(zeroProfile))
+
+    val zeroChange = change.copy(version = 0L)
+    assertEquals(zeroChange.asJson.as[ClusterChangeDto], Right(zeroChange))
+
+    List(-1L, -42L, Long.MinValue).foreach { negative =>
+      val badProfile = profile.asJson.mapObject(_.add("version", Json.fromLong(negative)))
+      assert(badProfile.as[ClusterProfileDto].isLeft, s"expected Left for profile version=$negative")
+
+      val badChange = change.asJson.mapObject(_.add("version", Json.fromLong(negative)))
+      assert(badChange.as[ClusterChangeDto].isLeft, s"expected Left for change version=$negative")
+    }
+  }
+
+  test("isCurrentMatchesCommaSeparatedEtagListsAndRejectsMalformedOrWildcardHeaders") {
+    assert(ProfileResult.isCurrent(Some("\"6\", \"7\""), 7L))
+    assert(ProfileResult.isCurrent(Some("\"6\", \"7\""), 6L))
+    assert(ProfileResult.isCurrent(Some("  \"5\" , W/\"7\" , \"8\"  "), 7L))
+    assert(ProfileResult.isCurrent(Some("6, 7"), 7L))
+    assert(ProfileResult.isCurrent(Some("W/7"), 7L))
+    assert(!ProfileResult.isCurrent(Some("\"6\", \"8\""), 7L))
+
+    val rejected = List(
+      "",
+      "   ",
+      "*",
+      " * ",
+      "*, \"7\"",
+      "\"7\", *",
+      "\"\"",
+      "\"",
+      "\"7",
+      "7\"",
+      "\"\"7\"\"",
+      "\"1\"2\"",
+      "W/\"7",
+      "W/\"\"7\"\"",
+      "w/\"7\"",
+      "W/W/\"7\"",
+      "\"a,7,b\"",
+      "\"1\"2\", \"7\""
+    )
+    rejected.foreach { header =>
+      assert(!ProfileResult.isCurrent(Some(header), 7L), s"expected false for header '$header' on v7")
+      assert(!ProfileResult.isCurrent(Some(header), 12L), s"expected false for header '$header' on v12")
+    }
+  }
+
   test("the profile endpoint is not in the list the gateway turns into public routes") {
     // ADR-043: a service calls another service's contract directly, one hop. Publishing the profile at
     // /api/v1 as well would add a browser-reachable surface with no browser consumer.

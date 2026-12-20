@@ -54,13 +54,14 @@ final class SearchSuite extends CatsEffectSuite {
       subjects: List[String] = Nil,
       routed: Set[ServiceId] = allThree,
       down: Set[ServiceId] = Set.empty,
+      behaviours: Map[ServiceId, Behaviour] = Map.empty,
       clusterListDown: Boolean = false
   )(check: (GatewayTestServer.Running, IO[List[Call]]) => IO[Unit]): IO[Unit] =
     Ref.of[IO, List[Call]](Nil).flatMap { calls =>
       val data = Data(clusters, topics, groups, subjects)
 
       def behaviour(service: ServiceId): Behaviour =
-        if down.contains(service) then Behaviour.Down else Behaviour.Answers
+        behaviours.getOrElse(service, if down.contains(service) then Behaviour.Down else Behaviour.Answers)
 
       def stub(service: ServiceId) = SearchRig.client(service, data, calls, behaviour(service))
 
@@ -494,6 +495,69 @@ final class SearchSuite extends CatsEffectSuite {
         peak > 1 && peak <= SearchUseCase.MaxFanOutConcurrency,
         s"search fan-out peak $peak must be bounded by ${SearchUseCase.MaxFanOutConcurrency}"
       )
+    }
+  }
+
+  test("stale topic and consumer sections keep their matching rows and leave partial empty") {
+    serve(
+      topics = List("orders.v1"),
+      groups = List("orders-consumer"),
+      subjects = List("orders-value"),
+      behaviours = Map(
+        SearchRig.TopicService -> Behaviour.Stale,
+        SearchRig.ConsumerService -> Behaviour.Stale
+      )
+    ) { (server, _) =>
+      server.get("/api/v1/search?q=orders").map { response =>
+        assertEquals(response.code.code, 200, response.body)
+        val answer = answerOf(response.body)
+        assertEquals(answer.partial, Nil)
+        assertEquals(answer.results.topics.map(_.name.value), List("orders.v1"))
+        assertEquals(answer.results.groups.map(_.groupId.value), List("orders-consumer"))
+        assertEquals(answer.results.subjects.map(_.subject.value), List("orders-value"))
+      }
+    }
+  }
+
+  test("inner Unavailable, Forbidden, and NotConfigured sections surface the service in partial") {
+    val nonDataModes = List(Behaviour.Unavailable, Behaviour.Forbidden, Behaviour.NotConfigured)
+
+    nonDataModes.foldLeft(IO.unit) { (acc, mode) =>
+      acc *>
+        serve(
+          topics = List("orders.v1"),
+          groups = List("orders-consumer"),
+          subjects = List("orders-value"),
+          behaviours = Map(SearchRig.TopicService -> mode)
+        ) { (server, _) =>
+          server.get("/api/v1/search?q=orders").map { response =>
+            assertEquals(response.code.code, 200, s"topic $mode: ${response.body}")
+            val answer = answerOf(response.body)
+            assertEquals(answer.partial, List(SearchRig.TopicService), s"topic $mode")
+            assertEquals(answer.results.topics, Nil, s"topic $mode")
+            assertEquals(answer.results.groups.map(_.groupId.value), List("orders-consumer"), s"topic $mode")
+            assertEquals(answer.results.subjects.map(_.subject.value), List("orders-value"), s"topic $mode")
+          }
+        } *>
+        serve(
+          topics = List("orders.v1"),
+          groups = List("orders-consumer"),
+          subjects = List("orders-value"),
+          behaviours = Map(SearchRig.ConsumerService -> mode)
+        ) { (server, _) =>
+          server.get("/api/v1/search?q=orders").map { response =>
+            assertEquals(response.code.code, 200, s"consumer $mode: ${response.body}")
+            val answer = answerOf(response.body)
+            assertEquals(answer.partial, List(SearchRig.ConsumerService), s"consumer $mode")
+            assertEquals(answer.results.topics.map(_.name.value), List("orders.v1"), s"consumer $mode")
+            assertEquals(answer.results.groups, Nil, s"consumer $mode")
+            assertEquals(
+              answer.results.subjects.map(_.subject.value),
+              List("orders-value"),
+              s"consumer $mode"
+            )
+          }
+        }
     }
   }
 }

@@ -26,6 +26,7 @@ enum ConfigSource {
 }
 
 object ConfigSource {
+  given Ordering[ConfigSource] = Ordering.by(_.ordinal)
   given CanEqual[ConfigSource, ConfigSource] = CanEqual.derived
 }
 
@@ -33,6 +34,7 @@ object ConfigSource {
 final case class ConfigSynonym(name: String, value: Option[String], source: ConfigSource)
 
 object ConfigSynonym {
+  given Ordering[ConfigSynonym] = Ordering.by(s => (s.name, s.value, s.source))
   given CanEqual[ConfigSynonym, ConfigSynonym] = CanEqual.derived
 }
 
@@ -54,6 +56,11 @@ final case class ConfigEntry(
 )
 
 object ConfigEntry {
-  given Ordering[ConfigEntry] = Ordering.by(_.name)
+  given Ordering[ConfigEntry] = {
+    given Ordering[List[ConfigSynonym]] = Ordering.Implicits.seqOrdering[List, ConfigSynonym]
+    Ordering.by(e =>
+      (e.name, e.value, e.source, e.isSensitive, e.isReadOnly, e.isDefault, e.documentation, e.synonyms)
+    )
+  }
   given CanEqual[ConfigEntry, ConfigEntry] = CanEqual.derived
 }

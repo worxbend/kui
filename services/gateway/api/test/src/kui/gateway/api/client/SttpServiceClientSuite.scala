@@ -490,11 +490,8 @@ final class SttpServiceClientSuite extends CatsEffectSuite {
       val cause = refused.left.toOption.collect { case InfrastructureError.Unreachable(_, why) => why }
 
       assertEquals(refused.left.map(_.code), Left(ErrorCode.UpstreamUnavailable), refused.toString)
-      assert(cause.exists(_.contains("refused by the URL policy")), refused.toString)
-      assert(
-        cause.exists(_.contains("a loopback address is only allowed in development")),
-        refused.toString
-      )
+      assertEquals(cause, Some("refused by the URL policy"), refused.toString)
+      assert(!cause.exists(_.contains("127.0.0.1")), s"refusal cause must not leak target address: $refused")
       // Refused before a connection is attempted: the stub records every request that reaches it, and the
       // policy check runs in front of the transport rather than after a failed dial.
       assertEquals(afterRefusal, Nil, "the refused call still reached the upstream")

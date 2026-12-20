@@ -1152,6 +1152,168 @@ final class MetricsWiringSuite extends KuiIOSuite {
 
     authCheck *> tlsCheck
   }
+
+  test("MetricsWiring.queryClientFor sizes HttpTls pool from maxConcurrentQueries beyond default 10") {
+    val highSettings = querySettings(SafeUrl.unsafe("http://127.0.0.1:1/prometheus")).copy(
+      maxConcurrentQueries = 32
+    )
+    val lowSettings = querySettings(SafeUrl.unsafe("http://127.0.0.1:1/prometheus")).copy(
+      maxConcurrentQueries = 1
+    )
+    assertEquals(MetricsWiring.queryTransportCapacity(highSettings), (32, 32))
+    assertEquals(MetricsWiring.queryTransportCapacity(lowSettings), (1, 2))
+
+    // Behavioral proof: 12 concurrent queries must all reach the server simultaneously before any reply is
+    // written. An undersized default pool of 10 connections would deadlock/timeout at the barrier.
+    val concurrency = 12
+    val body =
+      """{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[0,"1"]}]}}"""
+    val barrierServer: Resource[IO, SafeUrl] =
+      Resource
+        .make(
+          IO.blocking {
+            val arrived = new CountDownLatch(concurrency)
+            val closed = new CountDownLatch(1)
+            val server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+            val executor = Executors.newCachedThreadPool()
+            server.setExecutor(executor)
+            server.createContext(
+              "/",
+              (exchange: HttpExchange) =>
+                try {
+                  arrived.countDown()
+                  val _ = arrived.await(5L, TimeUnit.SECONDS)
+                  if closed.getCount > 0L then {
+                    val bytes = body.getBytes(StandardCharsets.UTF_8)
+                    exchange.getResponseHeaders.add("Content-Type", "application/json")
+                    exchange.sendResponseHeaders(200, bytes.length.toLong)
+                    exchange.getResponseBody.write(bytes)
+                  }
+                } finally exchange.close()
+            )
+            server.start()
+            (server, executor, closed)
+          }
+        )((server, executor, closed) =>
+          IO.blocking {
+            closed.countDown()
+            server.stop(0)
+            val _ = executor.shutdownNow()
+          }
+        )
+        .map((server, _, _) => SafeUrl.unsafe(s"http://127.0.0.1:${server.getAddress.getPort}/prometheus"))
+
+    for {
+      log <- FakeStructuredLogger[IO]
+      results <- barrierServer.use { url =>
+        val settings = querySettings(url).copy(
+          callTimeout = 5.seconds,
+          maxConcurrentQueries = concurrency
+        )
+        val metrics = MetricsConfig.Default.copy(sources = Map(quickstart -> settings))
+        Resource
+          .eval(MeterProvider.noop[IO].get("kui.metrics"))
+          .flatMap(meter =>
+            MetricsWiring.queryClients[IO](
+              List(cluster(quickstart)),
+              metrics,
+              UrlPolicy.Dev,
+              Telemetry.noop[IO],
+              meter,
+              log
+            )
+          )
+          .use { clients =>
+            val client = clients(quickstart)
+            val at = Instant.parse("2026-09-20T12:00:00Z")
+            (0 until concurrency).toList.parTraverse(i => client.probe(at.plusSeconds(i.toLong)))
+          }
+      }
+    } yield {
+      assertEquals(results.size, concurrency)
+      assert(results.forall(_.isRight), results.toString)
+    }
+  }
+
+  test(
+    "MetricsWiring.queryClientFor wires OAuth through UpstreamCredentials.resilientResource with breaker"
+  ) {
+    val issuerHits = new AtomicInteger(0)
+    val failingIssuer: Resource[IO, SafeUrl] =
+      Resource
+        .make(
+          IO.blocking {
+            val server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+            val executor = Executors.newCachedThreadPool()
+            server.setExecutor(executor)
+            server.createContext(
+              "/",
+              (exchange: HttpExchange) =>
+                try {
+                  val _ = issuerHits.incrementAndGet()
+                  val bytes = """{"error":"server_error"}""".getBytes(StandardCharsets.UTF_8)
+                  exchange.getResponseHeaders.add("Content-Type", "application/json")
+                  exchange.sendResponseHeaders(500, bytes.length.toLong)
+                  exchange.getResponseBody.write(bytes)
+                } finally exchange.close()
+            )
+            server.start()
+            (server, executor)
+          }
+        )((server, executor) =>
+          IO.blocking {
+            server.stop(0)
+            val _ = executor.shutdownNow()
+          }
+        )
+        .map((server, _) => SafeUrl.unsafe(s"http://127.0.0.1:${server.getAddress.getPort}/oauth/token"))
+
+    for {
+      log <- FakeStructuredLogger[IO]
+      observed <- (
+        exporter(_ => """{"status":"success","data":{"resultType":"vector","result":[]}}"""),
+        failingIssuer
+      ).tupled.use { case (prom, issuerUrl) =>
+        val settings = querySettings(
+          prom.url,
+          UpstreamAuthConfig.OAuth(issuerUrl, "kui", Secret("secret"), None)
+        )
+        val metrics = MetricsConfig.Default.copy(sources = Map(quickstart -> settings))
+        Resource
+          .eval(MeterProvider.noop[IO].get("kui.metrics"))
+          .flatMap(meter =>
+            MetricsWiring.queryClients[IO](
+              List(cluster(quickstart)),
+              metrics,
+              UrlPolicy.Dev,
+              Telemetry.noop[IO],
+              meter,
+              log
+            )
+          )
+          .use { clients =>
+            val client = clients(quickstart)
+            val at = Instant.parse("2026-09-20T12:00:00Z")
+            // Default UpstreamConfig failureThreshold = 5; 6th call must be short-circuited by breaker.
+            (0 until 6).toList.traverse(i => client.probe(at.plusSeconds(i.toLong)))
+          }
+      }
+      entries <- log.entries
+    } yield {
+      assertEquals(observed.size, 6)
+      assert(observed.forall(_.isLeft), observed.toString)
+      assertEquals(
+        issuerHits.get(),
+        5,
+        "OAuth token client must trip its circuit breaker after 5 failures instead of dialing again"
+      )
+      val expectedTokenUpstream = MetricsWiring.queryTokenUpstreamName(quickstart)
+      assert(
+        entries.exists(e => e.message.contains(s"circuit for $expectedTokenUpstream is now open")),
+        entries.map(_.message).toString
+      )
+    }
+  }
 }
 
 final private class RecordingJavaMeter(

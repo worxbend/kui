@@ -397,7 +397,7 @@ object AdminClientPool {
       }
 
     private def logged(write: Logger[F] => F[Unit]): F[Unit] =
-      log.fold(Async[F].unit)(write)
+      log.fold(Async[F].unit)(logger => Async[F].defer(write(logger)).attempt.void)
   }
 
 }

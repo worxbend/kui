@@ -13,7 +13,6 @@ import scala.util.matching.Regex
 import cats.data.{NonEmptyList, Validated, ValidatedNel}
 import cats.effect.kernel.Async
 import cats.syntax.all.*
-import ciris.{ConfigError, ConfigKey, ConfigValue}
 import io.circe.Json
 
 import kui.kernel.cluster.BootstrapServers
@@ -22,8 +21,9 @@ import kui.kernel.{Host, Port, PositiveInt, Secret}
 /** Shared configuration layering, field decoding, primitive readers, and upstream HTTP auth decoding.
   *
   * Internal to `libs/config`: every section decoder (`StoreConfigSection`, `MetricsConfigSection`,
-  * `TopicsAndAlertsConfigSection`, `ClusterConfigSection`, and `KuiConfigSource`) builds on these primitives
-  * so precedence, redaction, and error formatting are consistent everywhere.
+  * `TopicsAndAlertsConfigSection`, `ProfileClientConfigSection`, `ClusterConfigSection`, and
+  * `KuiConfigSource`) builds on these primitives so precedence, redaction, and error formatting are
+  * consistent everywhere.
   */
 private[config] object ConfigLayers {
 
@@ -97,7 +97,16 @@ private[config] object ConfigLayers {
       fromCli.toList ++ fromEnv.toList ++ fromFiles
     }
 
-    def first(key: String): Option[(ConfigSourceName, String)] = candidates(key).headOption
+    def first(key: String): Option[(ConfigSourceName, String)] =
+      cli
+        .get(key)
+        .map(ConfigSourceName.Cli -> _)
+        .orElse(env.get(Layers.envName(key)).map(ConfigSourceName.Env -> _))
+        .orElse(
+          files.reverseIterator
+            .flatMap(document => Layers.at(document.json, key).map(ConfigSourceName.File(document.path) -> _))
+            .nextOption()
+        )
 
     /** Keys that exist under `prefix` in any layer, used to discover map and list members whose names the
       * model cannot know in advance (the configured services, the signing keys).
@@ -273,74 +282,50 @@ private[config] object ConfigLayers {
       default: A
   ): Field[A] = Field(key, expectation, read, Some(default))
 
-  def read[F[_]: Async, A](field: Field[A], layers: Layers): F[Problems[A]] =
-    chain(field, layers).attempt[F].map {
-      case Right(value) => value.validNel
-      case Left(_) => problemFor(field, layers).invalidNel
-    }
-
-  private def chain[A](field: Field[A], layers: Layers): ConfigValue[ciris.Effect, A] = {
-    val key = ConfigKey(field.key)
-    val start: ConfigValue[ciris.Effect, A] =
-      field.fallback.fold(ConfigValue.failed[A](ConfigError(s"${field.key} is required")))(
-        ConfigValue.default(_)
-      )
-
-    layers.candidates(field.key).foldRight(start) { case ((_, raw), next) =>
-      val leaf = field.read(raw) match {
-        case Right(value) => ConfigValue.loaded(key, value)
-        case Left(problem) => ConfigValue.failed[A](ConfigError(problem))
-      }
-      leaf.or(next)
-    }
-  }
-
-  private def problemFor[A](field: Field[A], layers: Layers): ConfigProblem =
+  def readPure[A](field: Field[A], layers: Layers): Problems[A] =
     layers.first(field.key) match {
       case Some((source, raw)) =>
-        val shown = if field.secret then Secret.Redacted else s"'${SafeUrl.redactUserInfo(raw)}'"
-        val detail = SafeUrl.redactUserInfo(field.read(raw).fold(identity, _ => "could not be read"))
-        ConfigProblem(field.key, s"expected ${field.expectation}; $detail (found $shown)", source)
+        field.read(raw) match {
+          case Right(value) => value.validNel
+          case Left(detail) =>
+            val shown = if field.secret then Secret.Redacted else s"'${SafeUrl.redactUserInfo(raw)}'"
+            val safeDetail = SafeUrl.redactUserInfo(detail)
+            ConfigProblem(
+              field.key,
+              s"expected ${field.expectation}; $safeDetail (found $shown)",
+              source
+            ).invalidNel
+        }
       case None =>
-        ConfigProblem(
-          field.key,
-          s"is required and was not set anywhere; expected ${field.expectation}",
-          ConfigSourceName.Default
-        )
+        field.fallback match {
+          case Some(value) => value.validNel
+          case None =>
+            ConfigProblem(
+              field.key,
+              s"is required and was not set anywhere; expected ${field.expectation}",
+              ConfigSourceName.Default
+            ).invalidNel
+        }
     }
 
-  def readOptional[F[_]: Async, A](field: Field[A], layers: Layers): F[Problems[Option[A]]] =
-    if layers.first(field.key).isEmpty then Async[F].pure(none[A].validNel)
-    else read[F, A](field, layers).map(_.map(_.some))
+  def readOptionalPure[A](field: Field[A], layers: Layers): Problems[Option[A]] =
+    if layers.first(field.key).isEmpty then none[A].validNel
+    else readPure(field, layers).map(_.some)
+
+  /** Runs a cross-field rule only when both fields decoded cleanly, so a bad field never triggers a phantom
+    * cross-field complaint while valid pairs accumulate alongside unrelated section errors.
+    */
+  def check2[A, B](a: Problems[A], b: Problems[B])(rule: (A, B) => Problems[Unit]): Problems[Unit] =
+    (a, b) match {
+      case (Validated.Valid(va), Validated.Valid(vb)) => rule(va, vb)
+      case _ => ().validNel
+    }
 
   def sourceOf(layers: Layers, key: String): ConfigSourceName =
     layers.first(key).map(_._1).getOrElse(ConfigSourceName.Default)
 
   def firstSourceOf(layers: Layers, keys: List[String]): ConfigSourceName =
     keys.flatMap(layers.first).headOption.map(_._1).getOrElse(ConfigSourceName.Default)
-
-  /** What one key is worth once the layers and its default are taken into account, and `None` when the
-    * operator wrote something the field's own parser will already refuse.
-    */
-  def effectiveValue[A](
-      layers: Layers,
-      key: String,
-      read: String => Either[String, A],
-      fallback: A
-  ): Option[A] =
-    layers.first(key) match {
-      case None => Some(fallback)
-      case Some((_, raw)) => read(raw).toOption
-    }
-
-  def effectiveDuration(
-      layers: Layers,
-      key: String,
-      min: FiniteDuration,
-      max: FiniteDuration,
-      fallback: FiniteDuration
-  ): Option[FiniteDuration] =
-    effectiveValue(layers, key, readBoundedDuration(min, max), fallback)
 
   /** Raw client properties, read out of the file layers by name. */
   def propertiesUnder(layers: Layers, prefix: String): Map[String, String] =
@@ -368,16 +353,20 @@ private[config] object ConfigLayers {
       layers: Layers,
       key: String
   ): F[Problems[Secret[String]]] =
-    read[F, SecretRef](
-      Field(
-        key,
-        "a literal value, env:NAME or file:/path",
-        raw => Right(SecretRef.parse(raw)),
-        None,
-        secret = true
-      ),
-      layers
-    ).flatMap(resolveSecretRef[F](layers, key, _))
+    resolveSecretRef[F](
+      layers,
+      key,
+      readPure(
+        Field(
+          key,
+          "a literal value, env:NAME or file:/path",
+          raw => Right(SecretRef.parse(raw)),
+          None,
+          secret = true
+        ),
+        layers
+      )
+    )
 
   def readOptionalUpstreamSecret[F[_]: Async](
       layers: Layers,
@@ -385,22 +374,6 @@ private[config] object ConfigLayers {
   ): F[Problems[Option[Secret[String]]]] =
     if layers.first(key).isEmpty then Async[F].pure(none[Secret[String]].validNel)
     else readUpstreamSecret[F](layers, key).map(_.map(_.some))
-
-  /** D-3's rule: numeric list indices must be dense and start at zero. */
-  def denseListIndex(prefix: String, what: String, indices: List[Int]): Problems[Unit] =
-    indices.zipWithIndex.collectFirst {
-      case (configured, expected) if configured != expected =>
-        val detail =
-          if expected == 0 then "the list starts at 0" else s"$configured follows ${expected - 1}"
-        ConfigProblem(
-          s"$prefix.$configured",
-          s"expected $what to be numbered from 0 with no gaps; $detail",
-          ConfigSourceName.Default
-        )
-    } match {
-      case None => ().validNel
-      case Some(problem) => problem.invalidNel
-    }
 
   // ---------------------------------------------------------------------------------------------
   // Shared primitive readers
@@ -411,12 +384,7 @@ private[config] object ConfigLayers {
   def readPort(raw: String): Either[String, Port] =
     raw.toIntOption.toRight(s"'$raw' is not a whole number").flatMap(Port.from(_).leftMap(_.message))
 
-  def readBoolean(raw: String): Either[String, Boolean] =
-    raw.toLowerCase(Locale.ROOT) match {
-      case "true" | "yes" | "on" => Right(true)
-      case "false" | "no" | "off" => Right(false)
-      case other => Left(s"'$other' is not a boolean")
-    }
+  def readBoolean(raw: String): Either[String, Boolean] = ConfigReader.readBoolean(raw)
 
   def readPositiveInt(raw: String): Either[String, PositiveInt] =
     raw.toIntOption
@@ -560,15 +528,27 @@ private[config] object ConfigLayers {
   // Shared HTTP upstream authentication decoders
   // ---------------------------------------------------------------------------------------------
 
-  /** Decodes all four upstream authentication mechanisms (`none`, `basic`, `bearer`, `oauth`). */
+  /** Decodes HTTP upstream authentication mechanisms permitted by `allowed` (`none`, `basic`, `bearer`,
+    * `oauth`), rejecting disallowed mechanisms without disclosing credentials.
+    */
   def decodeUpstreamAuth[F[_]: Async](
       layers: Layers,
       prefix: String,
       dependency: String,
-      policy: UrlPolicy
-  ): F[Problems[UpstreamAuthConfig]] =
-    readAuthMechanism[F](layers, s"$prefix.type").flatMap {
+      policy: UrlPolicy,
+      allowed: Set[UpstreamAuthConfig.Mechanism] = UpstreamAuthConfig.Mechanism.All
+  ): F[Problems[UpstreamAuthConfig]] = {
+    val typeKey = s"$prefix.type"
+    readAuthMechanism(layers, typeKey) match {
       case Validated.Invalid(problems) => Async[F].pure(Validated.Invalid(problems))
+      case Validated.Valid(mechanism) if !allowed.contains(mechanism) =>
+        Async[F].pure(
+          ConfigProblem(
+            typeKey,
+            s"is '${mechanism.wireName}', which is not supported for this $dependency",
+            sourceOf(layers, typeKey)
+          ).invalidNel
+        )
       case Validated.Valid(UpstreamAuthConfig.Mechanism.None) =>
         Async[F].pure(
           surplusAuthKeys(layers, prefix, dependency, Nil, "none").as(UpstreamAuthConfig.Anonymous)
@@ -585,52 +565,13 @@ private[config] object ConfigLayers {
         decodeOAuth[F](layers, prefix, dependency, policy)
           .map(_.map { case (url, id, secret, scope) => UpstreamAuthConfig.OAuth(url, id, secret, scope) })
     }
-
-  /** Decodes the legacy three-mechanism HTTP upstream auth (`none`, `basic`, `oauth`) shared by Schema
-    * Registry, Kafka Connect, and ksqlDB, rejecting `bearer` without disclosing the token.
-    */
-  def decodeLegacyAuth[F[_]: Async](
-      layers: Layers,
-      prefix: String,
-      dependency: String,
-      policy: UrlPolicy
-  ): F[Problems[RegistryAuthConfig]] = {
-    val typeKey = s"$prefix.type"
-    readAuthMechanism[F](layers, typeKey).flatMap {
-      case Validated.Invalid(problems) => Async[F].pure(Validated.Invalid(problems))
-      case Validated.Valid(UpstreamAuthConfig.Mechanism.Bearer) =>
-        Async[F].pure(
-          ConfigProblem(
-            typeKey,
-            s"is 'bearer', which is not supported for this $dependency",
-            sourceOf(layers, typeKey)
-          ).invalidNel
-        )
-      case Validated.Valid(UpstreamAuthConfig.Mechanism.None) =>
-        Async[F].pure(
-          surplusAuthKeys(layers, prefix, dependency, Nil, "none").as(RegistryAuthConfig.Anonymous)
-        )
-      case Validated.Valid(UpstreamAuthConfig.Mechanism.Basic) =>
-        decodeBasicAuth[F](layers, prefix, dependency)
-          .map(_.map { case (user, secret) => RegistryAuthConfig.Basic(user, secret) })
-      case Validated.Valid(UpstreamAuthConfig.Mechanism.OAuth) =>
-        decodeOAuth[F](layers, prefix, dependency, policy)
-          .map(_.map { case (url, id, secret, scope) => RegistryAuthConfig.OAuth(url, id, secret, scope) })
-    }
   }
 
-  def toUpstreamAuth(auth: RegistryAuthConfig): UpstreamAuthConfig = auth match {
-    case RegistryAuthConfig.Anonymous => UpstreamAuthConfig.Anonymous
-    case RegistryAuthConfig.Basic(username, password) => UpstreamAuthConfig.Basic(username, password)
-    case RegistryAuthConfig.OAuth(endpoint, clientId, clientSecret, scope) =>
-      UpstreamAuthConfig.OAuth(endpoint, clientId, clientSecret, scope)
-  }
-
-  private def readAuthMechanism[F[_]: Async](
+  private def readAuthMechanism(
       layers: Layers,
       typeKey: String
-  ): F[Problems[UpstreamAuthConfig.Mechanism]] =
-    read[F, UpstreamAuthConfig.Mechanism](
+  ): Problems[UpstreamAuthConfig.Mechanism] =
+    readPure(
       field(
         typeKey,
         "none, basic, bearer or oauth",
@@ -649,14 +590,14 @@ private[config] object ConfigLayers {
       dependency: String
   ): F[Problems[(String, Secret[String])]] = {
     val basicKeys = List("username", "password").map(leaf => s"$prefix.$leaf")
-    for {
-      username <- read[F, String](
-        field(s"$prefix.username", s"the user name the $dependency knows KUI by", readNonEmpty),
-        layers
-      )
-      password <- readUpstreamSecret[F](layers, s"$prefix.password")
-    } yield (username, password, surplusAuthKeys(layers, prefix, dependency, basicKeys, "basic"))
-      .mapN((user, secret, _) => (user, secret))
+    val username = readPure(
+      field(s"$prefix.username", s"the user name the $dependency knows KUI by", readNonEmpty),
+      layers
+    )
+    val surplus = surplusAuthKeys(layers, prefix, dependency, basicKeys, "basic")
+    readUpstreamSecret[F](layers, s"$prefix.password").map(password =>
+      (username, password, surplus).mapN((user, secret, _) => (user, secret))
+    )
   }
 
   private def decodeOAuth[F[_]: Async](
@@ -666,29 +607,24 @@ private[config] object ConfigLayers {
       policy: UrlPolicy
   ): F[Problems[(SafeUrl, String, Secret[String], Option[String])]] = {
     val oauthKeys = List("tokenEndpoint", "clientId", "clientSecret", "scope").map(leaf => s"$prefix.$leaf")
-    for {
-      endpoint <- read[F, SafeUrl](
-        field(
-          s"$prefix.tokenEndpoint",
-          "the OAuth token endpoint, such as https://login.example.com/oauth2/token",
-          readUrl(policy)
-        ),
-        layers
-      )
-      clientId <- read[F, String](field(s"$prefix.clientId", "the OAuth client id", readNonEmpty), layers)
-      clientSecret <- readUpstreamSecret[F](layers, s"$prefix.clientSecret")
-      scope <- readOptional[F, String](
-        field(s"$prefix.scope", "the scope to request, if the issuer needs one", readNonEmpty),
-        layers
-      )
-    } yield (
-      endpoint,
-      clientId,
-      clientSecret,
-      scope,
-      surplusAuthKeys(layers, prefix, dependency, oauthKeys, "oauth")
+    val endpoint = readPure(
+      field(
+        s"$prefix.tokenEndpoint",
+        "the OAuth token endpoint, such as https://login.example.com/oauth2/token",
+        readUrl(policy)
+      ),
+      layers
     )
-      .mapN((url, id, secret, requested, _) => (url, id, secret, requested))
+    val clientId = readPure(field(s"$prefix.clientId", "the OAuth client id", readNonEmpty), layers)
+    val scope = readOptionalPure(
+      field(s"$prefix.scope", "the scope to request, if the issuer needs one", readNonEmpty),
+      layers
+    )
+    val surplus = surplusAuthKeys(layers, prefix, dependency, oauthKeys, "oauth")
+    readUpstreamSecret[F](layers, s"$prefix.clientSecret").map(clientSecret =>
+      (endpoint, clientId, clientSecret, scope, surplus)
+        .mapN((url, id, secret, requested, _) => (url, id, secret, requested))
+    )
   }
 
   private def surplusAuthKeys(

@@ -6,9 +6,10 @@ import cats.effect.kernel.{Async, Deferred, Ref, Resource}
 import cats.effect.std.Random
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
-import fs2.{Chunk, Stream}
+import fs2.Stream
 import org.typelevel.log4cats.StructuredLogger
 
+import kui.cache.DropOldestHub
 import kui.cluster.domain.{ClusterConfigStore, ClusterProfile, ProfileVersion, StoreHealth}
 import kui.kernel.ClusterId
 
@@ -81,7 +82,7 @@ object ProfileChangeListener {
       // Closing the hub runs last (LIFO), after the worker has stopped publishing, draining any
       // buffered events and waking every subscriber with an end of stream rather than leaving it
       // parked on a hub nobody will publish to again.
-      hub <- Resource.make(ChangeHub.create[F](MaxSubscriberQueue))(_.close)
+      hub <- DropOldestHub.resource[F, ProfileChanged](MaxSubscriberQueue)
       versions <- Resource.eval(Ref.of[F, Map[ClusterId, ProfileVersion]](initial))
       degraded <- Resource.eval(Ref.of[F, Boolean](false))
       pending <- Resource.eval(Ref.of[F, Pending[F]](Pending.empty[F]))
@@ -94,141 +95,6 @@ object ProfileChangeListener {
       // registered on a store that outlives this resource would keep enqueueing into a closed owner.
       _ <- Resource.make(store.onChange(listener.enqueue))(deregister => deregister)
     } yield listener
-
-  /** Non-blocking bounded drop-oldest broadcast hub for `ProfileChanged` subscribers.
-    *
-    * A slow or stalled subscriber must never back-pressure the single sequential reconciliation worker. Each
-    * subscriber holds at most `maxQueued` unread events; when full, `publish` drops the oldest unread event
-    * and wakes any parked waiter. On `close`, buffered events drain cleanly and every subscriber terminates
-    * with EOF.
-    */
-  final private class ChangeHub[F[_]: Async] private (
-      maxQueued: Int,
-      state: Ref[F, ChangeHub.HubState[F]]
-  ) {
-
-    def publish(event: ProfileChanged): F[Unit] =
-      Async[F].uncancelable { _ =>
-        state
-          .modify { current =>
-            if current.closed || current.subscribers.isEmpty then (current, Nil)
-            else {
-              val toWake = List.newBuilder[Deferred[F, Unit]]
-              val updatedSubs = current.subscribers.view.mapValues { sub =>
-                sub.waiter.foreach { gate =>
-                  val _ = toWake += gate
-                }
-                val nextBuffer =
-                  if sub.buffer.size >= maxQueued then sub.buffer.drop(1) :+ event
-                  else sub.buffer :+ event
-                ChangeHub.Subscriber[F](nextBuffer, None)
-              }.toMap
-              (current.copy(subscribers = updatedSubs), toWake.result())
-            }
-          }
-          .flatMap(_.traverse_(_.complete(()).void))
-      }
-
-    def close: F[Unit] =
-      Async[F].uncancelable { _ =>
-        state
-          .modify { current =>
-            if current.closed then (current, Nil)
-            else {
-              val waiters = current.subscribers.values.flatMap(_.waiter).toList
-              val remaining = current.subscribers.collect {
-                case (id, sub) if sub.buffer.nonEmpty =>
-                  id -> sub.copy(waiter = none[Deferred[F, Unit]])
-              }
-              (current.copy(closed = true, subscribers = remaining), waiters)
-            }
-          }
-          .flatMap(_.traverse_(_.complete(()).void))
-      }
-
-    def subscribe: Stream[F, ProfileChanged] =
-      Stream
-        .bracket(register)(unregister)
-        .flatMap {
-          case None => Stream.empty
-          case Some(id) => Stream.repeatEval(nextChunk(id)).unNoneTerminate.flatMap(Stream.chunk)
-        }
-
-    private def register: F[Option[Long]] =
-      state.modify { current =>
-        if current.closed then (current, None)
-        else {
-          val id = current.nextId
-          val next = current.copy(
-            nextId = id + 1L,
-            subscribers = current.subscribers.updated(id, ChangeHub.Subscriber(Vector.empty, None))
-          )
-          (next, Some(id))
-        }
-      }
-
-    private def unregister(id: Option[Long]): F[Unit] =
-      id.traverse_(subId => state.update(current => current.copy(subscribers = current.subscribers - subId)))
-
-    private def clearWaiter(id: Long, gate: Deferred[F, Unit]): F[Unit] =
-      state.update { current =>
-        current.subscribers.get(id) match {
-          case Some(sub) if sub.waiter.exists(_ eq gate) =>
-            current.copy(subscribers = current.subscribers.updated(id, sub.copy(waiter = None)))
-          case _ => current
-        }
-      }
-
-    private def nextChunk(id: Long): F[Option[Chunk[ProfileChanged]]] =
-      Async[F].uncancelable { poll =>
-        Deferred[F, Unit].flatMap { gate =>
-          state
-            .modify { current =>
-              current.subscribers.get(id) match {
-                case None => (current, Right(none[Chunk[ProfileChanged]]))
-                case Some(sub) if sub.buffer.nonEmpty =>
-                  val chunk = Chunk.from(sub.buffer)
-                  val nextSubs =
-                    if current.closed then current.subscribers - id
-                    else current.subscribers.updated(id, ChangeHub.Subscriber(Vector.empty, None))
-                  (current.copy(subscribers = nextSubs), Right(Some(chunk)))
-                case Some(_) if current.closed =>
-                  (current.copy(subscribers = current.subscribers - id), Right(none[Chunk[ProfileChanged]]))
-                case Some(sub) =>
-                  (
-                    current
-                      .copy(subscribers = current.subscribers.updated(id, sub.copy(waiter = Some(gate)))),
-                    Left(gate)
-                  )
-              }
-            }
-            .flatMap {
-              case Right(result) => Async[F].pure(result)
-              case Left(waiting) =>
-                poll(waiting.get).onCancel(clearWaiter(id, waiting)) *> poll(nextChunk(id))
-            }
-        }
-      }
-  }
-
-  private object ChangeHub {
-
-    final private[ChangeHub] case class Subscriber[F[_]](
-        buffer: Vector[ProfileChanged],
-        waiter: Option[Deferred[F, Unit]]
-    )
-
-    final private[ChangeHub] case class HubState[F[_]](
-        nextId: Long,
-        closed: Boolean,
-        subscribers: Map[Long, Subscriber[F]]
-    )
-
-    def create[F[_]: Async](maxQueued: Int): F[ChangeHub[F]] = {
-      val bounded = math.max(1, maxQueued)
-      Ref.of[F, HubState[F]](HubState(0L, closed = false, Map.empty)).map(new ChangeHub(bounded, _))
-    }
-  }
 
   final private case class Pending[F[_]](
       latest: Option[List[ClusterProfile]],
@@ -298,7 +164,7 @@ object ProfileChangeListener {
       store: ClusterConfigStore[F],
       reconcile: List[ClusterProfile] => F[Unit],
       logger: StructuredLogger[F],
-      hub: ChangeHub[F],
+      hub: DropOldestHub[F, ProfileChanged],
       versions: Ref[F, Map[ClusterId, ProfileVersion]],
       degraded: Ref[F, Boolean],
       pending: Ref[F, Pending[F]],

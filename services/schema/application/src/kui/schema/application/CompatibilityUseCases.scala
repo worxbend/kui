@@ -1,10 +1,12 @@
 package kui.schema.application
 
+import java.nio.charset.StandardCharsets
+
 import cats.effect.kernel.Temporal
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
 
-import kui.kernel.error.{ApplicationError, KuiError}
+import kui.kernel.error.{ApplicationError, FieldError, KuiError}
 import kui.kernel.{ClusterId, Subject}
 import kui.schema.domain.*
 import kui.security.Principal
@@ -57,18 +59,20 @@ object CompatibilityCheckUseCase {
       Some(
         ApplicationError.Invalid(
           s"$subjectLabel is empty; paste the schema text to $actionVerb it",
-          Nil
+          List(FieldError.of("definition", "must not be blank"))
         )
       )
-    else if proposed.definition.length > MaxDefinitionBytes then
-      Some(
-        ApplicationError.Invalid(
-          s"$subjectLabel is ${proposed.definition.length} characters, and the limit is " +
-            s"$MaxDefinitionBytes",
-          Nil
+    else if proposed.definition.length > MaxDefinitionBytes / 3 then {
+      val byteLength = proposed.definition.getBytes(StandardCharsets.UTF_8).length
+      if byteLength > MaxDefinitionBytes then
+        Some(
+          ApplicationError.Invalid(
+            s"$subjectLabel is $byteLength bytes, and the limit is $MaxDefinitionBytes",
+            List(FieldError.of("definition", s"must be at most $MaxDefinitionBytes bytes"))
+          )
         )
-      )
-    else None
+      else None
+    } else None
 
   def make[F[_]: Temporal](registries: ClusterRegistries[F]): CompatibilityCheckUseCase[F] =
     new CompatibilityCheckUseCase[F] {
@@ -79,13 +83,20 @@ object CompatibilityCheckUseCase {
           version: VersionSelector,
           proposed: ProposedSchema
       ): F[Either[KuiError, CompatibilityVerdict]] =
-        validateDefinition(proposed, "the proposed schema", "check") match {
-          case Some(error) => error.asLeft[CompatibilityVerdict].pure[F]
-          case None =>
-            RegistryQuery.on(registries, cluster)(
-              _.checkCompatibility(subject, version, proposed)
-                .map(_.flatMap(RegistryQuery.orNotFound("subject", subject.value)))
-            )
+        registries.profile(cluster).flatMap {
+          case None => RegistryAccess.unknownCluster(cluster).asLeft[CompatibilityVerdict].pure[F]
+          case Some(_) =>
+            validateDefinition(proposed, "the proposed schema", "check") match {
+              case Some(error) => error.asLeft[CompatibilityVerdict].pure[F]
+              case None =>
+                registries.registry(cluster).flatMap {
+                  case None => RegistryAccess.notConfigured(cluster).asLeft[CompatibilityVerdict].pure[F]
+                  case Some(port) =>
+                    port
+                      .checkCompatibility(subject, version, proposed)
+                      .map(_.flatMap(RegistryQuery.orNotFound("subject", subject.value)))
+                }
+            }
         }
     }
 }

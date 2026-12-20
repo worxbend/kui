@@ -196,7 +196,11 @@ object ClusterWriteRequest {
         "readOnly" -> dto.readOnly.asJson,
         "bootstrapServers" -> dto.bootstrapServers.asJson,
         "security" -> dto.security.asJson,
-        "properties" -> dto.properties.asJson,
+        // Keys sorted so equal requests encode to byte-identical JSON regardless of Scala `Map` iteration
+        // order (keeps ADR-020 request digests deterministic on re-encoding).
+        "properties" -> Json.fromFields(
+          dto.properties.toList.sortBy(_._1).map((key, value) => key -> value.asJson)
+        ),
         "admin" -> dto.admin.asJson
       )
   )

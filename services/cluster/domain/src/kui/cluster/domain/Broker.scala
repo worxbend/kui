@@ -36,7 +36,7 @@ object BrokerRack {
 final case class Broker(id: BrokerId, host: Host, port: Port, rack: Option[BrokerRack])
 
 object Broker {
-  given Ordering[Broker] = Ordering.by(_.id.value)
+  given Ordering[Broker] = Ordering.by(b => (b.id, b.host, b.port, b.rack))
   given CanEqual[Broker, Broker] = CanEqual.derived
 }
 

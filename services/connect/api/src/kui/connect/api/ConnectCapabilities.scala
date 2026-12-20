@@ -82,11 +82,12 @@ object ConnectCapabilities {
 
       /** One Connect cluster, asked the question the feature itself asks.
         *
-        * The probe is the connector list and not something cheaper. `GET /` on a worker is one request
-        * smaller and answers whether a socket is open, which is not the question: a Connect cluster whose
-        * herder cannot answer `GET /connectors` has a working socket and a Connect screen that cannot draw.
-        * The schema service probes with the cheapest call *that the feature depends on*, and this is that
-        * call here.
+        * The probe is an unexpanded `GET /connectors` via [[kui.connect.domain.ConnectWorkerPort.probe]]
+        * rather than `GET /` or a full expanded status fetch. `GET /` only answers whether a socket is open,
+        * whereas a Connect cluster whose herder cannot answer `GET /connectors` has a working socket and a
+        * Connect screen that cannot draw; at the same time, omitting `?expand=status&expand=info` avoids
+        * transferring multi-megabyte stack-trace payloads or triggering pre-2.3 per-connector status fan-outs
+        * on every periodic capability poll.
         *
         * **A rebalancing Connect cluster is `available`, and this arm is the rule this packet owns.**
         * `ErrorCode.ConnectRebalancing` is a transient state that clears itself in seconds; a capability
@@ -108,7 +109,7 @@ object ConnectCapabilities {
             ).pure[F]
 
           case Some(port) =>
-            port.connectors
+            port.probe
               .map {
                 case Right(_) => None
                 case Left(error) if rebalancing(error) => None

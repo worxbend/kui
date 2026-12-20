@@ -2,89 +2,106 @@ package kui.config
 
 import java.nio.file.Path
 
-import scala.concurrent.duration.FiniteDuration
-
 import cats.data.Validated
 import cats.effect.kernel.Async
 import cats.syntax.all.*
 
 import kui.config.ConfigLayers.*
-import kui.kernel.cluster.BootstrapServers
 import kui.kernel.{PositiveInt, Secret}
 
 /** Decodes `kui.store.*` (ADR-042).
   *
   * `kui.store.kafka.bootstrapServers` being present is the on/off switch for the Kafka store; absent means
-  * the file adapter, and there is no third state. Everything else is a scalar with a default, plus the
-  * cross-field rules checked directly against the layers so every problem accumulates at once.
+  * the file adapter, and there is no third state. Everything else is a scalar with a default, plus
+  * cross-field rules validated over the decoded fields so every problem accumulates at once.
   */
 private[config] object StoreConfigSection {
 
-  def decode[F[_]: Async](layers: Layers, policy: UrlPolicy): F[Problems[StoreConfig]] =
+  val keys: List[List[String]] = List(
+    List("kui", "store", "topicPrefix"),
+    List("kui", "store", "replicationFactor"),
+    List("kui", "store", "minInSyncReplicas"),
+    List("kui", "store", "maxFileBytes"),
+    List("kui", "store", "replayTimeout"),
+    List("kui", "store", "writeTimeout"),
+    List("kui", "store", "dir"),
+    List("kui", "store", "encryptionKey"),
+    List("kui", "store", "encryptionKeys"),
+    List("kui", "store", "encryptionKeyId"),
+    List("kui", "store", "kafka", "bootstrapServers"),
+    List("kui", "store", "kafka", "bootstrapServers", "*"),
+    List("kui", "store", "kafka", "properties", "**")
+  ) ++ ClusterSecurityConfig.keyPatterns("kui.store.kafka.security")
+
+  def decode[F[_]: Async](layers: Layers, policy: UrlPolicy): F[Problems[StoreConfig]] = {
+    val prefix = readPure(
+      field(
+        "kui.store.topicPrefix",
+        s"a prefix matching ${StoreConfig.TopicPrefixPattern}",
+        readTopicPrefix,
+        StoreConfig.DefaultTopicPrefix
+      ),
+      layers
+    )
+    val replication = readPure(
+      field(
+        "kui.store.replicationFactor",
+        "a whole number between 1 and 32767",
+        readReplicationFactor,
+        StoreConfig.DefaultReplicationFactor
+      ),
+      layers
+    )
+    val minIsr = readPure(
+      field(
+        "kui.store.minInSyncReplicas",
+        "a positive whole number",
+        readPositiveInt,
+        StoreConfig.DefaultMinInSyncReplicas
+      ),
+      layers
+    )
+    val maxFile = readPure(
+      field(
+        "kui.store.maxFileBytes",
+        s"a size between ${StoreConfig.MinFileBytes} and ${StoreConfig.MaxFileBytes} bytes",
+        readBoundedLong(StoreConfig.MinFileBytes, StoreConfig.MaxFileBytes),
+        StoreConfig.DefaultMaxFileBytes
+      ),
+      layers
+    )
+    val replay = readPure(
+      field(
+        "kui.store.replayTimeout",
+        s"a duration between ${StoreConfig.MinReplayTimeout} and ${StoreConfig.MaxReplayTimeout}",
+        readBoundedDuration(StoreConfig.MinReplayTimeout, StoreConfig.MaxReplayTimeout),
+        StoreConfig.DefaultReplayTimeout
+      ),
+      layers
+    )
+    val write = readPure(
+      field(
+        "kui.store.writeTimeout",
+        s"a duration between ${StoreConfig.MinWriteTimeout} and ${StoreConfig.MaxWriteTimeout}",
+        readBoundedDuration(StoreConfig.MinWriteTimeout, StoreConfig.MaxWriteTimeout),
+        StoreConfig.DefaultWriteTimeout
+      ),
+      layers
+    )
+    val dir = readOptionalPure(
+      field("kui.store.dir", "a directory path", raw => readNonEmpty(raw).map(Path.of(_))),
+      layers
+    )
+    val rules = checkStoreRules(layers, replication, minIsr)
+
     for {
-      prefix <- read[F, String](
-        field(
-          "kui.store.topicPrefix",
-          s"a prefix matching ${StoreConfig.TopicPrefixPattern}",
-          readTopicPrefix,
-          StoreConfig.DefaultTopicPrefix
-        ),
-        layers
-      )
-      replication <- read[F, Short](
-        field(
-          "kui.store.replicationFactor",
-          "a whole number between 1 and 32767",
-          readReplicationFactor,
-          StoreConfig.DefaultReplicationFactor
-        ),
-        layers
-      )
-      minIsr <- read[F, PositiveInt](
-        field(
-          "kui.store.minInSyncReplicas",
-          "a positive whole number",
-          readPositiveInt,
-          StoreConfig.DefaultMinInSyncReplicas
-        ),
-        layers
-      )
-      maxFile <- read[F, Long](
-        field(
-          "kui.store.maxFileBytes",
-          s"a size between ${StoreConfig.MinFileBytes} and ${StoreConfig.MaxFileBytes} bytes",
-          readBoundedLong(StoreConfig.MinFileBytes, StoreConfig.MaxFileBytes),
-          StoreConfig.DefaultMaxFileBytes
-        ),
-        layers
-      )
-      replay <- read[F, FiniteDuration](
-        field(
-          "kui.store.replayTimeout",
-          s"a duration between ${StoreConfig.MinReplayTimeout} and ${StoreConfig.MaxReplayTimeout}",
-          readBoundedDuration(StoreConfig.MinReplayTimeout, StoreConfig.MaxReplayTimeout),
-          StoreConfig.DefaultReplayTimeout
-        ),
-        layers
-      )
-      write <- read[F, FiniteDuration](
-        field(
-          "kui.store.writeTimeout",
-          s"a duration between ${StoreConfig.MinWriteTimeout} and ${StoreConfig.MaxWriteTimeout}",
-          readBoundedDuration(StoreConfig.MinWriteTimeout, StoreConfig.MaxWriteTimeout),
-          StoreConfig.DefaultWriteTimeout
-        ),
-        layers
-      )
-      dir <- readOptional[F, Path](
-        field("kui.store.dir", "a directory path", raw => readNonEmpty(raw).map(Path.of(_))),
-        layers
-      )
       kafka <- decodeStoreKafka[F](layers, policy)
       encryption <- decodeStoreEncryption[F](layers)
-      fields = (prefix, replication, minIsr, maxFile, replay, write, dir, kafka, encryption)
-        .mapN(StoreConfig.apply)
-    } yield (fields, checkStoreRules(layers)).mapN((store, _) => store)
+    } yield (
+      (prefix, replication, minIsr, maxFile, replay, write, dir, kafka, encryption).mapN(StoreConfig.apply),
+      rules
+    ).mapN((store, _) => store)
+  }
 
   private def readTopicPrefix(raw: String): Either[String, String] =
     if raw.matches(StoreConfig.TopicPrefixPattern) then Right(raw)
@@ -103,18 +120,18 @@ private[config] object StoreConfigSection {
   ): F[Problems[Option[StoreKafkaConfig]]] = {
     val key = "kui.store.kafka.bootstrapServers"
     if layers.first(key).isEmpty then Async[F].pure(none[StoreKafkaConfig].validNel)
-    else
-      for {
-        servers <- read[F, BootstrapServers](
-          field(key, "a comma-separated list of host:port entries", readBootstrapServers),
-          layers
-        )
-        security <- ClusterSecurityConfig
-          .decode("kui.store.kafka.security", layers.first, policy)
-          .traverse(draft => ClusterSecurityConfig.resolve[F](draft, layers.env, layers.first))
-          .map(_.andThen(identity))
-        properties = propertiesUnder(layers, "kui.store.kafka.properties")
-      } yield (servers, security).mapN((s, sec) => Some(StoreKafkaConfig(s, sec, properties)))
+    else {
+      val servers = readPure(
+        field(key, "a comma-separated list of host:port entries", readBootstrapServers),
+        layers
+      )
+      val properties = propertiesUnder(layers, "kui.store.kafka.properties")
+      ClusterSecurityConfig
+        .decode("kui.store.kafka.security", layers.first, policy)
+        .traverse(draft => ClusterSecurityConfig.resolve[F](draft, layers.env, layers.first))
+        .map(_.andThen(identity))
+        .map(security => (servers, security).mapN((s, sec) => Some(StoreKafkaConfig(s, sec, properties))))
+    }
   }
 
   /** `encryptionKey` is one key with the id `k1`; `encryptionKeys` is `id:base64,id:base64`. Setting both is
@@ -229,29 +246,20 @@ private[config] object StoreConfigSection {
     }
   }
 
-  /** Cross-field rules evaluated directly over the layers so unrelated field errors never hide them. */
-  private def checkStoreRules(layers: Layers): Problems[Unit] = {
-    val replication = effectiveValue(
-      layers,
-      "kui.store.replicationFactor",
-      readReplicationFactor,
-      StoreConfig.DefaultReplicationFactor
-    )
-    val minIsr = effectiveValue(
-      layers,
-      "kui.store.minInSyncReplicas",
-      readPositiveInt,
-      StoreConfig.DefaultMinInSyncReplicas
-    )
-
-    val isrRule = (replication, minIsr) match {
-      case (Some(factor), Some(isr)) if isr.value > factor.toInt =>
+  /** Cross-field rules evaluated over the already-decoded fields so unrelated errors never hide them. */
+  private def checkStoreRules(
+      layers: Layers,
+      replication: Problems[Short],
+      minIsr: Problems[PositiveInt]
+  ): Problems[Unit] = {
+    val isrRule = check2(replication, minIsr) { (factor, isr) =>
+      if isr.value > factor.toInt then
         ConfigProblem(
           "kui.store.minInSyncReplicas",
           s"expected <= kui.store.replicationFactor ($factor), got ${isr.value}",
           sourceOf(layers, "kui.store.minInSyncReplicas")
         ).invalidNel
-      case _ => ().validNel
+      else ().validNel
     }
 
     val keyRule =

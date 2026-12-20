@@ -156,4 +156,34 @@ final class TrackMatchingSuite extends FunSuite {
       assert(matches(MatchOperator.NotContains, source, "non-empty")(emptyPayload))
     }
   }
+
+  test("duplicate Kafka headers with the same key are all inspected by positive and negative operators") {
+    val duplicated = record(
+      List(
+        RenderedHeader("x-tag", "first-value"),
+        RenderedHeader("other", "unrelated"),
+        RenderedHeader("x-tag", "second-target-42")
+      )
+    )
+    val source = MatchSource.Header("x-tag")
+
+    // Positive operators match when any header with that key satisfies the predicate.
+    assert(matches(MatchOperator.Equals, source, "first-value")(duplicated))
+    assert(matches(MatchOperator.Equals, source, "second-target-42")(duplicated))
+    assert(matches(MatchOperator.Contains, source, "target")(duplicated))
+    assert(matches(MatchOperator.Regex, source, "target-\\d+")(duplicated))
+
+    // Negative operators preserve De Morgan duality: false if ANY header with that key matches.
+    assert(!matches(MatchOperator.NotEquals, source, "first-value")(duplicated))
+    assert(!matches(MatchOperator.NotEquals, source, "second-target-42")(duplicated))
+    assert(!matches(MatchOperator.NotContains, source, "target")(duplicated))
+    assert(!matches(MatchOperator.NotContains, source, "first")(duplicated))
+
+    // When none of the duplicate headers match, positive operators are false and negative operators are true.
+    assert(!matches(MatchOperator.Equals, source, "unrelated")(duplicated))
+    assert(!matches(MatchOperator.Contains, source, "unrelated")(duplicated))
+    assert(!matches(MatchOperator.Regex, source, "missing")(duplicated))
+    assert(matches(MatchOperator.NotEquals, source, "unrelated")(duplicated))
+    assert(matches(MatchOperator.NotContains, source, "unrelated")(duplicated))
+  }
 }

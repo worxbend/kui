@@ -2,6 +2,9 @@ package kui.kafka
 
 import java.util.concurrent.{CompletableFuture, CompletionException, ExecutionException}
 
+import scala.concurrent.duration.*
+
+import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO, Ref}
 import org.apache.kafka.common.KafkaFuture
 import org.apache.kafka.common.errors.TimeoutException
@@ -100,6 +103,32 @@ final class KafkaFuturesSuite extends KuiIOSuite {
       _ <- fiber.cancel
       cancelled <- IO(future.isCancelled)
     } yield assert(cancelled, "the KafkaFuture was left pending after the effect was cancelled")
+  }
+
+  test("cancellationArrivingDuringMakeStillCancelsTheAcquiredKafkaFuture") {
+    // Models a cancellation that lands after the Admin RPC has been submitted (or while `make` is
+    // completing) before `async` installs its callback. Without `Resource.makeCase`/`uncancelable`
+    // around `make`, the fiber cancels between `make` and `async` and orphans the pending RPC.
+    val program = for {
+      future <- observablePending[String]
+      makeEntered <- Deferred[IO, Unit]
+      allowReturn <- Deferred[IO, Unit]
+      fiber <- KafkaFutures
+        .fromFuture[IO, String](makeEntered.complete(()) >> allowReturn.get.as(future))
+        .start
+      _ <- makeEntered.get
+      canceller <- fiber.cancel.start
+      _ <- IO.sleep(1.second)
+      _ <- allowReturn.complete(())
+      _ <- canceller.joinWithNever
+      cancelled <- IO(future.isCancelled)
+      callbackRegistered <- IO(future.registered.isDone)
+    } yield (cancelled, callbackRegistered)
+
+    TestControl.executeEmbed(program).map { case (cancelled, callbackRegistered) =>
+      assert(cancelled, "the KafkaFuture acquired while cancellation was pending was left orphaned")
+      assert(!callbackRegistered, "expected cancellation before async callback registration")
+    }
   }
 
   test("theCallerDoesNotRunOnTheCompletingThread") {

@@ -295,6 +295,7 @@ object OffsetLookup {
 
     private def bounded(conn: ClusterConnection): Int = math.max(1, conn.admin.parallelism)
 
-    private def logged(write: Logger[F] => F[Unit]): F[Unit] = log.fold(Async[F].unit)(write)
+    private def logged(write: Logger[F] => F[Unit]): F[Unit] =
+      log.fold(Async[F].unit)(logger => Async[F].defer(write(logger)).attempt.void)
   }
 }

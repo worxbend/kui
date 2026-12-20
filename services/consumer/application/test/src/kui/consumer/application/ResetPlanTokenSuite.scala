@@ -228,6 +228,66 @@ final class ResetPlanTokenSuite extends KuiIOSuite {
     }
   }
 
+  test("largeMultiPartitionPlanTokenRoundTripsAndMalformedOffsetEntriesAreRefused") {
+    val keyBytes = "a-test-key".getBytes(StandardCharsets.UTF_8)
+    val now = Instant.parse("2026-09-11T09:00:00Z")
+    val expiresAt = now.plusSeconds(60L)
+    val many = (0 until 256).map(i => plannedPartition(i, i.toLong * 100L)).toList
+
+    def signRawOffsets(rawOffsets: String): String = {
+      val encoder = Base64.getUrlEncoder.withoutPadding
+      val enc = (s: String) => encoder.encodeToString(s.getBytes(StandardCharsets.UTF_8))
+      val payload =
+        List(
+          "v2",
+          enc(ConsumerRig.Cluster.value),
+          enc(group.value),
+          enc(GroupFixtures.Orders.value),
+          ResetTarget.Latest.wire,
+          rawOffsets,
+          expiresAt.toEpochMilli.toString
+        ).mkString("|")
+      val mac = Mac.getInstance("HmacSHA256")
+      mac.init(new SecretKeySpec(keyBytes, "HmacSHA256"))
+      val sig = mac.doFinal(payload.getBytes(StandardCharsets.UTF_8))
+      s"${enc(payload)}.${encoder.encodeToString(sig)}"
+    }
+
+    val malformedOffsets = List(
+      "0:10,",
+      ",0:10",
+      "0:10,,1:20",
+      "0:10:99",
+      "0",
+      "0:",
+      ":10",
+      "-1:10",
+      "0:-1",
+      "0:10,bad"
+    )
+
+    for {
+      token <- tokens.mint(ConsumerRig.Cluster, planOf(many), expiresAt)
+      verified <- tokens.verify(ConsumerRig.Cluster, group, token, now)
+      emptyVerified <- tokens.verify(ConsumerRig.Cluster, group, signRawOffsets(""), now)
+      badResults <- malformedOffsets.traverse(raw =>
+        tokens.verify(ConsumerRig.Cluster, group, signRawOffsets(raw), now).map(raw -> _)
+      )
+    } yield {
+      verified match {
+        case Right(decoded) =>
+          assertEquals(decoded.partitions.size, 256)
+          assertEquals(decoded.partitions.map(_.partition.partition.value), (0 until 256).toList)
+          assertEquals(decoded.partitions.map(_.proposed.value), (0 until 256).map(_.toLong * 100L).toList)
+        case Left(err) => fail(s"256-partition token failed verification: $err")
+      }
+      assertEquals(emptyVerified.map(_.partitions), Right(Nil))
+      badResults.foreach { (raw, res) =>
+        assert(res.isLeft, s"malformed offsets '$raw' was unexpectedly accepted: $res")
+      }
+    }
+  }
+
   // -- the lifetime ----------------------------------------------------------------------------------
 
   test("theTokenLifetimeIsTheFiguresItsCommentArguesFor") {

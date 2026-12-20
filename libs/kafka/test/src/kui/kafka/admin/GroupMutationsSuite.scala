@@ -30,7 +30,7 @@ import kui.kernel.cluster.{
 }
 import kui.kernel.error.{ErrorCode, InfrastructureError}
 import kui.kernel.{ClusterId, GroupId, Offset, PartitionId, TopicName, TopicPartition}
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** What the three mutations do, and — mostly — what they say when the cluster refuses.
   *
@@ -477,5 +477,32 @@ final class GroupMutationsSuite extends ScalaCheckSuite {
     assertEquals(totalCreated, 2)
     assertEquals(totalClosed, 2)
     assertEquals(recorded.map(_.succeeded), List(false, true))
+  }
+
+  test("alterOffsets and deleteOffsets survive a failing logger on both committed and refused paths") {
+    val failingLog = new FailingStructuredLogger[IO](new IllegalStateException("appender down"))
+    val targets = Set(partition(0))
+    val kafkaTargets = targets.map(p => new KafkaTopicPartition(p.topic.value, p.partition.value))
+
+    val okAlter = KafkaGroupAdmin[IO](
+      StubAdmin.pool(StubAdmin { case "alterConsumerGroupOffsets" => alterResult(None) }),
+      Some(failingLog)
+    )
+    val refusedDelete = KafkaGroupAdmin[IO](
+      StubAdmin.pool(StubAdmin { case "deleteConsumerGroupOffsets" =>
+        deleteOffsetsResult(kafkaTargets, Some(new GroupNotEmptyException("still active")))
+      }),
+      Some(failingLog)
+    )
+
+    val committed = okAlter
+      .alterOffsets(connection, orders, Map(partition(0) -> Offset.unsafe(10L)))
+      .unsafeRunSync()
+    val refused = refusedDelete
+      .deleteOffsets(connection, orders, targets)
+      .unsafeRunSync()
+
+    assertEquals(committed, Right(()))
+    assertEquals(refused.left.map(_.code), Left(ErrorCode.GroupNotEmpty))
   }
 }

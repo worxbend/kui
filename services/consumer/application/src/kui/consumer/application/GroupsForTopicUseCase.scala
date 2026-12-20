@@ -54,21 +54,17 @@ object GroupsForTopicUseCase {
               snapshot <- cell.get
               now <- Temporal[F].realTimeInstant
               held = snapshot.value.getOrElse(GroupSnapshot.empty(now))
-              topicGroups = held.groupsOf(topic)
-              consuming = topicGroups.map(_.groupId).toSet
-              subscriptions = topicGroups.flatMap { group =>
-                group.subscriptions.find(_.topic == topic).map(group.groupId -> _)
-              }.toMap
+              entry = held.topicConsumersIndex.getOrElse(topic, GroupSnapshot.EmptyTopicConsumers)
             } yield TopicConsumersView(
               topic = topic,
-              groups = held.summaries.filter(row => consuming.contains(row.groupId)).toList,
+              groups = entry.groups,
               freshness = SnapshotFreshness.of(
                 snapshot,
                 kui.kernel.error.InfrastructureError
                   .Unreachable("kafka", "the group snapshot has not loaded yet")
               ),
               computedAt = now,
-              subscriptions = subscriptions
+              subscriptions = entry.subscriptions
             ).asRight[KuiError]
         }
     }

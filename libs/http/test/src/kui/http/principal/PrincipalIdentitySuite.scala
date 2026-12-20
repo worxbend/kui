@@ -10,7 +10,14 @@ import org.typelevel.otel4s.metrics.Counter
 
 import kui.kernel.{CorrelationId, ServiceId, UserName}
 import kui.observability.ContextKeys
-import kui.security.{Principal, PrincipalClaims, PrincipalCodec, PrincipalKind, RequestDigest}
+import kui.security.{
+  Principal,
+  PrincipalClaims,
+  PrincipalCodec,
+  PrincipalKind,
+  RequestDigest,
+  SignedPrincipal
+}
 import kui.testkit.fakes.FakeStructuredLogger
 
 /** The identity a log line may carry, pinned against a digest this file computes for itself.
@@ -186,6 +193,51 @@ final class PrincipalIdentitySuite extends CatsEffectSuite {
       assertEquals(entries.size, 1)
       assertEquals(entries.head.level, "debug")
       assertEquals(entries.head.context.get(ContextKeys.UserId), Some(sha256Hex("alice").take(16)))
+    }
+  }
+
+  test("verify sanitizes control characters and bounds overlong request paths in MDC operation") {
+    val codec = PrincipalCodec.unsigned[IO]
+    val injectedPath = "/internal/v1/topics/a\r\nFAKE\tLOG\u001b[31m\u2028\u2029\u007fend"
+    val injectedCtx = RequestContext(
+      RequestDigest.ofRequestLine("GET", injectedPath),
+      Some(CorrelationId.unsafe("corr-inject"))
+    )
+    val overlongPath = "/internal/v1/topics/" + ("x" * 1024)
+    val overlongCtx = RequestContext(
+      RequestDigest.ofRequestLine("POST", overlongPath),
+      None
+    )
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      forged = SignedPrincipal.unsafe("not-a-valid-token")
+      r1 <- PrincipalVerification.verify[IO](codec, service, logger, Counter.noop[IO, Long])(
+        forged,
+        injectedCtx
+      )
+      r2 <- PrincipalVerification.verify[IO](codec, service, logger, Counter.noop[IO, Long])(
+        forged,
+        overlongCtx
+      )
+      entries <- logger.entries
+    } yield {
+      assert(r1.isLeft)
+      assert(r2.isLeft)
+      assertEquals(entries.size, 2)
+
+      val injectedOp = entries.head.context.getOrElse(ContextKeys.Operation, fail("missing operation"))
+      assert(!injectedOp.exists(c => c < 0x20 || c == 0x7f || c == '\u2028' || c == '\u2029'), injectedOp)
+      assert(injectedOp.contains("\\r\\n"), injectedOp)
+      assert(injectedOp.contains("\\t"), injectedOp)
+      assert(injectedOp.contains("\\u001b"), injectedOp)
+      assert(injectedOp.contains("\\u2028"), injectedOp)
+      assert(injectedOp.contains("\\u2029"), injectedOp)
+      assert(injectedOp.contains("\\u007f"), injectedOp)
+
+      val overlongOp = entries(1).context.getOrElse(ContextKeys.Operation, fail("missing operation"))
+      assert(overlongOp.endsWith("...(truncated)"), overlongOp)
+      assertEquals(overlongOp.length, 512 + "...(truncated)".length)
     }
   }
 }

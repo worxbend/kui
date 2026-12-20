@@ -3,6 +3,7 @@ package kui.gateway.api
 import java.nio.file.{Files, Path}
 
 import scala.jdk.CollectionConverters.*
+import scala.util.Using
 
 import munit.FunSuite
 
@@ -20,6 +21,9 @@ import munit.FunSuite
   */
 final class ArchitectureDocumentSuite extends FunSuite {
 
+  final private val WorkspaceRootEnv = "KUI_WORKSPACE_ROOT"
+  final private val GatewayDocInputsEnv = "KUI_GATEWAY_DOC_INPUTS"
+
   private val document: String = read("ARCHITECTURE.md")
 
   /** The one file `checkArchitecture` derives its rule set from. */
@@ -28,15 +32,16 @@ final class ArchitectureDocumentSuite extends FunSuite {
   private val gatewayModuleDeps: List[String] = moduleDepsOfGatewayApi()
 
   /** Every `services/<name>` directory, which is the roster every claim below is measured against. */
-  private val services: List[String] =
-    Files
-      .list(repositoryRoot.resolve("services"))
-      .iterator
-      .asScala
-      .filter(Files.isDirectory(_))
-      .map(_.getFileName.toString)
-      .toList
-      .sorted
+  private val services: List[String] = {
+    requireDeclaredInput("services")
+    Using.resource(Files.list(repositoryRoot.resolve("services"))) { stream =>
+      stream.iterator.asScala
+        .filter(Files.isDirectory(_))
+        .map(_.getFileName.toString)
+        .toList
+        .sorted
+    }
+  }
 
   private val otherServices: List[String] = services.filterNot(_ == "gateway")
 
@@ -292,6 +297,33 @@ final class ArchitectureDocumentSuite extends FunSuite {
     )
   }
 
+  test("external repository files read by this suite are stamped in KUI_GATEWAY_DOC_INPUTS") {
+    val stamps = sys.env.getOrElse(GatewayDocInputsEnv, "")
+    assert(
+      stamps.nonEmpty,
+      clue = s"$GatewayDocInputsEnv is unset: services.gateway.api.test no longer declares external " +
+        "files this suite reads, so `services.gateway.api.test.testCached` can return stale results."
+    )
+
+    val unstamped = stamps.split(' ').filter(entry => !entry.contains('@') || entry.endsWith("@")).toList
+    assertEquals(
+      unstamped,
+      Nil,
+      clue = s"$GatewayDocInputsEnv carries an entry without a content hash: $unstamped"
+    )
+
+    val required = Set(
+      "ARCHITECTURE.md",
+      "build.mill",
+      "build-tests/src/kui/build/ArchitectureRules.scala",
+      "services"
+    )
+    assert(
+      required.subsetOf(declaredDocInputs),
+      clue = s"expected $required in $GatewayDocInputsEnv, got ${declaredDocInputs.toList.sorted}"
+    )
+  }
+
   /** The `| service | aggregates | ports | adapters |` rows of §3's per-service table, as (service, ports).
     *
     * Scoped to the one table by its header row rather than by "a line beginning with a pipe": §9's caching
@@ -386,12 +418,14 @@ final class ArchitectureDocumentSuite extends FunSuite {
   }
 
   private def deleteTree(root: Path): Unit = {
-    val everything = Files.walk(root).iterator.asScala.toList
+    val everything = Using.resource(Files.walk(root))(_.iterator.asScala.toList)
     everything.reverse.foreach(Files.deleteIfExists)
   }
 
   private def traitsDeclaredIn(directory: Path): Set[String] = {
-    val sources = Files.walk(directory).iterator.asScala.filter(_.toString.endsWith(".scala")).toList
+    val sources = Using.resource(Files.walk(directory))(
+      _.iterator.asScala.filter(_.toString.endsWith(".scala")).toList
+    )
     val declaration = "trait ([A-Za-z][A-Za-z0-9]*)\\[F\\[_\\]\\]".r
 
     sources.flatMap(file => declaration.findAllMatchIn(Files.readString(file)).map(_.group(1))).toSet
@@ -464,25 +498,51 @@ final class ArchitectureDocumentSuite extends FunSuite {
       .filter(_.nonEmpty)
       .toList
 
+  private lazy val declaredDocInputs: Set[String] = {
+    val raw = sys.env.getOrElse(
+      GatewayDocInputsEnv,
+      fail(
+        s"$GatewayDocInputsEnv is not set, so build.mill no longer declares the external files " +
+          "ArchitectureDocumentSuite reads as inputs of services.gateway.api.test. Restore " +
+          "`gatewayDocInputs` and the `forkEnv` override on services.gateway.api.test."
+      )
+    )
+    val entries = raw.split(' ').filter(_.nonEmpty)
+    entries.foreach { entry =>
+      if !entry.contains('@') || entry.endsWith("@") then
+        fail(s"$GatewayDocInputsEnv entry '$entry' is missing its '@<sig>' content hash")
+    }
+    entries.map(_.takeWhile(_ != '@')).toSet
+  }
+
+  private def requireDeclaredInput(relative: String): Unit =
+    assert(
+      declaredDocInputs.contains(relative) || declaredDocInputs.exists(entry =>
+        relative.startsWith(s"$entry/")
+      ),
+      clue = s"$relative is outside services/gateway/api and is not declared in " +
+        s"$GatewayDocInputsEnv (${declaredDocInputs.toList.sorted.mkString(", ")}); " +
+        "add it to services.gateway.api.test.gatewayDocInputs in build.mill so testCached invalidates."
+    )
+
   private def read(relative: String): String = {
+    requireDeclaredInput(relative)
     val file = repositoryRoot.resolve(relative)
     if Files.isRegularFile(file) then Files.readString(file)
     else fail(s"$relative is read by this suite and does not exist")
   }
 
-  /** The repository root, found by walking up to the directory holding `build.mill`.
-    *
-    * A test runs in a sandbox directory, so a relative path means nothing. The same walk
-    * `ShippedConfigurationSuite` uses, and for the same reason: it fails with a sentence rather than a
-    * `NoSuchFileException` when it is wrong.
-    */
+  /** The repository root provided explicitly via `services.gateway.api.test.forkEnv`. */
   private lazy val repositoryRoot: Path = {
-    val start = Path.of("").toAbsolutePath
-    Iterator
-      .iterate(Option(start))(_.flatMap(path => Option(path.getParent)))
-      .takeWhile(_.isDefined)
-      .flatten
-      .find(candidate => Files.exists(candidate.resolve("build.mill")))
-      .getOrElse(fail(s"no build.mill above $start, so the repository root could not be found"))
+    val raw = sys.env.getOrElse(
+      WorkspaceRootEnv,
+      fail(
+        s"$WorkspaceRootEnv is not set; configure services.gateway.api.test.forkEnv in build.mill " +
+          "so out-of-module repository reads stay tracked and never depend on upward cwd walks."
+      )
+    )
+    val root = Path.of(raw).toAbsolutePath.normalize()
+    if Files.exists(root.resolve("build.mill")) then root
+    else fail(s"$WorkspaceRootEnv='$root' does not contain build.mill")
   }
 }

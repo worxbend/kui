@@ -13,9 +13,11 @@ import sttp.client4.*
 import sttp.model.StatusCode
 
 import kui.cache.Snapshot
+import kui.contracts.capability.ServiceCapabilities
 import kui.kernel.error.InfrastructureError
 import kui.kernel.{BrokerId, ClusterId, PartitionId, TopicName}
-import kui.topic.application.{Fresh, TopicCapability}
+import kui.testkit.fakes.FailingStructuredLogger
+import kui.topic.application.{Fresh, TopicCapability, TopicCapabilityUseCase}
 import kui.topic.domain.*
 
 /** The seven endpoints, through the real interceptor chain and the real routes.
@@ -696,6 +698,18 @@ final class TopicRoutesSuite extends CatsEffectSuite {
         assert(field(json, "statistics").isDefined, json.noSpaces)
         assert(field(json, "topic").isEmpty, json.noSpaces)
       }
+    }
+  }
+
+  test("capabilityDocument still returns empty ServiceCapabilities when both report and logger fail") {
+    val failingUseCase = new TopicCapabilityUseCase[IO] {
+      def report: IO[List[(ClusterId, TopicCapability)]] =
+        IO.raiseError(new RuntimeException("capability probe failed"))
+    }
+    val failingLogger = new FailingStructuredLogger[IO](new IllegalStateException("logger disk full"))
+
+    TopicApi.capabilityDocument[IO](failingUseCase, failingLogger).map { document =>
+      assertEquals(document, ServiceCapabilities(TopicApi.Id, Map.empty))
     }
   }
 }

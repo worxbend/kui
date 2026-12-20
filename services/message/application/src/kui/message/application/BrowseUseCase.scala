@@ -11,7 +11,7 @@ import cats.syntax.all.*
 import fs2.{Chunk, Stream}
 
 import kui.kernel.browse.{Direction, PollBudget, SeekMode}
-import kui.kernel.error.KuiError
+import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.{ClusterId, Offset, PartitionId, TopicName}
 import kui.message.application.cursor.{BrowseCursor, CursorCodec}
 import kui.message.domain.ports.{
@@ -190,27 +190,40 @@ object BrowseUseCase {
           stringFilter: Option[String],
           filterSource: Option[String],
           limits: BrowseLimits
-      ): Either[KuiError, BrowseRequest] =
+      ): Either[KuiError, BrowseRequest] = {
+        def invalidCursor(why: String): KuiError =
+          ApplicationError.Refused(ErrorCode.CursorInvalid, s"this page link cannot be used: $why")
+
         for {
-          filter <- cursor.filterId.traverse(id => FilterRef.of(id, filterSource))
-          request <- BrowseRequest.of(
-            cluster = cursor.cluster,
-            topic = cursor.topic,
-            seek = SeekMode.AtOffsets(cursor.perPartitionNext),
-            direction = Some(cursor.direction),
-            partitions = Some(cursor.perPartitionNext.keySet),
-            limit = Some(cursor.limit),
-            isolation = Some(cursor.isolation),
-            keySerde = cursor.keySerde,
-            valueSerde = cursor.valueSerde,
-            stringFilter = stringFilter,
-            filter = filter,
-            // A continuation is never a tail: `live` and a start position are mutually exclusive, and a cursor
-            // is nothing but a start position.
-            live = false,
-            limits = limits
+          _ <- Either.cond(
+            cursor.perPartitionNext.nonEmpty,
+            (),
+            invalidCursor("it carries no partition offsets")
           )
+          filter <- cursor.filterId
+            .traverse(id => FilterRef.of(id, filterSource))
+            .leftMap(error => invalidCursor(error.message))
+          request <- BrowseRequest
+            .of(
+              cluster = cursor.cluster,
+              topic = cursor.topic,
+              seek = SeekMode.AtOffsets(cursor.perPartitionNext),
+              direction = Some(cursor.direction),
+              partitions = Some(cursor.perPartitionNext.keySet),
+              limit = Some(cursor.limit),
+              isolation = Some(cursor.isolation),
+              keySerde = cursor.keySerde,
+              valueSerde = cursor.valueSerde,
+              stringFilter = stringFilter,
+              filter = filter,
+              // A continuation is never a tail: `live` and a start position are mutually exclusive, and a cursor
+              // is nothing but a start position.
+              live = false,
+              limits = limits
+            )
+            .leftMap(error => invalidCursor(error.message))
         } yield request
+      }
 
       def browse(request: BrowseRequest, budget: PollBudget): Stream[F, BrowseEvent] =
         Stream.emit(BrowseEvent.Phase(ResolvingCluster)) ++

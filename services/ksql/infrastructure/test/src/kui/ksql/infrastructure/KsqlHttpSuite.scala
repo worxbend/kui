@@ -1131,4 +1131,169 @@ final class KsqlHttpSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("objects, pull queries, and streaming rows disable followRedirects and map 302/307 to typed errors") {
+    val pullStmt = KsqlStatement.parse("SELECT * FROM ORDERS;").toOption.get
+    val pushStmt = KsqlStatement.parse("SELECT * FROM ORDERS EMIT CHANGES;").toOption.get
+
+    for {
+      callRedirects <- Ref.of[IO, List[Boolean]](Nil)
+      streamRedirects <- Ref.of[IO, List[Boolean]](Nil)
+      statusRef <- Ref.of[IO, StatusCode](StatusCode.Found)
+      callsStub: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF { request =>
+          callRedirects.update(_ :+ request.options.followRedirects) *>
+            statusRef.get.map(code => ResponseStub.adjust("", code): sttp.client4.Response[StubBody])
+        }
+      streamingStub: StreamBackend[IO, Fs2Streams[IO]] =
+        StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+          .thenRespondF { request =>
+            streamRedirects.update(_ :+ request.options.followRedirects) *>
+              statusRef.get.map(code =>
+                ResponseStub.adjust(Stream.empty.covaryAll[IO, Byte], code): sttp.client4.Response[StubBody]
+              )
+          }
+      client = new KsqlHttp[IO](
+        callsStub,
+        streamingStub,
+        base,
+        30.seconds,
+        KsqlCredentials.anonymous[IO]
+      )
+      objects302 <- client.objects
+      pull302 <- client.execute(pullStmt)
+      rows302 <- client.rows(pushStmt).compile.toList
+      _ <- statusRef.set(StatusCode.TemporaryRedirect)
+      objects307 <- client.objects
+      rows307 <- client.rows(pushStmt).compile.toList
+      seenCallRedirects <- callRedirects.get
+      seenStreamRedirects <- streamRedirects.get
+    } yield {
+      assertEquals(seenCallRedirects, List(false, false, false))
+      assertEquals(seenStreamRedirects, List(false, false))
+      assertEquals(objects302.left.toOption.map(_.code), Some(ErrorCode.UpstreamUnusable))
+      assertEquals(pull302.left.toOption.map(_.code), Some(ErrorCode.UpstreamUnusable))
+      assertEquals(rows302.map(_.left.toOption.map(_.code)), List(Some(ErrorCode.UpstreamUnusable)))
+      assertEquals(objects307.left.toOption.map(_.code), Some(ErrorCode.UpstreamUnusable))
+      assertEquals(rows307.map(_.left.toOption.map(_.code)), List(Some(ErrorCode.UpstreamUnusable)))
+    }
+  }
+
+  test("errorFrom, commandOutcome, and decodeFrame bound and sanitize upstream JSON error messages") {
+    val exact1024 = "a" * 1024
+    val over1025 = "b" * 1025
+    val surrogateAtBoundary = ("c" * 1020) + "\uD83D\uDE00" + "trailing"
+    val withControls = "line1\r\nline2\u0000\u001b[31m\u007f\u0085\u2028\u2029end"
+    val controlOnly = "\u0085\u2028\u2029"
+
+    def assertNoControls(text: String): Unit =
+      assert(
+        !text.exists(c => Character.isISOControl(c) || c == '\u2028' || c == '\u2029'),
+        s"unexpected control char in: $text"
+      )
+
+    def assertValidUtf16(text: String): Unit =
+      0.until(text.length).foreach { i =>
+        val c = text.charAt(i)
+        if Character.isHighSurrogate(c) then
+          assert(
+            i + 1 < text.length && Character.isLowSurrogate(text.charAt(i + 1)),
+            s"unpaired high surrogate at $i"
+          )
+      }
+
+    val createStmt = KsqlStatement.parse("CREATE STREAM X (ID STRING);").toOption.get
+    val pushStmt = KsqlStatement.parse("SELECT * FROM X EMIT CHANGES;").toOption.get
+
+    def jsonMsg(field: String, value: String): String =
+      io.circe.Json.obj(field -> io.circe.Json.fromString(value)).noSpaces
+
+    for {
+      exact400 <- server { case "/ksql" => (StatusCode.BadRequest, jsonMsg("message", exact1024)) }.objects
+      over400 <- server { case "/ksql" => (StatusCode.BadRequest, jsonMsg("message", over1025)) }.objects
+      surr400 <- server { case "/ksql" =>
+        (StatusCode.BadRequest, jsonMsg("message", surrogateAtBoundary))
+      }.objects
+      ctrl500 <- server { case "/ksql" =>
+        (StatusCode.InternalServerError, jsonMsg("message", withControls))
+      }.objects
+      ctrlOnly400 <- server { case "/ksql" =>
+        (StatusCode.BadRequest, jsonMsg("message", controlOnly))
+      }.objects
+      cmdError <- server { case "/ksql" =>
+        (
+          StatusCode.Ok,
+          io.circe.Json
+            .arr(
+              io.circe.Json.obj(
+                "@type" -> io.circe.Json.fromString("currentStatus"),
+                "commandStatus" -> io.circe.Json.obj(
+                  "status" -> io.circe.Json.fromString("ERROR"),
+                  "message" -> io.circe.Json.fromString(over1025 + withControls)
+                )
+              )
+            )
+            .noSpaces
+        )
+      }.execute(createStmt)
+      cmdErrorIn <- server { case "/ksql" =>
+        (
+          StatusCode.Ok,
+          io.circe.Json
+            .arr(
+              io.circe.Json.obj(
+                "@type" -> io.circe.Json.fromString("generic_error"),
+                "message" -> io.circe.Json.fromString(surrogateAtBoundary)
+              )
+            )
+            .noSpaces
+        )
+      }.execute(createStmt)
+      frameErr <- server(
+        PartialFunction.empty,
+        streamBody = "[" + jsonMsg("errorMessage", withControls + over1025) + "]\n"
+      ).rows(pushStmt).compile.toList
+      frameBlankErr <- server(
+        PartialFunction.empty,
+        streamBody = "[" + jsonMsg("errorMessage", controlOnly) + "]\n"
+      ).rows(pushStmt).compile.toList
+    } yield {
+      assertEquals(exact400.left.toOption.map(_.message), Some(exact1024))
+
+      val overMsg = over400.left.toOption.map(_.message).getOrElse(fail("expected Left"))
+      assertEquals(overMsg.length, 1024)
+      assert(overMsg.endsWith("..."), overMsg)
+
+      val surrMsg = surr400.left.toOption.map(_.message).getOrElse(fail("expected Left"))
+      assert(surrMsg.length <= 1024, surrMsg.length.toString)
+      assert(surrMsg.endsWith("..."), surrMsg)
+      assertValidUtf16(surrMsg)
+
+      val ctrl500Msg = ctrl500.left.toOption.map(_.message).getOrElse(fail("expected Left"))
+      assertNoControls(ctrl500Msg)
+      assert(ctrl500Msg.contains("line1") && ctrl500Msg.contains("end"), ctrl500Msg)
+
+      assertEquals(
+        ctrlOnly400.left.toOption.map(_.message),
+        Some("the ksqlDB cluster refused this statement and gave no reason")
+      )
+
+      val cmdErrMsg = cmdError.left.toOption.map(_.message).getOrElse(fail("expected Left"))
+      assert(cmdErrMsg.length <= 1024 && cmdErrMsg.endsWith("..."), cmdErrMsg)
+      assertNoControls(cmdErrMsg)
+
+      val cmdInMsg = cmdErrorIn.left.toOption.map(_.message).getOrElse(fail("expected Left"))
+      assert(cmdInMsg.length <= 1024 && cmdInMsg.endsWith("..."), cmdInMsg)
+      assertValidUtf16(cmdInMsg)
+
+      val frameErrMsg = frameErr.headOption.flatMap(_.left.toOption).map(_.message).getOrElse(fail("Left"))
+      assert(frameErrMsg.length <= 1024 && frameErrMsg.endsWith("..."), frameErrMsg)
+      assertNoControls(frameErrMsg)
+
+      val frameBlankMsg =
+        frameBlankErr.headOption.flatMap(_.left.toOption).map(_.message).getOrElse(fail("Left"))
+      assert(frameBlankMsg.nonEmpty, frameBlankMsg)
+      assertNoControls(frameBlankMsg)
+    }
+  }
 }

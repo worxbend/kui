@@ -133,13 +133,15 @@ object ConsumerMapping {
       host = state.host
     )
 
-  def subscription(topic: TopicSubscription): TopicSubscriptionDto =
+  def subscription(topic: TopicSubscription): TopicSubscriptionDto = {
+    val total = topic.lagTotal
     TopicSubscriptionDto(
       topic = topic.topic,
-      lag = topic.totalLag,
-      excludedPartitions = topic.excludedPartitions,
+      lag = total.value,
+      excludedPartitions = total.excluded,
       partitions = topic.partitions.sorted.map(partition)
     )
+  }
 
   def member(member: GroupMember): MemberDto =
     MemberDto(

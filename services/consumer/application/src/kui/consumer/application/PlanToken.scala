@@ -8,11 +8,11 @@ import java.util.regex.Pattern
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
+import scala.annotation.tailrec
 import scala.concurrent.duration.Duration
 import scala.util.control.NonFatal
 
 import cats.effect.kernel.Sync
-import cats.syntax.all.*
 
 import kui.consumer.domain.{PlannedPartition, ResetPlan, ResetScope, ResetSpec}
 import kui.kernel.error.{ApplicationError, KuiError}
@@ -55,10 +55,10 @@ object PlanToken {
   private val Field: Char = '|'
   private val Entry: Char = ','
   private val Pair: Char = ':'
-  private val SeparatorRegex: String = Pattern.quote(Separator.toString)
-  private val FieldRegex: String = Pattern.quote(Field.toString)
-  private val EntryRegex: String = Pattern.quote(Entry.toString)
-  private val PairRegex: String = Pattern.quote(Pair.toString)
+  private val SeparatorPattern: Pattern = Pattern.compile(Pattern.quote(Separator.toString))
+  private val FieldPattern: Pattern = Pattern.compile(Pattern.quote(Field.toString))
+  private val UrlEncoder: Base64.Encoder = Base64.getUrlEncoder.withoutPadding
+  private val UrlDecoder: Base64.Decoder = Base64.getUrlDecoder
 
   /** Uses the existing cursor key (ADR-026): no new secret, and no new configuration for an operator to get
     * wrong. The two uses are separated by the payload's own version prefix and by the binding it carries.
@@ -66,6 +66,8 @@ object PlanToken {
   def make[F[_]: Sync](key: Secret[Array[Byte]]): PlanToken[F] = new Impl[F](key)
 
   final private class Impl[F[_]: Sync](key: Secret[Array[Byte]]) extends PlanToken[F] {
+
+    private lazy val secretKeySpec: SecretKeySpec = new SecretKeySpec(key.value, Algorithm)
 
     def mint(cluster: ClusterId, plan: ResetPlan, expiresAt: Instant): F[String] =
       Sync[F].delay {
@@ -81,7 +83,7 @@ object PlanToken {
         now: Instant
     ): F[Either[KuiError, ResetPlan]] =
       Sync[F].delay {
-        token.split(SeparatorRegex, -1) match {
+        SeparatorPattern.split(token, -1) match {
           case Array(payloadPart, signaturePart) =>
             val payloadBytes = decode(payloadPart)
             val signature = decode(signaturePart)
@@ -110,7 +112,7 @@ object PlanToken {
 
     private def sign(payload: String): Array[Byte] = {
       val mac = Mac.getInstance(Algorithm)
-      mac.init(new SecretKeySpec(key.value, Algorithm))
+      mac.init(secretKeySpec)
       mac.doFinal(payload.getBytes(StandardCharsets.UTF_8))
     }
   }
@@ -121,12 +123,12 @@ object PlanToken {
       Nil
     )
 
-  private def encode(bytes: Array[Byte]): String = Base64.getUrlEncoder.withoutPadding.encodeToString(bytes)
+  private def encode(bytes: Array[Byte]): String = UrlEncoder.encodeToString(bytes)
 
   private def encodeUtf8(raw: String): String = encode(raw.getBytes(StandardCharsets.UTF_8))
 
   private def decode(raw: String): Option[Array[Byte]] =
-    try Some(Base64.getUrlDecoder.decode(raw))
+    try Some(UrlDecoder.decode(raw))
     catch { case NonFatal(_) => None }
 
   private def decodeUtf8(raw: String): Option[String] =
@@ -141,6 +143,7 @@ object PlanToken {
   private def render(plan: ResetPlan, cluster: ClusterId, expiresAt: Instant): String = {
     val offsets = plan.partitions
       .sortBy(_.partition.partition.value)
+      .iterator
       .map(one => s"${one.partition.partition.value}$Pair${one.proposed.value}")
       .mkString(Entry.toString)
 
@@ -156,10 +159,9 @@ object PlanToken {
   }
 
   private def parse(payload: String, cluster: ClusterId): Option[(ResetPlan, Instant)] =
-    // `split(String)` is a regex split and `|` is alternation, so the delimiter is quoted. Quoting
-    // rather than using the `Char` overload keeps the `-1` limit, which is what preserves an empty
-    // offsets field for a plan over no partitions.
-    payload.split(FieldRegex, -1).toList match {
+    // Pre-compiled literal `|` pattern with `-1` limit preserves an empty offsets field for a plan over no
+    // partitions without recompiling a regex per call.
+    FieldPattern.split(payload, -1).toList match {
       case VersionV2 :: clusterEncoded :: groupEncoded :: topicEncoded :: target :: offsets :: expiry :: Nil =>
         for {
           tokenCluster <- decodeUtf8(clusterEncoded)
@@ -211,22 +213,40 @@ object PlanToken {
 
   private def parseOffsets(topic: TopicName, raw: String): Option[List[PlannedPartition]] =
     if raw.isEmpty then Some(Nil)
-    else
-      raw
-        .split(EntryRegex, -1)
-        .toList
-        .traverse { entry =>
-          entry.split(PairRegex, -1) match {
-            case Array(partition, offset) =>
+    else {
+      val len = raw.length
+
+      @tailrec
+      def loop(start: Int, accRev: List[PlannedPartition]): Option[List[PlannedPartition]] = {
+        val comma = raw.indexOf(Entry, start)
+        val end = if comma < 0 then len else comma
+        val colon = raw.indexOf(Pair, start)
+        if colon <= start || colon >= end - 1 then None
+        else {
+          val nextColon = raw.indexOf(Pair, colon + 1)
+          if nextColon >= 0 && nextColon < end then None
+          else {
+            val parsed =
               for {
-                number <- partition.toIntOption
-                at <- offset.toLongOption
+                number <- raw.substring(start, colon).toIntOption
+                at <- raw.substring(colon + 1, end).toLongOption
                 id <- PartitionId.from(number).toOption
                 value <- Offset.from(at).toOption
               } yield PlannedPartition(kui.kernel.TopicPartition(topic, id), None, value, None)
-            case _ => None
+
+            parsed match {
+              case None => None
+              case Some(planned) =>
+                val nextAcc = planned :: accRev
+                if comma < 0 then Some(nextAcc.reverse)
+                else loop(comma + 1, nextAcc)
+            }
           }
         }
+      }
+
+      loop(0, Nil)
+    }
 
   private def specOf(wire: String): Option[ResetSpec] =
     ResetTarget.from(wire).toOption.map {

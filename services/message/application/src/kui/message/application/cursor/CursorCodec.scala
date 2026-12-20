@@ -17,6 +17,7 @@ import kui.kernel.browse.{Direction, IsolationLevel}
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.serde.SerdeName
 import kui.kernel.{ClusterId, Offset, PartitionId, Secret, TopicName}
+import kui.message.domain.FilterRef
 
 /** Encodes and decodes the opaque `cursor` a browse hands back and takes again.
   *
@@ -153,10 +154,8 @@ object CursorCodec {
         (),
         invalid("its limit is not a positive integer")
       )
-      _ <- Either.cond(
-        cursor.filterId.forall(id => id.nonEmpty && !id.contains(Field)),
-        (),
-        invalid("its filter id is empty or contains a reserved delimiter")
+      _ <- cursor.filterId.traverse_(id =>
+        FilterRef.of(id, None).leftMap(_ => invalid("its filter id is malformed"))
       )
     } yield ()
 
@@ -220,6 +219,9 @@ object CursorCodec {
             .from(isolation)
             .leftMap(_ => invalid("its isolation level is not one KUI mints"))
           parsedOffsets <- offsetsOf(offsets)
+          parsedFilterId <- Option
+            .when(filterId.nonEmpty)(filterId)
+            .traverse(id => FilterRef.of(id, None).bimap(_ => invalid("its filter id is malformed"), _.id))
           parsedKeySerde <- Option
             .when(keySerde.nonEmpty)(keySerde)
             .traverse(SerdeName.fromString)
@@ -237,7 +239,7 @@ object CursorCodec {
           topic = parsedTopic,
           direction = parsedDirection,
           perPartitionNext = parsedOffsets,
-          filterId = Option.when(filterId.nonEmpty)(filterId),
+          filterId = parsedFilterId,
           keySerde = parsedKeySerde,
           valueSerde = parsedValueSerde,
           limit = parsedLimit,

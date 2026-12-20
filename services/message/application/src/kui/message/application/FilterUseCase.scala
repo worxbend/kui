@@ -1,8 +1,11 @@
 package kui.message.application
 
+import cats.Monad
+import cats.syntax.all.*
+
 import kui.kernel.ClusterId
 import kui.kernel.error.KuiError
-import kui.message.domain.ports.{FilterSample, FilterSource, FilterVerdict}
+import kui.message.domain.ports.{ClusterProfileSource, FilterSample, FilterSource, FilterVerdict}
 
 /** Registering a smart filter, and trying one against a single record (MS-007).
   *
@@ -46,5 +49,27 @@ object FilterUseCase {
 
     def test(cluster: ClusterId, source: String, record: FilterSample): F[Either[KuiError, FilterVerdict]] =
       filters.check(cluster, source, record)
+  }
+
+  /** Resolves the cluster before delegating to [[FilterSource]], so unknown clusters return
+    * `KUI-CLUSTER-NOT-FOUND` (404) while a known cluster without a filter engine still returns
+    * `KUI-UNSUPPORTED` (501).
+    */
+  def make[F[_]: Monad](
+      clusters: ClusterProfileSource[F],
+      filters: FilterSource[F]
+  ): FilterUseCase[F] = new FilterUseCase[F] {
+
+    def register(cluster: ClusterId, source: String): F[Either[KuiError, String]] =
+      clusters.cluster(cluster).flatMap {
+        case Left(error) => error.asLeft[String].pure[F]
+        case Right(_) => filters.register(cluster, source)
+      }
+
+    def test(cluster: ClusterId, source: String, record: FilterSample): F[Either[KuiError, FilterVerdict]] =
+      clusters.cluster(cluster).flatMap {
+        case Left(error) => error.asLeft[FilterVerdict].pure[F]
+        case Right(_) => filters.check(cluster, source, record)
+      }
   }
 }

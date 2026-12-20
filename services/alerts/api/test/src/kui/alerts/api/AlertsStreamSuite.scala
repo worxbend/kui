@@ -489,4 +489,135 @@ final class AlertsStreamSuite extends CatsEffectSuite {
       assertEquals(afterStreams, 1)
     }
   }
+
+  test(
+    "typed mid-stream Left(KuiError) logs correlated error/warn on both use-case and legacy stream routes"
+  ) {
+    val err5xx: KuiError =
+      InfrastructureError.Remote(ErrorCode.StoreEnvelope, "alert payload: malformed", Nil)
+    val err4xx: KuiError = kui.kernel.error.ApplicationError.Invalid("invalid alert query", Nil)
+
+    def storeReturning(failure: KuiError): AlertStore[IO] =
+      new AlertStore[IO] {
+        def feed(id: ClusterId, principal: Principal, limit: Int, markRead: Option[Instant]): IO[AlertFeed] =
+          IO.raiseError(new IllegalStateException("typed channel must be used"))
+        override def feedResult(id: ClusterId, principal: Principal, limit: Int, markRead: Option[Instant])(
+            using functor: cats.Functor[IO]
+        ): IO[Either[KuiError, AlertFeed]] = IO.pure(Left(failure))
+        def acknowledge(
+            id: ClusterId,
+            event: AlertEventId,
+            when: Instant,
+            by: String
+        ): IO[Either[KuiError, AlertEvent]] = IO.raiseError(new IllegalStateException("not under test"))
+        def record(id: ClusterId, evaluation: Evaluation, when: Instant): IO[Unit] = IO.unit
+        def ruleState(id: ClusterId): IO[AlertRuleState] = IO.pure(AlertRuleState.empty)
+        def changes: Stream[IO, ClusterId] = Stream.emit(AlertsTestServer.cluster)
+      }
+
+    def runOnce(
+        failure: KuiError,
+        correlation: String,
+        useLegacyOverload: Boolean,
+        customLogger: Option[org.typelevel.log4cats.StructuredLogger[IO]] = None
+    ): IO[(Int, String, List[kui.testkit.fakes.LogEntry])] =
+      for {
+        fakeLogger <- FakeStructuredLogger[IO]
+        activeLogger = customLogger.getOrElse(fakeLogger)
+        meter <- MeterProvider.noop[IO].get("kui.alerts")
+        rejections <- PrincipalVerification.rejectionCounter[IO](meter)
+        interceptors <- AlertsApi.interceptors[IO](Telemetry.noop[IO], rejections, activeLogger)
+        store = storeReturning(failure)
+        profiles = new AlertsTestServer.Profiles
+        guard = MutationGuard.make[IO](profiles, AcknowledgementSink.noop[IO], activeLogger)
+        useCases = AlertUseCases.make[IO](profiles, store, guard)
+        secured = AlertsApi.Securing[IO](
+          AlertsTestServer.codec,
+          rejections,
+          activeLogger,
+          RbacGuard.allowAll[IO]
+        )
+        routes =
+          if useLegacyOverload then
+            AlertsRoutes.stream[IO](store, secured, Telemetry.noop[IO], activeLogger, SseConfig.default)
+          else AlertsRoutes.stream[IO](useCases, secured, Telemetry.noop[IO], activeLogger, SseConfig.default)
+        backend = TapirStreamStubInterpreter(interceptors, StreamBackendStub[IO, Fs2Streams[IO]](summon))
+          .whenServerEndpointsRunLogic(routes)
+          .backend()
+        path = streamPath(AlertsTestServer.cluster)
+        signed <- AlertsTestServer.token("GET", path)
+        response <- basicRequest
+          .get(AlertsTestServer.address(path))
+          .header(KuiEndpoint.PrincipalHeader, signed.value)
+          .header(Correlation.HeaderName, correlation)
+          .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+          .send(backend)
+        wire <- response.body.through(fs2.text.utf8.decode).compile.string
+        entries <- fakeLogger.entries
+      } yield (response.code.code, wire, entries)
+
+    val failingLogger: org.typelevel.log4cats.StructuredLogger[IO] =
+      new org.typelevel.log4cats.StructuredLogger[IO] {
+        private def boom: IO[Unit] = IO.raiseError(new RuntimeException("logger broken"))
+        def error(ctx: Map[String, String])(msg: => String): IO[Unit] = boom
+        def error(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = boom
+        def warn(ctx: Map[String, String])(msg: => String): IO[Unit] = boom
+        def warn(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = boom
+        def info(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def info(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def debug(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def debug(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def trace(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def trace(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def error(t: Throwable)(message: => String): IO[Unit] = boom
+        def warn(t: Throwable)(message: => String): IO[Unit] = boom
+        def info(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def debug(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def trace(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def error(message: => String): IO[Unit] = boom
+        def warn(message: => String): IO[Unit] = boom
+        def info(message: => String): IO[Unit] = IO.unit
+        def debug(message: => String): IO[Unit] = IO.unit
+        def trace(message: => String): IO[Unit] = IO.unit
+      }
+
+    for {
+      uc5xx <- runOnce(err5xx, "corr-uc-5xx", useLegacyOverload = false)
+      uc4xx <- runOnce(err4xx, "corr-uc-4xx", useLegacyOverload = false)
+      leg5xx <- runOnce(err5xx, "corr-leg-5xx", useLegacyOverload = true)
+      leg4xx <- runOnce(err4xx, "corr-leg-4xx", useLegacyOverload = true)
+      brokenLog <- runOnce(err5xx, "corr-broken-log", useLegacyOverload = false, Some(failingLogger))
+    } yield {
+      def assertLogged(
+          result: (Int, String, List[kui.testkit.fakes.LogEntry]),
+          correlation: String,
+          expectedLevel: String,
+          expectedCode: String
+      ): Unit = {
+        assertEquals(result._1, 200, result._2)
+        assert(clue(result._2).contains("event: error\n"), result._2)
+        assert(clue(result._2).contains(expectedCode), result._2)
+        assert(clue(result._2).contains(correlation), result._2)
+        val matched = result._3.filter(entry =>
+          entry.context.get(ContextKeys.CorrelationId).contains(correlation) &&
+            entry.context.contains("error.code")
+        )
+        assertEquals(matched.map(_.level), List(expectedLevel), matched.toString)
+        assertEquals(matched.flatMap(_.context.get("error.code")), List(expectedCode))
+        assertEquals(
+          matched.flatMap(_.context.get(MetricNames.Attr.Stream)),
+          List(AlertsStreamEndpoint.EventName)
+        )
+      }
+
+      assertLogged(uc5xx, "corr-uc-5xx", "error", ErrorCode.StoreEnvelope.wire)
+      assertLogged(uc4xx, "corr-uc-4xx", "warn", ErrorCode.Validation.wire)
+      assertLogged(leg5xx, "corr-leg-5xx", "error", ErrorCode.StoreEnvelope.wire)
+      assertLogged(leg4xx, "corr-leg-4xx", "warn", ErrorCode.Validation.wire)
+
+      assertEquals(brokenLog._1, 200, brokenLog._2)
+      assert(clue(brokenLog._2).contains("event: error\n"), brokenLog._2)
+      assert(clue(brokenLog._2).contains(ErrorCode.StoreEnvelope.wire), brokenLog._2)
+    }
+  }
 }

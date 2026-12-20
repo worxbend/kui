@@ -71,7 +71,27 @@ trait BoundedCache[F[_], K, V] {
   def stats: F[CacheStats]
 }
 
+/** A [[BoundedCache]] whose single-flight loader can also propagate a typed failure `E` without caching it
+  * and without tunneling `E` through a `Throwable`.
+  *
+  * Concurrent callers arriving during a miss share either a typed `Left(error)` or a raised `Throwable`
+  * defect, while subsequent callers retry immediately because only `Right(value)` is stored.
+  */
+trait TypedBoundedCache[F[_], K, E, V] extends BoundedCache[F, K, V] {
+
+  /** The value if present, or loads it once under concurrency, propagating typed failures `E` as `Left(e)`
+    * without caching them and unexpected defects as raised `F` errors.
+    */
+  def getOrLoadEither(key: K)(load: => F[Either[E, V]]): F[Either[E, V]]
+}
+
 object BoundedCache {
+
+  private enum FlightOutcome[+E, +V] {
+    case Value(value: V)
+    case Failed(error: E)
+    case Defect(error: Throwable)
+  }
 
   /** @param name
     *   the `cache` metric attribute: one short, stable string per *kind* of cache — `filter.programs`,
@@ -96,20 +116,41 @@ object BoundedCache {
   ): Resource[F, BoundedCache[F, K, V]] =
     makeImpl[F, K, V](name, cluster, maxSize, ttl, metrics).widen
 
+  /** Creates a [[TypedBoundedCache]] with single-flight typed-error propagation via
+    * [[TypedBoundedCache.getOrLoadEither]].
+    */
+  def makeEither[F[_]: Async, K <: AnyRef, E, V <: AnyRef](
+      name: String,
+      cluster: ClusterId,
+      maxSize: Long,
+      ttl: Option[FiniteDuration],
+      metrics: CacheMetrics[F]
+  ): Resource[F, TypedBoundedCache[F, K, E, V]] =
+    makeEitherImpl[F, K, E, V](name, cluster, maxSize, ttl, metrics).widen
+
   private[cache] def makeImpl[F[_]: Async, K <: AnyRef, V <: AnyRef](
       name: String,
       cluster: ClusterId,
       maxSize: Long,
       ttl: Option[FiniteDuration],
       metrics: CacheMetrics[F]
-  ): Resource[F, Impl[F, K, V]] =
+  ): Resource[F, Impl[F, K, Nothing, V]] =
+    makeEitherImpl[F, K, Nothing, V](name, cluster, maxSize, ttl, metrics)
+
+  private[cache] def makeEitherImpl[F[_]: Async, K <: AnyRef, E, V <: AnyRef](
+      name: String,
+      cluster: ClusterId,
+      maxSize: Long,
+      ttl: Option[FiniteDuration],
+      metrics: CacheMetrics[F]
+  ): Resource[F, Impl[F, K, E, V]] =
     Resource.make(
       for {
         clock <- ttl.traverse(_ => Clock[F].monotonic.flatMap(d => Sync[F].delay(new AtomicLong(d.toNanos))))
         underlying <- Sync[F].delay(build[K, V](maxSize, ttl, clock))
-        inFlight <- Ref.of[F, Map[K, Deferred[F, Option[Either[Throwable, V]]]]](Map.empty)
+        inFlight <- Ref.of[F, Map[K, Deferred[F, Option[FlightOutcome[E, V]]]]](Map.empty)
         lock <- Mutex[F]
-      } yield new Impl[F, K, V](
+      } yield new Impl[F, K, E, V](
         underlying,
         inFlight,
         clock,
@@ -140,13 +181,13 @@ object BoundedCache {
     timed.build[K, V]()
   }
 
-  final private[cache] class Impl[F[_]: Async, K <: AnyRef, V <: AnyRef](
+  final private[cache] class Impl[F[_]: Async, K <: AnyRef, E, V <: AnyRef] private[BoundedCache] (
       underlying: CaffeineCache[K, V],
-      inFlight: Ref[F, Map[K, Deferred[F, Option[Either[Throwable, V]]]]],
+      inFlight: Ref[F, Map[K, Deferred[F, Option[FlightOutcome[E, V]]]]],
       clock: Option[AtomicLong],
       metrics: CacheMetrics.Bound[F],
       lock: Mutex[F]
-  ) extends BoundedCache[F, K, V] {
+  ) extends TypedBoundedCache[F, K, E, V] {
 
     /** Monotonically advances Caffeine's ticker without moving backwards under concurrent fibers. */
     private def advanceClock(c: AtomicLong, now: Long): Unit =
@@ -190,15 +231,28 @@ object BoundedCache {
         case None => joinOrLoad(key)(load)
       }
 
+    def getOrLoadEither(key: K)(load: => F[Either[E, V]]): F[Either[E, V]] =
+      peek(key).flatMap {
+        case Some(value) => metrics.hit.as(Right(value))
+        case None => joinOrLoadEither(key)(load)
+      }
+
+    private[cache] def joinOrLoad(key: K)(load: => F[V]): F[V] =
+      joinOrLoadEither(key)(load.map(Right(_))).flatMap {
+        case Right(value) => Async[F].pure(value)
+        case Left(_) => getOrLoad(key)(load)
+      }
+
     /** Coordinate only callers for this key. A global lock would also prevent duplicate loads, but at the
       * cost of serializing unrelated misses behind the slowest upstream request.
       *
-      * `None` is a cancelled leader: waiters retry rather than hang. A completed failure is shared with the
-      * callers that were already waiting, then removed so the next caller can recover immediately.
+      * `None` is a cancelled leader: waiters retry rather than hang. A completed typed failure or defect is
+      * shared with the callers that were already waiting, then removed so the next caller can recover
+      * immediately.
       */
-    private[cache] def joinOrLoad(key: K)(load: => F[V]): F[V] =
+    private[cache] def joinOrLoadEither(key: K)(load: => F[Either[E, V]]): F[Either[E, V]] =
       Async[F].uncancelable { poll =>
-        Deferred[F, Option[Either[Throwable, V]]].flatMap { candidate =>
+        Deferred[F, Option[FlightOutcome[E, V]]].flatMap { candidate =>
           lock.lock
             .surround(
               inFlight
@@ -212,10 +266,11 @@ object BoundedCache {
             .flatMap {
               case Left(running) =>
                 poll(running.get).flatMap {
-                  case Some(Right(value)) => metrics.hit.as(value)
-                  case Some(Left(failure)) =>
+                  case Some(FlightOutcome.Value(value)) => metrics.hit.as(Right(value))
+                  case Some(FlightOutcome.Failed(error)) => metrics.miss.as(Left(error))
+                  case Some(FlightOutcome.Defect(failure)) =>
                     metrics.miss >> Async[F].raiseError(failure)
-                  case None => poll(getOrLoad(key)(load))
+                  case None => poll(getOrLoadEither(key)(load))
                 }
 
               case Right(()) =>
@@ -223,7 +278,7 @@ object BoundedCache {
                 // lock; loaders never hold it while doing I/O, so unrelated keys still load concurrently.
                 // Only entries produced by `load` (`loaded == true`) are written back to Caffeine so a
                 // post-race `peek` hit never resets `expireAfterWrite`.
-                def complete(result: Option[Either[Throwable, (V, Boolean)]]): F[Boolean] =
+                def complete(outcome: Option[(FlightOutcome[E, V], Boolean)]): F[Boolean] =
                   lock.lock.surround {
                     inFlight
                       .modify { current =>
@@ -233,16 +288,16 @@ object BoundedCache {
                       .flatMap {
                         case false => candidate.complete(None).as(false)
                         case true =>
-                          result
+                          outcome
                             .traverse_ {
-                              case Right((value, true)) => writeEntry(key, value)
+                              case (FlightOutcome.Value(value), true) => writeEntry(key, value)
                               case _ => Async[F].unit
                             }
                             .guaranteeCase {
                               case Outcome.Succeeded(_) =>
-                                candidate.complete(result.map(_.map(_._1))).void
+                                candidate.complete(outcome.map(_._1)).void
                               case Outcome.Errored(err) =>
-                                candidate.complete(Some(Left(err))).void
+                                candidate.complete(Some(FlightOutcome.Defect(err))).void
                               case Outcome.Canceled() =>
                                 candidate.complete(None).void
                             }
@@ -252,20 +307,35 @@ object BoundedCache {
 
                 // Close the race between the fast-path miss and registering this flight: an earlier leader
                 // may have populated the cache before this caller won the empty slot.
-                val readThrough: F[(V, Boolean)] =
+                val readThrough: F[(FlightOutcome[E, V], Boolean)] =
                   peek(key).flatMap {
-                    case Some(value) => metrics.hit.as((value, false))
+                    case Some(value) => metrics.hit.as((FlightOutcome.Value(value), false))
                     case None =>
-                      metrics.miss >> load.map(value => (value, true))
+                      metrics.miss >> load.attempt.map {
+                        case Right(Right(value)) => (FlightOutcome.Value(value), true)
+                        case Right(Left(error)) => (FlightOutcome.Failed(error), false)
+                        case Left(defect) => (FlightOutcome.Defect(defect), false)
+                      }
                   }
 
                 poll(readThrough.attempt)
                   .onCancel(complete(None).void)
-                  .flatMap { result =>
-                    complete(Some(result)).flatMap {
-                      case true => Async[F].fromEither(result.map(_._1))
-                      case false => poll(getOrLoad(key)(load))
-                    }
+                  .flatMap {
+                    case Left(defect) =>
+                      complete(Some((FlightOutcome.Defect(defect), false))).flatMap {
+                        case true => Async[F].raiseError(defect)
+                        case false => poll(getOrLoadEither(key)(load))
+                      }
+                    case Right(loaded) =>
+                      complete(Some(loaded)).flatMap {
+                        case true =>
+                          loaded._1 match {
+                            case FlightOutcome.Value(value) => Async[F].pure(Right(value))
+                            case FlightOutcome.Failed(error) => Async[F].pure(Left(error))
+                            case FlightOutcome.Defect(defect) => Async[F].raiseError(defect)
+                          }
+                        case false => poll(getOrLoadEither(key)(load))
+                      }
                   }
             }
         }

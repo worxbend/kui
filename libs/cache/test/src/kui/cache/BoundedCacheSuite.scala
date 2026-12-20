@@ -428,4 +428,114 @@ final class BoundedCacheSuite extends KuiIOSuite {
       } yield ()
     }
   }
+
+  test("TypedBoundedCache.getOrLoadEither coalesces concurrent typed failures without caching them") {
+    val readers = 20
+
+    TestControl.executeEmbed {
+      for {
+        metrics <- FakeCacheMetrics.create[IO]
+        _ <- BoundedCache
+          .makeEither[IO, String, String, String]("test.either", cluster, 10, None, metrics)
+          .use { cache =>
+            for {
+              attempts <- Ref.of[IO, Int](0)
+              failMode <- Ref.of[IO, Boolean](true)
+              load = attempts.update(_ + 1) >> IO.sleep(1.second) >> failMode.get.map {
+                case true => Left("typed-error")
+                case false => Right("recovered")
+              }
+              firstBatch <- List.fill(readers)(cache.getOrLoadEither("k")(load)).parSequence
+              afterFirst <- attempts.get
+              cachedAfterFail <- cache.get("k")
+              _ <- failMode.set(false)
+              secondBatch <- List.fill(readers)(cache.getOrLoadEither("k")(load)).parSequence
+              afterSecond <- attempts.get
+              warm <- cache.getOrLoadEither("k")(
+                IO.raiseError(new AssertionError("warm entry should not reload"))
+              )
+            } yield {
+              assertEquals(firstBatch.distinct, List(Left("typed-error")))
+              assertEquals(afterFirst, 1, s"$readers concurrent typed failures made $afterFirst loads")
+              assertEquals(cachedAfterFail, None, "a typed Left failure must never be cached")
+              assertEquals(secondBatch.distinct, List(Right("recovered")))
+              assertEquals(afterSecond, 2)
+              assertEquals(warm, Right("recovered"))
+            }
+          }
+      } yield ()
+    }
+  }
+
+  test("TypedBoundedCache.getOrLoadEither propagates unexpected defects without caching and wakes waiters") {
+    val defect = new IllegalStateException("unexpected boom")
+
+    TestControl.executeEmbed {
+      for {
+        metrics <- FakeCacheMetrics.create[IO]
+        _ <- BoundedCache
+          .makeEither[IO, String, String, String]("test.either", cluster, 10, None, metrics)
+          .use { cache =>
+            for {
+              attempts <- Ref.of[IO, Int](0)
+              load = attempts.getAndUpdate(_ + 1).flatMap {
+                case 0 => IO.sleep(1.second) >> IO.raiseError[Either[String, String]](defect)
+                case _ => IO.pure(Right("ok"))
+              }
+              failed <- List.fill(10)(cache.getOrLoadEither("k")(load).attempt).parSequence
+              afterFail <- attempts.get
+              recovered <- cache.getOrLoadEither("k")(load)
+              afterRecover <- attempts.get
+            } yield {
+              assertEquals(failed.distinct, List(Left(defect)))
+              assertEquals(afterFail, 1)
+              assertEquals(recovered, Right("ok"))
+              assertEquals(afterRecover, 2)
+            }
+          }
+      } yield ()
+    }
+  }
+
+  test("TypedBoundedCache.getOrLoadEither cancellation releases waiters and put fences stale flights") {
+    TestControl.executeEmbed {
+      for {
+        metrics <- FakeCacheMetrics.create[IO]
+        _ <- BoundedCache
+          .makeEither[IO, String, String, String]("test.either", cluster, 10, None, metrics)
+          .use { cache =>
+            for {
+              // Cancellation of leader releases waiter.
+              started <- Deferred[IO, Unit]
+              attempts <- Ref.of[IO, Int](0)
+              cancelLoad = attempts.getAndUpdate(_ + 1).flatMap {
+                case 0 => started.complete(()).void >> IO.never[Either[String, String]]
+                case _ => IO.pure(Right("after-cancel"))
+              }
+              leader <- cache.getOrLoadEither("cancel-k")(cancelLoad).start
+              _ <- started.get
+              waiter <- cache.getOrLoadEither("cancel-k")(cancelLoad).start
+              _ <- IO.sleep(1.millisecond)
+              _ <- leader.cancel
+              waiterRes <- waiter.joinWithNever.timeout(1.second)
+
+              // `put` fences a stale flight that would have returned Left.
+              entered <- Deferred[IO, Unit]
+              release <- Deferred[IO, Unit]
+              staleLoad = entered.complete(()).void >> release.get.as(Left("stale-failure"))
+              fencedLeader <- cache.getOrLoadEither("put-k")(staleLoad).start
+              _ <- entered.get
+              _ <- cache.put("put-k", "fresh-value")
+              _ <- release.complete(())
+              fencedRes <- fencedLeader.joinWithNever.timeout(1.second)
+              stored <- cache.get("put-k")
+            } yield {
+              assertEquals(waiterRes, Right("after-cancel"))
+              assertEquals(fencedRes, Right("fresh-value"))
+              assertEquals(stored, Some("fresh-value"))
+            }
+          }
+      } yield ()
+    }
+  }
 }

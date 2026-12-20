@@ -519,4 +519,83 @@ final class LiveTopicSnapshotsSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("scrapeWithTimeoutHook bounds a hanging onTimeout by budget.min(MaxTimeoutHookBudget)") {
+    val hangingAdmin = new TopicAdmin[IO] {
+      def scrape(id: ClusterId): IO[Either[TopicError, ScrapeResult]] = IO.never
+      def detail(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicDetail]] =
+        IO.raiseError(new UnsupportedOperationException("detail"))
+      def config(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicConfigView]] =
+        IO.raiseError(new UnsupportedOperationException("config"))
+    }
+
+    def checkBudget(budget: FiniteDuration, expectedHookWait: FiniteDuration): IO[Unit] =
+      TestControl.executeEmbed {
+        for {
+          previous <- Ref.of[IO, Option[TopicSnapshot]](None)
+          hookCancelled <- Deferred[IO, Unit]
+          timed <- LiveTopicSnapshots
+            .scrapeWithTimeoutHook[IO](
+              cluster = cluster,
+              admin = hangingAdmin,
+              previous = previous,
+              scrapeTimeout = Some(budget),
+              onTimeout = IO.never.onCancel(hookCancelled.complete(()).void)
+            )
+            .attempt
+            .timed
+          _ <- hookCancelled.get
+        } yield {
+          assertEquals(
+            timed._2,
+            Left(SnapshotLoadFailure(InfrastructureError.Timeout("kafka.scrape", budget.toMillis)))
+          )
+          assertEquals(timed._1, budget + expectedHookWait)
+        }
+      }
+
+    checkBudget(30.seconds, LiveTopicSnapshots.MaxTimeoutHookBudget) >>
+      checkBudget(2.seconds, 2.seconds)
+  }
+
+  test("resourceWithTimeoutHook tears down per-cluster SnapshotCells concurrently on shutdown") {
+    val clusters = (1 to 5).toList.map(i => ClusterId.unsafe(s"cluster-$i"))
+    val scrapeBudget = 5.seconds
+    val hookDuration = 4.seconds
+
+    TestControl.executeEmbed {
+      for {
+        logger <- FakeStructuredLogger[IO]
+        hooksEntered <- Ref.of[IO, Set[ClusterId]](Set.empty)
+        allEntered <- Deferred[IO, Unit]
+        hangingAdmin = new TopicAdmin[IO] {
+          def scrape(id: ClusterId): IO[Either[TopicError, ScrapeResult]] = IO.never
+          def detail(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicDetail]] =
+            IO.raiseError(new UnsupportedOperationException("detail"))
+          def config(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicConfigView]] =
+            IO.raiseError(new UnsupportedOperationException("config"))
+        }
+        allocated <- LiveTopicSnapshots
+          .resourceWithTimeoutHook[IO](
+            clusters = clusters,
+            admin = hangingAdmin,
+            interval = 30.seconds,
+            metrics = CacheMetrics.noop[IO],
+            logger = logger,
+            scrapeTimeout = Some(scrapeBudget),
+            onScrapeTimeout = id =>
+              hooksEntered.updateAndGet(_ + id).flatMap { seen =>
+                if seen.size == clusters.size then allEntered.complete(()).void else IO.unit
+              } >> IO.sleep(hookDuration)
+          )
+          .allocated
+        release = allocated._2
+        // Wait until every cluster's scrape has timed out and entered its onTimeout hook.
+        _ <- allEntered.get
+        // Shutting down while all 5 clusters are inside their 4s uncancelable onTimeout hooks must
+        // tear down in parallel (~4s), not sequentially (5 * 4s = 20s > 15s DrainTimeout).
+        releaseElapsed <- release.timed.map(_._1)
+      } yield assertEquals(releaseElapsed, hookDuration)
+    }
+  }
 }

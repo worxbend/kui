@@ -5,7 +5,7 @@ import java.util.Locale
 
 import scala.concurrent.duration.FiniteDuration
 
-import cats.data.NonEmptyList
+import cats.data.{NonEmptyList, Validated}
 import cats.effect.kernel.Async
 import cats.syntax.all.*
 
@@ -22,7 +22,13 @@ private[config] object MetricsConfigSection {
 
   private val MetricsSourcesPrefix: String = "kui.metrics.sources"
 
-  private val MetricsSourceQueryLeafPaths: Set[String] = Set(
+  private val MetricsSourceBaseLeafPaths: List[String] = List(
+    "url",
+    "kind",
+    "callTimeout"
+  )
+
+  private val MetricsSourceQueryLeafPaths: List[String] = List(
     "queryTimeout",
     "maxConcurrentQueries",
     "maxSeriesPerQuery",
@@ -33,27 +39,20 @@ private[config] object MetricsConfigSection {
     "staleTtl"
   )
 
-  private val MetricsSourceEnvLeafPaths: Set[String] = Set(
-    "url",
-    "kind",
-    "callTimeout",
-    "queryTimeout",
-    "maxConcurrentQueries",
-    "maxSeriesPerQuery",
-    "maxPointsPerSeries",
-    "maxResponseBytes",
-    "maxCacheBytes",
-    "cacheTtl",
-    "staleTtl",
-    "auth.type",
-    "auth.username",
-    "auth.password",
-    "auth.token",
-    "auth.tokenEndpoint",
-    "auth.clientId",
-    "auth.clientSecret",
-    "auth.scope"
-  ) ++ HttpTlsConfig.keysUnder("tls")
+  private val MetricsSourceLeafPaths: List[String] =
+    MetricsSourceBaseLeafPaths ++
+      MetricsSourceQueryLeafPaths ++
+      UpstreamAuthConfig.keysUnder("auth") ++
+      HttpTlsConfig.keysUnder("tls")
+
+  private[config] val MetricsSourceEnvLeafPaths: Set[String] = MetricsSourceLeafPaths.toSet
+
+  val keys: List[List[String]] =
+    List(
+      List("kui", "metrics", "scrapeInterval"),
+      List("kui", "metrics", "retention"),
+      List("kui", "metrics", "maxSamplesPerSeries")
+    ) ++ MetricsSourceLeafPaths.map(leaf => List("kui", "metrics", "sources", "*") ++ leaf.split('.').toList)
 
   final private case class QueryBudgets(
       queryTimeout: FiniteDuration,
@@ -66,229 +65,264 @@ private[config] object MetricsConfigSection {
       staleTtl: FiniteDuration
   )
 
-  def decode[F[_]: Async](layers: Layers, policy: UrlPolicy): F[Problems[MetricsConfig]] =
-    for {
-      scrapeInterval <- read[F, FiniteDuration](
-        field(
-          "kui.metrics.scrapeInterval",
-          s"a duration between ${MetricsConfig.MinScrapeInterval} and ${MetricsConfig.MaxScrapeInterval}",
-          readBoundedDuration(MetricsConfig.MinScrapeInterval, MetricsConfig.MaxScrapeInterval),
-          MetricsConfig.DefaultScrapeInterval
-        ),
-        layers
-      )
-      retention <- read[F, FiniteDuration](
-        field(
-          "kui.metrics.retention",
-          s"a duration between ${MetricsConfig.MinRetention} and ${MetricsConfig.MaxRetention}",
-          readBoundedDuration(MetricsConfig.MinRetention, MetricsConfig.MaxRetention),
-          MetricsConfig.DefaultRetention
-        ),
-        layers
-      )
-      maxSamples <- read[F, Int](
-        field(
-          "kui.metrics.maxSamplesPerSeries",
-          s"a whole number between ${MetricsConfig.MinSamplesPerSeries} and " +
-            s"${MetricsConfig.MaxSamplesPerSeries}",
-          readBoundedInt(MetricsConfig.MinSamplesPerSeries, MetricsConfig.MaxSamplesPerSeries),
-          MetricsConfig.DefaultMaxSamplesPerSeries
-        ),
-        layers
-      )
-      sources <- decodeMetricsSources[F](layers, policy)
-      rules = checkMetricsRules(layers)
-    } yield (scrapeInterval, retention, maxSamples, sources, rules).mapN(
-      (interval, window, cap, addresses, _) => MetricsConfig(interval, window, cap, addresses)
+  final private case class DecodedQueryBudgets(
+      budgets: Problems[QueryBudgets],
+      queryTimeout: Problems[FiniteDuration],
+      cacheTtl: Problems[FiniteDuration],
+      staleTtl: Problems[FiniteDuration]
+  )
+
+  def decode[F[_]: Async](layers: Layers, policy: UrlPolicy): F[Problems[MetricsConfig]] = {
+    val scrapeInterval = readPure(
+      field(
+        "kui.metrics.scrapeInterval",
+        s"a duration between ${MetricsConfig.MinScrapeInterval} and ${MetricsConfig.MaxScrapeInterval}",
+        readBoundedDuration(MetricsConfig.MinScrapeInterval, MetricsConfig.MaxScrapeInterval),
+        MetricsConfig.DefaultScrapeInterval
+      ),
+      layers
     )
+    val retention = readPure(
+      field(
+        "kui.metrics.retention",
+        s"a duration between ${MetricsConfig.MinRetention} and ${MetricsConfig.MaxRetention}",
+        readBoundedDuration(MetricsConfig.MinRetention, MetricsConfig.MaxRetention),
+        MetricsConfig.DefaultRetention
+      ),
+      layers
+    )
+    val maxSamples = readPure(
+      field(
+        "kui.metrics.maxSamplesPerSeries",
+        s"a whole number between ${MetricsConfig.MinSamplesPerSeries} and " +
+          s"${MetricsConfig.MaxSamplesPerSeries}",
+        readBoundedInt(MetricsConfig.MinSamplesPerSeries, MetricsConfig.MaxSamplesPerSeries),
+        MetricsConfig.DefaultMaxSamplesPerSeries
+      ),
+      layers
+    )
+    val windowRule = checkRetentionWindow(layers, scrapeInterval, retention)
+
+    decodeMetricsSources[F](layers, policy, scrapeInterval).map { sources =>
+      (scrapeInterval, retention, maxSamples, sources, windowRule).mapN(
+        (interval, window, cap, addresses, _) => MetricsConfig(interval, window, cap, addresses)
+      )
+    }
+  }
 
   private def decodeMetricsSources[F[_]: Async](
       layers: Layers,
-      policy: UrlPolicy
+      policy: UrlPolicy,
+      scrapeInterval: Problems[FiniteDuration]
   ): F[Problems[Map[ClusterId, MetricsSourceSettings]]] =
     layers
       .mapMembersOf(MetricsSourcesPrefix, MetricsSourceEnvLeafPaths)
       .toList
       .sorted
-      .traverse(name => decodeMetricsSource[F](layers, policy, name))
+      .traverse(name => decodeMetricsSource[F](layers, policy, scrapeInterval, name))
       .map(_.sequence.map(_.toMap))
 
   private def decodeMetricsSource[F[_]: Async](
       layers: Layers,
       policy: UrlPolicy,
+      scrapeInterval: Problems[FiniteDuration],
       name: String
   ): F[Problems[(ClusterId, MetricsSourceSettings)]] = {
     val prefix = s"$MetricsSourcesPrefix.$name"
-    for {
-      url <- read[F, SafeUrl](
-        Field(
-          s"$prefix.url",
-          "an http or https URL this deployment is allowed to call, such as http://broker-1:9404/metrics",
-          readMetricsSourceUrl(policy),
-          None,
-          secret = true
+    val url = readPure(
+      Field(
+        s"$prefix.url",
+        "an http or https URL this deployment is allowed to call, such as http://broker-1:9404/metrics",
+        readMetricsSourceUrl(policy),
+        None,
+        secret = true
+      ),
+      layers
+    )
+    val kind = readPure(
+      field(
+        s"$prefix.kind",
+        MetricsSourceKind.All.map(_.wireName).mkString(" or "),
+        readMetricsSourceKind,
+        MetricsSourceKind.Prometheus
+      ),
+      layers
+    )
+    val callTimeout = readPure(
+      field(
+        s"$prefix.callTimeout",
+        s"a duration between ${MetricsSourceSettings.MinCallTimeout} and " +
+          s"${MetricsSourceSettings.MaxCallTimeout}",
+        readBoundedDuration(
+          MetricsSourceSettings.MinCallTimeout,
+          MetricsSourceSettings.MaxCallTimeout
         ),
-        layers
-      )
-      kind <- read[F, MetricsSourceKind](
-        field(
-          s"$prefix.kind",
-          MetricsSourceKind.All.map(_.wireName).mkString(" or "),
-          readMetricsSourceKind,
-          MetricsSourceKind.Prometheus
-        ),
-        layers
-      )
-      callTimeout <- read[F, FiniteDuration](
-        field(
-          s"$prefix.callTimeout",
-          s"a duration between ${MetricsSourceSettings.MinCallTimeout} and " +
-            s"${MetricsSourceSettings.MaxCallTimeout}",
-          readBoundedDuration(
-            MetricsSourceSettings.MinCallTimeout,
-            MetricsSourceSettings.MaxCallTimeout
-          ),
-          MetricsSourceSettings.DefaultCallTimeout
-        ),
-        layers
-      )
-      budgets <- decodeQueryBudgets[F](layers, prefix)
-      auth <- decodeMetricsSourceAuth[F](layers, policy, prefix)
-      tls <- decodeMetricsSourceTls[F](layers, prefix)
-      id = ClusterId
-        .from(name)
-        .leftMap(error =>
-          NonEmptyList.one(
-            ConfigProblem(
-              prefix,
-              s"${error.message}; the member name is the id of the cluster this source measures",
-              sourceOf(layers, s"$prefix.url")
-            )
+        MetricsSourceSettings.DefaultCallTimeout
+      ),
+      layers
+    )
+    val decodedBudgets = decodeQueryBudgets(layers, prefix)
+    val id = ClusterId
+      .from(name)
+      .leftMap(error =>
+        NonEmptyList.one(
+          ConfigProblem(
+            prefix,
+            s"${error.message}; the member name is the id of the cluster this source measures",
+            sourceOf(layers, s"$prefix.url")
           )
         )
-        .toValidated
-    } yield (id, url, kind, callTimeout, budgets, auth, tls)
-      .mapN { (clusterId, address, protocol, callBudget, queryBudgets, credentials, tlsConfig) =>
-        clusterId -> MetricsSourceSettings(
-          address,
-          protocol,
-          callBudget,
-          queryBudgets.queryTimeout,
-          queryBudgets.maxConcurrentQueries,
-          queryBudgets.maxSeriesPerQuery,
-          queryBudgets.maxPointsPerSeries,
-          queryBudgets.maxResponseBytes,
-          queryBudgets.maxCacheBytes,
-          queryBudgets.cacheTtl,
-          queryBudgets.staleTtl,
-          credentials,
-          tlsConfig
+      )
+      .toValidated
+
+    val sourceRules = kind match {
+      case Validated.Valid(MetricsSourceKind.PrometheusApi) =>
+        checkPrometheusApiRules(
+          layers,
+          prefix,
+          callTimeout,
+          decodedBudgets.queryTimeout,
+          decodedBudgets.cacheTtl,
+          decodedBudgets.staleTtl
         )
-      }
-      .andThen { case pair @ (_, source) => validateMetricsSourceSecurity(layers, prefix, source).as(pair) }
+      case Validated.Valid(_) =>
+        checkExpositionSourceRules(layers, prefix, scrapeInterval, callTimeout)
+      case Validated.Invalid(_) =>
+        ().validNel
+    }
+
+    val isPrometheusApi = kind == Validated.Valid(MetricsSourceKind.PrometheusApi)
+    for {
+      auth <-
+        if isPrometheusApi then decodeMetricsSourceAuth[F](layers, policy, prefix)
+        else Async[F].pure(UpstreamAuthConfig.Anonymous.validNel)
+      tls <-
+        if isPrometheusApi then decodeHttpTls[F](layers, s"$prefix.tls")
+        else Async[F].pure(HttpTlsConfig.Default.validNel)
+    } yield {
+      val validatedSource = (id, url, kind, callTimeout, decodedBudgets.budgets, auth, tls)
+        .mapN { (clusterId, address, protocol, callBudget, queryBudgets, credentials, tlsConfig) =>
+          clusterId -> MetricsSourceSettings(
+            address,
+            protocol,
+            callBudget,
+            queryBudgets.queryTimeout,
+            queryBudgets.maxConcurrentQueries,
+            queryBudgets.maxSeriesPerQuery,
+            queryBudgets.maxPointsPerSeries,
+            queryBudgets.maxResponseBytes,
+            queryBudgets.maxCacheBytes,
+            queryBudgets.cacheTtl,
+            queryBudgets.staleTtl,
+            credentials,
+            tlsConfig
+          )
+        }
+        .andThen { case pair @ (_, source) => validateMetricsSourceSecurity(layers, prefix, source).as(pair) }
+      (validatedSource, sourceRules).mapN((pair, _) => pair)
+    }
   }
 
-  private def decodeQueryBudgets[F[_]: Async](
+  private def decodeQueryBudgets(
       layers: Layers,
       prefix: String
-  ): F[Problems[QueryBudgets]] =
-    for {
-      queryTimeout <- read[F, FiniteDuration](
-        field(
-          s"$prefix.queryTimeout",
-          s"a duration between ${MetricsSourceSettings.MinQueryTimeout} and " +
-            s"${MetricsSourceSettings.MaxQueryTimeout}",
-          readBoundedDuration(
-            MetricsSourceSettings.MinQueryTimeout,
-            MetricsSourceSettings.MaxQueryTimeout
-          ),
-          MetricsSourceSettings.DefaultQueryTimeout
+  ): DecodedQueryBudgets = {
+    val queryTimeout = readPure(
+      field(
+        s"$prefix.queryTimeout",
+        s"a duration between ${MetricsSourceSettings.MinQueryTimeout} and " +
+          s"${MetricsSourceSettings.MaxQueryTimeout}",
+        readBoundedDuration(
+          MetricsSourceSettings.MinQueryTimeout,
+          MetricsSourceSettings.MaxQueryTimeout
         ),
-        layers
-      )
-      maxConcurrentQueries <- read[F, Int](
-        field(
-          s"$prefix.maxConcurrentQueries",
-          s"a whole number between ${MetricsSourceSettings.MinConcurrentQueries} and " +
-            s"${MetricsSourceSettings.MaxConcurrentQueries}",
-          readBoundedInt(
-            MetricsSourceSettings.MinConcurrentQueries,
-            MetricsSourceSettings.MaxConcurrentQueries
-          ),
-          MetricsSourceSettings.DefaultMaxConcurrentQueries
+        MetricsSourceSettings.DefaultQueryTimeout
+      ),
+      layers
+    )
+    val maxConcurrentQueries = readPure(
+      field(
+        s"$prefix.maxConcurrentQueries",
+        s"a whole number between ${MetricsSourceSettings.MinConcurrentQueries} and " +
+          s"${MetricsSourceSettings.MaxConcurrentQueries}",
+        readBoundedInt(
+          MetricsSourceSettings.MinConcurrentQueries,
+          MetricsSourceSettings.MaxConcurrentQueries
         ),
-        layers
-      )
-      maxSeriesPerQuery <- read[F, Int](
-        field(
-          s"$prefix.maxSeriesPerQuery",
-          s"a whole number between ${MetricsSourceSettings.MinSeriesPerQuery} and " +
-            s"${MetricsSourceSettings.MaxSeriesPerQuery}",
-          readBoundedInt(
-            MetricsSourceSettings.MinSeriesPerQuery,
-            MetricsSourceSettings.MaxSeriesPerQuery
-          ),
-          MetricsSourceSettings.DefaultMaxSeriesPerQuery
+        MetricsSourceSettings.DefaultMaxConcurrentQueries
+      ),
+      layers
+    )
+    val maxSeriesPerQuery = readPure(
+      field(
+        s"$prefix.maxSeriesPerQuery",
+        s"a whole number between ${MetricsSourceSettings.MinSeriesPerQuery} and " +
+          s"${MetricsSourceSettings.MaxSeriesPerQuery}",
+        readBoundedInt(
+          MetricsSourceSettings.MinSeriesPerQuery,
+          MetricsSourceSettings.MaxSeriesPerQuery
         ),
-        layers
-      )
-      maxPointsPerSeries <- read[F, Int](
-        field(
-          s"$prefix.maxPointsPerSeries",
-          s"a whole number between ${MetricsSourceSettings.MinPointsPerSeries} and " +
-            s"${MetricsSourceSettings.MaxPointsPerSeries}",
-          readBoundedInt(
-            MetricsSourceSettings.MinPointsPerSeries,
-            MetricsSourceSettings.MaxPointsPerSeries
-          ),
-          MetricsSourceSettings.DefaultMaxPointsPerSeries
+        MetricsSourceSettings.DefaultMaxSeriesPerQuery
+      ),
+      layers
+    )
+    val maxPointsPerSeries = readPure(
+      field(
+        s"$prefix.maxPointsPerSeries",
+        s"a whole number between ${MetricsSourceSettings.MinPointsPerSeries} and " +
+          s"${MetricsSourceSettings.MaxPointsPerSeries}",
+        readBoundedInt(
+          MetricsSourceSettings.MinPointsPerSeries,
+          MetricsSourceSettings.MaxPointsPerSeries
         ),
-        layers
-      )
-      maxResponseBytes <- read[F, Int](
-        field(
-          s"$prefix.maxResponseBytes",
-          s"a whole number between ${MetricsSourceSettings.MinResponseBytes} and " +
-            s"${MetricsSourceSettings.MaxResponseBytes}",
-          readBoundedInt(
-            MetricsSourceSettings.MinResponseBytes,
-            MetricsSourceSettings.MaxResponseBytes
-          ),
-          MetricsSourceSettings.DefaultMaxResponseBytes
+        MetricsSourceSettings.DefaultMaxPointsPerSeries
+      ),
+      layers
+    )
+    val maxResponseBytes = readPure(
+      field(
+        s"$prefix.maxResponseBytes",
+        s"a whole number between ${MetricsSourceSettings.MinResponseBytes} and " +
+          s"${MetricsSourceSettings.MaxResponseBytes}",
+        readBoundedInt(
+          MetricsSourceSettings.MinResponseBytes,
+          MetricsSourceSettings.MaxResponseBytes
         ),
-        layers
-      )
-      maxCacheBytes <- read[F, Int](
-        field(
-          s"$prefix.maxCacheBytes",
-          s"a whole number between ${MetricsSourceSettings.MinCacheBytes} and " +
-            s"${MetricsSourceSettings.MaxCacheBytes}",
-          readBoundedInt(MetricsSourceSettings.MinCacheBytes, MetricsSourceSettings.MaxCacheBytes),
-          MetricsSourceSettings.DefaultMaxCacheBytes
-        ),
-        layers
-      )
-      cacheTtl <- read[F, FiniteDuration](
-        field(
-          s"$prefix.cacheTtl",
-          s"a duration between ${MetricsSourceSettings.MinCacheTtl} and " +
-            s"${MetricsSourceSettings.MaxCacheTtl}",
-          readBoundedDuration(MetricsSourceSettings.MinCacheTtl, MetricsSourceSettings.MaxCacheTtl),
-          MetricsSourceSettings.DefaultCacheTtl
-        ),
-        layers
-      )
-      staleTtl <- read[F, FiniteDuration](
-        field(
-          s"$prefix.staleTtl",
-          s"a duration between ${MetricsSourceSettings.MinStaleTtl} and " +
-            s"${MetricsSourceSettings.MaxStaleTtl}",
-          readBoundedDuration(MetricsSourceSettings.MinStaleTtl, MetricsSourceSettings.MaxStaleTtl),
-          MetricsSourceSettings.DefaultStaleTtl
-        ),
-        layers
-      )
-    } yield (
+        MetricsSourceSettings.DefaultMaxResponseBytes
+      ),
+      layers
+    )
+    val maxCacheBytes = readPure(
+      field(
+        s"$prefix.maxCacheBytes",
+        s"a whole number between ${MetricsSourceSettings.MinCacheBytes} and " +
+          s"${MetricsSourceSettings.MaxCacheBytes}",
+        readBoundedInt(MetricsSourceSettings.MinCacheBytes, MetricsSourceSettings.MaxCacheBytes),
+        MetricsSourceSettings.DefaultMaxCacheBytes
+      ),
+      layers
+    )
+    val cacheTtl = readPure(
+      field(
+        s"$prefix.cacheTtl",
+        s"a duration between ${MetricsSourceSettings.MinCacheTtl} and " +
+          s"${MetricsSourceSettings.MaxCacheTtl}",
+        readBoundedDuration(MetricsSourceSettings.MinCacheTtl, MetricsSourceSettings.MaxCacheTtl),
+        MetricsSourceSettings.DefaultCacheTtl
+      ),
+      layers
+    )
+    val staleTtl = readPure(
+      field(
+        s"$prefix.staleTtl",
+        s"a duration between ${MetricsSourceSettings.MinStaleTtl} and " +
+          s"${MetricsSourceSettings.MaxStaleTtl}",
+        readBoundedDuration(MetricsSourceSettings.MinStaleTtl, MetricsSourceSettings.MaxStaleTtl),
+        MetricsSourceSettings.DefaultStaleTtl
+      ),
+      layers
+    )
+    val budgets = (
       queryTimeout,
       maxConcurrentQueries,
       maxSeriesPerQuery,
@@ -299,39 +333,26 @@ private[config] object MetricsConfigSection {
       staleTtl
     ).mapN(QueryBudgets.apply)
 
-  private def effectiveSourceKind(layers: Layers, prefix: String): Option[MetricsSourceKind] =
-    effectiveValue(layers, s"$prefix.kind", readMetricsSourceKind, MetricsSourceKind.Prometheus)
+    DecodedQueryBudgets(budgets, queryTimeout, cacheTtl, staleTtl)
+  }
 
   private def decodeMetricsSourceAuth[F[_]: Async](
       layers: Layers,
       policy: UrlPolicy,
       prefix: String
   ): F[Problems[UpstreamAuthConfig]] =
-    effectiveSourceKind(layers, prefix) match {
-      case Some(MetricsSourceKind.PrometheusApi) =>
-        decodeUpstreamAuth[F](layers, s"$prefix.auth", "Prometheus API", policy).map(
-          _.andThen {
-            case UpstreamAuthConfig.OAuth(endpoint, _, _, _)
-                if !endpoint.value.toLowerCase(Locale.ROOT).startsWith("https://") =>
-              ConfigProblem(
-                s"$prefix.auth.tokenEndpoint",
-                "must use HTTPS for OAuth client credentials",
-                sourceOf(layers, s"$prefix.auth.tokenEndpoint")
-              ).invalidNel
-            case auth => auth.validNel
-          }
-        )
-      case _ => Async[F].pure(UpstreamAuthConfig.Anonymous.validNel)
-    }
-
-  private def decodeMetricsSourceTls[F[_]: Async](
-      layers: Layers,
-      prefix: String
-  ): F[Problems[HttpTlsConfig]] =
-    effectiveSourceKind(layers, prefix) match {
-      case Some(MetricsSourceKind.PrometheusApi) => decodeHttpTls[F](layers, s"$prefix.tls")
-      case _ => Async[F].pure(HttpTlsConfig.Default.validNel)
-    }
+    decodeUpstreamAuth[F](layers, s"$prefix.auth", "Prometheus API", policy).map(
+      _.andThen {
+        case UpstreamAuthConfig.OAuth(endpoint, _, _, _)
+            if !endpoint.value.toLowerCase(Locale.ROOT).startsWith("https://") =>
+          ConfigProblem(
+            s"$prefix.auth.tokenEndpoint",
+            "must use HTTPS for OAuth client credentials",
+            sourceOf(layers, s"$prefix.auth.tokenEndpoint")
+          ).invalidNel
+        case auth => auth.validNel
+      }
+    )
 
   private def decodeHttpTls[F[_]: Async](layers: Layers, prefix: String): F[Problems[HttpTlsConfig]] = {
     val trustPrefix = s"$prefix.truststore"
@@ -354,36 +375,38 @@ private[config] object MetricsConfigSection {
   private def decodeHttpTrustStore[F[_]: Async](
       layers: Layers,
       prefix: String
-  ): F[Problems[HttpTrustStore]] =
+  ): F[Problems[HttpTrustStore]] = {
+    val format = readHttpStoreFormat(layers, s"$prefix.type")
+    val location = readOptionalPure(
+      field(s"$prefix.location", "a non-empty readable path", readNonEmpty),
+      layers
+    )
     for {
-      format <- readHttpStoreFormat[F](layers, s"$prefix.type")
-      location <- readOptional[F, String](
-        field(s"$prefix.location", "a non-empty readable path", readNonEmpty),
-        layers
-      )
       inline <- readOptionalUpstreamSecret[F](layers, s"$prefix.inline")
       password <- readUpstreamSecret[F](layers, s"$prefix.password")
       material = httpStoreMaterial(layers, prefix, location, inline)
     } yield (material, password, format).mapN(HttpTrustStore.apply)
+  }
 
   private def decodeHttpKeyStore[F[_]: Async](
       layers: Layers,
       prefix: String
-  ): F[Problems[HttpKeyStore]] =
+  ): F[Problems[HttpKeyStore]] = {
+    val format = readHttpStoreFormat(layers, s"$prefix.type")
+    val location = readOptionalPure(
+      field(s"$prefix.location", "a non-empty readable path", readNonEmpty),
+      layers
+    )
     for {
-      format <- readHttpStoreFormat[F](layers, s"$prefix.type")
-      location <- readOptional[F, String](
-        field(s"$prefix.location", "a non-empty readable path", readNonEmpty),
-        layers
-      )
       inline <- readOptionalUpstreamSecret[F](layers, s"$prefix.inline")
       password <- readUpstreamSecret[F](layers, s"$prefix.password")
       keyPassword <- readUpstreamSecret[F](layers, s"$prefix.keyPassword")
       material = httpStoreMaterial(layers, prefix, location, inline)
     } yield (material, password, keyPassword, format).mapN(HttpKeyStore.apply)
+  }
 
-  private def readHttpStoreFormat[F[_]: Async](layers: Layers, key: String): F[Problems[HttpStoreFormat]] =
-    read[F, HttpStoreFormat](
+  private def readHttpStoreFormat(layers: Layers, key: String): Problems[HttpStoreFormat] =
+    readPure(
       field(
         key,
         HttpStoreFormat.All.map(_.wireName).mkString(" or "),
@@ -458,118 +481,52 @@ private[config] object MetricsConfigSection {
       .fromWire(raw)
       .toRight(s"'$raw' is not ${MetricsSourceKind.All.map(_.wireName).mkString(" or ")}")
 
-  /** Cross-field rules of `kui.metrics.*`, evaluated directly against the layers. */
-  private def checkMetricsRules(layers: Layers): Problems[Unit] = {
-    val scrapeInterval = effectiveDuration(
-      layers,
-      "kui.metrics.scrapeInterval",
-      MetricsConfig.MinScrapeInterval,
-      MetricsConfig.MaxScrapeInterval,
-      MetricsConfig.DefaultScrapeInterval
-    )
-    val retention = effectiveDuration(
-      layers,
-      "kui.metrics.retention",
-      MetricsConfig.MinRetention,
-      MetricsConfig.MaxRetention,
-      MetricsConfig.DefaultRetention
-    )
-
-    val windowRule = checkRetentionWindow(layers, scrapeInterval, retention)
-    val budgetRules = layers
-      .mapMembersOf(MetricsSourcesPrefix, MetricsSourceEnvLeafPaths)
-      .toList
-      .sorted
-      .map(name => checkSourceRules(layers, scrapeInterval, name))
-      .sequence_
-
-    (windowRule, budgetRules).mapN((_, _) => ())
-  }
-
   private def checkRetentionWindow(
       layers: Layers,
-      scrapeInterval: Option[FiniteDuration],
-      retention: Option[FiniteDuration]
+      scrapeInterval: Problems[FiniteDuration],
+      retention: Problems[FiniteDuration]
   ): Problems[Unit] =
-    (scrapeInterval, retention) match {
-      case (Some(interval), Some(window)) if window < interval =>
+    check2(scrapeInterval, retention) { (interval, window) =>
+      if window < interval then
         ConfigProblem(
           "kui.metrics.retention",
           s"($window) must not be shorter than kui.metrics.scrapeInterval ($interval); a window that ends " +
             "before the next sample arrives retains nothing and every chart would be empty",
           sourceOf(layers, "kui.metrics.retention")
         ).invalidNel
-      case _ => ().validNel
+      else ().validNel
     }
-
-  private def checkSourceRules(
-      layers: Layers,
-      scrapeInterval: Option[FiniteDuration],
-      name: String
-  ): Problems[Unit] = {
-    val prefix = s"$MetricsSourcesPrefix.$name"
-    val callTimeout = effectiveDuration(
-      layers,
-      s"$prefix.callTimeout",
-      MetricsSourceSettings.MinCallTimeout,
-      MetricsSourceSettings.MaxCallTimeout,
-      MetricsSourceSettings.DefaultCallTimeout
-    )
-    effectiveSourceKind(layers, prefix) match {
-      case Some(MetricsSourceKind.PrometheusApi) => checkPrometheusApiRules(layers, prefix, callTimeout)
-      case Some(_) => checkExpositionSourceRules(layers, prefix, scrapeInterval, callTimeout)
-      case None => ().validNel
-    }
-  }
 
   private def checkPrometheusApiRules(
       layers: Layers,
       prefix: String,
-      callTimeout: Option[FiniteDuration]
+      callTimeout: Problems[FiniteDuration],
+      queryTimeout: Problems[FiniteDuration],
+      cacheTtl: Problems[FiniteDuration],
+      staleTtl: Problems[FiniteDuration]
   ): Problems[Unit] = {
     val callKey = s"$prefix.callTimeout"
     val queryKey = s"$prefix.queryTimeout"
-    val queryTimeout = effectiveDuration(
-      layers,
-      queryKey,
-      MetricsSourceSettings.MinQueryTimeout,
-      MetricsSourceSettings.MaxQueryTimeout,
-      MetricsSourceSettings.DefaultQueryTimeout
-    )
     val cacheKey = s"$prefix.cacheTtl"
-    val cacheTtl = effectiveDuration(
-      layers,
-      cacheKey,
-      MetricsSourceSettings.MinCacheTtl,
-      MetricsSourceSettings.MaxCacheTtl,
-      MetricsSourceSettings.DefaultCacheTtl
-    )
     val staleKey = s"$prefix.staleTtl"
-    val staleTtl = effectiveDuration(
-      layers,
-      staleKey,
-      MetricsSourceSettings.MinStaleTtl,
-      MetricsSourceSettings.MaxStaleTtl,
-      MetricsSourceSettings.DefaultStaleTtl
-    )
 
-    val queryRule = (queryTimeout, callTimeout) match {
-      case (Some(query), Some(call)) if query >= call =>
+    val queryRule = check2(queryTimeout, callTimeout) { (query, call) =>
+      if query >= call then
         ConfigProblem(
           queryKey,
           s"($query) must be shorter than $callKey ($call)",
           sourceOf(layers, queryKey)
         ).invalidNel
-      case _ => ().validNel
+      else ().validNel
     }
-    val staleRule = (cacheTtl, staleTtl) match {
-      case (Some(fresh), Some(stale)) if stale < fresh =>
+    val staleRule = check2(cacheTtl, staleTtl) { (fresh, stale) =>
+      if stale < fresh then
         ConfigProblem(
           staleKey,
           s"($stale) must not be shorter than $cacheKey ($fresh)",
           sourceOf(layers, staleKey)
         ).invalidNel
-      case _ => ().validNel
+      else ().validNel
     }
     (queryRule, staleRule).mapN((_, _) => ())
   }
@@ -577,12 +534,12 @@ private[config] object MetricsConfigSection {
   private def checkExpositionSourceRules(
       layers: Layers,
       prefix: String,
-      scrapeInterval: Option[FiniteDuration],
-      callTimeout: Option[FiniteDuration]
+      scrapeInterval: Problems[FiniteDuration],
+      callTimeout: Problems[FiniteDuration]
   ): Problems[Unit] = {
     val callKey = s"$prefix.callTimeout"
-    val scrapeRule = (scrapeInterval, callTimeout) match {
-      case (Some(interval), Some(budget)) if budget >= interval =>
+    val scrapeRule = check2(scrapeInterval, callTimeout) { (interval, budget) =>
+      if budget >= interval then {
         val origin =
           if layers.first("kui.metrics.scrapeInterval").isDefined then ""
           else ", which is the default"
@@ -592,10 +549,10 @@ private[config] object MetricsConfigSection {
             s"($interval$origin); a scrape that outlives its interval overlaps the next one",
           sourceOf(layers, callKey)
         ).invalidNel
-      case _ => ().validNel
+      } else ().validNel
     }
 
-    val queryOnlyRule = MetricsSourceQueryLeafPaths.toList.sorted.flatMap { leaf =>
+    val queryOnlyRule = MetricsSourceQueryLeafPaths.sorted.flatMap { leaf =>
       val leafKey = s"$prefix.$leaf"
       layers.first(leafKey).map { case (source, _) =>
         ConfigProblem(leafKey, "is only valid for a prometheus-api metrics source", source)
