@@ -8,6 +8,7 @@ import cats.effect.syntax.all.*
 import cats.syntax.all.*
 
 import kui.cluster.contract.ClusterEndpoints
+import kui.gateway.application.GatewayServices
 import kui.gateway.application.client.{CallContext, ServiceClient}
 import kui.gateway.contract.SearchQuery
 import kui.gateway.contract.dto.{SearchAnswerDto, SearchResultsDto}
@@ -87,9 +88,9 @@ object SearchUseCase {
     * root builds its sources by walking this list, so what is searched and what can be reported missing
     * cannot drift apart.
     */
-  val TopicService: ServiceId = ServiceId.unsafe("topic")
-  val ConsumerService: ServiceId = ServiceId.unsafe("consumer")
-  val SchemaService: ServiceId = ServiceId.unsafe("schema")
+  val TopicService: ServiceId = GatewayServices.Topic
+  val ConsumerService: ServiceId = GatewayServices.Consumer
+  val SchemaService: ServiceId = GatewayServices.Schema
 
   val Services: List[ServiceId] = List(TopicService, ConsumerService, SchemaService)
 

@@ -1,6 +1,7 @@
 package kui.http.principal
 
 import cats.effect.{IO, Ref}
+import cats.syntax.all.*
 import munit.CatsEffectSuite
 import sttp.tapir.*
 
@@ -1066,6 +1067,151 @@ final class RbacGuardSuite extends CatsEffectSuite {
         assertEquals(invalidCluster.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
         assertEquals(misalignedDisabledRbac.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
         assertEquals(entries.map(_.level), List("error", "error", "error"))
+      }
+    }
+  }
+
+  test("global endpoints carrying {clusterId} bypass cluster resolution and read-only cluster flags") {
+    val globalClusterAdmin: AnyEndpoint =
+      endpoint.put
+        .in("internal" / "v1" / "clusters" / path[String]("clusterId"))
+        .name("updateClusterConfig")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization.global(
+            "updateClusterConfig",
+            ResourceRequirement.unnamed(Resource.ApplicationConfig, Action.ApplicationConfigEdit)
+          )
+        )
+    val rbac = policy(Resource.ApplicationConfig, Action.ApplicationConfigEdit)
+    val askedClusters = new java.util.concurrent.atomic.AtomicReference[List[String]](Nil)
+    val flagsFor: ClusterId => ClusterFlags = id => {
+      val _ = askedClusters.updateAndGet(_ :+ id.value)
+      ClusterFlags(readOnly = true)
+    }
+
+    FakeStructuredLogger[IO].flatMap { logger =>
+      val guard = RbacGuard.fromPolicy[IO](rbac, flagsFor, logger)
+      for {
+        first <- guard.authorizeSegments(
+          principal(reader),
+          globalClusterAdmin,
+          "/internal/v1/clusters/brand-new",
+          List("internal", "v1", "clusters", "brand-new")
+        )
+        second <- guard.authorizeSegments(
+          principal(reader),
+          globalClusterAdmin,
+          "/internal/v1/clusters/not a cluster id",
+          List("internal", "v1", "clusters", "not a cluster id")
+        )
+      } yield {
+        assertEquals(first, Right(()))
+        assertEquals(second, Right(()))
+        assertEquals(askedClusters.get, Nil, "global endpoints must not resolve a cluster or look up flags")
+      }
+    }
+  }
+
+  test(
+    "cached cluster lookup preserves gateway prefix rewriting, %2F segments, error messages, and bounded overflow"
+  ) {
+    val anyPattern = ResourcePattern.compile(".*").getOrElse(fail("invalid regex"))
+    val rbac = RbacPolicy(
+      roles = List(
+        Role(
+          name = reader,
+          clusters = Set(Cluster),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(Resource.Topic, None, Set(Action.TopicView)),
+            RbacPolicy.permission(Resource.Topic, Some(anyPattern), Set(Action.TopicView))
+          )
+        )
+      ),
+      defaultRole = None
+    )
+    val apiNamedEndpoint: AnyEndpoint =
+      endpoint.get
+        .in("internal" / "v1" / "clusters" / path[String]("clusterId") / "topics" / path[String]("topic"))
+        .name("getTopic")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization.one(
+            "getTopic",
+            ResourceRequirement.named(Resource.Topic, "topic", Action.TopicView)
+          )
+        )
+
+    FakeStructuredLogger[IO].flatMap { logger =>
+      val guard = RbacGuard.fromPolicy[IO](rbac, _ => ClusterFlags.Writable, logger)
+      val ephemeral = (0 until 1030).toList.map { i =>
+        endpoint.get
+          .in("internal" / "v1" / "clusters" / path[String]("clusterId") / s"ep$i")
+          .name(s"ep$i")
+          .attribute(
+            EndpointAuthorization.Key,
+            EndpointAuthorization.one(
+              s"ep$i",
+              ResourceRequirement.unnamed(Resource.Topic, Action.TopicView)
+            )
+          )
+      }
+
+      for {
+        // First hit populates cache, second exercises cached /api gateway prefix and %2F-decoded segment,
+        // third exercises empty-segment normalization.
+        internalOk <- guard.authorizeSegments(
+          principal(reader),
+          apiNamedEndpoint,
+          "/internal/v1/clusters/local/topics/orders",
+          List("internal", "v1", "clusters", "local", "topics", "orders")
+        )
+        apiPrefixWithSlash <- guard.authorizeSegments(
+          principal(reader),
+          apiNamedEndpoint,
+          "/kui/api/v1/clusters/local/topics/team/orders",
+          List("", "kui", "api", "v1", "clusters", "local", "topics", "team/orders", "")
+        )
+        shortPath <- guard.authorizeSegments(
+          principal(reader),
+          apiNamedEndpoint,
+          "/clusters/local",
+          List("clusters", "local")
+        )
+        invalidCluster <- guard.authorizeSegments(
+          principal(reader),
+          apiNamedEndpoint,
+          "/internal/v1/clusters/bad cluster/topics/orders",
+          List("internal", "v1", "clusters", "bad cluster", "topics", "orders")
+        )
+        overflowResults <- ephemeral.zipWithIndex.traverse { (ep, i) =>
+          guard.authorizeSegments(
+            principal(reader),
+            ep,
+            s"/internal/v1/clusters/local/ep$i",
+            List("internal", "v1", "clusters", "local", s"ep$i")
+          )
+        }
+        entries <- logger.entries
+      } yield {
+        assertEquals(internalOk, Right(()))
+        assertEquals(apiPrefixWithSlash, Right(()))
+        assertEquals(shortPath.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+        assertEquals(invalidCluster.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+        assertEquals(overflowResults.size, 1030)
+        assert(overflowResults.forall(_ == Right(())))
+        assertEquals(entries.map(_.level), List("error", "error"))
+        assert(
+          entries(0).message.contains(
+            "getTopic names its cluster with the path parameter 'clusterId', which this request's path does not carry"
+          ),
+          entries(0).message
+        )
+        assert(
+          entries(1).message.contains("getTopic received an invalid 'clusterId' path parameter"),
+          entries(1).message
+        )
       }
     }
   }

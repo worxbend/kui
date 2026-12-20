@@ -255,6 +255,24 @@ final class PurgeTokenSuite extends munit.CatsEffectSuite {
     }
   }
 
+  test("makeRejectsEmptyKeyEagerlyAtConstruction") {
+    intercept[IllegalArgumentException] {
+      val _ = PurgeToken.make[IO](Secret(Array.emptyByteArray))
+    }
+  }
+
+  test("makeCopiesKeyBytesEagerlySoPostConstructionMutationDoesNotAffectMintOrVerify") {
+    val raw = "mutable-purge-key-bytes-for-hmac".getBytes("UTF-8")
+    val first = PurgeToken.make[IO](Secret(raw))
+    val second = PurgeToken.make[IO](Secret(raw.clone()))
+    java.util.Arrays.fill(raw, 0.toByte)
+
+    for {
+      token <- first.mint(cluster, topic, planned, at.plusSeconds(300))
+      verified <- second.verify(cluster, topic, token, later)
+    } yield assertEquals(verified, Right(planned))
+  }
+
   test("defaultMintCheckedOnCustomPurgeTokenRespectsMaxBytes") {
     val custom = new PurgeToken[IO] {
       override def maxBytes: Int = 10

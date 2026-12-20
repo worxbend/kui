@@ -101,6 +101,23 @@ final class ClusterProfileSuite extends KuiSuite {
     assert(Ordering[ProfileVersion].lt(ProfileVersion.Static, ProfileVersion.Static.next))
   }
 
+  test("formatErrorRendersPlainMessageAndFieldDetails") {
+    val plain = DomainError.InvariantViolation("cluster is invalid", Nil)
+    assertEquals(ClusterProfile.formatError(plain), "cluster is invalid")
+
+    val detailed = DomainError.InvariantViolation(
+      "cluster 'prod' is not configured correctly",
+      List(
+        kui.kernel.error.FieldError(Some("displayName"), List("must not be blank")),
+        kui.kernel.error.FieldError(None, List("global check failed"))
+      )
+    )
+    assertEquals(
+      ClusterProfile.formatError(detailed),
+      "cluster 'prod' is not configured correctly: displayName: must not be blank; global check failed"
+    )
+  }
+
   property("refAndLabelDoNotCarryConnectionSettings") {
     forAll { (profile: ClusterProfile) =>
       val rendered = s"${profile.ref}|${profile.label}"

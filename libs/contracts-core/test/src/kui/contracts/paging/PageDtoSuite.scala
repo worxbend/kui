@@ -47,6 +47,22 @@ final class PageDtoSuite extends ScalaCheckSuite {
     // Not reachable through `PageSize`, which is 1..500 — but `PageInfo` is a wire record and decodes
     // whatever a producer sent, so the arithmetic has to survive a zero rather than throw at render time.
     assertEquals(PageInfo(1, 0, Some(10L), None).pageCount, Some(1))
+    assertEquals(PageInfo(1, -5, Some(10L), None).pageCount, Some(1))
+    assertEquals(PageInfo(1, 25, Some(-10L), None).pageCount, Some(1))
+  }
+
+  test(
+    "pageCount uses exact 64-bit integer ceiling above Double precision (2^53) and clamps at Int.MaxValue"
+  ) {
+    val twoTo53 = 1L << 53
+    val billionish = 1 << 30
+    assertEquals(PageInfo(1, billionish, Some(twoTo53), None).pageCount, Some(8388608))
+    assertEquals(PageInfo(1, billionish, Some(twoTo53 + 1L), None).pageCount, Some(8388609))
+
+    assertEquals(PageInfo(1, 1, Some(Long.MaxValue), None).pageCount, Some(Int.MaxValue))
+    assertEquals(PageInfo(1, Int.MaxValue, Some(Long.MaxValue), None).pageCount, Some(Int.MaxValue))
+    assertEquals(PageInfo(1, 500, Some(Int.MaxValue.toLong * 500L), None).pageCount, Some(Int.MaxValue))
+    assertEquals(PageInfo(1, 500, Some(Int.MaxValue.toLong * 500L + 1L), None).pageCount, Some(Int.MaxValue))
   }
 
   property("ofPreservesPaginationAndMapsItems") {

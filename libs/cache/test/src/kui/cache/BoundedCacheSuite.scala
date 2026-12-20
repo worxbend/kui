@@ -136,23 +136,58 @@ final class BoundedCacheSuite extends KuiIOSuite {
   }
 
   test("cancelling a load releases callers waiting for the same key") {
-    cacheOf(10, None).use { (cache, _) =>
-      for {
-        attempts <- Ref.of[IO, Int](0)
-        started <- Deferred[IO, Unit]
-        load = attempts.getAndUpdate(_ + 1).flatMap {
-          case 0 => started.complete(()).void >> IO.never[String]
-          case _ => IO.pure("recovered")
+    TestControl.executeEmbed {
+      cacheOf(10, None).use { (cache, _) =>
+        for {
+          attempts <- Ref.of[IO, Int](0)
+          started <- Deferred[IO, Unit]
+          load = attempts.getAndUpdate(_ + 1).flatMap {
+            case 0 => started.complete(()).void >> IO.never[String]
+            case _ => IO.pure("recovered")
+          }
+          leader <- cache.getOrLoad("k")(load).start
+          _ <- started.get
+          waiting <- cache.getOrLoad("k")(load).start
+          _ <- IO.sleep(1.millisecond)
+          _ <- leader.cancel
+          result <- waiting.joinWithNever.timeout(1.second)
+          made <- attempts.get
+        } yield {
+          assertEquals(result, "recovered")
+          assertEquals(made, 2)
         }
-        leader <- cache.getOrLoad("k")(load).start
-        _ <- started.get
-        waiting <- cache.getOrLoad("k")(load).start
-        _ <- IO.cede >> leader.cancel
-        result <- waiting.joinWithNever
-        made <- attempts.get
-      } yield {
-        assertEquals(result, "recovered")
-        assertEquals(made, 2)
+      }
+    }
+  }
+
+  test("writeEntry failure cleans up inFlight, wakes parked waiters, and lets later callers recover") {
+    TestControl.executeEmbed {
+      cacheOf(10, None).use { (cache, _) =>
+        for {
+          entered <- Deferred[IO, Unit]
+          release <- Deferred[IO, Unit]
+          attempts <- Ref.of[IO, Int](0)
+          load = attempts.getAndUpdate(_ + 1).flatMap {
+            case 0 => entered.complete(()).void >> release.get.as(Option.empty[String].orNull)
+            case _ => IO.pure("recovered")
+          }
+          leader <- cache.getOrLoad("k")(load).attempt.start
+          _ <- entered.get
+          waiter <- cache.getOrLoad("k")(load).attempt.start
+          _ <- IO.sleep(1.millisecond)
+          _ <- release.complete(())
+          leaderOutcome <- leader.joinWithNever.timeout(1.second)
+          waiterOutcome <- waiter.joinWithNever.timeout(1.second)
+          recovered <- cache.getOrLoad("k")(load).timeout(1.second)
+          stored <- cache.get("k")
+          made <- attempts.get
+        } yield {
+          assert(leaderOutcome.left.exists(_.isInstanceOf[NullPointerException]), leaderOutcome.toString)
+          assert(waiterOutcome.left.exists(_.isInstanceOf[NullPointerException]), waiterOutcome.toString)
+          assertEquals(recovered, "recovered")
+          assertEquals(stored, Some("recovered"))
+          assertEquals(made, 2)
+        }
       }
     }
   }

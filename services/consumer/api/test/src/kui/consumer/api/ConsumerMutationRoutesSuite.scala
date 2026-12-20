@@ -13,6 +13,7 @@ import sttp.model.StatusCode
 import kui.consumer.contract.dto.ResetPlanRequest
 import kui.consumer.domain.ResetSpec
 import kui.kernel.group.ResetTarget
+import kui.kernel.{Offset, PartitionId, TopicPartition}
 import kui.testkit.KuiIOSuite
 
 /** Boundary validation on `ConsumerMutationRoutes.planReset` through the real Tapir interpreter.
@@ -192,6 +193,73 @@ final class ConsumerMutationRoutesSuite extends KuiIOSuite {
       } yield {
         assertEquals(response.code, StatusCode.Ok, clue = response.body.swap.getOrElse(""))
         assertEquals(scopes, List(kui.consumer.domain.ResetScope(Topic, Set.empty)))
+      }
+    }
+  }
+
+  test("nonCanonicalOffsetPartitionKeysAreRefusedWithValidationError") {
+    val badOffsets: List[(String, Map[String, Long])] = List(
+      "colliding zero spellings" -> Map("0" -> 100L, "00" -> 999L),
+      "colliding signed zero" -> Map("0" -> 100L, "+0" -> 999L),
+      "plus-prefixed zero" -> Map("+0" -> 100L),
+      "leading-zero partition" -> Map("01" -> 100L),
+      "negative-zero partition" -> Map("-0" -> 100L)
+    )
+
+    badOffsets.foldLeft(IO.unit) { case (acc, (label, offsets)) =>
+      val request = ResetPlanRequest(
+        topic = Topic,
+        partitions = Nil,
+        target = ResetTarget.Offset,
+        timestamp = None,
+        offsets = Some(offsets),
+        shiftBy = None,
+        durationMs = None
+      )
+      acc *> resource().use { (server, stubs) =>
+        for {
+          response <- postPlan(server, request)
+          planned <- stubs.reset.planned.get
+        } yield {
+          assertEquals(response.code, StatusCode.BadRequest, clue = label)
+          assert(
+            response.body.swap.getOrElse("").contains("KUI-VALIDATION"),
+            clue = s"$label: expected KUI-VALIDATION envelope, got ${response.body}"
+          )
+          assertEquals(planned, Nil, clue = label)
+        }
+      }
+    }
+  }
+
+  test("canonicalOffsetPartitionKeysReachThePlanner") {
+    val request = ResetPlanRequest(
+      topic = Topic,
+      partitions = Nil,
+      target = ResetTarget.Offset,
+      timestamp = None,
+      offsets = Some(Map("0" -> 100L, "2" -> 250L)),
+      shiftBy = None,
+      durationMs = None
+    )
+
+    resource().use { (server, stubs) =>
+      for {
+        response <- postPlan(server, request)
+        planned <- stubs.reset.planned.get
+      } yield {
+        assertEquals(response.code, StatusCode.Ok, clue = response.body.swap.getOrElse(""))
+        assertEquals(
+          planned,
+          List(
+            Group -> ResetSpec.ToOffsets(
+              Map(
+                TopicPartition(Topic, PartitionId.unsafe(0)) -> Offset.unsafe(100L),
+                TopicPartition(Topic, PartitionId.unsafe(2)) -> Offset.unsafe(250L)
+              )
+            )
+          )
+        )
       }
     }
   }

@@ -1,6 +1,7 @@
 package kui.serde.confluent
 
-import java.nio.charset.StandardCharsets
+import java.nio.ByteBuffer
+import java.nio.charset.{CharacterCodingException, CodingErrorAction, StandardCharsets}
 import java.util.Locale
 
 import scala.jdk.CollectionConverters.*
@@ -79,16 +80,31 @@ object JsonSchemaPayload {
     decodeSlice(body, 0, body.length)
 
   /** Decodes a slice of a framed payload directly without copying the body bytes. */
-  private[confluent] def decodeSlice(bytes: Array[Byte], offset: Int, length: Int): Either[String, String] = {
-    val text = new String(bytes, offset, length, StandardCharsets.UTF_8)
-    parser
-      .parse(text)
-      .map(_ => text)
-      .left
-      .map(failure =>
-        "the payload after the Schema Registry header is not valid JSON, although the record claims a " +
-          s"JSON Schema: ${failure.message}"
-      )
+  private[confluent] def decodeSlice(bytes: Array[Byte], offset: Int, length: Int): Either[String, String] =
+    decodeUtf8Strict(bytes, offset, length).flatMap { text =>
+      parser
+        .parse(text)
+        .map(_ => text)
+        .left
+        .map(failure =>
+          "the payload after the Schema Registry header is not valid JSON, although the record claims a " +
+            s"JSON Schema: ${failure.message}"
+        )
+    }
+
+  private def decodeUtf8Strict(bytes: Array[Byte], offset: Int, length: Int): Either[String, String] = {
+    val decoder = StandardCharsets.UTF_8
+      .newDecoder()
+      .onMalformedInput(CodingErrorAction.REPORT)
+      .onUnmappableCharacter(CodingErrorAction.REPORT)
+    try Right(decoder.decode(ByteBuffer.wrap(bytes, offset, length)).toString)
+    catch {
+      case _: CharacterCodingException =>
+        Left(
+          "the payload after the Schema Registry header is not valid UTF-8, although the record claims a " +
+            "JSON Schema"
+        )
+    }
   }
 
   /** Text to bytes, refused unless the schema accepts it.

@@ -6,6 +6,7 @@ import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 import cats.effect.IO
+import cats.effect.testkit.TestControl
 import munit.CatsEffectSuite
 
 import kui.kernel.ClusterId
@@ -276,12 +277,47 @@ final class MetricsUseCasesSuite extends CatsEffectSuite {
     // refusing would throw away a true number and offer a Retry; answering `Measured` would draw an
     // hour-old idle ratio as the broker's current state. `Stale` is the one answer that is neither.
     val old = new FakeSource(scrapedAgo = 1.hour)
+    val program =
+      IO.sleep(2.hours) *>
+        useCase(List(profile(local, hasSource = true)), Map(local -> old)).requestHandlers(local)
 
-    useCase(List(profile(local, hasSource = true)), Map(local -> old)).requestHandlers(local).map {
+    TestControl.executeEmbed(program).map {
       case Right(MetricsReading.Stale(reading, at)) =>
         assertEquals(reading.networkProcessorIdleRatio, Some(0.71d))
-        assert(at.isBefore(Instant.now().minusSeconds(1800L)), s"expected an hour-old instant, got $at")
+        val asked = old.askedAt.getOrElse(fail("the port was never asked for a reading"))
+        assertEquals(at, old.scrapedAt(asked))
       case other => fail(s"expected Stale, got $other")
+    }
+  }
+
+  test("staleness boundary treats scrapedAgo == scrapeInterval as Measured and +1ns as Stale") {
+    val atBoundary = new FakeSource(scrapedAgo = scrapeInterval)
+    val oneNanoPast = new FakeSource(scrapedAgo = scrapeInterval + 1.nano)
+
+    val program = for {
+      _ <- IO.sleep(1.hour)
+      exact <- useCase(List(profile(local, hasSource = true)), Map(local -> atBoundary))
+        .requestHandlers(local)
+      past <- useCase(List(profile(local, hasSource = true)), Map(local -> oneNanoPast))
+        .requestHandlers(local)
+    } yield (exact, past)
+
+    TestControl.executeEmbed(program).map { case (exact, past) =>
+      exact match {
+        case Right(MetricsReading.Measured(reading, at)) =>
+          assertEquals(reading.requestHandlerIdleRatio, Some(0.64d))
+          val asked = atBoundary.askedAt.getOrElse(fail("the port was never asked"))
+          assertEquals(at, atBoundary.scrapedAt(asked))
+        case other => fail(s"expected Measured at exact scrapeInterval boundary, got $other")
+      }
+
+      past match {
+        case Right(MetricsReading.Stale(reading, at)) =>
+          assertEquals(reading.requestHandlerIdleRatio, Some(0.64d))
+          val asked = oneNanoPast.askedAt.getOrElse(fail("the port was never asked"))
+          assertEquals(at, oneNanoPast.scrapedAt(asked))
+        case other => fail(s"expected Stale at scrapeInterval + 1ns, got $other")
+      }
     }
   }
 

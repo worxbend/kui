@@ -159,15 +159,18 @@ final case class Connector(
 
   /** The sentence the card shows under a failed connector, or nothing.
     *
-    * The connector's own trace wins, because a connector that failed to start has no working task whose trace
-    * would be more specific. Otherwise the first failed task's reason, in task-id order, so that two screens
-    * reading one document cannot pick different tasks.
+    * The connector's own trace wins when the connector itself is `FAILED`, because a connector that failed to
+    * start has no working task whose trace would be more specific. Otherwise the first failed task's reason,
+    * in task-id order, so that two screens reading one document cannot pick different tasks. A stale trace on
+    * a non-failed connector is ignored for the same reason a non-failed task's trace is ignored: Connect
+    * retains traces across restarts.
     *
     * `None` is a real answer and the browser must render it as one. See [[ConnectorTask.reason]].
     */
   def reason: Option[String] =
-    trace
-      .flatMap(_.linesIterator.map(_.trim).find(_.nonEmpty))
+    Option
+      .when(state.isFailed)(trace.flatMap(_.linesIterator.map(_.trim).find(_.nonEmpty)))
+      .flatten
       .orElse(tasks.sortBy(_.id.value).filter(_.state.isFailed).flatMap(_.reason).headOption)
 }
 

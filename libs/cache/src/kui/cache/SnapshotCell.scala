@@ -385,9 +385,10 @@ object SnapshotCell {
     private def runLoad(generation: Deferred[F, Option[Snapshot[A]]]): F[Option[Snapshot[A]]] =
       Temporal[F].uncancelable { poll =>
         poll(load.attempt).flatMap { result =>
-          // Hold `lock` only across the `inFlight` generation check and atomic `state` update.
-          // Logging, metrics and hub publication run outside `lock` so slow or failing hooks
-          // never block concurrent `invalidate` or `refresh` callers, and stay inside the
+          // Hold `lock` across the `inFlight` generation check, atomic `state` update, and
+          // non-blocking `UpdateHub.publish` so `state`, `clearState`, and `updates` emissions
+          // are strictly linearized. Logging and metrics run outside `lock` so slow or failing
+          // hooks never block concurrent `invalidate` or `refresh` callers, and stay inside the
           // uncancelable post-commit region so cancellation after a state commit cannot drop them.
           val commit: F[Option[LoadCommit[A]]] = lock.lock.surround {
             inFlight.get.flatMap { current =>
@@ -403,14 +404,15 @@ object SnapshotCell {
           commit.flatMap {
             case None => none[Snapshot[A]].pure[F]
             case Some(LoadCommit.Succeeded(updated, recoveredAfterSeconds)) =>
-              recoveredAfterSeconds.traverse_ { offlineSeconds =>
-                logged(
-                  _.info(
-                    s"$name for cluster ${cluster.value} recovered after ${offlineSeconds}s offline"
-                  )
-                ).attempt.void
-              } >>
-                hub.publish(updated).attempt.void.as(updated.some)
+              recoveredAfterSeconds
+                .traverse_ { offlineSeconds =>
+                  logged(
+                    _.info(
+                      s"$name for cluster ${cluster.value} recovered after ${offlineSeconds}s offline"
+                    )
+                  ).attempt.void
+                }
+                .as(updated.some)
             case Some(LoadCommit.Failed(updated, error, wasAlreadyOffline)) =>
               metrics.refreshFailed >>
                 (if wasAlreadyOffline then Temporal[F].unit
@@ -431,6 +433,10 @@ object SnapshotCell {
         // half-updated pair of value and timestamp.
         updated = Snapshot.online(value, now)
         previous <- state.getAndSet(updated)
+        // Publish while still holding `lock` so `state`, `clearState`, and `updates` are
+        // strictly linearized; `UpdateHub.publish` is non-blocking and cannot stall on slow
+        // subscribers.
+        _ <- hub.publish(updated).attempt.void
         recoveredAfter = previous.status match {
           case SnapshotStatus.Offline(_, since) =>
             Some(java.time.Duration.between(since, now).toSeconds)

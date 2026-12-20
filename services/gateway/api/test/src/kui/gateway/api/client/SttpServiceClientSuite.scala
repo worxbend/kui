@@ -13,6 +13,7 @@ import cats.syntax.all.*
 import fs2.Stream
 import io.circe.parser.decode
 import io.circe.{Decoder, Encoder, Json}
+import io.opentelemetry.api.trace.SpanKind as OtelSpanKind
 import munit.CatsEffectSuite
 import org.typelevel.otel4s.oteljava.testkit.trace.TracesTestkit
 import sttp.capabilities.Effect
@@ -968,6 +969,151 @@ final class SttpServiceClientSuite extends CatsEffectSuite {
       assertEquals(beforePullCount, 1, "unconsumed streaming body must be finalized on cancel-before-pull")
       assertEquals(pulled, List('a'.toByte))
       assertEquals(normalCount, 1, "consumed streaming body must be finalized exactly once")
+    }
+  }
+
+  test("streamBytes creates a Client span on header open, injects traceparent, and disables redirects") {
+    val endpoint = AlertsStreamEndpoint.endpoint[IO]
+    val rawWire = "event: done\ndata: {\"reason\":\"exhausted\",\"cursor\":null}\n\n"
+
+    TracesTestkit.inMemory[IO]().use { traces =>
+      for {
+        capturedFollowRedirects <- Ref.of[IO, Option[Boolean]](None)
+        capturedTraceparent <- Ref.of[IO, Option[String]](None)
+        bodyRelease <- Deferred[IO, Unit]
+        spansWhileBodyOpen <- Ref.of[IO, List[String]](Nil)
+        backend = StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+          .thenRespondF { request =>
+            val body: Stream[IO, Byte] =
+              Stream.eval(bodyRelease.get).drain ++
+                Stream.emits(rawWire.getBytes(StandardCharsets.UTF_8).toList)
+            capturedFollowRedirects.set(Some(request.options.followRedirects)) *>
+              capturedTraceparent.set(request.headers.find(_.is("traceparent")).map(_.value)) *>
+              IO.pure(ResponseStub.adjust(body, StatusCode.Ok))
+          }
+        tracer <- traces.tracerProvider.get("kui.test")
+        telemetry = Telemetry
+          .fromProviders[IO](traces.tracerProvider, org.typelevel.otel4s.metrics.MeterProvider.noop[IO])
+        logger <- kui.testkit.fakes.FakeStructuredLogger[IO]
+        bytes <- SttpServiceClient
+          .resource[IO](
+            Fixture.Cluster,
+            Fixture.config(),
+            PrincipalCodec.inProcess[IO],
+            telemetry,
+            logger,
+            backend
+          )
+          .use { client =>
+            tracer.span("inbound-stream").surround {
+              client
+                .streamBytes(endpoint, cluster)(Fixture.context(Some(cluster)))
+                .concurrently(
+                  Stream.eval(
+                    IO.sleep(50.millis) *>
+                      traces.finishedSpans.flatMap(spans => spansWhileBodyOpen.set(spans.map(_.getName))) *>
+                      bodyRelease.complete(()).void
+                  )
+                )
+                .compile
+                .to(Array)
+            }
+          }
+        followRedirects <- capturedFollowRedirects.get
+        traceparent <- capturedTraceparent.get
+        openSpans <- spansWhileBodyOpen.get
+        finished <- traces.finishedSpans
+      } yield {
+        assertEquals(new String(bytes, StandardCharsets.UTF_8), rawWire)
+        assertEquals(followRedirects, Some(false), "streamBytes must disable redirects")
+        assert(
+          openSpans.contains("GET cluster"),
+          s"stream open span must end once headers arrive, before body finishes: $openSpans"
+        )
+        val clientSpan = finished
+          .find(_.getName == "GET cluster")
+          .getOrElse(fail(s"expected GET cluster client span, got ${finished.map(_.getName)}"))
+        assertEquals(clientSpan.getKind, OtelSpanKind.CLIENT)
+        assertEquals(
+          traceparent,
+          Some(s"00-${clientSpan.getTraceId}-${clientSpan.getSpanId}-01")
+        )
+      }
+    }
+  }
+
+  test("streamBytes in resource mode enforces UrlPolicy before calling the transport") {
+    val endpoint = AlertsStreamEndpoint.endpoint[IO]
+    val loopback = Fixture.config(base = "http://127.0.0.1:8081")
+    val rawWire = "event: done\ndata: {\"reason\":\"exhausted\",\"cursor\":null}\n\n"
+
+    for {
+      stub <- Fixture.stub(ServiceBehaviour.Events(rawWire))
+      logger <- kui.testkit.fakes.FakeStructuredLogger[IO]
+      refused <- SttpServiceClient
+        .resource[IO](
+          Fixture.Cluster,
+          loopback,
+          PrincipalCodec.inProcess[IO],
+          Telemetry.noop[IO],
+          logger,
+          stub.backend
+        )
+        .use(_.streamBytes(endpoint, cluster)(Fixture.context(Some(cluster))).compile.drain.attempt)
+      afterRefusal <- stub.sent
+      allowed <- Fixture
+        .clientUnder(Fixture.Cluster, stub, loopback, UrlPolicy.Dev)
+        .use(_.streamBytes(endpoint, cluster)(Fixture.context(Some(cluster))).compile.to(Array))
+      afterAllowed <- stub.sent
+    } yield {
+      refused match {
+        case Left(
+              SttpServiceClient.UpstreamRejection(InfrastructureError.Unreachable(upstream, cause))
+            ) =>
+          assertEquals(upstream, Fixture.Cluster.value)
+          assert(cause.contains("refused by the URL policy"), cause)
+        case other =>
+          fail(s"expected UpstreamRejection(InfrastructureError.Unreachable) under Strict policy, got $other")
+      }
+      assertEquals(afterRefusal, Nil, "refused streamBytes must not reach the transport")
+      assertEquals(new String(allowed, StandardCharsets.UTF_8), rawWire)
+      assertEquals(afterAllowed.size, 1)
+    }
+  }
+
+  test("finiteResource serves finite calls with UrlPolicy and rejects streaming cleanly as Unsupported") {
+    val streamEndpoint = AlertsStreamEndpoint.endpoint[IO]
+
+    for {
+      stub <- Fixture.stub(ServiceBehaviour.Ok(clusterBody))
+      logger <- kui.testkit.fakes.FakeStructuredLogger[IO]
+      outcomes <- SttpServiceClient
+        .finiteResource[IO](
+          Fixture.Cluster,
+          Fixture.config(),
+          PrincipalCodec.inProcess[IO],
+          Telemetry.noop[IO],
+          logger,
+          stub.backend
+        )
+        .use { client =>
+          for {
+            finite <- client.call(getCluster, cluster)(Fixture.context())
+            streamed <- client
+              .streamBytes(streamEndpoint, cluster)(Fixture.context(Some(cluster)))
+              .compile
+              .drain
+              .attempt
+          } yield (finite, streamed)
+        }
+    } yield {
+      assertEquals(outcomes._1.map(_.cluster.name), Right("Production EU"))
+      outcomes._2 match {
+        case Left(SttpServiceClient.UpstreamRejection(error: ApplicationError.Unsupported)) =>
+          assertEquals(error.code, ErrorCode.Unsupported)
+        case other =>
+          fail(s"expected UpstreamRejection(ApplicationError.Unsupported) on finiteResource, got $other")
+      }
     }
   }
 }

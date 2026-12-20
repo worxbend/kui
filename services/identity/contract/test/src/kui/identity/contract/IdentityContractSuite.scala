@@ -5,6 +5,7 @@ import io.circe.syntax.*
 import munit.ScalaCheckSuite
 import org.scalacheck.Prop.forAll
 import org.scalacheck.{Arbitrary, Gen}
+import sttp.tapir.{FieldName, Schema, SchemaType, Validator}
 
 import kui.contracts.rbac.EndpointAuthorization
 import kui.identity.contract.dto.*
@@ -217,5 +218,53 @@ final class IdentityContractSuite extends ScalaCheckSuite {
     assert(!oidcCallback.toString.contains("secret-auth-code"), oidcCallback.toString)
     assert(!oidcCallback.toString.contains("secret-csrf-state"), oidcCallback.toString)
     assert(oidcCallback.toString.contains("***"), oidcCallback.toString)
+  }
+
+  test("Schema[LoginResponse] declares a status discriminator and required status enum on every variant") {
+    val schema = summon[Schema[LoginResponse]]
+    val coproduct = schema.schemaType match {
+      case cp: SchemaType.SCoproduct[LoginResponse] => cp
+      case other => fail(s"expected SCoproduct for LoginResponse, got $other")
+    }
+
+    val discriminator = coproduct.discriminator.getOrElse(fail("expected SDiscriminator on LoginResponse"))
+    assertEquals(discriminator.name, FieldName("status"))
+
+    val expectedByStatus = Map(
+      LoginResponse.SignedInStatus -> Schema.SName("kui.identity.contract.dto.LoginResponse.SignedIn"),
+      LoginResponse.PasswordChangeStatus -> Schema.SName(
+        "kui.identity.contract.dto.LoginResponse.PasswordChangeRequired"
+      )
+    )
+    assertEquals(discriminator.mapping.map((k, ref) => k -> ref.name), expectedByStatus)
+
+    val subtypeByName = coproduct.subtypes.flatMap(s => s.name.map(_ -> s)).toMap
+    expectedByStatus.foreach { (wireStatus, sname) =>
+      val sub = subtypeByName.getOrElse(sname, fail(s"missing subtype $sname"))
+      val product = sub.schemaType match {
+        case p: SchemaType.SProduct[?] => p
+        case other => fail(s"expected SProduct for $sname, got $other")
+      }
+      val statusField = product.fields
+        .find(_.name == FieldName("status"))
+        .getOrElse(fail(s"missing 'status' field on $sname"))
+      assert(!statusField.schema.isOptional, s"'status' must be required on $sname")
+      val enumValues = statusField.schema.validator match {
+        case Validator.Enumeration(values, _, _) => values.map(_.toString)
+        case other => fail(s"expected Enumeration validator for 'status' on $sname, got $other")
+      }
+      assertEquals(enumValues, List(wireStatus))
+    }
+
+    val signedIn: LoginResponse = LoginResponse.SignedIn(IdentityPrincipalDto("ada", List("ops"), "session"))
+    val change: LoginResponse = LoginResponse.PasswordChangeRequired("challenge-token")
+    assertEquals(
+      coproduct.subtypeSchema(signedIn).flatMap(_.schema.name),
+      Some(Schema.SName("kui.identity.contract.dto.LoginResponse.SignedIn"))
+    )
+    assertEquals(
+      coproduct.subtypeSchema(change).flatMap(_.schema.name),
+      Some(Schema.SName("kui.identity.contract.dto.LoginResponse.PasswordChangeRequired"))
+    )
   }
 }

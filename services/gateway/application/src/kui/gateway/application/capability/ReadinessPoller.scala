@@ -325,7 +325,8 @@ object ReadinessPoller {
       *
       * A service that cannot answer cannot vouch for any of its clusters, so its readiness signal is written
       * to every cluster key as well: the alternative is a sidebar showing three healthy clusters belonging to
-      * a service that is not there.
+      * a service that is not there. Newly discovered cluster keys also inherit the service key's current
+      * circuit state atomically inside `CapabilitySignals.update`.
       */
     private def perCluster(
         reported: kui.contracts.capability.ServiceCapabilities,

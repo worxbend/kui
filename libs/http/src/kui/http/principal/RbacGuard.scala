@@ -1,12 +1,15 @@
 package kui.http.principal
 
-import scala.annotation.unused
+import java.util.concurrent.ConcurrentHashMap
+
+import scala.annotation.{tailrec, unused}
+import scala.compiletime.asMatchable
 
 import cats.Applicative
 import cats.effect.kernel.Sync
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
-import sttp.tapir.AnyEndpoint
+import sttp.tapir.{AnyEndpoint, EndpointIO, EndpointInput}
 
 import kui.contracts.rbac.{EndpointAuthorization, EndpointDecision}
 import kui.kernel.ClusterId
@@ -310,6 +313,8 @@ object RbacGuard {
     private val refusal: KuiError =
       ApplicationError.Forbidden("You do not have permission to do that")
 
+    private val clusterLookupCache = new ConcurrentHashMap[EndpointRef, ClusterLookupEntry]()
+
     def authorize(
         principal: Principal,
         endpoint: AnyEndpoint,
@@ -421,24 +426,33 @@ object RbacGuard {
         endpoint: AnyEndpoint,
         segments: List[String]
     ): Either[String, Option[ClusterId]] =
-      if !EndpointAuthorization.pathParameters(endpoint).contains(ClusterIdParam) then Right(None)
-      else if EndpointAuthorization.of(endpoint).exists(_.global) then Right(None)
-      else {
-        val endpointName = endpoint.info.name.getOrElse(endpoint.showShort)
-        EndpointAuthorization.pathValue(endpoint, ClusterIdParam, segments) match {
-          case None =>
-            Left(
-              s"$endpointName names its cluster with the path parameter '$ClusterIdParam', " +
-                "which this request's path does not carry"
-            )
-          case Some(raw) =>
-            ClusterId.from(raw) match {
-              case Right(id) => Right(Some(id))
-              case Left(_) =>
-                Left(s"$endpointName received an invalid '$ClusterIdParam' path parameter")
+      if EndpointAuthorization.of(endpoint).exists(_.global) then NoClusterResult
+      else
+        clusterLookup(endpoint) match {
+          case ClusterLookup.NoCluster => NoClusterResult
+          case param: ClusterLookup.ClusterParam =>
+            param.extract(segments) match {
+              case None => param.missingError
+              case Some(raw) =>
+                ClusterId.from(raw) match {
+                  case Right(id) => Right(Some(id))
+                  case Left(_) => param.invalidError
+                }
             }
         }
+
+    private def clusterLookup(endpoint: AnyEndpoint): ClusterLookup = {
+      val ref = new EndpointRef(endpoint)
+      clusterLookupCache.getOrDefault(ref, ClusterLookupEntry.Uncached) match {
+        case cached: ClusterLookup => cached
+        case ClusterLookupEntry.Uncached =>
+          val computed = computeClusterLookup(endpoint)
+          if clusterLookupCache.size() < MaxCachedEndpoints then {
+            val _ = clusterLookupCache.putIfAbsent(ref, computed)
+          }
+          computed
       }
+    }
 
     private def evaluate(
         principal: Principal,
@@ -468,5 +482,131 @@ object RbacGuard {
             )
             .as(refusal.asLeft[Unit])
       }
+  }
+
+  private val MaxCachedEndpoints: Int = 1024
+  private val NoClusterResult: Either[String, Option[ClusterId]] = Right(None)
+
+  final private class EndpointRef(val endpoint: AnyEndpoint) {
+    override def hashCode(): Int = System.identityHashCode(endpoint)
+
+    override def equals(other: Any): Boolean =
+      other.asMatchable match {
+        case that: EndpointRef => endpoint eq that.endpoint
+        case _ => false
+      }
+  }
+
+  private enum PathSlot {
+    case Fixed(segment: String)
+    case Capture(param: Option[String])
+  }
+
+  sealed private trait ClusterLookupEntry
+
+  private object ClusterLookupEntry {
+    case object Uncached extends ClusterLookupEntry
+  }
+
+  sealed private trait ClusterLookup extends ClusterLookupEntry
+
+  private object ClusterLookup {
+    case object NoCluster extends ClusterLookup
+
+    final case class ClusterParam(
+        slotCount: Int,
+        clusterIndex: Int,
+        fixedSegments: Array[Option[String]],
+        missingError: Either[String, Option[ClusterId]],
+        invalidError: Either[String, Option[ClusterId]]
+    ) extends ClusterLookup {
+
+      def extract(requestSegments: List[String]): Option[String] = {
+        val normalized =
+          if requestSegments.exists(_.isEmpty) then requestSegments.filter(_.nonEmpty)
+          else requestSegments
+        val segLen = normalized.length
+        if segLen < slotCount then None
+        else {
+          val aligned = normalized.drop(segLen - slotCount)
+
+          @tailrec
+          def loop(index: Int, remaining: List[String], captured: Option[String]): Option[String] =
+            if index >= slotCount then if remaining.isEmpty then captured else None
+            else
+              remaining match {
+                case Nil => None
+                case actual :: tail =>
+                  val matches = fixedSegments(index) match {
+                    case Some(expected) =>
+                      actual == expected || (index == 0 && expected == "internal" && actual == "api")
+                    case None => true
+                  }
+                  if !matches then None
+                  else {
+                    val nextCaptured = if index == clusterIndex then Some(actual) else captured
+                    loop(index + 1, tail, nextCaptured)
+                  }
+              }
+
+          loop(0, aligned, None)
+        }
+      }
+    }
+  }
+
+  private def computeClusterLookup(endpoint: AnyEndpoint): ClusterLookup = {
+    val declared = extractPathSlots(endpoint.input)
+    val clusterIndex = declared.indexWhere {
+      case PathSlot.Capture(Some(name)) => name == ClusterIdParam
+      case _ => false
+    }
+
+    if clusterIndex < 0 then ClusterLookup.NoCluster
+    else {
+      val endpointName = endpoint.info.name.getOrElse(endpoint.showShort)
+      val fixedSegments = Array.tabulate[Option[String]](declared.length) { i =>
+        declared(i) match {
+          case PathSlot.Fixed(segment) => Some(segment)
+          case PathSlot.Capture(_) => None
+        }
+      }
+      ClusterLookup.ClusterParam(
+        slotCount = declared.length,
+        clusterIndex = clusterIndex,
+        fixedSegments = fixedSegments,
+        missingError = Left(
+          s"$endpointName names its cluster with the path parameter '$ClusterIdParam', " +
+            "which this request's path does not carry"
+        ),
+        invalidError = Left(s"$endpointName received an invalid '$ClusterIdParam' path parameter")
+      )
+    }
+  }
+
+  private def extractPathSlots(input: EndpointInput[?]): Vector[PathSlot] = {
+    val acc = Vector.newBuilder[PathSlot]
+
+    @tailrec
+    def collectSlots(worklist: List[EndpointInput[?]]): Vector[PathSlot] =
+      worklist match {
+        case Nil => acc.result()
+        case head :: tail =>
+          head match {
+            case EndpointInput.Pair(left, right, _, _) => collectSlots(left :: right :: tail)
+            case EndpointIO.Pair(left, right, _, _) => collectSlots(left :: right :: tail)
+            case EndpointInput.MappedPair(wrapped, _) => collectSlots(wrapped :: tail)
+            case EndpointIO.MappedPair(wrapped, _) => collectSlots(wrapped :: tail)
+            case EndpointInput.FixedPath(segment, _, _) =>
+              val _ = acc.addOne(PathSlot.Fixed(segment))
+              collectSlots(tail)
+            case EndpointInput.PathCapture(name, _, _) =>
+              val _ = acc.addOne(PathSlot.Capture(name))
+              collectSlots(tail)
+            case _ => collectSlots(tail)
+          }
+      }
+
+    collectSlots(List(input))
   }
 }

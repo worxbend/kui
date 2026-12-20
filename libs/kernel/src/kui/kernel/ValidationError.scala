@@ -1,5 +1,6 @@
 package kui.kernel
 
+import scala.annotation.tailrec
 import scala.util.matching.Regex
 
 /** Why a value was refused by a smart constructor.
@@ -27,11 +28,11 @@ enum ValidationError {
     */
   case Invariant(field: String, rule: String)
 
-  /** One sentence, safe to show a user. It never echoes anything but the value that was rejected, which the
-    * caller supplied in the first place.
+  /** One sentence, safe to show a user. It never echoes anything but a bounded, single-line preview of the
+    * value that was rejected, which the caller supplied in the first place.
     */
   def message: String = this match {
-    case Format(field, expected, got) => s"$field must be $expected, got '$got'"
+    case Format(field, expected, got) => s"$field must be $expected, got '${ValidationError.renderGot(got)}'"
     case Range(field, min, max, got) =>
       val bounds = (min, max) match {
         case (Some(low), Some(high)) => s"between $low and $high"
@@ -39,7 +40,7 @@ enum ValidationError {
         case (None, Some(high)) => s"at most $high"
         case (None, None) => "a valid number"
       }
-      s"$field must be $bounds, got '$got'"
+      s"$field must be $bounds, got '${ValidationError.renderGot(got)}'"
     case Invariant(field, rule) => s"$field is invalid: $rule"
   }
 
@@ -56,6 +57,58 @@ enum ValidationError {
 }
 
 object ValidationError {
+  private val MaxRenderedGotLength: Int = 128
+  private val HexDigits: String = "0123456789abcdef"
+
+  private[kernel] def renderGot(got: String): String =
+    if got.length <= MaxRenderedGotLength && !needsEscaping(got, 0) then got
+    else {
+      val truncated = got.length > MaxRenderedGotLength
+      val previewEnd =
+        if !truncated then got.length
+        else if Character.isHighSurrogate(got.charAt(MaxRenderedGotLength - 1)) &&
+          Character.isLowSurrogate(got.charAt(MaxRenderedGotLength))
+        then MaxRenderedGotLength - 1
+        else MaxRenderedGotLength
+
+      val sb = new java.lang.StringBuilder(previewEnd + 24)
+      appendEscaped(sb, got, 0, previewEnd)
+      if truncated then {
+        val _ = sb.append("... (").append(got.length).append(" chars)")
+      }
+      sb.toString
+    }
+
+  private def isControlOrLineSeparator(ch: Char): Boolean =
+    Character.isISOControl(ch) || ch == '\u2028' || ch == '\u2029'
+
+  @tailrec
+  private def needsEscaping(value: String, index: Int): Boolean =
+    if index >= value.length then false
+    else if isControlOrLineSeparator(value.charAt(index)) then true
+    else needsEscaping(value, index + 1)
+
+  @tailrec
+  private def appendEscaped(sb: java.lang.StringBuilder, value: String, index: Int, end: Int): Unit =
+    if index >= end then ()
+    else {
+      val ch = value.charAt(index)
+      val _ = ch match {
+        case '\r' => sb.append("\\r")
+        case '\n' => sb.append("\\n")
+        case '\t' => sb.append("\\t")
+        case c if isControlOrLineSeparator(c) =>
+          val code = c.toInt
+          sb.append("\\u")
+            .append(HexDigits.charAt((code >>> 12) & 0xf))
+            .append(HexDigits.charAt((code >>> 8) & 0xf))
+            .append(HexDigits.charAt((code >>> 4) & 0xf))
+            .append(HexDigits.charAt(code & 0xf))
+        case c => sb.append(c)
+      }
+      appendEscaped(sb, value, index + 1, end)
+    }
+
   given CanEqual[ValidationError, ValidationError] = CanEqual.derived
 }
 

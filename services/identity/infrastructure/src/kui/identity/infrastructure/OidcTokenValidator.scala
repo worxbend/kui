@@ -91,13 +91,26 @@ final private[infrastructure] class OidcTokenValidator(config: OidcConfig) {
     // The configured issuer, not the discovered one: discovery is trusted only once it has agreed with it.
     if Option(claims.getIssuer).forall(_ != config.issuer) then OidcRelyingParty.Invalid.asLeft
     else if !audiences.contains(config.clientId) then OidcRelyingParty.Invalid.asLeft
-    else if expiry.forall(_.isBefore(now)) then OidcRelyingParty.Invalid.asLeft
+    else if !authorizedPartyValid(audiences, claims) then OidcRelyingParty.Invalid.asLeft
+    else if expiry.forall(!_.isAfter(now)) then OidcRelyingParty.Invalid.asLeft
     else if notBefore.exists(_.isAfter(now)) then OidcRelyingParty.Invalid.asLeft
     else if !presentedNonce.contains(nonce) then OidcRelyingParty.Invalid.asLeft
     else if !OidcTokenValidator.emailVerificationAllows(config, claims) then
       OidcRelyingParty.UnverifiedEmail.asLeft
     else usernameOf(claims).flatMap(name => groupsOf(claims).map(groups => Identity(name, groups)))
   }
+
+  /** OpenID Connect Core 1.0 §3.1.3.7 (steps 4–5):
+    *
+    *   - if the ID Token contains multiple distinct audiences, `azp` MUST be present;
+    *   - whenever `azp` is present, its value MUST be a string equal to this client's `client_id`.
+    */
+  private def authorizedPartyValid(audiences: List[String], claims: JWTClaimsSet): Boolean =
+    Option(claims.getClaim("azp")) match {
+      case None => audiences.distinct.size <= 1
+      case Some(azp: String) => azp == config.clientId
+      case Some(_) => false
+    }
 
   /** The configured username claim as a `UserName`, or the refusal that names the claim to fix. */
   private def usernameOf(claims: JWTClaimsSet): Either[KuiError, UserName] = {

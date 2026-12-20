@@ -2,6 +2,8 @@ package kui.consumer.domain
 
 import java.time.Instant
 
+import scala.annotation.tailrec
+
 import kui.kernel.group.LagAnomaly
 import kui.kernel.{Offset, TopicPartition}
 
@@ -53,13 +55,18 @@ object LagMath {
   }
 
   def total(lags: Iterable[PartitionLag]): LagTotal = {
-    val defined = lags.flatMap(_.value)
+    val it = lags.iterator
 
-    LagTotal(
-      value = Option.when(defined.nonEmpty)(defined.sum),
-      counted = defined.size,
-      excluded = lags.size - defined.size
-    )
+    @tailrec
+    def loop(sum: Long, counted: Int, excluded: Int): LagTotal =
+      if !it.hasNext then LagTotal(Option.when(counted > 0)(sum), counted, excluded)
+      else
+        it.next().value match {
+          case Some(lag) => loop(sum + lag, counted + 1, excluded)
+          case None => loop(sum, counted, excluded + 1)
+        }
+
+    loop(0L, 0, 0)
   }
 
   /** One observation of where a group's commits were, and when. */

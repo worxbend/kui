@@ -7,11 +7,11 @@ import cats.syntax.all.*
 import fs2.Stream
 
 import kui.cache.{Snapshot, SnapshotCell}
-import kui.kernel.error.{ErrorCode, KuiError}
+import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, PartitionId, Secret, TopicName}
 import kui.security.Principal
 import kui.security.audit.{AuditSink, MutationKind, MutationOutcome, MutationRecord}
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 import kui.topic.domain.*
 
 /** What has to be true of topic administration before it is allowed near a cluster.
@@ -782,6 +782,115 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
         assertEquals(calls, Nil, label)
         assertEquals(audited, Nil, label)
       }
+    }
+  }
+
+  test("post-commit read-back exceptions in create and alterConfigWithReadBack never fail committed writes") {
+    val secretBoom = new RuntimeException("secret-pass@kafka-1.internal:9093")
+    val raisingReadBack = new TopicAdmin[IO] {
+      def scrape(id: ClusterId): IO[Either[TopicError, ScrapeResult]] = IO.raiseError(secretBoom)
+      def detail(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicDetail]] =
+        IO.raiseError(secretBoom)
+      def config(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicConfigView]] =
+        IO.raiseError(secretBoom)
+    }
+
+    for {
+      f <- fixture(adminOverride = Some(raisingReadBack))
+      spec = NewTopicSpec.of(orders, Some(6), Some(3), Map.empty).getOrElse(fail("spec"))
+      created <- f.admin.create(Caller, cluster, spec)
+      change = TopicConfigChange.of(Map("retention.ms" -> "1000"), Set.empty).getOrElse(fail("change"))
+      alteredWithReadBack <- f.admin.alterConfigWithReadBack(Caller, cluster, orders, change)
+      altered <- f.admin.alterConfig(Caller, cluster, orders, change)
+      calls <- f.writer.calls.get
+      records <- f.records.get
+      entries <- f.logger.entries
+    } yield {
+      assertEquals(created, Right(CreatedTopic(cluster, orders, Some(6), None)))
+      assertEquals(
+        alteredWithReadBack,
+        Right(Left(InfrastructureError.Unreachable("kafka", "RuntimeException")))
+      )
+      assertEquals(altered, Right(TopicConfigView.Entries(Nil)))
+      assertEquals(
+        calls,
+        List(s"create:${orders.value}", s"alterConfig:${orders.value}", s"alterConfig:${orders.value}")
+      )
+      assertEquals(
+        records.map(_.outcome),
+        List(MutationOutcome.Succeeded, MutationOutcome.Succeeded, MutationOutcome.Succeeded)
+      )
+      val warns = entries.filter(_.level == "warn")
+      assertEquals(warns.size, 3)
+      assert(warns.exists(_.message.contains("post-create detail read-back failed (RuntimeException)")))
+      assert(warns.exists(_.message.contains("post-alter config read-back failed (RuntimeException)")))
+      assert(
+        warns.forall(entry => !entry.message.contains("secret-pass") && entry.throwable.isEmpty),
+        s"raw exception message leaked into read-back warning: $warns"
+      )
+    }
+  }
+
+  test(
+    "failing warning logger during post-commit read-back failure never converts committed writes into 500"
+  ) {
+    val readBackError = TopicError.Unreachable("Timeout", retryable = true)
+    val typedFailureAdmin = new TopicAdmin[IO] {
+      def scrape(id: ClusterId): IO[Either[TopicError, ScrapeResult]] = IO.pure(Left(readBackError))
+      def detail(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicDetail]] =
+        IO.pure(Left(readBackError))
+      def config(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicConfigView]] =
+        IO.pure(Left(readBackError))
+    }
+    val raisingAdmin = new TopicAdmin[IO] {
+      def scrape(id: ClusterId): IO[Either[TopicError, ScrapeResult]] =
+        IO.raiseError(new IllegalStateException("pool closed"))
+      def detail(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicDetail]] =
+        IO.raiseError(new IllegalStateException("pool closed"))
+      def config(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicConfigView]] =
+        IO.raiseError(new IllegalStateException("pool closed"))
+    }
+    val failingLogger = new FailingStructuredLogger[IO](new IllegalStateException("log sink down"))
+
+    def makeUseCase(admin: TopicAdmin[IO]): IO[(TopicAdminUseCase[IO], Ref[IO, List[MutationRecord]])] =
+      for {
+        calls <- Ref.of[IO, List[String]](Nil)
+        records <- Ref.of[IO, List[MutationRecord]](Nil)
+        refreshes <- Ref.of[IO, List[ClusterId]](Nil)
+        writer = new FakeWriter(calls, Right(()), Some(false))
+        profileSource = profiles(readOnly = false)
+        guard =
+          MutationGuard.make[IO](profileSource, snapshots(refreshes), sink(records), failingLogger, toKui)
+        tokens = TopicPlanToken.make[IO](Secret("a key long enough for HMAC-SHA256".getBytes("UTF-8")))
+      } yield (
+        TopicAdminUseCase.make[IO](admin, writer, profileSource, guard, tokens, failingLogger, toKui),
+        records
+      )
+
+    val spec = NewTopicSpec.of(orders, Some(4), Some(2), Map.empty).getOrElse(fail("spec"))
+    val change = TopicConfigChange.of(Map("retention.ms" -> "1000"), Set.empty).getOrElse(fail("change"))
+
+    for {
+      (typedUseCase, typedRecords) <- makeUseCase(typedFailureAdmin)
+      typedCreated <- typedUseCase.create(Caller, cluster, spec)
+      typedAltered <- typedUseCase.alterConfigWithReadBack(Caller, cluster, orders, change)
+      typedAudit <- typedRecords.get
+
+      (raisingUseCase, raisingRecords) <- makeUseCase(raisingAdmin)
+      raisingCreated <- raisingUseCase.create(Caller, cluster, spec)
+      raisingAltered <- raisingUseCase.alterConfigWithReadBack(Caller, cluster, orders, change)
+      raisingAudit <- raisingRecords.get
+    } yield {
+      assertEquals(typedCreated, Right(CreatedTopic(cluster, orders, Some(4), None)))
+      assertEquals(typedAltered, Right(Left(toKui(readBackError))))
+      assertEquals(typedAudit.map(_.outcome), List(MutationOutcome.Succeeded, MutationOutcome.Succeeded))
+
+      assertEquals(raisingCreated, Right(CreatedTopic(cluster, orders, Some(4), None)))
+      assertEquals(
+        raisingAltered,
+        Right(Left(InfrastructureError.Unreachable("kafka", "IllegalStateException")))
+      )
+      assertEquals(raisingAudit.map(_.outcome), List(MutationOutcome.Succeeded, MutationOutcome.Succeeded))
     }
   }
 }

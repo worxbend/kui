@@ -12,6 +12,15 @@ import kui.kernel.error.KuiError
 import kui.kernel.{ClusterId, CorrelationId, ServiceId}
 import kui.security.{Principal, SignedPrincipal}
 
+/** Marker trait mixed into stream exceptions carrying a typed [[KuiError]] (such as
+  * `SttpServiceClient.UpstreamRejection`), allowing application-layer `ServiceClient` decorators to
+  * distinguish upstream business refusals from infrastructure failures without depending on
+  * `services/gateway/api`.
+  */
+trait TypedStreamRejection {
+  def error: KuiError
+}
+
 /** Everything a call carries that is not part of the endpoint's own input.
   *
   * Who is asking, which request this belongs to, and — when the operation is about one Kafka cluster — which

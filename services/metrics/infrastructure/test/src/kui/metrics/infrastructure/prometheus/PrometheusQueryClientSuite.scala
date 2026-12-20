@@ -1,5 +1,6 @@
 package kui.metrics.infrastructure.prometheus
 
+import java.io.IOException
 import java.net.{SocketTimeoutException, URLDecoder}
 import java.nio.charset.StandardCharsets
 import java.time.Instant
@@ -275,9 +276,9 @@ final class PrometheusQueryClientSuite extends CatsEffectSuite {
     } yield observed
 
     program.map { case (first, hit, digestMiss, calls, events) =>
-      assert(first.isRight)
-      assert(hit.isRight)
-      assert(digestMiss.isRight)
+      assertEquals(first.map(_.result.series.size), Right(1))
+      assertEquals(hit.map(_.result.series.size), Right(1))
+      assertEquals(digestMiss.map(_.result.series.size), Right(1))
       assertEquals(calls, 2)
       assertEquals(
         events.collect { case RecordedMetric.Cache(access, freshness) => (access, freshness) },
@@ -322,8 +323,8 @@ final class PrometheusQueryClientSuite extends CatsEffectSuite {
     } yield observed
 
     program.map { case (first, hit, calls, events) =>
-      assert(first.isRight)
-      assert(hit.isRight)
+      assertEquals(first.map(_.result.series.headOption.map(_.samples.size)), Right(Some(2)))
+      assertEquals(hit.map(_.result.series.headOption.map(_.samples.size)), Right(Some(2)))
       assertEquals(calls, 1)
       assertEquals(
         events.collect { case RecordedMetric.Cache(access, freshness) => (access, freshness) },
@@ -368,8 +369,8 @@ final class PrometheusQueryClientSuite extends CatsEffectSuite {
     } yield observed
 
     TestControl.executeEmbed(program).map { case ((owner, waiter), calls, events) =>
-      assert(owner.isRight)
-      assert(waiter.isRight)
+      assertEquals(owner.map(_.result.series.size), Right(1))
+      assertEquals(waiter.map(_.result.series.size), Right(1))
       assertEquals(calls, 1)
       assertEquals(
         events.collect { case RecordedMetric.Logical(outcome) => outcome },
@@ -414,9 +415,10 @@ final class PrometheusQueryClientSuite extends CatsEffectSuite {
     } yield observed
 
     TestControl.executeEmbed(program).map { case (first, fallback, calls, events) =>
-      assert(first.isRight)
+      assertEquals(first.map(_.result.series.size), Right(1))
       val stale = fallback.fold(error => fail(error.message), identity)
       assert(stale.freshness.isInstanceOf[QueryFreshness.Stale])
+      assertEquals(stale.result.series.size, 1)
       assertEquals(calls, 2)
       assertEquals(
         events.collect { case RecordedMetric.Logical(outcome) => outcome },
@@ -437,140 +439,223 @@ final class PrometheusQueryClientSuite extends CatsEffectSuite {
     "OAuth stale fallback allows only transient transport statuses and rejects contract or auth failures"
   ) {
     val cases = List(
-      PrometheusTestResponse(200, "not-json") -> false,
-      PrometheusTestResponse(
-        200,
+      (StatusCode.Ok, "not-json", None, Some(ErrorCode.UpstreamUnavailable), List("not-json")),
+      (
+        StatusCode.Ok,
         "x" * (UpstreamCredentials.DefaultMaxResponseBytes.toInt + 1),
-        chunked = true
-      ) -> false,
-      PrometheusTestResponse(400, "oauth-rejection-secret") -> false,
-      PrometheusTestResponse(401, "oauth-auth-secret") -> false,
-      PrometheusTestResponse(403, "oauth-auth-secret") -> false,
-      PrometheusTestResponse(429, "oauth-overloaded-secret") -> true,
-      PrometheusTestResponse(500, "oauth-unavailable-secret") -> true
+        None,
+        Some(ErrorCode.UpstreamUnavailable),
+        Nil
+      ),
+      (
+        StatusCode.BadRequest,
+        "oauth-rejection-secret",
+        None,
+        Some(ErrorCode.UpstreamUnavailable),
+        List("oauth-rejection-secret")
+      ),
+      (
+        StatusCode.Unauthorized,
+        "oauth-auth-secret",
+        None,
+        Some(ErrorCode.UpstreamAuth),
+        List("oauth-auth-secret")
+      ),
+      (
+        StatusCode.Forbidden,
+        "oauth-auth-secret",
+        None,
+        Some(ErrorCode.UpstreamAuth),
+        List("oauth-auth-secret")
+      ),
+      (
+        StatusCode.TooManyRequests,
+        "oauth-overloaded-secret",
+        Some(()),
+        None,
+        List("oauth-overloaded-secret")
+      ),
+      (
+        StatusCode.InternalServerError,
+        "oauth-unavailable-secret",
+        Some(()),
+        None,
+        List("oauth-unavailable-secret")
+      )
     )
 
-    cases.traverse_ { case (failure, staleAllowed) =>
-      PrometheusTestServer
-        .resource(
-          PrometheusTestResponse(200, oauthToken(expiresIn = 1)),
-          failure
-        )
-        .use { tokenServer =>
-          PrometheusTestServer.resource(PrometheusTestResponse(200, successVector())).use { queryServer =>
-            val configured = oauthSettings(queryServer, tokenServer).copy(
-              cacheTtl = 1.millis,
-              staleTtl = 10.seconds
-            )
-            for {
-              recorded <- RecordingMetrics.create
-              observed <- client(configured, recorded).use { queries =>
-                for {
-                  seeded <- queries.instant(query, at)
-                  // Past the one-second token's expiry, not just its refresh point: while a token is
-                  // still valid, a transient token-endpoint failure falls back to it
-                  // (`UpstreamCredentials`), so only an expired token lets the failure reach the client.
-                  _ <- IO.sleep(1100.millis)
-                  refused <- queries.instant(query, at)
-                  events <- recorded.events
-                } yield (seeded, refused, events)
-              }
-              tokenCalls <- tokenServer.calls
-              queryCalls <- queryServer.calls
-            } yield {
-              val (seeded, refused, events) = observed
-              assert(seeded.isRight, clue((seeded, tokenCalls, queryCalls)))
-              if staleAllowed then {
-                val stale = refused.fold(error => fail(error.message), identity)
-                assert(stale.freshness.isInstanceOf[QueryFreshness.Stale], clue(stale))
-              } else assert(refused.isLeft, clue(refused))
-              assertEquals(tokenCalls, 2)
-              assertEquals(queryCalls, 1)
-              assertEquals(
-                events.collect { case RecordedMetric.Logical(outcome) => outcome },
-                Vector(
-                  QueryOutcome.Success,
-                  if staleAllowed then QueryOutcome.Success else QueryOutcome.Failure
-                )
-              )
-              assertEquals(
-                events.collect { case RecordedMetric.Cache(access, freshness) => (access, freshness) },
-                Vector(
-                  QueryCacheAccess.Loaded -> QueryCacheFreshness.Fresh,
-                  QueryCacheAccess.Loaded ->
-                    (if staleAllowed then QueryCacheFreshness.Stale else QueryCacheFreshness.Fresh)
-                )
-              )
-            }
+    val oauthConfig: UpstreamAuthConfig.OAuth = UpstreamAuthConfig.OAuth(
+      SafeUrl.from("http://oauth.example/oauth/token", UrlPolicy.Dev).fold(e => fail(e.message), identity),
+      "kui",
+      Secret("oauth-secret-canary"),
+      None
+    )
+
+    cases.traverse_ { case (status, failureBody, staleAllowedOpt, expectedCode, canaries) =>
+      val staleAllowed = staleAllowedOpt.isDefined
+      val program = for {
+        tokenCalls <- Ref.of[IO, Int](0)
+        queryCalls <- Ref.of[IO, Int](0)
+        recorded <- RecordingMetrics.create
+        tokenBackend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest.thenRespondF { _ =>
+          tokenCalls.getAndUpdate(_ + 1).map {
+            case 0 => ResponseStub.adjust(oauthToken(expiresIn = 1), StatusCode.Ok)
+            case _ => ResponseStub.adjust(failureBody, status)
           }
         }
-    }
-  }
-
-  test("an OAuth transport failure may serve a seeded answer as explicitly stale") {
-    PrometheusTestServer
-      .resource(PrometheusTestResponse(200, oauthToken(expiresIn = 1)))
-      .use { tokenServer =>
-        PrometheusTestServer.resource(PrometheusTestResponse(200, successVector())).use { queryServer =>
-          val configured = oauthSettings(queryServer, tokenServer).copy(
-            cacheTtl = 1.millis,
-            staleTtl = 10.seconds
-          )
-          client(configured).use { queries =>
+        queryBackend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest.thenRespondF { _ =>
+          queryCalls.update(_ + 1).as(ResponseStub.adjust(successVector(), StatusCode.Ok))
+        }
+        configured = settingsFor("http://prometheus.example/base", 2.seconds).copy(
+          auth = oauthConfig,
+          cacheTtl = 1.millis,
+          staleTtl = 10.seconds
+        )
+        observed <- UpstreamCredentials
+          .withBackend[IO](oauthConfig, tokenBackend)
+          .flatMap(creds => queryResource(queryBackend, configured, creds, recorded))
+          .use { queries =>
             for {
               seeded <- queries.instant(query, at)
               // Past the one-second token's expiry, not just its refresh point: while a token is
               // still valid, a transient token-endpoint failure falls back to it
               // (`UpstreamCredentials`), so only an expired token lets the failure reach the client.
               _ <- IO.sleep(1100.millis)
-              _ <- IO.blocking(tokenServer.server.stop(0))
-              fallback <- queries.instant(query, at)
-              queryCalls <- queryServer.calls
-            } yield {
-              assert(seeded.isRight)
-              val stale = fallback.fold(error => fail(error.message), identity)
-              assert(stale.freshness.isInstanceOf[QueryFreshness.Stale], clue(stale))
-              assertEquals(queryCalls, 1)
-            }
+              second <- queries.instant(query, at)
+              events <- recorded.events
+              tCalls <- tokenCalls.get
+              qCalls <- queryCalls.get
+            } yield (seeded, second, events, tCalls, qCalls)
           }
+      } yield observed
+
+      TestControl.executeEmbed(program).map { case (seeded, second, events, tCalls, qCalls) =>
+        assertEquals(seeded.map(_.result.series.size), Right(1), clue((seeded, tCalls, qCalls)))
+        if staleAllowed then {
+          val stale = second.fold(error => fail(error.message), identity)
+          assert(stale.freshness.isInstanceOf[QueryFreshness.Stale], clue(stale))
+          assertEquals(stale.result.series.size, 1)
+        } else {
+          assertEquals(second.left.map(_.code), Left(expectedCode.get), clue(second))
+          assertSafe(second, (canaries ++ List("oauth-secret-canary", query.expression))*)
+        }
+        assertEquals(tCalls, 2)
+        assertEquals(qCalls, 1)
+        assertEquals(
+          events.collect { case RecordedMetric.Logical(outcome) => outcome },
+          Vector(
+            QueryOutcome.Success,
+            if staleAllowed then QueryOutcome.Success else QueryOutcome.Failure
+          )
+        )
+        assertEquals(
+          events.collect { case RecordedMetric.Cache(access, freshness) => (access, freshness) },
+          Vector(
+            QueryCacheAccess.Loaded -> QueryCacheFreshness.Fresh,
+            QueryCacheAccess.Loaded ->
+              (if staleAllowed then QueryCacheFreshness.Stale else QueryCacheFreshness.Fresh)
+          )
+        )
+      }
+    }
+  }
+
+  test("an OAuth transport failure may serve a seeded answer as explicitly stale") {
+    val oauthConfig: UpstreamAuthConfig.OAuth = UpstreamAuthConfig.OAuth(
+      SafeUrl.from("http://oauth.example/oauth/token", UrlPolicy.Dev).fold(e => fail(e.message), identity),
+      "kui",
+      Secret("oauth-secret-canary"),
+      None
+    )
+
+    val program = for {
+      tokenCalls <- Ref.of[IO, Int](0)
+      queryCalls <- Ref.of[IO, Int](0)
+      tokenBackend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest.thenRespondF { _ =>
+        tokenCalls.getAndUpdate(_ + 1).flatMap {
+          case 0 => IO.pure(ResponseStub.adjust(oauthToken(expiresIn = 1), StatusCode.Ok))
+          case _ => IO.raiseError(new IOException("connection refused"))
         }
       }
+      queryBackend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest.thenRespondF { _ =>
+        queryCalls.update(_ + 1).as(ResponseStub.adjust(successVector(), StatusCode.Ok))
+      }
+      configured = settingsFor("http://prometheus.example/base", 2.seconds).copy(
+        auth = oauthConfig,
+        cacheTtl = 1.millis,
+        staleTtl = 10.seconds
+      )
+      observed <- UpstreamCredentials
+        .withBackend[IO](oauthConfig, tokenBackend)
+        .flatMap(creds => queryResource(queryBackend, configured, creds, PrometheusQueryMetrics.noop[IO]))
+        .use { queries =>
+          for {
+            seeded <- queries.instant(query, at)
+            _ <- IO.sleep(1100.millis)
+            fallback <- queries.instant(query, at)
+            tCalls <- tokenCalls.get
+            qCalls <- queryCalls.get
+          } yield (seeded, fallback, tCalls, qCalls)
+        }
+    } yield observed
+
+    TestControl.executeEmbed(program).map { case (seeded, fallback, tCalls, qCalls) =>
+      assertEquals(seeded.map(_.result.series.size), Right(1))
+      val stale = fallback.fold(error => fail(error.message), identity)
+      assert(stale.freshness.isInstanceOf[QueryFreshness.Stale], clue(stale))
+      assertEquals(stale.result.series.size, 1)
+      assertEquals(tCalls, 2)
+      assertEquals(qCalls, 1)
+    }
   }
 
   test("an OAuth acquisition timeout may serve a seeded answer as explicitly stale") {
-    PrometheusTestServer
-      .resource(
-        PrometheusTestResponse(200, oauthToken(expiresIn = 1)),
-        PrometheusTestResponse(200, oauthToken(), delay = 2.seconds)
-      )
-      .use { tokenServer =>
-        PrometheusTestServer.resource(PrometheusTestResponse(200, successVector())).use { queryServer =>
-          val configured = oauthSettings(queryServer, tokenServer).copy(
-            // Leave enough headroom for the healthy seed request when the full repository suite is
-            // competing with Kafka containers and dozens of forked JVMs. The second token response still
-            // takes twice this limit, so this remains an acquisition-timeout test rather than a scheduler
-            // timing test.
-            callTimeout = 1.second,
-            cacheTtl = 1.millis,
-            staleTtl = 10.seconds
-          )
-          client(configured).use { queries =>
-            for {
-              seeded <- queries.instant(query, at)
-              _ <- IO.sleep(600.millis)
-              fallback <- queries.instant(query, at)
-              tokenCalls <- tokenServer.calls
-              queryCalls <- queryServer.calls
-            } yield {
-              assert(seeded.isRight)
-              val stale = fallback.fold(error => fail(error.message), identity)
-              assert(stale.freshness.isInstanceOf[QueryFreshness.Stale], clue(stale))
-              assertEquals(tokenCalls, 2)
-              assertEquals(queryCalls, 1)
-            }
-          }
+    val oauthConfig: UpstreamAuthConfig.OAuth = UpstreamAuthConfig.OAuth(
+      SafeUrl.from("http://oauth.example/oauth/token", UrlPolicy.Dev).fold(e => fail(e.message), identity),
+      "kui",
+      Secret("oauth-secret-canary"),
+      None
+    )
+
+    val program = for {
+      tokenCalls <- Ref.of[IO, Int](0)
+      queryCalls <- Ref.of[IO, Int](0)
+      tokenBackend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest.thenRespondF { _ =>
+        tokenCalls.getAndUpdate(_ + 1).flatMap {
+          case 0 => IO.pure(ResponseStub.adjust(oauthToken(expiresIn = 1), StatusCode.Ok))
+          case _ => IO.sleep(2.seconds).as(ResponseStub.adjust(oauthToken(), StatusCode.Ok))
         }
       }
+      queryBackend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest.thenRespondF { _ =>
+        queryCalls.update(_ + 1).as(ResponseStub.adjust(successVector(), StatusCode.Ok))
+      }
+      configured = settingsFor("http://prometheus.example/base", 1.second).copy(
+        auth = oauthConfig,
+        cacheTtl = 1.millis,
+        staleTtl = 10.seconds
+      )
+      observed <- UpstreamCredentials
+        .withBackend[IO](oauthConfig, tokenBackend)
+        .flatMap(creds => queryResource(queryBackend, configured, creds, PrometheusQueryMetrics.noop[IO]))
+        .use { queries =>
+          for {
+            seeded <- queries.instant(query, at)
+            _ <- IO.sleep(600.millis)
+            fallback <- queries.instant(query, at)
+            tCalls <- tokenCalls.get
+            qCalls <- queryCalls.get
+          } yield (seeded, fallback, tCalls, qCalls)
+        }
+    } yield observed
+
+    TestControl.executeEmbed(program).map { case (seeded, fallback, tCalls, qCalls) =>
+      assertEquals(seeded.map(_.result.series.size), Right(1))
+      val stale = fallback.fold(error => fail(error.message), identity)
+      assert(stale.freshness.isInstanceOf[QueryFreshness.Stale], clue(stale))
+      assertEquals(stale.result.series.size, 1)
+      assertEquals(tCalls, 2)
+      assertEquals(qCalls, 1)
+    }
   }
 
   test("the response byte limit accepts the exact boundary, rejects one byte over and forbids stale") {
@@ -602,7 +687,7 @@ final class PrometheusQueryClientSuite extends CatsEffectSuite {
           calls <- server.calls
         } yield {
           val (accepted, rejected, events) = observed
-          assert(accepted.isRight)
+          assertEquals(accepted.map(_.result.series.size), Right(1))
           assertEquals(rejected.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
           assertEquals(calls, 2)
           assertEquals(
@@ -620,45 +705,49 @@ final class PrometheusQueryClientSuite extends CatsEffectSuite {
 
   test("repeated response byte violations stay non-stale and cannot open the transport circuit") {
     val limit = 512
-    val over = paddedVector(limit + 1)
-
-    PrometheusTestServer
-      .resource(
-        PrometheusTestResponse(200, successVector()),
-        PrometheusTestResponse(200, over, chunked = true)
-      )
-      .use { server =>
-        val configured = settingsFor(server).copy(
-          maxResponseBytes = limit,
-          cacheTtl = 1.millis,
-          staleTtl = 10.seconds
-        )
-        for {
-          recorded <- RecordingMetrics.create
-          observed <- client(configured, recorded).use { queries =>
-            for {
-              seeded <- queries.instant(query, at)
-              _ <- IO.sleep(20.millis)
-              rejected <- queries.instant(query, at).replicateA(6)
-              events <- recorded.events
-            } yield (seeded, rejected, events)
-          }
-          calls <- server.calls
-        } yield {
-          val (seeded, rejected, events) = observed
-          assert(seeded.isRight)
-          assert(rejected.forall(_.isLeft), clue(rejected))
-          assertEquals(calls, 7)
-          assertEquals(
-            events.collect { case RecordedMetric.Limit(value) => value },
-            Vector.fill(6)(QueryLimit.ResponseBytes)
-          )
-          assertEquals(
-            events.collect { case RecordedMetric.Logical(outcome) => outcome },
-            QueryOutcome.Success +: Vector.fill(6)(QueryOutcome.Failure)
-          )
+    val program = for {
+      calls <- Ref.of[IO, Int](0)
+      recorded <- RecordingMetrics.create
+      backend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest.thenRespondF { _ =>
+        calls.getAndUpdate(_ + 1).flatMap {
+          case 0 => IO.pure(ResponseStub.adjust(successVector(), StatusCode.Ok))
+          case _ => IO.raiseError(new StreamMaxLengthExceededException(limit.toLong))
         }
       }
+      configured = settingsFor("http://prometheus.example/base", 2.seconds).copy(
+        maxResponseBytes = limit,
+        cacheTtl = 1.millis,
+        staleTtl = 10.seconds
+      )
+      credentials = UpstreamCredentials.static[IO](configured.auth).get
+      observed <- queryResource(backend, configured, credentials, recorded).use { queries =>
+        for {
+          seeded <- queries.instant(query, at)
+          _ <- IO.sleep(20.millis)
+          rejected <- queries.instant(query, at).replicateA(6)
+          events <- recorded.events
+          totalCalls <- calls.get
+        } yield (seeded, rejected, events, totalCalls)
+      }
+    } yield observed
+
+    TestControl.executeEmbed(program).map { case (seeded, rejected, events, totalCalls) =>
+      assertEquals(seeded.map(_.result.series.size), Right(1))
+      assertEquals(
+        rejected.map(_.left.map(_.code)),
+        List.fill(6)(Left(ErrorCode.UpstreamUnavailable)),
+        clue(rejected)
+      )
+      assertEquals(totalCalls, 7)
+      assertEquals(
+        events.collect { case RecordedMetric.Limit(value) => value },
+        Vector.fill(6)(QueryLimit.ResponseBytes)
+      )
+      assertEquals(
+        events.collect { case RecordedMetric.Logical(outcome) => outcome },
+        QueryOutcome.Success +: Vector.fill(6)(QueryOutcome.Failure)
+      )
+    }
   }
 
   test("the whole call timeout includes credential acquisition and records one timeout outcome") {
@@ -740,8 +829,8 @@ final class PrometheusQueryClientSuite extends CatsEffectSuite {
     } yield (result, afterRelease)
 
     TestControl.executeEmbed(program).map { case (result, afterRelease) =>
-      assert(result.isLeft)
-      assert(afterRelease.isLeft)
+      assertEquals(result.left.map(_.code), Left(ErrorCode.UpstreamUnavailable), clue(result))
+      assertEquals(afterRelease.left.map(_.code), Left(ErrorCode.UpstreamUnavailable), clue(afterRelease))
     }
   }
 
@@ -846,7 +935,7 @@ final class PrometheusQueryClientSuite extends CatsEffectSuite {
         PrometheusQueryMetrics.noop[IO]
       )
       .instant(query, at)
-      .map(result => assert(result.isRight, clue(result)))
+      .map(result => assertEquals(result.map(_.result.series.size), Right(1), clue(result)))
   }
 
   test("wrapped socket and sttp timeout causes are classified as Timeout via UpstreamInstrumentation") {

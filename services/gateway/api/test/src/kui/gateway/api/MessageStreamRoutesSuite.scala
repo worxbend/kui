@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets
 
 import scala.concurrent.duration.DurationInt
 
+import cats.effect.kernel.Resource
 import cats.effect.{IO, Ref}
 import fs2.Stream
 import io.circe.Json
@@ -14,12 +15,21 @@ import sttp.client4.*
 import sttp.tapir.{Endpoint, PublicEndpoint}
 
 import kui.contracts.ErrorEnvelope
+import kui.contracts.capability.{CapabilityKey, ReasonCode}
+import kui.gateway.api.client.SttpServiceClient
 import kui.gateway.api.routing.{PolicyRbacPreCheck, RbacPreCheck}
-import kui.gateway.application.client.{CallContext, ServiceClient}
+import kui.gateway.application.capability.{
+  CapabilityRegistry,
+  CapabilitySignals,
+  ReadinessSignal,
+  RegistryConfig
+}
+import kui.gateway.application.client.{CallContext, CapabilityReportingServiceClient, ServiceClient}
 import kui.http.sse.SseEvent
 import kui.http.upstream.CircuitEvent
 import kui.kernel.ServiceId
-import kui.kernel.error.KuiError
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
+import kui.observability.Telemetry
 import kui.security.SignedPrincipal
 import kui.security.rbac.{
   Action,
@@ -257,6 +267,62 @@ final class MessageStreamRoutesSuite extends CatsEffectSuite {
       assertEquals(answer._1, 200)
       assertEquals(answer._2, rawFrame)
       assertEquals(opened, 1)
+    }
+  }
+
+  test(
+    "relayed stream reports clean-close missing-terminal drop and pre-stream InfrastructureError while ignoring ApplicationError"
+  ) {
+    def runWith(source: Stream[IO, SseEvent]): IO[Option[ReadinessSignal]] =
+      (for {
+        logger <- Resource.eval(FakeStructuredLogger[IO])
+        registry <- CapabilityRegistry.resource[IO](
+          RegistryConfig.Default.copy(debounce = 1.millisecond),
+          Telemetry.noop[IO],
+          logger
+        )
+        signals <- Resource.eval(CapabilitySignals.make[IO](RegistryConfig.Default, registry, List(message)))
+        _ <- Resource.eval(signals.updateService(message)(_.copy(readiness = Some(ReadinessSignal.Ready))))
+        built <- Resource.eval(client(source))
+        wrapped = CapabilityReportingServiceClient.wrap[IO](built._1, signals)
+        server <- GatewayTestServer.resource(
+          extraRoutes = MessageStreamRoutes[IO](wrapped, RbacPreCheck.allowAll[IO], signals)
+        )
+      } yield (server, signals)).use { case (server, signals) =>
+        basicRequest
+          .get(server.at(path))
+          .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+          .send(server.backend)
+          .flatMap(_.body.compile.drain) *>
+          signals.inputs(CapabilityKey(message, None)).map(_.readiness)
+      }
+
+    for {
+      cleanCloseDrop <- runWith(
+        Stream.emit(SseEvent.data("record", Json.obj("offset" -> Json.fromInt(7)))).covary[IO]
+      )
+      infraTimeout <- runWith(
+        Stream.raiseError[IO](
+          SttpServiceClient.UpstreamRejection(InfrastructureError.Timeout("message", 5000L))
+        )
+      )
+      appNotFound <- runWith(
+        Stream.raiseError[IO](
+          SttpServiceClient.UpstreamRejection(
+            ApplicationError.NotFound("topic", "missing", ErrorCode.TopicNotFound)
+          )
+        )
+      )
+    } yield {
+      cleanCloseDrop match {
+        case Some(ReadinessSignal.NotReady(ReasonCode.UpstreamUnavailable, _, _)) => ()
+        case other => fail(s"clean-close drop must dim message as UpstreamUnavailable, got $other")
+      }
+      infraTimeout match {
+        case Some(ReadinessSignal.NotReady(ReasonCode.UpstreamTimeout, _, _)) => ()
+        case other => fail(s"pre-stream timeout must dim message as UpstreamTimeout, got $other")
+      }
+      assertEquals(appNotFound, Some(ReadinessSignal.Ready))
     }
   }
 }

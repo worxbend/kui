@@ -9,6 +9,8 @@ import sttp.tapir.{AnyEndpoint, Endpoint}
 
 import kui.contracts.ErrorEnvelope
 import kui.gateway.api.routing.{ClusterScope, RbacPreCheck, RequestSegments}
+import kui.gateway.application.GatewayServices
+import kui.gateway.application.capability.CapabilitySignals
 import kui.gateway.application.client.ServiceClient
 import kui.message.contract.{BrowseStreamParams, MessageEndpoints}
 
@@ -42,7 +44,7 @@ import kui.message.contract.{BrowseStreamParams, MessageEndpoints}
 object MessageStreamRoutes {
 
   /** The upstream this relay reports as unreachable when a stream dies without saying why. */
-  val Upstream: String = "message"
+  val Upstream: String = GatewayServices.Message.value
 
   def apply[F[_]: Async](client: ServiceClient[F]): List[ServerEndpoint[Fs2Streams[F], F]] =
     apply[F](client, RbacPreCheck.allowAll[F])
@@ -55,6 +57,21 @@ object MessageStreamRoutes {
       StreamRelay.route[F, BrowseStreamParams](MessageEndpoints.browseStream[F], client, rbac, Upstream)(
         _.cluster
       )
+    )
+
+  def apply[F[_]: Async](
+      client: ServiceClient[F],
+      rbac: RbacPreCheck[F],
+      signals: CapabilitySignals[F]
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    List(
+      StreamRelay.route[F, BrowseStreamParams](
+        MessageEndpoints.browseStream[F],
+        client,
+        rbac,
+        Upstream,
+        Some(signals)
+      )(_.cluster)
     )
 
   /** The public shape of the message service's stream endpoint: its own inputs and outputs, with the internal

@@ -35,7 +35,7 @@ object Base64Serde {
     def encode(input: String, headers: List[RawHeader]): Either[SerializeFailure, Array[Byte]] =
       try Right(Base64.getDecoder.decode(input.trim))
       catch {
-        case NonFatal(_) => encodeFailure(s"'$input' is not standard Base64 with padding")
+        case NonFatal(_) => encodeFailure("the value is not standard Base64 with padding")
       }
 
     def claims(sample: Array[Byte]): Boolean = false

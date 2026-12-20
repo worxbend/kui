@@ -241,4 +241,23 @@ final class ClusterWiringSuite extends CatsEffectSuite {
       )
     }
   }
+
+  test("storeModeOfClassifiesKafkaFileAndNoneConsistently") {
+    val none = kui.config.StoreConfig.Default
+    val file = none.copy(dir = Some(java.nio.file.Path.of("/tmp/kui-store")))
+    val kafka = none.copy(
+      kafka = Some(
+        kui.config.StoreKafkaConfig(
+          bootstrapServers = kui.kernel.cluster.BootstrapServers.unsafe("localhost:9092"),
+          security = kui.kernel.cluster.ClusterSecurity.Plaintext,
+          properties = Map.empty
+        )
+      )
+    )
+
+    assertEquals(ClusterWiring.storeModeOf(none), "none")
+    assertEquals(ClusterWiring.storeModeOf(file), "file")
+    assertEquals(ClusterWiring.storeModeOf(kafka), "kafka")
+    assertEquals(ClusterWiring.storeModeOf(ClusterServiceConfig.Default.copy(store = file)), "file")
+  }
 }

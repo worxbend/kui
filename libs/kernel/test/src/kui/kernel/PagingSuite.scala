@@ -55,6 +55,18 @@ final class PagingSuite extends ScalaCheckSuite {
     assert(request(Int.MaxValue, 500).offset >= 0)
   }
 
+  test("offset near Int.MaxValue does not overflow offset + pageSize") {
+    val nearBoundary = request(4294968, 500)
+    assertEquals(nearBoundary.offset, 2147483500)
+    assert(nearBoundary.offset + nearBoundary.pageSize.value < 0)
+
+    val page = Page.of((1 to 10).toList, nearBoundary)
+    assertEquals(page.items, Nil)
+    assertEquals(page.page, 4294968)
+    assertEquals(page.pageSize, 500)
+    assertEquals(page.totalItems, Some(10L))
+  }
+
   test("pages are numbered from one: page 1 is the first pageSize items") {
     val all = (1 to 10).toList
     assertEquals(Page.of(all, request(1, 3)).items, List(1, 2, 3))

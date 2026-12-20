@@ -109,4 +109,8 @@ object MaskingRule {
   /** Named fields, at any depth, on every topic's value. */
   def onFields(kind: MaskingKind, first: String, rest: String*): MaskingRule =
     MaskingRule(kind, Some(NonEmptyList.of(first, rest*)), None, None, None)
+
+  /** Fields whose names match `pattern`, at any depth, on every topic's value. */
+  def onFieldPattern(kind: MaskingKind, pattern: Regex): MaskingRule =
+    MaskingRule(kind, None, Some(pattern), None, None)
 }

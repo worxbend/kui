@@ -70,4 +70,54 @@ final class ValidationSuite extends FunSuite {
     assertEquals(error.fieldName, "offsetRange")
     assertEquals(error.message, "offsetRange is invalid: start must not be after end")
   }
+
+  test("ValidationError.message truncates oversized inputs while preserving raw got field") {
+    val exact128 = "a" * 128
+    val exactErr = ValidationError.Format("topicName", "valid", exact128)
+    assertEquals(exactErr.message, s"topicName must be valid, got '$exact128'")
+
+    val oversizedGroup = "g" * 32768
+    GroupId.from(oversizedGroup) match {
+      case Left(err @ ValidationError.Format(_, _, got)) =>
+        assertEquals(got, oversizedGroup)
+        assertEquals(
+          err.message,
+          s"groupId must be 1 to 32767 characters, got '${"g" * 128}... (32768 chars)'"
+        )
+      case other => fail(s"expected Format error for oversized GroupId, got $other")
+    }
+
+    val oversizedToken = "t" * (32 * 1024 + 1)
+    PageToken.from(oversizedToken) match {
+      case Left(err @ ValidationError.Format(_, _, got)) =>
+        assertEquals(got, oversizedToken)
+        assert(err.message.length < 256, err.message)
+        assert(err.message.endsWith("... (32769 chars)'"), err.message)
+      case other => fail(s"expected Format error for oversized PageToken, got $other")
+    }
+  }
+
+  test("ValidationError.message avoids splitting surrogate pairs on truncation") {
+    val input = ("a" * 127) + "🎉" + ("b" * 10)
+    val err = new ValidationError.Format("groupId", "valid", input)
+    assertEquals(err.got, input)
+    assertEquals(err.message, s"groupId must be valid, got '${"a" * 127}... (${input.length} chars)'")
+    assert(!err.message.exists(Character.isSurrogate), err.message)
+  }
+
+  test("ValidationError.message escapes control characters and line separators in Format and Range") {
+    val formatErr =
+      new ValidationError.Format("topicName", "valid", "bad\r\n\t\u0000\u001b\u007f\u2028\u2029end")
+    assertEquals(formatErr.got, "bad\r\n\t\u0000\u001b\u007f\u2028\u2029end")
+    assertEquals(
+      formatErr.message,
+      "topicName must be valid, got 'bad\\r\\n\\t\\u0000\\u001b\\u007f\\u2028\\u2029end'"
+    )
+    assert(!formatErr.message.contains("\n"))
+    assert(!formatErr.message.contains("\r"))
+
+    val rangeErr = new ValidationError.Range("port", Some("1"), Some("65535"), "99\ninjected")
+    assertEquals(rangeErr.got, "99\ninjected")
+    assertEquals(rangeErr.message, "port must be between 1 and 65535, got '99\\ninjected'")
+  }
 }

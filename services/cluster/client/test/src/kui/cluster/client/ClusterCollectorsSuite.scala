@@ -203,4 +203,64 @@ final class ClusterCollectorsSuite extends KuiIOSuite {
         assert(log.contains("close:c:res:c"), log.toString)
     }
   }
+
+  test("reconcile preserves secondary cluster failures as suppressed exceptions") {
+    for {
+      buildErrorA <- IO.pure(new RuntimeException("boom-a"))
+      buildErrorC <- IO.pure(new RuntimeException("boom-c"))
+      build = (p: SampleProfile) =>
+        p.id.value match {
+          case "a" => Resource.eval(IO.raiseError[String](buildErrorA))
+          case "c" => Resource.eval(IO.raiseError[String](buildErrorC))
+          case other => Resource.pure[IO, String](s"res:$other")
+        }
+      outcome <- ClusterCollectors.resource[IO, SampleProfile, String](Nil, _.id)(build).use { live =>
+        for {
+          reconcileResult <- live.reconcile(List(sample("c"), sample("a"), sample("b"))).attempt
+          snapshot <- live.current
+        } yield (reconcileResult, snapshot)
+      }
+    } yield outcome match {
+      case (Left(primary), snapshot) =>
+        assertEquals(primary.getMessage, "boom-a")
+        assertEquals(primary.getSuppressed.toList.map(_.getMessage), List("boom-c"))
+        assertEquals(snapshot.keySet.map(_.value), Set("b"))
+      case (Right(()), _) =>
+        fail("expected reconcile to fail when two clusters failed to build")
+    }
+  }
+
+  test("reconcile preserves both stale release failure and missing build failure") {
+    for {
+      failRelease <- Ref.of[IO, Boolean](true)
+      build = (p: SampleProfile) =>
+        p.id.value match {
+          case "a" =>
+            Resource.make(IO.pure("res:a"))(_ =>
+              failRelease.get.flatMap { shouldFail =>
+                if shouldFail then IO.raiseError(new RuntimeException("release-a-failed"))
+                else IO.unit
+              }
+            )
+          case "b" =>
+            Resource.eval(IO.raiseError[String](new RuntimeException("build-b-failed")))
+          case other =>
+            Resource.pure[IO, String](s"res:$other")
+        }
+      outcome <- ClusterCollectors.resource[IO, SampleProfile, String](List(sample("a")), _.id)(build).use {
+        live =>
+          for {
+            reconcileResult <- live.reconcile(List(sample("b"), sample("c"))).attempt
+            snapshot <- live.current
+          } yield (reconcileResult, snapshot)
+      }
+    } yield outcome match {
+      case (Left(primary), snapshot) =>
+        assertEquals(primary.getMessage, "release-a-failed")
+        assertEquals(primary.getSuppressed.toList.map(_.getMessage), List("build-b-failed"))
+        assertEquals(snapshot.keySet.map(_.value), Set("c"))
+      case (Right(()), _) =>
+        fail("expected reconcile to fail with both release and build errors")
+    }
+  }
 }

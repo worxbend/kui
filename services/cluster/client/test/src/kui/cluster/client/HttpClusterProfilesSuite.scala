@@ -1343,12 +1343,173 @@ final class HttpClusterProfilesSuite extends CatsEffectSuite {
           } yield (failingHealth, clearedHealth)
         }
       } yield {
-        assert(outcome._1.lastError.isDefined, outcome._1.toString)
+        assertEquals(outcome._1.lastError.isDefined, true, outcome._1.toString)
         assert(outcome._1.failingSince.isDefined, outcome._1.toString)
         assertEquals(outcome._2.lastError, None)
         assertEquals(outcome._2.failingSince, None)
       }
     )
+  }
+
+  test("failingPrincipalSignRecordsHealthEmitsSanitizedWarningAndRecovers") {
+    val secretDetail = "secret-signing-key-material-canary"
+    val delegate = kui.security.PrincipalCodec.inProcess[IO]
+
+    TestControl.executeEmbed(
+      for {
+        failing <- Ref.of[IO, Boolean](true)
+        flakyCodec = new kui.security.PrincipalCodec[IO] {
+          def sign(claims: kui.security.PrincipalClaims): IO[kui.security.SignedPrincipal] =
+            failing.get.flatMap { isFailing =>
+              if isFailing then
+                IO.raiseError(new IllegalStateException(s"no active signing key: $secretDetail"))
+              else delegate.sign(claims)
+            }
+
+          def verify(
+              token: kui.security.SignedPrincipal,
+              expected: kui.kernel.ServiceId,
+              request: kui.security.RequestDigest,
+              now: java.time.Instant
+          ): IO[Either[kui.security.PrincipalError, kui.security.Principal]] =
+            delegate.verify(token, expected, request, now)
+        }
+        fake <- fake(Behaviour.of(profile(Prod, 1L)).copy(events = silent))
+        logger <- kui.testkit.fakes.FakeStructuredLogger[IO]
+        outcome <- HttpClusterProfiles
+          .resource[IO](
+            BaseUri,
+            fake.backend,
+            flakyCodec,
+            kui.kernel.UserName.unsafe("kui-topic-service"),
+            fastConfig,
+            Telemetry.noop[IO],
+            logger
+          )
+          .use { profiles =>
+            for {
+              startupHealth <- profiles.health
+              startupWarnings <- logger.entries.map(_.filter(_.level == "warn"))
+              _ <- IO.sleep(2.minutes)
+              stillFailingHealth <- profiles.health
+              _ <- failing.set(false)
+              _ <- IO.sleep(2.minutes)
+              recoveredAll <- profiles.all
+              recoveredHealth <- profiles.health
+              allLogs <- logger.entries
+            } yield (
+              startupHealth,
+              startupWarnings,
+              stillFailingHealth,
+              recoveredAll,
+              recoveredHealth,
+              allLogs
+            )
+          }
+      } yield outcome match {
+        case (startupHealth, startupWarnings, stillFailingHealth, recoveredAll, recoveredHealth, allLogs) =>
+          assert(startupHealth.lastError.isDefined, startupHealth.toString)
+          assert(startupHealth.failingSince.isDefined, startupHealth.toString)
+          assertEquals(
+            stillFailingHealth.failingSince,
+            startupHealth.failingSince,
+            "failingSince must stay sticky while signing remains broken"
+          )
+          assert(startupWarnings.nonEmpty, "signing failure must emit a warning log")
+          assert(
+            !startupHealth.toString.contains(secretDetail),
+            s"health leaked raw signing exception message: $startupHealth"
+          )
+          assert(
+            !allLogs.mkString("\n").contains(secretDetail),
+            s"logs leaked raw signing exception message: $allLogs"
+          )
+          assertEquals(recoveredAll.keySet, Set(Prod))
+          assertEquals(recoveredHealth.lastError, None)
+          assertEquals(recoveredHealth.failingSince, None)
+          assert(recoveredHealth.lastSuccessAt.isDefined, recoveredHealth.toString)
+      }
+    )
+  }
+
+  test("failingPrincipalSignOnProfileFetchCountsFailedMetricRecordsHealthAndRecovers") {
+    val delegate = kui.security.PrincipalCodec.inProcess[IO]
+
+    val program = OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      val telemetry = Telemetry.fromProviders(testkit.tracerProvider, testkit.meterProvider)
+
+      for {
+        failProfileSign <- Ref.of[IO, Boolean](true)
+        profileSignDigest = kui.security.RequestDigest.ofRequestLine(
+          "GET",
+          "/internal/v1/clusters/prod-eu/profile"
+        )
+        flakyCodec = new kui.security.PrincipalCodec[IO] {
+          def sign(claims: kui.security.PrincipalClaims): IO[kui.security.SignedPrincipal] =
+            failProfileSign.get.flatMap { shouldFail =>
+              if shouldFail && claims.requestDigest == profileSignDigest then
+                IO.raiseError(new IllegalStateException("signing key rotated out"))
+              else delegate.sign(claims)
+            }
+
+          def verify(
+              token: kui.security.SignedPrincipal,
+              expected: kui.kernel.ServiceId,
+              request: kui.security.RequestDigest,
+              now: java.time.Instant
+          ): IO[Either[kui.security.PrincipalError, kui.security.Principal]] =
+            delegate.verify(token, expected, request, now)
+        }
+        fake <- fake(Behaviour.of(profile(Prod, 1L)).copy(events = silent))
+        logger <- kui.testkit.fakes.FakeStructuredLogger[IO]
+        outcome <- HttpClusterProfiles
+          .resource[IO](
+            BaseUri,
+            fake.backend,
+            flakyCodec,
+            kui.kernel.UserName.unsafe("kui-topic-service"),
+            fastConfig,
+            telemetry,
+            logger
+          )
+          .use { profiles =>
+            for {
+              initialHealth <- profiles.health
+              initialAll <- profiles.all
+              warnings <- logger.entries.map(_.filter(_.level == "warn"))
+              _ <- failProfileSign.set(false)
+              _ <- IO.sleep(2.minutes)
+              recoveredAll <- profiles.all
+              recoveredHealth <- profiles.health
+            } yield (initialHealth, initialAll, warnings, recoveredAll, recoveredHealth)
+          }
+        metrics <- testkit.collectMetrics
+      } yield outcome match {
+        case (initialHealth, initialAll, warnings, recoveredAll, recoveredHealth) =>
+          assertEquals(initialAll, Map.empty[kui.kernel.ClusterId, ClusterProfile])
+          assert(initialHealth.lastError.isDefined, initialHealth.toString)
+          assert(initialHealth.failingSince.isDefined, initialHealth.toString)
+          assert(warnings.nonEmpty, "profile signing failure must emit a warning")
+          assertEquals(recoveredAll.keySet, Set(Prod))
+          assertEquals(recoveredHealth.lastError, None)
+          assertEquals(recoveredHealth.failingSince, None)
+
+          val failedCount = metrics
+            .filter(_.getName == MetricNames.ClusterProfileFetch)
+            .flatMap(_.getLongSumData.getPoints.asScala.toList)
+            .filter(point =>
+              Option(
+                point.getAttributes
+                  .get(io.opentelemetry.api.common.AttributeKey.stringKey(MetricNames.Attr.Outcome))
+              ).contains("failed")
+            )
+            .map(_.getValue)
+            .sum
+          assert(failedCount >= 1L, s"expected failed fetch metric >= 1, got $failedCount")
+      }
+    }
+
+    TestControl.executeEmbed(program)
   }
 }
 

@@ -6,6 +6,7 @@ import kui.alerts.contract.AlertsEndpoints
 import kui.cluster.contract.{ClusterEndpoints, ClusterWriteEndpoints}
 import kui.connect.contract.ConnectEndpoints
 import kui.consumer.contract.{ConsumerEndpoints, ConsumerMutationEndpoints}
+import kui.gateway.application.GatewayServices
 import kui.kernel.ServiceId
 import kui.ksql.contract.KsqlEndpoints
 import kui.message.contract.{FilterEndpoints, MessageMutationEndpoints, TrackEndpoints}
@@ -34,18 +35,18 @@ object ServiceContracts {
       // buttons that answer 404. What keeps an unauthorised caller out is `ApplicationConfig.Edit`, which
       // is a rule the product can state, rather than the absence of a route, which is only a rule nobody
       // has got round to breaking.
-      ServiceId.unsafe("cluster") -> (ClusterEndpoints.all ++ ClusterWriteEndpoints.all),
+      GatewayServices.Cluster -> (ClusterEndpoints.all ++ ClusterWriteEndpoints.all),
       // Both lists, because the topic service publishes its reads and its administration from two
       // objects: `TopicEndpoints` states that nothing in it changes a cluster, and `TopicAdminEndpoints`
       // carries create, configure, grow and delete with the marker, the plan phases and the CSRF header
       // ADR-045 and ADR-047 require. Leaving the second list out would be a set of endpoints no browser
       // could reach, which is a failure this project has already shipped once as a sidebar of dead links.
-      ServiceId.unsafe("topic") -> (TopicEndpoints.all ++ TopicAdminEndpoints.all),
+      GatewayServices.Topic -> (TopicEndpoints.all ++ TopicAdminEndpoints.all),
       // Both lists, because the consumer service publishes its reads and its mutations from two
       // objects: the reads are ordinary contract endpoints and the four mutation endpoints carry the
       // marker and the CSRF header ADR-047 requires. The gateway proxies them all the same way — it
       // rewrites the prefix and forwards the inputs, and the marker is read by policy, not by routing.
-      ServiceId.unsafe("consumer") -> (ConsumerEndpoints.all ++ ConsumerMutationEndpoints.all),
+      GatewayServices.Consumer -> (ConsumerEndpoints.all ++ ConsumerMutationEndpoints.all),
       // Only the mutations. The message service's other endpoint is the browse *stream*, which is not a
       // request/response call and cannot be proxied by this derivation at all — `MessageStreamRoutes`
       // carries it, over `StreamProxy`, because a stream needs its own cancellation and heartbeat
@@ -54,9 +55,7 @@ object ServiceContracts {
       // compiles an expression, the other runs it against a record the caller sent — but both are still
       // ordinary request/response calls the browser has to be able to reach, and a filter editor with no
       // route to register against is a filter engine nothing can use, which is what MS-007 was.
-      ServiceId.unsafe(
-        "message"
-      ) -> (MessageMutationEndpoints.all ++ FilterEndpoints.all ++ TrackEndpoints.all),
+      GatewayServices.Message -> (MessageMutationEndpoints.all ++ FilterEndpoints.all ++ TrackEndpoints.all),
       // Both lists, for the same reason as the topic and consumer services: the schema service
       // publishes its five reads from one object and its four bodied endpoints from another. The
       // second list holds the three writes — the two compatibility settings and the registration —
@@ -64,19 +63,19 @@ object ServiceContracts {
       // not by effect, so leaving that list out would silently drop the one endpoint a registration
       // flow needs most. The two counts are asserted in `ServiceContractsSuite` rather than left as
       // prose, because this sentence has been wrong once already.
-      ServiceId.unsafe("schema") -> (SchemaEndpoints.all ++ SchemaMutationEndpoints.all),
+      GatewayServices.Schema -> (SchemaEndpoints.all ++ SchemaMutationEndpoints.all),
       // One list, because the metrics service publishes reads and no mutation: nothing it publishes
       // changes a cluster, and there is nothing for a read-only deployment to refuse. It is the eighth
       // service and the shortest entry in this map, which is the point of it — a service is added here
       // in one line, and its endpoints arrive without one. M7 adds four reads to that list and this
       // entry does not move.
-      ServiceId.unsafe("metrics") -> MetricsEndpoints.all,
+      GatewayServices.Metrics -> MetricsEndpoints.all,
       // One list, and the ninth service. `AlertsEndpoints.all` is the feed read and the acknowledgement
       // write; the stream is deliberately not here, because `ContractRouting.derive` decodes and
       // re-encodes an upstream's JSON and that is the wrong thing to do to an event stream. A stream is
       // relayed by hand, the way `MessageStreamRoutes` relays the browse feed, so the endpoint value in
       // `AlertsStreamEndpoint` is held for that relay rather than for this map.
-      ServiceId.unsafe("alerts") -> AlertsEndpoints.all,
+      GatewayServices.Alerts -> AlertsEndpoints.all,
       // One list, and the tenth service. `ConnectEndpoints.all` is the connector read and the three
       // operations — pause, resume and restart — published from the same object rather than from a second
       // one, because none of them is destructive: a paused connector is resumed and a restarted one
@@ -84,7 +83,7 @@ object ServiceContracts {
       // is no marker to group by. They are still writes, they still carry the CSRF header and an audit
       // record, and `MergedDocumentShapeSuite` asserts their count so that a fourth operation added to
       // `ConnectEndpoints.writes` and forgotten here is a failure rather than a silent omission.
-      ServiceId.unsafe("connect") -> ConnectEndpoints.all,
+      GatewayServices.Connect -> ConnectEndpoints.all,
       // One list, and the eleventh service. `KsqlEndpoints.all` is the object listing, the statement plan
       // and the statement apply; the push query is deliberately not here, for the alerts stream's reason —
       // `ContractRouting.derive` decodes and re-encodes an upstream's JSON and a push query is an event
@@ -94,7 +93,7 @@ object ServiceContracts {
       // carry ADR-045 markers: unlike the topic service, ksqlDB has no *known* destructive operation to
       // group — the statement is whatever somebody typed, so the plan is a classification rather than a
       // second list. `MergedDocumentShapeSuite` counts the two writes for the connect entry's reason.
-      ServiceId.unsafe("ksql") -> KsqlEndpoints.all
+      GatewayServices.Ksql -> KsqlEndpoints.all
     )
 
   /** The identity service is **deliberately absent** from the map above, and must stay absent.

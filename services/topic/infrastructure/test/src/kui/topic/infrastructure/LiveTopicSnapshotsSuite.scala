@@ -372,4 +372,95 @@ final class LiveTopicSnapshotsSuite extends KuiIOSuite {
       assertEquals(kept, Some(initial))
     }
   }
+
+  test("scrapeWithTimeoutHook runs onTimeout before raising Timeout and ignores hook failures") {
+    TestControl.executeEmbed {
+      for {
+        events <- Ref.of[IO, List[String]](Nil)
+        previous <- Ref.of[IO, Option[TopicSnapshot]](None)
+        hangingAdmin = new TopicAdmin[IO] {
+          def scrape(id: ClusterId): IO[Either[TopicError, ScrapeResult]] =
+            IO.never.onCancel(events.update(_ :+ "cancelled"))
+          def detail(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicDetail]] =
+            IO.raiseError(new UnsupportedOperationException("detail"))
+          def config(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicConfigView]] =
+            IO.raiseError(new UnsupportedOperationException("config"))
+        }
+        outcome <- LiveTopicSnapshots
+          .scrapeWithTimeoutHook[IO](
+            cluster = cluster,
+            admin = hangingAdmin,
+            previous = previous,
+            scrapeTimeout = Some(5.seconds),
+            onTimeout = events.update(_ :+ "hook") >> IO.raiseError(new RuntimeException("hook boom"))
+          )
+          .attempt
+          .flatTap(_ => events.update(_ :+ "raised"))
+        observed <- events.get
+      } yield {
+        assertEquals(
+          outcome,
+          Left(SnapshotLoadFailure(InfrastructureError.Timeout("kafka.scrape", 5000L)))
+        )
+        assertEquals(observed, List("cancelled", "hook", "raised"))
+      }
+    }
+  }
+
+  test("resourceWithTimeoutHook invalidates wedged clients on scrapeTimeout so subsequent scrapes recover") {
+    TestControl.executeEmbed {
+      for {
+        invalidated <- Ref.of[IO, List[ClusterId]](Nil)
+        wedged <- Ref.of[IO, Boolean](true)
+        logger <- FakeStructuredLogger[IO]
+        admin = new TopicAdmin[IO] {
+          def scrape(id: ClusterId): IO[Either[TopicError, ScrapeResult]] =
+            wedged.get.flatMap { isWedged =>
+              if isWedged then IO.never
+              else IO.pure(scraped(99L))
+            }
+          def detail(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicDetail]] =
+            IO.raiseError(new UnsupportedOperationException("detail"))
+          def config(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicConfigView]] =
+            IO.raiseError(new UnsupportedOperationException("config"))
+        }
+        result <- LiveTopicSnapshots
+          .resourceWithTimeoutHook[IO](
+            clusters = List(cluster),
+            admin = admin,
+            interval = 30.seconds,
+            metrics = CacheMetrics.noop[IO],
+            logger = logger,
+            scrapeTimeout = Some(5.seconds),
+            onScrapeTimeout = id => invalidated.update(_ :+ id) >> wedged.set(false)
+          )
+          .use { snapshots =>
+            for {
+              cellOpt <- snapshots.of(cluster)
+              cell = cellOpt.getOrElse(fail("cluster cell must exist"))
+              _ <- IO.sleep(6.seconds)
+              offline <- cell.get
+              recovered <- cell.refresh
+            } yield (offline, recovered)
+          }
+        invalidatedClusters <- invalidated.get
+        entries <- logger.entries
+      } yield {
+        assertEquals(invalidatedClusters, List(cluster))
+        result._1.status match {
+          case SnapshotStatus.Offline(InfrastructureError.Timeout(op, afterMs), _) =>
+            assertEquals(op, "kafka.scrape")
+            assertEquals(afterMs, 5000L)
+          case other =>
+            fail(s"expected Offline(Timeout) after scrapeTimeout elapsed, got $other")
+        }
+        assertEquals(result._2.status, SnapshotStatus.Online)
+        assertEquals(result._2.value.flatMap(_.get(orders)).flatMap(_.messageCount), Some(99L))
+        val timeoutWarns =
+          entries.filter(e => e.level == "warn" && e.context.get("timeout.ms").contains("5000"))
+        assertEquals(timeoutWarns.size, 1)
+        assertEquals(timeoutWarns.head.context.get("cluster.id"), Some(cluster.value))
+      }
+    }
+  }
 }

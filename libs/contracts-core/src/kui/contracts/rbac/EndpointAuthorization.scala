@@ -272,6 +272,27 @@ object EndpointAuthorization {
       request: AccessRequest
   )
 
+  private def validateRequirement(
+      endpoint: AnyEndpoint,
+      requirement: ResourceRequirement
+  ): Either[String, Unit] = {
+    val endpointName = endpoint.info.name.getOrElse(endpoint.showShort)
+    if requirement.actions.isEmpty then
+      Left(
+        s"$endpointName declares a ${requirement.resource.wire} requirement with no actions, " +
+          "which cannot be authorized"
+      )
+    else {
+      val mismatched = requirement.actions.filter(_.resource != requirement.resource)
+      if mismatched.nonEmpty then {
+        val names = mismatched.toList.map(a => s"${a.resource.wire}:${a.wire}").sorted.mkString(", ")
+        Left(
+          s"$endpointName declares actions ($names) that do not belong to ${requirement.resource.wire}"
+        )
+      } else Right(())
+    }
+  }
+
   private def buildRequest(
       endpoint: AnyEndpoint,
       cluster: Option[ClusterId]
@@ -287,7 +308,9 @@ object EndpointAuthorization {
 
       case Some(declared) =>
         declared.requirements
-          .traverse(resolve)
+          .traverse(requirement =>
+            validateRequirement(endpoint, requirement).flatMap(_ => resolve(requirement))
+          )
           .map(resources =>
             ResolvedAuthorization(
               declared,
@@ -419,7 +442,20 @@ object EndpointAuthorization {
         Right(ResourceAccess(requirement.resource, None, requirement.actions, None))
 
       case NameSource.Fixed(value) =>
-        Right(ResourceAccess(requirement.resource, Some(value), requirement.actions, None))
+        val endpointName = endpoint.info.name.getOrElse(endpoint.showShort)
+        if value.trim.isEmpty then
+          Left(s"$endpointName declares a blank fixed name for ${requirement.resource.wire}")
+        else if requirement.resource == Resource.Connector then
+          parseConnectorName(value) match {
+            case Some((connect, connector)) =>
+              Right(ResourceAccess.connector(connect, connector, requirement.actions.toSeq*))
+            case None =>
+              Left(
+                s"$endpointName declares fixed connector '$value', " +
+                  "which must have '<connect>/<connector>' form"
+              )
+          }
+        else Right(ResourceAccess(requirement.resource, Some(value), requirement.actions, None))
 
       // The gateway has no decoded body, so emit a coarse any-named access. That keeps the cluster gate,
       // the read-only gate (preserving altering actions) and the coarse resource gate inside one `Rbac`
@@ -439,23 +475,30 @@ object EndpointAuthorization {
         }
 
       case NameSource.ConnectorPath(connectParam, connectorParam) =>
-        val slots = declared
-        (
-          pathValueFrom(slots, connectParam, requestSegments),
-          pathValueFrom(slots, connectorParam, requestSegments)
-        ) match {
-          case (Some(connect), Some(connector)) =>
-            Right(ResourceAccess.connector(connect, connector, requirement.actions.toSeq*))
-          case (None, _) =>
-            Left(
-              s"${endpoint.info.name.getOrElse(endpoint.showShort)} names its connect cluster with the " +
-                s"path parameter '$connectParam', which this request's path does not carry"
-            )
-          case (_, None) =>
-            Left(
-              s"${endpoint.info.name.getOrElse(endpoint.showShort)} names its connector with the path " +
-                s"parameter '$connectorParam', which this request's path does not carry"
-            )
+        if requirement.resource != Resource.Connector then
+          Left(
+            s"${endpoint.info.name.getOrElse(endpoint.showShort)} uses ConnectorPath " +
+              s"for non-connector resource ${requirement.resource.wire}"
+          )
+        else {
+          val slots = declared
+          (
+            pathValueFrom(slots, connectParam, requestSegments),
+            pathValueFrom(slots, connectorParam, requestSegments)
+          ) match {
+            case (Some(connect), Some(connector)) =>
+              Right(ResourceAccess.connector(connect, connector, requirement.actions.toSeq*))
+            case (None, _) =>
+              Left(
+                s"${endpoint.info.name.getOrElse(endpoint.showShort)} names its connect cluster with the " +
+                  s"path parameter '$connectParam', which this request's path does not carry"
+              )
+            case (_, None) =>
+              Left(
+                s"${endpoint.info.name.getOrElse(endpoint.showShort)} names its connector with the path " +
+                  s"parameter '$connectorParam', which this request's path does not carry"
+              )
+          }
         }
     }
 

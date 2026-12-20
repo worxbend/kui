@@ -2,19 +2,48 @@ package kui.schema.domain
 
 import java.util.Locale
 
-import munit.FunSuite
+import munit.{FunSuite, ScalaCheckSuite}
+import org.scalacheck.{Gen, Prop}
 
-import kui.kernel.{PageRequest, PageSize, PositiveInt, SortOrder, Subject}
+import kui.kernel.{PageRequest, PageSize, PositiveInt, SortOrder, Subject, ValidationError}
 
 /** The paging arithmetic and the version selector, which are the two places in this service where a wrong
   * answer reaches a screen without anything failing.
   */
-final class SubjectCatalogSuite extends FunSuite {
+final class SubjectCatalogSuite extends ScalaCheckSuite {
 
   private def subjects(names: String*): List[Subject] = names.toList.map(Subject.unsafe)
 
   private def request(page: Int, size: Int): PageRequest =
     PageRequest(PositiveInt.unsafe(page), PageSize.unsafe(size))
+
+  private val genSubjectName: Gen[String] =
+    for {
+      prefix <- Gen.oneOf("orders", "payments", "shipments", "users", "audit", "ORDERS", "Invoice")
+      mid <- Gen.chooseNum(0, 99)
+      suffix <- Gen.oneOf("-key", "-value", ".v1-value", "")
+    } yield s"$prefix-$mid$suffix"
+
+  private val genSubjects: Gen[List[Subject]] =
+    Gen
+      .listOfN(25, genSubjectName)
+      .flatMap(xs => Gen.chooseNum(0, xs.size).map(xs.take))
+      .map(_.map(Subject.unsafe))
+
+  private val genSearch: Gen[Option[String]] =
+    Gen.frequency(
+      3 -> Gen.const(None),
+      1 -> Gen.const(Some("   ")),
+      4 -> Gen.oneOf("orders", "PAYMENTS", "  invoice ", "key", "value", "9", "missing-needle").map(Some(_))
+    )
+
+  private val genOrder: Gen[SortOrder] = Gen.oneOf(SortOrder.Asc, SortOrder.Desc)
+
+  private val genPageRequest: Gen[PageRequest] =
+    for {
+      p <- Gen.chooseNum(1, 10)
+      s <- Gen.chooseNum(1, 12)
+    } yield request(p, s)
 
   test("the total is counted after the search, not before it") {
     val all = subjects("orders-key", "orders-value", "payments-value", "shipments-value")
@@ -104,10 +133,61 @@ final class SubjectCatalogSuite extends FunSuite {
     assertEquals(SubjectCatalog.subjectFor("orders", SubjectTarget.Key).value, "orders-key")
     assertEquals(SubjectCatalog.subjectFor("orders", SubjectTarget.Value).value, "orders-value")
   }
+
+  property("SubjectCatalog.page preserves filtered total, sort order, bounds, and page partition invariants") {
+    Prop.forAll(genSubjects, genSearch, genOrder, genPageRequest) { (all, search, order, pageReq) =>
+      val query = SubjectQuery(search, order, pageReq, countOnly = false)
+      val paged = SubjectCatalog.page(all, query)
+      val counted = SubjectCatalog.page(all, query.copy(countOnly = true))
+
+      val needle = search.map(_.trim).filter(_.nonEmpty).map(_.toLowerCase(Locale.ROOT))
+      val expectedFiltered = needle match {
+        case None => all
+        case Some(lowered) => all.filter(_.value.toLowerCase(Locale.ROOT).contains(lowered))
+      }
+      val expectedSorted = order match {
+        case SortOrder.Asc => expectedFiltered.sortBy(_.value)
+        case SortOrder.Desc => expectedFiltered.sortBy(_.value)(using Ordering.String.reverse)
+      }
+
+      val pageSize = pageReq.pageSize.value
+      val totalPages = math.max(1, (expectedSorted.size + pageSize - 1) / pageSize)
+      val stitched =
+        (1 to totalPages).toList.flatMap(p =>
+          SubjectCatalog.page(all, SubjectQuery(search, order, request(p, pageSize))).items
+        )
+
+      val orderedItems =
+        paged.items.zip(paged.items.drop(1)).forall { case (a, b) =>
+          order match {
+            case SortOrder.Asc => a.value <= b.value
+            case SortOrder.Desc => a.value >= b.value
+          }
+        }
+
+      assertEquals(paged.totalItems, Some(expectedFiltered.size.toLong))
+      assertEquals(counted.totalItems, Some(expectedFiltered.size.toLong))
+      assertEquals(counted.items, Nil)
+      assertEquals(counted.pageSize, 0)
+      assertEquals(counted.nextPageToken, None)
+      assert(paged.items.size <= pageSize)
+      assert(orderedItems)
+      assertEquals(stitched, expectedSorted)
+    }
+  }
 }
 
 /** `latest` is not a number, and a typo is not `latest`. */
-final class VersionSelectorSuite extends FunSuite {
+final class VersionSelectorSuite extends ScalaCheckSuite {
+
+  private val genSchemaVersion: Gen[SchemaVersion] =
+    Gen.chooseNum(1, Int.MaxValue).map(SchemaVersion.unsafe)
+
+  private val genVersionSelector: Gen[VersionSelector] =
+    Gen.frequency(
+      1 -> Gen.const(VersionSelector.Latest),
+      4 -> genSchemaVersion.map(VersionSelector.Numbered.apply)
+    )
 
   test("'latest' parses to the selector the registry spells the same way") {
     assertEquals(VersionSelector.parse("latest"), Right(VersionSelector.Latest))
@@ -128,6 +208,44 @@ final class VersionSelectorSuite extends FunSuite {
   test("version 0 and -1 are refused; -1 is the registry's own spelling of latest") {
     assert(VersionSelector.parse("0").isLeft)
     assert(VersionSelector.parse("-1").isLeft)
+  }
+
+  property("SchemaVersion.from accepts strictly positive integers and rejects <= 0") {
+    Prop.forAll(Gen.chooseNum(Int.MinValue, Int.MaxValue)) { raw =>
+      SchemaVersion.from(raw) match {
+        case Right(version) =>
+          assert(raw >= 1)
+          assertEquals(version.value, raw)
+        case Left(error: ValidationError.Range) =>
+          assert(raw <= 0)
+          assertEquals(error.field, "version")
+        case Left(other) =>
+          fail(s"expected Range validation error, got $other")
+      }
+    }
+  }
+
+  property("SchemaVersion Ordering obeys reflexivity, antisymmetry, transitivity, and Int consistency") {
+    val ord = summon[Ordering[SchemaVersion]]
+    Prop.forAll(genSchemaVersion, genSchemaVersion, genSchemaVersion) { (a, b, c) =>
+      assertEquals(ord.compare(a, a), 0)
+      assertEquals(math.signum(ord.compare(a, b)), -math.signum(ord.compare(b, a)))
+      assertEquals(math.signum(ord.compare(a, b)), math.signum(a.value.compare(b.value)))
+      if ord.compare(a, b) <= 0 && ord.compare(b, c) <= 0 then assert(ord.compare(a, c) <= 0)
+    }
+  }
+
+  property("VersionSelector.parse and path round-trip for every selector") {
+    Prop.forAll(genVersionSelector) { selector =>
+      assertEquals(VersionSelector.parse(selector.path), Right(selector))
+      assertEquals(VersionSelector.parse(s"  ${selector.path}  "), Right(selector))
+    }
+  }
+
+  property("VersionSelector.parse rejects all non-positive integers") {
+    Prop.forAll(Gen.chooseNum(Int.MinValue, 0)) { n =>
+      assert(VersionSelector.parse(n.toString).isLeft)
+    }
   }
 }
 
@@ -157,7 +275,9 @@ final class SchemaFormatSuite extends FunSuite {
 }
 
 /** The seven levels' wire spellings are the registry's and must survive a rename of the case. */
-final class CompatibilityLevelSuite extends FunSuite {
+final class CompatibilityLevelSuite extends ScalaCheckSuite {
+
+  private val genLevel: Gen[CompatibilityLevel] = Gen.oneOf(CompatibilityLevel.values.toIndexedSeq)
 
   test("every level round-trips through its wire spelling") {
     CompatibilityLevel.values.foreach(level =>
@@ -183,5 +303,25 @@ final class CompatibilityLevelSuite extends FunSuite {
         Some(CompatibilityLevel.FullTransitive)
       )
     } finally Locale.setDefault(previousLocale)
+  }
+
+  property("CompatibilityLevel.fromWire round-trips canonical, lower-case, and whitespace-padded spellings") {
+    Prop.forAll(genLevel, Gen.chooseNum(0, 3), Gen.chooseNum(0, 3)) { (level, lead, trail) =>
+      val padL = " " * lead
+      val padR = " " * trail
+      assertEquals(CompatibilityLevel.fromWire(s"$padL${level.wire}$padR"), Some(level))
+      assertEquals(
+        CompatibilityLevel.fromWire(s"$padL${level.wire.toLowerCase(Locale.ROOT)}$padR"),
+        Some(level)
+      )
+    }
+  }
+
+  property("CompatibilityLevel.fromWire returns None for strings outside the 7 wire spellings") {
+    val known = CompatibilityLevel.values.map(_.wire).toSet
+    Prop.forAll(Gen.asciiPrintableStr) { raw =>
+      val normalized = raw.trim.toUpperCase(Locale.ROOT)
+      if !known.contains(normalized) then assertEquals(CompatibilityLevel.fromWire(raw), None)
+    }
   }
 }

@@ -49,6 +49,47 @@ final class JsonSchemaPayloadSuite extends FunSuite {
     assert(decoded.left.exists(_.contains("not valid JSON")), decoded)
   }
 
+  test("invalid UTF-8 bytes inside a JSON string fail decoding rather than silently substituting U+FFFD") {
+    val invalidInString =
+      """{"name":"""".getBytes("UTF-8") ++ Array[Byte](0xc3.toByte, 0x28.toByte) ++ """"}""".getBytes("UTF-8")
+    val truncatedMultibyte =
+      """{"name":"""".getBytes("UTF-8") ++ Array[Byte](0xe2.toByte, 0x82.toByte) ++ """"}""".getBytes("UTF-8")
+
+    List(invalidInString, truncatedMultibyte).foreach { payload =>
+      val decoded = JsonSchemaPayload.decode(payload)
+      assertEquals(
+        decoded,
+        Left(
+          "the payload after the Schema Registry header is not valid UTF-8, although the record claims a " +
+            "JSON Schema"
+        )
+      )
+    }
+  }
+
+  test("valid multi-byte UTF-8 and valid UTF-8-encoded U+FFFD decode cleanly") {
+    val multibyteJson = """{"name":"Łódź € 中 🚀"}"""
+    assertEquals(JsonSchemaPayload.decode(multibyteJson.getBytes("UTF-8")), Right(multibyteJson))
+
+    // Valid 3-byte UTF-8 encoding of U+FFFD (0xEF 0xBF 0xBD) inside a JSON string is valid UTF-8.
+    val validReplacementBytes =
+      """{"name":"""".getBytes("UTF-8") ++
+        Array[Byte](0xef.toByte, 0xbf.toByte, 0xbd.toByte) ++
+        """"}""".getBytes("UTF-8")
+    assertEquals(JsonSchemaPayload.decode(validReplacementBytes), Right("{\"name\":\"\uFFFD\"}"))
+  }
+
+  test("decodeSlice only inspects the body slice and ignores non-UTF-8 prefix bytes") {
+    val nonUtf8Prefix = Array[Byte](0x00, 0x00, 0x00, 0x00, 0x80.toByte)
+    val body = """{"name":"Łódź"}""".getBytes("UTF-8")
+    val framed = nonUtf8Prefix ++ body
+
+    assertEquals(
+      JsonSchemaPayload.decodeSlice(framed, nonUtf8Prefix.length, body.length),
+      Right("""{"name":"Łódź"}""")
+    )
+  }
+
   test("a payload matching a nested schema is accepted, and a CEL filter could address its nested paths") {
     val json = """{"id":"o-2","quantity":3,"items":[{"sku":"A1","price":9.99},{"sku":"B2","price":4.5}]}"""
     val encoded = JsonSchemaPayload.encode(schema, json).fold(why => fail(why), identity)

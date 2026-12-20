@@ -7,6 +7,7 @@ import java.util.Base64
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
 
+import scala.annotation.nowarn
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import scala.jdk.CollectionConverters.*
 
@@ -68,8 +69,14 @@ import kui.security.{
   RequestDigests,
   SigningKey
 }
-import kui.serde.DeserializeResult
-import kui.serde.confluent.{AvroPayload, SchemaRegistry, SchemaRegistrySerdeFactory, WireFormat}
+import kui.serde.confluent.{
+  AvroPayload,
+  SchemaRegistry,
+  SchemaRegistryAuth,
+  SchemaRegistrySerdeFactory,
+  WireFormat
+}
+import kui.serde.{DeserializeResult, SerdeProfile}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -105,6 +112,61 @@ final class MessageWiringSuite extends KuiIOSuite {
     // Written out rather than read from the constant, for the reason `SchemaWiringSuite` gives: a case
     // that reads the constant it is checking passes at every value of it.
     assertEquals(MessageWiring.CursorKeyBytes, 32)
+  }
+
+  test("cursorKeyFor rejects configured keys shorter than 32 bytes without logging the secret") {
+    val shortSecret = "too-short-cursor-key"
+    for {
+      logger <- FakeStructuredLogger[IO]
+      emptyAttempt <- MessageWiring.cursorKeyFor[IO](Some(Secret("")), logger).attempt
+      shortAttempt <- MessageWiring.cursorKeyFor[IO](Some(Secret(shortSecret)), logger).attempt
+      valid <- MessageWiring.cursorKeyFor[IO](Some(Secret("0123456789abcdef0123456789abcdef")), logger)
+      entries <- logger.entries
+    } yield {
+      emptyAttempt match {
+        case Left(error: IllegalArgumentException) =>
+          assert(error.getMessage.contains("32"), error.getMessage)
+        case other => fail(s"expected IllegalArgumentException for empty key, got $other")
+      }
+      shortAttempt match {
+        case Left(error: IllegalArgumentException) =>
+          assert(error.getMessage.contains("32"), error.getMessage)
+          assert(!error.getMessage.contains(shortSecret), error.getMessage)
+        case other => fail(s"expected IllegalArgumentException for short key, got $other")
+      }
+      assertEquals(valid.value.length, 32)
+      assert(!entries.exists(_.message.contains(shortSecret)))
+    }
+  }
+
+  test("makeWithLiveReadOnly fails fast when cursorKey is shorter than 32 bytes") {
+    val shortSecret = "short-key-never-logged"
+    FakeStructuredLogger[IO].flatMap { logger =>
+      MessageWiring
+        .makeWithLiveReadOnly[IO](
+          clusters = List(registryCluster("bare", None)),
+          policy = UrlPolicy.Dev,
+          rbac = RbacPolicy.Disabled,
+          cursorKey = Some(Secret(shortSecret)),
+          telemetry = Telemetry.noop[IO],
+          principals = testPrincipalCodec,
+          logger = logger,
+          readOnlyOf = IO.pure(_ => None)
+        )
+        .use(_ => IO.unit)
+        .attempt
+        .flatMap { outcome =>
+          logger.entries.map { entries =>
+            outcome match {
+              case Left(error: IllegalArgumentException) =>
+                assert(error.getMessage.contains("32"), error.getMessage)
+                assert(!error.getMessage.contains(shortSecret), error.getMessage)
+              case other => fail(s"expected startup IllegalArgumentException, got $other")
+            }
+            assert(!entries.exists(_.message.contains(shortSecret)))
+          }
+        }
+    }
   }
 
   test("the service and its instrumentation are named the same thing everywhere") {
@@ -823,6 +885,65 @@ final class MessageWiringSuite extends KuiIOSuite {
       true
     )
     assertEquals(ClusterSerdeFactories.canAuthenticate(oauth), true)
+    assertEquals(
+      ClusterSerdeFactories.auth(RegistryAuthConfig.Basic("u", Secret("p"))),
+      SchemaRegistryAuth.basic("u", Secret("p"))
+    )
+  }
+
+  test(
+    "deprecated ClusterSerdeFactories.forCluster disables SchemaRegistry under OAuth without anonymous calls"
+  ) {
+    @nowarn("cat=deprecation")
+    def callForCluster(
+        cluster: ClusterConfig,
+        backend: Backend[IO],
+        logger: FakeStructuredLogger[IO]
+    ) =
+      ClusterSerdeFactories.forCluster[IO](
+        cluster,
+        backend,
+        Telemetry.noop[IO],
+        logger,
+        CacheMetrics.noop[IO],
+        UrlPolicy.Dev
+      )
+
+    val issuer = SafeUrl.unsafe("http://issuer.internal:9000/oauth/token")
+    val registryUrl = SafeUrl.unsafe("http://registry.internal:8081")
+    val oauth = RegistryAuthConfig.OAuth(issuer, "kui-client", Secret("s3cr3t"), Some("schema.read"))
+    val settings = SchemaRegistrySettings(NonEmptyList.one(registryUrl), oauth, 5.seconds)
+    val cluster = registryCluster("oauth-legacy", Some(settings))
+
+    for {
+      calls <- Ref.of[IO, Int](0)
+      logger <- FakeStructuredLogger[IO]
+      stubBackend = sttp.client4.testing.BackendStub[IO](summon).whenAnyRequest.thenRespondF { _ =>
+        calls.update(_ + 1).as(sttp.client4.testing.ResponseStub.adjust("unexpected"))
+      }
+      factories = callForCluster(cluster, stubBackend, logger)
+      built <- factories match {
+        case single :: Nil =>
+          assertEquals(single.name, SerdeName.SchemaRegistry)
+          single.create(SerdeProfile.unconfigured(cluster.id, 1L)).use(IO.pure)
+        case other => fail(s"expected single disabled SchemaRegistry factory, got $other")
+      }
+      httpCalls <- calls.get
+      entries <- logger.entries
+    } yield {
+      built match {
+        case Left(reason) =>
+          assert(reason.contains("OAuth"), reason)
+          assert(reason.contains("resourceForCluster"), reason)
+        case Right(serde) => fail(s"expected disabled factory Left under OAuth, got $serde")
+      }
+      assertEquals(httpCalls, 0, "deprecated forCluster must never issue anonymous HTTP calls for OAuth")
+      assert(
+        entries.exists(e => e.level == "warn" && e.message.contains("resourceForCluster")),
+        clue = entries.map(e => s"${e.level}: ${e.message}")
+      )
+      assert(!entries.exists(_.message.contains("s3cr3t")))
+    }
   }
 
   test("OAuth-authenticated Schema Registry obtains a bearer token and decodes Avro payloads end to end") {

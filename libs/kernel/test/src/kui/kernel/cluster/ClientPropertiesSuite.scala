@@ -187,4 +187,33 @@ final class ClientPropertiesSuite extends KuiSuite {
     assert(!rendered.contains(secret), rendered)
     assert(properties.render.contains("bootstrap.servers=broker:9092"), properties.render)
   }
+
+  test("apply and fromMap promote Plain values under sensitive keys to Sensitive by construction") {
+    val secret = "constructed-plain-secret"
+    val sensitiveKeys = List(
+      "ssl.key.password",
+      " basic.auth.user.info ",
+      "PASSWORD",
+      "http.authorization"
+    )
+    val plainEntry = "bootstrap.servers" -> PropertyValue.Plain("broker:9092")
+    val sensitiveEntries = sensitiveKeys.map(k => k -> PropertyValue.Plain(secret))
+
+    val fromApply = ClientProperties((plainEntry :: sensitiveEntries)*)
+    val fromMap = ClientProperties.fromMap((plainEntry :: sensitiveEntries).toMap)
+
+    List(fromApply, fromMap).foreach { props =>
+      assert(!props.toString.contains(secret), props.toString)
+      assertEquals(props.get("bootstrap.servers"), Some(PropertyValue.Plain("broker:9092")))
+      assertEquals(props.entries("bootstrap.servers"), PropertyValue.Plain("broker:9092"))
+
+      sensitiveKeys.foreach { key =>
+        assertEquals(props.get(key), Some(PropertyValue.Sensitive(Secret(secret))), key)
+        assertEquals(props.get(key).map(_.redacted), Some(PropertyValue.RedactedMarker), key)
+        assertEquals(props.entries(key).redacted, PropertyValue.RedactedMarker, key)
+        assertEquals(props.redactedValues(key), PropertyValue.RedactedMarker, key)
+        assertEquals(props.unsafeValues(key), secret, key)
+      }
+    }
+  }
 }

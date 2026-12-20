@@ -1,6 +1,7 @@
 package kui.consumer.domain
 
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicInteger
 
 import munit.ScalaCheckSuite
 import org.scalacheck.Gen
@@ -62,6 +63,38 @@ final class LagMathSuite extends ScalaCheckSuite {
     assertEquals(total.value, Some(5L))
     assertEquals(total.counted, 1)
     assertEquals(total.excluded, 1)
+  }
+
+  test("total does not deduplicate equal lag values when passed a Set") {
+    val lags: Set[PartitionLag] = Set(
+      PartitionLag(Some(10L), Set.empty),
+      PartitionLag(Some(10L), Set(LagAnomaly.CommittedBeforeStart)),
+      PartitionLag.noCommit
+    )
+
+    assertEquals(LagMath.total(lags), LagMath.LagTotal(Some(20L), counted = 2, excluded = 1))
+  }
+
+  test("total traverses any Iterable in a single pass and agrees across List, Set, and View") {
+    val elements = List(
+      PartitionLag(Some(10L), Set.empty),
+      PartitionLag(Some(10L), Set(LagAnomaly.CommittedBeforeStart)),
+      PartitionLag.noLeader
+    )
+    val expected = LagMath.LagTotal(Some(20L), counted = 2, excluded = 1)
+    val traversals = new AtomicInteger(0)
+    val singlePass = new Iterable[PartitionLag] {
+      def iterator: Iterator[PartitionLag] = {
+        traversals.incrementAndGet()
+        elements.iterator
+      }
+    }
+
+    assertEquals(LagMath.total(elements), expected)
+    assertEquals(LagMath.total(elements.toSet), expected)
+    assertEquals(LagMath.total(elements.view), expected)
+    assertEquals(LagMath.total(singlePass), expected)
+    assertEquals(traversals.get(), 1)
   }
 
   property("a total is the sum of the defined lags and nothing else") {

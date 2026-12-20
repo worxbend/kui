@@ -1,12 +1,10 @@
 package kui.cluster.app
 
-import java.time.Instant
-
 import scala.concurrent.duration.*
 
 import cats.Parallel
 import cats.data.NonEmptyList
-import cats.effect.kernel.{Async, Clock, Resource}
+import cats.effect.kernel.{Async, Resource}
 import cats.syntax.all.*
 import fs2.io.file.Files
 import org.typelevel.log4cats.{LoggerFactory, StructuredLogger}
@@ -14,7 +12,6 @@ import org.typelevel.log4cats.{LoggerFactory, StructuredLogger}
 import kui.cache.CacheMetrics
 import kui.cluster.application.*
 import kui.cluster.domain.{
-  ClockPort,
   ClusterAdmin as ClusterAdminPort,
   ClusterProfile,
   ProfileOrigin,
@@ -35,7 +32,6 @@ import kui.http.health.ReadinessCheck
 import kui.kafka.admin.KafkaClusterAdmin
 import kui.kafka.{AdminClientPool, AdminMetrics}
 import kui.kernel.ClusterId
-import kui.kernel.error.DomainError
 import kui.observability.Telemetry
 
 /** The ordered startup of ADR-042, as one `Resource`.
@@ -149,7 +145,7 @@ object ClusterBootstrap {
       configStore <- ConfigStoreResource.resource[F](store, StoreClientId, logger)
       clusterStore <- ClusterConfigStoreAdapter.resource[F](configStore, logger)
       // Step 4. The registry resolves once here, before anything downstream exists.
-      registry <- ClusterRegistry.make[F](statics, clusterStore, clockOf[F], logger)
+      registry <- ClusterRegistry.make[F](statics, clusterStore, ClusterWiring.clock[F], logger)
       _ <- Resource.eval(logResolved[F](registry, logger))
       // Step 5. The admin clients. The pool creates one per cluster on first use rather than eagerly: a
       // cluster whose address is wrong must not delay - or prevent - the start of the other nine.
@@ -220,7 +216,7 @@ object ClusterBootstrap {
       probe = probe,
       capabilities = capabilities,
       health = clusterStore.health,
-      storeMode = if store.kafka.isDefined then "kafka" else if store.dir.isDefined then "file" else "none"
+      storeMode = ClusterWiring.storeModeOf(store)
     )
 
   /** The checks behind `/health/ready`, in the order an operator wants to read them.
@@ -297,19 +293,7 @@ object ClusterBootstrap {
         version = ProfileVersion.Static,
         origin = ProfileOrigin.Static
       )
-      .leftMap(error => s"  - ${cluster.id.value}: ${formatDomainError(error)}")
-
-  private def formatDomainError(error: DomainError): String =
-    if error.details.isEmpty then error.message
-    else {
-      val details = error.details
-        .map { detail =>
-          val rendered = detail.restrictions.mkString(", ")
-          detail.field.fold(rendered)(field => s"$field: $rendered")
-        }
-        .mkString("; ")
-      s"${error.message}: $details"
-    }
+      .leftMap(error => s"  - ${cluster.id.value}: ${ClusterProfile.formatError(error)}")
 
   /** The store's contribution to a resolved snapshot: every cluster that did not come from configuration
     * alone, at its stored version. This is what a change listener must already know when it starts.
@@ -324,16 +308,12 @@ object ClusterBootstrap {
       logger: StructuredLogger[F]
   ): F[Unit] =
     registry.snapshot.flatMap { snapshot =>
-      val stored = snapshot.profiles.values.count(_.version.value > 0L)
+      val stored = storedVersions(snapshot).size
 
       logger.info(
         s"cluster registry: ${snapshot.size} cluster(s) " +
           s"(${snapshot.size - stored} from configuration, $stored from the store)"
       )
     }
-
-  private def clockOf[F[_]: Clock]: ClockPort[F] = new ClockPort[F] {
-    def now: F[Instant] = Clock[F].realTimeInstant
-  }
 
 }

@@ -164,31 +164,87 @@ final class SchemaRegistryHttpSuite extends KuiIOSuite {
     assert(bearerConfig.toString.contains("Bearer(***)"), bearerConfig.toString)
   }
 
-  test("every request sends the Schema Registry Accept header and configures maxResponseBodyLength") {
+  test(
+    "every request sends the Schema Registry Accept header, disables redirects, and configures maxResponseBodyLength"
+  ) {
     for {
-      seenHeaders <- Ref.of[IO, List[(Option[String], Option[Long])]](Nil)
+      seenOptions <- Ref.of[IO, List[(Option[String], Boolean, Option[Long])]](Nil)
       backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
         .thenRespondF { request =>
           val accept = request.headers.find(_.name.equalsIgnoreCase("Accept")).map(_.value)
+          val followRedirects = request.options.followRedirects
           val maxLen = request.options.maxResponseBodyLength
           val body =
             if request.uri.path.startsWith(List("subjects")) then
               """{"subject":"orders-value","version":1,"id":5,"schema":"\"string\""}"""
             else """{"schema":"\"string\""}"""
-          seenHeaders.update(_ :+ (accept, maxLen)).as(ResponseStub.adjust(body, StatusCode.Ok))
+          seenOptions
+            .update(_ :+ (accept, followRedirects, maxLen))
+            .as(ResponseStub.adjust(body, StatusCode.Ok))
         }
       defaultClient = SchemaRegistry.http[IO](backend, base, SchemaRegistryAuth.Anonymous)
       customClient = SchemaRegistry.http[IO](backend, base, SchemaRegistryAuth.Anonymous, 4096L)
       _ <- defaultClient.schemaById(5)
       _ <- customClient.latestForSubject("orders-value")
-      observed <- seenHeaders.get
+      observed <- seenOptions.get
     } yield assertEquals(
       observed,
       List(
-        (Some(SchemaRegistry.AcceptHeader), Some(SchemaRegistry.DefaultMaxResponseBytes)),
-        (Some(SchemaRegistry.AcceptHeader), Some(4096L))
+        (Some(SchemaRegistry.AcceptHeader), false, Some(SchemaRegistry.DefaultMaxResponseBytes)),
+        (Some(SchemaRegistry.AcceptHeader), false, Some(4096L))
       )
     )
+  }
+
+  test("3xx redirect responses are never followed and map to an upstream status error") {
+    val statuses = List(StatusCode.Found, StatusCode.TemporaryRedirect)
+    statuses.traverse_ { status =>
+      val backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF { request =>
+          assertEquals(request.options.followRedirects, false)
+          IO.pure(ResponseStub.adjust("redirecting", status): sttp.client4.Response[StubBody])
+        }
+
+      SchemaRegistry
+        .http[IO](backend, base, SchemaRegistryAuth.Basic("kui", "secret"))
+        .schemaById(1)
+        .assertEquals(Left(InfrastructureError.Upstream(SchemaRegistry.UpstreamName, status.code)))
+    }
+  }
+
+  test("baseUrl path, query parameters, and fragment are stripped from generated request URIs") {
+    val dirtyBase = SafeUrl.unsafe(
+      "https://registry.example.test:8443/apis/ccompat/v7?flag&token=kui-secret-query#section-frag"
+    )
+    for {
+      seenUris <- Ref.of[IO, List[sttp.model.Uri]](Nil)
+      backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF { request =>
+          val body =
+            if request.uri.path.startsWith(List("subjects")) then
+              """{"subject":"orders-value","version":1,"id":7,"schema":"\"string\""}"""
+            else """{"schema":"\"string\""}"""
+          seenUris.update(_ :+ request.uri).as(ResponseStub.adjust(body, StatusCode.Ok))
+        }
+      client = SchemaRegistry.http[IO](backend, dirtyBase, SchemaRegistryAuth.Anonymous)
+      byId <- client.schemaById(7)
+      bySubject <- client.latestForSubject("orders-value")
+      uris <- seenUris.get
+    } yield {
+      assert(byId.isRight, byId.toString)
+      assert(bySubject.isRight, bySubject.toString)
+      assertEquals(
+        uris.map(_.toString),
+        List(
+          "https://registry.example.test:8443/schemas/ids/7",
+          "https://registry.example.test:8443/subjects/orders-value/versions/latest"
+        )
+      )
+      uris.foreach { uri =>
+        assertEquals(uri.querySegments, Nil)
+        assertEquals(uri.fragment, None)
+      }
+    }
   }
 
   test("oversized registry responses are rejected before parsing, including multi-byte UTF-8 bodies") {

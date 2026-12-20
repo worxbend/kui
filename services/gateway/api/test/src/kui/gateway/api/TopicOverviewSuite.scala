@@ -3,17 +3,18 @@ package kui.gateway.api
 import scala.concurrent.duration.DurationInt
 
 import cats.effect.IO
-import cats.effect.kernel.Resource
+import cats.effect.kernel.{Ref, Resource}
 import cats.effect.testkit.TestControl
 import fs2.Stream
 import io.circe.Json
-import io.circe.parser.parse
+import io.circe.parser.{decode, parse}
 import munit.CatsEffectSuite
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.tapir.{Endpoint, PublicEndpoint}
 
 import kui.contracts.ErrorEnvelope
 import kui.contracts.capability.{CapabilityKey, ReasonCode}
+import kui.gateway.api.routing.PolicyRbacPreCheck
 import kui.gateway.application.capability.{
   CapabilityRegistry,
   CapabilitySignals,
@@ -30,6 +31,14 @@ import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiEr
 import kui.kernel.{ClusterId, ServiceId, TopicName}
 import kui.observability.Telemetry
 import kui.security.SignedPrincipal
+import kui.security.rbac.{
+  Action,
+  ClusterFlags,
+  DefaultRole,
+  RbacPolicy,
+  Resource as RbacResource,
+  ResourcePattern
+}
 import kui.testkit.fakes.FakeStructuredLogger
 import kui.topic.contract.dto.TopicDetailResponse
 import kui.topic.contract.{GoldenDocuments, TopicEndpoints}
@@ -405,6 +414,123 @@ final class TopicOverviewSuite extends CatsEffectSuite {
       assertEquals(statuses(result).get("acls"), Some("ok"))
       assertEquals(statuses(result).get("schemas"), Some("ok"))
       assertEquals(elapsed, 1.second, s"four 1s sources ran sequentially instead of in parallel: $elapsed")
+    }
+  }
+
+  test("TopicOverviewRoutes enforces edge RBAC before upstream fan-out, even when topic upstream is down") {
+    val path = "/api/v1/clusters/prod-eu/topics/orders/overview"
+    val paymentsPattern = ResourcePattern.compile("payments\\..*").fold(problem => fail(problem), identity)
+    val ordersPattern = ResourcePattern.compile("orders").fold(problem => fail(problem), identity)
+    val deniedPolicy = RbacPolicy(
+      Nil,
+      Some(
+        DefaultRole(
+          List(
+            RbacPolicy.permission(
+              RbacResource.Topic,
+              Some(paymentsPattern),
+              Set(Action.TopicView)
+            )
+          )
+        )
+      )
+    )
+    val allowedPolicy = RbacPolicy(
+      Nil,
+      Some(
+        DefaultRole(
+          List(
+            RbacPolicy.permission(
+              RbacResource.Topic,
+              Some(ordersPattern),
+              Set(Action.TopicView)
+            )
+          )
+        )
+      )
+    )
+
+    val groupsPayload = List(Json.obj("groupId" -> Json.fromString("orders-group")))
+
+    def runWith(
+        policy: RbacPolicy,
+        topicAnswer: Either[KuiError, TopicDetailResponse]
+    ): IO[(Int, String, Int, Int)] =
+      for {
+        logger <- FakeStructuredLogger[IO]
+        topicCalls <- Ref.of[IO, Int](0)
+        groupCalls <- Ref.of[IO, Int](0)
+        countingTopic = new ServiceClient[IO] {
+          val service: ServiceId = topic
+          def circuitStates: Stream[IO, CircuitEvent] = Stream.empty
+          def call[I, O](endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, O, Any], input: I)(
+              ctx: CallContext
+          ): IO[Either[KuiError, O]] =
+            topicCalls.update(_ + 1).as(topicAnswer.map(_.asInstanceOf[O]))
+          def callPublic[I, O](endpoint: PublicEndpoint[I, ErrorEnvelope, O, Any], input: I)(
+              ctx: CallContext
+          ): IO[Either[KuiError, O]] = IO.raiseError(new UnsupportedOperationException)
+          def stream[I](
+              endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, Stream[IO, Byte], Fs2Streams[IO]],
+              input: I
+          )(ctx: CallContext): Stream[IO, SseEvent] = Stream.empty
+        }
+        countingGroups = new TopicOverviewUseCase.SectionSource[IO] {
+          def fetch(
+              cluster: ClusterId,
+              topicName: TopicName,
+              context: CallContext
+          ): IO[Either[KuiError, List[Json]]] =
+            groupCalls.update(_ + 1).as(Right(groupsPayload))
+        }
+        rbac = new PolicyRbacPreCheck[IO](policy, _ => IO.pure(ClusterFlags.Writable), logger)
+        response <- (for {
+          signal <- signals
+          useCase <- TopicOverviewUseCase.resource[IO](
+            countingTopic,
+            signal,
+            Telemetry.noop[IO],
+            Map(TopicOverviewDto.ConsumerGroupsSection -> countingGroups)
+          )
+          server <- GatewayTestServer.resource(extraRoutes = TopicOverviewRoutes[IO](useCase, rbac))
+        } yield server).use(_.get(path))
+        tCount <- topicCalls.get
+        gCount <- groupCalls.get
+      } yield (response.code.code, response.body, tCount, gCount)
+
+    for {
+      // Denied when topic upstream is healthy -> 403, zero calls to topic or consumer groups.
+      deniedHealthy <- runWith(deniedPolicy, Right(detailResponse))
+      // Denied during a topic-service outage -> STILL 403, never leaks consumerGroups in a 200 OK.
+      deniedOutage <- runWith(
+        deniedPolicy,
+        Left(InfrastructureError.Unreachable("topic", "connection refused"))
+      )
+      // Authorized caller -> 200 OK with topic + consumerGroups.
+      allowed <- runWith(allowedPolicy, Right(detailResponse))
+    } yield {
+      assertEquals(deniedHealthy._1, 403, deniedHealthy._2)
+      assertEquals(
+        decode[ErrorEnvelope](deniedHealthy._2).map(_.code),
+        Right("KUI-FORBIDDEN")
+      )
+      assertEquals(deniedHealthy._3, 0, "denied caller must not call topic upstream")
+      assertEquals(deniedHealthy._4, 0, "denied caller must not call consumer groups upstream")
+
+      assertEquals(deniedOutage._1, 403, deniedOutage._2)
+      assertEquals(
+        decode[ErrorEnvelope](deniedOutage._2).map(_.code),
+        Right("KUI-FORBIDDEN")
+      )
+      assertEquals(deniedOutage._3, 0, "denied caller must not call topic upstream during outage")
+      assertEquals(deniedOutage._4, 0, "denied caller must not leak consumerGroups during topic outage")
+
+      assertEquals(allowed._1, 200, allowed._2)
+      val doc = decode[TopicOverviewDto](allowed._2).fold(err => fail(err.getMessage), identity)
+      assertEquals(TopicOverviewDto.statuses(doc).get("topic"), Some("ok"))
+      assertEquals(TopicOverviewDto.statuses(doc).get("consumerGroups"), Some("ok"))
+      assertEquals(allowed._3, 1)
+      assertEquals(allowed._4, 1)
     }
   }
 }

@@ -285,11 +285,13 @@ object UpstreamCredentials {
     */
   final private case class CachedToken(
       token: Secret[String],
+      authorizationHeader: String,
       refreshAt: FiniteDuration,
       expiresAt: FiniteDuration
   ) {
     def isFresh(now: FiniteDuration): Boolean = now < refreshAt
     def isValid(now: FiniteDuration): Boolean = now < expiresAt
+    override def toString: String = "CachedToken(<redacted>)"
   }
 
   /** @param retryAfter
@@ -363,12 +365,15 @@ object UpstreamCredentials {
 
     val describe: String = OAuthDescription
 
+    private val closedResult: F[Either[Failure, CachedToken]] =
+      Failure.Transport.asLeft[CachedToken].pure[F]
+
     def authenticate[T](request: Request[T]): F[Either[Failure, Request[T]]] =
-      token.map(
-        _.map(value =>
+      cachedToken.map(
+        _.map(cached =>
           request.header(
             HeaderNames.Authorization,
-            s"Bearer ${value.value}",
+            cached.authorizationHeader,
             DuplicateHeaderBehavior.Replace
           )
         )
@@ -377,11 +382,11 @@ object UpstreamCredentials {
     def authenticateStream[T, S](
         request: StreamRequest[T, S]
     ): F[Either[Failure, StreamRequest[T, S]]] =
-      token.map(
-        _.map(value =>
+      cachedToken.map(
+        _.map(cached =>
           request.header(
             HeaderNames.Authorization,
-            s"Bearer ${value.value}",
+            cached.authorizationHeader,
             DuplicateHeaderBehavior.Replace
           )
         )
@@ -389,7 +394,8 @@ object UpstreamCredentials {
 
     /** The token to send: refreshed ahead of its expiry, and kept through a token-endpoint blip.
       *
-      *   - **Fresh** (before `refreshAt`): served from the cache.
+      *   - **Fresh** (before `refreshAt`): served from the cache via a lock-free `state.get` fast path with
+      *     no `Deferred` allocation, no `uncancelable` overhead, and no `Ref.modify` CAS write.
       *   - **Due** (from `refreshAt`): callers wait for one shared refresh, so that while the issuer is
       *     healthy every request carries a token with at least `refreshBefore` to live. If that refresh fails
       *     for a [[isTransient transient]] reason while the cached token is still valid, the cached token is
@@ -405,20 +411,39 @@ object UpstreamCredentials {
       * cannot leave a refresh announced that nobody will ever finish; only the wait itself is cancelable, and
       * cancelling it leaves the shared refresh running for everyone else.
       */
-    private def token: F[Either[Failure, Secret[String]]] =
+    private def cachedToken: F[Either[Failure, CachedToken]] =
+      Clock[F].monotonic.flatMap { now =>
+        state.get.flatMap { current =>
+          if current.closed then closedResult
+          else {
+            val valid = current.cached.filter(_.isValid(now))
+
+            valid match {
+              case Some(cached) if cached.isFresh(now) => cached.asRight[Failure].pure[F]
+              case Some(cached) if current.retryAfter.exists(now < _) => cached.asRight[Failure].pure[F]
+              case _ =>
+                current.refreshing match {
+                  case Some(running) => running.get.flatMap(orFallback(valid))
+                  case None => claimOrAwaitRefresh(now)
+                }
+            }
+          }
+        }
+      }
+
+    private def claimOrAwaitRefresh(now: FiniteDuration): F[Either[Failure, CachedToken]] =
       Async[F].uncancelable { poll =>
         for {
-          now <- Clock[F].monotonic
           candidate <- Deferred[F, Either[Failure, CachedToken]]
           step <- state.modify(next(now, candidate))
           result <- step match {
-            case TokenStep.Closed() => Failure.Transport.asLeft[CachedToken].pure[F]
+            case TokenStep.Closed() => closedResult
             case TokenStep.Serve(cached) => cached.asRight[Failure].pure[F]
             case TokenStep.Await(running, fallback) => poll(running.get).flatMap(orFallback(fallback))
             case TokenStep.Fetch(mine, fallback) =>
               start(mine) >> poll(mine.get).flatMap(orFallback(fallback))
           }
-        } yield result.map(_.token)
+        } yield result
       }
 
     private def next(now: FiniteDuration, candidate: Deferred[F, Either[Failure, CachedToken]])(
@@ -584,7 +609,12 @@ object UpstreamCredentials {
         (token, expires).mapN { (value, lifetime) =>
           val margin = settings.refreshBefore.min(lifetime / 2L)
           val expiresAt = requestedAt + lifetime
-          CachedToken(value, refreshAt = expiresAt - margin, expiresAt = expiresAt)
+          CachedToken(
+            token = value,
+            authorizationHeader = s"Bearer ${value.value}",
+            refreshAt = expiresAt - margin,
+            expiresAt = expiresAt
+          )
         }
       }
 

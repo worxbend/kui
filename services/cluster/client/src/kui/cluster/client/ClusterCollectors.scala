@@ -19,31 +19,32 @@ import kui.kernel.ClusterId
   * resource. Any watcher registered via [[watch]] must be released before this owner's drain.
   */
 final class ClusterCollectors[F[_]: Async, P, K, A] private (
-    entries: Ref[F, Map[ClusterId, (P, K, A, F[Unit])]],
+    entries: Ref[F, Map[ClusterId, ClusterCollectors.Entry[F, P, K, A]]],
     gate: Semaphore[F],
     idOf: P => ClusterId,
     rebuildKey: P => K,
     build: P => Resource[F, A]
 ) {
   def current: F[Map[ClusterId, (P, A)]] =
-    entries.get.map(_.view.mapValues { case (profile, _, value, _) => (profile, value) }.toMap)
+    entries.get.map(_.view.mapValues(entry => (entry.profile, entry.value)).toMap)
 
   def reconcile(profiles: List[P]): F[Unit] = gate.permit.use { _ =>
     val wanted = profiles.map(profile => idOf(profile) -> profile).toMap
     for {
       held <- entries.get
-      stale = held.toList.filterNot { case (id, (_, heldKey, _, _)) =>
-        wanted.get(id).exists(next => rebuildKey(next) == heldKey)
+      stale = held.toList.filterNot { case (id, entry) =>
+        wanted.get(id).exists(next => rebuildKey(next) == entry.key)
       }
-      staleOutcomes <- stale.traverse { case (id, (_, _, _, release)) =>
-        Async[F].uncancelable(_ => entries.update(_ - id) *> release.attempt)
+      staleOutcomes <- stale.traverse { case (id, entry) =>
+        Async[F].uncancelable(_ => entries.update(_ - id) *> entry.release.attempt)
       }
       _ <- Async[F].uncancelable { _ =>
         entries.update { current =>
-          current.map { case (id, entry @ (heldProfile, heldKey, value, release)) =>
+          current.map { case (id, entry) =>
             wanted.get(id) match {
-              case Some(nextProfile) if rebuildKey(nextProfile) == heldKey && nextProfile != heldProfile =>
-                id -> (nextProfile, heldKey, value, release)
+              case Some(nextProfile)
+                  if rebuildKey(nextProfile) == entry.key && nextProfile != entry.profile =>
+                id -> entry.copy(profile = nextProfile)
               case _ =>
                 id -> entry
             }
@@ -55,11 +56,19 @@ final class ClusterCollectors[F[_]: Async, P, K, A] private (
         .filterNot(profile => remaining.contains(idOf(profile)))
         .sortBy(idOf(_).value)
       missingOutcomes <- missing.traverse(registerOwned(_).attempt)
-      _ <- (staleOutcomes ++ missingOutcomes)
-        .collectFirst { case Left(error) => error }
-        .traverse_(Async[F].raiseError[Unit])
+      _ <- raiseAll((staleOutcomes ++ missingOutcomes).collect { case Left(error) => error })
     } yield ()
   }
+
+  private def raiseAll(errors: List[Throwable]): F[Unit] =
+    errors match {
+      case Nil => Async[F].unit
+      case primary :: rest =>
+        rest.foreach { secondary =>
+          if !(secondary eq primary) then primary.addSuppressed(secondary)
+        }
+        Async[F].raiseError[Unit](primary)
+    }
 
   private def registerOwned(profile: P): F[Unit] = {
     val id = idOf(profile)
@@ -80,10 +89,10 @@ final class ClusterCollectors[F[_]: Async, P, K, A] private (
               Async[F].uncancelable(_ => stop.complete(()) *> fiber.join.flatMap(_.embed(Async[F].unit)))
             entries
               .modify { current =>
-                val previous = current.get(id).map(_._4)
-                (current.updated(id, (profile, key, value, release)), previous)
+                val previous = current.get(id).map(_.release)
+                (current.updated(id, ClusterCollectors.Entry(profile, key, value, release)), previous)
               }
-              .flatMap(_.traverse_(_.attempt.void))
+              .flatMap(_.traverse_(identity))
           case Some(Left(error)) =>
             fiber.join *> Async[F].raiseError[Unit](error)
           case None =>
@@ -109,12 +118,19 @@ final class ClusterCollectors[F[_]: Async, P, K, A] private (
     entries
       .getAndSet(Map.empty)
       .flatMap(_.values.toList.foldLeft(Async[F].unit) { (release, entry) =>
-        release.guarantee(entry._4)
+        release.guarantee(entry.release)
       })
   }
 }
 
 object ClusterCollectors {
+
+  final private case class Entry[F[_], P, K, A](
+      profile: P,
+      key: K,
+      value: A,
+      release: F[Unit]
+  )
 
   /** Allocates a [[ClusterCollectors]] owner keyed by `idOf` that rebuilds an entry only when `rebuildKey`
     * changes. Metadata-only updates sharing the same `rebuildKey` update the stored `P` in place without
@@ -128,7 +144,7 @@ object ClusterCollectors {
       build: P => Resource[F, A]
   ): Resource[F, ClusterCollectors[F, P, K, A]] =
     for {
-      entries <- Resource.eval(Ref.of[F, Map[ClusterId, (P, K, A, F[Unit])]](Map.empty))
+      entries <- Resource.eval(Ref.of[F, Map[ClusterId, Entry[F, P, K, A]]](Map.empty))
       gate <- Resource.eval(Semaphore[F](1))
       owner <- Resource.make(Async[F].pure(new ClusterCollectors(entries, gate, idOf, rebuildKey, build)))(
         _.close

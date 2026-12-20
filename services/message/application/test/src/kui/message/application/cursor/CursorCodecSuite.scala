@@ -317,6 +317,23 @@ final class CursorCodecSuite extends ScalaCheckSuite {
     }
   }
 
+  test("hmacSha256RejectsEmptyKeyEagerlyAtConstruction") {
+    intercept[IllegalArgumentException] {
+      val _ = CursorCodec.hmacSha256[IO](Secret(Array.emptyByteArray))
+    }
+  }
+
+  test("hmacSha256CopiesKeyBytesEagerlySoPostConstructionMutationDoesNotAffectSigning") {
+    val raw = "mutable-signing-key-bytes-32-len".getBytes(StandardCharsets.UTF_8)
+    val fresh = CursorCodec.hmacSha256[IO](Secret(raw))
+    val copy = CursorCodec.hmacSha256[IO](Secret(raw.clone()))
+    java.util.Arrays.fill(raw, 0.toByte)
+
+    val cursor = cursorOf(Map(PartitionId.unsafe(0) -> Offset.unsafe(5L)))
+    val token = fresh.encode(cursor).unsafeRunSync().fold(err => fail(s"encode failed: $err"), identity)
+    assertEquals(copy.decode(token, (cluster, topic), now).unsafeRunSync(), Right(cursor))
+  }
+
   property("keyNeverAppearsInAToStringOrAnErrorMessage") {
     val secret = "a-shared-signing-key-for-every-replica"
 

@@ -67,10 +67,11 @@ object CursorCodec {
     *   type exists to remove. It is a `Secret`, so it cannot reach a log or an error message through a
     *   `toString` nobody wrote on purpose
     */
-  def hmacSha256[F[_]: Sync](key: Secret[Array[Byte]], maxBytes: Int = DefaultMaxBytes): CursorCodec[F] =
-    new CursorCodec[F] {
+  def hmacSha256[F[_]: Sync](key: Secret[Array[Byte]], maxBytes: Int = DefaultMaxBytes): CursorCodec[F] = {
+    require(key.value.nonEmpty, "cursor signing key must not be empty")
+    val keySpec = new SecretKeySpec(key.value, Algorithm)
 
-      private lazy val keySpec = new SecretKeySpec(key.value, Algorithm)
+    new CursorCodec[F] {
 
       def encode(cursor: BrowseCursor): F[Either[KuiError, String]] =
         Sync[F].delay {
@@ -115,14 +116,16 @@ object CursorCodec {
         val parts = splitLiteral(raw, Separator)
         parts match {
           case encodedPayload :: encodedSignature :: Nil =>
-            try {
-              val payload = UrlDecoder.decode(encodedPayload)
-              val signature = UrlDecoder.decode(encodedSignature)
+            val decoded =
+              try Right((UrlDecoder.decode(encodedPayload), UrlDecoder.decode(encodedSignature)))
+              catch {
+                case NonFatal(_) => Left(invalid("it is not two base64url segments"))
+              }
+
+            decoded.flatMap { (payload, signature) =>
               if MessageDigest.isEqual(sign(payload), signature) then
                 Right(new String(payload, StandardCharsets.UTF_8))
               else Left(invalid("its signature does not match"))
-            } catch {
-              case NonFatal(_) => Left(invalid("it is not two base64url segments"))
             }
           case _ => Left(invalid("it is not two base64url segments separated by a dot"))
         }
@@ -136,6 +139,7 @@ object CursorCodec {
         mac.doFinal(payload)
       }
     }
+  }
 
   private def validateForEncode(cursor: BrowseCursor): Either[KuiError, Unit] =
     for {

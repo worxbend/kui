@@ -61,6 +61,58 @@ object ClusterApi {
   // Routes
   // -----------------------------------------------------------------------------------------------
 
+  /** Shared collaborators required to assemble every route served by `kui-cluster-service`. */
+  final case class Dependencies[F[_]](
+      registry: ClusterRegistry[F],
+      topology: ClusterTopologyUseCase[F],
+      brokers: BrokerDetailUseCase[F],
+      write: ClusterWriteUseCase[F],
+      probe: ClusterProbeUseCase[F],
+      uiSettings: UiSettingsUseCase[F],
+      capabilities: CapabilityReportUseCase[F],
+      readiness: List[ReadinessCheck[F]],
+      principals: PrincipalCodec[F],
+      rejections: Counter[F, Long],
+      logger: StructuredLogger[F],
+      guard: RbacGuard[F]
+  )
+
+  /** The routes, in the order the router tries them, resolving SSE instruments from `telemetry`. */
+  def routes[F[_]: {Async, Parallel}](
+      deps: Dependencies[F],
+      telemetry: Telemetry[F]
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    assembleRoutes(
+      deps,
+      ProfileRoutes[F](deps.registry, deps.principals, deps.rejections, telemetry, deps.logger, deps.guard)
+    )
+
+  /** Same as [[routes]], reusing pre-allocated SSE [[Sse.Instruments]] across change-stream connections. */
+  def routes[F[_]: {Async, Parallel}](
+      deps: Dependencies[F],
+      instruments: Sse.Instruments[F]
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    routes[F](deps, instruments, SseConfig.default)
+
+  /** Same as [[routes]], reusing pre-allocated SSE [[Sse.Instruments]] with an explicit [[SseConfig]]. */
+  def routes[F[_]: {Async, Parallel}](
+      deps: Dependencies[F],
+      instruments: Sse.Instruments[F],
+      sse: SseConfig
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    assembleRoutes(
+      deps,
+      ProfileRoutes[F](
+        deps.registry,
+        deps.principals,
+        deps.rejections,
+        instruments,
+        deps.logger,
+        deps.guard,
+        sse
+      )
+    )
+
   /** The routes, in the order the router tries them.
     *
     * @param registry
@@ -113,16 +165,23 @@ object ClusterApi {
       // never read-only) and so could only ever disagree with it.
       @unused rbac: RbacPolicy = RbacPolicy.Disabled
   ): List[ServerEndpoint[Fs2Streams[F], F]] =
-    // The health endpoints come first because nothing else can match their paths and a probe should
-    // travel the shortest route through the router. They are `ServerEndpoint[Any, F]` — "needs no
-    // capability from the server" — and `ServerEndpoint` is contravariant in that parameter, so they
-    // fit into a list typed on `Fs2Streams` that the streaming endpoints need.
-    HealthEndpoints.make[F](readiness, capabilityDocument[F](capabilities, logger)) ++
-      // The literal /clusters/stream must win over /clusters/{clusterId}: "stream" is a valid id.
-      ProfileRoutes[F](registry, principals, rejections, telemetry, logger, guard) ++
-      ClusterRoutes[F](registry, topology, brokers, principals, rejections, logger, guard) ++
-      ClusterWriteRoutes[F](write, probe, principals, rejections, logger, guard) ++
-      UiSettingsRoutes[F](uiSettings, principals, rejections, logger, guard)
+    routes[F](
+      Dependencies(
+        registry,
+        topology,
+        brokers,
+        write,
+        probe,
+        uiSettings,
+        capabilities,
+        readiness,
+        principals,
+        rejections,
+        logger,
+        guard
+      ),
+      telemetry
+    )
 
   /** Same as [[routes]], reusing pre-allocated SSE [[Sse.Instruments]] across change-stream connections. */
   def routes[F[_]: {Async, Parallel}](
@@ -141,19 +200,21 @@ object ClusterApi {
       guard: RbacGuard[F]
   ): List[ServerEndpoint[Fs2Streams[F], F]] =
     routes[F](
-      registry,
-      topology,
-      brokers,
-      write,
-      probe,
-      uiSettings,
-      capabilities,
-      readiness,
-      principals,
-      rejections,
+      Dependencies(
+        registry,
+        topology,
+        brokers,
+        write,
+        probe,
+        uiSettings,
+        capabilities,
+        readiness,
+        principals,
+        rejections,
+        logger,
+        guard
+      ),
       instruments,
-      logger,
-      guard,
       SseConfig.default
     )
 
@@ -174,11 +235,54 @@ object ClusterApi {
       guard: RbacGuard[F],
       sse: SseConfig
   ): List[ServerEndpoint[Fs2Streams[F], F]] =
-    HealthEndpoints.make[F](readiness, capabilityDocument[F](capabilities, logger)) ++
-      ProfileRoutes[F](registry, principals, rejections, instruments, logger, guard, sse) ++
-      ClusterRoutes[F](registry, topology, brokers, principals, rejections, logger, guard) ++
-      ClusterWriteRoutes[F](write, probe, principals, rejections, logger, guard) ++
-      UiSettingsRoutes[F](uiSettings, principals, rejections, logger, guard)
+    routes[F](
+      Dependencies(
+        registry,
+        topology,
+        brokers,
+        write,
+        probe,
+        uiSettings,
+        capabilities,
+        readiness,
+        principals,
+        rejections,
+        logger,
+        guard
+      ),
+      instruments,
+      sse
+    )
+
+  private def assembleRoutes[F[_]: {Async, Parallel}](
+      deps: Dependencies[F],
+      profileRoutes: List[ServerEndpoint[Fs2Streams[F], F]]
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    // The health endpoints come first because nothing else can match their paths and a probe should
+    // travel the shortest route through the router. They are `ServerEndpoint[Any, F]` — "needs no
+    // capability from the server" — and `ServerEndpoint` is contravariant in that parameter, so they
+    // fit into a list typed on `Fs2Streams` that the streaming endpoints need.
+    HealthEndpoints.make[F](deps.readiness, capabilityDocument[F](deps.capabilities, deps.logger)) ++
+      // The literal /clusters/stream must win over /clusters/{clusterId}: "stream" is a valid id.
+      profileRoutes ++
+      ClusterRoutes[F](
+        deps.registry,
+        deps.topology,
+        deps.brokers,
+        deps.principals,
+        deps.rejections,
+        deps.logger,
+        deps.guard
+      ) ++
+      ClusterWriteRoutes[F](
+        deps.write,
+        deps.probe,
+        deps.principals,
+        deps.rejections,
+        deps.logger,
+        deps.guard
+      ) ++
+      UiSettingsRoutes[F](deps.uiSettings, deps.principals, deps.rejections, deps.logger, deps.guard)
 
   /** The cross-cutting chain, outermost first, composed by [[PrincipalInterceptor.serviceInterceptors]]:
     *

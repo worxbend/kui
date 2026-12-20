@@ -65,18 +65,31 @@ object ClusterWriteMapping {
       id: ClusterId,
       version: ProfileVersion,
       request: ClusterWriteRequest
+  ): Either[KuiError, ClusterProfile] =
+    buildProfile(nameOf(id, request.name).as(id), version, request)
+
+  /** Builds the unsaved profile for a connection test, accumulating slug/name errors alongside every other
+    * field violation.
+    */
+  private[api] def profileForProbe(request: ClusterWriteRequest): Either[KuiError, ClusterProfile] =
+    buildProfile(probeNameOf(request.name), ProfileVersion.Static, request)
+
+  private def buildProfile(
+      validatedId: ValidatedNel[FieldError, ClusterId],
+      version: ProfileVersion,
+      request: ClusterWriteRequest
   ): Either[KuiError, ClusterProfile] = {
     val checked = (
       bootstrapOf(request.bootstrapServers),
       securityOf(request.security),
       propertiesOf(request.properties, request.security.verifyHostname),
       tuningOf(request),
-      nameOf(id, request.name)
-    ).mapN((bootstrap, security, properties, admin, _) => (bootstrap, security, properties, admin))
+      validatedId
+    ).mapN((bootstrap, security, properties, admin, id) => (id, bootstrap, security, properties, admin))
 
     checked.toEither
       .leftMap(problems => ApplicationError.Invalid("the cluster is not valid", problems.toList): KuiError)
-      .flatMap { (bootstrap, security, properties, admin) =>
+      .flatMap { case (id, bootstrap, security, properties, admin) =>
         ClusterProfile
           .from(
             id = id,
@@ -210,6 +223,22 @@ object ClusterWriteMapping {
       case Validated.Valid(_) => Nil
       case Validated.Invalid(errors) => errors.toList.flatMap(_.restrictions)
     }
+    val restrictions = slugProblems ++ nameRestrictions(name)
+    if restrictions.isEmpty then Validated.validNel(())
+    else Validated.invalidNel(FieldError(Some("name"), restrictions))
+  }
+
+  private def probeNameOf(name: String): ValidatedNel[FieldError, ClusterId] = {
+    val slugged = kui.config.ClusterConfig.slug(name)
+    val slugProblems = slugged.swap.toOption.toList
+    val restrictions = slugProblems ++ nameRestrictions(name)
+    slugged match {
+      case Right(id) if restrictions.isEmpty => Validated.validNel(id)
+      case _ => Validated.invalidNel(FieldError(Some("name"), restrictions))
+    }
+  }
+
+  private def nameRestrictions(name: String): List[String] = {
     val lengthProblem =
       if name.trim.length > ClusterProfile.MaxDisplayNameLength then
         List(s"must be 1 to ${ClusterProfile.MaxDisplayNameLength} non-blank characters")
@@ -217,10 +246,7 @@ object ClusterWriteMapping {
     val controlProblem =
       if name.exists(isControl) then List("must not contain control characters")
       else Nil
-
-    val restrictions = slugProblems ++ lengthProblem ++ controlProblem
-    if restrictions.isEmpty then Validated.validNel(())
-    else Validated.invalidNel(FieldError(Some("name"), restrictions))
+    lengthProblem ++ controlProblem
   }
 
   private def isControl(c: Char): Boolean = c < ' ' || c == '\u007f'

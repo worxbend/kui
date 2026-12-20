@@ -10,6 +10,8 @@ import sttp.tapir.{AnyEndpoint, Endpoint}
 import kui.alerts.contract.AlertsStreamEndpoint
 import kui.contracts.ErrorEnvelope
 import kui.gateway.api.routing.RbacPreCheck
+import kui.gateway.application.GatewayServices
+import kui.gateway.application.capability.CapabilitySignals
 import kui.gateway.application.client.ServiceClient
 import kui.kernel.ClusterId
 
@@ -24,13 +26,28 @@ import kui.kernel.ClusterId
   */
 object AlertsStreamRoutes {
 
-  val Upstream: String = "alerts"
+  val Upstream: String = GatewayServices.Alerts.value
 
   def apply[F[_]: Async](
       client: ServiceClient[F],
       rbac: RbacPreCheck[F]
   ): List[ServerEndpoint[Fs2Streams[F], F]] =
     List(StreamRelay.route[F, ClusterId](AlertsStreamEndpoint.endpoint[F], client, rbac, Upstream)(identity))
+
+  def apply[F[_]: Async](
+      client: ServiceClient[F],
+      rbac: RbacPreCheck[F],
+      signals: CapabilitySignals[F]
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    List(
+      StreamRelay.route[F, ClusterId](
+        AlertsStreamEndpoint.endpoint[F],
+        client,
+        rbac,
+        Upstream,
+        Some(signals)
+      )(identity)
+    )
 
   /** The service's own stream contract with `/internal/v1` changed to `/api/v1` and the signed principal
     * replaced by the browser request from which the gateway derives one.

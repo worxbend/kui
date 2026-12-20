@@ -15,6 +15,7 @@ import sttp.tapir.server.interceptor.Interceptor
 import kui.cluster.api.{ClusterApi, ClusterStreamEndpoint}
 import kui.cluster.application.{ClusterRegistry, RegistrySnapshot, UiSettingsUseCase}
 import kui.cluster.domain.ClockPort
+import kui.config.StoreConfig
 import kui.contracts.capability.ServiceCapabilities
 import kui.http.ProcessLoggerFactory
 import kui.http.health.ReadinessCheck
@@ -125,19 +126,21 @@ object ClusterWiring {
       )
     } yield ClusterServer(
       routes = ClusterApi.routes[F](
-        bootstrapped.registry,
-        bootstrapped.topology,
-        bootstrapped.brokers,
-        bootstrapped.write,
-        bootstrapped.probe,
-        uiSettings,
-        bootstrapped.capabilities,
-        readiness,
-        principals,
-        rejections,
-        streamInstruments,
-        logger,
-        permissions
+        ClusterApi.Dependencies(
+          registry = bootstrapped.registry,
+          topology = bootstrapped.topology,
+          brokers = bootstrapped.brokers,
+          write = bootstrapped.write,
+          probe = bootstrapped.probe,
+          uiSettings = uiSettings,
+          capabilities = bootstrapped.capabilities,
+          readiness = readiness,
+          principals = principals,
+          rejections = rejections,
+          logger = logger,
+          guard = permissions
+        ),
+        streamInstruments
       ),
       interceptors = interceptors,
       readiness = readiness,
@@ -170,10 +173,14 @@ object ClusterWiring {
   }
 
   /** Which metadata store this deployment has: `kafka`, `file`, or none at all. */
-  def storeModeOf(config: ClusterServiceConfig): String =
-    if config.store.kafka.isDefined then "kafka"
-    else if config.store.dir.isDefined then "file"
+  def storeModeOf(store: StoreConfig): String =
+    if store.kafka.isDefined then "kafka"
+    else if store.dir.isDefined then "file"
     else "none"
+
+  /** Which metadata store this deployment has: `kafka`, `file`, or none at all. */
+  def storeModeOf(config: ClusterServiceConfig): String =
+    storeModeOf(config.store)
 
   /** The domain's clock port, over the effect's own clock. */
   def clock[F[_]: Clock]: ClockPort[F] = new ClockPort[F] {

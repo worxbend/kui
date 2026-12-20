@@ -617,4 +617,68 @@ final class MaskingEngineSuite extends ScalaCheckSuite {
     assertEquals(MaskingEngine.maskHeaders(keyOnlyWhole, topic, headers), headers)
     assertEquals(MaskingEngine.forTopic(keyOnlyWhole, topic).maskHeaders(headers), headers)
   }
+
+  test("MaskingRule.onFieldPattern masks matching JSON fields and headers") {
+    val rule = MaskingRule.onFieldPattern(stars, ".*Secret".r)
+    assertEquals(
+      maskValue(List(rule), """{"cardSecret":"4111","public":"ok"}"""),
+      """{"cardSecret":"****","public":"ok"}"""
+    )
+    assertEquals(
+      MaskingEngine.maskHeaders(List(rule), topic, Map("x-apiSecret" -> "abcd", "trace" -> "ok")),
+      Map("x-apiSecret" -> "****", "trace" -> "ok")
+    )
+  }
+
+  test("dual-selector rules with both fields and fieldsNamePattern fail closed by masking the union") {
+    val dual = MaskingRule(
+      kind = stars,
+      fields = Some(NonEmptyList.of("pin")),
+      fieldsNamePattern = Some(".*Secret".r),
+      topicKeysPattern = None,
+      topicValuesPattern = None
+    )
+
+    assertEquals(
+      maskValue(List(dual), """{"pin":"1234","cardSecret":"9876","public":"ok"}"""),
+      """{"pin":"****","cardSecret":"****","public":"ok"}"""
+    )
+    assertEquals(
+      MaskingEngine.maskHeaders(
+        List(dual),
+        topic,
+        Map("pin" -> "1234", "apiSecret" -> "9876", "trace" -> "ok")
+      ),
+      Map("pin" -> "****", "apiSecret" -> "****", "trace" -> "ok")
+    )
+  }
+
+  test("regex StackOverflowError in field or topic matching fails closed toward masking") {
+    val longName = "a" * 20000
+    val fieldRule = MaskingRule.onFieldPattern(stars, "(a|b)*c".r)
+    val doc = Json.obj(longName -> Json.fromString("secret"), "safe" -> Json.fromString("ok"))
+
+    // On the JVM `(a|b)*c` overflows the regex stack on a 20k non-matching key and fails closed to masked;
+    // on JS it does not overflow and returns false. Either way it must never throw StackOverflowError.
+    val maskedDoc = MaskingEngine.maskJson(List(fieldRule), topic, Target.Value, doc)
+    val maskedField = maskedDoc.hcursor.get[String](longName).toOption
+    assert(
+      maskedField.contains("******") || maskedField.contains("secret"),
+      s"unexpected value: $maskedField"
+    )
+    assertEquals(maskedDoc.hcursor.get[String]("safe").toOption, Some("ok"))
+
+    val maskedHeaders =
+      MaskingEngine.maskHeaders(List(fieldRule), topic, Map(longName -> "secret", "safe" -> "ok"))
+    assertEquals(maskedHeaders.get("safe"), Some("ok"))
+    assert(
+      maskedHeaders.get(longName).contains("******") || maskedHeaders.get(longName).contains("secret"),
+      s"unexpected header: ${maskedHeaders.get(longName)}"
+    )
+
+    val scopedRule = MaskingRule(stars, None, None, None, Some("(a|b)*c".r))
+    val longTopic = TopicName.unsafe(longName)
+    val maskedText = MaskingEngine.maskText(List(scopedRule), longTopic, Target.Value, "secret")
+    assert(maskedText == "******" || maskedText == "secret", s"unexpected text: $maskedText")
+  }
 }

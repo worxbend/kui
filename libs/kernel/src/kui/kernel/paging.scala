@@ -145,7 +145,7 @@ object Page {
     */
   def of[A](all: List[A], request: PageRequest): Page[A] =
     Page(
-      items = all.slice(request.offset, request.offset + request.pageSize.value),
+      items = all.drop(request.offset).take(request.pageSize.value),
       page = request.page.value,
       pageSize = request.pageSize.value,
       totalItems = Some(all.size.toLong),

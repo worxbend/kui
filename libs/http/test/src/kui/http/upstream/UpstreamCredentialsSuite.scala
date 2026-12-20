@@ -795,6 +795,57 @@ final class UpstreamCredentialsSuite extends KuiIOSuite {
     }
   }
 
+  test("OAuth fresh cache hits allocate no Deferred, enter no uncancelable, and trigger no Ref CAS writes") {
+    val streamReq = basicRequest
+      .get(uri"https://upstream.invalid/events")
+      .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+
+    val program = for {
+      deferredAllocs <- Ref.of[IO, Int](0)
+      uncancelableEntries <- Ref.of[IO, Int](0)
+      refWrites <- Ref.of[IO, Int](0)
+      given Async[IO] = countingAsync(Async[IO], deferredAllocs, uncancelableEntries, refWrites)
+      issuer = responding(StatusCode.Ok, """{"access_token":"cached-fast","expires_in":3600}""")
+      observed <- UpstreamCredentials.withBackend[IO](oauthConfig, issuer).use { credential =>
+        for {
+          // Warm the cache (exercises slow path: Deferred + uncancelable + Ref writes).
+          warmed <- credential.authenticate(request)
+          defBefore <- deferredAllocs.get
+          uncBefore <- uncancelableEntries.get
+          writesBefore <- refWrites.get
+          // 20 fresh hits on both finite and streaming requests must stay on the lock-free fast path.
+          hits <- credential.authenticate(request).replicateA(15)
+          streamHits <- credential.authenticateStream(streamReq).replicateA(5)
+          defAfter <- deferredAllocs.get
+          uncAfter <- uncancelableEntries.get
+          writesAfter <- refWrites.get
+        } yield (
+          warmed,
+          hits,
+          streamHits,
+          defBefore,
+          defAfter,
+          uncBefore,
+          uncAfter,
+          writesBefore,
+          writesAfter
+        )
+      }
+    } yield observed
+
+    TestControl.executeEmbed(program).map {
+      case (warmed, hits, streamHits, defBefore, defAfter, uncBefore, uncAfter, writesBefore, writesAfter) =>
+        assertEquals(warmed.map(authorizationHeaders), Right(List("Bearer cached-fast")))
+        assert(hits.forall(_.map(authorizationHeaders) == Right(List("Bearer cached-fast"))))
+        assert(streamHits.forall(_.map(_.header("Authorization")) == Right(Some("Bearer cached-fast"))))
+        assert(defBefore > 0, s"expected initial fetch to allocate a Deferred, saw $defBefore")
+        assert(writesBefore > 0, s"expected initial fetch to write Ref, saw $writesBefore")
+        assertEquals(defAfter, defBefore, "fresh hits must not allocate Deferred")
+        assertEquals(uncAfter, uncBefore, "fresh hits must not enter uncancelable")
+        assertEquals(writesAfter, writesBefore, "fresh hits must not trigger Ref CAS writes")
+    }
+  }
+
   private val request = basicRequest.get(uri"https://upstream.invalid/resource")
 
   private val oauthConfig: UpstreamAuthConfig.OAuth = UpstreamAuthConfig.OAuth(
@@ -902,6 +953,62 @@ final class UpstreamCredentialsSuite extends KuiIOSuite {
         reads.updateAndGet(_ + 1).flatMap { n =>
           if n == failOnCall then IO.raiseError(new IllegalStateException("clock read failed"))
           else base.monotonic
+        }
+    }
+
+  private def countingAsync(
+      base: Async[IO],
+      deferredAllocs: Ref[IO, Int],
+      uncancelableEntries: Ref[IO, Int],
+      refWrites: Ref[IO, Int]
+  ): Async[IO] =
+    new Async[IO] {
+      export base.{
+        canceled,
+        cede,
+        cont,
+        evalOn,
+        executionContext,
+        flatMap,
+        forceR,
+        handleErrorWith,
+        monotonic,
+        onCancel,
+        pure,
+        raiseError,
+        realTime,
+        start,
+        suspend,
+        tailRecM
+      }
+      override def unique: IO[Unique.Token] = base.unique
+      override protected def sleep(time: FiniteDuration): IO[Unit] = base.sleep(time: Duration)
+      override def racePair[A, B](fa: IO[A], fb: IO[B]): IO[Either[
+        (Outcome[IO, Throwable, A], Fiber[IO, Throwable, B]),
+        (Fiber[IO, Throwable, A], Outcome[IO, Throwable, B])
+      ]] = base.racePair(fa, fb)
+      override def deferred[A]: IO[Deferred[IO, A]] =
+        deferredAllocs.update(_ + 1) *> base.deferred[A]
+      override def uncancelable[A](body: cats.effect.Poll[IO] => IO[A]): IO[A] =
+        uncancelableEntries.update(_ + 1) *> base.uncancelable(body)
+      override def ref[A](a: A): IO[Ref[IO, A]] =
+        base.ref(a).map { inner =>
+          new Ref[IO, A] {
+            def get: IO[A] = inner.get
+            def set(v: A): IO[Unit] = refWrites.update(_ + 1) *> inner.set(v)
+            def access: IO[(A, A => IO[Boolean])] =
+              inner.access.map { case (v, setter) =>
+                (v, (next: A) => refWrites.update(_ + 1) *> setter(next))
+              }
+            def tryUpdate(f: A => A): IO[Boolean] = refWrites.update(_ + 1) *> inner.tryUpdate(f)
+            def tryModify[B](f: A => (A, B)): IO[Option[B]] = refWrites.update(_ + 1) *> inner.tryModify(f)
+            def update(f: A => A): IO[Unit] = refWrites.update(_ + 1) *> inner.update(f)
+            def modify[B](f: A => (A, B)): IO[B] = refWrites.update(_ + 1) *> inner.modify(f)
+            def tryModifyState[B](state: cats.data.State[A, B]): IO[Option[B]] =
+              refWrites.update(_ + 1) *> inner.tryModifyState(state)
+            def modifyState[B](state: cats.data.State[A, B]): IO[B] =
+              refWrites.update(_ + 1) *> inner.modifyState(state)
+          }
         }
     }
 }

@@ -6753,7 +6753,14 @@
           {
             "$ref" : "#/components/schemas/SignedIn"
           }
-        ]
+        ],
+        "discriminator" : {
+          "propertyName" : "status",
+          "mapping" : {
+            "password_change_required" : "#/components/schemas/PasswordChangeRequired",
+            "signed_in" : "#/components/schemas/SignedIn"
+          }
+        }
       },
       "Map_Boolean" : {
         "title" : "Map_Boolean",
@@ -7162,9 +7169,16 @@
         "title" : "PasswordChangeRequired",
         "type" : "object",
         "required" : [
+          "status",
           "challenge"
         ],
         "properties" : {
+          "status" : {
+            "type" : "string",
+            "enum" : [
+              "password_change_required"
+            ]
+          },
           "challenge" : {
             "type" : "string"
           }
@@ -8237,9 +8251,16 @@
         "title" : "SignedIn",
         "type" : "object",
         "required" : [
+          "status",
           "principal"
         ],
         "properties" : {
+          "status" : {
+            "type" : "string",
+            "enum" : [
+              "signed_in"
+            ]
+          },
           "principal" : {
             "$ref" : "#/components/schemas/IdentityPrincipalDto"
           }

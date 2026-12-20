@@ -9,6 +9,8 @@ import sttp.tapir.{AnyEndpoint, Endpoint}
 
 import kui.contracts.ErrorEnvelope
 import kui.gateway.api.routing.RbacPreCheck
+import kui.gateway.application.GatewayServices
+import kui.gateway.application.capability.CapabilitySignals
 import kui.gateway.application.client.ServiceClient
 import kui.kernel.ClusterId
 import kui.ksql.contract.KsqlStreamEndpoint
@@ -42,7 +44,7 @@ import kui.ksql.contract.KsqlStreamEndpoint
 object KsqlStreamRoutes {
 
   /** The upstream this relay reports as unreachable when a stream dies without saying why. */
-  val Upstream: String = "ksql"
+  val Upstream: String = GatewayServices.Ksql.value
 
   def apply[F[_]: Async](
       client: ServiceClient[F],
@@ -50,6 +52,21 @@ object KsqlStreamRoutes {
   ): List[ServerEndpoint[Fs2Streams[F], F]] =
     List(
       StreamRelay.route[F, (ClusterId, String)](KsqlStreamEndpoint.endpoint[F], client, rbac, Upstream)(_._1)
+    )
+
+  def apply[F[_]: Async](
+      client: ServiceClient[F],
+      rbac: RbacPreCheck[F],
+      signals: CapabilitySignals[F]
+  ): List[ServerEndpoint[Fs2Streams[F], F]] =
+    List(
+      StreamRelay.route[F, (ClusterId, String)](
+        KsqlStreamEndpoint.endpoint[F],
+        client,
+        rbac,
+        Upstream,
+        Some(signals)
+      )(_._1)
     )
 
   /** The service's own stream contract with `/internal/v1` changed to `/api/v1` and the signed principal

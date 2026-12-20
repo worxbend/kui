@@ -8,9 +8,10 @@ import cats.effect.kernel.Temporal
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
 
-import kui.kernel.error.{ApplicationError, KuiError}
+import kui.kernel.error.{ApplicationError, InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, TopicName}
 import kui.security.Principal
+import kui.security.audit.MutationAuditPolicy
 import kui.topic.domain.*
 
 /** A plan, and the token that authorises applying exactly it (ADR-045). */
@@ -181,20 +182,30 @@ object TopicAdminUseCase {
               // failed.
               admin
                 .detail(cluster, spec.name)
+                .attempt
                 .flatMap {
-                  case Right(detail) =>
+                  case Right(Right(detail)) =>
                     CreatedTopic(
                       cluster,
                       spec.name,
                       Some(detail.summary.partitionCount),
                       detail.summary.replicationFactor
                     ).pure[F]
-                  case Left(error) =>
+                  case Right(Left(error)) =>
                     logger
                       .warn(context(cluster, spec.name))(
                         s"post-create detail read-back failed (${error.getClass.getSimpleName}: " +
                           s"${error.message}); returning requested values"
                       )
+                      .handleError(_ => ())
+                      .as(CreatedTopic(cluster, spec.name, spec.partitions, None))
+                  case Left(failure) =>
+                    logger
+                      .warn(context(cluster, spec.name))(
+                        "post-create detail read-back failed " +
+                          s"(${MutationAuditPolicy.describeThrowable(failure)}); returning requested values"
+                      )
+                      .handleError(_ => ())
                       .as(CreatedTopic(cluster, spec.name, spec.partitions, None))
                 }
                 .map(_.asRight[KuiError])
@@ -232,20 +243,38 @@ object TopicAdminUseCase {
           .flatMap {
             case Left(error) => error.asLeft[Either[KuiError, TopicConfigView]].pure[F]
             case Right(_) =>
-              admin.config(cluster, topic).flatMap {
-                case Right(view) => view.asRight[KuiError].asRight[KuiError].pure[F]
-                // The change was made. Failing the response now would tell the operator their edit did
-                // not happen, which is false and would have them make it a second time. Surface the
-                // read-back failure inside `Right(Left(_))` so section-based routes can render
-                // `Section.Unavailable` instead of fabricating an empty configuration view.
-                case Left(error) =>
-                  logger
-                    .warn(context(cluster, topic))(
-                      s"post-alter config read-back failed (${error.getClass.getSimpleName}: " +
-                        s"${error.message}); returning unavailable configuration view"
-                    )
-                    .as(toKui(error).asLeft[TopicConfigView].asRight[KuiError])
-              }
+              admin
+                .config(cluster, topic)
+                .attempt
+                .flatMap {
+                  case Right(Right(view)) => view.asRight[KuiError].asRight[KuiError].pure[F]
+                  // The change was made. Failing the response now would tell the operator their edit did
+                  // not happen, which is false and would have them make it a second time. Surface the
+                  // read-back failure inside `Right(Left(_))` so section-based routes can render
+                  // `Section.Unavailable` instead of fabricating an empty configuration view.
+                  case Right(Left(error)) =>
+                    logger
+                      .warn(context(cluster, topic))(
+                        s"post-alter config read-back failed (${error.getClass.getSimpleName}: " +
+                          s"${error.message}); returning unavailable configuration view"
+                      )
+                      .handleError(_ => ())
+                      .as(toKui(error).asLeft[TopicConfigView].asRight[KuiError])
+                  case Left(failure) =>
+                    val described = MutationAuditPolicy.describeThrowable(failure)
+                    logger
+                      .warn(context(cluster, topic))(
+                        s"post-alter config read-back failed ($described); " +
+                          "returning unavailable configuration view"
+                      )
+                      .handleError(_ => ())
+                      .as(
+                        InfrastructureError
+                          .Unreachable("kafka", described)
+                          .asLeft[TopicConfigView]
+                          .asRight[KuiError]
+                      )
+                }
           }
 
       // ---------------------------------------------------------------------------------- partitions

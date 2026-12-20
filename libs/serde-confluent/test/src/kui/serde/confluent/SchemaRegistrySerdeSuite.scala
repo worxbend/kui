@@ -158,6 +158,30 @@ final class SchemaRegistrySerdeSuite extends KuiIOSuite {
     } yield assertEquals(result.map(_.text), Right("""{"unexpected":true}"""))
   }
 
+  test("a JSON Schema record with invalid UTF-8 fails decoding while valid multi-byte and U+FFFD succeed") {
+    val schemaIdWithHighBit = RegistrySchema(128, SchemaType.Json, jsonSchema.definition)
+    val invalidUtf8Body =
+      """{"name":"""".getBytes("UTF-8") ++ Array[Byte](0xc3.toByte, 0x28.toByte) ++ """"}""".getBytes("UTF-8")
+    val multibyteBody = """{"name":"Łódź € 中 🚀"}""".getBytes("UTF-8")
+    val validReplacementBody =
+      """{"name":"""".getBytes("UTF-8") ++
+        Array[Byte](0xef.toByte, 0xbf.toByte, 0xbd.toByte) ++
+        """"}""".getBytes("UTF-8")
+
+    for {
+      calls <- Ref.of[IO, Int](0)
+      reg = fake(Map(12 -> jsonSchema, 128 -> schemaIdWithHighBit), Map.empty, calls)
+      invalidResult <- decode(reg, WireFormat.frame(12, invalidUtf8Body))
+      multibyteResult <- decode(reg, WireFormat.frame(128, multibyteBody))
+      replacementResult <- decode(reg, WireFormat.frame(128, validReplacementBody))
+    } yield {
+      assert(invalidResult.isLeft, s"expected invalid UTF-8 decode failure, got $invalidResult")
+      assert(invalidResult.left.exists(_.cause.contains("not valid UTF-8")), invalidResult.toString)
+      assertEquals(multibyteResult.map(_.text), Right("""{"name":"Łódź € 中 🚀"}"""))
+      assertEquals(replacementResult.map(_.text), Right("{\"name\":\"\uFFFD\"}"))
+    }
+  }
+
   /** A parsed-schema cache that counts the loads it actually runs, and refuses `get`/`put` outright: the
     * serde must read through `getOrLoad`, which is the only path that coalesces concurrent misses.
     */

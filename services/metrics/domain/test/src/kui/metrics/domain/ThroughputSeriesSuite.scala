@@ -2,7 +2,8 @@ package kui.metrics.domain
 
 import java.time.Instant
 
-import munit.FunSuite
+import munit.ScalaCheckSuite
+import org.scalacheck.{Gen, Prop}
 
 /** The bucket fold, which is the one place in this service where a wrong answer reaches a screen without
   * anything failing.
@@ -11,7 +12,7 @@ import munit.FunSuite
   * quiet hour drawn as a gap, an axis that shifts between two polls, or a spike that stands for five minutes
   * because it happened to be the last sample in them.
   */
-final class ThroughputSeriesSuite extends FunSuite {
+final class ThroughputSeriesSuite extends ScalaCheckSuite {
 
   private val step = ThroughputRange.Last24Hours.step.toSeconds
 
@@ -26,6 +27,20 @@ final class ThroughputSeriesSuite extends FunSuite {
     */
   private def bytesOnly(at: Instant, bytesIn: Double): ThroughputSample =
     ThroughputSample(at, Some(bytesIn), Some(bytesIn * 2), None)
+
+  private val genRange: Gen[ThroughputRange] = Gen.oneOf(ThroughputRange.All)
+
+  private val genEpochSecond: Gen[Long] = Gen.chooseNum(1_000_000_000L, 2_000_000_000L)
+
+  private val genDoubleWithNonFinite: Gen[Double] =
+    Gen.frequency(
+      6 -> Gen.chooseNum(-1e6d, 1e6d),
+      1 -> Gen.const(0.0d),
+      1 -> Gen.const(Double.NaN),
+      1 -> Gen.const(Double.PositiveInfinity),
+      1 -> Gen.const(Double.NegativeInfinity),
+      1 -> Gen.oneOf(Double.MaxValue, -Double.MaxValue, Double.MinPositiveValue)
+    )
 
   test("a non-finite rate is not averaged into its bucket") {
     val endingAt = at(step * 100)
@@ -158,6 +173,136 @@ final class ThroughputSeriesSuite extends FunSuite {
         s"${range.wire}'s step does not divide its window"
       )
       assert(range.bucketCount > 0)
+    }
+  }
+
+  property("Bucketing.floorTo is idempotent, aligned to stepSeconds, and brackets the input instant") {
+    Prop.forAll(genEpochSecond, Gen.chooseNum(0, 999_999_999), Gen.oneOf(60L, 300L, 1800L, 3600L)) {
+      (epochSec, nanos, stepSec) =>
+        val instant = Instant.ofEpochSecond(epochSec, nanos.toLong)
+        val floored = Bucketing.floorTo(instant, stepSec)
+
+        assertEquals(Bucketing.floorTo(floored, stepSec), floored)
+        assertEquals(Math.floorMod(floored.getEpochSecond, stepSec), 0L)
+        assertEquals(floored.getNano, 0)
+        assert(!floored.isAfter(instant))
+        assert(instant.isBefore(floored.plusSeconds(stepSec)))
+    }
+  }
+
+  property("Bucketing.mean ignores non-finite values and stays finite within [min, max]") {
+    val genBoundedFinite: Gen[List[Double]] =
+      Gen.listOfN(12, Gen.chooseNum(-1e6d, 1e6d)).flatMap(xs => Gen.chooseNum(0, xs.size).map(xs.take))
+    val genNonFinite: Gen[List[Double]] =
+      Gen
+        .listOfN(6, Gen.oneOf(Double.NaN, Double.PositiveInfinity, Double.NegativeInfinity))
+        .flatMap(xs => Gen.chooseNum(0, xs.size).map(xs.take))
+
+    Prop.forAll(genBoundedFinite, genNonFinite) { (finite, noise) =>
+      val mixed = noise ++ finite ++ noise
+      val result = Bucketing.mean(mixed)
+
+      if finite.isEmpty then assertEquals(result, None)
+      else {
+        val value = result.getOrElse(fail(s"expected finite mean for $mixed"))
+        assert(value.isFinite)
+        assert(value >= finite.min - 1e-6d && value <= finite.max + 1e-6d, clue((value, finite)))
+      }
+    }
+  }
+
+  property(
+    "Bucketing.worst ignores non-finite values, returns the exact finite maximum, and is order-independent"
+  ) {
+    val genValues: Gen[List[Double]] =
+      Gen.listOfN(15, genDoubleWithNonFinite).flatMap(xs => Gen.chooseNum(0, xs.size).map(xs.take))
+
+    Prop.forAll(genValues) { values =>
+      val finite = values.filter(_.isFinite)
+      val result = Bucketing.worst(values)
+      val reversed = Bucketing.worst(values.reverse)
+
+      assertEquals(result, reversed)
+      if finite.isEmpty then assertEquals(result, None)
+      else {
+        val expected = finite.max
+        assertEquals(result, Some(expected))
+        assert(result.forall(_.isFinite))
+      }
+    }
+  }
+
+  property("Bucketing.over enforces window bounds, exact step spacing, and sample permutation invariance") {
+    val genOffsetAndValue: Gen[(Long, Double)] =
+      for {
+        offset <- Gen.chooseNum(-86400L * 8L, 86400L)
+        value <- Gen.chooseNum(0.0d, 10000.0d)
+      } yield (offset, value)
+
+    val genSamples: Gen[List[(Long, Double)]] =
+      Gen.listOfN(20, genOffsetAndValue).flatMap(xs => Gen.chooseNum(0, xs.size).map(xs.take))
+
+    Prop.forAll(genRange, genEpochSecond, genSamples) { (range, endSec, offsets) =>
+      val endingAt = Instant.ofEpochSecond(endSec)
+      val stepSec = range.step.toSeconds
+      val samples = offsets.map { case (offset, v) => (endingAt.plusSeconds(offset), v) }
+
+      val forward = Bucketing.over[(Instant, Double), (Instant, Option[Double])](
+        range,
+        endingAt,
+        samples,
+        _._1
+      )((start, inBucket) => (start, Bucketing.worst(inBucket.map(_._2))))
+
+      val reversed = Bucketing.over[(Instant, Double), (Instant, Option[Double])](
+        range,
+        endingAt,
+        samples.reverse,
+        _._1
+      )((start, inBucket) => (start, Bucketing.worst(inBucket.map(_._2))))
+
+      val from = forward._1
+      val to = forward._2
+      val buckets = forward._3
+
+      assertEquals(forward, reversed)
+      assertEquals(buckets.size, range.bucketCount)
+      assertEquals(to.getEpochSecond - from.getEpochSecond, range.window.toSeconds)
+      assertEquals(buckets.headOption.map(_._1), Some(from))
+      assert(
+        buckets.zip(buckets.drop(1)).forall { case ((a, _), (b, _)) =>
+          b.getEpochSecond - a.getEpochSecond == stepSec
+        }
+      )
+
+      val inWindowCount = samples.count { case (t, _) => !t.isBefore(from) && t.isBefore(to) }
+      val totalInBuckets = Bucketing
+        .over[(Instant, Double), Int](range, endingAt, samples, _._1)((_, inBucket) => inBucket.size)
+        ._3
+        .sum
+      assertEquals(totalInBuckets, inWindowCount)
+    }
+  }
+
+  property("RecordSizeReading.from produces only finite means and guards zero/negative/non-finite inputs") {
+    val genOptRate: Gen[Option[Double]] =
+      Gen.frequency(1 -> Gen.const(None), 4 -> genDoubleWithNonFinite.map(Some(_)))
+
+    Prop.forAll(genOptRate, genOptRate) { (bytesOpt, recordsOpt) =>
+      val reading = RecordSizeReading.from(bytesOpt, recordsOpt)
+
+      assertEquals(reading.bytesInPerSecond, bytesOpt)
+      assertEquals(reading.recordsPerSecond, recordsOpt)
+      assert(reading.meanBytes.forall(_.isFinite))
+
+      val expectedDefined =
+        (bytesOpt, recordsOpt) match {
+          case (Some(b), Some(r)) if b.isFinite && r.isFinite && r > 0.0d => (b / r).isFinite
+          case _ => false
+        }
+
+      assertEquals(reading.meanBytes.isDefined, expectedDefined)
+      assertEquals(reading.isEmpty, bytesOpt.isEmpty && recordsOpt.isEmpty)
     }
   }
 }

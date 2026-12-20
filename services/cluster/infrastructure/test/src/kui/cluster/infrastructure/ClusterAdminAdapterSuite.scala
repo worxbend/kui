@@ -2,12 +2,15 @@ package kui.cluster.infrastructure
 
 import cats.data.NonEmptyList
 import cats.effect.{IO, Resource}
+import io.opentelemetry.api.common.AttributeKey
+import io.opentelemetry.api.trace.SpanKind
+import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
 
 import kui.cluster.domain.{ClusterAdmin as ClusterAdminPort, ClusterProfile, ControllerMode}
 import kui.kafka.admin as adm
 import kui.kernel.BrokerId
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError}
-import kui.observability.Telemetry
+import kui.observability.{MetricNames, Telemetry}
 import kui.testkit.fakes.FakeStructuredLogger
 
 /** `ClusterAdminContract` against a stubbed `libs/kafka`, plus the cases a live cluster cannot be asked to
@@ -202,6 +205,7 @@ final class ClusterAdminAdapterSuite extends ClusterAdminContract {
         assertEquals(result, Left(ApplicationError.Unsupported("broker configuration")))
         assertEquals(events.filter(_.startsWith("invalidate")), Nil)
         val warnings = entries.filter(_.level == "warn")
+        assertEquals(warnings.size, 1, s"downgrade must log exactly one warning, got $warnings")
         assert(
           warnings.exists(entry =>
             entry.message.contains("broker configs unavailable") &&
@@ -209,6 +213,90 @@ final class ClusterAdminAdapterSuite extends ClusterAdminContract {
           ),
           s"expected downgradeNoted warning, got $warnings"
         )
+      }
+    }
+  }
+
+  test("forbiddenLogDirsLogsExactlyOneDowngradeWarning") {
+    val refused = Left(ApplicationError.Forbidden("describeLogDirs is forbidden"))
+    val resource =
+      for {
+        stub <- Resource.eval(StubKafkaClusterAdmin(logDirs = refused))
+        pool <- Resource.eval(RecordingAdminPool())
+        logger <- Resource.eval(FakeStructuredLogger[IO])
+        clients <- ClusterAdminClients.resource[IO](pool, logger)
+        adapter <- Resource.eval(
+          ClusterAdminAdapter.create[IO](
+            stub,
+            new KafkaPartitionSweeper[IO](pool, logger),
+            clients,
+            Telemetry.noop[IO],
+            logger
+          )
+        )
+      } yield (adapter, logger)
+
+    resource.use { case (adapter, logger) =>
+      for {
+        result <- adapter.describeLogDirs(profile, NonEmptyList.of(BrokerId.unsafe(1)))
+        entries <- logger.entries
+      } yield {
+        assertEquals(result.left.map(_.code), Left(ErrorCode.Forbidden))
+        val warnings = entries.filter(_.level == "warn")
+        assertEquals(warnings.size, 1, s"downgrade must log exactly one warning, got $warnings")
+        assert(
+          warnings.head.message.contains("log dirs unavailable") &&
+            warnings.head.message.contains(ErrorCode.Forbidden.wire),
+          warnings.toString
+        )
+      }
+    }
+  }
+
+  test("capabilitiesRecordsClientSpanWithOutcomeForSuccessAndFailure") {
+    val clusterAttr = AttributeKey.stringKey(MetricNames.Attr.Cluster)
+    val operationAttr = AttributeKey.stringKey("kui.kafka.operation")
+    val outcomeAttr = AttributeKey.stringKey(MetricNames.Attr.Outcome)
+
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      val telemetry = Telemetry.fromProviders(testkit.tracerProvider, testkit.meterProvider)
+      def adapterWith(stub: adm.ClusterAdmin[IO]): Resource[IO, ClusterAdminPort[IO]] =
+        for {
+          pool <- Resource.eval(RecordingAdminPool())
+          logger <- Resource.eval(FakeStructuredLogger[IO])
+          clients <- ClusterAdminClients.resource[IO](pool, logger)
+          adapter <- Resource.eval(
+            ClusterAdminAdapter.create[IO](
+              stub,
+              new KafkaPartitionSweeper[IO](pool, logger),
+              clients,
+              telemetry,
+              logger
+            )
+          )
+        } yield adapter
+
+      for {
+        okStub <- StubKafkaClusterAdmin()
+        _ <- adapterWith(okStub).use(_.capabilities(profile))
+        failStub <- StubKafkaClusterAdmin(capabilities = IO.raiseError(new RuntimeException("boom")))
+        _ <- adapterWith(failStub).use(_.capabilities(profile))
+        spans <- testkit.finishedSpans
+      } yield {
+        assertEquals(
+          spans.map(_.getName),
+          List("kui.cluster.admin.capabilities", "kui.cluster.admin.capabilities")
+        )
+        assertEquals(spans.map(_.getKind), List(SpanKind.CLIENT, SpanKind.CLIENT))
+        assertEquals(
+          spans.map(_.getAttributes.get(clusterAttr)),
+          List(profile.id.value, profile.id.value)
+        )
+        assertEquals(
+          spans.map(_.getAttributes.get(operationAttr)),
+          List(ClusterAdminAdapter.Operations.Capabilities, ClusterAdminAdapter.Operations.Capabilities)
+        )
+        assertEquals(spans.map(_.getAttributes.get(outcomeAttr)), List("ok", "unprobed"))
       }
     }
   }

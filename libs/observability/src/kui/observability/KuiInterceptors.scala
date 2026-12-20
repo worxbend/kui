@@ -1,10 +1,14 @@
 package kui.observability
 
+import java.util.concurrent.ConcurrentHashMap
+
+import scala.compiletime.asMatchable
+
 import cats.effect.kernel.Async
 import cats.syntax.all.*
-import org.typelevel.otel4s.Attribute
 import org.typelevel.otel4s.metrics.{Histogram, Meter}
 import org.typelevel.otel4s.trace.Tracer
+import org.typelevel.otel4s.{Attribute, Attributes}
 import sttp.model.Header
 import sttp.tapir.AnyEndpoint
 import sttp.tapir.model.ServerRequest
@@ -77,15 +81,17 @@ object KuiInterceptors {
       telemetry: Telemetry[F],
       serviceName: String
   ): F[List[Interceptor[F]]] = {
-    val instrumentation = s"kui.${contextOf(serviceName)}"
+    val context = contextOf(serviceName)
+    val instrumentation = s"kui.$context"
+    val endpointCache = new EndpointMetaCache(serviceName, s"kui.$context.")
 
     for {
       tracer <- telemetry.tracer(instrumentation)
       meter <- telemetry.meter(instrumentation)
-      duration <- httpServerDuration[F](meter, serviceName)
+      duration <- httpServerDurationWithCache[F](meter, endpointCache)
     } yield List(
       correlationInterceptor[F],
-      Otel4sTracing(tracingConfig[F](tracer, serviceName)),
+      Otel4sTracing(tracingConfig[F](tracer, endpointCache)),
       new MetricsRequestInterceptor[F](List(duration), Seq.empty)
     )
   }
@@ -132,14 +138,17 @@ object KuiInterceptors {
   // Tracing
   // ---------------------------------------------------------------------------------------------
 
-  private def tracingConfig[F[_]](tracer: Tracer[F], serviceName: String): Otel4sTracingConfig[F] =
+  private def tracingConfig[F[_]](
+      tracer: Tracer[F],
+      endpointCache: EndpointMetaCache
+  ): Otel4sTracingConfig[F] =
     Otel4sTracingConfig(
       tracer = tracer,
       spanNameFromEndpointAndAttributes = (request, endpoint) => {
         val base = Otel4sTracingConfig.Defaults.requestAttributes(request)
         val attributes =
           correlationIdOf(request).fold(base)(id => base + Attribute(ContextKeys.CorrelationId, id))
-        (spanName(serviceName, endpoint), attributes)
+        (endpointCache.get(endpoint).spanName, attributes)
       }
     )
 
@@ -183,9 +192,16 @@ object KuiInterceptors {
   def httpServerDuration[F[_]: Async](
       meter: Meter[F],
       serviceName: String
-  ): F[Metric[F, Histogram[F, Double]]] = {
-    val serviceAttr = Attribute(MetricNames.Attr.Service, serviceName)
+  ): F[Metric[F, Histogram[F, Double]]] =
+    httpServerDurationWithCache[F](
+      meter,
+      new EndpointMetaCache(serviceName, s"kui.${contextOf(serviceName)}.")
+    )
 
+  private def httpServerDurationWithCache[F[_]: Async](
+      meter: Meter[F],
+      endpointCache: EndpointMetaCache
+  ): F[Metric[F, Histogram[F, Double]]] =
     meter
       .histogram[Double](MetricNames.HttpServerDuration)
       .withUnit("s")
@@ -198,39 +214,105 @@ object KuiInterceptors {
             Async[F].monotonic.map { startedAt =>
               EndpointMetric[F]()
                 .onResponseHeaders((endpoint, response) =>
-                  record(instrument, serviceAttr, endpoint, response.code.code, startedAt)
+                  record(instrument, endpointCache, endpoint, response.code.code, startedAt)
                 )
                 // An exception that escaped the endpoint still took time, and it is the case an
                 // operator most wants in the histogram. Without this the p99 would improve every
                 // time the service broke.
-                .onException((endpoint, _) => record(instrument, serviceAttr, endpoint, 500, startedAt))
+                .onException((endpoint, _) => record(instrument, endpointCache, endpoint, 500, startedAt))
             }
         )
       }
-  }
 
   private def record[F[_]: Async](
       histogram: Histogram[F, Double],
-      serviceAttr: Attribute[String],
+      endpointCache: EndpointMetaCache,
       endpoint: AnyEndpoint,
       status: Int,
       startedAt: scala.concurrent.duration.FiniteDuration
-  ): F[Unit] =
-    if isUnmeasuredOperation(endpoint) then Async[F].unit
+  ): F[Unit] = {
+    val meta = endpointCache.get(endpoint)
+    if !meta.measured then Async[F].unit
     else {
-      val route = routeLabel(endpoint)
+      val attributes =
+        if status == 200 then meta.okAttrs
+        else Attributes(endpointCache.serviceAttr, meta.routeAttr, statusAttr(status))
 
-      if isUnmeasuredRoute(route) then Async[F].unit
-      else
-        Async[F].monotonic.flatMap { endedAt =>
-          histogram.record(
-            math.max(0L, (endedAt - startedAt).toNanos).toDouble / 1e9,
-            serviceAttr,
-            Attribute(MetricNames.Attr.Route, route),
-            Attribute(MetricNames.Attr.Status, status.toLong)
-          )
-        }
+      Async[F].monotonic.flatMap { endedAt =>
+        histogram.record(
+          math.max(0L, (endedAt - startedAt).toNanos).toDouble / 1e9,
+          attributes
+        )
+      }
     }
+  }
+
+  private val MaxCachedEndpoints: Int = 1024
+  private val MinCachedStatus: Int = 100
+  private val MaxCachedStatus: Int = 599
+
+  private val StatusAttributes: Array[Attribute[Long]] =
+    Array.tabulate(MaxCachedStatus - MinCachedStatus + 1)(i =>
+      Attribute(MetricNames.Attr.Status, (MinCachedStatus + i).toLong)
+    )
+
+  private def statusAttr(status: Int): Attribute[Long] =
+    if status >= MinCachedStatus && status <= MaxCachedStatus then StatusAttributes(status - MinCachedStatus)
+    else Attribute(MetricNames.Attr.Status, status.toLong)
+
+  final private class EndpointRef(val endpoint: AnyEndpoint) {
+    override def hashCode(): Int = System.identityHashCode(endpoint)
+
+    override def equals(other: Any): Boolean =
+      other.asMatchable match {
+        case that: EndpointRef => endpoint eq that.endpoint
+        case _ => false
+      }
+  }
+
+  sealed private trait EndpointMetaEntry
+
+  private object EndpointMetaEntry {
+    case object Uncached extends EndpointMetaEntry
+  }
+
+  final private case class CachedEndpointMeta(
+      measured: Boolean,
+      routeAttr: Attribute[String],
+      okAttrs: Attributes,
+      spanName: String
+  ) extends EndpointMetaEntry
+
+  final private class EndpointMetaCache(serviceName: String, spanPrefix: String) {
+    val serviceAttr: Attribute[String] = Attribute(MetricNames.Attr.Service, serviceName)
+    private val entries = new ConcurrentHashMap[EndpointRef, EndpointMetaEntry]()
+
+    def get(endpoint: AnyEndpoint): CachedEndpointMeta = {
+      val ref = new EndpointRef(endpoint)
+      entries.getOrDefault(ref, EndpointMetaEntry.Uncached) match {
+        case cached: CachedEndpointMeta => cached
+        case EndpointMetaEntry.Uncached =>
+          val computed = compute(endpoint)
+          if entries.size() < MaxCachedEndpoints then {
+            val _ = entries.putIfAbsent(ref, computed)
+          }
+          computed
+      }
+    }
+
+    private def compute(endpoint: AnyEndpoint): CachedEndpointMeta = {
+      val route = routeLabel(endpoint)
+      val measured = !isUnmeasuredOperation(endpoint) && !isUnmeasuredRoute(route)
+      val routeAttr = Attribute(MetricNames.Attr.Route, route)
+      val okAttrs = Attributes(serviceAttr, routeAttr, statusAttr(200))
+      val computedSpanName = endpoint.info.name match {
+        case Some(name) if name.startsWith("kui.") => name
+        case Some(name) => s"$spanPrefix$name"
+        case None => s"${endpoint.method.map(_.method).getOrElse("*")} $route"
+      }
+      CachedEndpointMeta(measured, routeAttr, okAttrs, computedSpanName)
+    }
+  }
 
   /** The path template, with query parameters left out.
     *

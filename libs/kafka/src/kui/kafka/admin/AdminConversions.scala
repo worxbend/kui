@@ -24,11 +24,6 @@ import kui.kernel.{BrokerId, GroupId, KafkaClusterId, Offset, PartitionId, Topic
   */
 object AdminConversions {
 
-  /** Kafka's "no controller" is expressed two ways — a `null` node, and a node whose id is the negative
-    * sentinel — and both happen during a KRaft controller failover.
-    */
-  private val NoNodeId: Int = -1
-
   /** Brokers that do not report a size use an empty `OptionalLong`; some report `-1` instead. */
   private val NotReported: Long = -1L
 
@@ -41,12 +36,14 @@ object AdminConversions {
     rack = Option(raw.rack).filter(_.nonEmpty)
   )
 
-  /** `null`, and the negative sentinel, both mean "there is no controller right now". */
+  /** `null`, and any negative node id (such as Kafka's `-1` sentinel), both mean "there is no controller
+    * right now".
+    */
   def controller(raw: Node | Null): Option[KafkaNode] =
-    Option(raw).filter(_.id != NoNodeId).map(node)
+    Option(raw).filter(rawNode => BrokerId.from(rawNode.id).isRight).map(node)
 
   def clusterId(raw: String | Null): Option[KafkaClusterId] =
-    Option(raw).filter(_.nonEmpty).map(KafkaClusterId.unsafe)
+    Option(raw).filterNot(_.isBlank).flatMap(KafkaClusterId.from(_).toOption)
 
   /** `null` means the cluster has no authorizer configured — ACLs are off — which is not the same statement
     * as "you are allowed nothing". Collapsing the two into an empty set would make KUI hide every action on a
@@ -269,9 +266,12 @@ object AdminConversions {
       protocol = protocol,
       partitionAssignor = Option(raw.partitionAssignor).getOrElse(""),
       members = raw.members.asScala.iterator.map(member => groupMember(member, protocol)).toList.sorted,
-      coordinator = Option(raw.coordinator)
-        .filter(_.id != NoNodeId)
-        .map(node => GroupCoordinator(BrokerId.unsafe(node.id), node.host, node.port)),
+      coordinator = Option(raw.coordinator).flatMap { rawNode =>
+        BrokerId
+          .from(rawNode.id)
+          .toOption
+          .map(id => GroupCoordinator(id, Option(rawNode.host).getOrElse(""), rawNode.port))
+      },
       // `null` means the cluster has no authorizer: ACLs are off, which is not an empty permission set.
       authorizedOperations =
         Option(raw.authorizedOperations).map(_.asScala.iterator.map(groupOperation).toSet)
@@ -336,14 +336,15 @@ object AdminConversions {
   ): List[CommittedOffset] =
     raw.asScala.iterator
       .flatMap { (tp, committed) =>
-        Option(committed).map { value =>
-          CommittedOffset(
-            partition = partition(tp),
-            offset = Offset.unsafe(value.offset),
-            metadata = Option(value.metadata).filter(_.nonEmpty),
-            committedAt = None
-          )
-        }
+        for {
+          value <- Option(committed)
+          offset <- Offset.from(value.offset).toOption
+        } yield CommittedOffset(
+          partition = partition(tp),
+          offset = offset,
+          metadata = Option(value.metadata).filter(_.nonEmpty),
+          committedAt = None
+        )
       }
       .toList
       .sortBy(_.partition)

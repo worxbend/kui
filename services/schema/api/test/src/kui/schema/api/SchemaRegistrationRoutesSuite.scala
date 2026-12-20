@@ -80,9 +80,12 @@ final class SchemaRegistrationRoutesSuite extends KuiIOSuite {
   final private class RecordingRegistry(
       rejection: Option[KuiError],
       version: Option[SchemaVersion],
+      checkResult: Option[CompatibilityVerdict],
       val stored: Ref[IO, List[(String, String, String)]],
       val proposals: Ref[IO, List[ProposedSchema]],
-      val checked: Ref[IO, List[ProposedSchema]]
+      val checked: Ref[IO, List[ProposedSchema]],
+      val globalWrites: Ref[IO, List[CompatibilityLevel]],
+      val subjectWrites: Ref[IO, List[(Subject, CompatibilityLevel)]]
   ) extends SchemaRegistryPort[IO] {
 
     def register(subject: Subject, proposed: ProposedSchema): IO[Either[KuiError, RegisteredVersion]] =
@@ -96,12 +99,13 @@ final class SchemaRegistrationRoutesSuite extends KuiIOSuite {
     def schema(subject: Subject, version: VersionSelector) = IO.pure(Right(None))
     def globalCompatibility = IO.pure(Right(CompatibilityLevel.Backward))
     def subjectCompatibility(subject: Subject) = IO.pure(Right(None))
-    def setGlobalCompatibility(level: CompatibilityLevel) = IO.pure(Right(()))
-    def setSubjectCompatibility(subject: Subject, level: CompatibilityLevel) = IO.pure(Right(()))
+    def setGlobalCompatibility(level: CompatibilityLevel) =
+      globalWrites.update(_ :+ level).as(Right(()))
+    def setSubjectCompatibility(subject: Subject, level: CompatibilityLevel) =
+      subjectWrites.update(_ :+ (subject -> level)).as(Right(()))
 
     def checkCompatibility(subject: Subject, version: VersionSelector, proposed: ProposedSchema) =
-      checked.update(_ :+ proposed) *>
-        IO.pure(Right(Some(CompatibilityVerdict(true, List("the registry said so")))))
+      checked.update(_ :+ proposed).as(Right(checkResult))
   }
 
   /** The four bodied routes, with no socket, over one writable cluster and one read-only one.
@@ -113,7 +117,10 @@ final class SchemaRegistrationRoutesSuite extends KuiIOSuite {
   private def server(
       rejection: Option[KuiError] = None,
       policy: RbacPolicy = RbacPolicy.Disabled,
-      version: Option[SchemaVersion] = Some(SchemaVersion.unsafe(3))
+      version: Option[SchemaVersion] = Some(SchemaVersion.unsafe(3)),
+      checkResult: Option[CompatibilityVerdict] = Some(
+        CompatibilityVerdict(true, List("the registry said so"))
+      )
   ): Resource[IO, (Backend[IO], RecordingRegistry, FakeStructuredLogger[IO])] =
     Resource.eval(
       for {
@@ -123,9 +130,20 @@ final class SchemaRegistrationRoutesSuite extends KuiIOSuite {
         stored <- Ref.of[IO, List[(String, String, String)]](Nil)
         proposals <- Ref.of[IO, List[ProposedSchema]](Nil)
         checked <- Ref.of[IO, List[ProposedSchema]](Nil)
+        globalWrites <- Ref.of[IO, List[CompatibilityLevel]](Nil)
+        subjectWrites <- Ref.of[IO, List[(Subject, CompatibilityLevel)]](Nil)
         interceptors <- SchemaApi.interceptors[IO](Telemetry.noop[IO], rejections, logger)
       } yield {
-        val port = new RecordingRegistry(rejection, version, stored, proposals, checked)
+        val port = new RecordingRegistry(
+          rejection,
+          version,
+          checkResult,
+          stored,
+          proposals,
+          checked,
+          globalWrites,
+          subjectWrites
+        )
 
         val registries = new ClusterRegistries[IO] {
           private val profiles = List(
@@ -219,17 +237,26 @@ final class SchemaRegistrationRoutesSuite extends KuiIOSuite {
   private def compatibilityPath(on: ClusterId): String =
     s"/internal/v1/clusters/${on.value}/schemas/subjects/${orders.value}/versions/latest/compatibility"
 
+  private def globalCompatPath(on: ClusterId): String =
+    s"/internal/v1/clusters/${on.value}/schemas/compatibility"
+
+  private def subjectCompatPath(on: ClusterId, subject: String = orders.value): String =
+    s"/internal/v1/clusters/${on.value}/schemas/subjects/$subject/compatibility"
+
   /** The compatibility check is bodied too, so it carries the same ADR-020 Amendment 1 token. */
   private def checkPost(
       backend: Backend[IO],
       path: String,
-      proposal: CompatibilityCheckRequest
+      proposal: CompatibilityCheckRequest,
+      roles: Set[RoleName] = Set.empty
   ): IO[Response[String]] = {
+    val uri = Uri.unsafeParse(s"http://schema$path")
+    val digestPath = uri.path.mkString("/", "/", "")
     val bytes = Printer.noSpaces.print(proposal.asJson).getBytes(StandardCharsets.UTF_8)
 
-    token(path, bytes, Set.empty).flatMap(signed =>
+    token(digestPath, bytes, roles).flatMap(signed =>
       basicRequest
-        .post(Uri.unsafeParse(s"http://schema$path"))
+        .post(uri)
         .header(KuiEndpoint.PrincipalHeader, signed.value)
         .header(HttpHeaders.Csrf, Csrf)
         .contentType("application/json")
@@ -284,6 +311,13 @@ final class SchemaRegistrationRoutesSuite extends KuiIOSuite {
 
   /** A policy granting `registrar` the named actions over every subject on the writable cluster. */
   private def policyGranting(actions: Action*): RbacPolicy =
+    policyWithPattern(Some(ResourcePattern.compile(".*").getOrElse(fail("'.*' does not compile"))), actions*)
+
+  /** A policy granting `registrar` cluster-scoped (unnamed) schema actions such as global compatibility. */
+  private def unnamedPolicyGranting(actions: Action*): RbacPolicy =
+    policyWithPattern(None, actions*)
+
+  private def policyWithPattern(pattern: Option[ResourcePattern], actions: Action*): RbacPolicy =
     RbacPolicy(
       roles = List(
         Role(
@@ -293,7 +327,7 @@ final class SchemaRegistrationRoutesSuite extends KuiIOSuite {
           permissions = List(
             RbacPolicy.permission(
               kui.security.rbac.Resource.Schema,
-              Some(ResourcePattern.compile(".*").getOrElse(fail("'.*' does not compile"))),
+              pattern,
               actions.toSet
             )
           )
@@ -637,19 +671,192 @@ final class SchemaRegistrationRoutesSuite extends KuiIOSuite {
   }
 
   test("compatibility mutations enforce service-side RBAC through SchemaApi.Securing") {
-    val globalPath = s"/internal/v1/clusters/${cluster.value}/schemas/compatibility"
-    val subjectPath = s"/internal/v1/clusters/${cluster.value}/schemas/subjects/${orders.value}/compatibility"
+    val globalPath = globalCompatPath(cluster)
+    val subjectPath = subjectCompatPath(cluster)
 
-    server(policy = policyGranting(Action.SchemaView)).use { (backend, _, _) =>
+    server(policy = policyGranting(Action.SchemaView)).use { (backend, registry, _) =>
       for {
         globalDenied <- putCompat(backend, globalPath, "NONE", roles = Set(registrar))
         subjectDenied <- putCompat(backend, subjectPath, "NONE", roles = Set(registrar))
+        globalWrites <- registry.globalWrites.get
+        subjectWrites <- registry.subjectWrites.get
       } yield {
         assertEquals(globalDenied.code.code, 403, globalDenied.body)
         assertEquals(body(globalDenied).hcursor.get[String]("code"), Right("KUI-FORBIDDEN"))
         assertEquals(subjectDenied.code.code, 403, subjectDenied.body)
         assertEquals(body(subjectDenied).hcursor.get[String]("code"), Right("KUI-FORBIDDEN"))
+        assertEquals(globalWrites, Nil)
+        assertEquals(subjectWrites, Nil)
+      }
+    } *>
+      server(policy = unnamedPolicyGranting(Action.SchemaModifyGlobalCompatibility)).use {
+        (backend, registry, _) =>
+          for {
+            globalAllowed <- putCompat(backend, globalPath, "FULL", roles = Set(registrar))
+            subjectDenied <- putCompat(backend, subjectPath, "FULL", roles = Set(registrar))
+            globalWrites <- registry.globalWrites.get
+            subjectWrites <- registry.subjectWrites.get
+          } yield {
+            assertEquals(globalAllowed.code.code, 200, globalAllowed.body)
+            assertEquals(subjectDenied.code.code, 403, subjectDenied.body)
+            assertEquals(globalWrites, List(CompatibilityLevel.Full))
+            assertEquals(subjectWrites, Nil)
+          }
+      } *>
+      server(policy = policyGranting(Action.SchemaEdit)).use { (backend, registry, _) =>
+        for {
+          globalDenied <- putCompat(backend, globalPath, "FULL", roles = Set(registrar))
+          subjectAllowed <- putCompat(backend, subjectPath, "FULL", roles = Set(registrar))
+          globalWrites <- registry.globalWrites.get
+          subjectWrites <- registry.subjectWrites.get
+        } yield {
+          assertEquals(globalDenied.code.code, 403, globalDenied.body)
+          assertEquals(subjectAllowed.code.code, 200, subjectAllowed.body)
+          assertEquals(globalWrites, Nil)
+          assertEquals(subjectWrites, List(orders -> CompatibilityLevel.Full))
+        }
+      }
+  }
+
+  test("setGlobal and setForSubject succeed with inheritedFromGlobal=false and propagate audit principal") {
+    server().use { (backend, registry, logger) =>
+      for {
+        globalRes <- putCompat(backend, globalCompatPath(cluster), "FULL_TRANSITIVE", roles = Set.empty)
+        subjectRes <- putCompat(backend, subjectCompatPath(cluster), "forward", roles = Set.empty)
+        globalWrites <- registry.globalWrites.get
+        subjectWrites <- registry.subjectWrites.get
+        auditEntries <- logger.entriesWith("audit.operation")
+      } yield {
+        assertEquals(globalRes.code.code, 200, globalRes.body)
+        val globalJson = body(globalRes).hcursor
+        assertEquals(globalJson.get[String]("level"), Right("FULL_TRANSITIVE"))
+        assertEquals(globalJson.get[Boolean]("inheritedFromGlobal"), Right(false))
+
+        assertEquals(subjectRes.code.code, 200, subjectRes.body)
+        val subjectJson = body(subjectRes).hcursor
+        assertEquals(subjectJson.get[String]("level"), Right("FORWARD"))
+        assertEquals(subjectJson.get[Boolean]("inheritedFromGlobal"), Right(false))
+
+        assertEquals(globalWrites, List(CompatibilityLevel.FullTransitive))
+        assertEquals(subjectWrites, List(orders -> CompatibilityLevel.Forward))
+
+        assertEquals(
+          auditEntries.flatMap(_.context.get("audit.operation")),
+          List(
+            SchemaMutationEndpoints.SetGlobalCompatibilityOperation,
+            SchemaMutationEndpoints.SetSubjectCompatibilityOperation
+          )
+        )
+        assertEquals(
+          auditEntries.flatMap(_.context.get("audit.principal")),
+          List("alice", "alice")
+        )
       }
     }
+  }
+
+  test("unknown compatibility levels return 400 KUI-VALIDATION naming all seven levels with zero writes") {
+    server().use { (backend, registry, _) =>
+      for {
+        globalBad <- putCompat(backend, globalCompatPath(cluster), "BAKCWARD", roles = Set.empty)
+        subjectBad <- putCompat(backend, subjectCompatPath(cluster), "INVALID_LEVEL", roles = Set.empty)
+        globalWrites <- registry.globalWrites.get
+        subjectWrites <- registry.subjectWrites.get
+      } yield {
+        List(globalBad -> "BAKCWARD", subjectBad -> "INVALID_LEVEL").foreach { case (res, raw) =>
+          assertEquals(res.code.code, 400, res.body)
+          val cursor = body(res).hcursor
+          assertEquals(cursor.get[String]("code"), Right("KUI-VALIDATION"))
+          val message = cursor.get[String]("message").getOrElse(fail(s"missing message in ${res.body}"))
+          assert(message.contains(raw), clue(message))
+          CompatibilityLevel.values.foreach(level =>
+            assert(message.contains(level.wire), s"expected ${level.wire} in: $message")
+          )
+        }
+        assertEquals(globalWrites, Nil)
+        assertEquals(subjectWrites, Nil)
+      }
+    }
+  }
+
+  test("setGlobal and setForSubject refuse read-only clusters with 405 KUI-READ-ONLY and zero writes") {
+    server().use { (backend, registry, _) =>
+      for {
+        globalRo <- putCompat(backend, globalCompatPath(readOnly), "NONE", roles = Set.empty)
+        subjectRo <- putCompat(backend, subjectCompatPath(readOnly), "NONE", roles = Set.empty)
+        globalWrites <- registry.globalWrites.get
+        subjectWrites <- registry.subjectWrites.get
+      } yield {
+        assertEquals(globalRo.code.code, 405, globalRo.body)
+        assertEquals(body(globalRo).hcursor.get[String]("code"), Right("KUI-READ-ONLY"))
+        assertEquals(subjectRo.code.code, 405, subjectRo.body)
+        assertEquals(body(subjectRo).hcursor.get[String]("code"), Right("KUI-READ-ONLY"))
+        assertEquals(globalWrites, Nil)
+        assertEquals(subjectWrites, Nil)
+      }
+    }
+  }
+
+  test("checkCompatibility validates subject and version, reports incompatible verdicts, 404, and RBAC") {
+    val proposal = CompatibilityCheckRequest(
+      schemaType = "AVRO",
+      definition = """{"type":"record","name":"Order","fields":[]}""",
+      references = Nil
+    )
+
+    val badInputs = server().use { (backend, registry, _) =>
+      val badSubjectPath =
+        s"/internal/v1/clusters/${cluster.value}/schemas/subjects/a%2fb/versions/latest/compatibility"
+      val badVersionPath =
+        s"/internal/v1/clusters/${cluster.value}/schemas/subjects/${orders.value}/versions/bogus/compatibility"
+
+      for {
+        badSubject <- checkPost(backend, badSubjectPath, proposal)
+        badVersion <- checkPost(backend, badVersionPath, proposal)
+        checked <- registry.checked.get
+      } yield {
+        assertEquals(badSubject.code.code, 400, badSubject.body)
+        assertEquals(body(badSubject).hcursor.get[String]("code"), Right("KUI-VALIDATION"))
+        assertEquals(badVersion.code.code, 400, badVersion.body)
+        assertEquals(body(badVersion).hcursor.get[String]("code"), Right("KUI-VALIDATION"))
+        assertEquals(checked, Nil)
+      }
+    }
+
+    val incompatible = server(
+      checkResult = Some(CompatibilityVerdict(compatible = false, List("missing default value")))
+    ).use { (backend, _, _) =>
+      checkPost(backend, compatibilityPath(cluster), proposal).map { response =>
+        val cursor = body(response).hcursor
+        assertEquals(response.code.code, 200, response.body)
+        assertEquals(cursor.get[Boolean]("compatible"), Right(false))
+        assertEquals(cursor.get[List[String]]("messages"), Right(List("missing default value")))
+      }
+    }
+
+    val unknownSubject = server(checkResult = None).use { (backend, _, _) =>
+      checkPost(backend, compatibilityPath(cluster), proposal).map { response =>
+        assertEquals(response.code.code, 404, response.body)
+        assertEquals(body(response).hcursor.get[String]("code"), Right("KUI-SCHEMA-NOT-FOUND"))
+      }
+    }
+
+    val rbacCheck =
+      server(policy = policyGranting(Action.SchemaView)).use { (backend, registry, _) =>
+        for {
+          denied <- checkPost(backend, compatibilityPath(cluster), proposal, roles = Set.empty)
+          checkedAfterDeny <- registry.checked.get
+          allowed <- checkPost(backend, compatibilityPath(cluster), proposal, roles = Set(registrar))
+          checkedAfterAllow <- registry.checked.get
+        } yield {
+          assertEquals(denied.code.code, 403, denied.body)
+          assertEquals(body(denied).hcursor.get[String]("code"), Right("KUI-FORBIDDEN"))
+          assertEquals(checkedAfterDeny, Nil)
+          assertEquals(allowed.code.code, 200, allowed.body)
+          assertEquals(checkedAfterAllow.size, 1)
+        }
+      }
+
+    badInputs *> incompatible *> unknownSubject *> rbacCheck
   }
 }

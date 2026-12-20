@@ -349,7 +349,11 @@ object Action {
   */
 final class ResourcePattern private (val raw: String, private val compiled: Regex) {
 
-  def matches(name: String): Boolean = compiled.matches(name)
+  def matches(name: String): Boolean =
+    try compiled.matches(name)
+    catch {
+      case _: StackOverflowError => false
+    }
 
   override def toString: String = s"ResourcePattern($raw)"
 

@@ -1,9 +1,9 @@
 package kui.message.domain
 
 import java.time.{Duration, Instant}
+import java.util.regex.{Pattern, PatternSyntaxException}
 
 import scala.util.Try
-import scala.util.control.NonFatal
 
 import cats.data.NonEmptyList
 
@@ -106,6 +106,14 @@ object TrackQuery {
   /** How many hits a scan returns before it stops and says why (Kouncil's `EVENTS_SANITY_LIMIT`). */
   val DefaultLimit: Int = 1000
 
+  /** Maximum length of a caller-supplied regular expression pattern. */
+  val DefaultMaxRegexLength: Int = 1024
+
+  /** Maximum number of distinct topics one track query may scan. */
+  val DefaultMaxTopics: Int = 50
+
+  private val MaxPatternErrorLength: Int = 160
+
   def of(
       cluster: ClusterId,
       topics: List[TopicName],
@@ -144,9 +152,17 @@ object TrackQuery {
       case _ => maxLimit
     }
 
-  private def atLeastOneTopic(topics: List[TopicName]): Either[KuiError, NonEmptyList[TopicName]] =
-    NonEmptyList.fromList(topics.distinct) match {
-      case Some(nonEmpty) => Right(nonEmpty)
+  private def atLeastOneTopic(topics: List[TopicName]): Either[KuiError, NonEmptyList[TopicName]] = {
+    val distinct = topics.distinct
+    NonEmptyList.fromList(distinct) match {
+      case Some(nonEmpty) if distinct.size <= DefaultMaxTopics => Right(nonEmpty)
+      case Some(_) =>
+        Left(
+          DomainError.InvariantViolation(
+            s"a track query may scan at most $DefaultMaxTopics distinct topics",
+            List(FieldError.of("topics", s"at most $DefaultMaxTopics distinct topics"))
+          )
+        )
       case None =>
         Left(
           DomainError.InvariantViolation(
@@ -155,6 +171,7 @@ object TrackQuery {
           )
         )
     }
+  }
 
   private def validEpochMilli(field: String, instant: Instant): Either[KuiError, Unit] =
     if !instant.isBefore(Instant.EPOCH) && Try(instant.toEpochMilli).isSuccess then Right(())
@@ -218,20 +235,45 @@ object TrackQuery {
   private def operatorIsUsable(operator: MatchOperator, value: String): Either[KuiError, Unit] =
     operator match {
       case MatchOperator.Regex =>
-        try {
-          val _ = java.util.regex.Pattern.compile(value)
-          Right(())
-        } catch {
-          case NonFatal(error) =>
-            Left(
-              DomainError.InvariantViolation(
-                "the search pattern is not a valid regular expression",
-                List(FieldError.of("match.value", Option(error.getMessage).getOrElse("a valid pattern")))
-              )
+        if value.length > DefaultMaxRegexLength then
+          Left(
+            DomainError.InvariantViolation(
+              s"the search pattern exceeds the $DefaultMaxRegexLength-character limit",
+              List(FieldError.of("match.value", s"at most $DefaultMaxRegexLength characters"))
             )
-        }
+          )
+        else
+          try {
+            val _ = Pattern.compile(value)
+            Right(())
+          } catch {
+            case error: PatternSyntaxException =>
+              Left(
+                DomainError.InvariantViolation(
+                  "the search pattern is not a valid regular expression",
+                  List(FieldError.of("match.value", sanitizePatternError(error)))
+                )
+              )
+            case failure if PreparedMatch.recovered(failure) =>
+              Left(
+                DomainError.InvariantViolation(
+                  "the search pattern is not a valid regular expression",
+                  List(FieldError.of("match.value", "a valid pattern within complexity limits"))
+                )
+              )
+          }
       case _ => Right(())
     }
+
+  private def sanitizePatternError(error: PatternSyntaxException): String = {
+    val description =
+      Option(error.getDescription)
+        .map(raw => raw.map(ch => if ch == '\r' || ch == '\n' then ' ' else ch).trim)
+        .filter(_.nonEmpty)
+        .getOrElse("a valid pattern")
+    val location = if error.getIndex >= 0 then s" near index ${error.getIndex}" else ""
+    s"$description$location".take(MaxPatternErrorLength)
+  }
 
   private def correlationKeyIsUsable(correlationKey: Option[CorrelationKey]): Either[KuiError, Unit] =
     correlationKey match {

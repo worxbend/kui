@@ -4,7 +4,7 @@ import java.time.Instant
 
 import munit.FunSuite
 
-import kui.kernel.ValidationError
+import kui.kernel.{GroupId, TopicName, ValidationError}
 
 /** Which code each concrete failure carries, and what its message is allowed to say.
   *
@@ -164,5 +164,20 @@ final class KuiErrorSuite extends FunSuite {
     assertEquals(error.code, ErrorCode.Validation)
     assertEquals(error.details.flatMap(_.field), List("partitionId"))
     assertEquals(error.message, "partitionId must be at least 0, got '-1'")
+  }
+
+  test("DomainError.fromValidation keeps single-line bounded messages for oversized and multiline inputs") {
+    val multilineTopic = TopicName
+      .from("bad\ntopic\rname")
+      .fold(DomainError.fromValidation, value => fail(s"expected rejection, got $value"))
+    assert(!multilineTopic.message.contains("\n"), multilineTopic.message)
+    assert(!multilineTopic.message.contains("\r"), multilineTopic.message)
+    assert(multilineTopic.details.flatMap(_.restrictions).forall(r => !r.contains("\n") && !r.contains("\r")))
+
+    val oversizedGroup = GroupId
+      .from("g" * 32768)
+      .fold(DomainError.fromValidation, value => fail(s"expected rejection, got $value"))
+    assert(oversizedGroup.message.length < 256, oversizedGroup.message)
+    assert(oversizedGroup.details.flatMap(_.restrictions).forall(_.length < 256))
   }
 }

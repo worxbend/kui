@@ -75,7 +75,7 @@ object StoreClients {
   private[store] def keyDeserializer[F[_]: Async]: Deserializer[F, String] =
     Deserializer.string[F].option.map(_.getOrElse(""))
 
-  private[store] def adminTimeoutDefaults(
+  private def apiTimeoutDefaults(
       rendered: Map[String, String],
       timeout: FiniteDuration
   ): Map[String, String] = {
@@ -94,6 +94,18 @@ object StoreClients {
     )
     defaults ++ rendered
   }
+
+  private[store] def adminTimeoutDefaults(
+      rendered: Map[String, String],
+      timeout: FiniteDuration
+  ): Map[String, String] =
+    apiTimeoutDefaults(rendered, timeout)
+
+  private[store] def consumerTimeoutDefaults(
+      rendered: Map[String, String],
+      timeout: FiniteDuration
+  ): Map[String, String] =
+    apiTimeoutDefaults(rendered, timeout)
 
   private[store] def producerTimeoutDefaults(
       rendered: Map[String, String],
@@ -158,11 +170,18 @@ object StoreClients {
       config: StoreKafkaConfig,
       clientId: String
   ): Resource[F, KafkaConsumer[F, String, Option[String]]] =
+    consumer[F](config, clientId, StoreConfig.DefaultReplayTimeout)
+
+  def consumer[F[_]: {Async, Files}](
+      config: StoreKafkaConfig,
+      clientId: String,
+      timeout: FiniteDuration
+  ): Resource[F, KafkaConsumer[F, String, Option[String]]] =
     properties[F](config, ClientPurpose.Consumer, clientId).flatMap { rendered =>
       KafkaConsumer.resource(
         ConsumerSettings(keyDeserializer[F], Deserializer.string[F].option)
           .withBootstrapServers(config.bootstrapServers.value)
-          .withProperties(rendered)
+          .withProperties(consumerTimeoutDefaults(rendered, timeout))
           .withAutoOffsetReset(AutoOffsetReset.Earliest)
           .withEnableAutoCommit(false)
           .withGroupId(clientId)

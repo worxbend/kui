@@ -5,6 +5,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 import scala.concurrent.duration.FiniteDuration
 
+import cats.effect.kernel.Outcome
 import cats.effect.std.Mutex
 import cats.effect.syntax.all.*
 import cats.effect.{Async, Clock, Deferred, Ref, Resource, Sync}
@@ -224,16 +225,29 @@ object BoundedCache {
                 // post-race `peek` hit never resets `expireAfterWrite`.
                 def complete(result: Option[Either[Throwable, (V, Boolean)]]): F[Boolean] =
                   lock.lock.surround {
-                    inFlight.get.flatMap { current =>
-                      if current.get(key).contains(candidate) then
-                        result.traverse_ {
-                          case Right((value, true)) => writeEntry(key, value)
-                          case _ => Async[F].unit
-                        } >>
-                          inFlight.update(_ - key) >>
-                          candidate.complete(result.map(_.map(_._1))).as(true)
-                      else candidate.complete(None).as(false)
-                    }
+                    inFlight
+                      .modify { current =>
+                        if current.get(key).contains(candidate) then (current - key, true)
+                        else (current, false)
+                      }
+                      .flatMap {
+                        case false => candidate.complete(None).as(false)
+                        case true =>
+                          result
+                            .traverse_ {
+                              case Right((value, true)) => writeEntry(key, value)
+                              case _ => Async[F].unit
+                            }
+                            .guaranteeCase {
+                              case Outcome.Succeeded(_) =>
+                                candidate.complete(result.map(_.map(_._1))).void
+                              case Outcome.Errored(err) =>
+                                candidate.complete(Some(Left(err))).void
+                              case Outcome.Canceled() =>
+                                candidate.complete(None).void
+                            }
+                            .as(true)
+                      }
                   }
 
                 // Close the race between the fast-path miss and registering this flight: an earlier leader
@@ -268,7 +282,7 @@ object BoundedCache {
     def invalidate(key: K): F[Unit] = Async[F].uncancelable { _ =>
       lock.lock.surround {
         inFlight.modify(current => (current - key, current.get(key))).flatMap { old =>
-          Sync[F].delay(underlying.invalidate(key)) >> old.traverse_(_.complete(None).void)
+          Sync[F].delay(underlying.invalidate(key)).guarantee(old.traverse_(_.complete(None).void))
         }
       }
     }
@@ -276,7 +290,9 @@ object BoundedCache {
     def invalidateAll: F[Unit] = Async[F].uncancelable { _ =>
       lock.lock.surround {
         inFlight.getAndSet(Map.empty).flatMap { old =>
-          Sync[F].delay(underlying.invalidateAll()) >> old.values.toList.traverse_(_.complete(None).void)
+          Sync[F]
+            .delay(underlying.invalidateAll())
+            .guarantee(old.values.toList.traverse_(_.complete(None).void))
         }
       }
     }

@@ -162,7 +162,7 @@ object KafkaConfigStore {
         StoreHealthRef.of[F](StoreHealth.Healthy(-1L, Instant.EPOCH, Nil))
       )
       producer <- StoreClients.producer[F](kafka, clientId, config.writeTimeout)
-      consumer <- StoreClients.consumer[F](kafka, clientId)
+      consumer <- StoreClients.consumer[F](kafka, clientId, config.replayTimeout)
       log = kafkaLog(consumer, topic, partition)
       runtime = StoreRuntime(state, changes, crypto, logger)
       endOffset <- Resource.eval(prepare(log, topic, config.replayTimeout, logger))
@@ -174,7 +174,6 @@ object KafkaConfigStore {
       // cancels the fiber *before* the consumer resource above it is finalized. A consumer closed
       // underneath a running poll is how an orderly shutdown turns into a stack trace.
       _ <- Resource.eval(health.markHealthy(applied))
-      supervisor <- Supervisor[F]
       followSettings = FollowSettings(
         waiter = waiter,
         health = health,
@@ -182,10 +181,34 @@ object KafkaConfigStore {
         retryPolicy = StoreRetryPolicy.Default,
         resumeTimeout = config.replayTimeout
       )
-      _ <- Resource.eval(supervisor.supervise(followLoop(log, runtime, followSettings)))
+      _ <- superviseFollower(log, runtime, followSettings)
       writeSettings = WriteSettings(waiter, health, kafkaWriter(producer), topic, config.writeTimeout)
     } yield new WritableConfigStore(runtime, writeSettings)
   }
+
+  private def markClosing[F[_]: Async](
+      health: StoreHealthRef[F],
+      waiter: WriteWaiter[F],
+      bootstrapServers: String
+  ): F[Unit] =
+    Async[F].uncancelable { _ =>
+      health.markDegraded("the store is closing") *>
+        waiter.fail(StoreError.Unreachable(bootstrapServers, "the store is closing"))
+    }
+
+  private def superviseFollower[F[_]: Async](
+      log: StoreLog[F],
+      runtime: StoreRuntime[F],
+      settings: FollowSettings[F]
+  ): Resource[F, Unit] =
+    for {
+      // Registered before `supervisor` so LIFO release cancels/joins `followLoop` first and then
+      // guarantees `health` and `waiter` transition to closing even if the supervised fiber was
+      // canceled before executing its first step.
+      _ <- Resource.onFinalize(markClosing(settings.health, settings.waiter, settings.bootstrapServers))
+      supervisor <- Supervisor[F]
+      _ <- Resource.eval(supervisor.supervise(followLoop(log, runtime, settings)))
+    } yield ()
 
   /** Assign the single partition, rewind, and find out where the log ends.
     *
@@ -414,6 +437,24 @@ object KafkaConfigStore {
       FollowSettings(waiter, health, bootstrapServers, retryPolicy, resumeTimeout)
     )
 
+  private[store] def followResource[F[_]: Async](
+      log: StoreLog[F],
+      state: Ref[F, StoreState],
+      changes: ChangeHub[F],
+      crypto: FieldCrypto[F],
+      waiter: WriteWaiter[F],
+      health: StoreHealthRef[F],
+      bootstrapServers: String,
+      logger: Logger[F],
+      retryPolicy: StoreRetryPolicy = StoreRetryPolicy.Default,
+      resumeTimeout: FiniteDuration = StoreConfig.DefaultReplayTimeout
+  ): Resource[F, Unit] =
+    superviseFollower(
+      log,
+      StoreRuntime(state, changes, crypto, logger),
+      FollowSettings(waiter, health, bootstrapServers, retryPolicy, resumeTimeout)
+    )
+
   private def followLoop[F[_]: Async](
       log: StoreLog[F],
       runtime: StoreRuntime[F],
@@ -502,7 +543,7 @@ object KafkaConfigStore {
         Async[F]
           .background(Async[F].sleep(stabilityWindow) *> markRecovered)
           .use(_ =>
-            followWith(log, runtime, Some(settings.waiter), markRecovered).attempt.flatTap(_ => closeGate)
+            followWith(log, runtime, Some(settings.waiter), markRecovered).attempt.guarantee(closeGate)
           )
           .flatMap {
             case Right(_) => logCompleted
@@ -515,7 +556,7 @@ object KafkaConfigStore {
       }
 
     followHealthy(0).guarantee(
-      settings.waiter.fail(StoreError.Unreachable(settings.bootstrapServers, "the store is closing"))
+      markClosing(settings.health, settings.waiter, settings.bootstrapServers)
     )
   }
 

@@ -140,8 +140,11 @@ final class ResendRoutesSuite extends KuiIOSuite {
     count <- List(1, 3)
   } test(s"$count wholly refused ranges retain ${error.code.wire} and details") {
     val later = ApplicationError.Refused(ErrorCode.InvalidState, "later refusal")
+    val expectedCalls =
+      if error.code == ErrorCode.ReadOnly then List(0)
+      else (0 until count).toList
     run(Left(error) :: List.fill(count - 1)(Left(later))).map { (response, calls) =>
-      assertEquals(calls, (0 until count).toList)
+      assertEquals(calls, expectedCalls)
       assertEquals(response.code.code, error.code.httpStatus, response.body)
       val envelope = decode[ErrorEnvelope](response.body).toOption.get
       assertEquals(envelope.code, error.code.wire)
@@ -150,6 +153,42 @@ final class ResendRoutesSuite extends KuiIOSuite {
         envelope.details.map(d => (d.field, d.restrictions)),
         error.details.map(d => (d.field, d.restrictions))
       )
+    }
+  }
+
+  for {
+    error <- List(
+      ApplicationError.Refused(ErrorCode.ReadOnly, "read-only cluster"),
+      ApplicationError.NotFound("cluster", "local", ErrorCode.ClusterNotFound),
+      ApplicationError.Forbidden("forbidden")
+    )
+  } test(
+    s"cluster-wide terminal error ${error.code.wire} short-circuits remaining ranges before any receipt"
+  ) {
+    val later = ApplicationError.Refused(ErrorCode.InvalidState, "should not be reached")
+    run(List(Left(error), Left(later), Left(later), Left(later))).map { (response, calls) =>
+      assertEquals(calls, List(0))
+      assertEquals(response.code.code, error.code.httpStatus, response.body)
+      val envelope = decode[ErrorEnvelope](response.body).toOption.get
+      assertEquals(envelope.code, error.code.wire)
+      assertEquals(envelope.message, error.message)
+    }
+  }
+
+  test("cluster-wide terminal error after a completed range still preserves partial receipt for all ranges") {
+    val readOnly = ApplicationError.Refused(ErrorCode.ReadOnly, "toggled read-only mid-request")
+    val outcomes = List(
+      Right(ResendResult(3L, 3L, Nil)),
+      Left(readOnly),
+      Left(readOnly)
+    )
+    run(outcomes).map { (response, calls) =>
+      assertEquals(response.code.code, 200, response.body)
+      assertEquals(calls, List(0, 1, 2))
+      val receipt = decode[ResendResultDto](response.body).toOption.get
+      assertEquals(receipt.written, 3L)
+      assertEquals(receipt.rangeFailures.map(_.range.partition.value), List(1, 2))
+      assertEquals(receipt.rangeFailures.map(_.code), List(ErrorCode.ReadOnly.wire, ErrorCode.ReadOnly.wire))
     }
   }
 
@@ -251,6 +290,31 @@ final class ResendRoutesSuite extends KuiIOSuite {
     )
 
     assertEquals(result.left.map(_.code), Left(ErrorCode.Validation))
+  }
+
+  test("DefaultMaxRanges caps partition range count even under default 10,000 maxRecords") {
+    val atCap = List.tabulate(MessageMutationRoutes.DefaultMaxRanges)(i =>
+      OffsetRangeDto(PartitionId.unsafe(i), Offset.unsafe(0L), Offset.unsafe(1L))
+    )
+    val overCap = List.tabulate(MessageMutationRoutes.DefaultMaxRanges + 1)(i =>
+      OffsetRangeDto(PartitionId.unsafe(i), Offset.unsafe(0L), Offset.unsafe(1L))
+    )
+
+    val accepted = MessageMutationRoutes.resendRequests(
+      ClusterId.unsafe("local"),
+      TopicName.unsafe("source"),
+      ResendRequestDto(destination, atCap),
+      ResendLimits.Default
+    )
+    assertEquals(accepted.map(_.size), Right(MessageMutationRoutes.DefaultMaxRanges))
+
+    runRequest(ResendRequestDto(destination, overCap), Nil).map { (response, calls) =>
+      assertEquals(response.code.code, 400, response.body)
+      assertEquals(calls, Nil)
+      val envelope = decode[ErrorEnvelope](response.body).toOption.get
+      assertEquals(envelope.code, ErrorCode.Validation.wire)
+      assertEquals(envelope.details.flatMap(_.field), List("ranges"))
+    }
   }
 
   test("destination topic RBAC pattern is enforced on resendRoute before executing any resend") {

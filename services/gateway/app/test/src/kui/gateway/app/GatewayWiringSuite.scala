@@ -21,7 +21,9 @@ import sttp.tapir.{Endpoint, PublicEndpoint}
 
 import kui.config.{GatewayConfig, PrincipalKeyConfig, ServerConfig, UpstreamServiceConfig, UrlPolicy}
 import kui.contracts.ErrorEnvelope
-import kui.gateway.api.{GatewayApi, InfoRoutes}
+import kui.gateway.api.client.SttpServiceClient
+import kui.gateway.api.{GatewayApi, InfoRoutes, StreamRoutes}
+import kui.gateway.application.GatewayServices
 import kui.gateway.application.client.{CallContext, ServiceClient, ServiceClients}
 import kui.gateway.contract.dto.{AppInfo, TopicOverviewDto}
 import kui.http.KuiServer
@@ -29,7 +31,7 @@ import kui.http.health.HealthEndpoints
 import kui.http.principal.ProcessPrincipalCodec
 import kui.http.sse.SseEvent
 import kui.http.upstream.{CircuitEvent, HttpTls}
-import kui.kernel.error.{InfrastructureError, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, CorrelationId, Host, Port, PositiveInt, Secret, ServiceId, UserName}
 import kui.observability.{MetricNames, Telemetry}
 import kui.security.rbac.ClusterFlags
@@ -972,5 +974,211 @@ final class GatewayWiringSuite extends KuiIOSuite {
         assertEquals(afterClearCode, 503)
         assertEquals(callsAfterClear, 2)
     }
+  }
+
+  test(
+    "httpUpstreams uses finite-only clients for non-streaming services and streaming clients for StreamingServices"
+  ) {
+    val config = GatewayServiceConfig.Default.copy(
+      gateway = GatewayConfig.Default.copy(
+        services = Map(
+          GatewayServices.Cluster -> UpstreamServiceConfig(
+            url = kui.config.SafeUrl.unsafe("http://127.0.0.1:1"),
+            timeout = 1.second,
+            maxConcurrent = PositiveInt.unsafe(4)
+          ),
+          GatewayServices.Ksql -> UpstreamServiceConfig(
+            url = kui.config.SafeUrl.unsafe("http://127.0.0.1:1"),
+            timeout = 1.second,
+            maxConcurrent = PositiveInt.unsafe(4)
+          )
+        )
+      ),
+      urlPolicy = UrlPolicy.Dev
+    )
+
+    (for {
+      logger <- Resource.eval(FakeStructuredLogger[IO])
+      clients <- GatewayWiring.httpUpstreams[IO](config, Telemetry.noop[IO], logger, PrincipalCodec.unsigned)
+    } yield clients).use { clients =>
+      val clusterClient = clients.get(GatewayServices.Cluster).getOrElse(fail("missing cluster client"))
+      val ksqlClient = clients.get(GatewayServices.Ksql).getOrElse(fail("missing ksql client"))
+      val streamEndpoint = kui.alerts.contract.AlertsStreamEndpoint.endpoint[IO]
+      val clusterId = ClusterId.unsafe("prod-eu")
+
+      for {
+        clusterStream <- clusterClient
+          .streamBytes(streamEndpoint, clusterId)(pollContext)
+          .compile
+          .drain
+          .attempt
+        ksqlStream <- ksqlClient.streamBytes(streamEndpoint, clusterId)(pollContext).compile.drain.attempt
+      } yield {
+        clusterStream match {
+          case Left(SttpServiceClient.UpstreamRejection(error: ApplicationError.Unsupported)) =>
+            assertEquals(error.code, ErrorCode.Unsupported)
+          case other =>
+            fail(s"non-streaming cluster client must be finite-only, got $other")
+        }
+        ksqlStream match {
+          case Left(SttpServiceClient.UpstreamRejection(_: ApplicationError.Unsupported)) =>
+            fail("streaming ksql client must not reject streamBytes as Unsupported")
+          case Left(_) => ()
+          case Right(_) => fail("expected connection failure to port 1")
+        }
+      }
+    }
+  }
+
+  test("wired TopicOverviewRoutes enforces edge RBAC without calling topic or consumer upstreams") {
+    val restrictedConfig = GatewayServiceConfig.Default.copy(
+      server = ServerConfig(Host.unsafe("localhost"), Port.unsafe(0), "/"),
+      gateway = GatewayConfig.Default.copy(readinessInterval = 1.hour),
+      rbac = kui.security.rbac.RbacPolicy(
+        roles = Nil,
+        defaultRole = Some(kui.security.rbac.DefaultRole(Nil))
+      )
+    )
+
+    Ref.of[IO, List[String]](Nil).flatMap { calls =>
+      val wired = ServiceClients.of[IO](
+        List(
+          recordingClient(calls, GatewayServices.Topic),
+          recordingClient(calls, GatewayServices.Consumer)
+        )
+      )
+
+      (for {
+        logger <- Resource.eval(FakeStructuredLogger[IO])
+        gateway <- GatewayWiring.over[IO](restrictedConfig, Telemetry.noop[IO], logger, Resource.pure(wired))
+        binding <- KuiServer.resource[IO](
+          restrictedConfig.server,
+          gateway.routes,
+          gateway.interceptors,
+          logger,
+          gracefulShutdown = 10.millis
+        )
+        backend <- HttpClientFs2Backend.resource[IO]()
+      } yield (binding, backend)).use { case (binding, backend) =>
+        for {
+          response <- basicRequest
+            .get(
+              Uri.unsafeParse(
+                s"http://localhost:${binding.port}/api/v1/clusters/prod-eu/topics/orders/overview"
+              )
+            )
+            .response(asStringAlways)
+            .send(backend)
+          called <- calls.get
+        } yield {
+          assertEquals(response.code.code, 403, response.body)
+          val envelope =
+            decode[ErrorEnvelope](response.body).fold(error => fail(s"${response.body} ($error)"), identity)
+          assertEquals(envelope.code, "KUI-FORBIDDEN")
+          assertEquals(called, Nil, "denied TopicOverview request must not call topic or consumer upstreams")
+        }
+      }
+    }
+  }
+
+  test("wired SearchUseCase and AuthRoutes dim failing services in CapabilitySignals via decorator") {
+    val config = GatewayServiceConfig.Default.copy(
+      server = ServerConfig(Host.unsafe("localhost"), Port.unsafe(0), "/"),
+      gateway = GatewayConfig.Default.copy(readinessInterval = 1.hour)
+    )
+
+    Ref.of[IO, List[String]](Nil).flatMap { calls =>
+      val wired = ServiceClients.of[IO](
+        List(
+          recordingClient(calls, GatewayServices.Cluster),
+          recordingClient(calls, GatewayServices.Identity)
+        )
+      )
+
+      (for {
+        logger <- Resource.eval(FakeStructuredLogger[IO])
+        gateway <- GatewayWiring.over[IO](config, Telemetry.noop[IO], logger, Resource.pure(wired))
+        binding <- KuiServer.resource[IO](
+          config.server,
+          gateway.routes,
+          gateway.interceptors,
+          logger,
+          gracefulShutdown = 10.millis
+        )
+        backend <- HttpClientFs2Backend.resource[IO]()
+      } yield (binding, backend)).use { case (binding, backend) =>
+        val baseUrl = s"http://localhost:${binding.port}"
+        for {
+          // Establish session and CSRF token.
+          seed <- basicRequest
+            .get(Uri.unsafeParse(s"$baseUrl/api/v1/auth/me"))
+            .response(asStringAlways)
+            .send(backend)
+          cookieHeader = seed
+            .headers("Set-Cookie")
+            .map(_.takeWhile(_ != ';'))
+            .find(_.startsWith("kui_session="))
+            .getOrElse(fail(s"missing session cookie: ${seed.headers("Set-Cookie")}"))
+          csrf = io.circe.parser
+            .parse(seed.body)
+            .flatMap(_.hcursor.get[String]("csrfToken"))
+            .fold(err => fail(s"missing csrfToken: $err"), identity)
+          // Trigger SearchUseCase -> cluster call fails with InfrastructureError.Unreachable.
+          searchResp <- basicRequest
+            .get(Uri.unsafeParse(s"$baseUrl/api/v1/search?q=orders"))
+            .response(asStringAlways)
+            .send(backend)
+          // Trigger AuthRoutes -> identity call fails with InfrastructureError.Unreachable.
+          loginResp <- basicRequest
+            .post(Uri.unsafeParse(s"$baseUrl/api/v1/auth/login"))
+            .header("Cookie", cookieHeader)
+            .header(kui.contracts.HttpHeaders.Csrf, csrf)
+            .contentType("application/json")
+            .body("""{"username":"ada","password":"secret"}""")
+            .response(asStringAlways)
+            .send(backend)
+          capsResp <- basicRequest
+            .get(Uri.unsafeParse(s"$baseUrl/api/v1/capabilities"))
+            .response(asStringAlways)
+            .send(backend)
+        } yield {
+          assertEquals(searchResp.code.code, 200, searchResp.body)
+          assertEquals(loginResp.code.code, 503, loginResp.body)
+          assertEquals(capsResp.code.code, 200, capsResp.body)
+          val snapshot = decode[kui.contracts.capability.CapabilitySnapshot](capsResp.body)
+            .fold(err => fail(s"bad capability snapshot: $err"), identity)
+          val byService = snapshot.entries.collect {
+            case entry if entry.key.cluster.isEmpty => entry.key.service -> entry.state
+          }.toMap
+          assert(
+            byService.get(GatewayServices.Cluster).exists {
+              case kui.contracts.capability.CapabilityState.Unavailable(_, _, _) => true
+              case _ => false
+            },
+            s"expected SearchUseCase failure to dim cluster capability, got ${byService.get(GatewayServices.Cluster)}"
+          )
+          assert(
+            byService.get(GatewayServices.Identity).exists {
+              case kui.contracts.capability.CapabilityState.Unavailable(_, _, _) => true
+              case _ => false
+            },
+            s"expected AuthRoutes failure to dim identity capability, got ${byService.get(GatewayServices.Identity)}"
+          )
+        }
+      }
+    }
+  }
+
+  test(
+    "GatewayWiring constants and StreamingServices delegate to canonical GatewayServices and StreamRoutes"
+  ) {
+    assertEquals(GatewayWiring.ClusterServiceId, GatewayServices.Cluster)
+    assertEquals(GatewayWiring.TopicServiceId, GatewayServices.Topic)
+    assertEquals(GatewayWiring.ConsumerServiceId, GatewayServices.Consumer)
+    assertEquals(GatewayWiring.MessageServiceId, GatewayServices.Message)
+    assertEquals(GatewayWiring.AlertsServiceId, GatewayServices.Alerts)
+    assertEquals(GatewayWiring.KsqlServiceId, GatewayServices.Ksql)
+    assertEquals(GatewayWiring.IdentityServiceId, GatewayServices.Identity)
+    assertEquals(GatewayWiring.StreamingServices, StreamRoutes.serviceIds)
   }
 }

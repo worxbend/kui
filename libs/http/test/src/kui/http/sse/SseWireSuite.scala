@@ -325,4 +325,35 @@ final class SseWireSuite extends ScalaCheckSuite {
       )
     )
   }
+
+  test("parseFrame handles empty values, colonless id, and unknown fields sharing known key lengths") {
+    assertEquals(
+      SseWire.parseFrame(List("id", "data:")),
+      Some(SseEvent("message", Json.fromString(""), Some("")))
+    )
+    assertEquals(
+      SseWire.parseFrame(List("event:", "id: ", "data: ")),
+      Some(SseEvent("", Json.fromString(""), Some("")))
+    )
+    assertEquals(
+      SseWire.parseFrame(List("event: ", "data:  ")),
+      Some(SseEvent("", Json.fromString(" "), None))
+    )
+    // Unknown fields with lengths 2, 4, and 5 must not match id, data, or event.
+    assertEquals(
+      SseWire.parseFrame(List("ix: wrong-id", "date: wrong-data", "evens: wrong-event", "data: 7")),
+      Some(SseEvent("message", Json.fromInt(7), None))
+    )
+  }
+
+  test("SseWire.parseBounded enforces a zero-character limit immediately") {
+    val result = Stream
+      .emits("data: 1\n\n".getBytes(StandardCharsets.UTF_8))
+      .covary[Fallible]
+      .through(SseWire.parseBounded[Fallible](maxFrameChars = 0))
+      .compile
+      .toList
+
+    assertEquals(result, Left(SseWire.FrameLimitExceeded(0)))
+  }
 }

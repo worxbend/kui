@@ -4,9 +4,15 @@ import cats.effect.kernel.{Async, Outcome}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import org.apache.kafka.common.KafkaFuture
+import org.apache.kafka.common.config.ConfigException
+import org.apache.kafka.common.errors.{
+  AuthenticationException,
+  ClusterAuthorizationException,
+  UnsupportedVersionException
+}
 import org.typelevel.log4cats.StructuredLogger
 
-import kui.kafka.{AdminInvalidation, KafkaFutures}
+import kui.kafka.{AdminInvalidation, KafkaClientConfigurationFailure, KafkaFutures}
 import kui.kernel.cluster.ClusterConnection
 import kui.kernel.{ClusterId, TopicName}
 import kui.topic.domain as dom
@@ -73,6 +79,23 @@ private[infrastructure] object KafkaAdminSupport {
     AdminInvalidation.isReconnectClass(failure) ||
       KafkaFutures.unwrap(failure).isInstanceOf[java.util.concurrent.TimeoutException]
 
+  /** Cluster-wide permanent failures where every remaining batch or broker wave against the same cluster will
+    * fail identically. Topic-scoped `TopicAuthorizationException` is deliberately excluded.
+    */
+  def isClusterWidePermanent(failure: Throwable): Boolean =
+    KafkaFutures.unwrap(failure) match {
+      case _: AuthenticationException | _: ConfigException | _: KafkaClientConfigurationFailure |
+          _: UnsupportedVersionException | _: ClusterAuthorizationException =>
+        true
+      case _ => false
+    }
+
+  /** Failures that must short-circuit remaining batched admin RPCs: reconnect/timeout failures as well as
+    * cluster-wide permanent failures, while keeping topic-scoped authorization failures non-aborting.
+    */
+  def isClusterWideAbort(failure: Throwable): Boolean =
+    isReconnectOrTimeout(failure) || isClusterWidePermanent(failure)
+
   /** Acquires a batch of per-key Kafka futures and awaits them with `awaitEntry`, cancelling every remaining
     * pending future in the batch if traversal fails or is cancelled.
     *
@@ -104,8 +127,9 @@ private[infrastructure] object KafkaAdminSupport {
 
   /** Runs `runBatch` over `items` chunked by `batchSize`, accumulating key-value results.
     *
-    * Reconnect/timeout failures short-circuit remaining batches (returning `(acc, true)`) to avoid timeout
-    * amplification; other failures log via `onBatchFailure` and continue with the remaining batches.
+    * Reconnect/timeout and cluster-wide permanent failures short-circuit remaining batches (returning
+    * `(acc, true)`) to avoid RPC and timeout amplification; other failures (such as topic-scoped
+    * authorization refusals) log via `onBatchFailure` and continue with the remaining batches.
     */
   def runBatched[F[_]: Async, I, K, V](
       items: List[I],
@@ -117,12 +141,12 @@ private[infrastructure] object KafkaAdminSupport {
   ): F[(Map[K, V], Boolean)] =
     if items.isEmpty then (Map.empty[K, V], false).pure[F]
     else
-      (items.grouped(batchSize).toList, Map.empty[K, V]).tailRecM {
+      (items.grouped(math.max(1, batchSize)).toList, Map.empty[K, V]).tailRecM {
         case (Nil, acc) => Right((acc, false)).pure[F]
         case (batch :: rest, acc) =>
           runBatch(batch).attempt.flatMap {
             case Right(entries) => Left((rest, acc ++ entries)).pure[F]
-            case Left(failure) if isReconnectOrTimeout(failure) =>
+            case Left(failure) if isClusterWideAbort(failure) =>
               onAbort(KafkaFutures.unwrap(failure), rest.size + 1).as(Right((acc, true)))
             case Left(failure) =>
               onBatchFailure(KafkaFutures.unwrap(failure), batch.size).as(Left((rest, acc)))

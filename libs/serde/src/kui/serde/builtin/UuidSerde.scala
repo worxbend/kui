@@ -62,7 +62,7 @@ object UuidSerde {
     def encode(input: String, headers: List[RawHeader]): Either[SerializeFailure, Array[Byte]] = {
       val trimmed = input.trim
       if !CanonicalUuid.matches(trimmed) then
-        encodeFailure(s"'$input' is not a UUID in the canonical dashed form")
+        encodeFailure("the value is not a UUID in the canonical dashed form")
       else
         try {
           val uuid = UUID.fromString(trimmed)
@@ -73,11 +73,11 @@ object UuidSerde {
             .array()
           if !isPlausible(bytes) then
             encodeFailure(
-              s"'$input' carries no RFC 4122 / RFC 9562 version and variant, so it is not a supported UUID"
+              "the value carries no RFC 4122 / RFC 9562 version and variant, so it is not a supported UUID"
             )
           else Right(bytes)
         } catch {
-          case NonFatal(_) => encodeFailure(s"'$input' is not a UUID in the canonical dashed form")
+          case NonFatal(_) => encodeFailure("the value is not a UUID in the canonical dashed form")
         }
     }
 

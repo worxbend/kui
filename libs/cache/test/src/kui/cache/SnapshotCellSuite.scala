@@ -736,4 +736,66 @@ final class SnapshotCellSuite extends KuiIOSuite {
       assertEquals(loadsAfter, 1, "clear should not synchronously invoke load")
     }
   }
+
+  test("slowRecoveryLoggerDoesNotReorderUpdatesAcrossConcurrentInvalidate") {
+    val program = for {
+      infoEntered <- Deferred[IO, Unit]
+      releaseInfo <- Deferred[IO, Unit]
+      failing <- Ref.of[IO, Boolean](true)
+      nextValues <- Ref.of[IO, List[String]](List("old-recovered", "new-after-invalidate", "after-retry"))
+      collected <- Ref.of[IO, List[Option[String]]](Nil)
+      slowRecoveryLogger = new org.typelevel.log4cats.Logger[IO] {
+        def error(message: => String): IO[Unit] = IO.unit
+        def warn(message: => String): IO[Unit] = IO.unit
+        def info(message: => String): IO[Unit] =
+          if message.contains("recovered") then infoEntered.complete(()).void >> releaseInfo.get
+          else IO.unit
+        def debug(message: => String): IO[Unit] = IO.unit
+        def trace(message: => String): IO[Unit] = IO.unit
+        def error(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def warn(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def info(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def debug(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def trace(t: Throwable)(message: => String): IO[Unit] = IO.unit
+      }
+      allocated <- cellOf(
+        failing.get.flatMap { broken =>
+          if broken then IO.raiseError[String](new RuntimeException("down"))
+          else
+            nextValues.modify {
+              case head :: tail => (tail, head)
+              case Nil => (Nil, "unexpected")
+            }
+        },
+        log = Some(slowRecoveryLogger)
+      ).allocated
+      (cell, release) = allocated
+      // Let initial background load fail so the cell is Offline and the next success logs recovery.
+      _ <- IO.sleep(1.second)
+      subscriber <- cell.updates.evalTap(s => collected.update(_ :+ s.value)).compile.drain.start
+      _ <- IO.sleep(1.millisecond)
+      // Trigger G1 recovery refresh; it commits and publishes "old-recovered" under lock, then blocks in `info`.
+      _ <- failing.set(false)
+      g1 <- cell.refresh.start
+      _ <- infoEntered.get
+      // While G1 is paused inside `logger.info`, invalidate and load G2 ("new-after-invalidate").
+      // `invalidate` must not block on the slow logger.
+      g2 <- cell.invalidate.timeout(2.seconds)
+      // Unblock G1's logger; because `invalidate` displaced G1's in-flight gate, G1 retries and loads "after-retry".
+      _ <- releaseInfo.complete(())
+      g1Result <- g1.joinWithNever.timeout(2.seconds)
+      _ <- release
+      _ <- subscriber.joinWithNever.timeout(2.seconds)
+      seen <- collected.get
+      finalSnap <- cell.get
+    } yield (g2, g1Result, seen, finalSnap)
+
+    TestControl.executeEmbed(program).map { (g2, g1Result, seen, finalSnap) =>
+      assertEquals(g2.value, Some("new-after-invalidate"))
+      assertEquals(g1Result.value, Some("after-retry"))
+      assertEquals(finalSnap.value, Some("after-retry"))
+      // G1's pre-invalidation snapshot must publish strictly before G2's post-invalidation snapshot.
+      assertEquals(seen, List(Some("old-recovered"), Some("new-after-invalidate"), Some("after-retry")))
+    }
+  }
 }

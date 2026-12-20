@@ -6,6 +6,7 @@ import scala.jdk.CollectionConverters.*
 
 import cats.effect.kernel.{Async, Cont, Deferred, Sync}
 import cats.effect.{Fiber, IO, Outcome, Poll, Ref, Unique}
+import cats.syntax.all.*
 import io.opentelemetry.api.common.AttributeKey
 import munit.CatsEffectSuite
 import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
@@ -374,6 +375,105 @@ final class KuiInterceptorsSuite extends CatsEffectSuite {
           .headOption
 
         assertEquals(sum, Some(0.0005))
+      }
+    }
+  }
+
+  test(
+    "cached endpoint metadata preserves exact span names, route labels, statuses, and exclusions across repeated and bounded-overflow calls"
+  ) {
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      val telemetry = Telemetry.fromProviders(testkit.tracerProvider, testkit.meterProvider)
+      val createdEndpoint = endpoint.post
+        .in("clusters" / path[String]("clusterId") / "topics")
+        .out(statusCode(sttp.model.StatusCode.Created))
+        .out(stringBody)
+        .name("create")
+        .serverLogicSuccess[IO](_ => IO.pure("created"))
+      val qualifiedEndpoint = endpoint.get
+        .in("qualified")
+        .out(stringBody)
+        .name("kui.cluster.describe")
+        .serverLogicSuccess[IO](_ => IO.pure("ok"))
+      val unnamedEndpoint = endpoint.get
+        .in("unnamed" / path[String]("id"))
+        .out(stringBody)
+        .serverLogicSuccess[IO](_ => IO.pure("ok"))
+      val unnamedProbe = endpoint.get
+        .in("api" / "v1" / "health" / "ready")
+        .out(stringBody)
+        .serverLogicSuccess[IO](_ => IO.pure("ready"))
+
+      for {
+        interceptors <- KuiInterceptors.serverInterceptors[IO](telemetry, serviceName)
+        backend = TapirStubInterpreter(interceptors, BackendStub[IO](summon))
+          .whenServerEndpointsRunLogic(
+            List(listTopics, createdEndpoint, qualifiedEndpoint, unnamedEndpoint, unnamedProbe)
+          )
+          .backend()
+        // Repeated hits exercise the reference-identity cache and both 200 and non-200 status paths.
+        _ <- basicRequest.get(uri"http://x/clusters/c1/topics").response(asStringAlways).send(backend)
+        _ <- basicRequest.get(uri"http://x/clusters/c2/topics").response(asStringAlways).send(backend)
+        _ <- basicRequest.post(uri"http://x/clusters/c1/topics").response(asStringAlways).send(backend)
+        _ <- basicRequest.get(uri"http://x/qualified").response(asStringAlways).send(backend)
+        _ <- basicRequest.get(uri"http://x/unnamed/42").response(asStringAlways).send(backend)
+        _ <- basicRequest.get(uri"http://x/api/v1/health/ready").response(asStringAlways).send(backend)
+        _ <- basicRequest.get(uri"http://x/api/v1/health/ready").response(asStringAlways).send(backend)
+        // Exercise bounded cache overflow (> 1024 distinct ephemeral endpoints) through the same interceptors.
+        ephemeralResults <- (0 until 1030).toList.traverse { i =>
+          val ep = endpoint.get
+            .in("ephemeral" / s"p$i")
+            .out(stringBody)
+            .name(s"op$i")
+            .serverLogicSuccess[IO](_ => IO.pure("ok"))
+          val epBackend = TapirStubInterpreter(interceptors, BackendStub[IO](summon))
+            .whenServerEndpointRunLogic(ep)
+            .backend()
+          basicRequest
+            .get(sttp.model.Uri.unsafeParse(s"http://x/ephemeral/p$i"))
+            .response(asStringAlways)
+            .send(epBackend)
+        }
+        spans <- testkit.finishedSpans
+        metrics <- testkit.collectMetrics
+      } yield {
+        assertEquals(ephemeralResults.size, 1030)
+        assertEquals(
+          spans.take(7).map(_.getName),
+          List(
+            "kui.topic.list",
+            "kui.topic.list",
+            "kui.topic.create",
+            "kui.cluster.describe",
+            "GET /unnamed/{id}",
+            "GET /api/v1/health/ready",
+            "GET /api/v1/health/ready"
+          )
+        )
+        assertEquals(spans.size, 7 + 1030)
+        assertEquals(spans(7).getName, "kui.topic.op0")
+        assertEquals(spans.last.getName, "kui.topic.op1029")
+
+        val points = metrics
+          .filter(_.getName == MetricNames.HttpServerDuration)
+          .flatMap(_.getHistogramData.getPoints.asScala.toList)
+          .map { point =>
+            val attrs = point.getAttributes
+            (
+              attrs.get(AttributeKey.stringKey(MetricNames.Attr.Service)),
+              attrs.get(AttributeKey.stringKey(MetricNames.Attr.Route)),
+              attrs.get(AttributeKey.longKey(MetricNames.Attr.Status))
+            ) -> point.getCount
+          }
+          .toMap
+
+        assertEquals(points.get((serviceName, "/clusters/{clusterId}/topics", 200L)), Some(2L))
+        assertEquals(points.get((serviceName, "/clusters/{clusterId}/topics", 201L)), Some(1L))
+        assertEquals(points.get((serviceName, "/qualified", 200L)), Some(1L))
+        assertEquals(points.get((serviceName, "/unnamed/{id}", 200L)), Some(1L))
+        assertEquals(points.get((serviceName, "/ephemeral/p0", 200L)), Some(1L))
+        assertEquals(points.get((serviceName, "/ephemeral/p1029", 200L)), Some(1L))
+        assert(!points.keys.exists(_._2.contains("health")), points.toString)
       }
     }
   }

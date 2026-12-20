@@ -45,37 +45,87 @@ final class CapabilitySignals[F[_]: Async] private (
     * committing to `registry.report` — preventing a stale fold from overwriting a newer committed state.
     */
   def update(key: CapabilityKey)(observe: CapabilityInputs => CapabilityInputs): F[Unit] =
-    lock.permit.surround {
-      Async[F].uncancelable { _ =>
-        for {
-          inputs <- store.updateAndGet(current =>
-            current.updated(key, observe(current.getOrElse(key, CapabilityInputs.unknown)))
-          )
-          now <- Clock[F].realTimeInstant
-          previous <- registry.snapshot.map(_.get(key))
-          current = inputs.getOrElse(key, CapabilityInputs.unknown)
-          folded = CapabilityFold.fold(
-            previous,
-            current,
-            now,
-            config.degradedP95Threshold
-          )
-          // The name travels with the state because the registry is where the browser reads both. A cluster
-          // key's name is the display name the owning service reported for it; a service-wide key has none.
-          _ <- registry.report(
-            key,
-            folded,
-            current.serviceReport.flatMap(_.name)
-          )
-        } yield ()
-      }
-    }
+    updateKeys(_ => List(key))(observe)
 
   /** The service-wide key of one service, for the callers that only ever mean that one. */
   def updateService(service: ServiceId)(observe: CapabilityInputs => CapabilityInputs): F[Unit] =
     update(CapabilityKey(service, None))(observe)
 
-  /** Reports a transport failure for `service`, dimming its service-wide capability (ADR-039 §6).
+  /** Applies `observe` atomically to `CapabilityKey(service, None)` and every already-known
+    * `CapabilityKey(service, Some(_))` for `service` under a single lock acquisition, refolding and reporting
+    * each key.
+    *
+    * Never invents unknown cluster keys, and relies on `CapabilityFold.fold` to keep `NotConfigured`
+    * precedence intact on retired cluster entries. Used by service-wide health signals (circuit transitions
+    * and request-path transport failures) so per-cluster keys do not remain falsely `Available` while the
+    * owning service is unreachable or its breaker is open.
+    */
+  def updateServiceScope(service: ServiceId)(observe: CapabilityInputs => CapabilityInputs): F[Unit] =
+    updateKeys { current =>
+      val serviceKey = CapabilityKey(service, None)
+      val clusterKeys = current.keySet
+        .filter(key => key.service == service && key.cluster.isDefined)
+        .toList
+        .sortBy(_.cluster.map(_.value).getOrElse(""))
+      serviceKey :: clusterKeys
+    }(observe)
+
+  private def updateKeys(
+      select: Map[CapabilityKey, CapabilityInputs] => List[CapabilityKey]
+  )(observe: CapabilityInputs => CapabilityInputs): F[Unit] =
+    lock.permit.surround {
+      Async[F].uncancelable { _ =>
+        for {
+          updated <- store.modify { current =>
+            val targets = select(current)
+            val next = targets.foldLeft(current) { (acc, key) =>
+              val base = acc.getOrElse(key, initialInputs(acc, key))
+              acc.updated(key, observe(base))
+            }
+            (next, (targets, next))
+          }
+          now <- Clock[F].realTimeInstant
+          snapshot <- registry.snapshot
+          _ <- updated._1.traverse_ { key =>
+            val current = updated._2.getOrElse(key, CapabilityInputs.unknown)
+            val folded = CapabilityFold.fold(
+              snapshot.get(key),
+              current,
+              now,
+              config.degradedP95Threshold
+            )
+            // The name travels with the state because the registry is where the browser reads both. A
+            // cluster key's name is the display name the owning service reported for it; a service-wide key
+            // has none.
+            registry.report(
+              key,
+              folded,
+              current.serviceReport.flatMap(_.name)
+            )
+          }
+        } yield ()
+      }
+    }
+
+  /** Initial inputs for a key not yet present in `store`.
+    *
+    * A newly discovered per-cluster key inherits its owning service key's current circuit state so a cluster
+    * first observed while the service breaker is open is never reported `Available`.
+    */
+  private def initialInputs(
+      current: Map[CapabilityKey, CapabilityInputs],
+      key: CapabilityKey
+  ): CapabilityInputs =
+    key.cluster match {
+      case Some(_) =>
+        CapabilityInputs.unknown.copy(
+          circuit = current.get(CapabilityKey(key.service, None)).flatMap(_.circuit)
+        )
+      case None => CapabilityInputs.unknown
+    }
+
+  /** Reports a transport failure for `service`, dimming its service-wide and known per-cluster capabilities
+    * (ADR-039 §6).
     *
     * Non-infrastructure errors (such as 404, 403 or validation failures) are ignored: they describe the
     * caller's request rather than the upstream service's health, and reporting them would let a single bad
@@ -85,7 +135,7 @@ final class CapabilitySignals[F[_]: Async] private (
     error match {
       case infrastructure: InfrastructureError =>
         Clock[F].realTimeInstant.flatMap { now =>
-          updateService(service)(
+          updateServiceScope(service)(
             _.copy(readiness =
               Some(
                 ReadinessSignal.NotReady(

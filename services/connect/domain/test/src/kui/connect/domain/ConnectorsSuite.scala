@@ -153,6 +153,26 @@ final class ConnectorsSuite extends ScalaCheckSuite {
     assert(!connector("RUNNING", List(task(0, "RUNNING"))).isFailed)
   }
 
+  test("a running connector with a stale connector-level trace has no reason when healthy") {
+    val healthyWithStaleTrace =
+      connector("RUNNING", List(task(0, "RUNNING")), trace = Some("stale connector trace from restart"))
+
+    assert(!healthyWithStaleTrace.isFailed)
+    assertEquals(healthyWithStaleTrace.reason, None)
+  }
+
+  test("a running connector with a stale connector-level trace falls through to the first failed task") {
+    val tasks = List(
+      task(2, "FAILED", Some("task 2 live failure")),
+      task(1, "FAILED", Some("task 1 live failure"))
+    )
+    val runningWithFailedTask =
+      connector("RUNNING", tasks, trace = Some("stale connector trace from earlier config error"))
+
+    assert(runningWithFailedTask.isFailed)
+    assertEquals(runningWithFailedTask.reason, Some("task 1 live failure"))
+  }
+
   test("facts with an unreadable connector say so rather than reporting a shorter list") {
     // `unreadable` is read directly, here and on the wire. `ConnectorFacts.partial` used to wrap this
     // expression and had no production caller — `ConnectMapping.worker` puts the list itself in
@@ -285,6 +305,12 @@ final class ConnectorsSuite extends ScalaCheckSuite {
       assertEquals(shuffled.reason, connector.reason)
       assertEquals(shuffled.isFailed, connector.isFailed)
       assertEquals(shuffled.runningTasks, connector.runningTasks)
+    }
+  }
+
+  property("a healthy connector never surfaces a reason even when stale traces are present") {
+    forAll(connectorGen) { connector =>
+      if !connector.isFailed then assertEquals(connector.reason, None)
     }
   }
 }

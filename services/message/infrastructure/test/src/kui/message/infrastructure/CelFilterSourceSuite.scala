@@ -158,4 +158,57 @@ final class CelFilterSourceSuite extends KuiIOSuite {
       .use(_.check(cluster, "record.value.status == 'PAID'", sample))
       .map(result => assertEquals(result, Right(FilterVerdict.Matched)))
   }
+
+  test("check returns Right(Failed) for runtime evaluation errors on the sample record") {
+    val sample =
+      FilterSample(
+        partition = 0,
+        offset = 7L,
+        timestampMs = 1L,
+        keyAsText = "k",
+        valueAsText = """{"status":"PAID"}""",
+        headers = Map.empty
+      )
+
+    source
+      .use(_.check(cluster, "record.value.nosuchfield == 'PAID'", sample))
+      .map {
+        case Right(FilterVerdict.Failed(reason)) => assert(reason.nonEmpty)
+        case other => fail(s"expected Right(FilterVerdict.Failed), got $other")
+      }
+  }
+
+  test("check propagates oversized source and excessive AST node limit rejections as Left(Validation)") {
+    val sample =
+      FilterSample(
+        partition = 0,
+        offset = 7L,
+        timestampMs = 1L,
+        keyAsText = "k",
+        valueAsText = """{"status":"PAID"}""",
+        headers = Map.empty
+      )
+    val oversizedSource = "record.partition == 0" + (" " * (generous.maxSourceBytes + 1))
+    val complexSource = List.fill(generous.maxAstNodes / 2 + 10)("record.partition == 0").mkString(" || ")
+
+    source.use { filters =>
+      for {
+        oversized <- filters.check(cluster, oversizedSource, sample)
+        complex <- filters.check(cluster, complexSource, sample)
+      } yield {
+        oversized match {
+          case Left(error) =>
+            assertEquals(error.code, ErrorCode.Validation)
+            assertEquals(error.details.flatMap(_.field), List("filterSource"))
+          case Right(verdict) => fail(s"expected Left(Validation) for oversized source, got $verdict")
+        }
+        complex match {
+          case Left(error) =>
+            assertEquals(error.code, ErrorCode.Validation)
+            assertEquals(error.details.flatMap(_.field), List("filterSource"))
+          case Right(verdict) => fail(s"expected Left(Validation) for excessive AST nodes, got $verdict")
+        }
+      }
+    }
+  }
 }

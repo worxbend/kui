@@ -1032,6 +1032,7 @@ object services extends Module {
           super.mvnDeps() ++ Seq(
             mvn"org.typelevel::munit-cats-effect::${Versions.munitCatsEffect}",
             mvn"org.typelevel::cats-effect-testkit::${Versions.catsEffect}",
+            mvn"org.typelevel::otel4s-oteljava-testkit::${Versions.otel4s}",
             mvn"com.dimafeng::testcontainers-scala-munit::${Versions.testcontainers}",
             mvn"com.dimafeng::testcontainers-scala-kafka::${Versions.testcontainers}"
           )
@@ -2757,7 +2758,8 @@ object services extends Module {
         def moduleDeps = super.moduleDeps ++ Seq(libs.testkit.jvm, domain.test)
 
         def mvnDeps = super.mvnDeps() ++ Seq(
-          mvn"org.typelevel::munit-cats-effect::${Versions.munitCatsEffect}"
+          mvn"org.typelevel::munit-cats-effect::${Versions.munitCatsEffect}",
+          mvn"org.typelevel::cats-effect-testkit::${Versions.catsEffect}"
         )
       }
     }
@@ -2991,7 +2993,8 @@ object services extends Module {
         def moduleDeps = super.moduleDeps ++ Seq(libs.testkit.jvm, domain.test)
 
         def mvnDeps = super.mvnDeps() ++ Seq(
-          mvn"org.typelevel::munit-cats-effect::${Versions.munitCatsEffect}"
+          mvn"org.typelevel::munit-cats-effect::${Versions.munitCatsEffect}",
+          mvn"org.typelevel::cats-effect-testkit::${Versions.catsEffect}"
         )
       }
     }

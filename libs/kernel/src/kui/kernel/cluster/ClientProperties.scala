@@ -48,15 +48,19 @@ object ClientProperties {
 
   val empty: ClientProperties = Map.empty
 
-  def apply(entries: (String, PropertyValue)*): ClientProperties = entries.toMap
+  def apply(entries: (String, PropertyValue)*): ClientProperties = fromMap(entries.toMap)
 
-  def fromMap(entries: Map[String, PropertyValue]): ClientProperties = entries
+  def fromMap(entries: Map[String, PropertyValue]): ClientProperties =
+    entries.map((key, value) => key -> classify(key, value))
 
   /** Builds from raw configuration text, classifying each key with `isSensitiveKey`. */
   def fromRaw(entries: Map[String, String]): ClientProperties =
-    entries.map { (key, value) =>
-      key -> (if isSensitiveKey(key) then PropertyValue.Sensitive(Secret(value))
-              else PropertyValue.Plain(value))
+    entries.map((key, value) => key -> classify(key, PropertyValue.Plain(value)))
+
+  private def classify(key: String, value: PropertyValue): PropertyValue =
+    value match {
+      case PropertyValue.Plain(raw) if isSensitiveKey(key) => PropertyValue.Sensitive(Secret(raw))
+      case other => other
     }
 
   /** The rules that decide whether a property key names a secret, written so that a test can print them and a

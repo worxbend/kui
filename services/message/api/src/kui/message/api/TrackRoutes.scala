@@ -53,7 +53,11 @@ object TrackRoutes {
             ResourceAccess.named(Resource.Topic, topic.value, Action.TopicMessagesRead)
           )
 
-          secured.authorizeResources(principal, cluster, "track", topicAccesses).flatMap {
+          val topicAuthorization =
+            if topicAccesses.isEmpty then ().asRight[KuiError].pure[F]
+            else secured.authorizeResources(principal, cluster, "track", topicAccesses)
+
+          topicAuthorization.flatMap {
             case Left(error) => error.asLeft[TrackResultDto].pure[F]
             case Right(_) =>
               queryFor(cluster, request) match {

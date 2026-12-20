@@ -47,8 +47,8 @@ final case class PageInfo(
     */
   def pageCount: Option[Int] =
     totalItems.map { total =>
-      if pageSize <= 0 then 1
-      else math.max(1, math.ceil(total.toDouble / pageSize.toDouble).toInt)
+      if pageSize <= 0 || total <= 0L then 1
+      else math.min((total - 1L) / pageSize.toLong + 1L, Int.MaxValue.toLong).toInt
     }
 }
 

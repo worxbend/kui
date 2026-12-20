@@ -69,6 +69,26 @@ final class CommittedOffsetsSuite extends KuiIOSuite {
     assertEquals(AdminConversions.committedOffsets(raw).head.metadata, None)
   }
 
+  test("negative sentinel committed offsets are omitted rather than wrapped into invalid Offsets") {
+    val invalidMinusOne = new OffsetAndMetadata(0L, "") {
+      override def offset(): Long = -1L
+    }
+    val invalidOtherNegative = new OffsetAndMetadata(0L, "checkpoint") {
+      override def offset(): Long = -42L
+    }
+
+    val raw = new java.util.HashMap[KafkaTopicPartition, OffsetAndMetadata]()
+    raw.put(kafkaPartition(0), new OffsetAndMetadata(0L, ""))
+    raw.put(kafkaPartition(1), invalidMinusOne)
+    raw.put(kafkaPartition(2), invalidOtherNegative)
+    raw.put(kafkaPartition(3), new OffsetAndMetadata(19L, "ok"))
+
+    val committed = AdminConversions.committedOffsets(raw)
+
+    assertEquals(committed.map(_.partition), List(partition(0), partition(3)))
+    assertEquals(committed.map(_.offset.value), List(0L, 19L))
+  }
+
   test("asking for no groups makes no call at all") {
     val exploding = KafkaGroupAdmin[IO](StubAdmin.pool(StubAdmin(PartialFunction.empty)))
     exploding

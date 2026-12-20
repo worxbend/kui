@@ -107,7 +107,7 @@ final class ClusterAdminAdapter[F[_]: Async](
       broker: BrokerId,
       docs: Boolean
   ): F[Either[KuiError, List[dom.ConfigEntry]]] =
-    traced(profile, Operations.BrokerConfigs) { connection =>
+    traced(profile, Operations.BrokerConfigs, downgradeSection = Some("broker configs")) { connection =>
       admin
         .brokerConfigs(connection, broker, docs)
         .map {
@@ -119,7 +119,6 @@ final class ClusterAdminAdapter[F[_]: Async](
           case Right(entries) => Right(entries.map(KafkaToDomain.configEntry).sorted)
           case Left(error) => Left(error)
         }
-        .flatTap(downgradeNoted(profile, "broker configs", _))
     }
 
   def describeLogDirs(
@@ -128,12 +127,15 @@ final class ClusterAdminAdapter[F[_]: Async](
   ): F[Either[KuiError, dom.PartialResult[BrokerId, List[dom.LogDir]]]] = {
     val requested = brokers.toList.toSet
 
-    traced(profile, Operations.DescribeLogDirs, Attribute("kui.kafka.broker.count", requested.size.toLong)) {
-      connection =>
-        admin
-          .describeLogDirs(connection, requested)
-          .map(_.map(batch => KafkaToDomain.logDirsByBroker(requested, batch)))
-          .flatTap(downgradeNoted(profile, "log dirs", _))
+    traced(
+      profile,
+      Operations.DescribeLogDirs,
+      extra = List(Attribute("kui.kafka.broker.count", requested.size.toLong)),
+      downgradeSection = Some("log dirs")
+    ) { connection =>
+      admin
+        .describeLogDirs(connection, requested)
+        .map(_.map(batch => KafkaToDomain.logDirsByBroker(requested, batch)))
     }
   }
 
@@ -143,8 +145,8 @@ final class ClusterAdminAdapter[F[_]: Async](
     * a minute of a slow refresh that a trace cannot account for.
     */
   def sweepPartitions(profile: ClusterProfile): F[Either[KuiError, dom.TopicSweep]] =
-    traced(profile, Operations.SweepPartitions) { connection =>
-      sweeper.sweep(connection).flatTap(downgradeNoted(profile, "the partition sweep", _))
+    traced(profile, Operations.SweepPartitions, downgradeSection = Some("the partition sweep")) { connection =>
+      sweeper.sweep(connection)
     }
 
   /** Never fails, by the port's own contract: "the probe failed" is already a third answer the type carries.
@@ -154,18 +156,31 @@ final class ClusterAdminAdapter[F[_]: Async](
     * things", which is the lie a two-set model would have to tell.
     */
   def capabilities(profile: ClusterProfile): F[dom.ClusterFeatures] =
-    clients
-      .withConnection(profile)(connection => admin.capabilities(connection))
-      .map(KafkaToDomain.features)
-      .handleErrorWith { failure =>
-        Async[F].realTimeInstant.flatMap { now =>
-          logger
-            .warn(
-              s"the capability probe for cluster ${profile.id.value} did not complete: " +
-                failure.getClass.getName
-            )
-            .as(dom.ClusterFeatures.unprobed(now))
-        }
+    tracer
+      .spanBuilder(s"kui.cluster.admin.${Operations.Capabilities}")
+      .withSpanKind(SpanKind.Client)
+      .build
+      .use { span =>
+        span.addAttributes(
+          Attribute(MetricNames.Attr.Cluster, profile.id.value),
+          Attribute("kui.kafka.operation", Operations.Capabilities)
+        ) *>
+          clients
+            .withConnection(profile)(connection => admin.capabilities(connection))
+            .map(raw => (KafkaToDomain.features(raw), "ok"))
+            .handleErrorWith { failure =>
+              Async[F].realTimeInstant.flatMap { now =>
+                logger
+                  .warn(
+                    s"the capability probe for cluster ${profile.id.value} did not complete: " +
+                      failure.getClass.getName
+                  )
+                  .as((dom.ClusterFeatures.unprobed(now), "unprobed"))
+              }
+            }
+            .flatMap { case (features, outcome) =>
+              span.addAttributes(Attribute(MetricNames.Attr.Outcome, outcome)).as(features)
+            }
       }
 
   // ------------------------------------------------------------------ the wrapper
@@ -180,7 +195,8 @@ final class ClusterAdminAdapter[F[_]: Async](
   private def traced[A](
       profile: ClusterProfile,
       operation: String,
-      extra: Attribute[?]*
+      extra: List[Attribute[?]] = Nil,
+      downgradeSection: Option[String] = None
   )(call: kui.kernel.cluster.ClusterConnection => F[Either[KuiError, A]]): F[Either[KuiError, A]] =
     tracer
       .spanBuilder(s"kui.cluster.admin.$operation")
@@ -199,7 +215,7 @@ final class ClusterAdminAdapter[F[_]: Async](
             .withConnection(profile)(call)
             .attempt
             .map(flatten[A](profile))
-            .flatTap(_.fold(reportFailure(profile, operation), _ => Async[F].unit))
+            .flatTap(_.fold(reportFailure(profile, operation, downgradeSection), _ => Async[F].unit))
           _ <- span.addAttributes(
             Attribute(MetricNames.Attr.Outcome, outcome.fold(_.code.wire, _ => "ok"))
           )
@@ -222,46 +238,46 @@ final class ClusterAdminAdapter[F[_]: Async](
 
   /** Logs the failure once, and rebuilds the client when — and only when — the connection is what broke.
     *
-    * The line carries the exception's class name as well as the error code whenever [[flatten]] produced it,
-    * because the code on its own is not enough to act on. `KUI-UPSTREAM-UNAVAILABLE` is what a broker that is
-    * switched off produces, and it is also what a Kafka client that could not be *constructed* produces — a
-    * truststore that will not open, a login module that is not on the classpath. Those need opposite
-    * remedies, and the only thing that separated them was a string this method used to throw away: a secured
-    * cluster whose truststore password was wrong sat on the dashboard reading "unavailable" with nothing
-    * anywhere naming the store.
+    * A managed service that answers "I do not offer that" (`DowngradeCodes`) on a downgrade-capable section
+    * logs one section-unavailable warning at the cadence of the snapshot instead of a generic failure line,
+    * so an operator can see a section is permanently empty by design without duplicate warnings.
+    *
+    * Otherwise the line carries the exception's class name as well as the error code whenever [[flatten]]
+    * produced it, because the code on its own is not enough to act on. `KUI-UPSTREAM-UNAVAILABLE` is what a
+    * broker that is switched off produces, and it is also what a Kafka client that could not be *constructed*
+    * produces — a truststore that will not open, a login module that is not on the classpath. Those need
+    * opposite remedies, and the only thing that separated them was a string this method used to throw away: a
+    * secured cluster whose truststore password was wrong sat on the dashboard reading "unavailable" with
+    * nothing anywhere naming the store.
     *
     * The class name and not the message, for the reason [[flatten]] gives.
     */
-  private def reportFailure(profile: ClusterProfile, operation: String)(error: KuiError): F[Unit] =
-    logger.warn(
-      s"cluster ${profile.id.value} could not answer $operation: ${error.code.wire}${causeOf(error)}"
-    ) >> {
+  private def reportFailure(
+      profile: ClusterProfile,
+      operation: String,
+      downgradeSection: Option[String]
+  )(error: KuiError): F[Unit] = {
+    val warning = downgradeSection match {
+      case Some(section) if ClusterAdminAdapter.DowngradeCodes.contains(error.code) =>
+        s"$section unavailable on cluster ${profile.id.value}: ${error.code.wire}"
+      case _ =>
+        s"cluster ${profile.id.value} could not answer $operation: ${error.code.wire}${causeOf(error)}"
+    }
+
+    logger.warn(warning) >> {
       if ReconnectPolicy.shouldInvalidate(error) then
         logger.warn(
           s"kafka admin client invalidated for cluster ${profile.id.value} after ${error.code.wire}"
         ) >> clients.invalidate(profile.id)
       else Async[F].unit
     }
+  }
 
   /** ` (org.apache.kafka.common.KafkaException)`, or nothing at all when the failure named no exception. */
   private def causeOf(error: KuiError): String = error match {
     case InfrastructureError.Unreachable(_, cause) if cause.nonEmpty => s" ($cause)"
     case _ => ""
   }
-
-  /** A managed service that answers "I do not offer that" is worth one line, at the cadence of the snapshot
-    * rather than of a request, so that an operator can see a section is permanently empty by design.
-    */
-  private def downgradeNoted(
-      profile: ClusterProfile,
-      section: String,
-      result: Either[KuiError, ?]
-  ): F[Unit] =
-    result match {
-      case Left(error) if ClusterAdminAdapter.DowngradeCodes.contains(error.code) =>
-        logger.warn(s"$section unavailable on cluster ${profile.id.value}: ${error.code.wire}")
-      case _ => Async[F].unit
-    }
 }
 
 object ClusterAdminAdapter {

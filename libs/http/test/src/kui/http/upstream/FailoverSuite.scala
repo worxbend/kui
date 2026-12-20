@@ -157,6 +157,124 @@ final class FailoverSuite extends CatsEffectSuite {
     }
   }
 
+  test(
+    "healthy fast path avoids monotonic clock reads and Ref CAS writes, and re-engages after grace expiry"
+  ) {
+    val program = for {
+      monotonicReads <- Ref.of[IO, Int](0)
+      refWrites <- Ref.of[IO, Int](0)
+      given Temporal[IO] = countingTemporal(Temporal[IO], monotonicReads, refWrites)
+      f <- Failover.make[IO](NonEmptyList.of(a, b, c), grace)
+      healthyCandidates <- f.candidates.replicateA(10)
+      healthyFailed <- f.failed.replicateA(10)
+      _ <- f.markHealthy(a).replicateA(10)
+      readsWhileHealthy <- monotonicReads.get
+      writesWhileHealthy <- refWrites.get
+      // Failing a URL records its expiry (1 clock read + 1 Ref write).
+      _ <- f.markFailed(a)
+      // Once grace elapses, the first read prunes the expired entry so subsequent calls return to the
+      // lock-free empty fast path without reading the clock or writing the Ref again.
+      _ <- IO.sleep(grace + 1.second)
+      afterExpiry <- f.candidates
+      readsAfterPrune <- monotonicReads.get
+      writesAfterPrune <- refWrites.get
+      steadyCandidates <- f.candidates.replicateA(10)
+      steadyFailed <- f.failed.replicateA(10)
+      _ <- f.markHealthy(a).replicateA(10)
+      readsAfterSteady <- monotonicReads.get
+      writesAfterSteady <- refWrites.get
+    } yield (
+      healthyCandidates,
+      healthyFailed,
+      readsWhileHealthy,
+      writesWhileHealthy,
+      afterExpiry.toList,
+      readsAfterPrune,
+      writesAfterPrune,
+      steadyCandidates,
+      steadyFailed,
+      readsAfterSteady,
+      writesAfterSteady
+    )
+
+    TestControl.executeEmbed(program).map {
+      case (
+            healthyCandidates,
+            healthyFailed,
+            readsWhileHealthy,
+            writesWhileHealthy,
+            afterExpiry,
+            readsAfterPrune,
+            writesAfterPrune,
+            steadyCandidates,
+            steadyFailed,
+            readsAfterSteady,
+            writesAfterSteady
+          ) =>
+        assert(healthyCandidates.forall(_.toList == List(a, b, c)))
+        assert(healthyFailed.forall(_.isEmpty))
+        assertEquals(readsWhileHealthy, 0)
+        assertEquals(writesWhileHealthy, 0)
+        assertEquals(afterExpiry, List(a, b, c))
+        assert(steadyCandidates.forall(_.toList == List(a, b, c)))
+        assert(steadyFailed.forall(_.isEmpty))
+        assertEquals(readsAfterSteady, readsAfterPrune)
+        assertEquals(writesAfterSteady, writesAfterPrune)
+    }
+  }
+
+  private def countingTemporal(
+      base: Temporal[IO],
+      monotonicReads: Ref[IO, Int],
+      refWrites: Ref[IO, Int]
+  ): Temporal[IO] =
+    new Temporal[IO] {
+      def pure[A](x: A): IO[A] = base.pure(x)
+      def flatMap[A, B](fa: IO[A])(f: A => IO[B]): IO[B] = base.flatMap(fa)(f)
+      def tailRecM[A, B](a: A)(f: A => IO[Either[A, B]]): IO[B] = base.tailRecM(a)(f)
+      def raiseError[A](e: Throwable): IO[A] = base.raiseError(e)
+      def handleErrorWith[A](fa: IO[A])(f: Throwable => IO[A]): IO[A] = base.handleErrorWith(fa)(f)
+      def forceR[A, B](fa: IO[A])(fb: IO[B]): IO[B] = base.forceR(fa)(fb)
+      def uncancelable[A](body: Poll[IO] => IO[A]): IO[A] = base.uncancelable(body)
+      def canceled: IO[Unit] = base.canceled
+      def onCancel[A](fa: IO[A], fin: IO[Unit]): IO[A] = base.onCancel(fa, fin)
+      def unique: IO[Unique.Token] = base.unique
+      def start[A](fa: IO[A]): IO[Fiber[IO, Throwable, A]] = base.start(fa)
+      def never[A]: IO[A] = base.never
+      def cede: IO[Unit] = base.cede
+      override def racePair[A, B](
+          fa: IO[A],
+          fb: IO[B]
+      ): IO[Either[
+        (Outcome[IO, Throwable, A], Fiber[IO, Throwable, B]),
+        (Fiber[IO, Throwable, A], Outcome[IO, Throwable, B])
+      ]] =
+        base.racePair(fa, fb)
+      def ref[A](a: A): IO[Ref[IO, A]] =
+        base.ref(a).map { inner =>
+          new Ref[IO, A] {
+            def get: IO[A] = inner.get
+            def set(a: A): IO[Unit] = refWrites.update(_ + 1) *> inner.set(a)
+            def access: IO[(A, A => IO[Boolean])] =
+              inner.access.map { case (v, setter) =>
+                (v, (next: A) => refWrites.update(_ + 1) *> setter(next))
+              }
+            def tryUpdate(f: A => A): IO[Boolean] = refWrites.update(_ + 1) *> inner.tryUpdate(f)
+            def tryModify[B](f: A => (A, B)): IO[Option[B]] = refWrites.update(_ + 1) *> inner.tryModify(f)
+            def update(f: A => A): IO[Unit] = refWrites.update(_ + 1) *> inner.update(f)
+            def modify[B](f: A => (A, B)): IO[B] = refWrites.update(_ + 1) *> inner.modify(f)
+            def tryModifyState[B](state: cats.data.State[A, B]): IO[Option[B]] =
+              refWrites.update(_ + 1) *> inner.tryModifyState(state)
+            def modifyState[B](state: cats.data.State[A, B]): IO[B] =
+              refWrites.update(_ + 1) *> inner.modifyState(state)
+          }
+        }
+      def deferred[A]: IO[Deferred[IO, A]] = base.deferred
+      def monotonic: IO[FiniteDuration] = monotonicReads.update(_ + 1) *> base.monotonic
+      def realTime: IO[FiniteDuration] = base.realTime
+      def sleep(time: FiniteDuration): IO[Unit] = base.sleep(time)
+    }
+
   private def offsetWallClockTemporal(
       base: Temporal[IO],
       wallOffset: Ref[IO, FiniteDuration]

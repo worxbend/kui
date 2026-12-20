@@ -3,6 +3,7 @@ package kui.schema.application
 import scala.concurrent.duration.DurationInt
 
 import cats.effect.IO
+import cats.effect.testkit.TestControl
 
 import kui.kernel.{PageRequest, PageSize, PositiveInt, RoleName, SortOrder, UserName}
 import kui.schema.domain.*
@@ -245,17 +246,20 @@ final class SubjectSummarySuite extends KuiIOSuite {
     // rows are identical whether they were fetched eight at a time or twenty-five at once, so the peak
     // number in flight is the only thing that can see this. Eight is written out rather than read from the
     // constant, because a case that reads the constant passes at any value of it.
-    for {
+    val program = for {
       registry <- SchemaRig.registry(subjects = fortySubjects, enrichmentDelay = 20.millis)
       useCase <- listing(registry)
       result <- useCase.list(SchemaRig.WithRegistry, query(1, 25))
       peak <- registry.peakInFlight.get
-    } yield {
+    } yield (result, peak)
+
+    TestControl.executeEmbed(program).map { case (result, peak) =>
       assertEquals(result.map(_.items.size), Right(25))
       assert(clue(peak) <= 8, "more rows were in flight at once than the registry bulkhead allows for")
       // And the fan-out is real: a use case that enriched one row at a time would be twenty-five rounds
       // of latency for one screen, which is the other half of why the number is eight and not one.
       assert(clue(peak) > 1, "the page's rows were fetched one at a time")
+      assertEquals(peak, 8)
     }
   }
 

@@ -968,4 +968,55 @@ final class ClusterWriteRoutesSuite extends CatsEffectSuite {
       }
     }
   }
+
+  test("connectionTestAccumulatesUnsluggableNameWithAllOtherFieldErrors") {
+    val broken = request.copy(
+      name = "!!!",
+      bootstrapServers = "not a broker list",
+      security = request.security.copy(protocol = "TELEPATHY"),
+      properties = Map("sasl.kerberos.kinit.cmd" -> "/bin/sh"),
+      admin = AdminTuningWrite(timeoutMs = -1L, batchSize = 0, parallelism = 4)
+    )
+
+    server(new ClusterWriteUseCaseStub()).use(test_connection(_, body = broken.asJson)).map { response =>
+      assertEquals(response.code.code, 400, response.body)
+      assertEquals(code(response), Some(ErrorCode.Validation.wire))
+
+      val fields = parse(response.body)
+        .flatMap(_.hcursor.downField("details").as[List[Json]])
+        .getOrElse(Nil)
+        .flatMap(_.hcursor.get[String]("field").toOption)
+        .toSet
+
+      assert(fields.contains("name"), s"expected name error, got $fields (${response.body})")
+      assert(fields.contains("bootstrapServers"), s"expected bootstrapServers error, got $fields")
+      assert(fields.contains("security.protocol"), s"expected security.protocol error, got $fields")
+      assert(fields.contains("properties"), s"expected properties error, got $fields")
+      assert(fields.contains("admin.timeoutMs"), s"expected admin.timeoutMs error, got $fields")
+      assert(fields.contains("admin"), s"expected admin error, got $fields")
+    }
+  }
+
+  test("connectionTestAccumulatesControlCharAndOverlongNameWithBootstrapError") {
+    val withControl = request.copy(name = "prod\neu", bootstrapServers = "not a broker list")
+    val overlong = request.copy(
+      name = "a" * (ClusterProfile.MaxDisplayNameLength + 1),
+      bootstrapServers = "not a broker list"
+    )
+
+    server(new ClusterWriteUseCaseStub()).use { service =>
+      for {
+        controlResp <- test_connection(service, body = withControl.asJson)
+        overlongResp <- test_connection(service, body = overlong.asJson)
+      } yield List(controlResp, overlongResp).foreach { response =>
+        assertEquals(response.code.code, 400, response.body)
+        val fields = parse(response.body)
+          .flatMap(_.hcursor.downField("details").as[List[Json]])
+          .getOrElse(Nil)
+          .flatMap(_.hcursor.get[String]("field").toOption)
+          .toSet
+        assertEquals(fields, Set("name", "bootstrapServers"), response.body)
+      }
+    }
+  }
 }

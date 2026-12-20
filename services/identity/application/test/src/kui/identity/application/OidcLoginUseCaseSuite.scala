@@ -200,6 +200,22 @@ final class OidcLoginUseCaseSuite extends KuiIOSuite {
     }
   }
 
+  test("OidcRedirect and PendingLogin redact CSRF state, nonce, and PKCE verifier in toString") {
+    val redirect = OidcRedirect(
+      "https://accounts.example.com/authorize?state=secret-csrf-state&nonce=secret-nonce-value",
+      Secret("secret-csrf-state")
+    )
+    val pendingLogin = PendingLogin("secret-nonce-value", Secret("secret-pkce-verifier"))
+
+    assertEquals(redirect.toString, "OidcRedirect(***,***)")
+    assert(!redirect.toString.contains("secret-csrf-state"), redirect.toString)
+    assert(!redirect.toString.contains("secret-nonce-value"), redirect.toString)
+
+    assertEquals(pendingLogin.toString, "PendingLogin(***,***)")
+    assert(!pendingLogin.toString.contains("secret-nonce-value"), pendingLogin.toString)
+    assert(!pendingLogin.toString.contains("secret-pkce-verifier"), pendingLogin.toString)
+  }
+
   /** Runs an assertion over every row of a table, in order, so a failure names the row that failed. */
   private def forEachRow[A](values: List[A])(check: A => IO[Unit]): IO[Unit] =
     values.foldLeft(IO.unit)((acc, value) => acc.flatMap(_ => check(value)))

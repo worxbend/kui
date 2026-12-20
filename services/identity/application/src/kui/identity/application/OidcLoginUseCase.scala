@@ -21,7 +21,9 @@ import kui.security.{Principal, PrincipalKind}
   *   the PKCE secret (RFC 7636). Only its hash went to the provider, so an authorization code intercepted on
   *   the way back cannot be exchanged by whoever intercepted it — they do not have this.
   */
-final case class PendingLogin(nonce: String, codeVerifier: Secret[String])
+final case class PendingLogin(nonce: String, codeVerifier: Secret[String]) {
+  override def toString: String = "PendingLogin(***,***)"
+}
 
 object PendingLogin {
   given CanEqual[PendingLogin, PendingLogin] = CanEqual.derived
@@ -158,7 +160,9 @@ final class OidcLoginUseCase[F[_]: Sync](
 }
 
 /** Where to send the browser, and the state that must come back with it. */
-final case class OidcRedirect(authorizationUrl: String, state: Secret[String])
+final case class OidcRedirect(authorizationUrl: String, state: Secret[String]) {
+  override def toString: String = "OidcRedirect(***,***)"
+}
 
 object OidcRedirect {
   given CanEqual[OidcRedirect, OidcRedirect] = CanEqual.derived

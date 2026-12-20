@@ -50,11 +50,11 @@ final class CelFilterSource[F[_]: Applicative](engines: Map[ClusterId, MessageFi
     withEngine(cluster) { engine =>
       engine.test(source, sample(record)).map {
         case Right(matched) => Right(if matched then FilterVerdict.Matched else FilterVerdict.DidNotMatch)
-        // The engine reports a *runtime* failure on the test endpoint as a `Left`, because there it is the
-        // answer. The port distinguishes the two: a compile failure means the expression is wrong, and a
-        // runtime failure means the expression is legal and this record does not suit it. Both reach the
-        // editor; only the second leaves the filter usable.
-        case Left(error) if error.code == kui.kernel.error.ErrorCode.Validation =>
+        // The engine reports a *runtime* failure on the test endpoint as a `Left` with `ErrorCode.Validation`
+        // and no field details (`details.isEmpty`), because there it is the answer. Compile-time validation
+        // rejections (such as `maxSourceBytes` or `maxAstNodes` guardrails) carry field details naming
+        // `filterSource` and must propagate as `Left` (HTTP 400 `KUI-VALIDATION`) rather than HTTP 200.
+        case Left(error) if error.code == kui.kernel.error.ErrorCode.Validation && error.details.isEmpty =>
           Right(FilterVerdict.Failed(error.message))
         case Left(error) => Left(error)
       }

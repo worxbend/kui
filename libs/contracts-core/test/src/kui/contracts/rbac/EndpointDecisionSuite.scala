@@ -1175,4 +1175,312 @@ final class EndpointDecisionSuite extends FunSuite {
       Right(Decision.Allowed)
     )
   }
+
+  test("empty actions in a ResourceRequirement fail closed instead of silently allowing") {
+    val policy = policyGranting("payments\\..*", Action.TopicView)
+    val emptyNamed =
+      KuiEndpoint.internal.get
+        .in("internal" / "v1" / "clusters" / path[String]("clusterId") / "topics" / path[String]("topicName"))
+        .name("topic.empty")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization.one("topic.empty", ResourceRequirement.named(Resource.Topic, "topicName"))
+        )
+    val emptyInBody =
+      KuiEndpoint.internal.post
+        .in("internal" / "v1" / "clusters" / path[String]("clusterId") / "topics")
+        .name("topic.emptyBody")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization.one("topic.emptyBody", ResourceRequirement.inBody(Resource.Topic, "name"))
+        )
+    val emptyUnnamed =
+      KuiEndpoint.internal.get
+        .in("internal" / "v1" / "clusters" / path[String]("clusterId") / "audit")
+        .name("audit.empty")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization.one("audit.empty", ResourceRequirement.unnamed(Resource.Audit))
+        )
+
+    val topicSegments = List("api", "v1", "clusters", "local", "topics", "payments.orders")
+    val createSegments = List("internal", "v1", "clusters", "local", "topics")
+    val auditSegments = List("api", "v1", "clusters", "local", "audit")
+
+    assert(
+      EndpointDecision
+        .decide(policy, principal("reader"), ClusterFlags.Writable, emptyNamed, Some(cluster), topicSegments)
+        .isLeft
+    )
+    assert(
+      EndpointDecision
+        .decide(
+          policy,
+          principal("reader"),
+          ClusterFlags.Writable,
+          emptyInBody,
+          Some(cluster),
+          createSegments
+        )
+        .isLeft
+    )
+    assert(
+      EndpointDecision
+        .decideWithBody(
+          policy,
+          principal("reader"),
+          ClusterFlags.Writable,
+          emptyInBody,
+          Some(cluster),
+          createSegments,
+          Map("name" -> List("payments.orders"))
+        )
+        .isLeft
+    )
+    assert(
+      EndpointDecision
+        .decide(
+          policy,
+          principal("reader"),
+          ClusterFlags.Writable,
+          emptyUnnamed,
+          Some(cluster),
+          auditSegments
+        )
+        .isLeft
+    )
+  }
+
+  test("mismatched Action and Resource fail closed across path, body, and connector requirements") {
+    val policy = policyGranting(".*", Action.TopicView)
+    val wrongTopicAction =
+      KuiEndpoint.internal.get
+        .in("internal" / "v1" / "clusters" / path[String]("clusterId") / "topics" / path[String]("topicName"))
+        .name("topic.wrongAction")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization.one(
+            "topic.wrongAction",
+            ResourceRequirement.named(Resource.Topic, "topicName", Action.ConsumerGroupView)
+          )
+        )
+    val mixedConnectorAction =
+      KuiEndpoint.internal.post
+        .in(
+          "internal" / "v1" / "clusters" / path[String]("clusterId") / "connect" /
+            path[String]("connectName") / "connectors" / path[String]("connectorName") / "restart"
+        )
+        .name("connector.mixedAction")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization.one(
+            "connector.mixedAction",
+            ResourceRequirement.connector(
+              "connectName",
+              "connectorName",
+              Action.ConnectorOperate,
+              Action.TopicDelete
+            )
+          )
+        )
+    val wrongBodyAction =
+      KuiEndpoint.internal.post
+        .in("internal" / "v1" / "clusters" / path[String]("clusterId") / "topics")
+        .name("topic.wrongBodyAction")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization.one(
+            "topic.wrongBodyAction",
+            ResourceRequirement.inBody(Resource.Topic, "name", Action.SchemaCreate)
+          )
+        )
+
+    assert(
+      EndpointDecision
+        .decide(
+          policy,
+          principal("reader"),
+          ClusterFlags.Writable,
+          wrongTopicAction,
+          Some(cluster),
+          List("api", "v1", "clusters", "local", "topics", "orders")
+        )
+        .isLeft
+    )
+    assert(
+      EndpointDecision
+        .decide(
+          policy,
+          principal("reader"),
+          ClusterFlags.Writable,
+          mixedConnectorAction,
+          Some(cluster),
+          List("api", "v1", "clusters", "local", "connect", "payments", "connectors", "sink", "restart")
+        )
+        .isLeft
+    )
+    assert(
+      EndpointDecision
+        .decideWithBody(
+          policy,
+          principal("reader"),
+          ClusterFlags.Writable,
+          wrongBodyAction,
+          Some(cluster),
+          List("internal", "v1", "clusters", "local", "topics"),
+          Map("name" -> List("orders"))
+        )
+        .isLeft
+    )
+  }
+
+  test("NameSource.Fixed rejects blank names and attaches parent Connect fallback for connectors") {
+    def fixedEndpoint(
+        resource: Resource,
+        fixed: String,
+        action: Action
+    ): Endpoint[?, ?, ErrorEnvelope, ?, Any] =
+      KuiEndpoint.internal.post
+        .in("internal" / "v1" / "clusters" / path[String]("clusterId") / "fixed")
+        .name("fixed.op")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization.one(
+            "fixed.op",
+            ResourceRequirement(resource, NameSource.Fixed(fixed), Set(action))
+          )
+        )
+
+    val segments = List("api", "v1", "clusters", "local", "fixed")
+
+    List("", "   ", "\t\n").foreach { blank =>
+      assert(
+        EndpointDecision
+          .decide(
+            policyGranting(".*", Action.TopicView),
+            principal("reader"),
+            ClusterFlags.Writable,
+            fixedEndpoint(Resource.Topic, blank, Action.TopicView),
+            Some(cluster),
+            segments
+          )
+          .isLeft,
+        s"expected blank Fixed name '$blank' to fail closed"
+      )
+    }
+
+    val fixedTopic = fixedEndpoint(Resource.Topic, "payments.orders", Action.TopicView)
+    assertEquals(
+      EndpointDecision.decide(
+        policyGranting("payments\\..*", Action.TopicView),
+        principal("reader"),
+        ClusterFlags.Writable,
+        fixedTopic,
+        Some(cluster),
+        segments
+      ),
+      Right(Decision.Allowed)
+    )
+    assertEquals(
+      EndpointDecision.decide(
+        policyGranting("other\\..*", Action.TopicView),
+        principal("reader"),
+        ClusterFlags.Writable,
+        fixedTopic,
+        Some(cluster),
+        segments
+      ),
+      Right(
+        Decision.Denied(
+          DenialReason.MissingActions(Resource.Topic, Some("payments.orders"), Set(Action.TopicView))
+        )
+      )
+    )
+
+    val fixedConnector = fixedEndpoint(Resource.Connector, "payments/orders-sink", Action.ConnectorOperate)
+    assertEquals(
+      EndpointDecision.decide(
+        policyGranting("payments", Action.ConnectOperate),
+        principal("reader"),
+        ClusterFlags.Writable,
+        fixedConnector,
+        Some(cluster),
+        segments
+      ),
+      Right(Decision.Allowed)
+    )
+    assertEquals(
+      EndpointDecision.decide(
+        policyGranting("payments/orders-sink", Action.ConnectorOperate),
+        principal("reader"),
+        ClusterFlags.Writable,
+        fixedConnector,
+        Some(cluster),
+        segments
+      ),
+      Right(Decision.Allowed)
+    )
+    assert(
+      EndpointDecision
+        .decide(
+          policyGranting("analytics", Action.ConnectOperate),
+          principal("reader"),
+          ClusterFlags.Writable,
+          fixedConnector,
+          Some(cluster),
+          segments
+        )
+        .exists(!_.isAllowed)
+    )
+
+    List("orders-sink", "/orders-sink", "payments/", "payments/a/b", " /sink", "payments/ ").foreach { bad =>
+      assert(
+        EndpointDecision
+          .decide(
+            policyGranting("payments", Action.ConnectOperate),
+            principal("reader"),
+            ClusterFlags.Writable,
+            fixedEndpoint(Resource.Connector, bad, Action.ConnectorOperate),
+            Some(cluster),
+            segments
+          )
+          .isLeft,
+        s"expected malformed Fixed connector '$bad' to fail closed"
+      )
+    }
+  }
+
+  test("ConnectorPath fails closed when paired with a non-Connector resource") {
+    val misconfigured =
+      KuiEndpoint.internal.post
+        .in(
+          "internal" / "v1" / "clusters" / path[String]("clusterId") / "connect" /
+            path[String]("connectName") / "connectors" / path[String]("connectorName")
+        )
+        .name("connector.wrongResource")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization.one(
+            "connector.wrongResource",
+            ResourceRequirement(
+              Resource.Topic,
+              NameSource.ConnectorPath("connectName", "connectorName"),
+              Set(Action.TopicView)
+            )
+          )
+        )
+
+    assert(
+      EndpointDecision
+        .decide(
+          policyGranting(".*", Action.TopicView),
+          principal("reader"),
+          ClusterFlags.Writable,
+          misconfigured,
+          Some(cluster),
+          List("api", "v1", "clusters", "local", "connect", "payments", "connectors", "sink")
+        )
+        .isLeft
+    )
+  }
 }

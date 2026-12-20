@@ -52,7 +52,7 @@ final class KsqlPlanTokenSuite extends CatsEffectSuite {
     for {
       token <- tokens.mint(staging, statement, expiry)
       answer <- tokens.verify(cluster, statement, token, now)
-    } yield assert(answer.isLeft, clue = answer)
+    } yield assertEquals(answer.left.map(_.code), Left(ErrorCode.Validation), clue = answer)
   }
 
   test("a token cannot be spent on a cluster whose id merely extends the signed one") {
@@ -80,7 +80,7 @@ final class KsqlPlanTokenSuite extends CatsEffectSuite {
       tooLate <- tokens.verify(cluster, statement, token, expiry.plusSeconds(1))
     } yield {
       assertEquals(justInTime, Right(()))
-      assert(tooLate.isLeft, clue = tooLate)
+      assertEquals(tooLate.left.map(_.code), Left(ErrorCode.Validation), clue = tooLate)
     }
   }
 
@@ -90,7 +90,7 @@ final class KsqlPlanTokenSuite extends CatsEffectSuite {
     for {
       forged <- elsewhere.mint(cluster, statement, expiry)
       answer <- tokens.verify(cluster, statement, forged, now)
-    } yield assert(answer.isLeft, clue = answer)
+    } yield assertEquals(answer.left.map(_.code), Left(ErrorCode.Validation), clue = answer)
   }
 
   test("a token whose payload was edited is refused") {
@@ -98,14 +98,16 @@ final class KsqlPlanTokenSuite extends CatsEffectSuite {
       token <- tokens.mint(cluster, statement, expiry)
       tampered = token.take(4) + "AAAA" + token.drop(8)
       answer <- tokens.verify(cluster, statement, tampered, now)
-    } yield assert(answer.isLeft, clue = answer)
+    } yield assertEquals(answer.left.map(_.code), Left(ErrorCode.Validation), clue = answer)
   }
 
   test("anything that is not a token at all is refused rather than throwing") {
     val rubbish = List("", ".", "a.b.c", "not-base64!.also-not", "eyJ2IjoxfQ")
 
     rubbish.traverse_(raw =>
-      tokens.verify(cluster, statement, raw, now).map(answer => assert(answer.isLeft, clue = raw))
+      tokens
+        .verify(cluster, statement, raw, now)
+        .map(answer => assertEquals(answer.left.map(_.code), Left(ErrorCode.Validation), clue = raw))
     )
   }
 

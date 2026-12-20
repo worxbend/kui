@@ -4,11 +4,11 @@ import cats.effect.IO
 import munit.FunSuite
 import sttp.tapir.AnyEndpoint
 
-import kui.alerts.contract.AlertsStreamEndpoint
 import kui.contracts.rbac.{EndpointAuthorization, NameSource}
+import kui.gateway.api.StreamRoutes
+import kui.gateway.application.Gateway
+import kui.gateway.contract.TopicOverviewEndpoints
 import kui.kernel.ServiceId
-import kui.ksql.contract.KsqlStreamEndpoint
-import kui.message.contract.MessageEndpoints
 
 /** Every endpoint the gateway proxies or relays declares what permission it needs.
   *
@@ -26,13 +26,13 @@ final class EndpointAuthorizationSuite extends FunSuite {
       endpoints.map(service -> _)
     }
 
-  private val relayed: List[(ServiceId, AnyEndpoint)] = List(
-    ServiceId.unsafe("message") -> MessageEndpoints.browseStream[IO],
-    ServiceId.unsafe("alerts") -> AlertsStreamEndpoint.endpoint[IO],
-    ServiceId.unsafe("ksql") -> KsqlStreamEndpoint.endpoint[IO]
+  private val relayed: List[(ServiceId, AnyEndpoint)] = StreamRoutes.internalEndpoints[IO]
+
+  private val aggregated: List[(ServiceId, AnyEndpoint)] = List(
+    Gateway.Id -> TopicOverviewEndpoints.overview
   )
 
-  private val guarded: List[(ServiceId, AnyEndpoint)] = proxied ++ relayed
+  private val guarded: List[(ServiceId, AnyEndpoint)] = proxied ++ relayed ++ aggregated
 
   test("everyProxiedEndpointDeclaresItsPermission") {
     val undeclared = guarded.collect {
@@ -110,6 +110,9 @@ final class EndpointAuthorizationSuite extends FunSuite {
         .flatten
     }
 
-    assertEquals(bodyNamed.sorted, List("message.resend.toTopic", "topic.create.name"))
+    assertEquals(
+      bodyNamed.sorted,
+      List("message.resend.toTopic", "message.track.topics", "topic.create.name")
+    )
   }
 }

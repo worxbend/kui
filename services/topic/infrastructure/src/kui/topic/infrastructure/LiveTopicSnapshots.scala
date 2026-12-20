@@ -59,6 +59,32 @@ object LiveTopicSnapshots {
       logger: StructuredLogger[F],
       scrapeTimeout: Option[FiniteDuration] = None
   ): Resource[F, TopicSnapshots[F]] =
+    resourceWithTimeoutHook[F](
+      clusters,
+      admin,
+      interval,
+      metrics,
+      logger,
+      scrapeTimeout,
+      onScrapeTimeout = _ => Temporal[F].unit
+    )
+
+  /** Like [[resource]], but invokes `onScrapeTimeout` when a scrape exceeds `scrapeTimeout`, after cancelling
+    * the hung scrape and before surfacing `SnapshotLoadFailure(Timeout)`.
+    *
+    * Because `scrapeTimeout` can fire before Kafka's `default.api.timeout.ms`, fiber cancellation bypasses
+    * `AdminClientPool.run`'s `.onError` invalidation path. Callers wire `pool.invalidate` here so a wedged
+    * `AdminClient` is torn down and replaced before the next scrape cycle.
+    */
+  def resourceWithTimeoutHook[F[_]: Temporal](
+      clusters: List[ClusterId],
+      admin: TopicAdmin[F],
+      interval: FiniteDuration,
+      metrics: CacheMetrics[F],
+      logger: StructuredLogger[F],
+      scrapeTimeout: Option[FiniteDuration],
+      onScrapeTimeout: ClusterId => F[Unit]
+  ): Resource[F, TopicSnapshots[F]] =
     for {
       cells <- clusters.traverse(cluster =>
         // One previous-scrape reference per cluster, created with the cell and released with it. It is what
@@ -69,13 +95,30 @@ object LiveTopicSnapshots {
         // the same reason.
         Resource
           .eval(Ref.of[F, Option[TopicSnapshot]](None))
-          .flatMap(previous =>
+          .flatMap { previous =>
+            val onTimeout: F[Unit] = {
+              val logWarn = scrapeTimeout.fold(Temporal[F].unit)(budget =>
+                logger
+                  .warn(
+                    Map(
+                      "cache" -> Name,
+                      "cluster.id" -> cluster.value,
+                      "timeout.ms" -> budget.toMillis.toString
+                    )
+                  )(
+                    s"topic scrape for cluster '${cluster.value}' exceeded ${budget.toMillis}ms; " +
+                      "running timeout recovery hook"
+                  )
+                  .handleError(_ => ())
+              )
+              logWarn >> onScrapeTimeout(cluster)
+            }
             SnapshotCell
               .resource[F, TopicSnapshot](Name, cluster, interval, metrics, Some(logger))(
-                scrape[F](cluster, admin, previous, scrapeTimeout)
+                scrapeWithTimeoutHook[F](cluster, admin, previous, scrapeTimeout, onTimeout)
               )
               .map(cluster -> _)
-          )
+          }
       )
       supervisor <- Supervisor[F]
       states <- Resource.eval(Ref.of[F, Map[ClusterId, RefreshState]](Map.empty))
@@ -189,15 +232,28 @@ object LiveTopicSnapshots {
       admin: TopicAdmin[F],
       previous: Ref[F, Option[TopicSnapshot]],
       scrapeTimeout: Option[FiniteDuration] = None
+  ): F[TopicSnapshot] =
+    scrapeWithTimeoutHook[F](cluster, admin, previous, scrapeTimeout, onTimeout = Temporal[F].unit)
+
+  /** Like [[scrape]], executing `onTimeout` uncancelably and best-effort when `scrapeTimeout` fires before
+    * raising `SnapshotLoadFailure(InfrastructureError.Timeout("kafka.scrape", budget.toMillis))`.
+    */
+  def scrapeWithTimeoutHook[F[_]: {Temporal, Clock}](
+      cluster: ClusterId,
+      admin: TopicAdmin[F],
+      previous: Ref[F, Option[TopicSnapshot]],
+      scrapeTimeout: Option[FiniteDuration],
+      onTimeout: F[Unit]
   ): F[TopicSnapshot] = {
     val rawScrape = admin.scrape(cluster)
     val boundedScrape = scrapeTimeout.fold(rawScrape)(budget =>
       Temporal[F].timeoutTo(
         rawScrape,
         budget,
-        Temporal[F].raiseError(
-          SnapshotLoadFailure(InfrastructureError.Timeout("kafka.scrape", budget.toMillis))
-        )
+        Temporal[F].uncancelable(_ => onTimeout.attempt.void) >>
+          Temporal[F].raiseError(
+            SnapshotLoadFailure(InfrastructureError.Timeout("kafka.scrape", budget.toMillis))
+          )
       )
     )
 

@@ -646,6 +646,13 @@ final class ClientPropertyRendererSuite extends KuiSuite {
       "http://",
       s"https://user:$secretToken@idp.example.com/token",
       "https://@idp.example.com/token",
+      "https://idp.example.com:0/token",
+      "https://idp.example.com:65536/token",
+      "https://idp.example.com:99999/token",
+      "https://idp.example.com:/token",
+      "https://[::1]:/token",
+      s"https://idp.example.com/token#$secretToken",
+      "https://idp.example.com/token#",
       "https://idp.example.com/token\r\nX-Injected: 1",
       "https://idp.example.com/token\tfoo",
       "https://idp.example.com/token with space",
@@ -681,7 +688,10 @@ final class ClientPropertyRendererSuite extends KuiSuite {
     val validUrls = List(
       "https://idp.example.com/oauth2/token",
       "http://localhost:8080/realms/kui/protocol/openid-connect/token",
-      "HTTPS://idp.example.com:8443/token?api-version=2"
+      "HTTPS://idp.example.com:8443/token?api-version=2",
+      "https://idp.example.com:1/token",
+      "https://idp.example.com:65535/token?grant=client_credentials",
+      "https://[::1]:8443/token"
     )
     validUrls.foreach { validUrl =>
       val oauth = ClusterSecurity.Sasl(

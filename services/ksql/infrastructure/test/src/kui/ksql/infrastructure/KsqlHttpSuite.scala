@@ -48,7 +48,7 @@ final class KsqlHttpSuite extends KuiIOSuite {
     val body = """[{"@type":"currentStatus","commandStatus":{"status":"ERROR","message":"cannot create"}}]"""
     server { case "/ksql" => (StatusCode.Ok, body) }
       .execute(KsqlStatement.parse("CREATE STREAM X (ID STRING);").toOption.get)
-      .map(result => assert(result.isLeft, clue = result))
+      .map(result => assertEquals(result.left.map(_.code), Left(ErrorCode.UpstreamKsql), clue = result))
   }
 
   test("HTTP 200 queued and executing commands are pending, not complete") {
@@ -89,7 +89,7 @@ final class KsqlHttpSuite extends KuiIOSuite {
     val body = """[{"@type":"currentStatus","commandId":"stream/X/create"}]"""
     server { case "/ksql" => (StatusCode.Ok, body) }
       .execute(KsqlStatement.parse("CREATE STREAM X (ID STRING);").toOption.get)
-      .map(result => assert(result.isLeft, clue = result))
+      .map(result => assertEquals(result.left.map(_.code), Left(ErrorCode.UpstreamKsql), clue = result))
   }
 
   test("pull-query in-body errors fail even after rows were received") {

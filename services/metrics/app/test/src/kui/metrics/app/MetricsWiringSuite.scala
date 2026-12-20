@@ -4,7 +4,7 @@ import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.{ConcurrentLinkedQueue, Executors}
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, Executors, TimeUnit}
 
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import scala.jdk.CollectionConverters.*
@@ -37,7 +37,7 @@ import kui.cache.CacheMetrics
 import kui.config.*
 import kui.contracts.KuiEndpoint
 import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, ClusterSecurity}
-import kui.kernel.error.{InfrastructureError, KuiError}
+import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, PositiveInt, RoleName, Secret, UserName}
 import kui.metrics.api.MetricsApi
 import kui.metrics.contract.MetricsEndpoints
@@ -112,15 +112,15 @@ final class MetricsWiringSuite extends KuiIOSuite {
 
   /** An exposition endpoint that answers after `delay`, counting what it was asked.
     *
-    * `delay` is a `Thread.sleep` inside the handler and the server runs on a pool rather than on its accept
-    * thread, so a slow answer holds one connection open and does not stop the next request arriving — which
-    * is the arrangement a real exporter under load produces and the one `callTimeout` exists for.
+    * `delay` waits on a `CountDownLatch` released at resource finalization rather than `Thread.sleep`, so
+    * stopping the server unblocks any in-flight slow handler immediately.
     */
   private def exporter(body: Double => String, delay: FiniteDuration = 0.millis): Resource[IO, Exporter] =
     Resource
       .make(
         IO.blocking {
           val counter = new AtomicInteger(0)
+          val closed = new CountDownLatch(1)
           val server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
           val executor = Executors.newCachedThreadPool()
           server.setExecutor(executor)
@@ -128,24 +128,30 @@ final class MetricsWiringSuite extends KuiIOSuite {
             "/",
             (exchange: HttpExchange) => {
               val served = counter.incrementAndGet()
-              if delay.toMillis > 0L then Thread.sleep(delay.toMillis)
-              val bytes = body(served.toDouble).getBytes(StandardCharsets.UTF_8)
-              exchange.getResponseHeaders.add("Content-Type", "text/plain; version=0.0.4")
-              exchange.sendResponseHeaders(200, bytes.length.toLong)
-              exchange.getResponseBody.write(bytes)
-              exchange.close()
+              try {
+                val stopped =
+                  if delay.toMillis > 0L then closed.await(delay.toMillis, TimeUnit.MILLISECONDS)
+                  else false
+                if !stopped then {
+                  val bytes = body(served.toDouble).getBytes(StandardCharsets.UTF_8)
+                  exchange.getResponseHeaders.add("Content-Type", "text/plain; version=0.0.4")
+                  exchange.sendResponseHeaders(200, bytes.length.toLong)
+                  exchange.getResponseBody.write(bytes)
+                }
+              } finally exchange.close()
             }
           )
           server.start()
-          (server, executor, new Exporter(server.getAddress.getPort, counter))
+          (server, executor, closed, new Exporter(server.getAddress.getPort, counter))
         }
-      )((server, executor, _) =>
+      )((server, executor, closed, _) =>
         IO.blocking {
+          closed.countDown()
           server.stop(0)
           val _ = executor.shutdownNow()
         }
       )
-      .map((_, _, handle) => handle)
+      .map((_, _, _, handle) => handle)
 
   // -----------------------------------------------------------------------------------------------
   // The configuration the wiring is built from
@@ -347,6 +353,18 @@ final class MetricsWiringSuite extends KuiIOSuite {
       loop
     }
 
+  private def until[A](read: IO[A], predicate: A => Boolean, within: FiniteDuration): IO[A] =
+    IO.monotonic.flatMap { start =>
+      def loop: IO[A] =
+        read.flatMap(value =>
+          IO.monotonic.flatMap(now =>
+            if predicate(value) || now - start >= within then IO.pure(value)
+            else IO.sleep(25.millis) *> loop
+          )
+        )
+      loop
+    }
+
   test("the collector applies the configured response byte ceiling") {
     val limit = MetricsSourceSettings.MinResponseBytes
     val oversized = exposition(1.0) + "#" + ("x" * limit)
@@ -359,10 +377,11 @@ final class MetricsWiringSuite extends KuiIOSuite {
           UrlPolicy.Dev,
           log
         ).use { server =>
-          IO.sleep(600.millis) *> (for {
+          for {
+            hits <- until(serving.hits, (n: Int) => n > 0, within = 10.seconds)
+            _ <- untilNonEmpty(log.entries.map(_.filter(_.level == "warn")), within = 10.seconds)
             document <- throughputOf(server, quickstart)
-            hits <- serving.hits
-          } yield (document, hits))
+          } yield (document, hits)
         }
       }
     } yield {
@@ -373,42 +392,48 @@ final class MetricsWiringSuite extends KuiIOSuite {
   }
 
   test("a wiring built by MetricsWiring.make scrapes at the configured interval") {
-    // **A rule this packet owns.** `kui.metrics.scrapeInterval` is both the cadence and the bucket step,
-    // and until this case nothing observed either. The failure it rules out is the one the mutation line
-    // names: a loop that waits some multiple of the interval scrapes once in this window instead of a
-    // dozen times, and every chart in the product fills in a sixtieth as fast with nothing saying so.
+    // Synchronize on two distinct scrape arrivals rather than counting hits inside a fixed wall-clock window
+    // (multi-tick cadence arithmetic is covered deterministically by `BrokerScrapeLoopSuite` under
+    // `TestControl`). A wiring that ignored `scrapeInterval` and fell back to the 30s default would never
+    // produce a second hit within this wait.
     for {
       log <- FakeStructuredLogger[IO]
-      hits <- exporter(_ => exposition(1.0)).use { serving =>
-        wiring(metricsConfig(serving.url, interval = 100.millis), UrlPolicy.Dev, log)
-          .use(_ => IO.sleep(900.millis)) *> serving.hits
+      hits <- exporter(served => exposition(served * 100.0)).use { serving =>
+        wiring(metricsConfig(serving.url, interval = 100.millis), UrlPolicy.Dev, log).use(_ =>
+          until(serving.hits, (n: Int) => n >= 2, within = 5.seconds)
+        )
       }
-    } yield {
-      assert(hits >= 4, s"expected roughly nine scrapes at 100ms over 900ms; the exporter saw $hits")
-      assert(hits <= 60, s"expected roughly one scrape per interval; the exporter saw $hits")
-    }
+    } yield assert(hits >= 2, s"expected at least 2 scrapes at 100ms interval; the exporter saw $hits")
   }
 
   test("a wiring built by MetricsWiring.make bounds a scrape by the configured callTimeout") {
     // **A rule this packet owns.** `kui.metrics.sources.<id>.callTimeout` is the whole-call budget, and it
     // is the only thing standing between one slow exporter and a scrape fibre that never comes back. The
     // exporter here answers in 900 ms and the budget is 150 ms, so every pass must be cut short: the
-    // failure is logged as a timeout and no sample reaches the buffer. Multiply the budget and the same
-    // exporter is measured instead, which is what makes this a gate rather than a description.
+    // failure is logged as a timeout and no sample reaches the buffer.
     for {
       log <- FakeStructuredLogger[IO]
-      rates <- exporter(_ => exposition(500.0), delay = 900.millis).use { serving =>
+      observed <- exporter(_ => exposition(500.0), delay = 900.millis).use { serving =>
         wiring(
           metricsConfig(serving.url, interval = 200.millis, callTimeout = 150.millis),
           UrlPolicy.Dev,
           log
-        ).use(server => IO.sleep(1200.millis) *> throughputOf(server, quickstart).map(measuredRates))
+        ).use { server =>
+          for {
+            timeouts <- untilNonEmpty(
+              log.entries.map(_.filter(_.context.get("error.code").contains("KUI-TIMEOUT"))),
+              within = 10.seconds
+            )
+            rates <- throughputOf(server, quickstart).map(measuredRates)
+          } yield (rates, timeouts)
+        }
       }
       entries <- log.entries
     } yield {
+      val (rates, timeouts) = observed
       assertEquals(rates, Nil, s"a scrape outside its budget must file nothing; got $rates")
       assert(
-        entries.exists(entry => entry.context.get("error.code").contains("KUI-TIMEOUT")),
+        timeouts.nonEmpty,
         s"the budget must be enforced and said out loud; entries were ${entries.map(_.context)}"
       )
     }
@@ -662,9 +687,7 @@ final class MetricsWiringSuite extends KuiIOSuite {
     for {
       log <- FakeStructuredLogger[IO]
       document <- exporter(_ => exposition(1.0)).use(serving =>
-        wiring(metricsConfig(serving.url), UrlPolicy.Dev, log).use(server =>
-          IO.sleep(300.millis) *> throughputOf(server, unmeasured)
-        )
+        wiring(metricsConfig(serving.url), UrlPolicy.Dev, log).use(server => throughputOf(server, unmeasured))
       )
     } yield assertEquals(sectionStatus(document), "not_configured")
   }
@@ -1009,7 +1032,11 @@ final class MetricsWiringSuite extends KuiIOSuite {
       }
     } yield {
       val (answer, elapsed) = result
-      assert(answer.isLeft, s"expected OAuth timeout failure, got $answer")
+      assertEquals(
+        answer.left.map(_.code),
+        Left(ErrorCode.Timeout),
+        s"expected OAuth timeout failure, got $answer"
+      )
       assert(elapsed < 1500.millis, s"OAuth token call took $elapsed instead of honoring 350ms callTimeout")
     }
   }

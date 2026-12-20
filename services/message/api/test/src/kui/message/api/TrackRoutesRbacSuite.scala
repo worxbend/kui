@@ -15,11 +15,12 @@ import sttp.client4.testing.BackendStub
 import sttp.tapir.server.stub4.TapirStubInterpreter
 
 import kui.contracts.KuiEndpoint
+import kui.contracts.rbac.EndpointDecision
 import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.kernel.browse.PollBudget
 import kui.kernel.{ClusterId, RoleName, Secret, TopicName, UserName}
 import kui.message.application.{TrackEvent, TrackUseCase}
-import kui.message.contract.{TrackMatchDto, TrackQueryDto}
+import kui.message.contract.{TrackEndpoints, TrackMatchDto, TrackQueryDto}
 import kui.message.domain.TrackQuery
 import kui.observability.Telemetry
 import kui.security.*
@@ -29,9 +30,11 @@ import kui.testkit.fakes.FakeStructuredLogger
 
 /** Per-topic RBAC enforcement on `POST /internal/v1/clusters/{clusterId}/messages/track`.
   *
-  * `TrackEndpoints.track` is cluster-scoped at the edge because the gateway does not decode request bodies;
-  * `TrackRoutes` owns enforcing `Action.TopicMessagesRead` on every topic named in `TrackQueryDto.topics`
-  * before opening any Kafka scan.
+  * `TrackEndpoints.track` declares `ResourceRequirement.inBody(Resource.Topic, "topics",
+  * Action.TopicMessagesRead)` so both the edge gateway and `TrackRoutes` reject principals lacking any
+  * `TopicMessagesRead` permission before entering the handler (even when `topics` is empty), and
+  * `TrackRoutes` then enforces exact per-topic pattern matching on every topic named in
+  * `TrackQueryDto.topics` before opening any Kafka scan.
   */
 final class TrackRoutesRbacSuite extends KuiIOSuite {
 
@@ -174,5 +177,55 @@ final class TrackRoutesRbacSuite extends KuiIOSuite {
       assertEquals(response.code.code, 200, response.body)
       assertEquals(scans, 1)
     }
+  }
+
+  test("unauthorized principal sending empty topics is refused with 403 rather than 400 validation") {
+    for {
+      viewOnly <- send(policy("payments\\..*", Action.TopicView), Set(reader), Nil)
+      noRoles <- send(policy("payments\\..*", Action.TopicMessagesRead), Set.empty, Nil)
+    } yield {
+      assertEquals(viewOnly._1.code.code, 403, viewOnly._1.body)
+      assert(viewOnly._1.body.contains("KUI-FORBIDDEN"), viewOnly._1.body)
+      assertEquals(viewOnly._2, 0)
+
+      assertEquals(noRoles._1.code.code, 403, noRoles._1.body)
+      assert(noRoles._1.body.contains("KUI-FORBIDDEN"), noRoles._1.body)
+      assertEquals(noRoles._2, 0)
+    }
+  }
+
+  test("authorized principal sending empty topics still receives 400 KUI-VALIDATION") {
+    send(policy("payments\\..*", Action.TopicMessagesRead), Set(reader), Nil).map { (response, scans) =>
+      assertEquals(response.code.code, 400, response.body)
+      assert(response.body.contains("KUI-VALIDATION"), response.body)
+      assertEquals(scans, 0)
+    }
+  }
+
+  test("edge EndpointDecision rejects callers without any TopicMessagesRead permission on track") {
+    val segments = List("api", "v1", "clusters", cluster.value, "messages", "track")
+    val principal = Principal(UserName.unsafe("alice"), Set(reader), PrincipalKind.Session)
+    val viewOnly = policy("payments\\..*", Action.TopicView)
+    val canRead = policy("payments\\..*", Action.TopicMessagesRead)
+
+    val denied = EndpointDecision.decide(
+      viewOnly,
+      principal,
+      ClusterFlags.Writable,
+      TrackEndpoints.track,
+      Some(cluster),
+      segments
+    )
+    val allowed = EndpointDecision.decide(
+      canRead,
+      principal,
+      ClusterFlags.Writable,
+      TrackEndpoints.track,
+      Some(cluster),
+      segments
+    )
+
+    assert(denied.exists(!_.isAllowed), s"expected edge refusal for TopicView-only caller, got $denied")
+    assertEquals(allowed, Right(Decision.Allowed))
   }
 }

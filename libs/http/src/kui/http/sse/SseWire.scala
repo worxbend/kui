@@ -28,16 +28,17 @@ import io.circe.parser.parse as parseJson
   * The `retry:` field: the gateway does not reconnect upstream, the browser reconnects to the gateway, and
   * neither uses it. It is in the SSE specification and implementing it would be untested code.
   *
-  * Comment lines beginning with `:` are ignored, and it is [[field]] that ignores them rather than a filter
-  * of their own: a `:`-leading line has an empty field name, which none of the three `collect` patterns below
-  * matches. There was a `filterNot(_.startsWith(":"))` in [[parseFrame]] saying so twice; it was removed
-  * after a mutation proved it inert — deleting it left `SseWireSuite`'s two comment cases green, because they
-  * assert the behaviour rather than the line.
+  * Comment lines beginning with `:` are ignored directly by [[parseFrame]]'s single-pass parser: a
+  * `:`-leading line has an empty field name, which matches none of `data`, `event`, or `id`. There was a
+  * `filterNot(_.startsWith(":"))` in [[parseFrame]] saying so twice; it was removed after a mutation proved
+  * it inert — deleting it left `SseWireSuite`'s two comment cases green, because they assert the behaviour
+  * rather than the line.
   */
 object SseWire {
 
   private val DefaultEventName: String = "message"
   private val Utf8Bom: Char = '\uFEFF'
+  private val UnboundedFrameChars: Long = Long.MaxValue
 
   /** Default ceiling on buffered characters for a single incomplete SSE line or frame (1 MiB of chars). */
   val DefaultMaxFrameChars: Int = 1024 * 1024
@@ -128,7 +129,7 @@ object SseWire {
       acc: List[String],
       frameChars: Int,
       emitted: List[List[String]],
-      maxFrameChars: Option[Int]
+      limitChars: Long
   ): StepResult =
     if idx >= s.length then {
       val tailLen = s.length - segStart
@@ -161,7 +162,7 @@ object SseWire {
           acc,
           frameChars,
           emitted,
-          maxFrameChars
+          limitChars
         )
       else if skipNextLf && c == '\n' then
         processString(
@@ -175,7 +176,7 @@ object SseWire {
           acc,
           frameChars,
           emitted,
-          maxFrameChars
+          limitChars
         )
       else if c == '\n' || c == '\r' then {
         val nextSkipLf = c == '\r'
@@ -194,7 +195,7 @@ object SseWire {
             Nil,
             0,
             nextEmitted,
-            maxFrameChars
+            limitChars
           )
         } else {
           val tailPart = if segLen == 0 then "" else s.substring(segStart, idx)
@@ -210,35 +211,32 @@ object SseWire {
             line :: acc,
             frameChars + lineChars,
             emitted,
-            maxFrameChars
+            limitChars
           )
         }
-      } else
-        maxFrameChars match {
-          case Some(limit)
-              if frameChars.toLong + pendingLineChars.toLong + (idx - segStart).toLong + 1L > limit.toLong =>
-            StepResult.Exceeded(emitted, limit)
-          case _ =>
-            processString(
-              s,
-              idx + 1,
-              segStart,
-              isFirstChar = false,
-              skipNextLf = false,
-              pendingLineParts,
-              pendingLineChars,
-              acc,
-              frameChars,
-              emitted,
-              maxFrameChars
-            )
-        }
+      } else if limitChars != UnboundedFrameChars &&
+        frameChars.toLong + pendingLineChars.toLong + (idx - segStart).toLong + 1L > limitChars
+      then StepResult.Exceeded(emitted, limitChars.toInt)
+      else
+        processString(
+          s,
+          idx + 1,
+          segStart,
+          isFirstChar = false,
+          skipNextLf = false,
+          pendingLineParts,
+          pendingLineChars,
+          acc,
+          frameChars,
+          emitted,
+          limitChars
+        )
     }
 
   private def stepChunk(
       chunk: Chunk[String],
       initialState: FrameState,
-      maxFrameChars: Option[Int]
+      limitChars: Long
   ): ChunkOutcome = {
     @tailrec
     def processChunk(
@@ -262,7 +260,7 @@ object SseWire {
             state.acc,
             state.frameChars,
             emitted,
-            maxFrameChars
+            limitChars
           ) match {
             case StepResult.Done(nextState, nextEmitted) =>
               processChunk(chunkIdx + 1, nextState, nextEmitted)
@@ -283,7 +281,7 @@ object SseWire {
       remaining.pull.uncons.flatMap {
         case None => Pull.done
         case Some((chunk, rest)) =>
-          stepChunk(chunk, state, maxFrameChars = None) match {
+          stepChunk(chunk, state, limitChars = UnboundedFrameChars) match {
             case ChunkOutcome.Continue(nextState, completed) =>
               if completed.isEmpty then go(rest, nextState)
               else Pull.output(Chunk.from(completed)) >> go(rest, nextState)
@@ -297,16 +295,18 @@ object SseWire {
   }
 
   private def framesBounded[F[_]: RaiseThrowable](maxFrameChars: Int): Pipe[F, String, List[String]] = {
+    val limit = maxFrameChars.toLong
+
     def go(remaining: Stream[F, String], state: FrameState): Pull[F, List[String], Unit] =
       remaining.pull.uncons.flatMap {
         case None => Pull.done
         case Some((chunk, rest)) =>
-          stepChunk(chunk, state, maxFrameChars = Some(maxFrameChars)) match {
+          stepChunk(chunk, state, limitChars = limit) match {
             case ChunkOutcome.Continue(nextState, completed) =>
               if completed.isEmpty then go(rest, nextState)
               else Pull.output(Chunk.from(completed)) >> go(rest, nextState)
-            case ChunkOutcome.Exceeded(completed, limit) =>
-              val fail = Pull.raiseError[F](FrameLimitExceeded(limit))
+            case ChunkOutcome.Exceeded(completed, exceededLimit) =>
+              val fail = Pull.raiseError[F](FrameLimitExceeded(exceededLimit))
               if completed.isEmpty then fail
               else Pull.output(Chunk.from(completed)) >> fail
           }
@@ -317,25 +317,59 @@ object SseWire {
 
   /** One frame's field lines into an event, or `None` when the frame carries no `data:` at all. */
   def parseFrame(lines: List[String]): Option[SseEvent] = {
-    val fields = lines.flatMap(field)
-    val data = fields.collect { case ("data", value) => value }
+    @tailrec
+    def loop(
+        remaining: List[String],
+        eventName: String,
+        eventId: Option[String],
+        dataLines: List[String]
+    ): Option[SseEvent] =
+      remaining match {
+        case Nil =>
+          dataLines match {
+            case Nil => None
+            case single :: Nil => Some(SseEvent(eventName, payload(single), eventId))
+            case multiple => Some(SseEvent(eventName, payload(multiple.reverse.mkString("\n")), eventId))
+          }
 
-    Option.when(data.nonEmpty) {
-      SseEvent(
-        name = fields.collect { case ("event", value) => value }.lastOption.getOrElse(DefaultEventName),
-        data = payload(data.mkString("\n")),
-        id = fields.collect { case ("id", value) if !value.contains('\u0000') => value }.lastOption
-      )
-    }
+        case line :: tail =>
+          val colon = line.indexOf(':')
+          if colon == 0 then loop(tail, eventName, eventId, dataLines)
+          else {
+            val nameLen = if colon < 0 then line.length else colon
+            if nameLen == 4 && line.regionMatches(0, "data", 0, 4) then
+              loop(tail, eventName, eventId, extractFieldValue(line, colon) :: dataLines)
+            else if nameLen == 5 && line.regionMatches(0, "event", 0, 5) then
+              loop(tail, extractFieldValue(line, colon), eventId, dataLines)
+            else if nameLen == 2 && line.regionMatches(0, "id", 0, 2) then
+              if colon < 0 then loop(tail, eventName, Some(""), dataLines)
+              else {
+                val start = fieldValueStart(line, colon)
+                if line.indexOf('\u0000', start) >= 0 then loop(tail, eventName, eventId, dataLines)
+                else {
+                  val value = if start >= line.length then "" else line.substring(start)
+                  loop(tail, eventName, Some(value), dataLines)
+                }
+              }
+            else loop(tail, eventName, eventId, dataLines)
+          }
+      }
+
+    loop(lines, DefaultEventName, None, Nil)
   }
 
-  /** `name: value`, with the single optional space after the colon removed, per the SSE grammar. */
-  private def field(line: String): Option[(String, String)] =
-    line.indexOf(':') match {
-      case -1 => Some((line, ""))
-      case at =>
-        val value = line.substring(at + 1)
-        Some((line.substring(0, at), if value.startsWith(" ") then value.drop(1) else value))
+  private def fieldValueStart(line: String, colon: Int): Int = {
+    val after = colon + 1
+    if after < line.length && line.charAt(after) == ' ' then after + 1
+    else after
+  }
+
+  /** Value after `name:`, removing the single optional leading space per the SSE grammar. */
+  private def extractFieldValue(line: String, colon: Int): String =
+    if colon < 0 then ""
+    else {
+      val start = fieldValueStart(line, colon)
+      if start >= line.length then "" else line.substring(start)
     }
 
   /** A `data:` payload that is not JSON is kept as a JSON string rather than dropped: an event that cannot be

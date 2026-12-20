@@ -2,9 +2,10 @@ package kui.alerts.domain
 
 import scala.concurrent.duration.DurationInt
 
-import munit.FunSuite
+import munit.ScalaCheckSuite
+import org.scalacheck.{Gen, Prop}
 
-import kui.kernel.GroupId
+import kui.kernel.{BrokerId, GroupId}
 
 /** The four rules, one fact at a time.
   *
@@ -13,7 +14,7 @@ import kui.kernel.GroupId
   * evaluation loop calls, and it is what these cases call, so a rule deleted from the source cannot be
   * satisfied by a copy of it living here.
   */
-final class AlertRulesSuite extends FunSuite {
+final class AlertRulesSuite extends ScalaCheckSuite {
 
   import AlertFixtures.*
 
@@ -297,6 +298,135 @@ final class AlertRulesSuite extends FunSuite {
     assertEquals(AlertRules.humanise(119.minutes), "1 hour")
     assertEquals(AlertRules.humanise(47.hours), "1 day")
     assertEquals(AlertRules.humanise(2.seconds), "2 seconds")
+  }
+
+  private val genGroup: Gen[GroupId] =
+    Gen
+      .oneOf("payments-consumer", "orders-consumer", "billing-consumer", "audit-consumer")
+      .map(GroupId.unsafe)
+
+  private val genDirectory: Gen[LogDirectoryFact] =
+    for {
+      brokerId <- Gen.oneOf(1, 2, 3).map(BrokerId.unsafe)
+      path <- Gen.oneOf("/var/lib/kafka", "/mnt/data", "/srv/logs")
+      percent <- Gen.frequency(1 -> Gen.const(None), 4 -> Gen.chooseNum(0, 100).map(Some(_)))
+    } yield LogDirectoryFact(brokerId, path, percent)
+
+  private val genFacts: Gen[ClusterFacts] =
+    for {
+      parts <- Gen.frequency(
+        1 -> Gen.const(FactReading.Unreadable(refused)),
+        4 -> (for {
+          off <- Gen.chooseNum(0, 5)
+          urp <- Gen.chooseNum(0, 5)
+          complete <- Gen.frequency(1 -> Gen.const(false), 3 -> Gen.const(true))
+        } yield FactReading.Read(PartitionFacts(off, urp, complete)))
+      )
+      groups <- Gen.frequency(
+        1 -> Gen.const(FactReading.Unreadable(refused)),
+        4 -> Gen
+          .listOfN(4, genGroup)
+          .flatMap(xs => Gen.chooseNum(0, xs.size).map(n => FactReading.Read(xs.take(n).toSet)))
+      )
+      dirs <- Gen.frequency(
+        1 -> Gen.const(FactReading.Unreadable(refused)),
+        4 -> Gen
+          .listOfN(5, genDirectory)
+          .flatMap(xs => Gen.chooseNum(0, xs.size).map(n => FactReading.Read(xs.take(n))))
+      )
+    } yield ClusterFacts(parts, groups, dirs)
+
+  private val genLimits: Gen[AlertLimits] =
+    for {
+      off <- Gen.chooseNum(1, 3)
+      urp <- Gen.chooseNum(1, 3)
+      rebalanceMins <- Gen.chooseNum(1, 10)
+      warn <- Gen.chooseNum(50, 85)
+      crit <- Gen.chooseNum(warn + 1, 99)
+    } yield AlertLimits(off, urp, rebalanceMins.minutes, warn, crit)
+
+  private val genOpenEvents: Gen[List[AlertEvent]] =
+    for {
+      keys <- Gen.someOf(
+        List(
+          AlertKey.cluster(AlertRule.OfflinePartitions),
+          AlertKey.cluster(AlertRule.UnderReplicatedPartitions),
+          AlertKey(AlertRule.StuckRebalance, "payments-consumer"),
+          AlertKey(AlertRule.StuckRebalance, "orders-consumer"),
+          AlertKey(AlertRule.DiskUsage, "broker-1:/var/lib/kafka"),
+          AlertKey(AlertRule.DiskUsage, "broker-2:/mnt/data")
+        )
+      )
+    } yield keys.toList.map(k => AlertEvent.open(k, AlertSeverity.Warning, now.minusSeconds(600), "open", ""))
+
+  private val genRuleState: Gen[AlertRuleState] =
+    for {
+      groups <- Gen.someOf(
+        List("payments-consumer", "orders-consumer", "billing-consumer").map(GroupId.unsafe)
+      )
+      ages <- Gen.listOfN(groups.size, Gen.chooseNum(0L, 900L))
+    } yield AlertRuleState(groups.toList.zip(ages).map { case (g, age) => g -> now.minusSeconds(age) }.toMap)
+
+  property("AlertRules.evaluate always reports all rules with disjoint opened/refreshed/resolved outputs") {
+    Prop.forAll(genLimits, genFacts, genOpenEvents, genRuleState) { (lim, facts, open, state) =>
+      val evaluation = AlertRules.evaluate(now, lim, facts, open, state)
+      val openKeys = open.filter(_.isOpen).map(_.key).toSet
+      val openIds = open.filter(_.isOpen).map(_.id).toSet
+      val openedKeys = evaluation.opened.map(_.key).toSet
+      val refreshedKeys = evaluation.refreshed.map(_.key).toSet
+      val openedIds = evaluation.opened.map(_.id).toSet
+      val refreshedIds = evaluation.refreshed.map(_.id).toSet
+      val resolvedIds = evaluation.resolved.toSet
+
+      assertEquals(evaluation.reports.map(_.rule), AlertRule.All)
+      assertEquals(openedKeys.intersect(openKeys), Set.empty[AlertKey])
+      assertEquals(openedKeys.intersect(refreshedKeys), Set.empty[AlertKey])
+      assert(refreshedKeys.subsetOf(openKeys))
+      assert(refreshedIds.subsetOf(openIds))
+      assert(resolvedIds.subsetOf(openIds))
+      assertEquals(refreshedIds.intersect(resolvedIds), Set.empty[AlertEventId])
+      assertEquals(openedIds.intersect(resolvedIds), Set.empty[AlertEventId])
+    }
+  }
+
+  property(
+    "AlertRules.evaluate never opens, refreshes, or resolves alerts for unreadable rules or unmeasured disks"
+  ) {
+    Prop.forAll(genLimits, genFacts, genOpenEvents, genRuleState) { (lim, facts, open, state) =>
+      val evaluation = AlertRules.evaluate(now, lim, facts, open, state)
+      val notEvaluatedRules = evaluation.reports.collect {
+        case RuleReport(rule, RuleOutcome.NotEvaluated(_)) => rule
+      }.toSet
+      val openById = open.map(e => e.id -> e).toMap
+
+      assert(evaluation.opened.forall(e => !notEvaluatedRules.contains(e.key.rule)))
+      assert(evaluation.refreshed.forall(e => !notEvaluatedRules.contains(e.key.rule)))
+      assert(
+        evaluation.resolved.forall(id =>
+          openById.get(id).forall(e => !notEvaluatedRules.contains(e.key.rule))
+        )
+      )
+
+      facts.rebalancingGroups match {
+        case FactReading.Unreadable(_) => assertEquals(evaluation.state, state)
+        case FactReading.Read(_) => ()
+      }
+
+      val measuredDiskSubjects = facts.logDirectories.toOption.toList.flatten
+        .filter(_.usedPercent.nonEmpty)
+        .map(_.label)
+        .toSet
+
+      evaluation.resolved.foreach { id =>
+        openById.get(id).foreach { event =>
+          if event.key.rule == AlertRule.DiskUsage then
+            assert(
+              measuredDiskSubjects.contains(event.key.subject),
+              s"resolved unmeasured or absent disk alert ${event.key.subject}"
+            )
+        }
+      }
+    }
   }
 
   private val CountingRules: Set[AlertRule] =

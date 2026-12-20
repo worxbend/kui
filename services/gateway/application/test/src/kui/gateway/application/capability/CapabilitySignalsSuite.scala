@@ -15,10 +15,12 @@ import kui.contracts.capability.{
   CapabilityEntry,
   CapabilityKey,
   CapabilityState,
+  ClusterCapability,
   ReasonCode
 }
-import kui.kernel.ServiceId
+import kui.http.upstream.CircuitState
 import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, InfrastructureError}
+import kui.kernel.{ClusterId, ServiceId}
 import kui.observability.Telemetry
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -273,6 +275,114 @@ final class CapabilitySignalsSuite extends CatsEffectSuite {
     TestControl.executeEmbed(program).map { case (finalReadiness, finalState) =>
       assertEquals(finalReadiness, Some(ReadinessSignal.Ready))
       assertEquals(finalState, CapabilityState.Available)
+    }
+  }
+
+  test(
+    "updateServiceScope propagates service-wide updates to known cluster keys without inventing unknown ones"
+  ) {
+    val prodKey = CapabilityKey(cluster, Some(ClusterId.unsafe("prod-eu")))
+    val retiredKey = CapabilityKey(cluster, Some(ClusterId.unsafe("retired")))
+    val unknownKey = CapabilityKey(cluster, Some(ClusterId.unsafe("never-seen")))
+
+    val program = for {
+      logger <- FakeStructuredLogger[IO]
+      result <- CapabilityRegistry
+        .resource[IO](
+          RegistryConfig.Default.copy(debounce = 1.millisecond),
+          Telemetry.noop[IO],
+          logger
+        )
+        .use { registry =>
+          for {
+            signals <- CapabilitySignals.make[IO](RegistryConfig.Default, registry, List(cluster))
+            _ <- signals.updateService(cluster)(_.copy(readiness = Some(ReadinessSignal.Ready)))
+            _ <- signals.update(prodKey)(
+              _.copy(
+                readiness = Some(ReadinessSignal.Ready),
+                serviceReport = Some(ClusterCapability(configured = true, Nil, "available"))
+              )
+            )
+            _ <- signals.update(retiredKey)(
+              _.copy(
+                readiness = Some(ReadinessSignal.Ready),
+                serviceReport = Some(ClusterCapability(configured = false, Nil, "not_configured"))
+              )
+            )
+            _ <- signals.updateServiceScope(cluster)(_.copy(circuit = Some(CircuitState.Open)))
+            _ <- IO.sleep(10.millis)
+            serviceState <- registry.state(clusterKey)
+            prodState <- registry.state(prodKey)
+            retiredState <- registry.state(retiredKey)
+            knownKeys <- signals.keysOf(cluster)
+          } yield (serviceState, prodState, retiredState, knownKeys)
+        }
+    } yield result
+
+    TestControl.executeEmbed(program).map { case (serviceState, prodState, retiredState, knownKeys) =>
+      serviceState match {
+        case CapabilityState.Unavailable(reason, _, _) => assertEquals(reason, ReasonCode.CircuitOpen)
+        case other => fail(s"expected service Unavailable(CircuitOpen), got $other")
+      }
+      prodState match {
+        case CapabilityState.Unavailable(reason, _, _) => assertEquals(reason, ReasonCode.CircuitOpen)
+        case other => fail(s"expected prod cluster Unavailable(CircuitOpen), got $other")
+      }
+      assertEquals(retiredState, CapabilityState.NotConfigured)
+      assertEquals(knownKeys, Set(clusterKey, prodKey, retiredKey))
+      assert(!knownKeys.contains(unknownKey))
+    }
+  }
+
+  test(
+    "reportTransportFailure dims both the service key and already-known cluster keys while keeping NotConfigured"
+  ) {
+    val prodKey = CapabilityKey(cluster, Some(ClusterId.unsafe("prod-eu")))
+    val retiredKey = CapabilityKey(cluster, Some(ClusterId.unsafe("retired")))
+
+    val program = for {
+      logger <- FakeStructuredLogger[IO]
+      result <- CapabilityRegistry
+        .resource[IO](
+          RegistryConfig.Default.copy(debounce = 1.millisecond),
+          Telemetry.noop[IO],
+          logger
+        )
+        .use { registry =>
+          for {
+            signals <- CapabilitySignals.make[IO](RegistryConfig.Default, registry, List(cluster))
+            _ <- signals.updateService(cluster)(_.copy(readiness = Some(ReadinessSignal.Ready)))
+            _ <- signals.update(prodKey)(
+              _.copy(
+                readiness = Some(ReadinessSignal.Ready),
+                serviceReport = Some(ClusterCapability(configured = true, Nil, "available"))
+              )
+            )
+            _ <- signals.update(retiredKey)(
+              _.copy(
+                readiness = Some(ReadinessSignal.Ready),
+                serviceReport = Some(ClusterCapability(configured = false, Nil, "not_configured"))
+              )
+            )
+            _ <- signals.reportTransportFailure(cluster, InfrastructureError.Timeout("cluster", 5000L))
+            _ <- IO.sleep(10.millis)
+            serviceState <- registry.state(clusterKey)
+            prodState <- registry.state(prodKey)
+            retiredState <- registry.state(retiredKey)
+          } yield (serviceState, prodState, retiredState)
+        }
+    } yield result
+
+    TestControl.executeEmbed(program).map { case (serviceState, prodState, retiredState) =>
+      serviceState match {
+        case CapabilityState.Unavailable(reason, _, _) => assertEquals(reason, ReasonCode.UpstreamTimeout)
+        case other => fail(s"expected service Unavailable(UpstreamTimeout), got $other")
+      }
+      prodState match {
+        case CapabilityState.Unavailable(reason, _, _) => assertEquals(reason, ReasonCode.UpstreamTimeout)
+        case other => fail(s"expected prod cluster Unavailable(UpstreamTimeout), got $other")
+      }
+      assertEquals(retiredState, CapabilityState.NotConfigured)
     }
   }
 }

@@ -10,12 +10,13 @@ import scala.concurrent.duration.FiniteDuration
 import cats.effect.kernel.{Async, Outcome}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
-import org.typelevel.otel4s.Attribute
 import org.typelevel.otel4s.metrics.Histogram
 import org.typelevel.otel4s.trace.{SpanKind, Tracer}
+import org.typelevel.otel4s.{Attribute, Attributes}
 import sttp.capabilities.Effect
 import sttp.client4.wrappers.DelegateBackend
 import sttp.client4.{Backend, GenericRequest, Response, SttpClientException}
+import sttp.model.Method
 
 /** The client-side half of the observability standard: one span and one measurement per call to another
   * system.
@@ -50,16 +51,18 @@ object UpstreamInstrumentation {
       serviceName: String,
       upstream: String,
       classify: Either[Throwable, Int] => UpstreamOutcome = outcomeOf
-  ): F[Backend[F]] =
+  ): F[Backend[F]] = {
+    val scope = s"kui.${KuiInterceptors.contextOf(serviceName)}.upstream"
     for {
-      tracer <- telemetry.tracer(s"kui.${KuiInterceptors.contextOf(serviceName)}.upstream")
-      meter <- telemetry.meter(s"kui.${KuiInterceptors.contextOf(serviceName)}.upstream")
+      tracer <- telemetry.tracer(scope)
+      meter <- telemetry.meter(scope)
       duration <- meter
         .histogram[Double](MetricNames.UpstreamDuration)
         .withUnit("s")
         .withDescription("How long a call to another system took, and how it ended")
         .create
     } yield new InstrumentedBackend[F](backend, tracer, duration, serviceName, upstream, classify)
+  }
 
   /** Attempt measurements are separate from logical calls and do not create extra logical spans. */
   def measureAttempts[F[_]: Async](
@@ -75,6 +78,7 @@ object UpstreamInstrumentation {
         .withDescription("Duration of individual transport attempts, excluding retry backoff")
         .create
         .map { histogram =>
+          val metricAttrsByOutcome = metricAttributesByOutcome(serviceName, upstream)
           new DelegateBackend[F, Any](backend) with Backend[F] {
             override def send[T](request: GenericRequest[T, Any & Effect[F]]): F[Response[T]] =
               Async[F].monotonic.flatMap { started =>
@@ -82,12 +86,9 @@ object UpstreamInstrumentation {
                   for {
                     outcome <- classifyExit(exit, outcomeOf)
                     ended <- Async[F].monotonic
-                    _ <- record(
-                      histogram,
-                      serviceName,
-                      upstream,
-                      outcome,
-                      elapsedSeconds(started, ended)
+                    _ <- histogram.record(
+                      elapsedSeconds(started, ended),
+                      metricAttrsByOutcome(outcome.ordinal)
                     )
                   } yield ()
                 }
@@ -152,6 +153,33 @@ object UpstreamInstrumentation {
   private[observability] def elapsedSeconds(started: FiniteDuration, ended: FiniteDuration): Double =
     math.max(0L, (ended - started).toNanos).toDouble / 1e9
 
+  private val StandardMethods: List[Method] = List(
+    Method.GET,
+    Method.POST,
+    Method.PUT,
+    Method.PATCH,
+    Method.DELETE,
+    Method.HEAD,
+    Method.OPTIONS
+  )
+
+  private val OutcomeAttributes: Array[Attribute[String]] =
+    UpstreamOutcome.values.map(outcome => Attribute(MetricNames.Attr.Outcome, outcome.wire))
+
+  private def metricAttributesByOutcome(
+      serviceName: String,
+      upstream: String
+  ): Array[Attributes] = {
+    val serviceAttr = Attribute(MetricNames.Attr.Service, serviceName)
+    val upstreamAttr = Attribute(MetricNames.Attr.Upstream, upstream)
+    OutcomeAttributes.map(outcomeAttr => Attributes(serviceAttr, upstreamAttr, outcomeAttr))
+  }
+
+  private def spanAttributesByOutcome(upstream: String): Array[Attributes] = {
+    val upstreamAttr = Attribute(MetricNames.Attr.Upstream, upstream)
+    OutcomeAttributes.map(outcomeAttr => Attributes(upstreamAttr, outcomeAttr))
+  }
+
   /** Records one call's duration under its outcome. Callers that never reached the network — a circuit that
     * was open — use this directly, so an open circuit is visible in the same metric as a slow one rather than
     * as an absence of data.
@@ -167,7 +195,7 @@ object UpstreamInstrumentation {
       seconds,
       Attribute(MetricNames.Attr.Service, serviceName),
       Attribute(MetricNames.Attr.Upstream, upstream),
-      Attribute(MetricNames.Attr.Outcome, outcome.wire)
+      OutcomeAttributes(outcome.ordinal)
     )
 
   final private class InstrumentedBackend[F[_]: Async](
@@ -180,8 +208,17 @@ object UpstreamInstrumentation {
   ) extends DelegateBackend[F, Any](delegate)
       with Backend[F] {
 
+    private val metricAttrsByOutcome: Array[Attributes] =
+      metricAttributesByOutcome(serviceName, upstream)
+
+    private val spanAttrsByOutcome: Array[Attributes] =
+      spanAttributesByOutcome(upstream)
+
+    private val spanNamesByMethod: Map[Method, String] =
+      StandardMethods.iterator.map(method => method -> s"${method.method} $upstream").toMap
+
     override def send[T](request: GenericRequest[T, Any & Effect[F]]): F[Response[T]] = {
-      val name = s"${request.method.method} $upstream"
+      val name = spanNamesByMethod.getOrElse(request.method, s"${request.method.method} $upstream")
 
       tracer
         .spanBuilder(name)
@@ -190,27 +227,20 @@ object UpstreamInstrumentation {
         .withSpanKind(SpanKind.Client)
         .build
         .use { span =>
-          for {
-            startedAt <- Async[F].monotonic
-            propagated <- withTraceparent(request, span)
-            result <- delegate.send(propagated).guaranteeCase { exit =>
+          Async[F].monotonic.flatMap { startedAt =>
+            val propagated = withTraceparent(request, span)
+            delegate.send(propagated).guaranteeCase { exit =>
               for {
                 outcome <- classifyExit(exit, classify)
                 endedAt <- Async[F].monotonic
-                _ <- record(
-                  duration,
-                  serviceName,
-                  upstream,
-                  outcome,
-                  elapsedSeconds(startedAt, endedAt)
+                _ <- duration.record(
+                  elapsedSeconds(startedAt, endedAt),
+                  metricAttrsByOutcome(outcome.ordinal)
                 )
-                _ <- span.addAttributes(
-                  Attribute(MetricNames.Attr.Upstream, upstream),
-                  Attribute(MetricNames.Attr.Outcome, outcome.wire)
-                )
+                _ <- span.addAttributes(spanAttrsByOutcome(outcome.ordinal))
               } yield ()
             }
-          } yield result
+          }
         }
     }
 
@@ -223,16 +253,15 @@ object UpstreamInstrumentation {
     private def withTraceparent[T](
         request: GenericRequest[T, Any & Effect[F]],
         span: org.typelevel.otel4s.trace.Span[F]
-    ): F[GenericRequest[T, Any & Effect[F]]] =
-      Async[F].pure {
-        val context = span.context
-        if !context.isValid || request.headers.exists(_.is(TraceparentHeader)) then request
-        else {
-          val flags = if context.isSampled then "01" else "00"
-          val value = s"00-${context.traceIdHex}-${context.spanIdHex}-$flags"
-          request.header(TraceparentHeader, value)
-        }
+    ): GenericRequest[T, Any & Effect[F]] = {
+      val context = span.context
+      if !context.isValid || request.headers.exists(_.is(TraceparentHeader)) then request
+      else {
+        val flags = if context.isSampled then "01" else "00"
+        val value = s"00-${context.traceIdHex}-${context.spanIdHex}-$flags"
+        request.header(TraceparentHeader, value)
       }
+    }
   }
 
   /** The W3C Trace Context header. Lowercase, as the specification requires. */

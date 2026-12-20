@@ -167,16 +167,20 @@ object CelFilterEngine {
         cacheMetrics
       )
       // The compiler and the runtime are shared immutable flyweights built once per JVM.
-      runtime <- Resource.eval(Sync[F].delay(CelEnvironment.runtime))
-      compiler <- Resource.eval(Sync[F].delay(CelEnvironment.compiler))
-      // Warmed once per JVM, and this is not a micro-optimisation. CEL's first compile and first
-      // evaluation in a JVM initialise the standard function dispatcher and load a good deal of class
-      // data, and measured cold that costs more than the ten-millisecond per-record deadline. Without
-      // this line the *first* records of the *first* filtered browse after a restart time out, which
-      // reaches a user as "the filter mysteriously dropped some rows" and reaches an operator as a
-      // timeout counter that is non-zero for no reason anyone can reproduce.
-      _ <- Resource.eval(Sync[F].delay(warmedFlyweight))
-    } yield fromCache(limits, metrics, cache, compiler, runtime)
+      // `warmedFlyweight` runs a one-time cold compile and evaluation so the *first* records of the
+      // *first* filtered browse after a restart do not pay cold classloading and standard function
+      // dispatcher setup inside the ten-millisecond per-record deadline. All three run in a single
+      // `Sync[F].blocking` call so cold initialization and `lazy val` monitor contention stay off
+      // Cats Effect compute threads with one pool shift.
+      flyweights <- Resource.eval(
+        Sync[F].blocking {
+          val runtime = CelEnvironment.runtime
+          val compiler = CelEnvironment.compiler
+          val _ = warmedFlyweight
+          (compiler, runtime)
+        }
+      )
+    } yield fromCache(limits, metrics, cache, flyweights._1, flyweights._2)
 
   private[filter] def fromCache[F[_]: Async](
       limits: FilterLimits,

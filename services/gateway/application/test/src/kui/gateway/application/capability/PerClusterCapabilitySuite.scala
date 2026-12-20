@@ -7,8 +7,9 @@ import cats.effect.kernel.Resource
 import cats.effect.testkit.TestControl
 import munit.CatsEffectSuite
 
-import kui.contracts.capability.{CapabilityKey, CapabilityState, ClusterCapability}
+import kui.contracts.capability.{CapabilityKey, CapabilityState, ClusterCapability, ReasonCode}
 import kui.gateway.application.client.{ServiceClients, ServiceHealth, StubServiceClient}
+import kui.http.upstream.{CircuitEvent, CircuitState}
 import kui.kernel.{ClusterId, ServiceId}
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -308,5 +309,37 @@ final class PerClusterCapabilitySuite extends CatsEffectSuite {
     afterOnePoll(Map.empty) { (registry, _, _) =>
       registry.snapshot.map(snapshot => assertEquals(snapshot.keySet, Set(serviceKey)))
     }
+  }
+
+  test("aNewlyDiscoveredClusterKeyInheritsTheServiceCircuitState") {
+    val reported = Map(clusterId("prod-eu") -> capability("available"))
+
+    TestControl.executeEmbed(
+      StubServiceClient[IO](cluster, ServiceHealth.Healthy, reported).flatMap { stub =>
+        fixture(stub).use { (registry, signals) =>
+          for {
+            // Circuit opens before the first readiness poll discovers `prod-eu`.
+            _ <- CircuitFeed.report[IO](
+              CircuitEvent(cluster.value, CircuitState.Open, java.time.Instant.EPOCH, Some("refused")),
+              signals
+            )
+            _ <- IO.sleep(interval + 1.second)
+            serviceState <- registry.state(serviceKey)
+            prodState <- registry.state(key("prod-eu"))
+            prodInputs <- signals.inputs(key("prod-eu"))
+          } yield {
+            serviceState match {
+              case CapabilityState.Unavailable(reason, _, _) => assertEquals(reason, ReasonCode.CircuitOpen)
+              case other => fail(s"expected service Unavailable(CircuitOpen), got $other")
+            }
+            prodState match {
+              case CapabilityState.Unavailable(reason, _, _) => assertEquals(reason, ReasonCode.CircuitOpen)
+              case other => fail(s"expected newly discovered cluster Unavailable(CircuitOpen), got $other")
+            }
+            assertEquals(prodInputs.circuit, Some(CircuitState.Open))
+          }
+        }
+      }
+    )
   }
 }

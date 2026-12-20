@@ -4,6 +4,7 @@ import java.time.Instant
 import java.util.Date
 
 import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 
 import cats.effect.kernel.{Clock, Fiber, Resource}
 import cats.effect.std.Supervisor
@@ -79,6 +80,7 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
   private def idToken(
       signingKey: RSAKey = key,
       audience: String = "kui",
+      audiences: Option[List[String]] = None,
       tokenIssuer: String = issuer,
       nonce: String = "the-nonce",
       expiresAt: Instant = Instant.now().plusSeconds(300),
@@ -88,7 +90,7 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
   ): String = {
     val builder = new JWTClaimsSet.Builder()
       .issuer(tokenIssuer)
-      .audience(audience)
+      .audience(audiences.getOrElse(List(audience)).asJava)
       .subject(subject)
       .claim("email", subject)
       .claim("nonce", nonce)
@@ -1403,6 +1405,86 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
 
       assert(jwksOutcome.left.exists(_.isInstanceOf[InfrastructureError.Unreachable]), jwksOutcome.toString)
       assertEquals(jwksEntries.filter(_.level == "error"), Nil)
+    }
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // OIDC Core 1.0 §3.1.3.7 azp validation and RFC 7519 §4.1.4 exp boundary
+  // -----------------------------------------------------------------------------------------------
+
+  test("multi-audience ID token with matching azp signs in") {
+    val token = idToken(
+      audiences = Some(List("other-client", "kui")),
+      extraClaims = Map("azp" -> "kui")
+    )
+
+    party(provider(token)).use(_.complete("the-code", pending)).map { result =>
+      assertEquals(result.map(_.name.value), Right("ada@example.com"))
+    }
+  }
+
+  test("multi-audience ID token with missing, wrong, or non-string azp is refused") {
+    val badCases: List[(String, Map[String, AnyRef])] =
+      List(
+        "missing azp" -> Map.empty,
+        "wrong azp" -> Map("azp" -> "other-client"),
+        "array azp" -> Map("azp" -> java.util.List.of("kui"))
+      ) ++ nonStrings.map(shape => s"non-string azp ($shape)" -> Map("azp" -> shape))
+
+    badCases
+      .traverse { (label, extras) =>
+        val token = idToken(audiences = Some(List("other-client", "kui")), extraClaims = extras)
+        party(provider(token)).use(_.complete("the-code", pending)).attempt.map(label -> _)
+      }
+      .map(_.foreach {
+        case (label, Left(thrown)) => fail(s"$label escaped as an exception: $thrown")
+        case (label, Right(result)) =>
+          assertEquals(result, Left(OidcRelyingParty.Invalid), clue = label)
+      })
+  }
+
+  test("single-audience ID token accepts matching azp and refuses mismatched or non-string azp") {
+    val badCases: List[(String, AnyRef)] =
+      ("mismatched azp" -> "other-client") ::
+        ("array azp" -> java.util.List.of("kui")) ::
+        nonStrings.map(shape => s"non-string azp ($shape)" -> shape)
+
+    for {
+      matching <- party(provider(idToken(extraClaims = Map("azp" -> "kui"))))
+        .use(_.complete("the-code", pending))
+      rejected <- badCases.traverse { (label, azpValue) =>
+        party(provider(idToken(extraClaims = Map("azp" -> azpValue))))
+          .use(_.complete("the-code", pending))
+          .attempt
+          .map(label -> _)
+      }
+    } yield {
+      assertEquals(matching.map(_.name.value), Right("ada@example.com"))
+      rejected.foreach {
+        case (label, Left(thrown)) => fail(s"$label escaped as an exception: $thrown")
+        case (label, Right(result)) =>
+          assertEquals(result, Left(OidcRelyingParty.Invalid), clue = label)
+      }
+    }
+  }
+
+  test("ID token with exp == now is refused while exp > now signs in") {
+    val t0 = Instant.parse("2026-09-10T10:00:00Z")
+    val atBoundary = idToken(expiresAt = t0)
+    val oneSecondLeft = idToken(expiresAt = t0.plusSeconds(1))
+
+    for {
+      clockRef <- IO.ref(t0)
+      logger <- FakeStructuredLogger[IO]
+      boundaryResult <- OidcRelyingParty
+        .resourceWithClock[IO](config, provider(atBoundary), fakeClock(clockRef), logger)
+        .use(_.complete("code-boundary", pending))
+      validResult <- OidcRelyingParty
+        .resourceWithClock[IO](config, provider(oneSecondLeft), fakeClock(clockRef), logger)
+        .use(_.complete("code-valid", pending))
+    } yield {
+      assertEquals(boundaryResult, Left(OidcRelyingParty.Invalid))
+      assertEquals(validResult.map(_.name.value), Right("ada@example.com"))
     }
   }
 }

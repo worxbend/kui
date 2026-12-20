@@ -264,5 +264,18 @@ object ClusterProfile {
   private def invalid[A](field: String, restriction: String): ValidatedNel[FieldError, A] =
     Validated.invalidNel(FieldError.of(field, restriction))
 
+  /** Renders a domain error and any field-level details into a single diagnostic sentence. */
+  def formatError(error: DomainError): String =
+    if error.details.isEmpty then error.message
+    else {
+      val details = error.details
+        .map { detail =>
+          val rendered = detail.restrictions.mkString(", ")
+          detail.field.fold(rendered)(field => s"$field: $rendered")
+        }
+        .mkString("; ")
+      s"${error.message}: $details"
+    }
+
   given CanEqual[ClusterProfile, ClusterProfile] = CanEqual.derived
 }

@@ -88,7 +88,7 @@ object NumberSerdes {
       catch {
         case NonFatal(_) =>
           val kind = if signed then "signed" else "unsigned"
-          encodeFailure(s"'$input' is not a $kind ${width * 8}-bit integer")
+          encodeFailure(s"the value is not a $kind ${width * 8}-bit integer")
       }
 
     /** Claimed only when the bytes are the right width, are not text, and the sign bit agrees with this

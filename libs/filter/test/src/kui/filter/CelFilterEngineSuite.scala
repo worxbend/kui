@@ -947,4 +947,14 @@ final class CelFilterEngineSuite extends KuiIOSuite {
       )
     }
   }
+
+  test("concurrent resource acquisitions initialize flyweights cleanly and evaluate filters") {
+    val source = "record.partition == 3 && record.value.status == 'FAILED'"
+    List
+      .fill(8)(
+        engine().use(port => port.test(source, record))
+      )
+      .parSequence
+      .map(results => assertEquals(results, List.fill(8)(Right(true))))
+  }
 }

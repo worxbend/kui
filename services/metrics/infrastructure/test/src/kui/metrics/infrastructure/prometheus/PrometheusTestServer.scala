@@ -3,7 +3,7 @@ package kui.metrics.infrastructure.prometheus
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
-import java.util.concurrent.{CopyOnWriteArrayList, ExecutorService, Executors}
+import java.util.concurrent.{CopyOnWriteArrayList, CountDownLatch, ExecutorService, Executors, TimeUnit}
 
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import scala.jdk.CollectionConverters.*
@@ -21,6 +21,7 @@ import com.sun.net.httpserver.{HttpExchange, HttpServer}
 final class PrometheusTestServer private (
     private[prometheus] val server: HttpServer,
     private[prometheus] val executor: ExecutorService,
+    private[prometheus] val closed: CountDownLatch,
     val port: Int,
     requestsRef: CopyOnWriteArrayList[PrometheusTestRequest],
     responseRef: AtomicReference[Vector[PrometheusTestResponse]],
@@ -67,6 +68,7 @@ object PrometheusTestServer {
       val requests = new CopyOnWriteArrayList[PrometheusTestRequest]()
       val responses = new AtomicReference(initial)
       val calls = new AtomicInteger(0)
+      val closed = new CountDownLatch(1)
       val server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
       val executor = Executors.newCachedThreadPool()
       server.setExecutor(executor)
@@ -95,12 +97,16 @@ object PrometheusTestServer {
               )
 
           try {
-            if response.delay.length > 0L then Thread.sleep(response.delay.toMillis)
-            response.headers.foreach((name, value) => exchange.getResponseHeaders.add(name, value))
-            val bytes = response.body.getBytes(StandardCharsets.UTF_8)
-            val length = if response.chunked then 0L else bytes.length.toLong
-            exchange.sendResponseHeaders(response.status, length)
-            exchange.getResponseBody.write(bytes)
+            val stopped =
+              if response.delay.length > 0L then closed.await(response.delay.toMillis, TimeUnit.MILLISECONDS)
+              else false
+            if !stopped then {
+              response.headers.foreach((name, value) => exchange.getResponseHeaders.add(name, value))
+              val bytes = response.body.getBytes(StandardCharsets.UTF_8)
+              val length = if response.chunked then 0L else bytes.length.toLong
+              exchange.sendResponseHeaders(response.status, length)
+              exchange.getResponseBody.write(bytes)
+            }
           } finally exchange.close()
         }
       )
@@ -108,6 +114,7 @@ object PrometheusTestServer {
       new PrometheusTestServer(
         server,
         executor,
+        closed,
         server.getAddress.getPort,
         requests,
         responses,
@@ -117,6 +124,7 @@ object PrometheusTestServer {
 
   private def stop(fixture: PrometheusTestServer): IO[Unit] =
     IO.blocking {
+      fixture.closed.countDown()
       fixture.server.stop(0)
       val _ = fixture.executor.shutdownNow()
     }

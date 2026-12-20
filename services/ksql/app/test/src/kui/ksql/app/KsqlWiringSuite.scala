@@ -796,6 +796,25 @@ final class KsqlWiringSuite extends CatsEffectSuite {
               elapsed <- IO.monotonic.map(_ - started)
             } yield {
               assertEquals(response.code.code, 200, response.body)
+              val objectsCursor = parse(response.body)
+                .fold(failure => fail(s"not JSON: ${failure.message} in ${response.body}"), identity)
+                .hcursor
+                .downField("objects")
+              assertEquals(objectsCursor.get[String]("status"), Right("unavailable"), response.body)
+              val reason =
+                objectsCursor.get[String]("reason").getOrElse(fail(s"missing reason: ${response.body}"))
+              assert(
+                reason == "UPSTREAM_TIMEOUT" || reason == "UPSTREAM_UNAVAILABLE",
+                s"expected timeout or upstream unavailable reason, got $reason in ${response.body}"
+              )
+              val message =
+                objectsCursor.get[String]("message").getOrElse(fail(s"missing message: ${response.body}"))
+              assert(message.trim.nonEmpty, s"expected non-empty error message in ${response.body}")
+              assert(!response.body.contains("s3cret"), s"OAuth secret leaked in ${response.body}")
+              assert(
+                !response.body.contains(stalledIssuer.url.value),
+                s"issuer URL leaked in ${response.body}"
+              )
               assert(elapsed < 2.seconds, s"OAuth call took $elapsed instead of honoring $shortTimeout")
               assert(stalledIssuer.arrived.get() >= 1)
             }

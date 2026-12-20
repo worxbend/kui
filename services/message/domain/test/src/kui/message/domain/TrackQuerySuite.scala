@@ -126,9 +126,50 @@ final class TrackQuerySuite extends ScalaCheckSuite {
     assert(build(matcher = TrackMatch(MatchSource.Value, MatchOperator.Regex, "order-([0-9]+)")).isRight)
   }
 
-  test("atLeastOneTopicIsRequired") {
+  test("regexLengthIsBoundedAndSyntaxErrorsDoNotEchoTheFullPattern") {
+    val atLimit = "a" * TrackQuery.DefaultMaxRegexLength
+    val tooLong = "a" * (TrackQuery.DefaultMaxRegexLength + 1)
+
+    assert(build(matcher = TrackMatch(MatchSource.Value, MatchOperator.Regex, atLimit)).isRight)
+    build(matcher = TrackMatch(MatchSource.Value, MatchOperator.Regex, tooLong)) match {
+      case Left(error) =>
+        assertEquals(error.code, ErrorCode.Validation)
+        assertEquals(error.details.flatMap(_.field), List("match.value"))
+      case Right(query) => fail(s"expected oversized regex to be rejected, got $query")
+    }
+
+    val sentinel = "secret-marker-" + ("x" * 300) + "("
+    build(matcher = TrackMatch(MatchSource.Value, MatchOperator.Regex, sentinel)) match {
+      case Left(error) =>
+        assertEquals(error.code, ErrorCode.Validation)
+        assertEquals(error.details.flatMap(_.field), List("match.value"))
+        val reasons = error.details.flatMap(_.restrictions)
+        assert(reasons.nonEmpty)
+        reasons.foreach { reason =>
+          assert(!reason.contains('\n'), s"expected single-line sanitized reason, got: $reason")
+          assert(!reason.contains("secret-marker-"), s"reason echoed offending pattern: $reason")
+          assert(reason.length <= 160, s"reason was not bounded: ${reason.length}")
+        }
+      case Right(query) => fail(s"expected invalid regex to be rejected, got $query")
+    }
+  }
+
+  test("atLeastOneTopicIsRequiredAndDistinctTopicCountIsBounded") {
     assert(build(topics = Nil).isLeft)
     assertEquals(build(topics = List(orders, orders)).map(_.topics.length), Right(1), "duplicates collapse")
+
+    val atLimit = (1 to TrackQuery.DefaultMaxTopics).toList.map(i => TopicName.unsafe(s"topic-$i"))
+    val tooMany = (1 to (TrackQuery.DefaultMaxTopics + 1)).toList.map(i => TopicName.unsafe(s"topic-$i"))
+    val duplicated = List.fill(TrackQuery.DefaultMaxTopics + 10)(orders)
+
+    assertEquals(build(topics = atLimit).map(_.topics.length), Right(TrackQuery.DefaultMaxTopics))
+    assertEquals(build(topics = duplicated).map(_.topics.length), Right(1))
+    build(topics = tooMany) match {
+      case Left(error) =>
+        assertEquals(error.code, ErrorCode.Validation)
+        assertEquals(error.details.flatMap(_.field), List("topics"))
+      case Right(query) => fail(s"expected ${tooMany.size} distinct topics to be rejected, got $query")
+    }
   }
 
   property("theLimitIsAlwaysInsideItsCap") {

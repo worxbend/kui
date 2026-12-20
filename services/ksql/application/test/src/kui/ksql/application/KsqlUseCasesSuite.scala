@@ -207,7 +207,7 @@ final class KsqlUseCasesSuite extends CatsEffectSuite {
       result <- after.useCases.execute(alice, cluster, dropWithTopic, plan.toOption.flatMap(_.token))
       sent <- after.server.executed.get
     } yield {
-      assert(result.isLeft, clue = result)
+      assertEquals(result.left.map(_.code), Left(ErrorCode.Validation), clue = result)
       assertEquals(sent, Nil)
     }
   }
@@ -218,8 +218,8 @@ final class KsqlUseCasesSuite extends CatsEffectSuite {
         wrongCase <- rig.useCases.plan(alice, cluster, "DROP STREAM `orders` DELETE TOPIC;")
         wrongKind <- rig.useCases.plan(alice, cluster, "DROP TABLE ORDERS DELETE TOPIC;")
       } yield {
-        assert(wrongCase.isLeft, clue = wrongCase)
-        assert(wrongKind.isLeft, clue = wrongKind)
+        assertEquals(wrongCase.left.map(_.code), Left(ErrorCode.Validation), clue = wrongCase)
+        assertEquals(wrongKind.left.map(_.code), Left(ErrorCode.Validation), clue = wrongKind)
       }
     }
   }
@@ -234,7 +234,7 @@ final class KsqlUseCasesSuite extends CatsEffectSuite {
         swapped <- rig.useCases.execute(alice, cluster, "DROP TABLE USERS DELETE TOPIC;", token)
         executed <- rig.server.executed.get
       } yield {
-        assert(swapped.isLeft, clue = swapped)
+        assertEquals(swapped.left.map(_.code), Left(ErrorCode.Validation), clue = swapped)
         assertEquals(executed, Nil)
       }
     }

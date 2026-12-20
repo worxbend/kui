@@ -163,24 +163,25 @@ object ClusterTestServer {
           }
         )
         val routes = ClusterApi.routes[IO](
-          registry,
-          new ClusterFixtures.StubTopology(Nil),
-          new ClusterFixtures.StubBrokers(),
-          new ClusterFixtures.StubWrites(),
-          new ClusterFixtures.StubProbe(),
-          uiSettings,
-          capabilities(configured, available),
-          Nil,
-          codec,
-          rejections,
-          Telemetry.fromProviders(testkit.tracerProvider, testkit.meterProvider),
-          logger,
-          RbacGuard.fromPolicy[IO](
-            rbac,
-            cluster => clusterFlags.getOrElse(cluster, ClusterFlags.Writable),
-            logger
+          ClusterApi.Dependencies(
+            registry = registry,
+            topology = new ClusterFixtures.StubTopology(Nil),
+            brokers = new ClusterFixtures.StubBrokers(),
+            write = new ClusterFixtures.StubWrites(),
+            probe = new ClusterFixtures.StubProbe(),
+            uiSettings = uiSettings,
+            capabilities = capabilities(configured, available),
+            readiness = Nil,
+            principals = codec,
+            rejections = rejections,
+            logger = logger,
+            guard = RbacGuard.fromPolicy[IO](
+              rbac,
+              cluster => clusterFlags.getOrElse(cluster, ClusterFlags.Writable),
+              logger
+            )
           ),
-          rbac
+          Telemetry.fromProviders(testkit.tracerProvider, testkit.meterProvider)
         )
 
         ClusterTestServer(

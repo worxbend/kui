@@ -42,25 +42,48 @@ trait Failover[F[_]] {
 
 object Failover {
 
+  private val EmptyFailed: Set[SafeUrl] = Set.empty
+
   def make[F[_]: Temporal](urls: NonEmptyList[SafeUrl], grace: FiniteDuration): F[Failover[F]] =
     Ref.of[F, Map[SafeUrl, FiniteDuration]](Map.empty).map { state =>
+      val allUrls: F[NonEmptyList[SafeUrl]] = Temporal[F].pure(urls)
+      val noFailed: F[Set[SafeUrl]] = Temporal[F].pure(EmptyFailed)
+
+      def activeFailed(setAside: Map[SafeUrl, FiniteDuration]): F[Set[SafeUrl]] =
+        Clock[F].monotonic.flatMap { now =>
+          val active = setAside.filter((_, until) => until > now)
+          if active.size < setAside.size then
+            state.update(_.filter((_, until) => until > now)).as(active.keySet)
+          else Temporal[F].pure(active.keySet)
+        }
+
       new Failover[F] {
 
         def candidates: F[NonEmptyList[SafeUrl]] =
-          failed
-            .map(stillFailed => NonEmptyList.fromList(urls.filterNot(stillFailed.contains)).getOrElse(urls))
+          state.get.flatMap { setAside =>
+            if setAside.isEmpty then allUrls
+            else
+              activeFailed(setAside).map { stillFailed =>
+                if stillFailed.isEmpty then urls
+                else NonEmptyList.fromList(urls.filterNot(stillFailed.contains)).getOrElse(urls)
+              }
+          }
 
         def markFailed(url: SafeUrl): F[Unit] =
           Clock[F].monotonic
             .flatMap(now => state.update(_.updated(url, now + grace)))
 
-        def markHealthy(url: SafeUrl): F[Unit] = state.update(_ - url)
+        def markHealthy(url: SafeUrl): F[Unit] =
+          state.get.flatMap { current =>
+            if !current.contains(url) then Temporal[F].unit
+            else state.update(_ - url)
+          }
 
         def failed: F[Set[SafeUrl]] =
-          for {
-            now <- Clock[F].monotonic
-            setAside <- state.get
-          } yield setAside.filter((_, until) => until > now).keySet
+          state.get.flatMap { setAside =>
+            if setAside.isEmpty then noFailed
+            else activeFailed(setAside)
+          }
       }
     }
 

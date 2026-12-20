@@ -242,12 +242,16 @@ object SchemaRegistry {
       maxResponseBytes: Long
   ) extends SchemaRegistry[F] {
 
-    /** The origin of the configured address, with its path dropped for the reason given above. */
+    /** The origin of the configured address, with its path, query and fragment dropped for the reason given
+      * above.
+      */
     private val root: Uri =
       Uri
         .parse(baseUrl.value)
         .getOrElse(uri"http://schema-registry.invalid")
         .withPath(Nil)
+        .withParams(Map.empty)
+        .fragment(None)
 
     def schemaById(id: Int): F[Either[KuiError, RegistrySchema]] =
       if id <= 0 then
@@ -327,6 +331,7 @@ object SchemaRegistry {
     private def get(uri: Uri): F[Either[KuiError, Option[String]]] = {
       val request = basicRequest
         .get(uri)
+        .followRedirects(false)
         .header("Accept", AcceptHeader)
         // sttp's JVM backend enforces this while receiving the stream, before `asStringAlways` buffers an
         // unbounded body.

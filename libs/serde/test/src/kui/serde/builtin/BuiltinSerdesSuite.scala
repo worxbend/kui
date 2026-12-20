@@ -321,6 +321,58 @@ final class BuiltinSerdesSuite extends KuiSuite {
     assert(!BuiltinSerdes.names.contains(SerdeName.Fallback))
   }
 
+  test("no built-in serializer reflects secret or oversized invalid payloads into SerializeFailure.cause") {
+    val canary = "kUiS3cr3t-produce-canary-98765"
+    val invalidSecret = s"!not-valid-$canary!"
+    val oversizedInvalid = "!" + (canary * 200)
+    val invalidUuidVersion = "7f7f7f7f-7f7f-7f7f-7f7f-7f7f7f7f7f7f"
+    val brokenJson = s"""{"secret":"$canary","""
+
+    val inputs = List(invalidSecret, oversizedInvalid, invalidUuidVersion, brokenJson)
+
+    BuiltinSerdes.all[IO].foreach { serde =>
+      inputs.foreach { payload =>
+        encode(serde, payload) match {
+          case Right(_) => () // e.g. StringSerde accepts any text
+          case Left(failure) =>
+            assert(
+              !failure.cause.contains(canary),
+              s"${serde.name.value} leaked secret canary in SerializeFailure.cause: ${failure.cause}"
+            )
+            assert(
+              !failure.cause.contains(invalidUuidVersion),
+              s"${serde.name.value} reflected UUID input in SerializeFailure.cause: ${failure.cause}"
+            )
+            assert(
+              failure.cause.length < 300,
+              s"${serde.name.value} produced unbounded SerializeFailure.cause (${failure.cause.length} chars)"
+            )
+        }
+      }
+    }
+
+    // Explicitly verify each of the previously reflecting serdes rejects with a clean bounded diagnostic.
+    val base64Failure = encode(Base64Serde[IO], invalidSecret).swap.getOrElse(fail("expected failure"))
+    assertEquals(base64Failure.cause, "the value is not standard Base64 with padding")
+
+    val int32Failure = encode(NumberSerdes.int32[IO], invalidSecret).swap.getOrElse(fail("expected failure"))
+    assertEquals(int32Failure.cause, "the value is not a signed 32-bit integer")
+
+    val uint64Failure =
+      encode(NumberSerdes.uint64[IO], invalidSecret).swap.getOrElse(fail("expected failure"))
+    assertEquals(uint64Failure.cause, "the value is not a unsigned 64-bit integer")
+
+    val uuidFormFailure = encode(UuidSerde[IO], invalidSecret).swap.getOrElse(fail("expected failure"))
+    assertEquals(uuidFormFailure.cause, "the value is not a UUID in the canonical dashed form")
+
+    val uuidVariantFailure =
+      encode(UuidSerde[IO], invalidUuidVersion).swap.getOrElse(fail("expected failure"))
+    assertEquals(
+      uuidVariantFailure.cause,
+      "the value carries no RFC 4122 / RFC 9562 version and variant, so it is not a supported UUID"
+    )
+  }
+
   test("SimpleSerde caches stateless Deserializer and Serializer instances across calls") {
     val serde = StringSerde[IO]
     val d1 = serde.deserializer(topic, Target.Value).unsafeRunSync()

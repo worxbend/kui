@@ -19,17 +19,16 @@ import kui.gateway.api.openapi.DocsRoutes
 import kui.gateway.api.routing.{ContractRouting, PolicyRbacPreCheck, RbacPreCheck, ServiceContracts}
 import kui.gateway.api.search.{GroupSearchSource, SubjectSearchSource, TopicSearchSource}
 import kui.gateway.api.{
-  AlertsStreamRoutes,
   CapabilityRoutes,
   ClusterOverviewRoutes,
   EdgeHeaders,
   GatewayApi,
   InfoRoutes,
-  KsqlStreamRoutes,
-  MessageStreamRoutes,
   SearchRoutes,
+  StreamRoutes,
   TopicOverviewRoutes
 }
+import kui.gateway.application.GatewayServices
 import kui.gateway.application.capability.{
   CapabilityRegistry,
   CapabilitySignals,
@@ -38,7 +37,7 @@ import kui.gateway.application.capability.{
   RegistryConfig,
   Trigger
 }
-import kui.gateway.application.client.{ServiceClient, ServiceClients}
+import kui.gateway.application.client.{CapabilityReportingServiceClient, ServiceClient, ServiceClients}
 import kui.gateway.application.cluster.ClusterOverviewUseCase
 import kui.gateway.application.search.{SearchSource, SearchUseCase}
 import kui.gateway.application.session.{InMemorySessionStore, SessionConfig, SessionStore, SessionSweep}
@@ -194,10 +193,11 @@ object GatewayWiring {
       edgeAuth <- wireEdgeAuth[F](config, logger)
       resolvedClients <- clients
       capabilities <- wireCapabilities[F](config, resolvedClients, telemetry, logger)
-      aggregations <- wireAggregations[F](config, resolvedClients, capabilities, rbac, telemetry, logger)
+      requestClients = CapabilityReportingServiceClient.wrapAll[F](resolvedClients, capabilities.signals)
+      aggregations <- wireAggregations[F](config, requestClients, capabilities, rbac, telemetry, logger)
       server <- assembleServer[F](
         config,
-        resolvedClients,
+        requestClients,
         edgeAuth,
         capabilities,
         aggregations,
@@ -281,9 +281,6 @@ object GatewayWiring {
     val overviewSources = ConsumerGroupsSource.sources[F](consumerClient)
     val searchSources = SearchUseCase.Services.flatMap(clients.get).flatMap(searchSourceOf[F])
     val search = clusterClient.map(SearchUseCase.of[F](_, searchSources))
-    val messages = clients.get(MessageServiceId)
-    val alerts = clients.get(AlertsServiceId)
-    val ksql = clients.get(KsqlServiceId)
     val identity = clients.get(IdentityServiceId)
 
     for {
@@ -303,11 +300,9 @@ object GatewayWiring {
       )
     } yield Aggregations(
       routes = overview.toList.flatMap(ClusterOverviewRoutes[F](_)) ++
-        topicOverview.toList.flatMap(TopicOverviewRoutes[F](_)) ++
+        topicOverview.toList.flatMap(TopicOverviewRoutes[F](_, rbac)) ++
         search.toList.flatMap(SearchRoutes[F](_)) ++
-        messages.toList.flatMap(MessageStreamRoutes[F](_, rbac)) ++
-        alerts.toList.flatMap(AlertsStreamRoutes[F](_, rbac)) ++
-        ksql.toList.flatMap(KsqlStreamRoutes[F](_, rbac)),
+        StreamRoutes.mountAll[F](clients, rbac, capabilities.signals),
       identity = identity,
       fillableTopicSections =
         TopicOverviewUseCase.fillable[F](overviewSources, hasTopicClient = topicClient.isDefined)
@@ -424,7 +419,7 @@ object GatewayWiring {
   /** Services that relay long-lived upstream SSE streams and therefore need a dedicated streaming connection
     * budget in their per-upstream transport pool.
     */
-  val StreamingServices: Set[ServiceId] = Set(MessageServiceId, AlertsServiceId, KsqlServiceId)
+  val StreamingServices: Set[ServiceId] = StreamRoutes.serviceIds
 
   /** Dedicated streaming connection budget per streaming upstream service. */
   val DefaultStreamingConcurrency: Int = 16
@@ -474,18 +469,39 @@ object GatewayWiring {
   ): Resource[F, ServiceClients[F]] =
     config.gateway.services.toList
       .sortBy(_._1.value)
-      .traverse((service, upstream) =>
-        HttpTls
-          .resource[F](
-            HttpTlsConfig.Default,
-            config.urlPolicy,
-            transportCapacityFor(service, upstream)
-          )
-          .flatMap(backend =>
-            SttpServiceClient
-              .resource[F](service, upstream, principals, telemetry, logger, backend, config.urlPolicy)
-          )
-      )
+      .traverse { case (service, upstream) =>
+        if StreamingServices.contains(service) then
+          HttpTls
+            .resource[F](
+              HttpTlsConfig.Default,
+              config.urlPolicy,
+              transportCapacityFor(service, upstream)
+            )
+            .flatMap(backend =>
+              SttpServiceClient
+                .resource[F](service, upstream, principals, telemetry, logger, backend, config.urlPolicy)
+            )
+        else
+          HttpTls
+            .finiteResource[F](
+              HttpTlsConfig.Default,
+              config.urlPolicy,
+              upstream.maxConcurrent.value,
+              DefaultQueuedPerPool
+            )
+            .flatMap(backend =>
+              SttpServiceClient
+                .finiteResource[F](
+                  service,
+                  upstream,
+                  principals,
+                  telemetry,
+                  logger,
+                  backend,
+                  config.urlPolicy
+                )
+            )
+      }
       .map(ServiceClients.of[F])
 
   /** One client per configured service, each with its own bulkhead and circuit breaker (PLAN §16.4).
@@ -605,31 +621,31 @@ object GatewayWiring {
   }
 
   /** The service whose list endpoint the gateway aggregates rather than proxies. */
-  val ClusterServiceId: ServiceId = ServiceId.unsafe("cluster")
+  val ClusterServiceId: ServiceId = GatewayServices.Cluster
 
   /** The service the topic-page aggregation and the dashboard's topic totals call. Its other endpoints are
     * proxied untouched.
     */
-  val TopicServiceId: ServiceId = ServiceId.unsafe("topic")
+  val TopicServiceId: ServiceId = GatewayServices.Topic
 
   /** The service the dashboard's consumer-group totals call. Everything else it serves is proxied. */
-  val ConsumerServiceId: ServiceId = ServiceId.unsafe("consumer")
+  val ConsumerServiceId: ServiceId = GatewayServices.Consumer
 
   /** The service whose browse stream is relayed. It has no proxied endpoints: a stream cannot be called and
     * re-encoded without buffering it, so `MessageStreamRoutes` moves its bytes instead.
     */
-  val MessageServiceId: ServiceId = ServiceId.unsafe("message")
+  val MessageServiceId: ServiceId = GatewayServices.Message
 
   /** The service whose feed-change stream is relayed. Its JSON feed and acknowledgement remain ordinary
     * contract-derived proxy routes.
     */
-  val AlertsServiceId: ServiceId = ServiceId.unsafe("alerts")
+  val AlertsServiceId: ServiceId = GatewayServices.Alerts
 
   /** The service whose push query is relayed. Its object listing, statement plan and statement apply remain
     * ordinary contract-derived proxy routes; only the unbounded query result needs this client mounted
     * separately, because a route that decoded and re-encoded it would never answer.
     */
-  val KsqlServiceId: ServiceId = ServiceId.unsafe("ksql")
+  val KsqlServiceId: ServiceId = GatewayServices.Ksql
 
   /** Which search source a client answers for, or none when the search does not fold over that service.
     *
@@ -649,7 +665,7 @@ object GatewayWiring {
     * the one place they would otherwise be registered, and `AuthRoutes` calls them itself so that a
     * successful sign-in leaves with a session cookie rather than with a JSON body.
     */
-  val IdentityServiceId: ServiceId = ServiceId.unsafe("identity")
+  val IdentityServiceId: ServiceId = GatewayServices.Identity
 
   /** The proxied routes: every configured service the gateway holds a contract for, minus the endpoints the
     * gateway answers itself.

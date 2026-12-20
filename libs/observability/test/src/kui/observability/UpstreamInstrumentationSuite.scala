@@ -8,6 +8,7 @@ import scala.concurrent.duration.DurationInt
 import scala.jdk.CollectionConverters.*
 
 import cats.effect.{Deferred, IO, Ref}
+import cats.syntax.all.*
 import io.opentelemetry.api.common.AttributeKey
 import io.opentelemetry.api.trace.SpanKind as OtelSpanKind
 import munit.CatsEffectSuite
@@ -393,6 +394,39 @@ final class UpstreamInstrumentationSuite extends CatsEffectSuite {
             (serviceName, upstream, UpstreamOutcome.Unreachable.wire) -> 1L,
             (serviceName, upstream, UpstreamOutcome.Canceled.wire) -> 1L
           )
+        )
+      }
+    }
+  }
+
+  test("wrap precomputes standard method span names and handles custom methods with fallback") {
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      val delegate = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespond(ResponseStub.adjust("{}", StatusCode.Ok))
+      val methods = List(
+        sttp.model.Method.GET,
+        sttp.model.Method.POST,
+        sttp.model.Method.PUT,
+        sttp.model.Method.PATCH,
+        sttp.model.Method.DELETE,
+        sttp.model.Method.HEAD,
+        sttp.model.Method.OPTIONS,
+        sttp.model.Method("PROPFIND")
+      )
+
+      for {
+        backend <- UpstreamInstrumentation.wrap[IO](delegate, telemetryOf(testkit), serviceName, upstream)
+        _ <- methods.traverse_ { method =>
+          basicRequest.method(method, target).response(sttp.client4.asStringAlways).send(backend)
+        }
+        spans <- testkit.finishedSpans
+        metrics <- testkit.collectMetrics
+      } yield {
+        assertEquals(spans.map(_.getName), methods.map(m => s"${m.method} $upstream"))
+        val counts = histogramCountsByOutcome(metrics, MetricNames.UpstreamDuration)
+        assertEquals(
+          counts,
+          Map((serviceName, upstream, UpstreamOutcome.Success.wire) -> methods.size.toLong)
         )
       }
     }

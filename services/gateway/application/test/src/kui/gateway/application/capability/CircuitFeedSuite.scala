@@ -15,13 +15,14 @@ import kui.contracts.capability.{
   CapabilityEntry,
   CapabilityKey,
   CapabilityState,
+  ClusterCapability,
   ReasonCode
 }
 import kui.gateway.application.client.{CallContext, ServiceClient, ServiceClients, StubServiceClient}
 import kui.http.sse.SseEvent
 import kui.http.upstream.{CircuitBreaker, CircuitEvent, CircuitState}
 import kui.kernel.error.KuiError
-import kui.kernel.{PositiveInt, ServiceId}
+import kui.kernel.{ClusterId, PositiveInt, ServiceId}
 import kui.testkit.fakes.FakeStructuredLogger
 
 /** That an open circuit reaches the user.
@@ -314,6 +315,68 @@ final class CircuitFeedSuite extends CatsEffectSuite {
     TestControl.executeEmbed(program).map {
       case CapabilityState.Unavailable(reason, _, _) => assertEquals(reason, ReasonCode.CircuitOpen)
       case other => fail(s"early Topic Open transition was lost during startup: $other")
+    }
+  }
+
+  test(
+    "circuit Open and Closed transitions propagate to already-known per-cluster keys and preserve NotConfigured"
+  ) {
+    val prodKey = CapabilityKey(cluster, Some(ClusterId.unsafe("prod-eu")))
+    val retiredKey = CapabilityKey(cluster, Some(ClusterId.unsafe("retired")))
+
+    val program = StubServiceClient[IO](cluster).flatMap { stub =>
+      (for {
+        logger <- Resource.eval(FakeStructuredLogger[IO])
+        registry <- CapabilityRegistry.resource[IO](
+          RegistryConfig.Default.copy(debounce = 1.millisecond),
+          kui.observability.Telemetry.noop[IO],
+          logger
+        )
+        signals <- Resource.eval(CapabilitySignals.make[IO](RegistryConfig.Default, registry, List(cluster)))
+        _ <- CircuitFeed.resource[IO](ServiceClients.of(List(stub)), signals, logger)
+      } yield (registry, signals)).use { case (registry, signals) =>
+        for {
+          _ <- signals.updateService(cluster)(_.copy(readiness = Some(ReadinessSignal.Ready)))
+          _ <- signals.update(prodKey)(
+            _.copy(
+              readiness = Some(ReadinessSignal.Ready),
+              serviceReport = Some(ClusterCapability(configured = true, Nil, "available"))
+            )
+          )
+          _ <- signals.update(retiredKey)(
+            _.copy(
+              readiness = Some(ReadinessSignal.Ready),
+              serviceReport = Some(ClusterCapability(configured = false, Nil, "not_configured"))
+            )
+          )
+          _ <- stub.circuit(event(CircuitState.Open))
+          _ <- IO.sleep(100.millis)
+          serviceOpen <- registry.state(key)
+          prodOpen <- registry.state(prodKey)
+          retiredOpen <- registry.state(retiredKey)
+          _ <- stub.circuit(event(CircuitState.Closed))
+          _ <- IO.sleep(100.millis)
+          serviceClosed <- registry.state(key)
+          prodClosed <- registry.state(prodKey)
+          retiredClosed <- registry.state(retiredKey)
+        } yield (serviceOpen, prodOpen, retiredOpen, serviceClosed, prodClosed, retiredClosed)
+      }
+    }
+
+    TestControl.executeEmbed(program).map {
+      case (serviceOpen, prodOpen, retiredOpen, serviceClosed, prodClosed, retiredClosed) =>
+        serviceOpen match {
+          case CapabilityState.Unavailable(reason, _, _) => assertEquals(reason, ReasonCode.CircuitOpen)
+          case other => fail(s"expected service Unavailable(CircuitOpen), got $other")
+        }
+        prodOpen match {
+          case CapabilityState.Unavailable(reason, _, _) => assertEquals(reason, ReasonCode.CircuitOpen)
+          case other => fail(s"expected prod cluster Unavailable(CircuitOpen), got $other")
+        }
+        assertEquals(retiredOpen, CapabilityState.NotConfigured)
+        assertEquals(serviceClosed, CapabilityState.Available)
+        assertEquals(prodClosed, CapabilityState.Available)
+        assertEquals(retiredClosed, CapabilityState.NotConfigured)
     }
   }
 }

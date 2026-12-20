@@ -679,6 +679,27 @@ final class StoreReplaySuite extends KuiIOSuite {
     val customAdmin = StoreClients.adminTimeoutDefaults(Map("request.timeout.ms" -> "45000"), 15.seconds)
     assertEquals(customAdmin("request.timeout.ms"), "45000")
     assertEquals(customAdmin("default.api.timeout.ms"), "45000")
+
+    val defaultConsumer = StoreClients.consumerTimeoutDefaults(Map.empty, 15.seconds)
+    assertEquals(defaultConsumer("request.timeout.ms"), "15000")
+    assertEquals(defaultConsumer("default.api.timeout.ms"), "15000")
+
+    val customConsumerRequest =
+      StoreClients.consumerTimeoutDefaults(Map("request.timeout.ms" -> "45000"), 15.seconds)
+    assertEquals(customConsumerRequest("request.timeout.ms"), "45000")
+    assertEquals(customConsumerRequest("default.api.timeout.ms"), "45000")
+
+    val customConsumerApi =
+      StoreClients.consumerTimeoutDefaults(Map("default.api.timeout.ms" -> "5000"), 15.seconds)
+    assertEquals(customConsumerApi("request.timeout.ms"), "5000")
+    assertEquals(customConsumerApi("default.api.timeout.ms"), "5000")
+
+    val explicitConsumer = StoreClients.consumerTimeoutDefaults(
+      Map("request.timeout.ms" -> "3000", "default.api.timeout.ms" -> "8000"),
+      15.seconds
+    )
+    assertEquals(explicitConsumer("request.timeout.ms"), "3000")
+    assertEquals(explicitConsumer("default.api.timeout.ms"), "8000")
   }
 
   test("writableWriteTimesOutAndIsCancelableWhenProducerAckHangs") {
@@ -911,6 +932,187 @@ final class StoreReplaySuite extends KuiIOSuite {
         recoveredHealth.writable,
         s"expected immediate Healthy recovery after applying a record, got $recoveredHealth"
       )
+    }
+  }
+
+  test("followForeverMarksHealthNonWritableAndRejectsPutBeforeProduceOnEof") {
+    val program = for {
+      state <- Ref.of[IO, StoreState](StoreState.empty)
+      changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
+      waiter <- WriteWaiter.create[IO]
+      health <- StoreHealthRef.of[IO](StoreHealth.Healthy(-1L, Instant.EPOCH, Nil))
+      produceCalls <- Ref.of[IO, Int](0)
+      writer = new KafkaConfigStore.StoreWriter[IO] {
+        def produceOne(topic: String, key: String, value: Option[String]): IO[IO[Long]] =
+          produceCalls.update(_ + 1).as(IO.pure(0L))
+      }
+      store = KafkaConfigStore.writableWith[IO](
+        state,
+        changes,
+        waiter,
+        health,
+        writer,
+        crypto,
+        "__kui_config",
+        10.seconds,
+        logger
+      )
+      // Stream terminates cleanly (EOF) as when the consumer is closed under the follower.
+      _ <- KafkaConfigStore.followForever[IO](
+        fakeLog(0L, Stream.empty),
+        state,
+        changes,
+        crypto,
+        waiter,
+        health,
+        "kafka:9092",
+        logger
+      )
+      afterHealth <- store.health
+      putResult <- store.put(StoreKey(StoreSection.Cluster, "c1"), Json.obj(), None, "tester")
+      calls <- produceCalls.get
+    } yield (afterHealth, putResult, calls)
+
+    TestControl.executeEmbed(program).map { (afterHealth, putResult, calls) =>
+      assert(!afterHealth.writable, s"expected non-writable health after follower EOF, got $afterHealth")
+      assertEquals(calls, 0, "put must reject before calling writer.produceOne when store is closing")
+      putResult match {
+        case Left(error) =>
+          assertEquals(error.code, ErrorCode.StoreUnavailable)
+          assert(error.message.contains("the store is closing"), error.message)
+        case Right(record) => fail(s"expected StoreUnavailable rejection, got $record")
+      }
+    }
+  }
+
+  test("followForeverMarksHealthNonWritableAndRejectsPutBeforeProduceOnCancel") {
+    val program = for {
+      state <- Ref.of[IO, StoreState](StoreState.empty)
+      changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
+      waiter <- WriteWaiter.create[IO]
+      health <- StoreHealthRef.of[IO](StoreHealth.Healthy(-1L, Instant.EPOCH, Nil))
+      started <- Deferred[IO, Unit]
+      produceCalls <- Ref.of[IO, Int](0)
+      writer = new KafkaConfigStore.StoreWriter[IO] {
+        def produceOne(topic: String, key: String, value: Option[String]): IO[IO[Long]] =
+          produceCalls.update(_ + 1).as(IO.pure(0L))
+      }
+      store = KafkaConfigStore.writableWith[IO](
+        state,
+        changes,
+        waiter,
+        health,
+        writer,
+        crypto,
+        "__kui_config",
+        10.seconds,
+        logger
+      )
+      log = fakeLog(0L, Stream.eval(started.complete(()).void).drain ++ Stream.never[IO])
+      fiber <- KafkaConfigStore
+        .followForever[IO](log, state, changes, crypto, waiter, health, "kafka:9092", logger)
+        .start
+      _ <- started.get
+      _ <- fiber.cancel
+      afterHealth <- store.health
+      putResult <- store.put(StoreKey(StoreSection.Cluster, "c1"), Json.obj(), None, "tester")
+      calls <- produceCalls.get
+    } yield (afterHealth, putResult, calls)
+
+    TestControl.executeEmbed(program).map { (afterHealth, putResult, calls) =>
+      assert(!afterHealth.writable, s"expected non-writable health after follower cancel, got $afterHealth")
+      assertEquals(calls, 0, "put must reject before calling writer.produceOne after follower cancel")
+      putResult match {
+        case Left(error) =>
+          assertEquals(error.code, ErrorCode.StoreUnavailable)
+          assert(error.message.contains("the store is closing"), error.message)
+        case Right(record) => fail(s"expected StoreUnavailable rejection, got $record")
+      }
+    }
+  }
+
+  test("followResourceFinalizesHealthAndWaiterEvenWhenCanceledBeforeFollowerStarts") {
+    val program = for {
+      state <- Ref.of[IO, StoreState](StoreState.empty)
+      changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
+      waiter <- WriteWaiter.create[IO]
+      health <- StoreHealthRef.of[IO](StoreHealth.Healthy(-1L, Instant.EPOCH, Nil))
+      followerStarted <- Ref.of[IO, Boolean](false)
+      produceCalls <- Ref.of[IO, Int](0)
+      writer = new KafkaConfigStore.StoreWriter[IO] {
+        def produceOne(topic: String, key: String, value: Option[String]): IO[IO[Long]] =
+          produceCalls.update(_ + 1).as(IO.pure(0L))
+      }
+      store = KafkaConfigStore.writableWith[IO](
+        state,
+        changes,
+        waiter,
+        health,
+        writer,
+        crypto,
+        "__kui_config",
+        10.seconds,
+        logger
+      )
+      log = fakeLog(0L, Stream.eval(followerStarted.set(true)).drain ++ Stream.never[IO])
+      // Acquire and immediately release without yielding so the supervised follower is canceled
+      // before entering `followLoop`'s `.guarantee`.
+      _ <- KafkaConfigStore
+        .followResource[IO](log, state, changes, crypto, waiter, health, "kafka:9092", logger)
+        .use(_ => IO.unit)
+      started <- followerStarted.get
+      afterHealth <- store.health
+      waiterOutcome <- waiter.await(0L, 1.hour).timed
+      putResult <- store.put(StoreKey(StoreSection.Cluster, "c1"), Json.obj(), None, "tester")
+      calls <- produceCalls.get
+    } yield (started, afterHealth, waiterOutcome, putResult, calls)
+
+    TestControl.executeEmbed(program).map { (started, afterHealth, waiterOutcome, putResult, calls) =>
+      assertEquals(started, false, "expected resource release before supervised follower started")
+      assert(!afterHealth.writable, s"expected non-writable health on cancel-before-start, got $afterHealth")
+      assertEquals(waiterOutcome._1, Duration.Zero)
+      assertEquals(waiterOutcome._2, Left(StoreError.Unreachable("kafka:9092", "the store is closing")))
+      assertEquals(calls, 0, "put must reject before calling writer.produceOne")
+      assertEquals(putResult.left.map(_.code), Left(ErrorCode.StoreUnavailable))
+    }
+  }
+
+  test("followForeverRemainsDegradedWhenCanceledDuringRecoveredAttemptStabilityWindow") {
+    val program = for {
+      state <- Ref.of[IO, StoreState](StoreState.empty)
+      changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
+      waiter <- WriteWaiter.create[IO]
+      health <- StoreHealthRef.of[IO](StoreHealth.Healthy(-1L, Instant.EPOCH, Nil))
+      firstAttempt <- Ref.of[IO, Boolean](true)
+      secondEntered <- Deferred[IO, Unit]
+      log = new KafkaConfigStore.StoreLog[IO] {
+        def beginningOffset: IO[Long] = IO.pure(0L)
+        def endOffset: IO[Long] = IO.pure(0L)
+        def resumeFrom(nextOffset: Long): IO[Long] = IO.pure(0L)
+        def records: Stream[IO, KafkaConfigStore.LogRecord] =
+          Stream.eval(firstAttempt.getAndSet(false)).flatMap { isFirst =>
+            if isFirst then
+              Stream.raiseError[IO](new org.apache.kafka.common.errors.DisconnectException("lost"))
+            else Stream.eval(secondEntered.complete(()).void).drain ++ Stream.never[IO]
+          }
+      }
+      policy = StoreRetryPolicy(1.second, 4.seconds, 0.0)
+      fiber <- KafkaConfigStore
+        .followForever[IO](log, state, changes, crypto, waiter, health, "kafka:9092", logger, policy)
+        .start
+      _ <- secondEntered.get
+      // Advance to the exact boundary of `stabilityWindow` and cancel while `runRecoveredAttempt` is active.
+      _ <- IO.sleep(policy.initialDelay - 1.milli)
+      _ <- fiber.cancel
+      _ <- IO.sleep(5.seconds)
+      finalHealth <- health.get
+      waiterOutcome <- waiter.await(0L, 1.hour).timed
+    } yield (finalHealth, waiterOutcome)
+
+    TestControl.executeEmbed(program).map { (finalHealth, waiterOutcome) =>
+      assert(!finalHealth.writable, s"expected Degraded after canceling recovery attempt, got $finalHealth")
+      assertEquals(waiterOutcome._1, Duration.Zero)
+      assertEquals(waiterOutcome._2, Left(StoreError.Unreachable("kafka:9092", "the store is closing")))
     }
   }
 }

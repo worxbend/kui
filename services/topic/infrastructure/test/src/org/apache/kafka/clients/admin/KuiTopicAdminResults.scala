@@ -27,6 +27,11 @@ object KuiTopicAdminResults {
   def describeTopics(values: JMap[String, KafkaFuture[TopicDescription]]): DescribeTopicsResult =
     DescribeTopicsResult.ofTopicNames(values)
 
+  def describeTopicIds(
+      values: JMap[org.apache.kafka.common.Uuid, KafkaFuture[TopicDescription]]
+  ): DescribeTopicsResult =
+    DescribeTopicsResult.ofTopicIds(values)
+
   def deleteTopicIds(
       values: JMap[org.apache.kafka.common.Uuid, KafkaFuture[java.lang.Void]]
   ): DeleteTopicsResult =

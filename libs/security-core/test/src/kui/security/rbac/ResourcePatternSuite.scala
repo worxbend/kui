@@ -2,7 +2,8 @@ package kui.security.rbac
 
 import munit.FunSuite
 
-import kui.kernel.ClusterId
+import kui.kernel.{ClusterId, RoleName, UserName}
+import kui.security.{Principal, PrincipalKind}
 
 /** Direct coverage of [[ResourcePattern]] compilation, ReDoS heuristics, equality, and
   * [[DenialReason.describe]].
@@ -80,6 +81,44 @@ final class ResourcePatternSuite extends FunSuite {
     assertEquals(
       DenialReason.MissingActions(Resource.Audit, None, Set(Action.AuditView)).describe,
       "VIEW on AUDIT is not granted"
+    )
+  }
+
+  test("ResourcePattern.matches fails closed instead of throwing StackOverflowError on deep alternations") {
+    val pattern = ResourcePattern.compile("(a|b)*c").fold(err => fail(err), identity)
+    val longNonMatching = "a" * 20000
+
+    assertEquals(pattern.matches(longNonMatching), false)
+    assertEquals(pattern.matches("abac"), true)
+
+    val cluster = ClusterId.unsafe("prod-eu")
+    val roleName = RoleName.unsafe("ops")
+    val role = Role(
+      name = roleName,
+      clusters = Set(cluster),
+      subjects = List(Subject(Provider.Oauth, SubjectKind.Group, "(a|b)*c", isRegex = true)),
+      permissions =
+        List(RbacPolicy.permission(Resource.ConsumerGroup, Some(pattern), Set(Action.ConsumerGroupView)))
+    )
+    val attrs = Map(Provider.Oauth -> IdentityAttributes(Map(SubjectKind.Group -> Set(longNonMatching))))
+    assertEquals(role.admits(attrs), false)
+
+    val policy = RbacPolicy(roles = List(role), defaultRole = None)
+    val principal = Principal(UserName.unsafe("ada"), Set(roleName), PrincipalKind.Session)
+    val request = AccessRequest(
+      cluster,
+      "group.get",
+      ResourceAccess.named(Resource.ConsumerGroup, longNonMatching, Action.ConsumerGroupView)
+    )
+    assertEquals(
+      Rbac.decide(policy, principal, ClusterFlags.Writable, request),
+      Decision.Denied(
+        DenialReason.MissingActions(
+          Resource.ConsumerGroup,
+          Some(longNonMatching),
+          Set(Action.ConsumerGroupView)
+        )
+      )
     )
   }
 }

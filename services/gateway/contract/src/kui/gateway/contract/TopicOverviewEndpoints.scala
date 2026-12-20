@@ -5,8 +5,10 @@ import sttp.tapir.json.circe.jsonBody
 
 import kui.contracts.ErrorEnvelope
 import kui.contracts.KernelSchemas.given
+import kui.contracts.rbac.{EndpointAuthorization, ResourceRequirement}
 import kui.gateway.contract.dto.TopicOverviewDto
 import kui.kernel.{ClusterId, TopicName}
+import kui.security.rbac.{Action, Resource}
 
 /** The topic page's own endpoint, which the gateway answers rather than proxies.
   *
@@ -53,6 +55,11 @@ object TopicOverviewEndpoints {
       )
       .out(jsonBody[TopicOverviewDto])
       .name("gateway.topic.overview")
+      .attribute(
+        EndpointAuthorization.Key,
+        EndpointAuthorization
+          .one("topic.get", ResourceRequirement.named(Resource.Topic, TopicNameParam, Action.TopicView))
+      )
       .summary("Everything the topic page shows, in one document")
       .description(
         "Answers 200 whenever the topic exists, however many of its five sections could be filled: a " +

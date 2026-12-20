@@ -4,6 +4,7 @@ import java.time.Instant
 
 import scala.concurrent.duration.DurationInt
 
+import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO, Ref}
 import cats.syntax.all.*
 import munit.CatsEffectSuite
@@ -70,18 +71,28 @@ final class InMemoryAlertStoreSuite extends CatsEffectSuite {
   private def framesFor(held: InMemoryAlertStore[IO])(writes: IO[Unit]): IO[List[ClusterId]] =
     for {
       seen <- Ref.of[IO, List[ClusterId]](Nil)
+      warmUpSeen <- Deferred[IO, Unit]
+      sentinelSeen <- Deferred[IO, Unit]
       warmUpTick <- Ref.of[IO, Long](0L)
-      watching <- held.changes.evalMap(id => seen.update(_ :+ id)).compile.drain.start
+      watching <- held.changes
+        .evalMap { id =>
+          seen.update(_ :+ id) *>
+            IO.whenA(id == warmUp)(warmUpSeen.complete(()).void) *>
+            IO.whenA(id == sentinel)(sentinelSeen.complete(()).void)
+        }
+        .compile
+        .drain
+        .start
       _ <- (warmUpTick
         .getAndUpdate(_ + 1L)
         .flatMap(tick =>
           held
             .record(warmUp, opening(List(event("warm-up:/probe", at.plusMillis(tick)))), at.plusMillis(tick))
         ) >> IO.sleep(20.millis))
-        .untilM_(seen.get.map(_.contains(warmUp)))
+        .untilM_(warmUpSeen.tryGet.map(_.isDefined))
       _ <- writes
       _ <- held.record(sentinel, opening(List(event("sentinel:/probe", at))), at)
-      _ <- IO.sleep(10.millis).untilM_(seen.get.map(_.contains(sentinel)))
+      _ <- sentinelSeen.get
       frames <- seen.get
       _ <- watching.cancel
     } yield frames.filter(_ == cluster)
@@ -251,7 +262,7 @@ final class InMemoryAlertStoreSuite extends CatsEffectSuite {
 
   test("an acknowledgement publishes a frame, so the bell moves without a reload") {
     // The service's one write, and the only thing an SSE subscriber can be woken by that is not a rule
-    // pass. `record`'s publication has two cases of its own in this file; dropping `acknowledge`'s left
+    // pass. `record`'s publication has cases of its own in this file; dropping `acknowledge`'s left
     // every case green, which means acknowledging on one tab would leave every other tab's bell showing
     // the old count until its next poll.
     //
@@ -259,7 +270,7 @@ final class InMemoryAlertStoreSuite extends CatsEffectSuite {
     // from is the acknowledgement. See `framesFor` for why no part of this is timed.
     val open = event("broker-1:/var", at)
 
-    store.use { held =>
+    val program = store.use { held =>
       for {
         _ <- held.record(cluster, opening(List(open)), at)
         closed <- Ref.of[IO, Option[Boolean]](None)
@@ -269,17 +280,19 @@ final class InMemoryAlertStoreSuite extends CatsEffectSuite {
           }
         )
         acknowledged <- closed.get
-      } yield {
-        assertEquals(acknowledged, Some(false))
-        assertEquals(frames, List(cluster), clue = "the acknowledgement woke no subscriber")
-      }
+      } yield (acknowledged, frames)
+    }
+
+    TestControl.executeEmbed(program).map { case (acknowledged, frames) =>
+      assertEquals(acknowledged, Some(false))
+      assertEquals(frames, List(cluster), clue = "the acknowledgement woke no subscriber")
     }
   }
 
   test("a pass that only resolves an event publishes a frame, so a cleared bell clears itself") {
     // **The rule this packet owns.** `record`'s publication is guarded by
-    // `opened.nonEmpty || resolved.nonEmpty`, and every other case that records only ever *opens* an
-    // event — so deleting
+    // `opened.nonEmpty || resolved.nonEmpty || refreshed.nonEmpty`, and every other case that records only
+    // ever *opens* an event — so deleting
     // the `|| evaluation.resolved.nonEmpty` half left every alerts task SUCCESS. Under that deletion the
     // condition clearing itself is the one thing an operator never sees without a reload: the pill stays
     // red and the bell stays lit on a cluster whose disk went back under the threshold, until the next
@@ -289,7 +302,7 @@ final class InMemoryAlertStoreSuite extends CatsEffectSuite {
     // is the resolving pass. See `framesFor` for why no part of this is timed.
     val open = event("broker-1:/var", at)
 
-    store.use { held =>
+    val program = store.use { held =>
       for {
         _ <- held.record(cluster, opening(List(open)), at)
         // Nothing opened, nothing refreshed: the only change this pass carries is the resolution.
@@ -301,10 +314,37 @@ final class InMemoryAlertStoreSuite extends CatsEffectSuite {
           )
         )
         feed <- held.feed(cluster, ada, 100, None)
-      } yield {
-        assertEquals(feed.openCount, 0, clue = "the fixture did not actually resolve the event")
-        assertEquals(frames, List(cluster), clue = "a pass that only resolved an event woke no subscriber")
-      }
+      } yield (feed, frames)
+    }
+
+    TestControl.executeEmbed(program).map { case (feed, frames) =>
+      assertEquals(feed.openCount, 0, clue = "the fixture did not actually resolve the event")
+      assertEquals(frames, List(cluster), clue = "a pass that only resolved an event woke no subscriber")
+    }
+  }
+
+  test("a pass that only refreshes an open event publishes a frame") {
+    val open = event("broker-1:/var", at)
+    val refreshed = open.copy(severity = AlertSeverity.Critical, lastSeenAt = at.plusSeconds(60))
+
+    val program = store.use { held =>
+      for {
+        _ <- held.record(cluster, opening(List(open)), at)
+        frames <- framesFor(held)(
+          held.record(
+            cluster,
+            Evaluation(Nil, List(refreshed), Nil, AlertRuleState.empty, Nil),
+            at.plusSeconds(60)
+          )
+        )
+        feed <- held.feed(cluster, ada, 100, None)
+      } yield (feed, frames)
+    }
+
+    TestControl.executeEmbed(program).map { case (feed, frames) =>
+      assertEquals(feed.events.map(_.severity), List(AlertSeverity.Critical))
+      assertEquals(feed.events.map(_.lastSeenAt), List(at.plusSeconds(60)))
+      assertEquals(frames, List(cluster), clue = "a pass that only refreshed an event woke no subscriber")
     }
   }
 
@@ -418,16 +458,68 @@ final class InMemoryAlertStoreSuite extends CatsEffectSuite {
     // frame if only the change published, two if the empty pass published as well. A sleep-and-look
     // would have given a false pass on a loaded machine, which is what this case did on its first run
     // under `./scripts/run-tests.sh`.
-    store.use { held =>
+    val program = store.use { held =>
       framesFor(held)(
         held.record(cluster, Evaluation(Nil, Nil, Nil, AlertRuleState.empty, Nil), at) >>
           held.record(cluster, opening(List(event("broker-1:/var", at.plusSeconds(1)))), at.plusSeconds(1))
-      ).map(frames => assertEquals(frames, List(cluster)))
+      )
+    }
+
+    TestControl.executeEmbed(program).map(frames => assertEquals(frames, List(cluster)))
+  }
+
+  test("openCountResult tracks empty, open, acknowledged, and cleared states") {
+    val first = event("broker-1:/var", at)
+    val second = event("broker-2:/var", at.plusSeconds(1))
+
+    store.use { held =>
+      for {
+        empty <- held.openCountResult(cluster)
+        _ <- held.record(cluster, opening(List(first, second)), at.plusSeconds(1))
+        bothOpen <- held.openCountResult(cluster)
+        _ <- held.acknowledge(cluster, first.id, at.plusSeconds(2), "ada")
+        afterAck <- held.openCountResult(cluster)
+        _ <- held.record(
+          cluster,
+          Evaluation(Nil, Nil, List(second.id), AlertRuleState.empty, Nil),
+          at.plusSeconds(3)
+        )
+        afterClear <- held.openCountResult(cluster)
+      } yield {
+        assertEquals(empty, Right(0))
+        assertEquals(bothOpen, Right(2))
+        assertEquals(afterAck, Right(1))
+        assertEquals(afterClear, Right(0))
+      }
+    }
+  }
+
+  test("evaluationSnapshot returns all stored events alongside the persisted AlertRuleState") {
+    val first = event("broker-1:/var", at)
+    val second = event("broker-2:/var", at.plusSeconds(1))
+    val remembered = AlertRuleState(Map(kui.kernel.GroupId.unsafe("payments") -> at))
+
+    store.use { held =>
+      for {
+        initial <- held.evaluationSnapshot(cluster)
+        _ <- held.record(
+          cluster,
+          Evaluation(List(first, second), Nil, Nil, remembered, Nil),
+          at.plusSeconds(1)
+        )
+        _ <- held.record(cluster, Evaluation(Nil, Nil, List(first.id), remembered, Nil), at.plusSeconds(2))
+        snapshot <- held.evaluationSnapshot(cluster)
+      } yield {
+        assertEquals(initial, (Nil, AlertRuleState.empty))
+        assertEquals(snapshot._1.map(_.id).toSet, Set(first.id, second.id))
+        assertEquals(snapshot._1.count(_.isOpen), 1)
+        assertEquals(snapshot._2, remembered)
+      }
     }
   }
 
   test("releasing the store closes the change hub and delivers clean EOF to active subscribers") {
-    for {
+    val program = for {
       allocated <- store.allocated
       (held, release) = allocated
       subscribed <- Deferred[IO, Unit]
@@ -449,7 +541,9 @@ final class InMemoryAlertStoreSuite extends CatsEffectSuite {
       delivered <- done.get.timeout(5.seconds)
       _ <- watching.joinWithNever
       afterClose <- held.changes.compile.toList.timeout(5.seconds)
-    } yield {
+    } yield (delivered, afterClose)
+
+    TestControl.executeEmbed(program).map { case (delivered, afterClose) =>
       assert(delivered.contains(warmUp), clue = delivered)
       assertEquals(afterClose, Nil)
     }
@@ -457,7 +551,7 @@ final class InMemoryAlertStoreSuite extends CatsEffectSuite {
 
   test("a stalled subscriber never blocks writes and its pending queue stays bounded") {
     val overflowCount = InMemoryAlertStore.MaxQueuedChanges + 40
-    for {
+    val program = for {
       allocated <- store.allocated
       (held, release) = allocated
       firstSeen <- Deferred[IO, Unit]
@@ -491,7 +585,9 @@ final class InMemoryAlertStoreSuite extends CatsEffectSuite {
       _ <- resume.complete(())
       _ <- watching.joinWithNever.timeout(5.seconds)
       items <- received.get
-    } yield {
+    } yield items
+
+    TestControl.executeEmbed(program).map { items =>
       val nonWarmUp = items.filterNot(_ == warmUp)
       assert(nonWarmUp.nonEmpty)
       assert(

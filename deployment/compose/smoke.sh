@@ -174,8 +174,9 @@ gateway_contracts() {
   [[ -f "$declaration" ]] || fail "the gateway's contract map is not at $declaration"
   sed -n '/val byService/,/^$/p' "$declaration" |
     tr -d ' \n' |
-    { grep -oE 'ServiceId\.unsafe\("[a-z0-9-]+"\)->' || true; } |
-    sed -E 's/.*"([a-z0-9-]+)".*/\1/' |
+    { grep -oE '(ServiceId\.unsafe\("[a-z0-9-]+"\)->|GatewayServices\.[A-Za-z0-9]+->)' || true; } |
+    sed -E 's/.*"([a-z0-9-]+)".*/\1/; s/^GatewayServices\.([A-Za-z0-9]+)->$/\1/' |
+    tr '[:upper:]' '[:lower:]' |
     LC_ALL=C sort -u
 }
 

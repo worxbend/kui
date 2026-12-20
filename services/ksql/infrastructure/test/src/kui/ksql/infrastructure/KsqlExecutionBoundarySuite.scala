@@ -9,7 +9,7 @@ import sttp.client4.testing.{BackendStub, ResponseStub, StreamBackendStub, StubB
 import sttp.model.StatusCode
 
 import kui.config.SafeUrl
-import kui.kernel.error.KuiError
+import kui.kernel.error.{ErrorCode, KuiError}
 import kui.kernel.{ClusterId, Secret}
 import kui.ksql.application.*
 import kui.security.Principal
@@ -59,7 +59,7 @@ final class KsqlExecutionBoundarySuite extends KuiIOSuite {
   ).foreach { entity =>
     test(s"command-shaped response without status is not an audited success: $entity") {
       execute(s"[$entity]", "CREATE STREAM X (ID STRING);").map { (result, written) =>
-        assert(result.isLeft, result)
+        assertEquals(result.left.map(_.code), Left(ErrorCode.UpstreamKsql), result)
         assertEquals(written.map(_.outcome), List(MutationOutcome.Failed))
       }
     }

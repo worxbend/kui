@@ -417,15 +417,23 @@ object MessageWiring {
     * exists to remove, and it looks to a user like a "load more" button that works one press in two. The one
     * deployment where a generated key is right is the one this log line lets an operator confirm they are in.
     */
-  private def cursorKeyFor[F[_]: Async](
+  private[app] def cursorKeyFor[F[_]: Async](
       configured: Option[Secret[String]],
       logger: StructuredLogger[F]
   ): F[Secret[Array[Byte]]] =
     configured match {
       case Some(secret) =>
-        Async[F]
-          .pure(Secret(secret.value.getBytes(java.nio.charset.StandardCharsets.UTF_8)))
-          .flatTap(_ => logger.info("browse cursors are signed with the configured kui.streaming.cursorKey"))
+        val bytes = secret.value.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+        if bytes.length < CursorKeyBytes then
+          Async[F].raiseError(
+            new IllegalArgumentException(s"kui.streaming.cursorKey must be at least $CursorKeyBytes bytes")
+          )
+        else
+          Async[F]
+            .pure(Secret(bytes))
+            .flatTap(_ =>
+              logger.info("browse cursors are signed with the configured kui.streaming.cursorKey")
+            )
       case None =>
         newCursorKey[F].flatTap(_ =>
           logger.info(

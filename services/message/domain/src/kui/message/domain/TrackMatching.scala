@@ -123,7 +123,7 @@ object PreparedMatch {
   ) extends CharSequence {
 
     private def guarded[A](value: => A): A =
-      if System.nanoTime() > deadline then break(false)(using label)
+      if System.nanoTime() - deadline > 0L then break(false)(using label)
       else value
 
     def length(): Int = text.length
@@ -144,7 +144,7 @@ object PreparedMatch {
       case MatchOperator.Regex =>
         val compiled =
           try Some(Pattern.compile(matcher.value))
-          catch { case NonFatal(_) => None }
+          catch { case failure if recovered(failure) => None }
 
         new PreparedMatch(matcher, compiled)
       case _ => new PreparedMatch(matcher, None)

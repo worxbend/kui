@@ -6,13 +6,14 @@ import sttp.tapir.server.ServerEndpoint
 
 import kui.contracts.message.HeaderDto
 import kui.http.principal.SecuredRoutes
-import kui.kernel.error.{ApplicationError, FieldError, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, KuiError}
 import kui.kernel.serde.SerdeName
 import kui.kernel.{ClusterId, OffsetRange, TopicName}
 import kui.message.application.produce.{ProduceUseCase, ResendLimits, ResendUseCase}
 import kui.message.application.purge.{PurgeOffer, PurgeUseCase}
 import kui.message.contract.*
 import kui.message.domain.*
+import kui.security.Principal
 
 /** The routes that change a topic: publish, resend, and empty it — plus the one that only says what emptying
   * it would do.
@@ -39,6 +40,9 @@ import kui.message.domain.*
   * job, because there is no session yet to bind it to.
   */
 object MessageMutationRoutes {
+
+  /** Maximum number of partition ranges one resend request may carry. */
+  val DefaultMaxRanges: Int = 256
 
   def apply[F[_]: Async](
       produce: ProduceUseCase[F],
@@ -164,16 +168,37 @@ object MessageMutationRoutes {
         resendRequests(cluster, topic, request, limits) match {
           case Left(error) => error.asLeft[ResendResultDto].pure[F]
           case Right(requests) =>
-            requests
-              .foldLeftM(ResendAcc.empty) { (acc, one) =>
-                resend.resend(principal, one).map(acc.record(one, _))
-              }
-              .map { acc =>
-                val receipt = acc.toDto(request.toTopic)
-                // A zero-written result still carries per-record failures or a completed empty range.
-                // Only all-Left requests have no receipt to lose; never decide this from written alone.
-                if acc.completed then receipt.asRight[KuiError] else acc.firstError.toLeft(receipt)
-              }
+            runResendRanges(resend, principal, requests).map { acc =>
+              val receipt = acc.toDto(request.toTopic)
+              // A zero-written result still carries per-record failures or a completed empty range.
+              // Only all-Left requests have no receipt to lose; never decide this from written alone.
+              if acc.completed then receipt.asRight[KuiError] else acc.firstError.toLeft(receipt)
+            }
+        }
+    }
+
+  private def isClusterTerminalError(error: KuiError): Boolean =
+    error.code match {
+      case ErrorCode.ReadOnly | ErrorCode.ClusterNotFound | ErrorCode.Forbidden => true
+      case _ => false
+    }
+
+  private def runResendRanges[F[_]: Async](
+      resend: ResendUseCase[F],
+      principal: Principal,
+      requests: List[ResendRequest]
+  ): F[ResendAcc] =
+    Async[F].tailRecM((requests, ResendAcc.empty)) {
+      case (Nil, acc) => acc.asRight[(List[ResendRequest], ResendAcc)].pure[F]
+      case (one :: rest, acc) =>
+        resend.resend(principal, one).map { result =>
+          val next = acc.record(one, result)
+          result match {
+            case Left(error) if !next.completed && isClusterTerminalError(error) =>
+              Right(next)
+            case _ =>
+              Left((rest, next))
+          }
         }
     }
 
@@ -307,65 +332,68 @@ object MessageMutationRoutes {
           List(FieldError.of("ranges", "at least one partition range"))
         )
       )
-    else if request.ranges.size.toLong > limits.maxRecords then
-      Left(
-        ApplicationError.Invalid(
-          s"a resend may carry at most ${limits.maxRecords} partition ranges at a time, and this request " +
-            s"names ${request.ranges.size}; split it into several requests",
-          List(FieldError.of("ranges", s"at most ${limits.maxRecords} partition ranges"))
-        )
-      )
-    else
-      for {
-        offsetsByRange <- request.ranges.traverse(range =>
-          OffsetRange
-            .from(range.from, range.until)
-            .leftMap(invalid =>
-              ApplicationError
-                .Invalid(invalid.message, List(FieldError.of("ranges", "from at or before until")))
-            )
-            .map(range.partition -> _)
-        )
-        _ <- offsetsByRange
-          .find((_, range) => range.size > limits.maxRecords)
-          .fold(Right(()): Either[KuiError, Unit]) { case (_, range) =>
-            Left(
-              ApplicationError.Invalid(
-                s"a resend may copy at most ${limits.maxRecords} records at a time, and one range holds " +
-                  s"${range.size}; copy it in several requests",
-                List(FieldError.of("ranges", s"ranges totalling at most ${limits.maxRecords} offsets"))
-              )
-            )
-          }
-        // Checked once, on the total, with saturating addition so an oversized range cannot wrap a signed
-        // Long sum negative and bypass the aggregate cap.
-        total = offsetsByRange.foldLeft(0L) { case (acc, (_, range)) =>
-          if range.size > Long.MaxValue - acc then Long.MaxValue else acc + range.size
-        }
-        _ <-
-          if total > limits.maxRecords then
-            Left(
-              ApplicationError.Invalid(
-                s"a resend may copy at most ${limits.maxRecords} records at a time, and this request's " +
-                  s"ranges hold $total in total; copy it in several requests",
-                List(FieldError.of("ranges", s"ranges totalling at most ${limits.maxRecords} offsets"))
-              )
-            )
-          else Right(())
-        requests <- offsetsByRange.traverse((partition, offsets) =>
-          ResendRequest.of(
-            cluster = cluster,
-            source = SourceRange(source, partition, offsets),
-            // No destination partition: a resend lets Kafka's partitioner place the record, which keeps
-            // key-based ordering in the destination topic. Pinning every copied record to one partition
-            // is a way to make a replay behave unlike the traffic it is replaying.
-            destination = Destination(request.toTopic, None),
-            // Headers always travel. A resend that could drop them would be a resend that changes the
-            // records, and an operator replaying a dead-letter queue would have no way to know.
-            keepHeaders = true
+    else {
+      val maxRanges = math.min(limits.maxRecords, DefaultMaxRanges.toLong)
+      if request.ranges.size.toLong > maxRanges then
+        Left(
+          ApplicationError.Invalid(
+            s"a resend may carry at most $maxRanges partition ranges at a time, and this request " +
+              s"names ${request.ranges.size}; split it into several requests",
+            List(FieldError.of("ranges", s"at most $maxRanges partition ranges"))
           )
         )
-      } yield requests
+      else
+        for {
+          offsetsByRange <- request.ranges.traverse(range =>
+            OffsetRange
+              .from(range.from, range.until)
+              .leftMap(invalid =>
+                ApplicationError
+                  .Invalid(invalid.message, List(FieldError.of("ranges", "from at or before until")))
+              )
+              .map(range.partition -> _)
+          )
+          _ <- offsetsByRange
+            .find((_, range) => range.size > limits.maxRecords)
+            .fold(Right(()): Either[KuiError, Unit]) { case (_, range) =>
+              Left(
+                ApplicationError.Invalid(
+                  s"a resend may copy at most ${limits.maxRecords} records at a time, and one range holds " +
+                    s"${range.size}; copy it in several requests",
+                  List(FieldError.of("ranges", s"ranges totalling at most ${limits.maxRecords} offsets"))
+                )
+              )
+            }
+          // Checked once, on the total, with saturating addition so an oversized range cannot wrap a signed
+          // Long sum negative and bypass the aggregate cap.
+          total = offsetsByRange.foldLeft(0L) { case (acc, (_, range)) =>
+            if range.size > Long.MaxValue - acc then Long.MaxValue else acc + range.size
+          }
+          _ <-
+            if total > limits.maxRecords then
+              Left(
+                ApplicationError.Invalid(
+                  s"a resend may copy at most ${limits.maxRecords} records at a time, and this request's " +
+                    s"ranges hold $total in total; copy it in several requests",
+                  List(FieldError.of("ranges", s"ranges totalling at most ${limits.maxRecords} offsets"))
+                )
+              )
+            else Right(())
+          requests <- offsetsByRange.traverse((partition, offsets) =>
+            ResendRequest.of(
+              cluster = cluster,
+              source = SourceRange(source, partition, offsets),
+              // No destination partition: a resend lets Kafka's partitioner place the record, which keeps
+              // key-based ordering in the destination topic. Pinning every copied record to one partition
+              // is a way to make a replay behave unlike the traffic it is replaying.
+              destination = Destination(request.toTopic, None),
+              // Headers always travel. A resend that could drop them would be a resend that changes the
+              // records, and an operator replaying a dead-letter queue would have no way to know.
+              keepHeaders = true
+            )
+          )
+        } yield requests
+    }
 
   private def serdeOf(field: String, raw: Option[String]): Either[KuiError, Option[SerdeName]] =
     raw.filter(_.nonEmpty) match {

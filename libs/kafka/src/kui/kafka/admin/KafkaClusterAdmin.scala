@@ -309,14 +309,19 @@ object KafkaClusterAdmin {
           // `NullPointerException` on the first field read.
           KafkaFutures
             .fromNullableFuture(Async[F].delay(admin.describeMetadataQuorum().quorumInfo()))
-            .map(_.map { quorum =>
-              QuorumInfo(
-                leaderId = BrokerId.unsafe(quorum.leaderId),
-                leaderEpoch = quorum.leaderEpoch,
-                highWatermark = quorum.highWatermark,
-                voters = quorum.voters.asScala.toList.map(voter),
-                observers = quorum.observers.asScala.toList.map(voter)
-              )
+            .map(_.flatMap { quorum =>
+              // During a KRaft controller election Kafka reports `leaderId = -1` (no elected leader).
+              // Treat that transient state as absent quorum rather than wrapping `-1` into `BrokerId`,
+              // which violates `BrokerId`'s non-negative invariant and fails downstream domain validation.
+              BrokerId.from(quorum.leaderId).toOption.map { leaderId =>
+                QuorumInfo(
+                  leaderId = leaderId,
+                  leaderEpoch = quorum.leaderEpoch,
+                  highWatermark = quorum.highWatermark,
+                  voters = Option(quorum.voters).fold(Nil)(_.asScala.toList.flatMap(voter)),
+                  observers = Option(quorum.observers).fold(Nil)(_.asScala.toList.flatMap(voter))
+                )
+              }
             })
         }
         .attempt
@@ -336,14 +341,16 @@ object KafkaClusterAdmin {
             )
         }
 
-    private def voter(raw: org.apache.kafka.clients.admin.QuorumInfo.ReplicaState): QuorumVoter =
-      QuorumVoter(
-        replicaId = BrokerId.unsafe(raw.replicaId),
-        logEndOffset = raw.logEndOffset,
-        // `-1` is the sentinel for "never fetched", and it renders as a date in 1970.
-        lastFetchTimestamp = raw.lastFetchTimestamp.toScala.filter(_ >= 0L),
-        lastCaughtUpTimestamp = raw.lastCaughtUpTimestamp.toScala.filter(_ >= 0L)
-      )
+    private def voter(raw: org.apache.kafka.clients.admin.QuorumInfo.ReplicaState): Option[QuorumVoter] =
+      BrokerId.from(raw.replicaId).toOption.map { replicaId =>
+        QuorumVoter(
+          replicaId = replicaId,
+          logEndOffset = raw.logEndOffset,
+          // `-1` is the sentinel for "never fetched", and it renders as a date in 1970.
+          lastFetchTimestamp = raw.lastFetchTimestamp.toScala.filter(_ >= 0L),
+          lastCaughtUpTimestamp = raw.lastCaughtUpTimestamp.toScala.filter(_ >= 0L)
+        )
+      }
 
     // ---------------------------------------------------------------- capabilities
 

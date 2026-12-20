@@ -9,6 +9,7 @@ import sttp.tapir.{extractFromRequest, statusCode, AnyEndpoint}
 
 import kui.contracts.ErrorEnvelope
 import kui.gateway.api.auth.SessionMiddleware
+import kui.gateway.api.routing.{RbacPreCheck, RequestSegments}
 import kui.gateway.application.topic.TopicOverviewUseCase
 import kui.gateway.contract.TopicOverviewEndpoints
 import kui.http.ErrorInterceptor
@@ -34,12 +35,20 @@ import kui.security.Principal
 object TopicOverviewRoutes {
 
   def apply[F[_]: Async](overview: TopicOverviewUseCase[F]): List[ServerEndpoint[Any, F]] =
+    apply[F](overview, RbacPreCheck.allowAll[F])
+
+  def apply[F[_]: Async](
+      overview: TopicOverviewUseCase[F],
+      rbac: RbacPreCheck[F]
+  ): List[ServerEndpoint[Any, F]] =
     List(
       TopicOverviewEndpoints.overview
         .errorOut(statusCode)
         .securityIn(extractFromRequest[ServerRequest](identity))
         .serverSecurityLogicSuccess[ServerRequest, F](request => Async[F].pure(request))
-        .serverLogic(request => { case (cluster, topic) => answer[F](overview, request, cluster, topic) })
+        .serverLogic(request => { case (cluster, topic) =>
+          answer[F](overview, rbac, request, cluster, topic)
+        })
     )
 
   /** Every endpoint this file serves, for the merged OpenAPI document. */
@@ -47,6 +56,7 @@ object TopicOverviewRoutes {
 
   private def answer[F[_]: Async](
       overview: TopicOverviewUseCase[F],
+      rbac: RbacPreCheck[F],
       request: ServerRequest,
       cluster: ClusterId,
       topic: TopicName
@@ -57,12 +67,23 @@ object TopicOverviewRoutes {
         .map(_.principal)
         .getOrElse(Principal.Anonymous)
 
-      overview.overview(cluster, topic, principal, correlationId).flatMap {
-        case Right(document) => Async[F].pure(Right(document))
-        case Left(error) =>
-          Clock[F].realTimeInstant.map(now =>
-            Left((ErrorEnvelope.of(error, correlationId, now), StatusCode(ErrorEnvelope.statusOf(error))))
-          )
-      }
+      rbac
+        .check(principal, TopicOverviewEndpoints.overview, Some(cluster), RequestSegments.of(request))
+        .flatMap {
+          case Left(denied) =>
+            Clock[F].realTimeInstant.map(now =>
+              Left((ErrorEnvelope.of(denied, correlationId, now), StatusCode(ErrorEnvelope.statusOf(denied))))
+            )
+          case Right(_) =>
+            overview.overview(cluster, topic, principal, correlationId).flatMap {
+              case Right(document) => Async[F].pure(Right(document))
+              case Left(error) =>
+                Clock[F].realTimeInstant.map(now =>
+                  Left(
+                    (ErrorEnvelope.of(error, correlationId, now), StatusCode(ErrorEnvelope.statusOf(error)))
+                  )
+                )
+            }
+        }
     }
 }

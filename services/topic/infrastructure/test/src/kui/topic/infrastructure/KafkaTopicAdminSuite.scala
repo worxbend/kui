@@ -4,10 +4,17 @@ import java.util.concurrent.{CompletionException, TimeoutException as JTimeoutEx
 
 import scala.jdk.CollectionConverters.*
 
-import org.apache.kafka.clients.admin.{Config, ConfigEntry, KuiTopicTestSynonyms}
+import org.apache.kafka.clients.admin.{
+  Config,
+  ConfigEntry,
+  KuiTopicTestSynonyms,
+  LogDirDescription,
+  ReplicaInfo as KafkaReplicaInfo
+}
 import org.apache.kafka.common.config.ConfigException
 import org.apache.kafka.common.errors.{
   IllegalSaslStateException,
+  KafkaStorageException,
   SaslAuthenticationException,
   SslAuthenticationException,
   TimeoutException,
@@ -386,5 +393,51 @@ final class KafkaTopicAdminSuite extends KuiSuite {
 
     assertEquals(kafkaTimeout, TopicError.Unreachable("Timeout", retryable = true))
     assertEquals(javaTimeout, TopicError.Unreachable("Timeout", retryable = true))
+  }
+
+  test("replicaSizesFromLogDirs rejects null maps, offline dirs, null entries, and negative sizes") {
+    val tp = new TopicPartition(topic.value, 0)
+
+    assert(KafkaTopicAdmin.replicaSizesFromLogDirs(null).isLeft)
+
+    val nullDirMap = new java.util.HashMap[String, LogDirDescription]()
+    val _ = nullDirMap.put("/data/1", null)
+    assert(KafkaTopicAdmin.replicaSizesFromLogDirs(nullDirMap).isLeft)
+
+    val offlineDir = Map(
+      "/data/1" -> new LogDirDescription(
+        new KafkaStorageException("offline"),
+        Map.empty[TopicPartition, KafkaReplicaInfo].asJava,
+        -1L,
+        -1L
+      )
+    ).asJava
+    assert(KafkaTopicAdmin.replicaSizesFromLogDirs(offlineDir).isLeft)
+
+    val nullReplicaMap = new java.util.HashMap[TopicPartition, KafkaReplicaInfo]()
+    val _ = nullReplicaMap.put(tp, null)
+    val nullReplicaDir = Map("/data/1" -> new LogDirDescription(null, nullReplicaMap, 1000L, 900L)).asJava
+    assert(KafkaTopicAdmin.replicaSizesFromLogDirs(nullReplicaDir).isLeft)
+
+    val nullKeyMap = new java.util.HashMap[TopicPartition, KafkaReplicaInfo]()
+    val _ = nullKeyMap.put(null, new KafkaReplicaInfo(100L, 0L, false))
+    val nullKeyDir = Map("/data/1" -> new LogDirDescription(null, nullKeyMap, 1000L, 900L)).asJava
+    assert(KafkaTopicAdmin.replicaSizesFromLogDirs(nullKeyDir).isLeft)
+
+    val negativeSizeDir = Map(
+      "/data/1" -> new LogDirDescription(
+        null,
+        Map(tp -> new KafkaReplicaInfo(-1L, 0L, false)).asJava,
+        1000L,
+        900L
+      )
+    ).asJava
+    assert(KafkaTopicAdmin.replicaSizesFromLogDirs(negativeSizeDir).isLeft)
+
+    // Valid empty directory map is still accepted.
+    assertEquals(
+      KafkaTopicAdmin.replicaSizesFromLogDirs(Map.empty[String, LogDirDescription].asJava),
+      Right(Map.empty[TopicPartition, Long])
+    )
   }
 }

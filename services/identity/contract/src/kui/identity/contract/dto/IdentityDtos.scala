@@ -2,7 +2,7 @@ package kui.identity.contract.dto
 
 import io.circe.syntax.*
 import io.circe.{Codec, DecodingFailure, HCursor, Json}
-import sttp.tapir.Schema
+import sttp.tapir.{FieldName, Schema, SchemaType, Validator}
 
 /** What this deployment's authentication looks like, for the screen that has to draw a login form.
   *
@@ -148,7 +148,55 @@ object LoginResponse {
     }
   )
 
-  given Schema[LoginResponse] = Schema.derived[LoginResponse]
+  private def statusField[T <: LoginResponse](wireStatus: String): SchemaType.SProductField[T] =
+    SchemaType.SProductField[T, String](
+      FieldName("status"),
+      Schema.string.validate(Validator.enumeration(List(wireStatus), Some(_))),
+      _ => Some(wireStatus)
+    )
+
+  private def withStatusField[T <: LoginResponse](
+      schema: Schema[T],
+      wireStatus: String
+  ): Schema[T] =
+    schema.schemaType match {
+      case product: SchemaType.SProduct[T] =>
+        schema.copy(schemaType = product.copy(fields = statusField[T](wireStatus) :: product.fields))
+      case _ => schema
+    }
+
+  given Schema[LoginResponse] = {
+    val signedIn = withStatusField(
+      Schema.derived[SignedIn].name(Schema.SName("kui.identity.contract.dto.LoginResponse.SignedIn")),
+      SignedInStatus
+    )
+    val passwordChangeRequired = withStatusField(
+      Schema
+        .derived[PasswordChangeRequired]
+        .name(Schema.SName("kui.identity.contract.dto.LoginResponse.PasswordChangeRequired")),
+      PasswordChangeStatus
+    )
+
+    val variants: List[(String, Schema[?])] = List(
+      SignedInStatus -> signedIn,
+      PasswordChangeStatus -> passwordChangeRequired
+    )
+
+    val mapping: Map[String, SchemaType.SRef[?]] = variants.flatMap { (wireStatus, schema) =>
+      schema.name.map(sname => wireStatus -> SchemaType.SRef[Any](sname))
+    }.toMap
+
+    Schema[LoginResponse](
+      schemaType = SchemaType.SCoproduct[LoginResponse](
+        subtypes = variants.map(_._2),
+        discriminator = Some(SchemaType.SDiscriminator(FieldName("status"), mapping))
+      ) {
+        case v: SignedIn => Some(SchemaType.SchemaWithValue(signedIn, v))
+        case v: PasswordChangeRequired => Some(SchemaType.SchemaWithValue(passwordChangeRequired, v))
+      },
+      name = Some(Schema.SName("kui.identity.contract.dto.LoginResponse"))
+    )
+  }
 
   given CanEqual[LoginResponse, LoginResponse] = CanEqual.derived
 }

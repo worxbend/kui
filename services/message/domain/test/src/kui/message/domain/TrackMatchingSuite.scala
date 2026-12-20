@@ -95,6 +95,19 @@ final class TrackMatchingSuite extends FunSuite {
     assert(!PreparedMatch.recovered(new LinkageError("classpath")))
   }
 
+  test("PreparedMatch.of recovers a StackOverflowError during Pattern.compile as a non-matching predicate") {
+    val deeplyNested = "(" * 10000 + "a" + ")" * 10000
+    val prepared = PreparedMatch.of(TrackMatch(MatchSource.Value, MatchOperator.Regex, deeplyNested))
+
+    assert(!prepared.matches(carries))
+  }
+
+  test("a catastrophic backtracking regex is aborted by the deadline guard and answered as a miss") {
+    val evil = carries.copy(value = decoded("a" * 40 + "!"), valueSize = 41)
+
+    assert(!matches(MatchOperator.Regex, MatchSource.Value, "(a+)+$")(evil))
+  }
+
   test("key and value are always present, so a negative operator over them reads the text") {
     assert(matches(MatchOperator.NotContains, MatchSource.Value, "refund")(carries))
     assert(!matches(MatchOperator.NotContains, MatchSource.Key, "order")(carries))

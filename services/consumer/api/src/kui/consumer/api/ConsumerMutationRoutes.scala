@@ -203,7 +203,9 @@ object ConsumerMutationRoutes {
   private def offsetsOf(topic: TopicName, raw: Map[String, Long]): Either[KuiError, ResetSpec] =
     raw.toList
       .traverse { (key, value) =>
-        key.toIntOption.flatMap(p => PartitionId.from(p).toOption) match {
+        key.toIntOption
+          .flatMap(p => PartitionId.from(p).toOption)
+          .filter(p => key == p.value.toString) match {
           case None =>
             Left(
               ApplicationError

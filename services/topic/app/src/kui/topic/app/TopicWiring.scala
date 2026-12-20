@@ -161,13 +161,14 @@ object TopicWiring {
       admin = new KafkaTopicAdmin[F](pool, configured.connectionFor, internalPrefix, logger)
       writer = new KafkaTopicWriter[F](pool, configured.connectionFor, logger)
       cacheMetrics <- Resource.eval(CacheMetrics.otel4s[F](meter))
-      snapshots <- LiveTopicSnapshots.resource[F](
+      snapshots <- LiveTopicSnapshots.resourceWithTimeoutHook[F](
         configured.ids,
         admin,
         scrapeInterval,
         cacheMetrics,
         logger,
-        scrapeTimeout
+        scrapeTimeout,
+        onScrapeTimeout = cluster => pool.invalidate(cluster).attempt.void
       )
       detail = TopicDetailUseCase.make[F](admin, snapshots)
       config = TopicConfigUseCase.make[F](admin)

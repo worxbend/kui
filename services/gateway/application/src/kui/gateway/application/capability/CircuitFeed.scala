@@ -105,11 +105,12 @@ object CircuitFeed {
     * whatever state the breaker was in. W13-A1 measured that this sentence described nothing.
     */
   def report[F[_]: Applicative](event: CircuitEvent, signals: CapabilitySignals[F]): F[Unit] =
-    // The service key, always: a breaker is about the connection to a service, not about a cluster.
+    // Service scope: a breaker is about the connection to a service, so its state applies to the
+    // service key and every already-known cluster key owned by that service.
     ServiceId
       .from(event.upstream)
       .fold(
         _ => Applicative[F].unit,
-        service => signals.updateService(service)(_.copy(circuit = Some(event.state)))
+        service => signals.updateServiceScope(service)(_.copy(circuit = Some(event.state)))
       )
 }

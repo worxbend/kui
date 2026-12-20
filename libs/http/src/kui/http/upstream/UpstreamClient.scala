@@ -359,6 +359,49 @@ object UpstreamClient {
     */
   private val ServerErrorFrom: Int = 500
 
+  final private case class PreparsedBase(
+      scheme: String,
+      host: String,
+      port: Option[Int],
+      nonEmptyPath: Seq[String]
+  ) {
+    def rebase(uri: Uri): Uri = {
+      val reqPath = nonEmptySegments(uri.path)
+      val finalPath = if nonEmptyPath.isEmpty then reqPath else nonEmptyPath ++ reqPath
+      uri
+        .scheme(scheme)
+        .host(host)
+        .port(port)
+        .withPath(finalPath)
+    }
+
+    def rebaseExactEndpoint(uri: Uri): Uri = {
+      val reqPath = nonEmptySegments(uri.path)
+      val finalPath =
+        if reqPath.isEmpty then nonEmptyPath
+        else if reqPath.startsWith(nonEmptyPath) then reqPath
+        else nonEmptyPath ++ reqPath
+      uri
+        .scheme(scheme)
+        .host(host)
+        .port(port)
+        .withPath(finalPath)
+    }
+  }
+
+  private def nonEmptySegments(path: Seq[String]): Seq[String] =
+    if path.exists(_.isEmpty) then path.filter(_.nonEmpty) else path
+
+  private def parseBase(base: SafeUrl): Option[PreparsedBase] =
+    Uri.parse(base.value).toOption.map { baseUri =>
+      PreparsedBase(
+        scheme = baseUri.scheme.getOrElse("http"),
+        host = baseUri.host.getOrElse(""),
+        port = baseUri.port,
+        nonEmptyPath = nonEmptySegments(baseUri.path)
+      )
+    }
+
   // ---------------------------------------------------------------------------------------------
 
   final private class ResilientBackend[F[_]: Async](
@@ -369,6 +412,9 @@ object UpstreamClient {
       failover: Failover[F]
   ) extends DelegateBackend[F, Any](delegate)
       with Backend[F] {
+
+    private val preparsedBases: Map[SafeUrl, PreparsedBase] =
+      config.urls.toList.flatMap(url => parseBase(url).map(url -> _)).toMap
 
     override def send[T](request: GenericRequest[T, Any & Effect[F]]): F[Response[T]] = {
       val bounded = attempt(request, 0).timeoutTo(
@@ -450,9 +496,15 @@ object UpstreamClient {
         request: GenericRequest[T, Any & Effect[F]],
         url: SafeUrl
     ): F[Response[T]] = {
-      val rebased =
-        if request.attribute(ExactEndpointPathTag).contains(true) then rebaseExactEndpoint(request.uri, url)
-        else Failover.rebase(request.uri, url)
+      val exactEndpoint = request.attribute(ExactEndpointPathTag).contains(true)
+      val rebased = preparsedBases.get(url) match {
+        case Some(parsed) =>
+          if exactEndpoint then parsed.rebaseExactEndpoint(request.uri)
+          else parsed.rebase(request.uri)
+        case None =>
+          if exactEndpoint then rebaseExactEndpoint(request.uri, url)
+          else Failover.rebase(request.uri, url)
+      }
 
       SafeUrl.from(rebased.toString, config.urlPolicy) match {
         case Left(violation) =>

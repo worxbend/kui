@@ -445,8 +445,12 @@ object ClientPropertyRenderer {
             .map(_.toLowerCase(Locale.ROOT))
             .exists(scheme => scheme == "http" || scheme == "https")
           val hostOk = Option(uri.getHost).exists(_.nonEmpty)
-          val noUserInfo = Option(uri.getRawUserInfo).isEmpty
-          schemeOk && hostOk && noUserInfo
+          val port = uri.getPort
+          val portOk = (port == -1 || (port >= 1 && port <= 65535)) &&
+            !Option(uri.getRawAuthority).exists(_.endsWith(":"))
+          val noUserInfo = Option(uri.getUserInfo).isEmpty && Option(uri.getRawUserInfo).isEmpty
+          val noFragment = Option(uri.getRawFragment).isEmpty
+          schemeOk && hostOk && portOk && noUserInfo && noFragment
         }
 
     if valid then Right(tokenEndpoint)
@@ -455,7 +459,8 @@ object ClientPropertyRenderer {
         NonEmptyList.one(
           ValidationError.Format(
             "sasl.oauthbearer.token.endpoint.url",
-            "an http or https URL with a host and without embedded credentials or control characters",
+            "an http or https URL with a host, optional valid TCP port (1-65535), and without embedded " +
+              "credentials, fragments, or control characters",
             "<the configured value>"
           )
         )

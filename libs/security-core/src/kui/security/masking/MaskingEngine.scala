@@ -1,6 +1,7 @@
 package kui.security.masking
 
 import scala.annotation.tailrec
+import scala.util.matching.Regex
 
 import cats.Eval
 import io.circe.{parser, Json, JsonObject}
@@ -206,25 +207,33 @@ object MaskingEngine {
     *     hard-to-notice kind of wrong.
     *   - **Both set** — each half is scoped by its own pattern.
     */
+  /** Matches `regex` against `input`, failing closed (`true`, toward masking) if the JVM regex engine
+    * exhausts its call stack on a long input against a recursive alternation pattern.
+    */
+  private def matchesFailClosed(regex: Regex, input: String): Boolean =
+    try regex.matches(input)
+    catch {
+      case _: StackOverflowError => true
+    }
+
   private def scopeMatches(rule: MaskingRule, topic: TopicName, target: Target): Boolean = {
     val unscoped = rule.topicKeysPattern.isEmpty && rule.topicValuesPattern.isEmpty
     val pattern = target match {
       case Target.Key => rule.topicKeysPattern
       case Target.Value => rule.topicValuesPattern
     }
-    unscoped || pattern.exists(regex => regex.matches(topic.value))
+    unscoped || pattern.exists(matchesFailClosed(_, topic.value))
   }
 
   /** Whether a rule applies to a field of this name.
     *
     * A rule with neither `fields` nor `fieldsNamePattern` matches nothing *by name* — it applies to the whole
-    * value instead, which [[apply]] handles before it ever walks into the document.
+    * value instead, which [[apply]] handles before it ever walks into the document. When both are set
+    * programmatically, either match applies (failing closed toward masking).
     */
   private def fieldMatches(rule: MaskingRule, name: String): Boolean =
-    rule.fieldSet match {
-      case Some(names) => names.contains(name)
-      case None => rule.fieldsNamePattern.exists(_.matches(name))
-    }
+    rule.fieldSet.exists(_.contains(name)) ||
+      rule.fieldsNamePattern.exists(matchesFailClosed(_, name))
 
   private def isWholeValueRule(rule: MaskingRule): Boolean =
     rule.fields.isEmpty && rule.fieldsNamePattern.isEmpty

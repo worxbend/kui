@@ -9,7 +9,6 @@ import io.circe.{ACursor, Decoder, DecodingFailure, Encoder, HCursor, Json}
 import kui.cluster.domain.{ClusterProfile, ProfileOrigin, ProfileVersion}
 import kui.config.store.SecretJson
 import kui.kernel.cluster.*
-import kui.kernel.error.DomainError
 import kui.kernel.{ClusterId, Secret}
 
 /** The JSON a `cluster/<id>` record holds, written by hand.
@@ -422,19 +421,7 @@ object ClusterRecordCodec {
       bootstrap <- BootstrapServers.from(bootstrapRaw).leftMap(_.message)
       profile <- ClusterProfile
         .from(id, displayName, bootstrap, security, properties, admin, readOnly, colour, version, origin)
-        .leftMap(formatDomainError)
+        .leftMap(ClusterProfile.formatError)
     } yield profile
   }
-
-  private def formatDomainError(error: DomainError): String =
-    if error.details.isEmpty then error.message
-    else {
-      val details = error.details
-        .map { detail =>
-          val rendered = detail.restrictions.mkString(", ")
-          detail.field.fold(rendered)(field => s"$field: $rendered")
-        }
-        .mkString("; ")
-      s"${error.message}: $details"
-    }
 }

@@ -5,6 +5,7 @@ import java.util.concurrent.CompletableFuture
 import scala.jdk.CollectionConverters.*
 
 import cats.effect.{IO, Ref, Resource}
+import cats.syntax.all.*
 import org.apache.kafka.clients.admin.{
   Admin,
   Config,
@@ -16,17 +17,22 @@ import org.apache.kafka.clients.admin.{
   TopicDescription,
   TopicListing
 }
-import org.apache.kafka.common.config.ConfigResource
+import org.apache.kafka.common.config.{ConfigException, ConfigResource}
 import org.apache.kafka.common.errors.{
+  ClusterAuthorizationException,
+  IllegalSaslStateException,
+  KafkaStorageException,
   SaslAuthenticationException,
   TimeoutException,
   TopicAuthorizationException,
-  UnknownTopicOrPartitionException
+  UnknownTopicOrPartitionException,
+  UnsupportedSaslMechanismException,
+  UnsupportedVersionException
 }
 import org.apache.kafka.common.internals.KafkaFutureImpl
 import org.apache.kafka.common.{KafkaFuture, Node, TopicCollection, TopicPartition, Uuid}
 
-import kui.kafka.{AdminClientPool, AdminMetrics}
+import kui.kafka.{AdminClientPool, AdminMetrics, KafkaClientConfigurationFailure}
 import kui.kernel.cluster.{
   AdminTuning,
   BootstrapServers,
@@ -34,6 +40,7 @@ import kui.kernel.cluster.{
   ClusterConnection,
   ClusterSecurity
 }
+import kui.kernel.error.InfrastructureError
 import kui.kernel.{ClusterId, TopicName}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
@@ -1047,6 +1054,536 @@ final class KafkaTopicScrapeSuite extends KuiIOSuite {
         malformedWarns.forall(entry => !entry.context.getOrElse("topic.raw", "").contains("\n")),
         s"control characters must be sanitized from structured log context: $malformedWarns"
       )
+    }
+  }
+
+  // ---------------------------------------------------------------------- Item 2: cluster-wide abort
+
+  test("KafkaAdminSupport classifies cluster-wide permanent failures as aborting and clamps batchSize") {
+    val permanentFailures: List[Throwable] = List(
+      new UnsupportedSaslMechanismException("bad mechanism"),
+      new IllegalSaslStateException("illegal state"),
+      new ConfigException("invalid config"),
+      KafkaClientConfigurationFailure(InfrastructureError.AuthFailed("kafka")),
+      new UnsupportedVersionException("too old"),
+      new ClusterAuthorizationException("no cluster acl")
+    )
+
+    permanentFailures.foreach { failure =>
+      assert(KafkaAdminSupport.isClusterWidePermanent(failure), s"expected permanent: $failure")
+      assert(KafkaAdminSupport.isClusterWideAbort(failure), s"expected abort: $failure")
+    }
+
+    val topicAuth = new TopicAuthorizationException("topic acl missing")
+    assert(!KafkaAdminSupport.isClusterWidePermanent(topicAuth))
+    assert(!KafkaAdminSupport.isClusterWideAbort(topicAuth))
+
+    for {
+      batchSizes <- Ref.of[IO, List[Int]](Nil)
+      result <- KafkaAdminSupport.runBatched[IO, Int, Int, Int](List(1, 2, 3), batchSize = 0)(
+        runBatch = batch => batchSizes.update(_ :+ batch.size).as(batch.map(i => i -> (i * 10))),
+        onAbort = (_, _) => IO.unit,
+        onBatchFailure = (_, _) => IO.unit
+      )
+      observed <- batchSizes.get
+    } yield {
+      assertEquals(observed, List(1, 1, 1))
+      assertEquals(result, (Map(1 -> 10, 2 -> 20, 3 -> 30), false))
+    }
+  }
+
+  List(
+    "UnsupportedVersionException" -> new UnsupportedVersionException("broker too old"),
+    "ClusterAuthorizationException" -> new ClusterAuthorizationException("cluster describe denied")
+  ).foreach { case (label, clusterError) =>
+    test(s"listOffsets and cleanupPolicies abort after batch 1 on $label") {
+      // 2500 topics => 2 offset batches (2000 + 500) and 13 config batches (200 each)
+      val names = (1 to 2500).toList.map(index => f"topic-$index%04d")
+      val client = StubAdmin {
+        case ("listTopics", _) =>
+          KuiTopicAdminResults.listTopics(
+            names.map(name => name -> new TopicListing(name, Uuid.randomUuid(), false)).toMap.asJava
+          )
+        case ("describeTopics", (asked: TopicCollection.TopicNameCollection) :: _) =>
+          KuiTopicAdminResults.describeTopics(
+            asked.topicNames.asScala.toList
+              .map(name => name -> KafkaFuture.completedFuture(description(name, Uuid.ZERO_UUID)))
+              .toMap
+              .asJava
+          )
+        case ("listOffsets", (asked: java.util.Map[?, ?]) :: _) =>
+          new ListOffsetsResult(
+            asked.keySet.asScala.toList
+              .collect { case partition: TopicPartition => partition }
+              .map(partition =>
+                partition ->
+                  KuiTopicAdminResults.failed[ListOffsetsResult.ListOffsetsResultInfo](clusterError)
+              )
+              .toMap
+              .asJava
+          )
+        case ("describeLogDirs", (asked: java.util.Collection[?]) :: _) =>
+          KuiTopicAdminResults.describeLogDirs(
+            asked.asScala.toList
+              .collect { case id: Integer => id }
+              .map(id => id -> KafkaFuture.completedFuture(Map.empty[String, LogDirDescription].asJava))
+              .toMap
+              .asJava
+          )
+        case ("describeConfigs", (asked: java.util.Collection[?]) :: _) =>
+          KuiTopicAdminResults.describeConfigs(
+            asked.asScala.toList
+              .collect { case resource: ConfigResource => resource }
+              .map(resource => resource -> KuiTopicAdminResults.failed[Config](clusterError))
+              .toMap
+              .asJava
+          )
+      }
+
+      for {
+        (admin, pool) <- adminOver(client)
+        scraped <- admin.scrape(cluster)
+        earliestCalls <- pool.runsOf("listOffsets.earliest")
+        latestCalls <- pool.runsOf("listOffsets.latest")
+        configCalls <- pool.runsOf("describeConfigs.batch")
+      } yield {
+        val result = scraped.toOption.getOrElse(fail(s"scrape must survive $label: $scraped"))
+        assertEquals(result.topics.size, 2500)
+        assertEquals(earliestCalls, 1)
+        assertEquals(latestCalls, 0)
+        assertEquals(configCalls, 1)
+      }
+    }
+  }
+
+  test("listOffsets and cleanupPolicies still continue across batches on TopicAuthorizationException") {
+    // 600 topics => 3 config batches of 200; batch 1 fails with TopicAuthorizationException while batch 2 & 3 succeed
+    val names = (1 to 600).toList.map(index => f"topic-$index%04d")
+    val client = StubAdmin {
+      case ("listTopics", _) =>
+        KuiTopicAdminResults.listTopics(
+          names.map(name => name -> new TopicListing(name, Uuid.randomUuid(), false)).toMap.asJava
+        )
+      case ("describeTopics", (asked: TopicCollection.TopicNameCollection) :: _) =>
+        KuiTopicAdminResults.describeTopics(
+          asked.topicNames.asScala.toList
+            .map(name => name -> KafkaFuture.completedFuture(description(name, Uuid.ZERO_UUID)))
+            .toMap
+            .asJava
+        )
+      case ("listOffsets", (asked: java.util.Map[?, ?]) :: _) =>
+        new ListOffsetsResult(
+          asked.keySet.asScala.toList
+            .collect { case partition: TopicPartition => partition }
+            .map(partition =>
+              partition -> KafkaFuture.completedFuture(
+                new ListOffsetsResult.ListOffsetsResultInfo(0L, 0L, java.util.Optional.empty[Integer])
+              )
+            )
+            .toMap
+            .asJava
+        )
+      case ("describeLogDirs", (asked: java.util.Collection[?]) :: _) =>
+        KuiTopicAdminResults.describeLogDirs(
+          asked.asScala.toList
+            .collect { case id: Integer => id }
+            .map(id => id -> KafkaFuture.completedFuture(Map.empty[String, LogDirDescription].asJava))
+            .toMap
+            .asJava
+        )
+      case ("describeConfigs", (asked: java.util.Collection[?]) :: _) =>
+        val resources = asked.asScala.toList.collect { case resource: ConfigResource => resource }
+        if resources.exists(_.name == "topic-0001") then
+          throw new TopicAuthorizationException("batch 1 denied")
+        else
+          KuiTopicAdminResults.describeConfigs(
+            resources
+              .map(resource => resource -> KafkaFuture.completedFuture(policyConfig("compact")))
+              .toMap
+              .asJava
+          )
+    }
+
+    for {
+      (admin, pool) <- adminOver(client)
+      scraped <- admin.scrape(cluster)
+      configCalls <- pool.runsOf("describeConfigs.batch")
+    } yield {
+      val result = scraped.toOption.getOrElse(fail(s"scrape failed: $scraped"))
+      assertEquals(configCalls, 3)
+      assertEquals(result.topics.count(_.cleanupPolicy.contains("compact")), 400)
+      assertEquals(result.topics.count(_.cleanupPolicy.isEmpty), 200)
+    }
+  }
+
+  // ---------------------------------------------------------------------- Item 3: describeOne null safety
+
+  test("detail maps null topicNameValues, omitted topic key, and null TopicDescription to NotFound") {
+    val missing = TopicName.unsafe("ghost")
+    // `DescribeTopicsResult.ofTopicIds(...)` produces a real Kafka result whose `topicNameValues()` is null.
+    val nullMapClient = StubAdmin { case ("describeTopics", _) =>
+      KuiTopicAdminResults.describeTopicIds(Map.empty[Uuid, KafkaFuture[TopicDescription]].asJava)
+    }
+    val omittedKeyClient = StubAdmin { case ("describeTopics", _) =>
+      KuiTopicAdminResults.describeTopics(Map.empty[String, KafkaFuture[TopicDescription]].asJava)
+    }
+    val nullDescFuture = new KafkaFutureImpl[TopicDescription]()
+    val _ = nullDescFuture.complete(null)
+    val nullDescClient = StubAdmin { case ("describeTopics", _) =>
+      KuiTopicAdminResults.describeTopics(
+        Map(missing.value -> (nullDescFuture: KafkaFuture[TopicDescription])).asJava
+      )
+    }
+
+    List(
+      "null topicNameValues" -> nullMapClient,
+      "omitted topic key" -> omittedKeyClient,
+      "completedFuture(null)" -> nullDescClient
+    ).traverse_ { case (label, client) =>
+      pooledAdmin(client).use { case (pooled, created, _) =>
+        for {
+          first <- pooled.detail(cluster, missing)
+          second <- pooled.detail(cluster, missing)
+          count <- created.get
+        } yield {
+          assertEquals(first, Left(TopicError.NotFound(missing)), label)
+          assertEquals(second, Left(TopicError.NotFound(missing)), label)
+          assertEquals(count, 1, s"$label must not invalidate AdminClientPool")
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------- Item 4: logDirs readability
+
+  test(
+    "logDirsOf marks brokers unreadable on offline log dir errors, omitted keys, and negative replica sizes"
+  ) {
+    val broker2 = new Node(2, "broker-2.example", 9092)
+    val broker3 = new Node(3, "broker-3.example", 9092)
+    val broker4 = new Node(4, "broker-4.example", 9092)
+    val broker5 = new Node(5, "broker-5.example", 9092)
+
+    def multiReplicaDesc(name: String, primary: Node, secondary: Node): TopicDescription =
+      new TopicDescription(
+        name,
+        false,
+        List(
+          new org.apache.kafka.common.TopicPartitionInfo(
+            0,
+            primary,
+            List(primary, secondary).asJava,
+            List(primary, secondary).asJava
+          )
+        ).asJava
+      )
+
+    val descriptions = Map(
+      "healthy" -> multiReplicaDesc("healthy", broker, broker2),
+      "offline-dir" -> multiReplicaDesc("offline-dir", broker, broker3),
+      "omitted-broker" -> multiReplicaDesc("omitted-broker", broker, broker4),
+      "negative-size" -> multiReplicaDesc("negative-size", broker, broker5)
+    )
+
+    val client = StubAdmin {
+      case ("listTopics", _) =>
+        KuiTopicAdminResults.listTopics(
+          descriptions.keys.map(name => name -> new TopicListing(name, Uuid.randomUuid(), false)).toMap.asJava
+        )
+      case ("describeTopics", _) =>
+        KuiTopicAdminResults.describeTopics(
+          descriptions.view.mapValues(KafkaFuture.completedFuture).toMap.asJava
+        )
+      case ("listOffsets", (asked: java.util.Map[?, ?]) :: _) =>
+        new ListOffsetsResult(
+          asked.keySet.asScala.toList
+            .collect { case partition: TopicPartition => partition }
+            .map(partition =>
+              partition -> KafkaFuture.completedFuture(
+                new ListOffsetsResult.ListOffsetsResultInfo(0L, 0L, java.util.Optional.empty[Integer])
+              )
+            )
+            .toMap
+            .asJava
+        )
+      case ("describeLogDirs", (asked: java.util.Collection[?]) :: _) =>
+        val ids = asked.asScala.toList.collect { case id: Integer => id }
+        val entries = ids.flatMap { id =>
+          id.intValue match {
+            case 1 =>
+              Some(
+                id -> KafkaFuture.completedFuture(
+                  Map(
+                    "/data/1" -> new LogDirDescription(
+                      null,
+                      Map(
+                        new TopicPartition("healthy", 0) -> new ReplicaInfo(1000L, 0L, false),
+                        new TopicPartition("offline-dir", 0) -> new ReplicaInfo(500L, 0L, false),
+                        new TopicPartition("omitted-broker", 0) -> new ReplicaInfo(500L, 0L, false),
+                        new TopicPartition("negative-size", 0) -> new ReplicaInfo(500L, 0L, false)
+                      ).asJava,
+                      10_000L,
+                      9_000L
+                    )
+                  ).asJava
+                )
+              )
+            case 2 =>
+              Some(
+                id -> KafkaFuture.completedFuture(
+                  Map(
+                    "/data/2" -> new LogDirDescription(
+                      null,
+                      Map(new TopicPartition("healthy", 0) -> new ReplicaInfo(1500L, 0L, false)).asJava,
+                      10_000L,
+                      9_000L
+                    )
+                  ).asJava
+                )
+              )
+            case 3 =>
+              Some(
+                id -> KafkaFuture.completedFuture(
+                  Map(
+                    "/data/3-offline" -> new LogDirDescription(
+                      new KafkaStorageException("disk offline"),
+                      Map.empty[TopicPartition, ReplicaInfo].asJava,
+                      -1L,
+                      -1L
+                    )
+                  ).asJava
+                )
+              )
+            case 4 =>
+              // Broker 4 omitted from descriptions() map entirely.
+              None
+            case 5 =>
+              Some(
+                id -> KafkaFuture.completedFuture(
+                  Map(
+                    "/data/5" -> new LogDirDescription(
+                      null,
+                      Map(new TopicPartition("negative-size", 0) -> new ReplicaInfo(-1L, 0L, false)).asJava,
+                      10_000L,
+                      9_000L
+                    )
+                  ).asJava
+                )
+              )
+            case _ => None
+          }
+        }
+        KuiTopicAdminResults.describeLogDirs(entries.toMap.asJava)
+      case ("describeConfigs", (asked: java.util.Collection[?]) :: _) =>
+        KuiTopicAdminResults.describeConfigs(
+          asked.asScala.toList
+            .collect { case resource: ConfigResource => resource }
+            .map(resource => resource -> KafkaFuture.completedFuture(policyConfig("delete")))
+            .toMap
+            .asJava
+        )
+    }
+
+    pooledAdmin(client).use { case (pooled, created, _) =>
+      for {
+        scraped <- pooled.scrape(cluster)
+        poolCreations <- created.get
+      } yield {
+        val result = scraped.toOption.getOrElse(fail(s"scrape failed: $scraped"))
+        val sizes = result.topics.map(row => row.name.value -> row.sizeBytes).toMap
+        assertEquals(sizes.get("healthy"), Some(Some(2500L)))
+        assertEquals(sizes.get("offline-dir"), Some(None))
+        assertEquals(sizes.get("omitted-broker"), Some(None))
+        assertEquals(sizes.get("negative-size"), Some(None))
+        // None of these broker-local unreadable responses should invalidate the AdminClient.
+        assertEquals(poolCreations, 1)
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------- Item 5: multi-wave replicaSizes
+
+  private def multiBrokerConnection(parallelism: Int): ClusterConnection =
+    connection.copy(admin = connection.admin.copy(parallelism = parallelism))
+
+  private def eightBrokerTopics: Map[String, TopicDescription] =
+    (1 to 8).map { id =>
+      val node = new Node(id, s"broker-$id.example", 9092)
+      val name = f"topic-b$id%02d"
+      val desc = new TopicDescription(
+        name,
+        false,
+        List(
+          new org.apache.kafka.common.TopicPartitionInfo(0, node, List(node).asJava, List(node).asJava)
+        ).asJava
+      )
+      name -> desc
+    }.toMap
+
+  private def multiBrokerClient(
+      topics: Map[String, TopicDescription],
+      onLogDirs: Int => KafkaFuture[java.util.Map[String, LogDirDescription]]
+  ): Admin =
+    StubAdmin {
+      case ("listTopics", _) =>
+        KuiTopicAdminResults.listTopics(
+          topics.keys.map(name => name -> new TopicListing(name, Uuid.randomUuid(), false)).toMap.asJava
+        )
+      case ("describeTopics", _) =>
+        KuiTopicAdminResults.describeTopics(topics.view.mapValues(KafkaFuture.completedFuture).toMap.asJava)
+      case ("listOffsets", (asked: java.util.Map[?, ?]) :: _) =>
+        new ListOffsetsResult(
+          asked.keySet.asScala.toList
+            .collect { case partition: TopicPartition => partition }
+            .map(partition =>
+              partition -> KafkaFuture.completedFuture(
+                new ListOffsetsResult.ListOffsetsResultInfo(0L, 0L, java.util.Optional.empty[Integer])
+              )
+            )
+            .toMap
+            .asJava
+        )
+      case ("describeLogDirs", (asked: java.util.Collection[?]) :: _) =>
+        KuiTopicAdminResults.describeLogDirs(
+          asked.asScala.toList
+            .collect { case id: Integer => id }
+            .map(id => id -> onLogDirs(id.intValue))
+            .toMap
+            .asJava
+        )
+      case ("describeConfigs", (asked: java.util.Collection[?]) :: _) =>
+        KuiTopicAdminResults.describeConfigs(
+          asked.asScala.toList
+            .collect { case resource: ConfigResource => resource }
+            .map(resource => resource -> KafkaFuture.completedFuture(policyConfig("delete")))
+            .toMap
+            .asJava
+        )
+    }
+
+  private def singleBrokerLogDir(
+      brokerId: Int,
+      bytes: Long
+  ): KafkaFuture[java.util.Map[String, LogDirDescription]] =
+    KafkaFuture.completedFuture(
+      Map(
+        s"/data/$brokerId" -> new LogDirDescription(
+          null,
+          Map(new TopicPartition(f"topic-b$brokerId%02d", 0) -> new ReplicaInfo(bytes, 0L, false)).asJava,
+          10_000L,
+          9_000L
+        )
+      ).asJava
+    )
+
+  test(
+    "replicaSizes aborts remaining waves after wave 1 on cluster-wide timeout with a single pool rebuild"
+  ) {
+    val topics = eightBrokerTopics
+    val timeout = new TimeoutException("cluster timed out")
+    val client = multiBrokerClient(
+      topics,
+      _ => KuiTopicAdminResults.failed[java.util.Map[String, LogDirDescription]](timeout)
+    )
+    val conn = multiBrokerConnection(parallelism = 2)
+
+    for {
+      pool <- RecordingAdminPool(client)
+      logger <- FakeStructuredLogger[IO]
+      admin = new KafkaTopicAdmin[IO](pool, _ => Some(conn), "__", logger)
+      scraped <- admin.scrape(cluster)
+      logDirCalls <- pool.runsOf("describeLogDirs")
+      entries <- logger.entries
+      rebuilt <- Resource
+        .eval(Ref.of[IO, Int](0))
+        .flatMap { created =>
+          val factory: AdminClientPool.Factory[IO] =
+            (_, _, _) => Resource.eval(created.update(_ + 1).as(client))
+          AdminClientPool.resourceWith[IO](AdminMetrics.noop[IO], factory, Some(logger)).map((_, created))
+        }
+        .use { case (realPool, created) =>
+          val pooled = new KafkaTopicAdmin[IO](realPool, _ => Some(conn), "__", logger)
+          pooled.scrape(cluster) >> created.get
+        }
+    } yield {
+      val result = scraped.toOption.getOrElse(fail(s"scrape must survive logDirs timeout: $scraped"))
+      assertEquals(result.topics.size, 8)
+      assert(result.topics.forall(_.sizeBytes.isEmpty), result.topics.map(t => t.name -> t.sizeBytes))
+      // 8 brokers with parallelism=2 => 4 waves; aborting after wave 1 makes only 2 describeLogDirs calls.
+      assertEquals(logDirCalls, 2)
+      assertEquals(entries.count(_.level == "warn"), 1)
+      // Pool created generation 1 for listTopics/describeTopics/listOffsets/wave1, invalidated it once on
+      // wave 1 timeout, and rebuilt generation 2 once for cleanupPolicies (not 4 times across 4 waves).
+      assertEquals(rebuilt, 2)
+    }
+  }
+
+  test("replicaSizes aborts remaining waves on UnsupportedVersionException without invalidating pool") {
+    val topics = eightBrokerTopics
+    val unsupported = new UnsupportedVersionException("describeLogDirs unsupported")
+    val client = multiBrokerClient(
+      topics,
+      id =>
+        if id == 1 then KuiTopicAdminResults.failed[java.util.Map[String, LogDirDescription]](unsupported)
+        else singleBrokerLogDir(id, id.toLong * 100L)
+    )
+    val conn = multiBrokerConnection(parallelism = 2)
+
+    for {
+      pool <- RecordingAdminPool(client)
+      logger <- FakeStructuredLogger[IO]
+      admin = new KafkaTopicAdmin[IO](pool, _ => Some(conn), "__", logger)
+      scraped <- admin.scrape(cluster)
+      logDirCalls <- pool.runsOf("describeLogDirs")
+      poolCreations <- Resource
+        .eval(Ref.of[IO, Int](0))
+        .flatMap { created =>
+          val factory: AdminClientPool.Factory[IO] =
+            (_, _, _) => Resource.eval(created.update(_ + 1).as(client))
+          AdminClientPool.resourceWith[IO](AdminMetrics.noop[IO], factory, Some(logger)).map((_, created))
+        }
+        .use { case (realPool, created) =>
+          val pooled = new KafkaTopicAdmin[IO](realPool, _ => Some(conn), "__", logger)
+          pooled.scrape(cluster) >> created.get
+        }
+    } yield {
+      val result = scraped.toOption.getOrElse(fail(s"scrape failed: $scraped"))
+      val sizes = result.topics.map(row => row.name.value -> row.sizeBytes).toMap
+      assertEquals(logDirCalls, 2)
+      // Broker 2 answered in wave 1, broker 1 failed and brokers 3..8 were skipped as unreadable.
+      assertEquals(sizes.get("topic-b02"), Some(Some(200L)))
+      assertEquals(sizes.get("topic-b01"), Some(None))
+      (3 to 8).foreach(id => assertEquals(sizes.get(f"topic-b$id%02d"), Some(None)))
+      assertEquals(poolCreations, 1)
+    }
+  }
+
+  test("replicaSizes preserves single-broker fault isolation across waves when one broker stalls") {
+    val topics = eightBrokerTopics
+    val client = multiBrokerClient(
+      topics,
+      id =>
+        if id == 1 then
+          KuiTopicAdminResults.failed[java.util.Map[String, LogDirDescription]](
+            new TimeoutException("broker 1 disk stalled")
+          )
+        else singleBrokerLogDir(id, id.toLong * 100L)
+    )
+    val conn = multiBrokerConnection(parallelism = 2)
+
+    for {
+      pool <- RecordingAdminPool(client)
+      logger <- FakeStructuredLogger[IO]
+      admin = new KafkaTopicAdmin[IO](pool, _ => Some(conn), "__", logger)
+      scraped <- admin.scrape(cluster)
+      logDirCalls <- pool.runsOf("describeLogDirs")
+    } yield {
+      val result = scraped.toOption.getOrElse(fail(s"scrape failed: $scraped"))
+      val sizes = result.topics.map(row => row.name.value -> row.sizeBytes).toMap
+      // Wave 1 had broker 2 succeed, so waves 2..4 all ran.
+      assertEquals(logDirCalls, 8)
+      assertEquals(sizes.get("topic-b01"), Some(None))
+      (2 to 8).foreach(id => assertEquals(sizes.get(f"topic-b$id%02d"), Some(Some(id.toLong * 100L))))
     }
   }
 }

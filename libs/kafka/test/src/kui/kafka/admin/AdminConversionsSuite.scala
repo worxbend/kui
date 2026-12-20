@@ -39,17 +39,24 @@ final class AdminConversionsSuite extends KuiSuite {
   }
 
   test("negativeControllerIdIsNone") {
-    // The other spelling of the same thing: Kafka's "no node" sentinel.
+    // Any negative node id (including Kafka's `-1` sentinel) violates BrokerId's invariant and means no controller.
     assertEquals(AdminConversions.controller(node(-1)), None)
+    assertEquals(AdminConversions.controller(node(-2)), None)
+    assertEquals(AdminConversions.controller(node(Int.MinValue)), None)
+    assertEquals(AdminConversions.controller(node(0)).map(_.id), Some(BrokerId.unsafe(0)))
   }
 
   test("aRealControllerIsSome") {
     assertEquals(AdminConversions.controller(node(3)).map(_.id), Some(BrokerId.unsafe(3)))
   }
 
-  test("nullClusterIdIsNone") {
+  test("nullBlankAndOversizedClusterIdIsNone") {
     assertEquals(AdminConversions.clusterId(null), None)
     assertEquals(AdminConversions.clusterId(""), None)
+    assertEquals(AdminConversions.clusterId("   "), None)
+    assertEquals(AdminConversions.clusterId("\t\n "), None)
+    assertEquals(AdminConversions.clusterId("a" * 256), None)
+    assertEquals(AdminConversions.clusterId("a" * 255).map(_.value), Some("a" * 255))
     assertEquals(AdminConversions.clusterId("abc").map(_.value), Some("abc"))
   }
 
@@ -358,5 +365,32 @@ final class AdminConversionsSuite extends KuiSuite {
       )
     )
     assertEquals(converted.authorizedOperations, Some(Set(GroupOperation.Describe, GroupOperation.Read)))
+  }
+
+  test("groupDescription rejects negative coordinator ids and guards null coordinator host") {
+    def describeWithCoordinator(coord: Node | Null): GroupDescription = {
+      val raw = new jadmin.ConsumerGroupDescription(
+        "orders-group",
+        false,
+        List.empty[jadmin.MemberDescription].asJava,
+        "range",
+        org.apache.kafka.common.GroupType.CLASSIC,
+        org.apache.kafka.common.GroupState.EMPTY,
+        coord,
+        null,
+        java.util.Optional.empty(),
+        java.util.Optional.empty()
+      )
+      AdminConversions.groupDescription(kui.kernel.GroupId.unsafe("orders-group"), raw)
+    }
+
+    assertEquals(describeWithCoordinator(null).coordinator, None)
+    assertEquals(describeWithCoordinator(node(-1)).coordinator, None)
+    assertEquals(describeWithCoordinator(node(-2)).coordinator, None)
+    assertEquals(describeWithCoordinator(node(Int.MinValue)).coordinator, None)
+    assertEquals(
+      describeWithCoordinator(new Node(0, null, 9092)).coordinator,
+      Some(GroupCoordinator(BrokerId.unsafe(0), "", 9092))
+    )
   }
 }

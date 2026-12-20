@@ -137,7 +137,9 @@ object PurgeToken {
   final private class Impl[F[_]: Sync](key: Secret[Array[Byte]], override val maxBytes: Int)
       extends PurgeToken[F] {
 
-    private lazy val keySpec = new SecretKeySpec(key.value, Algorithm)
+    require(key.value.nonEmpty, "purge token signing key must not be empty")
+
+    private val keySpec: SecretKeySpec = new SecretKeySpec(key.value, Algorithm)
 
     def mint(
         cluster: ClusterId,
