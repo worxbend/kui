@@ -1,14 +1,17 @@
 package kui.identity.application
 
+import scala.concurrent.duration.DurationInt
+
 import cats.Functor
-import cats.effect.IO
+import cats.effect.kernel.Deferred
+import cats.effect.{IO, Ref}
 import cats.syntax.all.*
 
 import kui.identity.application.IdentityFixtures.*
 import kui.identity.domain.{AuthMode, Credentials, UpdateFailure, UpdateRefused, UserDirectory, UserRecord}
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError}
 import kui.kernel.{RoleName, Secret, UserName}
-import kui.security.audit.{AuthenticationEvent, MutationOutcome}
+import kui.security.audit.{AuthAuditSink, AuthenticationEvent, AuthenticationRecord, MutationOutcome}
 import kui.security.rbac.RbacPolicy
 import kui.security.{Principal as SecurityPrincipal, PrincipalKind}
 import kui.testkit.KuiIOSuite
@@ -409,6 +412,143 @@ final class ChangePasswordUseCaseSuite extends KuiIOSuite {
           clue = s"failure=$failure"
         )
       }
+    }
+  }
+
+  test("an in-flight cancellation during password persistence records Unknown") {
+    for {
+      writeStarted <- Deferred[IO, Unit]
+      blockingUsers = new UserDirectory[IO] {
+        def find(username: String): IO[Option[UserRecord]] =
+          IO.pure(Option.when(username.equalsIgnoreCase(Ada.value))(account(mustChangePassword = true)))
+        def update(record: UserRecord): IO[Either[UpdateRefused, Unit]] =
+          writeStarted.complete(()) >> IO.never
+      }
+      audit <- RecordingAudit.make
+      hasher <- FakeHasher.make
+      challenges <- SingleUseTokens.make[IO, UserName]()
+      logger <- FakeStructuredLogger[IO]
+      config = formConfig()
+      login = new LoginUseCase[IO](config, blockingUsers, hasher, challenges, audit, logger)
+      change = new ChangePasswordUseCase[IO](config, blockingUsers, hasher, challenges, audit)
+      first <- login(Credentials("ada", Secret("correct horse battery staple")))
+      running <- change(challengeFrom(first), Secret("a much longer new password")).start
+      _ <- writeStarted.get
+      _ <- running.cancel
+      outcome <- running.join
+      entries <- audit.entries.get
+    } yield {
+      assert(outcome.isCanceled, s"expected canceled fiber, got $outcome")
+      assertEquals(
+        entries.filter(_.event == AuthenticationEvent.PasswordChange).map(_.outcome),
+        List(MutationOutcome.Unknown)
+      )
+    }
+  }
+
+  test("a cancellation requested while recording a succeeded password change still records Succeeded once") {
+    for {
+      auditStarted <- Deferred[IO, Unit]
+      releaseAudit <- Deferred[IO, Unit]
+      auditCanceled <- Ref.of[IO, Boolean](false)
+      records <- Ref.of[IO, List[AuthenticationRecord]](Nil)
+      users <- FakeDirectory.make(List(account(mustChangePassword = true)))
+      hasher <- FakeHasher.make
+      challenges <- SingleUseTokens.make[IO, UserName]()
+      logger <- FakeStructuredLogger[IO]
+      blockingAudit = new AuthAuditSink[IO] {
+        def record(entry: AuthenticationRecord): IO[Unit] =
+          if entry.event == AuthenticationEvent.PasswordChange then
+            (auditStarted.complete(()) >> releaseAudit.get >> records.update(_ :+ entry))
+              .onCancel(auditCanceled.set(true))
+          else records.update(_ :+ entry)
+      }
+      config = formConfig()
+      login = new LoginUseCase[IO](config, users, hasher, challenges, blockingAudit, logger)
+      change = new ChangePasswordUseCase[IO](config, users, hasher, challenges, blockingAudit)
+      first <- login(Credentials("ada", Secret("correct horse battery staple")))
+      running <- change(challengeFrom(first), Secret("a much longer new password")).start
+      _ <- auditStarted.get
+      cancelling <- running.cancel.start
+      _ <- IO.sleep(20.millis)
+      _ <- releaseAudit.complete(())
+      _ <- cancelling.joinWithNever
+      wasCanceled <- auditCanceled.get
+      entries <- records.get
+    } yield {
+      assertEquals(wasCanceled, false, "audit write must be uncancelable")
+      assertEquals(
+        entries.filter(_.event == AuthenticationEvent.PasswordChange).map(_.outcome),
+        List(MutationOutcome.Succeeded)
+      )
+    }
+  }
+
+  test("an uncaught persistence error records Failed and rethrows the original exception") {
+    val boom = new IllegalStateException("metadata store exploded")
+    val explodingUsers = new UserDirectory[IO] {
+      def find(username: String): IO[Option[UserRecord]] =
+        IO.pure(Option.when(username.equalsIgnoreCase(Ada.value))(account(mustChangePassword = true)))
+      def update(record: UserRecord): IO[Either[UpdateRefused, Unit]] =
+        IO.raiseError(boom)
+    }
+
+    for {
+      audit <- RecordingAudit.make
+      hasher <- FakeHasher.make
+      challenges <- SingleUseTokens.make[IO, UserName]()
+      logger <- FakeStructuredLogger[IO]
+      config = formConfig()
+      login = new LoginUseCase[IO](config, explodingUsers, hasher, challenges, audit, logger)
+      change = new ChangePasswordUseCase[IO](config, explodingUsers, hasher, challenges, audit)
+      first <- login(Credentials("ada", Secret("correct horse battery staple")))
+      raised <- change(challengeFrom(first), Secret("a much longer new password")).attempt
+      entries <- audit.entries.get
+    } yield {
+      assert(raised.left.exists(_ eq boom), s"expected original throwable $boom, got $raised")
+      assertEquals(
+        entries.filter(_.event == AuthenticationEvent.PasswordChange).map(_.outcome),
+        List(MutationOutcome.Failed)
+      )
+    }
+  }
+
+  test("a failing audit sink never turns a committed password change or failure into a sink error") {
+    val sinkBoom = new IllegalStateException("audit disk full")
+    val brokenAudit = new AuthAuditSink[IO] {
+      def record(entry: AuthenticationRecord): IO[Unit] =
+        if entry.event == AuthenticationEvent.PasswordChange then IO.raiseError(sinkBoom)
+        else IO.unit
+    }
+    val boom = new IllegalStateException("store failed")
+    val explodingUsers = new UserDirectory[IO] {
+      def find(username: String): IO[Option[UserRecord]] =
+        IO.pure(Option.when(username.equalsIgnoreCase(Ada.value))(account(mustChangePassword = true)))
+      def update(record: UserRecord): IO[Either[UpdateRefused, Unit]] =
+        IO.raiseError(boom)
+    }
+
+    for {
+      users <- FakeDirectory.make(List(account(mustChangePassword = true)))
+      hasher <- FakeHasher.make
+      challenges <- SingleUseTokens.make[IO, UserName]()
+      logger <- FakeStructuredLogger[IO]
+      config = formConfig()
+      login = new LoginUseCase[IO](config, users, hasher, challenges, brokenAudit, logger)
+      change = new ChangePasswordUseCase[IO](config, users, hasher, challenges, brokenAudit)
+      first <- login(Credentials("ada", Secret("correct horse battery staple")))
+      changed <- change(challengeFrom(first), Secret("a much longer new password"))
+      stored <- users.snapshot
+
+      challenges2 <- SingleUseTokens.make[IO, UserName]()
+      login2 = new LoginUseCase[IO](config, explodingUsers, hasher, challenges2, brokenAudit, logger)
+      change2 = new ChangePasswordUseCase[IO](config, explodingUsers, hasher, challenges2, brokenAudit)
+      first2 <- login2(Credentials("ada", Secret("correct horse battery staple")))
+      raised <- change2(challengeFrom(first2), Secret("a much longer new password")).attempt
+    } yield {
+      assertEquals(changed, Right(()))
+      assertEquals(stored.get("ada").map(_.mustChangePassword), Some(false))
+      assert(raised.left.exists(_ eq boom), s"sink error masked persistence error: $raised")
     }
   }
 }

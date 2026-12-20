@@ -454,17 +454,51 @@ object Rbac {
       else Some(Decision.Denied(DenialReason.NoClusterAccess(id)))
   }
 
-  /** The resource gate for one access, including its fallback. */
-  @tailrec
+  /** The resource gate for one access, including its fallback.
+    *
+    * Always preserves the originally requested `access` (its resource, name and actions) for
+    * [[DenialReason.MissingActions]]. For connector-to-connect fallback, only the actions still missing after
+    * direct connector permissions are evaluated against the parent connect cluster, so partial grants split
+    * across `Resource.Connector` and `Resource.Connect` combine cleanly.
+    */
   private def resourceGate(granted: List[Permission], access: ResourceAccess): Decision = {
     val missing = missingActions(granted, access, access.actions)
 
     if missing.isEmpty then Decision.Allowed
-    else
-      access.fallback match {
-        case Some(parent) => resourceGate(granted, parent)
+    else {
+      val stillMissing = access.fallback match {
+        case Some(parent) if access.resource == Resource.Connector && parent.resource == Resource.Connect =>
+          val mappedParentActions =
+            missing.flatMap(action => action.onParentConnect.filter(parent.actions.contains))
+          val missingOnParent = missingActions(granted, parent, mappedParentActions)
+          missing.filter { action =>
+            action.onParentConnect match {
+              case Some(parentAction) if parent.actions.contains(parentAction) =>
+                missingOnParent.contains(parentAction)
+              case _ => true
+            }
+          }
+
+        case Some(parent) =>
+          if fallbackAllows(granted, parent) then Set.empty else missing
+
         case None =>
-          Decision.Denied(DenialReason.MissingActions(access.resource, access.name, missing))
+          missing
+      }
+
+      if stillMissing.isEmpty then Decision.Allowed
+      else Decision.Denied(DenialReason.MissingActions(access.resource, access.name, stillMissing))
+    }
+  }
+
+  @tailrec
+  private def fallbackAllows(granted: List[Permission], current: ResourceAccess): Boolean = {
+    val missing = missingActions(granted, current, current.actions)
+    if missing.isEmpty then true
+    else
+      current.fallback match {
+        case Some(next) => fallbackAllows(granted, next)
+        case None => false
       }
   }
 

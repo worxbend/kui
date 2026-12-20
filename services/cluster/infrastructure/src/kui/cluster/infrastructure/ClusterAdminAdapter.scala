@@ -11,7 +11,7 @@ import kui.cluster.domain as dom
 import kui.cluster.domain.{ClusterAdmin as ClusterAdminPort, ClusterProfile}
 import kui.kafka.admin as adm
 import kui.kernel.BrokerId
-import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.observability.{MetricNames, Telemetry}
 
 /** The cluster domain's `ClusterAdmin` port, satisfied by `libs/kafka`'s.
@@ -110,7 +110,15 @@ final class ClusterAdminAdapter[F[_]: Async](
     traced(profile, Operations.BrokerConfigs) { connection =>
       admin
         .brokerConfigs(connection, broker, docs)
-        .map(_.map(_.map(KafkaToDomain.configEntry).sorted))
+        .map {
+          // `libs/kafka`'s `KafkaClusterAdmin.brokerConfigs` downgrades `InvalidRequestException`,
+          // `UnknownTopicOrPartitionException`, and `ClusterAuthorizationException` to `Right(Nil)`.
+          // No live Kafka broker has zero configuration entries, so `Right(Nil)` exclusively reflects
+          // that downgrade path and becomes `Left(ApplicationError.Unsupported)` here.
+          case Right(Nil) => Left(ApplicationError.Unsupported("broker configuration"))
+          case Right(entries) => Right(entries.map(KafkaToDomain.configEntry).sorted)
+          case Left(error) => Left(error)
+        }
         .flatTap(downgradeNoted(profile, "broker configs", _))
     }
 

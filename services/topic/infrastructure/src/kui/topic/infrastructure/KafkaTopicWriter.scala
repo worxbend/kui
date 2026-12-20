@@ -249,15 +249,14 @@ object KafkaTopicWriter {
       case _: UnknownTopicOrPartitionException | _: UnknownTopicIdException =>
         topic.fold(dom.TopicError.Rejected("the topic does not exist"))(dom.TopicError.NotFound.apply)
 
-      case _: TopicAuthorizationException | _: ClusterAuthorizationException =>
+      case _: AuthorizationException =>
         dom.TopicError.Forbidden(KafkaAdminSupport.describe(unwrapped))
 
       // Before `InvalidConfigurationException` below, and it has to be: Kafka's `AuthenticationException`
-      // (parent of both SASL and SSL authentication failures) is a *subclass* of
-      // `InvalidConfigurationException`, so matching the parent first would swallow auth failures and tell
-      // an operator to fix a topic configuration key.
-      case _: SaslAuthenticationException | _: SslAuthenticationException | _: ConfigException |
-          _: KafkaClientConfigurationFailure =>
+      // (parent of SASL, SSL, unsupported-mechanism, and illegal-SASL-state authentication failures) is a
+      // *subclass* of `InvalidConfigurationException`, so matching the parent first would swallow auth
+      // failures and tell an operator to fix a topic configuration key.
+      case _: AuthenticationException | _: ConfigException | _: KafkaClientConfigurationFailure =>
         dom.TopicError.Unreachable(KafkaAdminSupport.describe(unwrapped), retryable = false)
 
       case _: TopicDeletionDisabledException =>

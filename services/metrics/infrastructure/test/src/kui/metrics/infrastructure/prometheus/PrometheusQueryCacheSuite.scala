@@ -313,6 +313,71 @@ final class PrometheusQueryCacheSuite extends CatsEffectSuite {
     }
   }
 
+  test("fresh hit refreshes LRU order and evicts the least recently used entry") {
+    val program = PrometheusQueryCache
+      .resource[IO, String, String](
+        freshTtl = 1.minute,
+        staleTtl = 2.minutes,
+        maxBytes = 1024L,
+        weigh = _.length.toLong,
+        maxEntries = 2
+      )
+      .use { stored =>
+        for {
+          _ <- stored.getOrLoad("a")(IO.pure(Right("aaa")))(transientOnly)
+          _ <- stored.getOrLoad("b")(IO.pure(Right("bbb")))(transientOnly)
+          // Touch "a" so "b" becomes LRU, then touch "a" again (already MRU fast path).
+          hitA1 <- stored.getOrLoad("a")(IO.pure(Right("reloaded-a")))(transientOnly)
+          hitA2 <- stored.getOrLoad("a")(IO.pure(Right("reloaded-a")))(transientOnly)
+          _ <- stored.getOrLoad("c")(IO.pure(Right("ccc")))(transientOnly)
+          checkA <- stored.getOrLoad("a")(IO.pure(Right("reloaded-a")))(transientOnly)
+          checkB <- stored.getOrLoad("b")(IO.pure(Right("reloaded-b")))(transientOnly)
+          stats <- stored.stats
+        } yield (hitA1, hitA2, checkA, checkB, stats)
+      }
+
+    TestControl.executeEmbed(program).map { case (hitA1, hitA2, checkA, checkB, stats) =>
+      assertEquals(hitA1.map(_.access), Right(QueryCacheAccess.Hit))
+      assertEquals(hitA2.map(_.access), Right(QueryCacheAccess.Hit))
+      assertEquals(checkA.map(_.access), Right(QueryCacheAccess.Hit))
+      assertEquals(checkB.map(_.access), Right(QueryCacheAccess.Loaded))
+      assertEquals(checkB.map(_.value), Right("reloaded-b"))
+      assertEquals(stats.entries, 2)
+      assertEquals(stats.weightBytes, 13L)
+    }
+  }
+
+  test("expiry index prunes only stale entries while keeping newer entries and same-timestamp writes") {
+    val program = cache(maxBytes = 1024L).use { stored =>
+      for {
+        // Two distinct keys written at the exact same monotonic instant.
+        _ <- stored.getOrLoad("old-1")(IO.pure(Right("1111")))(transientOnly)
+        _ <- stored.getOrLoad("old-2")(IO.pure(Right("2222")))(transientOnly)
+        _ <- IO.sleep(20.seconds)
+        _ <- stored.getOrLoad("newer")(IO.pure(Right("33333")))(transientOnly)
+        _ <- IO.sleep(11.seconds)
+        // t = 31s: old-1 and old-2 exceeded staleTtl (30s); newer is 11s old (stale-eligible, not expired).
+        newerStale <- stored.getOrLoad("newer")(IO.pure(Left(transient)))(transientOnly)
+        statsAfterPartial <- stored.stats
+        _ <- IO.sleep(20.seconds)
+        // t = 51s: newer also exceeded staleTtl.
+        newerExpired <- stored.getOrLoad("newer")(IO.pure(Left(transient)))(transientOnly)
+        statsAfterAll <- stored.stats
+      } yield (newerStale, statsAfterPartial, newerExpired, statsAfterAll)
+    }
+
+    TestControl.executeEmbed(program).map {
+      case (newerStale, statsAfterPartial, newerExpired, statsAfterAll) =>
+        assertEquals(newerStale.map(_.freshness), Right(QueryCacheFreshness.Stale))
+        assertEquals(newerStale.map(_.value), Right("33333"))
+        assertEquals(statsAfterPartial.entries, 1)
+        assertEquals(statsAfterPartial.weightBytes, 5L)
+        assertEquals(newerExpired, Left(transient))
+        assertEquals(statsAfterAll.entries, 0)
+        assertEquals(statsAfterAll.weightBytes, 0L)
+    }
+  }
+
   test("entry count is a hard bound") {
     val program = PrometheusQueryCache
       .resource[IO, Int, String](1.hour, 2.hours, maxBytes = 4096L, _ => 1L)

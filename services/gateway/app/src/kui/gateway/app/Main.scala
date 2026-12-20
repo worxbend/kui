@@ -1,12 +1,14 @@
 package kui.gateway.app
 
+import scala.concurrent.duration.FiniteDuration
+
 import cats.effect.kernel.{Clock, Resource}
 import cats.effect.{ExitCode, IO, IOApp}
 import org.typelevel.log4cats.StructuredLogger
 
 import kui.config.{ConfigErrors, KuiConfig, KuiConfigSource, UrlPolicy}
 import kui.gateway.api.GatewayApi
-import kui.http.KuiServer
+import kui.http.{KuiServer, ServiceMain}
 import kui.observability.{KuiLogger, LogbackSelection, Telemetry}
 import kui.security.PrincipalCodec
 
@@ -109,9 +111,27 @@ object Main extends IOApp {
       _ <- Resource.eval(GatewayWiring.startupLog[IO](logger, config, startedAt))
       codec <- principals
       telemetry <- Telemetry.resource[IO](GatewayApi.ServiceName, config.telemetry)
-      gateway <- GatewayWiring.make[IO](config, telemetry, logger, codec)
-      binding <- KuiServer.resource[IO](config.server, gateway.routes, gateway.interceptors, logger)
+      binding <- serverWithTelemetry(config, telemetry, logger, codec)
     } yield binding
+
+  private[app] def serverWithTelemetry(
+      config: GatewayServiceConfig,
+      telemetry: Telemetry[IO],
+      logger: StructuredLogger[IO],
+      codec: PrincipalCodec[IO],
+      drainTimeout: FiniteDuration = ServiceMain.DrainTimeout
+  ): Resource[IO, KuiServer.ServerBinding] =
+    ServiceMain.serveWithTelemetry(
+      GatewayApi.ServiceName,
+      config.server,
+      telemetry,
+      logger,
+      drainTimeout
+    ) { (tel, tracedLogger) =>
+      GatewayWiring
+        .make[IO](config, tel, tracedLogger, codec)
+        .map(gateway => ServiceMain.Serving(gateway.routes, gateway.interceptors))
+    }
 
   /** Every problem at once, on standard error, with a non-zero exit.
     *
@@ -121,8 +141,8 @@ object Main extends IOApp {
     * format was going to be.
     */
   private def reportConfigProblems(errors: ConfigErrors): IO[ExitCode] =
-    refuseToStart(s"kui-gateway cannot start; the configuration has problems:\n${errors.render}")
+    ServiceMain.refuseToStart(ServiceMain.configProblems(GatewayApi.ServiceName, errors))
 
   private def refuseToStart(message: String): IO[ExitCode] =
-    IO.consoleForIO.errorln(message).as(ExitCode.Error)
+    ServiceMain.refuseToStart(message)
 }

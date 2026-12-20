@@ -16,6 +16,7 @@ import org.apache.kafka.clients.admin.{
   DescribeTopicsResult,
   KuiMessageAdminResults,
   ListOffsetsResult,
+  OffsetSpec,
   TopicDescription
 }
 import org.apache.kafka.common.config.ConfigResource
@@ -31,9 +32,9 @@ import kui.kernel.cluster.{
   ClusterConnection,
   ClusterSecurity
 }
-import kui.kernel.error.{InfrastructureError, KuiError}
+import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, Offset, PartitionId, TopicName}
-import kui.message.domain.PurgeResult
+import kui.message.domain.{PlannedPurge, PurgeResult}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -94,31 +95,35 @@ final class KafkaRecordDeleterSuite extends KuiIOSuite {
       ).asJava
     )
 
-  /** `listOffsets` answering `earliest` as 0 and `latest` as 100 for whatever it is asked about, and
-    * remembering which partitions those were.
-    *
-    * The record of what was asked is the point of the first case: a leaderless partition that reaches a
-    * `listOffsets` does not fail the call, it makes the AdminClient retry metadata quietly until
-    * `default.api.timeout.ms` runs out — a millisecond call turned into a minute of nothing, exactly while a
-    * broker is down and the screen matters most.
+  /** `listOffsets` answering each partition's configured `(earliest, latest)` offsets by inspecting the
+    * `OffsetSpec` value inside the request map, and remembering which partitions were asked about.
     */
-  private def offsetsFor(spec: String, asked: AtomicReference[List[TopicPartition]])(
-      request: java.util.Map[?, ?]
-  ): ListOffsetsResult = {
-    val partitions = request.keySet.asScala.toList.collect { case p: TopicPartition => p }
-    val _ = asked.updateAndGet(_ ++ partitions)
+  private def offsetsFor(
+      bounds: Map[Int, (Long, Long)],
+      asked: AtomicReference[List[TopicPartition]]
+  )(request: java.util.Map[?, ?]): ListOffsetsResult = {
+    val entries = request.entrySet.asScala.toList
+      .collect { case entry =>
+        (entry.getKey, entry.getValue)
+      }
+      .collect { case (tp: TopicPartition, spec: OffsetSpec) =>
+        (tp, spec)
+      }
+    val _ = asked.updateAndGet(_ ++ entries.map(_._1))
 
     new ListOffsetsResult(
-      partitions
-        .map(p =>
-          p -> KafkaFuture.completedFuture(
-            new ListOffsetsResult.ListOffsetsResultInfo(
-              if spec == "earliest" then 0L else 100L,
-              0L,
-              java.util.Optional.empty[Integer]
-            )
+      entries
+        .map { case (tp, spec) =>
+          val pair = bounds.getOrElse(tp.partition, (0L, 100L))
+          val offset = spec match {
+            case _: OffsetSpec.EarliestSpec => pair._1
+            case _: OffsetSpec.LatestSpec => pair._2
+            case other => throw new IllegalArgumentException(s"unexpected OffsetSpec: $other")
+          }
+          tp -> KafkaFuture.completedFuture(
+            new ListOffsetsResult.ListOffsetsResultInfo(offset, 0L, java.util.Optional.empty[Integer])
           )
-        )
+        }
         .toMap
         .asJava
     )
@@ -137,15 +142,61 @@ final class KafkaRecordDeleterSuite extends KuiIOSuite {
       unknown <- deleterOver(admin(Uuid.ZERO_UUID)).flatMap(_.topicId(cluster, orders))
     } yield {
       assertEquals(known, Right(identity.toString))
-      assert(unknown.isLeft)
+      assertEquals(unknown.left.map(_.code), Left(ErrorCode.InvalidState))
     }
+  }
+
+  test("healthy multi-partition watermarks resolves earliest and latest offsets per partition") {
+    val asked = new AtomicReference[List[TopicPartition]](Nil)
+    val bounds = Map(0 -> (10L, 100L), 1 -> (50L, 50L), 2 -> (0L, 250L))
+    val admin = StubAdmin {
+      case ("describeTopics", (_: TopicCollection.TopicNameCollection) :: _) =>
+        described(List(partition(0, broker), partition(1, broker), partition(2, broker)))
+      case ("listOffsets", (request: java.util.Map[?, ?]) :: _) =>
+        offsetsFor(bounds, asked)(request)
+    }
+
+    for {
+      deleter <- deleterOver(admin)
+      plan <- deleter.watermarks(cluster, orders)
+    } yield {
+      assertEquals(
+        plan,
+        Right(
+          List(
+            PlannedPurge(PartitionId.unsafe(0), Offset.unsafe(10L), Offset.unsafe(100L)),
+            PlannedPurge(PartitionId.unsafe(1), Offset.unsafe(50L), Offset.unsafe(50L)),
+            PlannedPurge(PartitionId.unsafe(2), Offset.unsafe(0L), Offset.unsafe(250L))
+          )
+        )
+      )
+      assertEquals(asked.get.map(_.partition).distinct.sorted, List(0, 1, 2))
+    }
+  }
+
+  test("inverted watermarks where latest is below earliest fail closed with InvalidState") {
+    val asked = new AtomicReference[List[TopicPartition]](Nil)
+    val bounds = Map(0 -> (0L, 10L), 1 -> (25L, 10L))
+    val admin = StubAdmin {
+      case ("describeTopics", (_: TopicCollection.TopicNameCollection) :: _) =>
+        described(List(partition(0, broker), partition(1, broker)))
+      case ("listOffsets", (request: java.util.Map[?, ?]) :: _) =>
+        offsetsFor(bounds, asked)(request)
+    }
+
+    for {
+      deleter <- deleterOver(admin)
+      plan <- deleter.watermarks(cluster, orders)
+    } yield assertEquals(plan.left.map(_.code), Left(ErrorCode.InvalidState))
   }
 
   test("a fully leaderless topic is unavailable, not an empty purge") {
     val admin = StubAdmin { case ("describeTopics", (_: TopicCollection.TopicNameCollection) :: _) =>
       described(List(partition(0, Node.noNode)))
     }
-    deleterOver(admin).flatMap(_.watermarks(cluster, orders)).map(result => assert(result.isLeft))
+    deleterOver(admin)
+      .flatMap(_.watermarks(cluster, orders))
+      .map(result => assertEquals(result.left.map(_.code), Left(ErrorCode.InvalidState)))
   }
 
   test("missing partition offset results reject the whole plan") {
@@ -155,7 +206,9 @@ final class KafkaRecordDeleterSuite extends KuiIOSuite {
       case ("listOffsets", _) =>
         new ListOffsetsResult(java.util.Collections.emptyMap())
     }
-    deleterOver(admin).flatMap(_.watermarks(cluster, orders)).map(result => assert(result.isLeft))
+    deleterOver(admin)
+      .flatMap(_.watermarks(cluster, orders))
+      .map(result => assertEquals(result.left.map(_.code), Left(ErrorCode.InvalidState)))
   }
 
   test("a partition with no leader refuses the whole purge plan without looking up offsets") {
@@ -178,15 +231,15 @@ final class KafkaRecordDeleterSuite extends KuiIOSuite {
       case ("describeTopics", (_: TopicCollection.TopicNameCollection) :: _) =>
         described(List(partition(0, broker), partition(1, null), partition(2, Node.noNode)))
 
-      case ("listOffsets", (request: java.util.Map[?, ?]) :: rest) =>
-        offsetsFor(if rest.toString.contains("Earliest") then "earliest" else "latest", asked)(request)
+      case ("listOffsets", (request: java.util.Map[?, ?]) :: _) =>
+        offsetsFor(Map.empty, asked)(request)
     }
 
     for {
       deleter <- deleterOver(admin)
       plan <- deleter.watermarks(cluster, orders)
     } yield {
-      assert(plan.isLeft, "an incomplete plan must not become an approved partial deletion")
+      assertEquals(plan.left.map(_.code), Left(ErrorCode.InvalidState))
       assertEquals(
         asked.get.map(_.partition).distinct.sorted,
         Nil,
@@ -198,11 +251,13 @@ final class KafkaRecordDeleterSuite extends KuiIOSuite {
   test("a cluster this deployment does not have is a not-found rather than a call") {
     for {
       deleter <- deleterOver(StubAdmin(PartialFunction.empty))
+      identity <- deleter.topicId(elsewhere, orders)
       plan <- deleter.watermarks(elsewhere, orders)
       deleted <- deleter.deleteBefore(elsewhere, orders, Map(PartitionId.unsafe(0) -> Offset.unsafe(1L)))
     } yield {
-      assert(plan.isLeft, plan.toString)
-      assert(deleted.isLeft, deleted.toString)
+      assertEquals(identity.left.map(_.code), Left(ErrorCode.ClusterNotFound))
+      assertEquals(plan.left.map(_.code), Left(ErrorCode.ClusterNotFound))
+      assertEquals(deleted.left.map(_.code), Left(ErrorCode.ClusterNotFound))
     }
   }
 

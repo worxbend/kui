@@ -5,6 +5,7 @@ import java.time.Instant
 import io.circe.parser.decode
 import io.circe.syntax.*
 import munit.FunSuite
+import sttp.tapir.{FieldName, Schema, SchemaType, Validator}
 
 import kui.contracts.GoldenDocuments
 import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, InfrastructureError}
@@ -205,5 +206,42 @@ final class CapabilityDtosSuite extends FunSuite {
       ReasonCode.of(DomainError.InvariantViolation("bad input")),
       ReasonCode.Unknown
     )
+  }
+
+  test("Schema[CapabilityState] declares a status discriminator and required status enum on every variant") {
+    val schema = summon[Schema[CapabilityState]]
+    val coproduct = schema.schemaType match {
+      case cp: SchemaType.SCoproduct[CapabilityState] => cp
+      case other => fail(s"expected SCoproduct for CapabilityState, got $other")
+    }
+
+    val discriminator = coproduct.discriminator.getOrElse(fail("expected SDiscriminator on CapabilityState"))
+    assertEquals(discriminator.name, FieldName("status"))
+
+    val expectedByStatus = Map(
+      "available" -> Schema.SName("kui.contracts.capability.CapabilityState.Available"),
+      "degraded" -> Schema.SName("kui.contracts.capability.CapabilityState.Degraded"),
+      "not_configured" -> Schema.SName("kui.contracts.capability.CapabilityState.NotConfigured"),
+      "unavailable" -> Schema.SName("kui.contracts.capability.CapabilityState.Unavailable")
+    )
+    assertEquals(discriminator.mapping.map((k, ref) => k -> ref.name), expectedByStatus)
+
+    val subtypeByName = coproduct.subtypes.flatMap(s => s.name.map(_ -> s)).toMap
+    expectedByStatus.foreach { (wireStatus, sname) =>
+      val sub = subtypeByName.getOrElse(sname, fail(s"missing subtype $sname"))
+      val product = sub.schemaType match {
+        case p: SchemaType.SProduct[?] => p
+        case other => fail(s"expected SProduct for $sname, got $other")
+      }
+      val statusField = product.fields
+        .find(_.name == FieldName("status"))
+        .getOrElse(fail(s"missing 'status' field on $sname"))
+      assert(!statusField.schema.isOptional, s"'status' must be required on $sname")
+      val enumValues = statusField.schema.validator match {
+        case Validator.Enumeration(values, _, _) => values.map(_.toString)
+        case other => fail(s"expected Enumeration validator for 'status' on $sname, got $other")
+      }
+      assertEquals(enumValues, List(wireStatus))
+    }
   }
 }

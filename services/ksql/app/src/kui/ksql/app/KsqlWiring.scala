@@ -3,13 +3,11 @@ package kui.ksql.app
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
 
-import cats.data.NonEmptyList
 import cats.effect.kernel.{Async, Resource}
 import cats.syntax.all.*
 import cats.{Functor, Monad, Parallel}
 import org.typelevel.log4cats.StructuredLogger
 import sttp.capabilities.fs2.Fs2Streams
-import sttp.client4.Backend
 import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.interceptor.Interceptor
 
@@ -18,7 +16,7 @@ import kui.contracts.capability.ServiceCapabilities
 import kui.http.health.ReadinessCheck
 import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.http.sse.{Sse, SseConfig}
-import kui.http.upstream.{HttpTls, UpstreamClient, UpstreamConfig}
+import kui.http.upstream.{HttpTls, UpstreamClient, UpstreamConfig, UpstreamCredentials}
 import kui.kernel.error.KuiError
 import kui.kernel.{ClusterId, PositiveInt, Secret}
 import kui.ksql.api.{KsqlApi, KsqlCapabilities}
@@ -128,11 +126,7 @@ object KsqlWiring {
     * refreshes and slow token refreshes never consume ksqlDB slots.
     */
   val TokenTransportCapacity: HttpTls.Capacity =
-    HttpTls.Capacity(
-      finite = 2,
-      streaming = 1,
-      queuedPerPool = 2
-    )
+    UpstreamCredentials.DefaultTokenTransportCapacity
 
   /** Builds everything except the listener.
     *
@@ -314,13 +308,7 @@ object KsqlWiring {
         KsqlApi.Id,
         logger
       )
-      tokenBackend <- tokenBackendFor[F](cluster, settings, policy, telemetry, logger)
-      credentials <- KsqlCredentials.fromConfig[F](
-        settings.auth,
-        tokenBackend,
-        logger,
-        settings.callTimeout
-      )
+      credentials <- credentialsFor[F](cluster, settings, policy, telemetry, logger)
       // The first URL only decides how each path is joined; which server a *call* actually goes to is the
       // resilient backend's decision, because failover may send it to the second address. A push query
       // goes to the first address and stays there, because it does not go through that backend at all —
@@ -359,39 +347,36 @@ object KsqlWiring {
       urlPolicy = policy
     )
 
-  /** The transport for an OAuth token endpoint, which is **not** the server's resilient backend.
-    *
-    * That one fails over between the ksqlDB cluster's own addresses; a token request routed to a ksqlDB
-    * because the issuer was briefly slow would be a request carrying a client secret, sent to the wrong
-    * system. It gets its own upstream client and its own dedicated connection pool
-    * ([[TokenTransportCapacity]]), so stalled ksqlDB requests can never starve an OAuth refresh.
-    *
-    * `None` for the two mechanisms that need no issuer, so a deployment using basic or no authentication
-    * opens nothing.
+  /** Credentials for a ksqlDB server, using [[UpstreamCredentials.resilientResource]] for OAuth so the token
+    * issuer owns its own finite pool and single-endpoint [[UpstreamClient]] (never failing over a client
+    * secret onto a ksqlDB server).
     */
-  private def tokenBackendFor[F[_]: Async](
+  private def credentialsFor[F[_]: Async](
       cluster: ClusterId,
       settings: KsqlSettings,
       policy: UrlPolicy,
       telemetry: Telemetry[F],
       logger: StructuredLogger[F]
-  ): Resource[F, Option[Backend[F]]] =
+  ): Resource[F, KsqlCredentials[F]] =
     settings.auth match {
-      case UpstreamAuthConfig.OAuth(endpoint, _, _, _) =>
-        HttpTls
-          .resource[F](HttpTlsConfig.Default, policy, TokenTransportCapacity)
-          .flatMap(tokenTransport =>
-            UpstreamClient
-              .resource[F](
-                tokenUpstreamConfig(cluster, settings, endpoint, policy),
-                tokenTransport,
-                telemetry,
-                KsqlApi.Id,
-                logger
-              )
-              .map(client => Some(client.backend))
+      case oauth @ UpstreamAuthConfig.OAuth(endpoint, _, _, _) =>
+        val tokenConfig = tokenUpstreamConfig(cluster, settings, endpoint, policy)
+        UpstreamCredentials
+          .resilientResource[F](
+            config = oauth,
+            upstreamName = tokenConfig.name,
+            telemetry = telemetry,
+            serviceName = KsqlApi.Id,
+            logger = logger,
+            settings = UpstreamCredentials.Settings(requestTimeout = tokenConfig.callTimeout),
+            policy = tokenConfig.urlPolicy,
+            maxConcurrent = tokenConfig.maxConcurrent.value,
+            maxQueued = TokenTransportCapacity.queuedPerPool,
+            maxRetries = tokenConfig.maxRetries
           )
-      case _ => Resource.pure(None)
+          .map(KsqlCredentials.fromOAuth[F](_, logger))
+      case other =>
+        KsqlCredentials.fromConfig[F](other, None, logger, settings.callTimeout)
     }
 
   /** The token endpoint's own upstream, as a value rather than as an expression inside a `Resource`.
@@ -407,15 +392,15 @@ object KsqlWiring {
       endpoint: SafeUrl,
       policy: UrlPolicy
   ): UpstreamConfig =
-    UpstreamConfig(
-      name = s"${KsqlCredentials.TokenUpstreamName}.${cluster.value}",
-      urls = NonEmptyList.one(endpoint),
+    UpstreamCredentials.tokenUpstreamConfig(
+      upstreamName = s"${KsqlCredentials.TokenUpstreamName}.${cluster.value}",
+      endpoint = endpoint,
       callTimeout = settings.callTimeout,
+      policy = policy,
       maxConcurrent = PositiveInt.unsafe(TokenTransportCapacity.finite),
       // A token request is a POST, and a duplicate one costs an extra token rather than an extra side
       // effect: issuers treat client-credentials grants as repeatable.
-      maxRetries = 1,
-      urlPolicy = policy
+      maxRetries = 1
     )
 
   /** The key plan tokens are signed with: the configured one, or a fresh one for this process.

@@ -4,10 +4,19 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
 import java.util.Comparator
 
-import cats.effect.{IO, Resource}
+import scala.concurrent.duration.DurationInt
 
-import kui.config.UrlPolicy
+import cats.effect.{IO, Resource}
+import cats.syntax.all.*
+import sttp.client4.httpclient.fs2.HttpClientFs2Backend
+import sttp.client4.{asStringAlways, basicRequest}
+import sttp.model.Uri
+
+import kui.config.{KuiConfig, ServerConfig, TelemetryConfig, UrlPolicy}
+import kui.kernel.{Host, Port}
+import kui.observability.{ContextKeys, Telemetry}
 import kui.testkit.KuiIOSuite
+import kui.testkit.fakes.FakeStructuredLogger
 
 /** Verifies that all-in-one config loading honors `KUI_ALLOW_PRIVATE_UPSTREAMS` while preserving
   * `UrlPolicy.Strict` when unset, matching `ServiceMain.run` and `gateway.app.Main.loadConfig`.
@@ -106,6 +115,54 @@ final class AllInOneConfigSuite extends KuiIOSuite {
             Some("https://registry.example.com")
           )
         }
+    }
+  }
+
+  test("AllInOne.serverWithTelemetry wraps logger with spanAware (trace_id/span_id) and logs drainMs") {
+    val loaded = KuiConfig.Default.copy(
+      server = ServerConfig(Host.unsafe("localhost"), Port.unsafe(0), "/")
+    )
+    val config = AllInOneConfig.from(loaded)
+
+    Telemetry.resource[IO](AllInOne.ServiceName, TelemetryConfig.Default).use { telemetry =>
+      for {
+        logger <- FakeStructuredLogger[IO]
+        response <- (
+          AllInOne.serverWithTelemetry(
+            config = config,
+            policy = UrlPolicy.Dev,
+            telemetry = telemetry,
+            logger = logger,
+            drainTimeout = 10.millis
+          ),
+          HttpClientFs2Backend.resource[IO]()
+        ).tupled.use { (binding, backend) =>
+          basicRequest
+            .get(
+              Uri.unsafeParse(s"http://localhost:${binding.port}/api/v1/clusters/local/topics?pageSize=bad")
+            )
+            .response(asStringAlways)
+            .send(backend)
+        }
+        entries <- logger.entries
+      } yield {
+        assertEquals(response.code.code, 400, response.body)
+
+        val tracedEntry = entries
+          .find(e => e.level == "warn" && e.context.contains(ContextKeys.TraceId))
+          .getOrElse(fail(s"expected a warn log entry with trace_id inside active span, got: $entries"))
+        val traceId = tracedEntry.context.getOrElse(ContextKeys.TraceId, "")
+        val spanId = tracedEntry.context.getOrElse(ContextKeys.SpanId, "")
+        assertEquals(traceId.length, 32, traceId)
+        assert(traceId.exists(_ != '0'), traceId)
+        assertEquals(spanId.length, 16, spanId)
+        assert(spanId.exists(_ != '0'), spanId)
+
+        val drainEntry = entries
+          .find(_.message.contains(s"${AllInOne.ServiceName} stopped after draining for"))
+          .getOrElse(fail(s"expected drainMs shutdown log entry, got: ${entries.map(_.message)}"))
+        assert(drainEntry.context.contains("drainMs"), drainEntry.context.toString)
+      }
     }
   }
 }

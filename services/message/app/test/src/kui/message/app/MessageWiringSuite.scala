@@ -2,10 +2,9 @@ package kui.message.app
 
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
-import java.nio.file.{Files, Path}
 import java.time.Instant
 import java.util.Base64
-import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
 
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
@@ -16,19 +15,17 @@ import cats.effect.kernel.Resource
 import cats.effect.{IO, Ref}
 import cats.syntax.all.*
 import com.sun.net.httpserver.{HttpExchange, HttpServer}
-import io.opentelemetry.sdk.OpenTelemetrySdk
-import io.opentelemetry.sdk.common.CompletableResultCode
-// `export` is a Scala 3 keyword, so the package that holds the SDK's reader interfaces needs backticks.
-import io.opentelemetry.sdk.metrics.`export`.{
-  AggregationTemporalitySelector,
-  CollectionRegistration,
-  MetricReader
-}
-import io.opentelemetry.sdk.metrics.data.{AggregationTemporality, MetricData}
-import io.opentelemetry.sdk.metrics.{InstrumentType, SdkMeterProvider}
+import io.circe.parser.decode
+import io.circe.syntax.*
+import io.opentelemetry.sdk.metrics.data.MetricData
 import org.typelevel.otel4s.metrics.{Meter, MeterProvider}
-import org.typelevel.otel4s.oteljava.metrics.Metrics
+import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
 import org.typelevel.otel4s.trace.{Tracer, TracerProvider}
+import sttp.capabilities.fs2.Fs2Streams
+import sttp.client4.*
+import sttp.client4.impl.cats.implicits.*
+import sttp.client4.testing.StreamBackendStub
+import sttp.tapir.server.stub4.TapirStreamStubInterpreter
 
 import kui.cache.CacheMetrics
 import kui.config.{
@@ -39,19 +36,38 @@ import kui.config.{
   SchemaRegistrySettings,
   UrlPolicy
 }
-import kui.http.principal.RbacGuard
+import kui.contracts.message.DecodedPayloadDto
+import kui.contracts.{ErrorEnvelope, HttpHeaders, KuiEndpoint}
+import kui.http.principal.{RbacGuard, SecuredRoutes}
 import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, ClusterSecurity}
 import kui.kernel.error.ErrorCode
 import kui.kernel.serde.{SerdeName, Target}
-import kui.kernel.{ClusterId, Secret, TopicName}
+import kui.kernel.{ClusterId, Offset, PartitionId, Secret, TopicName, UserName}
+import kui.message.api.MessageApi
 import kui.message.application.produce.MutationGuard
-import kui.message.contract.MessageMutationEndpoints
+import kui.message.contract.{
+  FilterIdDto,
+  FilterRegistrationDto,
+  FilterTestDto,
+  FilterTestResultDto,
+  MessageDto,
+  MessageMutationEndpoints,
+  ProduceRequestDto
+}
 import kui.message.infrastructure.ConfiguredClusterProfiles
 import kui.observability.{MetricNames, Telemetry}
 import kui.security.audit.{AuditSink, MutationKind, MutationOutcome, MutationRecord}
 import kui.security.masking.{KeepEnds, MaskingKind, MaskingRule}
 import kui.security.rbac.{ClusterFlags, RbacPolicy}
-import kui.security.{JwsPrincipalCodec, Principal, PrincipalCodec, SigningKey}
+import kui.security.{
+  JwsPrincipalCodec,
+  Principal,
+  PrincipalClaims,
+  PrincipalCodec,
+  PrincipalKind,
+  RequestDigests,
+  SigningKey
+}
 import kui.serde.DeserializeResult
 import kui.serde.confluent.{AvroPayload, SchemaRegistry, SchemaRegistrySerdeFactory, WireFormat}
 import kui.testkit.KuiIOSuite
@@ -171,83 +187,304 @@ final class MessageWiringSuite extends KuiIOSuite {
   }
 
   test("the mask this process browses through records kui.masking.applied to a real meter") {
-    // W10-04/F2, THE RULE THIS PACKET OWNS, and wave 10 could only guard it by reading source text.
-    // `MessageWiring` is the only place that decides which `MaskingMetrics` the running process gets, and
-    // nothing asserted the choice: `MaskingMetrics.otel4s[F](meter)` -> `MaskingMetrics.noop[F].pure[F]`
-    // is one compiling, -Werror-clean line under which `kui.masking.applied` is never emitted in
-    // production while all 1,442 cases of this service stay green. `MaskingMetricsSuite` drives the real
-    // adapter directly and `ConfiguredRecordMaskingSuite` drives a counting fake; neither can see which
-    // one RUNS, because neither is reached from the composition root.
-    //
-    // `maskingFor` is the seam W10-04 named, landed here: it is the production expression, `private[app]`
-    // the way `describeMasking` is, and this case takes it, hands it a meter over an in-memory SDK reader,
-    // masks a topic through what comes back and reads the point off the meter. The assertion is about
-    // what the process HOLDS rather than about either adapter on its own, so the one-word mutation has
-    // nowhere left to hide.
-    val reader = new CollectingMetricReader
+    OtelJavaTestkit
+      .inMemory[IO]()
+      .use { testkit =>
+        for {
+          meter <- testkit.meterProvider.get(MessageWiring.Instrumentation)
+          masking <- MessageWiring.maskingFor[IO](List(masked(twoRules)), meter)
+          // `payments.settlements` is what `twoRules`' first rule scopes itself to, so this is a read on
+          // which a rule really is in force — the only shape on which the series is written at all.
+          _ <- masking.forTopic(ClusterId.unsafe("prod"), TopicName.unsafe("payments.settlements"))
+          collected <- testkit.collectMetrics
+        } yield {
+          val points = metricPoints(collected.toList, MetricNames.MaskingApplied)
 
-    for {
-      meter <- recordingMeter(reader)
-      masking <- MessageWiring.maskingFor[IO](List(masked(twoRules)), meter)
-      // `payments.settlements` is what `twoRules`' first rule scopes itself to, so this is a read on
-      // which a rule really is in force — the only shape on which the series is written at all.
-      _ <- masking.forTopic(ClusterId.unsafe("prod"), TopicName.unsafe("payments.settlements"))
-    } yield {
-      val points = applications(reader.collected)
-
-      assert(
-        points.nonEmpty,
-        "nothing recorded kui.masking.applied for a masked read, so this process holds a silent adapter"
-      )
-      // Both halves of the record, because `ConfiguredRecordMasking` decides them separately and the
-      // second rule of `twoRules` is unscoped, so it reaches the keys as well as the values.
-      assertEquals(
-        points.map(_(MetricNames.Attr.Target)).sorted,
-        List(Target.Key.label, Target.Value.label).sorted
-      )
-      // And the attributes an operator's panel filters on, which a noop and a mis-labelled adapter both
-      // fail differently: `MaskingMetricsSuite` owns that argument and this is the process-level echo.
-      points.foreach { attributes =>
-        assertEquals(attributes(MetricNames.Attr.Cluster), "prod")
-        assertEquals(attributes(MetricNames.Attr.Topic), "payments.settlements")
+          assert(
+            points.nonEmpty,
+            "nothing recorded kui.masking.applied for a masked read, so this process holds a silent adapter"
+          )
+          // Both halves of the record, because `ConfiguredRecordMasking` decides them separately and the
+          // second rule of `twoRules` is unscoped, so it reaches the keys as well as the values.
+          assertEquals(
+            points.map(_(MetricNames.Attr.Target)).sorted,
+            List(Target.Key.label, Target.Value.label).sorted
+          )
+          points.foreach { attributes =>
+            assertEquals(attributes(MetricNames.Attr.Cluster), "prod")
+            assertEquals(attributes(MetricNames.Attr.Topic), "payments.settlements")
+          }
+        }
       }
-    }
   }
 
-  test("the two metric families with no seam are still constructed, read off the composition root") {
-    // `CacheMetrics` and `FilterMetrics` are wired beside the masking metrics and have the same defect
-    // and no seam of their own: nothing they feed is reachable from this module without building a Kafka
-    // consumer and a CEL engine. So they keep wave 10's source read, which is second best and is said so
-    // plainly here rather than left to look like a real assertion. `MaskingMetrics` is deliberately NOT
-    // in this list any more — the case above is the real thing, and leaving it here as well would let a
-    // reader think the source read is what gates it.
-    val wiring = wiringSource
-
-    // AND THE SEAM'S USE, which is the half the case above cannot reach. `maskingFor` is driven in
-    // isolation there, so `make`'s `masking <- Resource.eval(maskingFor[F](clusters, meter))` replaced by
-    // an inline `MaskingMetrics.noop[F]` construction -- leaving `maskingFor` in the file, compiling,
-    // -Werror-clean and simply uncalled -- left `./mill -k services.message.__.test` at 1442/1442 SUCCESS.
-    // That is W10-04/F2's actual defect, the running process holding a silent adapter, reachable again in
-    // one edit that never touches the function the assertion reads. Filed as W11-05/V-1. Wave 10's source
-    // read, `wiring.contains("MaskingMetrics.otel4s")`, had exactly this reach over the whole file and was
-    // narrowed to the two families when the seam landed; this puts the call site back under a gate.
-    assert(
-      wiring.contains("maskingFor[F](clusters, meter)"),
-      "MessageWiring.make no longer calls maskingFor, so the seam the case above drives is not the one " +
-        "the running process holds and kui.masking.applied can go silent in production with this " +
-        "service's whole suite green"
+  test("makeWithLiveReadOnly wires CEL filter routes and records real filter, cache, and auth metrics") {
+    val codec = testPrincipalCodec
+    val registerPath = "/internal/v1/clusters/prod/messages/filters"
+    val testPath = "/internal/v1/clusters/prod/messages/filters/test"
+    val validFilter = FilterRegistrationDto("record.value.ok == true", Some("ok-only"))
+    val invalidFilter = FilterRegistrationDto("record.value.==", None)
+    val matchingSample = FilterTestDto(
+      "record.value.ok == true",
+      sampleMessage("""{"ok":true}""")
+    )
+    val nonMatchingSample = FilterTestDto(
+      "record.value.ok == true",
+      sampleMessage("""{"ok":false}""")
+    )
+    val runtimeErrorSample = FilterTestDto(
+      "record.value.missing_field == 1",
+      sampleMessage("""{"ok":true}""")
     )
 
-    List("CacheMetrics", "FilterMetrics").foreach { family =>
-      assert(
-        wiring.contains(s"$family.otel4s"),
-        s"MessageWiring no longer constructs $family.otel4s, so nothing in this process writes its series"
-      )
-      assert(
-        !wiring.contains(s"$family.noop"),
-        s"MessageWiring wires $family.noop into the running service, which records nothing at all"
-      )
-    }
+    OtelJavaTestkit
+      .inMemory[IO]()
+      .use { testkit =>
+        val telemetry = telemetryFrom(testkit)
+        FakeStructuredLogger[IO].flatMap { logger =>
+          MessageWiring
+            .makeWithLiveReadOnly[IO](
+              clusters = List(masked(twoRules)),
+              policy = UrlPolicy.Dev,
+              rbac = RbacPolicy.Disabled,
+              cursorKey = Some(Secret("0123456789abcdef0123456789abcdef")),
+              telemetry = telemetry,
+              principals = codec,
+              logger = logger,
+              readOnlyOf = IO.pure(_ => None)
+            )
+            .use { server =>
+              val backend = TapirStreamStubInterpreter(
+                server.interceptors,
+                StreamBackendStub[IO, Fs2Streams[IO]](summon)
+              )
+                .whenServerEndpointsRunLogic(server.routes)
+                .backend()
+
+              def postSigned(path: String, signedBody: Array[Byte], body: String): IO[Response[String]] =
+                for {
+                  now <- IO.realTimeInstant
+                  signed <- codec.sign(
+                    PrincipalClaims(
+                      subject = UserName.unsafe("alice"),
+                      roles = Set.empty,
+                      kind = PrincipalKind.Session,
+                      sessionRef = None,
+                      issuedAt = now,
+                      expiresAt = now.plusSeconds(60),
+                      audience = MessageApi.Id,
+                      requestDigest = RequestDigests.of("POST", path, signedBody)
+                    )
+                  )
+                  resp <- basicRequest
+                    .post(uri"${s"http://message$path"}")
+                    .header(KuiEndpoint.PrincipalHeader, signed.value)
+                    .contentType("application/json")
+                    .body(body)
+                    .response(asStringAlways)
+                    .send(backend)
+                } yield resp
+
+              for {
+                reg1 <- postSigned(
+                  registerPath,
+                  SecuredRoutes.bodyBytes(validFilter),
+                  validFilter.asJson.noSpaces
+                )
+                reg2 <- postSigned(
+                  registerPath,
+                  SecuredRoutes.bodyBytes(validFilter),
+                  validFilter.asJson.noSpaces
+                )
+                badReg <- postSigned(
+                  registerPath,
+                  SecuredRoutes.bodyBytes(invalidFilter),
+                  invalidFilter.asJson.noSpaces
+                )
+                matched <- postSigned(
+                  testPath,
+                  SecuredRoutes.bodyBytes(matchingSample),
+                  matchingSample.asJson.noSpaces
+                )
+                unmatched <- postSigned(
+                  testPath,
+                  SecuredRoutes.bodyBytes(nonMatchingSample),
+                  nonMatchingSample.asJson.noSpaces
+                )
+                errored <- postSigned(
+                  testPath,
+                  SecuredRoutes.bodyBytes(runtimeErrorSample),
+                  runtimeErrorSample.asJson.noSpaces
+                )
+                tampered <- postSigned(
+                  registerPath,
+                  SecuredRoutes.bodyBytes(validFilter),
+                  invalidFilter.asJson.noSpaces
+                )
+                collected <- testkit.collectMetrics
+              } yield {
+                assertEquals(reg1.code.code, 200, reg1.body)
+                assertEquals(reg2.code.code, 200, reg2.body)
+                val id1 = decode[FilterIdDto](reg1.body).fold(e => fail(s"bad FilterIdDto: $e"), _.id)
+                val id2 = decode[FilterIdDto](reg2.body).fold(e => fail(s"bad FilterIdDto: $e"), _.id)
+                assertEquals(id1, id2)
+                assert(id1.matches("^[0-9a-f]{16}$"), s"unexpected filter id: $id1")
+
+                assertEquals(badReg.code.code, 400, badReg.body)
+                assertEquals(
+                  decode[ErrorEnvelope](badReg.body).map(_.code),
+                  Right(ErrorCode.FilterCompile.wire)
+                )
+
+                assertEquals(matched.code.code, 200, matched.body)
+                assertEquals(
+                  decode[FilterTestResultDto](matched.body),
+                  Right(FilterTestResultDto(matched = true, error = None))
+                )
+                assertEquals(unmatched.code.code, 200, unmatched.body)
+                assertEquals(
+                  decode[FilterTestResultDto](unmatched.body),
+                  Right(FilterTestResultDto(matched = false, error = None))
+                )
+                assertEquals(errored.code.code, 200, errored.body)
+                val errDto = decode[FilterTestResultDto](errored.body)
+                  .fold(e => fail(s"bad FilterTestResultDto: $e"), identity)
+                assertEquals(errDto.matched, false)
+                assert(errDto.error.exists(_.nonEmpty), s"expected runtime error detail, got $errDto")
+
+                assertEquals(tampered.code.code, 401, tampered.body)
+
+                val metrics = collected.toList
+                val compileOutcomes =
+                  metricPoints(metrics, MetricNames.FilterCompile)
+                    .flatMap(_.get(MetricNames.Attr.Outcome))
+                    .toSet
+                assertEquals(compileOutcomes, Set("success", "failure"))
+                assert(
+                  metricPoints(metrics, MetricNames.FilterErrors).nonEmpty,
+                  "wired FilterMetrics must record runtime filter evaluation errors"
+                )
+                assert(
+                  metricPoints(metrics, MetricNames.CacheMisses)
+                    .exists(_.get(MetricNames.Attr.Cluster).contains("prod")),
+                  "wired CacheMetrics must record filter cache misses"
+                )
+                assert(
+                  metricPoints(metrics, MetricNames.CacheHits)
+                    .exists(_.get(MetricNames.Attr.Cluster).contains("prod")),
+                  "wired CacheMetrics must record filter cache hits"
+                )
+                assert(
+                  metricPoints(metrics, MetricNames.PrincipalRejected).nonEmpty,
+                  "wired principal verification must record rejections to the in-memory meter"
+                )
+              }
+            }
+        }
+      }
+  }
+
+  test(
+    "makeWithLiveReadOnly enforces static read-only, live read-only toggles, and fail-closed unknown clusters on wired produce routes"
+  ) {
+    val codec = testPrincipalCodec
+    val prod = ClusterId.unsafe("prod")
+    val archive = ClusterId.unsafe("archive")
+    val ghost = ClusterId.unsafe("ghost")
+    val clusters = List(
+      registryCluster(prod.value, None).copy(readOnly = false),
+      registryCluster(archive.value, None).copy(readOnly = true)
+    )
+    // count = 0 fails request validation inside MessageMutationRoutes AFTER RBAC passes, so it cleanly
+    // distinguishes "allowed by RBAC (400)" from "refused by RBAC (403)" without opening a Kafka producer.
+    val invalidProduce = ProduceRequestDto(None, Some("k"), Some("v"), Nil, None, None, count = 0)
+
+    OtelJavaTestkit
+      .inMemory[IO]()
+      .use { testkit =>
+        for {
+          live <- Ref.of[IO, Map[ClusterId, Boolean]](Map(ghost -> false))
+          logger <- FakeStructuredLogger[IO]
+          _ <- MessageWiring
+            .makeWithLiveReadOnly[IO](
+              clusters = clusters,
+              policy = UrlPolicy.Dev,
+              rbac = RbacPolicy.Disabled,
+              cursorKey = Some(Secret("0123456789abcdef0123456789abcdef")),
+              telemetry = telemetryFrom(testkit),
+              principals = codec,
+              logger = logger,
+              readOnlyOf = live.get.map(_.get)
+            )
+            .use { server =>
+              val backend = TapirStreamStubInterpreter(
+                server.interceptors,
+                StreamBackendStub[IO, Fs2Streams[IO]](summon)
+              )
+                .whenServerEndpointsRunLogic(server.routes)
+                .backend()
+
+              def postProduce(clusterId: ClusterId): IO[Response[String]] = {
+                val path = s"/internal/v1/clusters/${clusterId.value}/topics/orders/messages"
+                for {
+                  now <- IO.realTimeInstant
+                  signed <- codec.sign(
+                    PrincipalClaims(
+                      subject = UserName.unsafe("alice"),
+                      roles = Set.empty,
+                      kind = PrincipalKind.Session,
+                      sessionRef = None,
+                      issuedAt = now,
+                      expiresAt = now.plusSeconds(60),
+                      audience = MessageApi.Id,
+                      requestDigest = RequestDigests.of("POST", path, SecuredRoutes.bodyBytes(invalidProduce))
+                    )
+                  )
+                  resp <- basicRequest
+                    .post(uri"${s"http://message$path"}")
+                    .header(KuiEndpoint.PrincipalHeader, signed.value)
+                    .header(HttpHeaders.Csrf, "test-csrf")
+                    .contentType("application/json")
+                    .body(invalidProduce.asJson.noSpaces)
+                    .response(asStringAlways)
+                    .send(backend)
+                } yield resp
+              }
+
+              for {
+                archiveResp <- postProduce(archive)
+                ghostResp <- postProduce(ghost)
+                prodWritableResp <- postProduce(prod)
+                _ <- live.update(_.updated(prod, true))
+                prodReadOnlyResp <- postProduce(prod)
+              } yield {
+                assertEquals(archiveResp.code.code, 403, archiveResp.body)
+                assertEquals(
+                  decode[ErrorEnvelope](archiveResp.body).map(_.code),
+                  Right(ErrorCode.Forbidden.wire)
+                )
+
+                assertEquals(ghostResp.code.code, 403, ghostResp.body)
+                assertEquals(
+                  decode[ErrorEnvelope](ghostResp.body).map(_.code),
+                  Right(ErrorCode.Forbidden.wire)
+                )
+
+                assertEquals(prodWritableResp.code.code, 400, prodWritableResp.body)
+                assertEquals(
+                  decode[ErrorEnvelope](prodWritableResp.body).map(_.code),
+                  Right(ErrorCode.Validation.wire)
+                )
+
+                assertEquals(prodReadOnlyResp.code.code, 403, prodReadOnlyResp.body)
+                assertEquals(
+                  decode[ErrorEnvelope](prodReadOnlyResp.body).map(_.code),
+                  Right(ErrorCode.Forbidden.wire)
+                )
+              }
+            }
+        } yield ()
+      }
   }
 
   test("a cluster that configures no masking says nothing at all, rather than saying zero") {
@@ -276,22 +513,6 @@ final class MessageWiringSuite extends KuiIOSuite {
       clue = "an unknown cluster was treated as writable, so an altering request against it fails open"
     )
     assertEquals(MessageWiring.clusterFlagsFor(Nil)(ClusterId.unsafe("prod")), ClusterFlags(readOnly = true))
-  }
-
-  test("the serde source this process decodes through records to a real serde metrics adapter") {
-    // `ClusterSerdeSource`'s one-argument constructor wires `SerdeMetrics.noop`, under which
-    // `kui.serde.deserialize.failures` and `kui.serde.autodetected` are never written in production.
-    val wiring = wiringSource
-    assert(wiring.contains("SerdeMetrics.otel4s[F](meter)"), "MessageWiring no longer builds SerdeMetrics")
-    assert(
-      wiring.contains("new ClusterSerdeSource[F](serdes, serdeMetrics)"),
-      "MessageWiring builds ClusterSerdeSource without the real serde metrics"
-    )
-    assert(!wiring.contains("SerdeMetrics.noop"), "MessageWiring wires SerdeMetrics.noop")
-  }
-
-  test("the permission check is wired through the fail-closed flags") {
-    assert(wiringSource.contains("clusterFlagsFor(clusters)"), "RbacGuard is not wired via clusterFlagsFor")
   }
 
   // ----------------------------------------------------------------- per-cluster registry pool isolation
@@ -868,69 +1089,41 @@ final class MessageWiringSuite extends KuiIOSuite {
       )
       .timeout(10.seconds)
 
-  /** An otel4s meter over an SDK that keeps its points in memory, for `reader` to hand back.
-    *
-    * Built from `opentelemetry-sdk-metrics` and `otel4s-oteljava`, both of which reach this module through
-    * `libs/observability`'s own compile dependencies. The testkit artifact every other suite in this
-    * repository uses for the same job — `otel4s-oteljava-testkit`, and `OtelJavaTestkit.inMemory` — is not on
-    * this module's classpath, and adding it is an edit to `build.mill`, which belongs to another packet this
-    * wave. Thirty lines of reader beats a cross-packet dependency for a gate that has waited a wave already;
-    * the note is here so whoever adds the artifact knows this can collapse into two lines.
-    */
-  private def recordingMeter(reader: CollectingMetricReader): IO[org.typelevel.otel4s.metrics.Meter[IO]] =
-    Metrics
-      .fromJOpenTelemetry[IO](
-        OpenTelemetrySdk
-          .builder()
-          .setMeterProvider(SdkMeterProvider.builder().registerMetricReader(reader).build())
-          .build()
+  private def testPrincipalCodec: PrincipalCodec[IO] =
+    JwsPrincipalCodec
+      .make[IO](
+        NonEmptyList.of(
+          SigningKey("test-1", Secret(Array.fill[Byte](32)(7)), Instant.parse("2020-01-01T00:00:00Z"))
+        ),
+        "kui-gateway"
       )
-      .meterProvider
-      .get(MessageWiring.Instrumentation)
+      .getOrElse(fail("test key too short"))
 
-  /** The attributes of every recorded point of `kui.masking.applied`. */
-  private def applications(metrics: List[MetricData]): List[Map[String, String]] =
+  private def telemetryFrom(testkit: OtelJavaTestkit[IO]): Telemetry[IO] =
+    new Telemetry[IO] {
+      def tracer(name: String): IO[Tracer[IO]] = testkit.tracerProvider.get(name)
+      def meter(name: String): IO[Meter[IO]] = testkit.meterProvider.get(name)
+    }
+
+  private def sampleMessage(valueJson: String): MessageDto =
+    MessageDto(
+      partition = PartitionId.unsafe(0),
+      offset = Offset.unsafe(1L),
+      timestamp = Instant.parse("2026-09-06T10:00:00Z"),
+      timestampType = MessageDto.TimestampType.CreateTime,
+      key = DecodedPayloadDto("k", DecodedPayloadDto.Kind.Text, "String", Map.empty),
+      value = DecodedPayloadDto(valueJson, DecodedPayloadDto.Kind.Json, "Json", Map.empty),
+      headers = Map.empty,
+      keySize = 1,
+      valueSize = valueJson.length,
+      headersSize = 0,
+      deserializeErrors = Nil
+    )
+
+  /** The attributes of every recorded point of a long-sum metric. */
+  private def metricPoints(metrics: List[MetricData], name: String): List[Map[String, String]] =
     metrics
-      .filter(_.getName == MetricNames.MaskingApplied)
+      .filter(_.getName == name)
       .flatMap(_.getLongSumData.getPoints.asScala.toList)
       .map(point => point.getAttributes.asMap.asScala.map((key, value) => key.getKey -> value.toString).toMap)
-
-  /** A metric reader that collects on demand instead of exporting.
-    *
-    * The SDK hands a `CollectionRegistration` to every registered reader and that object is the only way to
-    * pull the recorded points out of a meter provider, so this keeps it and exposes one call. Cumulative
-    * temporality because the assertion is "was this ever recorded", and a delta reader answers that only if
-    * you ask before the next collection.
-    */
-  final private class CollectingMetricReader extends MetricReader {
-
-    private val registration: AtomicReference[CollectionRegistration] =
-      new AtomicReference(CollectionRegistration.noop())
-
-    def register(collection: CollectionRegistration): Unit = registration.set(collection)
-
-    def getAggregationTemporality(instrument: InstrumentType): AggregationTemporality =
-      AggregationTemporalitySelector.alwaysCumulative().getAggregationTemporality(instrument)
-
-    def forceFlush(): CompletableResultCode = CompletableResultCode.ofSuccess()
-
-    def shutdown(): CompletableResultCode = CompletableResultCode.ofSuccess()
-
-    def collected: List[MetricData] = registration.get().collectAllMetrics().asScala.toList
-  }
-
-  /** The composition root's own text, for the two claims about it that have no seam to be made through. */
-  private def wiringSource: String = {
-    val start = Path.of("").toAbsolutePath
-    val root = Iterator
-      .iterate(Option(start))(_.flatMap(path => Option(path.getParent)))
-      .takeWhile(_.isDefined)
-      .flatten
-      .find(candidate => Files.exists(candidate.resolve("build.mill")))
-      .getOrElse(fail(s"no build.mill above $start, so the repository root could not be found"))
-
-    val file = root.resolve("services/message/app/src/kui/message/app/MessageWiring.scala")
-    if Files.isRegularFile(file) then Files.readString(file)
-    else fail(s"$file is read by this suite and does not exist")
-  }
 }

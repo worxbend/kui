@@ -1157,9 +1157,196 @@ final class HttpClusterProfilesSuite extends CatsEffectSuite {
           Stream.bracket(IO.unit)(_ => eagerFinalized.set(true)).flatMap(_ => Stream.constant(0.toByte))
         _ <- HttpClusterProfiles.releaseUnenteredBody[IO](eagerBody)
         eagerDone <- eagerFinalized.get
+
+        cededFinalized <- Ref.of[IO, Boolean](false)
+        cededBody = Stream.eval(IO.cede >> IO.cede).drain ++
+          Stream.bracket(IO.unit)(_ => cededFinalized.set(true)).flatMap(_ => Stream.never[IO])
+        _ <- HttpClusterProfiles.releaseUnenteredBody[IO](cededBody)
+        cededDone <- cededFinalized.get
       } yield {
         assertEquals(neverDone, true, "unentered infinite SSE stream finalizer must run")
         assertEquals(eagerDone, true, "unentered eager stream finalizer must run")
+        assertEquals(cededDone, true, "stream with async steps before bracket must still finalize")
+      }
+    )
+  }
+
+  test("streamOpenTimeoutRaceReleasesLateCompletingUnsafeStreamBody") {
+    TestControl.executeEmbed(
+      for {
+        bodyReleased <- Ref.of[IO, Int](0)
+        firstStream <- Ref.of[IO, Boolean](true)
+        lateBody = Stream.never[IO].onFinalize(bodyReleased.update(_ + 1))
+        fake <- fake(Behaviour.of(profile(Prod, 1L)).copy(events = Some(lateBody)))
+        // Wrap `send` itself in `uncancelable` for the first `/stream` request so `send` completes with
+        // `Outcome.Succeeded` right after the open timeout fires, exercising raced-response cleanup.
+        racingBackend = new sttp.client4.wrappers.DelegateBackend[IO, sttp.capabilities.fs2.Fs2Streams[IO]](
+          fake.backend
+        ) with sttp.client4.StreamBackend[IO, sttp.capabilities.fs2.Fs2Streams[IO]] {
+          override def send[T](
+              request: sttp.client4.GenericRequest[
+                T,
+                sttp.capabilities.fs2.Fs2Streams[IO] & sttp.capabilities.Effect[IO]
+              ]
+          ): IO[sttp.client4.Response[T]] =
+            if request.uri.path.endsWith(List("stream")) then
+              firstStream.getAndSet(false).flatMap { isFirst =>
+                if isFirst then
+                  IO.uncancelable(_ =>
+                    IO.sleep(fastConfig.requestTimeout + 50.millis) *> fake.backend.send(request)
+                  )
+                else fake.backend.send(request)
+              }
+            else fake.backend.send(request)
+        }
+        logger <- kui.testkit.fakes.FakeStructuredLogger[IO]
+        _ <- HttpClusterProfiles
+          .resource[IO](
+            BaseUri,
+            racingBackend,
+            kui.security.PrincipalCodec.inProcess[IO],
+            kui.kernel.UserName.unsafe("kui-topic-service"),
+            fastConfig,
+            Telemetry.noop[IO],
+            logger
+          )
+          .use { profiles =>
+            for {
+              _ <- IO.sleep(fastConfig.requestTimeout + 500.millis)
+              releasedAfterTimeout <- bodyReleased.get
+              _ <- fake.update(_.copy(events = silent))
+              _ <- IO.sleep(3.seconds)
+              health <- profiles.health
+            } yield {
+              assertEquals(
+                releasedAfterTimeout,
+                1,
+                "late-completing unsafe stream body must be closed exactly once on timeout race"
+              )
+              assertEquals(health.subscribed, true, "subscription must recover cleanly on subsequent attempt")
+            }
+          }
+      } yield ()
+    )
+  }
+
+  test("listClustersAndFetchProfileEnforceCatsEffectRequestTimeoutAndReleaseRefreshGate") {
+    TestControl.executeEmbed(
+      for {
+        fakeListHang <- fake(
+          Behaviour
+            .of(profile(Prod, 1L))
+            .copy(listOverride = Some(IO.never), events = silent)
+        )
+        listOutcome <- client(fakeListHang, fastConfig).use { (profiles, _) =>
+          for {
+            duringHang <- profiles.health
+            _ <- fakeListHang.update(_.copy(listOverride = None))
+            _ <- IO.sleep(fastConfig.pollInterval + 1.second)
+            afterRecovery <- (profiles.all, profiles.health).tupled
+          } yield (duringHang, afterRecovery)
+        }
+
+        fakeProfileHang <- ClusterClientFixture.fake(
+          Behaviour
+            .of(profile(Prod, 1L))
+            .copy(profileOverride = Some(IO.never), events = silent)
+        )
+        profileOutcome <- client(fakeProfileHang, fastConfig).use { (profiles, _) =>
+          for {
+            duringHang <- profiles.health
+            _ <- fakeProfileHang.update(_.copy(profileOverride = None))
+            _ <- IO.sleep(fastConfig.pollInterval + 1.second)
+            afterRecovery <- (profiles.all, profiles.health).tupled
+          } yield (duringHang, afterRecovery)
+        }
+      } yield {
+        val expectedTimeout =
+          kui.kernel.error.InfrastructureError.Timeout("cluster", fastConfig.requestTimeout.toMillis)
+
+        assertEquals(listOutcome._1.lastError, Some(expectedTimeout))
+        assertEquals(listOutcome._2._1.keySet, Set(Prod))
+        assertEquals(listOutcome._2._2.lastError, None)
+
+        assertEquals(profileOutcome._1.lastError, Some(expectedTimeout))
+        assertEquals(profileOutcome._2._1.keySet, Set(Prod))
+        assertEquals(profileOutcome._2._2.lastError, None)
+      }
+    )
+  }
+
+  test("partialProfileFailureKeepsStickyFailingSinceAndLastErrorAcrossPollsUntilRecovery") {
+    TestControl.executeEmbed(
+      for {
+        // Prod sorts before Staging ("prod-eu" < "staging"): Prod fails while Staging succeeds in the
+        // same refreshAll pass. Staging's 200/304 and listClusters's 200 must never erase Prod's failure
+        // or reset failingSince.
+        fake <- fake(
+          Behaviour
+            .of(profile(Prod, 1L), profile(Staging, 4L))
+            .copy(failingProfiles = Set(Prod), events = silent)
+        )
+        outcome <- client(fake, fastConfig).use { (profiles, _) =>
+          for {
+            initialAll <- profiles.all
+            initialHealth <- profiles.health
+            _ <- IO.sleep(3.minutes)
+            laterHealth <- profiles.health
+            // Recover Prod and verify health clears cleanly on the next poll.
+            _ <- fake.update(_.copy(failingProfiles = Set.empty))
+            _ <- IO.sleep(2.minutes)
+            recoveredAll <- profiles.all
+            recoveredHealth <- profiles.health
+          } yield (initialAll, initialHealth, laterHealth, recoveredAll, recoveredHealth)
+        }
+      } yield outcome match {
+        case (initialAll, initialHealth, laterHealth, recoveredAll, recoveredHealth) =>
+          assertEquals(initialAll.keySet, Set(Staging))
+          assert(initialHealth.lastSuccessAt.isDefined, initialHealth.toString)
+          assert(initialHealth.lastError.isDefined, initialHealth.toString)
+          assert(initialHealth.failingSince.isDefined, initialHealth.toString)
+
+          assertEquals(
+            laterHealth.failingSince,
+            initialHealth.failingSince,
+            s"failingSince must remain sticky across polls while $Prod keeps failing"
+          )
+          assert(laterHealth.lastError.isDefined, laterHealth.toString)
+          assert(
+            laterHealth.lastSuccessAt.exists(later => initialHealth.lastSuccessAt.forall(!later.isBefore(_))),
+            s"lastSuccessAt should keep advancing on healthy responses: $initialHealth -> $laterHealth"
+          )
+
+          assertEquals(recoveredAll.keySet, Set(Prod, Staging))
+          assertEquals(recoveredHealth.lastError, None)
+          assertEquals(recoveredHealth.failingSince, None)
+      }
+    )
+  }
+
+  test("removingAClusterWithPersistentFetchFailureClearsHealthOnNextPoll") {
+    TestControl.executeEmbed(
+      for {
+        fake <- fake(
+          Behaviour
+            .of(profile(Prod, 1L), profile(Staging, 4L))
+            .copy(failingProfiles = Set(Staging), events = silent)
+        )
+        outcome <- client(fake, fastConfig).use { (profiles, _) =>
+          for {
+            failingHealth <- profiles.health
+            _ <- fake.update(current =>
+              current.copy(profiles = current.profiles.removed(Staging), failingProfiles = Set.empty)
+            )
+            _ <- IO.sleep(2.minutes)
+            clearedHealth <- profiles.health
+          } yield (failingHealth, clearedHealth)
+        }
+      } yield {
+        assert(outcome._1.lastError.isDefined, outcome._1.toString)
+        assert(outcome._1.failingSince.isDefined, outcome._1.toString)
+        assertEquals(outcome._2.lastError, None)
+        assertEquals(outcome._2.failingSince, None)
       }
     )
   }

@@ -6,6 +6,8 @@ import munit.FunSuite
 import org.apache.kafka.common.config.ConfigException
 import org.apache.kafka.common.errors.{
   ClusterAuthorizationException,
+  GroupAuthorizationException,
+  IllegalSaslStateException,
   InvalidConfigurationException,
   InvalidPartitionsException,
   InvalidReplicaAssignmentException,
@@ -21,8 +23,10 @@ import org.apache.kafka.common.errors.{
   TopicAuthorizationException,
   TopicDeletionDisabledException,
   TopicExistsException,
+  TransactionalIdAuthorizationException,
   UnknownTopicIdException,
   UnknownTopicOrPartitionException,
+  UnsupportedSaslMechanismException,
   UnsupportedVersionException
 }
 
@@ -131,6 +135,14 @@ final class KafkaTopicWriterSuite extends FunSuite {
       KafkaClientConfigurationFailure(InfrastructureError.AuthFailed("kafka")),
       orders
     )
+    val unsupportedSasl = KafkaTopicWriter.writeError(
+      new UnsupportedSaslMechanismException("SCRAM-SHA-512 rejected for User:CN=svc-kui"),
+      orders
+    )
+    val illegalSasl = KafkaTopicWriter.writeError(
+      new IllegalSaslStateException("unexpected SASL handshake state for secret.internal"),
+      orders
+    )
 
     assertEquals(sasl, dom.TopicError.Unreachable("SaslAuthentication", retryable = false))
     assertEquals(ssl, dom.TopicError.Unreachable("SslAuthentication", retryable = false))
@@ -139,9 +151,29 @@ final class KafkaTopicWriterSuite extends FunSuite {
       clientConfig,
       dom.TopicError.Unreachable("KafkaClientConfigurationFailure", retryable = false)
     )
+    assertEquals(unsupportedSasl, dom.TopicError.Unreachable("UnsupportedSaslMechanism", retryable = false))
+    assertEquals(illegalSasl, dom.TopicError.Unreachable("IllegalSaslState", retryable = false))
     assert(!sasl.message.contains("svc-kui"))
     assert(!ssl.message.contains("secret"))
     assert(!config.message.contains("secret.internal"))
+    assert(!unsupportedSasl.message.contains("svc-kui"))
+    assert(!illegalSasl.message.contains("secret.internal"))
+  }
+
+  test("all AuthorizationException subclasses map to Forbidden without leaking raw text") {
+    val groupAuth = KafkaTopicWriter.writeError(
+      new GroupAuthorizationException(secretMarker),
+      orders
+    )
+    val txnAuth = KafkaTopicWriter.writeError(
+      new TransactionalIdAuthorizationException(secretMarker),
+      orders
+    )
+
+    assertEquals(groupAuth, dom.TopicError.Forbidden("GroupAuthorization"))
+    assertEquals(txnAuth, dom.TopicError.Forbidden("TransactionalIdAuthorization"))
+    assert(!groupAuth.message.contains("svc-kui"))
+    assert(!txnAuth.message.contains("kafka-1.internal"))
   }
 
   test("illegal argument failures map to Rejected rather than a retryable timeout") {

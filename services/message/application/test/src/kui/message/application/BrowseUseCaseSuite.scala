@@ -223,24 +223,26 @@ final class BrowseUseCaseSuite extends KuiIOSuite {
       direction: Direction = Direction.Forward,
       limit: Int = 50
   ): IO[String] =
-    CursorCodec
-      .hmacSha256[IO](key)
-      .encode(
-        BrowseCursor(
-          v = BrowseCursor.Version,
-          cluster = cluster,
-          topic = topic,
-          direction = direction,
-          perPartitionNext = offsets,
-          filterId = None,
-          keySerde = Some(SerdeName.String),
-          valueSerde = None,
-          limit = limit,
-          isolation = kui.kernel.browse.IsolationLevel.Default,
-          expiresAt = Instant.now().plusSeconds(600)
+    IO.realTimeInstant.flatMap { now =>
+      CursorCodec
+        .hmacSha256[IO](key)
+        .encode(
+          BrowseCursor(
+            v = BrowseCursor.Version,
+            cluster = cluster,
+            topic = topic,
+            direction = direction,
+            perPartitionNext = offsets,
+            filterId = None,
+            keySerde = Some(SerdeName.String),
+            valueSerde = None,
+            limit = limit,
+            isolation = kui.kernel.browse.IsolationLevel.Default,
+            expiresAt = now.plusSeconds(600)
+          )
         )
-      )
-      .map(_.getOrElse(fail("the cursor under test could not be signed")))
+        .map(_.getOrElse(fail("the cursor under test could not be signed")))
+    }
 
   test("a cursor resumes every partition at its own offset") {
     // The reason the seek grammar keeps a per-partition form: a continuation that could only express one
@@ -285,44 +287,60 @@ final class BrowseUseCaseSuite extends KuiIOSuite {
   }
 
   test("a cursor minted for another topic does not resume here") {
-    for {
-      cursor <- cursorFor(Map(PartitionId.unsafe(0) -> Offset.unsafe(1L)))
-      resumed <- useCase(Nil)
-        .resume(cluster, TopicName.unsafe("somewhere.else"), cursor, None, BrowseLimits.Default)
-    } yield assert(resumed.isLeft, "a cursor for another topic was accepted")
+    TestControl.executeEmbed(
+      for {
+        cursor <- cursorFor(Map(PartitionId.unsafe(0) -> Offset.unsafe(1L)))
+        resumed <- useCase(Nil)
+          .resume(cluster, TopicName.unsafe("somewhere.else"), cursor, None, BrowseLimits.Default)
+      } yield assertEquals(resumed.left.map(_.code), Left(ErrorCode.CursorInvalid))
+    )
+  }
+
+  test("an expired cursor fails with CursorExpired") {
+    TestControl.executeEmbed(
+      for {
+        cursor <- cursorFor(Map(PartitionId.unsafe(0) -> Offset.unsafe(1L)))
+        _ <- IO.sleep(601.seconds)
+        resumed <- useCase(Nil).resume(cluster, topic, cursor, None, BrowseLimits.Default)
+      } yield assertEquals(resumed.left.map(_.code), Left(ErrorCode.CursorExpired))
+    )
   }
 
   test("a cursor with an invalid filterId fails closed rather than resuming unfiltered") {
-    val signedBadFilter = CursorCodec
-      .hmacSha256[IO](key)
-      .encode(
-        BrowseCursor(
-          v = BrowseCursor.Version,
-          cluster = cluster,
-          topic = topic,
-          direction = Direction.Forward,
-          perPartitionNext = Map(PartitionId.unsafe(0) -> Offset.unsafe(1L)),
-          filterId = Some("not-a-hex-id"),
-          keySerde = None,
-          valueSerde = None,
-          limit = 50,
-          isolation = kui.kernel.browse.IsolationLevel.Default,
-          expiresAt = Instant.now().plusSeconds(600)
+    val program = for {
+      now <- IO.realTimeInstant
+      cursor <- CursorCodec
+        .hmacSha256[IO](key)
+        .encode(
+          BrowseCursor(
+            v = BrowseCursor.Version,
+            cluster = cluster,
+            topic = topic,
+            direction = Direction.Forward,
+            perPartitionNext = Map(PartitionId.unsafe(0) -> Offset.unsafe(1L)),
+            filterId = Some("not-a-hex-id"),
+            keySerde = None,
+            valueSerde = None,
+            limit = 50,
+            isolation = kui.kernel.browse.IsolationLevel.Default,
+            expiresAt = now.plusSeconds(600)
+          )
         )
-      )
-      .map(_.getOrElse(fail("the cursor under test could not be signed")))
-
-    for {
-      cursor <- signedBadFilter
+        .map(_.getOrElse(fail("the cursor under test could not be signed")))
       resumed <- useCase(Nil).resume(cluster, topic, cursor, None, BrowseLimits.Default)
-    } yield assert(resumed.isLeft, s"expected invalid filterId to fail closed, got $resumed")
+    } yield assertEquals(resumed.left.map(_.code), Left(ErrorCode.Validation))
+
+    TestControl.executeEmbed(program)
   }
 
   test("a tampered cursor is refused rather than read as if the change were absent") {
-    for {
-      cursor <- cursorFor(Map(PartitionId.unsafe(0) -> Offset.unsafe(1L)))
-      resumed <- useCase(Nil).resume(cluster, topic, cursor.dropRight(3) + "aaa", None, BrowseLimits.Default)
-    } yield assert(resumed.isLeft, "a tampered cursor was accepted")
+    TestControl.executeEmbed(
+      for {
+        cursor <- cursorFor(Map(PartitionId.unsafe(0) -> Offset.unsafe(1L)))
+        resumed <- useCase(Nil)
+          .resume(cluster, topic, cursor.dropRight(3) + "aaa", None, BrowseLimits.Default)
+      } yield assertEquals(resumed.left.map(_.code), Left(ErrorCode.CursorInvalid))
+    )
   }
 
   // -------------------------------------------------------------------------- decoding never fails

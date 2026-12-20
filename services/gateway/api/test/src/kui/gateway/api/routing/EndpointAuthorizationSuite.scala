@@ -65,6 +65,7 @@ final class EndpointAuthorizationSuite extends FunSuite {
     // with a message about the code rather than about the caller. That is the right behaviour and a
     // terrible way to find out, so the typo is caught here instead.
     val broken = guarded.flatMap { case (_, endpoint) =>
+      val declaredParams = EndpointAuthorization.pathParameters(endpoint)
       EndpointAuthorization
         .of(endpoint)
         .toList
@@ -72,14 +73,11 @@ final class EndpointAuthorizationSuite extends FunSuite {
         .collect { case requirement =>
           requirement.name match {
             case NameSource.PathParam(param) =>
-              val sample = List.fill(EndpointAuthorization.pathLength(endpoint))("x")
-              Option.when(EndpointAuthorization.pathValue(endpoint, param, sample).isEmpty)(
+              Option.when(!declaredParams.contains(param))(
                 s"${endpoint.info.name.getOrElse(endpoint.showShort)} names '$param'"
               )
             case NameSource.ConnectorPath(connectParam, connectorParam) =>
-              val sample = List.fill(EndpointAuthorization.pathLength(endpoint))("x")
-              val missing = List(connectParam, connectorParam)
-                .filter(param => EndpointAuthorization.pathValue(endpoint, param, sample).isEmpty)
+              val missing = List(connectParam, connectorParam).filterNot(declaredParams.contains)
               Option.when(missing.nonEmpty)(
                 s"${endpoint.info.name.getOrElse(endpoint.showShort)} names " +
                   missing.map(p => s"'$p'").mkString(", ")

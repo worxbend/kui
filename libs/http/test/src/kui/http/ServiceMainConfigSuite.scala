@@ -187,6 +187,71 @@ final class ServiceMainConfigSuite extends CatsEffectSuite {
     }
   }
 
+  test("serveWithTelemetry wraps logger with spanAware and logs drainMs on shutdown") {
+    val serviceName = "kui-gateway"
+    val serverConfig = ServerConfig(Host.unsafe("localhost"), Port.unsafe(0), "/")
+
+    TracesTestkit.inMemory[IO]().use { testkit =>
+      val telemetry = Telemetry.fromProviders(testkit.tracerProvider, MeterProvider.noop[IO])
+
+      for {
+        recorded <- Ref.of[IO, List[(String, Map[String, String], String)]](Nil)
+        baseLogger = recordingSelfAwareLogger(recorded)
+        responseAndSpans <- (
+          ServiceMain.serveWithTelemetry(
+            serviceName = serviceName,
+            serverConfig = serverConfig,
+            telemetry = telemetry,
+            logger = baseLogger,
+            drainTimeout = 10.millis
+          ) { (tel, tracedLogger) =>
+            Resource.eval {
+              KuiInterceptors.serverInterceptors[IO](tel, serviceName).map { interceptors =>
+                val ping = endpoint.get
+                  .name("status")
+                  .in("status")
+                  .out(stringBody)
+                  .serverLogicSuccess[IO](_ => tracedLogger.info("gateway-inside-span").as("ok"))
+                ServiceMain.Serving(
+                  routes = List(ping),
+                  interceptors = interceptors ++ ErrorInterceptor.interceptors[IO](tracedLogger)
+                )
+              }
+            }
+          },
+          HttpClientFs2Backend.resource[IO]()
+        ).tupled.use { (binding, backend) =>
+          for {
+            response <- basicRequest
+              .get(Uri.unsafeParse(s"http://localhost:${binding.port}/status"))
+              .response(asStringAlways)
+              .send(backend)
+            spans <- testkit.finishedSpans
+          } yield (response, spans)
+        }
+        entries <- recorded.get
+      } yield {
+        val (response, spans) = responseAndSpans
+        assertEquals(response.code.code, 200)
+        assertEquals(response.body, "ok")
+
+        val span = spans
+          .find(_.getName == "kui.gateway.status")
+          .getOrElse(fail(s"expected kui.gateway.status span in: ${spans.map(_.getName)}"))
+        val requestLog = entries
+          .find(_._3 == "gateway-inside-span")
+          .getOrElse(fail(s"expected gateway-inside-span log in: $entries"))
+        assertEquals(requestLog._2.get(ContextKeys.TraceId), Some(span.getTraceId))
+        assertEquals(requestLog._2.get(ContextKeys.SpanId), Some(span.getSpanId))
+
+        val drainLog = entries
+          .find(_._3.contains("kui-gateway stopped after draining for"))
+          .getOrElse(fail(s"expected drain log after server shutdown in: $entries"))
+        assert(drainLog._2.contains("drainMs"), drainLog._2.toString)
+      }
+    }
+  }
+
   private def recordingSelfAwareLogger(
       recorded: Ref[IO, List[(String, Map[String, String], String)]]
   ): SelfAwareStructuredLogger[IO] =

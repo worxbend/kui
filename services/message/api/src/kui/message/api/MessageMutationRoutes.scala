@@ -230,6 +230,16 @@ object MessageMutationRoutes {
 
   private object ResendAcc {
     val empty: ResendAcc = ResendAcc(0L, 0L, Nil, Nil, None, completed = false)
+
+    def from(dto: ResendResultDto): ResendAcc =
+      ResendAcc(
+        read = dto.read,
+        written = dto.written,
+        failuresRev = dto.failures.reverse,
+        rangeFailuresRev = dto.rangeFailures.reverse,
+        firstError = None,
+        completed = false
+      )
   }
 
   /** Preserve both per-record and whole-range failures beside writes that cannot be undone. */
@@ -237,29 +247,8 @@ object MessageMutationRoutes {
       sofar: ResendResultDto,
       request: ResendRequest,
       result: Either[KuiError, ResendResult]
-  ): ResendResultDto = result match {
-    case Right(done) =>
-      sofar.copy(
-        read = sofar.read + done.read,
-        written = sofar.written + done.produced,
-        failures = sofar.failures ++ done.failures.map(failure =>
-          ResendFailureDto(
-            request.source.partition,
-            failure.sourceOffset,
-            failure.error.code.wire,
-            failure.error.message
-          )
-        )
-      )
-    case Left(error) =>
-      sofar.copy(rangeFailures =
-        sofar.rangeFailures :+ ResendRangeFailureDto(
-          OffsetRangeDto(request.source.partition, request.source.offsets.from, request.source.offsets.until),
-          error.code.wire,
-          error.message
-        )
-      )
-  }
+  ): ResendResultDto =
+    ResendAcc.from(sofar).record(request, result).toDto(sofar.toTopic)
 
   /** The wire request as the domain's, with every rule the domain owns applied by the domain.
     *

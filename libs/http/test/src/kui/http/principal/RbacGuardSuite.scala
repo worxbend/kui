@@ -733,10 +733,12 @@ final class RbacGuardSuite extends CatsEffectSuite {
       assertEquals(liveDecision, Right(()))
       assertEquals(liveClusters, List("prod"))
 
-      // The control: the same request through the decorator `live` replaces is decided for cluster
-      // `consumer-groups` and group `app`, and refused — the misalignment, not the policy.
+      // The control: the decorator `live` replaces falls back to re-splitting the joined path, whose extra
+      // segment fails fixed-segment alignment in `EndpointAuthorization.pathValue` and fails closed before
+      // any cluster lookup — proving the lossy default still breaks legitimate `%2F` requests that `live`
+      // authorizes cleanly for `prod` and `team/app`.
       assertEquals(naiveDecision.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
-      assertEquals(naiveClusters, List("consumer-groups"))
+      assertEquals(naiveClusters, Nil)
     }
   }
 
@@ -910,6 +912,161 @@ final class RbacGuardSuite extends CatsEffectSuite {
       val readOnlyPredicate =
         readOnly.visibilityFilter(principal(reader), Cluster, Resource.Topic, Action.TopicEdit)
       assertEquals(names.filter(readOnlyPredicate), Nil)
+    }
+  }
+
+  test("Forwarding delegates all six RbacGuard methods without falling back to lossy or fail-open defaults") {
+    val rbac = RbacPolicy(
+      roles = List(
+        Role(
+          name = reader,
+          clusters = Set(Prod),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(
+              Resource.ConsumerGroup,
+              Some(ResourcePattern.compile("team/.*").getOrElse(fail("invalid regex"))),
+              Set(Action.ConsumerGroupDelete)
+            ),
+            RbacPolicy.permission(
+              Resource.Topic,
+              Some(ResourcePattern.compile("sandbox\\..*").getOrElse(fail("invalid regex"))),
+              Set(Action.TopicCreate, Action.TopicView, Action.TopicMessagesRead)
+            )
+          )
+        )
+      ),
+      defaultRole = None
+    )
+
+    FakeStructuredLogger[IO].flatMap { logger =>
+      val underlying = RbacGuard.fromPolicy[IO](rbac, _ => ClusterFlags.Writable, logger)
+      val forwarded = new RbacGuard.Forwarding[IO](underlying) {}
+
+      val segments = List("internal", "v1", "clusters", "prod", "consumer-groups", "team/app")
+      val joined = "/internal/v1/clusters/prod/consumer-groups/team/app"
+      val topicPath = s"/internal/v1/clusters/${Prod.value}/topics"
+      val topicSegments = List("internal", "v1", "clusters", Prod.value, "topics")
+
+      for {
+        authDenied <- forwarded.authorize(principal(), declared, topicPath)
+        segAllowed <- forwarded.authorizeSegments(
+          principal(reader),
+          deleteConsumerGroupEndpoint,
+          joined,
+          segments
+        )
+        bodyAllowed <- forwarded.authorizeWithBody(
+          principal(reader),
+          bodyNamedEndpoint,
+          topicPath,
+          Map("name" -> List("sandbox.orders"))
+        )
+        bodyDenied <- forwarded.authorizeWithBodySegments(
+          principal(reader),
+          bodyNamedEndpoint,
+          topicPath,
+          topicSegments,
+          Map("name" -> List("production.orders"))
+        )
+        resDenied <- forwarded.authorizeResources(
+          principal(reader),
+          Prod,
+          "track",
+          List(ResourceAccess.named(Resource.Topic, "secrets", Action.TopicMessagesRead))
+        )
+      } yield {
+        assertEquals(authDenied.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+        assertEquals(segAllowed, Right(()))
+        assertEquals(bodyAllowed, Right(()))
+        assertEquals(bodyDenied.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+        assertEquals(resDenied.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+        val filter = forwarded.visibilityFilter(principal(reader), Prod, Resource.Topic, Action.TopicView)
+        assert(filter("sandbox.orders"))
+        assert(!filter("secrets"))
+      }
+    }
+  }
+
+  test(
+    "allowWhen admits matching non-body checks and forwards non-matching and body/resource/visibility checks"
+  ) {
+    val rbac = patternPolicy("sandbox\\..*", Action.TopicCreate, Action.TopicView, Action.TopicMessagesRead)
+    val systemPrincipal = Principal(UserName.unsafe("kui-system"), Set.empty, PrincipalKind.System)
+    val topicPath = s"/internal/v1/clusters/${Cluster.value}/topics"
+    val topicSegments = List("internal", "v1", "clusters", Cluster.value, "topics")
+
+    FakeStructuredLogger[IO].flatMap { logger =>
+      val underlying = RbacGuard.fromPolicy[IO](rbac, _ => ClusterFlags.Writable, logger)
+      val guard = RbacGuard.allowWhen[IO](underlying) { (who, ep) =>
+        who.kind == PrincipalKind.System && EndpointAuthorization.of(ep).exists(_.operation == "listTopics")
+      }
+
+      for {
+        systemRead <- guard.authorize(systemPrincipal, declared, topicPath)
+        systemReadSeg <- guard.authorizeSegments(systemPrincipal, declared, topicPath, topicSegments)
+        humanReadDenied <- guard.authorizeSegments(principal(), declared, topicPath, topicSegments)
+        systemWriteDenied <- guard.authorizeSegments(systemPrincipal, altering, topicPath, topicSegments)
+        bodyDenied <- guard.authorizeWithBodySegments(
+          systemPrincipal,
+          bodyNamedEndpoint,
+          topicPath,
+          topicSegments,
+          Map("name" -> List("production.orders"))
+        )
+        resDenied <- guard.authorizeResources(
+          systemPrincipal,
+          Cluster,
+          "track",
+          List(ResourceAccess.named(Resource.Topic, "secrets", Action.TopicMessagesRead))
+        )
+      } yield {
+        assertEquals(systemRead, Right(()))
+        assertEquals(systemReadSeg, Right(()))
+        assertEquals(humanReadDenied.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+        assertEquals(systemWriteDenied.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+        assertEquals(bodyDenied.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+        assertEquals(resDenied.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+        val filter = guard.visibilityFilter(systemPrincipal, Cluster, Resource.Topic, Action.TopicView)
+        assert(!filter("sandbox.orders"))
+      }
+    }
+  }
+
+  test("cluster-scoped unnamed endpoints fail closed when clusterId cannot be resolved or is invalid") {
+    val rbac = policy(Resource.Topic, Action.TopicCreate)
+
+    FakeStructuredLogger[IO].flatMap { logger =>
+      val guard = RbacGuard.fromPolicy[IO](rbac, _ => ClusterFlags(readOnly = true), logger)
+      val disabledGuard =
+        RbacGuard.fromPolicy[IO](RbacPolicy.Disabled, _ => ClusterFlags(readOnly = true), logger)
+
+      for {
+        misaligned <- guard.authorizeSegments(
+          principal(reader),
+          altering,
+          "/internal/v1/clusters/local/extra/topics",
+          List("internal", "v1", "clusters", "local", "extra", "topics")
+        )
+        invalidCluster <- guard.authorizeSegments(
+          principal(reader),
+          altering,
+          "/internal/v1/clusters/bad cluster/topics",
+          List("internal", "v1", "clusters", "bad cluster", "topics")
+        )
+        misalignedDisabledRbac <- disabledGuard.authorizeSegments(
+          principal(reader),
+          altering,
+          "/internal/v1/clusters/local/extra/topics",
+          List("internal", "v1", "clusters", "local", "extra", "topics")
+        )
+        entries <- logger.entries
+      } yield {
+        assertEquals(misaligned.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+        assertEquals(invalidCluster.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+        assertEquals(misalignedDisabledRbac.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+        assertEquals(entries.map(_.level), List("error", "error", "error"))
+      }
     }
   }
 }

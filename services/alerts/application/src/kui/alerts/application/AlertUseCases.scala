@@ -128,8 +128,8 @@ object AlertUseCases {
               // the write, so two acknowledgements racing on one event cannot both report the count they
               // each expected to produce.
               store
-                .feedResult(cluster, principal, 0, None)
-                .map(_.map(feed => AcknowledgedAlert(acknowledged, feed.openCount)))
+                .openCountResult(cluster)
+                .map(_.map(openCount => AcknowledgedAlert(acknowledged, openCount)))
             )
           } yield answer
         }
@@ -142,7 +142,8 @@ object AlertUseCases {
       override def changeStream(
           principal: Principal,
           cluster: ClusterId
-      )(using applicative: Applicative[F]): F[Either[KuiError, Stream[F, Either[KuiError, AlertChange]]]] =
+      )(using applicative: Applicative[F]): F[Either[KuiError, Stream[F, Either[KuiError, AlertChange]]]] = {
+        val _ = principal
         applicative.map(profiles.profileOf(cluster)) {
           case Left(error) => error.asLeft[Stream[F, Either[KuiError, AlertChange]]]
           case Right(_) =>
@@ -151,10 +152,11 @@ object AlertUseCases {
               .evalMap(changed =>
                 for {
                   now <- Clock[F].realTimeInstant
-                  feed <- store.feedResult(changed, principal, 0, None)
-                } yield feed.map(answer => AlertChange(changed, answer.openCount, now))
+                  openCount <- store.openCountResult(changed)
+                } yield openCount.map(count => AlertChange(changed, count, now))
               )
               .asRight[KuiError]
         }
+      }
     }
 }

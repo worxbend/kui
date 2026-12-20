@@ -2,6 +2,9 @@ package kui.topic.application
 
 import java.time.Instant
 
+import scala.compiletime.asMatchable
+import scala.util.hashing.MurmurHash3
+
 import cats.effect.kernel.Concurrent
 import cats.syntax.all.*
 
@@ -42,11 +45,34 @@ sealed trait Fresh[+A] {
 }
 
 object Fresh {
-  final case class Live[A](value: A) extends Fresh[A]
+  given [A, B] => CanEqual[A, B] => CanEqual[Fresh[A], Fresh[B]] = CanEqual.derived
 
-  final case class FromSnapshot[A](value: A, scrapedAt: Instant, reason: String)(
+  final case class Live[+A](value: A) extends Fresh[A]
+
+  final case class FromSnapshot[+A](value: A, scrapedAt: Instant, reason: String)(
       val failure: Option[TopicError.Unreachable] = None
-  ) extends Fresh[A]
+  ) extends Fresh[A] {
+
+    override def equals(other: Any): Boolean = other.asMatchable match {
+      case that: FromSnapshot[?] =>
+        value == that.value &&
+        scrapedAt == that.scrapedAt &&
+        reason == that.reason &&
+        failure == that.failure
+      case _ => false
+    }
+
+    override def hashCode(): Int = {
+      val h1 = MurmurHash3.mix(MurmurHash3.productSeed, value.##)
+      val h2 = MurmurHash3.mix(h1, scrapedAt.##)
+      val h3 = MurmurHash3.mix(h2, reason.##)
+      val h4 = MurmurHash3.mixLast(h3, failure.##)
+      MurmurHash3.finalizeHash(h4, 4)
+    }
+
+    override def toString: String =
+      s"FromSnapshot($value,$scrapedAt,$reason,$failure)"
+  }
 
   object FromSnapshot {
 

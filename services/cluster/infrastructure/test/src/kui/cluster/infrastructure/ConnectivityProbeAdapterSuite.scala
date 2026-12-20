@@ -1,6 +1,8 @@
 package kui.cluster.infrastructure
 
 import java.net.InetAddress
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.duration.*
 
@@ -8,8 +10,16 @@ import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
 
-import kui.cluster.domain.Connectivity
+import kui.cluster.domain.{ClusterProfile, Connectivity, ProfileOrigin, ProfileVersion}
 import kui.config.UrlPolicy
+import kui.kernel.ClusterId
+import kui.kernel.cluster.{
+  AdminTuning,
+  BootstrapServers,
+  ClientProperties,
+  ClusterConnection,
+  ClusterSecurity
+}
 import kui.kernel.error.{ApplicationError, InfrastructureError}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
@@ -239,12 +249,111 @@ final class ConnectivityProbeAdapterSuite extends KuiIOSuite {
               peakOverall <- maxSeen.get
             } yield (peakWhileBlocked, peakOverall, results)
           }
-      } yield {
-        val (peakWhileBlocked, peakOverall, results) = outcome
-        assertEquals(peakWhileBlocked, 2)
-        assertEquals(peakOverall, 2)
-        assertEquals(results, List.fill(4)(Connectivity.Reachable))
+      } yield outcome match {
+        case (peakWhileBlocked, peakOverall, results) =>
+          assertEquals(peakWhileBlocked, 2)
+          assertEquals(peakOverall, 2)
+          assertEquals(results, List.fill(4)(Connectivity.Reachable))
       }
+    }
+  }
+
+  test("dnsResolutionRunsInsideConcurrencyBulkheadAndDeduplicatesHosts") {
+    val publicIp = Array(InetAddress.getByAddress(Array(93.toByte, 184.toByte, 216.toByte, 34.toByte)))
+    val activeDns = new AtomicInteger(0)
+    val maxDns = new AtomicInteger(0)
+    val totalLookups = new AtomicInteger(0)
+    val twoEntered = new CountDownLatch(2)
+    val releaseDns = new CountDownLatch(1)
+
+    val blockingResolver: String => Array[InetAddress] = _ => {
+      val _ = totalLookups.incrementAndGet()
+      val current = activeDns.incrementAndGet()
+      val _ = maxDns.accumulateAndGet(current, math.max)
+      twoEntered.countDown()
+      try {
+        releaseDns.await()
+        publicIp
+      } finally {
+        val _ = activeDns.decrementAndGet()
+      }
+    }
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      stub <- StubKafkaClusterAdmin()
+      target = TestProfiles.profile(bootstrap = "kafka.example.com:9092,kafka.example.com:9093")
+      results <- ConnectivityProbeAdapter
+        .resourceWithResolver[IO](
+          Resource.pure(stub),
+          logger,
+          maxConcurrentProbes = 2,
+          urlPolicy = UrlPolicy.Strict,
+          resolve = blockingResolver
+        )
+        .use { adapter =>
+          for {
+            fibers <- List.fill(4)(adapter.probe(target).start).sequence
+            _ <- IO.blocking(twoEntered.await())
+            // Give queued fibers a chance to reach resolve if DNS were outside the bulkhead.
+            _ <- IO.sleep(50.millis)
+            peakWhileHeld = maxDns.get()
+            _ <- IO.blocking(releaseDns.countDown())
+            verdicts <- fibers.traverse(_.joinWithNever)
+          } yield (peakWhileHeld, verdicts)
+        }
+    } yield results match {
+      case (peakWhileHeld, verdicts) =>
+        assertEquals(peakWhileHeld, 2, "DNS resolution must be bounded by maxConcurrentProbes")
+        assertEquals(maxDns.get(), 2, "peak concurrent DNS resolutions exceeded bulkhead cap")
+        // 4 probes * 1 deduplicated host per probe = 4 lookups (not 8).
+        assertEquals(totalLookups.get(), 4, "duplicate hostnames in bootstrap servers must be deduplicated")
+        assertEquals(verdicts, List.fill(4)(Connectivity.Reachable))
+    }
+  }
+
+  test("probeClampsKafkaAdminTuningTimeoutsToTheProbeDeadline") {
+    def profileWithTuning(requestTimeout: FiniteDuration, apiTimeout: FiniteDuration): ClusterProfile =
+      ClusterProfile
+        .from(
+          id = ClusterId.unsafe("clamped"),
+          displayName = "Clamped",
+          bootstrap = BootstrapServers.unsafe("broker-1:9092"),
+          security = ClusterSecurity.Plaintext,
+          properties = ClientProperties.empty,
+          admin = AdminTuning.default.copy(requestTimeout = requestTimeout, apiTimeout = apiTimeout),
+          readOnly = false,
+          colour = None,
+          version = ProfileVersion.unsafe(1L),
+          origin = ProfileOrigin.Static
+        )
+        .fold(error => throw new IllegalStateException(error.message), identity)
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      captured <- Ref.of[IO, List[ClusterConnection]](Nil)
+      recordingAdmin = new kui.kafka.admin.ClusterAdmin[IO] {
+        def describeCluster(c: ClusterConnection) =
+          captured.update(_ :+ c).as(Right(KafkaFixtures.description))
+        def version(c: ClusterConnection) = IO.pure(Right(KafkaFixtures.version))
+        def describeQuorum(c: ClusterConnection) = IO.pure(Right(None))
+        def brokerConfigs(c: ClusterConnection, b: kui.kernel.BrokerId, d: Boolean) = IO.pure(Right(Nil))
+        def describeLogDirs(c: ClusterConnection, b: Set[kui.kernel.BrokerId]) =
+          IO.pure(Right(kui.kafka.BatchResult(Map.empty, Map.empty)))
+        def capabilities(c: ClusterConnection) = IO.pure(KafkaFixtures.features)
+      }
+      adapter = new ConnectivityProbeAdapter[IO](Resource.pure(recordingAdmin), logger)
+      defaultVerdict <- adapter.probe(profileWithTuning(30.seconds, 60.seconds))
+      shortVerdict <- adapter.probe(profileWithTuning(2.seconds, 10.seconds))
+      seen <- captured.get
+    } yield {
+      assertEquals(defaultVerdict, Connectivity.Reachable)
+      assertEquals(shortVerdict, Connectivity.Reachable)
+      assertEquals(seen.size, 2)
+      assertEquals(seen.head.admin.requestTimeout, 5.seconds)
+      assertEquals(seen.head.admin.apiTimeout, 5.seconds)
+      assertEquals(seen(1).admin.requestTimeout, 2.seconds)
+      assertEquals(seen(1).admin.apiTimeout, 2.seconds)
     }
   }
 }

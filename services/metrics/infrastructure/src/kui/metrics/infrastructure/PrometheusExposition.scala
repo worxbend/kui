@@ -133,6 +133,17 @@ object PrometheusExposition {
   private val RequestLabel: String = "request"
   private val DelayedOperationLabel: String = "delayedoperation"
 
+  /** Precomputed underscore-anchored attribute tokens so hot-path scrapes avoid per-line string
+    * interpolation.
+    */
+  private val BytesInToken: String = s"_$BytesIn"
+  private val BytesOutToken: String = s"_$BytesOut"
+  private val MessagesInToken: String = s"_$MessagesIn"
+  private val TotalTimeMsToken: String = s"_$TotalTimeMs"
+  private val RequestHandlerIdleToken: String = s"_$RequestHandlerIdle"
+  private val NetworkProcessorIdleToken: String = s"_$NetworkProcessorIdle"
+  private val PurgatorySizeToken: String = s"_$PurgatorySize"
+
   /** `name{a="1",b="2"} 12.5 1699999999999` — the value's trailing timestamp is optional and unused: KUI
     * stamps a sample with the instant it asked, because an exporter's clock is not the one the axis is drawn
     * against.
@@ -161,36 +172,36 @@ object PrometheusExposition {
     * request percentiles gets a throughput chart and a latency card that says why it has nothing.
     */
   def brokerSampleAt(at: Instant, body: String): Either[String, BrokerSample] = {
-    val samples = parse(body)
-    val bytesInLines = samples.filter(sample => isThroughputRate(sample, BytesIn))
+    val acc = body.linesIterator.foldLeft(BrokerAccumulator.Empty)(accumulateLine)
 
     val sample = BrokerSample(
       at = at,
-      bytesInPerSecond = aggregateOf(bytesInLines),
-      bytesOutPerSecond = aggregateOf(samples.filter(isThroughputRate(_, BytesOut))),
-      recordsPerSecond = aggregateOf(samples.filter(isThroughputRate(_, MessagesIn))),
-      produceP99Millis = percentileOf(samples, ProduceRequest),
-      fetchP99Millis = percentileOf(samples, FetchRequest),
-      requestHandlerIdleRatio = ratioOf(samples, RequestHandlerPool, RequestHandlerIdle, rated = true),
-      networkProcessorIdleRatio = ratioOf(samples, SocketServer, NetworkProcessorIdle, rated = false),
-      purgatory = purgatoryOf(samples),
+      bytesInPerSecond = acc.bytesInPerSecond,
+      bytesOutPerSecond = acc.bytesOutPerSecond,
+      recordsPerSecond = acc.recordsPerSecond,
+      produceP99Millis = acc.produceP99Millis,
+      fetchP99Millis = acc.fetchP99Millis,
+      requestHandlerIdleRatio = acc.requestHandlerIdleRatio,
+      networkProcessorIdleRatio = acc.networkProcessorIdleRatio,
+      purgatory = acc.purgatoryReversed.reverse.sortBy(_.operation),
       // The family is present exactly when *some* `BytesInPerSec` line was served, aggregate or slice. That
       // separates "the whitelist omits this family entirely" from "the family is here and carries no topic
       // line" — which is as far as an exposition can separate anything, because a broker with no producers
       // and a ruleset with no per-topic rule serve the same bytes. Both were seen on a live broker; the
       // second fact travels as an empty list and the card's sentence names both of its causes.
-      topicBytesInPerSecond = Option.when(bytesInLines.nonEmpty)(topicsOf(bytesInLines))
+      topicBytesInPerSecond =
+        Option.when(acc.hasBytesInFamily)(acc.topicBytesInReversed.reverse.sortBy(_.topic))
     )
 
     if !sample.isEmpty then Right(sample)
-    else if samples.isEmpty then
+    else if acc.sampleCount == 0 then
       Left(
         "it carries no Prometheus samples at all, so the address is answering with something that is not " +
           "an exposition"
       )
     else
       Left(
-        s"it carries ${samples.size} samples and not one of them is a Kafka broker family this build " +
+        s"it carries ${acc.sampleCount} samples and not one of them is a Kafka broker family this build " +
           s"reads ($BytesIn, $BytesOut, $MessagesIn, $RequestMetrics, $RequestHandlerIdle, " +
           s"$NetworkProcessorIdle, $PurgatorySize); check the exporter's whitelist"
       )
@@ -198,86 +209,184 @@ object PrometheusExposition {
 
   // -----------------------------------------------------------------------------------------------
 
-  /** The broker-wide value among a family's lines, or `None`.
-    *
-    * The first match wins rather than a sum. An exporter in httpserver mode is attached to one broker's JVM
-    * and publishes each MBean attribute once; a second line matching the same family is the same number
-    * spelled the other way, which a sum would double.
-    */
-  private def aggregateOf(lines: List[PrometheusSample]): Option[Double] =
-    lines.find(sample => dimensionsOf(sample).isEmpty).map(_.value)
+  final private case class BrokerAccumulator(
+      sampleCount: Int,
+      bytesInPerSecond: Option[Double],
+      hasBytesInFamily: Boolean,
+      topicBytesInReversed: List[TopicProducer],
+      bytesOutPerSecond: Option[Double],
+      recordsPerSecond: Option[Double],
+      produceP99Millis: Option[Double],
+      fetchP99Millis: Option[Double],
+      requestHandlerIdleRatio: Option[Double],
+      networkProcessorIdleRatio: Option[Double],
+      purgatoryReversed: List[PurgatoryQueue]
+  )
 
-  /** The per-topic slices, by topic name.
-    *
-    * Sorted here and ranked by rate later, so that two exporters serving the same broker's numbers in a
-    * different line order produce the same value — which is what lets a suite assert that the two naming
-    * schemes read identically rather than merely equivalently.
-    */
-  private def topicsOf(lines: List[PrometheusSample]): List[TopicProducer] =
-    lines
-      .filter(sample => dimensionsOf(sample) == Set(TopicLabel))
-      .flatMap(sample => labelOf(sample, TopicLabel).map(topic => TopicProducer(topic, sample.value)))
-      .sortBy(_.topic)
+  private object BrokerAccumulator {
+    val Empty: BrokerAccumulator = BrokerAccumulator(
+      sampleCount = 0,
+      bytesInPerSecond = None,
+      hasBytesInFamily = false,
+      topicBytesInReversed = Nil,
+      bytesOutPerSecond = None,
+      recordsPerSecond = None,
+      produceP99Millis = None,
+      fetchP99Millis = None,
+      requestHandlerIdleRatio = None,
+      networkProcessorIdleRatio = None,
+      purgatoryReversed = Nil
+    )
+  }
 
-  private def isThroughputRate(sample: PrometheusSample, family: String): Boolean =
-    sample.name.toLowerCase(Locale.ROOT).endsWith(RateSuffix) &&
-      isAttribute(sample, BrokerTopicMetrics, family)
+  private def accumulateLine(acc: BrokerAccumulator, rawLine: String): BrokerAccumulator = {
+    val line = rawLine.trim
+    if line.isEmpty || line.startsWith("#") then acc
+    else
+      line match {
+        case Line(name, rawLabels, rawValue) =>
+          // `NaN`, `+Inf` and `-Inf` are legal exposition values and are not measurements: a JMX attribute
+          // that has not been populated since the broker started reads as `NaN`, and a counter an exporter
+          // could not read reads as `+Inf`. Charting either is the fabricated figure this product exists not
+          // to draw.
+          rawValue.toDoubleOption match {
+            case Some(value) if !value.isNaN && !value.isInfinite =>
+              val counted = acc.copy(sampleCount = acc.sampleCount + 1)
+              val nameLower = name.toLowerCase(Locale.ROOT)
+              val isRate = nameLower.endsWith(RateSuffix)
+              val maybeBrokerTopic = isRate && nameLower.contains(BrokerTopicMetrics)
+              val maybeRequest = nameLower.endsWith(P99Suffix) && nameLower.contains(RequestMetrics)
+              val maybeHandlerPool = isRate && nameLower.contains(RequestHandlerPool)
+              val maybeSocketServer = nameLower.contains(SocketServer)
+              val maybePurgatory = nameLower.contains(DelayedOperationPurgatory)
 
-  private def percentileOf(samples: List[PrometheusSample], request: String): Option[Double] =
-    samples
-      .find { sample =>
-        sample.name.toLowerCase(Locale.ROOT).endsWith(P99Suffix) &&
-        isAttribute(sample, RequestMetrics, TotalTimeMs) &&
-        dimensionsOf(sample) == Set(RequestLabel) &&
-        labelOf(sample, RequestLabel).map(_.toLowerCase(Locale.ROOT)).contains(request)
+              if !maybeBrokerTopic && !maybeRequest && !maybeHandlerPool && !maybeSocketServer &&
+                !maybePurgatory
+              then counted
+              else {
+                val labels = Option(rawLabels).fold(Map.empty[String, String])(raw =>
+                  if raw.isEmpty then Map.empty else labelsOf(raw)
+                )
+                val attrLabelLower = labelOf(labels, AttributeLabel).map(_.toLowerCase(Locale.ROOT))
+                accumulateCandidate(
+                  counted,
+                  nameLower,
+                  labels,
+                  attrLabelLower,
+                  value,
+                  maybeBrokerTopic,
+                  maybeRequest,
+                  maybeHandlerPool,
+                  maybeSocketServer,
+                  maybePurgatory
+                )
+              }
+            case _ => acc
+          }
+        case _ => acc
       }
-      .map(_.value)
+  }
 
-  private def ratioOf(
-      samples: List[PrometheusSample],
-      mbeanType: String,
-      attribute: String,
-      rated: Boolean
-  ): Option[Double] =
-    samples
-      .find { sample =>
-        (!rated || sample.name.toLowerCase(Locale.ROOT).endsWith(RateSuffix)) &&
-        isAttribute(sample, mbeanType, attribute) &&
-        dimensionsOf(sample).isEmpty
-      }
-      .map(_.value)
+  private def accumulateCandidate(
+      acc: BrokerAccumulator,
+      nameLower: String,
+      labels: Map[String, String],
+      attrLabelLower: Option[String],
+      value: Double,
+      maybeBrokerTopic: Boolean,
+      maybeRequest: Boolean,
+      maybeHandlerPool: Boolean,
+      maybeSocketServer: Boolean,
+      maybePurgatory: Boolean
+  ): BrokerAccumulator = {
+    val afterBrokerTopic =
+      if !maybeBrokerTopic then acc
+      else {
+        val afterBytesIn =
+          if matchesAttribute(nameLower, BytesInToken, BytesIn, attrLabelLower) then {
+            val nextBytesIn =
+              if acc.bytesInPerSecond.isEmpty && hasNoDimensions(labels) then Some(value)
+              else acc.bytesInPerSecond
+            val nextTopics =
+              singleDimensionValue(labels, TopicLabel).fold(acc.topicBytesInReversed)(topic =>
+                TopicProducer(topic, value) :: acc.topicBytesInReversed
+              )
+            acc.copy(
+              bytesInPerSecond = nextBytesIn,
+              hasBytesInFamily = true,
+              topicBytesInReversed = nextTopics
+            )
+          } else acc
 
-  /** Every delayed-operation queue the body carried, ordered by the broker's own name for it.
-    *
-    * Sorted rather than left in document order, so that two scrapes of the same broker put the same queue in
-    * the same place on a card. `Math.round` because a queue length is a count that arrives as a `Double`:
-    * every exposition value is a float and `PurgatorySize` has no fractional part to lose.
-    */
-  private def purgatoryOf(samples: List[PrometheusSample]): List[PurgatoryQueue] =
-    samples
-      .filter { sample =>
-        isAttribute(sample, DelayedOperationPurgatory, PurgatorySize) &&
-        dimensionsOf(sample) == Set(DelayedOperationLabel)
-      }
-      .flatMap { sample =>
-        labelOf(sample, DelayedOperationLabel)
-          .map(operation => PurgatoryQueue(operation, Math.round(sample.value)))
-      }
-      .sortBy(_.operation)
+        val afterBytesOut =
+          if afterBytesIn.bytesOutPerSecond.isEmpty &&
+            matchesAttribute(nameLower, BytesOutToken, BytesOut, attrLabelLower) &&
+            hasNoDimensions(labels)
+          then afterBytesIn.copy(bytesOutPerSecond = Some(value))
+          else afterBytesIn
 
-  /** Whether this line is the named attribute of the named MBean type, under either naming scheme.
+        if afterBytesOut.recordsPerSecond.isEmpty &&
+          matchesAttribute(nameLower, MessagesInToken, MessagesIn, attrLabelLower) &&
+          hasNoDimensions(labels)
+        then afterBytesOut.copy(recordsPerSecond = Some(value))
+        else afterBytesOut
+      }
+
+    val afterRequest =
+      if !maybeRequest ||
+        (afterBrokerTopic.produceP99Millis.isDefined && afterBrokerTopic.fetchP99Millis.isDefined) ||
+        !matchesAttribute(nameLower, TotalTimeMsToken, TotalTimeMs, attrLabelLower)
+      then afterBrokerTopic
+      else
+        singleDimensionValue(labels, RequestLabel).map(_.toLowerCase(Locale.ROOT)) match {
+          case Some(ProduceRequest) if afterBrokerTopic.produceP99Millis.isEmpty =>
+            afterBrokerTopic.copy(produceP99Millis = Some(value))
+          case Some(FetchRequest) if afterBrokerTopic.fetchP99Millis.isEmpty =>
+            afterBrokerTopic.copy(fetchP99Millis = Some(value))
+          case _ => afterBrokerTopic
+        }
+
+    val afterHandlerPool =
+      if !maybeHandlerPool ||
+        afterRequest.requestHandlerIdleRatio.isDefined ||
+        !matchesAttribute(nameLower, RequestHandlerIdleToken, RequestHandlerIdle, attrLabelLower) ||
+        !hasNoDimensions(labels)
+      then afterRequest
+      else afterRequest.copy(requestHandlerIdleRatio = Some(value))
+
+    val afterSocketServer =
+      if !maybeSocketServer ||
+        afterHandlerPool.networkProcessorIdleRatio.isDefined ||
+        !matchesAttribute(nameLower, NetworkProcessorIdleToken, NetworkProcessorIdle, attrLabelLower) ||
+        !hasNoDimensions(labels)
+      then afterHandlerPool
+      else afterHandlerPool.copy(networkProcessorIdleRatio = Some(value))
+
+    if !maybePurgatory ||
+      !matchesAttribute(nameLower, PurgatorySizeToken, PurgatorySize, attrLabelLower)
+    then afterSocketServer
+    else
+      singleDimensionValue(labels, DelayedOperationLabel).fold(afterSocketServer)(operation =>
+        afterSocketServer.copy(
+          purgatoryReversed =
+            PurgatoryQueue(operation, Math.round(value)) :: afterSocketServer.purgatoryReversed
+        )
+      )
+  }
+
+  /** Whether this line is the named attribute, under either naming scheme.
     *
     * The attribute is anchored at a `_` in the metric name, so `replicationbytesinpersec` — which is a
     * different number, and a much smaller one — cannot be read as `bytesinpersec`, and
     * `brokerrequesthandleravgidlepercent` cannot be read as `requesthandleravgidlepercent`.
     */
-  private def isAttribute(sample: PrometheusSample, mbeanType: String, attribute: String): Boolean = {
-    val name = sample.name.toLowerCase(Locale.ROOT)
-
-    name.contains(mbeanType) &&
-    (name.contains(s"_$attribute") ||
-      labelOf(sample, AttributeLabel).map(_.toLowerCase(Locale.ROOT)).contains(attribute))
-  }
+  private def matchesAttribute(
+      nameLower: String,
+      attributeToken: String,
+      attribute: String,
+      attrLabelLower: Option[String]
+  ): Boolean =
+    nameLower.contains(attributeToken) || attrLabelLower.contains(attribute)
 
   /** One label's value, whatever case the exporter spelled the key in.
     *
@@ -286,17 +395,30 @@ object PrometheusExposition {
     * operator pointing this build at their own exporter has not necessarily done so, and a key lookup that
     * matched only one spelling would silently drop a whole family for them.
     */
-  private def labelOf(sample: PrometheusSample, key: String): Option[String] =
-    sample.labels.collectFirst { case (name, value) if name.equalsIgnoreCase(key) => value }
+  private def labelOf(labels: Map[String, String], key: String): Option[String] =
+    labels.collectFirst { case (name, value) if name.equalsIgnoreCase(key) => value }
 
-  /** The labels that make this line a *slice* rather than the whole reading.
-    *
-    * `name` is excluded because it is not a dimension: an exporter with no rule file puts the MBean attribute
-    * there, and a whitelisted one puts the same word in the metric name. Everything else narrows the reading
-    * to one topic, one request kind or one delayed operation.
-    */
-  private def dimensionsOf(sample: PrometheusSample): Set[String] =
-    sample.labels.keySet.map(_.toLowerCase(Locale.ROOT)) - AttributeLabel
+  /** Whether `labels` carries no slice dimension (ignoring the non-dimensional `name` attribute label). */
+  private def hasNoDimensions(labels: Map[String, String]): Boolean =
+    labels.keysIterator.forall(_.equalsIgnoreCase(AttributeLabel))
+
+  /** The value of `dimension` if and only if it is the sole slice dimension present (ignoring `name`). */
+  private def singleDimensionValue(labels: Map[String, String], dimension: String): Option[String] = {
+    val iter = labels.iterator
+
+    @tailrec
+    def loop(found: Option[String]): Option[String] =
+      if !iter.hasNext then found
+      else {
+        val entry = iter.next()
+        val key = entry._1
+        if key.equalsIgnoreCase(AttributeLabel) then loop(found)
+        else if key.equalsIgnoreCase(dimension) then loop(if found.isDefined then found else Some(entry._2))
+        else None
+      }
+
+    loop(None)
+  }
 
   private def sampleOf(line: String): Option[PrometheusSample] =
     line match {

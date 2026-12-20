@@ -87,6 +87,41 @@ object ClusterSnapshots {
       }
     }
 
+  /** Guards a supervised refresh so an unexpected error is logged and never kills sibling steps or escapes
+    * unhandled from a `Supervisor` fiber.
+    */
+  private[application] def guardRefresh[F[_]: Async, A](
+      id: ClusterId,
+      target: String,
+      refresh: F[A],
+      logger: StructuredLogger[F]
+  ): F[Unit] =
+    refresh.void.handleErrorWith(failure =>
+      logger
+        .warn(
+          Map(
+            "service.name" -> ClusterService.Id.value,
+            "operation" -> ClusterTopologyUseCase.Operation,
+            "cluster.id" -> id.value,
+            "refresh.target" -> target
+          )
+        )(s"supervised $target refresh failed: ${failure.getClass.getName}")
+        .attempt
+        .void
+    )
+
+  /** Runs a forced partition-sweep refresh followed by a topology refresh, isolating each step so a partition
+    * sweep failure still refreshes the topology cell.
+    */
+  private[application] def runForcedRefresh[F[_]: Async](
+      id: ClusterId,
+      partitions: SnapshotCell[F, TopicSweep],
+      topology: SnapshotCell[F, ClusterTopology],
+      logger: StructuredLogger[F]
+  ): F[Unit] =
+    guardRefresh(id, "partitions", partitions.refresh, logger) >>
+      guardRefresh(id, "topology", topology.refresh, logger)
+
   val CacheName: String = "cluster.topology"
 
   val CapabilityCacheName: String = "cluster.capabilities"
@@ -141,13 +176,42 @@ object ClusterSnapshots {
       tuning: Tuning,
       logger: StructuredLogger[F]
   ): Resource[F, ClusterSnapshots[F]] =
+    resourceWith(registry, admin, metrics, tuning, logger, _ => Async[F].unit)
+
+  private[application] def resourceWith[F[_]: Async](
+      registry: ClusterRegistry[F],
+      admin: ClusterAdmin[F],
+      metrics: CacheMetrics[F],
+      tuning: Tuning,
+      logger: StructuredLogger[F],
+      beforeStart: ClusterProfile => F[Unit]
+  ): Resource[F, ClusterSnapshots[F]] =
     for {
       cells <- Resource.eval(Ref.of[F, Map[ClusterId, Entry[F]]](Map.empty))
       gate <- Resource.eval(Semaphore[F](1L))
-      impl = new Impl[F](registry, admin, metrics, tuning, logger, cells, gate)
+      impl = new Impl[F](registry, admin, metrics, tuning, logger, cells, gate, beforeStart)
       _ <- Resource.onFinalize(impl.releaseAll)
       _ <- Resource.eval(registry.snapshot.flatMap(impl.sync))
-      _ <- registry.changes.evalMap(impl.sync).compile.drain.background
+      _ <- registry.changes
+        .evalMap(snapshot =>
+          impl
+            .sync(snapshot)
+            .handleErrorWith(failure =>
+              logger
+                .warn(
+                  Map(
+                    "service.name" -> ClusterService.Id.value,
+                    "operation" -> ClusterTopologyUseCase.Operation,
+                    "registry.version" -> snapshot.version.tag
+                  )
+                )(s"failed to synchronize cluster snapshots: ${failure.getClass.getName}")
+                .attempt
+                .void
+            )
+        )
+        .compile
+        .drain
+        .background
     } yield impl
 
   /** The refresh: the ordered set of admin calls that produce one `ClusterTopology`.
@@ -281,7 +345,8 @@ object ClusterSnapshots {
       tuning: Tuning,
       logger: StructuredLogger[F],
       cells: Ref[F, Map[ClusterId, Entry[F]]],
-      gate: Semaphore[F]
+      gate: Semaphore[F],
+      beforeStart: ClusterProfile => F[Unit]
   ) extends ClusterSnapshots[F] {
 
     def topologyOf(id: ClusterId): F[Option[SnapshotCell[F, ClusterTopology]]] =
@@ -306,7 +371,7 @@ object ClusterSnapshots {
         // sweep started beside it would land a moment too late to be in the topology it was asked for.
         case Some(entry) =>
           entry.supervisor
-            .supervise(entry.partitions.refresh >> entry.topology.refresh)
+            .supervise(runForcedRefresh(id, entry.partitions, entry.topology, logger))
             .as(true)
             .recover { case _: IllegalStateException => false }
       }
@@ -328,7 +393,20 @@ object ClusterSnapshots {
             cells.update(_ -- obsolete.keySet) >>
               releaseEntries(obsolete.toList.map((id, entry) => id -> entry.release), logger)
           )
-          _ <- fresh.values.toList.traverse_(start)
+          _ <- fresh.values.toList.sortBy(_.id.value).traverse_ { profile =>
+            start(profile).handleErrorWith(failure =>
+              logger
+                .warn(
+                  Map(
+                    "service.name" -> ClusterService.Id.value,
+                    "operation" -> ClusterTopologyUseCase.Operation,
+                    "cluster.id" -> profile.id.value
+                  )
+                )(s"failed to start snapshot cells: ${failure.getClass.getName}")
+                .attempt
+                .void
+            )
+          }
         } yield ()
       }
 
@@ -357,6 +435,7 @@ object ClusterSnapshots {
       )(sweep(profile))
 
       val resource = for {
+        _ <- Resource.eval(beforeStart(profile))
         // One supervisor per cluster entry so forced refreshes and reconnect capability probes are
         // cancelled when the cluster is removed or its profile rotates. Allocated before the cells so
         // LIFO release stops periodic loops first and then cancels any in-flight supervised fibers.
@@ -463,9 +542,10 @@ object ClusterSnapshots {
               measured <- uptimeOf(uptime, now)
               _ <- wasOffline.getAndSet(false).flatMap { recovered =>
                 if recovered then
-                  entrySupervisor.supervise(capabilities.refresh).void.recover {
-                    case _: IllegalStateException => ()
-                  }
+                  entrySupervisor
+                    .supervise(guardRefresh(profile.id, "capabilities", capabilities.refresh, logger))
+                    .void
+                    .recover { case _: IllegalStateException => () }
                 else Temporal[F].unit
               }
             } yield value.copy(controllerUptime = Some(measured))

@@ -79,6 +79,30 @@ final class TopicCapabilitySuite extends munit.CatsEffectSuite {
     }
   }
 
+  test("anInitializingSnapshotWithPriorDataIsDegradedAndNotAvailable") {
+    val refreshing = Snapshot(Some(TopicSnapshot.empty(at)), SnapshotStatus.Initializing, Some(at))
+
+    assertEquals(
+      TopicCapabilityUseCase.fold(refreshing),
+      TopicCapability.Degraded("the first scrape has not finished yet", Instant.EPOCH, Some(at))
+    )
+  }
+
+  test("anOnlineSnapshotMissingValueOrTimestampIsUnavailable") {
+    val noValue: Snapshot[TopicSnapshot] = Snapshot(None, SnapshotStatus.Online, Some(at))
+    val noTimestamp: Snapshot[TopicSnapshot] =
+      Snapshot(Some(TopicSnapshot.empty(at)), SnapshotStatus.Online, None)
+
+    assertEquals(
+      TopicCapabilityUseCase.fold(noValue),
+      TopicCapability.Unavailable("the first scrape has not finished yet", Instant.EPOCH)
+    )
+    assertEquals(
+      TopicCapabilityUseCase.fold(noTimestamp),
+      TopicCapability.Unavailable("the first scrape has not finished yet", Instant.EPOCH)
+    )
+  }
+
   test("oneClustersFailureDoesNotChangeAnothersReport") {
     // DEVPLAN §10 D11, asserted. Dimming the whole Topics feature because one of two clusters is down would
     // hide a screen that works perfectly.

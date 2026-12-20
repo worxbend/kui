@@ -96,6 +96,16 @@ trait AlertStore[F[_]] {
   )(using functor: Functor[F]): F[Either[KuiError, AlertFeed]] =
     functor.map(feed(cluster, principal, limit, markRead))(Right(_))
 
+  /** Reads only the current open-event count for `cluster`, without consulting per-principal read markers or
+    * sorting a page of events.
+    *
+    * Durable and in-memory adapters override this to read their projection once without touching
+    * per-principal read markers. The default delegates to [[feedResult]] so custom implementations remain
+    * source- and binary-compatible.
+    */
+  def openCountResult(cluster: ClusterId)(using functor: Functor[F]): F[Either[KuiError, Int]] =
+    functor.map(feedResult(cluster, Principal.Anonymous, 0, None))(_.map(_.openCount))
+
   /** Closes one event as acknowledged, or says why it cannot be.
     *
     * The refusals are the store's and not the route's, because "this event is already closed" is a fact only

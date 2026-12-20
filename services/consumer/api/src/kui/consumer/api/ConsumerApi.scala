@@ -16,12 +16,11 @@ import sttp.tapir.server.interceptor.Interceptor
 import kui.consumer.application.*
 import kui.consumer.contract.{ConsumerEndpoints, ConsumerMutationEndpoints}
 import kui.contracts.capability.ServiceCapabilities
-import kui.http.ErrorInterceptor
 import kui.http.health.{HealthEndpoints, ReadinessCheck}
 import kui.http.principal.{PrincipalInterceptor, RbacGuard, RequestContext, SecuredRoutes}
 import kui.kernel.ServiceId
 import kui.kernel.error.KuiError
-import kui.observability.{KuiInterceptors, Telemetry}
+import kui.observability.Telemetry
 import kui.security.PrincipalCodec
 
 /** Everything `kui-consumer-service` serves, and the one place a typed failure becomes an HTTP response.
@@ -82,20 +81,15 @@ object ConsumerApi {
       ConsumerMutationRoutes[F](reset, deleteGroup, deleteOffsets, snapshots, secured)
   }
 
-  /** The cross-cutting chain, outermost first, in the order `libs/http`'s server wants it and the topic
-    * service already uses: principal, then instrumentation, then error translation innermost.
+  /** The cross-cutting chain, outermost first, composed by [[PrincipalInterceptor.serviceInterceptors]]:
+    * instrumentation, then principal decode failure handling, then error translation innermost.
     */
   def interceptors[F[_]: Async](
       telemetry: Telemetry[F],
       rejections: Counter[F, Long],
       logger: StructuredLogger[F]
   ): F[List[Interceptor[F]]] =
-    KuiInterceptors
-      .serverInterceptors[F](telemetry, ServiceName)
-      .map(instrumentation =>
-        PrincipalInterceptor.interceptor[F](logger, rejections) ::
-          instrumentation ++ ErrorInterceptor.interceptors[F](logger)
-      )
+    PrincipalInterceptor.serviceInterceptors[F](telemetry, ServiceName, rejections, logger)
 
   // -----------------------------------------------------------------------------------------------
   // Binding an endpoint to a use case

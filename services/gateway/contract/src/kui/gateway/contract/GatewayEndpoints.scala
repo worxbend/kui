@@ -45,15 +45,18 @@ object GatewayEndpoints {
     */
   val base: PublicEndpoint[Unit, ErrorEnvelope, Unit, Any] = KuiEndpoint.base.in(apiPrefix)
 
-  /** Every endpoint the gateway serves in its own right, for the OpenAPI document (GW-007).
+  /** Every cross-compiled endpoint the gateway serves in its own right.
     *
-    * Empty here and filled in by the endpoint objects beside it, so that adding an endpoint to the product
-    * and adding it to the published documentation are the same edit.
-    */
-  /** A `def`, not a `val`, and that matters. Each of these objects builds its endpoints from
+    * A `def`, not a `val`, and that matters. Each of these objects builds its endpoints from
     * `GatewayEndpoints.base`, so a `val` here would make this object's initialiser call theirs while `base`
-    * was still null -- a class-initialisation cycle that fails at runtime with a `NullPointerException`
+    * was still null — a class-initialisation cycle that fails at runtime with a `NullPointerException`
     * nowhere near the cause. Evaluating the list on demand breaks the cycle.
     */
-  def all: List[AnyEndpoint] = InfoEndpoints.all ++ AuthEndpoints.all ++ CapabilityEndpoints.all
+  def all: List[AnyEndpoint] =
+    InfoEndpoints.all ++
+      AuthEndpoints.all ++
+      CapabilityEndpoints.all ++
+      ClusterOverviewEndpoints.all ++
+      TopicOverviewEndpoints.all ++
+      SearchEndpoints.all
 }

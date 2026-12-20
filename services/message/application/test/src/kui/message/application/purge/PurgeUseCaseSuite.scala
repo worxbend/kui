@@ -38,11 +38,21 @@ final class PurgeUseCaseSuite extends KuiIOSuite {
       val asked: Ref[IO, List[Map[PartitionId, Offset]]],
       val topicIdCalls: Ref[IO, Int],
       watermarksOf: List[PlannedPurge],
-      val identity: Ref[IO, String]
+      val identity: Ref[IO, String],
+      val scriptedTopicIds: Ref[IO, List[String]]
   ) extends RecordDeleter[IO] {
 
     def topicId(cluster: ClusterId, topic: TopicName): IO[Either[KuiError, String]] =
-      topicIdCalls.update(_ + 1) >> identity.get.map(Right(_))
+      topicIdCalls.update(_ + 1) >>
+        scriptedTopicIds
+          .modify {
+            case head :: tail => (tail, Some(head))
+            case Nil => (Nil, None)
+          }
+          .flatMap {
+            case Some(next) => IO.pure(Right(next))
+            case None => identity.get.map(Right(_))
+          }
 
     def watermarks(cluster: ClusterId, topic: TopicName): IO[Either[KuiError, List[PlannedPurge]]] =
       IO.pure(Right(watermarksOf))
@@ -70,7 +80,8 @@ final class PurgeUseCaseSuite extends KuiIOSuite {
       asked <- Ref.of[IO, List[Map[PartitionId, Offset]]](Nil)
       topicIdCalls <- Ref.of[IO, Int](0)
       identity <- Ref.of[IO, String]("original-topic-uuid")
-      deleter = new FakeDeleter(asked, topicIdCalls, watermarks, identity)
+      scriptedTopicIds <- Ref.of[IO, List[String]](Nil)
+      deleter = new FakeDeleter(asked, topicIdCalls, watermarks, identity, scriptedTopicIds)
       profiles = new ProduceRig.Profiles(readOnly, known)
       guard = MutationGuard.make[IO](profiles, audit, logger)
       tokens = PurgeToken.make[IO](Secret("a key long enough for HMAC-SHA256".getBytes("UTF-8")))
@@ -85,12 +96,46 @@ final class PurgeUseCaseSuite extends KuiIOSuite {
       applied <- built.purge.apply(Caller, ProduceRig.Cluster, ProduceRig.Topic, token)
       asked <- built.deleter.asked.get
     } yield {
-      assert(applied.isLeft)
+      assertEquals(applied.left.map(_.code), Left(ErrorCode.Validation))
       assertEquals(asked, Nil)
     }
   }
 
+  test("topic UUID changing mid-plan fails closed with InvalidState") {
+    for {
+      built <- rig(List(planned(0, 0L, 100L)))
+      _ <- built.deleter.scriptedTopicIds.set(List("uuid-before-watermarks", "uuid-after-watermarks"))
+      offer <- built.purge.plan(ProduceRig.Cluster, ProduceRig.Topic)
+      records <- built.records.get
+    } yield {
+      assertEquals(offer.left.map(_.code), Left(ErrorCode.InvalidState))
+      assertEquals(records, Nil)
+    }
+  }
+
+  test("topic UUID changing between token check and deleteBefore fails closed inside guard") {
+    for {
+      built <- rig(List(planned(0, 0L, 100L)))
+      offer <- built.purge.plan(ProduceRig.Cluster, ProduceRig.Topic)
+      token = offer.getOrElse(fail("the plan must be offered")).token
+      _ <- built.deleter.scriptedTopicIds.set(List("original-topic-uuid", "replacement-topic-uuid"))
+      applied <- built.purge.apply(Caller, ProduceRig.Cluster, ProduceRig.Topic, token)
+      asked <- built.deleter.asked.get
+      records <- built.records.get
+    } yield {
+      assertEquals(applied.left.map(_.code), Left(ErrorCode.InvalidState))
+      assertEquals(asked, Nil)
+      assertEquals(records.map(_.outcome), List(MutationOutcome.Refused))
+      assertEquals(records.map(_.kind), List(MutationKind.Purge))
+    }
+  }
+
   test("a purge deletes exactly the offsets the plan named, and records them in partition order") {
+    val expectedOffsets = Map(
+      PartitionId.unsafe(0) -> Offset.unsafe(100L),
+      PartitionId.unsafe(1) -> Offset.unsafe(500L),
+      PartitionId.unsafe(2) -> Offset.unsafe(900L)
+    )
     for {
       built <- rig(List(planned(2, 0L, 900L), planned(0, 0L, 100L), planned(1, 0L, 500L)))
       offer <- built.purge.plan(ProduceRig.Cluster, ProduceRig.Topic)
@@ -99,19 +144,17 @@ final class PurgeUseCaseSuite extends KuiIOSuite {
       asked <- built.deleter.asked.get
       records <- built.records.get
     } yield {
-      assert(applied.isRight, s"the purge must be applied: $applied")
+      applied match {
+        case Left(error) => fail(s"the purge must be applied: $error")
+        case Right((appliedPlan, result)) =>
+          assertEquals(appliedPlan.topic, ProduceRig.Topic)
+          assertEquals(appliedPlan.partitions.map(_.partition.value), List(0, 1, 2))
+          assertEquals(appliedPlan.records, 1500L)
+          assertEquals(result, PurgeResult(expectedOffsets, Map.empty))
+      }
       // Exactly the offsets the plan named, and not a recomputation: records that arrived after the
       // operator agreed to lose the figure they read must not be included.
-      assertEquals(
-        asked,
-        List(
-          Map(
-            PartitionId.unsafe(0) -> Offset.unsafe(100L),
-            PartitionId.unsafe(1) -> Offset.unsafe(500L),
-            PartitionId.unsafe(2) -> Offset.unsafe(900L)
-          )
-        )
-      )
+      assertEquals(asked, List(expectedOffsets))
       assertEquals(records.map(_.outcome), List(MutationOutcome.Succeeded))
       assertEquals(records.head.detail.get("deletedBefore"), Some("0:100,1:500,2:900"))
       assertEquals(records.head.detail.get("records"), Some("1500"))
@@ -154,7 +197,7 @@ final class PurgeUseCaseSuite extends KuiIOSuite {
       applied <- built.purge.apply(Caller, ProduceRig.Cluster, ProduceRig.ReplayTopic, token)
       asked <- built.deleter.asked.get
     } yield {
-      assert(applied.isLeft, s"a token names the topic it was planned for: $applied")
+      assertEquals(applied.left.map(_.code), Left(ErrorCode.Validation))
       assertEquals(asked, Nil)
     }
   }

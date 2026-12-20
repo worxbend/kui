@@ -172,4 +172,35 @@ final class ClusterCollectorsSuite extends KuiIOSuite {
       }
     } yield ()
   }
+
+  test("reconcile isolates failing cluster builds in sorted order and registers all healthy siblings") {
+    for {
+      events <- Ref.of[IO, List[String]](Nil)
+      build = (p: SampleProfile) =>
+        Resource.eval(events.update(_ :+ s"attempt:${p.id.value}")) *> (
+          if p.id.value == "a" then Resource.eval(IO.raiseError[String](new RuntimeException("boom-a")))
+          else
+            Resource.make(events.update(_ :+ s"open:${p.id.value}").as(s"res:${p.id.value}"))(r =>
+              events.update(_ :+ s"close:${p.id.value}:$r")
+            )
+        )
+      outcome <- ClusterCollectors.resource[IO, SampleProfile, String](Nil, _.id)(build).use { live =>
+        for {
+          reconcileResult <- live.reconcile(List(sample("c"), sample("a"), sample("b"))).attempt
+          snapshot <- live.current
+        } yield (reconcileResult, snapshot)
+      }
+      log <- events.get
+    } yield outcome match {
+      case (reconcileResult, snapshot) =>
+        assertEquals(reconcileResult.left.map(_.getMessage), Left("boom-a"))
+        assertEquals(snapshot.keySet.map(_.value), Set("b", "c"))
+        assertEquals(
+          log.filter(_.startsWith("attempt:")),
+          List("attempt:a", "attempt:b", "attempt:c")
+        )
+        assert(log.contains("close:b:res:b"), log.toString)
+        assert(log.contains("close:c:res:c"), log.toString)
+    }
+  }
 }

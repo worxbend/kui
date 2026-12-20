@@ -9,8 +9,8 @@ import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
 
-import kui.cache.{CacheMetrics, SnapshotStatus}
-import kui.cluster.application.fakes.FakeClusterConfigStore
+import kui.cache.{CacheMetrics, Snapshot, SnapshotCell, SnapshotStatus}
+import kui.cluster.application.fakes.{FakeClusterAdmin, FakeClusterConfigStore}
 import kui.cluster.domain.*
 import kui.kernel.error.KuiError
 import kui.kernel.{BrokerId, ClusterId}
@@ -169,6 +169,112 @@ final class SnapshotOwnershipSuite extends munit.CatsEffectSuite {
       assertEquals(done, List(second, third))
       assertEquals(logs.count(_.level == "warn"), 1)
       assert(logs.exists(_.context.get("cluster.id").contains("first")), logs.toString)
+    }
+  }
+
+  test("syncIsolatesFailingStartsInSortedOrderAndKeepsChangesLoopAlive") {
+    val alpha = ClusterProfileFixtures.plaintext("alpha", "Alpha")
+    val beta = ClusterProfileFixtures.plaintext("beta", "Beta")
+    val gamma = ClusterProfileFixtures.plaintext("gamma", "Gamma")
+    val delta = ClusterProfileFixtures.plaintext("delta", "Delta")
+
+    TestControl.executeEmbed(for {
+      clock <- FakeClock[IO]()
+      logger <- FakeStructuredLogger[IO]
+      store <- FakeClusterConfigStore.make[IO](List(beta, alpha))
+      admin <- FakeClusterAdmin.make[IO](TopologyFixtures.defaultDescription)
+      attempted <- Ref.of[IO, List[String]](Nil)
+      failing = Set("alpha", "gamma")
+      clockPort = new ClockPort[IO] {
+        def now: IO[Instant] = clock.now
+      }
+      outcome <- ClusterRegistry.make[IO](Nil, store, clockPort, logger).use { registry =>
+        ClusterSnapshots
+          .resourceWith[IO](
+            registry,
+            admin,
+            CacheMetrics.noop[IO],
+            ClusterRig.Tuning,
+            logger,
+            beforeStart = profile =>
+              attempted.update(_ :+ profile.id.value) *>
+                IO.whenA(failing.contains(profile.id.value))(
+                  IO.raiseError(new RuntimeException(s"start failed for ${profile.id.value}"))
+                )
+          )
+          .use { snapshots =>
+            for {
+              alphaInitial <- snapshots.topologyOf(alpha.id)
+              betaInitial <- snapshots.topologyOf(beta.id)
+              // Trigger a second sync through registry.changes where gamma fails and delta succeeds.
+              _ <- store.setProfiles(List(beta, delta, gamma))
+              _ <- registry.reload
+              deltaCell <- ClusterRig.eventually(snapshots.topologyOf(delta.id))(_.isDefined)
+              gammaCell <- snapshots.topologyOf(gamma.id)
+              order <- attempted.get
+              logs <- logger.entries
+            } yield (alphaInitial, betaInitial, gammaCell, deltaCell, order, logs)
+          }
+      }
+    } yield outcome match {
+      case (alphaInitial, betaInitial, gammaCell, deltaCell, order, logs) =>
+        assertEquals(alphaInitial, None)
+        assert(betaInitial.isDefined, "healthy sibling beta must start even when alpha fails")
+        assertEquals(gammaCell, None)
+        assert(deltaCell.isDefined, "changes watch loop must survive start failures and register delta")
+        assertEquals(order.take(2), List("alpha", "beta"))
+        assertEquals(order.drop(2), List("delta", "gamma"))
+        val warnings = logs.filter(_.level == "warn")
+        assert(warnings.exists(_.context.get("cluster.id").contains("alpha")), warnings.toString)
+        assert(warnings.exists(_.context.get("cluster.id").contains("gamma")), warnings.toString)
+    })
+  }
+
+  test("forcedAndCapabilitiesRefreshesIsolateErrorsAndStillRefreshTopology") {
+    val id = ClusterId.unsafe("prod")
+    val emptyTopology = ClusterTopology(
+      cluster = ClusterProfileFixtures.plaintext("prod", "Production").ref,
+      description = TopologyFixtures.defaultDescription,
+      version = None,
+      quorum = None,
+      features = TopologyFixtures.allFeatures,
+      load = Map.empty,
+      census = None,
+      topics = None,
+      controllerUptime = None
+    )
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      topologyRefreshes <- Ref.of[IO, Int](0)
+      failingPartitions = new SnapshotCell[IO, TopicSweep] {
+        def get: IO[Snapshot[TopicSweep]] = IO.pure(Snapshot.initializing)
+        def refresh: IO[Snapshot[TopicSweep]] = IO.raiseError(new RuntimeException("partitions boom"))
+        def invalidate: IO[Snapshot[TopicSweep]] = refresh
+        def updates: fs2.Stream[IO, Snapshot[TopicSweep]] = fs2.Stream.empty
+      }
+      healthyTopology = new SnapshotCell[IO, ClusterTopology] {
+        private val snap = Snapshot.online(emptyTopology, Instant.EPOCH)
+        def get: IO[Snapshot[ClusterTopology]] = IO.pure(snap)
+        def refresh: IO[Snapshot[ClusterTopology]] = topologyRefreshes.update(_ + 1).as(snap)
+        def invalidate: IO[Snapshot[ClusterTopology]] = refresh
+        def updates: fs2.Stream[IO, Snapshot[ClusterTopology]] = fs2.Stream.empty
+      }
+      _ <- ClusterSnapshots.runForcedRefresh[IO](id, failingPartitions, healthyTopology, logger)
+      _ <- ClusterSnapshots.guardRefresh[IO, Unit](
+        id,
+        "capabilities",
+        IO.raiseError[Unit](new IllegalStateException("caps boom")),
+        logger
+      )
+      refreshes <- topologyRefreshes.get
+      logs <- logger.entries
+    } yield {
+      assertEquals(refreshes, 1, "topology refresh must still run after partitions refresh fails")
+      val warnings = logs.filter(_.level == "warn")
+      assertEquals(warnings.size, 2, warnings.toString)
+      assert(warnings.exists(_.context.get("refresh.target").contains("partitions")), warnings.toString)
+      assert(warnings.exists(_.context.get("refresh.target").contains("capabilities")), warnings.toString)
     }
   }
 }

@@ -47,7 +47,8 @@ final class ConnectContractSuite extends FunSuite {
     val cluster = ClusterId.unsafe("local")
     val role = RoleName.unsafe("ops")
     val caller = Principal(UserName.unsafe("ada"), Set(role), PrincipalKind.Session)
-    val segments =
+
+    def segmentsFor(verb: String): List[String] =
       List(
         "internal",
         "v1",
@@ -57,7 +58,7 @@ final class ConnectContractSuite extends FunSuite {
         "payments",
         "connectors",
         "orders-sink",
-        "restart"
+        verb
       )
 
     def policyFor(resource: Resource, pattern: String, action: Action): RbacPolicy =
@@ -79,7 +80,8 @@ final class ConnectContractSuite extends FunSuite {
         defaultRole = None
       )
 
-    ConnectEndpoints.writes.foreach { ep =>
+    ConnectEndpoints.writes.zip(List("pause", "resume", "restart")).foreach { case (ep, verb) =>
+      val segments = segmentsFor(verb)
       assertEquals(
         EndpointDecision.decide(
           policyFor(Resource.Connector, "payments/orders-sink", Action.ConnectorOperate),

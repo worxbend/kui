@@ -3,6 +3,7 @@ package kui.topic.application
 import java.time.Instant
 
 import cats.effect.{IO, Ref}
+import cats.syntax.all.*
 import fs2.Stream
 
 import kui.cache.{Snapshot, SnapshotCell}
@@ -680,6 +681,107 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
           MutationOutcome.Failed
         )
       )
+    }
+  }
+
+  test(
+    "ensureWritable does not misclassify ReadOnly or ClusterNotFound if cluster flips writable concurrently"
+  ) {
+    for {
+      planning <- fixture(topics = List(topicOf(3, 5L)), autoCreate = Some(false))
+      partPlan <- planning.admin.planPartitions(cluster, orders, 6)
+      delPlan <- planning.admin.planDelete(cluster, orders)
+      partToken = partPlan.getOrElse(fail("partition plan")).token
+      delToken = delPlan.getOrElse(fail("delete plan")).token
+
+      // Scripted profiles:
+      //   lookup 0 -> read-only (applyPartitions)
+      //   lookup 1 -> missing   (applyDelete)
+      //   lookup >= 2 -> writable (if ensureWritable did a second lookup, it would flip and misclassify!)
+      lookups <- Ref.of[IO, Int](0)
+      scriptedProfiles = new ClusterProfiles[IO] {
+        def all: IO[List[ClusterRef]] = IO.pure(List(ClusterRef(cluster, "Local", readOnly = false)))
+        def get(id: ClusterId): IO[Option[ClusterRef]] =
+          lookups.getAndUpdate(_ + 1).map {
+            case 0 => Some(ClusterRef(cluster, "Local", readOnly = true))
+            case 1 => None
+            case _ => Some(ClusterRef(cluster, "Local", readOnly = false))
+          }
+        def onChange(handler: Set[ClusterId] => IO[Unit]): IO[IO[Unit]] = IO.pure(IO.unit)
+      }
+      records <- Ref.of[IO, List[MutationRecord]](Nil)
+      refreshes <- Ref.of[IO, List[ClusterId]](Nil)
+      logger <- FakeStructuredLogger[IO]
+      reads <- FakeTopicAdmin.of(List(topicOf(3, 5L)))
+      calls <- Ref.of[IO, List[String]](Nil)
+      writer = new FakeWriter(calls, Right(()), Some(false))
+      guard = MutationGuard.make[IO](scriptedProfiles, snapshots(refreshes), sink(records), logger, toKui)
+      tokens = TopicPlanToken.make[IO](Secret("a key long enough for HMAC-SHA256".getBytes("UTF-8")))
+      useCase = TopicAdminUseCase.make[IO](reads, writer, scriptedProfiles, guard, tokens, logger, toKui)
+
+      roAnswer <- useCase.applyPartitions(Caller, cluster, orders, partToken)
+      missingAnswer <- useCase.applyDelete(Caller, cluster, orders, delToken)
+      totalLookups <- lookups.get
+      writerCalls <- calls.get
+      audited <- records.get
+    } yield {
+      assertEquals(totalLookups, 2)
+      assertEquals(roAnswer.left.map(_.code), Left(ErrorCode.ReadOnly))
+      assertEquals(missingAnswer.left.map(_.code), Left(ErrorCode.ClusterNotFound))
+      assertEquals(writerCalls, Nil)
+      assertEquals(audited.map(_.outcome), List(MutationOutcome.Refused, MutationOutcome.Failed))
+    }
+  }
+
+  test("planDelete rejects zero-UUID, empty, delimiter-bearing, and control-char topicIds") {
+    val invalidIds = List(
+      "empty" -> "",
+      "zero UUID" -> "AAAAAAAAAAAAAAAAAAAAAA",
+      "semicolon delimiter" -> "abc;def",
+      "pipe delimiter" -> "abc|def",
+      "control character" -> "abc\ndef"
+    )
+
+    invalidIds.traverse_ { case (label, badId) =>
+      for {
+        f <- fixture(topics = List(topicOf(3, 5L).copy(topicId = Some(badId))))
+        planned <- f.admin.planDelete(cluster, orders)
+        calls <- f.writer.calls.get
+      } yield {
+        assertEquals(planned.left.map(_.code), Left(ErrorCode.InvalidState), label)
+        assertEquals(calls, Nil, label)
+      }
+    }
+  }
+
+  test(
+    "applyDelete rejects signed delete-v3 tokens with invalid topicId, partitions, autoCreate, or records"
+  ) {
+    val tokens = TopicPlanToken.make[IO](Secret("a key long enough for HMAC-SHA256".getBytes("UTF-8")))
+    val expiresAt = at.plus(java.time.Duration.ofDays(3650L))
+    val malformedPayloads = List(
+      "zero UUID" -> "delete-v3;AAAAAAAAAAAAAAAAAAAAAA;3;false;15",
+      "empty topicId" -> "delete-v3;;3;false;15",
+      "control char topicId" -> "delete-v3;bad\nid;3;false;15",
+      "zero partitions" -> "delete-v3;AAAAAAAAAAAAAAAAAAAAAQ;0;false;15",
+      "negative partitions" -> "delete-v3;AAAAAAAAAAAAAAAAAAAAAQ;-3;false;15",
+      "invalid autoCreate" -> "delete-v3;AAAAAAAAAAAAAAAAAAAAAQ;3;maybe;15",
+      "negative plannedRecords" -> "delete-v3;AAAAAAAAAAAAAAAAAAAAAQ;3;false;-1",
+      "non-numeric plannedRecords" -> "delete-v3;AAAAAAAAAAAAAAAAAAAAAQ;3;false;many"
+    )
+
+    malformedPayloads.traverse_ { case (label, payload) =>
+      for {
+        f <- fixture()
+        signed <- tokens.mint(cluster, orders, TopicMutation.Delete, payload, expiresAt)
+        answer <- f.admin.applyDelete(Caller, cluster, orders, signed)
+        calls <- f.writer.calls.get
+        audited <- f.records.get
+      } yield {
+        assertEquals(answer.left.map(_.code), Left(ErrorCode.InvalidState), label)
+        assertEquals(calls, Nil, label)
+        assertEquals(audited, Nil, label)
+      }
     }
   }
 }

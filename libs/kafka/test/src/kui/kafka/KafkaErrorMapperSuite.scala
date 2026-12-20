@@ -347,6 +347,9 @@ final class KafkaErrorMapperSuite extends KuiSuite {
     val withToken: Gen[Throwable] = Gen.oneOf(
       new SaslAuthenticationException(s"PLAIN authentication failed for user $token"),
       new InvalidConfigurationException(s"invalid value $token"),
+      new ConfigException("ssl.keystore.password", token, "invalid password"),
+      new ConfigException("sasl.jaas.config", s"""PlainLoginModule required password="$token";"""),
+      new ConfigException(s"failed to parse bearer $token"),
       new TopicAuthorizationException(s"not authorized for $token"),
       new UnknownServerException(token),
       new RuntimeException(token)
@@ -356,6 +359,11 @@ final class KafkaErrorMapperSuite extends KuiSuite {
       val mapped = KafkaErrorMapper.map(operation, failure)
 
       RedactionAssertions.assertNoLeak(mapped.message, token)
+      mapped match {
+        case InfrastructureError.Unreachable(_, cause) =>
+          RedactionAssertions.assertNoLeak(cause, token)
+        case _ => ()
+      }
       KafkaErrorMapper
         .suppressible(failure)
         .foreach(reason => RedactionAssertions.assertNoLeak(reason.message, token))
@@ -385,6 +393,59 @@ final class KafkaErrorMapperSuite extends KuiSuite {
           s"the client's own message names the setting to fix, and must survive: $message"
         )
       case other => fail(s"an unresolvable bootstrap address is unreachability, not $other")
+    }
+  }
+
+  test("configExceptionSanitizesRejectedSecretValuesWhilePreservingKeyName") {
+    val cases = List(
+      (
+        new ConfigException("ssl.keystore.password", "kUiS3cr3t-pw", "invalid keystore password"),
+        "invalid value for configuration ssl.keystore.password",
+        "kUiS3cr3t-pw"
+      ),
+      (
+        new ConfigException(
+          "sasl.jaas.config",
+          """org.apache.kafka.common.security.plain.PlainLoginModule required password="kUiS3cr3t-jaas";"""
+        ),
+        "invalid value for configuration sasl.jaas.config",
+        "kUiS3cr3t-jaas"
+      ),
+      (
+        new ConfigException(
+          "ssl.keystore.key",
+          "-----BEGIN PRIVATE KEY-----\nkUiS3cr3t-pem\n-----END PRIVATE KEY-----",
+          "invalid PEM"
+        ),
+        "invalid value for configuration ssl.keystore.key",
+        "kUiS3cr3t-pem"
+      ),
+      (
+        new ConfigException("failed to load token kUiS3cr3t-bearer from https://idp.internal"),
+        "the client configuration was rejected",
+        "kUiS3cr3t-bearer"
+      ),
+      (
+        new ConfigException("No resolvable bootstrap urls: secret.internal:9092"),
+        "the client configuration was rejected",
+        "secret.internal"
+      ),
+      (
+        new ConfigException(null: String),
+        "the client configuration was rejected",
+        "kUiS3cr3t-unused"
+      )
+    )
+
+    cases.foreach { (raised, expectedCause, secret) =>
+      KafkaErrorMapper.map("describeCluster", raised) match {
+        case mapped @ InfrastructureError.Unreachable(upstream, cause) =>
+          assertEquals(upstream, "kafka")
+          assertEquals(cause, expectedCause)
+          RedactionAssertions.assertNoLeak(cause, secret)
+          RedactionAssertions.assertNoLeak(mapped.message, secret)
+        case other => fail(s"expected InfrastructureError.Unreachable, got $other")
+      }
     }
   }
 

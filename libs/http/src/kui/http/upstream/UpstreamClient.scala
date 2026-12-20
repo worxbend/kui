@@ -12,14 +12,18 @@ import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import fs2.Stream
 import org.typelevel.log4cats.StructuredLogger
+import org.typelevel.otel4s.Attribute
+import org.typelevel.otel4s.metrics.Gauge
+import sttp.attributes.AttributeKey
 import sttp.capabilities.{Effect, StreamMaxLengthExceededException}
 import sttp.client4.wrappers.DelegateBackend
 import sttp.client4.{Backend, GenericRequest, Response}
+import sttp.model.Uri
 
 import kui.config.{SafeUrl, UrlPolicy}
 import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{PositiveInt, ServiceId}
-import kui.observability.{MetricNames, Telemetry, UpstreamInstrumentation, UpstreamOutcome}
+import kui.observability.{KuiInterceptors, MetricNames, Telemetry, UpstreamInstrumentation, UpstreamOutcome}
 
 /** Everything KUI needs to know about how to call one other system.
   *
@@ -120,6 +124,16 @@ object UpstreamClient {
       )
       bulkhead <- Resource.eval(Bulkhead.make[F](config.name, config.maxConcurrent))
       failover <- Resource.eval(Failover.make[F](config.urls, config.failoverGrace))
+      meter <- Resource.eval(
+        telemetry.meter(s"kui.${KuiInterceptors.contextOf(serviceName.value)}.upstream")
+      )
+      circuitStateGauge <- Resource.eval(
+        meter
+          .gauge[Long](MetricNames.UpstreamCircuitState)
+          .withDescription("Whether an upstream's circuit breaker is closed (0), open (1) or half-open (2)")
+          .create
+      )
+      _ <- Resource.eval(recordCircuitState(circuitStateGauge, config.name, CircuitState.Closed))
       attempts <- Resource.eval(
         UpstreamInstrumentation.measureAttempts[F](underlying, telemetry, serviceName.value, config.name)
       )
@@ -137,7 +151,7 @@ object UpstreamClient {
             }
         )
       )
-      _ <- logTransitions[F](breaker, config.name, logger)
+      _ <- logTransitions[F](breaker, config.name, circuitStateGauge, logger)
     } yield new UpstreamClient[F] {
       val backend: Backend[F] = instrumented
 
@@ -164,33 +178,45 @@ object UpstreamClient {
   private def logTransitions[F[_]: Async](
       breaker: CircuitBreaker[F],
       upstream: String,
+      circuitStateGauge: Gauge[F, Long],
       logger: StructuredLogger[F]
   ): Resource[F, Unit] =
-    breaker.subscribed.flatMap(transitions => drainInto(transitions, upstream, logger))
+    breaker.subscribed.flatMap(transitions => drainInto(transitions, upstream, circuitStateGauge, logger))
 
   private def drainInto[F[_]: Async](
       transitions: fs2.Stream[F, CircuitEvent],
       upstream: String,
+      circuitStateGauge: Gauge[F, Long],
       logger: StructuredLogger[F]
   ): Resource[F, Unit] =
     transitions
       .evalMap { event =>
         val state = event.state.toString.toLowerCase(Locale.ROOT)
-        Async[F]
-          .defer(
-            logger.info(
-              Map(
-                MetricNames.Attr.Upstream -> upstream,
-                MetricNames.Attr.State -> state
-              ) ++ event.lastError.map("error.last" -> _)
-            )(s"circuit for $upstream is now $state")
-          )
-          .handleError(_ => ())
+        recordCircuitState(circuitStateGauge, upstream, event.state) *>
+          Async[F]
+            .defer(
+              logger.info(
+                Map(
+                  MetricNames.Attr.Upstream -> upstream,
+                  MetricNames.Attr.State -> state
+                ) ++ event.lastError.map("error.last" -> _)
+              )(s"circuit for $upstream is now $state")
+            )
+            .handleError(_ => ())
       }
       .compile
       .drain
       .background
       .void
+
+  private def recordCircuitState[F[_]: Async](
+      gauge: Gauge[F, Long],
+      upstream: String,
+      state: CircuitState
+  ): F[Unit] =
+    Async[F]
+      .defer(gauge.record(state.code, Attribute(MetricNames.Attr.Upstream, upstream)))
+      .handleError(_ => ())
 
   /** Turns whatever went wrong into the `KuiError` the error table in HTTP-003 promises.
     *
@@ -262,6 +288,37 @@ object UpstreamClient {
     else if units * 3L <= maxBytes then false
     else body.getBytes(StandardCharsets.UTF_8).length.toLong > maxBytes
   }
+
+  /** Request tag marking a request whose URI already targets the full configured endpoint path.
+    *
+    * Used by [[UpstreamCredentials]] when sending OAuth token requests through an [[UpstreamClient]] whose
+    * configured URL is the full token endpoint (e.g. `https://issuer.example/oauth2/token`). Without this,
+    * [[Failover.rebase]] would prepend `baseUri.path` a second time, doubling `/oauth2/token` into
+    * `/oauth2/token/oauth2/token`.
+    */
+  private[upstream] val ExactEndpointPathTag: AttributeKey[Boolean] =
+    new AttributeKey[Boolean]("kui.upstream.exactEndpointPath")
+
+  /** Rebases a request tagged with [[ExactEndpointPathTag]] onto `base` without prepending `base`'s path a
+    * second time when `uri` already starts with `base`'s path, while staying compatible with empty-path
+    * requests.
+    */
+  private[upstream] def rebaseExactEndpoint(uri: Uri, base: SafeUrl): Uri =
+    Uri.parse(base.value) match {
+      case Left(_) => uri
+      case Right(baseUri) =>
+        val basePath = baseUri.path.filter(_.nonEmpty)
+        val reqPath = uri.path.filter(_.nonEmpty)
+        val finalPath =
+          if reqPath.isEmpty then basePath
+          else if reqPath.startsWith(basePath) then reqPath
+          else basePath ++ reqPath
+        uri
+          .scheme(baseUri.scheme.getOrElse("http"))
+          .host(baseUri.host.getOrElse(""))
+          .port(baseUri.port)
+          .withPath(finalPath)
+    }
 
   /** Policy refusals — either from the per-call URL check (`UpstreamFailure`) or from the transport's
     * resolved-address check (`HttpTls.AddressRejected`) — must fail immediately without retry backoff or
@@ -393,7 +450,9 @@ object UpstreamClient {
         request: GenericRequest[T, Any & Effect[F]],
         url: SafeUrl
     ): F[Response[T]] = {
-      val rebased = Failover.rebase(request.uri, url)
+      val rebased =
+        if request.attribute(ExactEndpointPathTag).contains(true) then rebaseExactEndpoint(request.uri, url)
+        else Failover.rebase(request.uri, url)
 
       SafeUrl.from(rebased.toString, config.urlPolicy) match {
         case Left(violation) =>

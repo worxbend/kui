@@ -1,6 +1,7 @@
 package kui.identity.application
 
 import cats.effect.kernel.{Clock, Sync}
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
 
 import kui.identity.domain.*
@@ -59,45 +60,54 @@ final class ChangePasswordUseCase[F[_]: Sync](
             // can do nothing different either way, and the two are not worth distinguishing to them.
             case None => Sync[F].pure(ChangePasswordUseCase.Refusal.asLeft[Unit])
             case Some(account) =>
-              for {
-                hashed <- hasher.hash(newPassword)
-                written <- users.updateOutcome(account.withPassword(hashed))
-                result <- written match {
-                  case Left(failure) =>
-                    // The change could not be saved. The audit outcome and error code reflect why:
-                    // deployment configuration vs concurrent conflict vs indeterminate timeout (ADR-047)
-                    // vs transient store outage.
-                    classifyFailure(failure) match {
-                      case (outcome, error) =>
-                        audit
-                          .record(
-                            AuthenticationRecord(
-                              now,
-                              AuthenticationEvent.PasswordChange,
-                              account.name.value,
-                              Principal(account.name, Set.empty, PrincipalKind.Session),
-                              outcome,
-                              Map.empty
-                            )
-                          )
-                          .as(error.asLeft[Unit])
-                    }
+              hasher.hash(newPassword).flatMap { hashed =>
+                val principal = Principal(account.name, Set.empty, PrincipalKind.Session)
 
-                  case Right(()) =>
-                    audit
-                      .record(
-                        AuthenticationRecord(
-                          now,
-                          AuthenticationEvent.PasswordChange,
-                          account.name.value,
-                          Principal(account.name, Set.empty, PrincipalKind.Session),
-                          MutationOutcome.Succeeded,
-                          Map.empty
+                def writeAudit(outcome: MutationOutcome): F[Unit] =
+                  Sync[F].uncancelable { _ =>
+                    Sync[F]
+                      .defer(
+                        audit.record(
+                          AuthenticationRecord(
+                            now,
+                            AuthenticationEvent.PasswordChange,
+                            account.name.value,
+                            principal,
+                            outcome,
+                            Map.empty
+                          )
                         )
                       )
-                      .as(().asRight[KuiError])
+                      .handleError(_ => ())
+                  }
+
+                Sync[F].uncancelable { poll =>
+                  // Only `poll(users.updateOutcome(...))` is cancelable. Once the directory may have
+                  // persisted the password — whether it returned Right(()), returned a typed failure, or
+                  // raised — the audit write runs uncancelably and never replaces the mutation's own
+                  // outcome. Cancellation in flight leaves persistence indeterminate, so we record Unknown.
+                  poll(users.updateOutcome(account.withPassword(hashed)))
+                    .onCancel(writeAudit(MutationOutcome.Unknown))
+                    .attempt
+                    .flatMap {
+                      case Left(failure) =>
+                        writeAudit(MutationOutcome.Failed) >>
+                          Sync[F].raiseError[Either[KuiError, Unit]](failure)
+
+                      case Right(Left(failure)) =>
+                        // The change could not be saved. The audit outcome and error code reflect why:
+                        // deployment configuration vs concurrent conflict vs indeterminate timeout
+                        // (ADR-047) vs transient store outage.
+                        classifyFailure(failure) match {
+                          case (outcome, error) =>
+                            writeAudit(outcome).as(error.asLeft[Unit])
+                        }
+
+                      case Right(Right(())) =>
+                        writeAudit(MutationOutcome.Succeeded).as(().asRight[KuiError])
+                    }
                 }
-              } yield result
+              }
           }
       }
     } yield result

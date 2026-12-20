@@ -83,4 +83,70 @@ final class JsonSchemaPayloadSuite extends FunSuite {
   test("schema text that is not a schema fails at parse time with a message naming the failure") {
     assert(JsonSchemaPayload.parse("not a schema").left.exists(_.contains("could not be parsed")))
   }
+
+  test("untrusted schemas cannot load classpath: or resource: $refs or leak classpath file contents") {
+    val blockedRefs = List(
+      "classpath:META-INF/MANIFEST.MF",
+      "classpath:/META-INF/MANIFEST.MF",
+      "CLASSPATH:META-INF/MANIFEST.MF",
+      "resource:META-INF/MANIFEST.MF",
+      "RESOURCE:META-INF/MANIFEST.MF",
+      "classpath:draft/2020-12/schema",
+      "resource:draft/2020-12/schema"
+    )
+
+    blockedRefs.foreach { ref =>
+      val malicious = s"""{"$$ref":"$ref"}"""
+      val outcome = JsonSchemaPayload.parse(malicious).flatMap(JsonSchemaPayload.encode(_, """{"a":1}"""))
+      outcome match {
+        case Right(_) => fail(s"expected $ref to be blocked, but validation succeeded")
+        case Left(error) =>
+          assert(error.contains("not allowed to be loaded"), s"ref=$ref, error=$error")
+          assert(!error.contains("Manifest-Version"), s"classpath content leaked for $ref: $error")
+      }
+    }
+  }
+
+  test("untrusted schemas do not fetch remote HTTP/HTTPS $refs") {
+    val remote = """{"$ref":"http://127.0.0.1:1/nonexistent-remote-schema.json"}"""
+    val outcome = JsonSchemaPayload.parse(remote).flatMap(JsonSchemaPayload.encode(_, """{"a":1}"""))
+    assert(outcome.isLeft, s"expected remote $$ref to fail without fetching, got $outcome")
+  }
+
+  test("built-in dialects, local $defs references, and distinct $id schemas still validate") {
+    val draft07WithDefs =
+      """{
+        |  "$schema": "http://json-schema.org/draft-07/schema#",
+        |  "$id": "https://example.test/schemas/order-v1.json",
+        |  "type": "object",
+        |  "definitions": {
+        |    "sku": {"type": "string", "minLength": 2}
+        |  },
+        |  "properties": {
+        |    "sku": {"$ref": "#/definitions/sku"}
+        |  },
+        |  "required": ["sku"]
+        |}""".stripMargin
+
+    val bareSchemaWithDefs =
+      """{
+        |  "$id": "https://example.test/schemas/order-v2.json",
+        |  "type": "object",
+        |  "$defs": {
+        |    "count": {"type": "integer", "minimum": 1}
+        |  },
+        |  "properties": {
+        |    "count": {"$ref": "#/$defs/count"}
+        |  },
+        |  "required": ["count"]
+        |}""".stripMargin
+
+    val parsed07 = JsonSchemaPayload.parse(draft07WithDefs).fold(why => fail(why), identity)
+    assert(JsonSchemaPayload.encode(parsed07, """{"sku":"AB"}""").isRight)
+    assert(JsonSchemaPayload.encode(parsed07, """{"sku":"A"}""").isLeft)
+
+    val parsedBare = JsonSchemaPayload.parse(bareSchemaWithDefs).fold(why => fail(why), identity)
+    assert(JsonSchemaPayload.encode(parsedBare, """{"count":3}""").isRight)
+    assert(JsonSchemaPayload.encode(parsedBare, """{"count":0}""").isLeft)
+  }
 }

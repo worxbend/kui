@@ -1,7 +1,5 @@
 package kui.metrics.infrastructure.prometheus
 
-import java.nio.charset.StandardCharsets
-
 /** Conservative decoded-result weights for the per-source query cache.
   *
   * This is an accounting model, not a JVM object-layout estimate. It includes every payload-dependent UTF-8
@@ -46,7 +44,7 @@ object PrometheusQueryWeight {
       add(total, add(LabelOverhead, add(utf8(name), utf8(value))))
     }
 
-  private def utf8(value: String): Long = value.getBytes(StandardCharsets.UTF_8).length.toLong
+  private def utf8(value: String): Long = PrometheusResponseDecoder.utf8ByteLength(value)
 
   private def add(left: Long, right: Long): Long =
     if left > Long.MaxValue - right then Long.MaxValue else left + right

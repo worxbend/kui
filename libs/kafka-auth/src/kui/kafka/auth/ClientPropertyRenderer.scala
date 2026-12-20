@@ -1,7 +1,9 @@
 package kui.kafka.auth
 
+import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.charset.{CodingErrorAction, StandardCharsets}
+import java.util.Locale
 
 import scala.util.Try
 import scala.util.matching.Regex
@@ -331,54 +333,133 @@ object ClientPropertyRenderer {
 
   // ---------------------------------------------------------------- SASL
 
+  private val AzureNamespacePattern: Regex = "^[A-Za-z0-9._-]+$".r
+
   private def renderSasl(
       mechanism: SaslMechanism
   ): Either[NonEmptyList[ValidationError], ClientProperties] = {
-    val extra: Map[String, PropertyValue] = mechanism match {
+    val extra: Either[NonEmptyList[ValidationError], Map[String, PropertyValue]] = mechanism match {
       case SaslMechanism.Gssapi(serviceName, _, _, _, _) =>
-        Map("sasl.kerberos.service.name" -> PropertyValue.Plain(serviceName))
+        validateKerberosServiceName(serviceName).map(valid =>
+          Map("sasl.kerberos.service.name" -> PropertyValue.Plain(valid))
+        )
 
       case SaslMechanism.OAuthBearer(tokenEndpoint, _, _, _) =>
-        Map(
-          "sasl.login.callback.handler.class" ->
-            PropertyValue.Plain(LoginModules.OAuthBearerCallbackHandler),
-          "sasl.oauthbearer.token.endpoint.url" -> PropertyValue.Plain(tokenEndpoint)
+        validateTokenEndpoint(tokenEndpoint).map(valid =>
+          Map(
+            "sasl.login.callback.handler.class" ->
+              PropertyValue.Plain(LoginModules.OAuthBearerCallbackHandler),
+            "sasl.oauthbearer.token.endpoint.url" -> PropertyValue.Plain(valid)
+          )
         )
 
       case SaslMechanism.AwsMskIam(_, _, _) =>
-        Map(
-          "sasl.client.callback.handler.class" ->
-            PropertyValue.Plain(LoginModules.AwsMskIamCallbackHandler)
+        Right(
+          Map(
+            "sasl.client.callback.handler.class" ->
+              PropertyValue.Plain(LoginModules.AwsMskIamCallbackHandler)
+          )
         )
 
       case SaslMechanism.AzureEntra(namespace, tokenEndpoint) =>
-        Map(
-          "sasl.login.callback.handler.class" ->
-            PropertyValue.Plain(LoginModules.OAuthBearerCallbackHandler),
-          "sasl.oauthbearer.token.endpoint.url" ->
-            PropertyValue.Plain(tokenEndpoint.getOrElse(azureDefaultEndpoint(namespace)))
+        val resolvedEndpoint = tokenEndpoint match {
+          case Some(explicit) => validateTokenEndpoint(explicit)
+          case None => validateAzureNamespace(namespace).map(azureDefaultEndpoint)
+        }
+        resolvedEndpoint.map(endpoint =>
+          Map(
+            "sasl.login.callback.handler.class" ->
+              PropertyValue.Plain(LoginModules.OAuthBearerCallbackHandler),
+            "sasl.oauthbearer.token.endpoint.url" -> PropertyValue.Plain(endpoint)
+          )
         )
 
       case SaslMechanism.GcpManagedKafka =>
-        Map(
-          "sasl.login.callback.handler.class" ->
-            PropertyValue.Plain(LoginModules.GcpManagedKafkaCallbackHandler)
+        Right(
+          Map(
+            "sasl.login.callback.handler.class" ->
+              PropertyValue.Plain(LoginModules.GcpManagedKafkaCallbackHandler)
+          )
         )
 
       case SaslMechanism.Plain(_, _) | SaslMechanism.ScramSha256(_, _) | SaslMechanism.ScramSha512(_, _) =>
-        Map.empty
+        Right(Map.empty)
     }
 
-    jaasFor(mechanism).left
-      .map(NonEmptyList.one)
-      .map { jaas =>
-        ClientProperties.fromMap(
-          Map(
-            "sasl.mechanism" -> PropertyValue.Plain(mechanism.wireName),
-            "sasl.jaas.config" -> PropertyValue.Sensitive(jaas)
-          ) ++ extra
+    val jaas: Either[NonEmptyList[ValidationError], Secret[String]] =
+      jaasFor(mechanism).left.map(NonEmptyList.one)
+
+    (extra, jaas) match {
+      case (Right(extraProperties), Right(jaasValue)) =>
+        Right(
+          ClientProperties.fromMap(
+            Map(
+              "sasl.mechanism" -> PropertyValue.Plain(mechanism.wireName),
+              "sasl.jaas.config" -> PropertyValue.Sensitive(jaasValue)
+            ) ++ extraProperties
+          )
         )
-      }
+      case (Left(left), Left(right)) => Left(left ++ right.toList)
+      case (Left(left), _) => Left(left)
+      case (_, Left(right)) => Left(right)
+    }
+  }
+
+  private def validateKerberosServiceName(
+      serviceName: String
+  ): Either[NonEmptyList[ValidationError], String] =
+    if serviceName.exists(Jaas.forbiddenCharacters.contains) then
+      Left(
+        NonEmptyList.one(
+          ValidationError.Invariant(
+            "sasl.kerberos.service.name",
+            "must not contain a control character (a line break or a tab)"
+          )
+        )
+      )
+    else Right(serviceName)
+
+  private def validateAzureNamespace(
+      namespace: String
+  ): Either[NonEmptyList[ValidationError], String] =
+    if namespace.nonEmpty && namespace != "." && namespace != ".." && AzureNamespacePattern.matches(namespace)
+    then Right(namespace)
+    else
+      Left(
+        NonEmptyList.one(
+          ValidationError.Format(
+            "sasl.oauthbearer.token.endpoint.url",
+            "a valid Azure tenant or namespace identifier (letters, digits, '.', '_' or '-')",
+            "<the configured value>"
+          )
+        )
+      )
+
+  private def validateTokenEndpoint(
+      tokenEndpoint: String
+  ): Either[NonEmptyList[ValidationError], String] = {
+    val valid =
+      !tokenEndpoint.exists(Jaas.forbiddenCharacters.contains) &&
+        Try(new URI(tokenEndpoint)).toOption.exists { uri =>
+          val schemeOk = Option(uri.getScheme)
+            .map(_.toLowerCase(Locale.ROOT))
+            .exists(scheme => scheme == "http" || scheme == "https")
+          val hostOk = Option(uri.getHost).exists(_.nonEmpty)
+          val noUserInfo = Option(uri.getRawUserInfo).isEmpty
+          schemeOk && hostOk && noUserInfo
+        }
+
+    if valid then Right(tokenEndpoint)
+    else
+      Left(
+        NonEmptyList.one(
+          ValidationError.Format(
+            "sasl.oauthbearer.token.endpoint.url",
+            "an http or https URL with a host and without embedded credentials or control characters",
+            "<the configured value>"
+          )
+        )
+      )
   }
 
   /** Azure Event Hubs' Kafka endpoint issues its tokens from the tenant's own v2 endpoint; the namespace is

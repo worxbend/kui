@@ -1041,6 +1041,11 @@
           "nextPageToken" : {
             "description" : "An opaque continuation token",
             "type" : "string"
+          },
+          "pageCount" : {
+            "description" : "Total number of pages, derived from totalItems and pageSize",
+            "type" : "integer",
+            "format" : "int32"
           }
         }
       },

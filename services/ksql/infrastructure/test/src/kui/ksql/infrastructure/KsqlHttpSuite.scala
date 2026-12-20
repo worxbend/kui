@@ -100,6 +100,53 @@ final class KsqlHttpSuite extends KuiIOSuite {
       .map(result => assertEquals(result.left.toOption.map(_.message), Some("query failed")))
   }
 
+  test("pull-query short-circuits on the first in-body error and preserves the first header") {
+    val body =
+      """[{"header":{"schema":"`A` STRING"}},{"errorMessage":{"message":"first error"}},{"errorMessage":{"message":"second error"}}]"""
+    server { case "/query" => (StatusCode.Ok, body) }
+      .execute(KsqlStatement.parse("SELECT * FROM X;").toOption.get)
+      .map(result => assertEquals(result.left.toOption.map(_.message), Some("first error")))
+  }
+
+  test("boundedLines handles multi-line chunks, split CRLF/UTF-8, exact bounds, and mid-chunk overflow") {
+    val euro = "\u20ac".getBytes(StandardCharsets.UTF_8) // 3 bytes: E2 82 AC
+    val chunks: Stream[IO, Byte] = Stream
+      .emits(
+        List(
+          Chunk.array("first\r\nsecond\npart1".getBytes(StandardCharsets.UTF_8)),
+          Chunk.array("-part2\r".getBytes(StandardCharsets.UTF_8)),
+          Chunk.array(Array('\n'.toByte, euro(0))),
+          Chunk.array(Array(euro(1), euro(2), '\r'.toByte, '\n'.toByte)),
+          Chunk.array("tail\r".getBytes(StandardCharsets.UTF_8))
+        )
+      )
+      .flatMap(Stream.chunk)
+
+    val exactAndOverflow: Stream[IO, Byte] = Stream.chunk(
+      Chunk.array("1234\n12345\nafter\n".getBytes(StandardCharsets.UTF_8))
+    )
+
+    for {
+      parsed <- chunks.through(KsqlHttp.boundedLines[IO](16)).compile.toList
+      bounded <- exactAndOverflow.through(KsqlHttp.boundedLines[IO](4)).compile.toList
+      crOnly <- Stream
+        .chunk(Chunk.array(Array('\r'.toByte, '\n'.toByte, '\r'.toByte)))
+        .covary[IO]
+        .through(KsqlHttp.boundedLines[IO](4))
+        .compile
+        .toList
+    } yield {
+      assertEquals(
+        parsed,
+        List(Right("first"), Right("second"), Right("part1-part2"), Right("\u20ac"), Right("tail"))
+      )
+      assertEquals(bounded.size, 2)
+      assertEquals(bounded.head, Right("1234"))
+      assertEquals(bounded.last.left.toOption.map(_.code), Some(ErrorCode.UpstreamKsql))
+      assertEquals(crOnly, List(Right(""), Right("")))
+    }
+  }
+
   private def server(
       respond: PartialFunction[String, (StatusCode, String)],
       streamBody: String = "",

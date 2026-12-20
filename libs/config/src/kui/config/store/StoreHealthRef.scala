@@ -122,6 +122,8 @@ object StoreHealthRef {
         case _: org.apache.kafka.common.errors.SaslAuthenticationException => "authentication failed"
         case _: org.apache.kafka.common.errors.SslAuthenticationException => "authentication failed"
         case _: org.apache.kafka.common.errors.AuthenticationException => "authentication failed"
+        case _: javax.security.sasl.SaslException => "authentication failed"
+        case _: javax.net.ssl.SSLException => "authentication failed"
         case _: org.apache.kafka.common.errors.TopicAuthorizationException => "not authorized"
         case _: org.apache.kafka.common.errors.GroupAuthorizationException => "not authorized"
         case _: org.apache.kafka.common.errors.ClusterAuthorizationException => "not authorized"

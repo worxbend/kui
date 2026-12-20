@@ -74,6 +74,13 @@ final class TopicSectionsSuite extends FunSuite {
     assertEquals(section.toOption, None)
   }
 
+  test("anOnlineSnapshotWithNoValueIsReportedAsStartingUnavailable") {
+    val section = sectionOf(Snapshot(None, SnapshotStatus.Online, None))
+
+    assertEquals(section, Section.Unavailable(ReasonCode.Starting, TopicSections.StartingMessage, Some(now)))
+    assertEquals(section.toOption, None)
+  }
+
   test("a failed first scrape is Unavailable with the reason and the time it started failing") {
     assertEquals(
       sectionOf(Snapshot(None, SnapshotStatus.Offline(TopicTestServer.Timeout, since), None)),

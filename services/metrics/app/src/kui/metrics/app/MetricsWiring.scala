@@ -329,7 +329,7 @@ object MetricsWiring {
     if readable.isEmpty then Resource.pure[F, Map[ClusterId, MetricsBuffer[F]]](Map.empty)
     else
       for {
-        transport <- HttpTls.resource[F](HttpTlsConfig.Default, policy)
+        transport <- HttpTls.finiteResource[F](HttpTlsConfig.Default, policy)
         // One instant for every window, taken before any of them collects, so that two clusters
         // configured together report the same coverage rather than one of them looking a scrape younger.
         startedAt <- Resource.eval(Async[F].realTimeInstant)
@@ -451,7 +451,7 @@ object MetricsWiring {
       logger: StructuredLogger[F]
   ): Resource[F, PrometheusQueryClient[F]] =
     for {
-      transport <- HttpTls.resource[F](settings.tls, policy)
+      transport <- HttpTls.finiteResource[F](settings.tls, policy)
       credentials <- UpstreamCredentials.resource[F](
         settings.auth,
         settings = UpstreamCredentials.Settings(requestTimeout = settings.callTimeout),

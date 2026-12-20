@@ -385,7 +385,92 @@ final class RbacLawsSuite extends ScalaCheckSuite {
       )
     )
 
-    assert(!decision.isAllowed, s"a permission on 'payments' allowed a connector on 'orders': $decision")
+    assertEquals(
+      decision,
+      Decision.Denied(
+        DenialReason.MissingActions(Resource.Connector, Some("orders/sink"), Set(Action.ConnectorEdit))
+      )
+    )
+  }
+
+  test("resourceGate combines split Connector and parent Connect grants and reports Connector denials") {
+    val splitPolicy = RbacPolicy(
+      List(
+        Role(
+          RoleName.unsafe("split-connect"),
+          Set(Cluster),
+          Nil,
+          List(
+            RbacPolicy.permission(
+              Resource.Connector,
+              Some(compile("payments/sink")),
+              Set(Action.ConnectorEdit)
+            ),
+            RbacPolicy.permission(
+              Resource.Connect,
+              Some(compile("payments")),
+              Set(Action.ConnectOperate)
+            )
+          )
+        )
+      ),
+      None
+    )
+
+    val combinedReq = AccessRequest(
+      Cluster,
+      "editAndOperateConnector",
+      ResourceAccess.connector("payments", "sink", Action.ConnectorEdit, Action.ConnectorOperate)
+    )
+    assertEquals(
+      Rbac.decide(splitPolicy, user(RoleName.unsafe("split-connect")), Writable, combinedReq),
+      Decision.Allowed
+    )
+
+    val plusDeleteReq = AccessRequest(
+      Cluster,
+      "editOperateAndDeleteConnector",
+      ResourceAccess.connector(
+        "payments",
+        "sink",
+        Action.ConnectorEdit,
+        Action.ConnectorOperate,
+        Action.ConnectorDelete
+      )
+    )
+    assertEquals(
+      Rbac.decide(splitPolicy, user(RoleName.unsafe("split-connect")), Writable, plusDeleteReq),
+      Decision.Denied(
+        DenialReason.MissingActions(Resource.Connector, Some("payments/sink"), Set(Action.ConnectorDelete))
+      )
+    )
+
+    val anyNamedCombined = AccessRequest(
+      Cluster,
+      "anyNamedSplitConnector",
+      ResourceAccess.anyNamed(Resource.Connector, Action.ConnectorEdit, Action.ConnectorOperate)
+    )
+    assertEquals(
+      Rbac.decide(splitPolicy, user(RoleName.unsafe("split-connect")), Writable, anyNamedCombined),
+      Decision.Allowed
+    )
+
+    val anyNamedPlusDelete = AccessRequest(
+      Cluster,
+      "anyNamedSplitConnectorWithDelete",
+      ResourceAccess.anyNamed(
+        Resource.Connector,
+        Action.ConnectorEdit,
+        Action.ConnectorOperate,
+        Action.ConnectorDelete
+      )
+    )
+    assertEquals(
+      Rbac.decide(splitPolicy, user(RoleName.unsafe("split-connect")), Writable, anyNamedPlusDelete),
+      Decision.Denied(
+        DenialReason.MissingActions(Resource.Connector, None, Set(Action.ConnectorDelete))
+      )
+    )
   }
 
   // -- Read-only clusters (ADR-047) -----------------------------------------------------------------

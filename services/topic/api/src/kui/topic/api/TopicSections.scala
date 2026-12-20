@@ -67,7 +67,7 @@ object TopicSections {
       case (None, SnapshotStatus.Offline(error, since)) =>
         Section.Unavailable(reasonOf(error), error.message, Some(since))
 
-      case (None, _) =>
+      case (None, SnapshotStatus.Initializing | SnapshotStatus.Online) =>
         // Including a scrape that succeeded and produced nothing, which the domain cannot express. It is
         // reported as "not there yet" rather than as an empty page: an empty page from a cluster with ten
         // thousand topics is a lie that looks like data, and it is the exact failure M1's dashboard shipped.

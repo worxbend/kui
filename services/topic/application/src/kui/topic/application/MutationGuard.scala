@@ -1,9 +1,11 @@
 package kui.topic.application
 
-import cats.Functor
+import scala.annotation.unused
+
 import cats.effect.kernel.Temporal
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
+import cats.{Functor, Monad}
 import org.typelevel.log4cats.StructuredLogger
 
 import kui.kernel.ClusterId
@@ -69,9 +71,45 @@ trait MutationGuard[F[_]] {
       resource: String,
       detail: Map[String, String] = Map.empty
   )(op: F[Either[TopicError, A]]): F[Either[KuiError, A]]
+
+  /** Checks whether `cluster` exists and accepts writes for `kind`, emitting the ADR-047 audit record and
+    * returning the refusal when it does not, and returning `Right(())` without auditing when writable.
+    *
+    * Defaults to checking via `fallback` and delegating refusals through [[guard]] for source/binary
+    * compatibility with custom `MutationGuard` implementations; [[MutationGuard.make]] overrides this to use
+    * a single profile lookup so a concurrent profile change cannot misclassify a refusal or its audit
+    * outcome.
+    */
+  private[application] def checkAndAuditWritable(
+      principal: Principal,
+      cluster: ClusterId,
+      kind: TopicMutation,
+      resource: String,
+      detail: Map[String, String] = Map.empty
+  )(
+      fallback: => F[Either[KuiError, Unit]]
+  )(using Monad[F]): F[Either[KuiError, Unit]] =
+    fallback.flatMap {
+      case Right(()) => ().asRight[KuiError].pure[F]
+      case Left(refusal) =>
+        guard[Unit](principal, cluster, kind, resource, detail)(
+          TopicError.Rejected(refusal.message).asLeft[Unit].pure[F]
+        )
+    }
 }
 
 object MutationGuard {
+
+  /** The result of assessing whether a cluster exists and accepts writes. */
+  private[application] enum WriteAccess {
+    case Writable
+    case ReadOnly(clusterName: String)
+    case ClusterNotFound
+  }
+
+  private[application] object WriteAccess {
+    given CanEqual[WriteAccess, WriteAccess] = CanEqual.derived
+  }
 
   /** The log context every line this guard writes carries, so an operator can grep one operation out of a
     * busy service.
@@ -91,6 +129,17 @@ object MutationGuard {
     case TopicMutation.Delete => MutationKind.DeleteTopic
   }
 
+  /** Resolves whether `cluster` exists and accepts writes. */
+  private[application] def assessWriteAccess[F[_]: Functor](
+      profiles: ClusterProfiles[F],
+      cluster: ClusterId
+  ): F[WriteAccess] =
+    profiles.get(cluster).map {
+      case None => WriteAccess.ClusterNotFound
+      case Some(profile) if profile.readOnly => WriteAccess.ReadOnly(profile.name)
+      case Some(_) => WriteAccess.Writable
+    }
+
   /** Checks whether `cluster` exists and accepts writes for `kind`.
     *
     * Shared between [[MutationGuard]] (immediately before a write) and [[TopicAdminUseCase]] (before
@@ -101,14 +150,14 @@ object MutationGuard {
       cluster: ClusterId,
       kind: TopicMutation
   ): F[Either[KuiError, Unit]] =
-    profiles.get(cluster).map {
-      case None =>
+    assessWriteAccess(profiles, cluster).map {
+      case WriteAccess.Writable => ().asRight[KuiError]
+      case WriteAccess.ReadOnly(clusterName) =>
+        MutationAuditPolicy.readOnlyRefusal(clusterName, kind.operation).asLeft[Unit]
+      case WriteAccess.ClusterNotFound =>
         ApplicationError
           .NotFound("cluster", cluster.value, ErrorCode.ClusterNotFound)
           .asLeft[Unit]
-      case Some(profile) if profile.readOnly =>
-        MutationAuditPolicy.readOnlyRefusal(profile.name, kind.operation).asLeft[Unit]
-      case Some(_) => ().asRight[KuiError]
     }
 
   def make[F[_]: Temporal](
@@ -123,6 +172,124 @@ object MutationGuard {
   ): MutationGuard[F] =
     new MutationGuard[F] {
 
+      private def logContext(
+          cluster: ClusterId,
+          kind: TopicMutation,
+          resource: String
+      ): Map[String, String] =
+        Map(
+          "service.name" -> ServiceName,
+          "cluster.id" -> cluster.value,
+          "operation" -> kind.operation,
+          "resource" -> resource
+        )
+
+      private def writeRecord(
+          principal: Principal,
+          cluster: ClusterId,
+          kind: TopicMutation,
+          resource: String,
+          detail: Map[String, String],
+          context: Map[String, String],
+          outcome: MutationOutcome,
+          extra: Map[String, String]
+      ): F[Unit] =
+        // Uncancelable as a whole: a refusal or outcome that has been decided is recorded exactly once,
+        // whatever happens to the request fiber while the sink is writing.
+        Temporal[F].uncancelable { _ =>
+          Temporal[F].realTimeInstant
+            .flatMap { at =>
+              audit.record(
+                MutationRecord(
+                  at = at,
+                  principal = principal,
+                  cluster = cluster,
+                  kind = kindOf(kind),
+                  resource = resource,
+                  // These four operations have no scalar "before" and "after": what a create replaces
+                  // is nothing, and what a configuration change replaced is a set of keys, which goes
+                  // in `detail` where it can be read. Saying `None` is the honest answer and is
+                  // different from saying the value was empty.
+                  before = None,
+                  after = None,
+                  outcome = outcome,
+                  detail = detail ++ extra
+                )
+              )
+            }
+            // The sink never fails the operation it is recording. A sink that could would one day
+            // refuse a topic delete because a log disk was full, and the operator's cluster matters
+            // more than KUI's bookkeeping. The clock read is inside the guard too, the failure is
+            // described rather than dumped (a raw throwable can carry credentials), and the fallback
+            // log line is itself guarded so a failing logger cannot replace the mutation's result.
+            .handleErrorWith(failure =>
+              logger
+                .error(context)(
+                  s"the audit record could not be written (${MutationAuditPolicy.describeThrowable(failure)})"
+                )
+                .handleError(_ => ())
+            )
+        }
+
+      private def auditNonWritable[A](
+          principal: Principal,
+          cluster: ClusterId,
+          kind: TopicMutation,
+          resource: String,
+          detail: Map[String, String],
+          access: WriteAccess.ReadOnly | WriteAccess.ClusterNotFound.type
+      ): F[Either[KuiError, A]] = {
+        val context = logContext(cluster, kind, resource)
+        access match {
+          case WriteAccess.ReadOnly(clusterName) =>
+            val refusal = MutationAuditPolicy.readOnlyRefusal(clusterName, kind.operation)
+            Temporal[F].uncancelable { _ =>
+              logger
+                .info(context)("refused: the cluster is read-only")
+                .handleError(_ => ()) >>
+                writeRecord(
+                  principal,
+                  cluster,
+                  kind,
+                  resource,
+                  detail,
+                  context,
+                  MutationOutcome.Refused,
+                  Map("reason" -> refusal.message)
+                ).as(refusal.asLeft[A])
+            }
+
+          case WriteAccess.ClusterNotFound =>
+            val missing: KuiError =
+              ApplicationError.NotFound("cluster", cluster.value, ErrorCode.ClusterNotFound)
+            writeRecord(
+              principal,
+              cluster,
+              kind,
+              resource,
+              detail,
+              context,
+              MutationOutcome.Failed,
+              Map("reason" -> s"${missing.code.wire}: ${missing.message}")
+            ).as(missing.asLeft[A])
+        }
+      }
+
+      override private[application] def checkAndAuditWritable(
+          principal: Principal,
+          cluster: ClusterId,
+          kind: TopicMutation,
+          resource: String,
+          detail: Map[String, String]
+      )(
+          @unused fallback: => F[Either[KuiError, Unit]]
+      )(using Monad[F]): F[Either[KuiError, Unit]] =
+        assessWriteAccess(profiles, cluster).flatMap {
+          case WriteAccess.Writable => ().asRight[KuiError].pure[F]
+          case nonWritable: (WriteAccess.ReadOnly | WriteAccess.ClusterNotFound.type) =>
+            auditNonWritable[Unit](principal, cluster, kind, resource, detail, nonWritable)
+        }
+
       def guard[A](
           principal: Principal,
           cluster: ClusterId,
@@ -130,61 +297,16 @@ object MutationGuard {
           resource: String,
           detail: Map[String, String]
       )(op: F[Either[TopicError, A]]): F[Either[KuiError, A]] = {
-        val context = Map(
-          "service.name" -> ServiceName,
-          "cluster.id" -> cluster.value,
-          "operation" -> kind.operation,
-          "resource" -> resource
-        )
+        val context = logContext(cluster, kind, resource)
 
         def write(outcome: MutationOutcome, extra: Map[String, String]): F[Unit] =
-          // Uncancelable as a whole: a refusal or outcome that has been decided is recorded exactly once,
-          // whatever happens to the request fiber while the sink is writing.
-          Temporal[F].uncancelable { _ =>
-            Temporal[F].realTimeInstant
-              .flatMap { at =>
-                audit.record(
-                  MutationRecord(
-                    at = at,
-                    principal = principal,
-                    cluster = cluster,
-                    kind = kindOf(kind),
-                    resource = resource,
-                    // These four operations have no scalar "before" and "after": what a create replaces
-                    // is nothing, and what a configuration change replaced is a set of keys, which goes
-                    // in `detail` where it can be read. Saying `None` is the honest answer and is
-                    // different from saying the value was empty.
-                    before = None,
-                    after = None,
-                    outcome = outcome,
-                    detail = detail ++ extra
-                  )
-                )
-              }
-              // The sink never fails the operation it is recording. A sink that could would one day
-              // refuse a topic delete because a log disk was full, and the operator's cluster matters
-              // more than KUI's bookkeeping. The clock read is inside the guard too, the failure is
-              // described rather than dumped (a raw throwable can carry credentials), and the fallback
-              // log line is itself guarded so a failing logger cannot replace the mutation's result.
-              .handleErrorWith(failure =>
-                logger
-                  .error(context)(
-                    s"the audit record could not be written (${MutationAuditPolicy.describeThrowable(failure)})"
-                  )
-                  .handleError(_ => ())
-              )
-          }
+          writeRecord(principal, cluster, kind, resource, detail, context, outcome, extra)
 
-        checkWritable(profiles, cluster, kind).flatMap {
-          case Left(refusal) if refusal.code == ErrorCode.ReadOnly =>
-            logger.info(context)("refused: the cluster is read-only") >>
-              write(MutationOutcome.Refused, Map("reason" -> refusal.message)).as(refusal.asLeft[A])
+        assessWriteAccess(profiles, cluster).flatMap {
+          case nonWritable: (WriteAccess.ReadOnly | WriteAccess.ClusterNotFound.type) =>
+            auditNonWritable[A](principal, cluster, kind, resource, detail, nonWritable)
 
-          case Left(missing) =>
-            write(MutationOutcome.Failed, Map("reason" -> s"${missing.code.wire}: ${missing.message}"))
-              .as(missing.asLeft[A])
-
-          case Right(()) =>
+          case WriteAccess.Writable =>
             Temporal[F].uncancelable { poll =>
               // Only `poll(op)` is cancelable. Once Kafka may have applied the mutation — whether `op`
               // returned a value, returned a typed error, or raised — the audit write and the post-mutation

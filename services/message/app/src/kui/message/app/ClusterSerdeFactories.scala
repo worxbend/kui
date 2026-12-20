@@ -4,19 +4,17 @@ import cats.data.NonEmptyList
 import cats.effect.kernel.{Async, Resource}
 import org.typelevel.log4cats.StructuredLogger
 import sttp.client4.Backend
-import sttp.model.Uri
 
 import kui.cache.CacheMetrics
 import kui.config.{
   ClusterConfig,
-  HttpTlsConfig,
   RegistryAuthConfig,
   SafeUrl,
   SchemaRegistrySettings,
   UpstreamAuthConfig,
   UrlPolicy
 }
-import kui.http.upstream.{HttpTls, UpstreamClient, UpstreamConfig, UpstreamCredentials}
+import kui.http.upstream.{HttpTls, UpstreamConfig, UpstreamCredentials}
 import kui.kernel.{ClusterId, PositiveInt, ServiceId}
 import kui.observability.Telemetry
 import kui.serde.confluent.{SchemaRegistryAuth, SchemaRegistryConfig, SchemaRegistrySerdeFactory}
@@ -80,32 +78,34 @@ object ClusterSerdeFactories {
       case Some(settings) =>
         val config = registryConfig(settings, cluster, policy)
         settings.auth match {
-          case oauth @ RegistryAuthConfig.OAuth(endpoint, _, _, _) =>
-            for {
-              tokenTransport <- HttpTls.resource[F](HttpTlsConfig.Default, policy, TokenTransportCapacity)
-              tokenUpstream <- UpstreamClient.resource[F](
-                tokenUpstreamConfig(cluster.id, settings, endpoint, policy),
-                tokenTransport,
-                telemetry,
-                Attribution,
-                logger
+          case RegistryAuthConfig.OAuth(endpoint, clientId, clientSecret, scope) =>
+            val tokenConfig = tokenUpstreamConfig(cluster.id, settings, endpoint, policy)
+            UpstreamCredentials
+              .resilientResource[F](
+                config = UpstreamAuthConfig.OAuth(endpoint, clientId, clientSecret, scope),
+                upstreamName = tokenConfig.name,
+                telemetry = telemetry,
+                serviceName = Attribution,
+                logger = logger,
+                settings = UpstreamCredentials.Settings(requestTimeout = tokenConfig.callTimeout),
+                policy = tokenConfig.urlPolicy,
+                maxConcurrent = tokenConfig.maxConcurrent.value,
+                maxQueued = TokenTransportCapacity.queuedPerPool,
+                maxRetries = tokenConfig.maxRetries
               )
-              credentials <- UpstreamCredentials.withBackend[F](
-                oauthConfigFor(oauth, policy),
-                tokenUpstream.backend,
-                UpstreamCredentials.Settings(requestTimeout = settings.callTimeout)
-              )
-            } yield List(
-              SchemaRegistrySerdeFactory.withCredentials[F](
-                config,
-                credentials,
-                backend,
-                telemetry,
-                Attribution,
-                logger,
-                metrics
-              )
-            )
+              .map { credentials =>
+                List(
+                  SchemaRegistrySerdeFactory.withCredentials[F](
+                    config,
+                    credentials,
+                    backend,
+                    telemetry,
+                    Attribution,
+                    logger,
+                    metrics
+                  )
+                )
+              }
           case RegistryAuthConfig.Anonymous | RegistryAuthConfig.Basic(_, _) =>
             Resource.pure[F, List[SerdeFactory[F]]](
               List(
@@ -131,39 +131,14 @@ object ClusterSerdeFactories {
       endpoint: SafeUrl,
       policy: UrlPolicy
   ): UpstreamConfig =
-    UpstreamConfig(
-      name = s"$TokenUpstreamName.${cluster.value}",
-      urls = NonEmptyList.one(endpoint),
+    UpstreamCredentials.tokenUpstreamConfig(
+      upstreamName = s"$TokenUpstreamName.${cluster.value}",
+      endpoint = endpoint,
       callTimeout = settings.callTimeout,
+      policy = policy,
       maxConcurrent = PositiveInt.unsafe(TokenTransportCapacity.finite),
-      maxRetries = 1,
-      urlPolicy = policy
+      maxRetries = 1
     )
-
-  /** Adapts [[RegistryAuthConfig.OAuth]] for [[UpstreamCredentials.withBackend]] behind an
-    * [[UpstreamClient]].
-    *
-    * `UpstreamClient` rebases every request onto `tokenUpstreamConfig.urls.head` (`oauth.tokenEndpoint`),
-    * prepending that URL's path. Stripping the path on the request target ensures `Failover.rebase` applies
-    * the token endpoint's path exactly once rather than duplicating it.
-    */
-  private[app] def oauthConfigFor(
-      oauth: RegistryAuthConfig.OAuth,
-      policy: UrlPolicy
-  ): UpstreamAuthConfig.OAuth = {
-    val requestTarget = Uri
-      .parse(oauth.tokenEndpoint.value)
-      .toOption
-      .flatMap(uri => SafeUrl.from(uri.withPath(Nil).toString, policy).toOption)
-      .getOrElse(oauth.tokenEndpoint)
-
-    UpstreamAuthConfig.OAuth(
-      tokenEndpoint = requestTarget,
-      clientId = oauth.clientId,
-      clientSecret = oauth.clientSecret,
-      scope = oauth.scope
-    )
-  }
 
   /** The serde factories one cluster has: the registry serde when a registry is configured, nothing when it
     * is not.

@@ -878,6 +878,89 @@ final class DurableAlertStoreSuite extends KuiIOSuite {
       assertEquals(keysRead, List(StoreKey(StoreSection.Alerts, cluster.value)))
     }
   }
+
+  test("openCountResult reads AlertProjection once without touching UserStateStore") {
+    val second = AlertEvent.open(
+      AlertKey.cluster(AlertRule.OfflinePartitions),
+      AlertSeverity.Critical,
+      at.plusSeconds(10),
+      "Offline partitions",
+      "1 offline"
+    )
+    val third = AlertEvent.open(
+      AlertKey(AlertRule.DiskUsage, "broker-2:/var/lib/kafka"),
+      AlertSeverity.Warning,
+      at.plusSeconds(20),
+      "Broker 2 disk usage is high",
+      "85% used"
+    )
+
+    for {
+      metadata <- TestConfigStore.create
+      reads <- Ref.of[IO, List[StoreKey]](Nil)
+      counting = new ConfigStore[IO] {
+        def get(key: StoreKey): IO[Option[StoreRecord]] =
+          reads.update(_ :+ key) *> metadata.get(key)
+        def list(section: StoreSection): IO[List[StoreRecord]] = metadata.list(section)
+        def put(
+            key: StoreKey,
+            payload: Json,
+            baseVersion: Option[Long],
+            updatedBy: String
+        ): IO[Either[KuiError, StoreRecord]] = metadata.put(key, payload, baseVersion, updatedBy)
+        def delete(key: StoreKey, version: Long, by: String): IO[Either[KuiError, Unit]] =
+          metadata.delete(key, version, by)
+        def changes: Stream[IO, StoreChange] = metadata.changes
+        def health: IO[StoreHealth] = metadata.health
+      }
+      logger <- FakeStructuredLogger[IO]
+      store = DurableAlertStore[IO](counting, 7.days, logger)
+      emptyCount <- store.openCountResult(cluster)
+      _ = assertEquals(emptyCount, Right(0))
+      _ <- store.record(
+        cluster,
+        Evaluation(
+          List(event, second, third),
+          Nil,
+          Nil,
+          AlertRuleState.empty,
+          AlertRule.All.map(RuleReport(_, RuleOutcome.evaluated))
+        ),
+        at.plusSeconds(20)
+      )
+      _ <- store.acknowledge(cluster, second.id, at.plusSeconds(30), "ada")
+      _ <- reads.set(Nil)
+      count <- store.openCountResult(cluster)
+      keysRead <- reads.get
+      fullFeed <- store.feed(cluster, reader, 1, None)
+      zeroFeed <- store.feed(cluster, reader, 0, None)
+    } yield {
+      assertEquals(count, Right(2))
+      assertEquals(keysRead, List(StoreKey(StoreSection.Alerts, cluster.value)))
+      assertEquals(fullFeed.openCount, 2)
+      assertEquals(fullFeed.openByRule, Map(AlertRule.DiskUsage -> 2))
+      assertEquals(fullFeed.total, 3)
+      assertEquals(fullFeed.events.size, 1)
+      assertEquals(zeroFeed.events, Nil)
+      assertEquals(zeroFeed.openCount, 2)
+      assertEquals(zeroFeed.openByRule, Map(AlertRule.DiskUsage -> 2))
+      assertEquals(zeroFeed.total, 3)
+    }
+  }
+
+  test("openCountResult surfaces malformed durable records as KUI-STORE-ENVELOPE without raising") {
+    val key = StoreKey(StoreSection.Alerts, cluster.value)
+    for {
+      metadata <- TestConfigStore.create
+      _ <- metadata.put(key, Json.obj("formatVersion" -> Json.fromInt(999)), None, "test")
+      logger <- FakeStructuredLogger[IO]
+      store = DurableAlertStore[IO](metadata, 7.days, logger)
+      result <- store.openCountResult(cluster).attempt
+    } yield {
+      assert(result.isRight, s"openCountResult must not raise: $result")
+      assertEquals(result.toOption.flatMap(_.left.toOption).map(_.code), Some(ErrorCode.StoreEnvelope))
+    }
+  }
 }
 
 final private class TestConfigStore private (

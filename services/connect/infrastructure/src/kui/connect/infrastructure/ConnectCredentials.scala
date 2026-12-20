@@ -74,7 +74,10 @@ object ConnectCredentials {
     request =>
       shared.authenticate(request).map(_.leftMap(UpstreamCredentials.toKuiError(TokenUpstreamName, _)))
 
-  private def fromOAuth[F[_]: Async](
+  /** Wraps an already-constructed OAuth [[UpstreamCredentials]] source with Kafka Connect error mapping and
+    * warning logs.
+    */
+  def fromOAuth[F[_]: Async](
       shared: UpstreamCredentials[F],
       logger: StructuredLogger[F]
   ): ConnectCredentials[F] =

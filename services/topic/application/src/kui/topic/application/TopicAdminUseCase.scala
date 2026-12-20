@@ -144,16 +144,9 @@ object TopicAdminUseCase {
           detail: Map[String, String]
       ): EitherT[F, KuiError, Unit] =
         EitherT(
-          MutationGuard.checkWritable(profiles, cluster, kind).flatMap {
-            case Right(()) => ().asRight[KuiError].pure[F]
-            case Left(refusal) =>
-              // Delegate through the guard so read-only and unknown-cluster refusals emit the single
-              // ADR-047 audit record before any Kafka client call runs. The fallback op refuses even if the
-              // cluster profile flips between the two profile lookups.
-              guard.guard[Unit](principal, cluster, kind, topic.value, detail)(
-                TopicError.Rejected(refusal.message).asLeft[Unit].pure[F]
-              )
-          }
+          guard.checkAndAuditWritable(principal, cluster, kind, topic.value, detail)(
+            MutationGuard.checkWritable(profiles, cluster, kind)
+          )
         )
 
       // ------------------------------------------------------------------------------------- create
@@ -369,8 +362,8 @@ object TopicAdminUseCase {
             topic,
             Map(
               "partitions" -> approved.partitions.toString,
-              "records" -> approved.plannedRecords,
-              "autoCreateEnabled" -> approved.autoCreate
+              "records" -> renderRecords(approved.plannedRecords),
+              "autoCreateEnabled" -> approved.autoCreate.wire
             )
           )
           detail <- EitherT(admin.detail(cluster, topic)).leftMap(toKui)
@@ -398,6 +391,29 @@ object TopicAdminUseCase {
         } yield plan).value
     }
 
+  private enum AutoCreateBinding(val wire: String) {
+    case Enabled extends AutoCreateBinding("true")
+    case Disabled extends AutoCreateBinding("false")
+    case Unknown extends AutoCreateBinding(UnknownRecords)
+  }
+
+  private object AutoCreateBinding {
+    given CanEqual[AutoCreateBinding, AutoCreateBinding] = CanEqual.derived
+
+    def from(value: Option[Boolean]): AutoCreateBinding = value match {
+      case Some(true) => Enabled
+      case Some(false) => Disabled
+      case None => Unknown
+    }
+
+    def parse(raw: String): Option[AutoCreateBinding] = raw match {
+      case "true" => Some(Enabled)
+      case "false" => Some(Disabled)
+      case UnknownRecords => Some(Unknown)
+      case _ => None
+    }
+  }
+
   /** What the receipt and the audit record say about a deletion.
     *
     * `records` is what was deleted, recomputed at apply. When it differs from the count the operator was
@@ -406,15 +422,20 @@ object TopicAdminUseCase {
     */
   private def deletionAudit(plan: DeletionPlan, approved: DeleteApproval): Map[String, String] = {
     val records = renderRecords(plan.records)
+    val planned = renderRecords(approved.plannedRecords)
 
     Map(
       "partitions" -> plan.partitions.toString,
       "records" -> records,
-      "autoCreateEnabled" -> plan.autoCreateEnabled.fold("unknown")(_.toString)
-    ) ++ Option.when(approved.plannedRecords != records)("plannedRecords" -> approved.plannedRecords)
+      "autoCreateEnabled" -> AutoCreateBinding.from(plan.autoCreateEnabled).wire
+    ) ++ Option.when(planned != records)("plannedRecords" -> planned)
   }
 
   private def renderRecords(records: Option[Long]): String = records.fold(UnknownRecords)(_.toString)
+
+  private def parsePlannedRecords(raw: String): Option[Option[Long]] =
+    if raw == UnknownRecords then Some(None)
+    else raw.toLongOption.filter(_ >= 0L).map(Some(_))
 
   /** The detail a delete token signs: `delete-v3;<topicId>;<partitions>;<autoCreate>;<plannedRecords>`.
     *
@@ -442,13 +463,18 @@ object TopicAdminUseCase {
   final private case class DeleteApproval(
       topicId: String,
       partitions: Int,
-      autoCreate: String,
-      plannedRecords: String
+      autoCreate: AutoCreateBinding,
+      plannedRecords: Option[Long]
   ) {
 
     def render: String =
-      List(DeleteApproval.Version, topicId, partitions.toString, autoCreate, plannedRecords)
-        .mkString(DeleteApproval.Separator)
+      List(
+        DeleteApproval.Version,
+        topicId,
+        partitions.toString,
+        autoCreate.wire,
+        renderRecords(plannedRecords)
+      ).mkString(DeleteApproval.Separator)
 
     /** Whether `other` names the same topic incarnation, shape and auto-create state. */
     def sameBinding(other: DeleteApproval): Boolean =
@@ -460,26 +486,35 @@ object TopicAdminUseCase {
     val Version: String = "delete-v3"
     val Separator: String = ";"
 
+    /** Kafka's sentinel UUID (`Uuid.ZERO_UUID.toString`), representing an absent topic identity. */
+    private val ZeroTopicId: String = "AAAAAAAAAAAAAAAAAAAAAA"
+
+    private def isValidTopicId(raw: String): Boolean =
+      raw.nonEmpty &&
+        raw != ZeroTopicId &&
+        !raw.exists(c => c == ';' || c == '|' || Character.isISOControl(c))
+
     /** The approval for `plan` over `detail`, or a refusal when the topic cannot be safely identified. */
     def of(detail: TopicDetail, plan: DeletionPlan): Either[KuiError, DeleteApproval] =
       for {
         id <- detail.topicId
-          .filter(_.nonEmpty)
+          .filter(isValidTopicId)
           .toRight[KuiError](
             ApplicationError.InvalidState(
               "topic identity is unavailable; deletion cannot be safely confirmed"
             )
           )
         _ <- Either.cond(
-          detail.partitions.nonEmpty && detail.partitions.size == plan.partitions,
+          plan.partitions > 0 && detail.partitions.nonEmpty && detail.partitions.size == plan.partitions,
           (),
           unknownPartitions
         )
+        _ <- Either.cond(plan.records.forall(_ >= 0L), (), preconditionsChanged)
       } yield DeleteApproval(
         topicId = id,
         partitions = plan.partitions,
-        autoCreate = plan.autoCreateEnabled.fold(UnknownRecords)(_.toString),
-        plannedRecords = renderRecords(plan.records)
+        autoCreate = AutoCreateBinding.from(plan.autoCreateEnabled),
+        plannedRecords = plan.records
       )
 
     /** The signed detail back as an approval. `None` for anything that is not exactly a `delete-v3` line,
@@ -487,8 +522,13 @@ object TopicAdminUseCase {
       */
     def parse(signed: String): Option[DeleteApproval] =
       signed.split(Separator, -1).toList match {
-        case Version :: topicId :: partitions :: autoCreate :: plannedRecords :: Nil if topicId.nonEmpty =>
-          partitions.toIntOption.map(DeleteApproval(topicId, _, autoCreate, plannedRecords))
+        case Version :: topicId :: partitions :: autoCreate :: plannedRecords :: Nil
+            if isValidTopicId(topicId) =>
+          for {
+            count <- partitions.toIntOption.filter(_ > 0)
+            binding <- AutoCreateBinding.parse(autoCreate)
+            records <- parsePlannedRecords(plannedRecords)
+          } yield DeleteApproval(topicId, count, binding, records)
         case _ => None
       }
   }

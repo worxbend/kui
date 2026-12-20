@@ -200,13 +200,93 @@ final class BrowserProjectionSuite extends FunSuite {
       projectedItem.parameters.collect { case Right(parameter) => parameter.name },
       List("X-Csrf-Token")
     )
-    // A `$ref` survives: the component it points at is filtered by the same pass, and dropping the
-    // reference instead would leave a dangling pointer rather than a stripped header.
+    // An unresolved `$ref` survives safely when its target is not a known forbidden header.
     assertEquals(projectedItem.parameters.count(_.isLeft), 1)
     assertEquals(
       projected.components.toList.flatMap(_.parameters.keys),
       List("Csrf")
     )
+  }
+
+  test("theProjectionDropsDirectAndChainedRefsToForbiddenHeadersWhileKeepingAllowedExternalAndCyclicRefs") {
+    def header(name: String): Parameter =
+      Parameter(name = name, in = ParameterIn.Header, required = Some(true), schema = None)
+
+    val reserved = header("X-Kui-Principal")
+    val sent = header("X-Csrf-Token")
+    val directForbiddenRef: Either[Reference, Parameter] =
+      Left(Reference("#/components/parameters/Principal"))
+    val chainedForbiddenRef: Either[Reference, Parameter] =
+      Left(Reference("#/components/parameters/PrincipalAlias"))
+    val directAllowedRef: Either[Reference, Parameter] = Left(Reference("#/components/parameters/Csrf"))
+    val chainedAllowedRef: Either[Reference, Parameter] = Left(Reference("#/components/parameters/CsrfAlias"))
+    val externalRef: Either[Reference, Parameter] = Left(Reference("https://example.com/params.json#/Auth"))
+    val cyclicRef: Either[Reference, Parameter] = Left(Reference("#/components/parameters/CycleA"))
+
+    val item = PathItem(
+      get = Some(
+        Operation(
+          operationId = Some("thing.get"),
+          parameters = List(
+            directForbiddenRef,
+            chainedForbiddenRef,
+            directAllowedRef,
+            externalRef,
+            cyclicRef
+          )
+        )
+      ),
+      parameters = List(directForbiddenRef, chainedForbiddenRef, chainedAllowedRef)
+    )
+
+    val document = fresh.copy(
+      paths = Paths(ListMap("/api/v1/thing" -> item)),
+      components = fresh.components.map(components =>
+        components.copy(
+          parameters = ListMap(
+            "Principal" -> Right(reserved),
+            "PrincipalAlias" -> directForbiddenRef,
+            "Csrf" -> Right(sent),
+            "CsrfAlias" -> directAllowedRef,
+            "CycleA" -> Left(Reference("#/components/parameters/CycleB")),
+            "CycleB" -> Left(Reference("#/components/parameters/CycleA"))
+          )
+        )
+      )
+    )
+
+    // Before projection, `headerParameters` resolves `$ref` headers (including chained ones) and survives cycles.
+    assertEquals(
+      BrowserProjection.headerParameters(document).get("get /api/v1/thing"),
+      Some(
+        List(
+          "X-Kui-Principal",
+          "X-Kui-Principal",
+          "X-Csrf-Token",
+          "X-Kui-Principal",
+          "X-Kui-Principal",
+          "X-Csrf-Token"
+        )
+      )
+    )
+
+    val projected = BrowserProjection.project(document)
+    val projectedItem = projected.paths.pathItems.getOrElse("/api/v1/thing", fail("the path was dropped"))
+    val projectedOp = projectedItem.get.getOrElse(fail("the GET operation was dropped"))
+
+    assertEquals(
+      projectedOp.parameters,
+      List(directAllowedRef, externalRef, cyclicRef)
+    )
+    assertEquals(
+      projectedItem.parameters,
+      List(chainedAllowedRef)
+    )
+    assertEquals(
+      projected.components.toList.flatMap(_.parameters.keys),
+      List("Csrf", "CsrfAlias", "CycleA", "CycleB")
+    )
+    assertEquals(headerNames(projected), List("X-Csrf-Token"))
   }
 
   test("theProjectionChangesNoOperationOfTheRealMergedDocument") {

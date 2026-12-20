@@ -974,4 +974,79 @@ final class KafkaTopicScrapeSuite extends KuiIOSuite {
       assertEquals(sizesByName.get("payments"), Some(None))
     }
   }
+
+  test("scrape drops null, reserved, and illegal topic names from broker metadata with sanitized warnings") {
+    val listings = new java.util.LinkedHashMap[String, TopicListing]()
+    listings.put("orders", new TopicListing("orders", Uuid.randomUuid(), false))
+    listings.put("null-key", new TopicListing(null, Uuid.randomUuid(), false))
+    listings.put(".", new TopicListing(".", Uuid.randomUuid(), false))
+    listings.put("..", new TopicListing("..", Uuid.randomUuid(), false))
+    listings.put("bad/name\nforged", new TopicListing("bad/name\nforged", Uuid.randomUuid(), false))
+
+    val describeMap = new java.util.LinkedHashMap[String, KafkaFuture[TopicDescription]]()
+    describeMap.put("orders", KafkaFuture.completedFuture(description("orders", Uuid.ZERO_UUID)))
+    describeMap.put("bad name", KafkaFuture.completedFuture(description("bad name", Uuid.ZERO_UUID)))
+
+    val configMap = new java.util.LinkedHashMap[ConfigResource, KafkaFuture[Config]]()
+    configMap.put(
+      new ConfigResource(ConfigResource.Type.TOPIC, "orders"),
+      KafkaFuture.completedFuture(policyConfig("compact"))
+    )
+    configMap.put(
+      new ConfigResource(ConfigResource.Type.TOPIC, ".."),
+      KafkaFuture.completedFuture(policyConfig("delete"))
+    )
+
+    val client = StubAdmin {
+      case ("listTopics", _) =>
+        KuiTopicAdminResults.listTopics(listings)
+      case ("describeTopics", _) =>
+        KuiTopicAdminResults.describeTopics(describeMap)
+      case ("listOffsets", (asked: java.util.Map[?, ?]) :: _) =>
+        new ListOffsetsResult(
+          asked.keySet.asScala.toList
+            .collect { case partition: TopicPartition => partition }
+            .map(partition =>
+              partition -> KafkaFuture.completedFuture(
+                new ListOffsetsResult.ListOffsetsResultInfo(0L, 0L, java.util.Optional.empty[Integer])
+              )
+            )
+            .toMap
+            .asJava
+        )
+      case ("describeLogDirs", (asked: java.util.Collection[?]) :: _) =>
+        KuiTopicAdminResults.describeLogDirs(
+          asked.asScala.toList
+            .collect { case id: Integer => id }
+            .map(id => id -> KafkaFuture.completedFuture(Map.empty[String, LogDirDescription].asJava))
+            .toMap
+            .asJava
+        )
+      case ("describeConfigs", _) =>
+        KuiTopicAdminResults.describeConfigs(configMap)
+    }
+
+    for {
+      (admin, _, logger) <- adminAndLoggerOver(client)
+      scraped <- admin.scrape(cluster)
+      entries <- logger.entries
+    } yield {
+      val result = scraped.toOption.getOrElse(fail(s"scrape must drop malformed names, not fail: $scraped"))
+      assertEquals(result.topics.map(_.name), List(TopicName.unsafe("orders")))
+      assertEquals(result.topics.map(_.cleanupPolicy), List(Some("compact")))
+      assertEquals(result.incomplete, Map.empty[TopicName, String])
+
+      val malformedWarns =
+        entries.filter(e => e.level == "warn" && e.message.contains("dropping malformed topic name"))
+      // 4 in listTopics (null, ".", "..", "bad/name\nforged") + 1 in describeTopics + 1 in describeConfigs.batch
+      assertEquals(malformedWarns.size, 6)
+      assert(malformedWarns.forall(_.context.get("cluster.id").contains(cluster.value)))
+      assert(malformedWarns.exists(_.context.get("topic.raw").contains("<null>")))
+      assert(malformedWarns.exists(_.context.get("topic.raw").contains("bad/name?forged")))
+      assert(
+        malformedWarns.forall(entry => !entry.context.getOrElse("topic.raw", "").contains("\n")),
+        s"control characters must be sanitized from structured log context: $malformedWarns"
+      )
+    }
+  }
 }

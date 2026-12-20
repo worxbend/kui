@@ -6,7 +6,7 @@ import org.scalacheck.Prop.forAll
 import org.scalacheck.{Arbitrary, Gen}
 
 import kui.kernel.TopicName
-import kui.testkit.KuiSuite
+import kui.testkit.{KuiSuite, RedactionAssertions}
 
 /** That no way of failing escapes.
   *
@@ -41,9 +41,9 @@ final class DeserializersSuite extends KuiSuite {
 
   private val fallback: IO[Deserializer[IO]] = FallbackSerde[IO].deserializer(topic, Target.Value)
 
-  test("an exception raised in the effect becomes a failure naming the deserializer's serde") {
+  test("an exception raised in the effect becomes a failure naming the deserializer's serde and class") {
     val result = Deserializers.attempt(raises, Nil, Some(Array[Byte](1))).unsafeRunSync()
-    assertEquals(result, Left(DeserializeFailure(name, "the payload is truncated")))
+    assertEquals(result, Left(DeserializeFailure(name, "RuntimeException")))
   }
 
   test("an exception thrown while building the effect is caught too") {
@@ -79,7 +79,47 @@ final class DeserializersSuite extends KuiSuite {
         .unsafeRunSync()
     assertEquals(result.text, "hello")
     assertEquals(result.kind, PayloadKind.Text)
-    assertEquals(failure, Some(DeserializeFailure(name, "the payload is truncated")))
+    assertEquals(failure, Some(DeserializeFailure(name, "RuntimeException")))
+  }
+
+  test("unexpected exceptions never leak credentials, URLs, or file paths into DeserializeFailure.cause") {
+    val secretUrl = "https://user:kUiS3cr3t-pass@registry.internal:8081/schemas"
+    val secretPath = "/etc/kui/secrets/kUiS3cr3t-keystore.pem"
+    val leakingRaised = deserializer((_, _) =>
+      IO.raiseError(new IllegalStateException(s"failed contacting $secretUrl while reading $secretPath"))
+    )
+    val leakingThrown =
+      deserializer((_, _) => throw new RuntimeException(s"bearer kUiS3cr3t-token from $secretUrl"))
+    val leakingAnonymous =
+      deserializer((_, _) => IO.raiseError(new RuntimeException(s"secret $secretPath") {}))
+
+    val raisedOutcome = Deserializers.attempt(leakingRaised, Nil, Some(Array[Byte](1))).unsafeRunSync()
+    assertEquals(raisedOutcome, Left(DeserializeFailure(name, "IllegalStateException")))
+
+    val thrownOutcome = Deserializers.attempt(leakingThrown, Nil, Some(Array[Byte](1))).unsafeRunSync()
+    assertEquals(thrownOutcome, Left(DeserializeFailure(name, "RuntimeException")))
+
+    val anonOutcome = Deserializers.attempt(leakingAnonymous, Nil, Some(Array[Byte](1))).unsafeRunSync()
+    assertEquals(anonOutcome, Left(DeserializeFailure(name, "Exception")))
+
+    val (_, fallbackFailure) = fallback
+      .flatMap(f => Deserializers.withFallback(leakingRaised, f, Nil, Some("raw".getBytes)))
+      .unsafeRunSync()
+    assertEquals(fallbackFailure, Some(DeserializeFailure(name, "IllegalStateException")))
+
+    List(
+      raisedOutcome.left.toOption,
+      thrownOutcome.left.toOption,
+      anonOutcome.left.toOption,
+      fallbackFailure
+    ).flatten
+      .foreach { failure =>
+        RedactionAssertions.assertNoLeak(failure.cause, "kUiS3cr3t-pass")
+        RedactionAssertions.assertNoLeak(failure.cause, "kUiS3cr3t-token")
+        RedactionAssertions.assertNoLeak(failure.cause, "kUiS3cr3t-keystore")
+        RedactionAssertions.assertNoLeak(failure.cause, "registry.internal")
+        RedactionAssertions.assertNoLeak(failure.cause, "/etc/kui/secrets")
+      }
   }
 
   test("withFallback reports no failure when the primary succeeded") {

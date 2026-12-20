@@ -1,6 +1,7 @@
 package kui.serde.confluent
 
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 
 import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
@@ -41,9 +42,30 @@ object JsonSchemaPayload {
     *
     * A schema that *does* declare `$schema` is validated against the dialect it names; this only settles the
     * case where the registry holds a bare schema object, and 2020-12 is the current draft.
+    *
+    * Direct `classpath:`/`resource:` `$ref`s and remote fetches are blocked so an untrusted schema cannot
+    * probe JVM classpath resources or initiate outbound requests, while built-in JSON Schema dialects still
+    * resolve normally. The library's unbounded internal schema cache is disabled so schema caching stays
+    * bounded in KUI's own cache layer.
     */
   private val registry: JsonSchemaRegistry =
-    JsonSchemaRegistry.withDefaultDialect(SpecificationVersion.DRAFT_2020_12)
+    JsonSchemaRegistry.withDefaultDialect(
+      SpecificationVersion.DRAFT_2020_12,
+      builder => {
+        val _ = builder
+          .schemaCacheEnabled(false)
+          .schemaLoader { loader =>
+            val _ = loader
+              .fetchRemoteResources(false)
+              .block(iri => isBlockedExternalRef(iri.toString))
+          }
+      }
+    )
+
+  private def isBlockedExternalRef(raw: String): Boolean = {
+    val normalized = raw.trim.toLowerCase(Locale.ROOT)
+    normalized.startsWith("classpath:") || normalized.startsWith("resource:")
+  }
 
   def parse(definition: String): Either[String, JsonSchemaDocument] =
     try Right(registry.getSchema(definition))

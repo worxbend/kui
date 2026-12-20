@@ -1010,4 +1010,169 @@ final class EndpointDecisionSuite extends FunSuite {
         assert(outcome.isLeft, s"expected malformed connector '$malformed' to fail closed, got $outcome")
     }
   }
+
+  test("ConnectorPath combines split Connector and Connect grants and reports Connector on denial") {
+    val editAndOperateConnector: Endpoint[?, ?, ErrorEnvelope, ?, Any] =
+      KuiEndpoint.internal.post
+        .in(
+          "internal" / "v1" / "clusters" / path[String]("clusterId") / "connect" /
+            path[String]("connectName") / "connectors" / path[String]("connectorName") / "reconcile"
+        )
+        .name("connect.connector.reconcile")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization.one(
+            "connect.connector.reconcile",
+            ResourceRequirement.connector(
+              "connectName",
+              "connectorName",
+              Action.ConnectorEdit,
+              Action.ConnectorOperate
+            )
+          )
+        )
+
+    val segments =
+      List("api", "v1", "clusters", "local", "connect", "payments", "connectors", "orders-sink", "reconcile")
+    val splitPolicy = RbacPolicy(
+      roles = List(
+        Role(
+          name = RoleName.unsafe("reader"),
+          clusters = Set(cluster),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(
+              Resource.Connector,
+              Some(ResourcePattern.compile("payments/orders-sink").getOrElse(fail("invalid pattern"))),
+              Set(Action.ConnectorEdit)
+            ),
+            RbacPolicy.permission(
+              Resource.Connect,
+              Some(ResourcePattern.compile("payments").getOrElse(fail("invalid pattern"))),
+              Set(Action.ConnectOperate)
+            )
+          )
+        )
+      ),
+      defaultRole = None
+    )
+
+    assertEquals(
+      EndpointDecision.decide(
+        splitPolicy,
+        principal("reader"),
+        ClusterFlags.Writable,
+        editAndOperateConnector,
+        Some(cluster),
+        segments
+      ),
+      Right(Decision.Allowed)
+    )
+
+    val otherConnectSegments =
+      List("api", "v1", "clusters", "local", "connect", "analytics", "connectors", "orders-sink", "restart")
+    assertEquals(
+      EndpointDecision.decide(
+        splitPolicy,
+        principal("reader"),
+        ClusterFlags.Writable,
+        operateConnector,
+        Some(cluster),
+        otherConnectSegments
+      ),
+      Right(
+        Decision.Denied(
+          DenialReason.MissingActions(
+            Resource.Connector,
+            Some("analytics/orders-sink"),
+            Set(Action.ConnectorOperate)
+          )
+        )
+      )
+    )
+  }
+
+  test("pathParameters enumerates every named path capture declared on an endpoint") {
+    assertEquals(EndpointAuthorization.pathParameters(readTopic), Set("clusterId", "topicName"))
+    assertEquals(
+      EndpointAuthorization.pathParameters(operateConnector),
+      Set("clusterId", "connectName", "connectorName")
+    )
+    assertEquals(EndpointAuthorization.pathParameters(undeclared), Set.empty[String])
+  }
+
+  test("pathValue and decide fail closed when fixed segments do not match shifted or split paths") {
+    val policy = policyGranting("configs|orders|payments\\..*", Action.TopicView)
+
+    // Shifted sub-resource path: right-aligning without checking Slot.Fixed would misread
+    // "configs" as topicName and "topics" as clusterId.
+    val shiftedSubPath =
+      List("api", "v1", "clusters", "local", "topics", "payments.orders", "configs")
+    assertEquals(EndpointAuthorization.pathValue(readTopic, "topicName", shiftedSubPath), None)
+    assertEquals(EndpointAuthorization.pathValue(readTopic, "clusterId", shiftedSubPath), None)
+    assert(
+      EndpointDecision
+        .decide(policy, principal("reader"), ClusterFlags.Writable, readTopic, Some(cluster), shiftedSubPath)
+        .isLeft
+    )
+
+    // Extra %2F-split segment: right-aligning would misread "orders" as topicName.
+    val extraSplitSegment =
+      List("internal", "v1", "clusters", "local", "topics", "secrets", "orders")
+    assertEquals(EndpointAuthorization.pathValue(readTopic, "topicName", extraSplitSegment), None)
+    assert(
+      EndpointDecision
+        .decide(
+          policy,
+          principal("reader"),
+          ClusterFlags.Writable,
+          readTopic,
+          Some(cluster),
+          extraSplitSegment
+        )
+        .isLeft
+    )
+
+    // Wrong fixed segment at same length.
+    val wrongResourceSegment =
+      List("api", "v1", "clusters", "local", "consumer-groups", "payments.orders")
+    assertEquals(EndpointAuthorization.pathValue(readTopic, "topicName", wrongResourceSegment), None)
+    assert(
+      EndpointDecision
+        .decide(
+          policy,
+          principal("reader"),
+          ClusterFlags.Writable,
+          readTopic,
+          Some(cluster),
+          wrongResourceSegment
+        )
+        .isLeft
+    )
+
+    // Unknown leading segment (neither "internal" nor "api").
+    val wrongPrefix =
+      List("public", "v1", "clusters", "local", "topics", "payments.orders")
+    assertEquals(EndpointAuthorization.pathValue(readTopic, "topicName", wrongPrefix), None)
+
+    // Multi-segment base path ahead of /api/v1 and stray slashes still resolve cleanly.
+    val multiBasePath =
+      List("", "org", "kui", "api", "v1", "", "clusters", "local", "topics", "payments.orders", "")
+    assertEquals(
+      EndpointAuthorization.pathValue(readTopic, "topicName", multiBasePath),
+      Some("payments.orders")
+    )
+    assertEquals(EndpointAuthorization.pathValue(readTopic, "clusterId", multiBasePath), Some("local"))
+    assertEquals(
+      EndpointDecision.decide(
+        policy,
+        principal("reader"),
+        ClusterFlags.Writable,
+        readTopic,
+        Some(cluster),
+        multiBasePath
+      ),
+      Right(Decision.Allowed)
+    )
+  }
 }

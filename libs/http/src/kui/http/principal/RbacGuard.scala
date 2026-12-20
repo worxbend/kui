@@ -180,6 +180,89 @@ object RbacGuard {
       ): F[Either[KuiError, Unit]] = ().asRight[KuiError].pure[F]
     }
 
+  /** Base class for [[RbacGuard]] decorators that forwards every trait method to `underlying` by
+    * construction, preventing accidental fallback to the trait's lossy or fail-open defaults when a decorator
+    * overrides only a subset of methods.
+    */
+  abstract class Forwarding[F[_]](protected val underlying: RbacGuard[F]) extends RbacGuard[F] {
+
+    override def authorize(
+        principal: Principal,
+        endpoint: AnyEndpoint,
+        requestPath: String
+    ): F[Either[KuiError, Unit]] =
+      underlying.authorize(principal, endpoint, requestPath)
+
+    override def authorizeSegments(
+        principal: Principal,
+        endpoint: AnyEndpoint,
+        requestPath: String,
+        requestSegments: List[String]
+    ): F[Either[KuiError, Unit]] =
+      underlying.authorizeSegments(principal, endpoint, requestPath, requestSegments)
+
+    override def authorizeWithBody(
+        principal: Principal,
+        endpoint: AnyEndpoint,
+        requestPath: String,
+        bodyResources: Map[String, List[String]]
+    ): F[Either[KuiError, Unit]] =
+      underlying.authorizeWithBody(principal, endpoint, requestPath, bodyResources)
+
+    override def authorizeWithBodySegments(
+        principal: Principal,
+        endpoint: AnyEndpoint,
+        requestPath: String,
+        requestSegments: List[String],
+        bodyResources: Map[String, List[String]]
+    ): F[Either[KuiError, Unit]] =
+      underlying.authorizeWithBodySegments(principal, endpoint, requestPath, requestSegments, bodyResources)
+
+    override def authorizeResources(
+        principal: Principal,
+        cluster: ClusterId,
+        operation: String,
+        resources: List[ResourceAccess]
+    )(using F: Applicative[F]): F[Either[KuiError, Unit]] =
+      underlying.authorizeResources(principal, cluster, operation, resources)(using F)
+
+    override def visibilityFilter(
+        principal: Principal,
+        cluster: ClusterId,
+        resource: Resource,
+        action: Action
+    ): String => Boolean =
+      underlying.visibilityFilter(principal, cluster, resource, action)
+  }
+
+  /** Wraps `guard` so that non-body endpoint checks matching `predicate` are admitted immediately, while all
+    * other calls — including body-named checks, dynamic resource checks, and visibility filters — forward
+    * unchanged to `guard` via [[Forwarding]].
+    */
+  def allowWhen[F[_]: Applicative](
+      guard: RbacGuard[F]
+  )(predicate: (Principal, AnyEndpoint) => Boolean): RbacGuard[F] =
+    new Forwarding[F](guard) {
+      private val allowed: F[Either[KuiError, Unit]] = ().asRight[KuiError].pure[F]
+
+      override def authorize(
+          principal: Principal,
+          endpoint: AnyEndpoint,
+          requestPath: String
+      ): F[Either[KuiError, Unit]] =
+        if predicate(principal, endpoint) then allowed
+        else super.authorize(principal, endpoint, requestPath)
+
+      override def authorizeSegments(
+          principal: Principal,
+          endpoint: AnyEndpoint,
+          requestPath: String,
+          requestSegments: List[String]
+      ): F[Either[KuiError, Unit]] =
+        if predicate(principal, endpoint) then allowed
+        else super.authorizeSegments(principal, endpoint, requestPath, requestSegments)
+    }
+
   /** The real guard: this deployment's roles, and what it knows about each cluster.
     *
     * @param flagsFor
@@ -191,75 +274,117 @@ object RbacGuard {
       flagsFor: ClusterId => ClusterFlags,
       logger: StructuredLogger[F]
   ): RbacGuard[F] =
-    new RbacGuard[F] {
+    new PolicyGuard[F](policy, Sync[F].pure(flagsFor), flagsFor, logger)
 
-      private val refusal: KuiError =
-        ApplicationError.Forbidden("You do not have permission to do that")
+  /** [[fromPolicy]], over cluster flags that are read again for every decision.
+    *
+    * For a composition root whose clusters change while it runs — profiles resolved from the config store,
+    * say — so a cluster made read-only a minute ago is refused writes now, not after a restart. Every
+    * effectful method reads `currentFlags` once and evaluates against that snapshot directly, without
+    * allocating a new guard per request, keeping decoded segments, body-named resources and the `Applicative`
+    * intact.
+    *
+    * [[RbacGuard.visibilityFilter]] is synchronous, so it cannot read `currentFlags`; it decides as though
+    * every cluster were writable. That is exact for the `VIEW` actions list endpoints filter by, which the
+    * read-only gate never refuses. For an altering action it can show an item on a read-only cluster, but
+    * only as a hint: the mutation itself still goes through the effectful checks above, which read the
+    * current flags and refuse it.
+    *
+    * @param currentFlags
+    *   the flags of every cluster as they are now, evaluated once per decision
+    */
+  def live[F[_]: Sync](
+      policy: RbacPolicy,
+      currentFlags: F[ClusterId => ClusterFlags],
+      logger: StructuredLogger[F]
+  ): RbacGuard[F] =
+    new PolicyGuard[F](policy, currentFlags, _ => ClusterFlags.Writable, logger)
 
-      def authorize(
-          principal: Principal,
-          endpoint: AnyEndpoint,
-          requestPath: String
-      ): F[Either[KuiError, Unit]] =
-        authorizeSegments(principal, endpoint, requestPath, pathSegments(requestPath))
+  final private class PolicyGuard[F[_]: Sync](
+      policy: RbacPolicy,
+      currentFlags: F[ClusterId => ClusterFlags],
+      staticFlags: ClusterId => ClusterFlags,
+      logger: StructuredLogger[F]
+  ) extends RbacGuard[F] {
 
-      override def authorizeSegments(
-          principal: Principal,
-          endpoint: AnyEndpoint,
-          requestPath: String,
-          requestSegments: List[String]
-      ): F[Either[KuiError, Unit]] = {
-        val cluster = clusterFromPath(endpoint, requestSegments)
-        val flags = cluster.fold(ClusterFlags.Writable)(flagsFor)
+    private val refusal: KuiError =
+      ApplicationError.Forbidden("You do not have permission to do that")
 
-        evaluate(
-          principal,
-          requestPath,
-          cluster,
-          EndpointDecision.decide(policy, principal, flags, endpoint, cluster, requestSegments)
-        )
+    def authorize(
+        principal: Principal,
+        endpoint: AnyEndpoint,
+        requestPath: String
+    ): F[Either[KuiError, Unit]] =
+      authorizeSegments(principal, endpoint, requestPath, pathSegments(requestPath))
+
+    override def authorizeSegments(
+        principal: Principal,
+        endpoint: AnyEndpoint,
+        requestPath: String,
+        requestSegments: List[String]
+    ): F[Either[KuiError, Unit]] =
+      resolveCluster(endpoint, requestSegments) match {
+        case Left(problem) =>
+          evaluate(principal, requestPath, None, Left(problem))
+
+        case Right(cluster) =>
+          currentFlags.flatMap { flagsFor =>
+            val flags = cluster.fold(ClusterFlags.Writable)(flagsFor)
+            evaluate(
+              principal,
+              requestPath,
+              cluster,
+              EndpointDecision.decide(policy, principal, flags, endpoint, cluster, requestSegments)
+            )
+          }
       }
 
-      override def authorizeWithBody(
-          principal: Principal,
-          endpoint: AnyEndpoint,
-          requestPath: String,
-          bodyResources: Map[String, List[String]]
-      ): F[Either[KuiError, Unit]] =
-        authorizeWithBodySegments(principal, endpoint, requestPath, pathSegments(requestPath), bodyResources)
+    override def authorizeWithBody(
+        principal: Principal,
+        endpoint: AnyEndpoint,
+        requestPath: String,
+        bodyResources: Map[String, List[String]]
+    ): F[Either[KuiError, Unit]] =
+      authorizeWithBodySegments(principal, endpoint, requestPath, pathSegments(requestPath), bodyResources)
 
-      override def authorizeWithBodySegments(
-          principal: Principal,
-          endpoint: AnyEndpoint,
-          requestPath: String,
-          requestSegments: List[String],
-          bodyResources: Map[String, List[String]]
-      ): F[Either[KuiError, Unit]] = {
-        val cluster = clusterFromPath(endpoint, requestSegments)
-        val flags = cluster.fold(ClusterFlags.Writable)(flagsFor)
+    override def authorizeWithBodySegments(
+        principal: Principal,
+        endpoint: AnyEndpoint,
+        requestPath: String,
+        requestSegments: List[String],
+        bodyResources: Map[String, List[String]]
+    ): F[Either[KuiError, Unit]] =
+      resolveCluster(endpoint, requestSegments) match {
+        case Left(problem) =>
+          evaluate(principal, requestPath, None, Left(problem))
 
-        evaluate(
-          principal,
-          requestPath,
-          cluster,
-          EndpointDecision.decideWithBody(
-            policy,
-            principal,
-            flags,
-            endpoint,
-            cluster,
-            requestSegments,
-            bodyResources
-          )
-        )
+        case Right(cluster) =>
+          currentFlags.flatMap { flagsFor =>
+            val flags = cluster.fold(ClusterFlags.Writable)(flagsFor)
+            evaluate(
+              principal,
+              requestPath,
+              cluster,
+              EndpointDecision.decideWithBody(
+                policy,
+                principal,
+                flags,
+                endpoint,
+                cluster,
+                requestSegments,
+                bodyResources
+              )
+            )
+          }
       }
 
-      override def authorizeResources(
-          principal: Principal,
-          cluster: ClusterId,
-          operation: String,
-          resources: List[ResourceAccess]
-      )(using F: Applicative[F]): F[Either[KuiError, Unit]] = {
+    override def authorizeResources(
+        principal: Principal,
+        cluster: ClusterId,
+        operation: String,
+        resources: List[ResourceAccess]
+    )(using F: Applicative[F]): F[Either[KuiError, Unit]] =
+      currentFlags.flatMap { flagsFor =>
         val flags = flagsFor(cluster)
         val request = AccessRequest(Some(cluster), resources, OperationName(operation))
 
@@ -280,135 +405,68 @@ object RbacGuard {
         }
       }
 
-      override def visibilityFilter(
-          principal: Principal,
-          cluster: ClusterId,
-          resource: Resource,
-          action: Action
-      ): String => Boolean =
-        if !policy.enabled then _ => true
-        else Rbac.visibilityPredicate(policy, principal, flagsFor(cluster), Some(cluster), resource, action)
+    override def visibilityFilter(
+        principal: Principal,
+        cluster: ClusterId,
+        resource: Resource,
+        action: Action
+    ): String => Boolean =
+      if !policy.enabled then _ => true
+      else Rbac.visibilityPredicate(policy, principal, staticFlags(cluster), Some(cluster), resource, action)
 
-      private def pathSegments(requestPath: String): List[String] =
-        requestPath.split('/').iterator.filter(_.nonEmpty).toList
+    private def pathSegments(requestPath: String): List[String] =
+      requestPath.split('/').iterator.filter(_.nonEmpty).toList
 
-      private def clusterFromPath(endpoint: AnyEndpoint, segments: List[String]): Option[ClusterId] =
-        EndpointAuthorization
-          .pathValue(endpoint, ClusterIdParam, segments)
-          .flatMap(ClusterId.from(_).toOption)
-
-      private def evaluate(
-          principal: Principal,
-          requestPath: String,
-          cluster: Option[ClusterId],
-          outcome: Either[String, Decision]
-      ): F[Either[KuiError, Unit]] =
-        outcome match {
-          case Right(Decision.Allowed) => ().asRight[KuiError].pure[F]
-
-          case Right(Decision.Denied(reason)) =>
-            logger
-              .warn(
-                Map(
-                  ContextKeys.UserId -> PrincipalVerification.hashedUserId(principal),
-                  "path" -> LoggingAuditSink.sanitize(requestPath),
-                  "cluster" -> cluster.fold("-")(_.value),
-                  "reason" -> LoggingAuditSink.sanitize(reason.describe)
-                )
-              )("a request was refused by this service's own permission check")
-              .as(refusal.asLeft[Unit])
-
-          case Left(problem) =>
-            logger
-              .error(Map("path" -> LoggingAuditSink.sanitize(requestPath)))(
-                s"$problem; the request was refused because it could not be authorized"
-              )
-              .as(refusal.asLeft[Unit])
+    private def resolveCluster(
+        endpoint: AnyEndpoint,
+        segments: List[String]
+    ): Either[String, Option[ClusterId]] =
+      if !EndpointAuthorization.pathParameters(endpoint).contains(ClusterIdParam) then Right(None)
+      else if EndpointAuthorization.of(endpoint).exists(_.global) then Right(None)
+      else {
+        val endpointName = endpoint.info.name.getOrElse(endpoint.showShort)
+        EndpointAuthorization.pathValue(endpoint, ClusterIdParam, segments) match {
+          case None =>
+            Left(
+              s"$endpointName names its cluster with the path parameter '$ClusterIdParam', " +
+                "which this request's path does not carry"
+            )
+          case Some(raw) =>
+            ClusterId.from(raw) match {
+              case Right(id) => Right(Some(id))
+              case Left(_) =>
+                Left(s"$endpointName received an invalid '$ClusterIdParam' path parameter")
+            }
         }
-    }
+      }
 
-  /** [[fromPolicy]], over cluster flags that are read again for every decision.
-    *
-    * For a composition root whose clusters change while it runs — profiles resolved from the config store,
-    * say — so a cluster made read-only a minute ago is refused writes now, not after a restart. Every
-    * effectful method reads `currentFlags` once and forwards to [[fromPolicy]] over that snapshot with its
-    * own arguments unchanged: the decoded segments, the body-named resources and the `Applicative` all reach
-    * the real check. This is the point of the combinator. A hand-written decorator that forwards only
-    * [[RbacGuard.authorize]] leaves every other method on the trait's lossy defaults, and since
-    * [[SecuredRoutes]] calls the segment-aware methods, that guard re-splits a joined, decoded path — so a
-    * request for `consumer-groups/team%2Fapp` on `prod` is decided for cluster `consumer-groups` and group
-    * `app`.
-    *
-    * [[RbacGuard.visibilityFilter]] is synchronous, so it cannot read `currentFlags`; it decides as though
-    * every cluster were writable. That is exact for the `VIEW` actions list endpoints filter by, which the
-    * read-only gate never refuses. For an altering action it can show an item on a read-only cluster, but
-    * only as a hint: the mutation itself still goes through the effectful checks above, which read the
-    * current flags and refuse it.
-    *
-    * @param currentFlags
-    *   the flags of every cluster as they are now, evaluated once per decision
-    */
-  def live[F[_]: Sync](
-      policy: RbacPolicy,
-      currentFlags: F[ClusterId => ClusterFlags],
-      logger: StructuredLogger[F]
-  ): RbacGuard[F] =
-    new RbacGuard[F] {
+    private def evaluate(
+        principal: Principal,
+        requestPath: String,
+        cluster: Option[ClusterId],
+        outcome: Either[String, Decision]
+    ): F[Either[KuiError, Unit]] =
+      outcome match {
+        case Right(Decision.Allowed) => ().asRight[KuiError].pure[F]
 
-      private val current: F[RbacGuard[F]] =
-        currentFlags.map(flagsFor => fromPolicy[F](policy, flagsFor, logger))
+        case Right(Decision.Denied(reason)) =>
+          logger
+            .warn(
+              Map(
+                ContextKeys.UserId -> PrincipalVerification.hashedUserId(principal),
+                "path" -> LoggingAuditSink.sanitize(requestPath),
+                "cluster" -> cluster.fold("-")(_.value),
+                "reason" -> LoggingAuditSink.sanitize(reason.describe)
+              )
+            )("a request was refused by this service's own permission check")
+            .as(refusal.asLeft[Unit])
 
-      private val flagIndependent: RbacGuard[F] =
-        fromPolicy[F](policy, _ => ClusterFlags.Writable, logger)
-
-      def authorize(
-          principal: Principal,
-          endpoint: AnyEndpoint,
-          requestPath: String
-      ): F[Either[KuiError, Unit]] =
-        current.flatMap(_.authorize(principal, endpoint, requestPath))
-
-      override def authorizeSegments(
-          principal: Principal,
-          endpoint: AnyEndpoint,
-          requestPath: String,
-          requestSegments: List[String]
-      ): F[Either[KuiError, Unit]] =
-        current.flatMap(_.authorizeSegments(principal, endpoint, requestPath, requestSegments))
-
-      override def authorizeWithBody(
-          principal: Principal,
-          endpoint: AnyEndpoint,
-          requestPath: String,
-          bodyResources: Map[String, List[String]]
-      ): F[Either[KuiError, Unit]] =
-        current.flatMap(_.authorizeWithBody(principal, endpoint, requestPath, bodyResources))
-
-      override def authorizeWithBodySegments(
-          principal: Principal,
-          endpoint: AnyEndpoint,
-          requestPath: String,
-          requestSegments: List[String],
-          bodyResources: Map[String, List[String]]
-      ): F[Either[KuiError, Unit]] =
-        current.flatMap(
-          _.authorizeWithBodySegments(principal, endpoint, requestPath, requestSegments, bodyResources)
-        )
-
-      override def authorizeResources(
-          principal: Principal,
-          cluster: ClusterId,
-          operation: String,
-          resources: List[ResourceAccess]
-      )(using F: Applicative[F]): F[Either[KuiError, Unit]] =
-        current.flatMap(_.authorizeResources(principal, cluster, operation, resources)(using F))
-
-      override def visibilityFilter(
-          principal: Principal,
-          cluster: ClusterId,
-          resource: Resource,
-          action: Action
-      ): String => Boolean =
-        flagIndependent.visibilityFilter(principal, cluster, resource, action)
-    }
+        case Left(problem) =>
+          logger
+            .error(Map("path" -> LoggingAuditSink.sanitize(requestPath)))(
+              s"$problem; the request was refused because it could not be authorized"
+            )
+            .as(refusal.asLeft[Unit])
+      }
+  }
 }

@@ -122,6 +122,41 @@ final class AdminConversionsSuite extends KuiSuite {
     assertEquals(converted.isSensitive, true)
   }
 
+  test("sensitiveConfigEntryStripsNonNullValueAndSynonymValues") {
+    // Defense in depth: if a Kafka-compatible broker or proxy returns non-null values on a sensitive
+    // entry or its synonyms, conversion unconditionally redacts both to `None`.
+    val synonyms = List(
+      KuiTestSynonyms.synonym(
+        "ssl.key.password",
+        "kUiS3cr3t-synonym-static",
+        jadmin.ConfigEntry.ConfigSource.STATIC_BROKER_CONFIG
+      ),
+      KuiTestSynonyms.synonym(
+        "ssl.key.password",
+        "kUiS3cr3t-synonym-default",
+        jadmin.ConfigEntry.ConfigSource.DEFAULT_CONFIG
+      )
+    )
+    val raw = entry(
+      name = "ssl.key.password",
+      value = "kUiS3cr3t-entry-value",
+      sensitive = true,
+      source = jadmin.ConfigEntry.ConfigSource.DYNAMIC_BROKER_CONFIG,
+      synonyms = synonyms
+    )
+
+    val converted = AdminConversions.configEntry(raw)
+
+    assertEquals(converted.isSensitive, true)
+    assertEquals(converted.value, None)
+    assertEquals(converted.synonyms.map(_.name), List("ssl.key.password", "ssl.key.password"))
+    assertEquals(
+      converted.synonyms.map(_.source),
+      List(ConfigSource.StaticBrokerConfig, ConfigSource.DefaultConfig)
+    )
+    assertEquals(converted.synonyms.map(_.value), List(None, None))
+  }
+
   test("sourcesAreMappedTable") {
     val table = List(
       jadmin.ConfigEntry.ConfigSource.DYNAMIC_BROKER_CONFIG -> ConfigSource.DynamicBrokerConfig,

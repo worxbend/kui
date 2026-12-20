@@ -1,5 +1,6 @@
 package kui.gateway.api.openapi
 
+import scala.annotation.tailrec
 import scala.collection.immutable.ListMap
 
 import sttp.apispec.openapi.{OpenAPI, Operation, Parameter, ParameterIn, PathItem, Reference}
@@ -46,67 +47,106 @@ import kui.gateway.api.EdgeHeaders
   */
 object BrowserProjection {
 
+  private val ParameterRefPrefix: String = "#/components/parameters/"
+
   /** The edge view of a document: every parameter the edge would strip, removed.
     *
     * Total and pure, so the rule can be tested by writing down a document and reading the answer, rather than
     * by starting a gateway and hoping the interesting operation was exercised.
     */
-  def project(document: OpenAPI): OpenAPI =
+  def project(document: OpenAPI): OpenAPI = {
+    val componentParameters =
+      document.components.map(_.parameters).getOrElse(ListMap.empty)
+
     document.copy(
       paths = document.paths.copy(pathItems = document.paths.pathItems.map { case (path, item) =>
-        path -> projectPathItem(item)
+        path -> projectPathItem(item, componentParameters)
       }),
       components = document.components.map(components =>
         components.copy(parameters = components.parameters.filter { case (_, parameter) =>
-          keep(parameter)
+          keep(parameter, componentParameters)
         })
       )
     )
+  }
 
   /** One path's operations, each projected, plus the parameters the path itself declares for all of them.
     *
     * Written out method by method rather than through a generic traversal because `PathItem` has no such
     * traversal, and a `copy` that names all nine verbs is easier to check by eye than a reflective one.
     */
-  private def projectPathItem(item: PathItem): PathItem =
+  private def projectPathItem(
+      item: PathItem,
+      componentParameters: ListMap[String, Either[Reference, Parameter]]
+  ): PathItem =
     item.copy(
-      get = item.get.map(projectOperation),
-      put = item.put.map(projectOperation),
-      post = item.post.map(projectOperation),
-      delete = item.delete.map(projectOperation),
-      options = item.options.map(projectOperation),
-      head = item.head.map(projectOperation),
-      patch = item.patch.map(projectOperation),
-      trace = item.trace.map(projectOperation),
-      parameters = item.parameters.filter(keep)
+      get = item.get.map(projectOperation(_, componentParameters)),
+      put = item.put.map(projectOperation(_, componentParameters)),
+      post = item.post.map(projectOperation(_, componentParameters)),
+      delete = item.delete.map(projectOperation(_, componentParameters)),
+      options = item.options.map(projectOperation(_, componentParameters)),
+      head = item.head.map(projectOperation(_, componentParameters)),
+      patch = item.patch.map(projectOperation(_, componentParameters)),
+      trace = item.trace.map(projectOperation(_, componentParameters)),
+      parameters = item.parameters.filter(keep(_, componentParameters))
     )
 
-  private def projectOperation(operation: Operation): Operation =
-    operation.copy(parameters = operation.parameters.filter(keep))
+  private def projectOperation(
+      operation: Operation,
+      componentParameters: ListMap[String, Either[Reference, Parameter]]
+  ): Operation =
+    operation.copy(parameters = operation.parameters.filter(keep(_, componentParameters)))
 
   /** Whether one parameter belongs in a document a browser generates a client from.
     *
-    * A `$ref` to a component is kept: the component it points at is filtered by [[project]] itself, and a
-    * dangling reference would be a broken document rather than a stripped header. In practice KUI's generator
-    * inlines every parameter, so this branch has never been taken -- it is here so that it stays correct if
-    * that ever changes.
+    * Local `#/components/parameters/<name>` references are resolved (cycle-safely) against
+    * `componentParameters` so that dropping a forbidden component header also drops every `$ref` pointing to
+    * it (directly or through a chain), avoiding dangling references. Allowed component parameters, external
+    * references, unresolved references, and cyclic references are kept safely.
     */
-  private def keep(parameter: Either[Reference, Parameter]): Boolean =
-    parameter match {
-      case Left(_) => true
-      case Right(declared) =>
+  private def keep(
+      parameter: Either[Reference, Parameter],
+      componentParameters: ListMap[String, Either[Reference, Parameter]]
+  ): Boolean =
+    resolveParameter(parameter, componentParameters, Set.empty) match {
+      case Some(declared) =>
         declared.in != ParameterIn.Header || !EdgeHeaders.isForbidden(declared.name)
+      case None =>
+        true
+    }
+
+  @tailrec
+  private def resolveParameter(
+      parameter: Either[Reference, Parameter],
+      componentParameters: ListMap[String, Either[Reference, Parameter]],
+      visited: Set[String]
+  ): Option[Parameter] =
+    parameter match {
+      case Right(declared) => Some(declared)
+      case Left(Reference(ref, _, _)) if ref.startsWith(ParameterRefPrefix) =>
+        val name = ref.stripPrefix(ParameterRefPrefix)
+        if name.isEmpty || visited.contains(name) then None
+        else
+          componentParameters.get(name) match {
+            case Some(target) => resolveParameter(target, componentParameters, visited + name)
+            case None => None
+          }
+      case Left(_) => None
     }
 
   /** The header parameter names a document still asks a caller for, by operation. Test material: it is what
     * lets a suite assert *which* headers survived, not merely how many.
     */
-  def headerParameters(document: OpenAPI): ListMap[String, List[String]] =
+  def headerParameters(document: OpenAPI): ListMap[String, List[String]] = {
+    val componentParameters =
+      document.components.map(_.parameters).getOrElse(ListMap.empty)
+
     ListMap.from(document.paths.pathItems.toList.flatMap { case (path, item) =>
       OpenApiStyleCheck.operationsOf(item).map { case (method, operation) =>
-        s"$method $path" -> (operation.parameters ++ item.parameters).collect {
-          case Right(parameter) if parameter.in == ParameterIn.Header => parameter.name
-        }
+        s"$method $path" -> (operation.parameters ++ item.parameters)
+          .flatMap(resolveParameter(_, componentParameters, Set.empty))
+          .collect { case parameter if parameter.in == ParameterIn.Header => parameter.name }
       }
     })
+  }
 }

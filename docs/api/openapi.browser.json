@@ -4841,7 +4841,18 @@
       },
       "Available" : {
         "title" : "Available",
-        "type" : "object"
+        "type" : "object",
+        "required" : [
+          "status"
+        ],
+        "properties" : {
+          "status" : {
+            "type" : "string",
+            "enum" : [
+              "available"
+            ]
+          }
+        }
       },
       "AwsMskIam" : {
         "title" : "AwsMskIam",
@@ -5031,7 +5042,16 @@
           {
             "$ref" : "#/components/schemas/Unavailable"
           }
-        ]
+        ],
+        "discriminator" : {
+          "propertyName" : "status",
+          "mapping" : {
+            "available" : "#/components/schemas/Available",
+            "degraded" : "#/components/schemas/Degraded",
+            "not_configured" : "#/components/schemas/NotConfigured",
+            "unavailable" : "#/components/schemas/Unavailable"
+          }
+        }
       },
       "ChangePasswordRequest" : {
         "title" : "ChangePasswordRequest",
@@ -5515,9 +5535,16 @@
         "title" : "Degraded",
         "type" : "object",
         "required" : [
+          "status",
           "reason"
         ],
         "properties" : {
+          "status" : {
+            "type" : "string",
+            "enum" : [
+              "degraded"
+            ]
+          },
           "reason" : {
             "$ref" : "#/components/schemas/DegradedReason"
           }
@@ -6371,7 +6398,18 @@
       },
       "NotConfigured" : {
         "title" : "NotConfigured",
-        "type" : "object"
+        "type" : "object",
+        "required" : [
+          "status"
+        ],
+        "properties" : {
+          "status" : {
+            "type" : "string",
+            "enum" : [
+              "not_configured"
+            ]
+          }
+        }
       },
       "OAuthBearer" : {
         "title" : "OAuthBearer",
@@ -6490,6 +6528,11 @@
           "nextPageToken" : {
             "description" : "An opaque continuation token",
             "type" : "string"
+          },
+          "pageCount" : {
+            "description" : "Total number of pages, derived from totalItems and pageSize",
+            "type" : "integer",
+            "format" : "int32"
           }
         }
       },
@@ -8344,11 +8387,18 @@
         "title" : "Unavailable",
         "type" : "object",
         "required" : [
+          "status",
           "reason",
           "message",
           "since"
         ],
         "properties" : {
+          "status" : {
+            "type" : "string",
+            "enum" : [
+              "unavailable"
+            ]
+          },
           "reason" : {
             "description" : "Why a capability is not available",
             "type" : "string"

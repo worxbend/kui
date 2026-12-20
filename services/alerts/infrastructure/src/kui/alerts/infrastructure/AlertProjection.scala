@@ -2,6 +2,7 @@ package kui.alerts.infrastructure
 
 import java.time.Instant
 
+import scala.annotation.tailrec
 import scala.concurrent.duration.FiniteDuration
 
 import kui.alerts.application.AlertFeed
@@ -22,18 +23,40 @@ final private[infrastructure] case class AlertProjection(
     reports: List[RuleReport]
 ) {
 
+  /** Counts currently open events without sorting or grouping. */
+  def openCount: Int = events.count(_.isOpen)
+
   /** Assembles an [[AlertFeed]] from this projection and a principal's effective read watermark. */
   def toFeed(limit: Int, effectiveMarker: Option[Instant]): AlertFeed = {
-    val ordered = events.sorted
-    val unread = ordered.count(event => effectiveMarker.forall(event.openedAt.isAfter))
+    val pageLimit = limit.max(0)
+    val source = if pageLimit == 0 then events else events.sorted
+    val openByRule = scala.collection.mutable.HashMap.empty[AlertRule, Int]
+
+    @tailrec
+    def summarize(index: Int, open: Int, unread: Int): (Int, Int) =
+      if index >= source.size then (open, unread)
+      else {
+        val event = source(index)
+        val nextOpen =
+          if event.isOpen then {
+            val rule = event.key.rule
+            openByRule.update(rule, openByRule.getOrElse(rule, 0) + 1)
+            open + 1
+          } else open
+        val nextUnread =
+          if effectiveMarker.forall(event.openedAt.isAfter) then unread + 1 else unread
+        summarize(index + 1, nextOpen, nextUnread)
+      }
+
+    val counts = summarize(0, 0, 0)
     AlertFeed(
-      events = ordered.take(limit.max(0)).toList,
-      total = ordered.size,
-      openCount = ordered.count(_.isOpen),
+      events = if pageLimit == 0 then Nil else source.take(pageLimit).toList,
+      total = source.size,
+      openCount = counts._1,
       // Counted over the whole store rather than over the page, for the reason `openCount` is: a rule's
       // own row saying `2 open` must not change when a caller asks for fewer rows.
-      openByRule = ordered.filter(_.isOpen).groupBy(_.key.rule).view.mapValues(_.size).toMap,
-      unreadCount = unread,
+      openByRule = openByRule.toMap,
+      unreadCount = counts._2,
       lastReadAt = effectiveMarker,
       evaluatedAt = evaluatedAt,
       reports = reports

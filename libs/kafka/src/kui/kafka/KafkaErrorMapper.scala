@@ -2,6 +2,8 @@ package kui.kafka
 
 import java.util.concurrent.TimeoutException as JavaTimeoutException
 
+import scala.util.matching.Regex
+
 import org.apache.kafka.common.config.ConfigException
 import org.apache.kafka.common.errors.*
 
@@ -78,14 +80,11 @@ object KafkaErrorMapper {
       // A bootstrap address that does not resolve, or a client property the Kafka client itself
       // rejects. This is not an `ApiException` — no broker was ever spoken to — so without this case
       // it fell through to the catch-all below and an operator whose `bootstrapServers` had a typo in
-      // it was told "kafka answered with status 502". Nothing answered. The client's own message says
-      // what is wrong ("No resolvable bootstrap urls given in bootstrap.servers") and is passed
-      // through verbatim, because it names the setting the operator has to go and fix.
+      // it was told "kafka answered with status 502". Nothing answered. Kafka's `ConfigException(name,
+      // value, message)` embeds the raw rejected value (which can be a password, bearer token, PEM, or
+      // JAAS string), so sanitize it to keep only the setting name or a known valueless diagnostic.
       case config: ConfigException =>
-        InfrastructureError.Unreachable(
-          "kafka",
-          Option(config.getMessage).getOrElse("the client configuration was rejected")
-        )
+        InfrastructureError.Unreachable("kafka", sanitizeConfigMessage(config))
 
       // ---- Authorization. Application errors on purpose: a user without an ACL must not dim a
       // capability for everyone else, which is the exact failure ADR-039 §6 exists to prevent.
@@ -274,6 +273,20 @@ object KafkaErrorMapper {
   }
 
   // ------------------------------------------------------------------ helpers
+
+  private val InvalidConfigValuePattern: Regex =
+    "(?s)^Invalid value .* for configuration ([A-Za-z0-9._-]+)(?:$|[:\\s].*)".r
+
+  private val SafeConfigMessages: Set[String] = Set(
+    "No resolvable bootstrap urls given in bootstrap.servers"
+  )
+
+  private def sanitizeConfigMessage(config: ConfigException): String =
+    Option(config.getMessage).map(_.trim) match {
+      case Some(InvalidConfigValuePattern(key)) => s"invalid value for configuration $key"
+      case Some(message) if SafeConfigMessages.contains(message) => message
+      case _ => "the client configuration was rejected"
+    }
 
   /** KUI's own words for what failed, from the exception's *class* and never from its message.
     *

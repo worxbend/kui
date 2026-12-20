@@ -12,13 +12,12 @@ import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.interceptor.Interceptor
 
 import kui.contracts.capability.ServiceCapabilities
-import kui.http.ErrorInterceptor
 import kui.http.health.{HealthEndpoints, ReadinessCheck}
 import kui.http.principal.{PrincipalInterceptor, RbacGuard, SecuredRoutes}
 import kui.kernel.ServiceId
 import kui.metrics.application.MetricsUseCases
 import kui.metrics.contract.MetricsEndpoints
-import kui.observability.{KuiInterceptors, Telemetry}
+import kui.observability.Telemetry
 import kui.security.PrincipalCodec
 
 /** Everything `kui-metrics-service` serves, and the one place a typed failure becomes an HTTP response.
@@ -80,20 +79,15 @@ object MetricsApi {
       MetricsRoutes[F](metrics, secured)
   }
 
-  /** The cross-cutting chain, outermost first, in the order `libs/http`'s server wants it: principal, then
-    * instrumentation, then error translation innermost.
+  /** The cross-cutting chain, outermost first, composed by [[PrincipalInterceptor.serviceInterceptors]]:
+    * instrumentation, then principal decode failure handling, then error translation innermost.
     */
   def interceptors[F[_]: Async](
       telemetry: Telemetry[F],
       rejections: Counter[F, Long],
       logger: StructuredLogger[F]
   ): F[List[Interceptor[F]]] =
-    KuiInterceptors
-      .serverInterceptors[F](telemetry, ServiceName)
-      .map(instrumentation =>
-        PrincipalInterceptor.interceptor[F](logger, rejections) ::
-          instrumentation ++ ErrorInterceptor.interceptors[F](logger)
-      )
+    PrincipalInterceptor.serviceInterceptors[F](telemetry, ServiceName, rejections, logger)
 
   /** Everything a route needs in order to be verified and to fail correctly, bundled once. The mechanism is
     * `kui.http.principal.SecuredRoutes`, shared by every service (ADR-020 Amendment 1).

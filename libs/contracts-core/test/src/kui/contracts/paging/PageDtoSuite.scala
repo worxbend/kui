@@ -5,6 +5,7 @@ import io.circe.syntax.*
 import munit.ScalaCheckSuite
 import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
+import sttp.tapir.{FieldName, Schema, SchemaType}
 
 import kui.contracts.topic.TopicGoldenDocuments
 import kui.kernel.{Page, PageRequest, PageSize, PageToken, PositiveInt}
@@ -96,5 +97,24 @@ final class PageDtoSuite extends ScalaCheckSuite {
       """{"items":[],"page":{"page":1,"pageSize":25,"totalItems":100,"pageCount":99,"nextPageToken":null}}"""
     val decoded = parse(lying).flatMap(_.as[PageDto[String]])
     assertEquals(decoded.map(_.page.pageCount), Right(Some(4)))
+  }
+
+  test("Schema[PageInfo] includes optional derived pageCount property matching the wire JSON") {
+    val product = summon[Schema[PageInfo]].schemaType match {
+      case p: SchemaType.SProduct[PageInfo] => p
+      case other => fail(s"expected SProduct for PageInfo, got $other")
+    }
+
+    val field = product.fields
+      .find(_.name == FieldName("pageCount"))
+      .getOrElse(fail("Schema[PageInfo] must include derived 'pageCount' field"))
+
+    assert(
+      field.schema.isOptional,
+      "pageCount must be optional for cursor-paged responses without totalItems"
+    )
+    assert(field.schema.description.exists(_.nonEmpty), "pageCount should carry a description")
+    assertEquals(field.get(PageInfo(1, 25, Some(100L), None)): Option[Any], Some(Some(4)): Option[Any])
+    assertEquals(field.get(PageInfo(1, 25, None, None)): Option[Any], Some(None): Option[Any])
   }
 }

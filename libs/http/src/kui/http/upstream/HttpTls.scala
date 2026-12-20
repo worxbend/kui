@@ -30,6 +30,7 @@ import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.http4s.Http4sBackend
 import sttp.client4.wrappers.DelegateBackend
 import sttp.client4.{
+  Backend,
   GenericRequest,
   GenericResponseAs,
   MappedResponseAs,
@@ -80,6 +81,19 @@ object HttpTls {
   ): Resource[F, StreamBackend[F, Fs2Streams[F]]] =
     resourceWithResolver(config, policy, InetAddress.getAllByName, capacity)
 
+  /** A finite-only HTTP transport that allocates a single Blaze pool and no streaming pool.
+    *
+    * Use for upstreams that never stream response bodies (OAuth token issuers, Schema Registry, Kafka
+    * Connect, Prometheus scrapes/queries) so an unused streaming NIO pool is never allocated.
+    */
+  def finiteResource[F[_]: Async](
+      config: HttpTlsConfig,
+      policy: UrlPolicy = UrlPolicy.Strict,
+      maxConcurrent: Int = 10,
+      maxQueued: Int = 256
+  ): Resource[F, Backend[F]] =
+    finiteResourceWithResolver(config, policy, InetAddress.getAllByName, maxConcurrent, maxQueued)
+
   private[upstream] def resourceWithResolver[F[_]: Async](
       config: HttpTlsConfig,
       policy: UrlPolicy,
@@ -94,44 +108,99 @@ object HttpTls {
       resolve: String => Array[InetAddress],
       capacity: Capacity
   ): Resource[F, (StreamBackend[F, Fs2Streams[F]], Diagnostics[F])] =
+    resourceWithPrepared(config, policy, resolve, capacity, prepared[F])
+
+  private[upstream] def resourceWithPrepared[F[_]: Async](
+      config: HttpTlsConfig,
+      policy: UrlPolicy,
+      resolve: String => Array[InetAddress],
+      capacity: Capacity,
+      prepare: HttpTlsConfig => F[Prepared]
+  ): Resource[F, (StreamBackend[F, Fs2Streams[F]], Diagnostics[F])] =
     for {
-      finite <- clientResource(config, policy, resolve, capacity.finite, capacity.queuedPerPool)
-      streaming <- clientResource(config, policy, resolve, capacity.streaming, capacity.queuedPerPool)
+      tls <- Resource.eval(prepare(config))
+      finite <- clientResource(tls.context, policy, resolve, capacity.finite, capacity.queuedPerPool)
+      streaming <- clientResource(tls.context, policy, resolve, capacity.streaming, capacity.queuedPerPool)
       owners <- Resource.eval(Ref.of[F, Int](0))
       supervisor <- Supervisor[F](await = false)
       closed <- Resource.make(Deferred[F, Unit])(_.complete(()).void)
     } yield {
       val backend = new DelegateBackend[F, Fs2Streams[F]](Http4sBackend.usingClient(finite._1))
         with StreamBackend[F, Fs2Streams[F]] {
-        override def send[T](request: GenericRequest[T, Fs2Streams[F] & Effect[F]]): F[Response[T]] =
-          SafeUrl.from(request.uri.toString, policy) match {
-            case Left(_) => Async[F].raiseError(AddressRejected())
-            case Right(_) =>
-              Ref.of[F, List[F[Unit]]](Nil).flatMap { running =>
-                val client = if streamsResponse(request.response.delegate) then streaming._1 else finite._1
-                val adapterAsync = supervisedAsync(supervisor, closed, running, owners)
-                val sent = closed.tryGet
-                  .flatMap {
-                    case Some(_) => Async[F].raiseError[Response[T]](TransportClosed())
-                    case None =>
-                      Http4sBackend
-                        .usingClient(client)(using adapterAsync)
-                        .send(request.followRedirects(false))
-                  }
-                  .race(closed.get *> Async[F].raiseError[Response[T]](TransportClosed()))
-                  .map(_.merge)
-                val bounded = request.options.readTimeout match {
-                  case finite: FiniteDuration => sent.timeout(finite)
-                  case _ => sent
-                }
-                bounded.guaranteeCase {
-                  case cats.effect.kernel.Outcome.Succeeded(_) => Async[F].unit
-                  case _ => running.get.flatMap(_.traverse_(_.attempt.void))
-                }
-              }
-          }
+        override def send[T](request: GenericRequest[T, Fs2Streams[F] & Effect[F]]): F[Response[T]] = {
+          val client = if streamsResponse(request.response.delegate) then streaming._1 else finite._1
+          sendGuarded(request, policy, client, supervisor, closed, owners)
+        }
       }
       (backend, Diagnostics(finite._2, streaming._2, owners.get))
+    }
+
+  private[upstream] def finiteResourceWithResolver[F[_]: Async](
+      config: HttpTlsConfig,
+      policy: UrlPolicy,
+      resolve: String => Array[InetAddress],
+      maxConcurrent: Int = 10,
+      maxQueued: Int = 256
+  ): Resource[F, Backend[F]] =
+    finiteResourceWithPrepared(config, policy, resolve, maxConcurrent, maxQueued, prepared[F]).map(_._1)
+
+  private[upstream] def finiteResourceWithPrepared[F[_]: Async](
+      config: HttpTlsConfig,
+      policy: UrlPolicy,
+      resolve: String => Array[InetAddress],
+      maxConcurrent: Int,
+      maxQueued: Int,
+      prepare: HttpTlsConfig => F[Prepared]
+  ): Resource[F, (Backend[F], F[Long], F[Int])] = {
+    require(maxConcurrent > 0, "HTTP capacity must be positive")
+    require(maxQueued >= 0, "HTTP queue capacity must be nonnegative")
+    for {
+      tls <- Resource.eval(prepare(config))
+      finite <- clientResource(tls.context, policy, resolve, maxConcurrent, maxQueued)
+      owners <- Resource.eval(Ref.of[F, Int](0))
+      supervisor <- Supervisor[F](await = false)
+      closed <- Resource.make(Deferred[F, Unit])(_.complete(()).void)
+    } yield {
+      val backend = new DelegateBackend[F, Any](Http4sBackend.usingClient(finite._1)) with Backend[F] {
+        override def send[T](request: GenericRequest[T, Any & Effect[F]]): F[Response[T]] =
+          sendGuarded(request, policy, finite._1, supervisor, closed, owners)
+      }
+      (backend, finite._2, owners.get)
+    }
+  }
+
+  private def sendGuarded[F[_]: Async, T](
+      request: GenericRequest[T, Fs2Streams[F] & Effect[F]],
+      policy: UrlPolicy,
+      client: Client[F],
+      supervisor: Supervisor[F],
+      closed: Deferred[F, Unit],
+      owners: Ref[F, Int]
+  ): F[Response[T]] =
+    SafeUrl.from(request.uri.toString, policy) match {
+      case Left(_) => Async[F].raiseError(AddressRejected())
+      case Right(_) =>
+        Ref.of[F, List[F[Unit]]](Nil).flatMap { running =>
+          val adapterAsync = supervisedAsync(supervisor, closed, running, owners)
+          val sent = closed.tryGet
+            .flatMap {
+              case Some(_) => Async[F].raiseError[Response[T]](TransportClosed())
+              case None =>
+                Http4sBackend
+                  .usingClient(client)(using adapterAsync)
+                  .send(request.followRedirects(false))
+            }
+            .race(closed.get *> Async[F].raiseError[Response[T]](TransportClosed()))
+            .map(_.merge)
+          val bounded = request.options.readTimeout match {
+            case finite: FiniteDuration => sent.timeout(finite)
+            case _ => sent
+          }
+          bounded.guaranteeCase {
+            case cats.effect.kernel.Outcome.Succeeded(_) => Async[F].unit
+            case _ => running.get.flatMap(_.traverse_(_.attempt.void))
+          }
+        }
     }
 
   final case class TransportClosed() extends RuntimeException("upstream transport closed") with NoStackTrace
@@ -278,18 +347,17 @@ object HttpTls {
     * https://github.com/http4s/blaze/blob/v0.23.17/blaze-client/src/main/scala/org/http4s/blaze/client/PoolManager.scala
     */
   private def clientResource[F[_]: Async](
-      config: HttpTlsConfig,
+      sslContext: SSLContext,
       policy: UrlPolicy,
       resolve: String => Array[InetAddress],
       active: Int,
       queued: Int
   ): Resource[F, (Client[F], F[Long])] =
     for {
-      tls <- Resource.eval(prepared[F](config))
       slots <- Resource.eval(Semaphore[F](active.toLong))
       outstanding <- Resource.eval(Semaphore[F](active.toLong + queued.toLong))
       client <- BlazeClientBuilder[F]
-        .withSslContext(tls.context)
+        .withSslContext(sslContext)
         .withCheckEndpointAuthentication(true)
         .withCustomDnsResolver(key => destination(key, policy, resolve))
         .withRetries(0)

@@ -1,25 +1,31 @@
 package kui.http.upstream
 
 import java.io.IOException
-import java.net.SocketTimeoutException
 import java.net.http.HttpTimeoutException
-import java.util.concurrent.TimeoutException
+import java.net.{InetSocketAddress, SocketTimeoutException}
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.{Executors, TimeoutException}
 
 import scala.concurrent.duration.{Duration, DurationInt, FiniteDuration}
 
-import cats.effect.kernel.{Async, Fiber, Outcome, Unique}
+import cats.data.NonEmptyList
+import cats.effect.kernel.{Async, Fiber, Outcome, Resource, Unique}
 import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO, Ref}
 import cats.syntax.all.*
+import com.sun.net.httpserver.{HttpExchange, HttpServer}
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.*
 import sttp.client4.impl.cats.implicits.*
 import sttp.client4.testing.{BackendStub, ResponseStub, StubBody}
 import sttp.model.StatusCode
 
-import kui.config.{SafeUrl, UpstreamAuthConfig}
-import kui.kernel.Secret
+import kui.config.{SafeUrl, UpstreamAuthConfig, UrlPolicy}
+import kui.kernel.{Secret, ServiceId}
+import kui.observability.Telemetry
 import kui.testkit.KuiIOSuite
+import kui.testkit.fakes.FakeStructuredLogger
 
 final class UpstreamCredentialsSuite extends KuiIOSuite {
 
@@ -674,6 +680,118 @@ final class UpstreamCredentialsSuite extends KuiIOSuite {
     configured.zip(canaries).foreach { case (credential, canary) =>
       val rendered = List(credential.toString, credential.describe).mkString("\n")
       assert(!rendered.contains(canary), rendered)
+    }
+  }
+
+  test("OAuth over UpstreamClient.resource preserves exact /oauth2/token wire path without doubling") {
+    val endpointUrl = SafeUrl.unsafe("https://issuer.example/oauth2/token")
+    val fullOAuth: UpstreamAuthConfig.OAuth = UpstreamAuthConfig.OAuth(
+      tokenEndpoint = endpointUrl,
+      clientId = "oauth-client",
+      clientSecret = Secret("oauth-client-secret"),
+      scope = Some("schema.read")
+    )
+    val strippedOAuth: UpstreamAuthConfig.OAuth =
+      fullOAuth.copy(tokenEndpoint = SafeUrl.unsafe("https://issuer.example"))
+
+    def runWith(
+        oauth: UpstreamAuthConfig.OAuth
+    ): IO[(List[String], Either[UpstreamCredentials.Failure, Request[Either[String, String]]])] =
+      for {
+        seenPaths <- Ref.of[IO, List[String]](Nil)
+        logger <- FakeStructuredLogger[IO]
+        underlying: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+          .thenRespondF { sent =>
+            val path = sent.uri.path.mkString("/", "/", "")
+            seenPaths.update(_ :+ path) *>
+              IO.pure(
+                if path == "/oauth2/token" then tokenResponse("exact-path-token", 3600L)
+                else tokenResponse("not found", StatusCode.NotFound)
+              )
+          }
+        config = UpstreamConfig(
+          name = "schema-registry-oauth.prod",
+          urls = NonEmptyList.one(endpointUrl),
+          urlPolicy = UrlPolicy.Strict
+        )
+        result <- UpstreamClient
+          .resource[IO](config, underlying, Telemetry.noop[IO], ServiceId.unsafe("schema"), logger)
+          .flatMap(client => UpstreamCredentials.withBackend[IO](oauth, client.backend))
+          .use(_.authenticate(request))
+        paths <- seenPaths.get
+      } yield (paths, result)
+
+    for {
+      full <- runWith(fullOAuth)
+      stripped <- runWith(strippedOAuth)
+    } yield {
+      assertEquals(full._1, List("/oauth2/token"))
+      assertEquals(full._2.map(authorizationHeaders), Right(List("Bearer exact-path-token")))
+      assertEquals(stripped._1, List("/oauth2/token"))
+      assertEquals(stripped._2.map(authorizationHeaders), Right(List("Bearer exact-path-token")))
+    }
+  }
+
+  test("resilientResource fetches OAuth tokens from exact /oauth2/token endpoint over finite HTTP pool") {
+    val seenPath = new AtomicReference[String]("")
+    val loopbackIssuer: Resource[IO, SafeUrl] =
+      for {
+        pool <- Resource.make(IO.delay(Executors.newCachedThreadPool()))(pool =>
+          IO.blocking(pool.shutdownNow()).void
+        )
+        server <- Resource.make(
+          IO.blocking {
+            val running = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+            running.setExecutor(pool)
+            running.createContext(
+              "/",
+              (exchange: HttpExchange) => {
+                val _ = exchange.getRequestBody.readAllBytes()
+                val path = exchange.getRequestURI.getPath
+                seenPath.set(path)
+                if path == "/oauth2/token" then {
+                  val body = """{"access_token":"resilient-token","expires_in":3600}"""
+                    .getBytes(StandardCharsets.UTF_8)
+                  exchange.getResponseHeaders.add("Content-Type", "application/json")
+                  exchange.sendResponseHeaders(200, body.length.toLong)
+                  exchange.getResponseBody.write(body)
+                } else {
+                  val body = s"wrong path: $path".getBytes(StandardCharsets.UTF_8)
+                  exchange.sendResponseHeaders(404, body.length.toLong)
+                  exchange.getResponseBody.write(body)
+                }
+                exchange.close()
+              }
+            )
+            running.start()
+            running
+          }
+        )(running => IO.blocking(running.stop(0)))
+      } yield SafeUrl.unsafe(s"http://127.0.0.1:${server.getAddress.getPort}/oauth2/token")
+
+    loopbackIssuer.use { endpointUrl =>
+      val oauth = UpstreamAuthConfig.OAuth(
+        tokenEndpoint = endpointUrl,
+        clientId = "kui",
+        clientSecret = Secret("s3cr3t"),
+        scope = None
+      )
+      for {
+        logger <- FakeStructuredLogger[IO]
+        authenticated <- UpstreamCredentials
+          .resilientResource[IO](
+            config = oauth,
+            upstreamName = "oauth-test",
+            telemetry = Telemetry.noop[IO],
+            serviceName = ServiceId.unsafe("schema"),
+            logger = logger,
+            policy = UrlPolicy.Dev
+          )
+          .use(_.authenticate(request))
+      } yield {
+        assertEquals(seenPath.get(), "/oauth2/token")
+        assertEquals(authenticated.map(authorizationHeaders), Right(List("Bearer resilient-token")))
+      }
     }
   }
 

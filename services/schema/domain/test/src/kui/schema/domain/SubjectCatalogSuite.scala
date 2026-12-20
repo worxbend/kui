@@ -57,6 +57,42 @@ final class SubjectCatalogSuite extends FunSuite {
     assertEquals(page.totalItems, Some(3L))
   }
 
+  test("countOnly returns empty items, pageSize 0, and exact filtered total without sorting") {
+    val all = subjects("orders-value", "payments-value", "ORDERS-key", "shipments-value")
+
+    val unfiltered = SubjectCatalog.page(
+      all,
+      SubjectQuery(None, SortOrder.Desc, request(3, 25), countOnly = true)
+    )
+    assertEquals(unfiltered.items, Nil)
+    assertEquals(unfiltered.page, 3)
+    assertEquals(unfiltered.pageSize, 0)
+    assertEquals(unfiltered.totalItems, Some(4L))
+    assertEquals(unfiltered.nextPageToken, None)
+
+    val filtered = SubjectCatalog.page(
+      all,
+      SubjectQuery(Some("  orders  "), SortOrder.Asc, request(2, 10), countOnly = true)
+    )
+    assertEquals(filtered.items, Nil)
+    assertEquals(filtered.page, 2)
+    assertEquals(filtered.pageSize, 0)
+    assertEquals(filtered.totalItems, Some(2L))
+    assertEquals(filtered.nextPageToken, None)
+
+    val previousLocale = Locale.getDefault
+    try {
+      Locale.setDefault(Locale.forLanguageTag("tr-TR"))
+      val localeSafe = SubjectCatalog.page(
+        subjects("invoice-value", "other"),
+        SubjectQuery(Some("I"), SortOrder.Desc, request(1, 25), countOnly = true)
+      )
+      assertEquals(localeSafe.totalItems, Some(1L))
+      assertEquals(localeSafe.items, Nil)
+      assertEquals(localeSafe.pageSize, 0)
+    } finally Locale.setDefault(previousLocale)
+  }
+
   test("a page past the end is empty rather than an error") {
     val page = SubjectCatalog.page(subjects("a", "b"), SubjectQuery(None, SortOrder.Asc, request(9, 25)))
 

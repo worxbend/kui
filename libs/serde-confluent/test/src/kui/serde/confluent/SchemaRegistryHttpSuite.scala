@@ -274,6 +274,11 @@ final class SchemaRegistryHttpSuite extends KuiIOSuite {
       "..",
       " . ",
       " .. ",
+      "orders/value",
+      "orders\\value",
+      "orders?format=raw",
+      "orders#fragment",
+      "../config",
       "orders\r\nvalue",
       "orders\u0000value",
       "orders\u007fvalue",
@@ -295,6 +300,39 @@ final class SchemaRegistryHttpSuite extends KuiIOSuite {
             assertEquals(fields.map(_.field), List(Some("subject")), s"subject=$subject")
           case other => fail(s"expected ApplicationError.Invalid for subject '$subject', got $other")
         }
+      }
+    }
+  }
+
+  test("latestForSubject rejects path-traversal and URI-delimiter characters with zero HTTP calls") {
+    val delimiterSubjects = List(
+      "orders/value",
+      "orders\\value",
+      "orders?version=1",
+      "orders#frag",
+      "../config"
+    )
+
+    for {
+      calls <- Ref.of[IO, Int](0)
+      backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ => calls.update(_ + 1).as(ResponseStub.adjust("", StatusCode.Ok)))
+      client = SchemaRegistry.http[IO](backend, base, SchemaRegistryAuth.Anonymous)
+      results <- delimiterSubjects.traverse(subject => client.latestForSubject(subject).map(subject -> _))
+      made <- calls.get
+    } yield {
+      assertEquals(made, 0, "subjects containing '/', '\\', '?' or '#' must never reach the HTTP backend")
+      results.foreach { (subject, result) =>
+        assertEquals(
+          result,
+          Left(
+            ApplicationError.Invalid(
+              "schema registry subject must not contain '/', '\\', '?' or '#'",
+              List(kui.kernel.error.FieldError.of("subject", "must not contain '/', '\\', '?' or '#'"))
+            )
+          ),
+          s"subject=$subject"
+        )
       }
     }
   }

@@ -522,4 +522,91 @@ final class SignInRoutesSuite extends KuiIOSuite {
       }
     }
   }
+
+  // -----------------------------------------------------------------------------------------------
+  // Wire-boundary validation of principals returned by the identity service
+  // -----------------------------------------------------------------------------------------------
+
+  test("validatedPrincipalOf rejects blank and overlong names and roles") {
+    val invalidPrincipals = List(
+      IdentityPrincipalDto("", List("operators"), "session"),
+      IdentityPrincipalDto("   ", List("operators"), "session"),
+      IdentityPrincipalDto("a" * 256, List("operators"), "session"),
+      IdentityPrincipalDto("ada", List(""), "session"),
+      IdentityPrincipalDto("ada", List("operators", "   "), "session"),
+      IdentityPrincipalDto("ada", List("r" * 256), "session")
+    )
+
+    invalidPrincipals.foreach { dto =>
+      assertEquals(AuthRoutes.validatedPrincipalOf(dto), Left(AuthRoutes.InvalidIdentityPrincipal))
+    }
+
+    assert(AuthRoutes.validatedPrincipalOf(ada).isRight)
+  }
+
+  test("login rejects malformed principal names or roles from identity without creating a session") {
+    val malformed = List(
+      "blank name" -> IdentityPrincipalDto("   ", List("operators"), "session"),
+      "overlong name" -> IdentityPrincipalDto("a" * 256, List("operators"), "session"),
+      "blank role" -> IdentityPrincipalDto("ada", List("operators", " "), "session"),
+      "overlong role" -> IdentityPrincipalDto("ada", List("r" * 256), "session")
+    )
+
+    malformed.traverse { case (label, dto) =>
+      val answer = ServiceBehaviour.Ok((LoginResponse.SignedIn(dto): LoginResponse).asJson)
+      identityAnswering(answer).use { identity =>
+        GatewayTestServer.resource(identity = Some(identity)).use { server =>
+          for {
+            me <- server.get(s"$api/auth/me")
+            before = sessionIdIn(me.header("Set-Cookie").getOrElse(fail("no session cookie")))
+            csrf = decode[AuthMeResponse](me.body).fold(e => fail(s"${me.body} ($e)"), _.csrfToken)
+            headers = Map(
+              SessionMiddleware.CsrfHeaderName -> csrf,
+              "Cookie" -> s"${SessionMiddleware.CookieName}=$before"
+            )
+            login <- server.postJson(s"$api/auth/login", """{"username":"ada","password":"x"}""", headers)
+            who <- server.get(s"$api/auth/me", Map("Cookie" -> s"${SessionMiddleware.CookieName}=$before"))
+          } yield {
+            assertEquals(login.code.code, 502, s"$label: ${login.body}")
+            val problem = envelope(login.body)
+            assertEquals(problem.code, ErrorCode.UpstreamUnusable.wire, s"$label: ${login.body}")
+            assertEquals(problem.message, "the identity service returned an invalid principal", label)
+            assertEquals(login.headers.filter(_.is("Set-Cookie")), Nil, s"$label emitted a cookie")
+            val principal =
+              decode[AuthMeResponse](who.body).fold(e => fail(s"${who.body} ($e)"), _.principal)
+            assertEquals(principal.kind, "anonymous", s"$label poisoned the session")
+          }
+        }
+      }
+    }.void
+  }
+
+  test("oidcCallback rejects malformed principal names or roles from identity without creating a session") {
+    val malformed = List(
+      "blank name" -> IdentityPrincipalDto("", List("operators"), "session"),
+      "overlong name" -> IdentityPrincipalDto("a" * 256, List("operators"), "session"),
+      "blank role" -> IdentityPrincipalDto("ada", List("   "), "session"),
+      "overlong role" -> IdentityPrincipalDto("ada", List("r" * 256), "session")
+    )
+
+    malformed.traverse { case (label, dto) =>
+      val answer = ServiceBehaviour.Ok((LoginResponse.SignedIn(dto): LoginResponse).asJson)
+      withOidcFlow(answer) { (server, headers) =>
+        for {
+          response <- server.getWithoutFollowing(s"$api/auth/oidc/callback?code=c&state=the-state", headers)
+          who <- server.get(s"$api/auth/me", Map("Cookie" -> headers("Cookie")))
+        } yield {
+          assertEquals(response.code.code, 502, s"$label: ${response.body}")
+          val problem = envelope(response.body)
+          assertEquals(problem.code, ErrorCode.UpstreamUnusable.wire, s"$label: ${response.body}")
+          assertEquals(problem.message, "the identity service returned an invalid principal", label)
+          assertEquals(response.header("Location"), None, s"$label redirected")
+          assertEquals(response.headers.filter(_.is("Set-Cookie")), Nil, s"$label emitted a cookie")
+          val principal =
+            decode[AuthMeResponse](who.body).fold(e => fail(s"${who.body} ($e)"), _.principal)
+          assertEquals(principal.kind, "anonymous", s"$label poisoned the session")
+        }
+      }
+    }.void
+  }
 }

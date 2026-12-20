@@ -492,10 +492,13 @@ final class PrometheusExpositionSuite extends FunSuite {
   test("a valid exposition with no Kafka families is refused by name, not read as zero") {
     // The node exporter, reached by copying the wrong port out of a compose file. It parses perfectly and
     // says nothing about a broker, and the wrong answer here is a chart of zeroes.
-    val other = PrometheusExposition.brokerSampleAt(at, body("no-kafka-families.txt"))
+    val raw = body("no-kafka-families.txt")
+    val expectedCount = PrometheusExposition.parse(raw).size
+    val other = PrometheusExposition.brokerSampleAt(at, raw)
 
     assert(other.isLeft, s"expected a refusal, got $other")
     assert(other.left.exists(_.contains("whitelist")), other.toString)
+    assert(other.left.exists(_.contains(s"carries $expectedCount samples")), other.toString)
   }
 
   test("an exporter publishing only the request percentiles is measured, not refused") {

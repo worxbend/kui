@@ -1493,7 +1493,13 @@ export interface components {
             readonly rbacEnabled: boolean;
         };
         /** Available */
-        readonly Available: Record<string, never>;
+        readonly Available: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            readonly status: "available";
+        };
         /** AwsMskIam */
         readonly AwsMskIam: {
             /**
@@ -1774,6 +1780,11 @@ export interface components {
         /** Degraded */
         readonly Degraded: {
             readonly reason: components["schemas"]["DegradedReason"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            readonly status: "degraded";
         };
         /** DegradedReason */
         readonly DegradedReason: {
@@ -2150,7 +2161,13 @@ export interface components {
             readonly valueSize: number;
         };
         /** NotConfigured */
-        readonly NotConfigured: Record<string, never>;
+        readonly NotConfigured: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            readonly status: "not_configured";
+        };
         /** OAuthBearer */
         readonly OAuthBearer: {
             readonly clientId: string;
@@ -2207,6 +2224,11 @@ export interface components {
             readonly nextPageToken?: string;
             /** Format: int32 */
             readonly page: number;
+            /**
+             * Format: int32
+             * @description Total number of pages, derived from totalItems and pageSize
+             */
+            readonly pageCount?: number;
             /** Format: int32 */
             readonly pageSize: number;
             /** Format: int64 */
@@ -3064,6 +3086,11 @@ export interface components {
             readonly reason: string;
             /** @description RFC 3339 timestamp in UTC */
             readonly since: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            readonly status: "unavailable";
         };
         /**
          * UpdateTopicConfigRequest

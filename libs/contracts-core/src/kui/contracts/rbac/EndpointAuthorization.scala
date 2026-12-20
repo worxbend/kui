@@ -201,6 +201,10 @@ object EndpointAuthorization {
   /** How many path segments this endpoint's own path is made of. */
   def pathLength(endpoint: AnyEndpoint): Int = slots(endpoint.input).length
 
+  /** The names of every path parameter this endpoint declares. */
+  def pathParameters(endpoint: AnyEndpoint): Set[String] =
+    slots(endpoint.input).collect { case Slot.Capture(Some(name)) => name }.toSet
+
   /** The value of one of the endpoint's path parameters, read out of a concrete request's path.
     *
     * The request's segments are aligned with the endpoint's **from the end**, not from the start. A gateway
@@ -209,15 +213,36 @@ object EndpointAuthorization {
     * Counting from the end is immune to both, because nothing is ever appended after an endpoint's declared
     * path.
     *
-    * Returns `None` when the endpoint has no such parameter or the request is shorter than the endpoint's own
-    * path. A caller must treat that as a refusal, never as "no name required": a decision taken over the
-    * wrong name, or over none, is the one outcome worse than a wrong refusal.
+    * Every aligned fixed segment declared on the endpoint must match the corresponding segment in the request
+    * (with index 0 `"internal"` also matching `"api"` for gateway prefix rewriting). Returns `None` when the
+    * endpoint has no such parameter, the request is shorter than the endpoint's own path, or any aligned
+    * fixed segment disagrees. A caller must treat that as a refusal, never as "no name required": a decision
+    * taken over the wrong name, or over none, is the one outcome worse than a wrong refusal.
     */
   def pathValue(endpoint: AnyEndpoint, param: String, requestSegments: List[String]): Option[String] =
     pathValueFrom(slots(endpoint.input), param, requestSegments)
 
   private def normalizeSegments(requestSegments: List[String]): List[String] =
     if requestSegments.exists(_.isEmpty) then requestSegments.filter(_.nonEmpty) else requestSegments
+
+  private def fixedSegmentsMatch(declared: Vector[Slot], aligned: List[String]): Boolean = {
+    @tailrec
+    def loop(index: Int, remaining: List[String]): Boolean =
+      if index >= declared.length then remaining.isEmpty
+      else
+        remaining match {
+          case Nil => false
+          case actual :: tail =>
+            val matches = declared(index) match {
+              case Slot.Fixed(expected) =>
+                actual == expected || (index == 0 && expected == "internal" && actual == "api")
+              case Slot.Capture(_) => true
+            }
+            matches && loop(index + 1, tail)
+        }
+
+    loop(0, aligned)
+  }
 
   private def pathValueFrom(
       declared: Vector[Slot],
@@ -234,7 +259,11 @@ object EndpointAuthorization {
       val normalized = normalizeSegments(requestSegments)
       val segLen = normalized.length
       if segLen < declared.length then None
-      else normalized.drop(segLen - declared.length + index).headOption
+      else {
+        val aligned = normalized.drop(segLen - declared.length)
+        if fixedSegmentsMatch(declared, aligned) then aligned.drop(index).headOption
+        else None
+      }
     }
   }
 

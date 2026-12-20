@@ -175,6 +175,44 @@ final class ClusterAdminAdapterSuite extends ClusterAdminContract {
       }
   }
 
+  test("rightNilFromUnderlyingBrokerConfigsBecomesUnsupportedAndLogsDowngrade") {
+    val resource =
+      for {
+        stub <- Resource.eval(StubKafkaClusterAdmin(brokerConfigs = Right(Nil)))
+        pool <- Resource.eval(RecordingAdminPool())
+        logger <- Resource.eval(FakeStructuredLogger[IO])
+        clients <- ClusterAdminClients.resource[IO](pool, logger)
+        adapter <- Resource.eval(
+          ClusterAdminAdapter.create[IO](
+            stub,
+            new KafkaPartitionSweeper[IO](pool, logger),
+            clients,
+            Telemetry.noop[IO],
+            logger
+          )
+        )
+      } yield (adapter, pool, logger)
+
+    resource.use { case (adapter, pool, logger) =>
+      for {
+        result <- adapter.brokerConfigs(profile, BrokerId.unsafe(1), docs = false)
+        events <- pool.events.get
+        entries <- logger.entries
+      } yield {
+        assertEquals(result, Left(ApplicationError.Unsupported("broker configuration")))
+        assertEquals(events.filter(_.startsWith("invalidate")), Nil)
+        val warnings = entries.filter(_.level == "warn")
+        assert(
+          warnings.exists(entry =>
+            entry.message.contains("broker configs unavailable") &&
+              entry.message.contains(ErrorCode.Unsupported.wire)
+          ),
+          s"expected downgradeNoted warning, got $warnings"
+        )
+      }
+    }
+  }
+
   test("brokerConfigsAreSortedByNameAndKeepASensitiveValueAbsent") {
     StubKafkaClusterAdmin()
       .flatMap(stub => adapterFor(stub).use(_.brokerConfigs(profile, BrokerId.unsafe(1), docs = true)))

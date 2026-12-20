@@ -8,6 +8,7 @@ import cats.effect.IO
 import cats.effect.kernel.{Deferred, Ref}
 import cats.effect.testkit.TestControl
 import fs2.Stream
+import org.typelevel.log4cats.StructuredLogger
 
 import kui.cache.{Snapshot, SnapshotCell}
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
@@ -342,6 +343,118 @@ final class MutationAuditSuite extends KuiIOSuite {
     } yield {
       assertEquals(result, Right(7))
       assertEquals(written.map(_.outcome), List(MutationOutcome.Succeeded))
+    }
+  }
+
+  test(
+    "a read-only refusal with a failing logger still writes the Refused audit record and returns ReadOnly"
+  ) {
+    for {
+      records <- Ref.of[IO, List[MutationRecord]](Nil)
+      refreshes <- Ref.of[IO, List[ClusterId]](Nil)
+      sink = new AuditSink[IO] {
+        def record(entry: MutationRecord): IO[Unit] = records.update(_ :+ entry)
+      }
+      guard = MutationGuard.make[IO](
+        profiles(readOnly = true),
+        snapshots(refreshes),
+        sink,
+        new FailingStructuredLogger[IO](new IllegalStateException("log disk full")),
+        toKui
+      )
+      result <- guard.guard(Caller, cluster, TopicMutation.Delete, orders.value)(
+        IO.raiseError[Either[TopicError, Unit]](new AssertionError("the operation must not run"))
+      )
+      written <- records.get
+    } yield {
+      assertEquals(result.left.map(_.code), Left(ErrorCode.ReadOnly))
+      assertEquals(written.map(_.outcome), List(MutationOutcome.Refused))
+    }
+  }
+
+  test("cancellation during read-only refusal logging still writes the Refused audit record") {
+    TestControl.executeEmbed {
+      for {
+        logStarted <- Deferred[IO, Unit]
+        releaseLog <- Deferred[IO, Unit]
+        records <- Ref.of[IO, List[MutationRecord]](Nil)
+        refreshes <- Ref.of[IO, List[ClusterId]](Nil)
+        blockingLogger = new StructuredLogger[IO] {
+          def trace(message: => String): IO[Unit] = IO.unit
+          def debug(message: => String): IO[Unit] = IO.unit
+          def info(message: => String): IO[Unit] = IO.unit
+          def warn(message: => String): IO[Unit] = IO.unit
+          def error(message: => String): IO[Unit] = IO.unit
+          def trace(t: Throwable)(message: => String): IO[Unit] = IO.unit
+          def debug(t: Throwable)(message: => String): IO[Unit] = IO.unit
+          def info(t: Throwable)(message: => String): IO[Unit] = IO.unit
+          def warn(t: Throwable)(message: => String): IO[Unit] = IO.unit
+          def error(t: Throwable)(message: => String): IO[Unit] = IO.unit
+          def trace(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+          def debug(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+          def info(ctx: Map[String, String])(message: => String): IO[Unit] =
+            logStarted.complete(()) >> releaseLog.get
+          def warn(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+          def error(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+          def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+          def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+          def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+          def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+          def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+        }
+        sink = new AuditSink[IO] {
+          def record(entry: MutationRecord): IO[Unit] = records.update(_ :+ entry)
+        }
+        guard = MutationGuard.make[IO](
+          profiles(readOnly = true),
+          snapshots(refreshes),
+          sink,
+          blockingLogger,
+          toKui
+        )
+        running <- guard
+          .guard(Caller, cluster, TopicMutation.Delete, orders.value)(
+            IO.raiseError[Either[TopicError, Unit]](new AssertionError("the operation must not run"))
+          )
+          .start
+        _ <- logStarted.get
+        cancelFiber <- running.cancel.start
+        _ <- IO.sleep(1.milli)
+        _ <- releaseLog.complete(())
+        _ <- cancelFiber.joinWithNever
+        written <- records.get
+      } yield assertEquals(written.map(_.outcome), List(MutationOutcome.Refused))
+    }
+  }
+
+  test("checkAndAuditWritable evaluates cluster write access with a single profile lookup") {
+    for {
+      lookups <- Ref.of[IO, Int](0)
+      records <- Ref.of[IO, List[MutationRecord]](Nil)
+      refreshes <- Ref.of[IO, List[ClusterId]](Nil)
+      logger <- FakeStructuredLogger[IO]
+      flippingProfiles = new ClusterProfiles[IO] {
+        def all: IO[List[ClusterRef]] = IO.pure(List(ClusterRef(cluster, "Local", readOnly = true)))
+        def get(id: ClusterId): IO[Option[ClusterRef]] =
+          lookups.getAndUpdate(_ + 1).map {
+            case 0 => Some(ClusterRef(cluster, "Local", readOnly = true))
+            case _ => Some(ClusterRef(cluster, "Local", readOnly = false))
+          }
+        def onChange(handler: Set[ClusterId] => IO[Unit]): IO[IO[Unit]] = IO.pure(IO.unit)
+      }
+      sink = new AuditSink[IO] {
+        def record(entry: MutationRecord): IO[Unit] = records.update(_ :+ entry)
+      }
+      guard = MutationGuard.make[IO](flippingProfiles, snapshots(refreshes), sink, logger, toKui)
+      result <- guard.checkAndAuditWritable(Caller, cluster, TopicMutation.Delete, orders.value)(
+        IO.raiseError(new AssertionError("fallback must not be called by MutationGuard.make"))
+      )
+      count <- lookups.get
+      written <- records.get
+    } yield {
+      assertEquals(count, 1)
+      assertEquals(result.left.map(_.code), Left(ErrorCode.ReadOnly))
+      assertEquals(written.map(_.outcome), List(MutationOutcome.Refused))
     }
   }
 }

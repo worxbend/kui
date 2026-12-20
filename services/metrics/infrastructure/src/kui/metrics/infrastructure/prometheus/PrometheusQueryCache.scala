@@ -1,5 +1,7 @@
 package kui.metrics.infrastructure.prometheus
 
+import scala.annotation.tailrec
+import scala.collection.immutable.TreeMap
 import scala.concurrent.duration.FiniteDuration
 
 import cats.effect.std.Supervisor
@@ -83,11 +85,14 @@ object PrometheusQueryCache {
       value: V,
       weight: Long,
       writtenAt: FiniteDuration,
+      writtenSeq: Long,
       lastAccess: Long
   )
 
   final private case class State[F[_], K, V](
       entries: Map[K, Entry[V]],
+      lru: TreeMap[Long, K],
+      expiries: TreeMap[(Long, Long), K],
       inFlight: Map[K, Flight[F, V]],
       weightBytes: Long,
       sequence: Long,
@@ -96,7 +101,7 @@ object PrometheusQueryCache {
 
   private object State {
     def empty[F[_], K, V]: State[F, K, V] =
-      State(Map.empty, Map.empty, 0L, 0L, closed = false)
+      State(Map.empty, TreeMap.empty, TreeMap.empty, Map.empty, 0L, 0L, closed = false)
   }
 
   final private case class Flight[F[_], V](
@@ -109,7 +114,7 @@ object PrometheusQueryCache {
   private object Decision {
     final case class Hit[F[_], V](value: V) extends Decision[F, V]
     final case class Join[F[_], V](gate: Deferred[F, Either[KuiError, CachedQuery[V]]]) extends Decision[F, V]
-    final case class Load[F[_], V]() extends Decision[F, V]
+    final case class Load[F[_], V](gate: Deferred[F, Either[KuiError, CachedQuery[V]]]) extends Decision[F, V]
     final case class Closed[F[_], V]() extends Decision[F, V]
   }
 
@@ -133,8 +138,7 @@ object PrometheusQueryCache {
       Temporal[F].uncancelable { poll =>
         for {
           now <- Temporal[F].monotonic
-          candidate <- Deferred[F, Either[KuiError, CachedQuery[V]]]
-          decision <- state.modify(register(key, candidate, now))
+          decision <- acquire(key, now)
           result <- decision match {
             case Decision.Hit(value) =>
               lookupOf(
@@ -145,7 +149,7 @@ object PrometheusQueryCache {
               poll(running.get)
                 .onCancel(decrementWaiter(key, running))
                 .map(result => lookupOf(result, QueryCacheAccess.Coalesced))
-            case Decision.Load() =>
+            case Decision.Load(candidate) =>
               supervisor
                 .supervise(runLoad(key, candidate, load, isTransient))
                 .void
@@ -155,6 +159,36 @@ object PrometheusQueryCache {
               lookupOf(cacheClosed.asLeft[CachedQuery[V]], QueryCacheAccess.Loaded).pure[F]
           }
         } yield result
+      }
+
+    private def acquire(key: K, now: FiniteDuration): F[Decision[F, V]] =
+      state.get.flatMap { snapshot =>
+        if snapshot.closed then (Decision.Closed(): Decision[F, V]).pure[F]
+        else
+          snapshot.entries.get(key) match {
+            case Some(entry)
+                if now - entry.writtenAt <= freshTtl &&
+                  entry.lastAccess == snapshot.sequence &&
+                  !hasExpired(snapshot, now) =>
+              (Decision.Hit(entry.value): Decision[F, V]).pure[F]
+            case Some(entry) if now - entry.writtenAt <= freshTtl =>
+              tryHitOrJoinOrLoad(key, now)
+            case _ if snapshot.inFlight.contains(key) =>
+              tryHitOrJoinOrLoad(key, now)
+            case _ =>
+              allocateAndRegister(key, now)
+          }
+      }
+
+    private def tryHitOrJoinOrLoad(key: K, now: FiniteDuration): F[Decision[F, V]] =
+      state.modify(hitOrJoin(key, now)).flatMap {
+        case Some(decision) => decision.pure[F]
+        case None => allocateAndRegister(key, now)
+      }
+
+    private def allocateAndRegister(key: K, now: FiniteDuration): F[Decision[F, V]] =
+      Deferred[F, Either[KuiError, CachedQuery[V]]].flatMap { candidate =>
+        state.modify(register(key, candidate, now))
       }
 
     private def lookupOf(
@@ -204,37 +238,57 @@ object PrometheusQueryCache {
         }
       }
 
-    private def register(
+    private def hitOrJoin(
         key: K,
-        candidate: Deferred[F, Either[KuiError, CachedQuery[V]]],
         now: FiniteDuration
-    )(current: State[F, K, V]): (State[F, K, V], Decision[F, V]) = {
+    )(current: State[F, K, V]): (State[F, K, V], Option[Decision[F, V]]) = {
       val live = prune(current, now)
-      if live.closed then (live, Decision.Closed())
+      if live.closed then (live, Some(Decision.Closed()))
       else
         live.entries.get(key) match {
           case Some(entry) if now - entry.writtenAt <= freshTtl =>
-            val nextSequence = live.sequence + 1L
-            val touched = entry.copy(lastAccess = nextSequence)
-            (
-              live.copy(entries = live.entries.updated(key, touched), sequence = nextSequence),
-              Decision.Hit(entry.value)
-            )
+            if entry.lastAccess == live.sequence then (live, Some(Decision.Hit(entry.value)))
+            else {
+              val nextSequence = live.sequence + 1L
+              val touched = entry.copy(lastAccess = nextSequence)
+              (
+                live.copy(
+                  entries = live.entries.updated(key, touched),
+                  lru = (live.lru - entry.lastAccess).updated(nextSequence, key),
+                  sequence = nextSequence
+                ),
+                Some(Decision.Hit(entry.value))
+              )
+            }
           case _ =>
             live.inFlight.get(key) match {
               case Some(running) =>
                 val joined = running.copy(waiters = running.waiters + 1)
                 (
                   live.copy(inFlight = live.inFlight.updated(key, joined)),
-                  Decision.Join(running.gate)
+                  Some(Decision.Join(running.gate))
                 )
               case None =>
-                (
-                  live.copy(inFlight = live.inFlight.updated(key, Flight(candidate, waiters = 0))),
-                  Decision.Load()
-                )
+                (live, None)
             }
         }
+    }
+
+    private def register(
+        key: K,
+        candidate: Deferred[F, Either[KuiError, CachedQuery[V]]],
+        now: FiniteDuration
+    )(current: State[F, K, V]): (State[F, K, V], Decision[F, V]) = {
+      val checked = hitOrJoin(key, now)(current)
+      checked._2 match {
+        case Some(decision) => (checked._1, decision)
+        case None =>
+          val live = checked._1
+          (
+            live.copy(inFlight = live.inFlight.updated(key, Flight(candidate, waiters = 0))),
+            Decision.Load(candidate)
+          )
+      }
     }
 
     private def runLoad(
@@ -288,37 +342,67 @@ object PrometheusQueryCache {
       val weight = weigh(value).max(1L)
       if weight > maxBytes then current
       else {
-        val nextSequence = current.sequence + 1L
-        val entries = current.entries.updated(key, Entry(value, weight, now, nextSequence))
-        evict(
-          current.copy(
-            entries = entries,
-            weightBytes = totalWeight(entries),
-            sequence = nextSequence
-          )
+        val base = current.entries.get(key) match {
+          case Some(existing) => removeEntry(current, key, existing)
+          case None => current
+        }
+        val nextSequence = base.sequence + 1L
+        val entry = Entry(value, weight, now, writtenSeq = nextSequence, lastAccess = nextSequence)
+        val updated = base.copy(
+          entries = base.entries.updated(key, entry),
+          lru = base.lru.updated(nextSequence, key),
+          expiries = base.expiries.updated((now.toNanos, nextSequence), key),
+          weightBytes = saturatingAdd(base.weightBytes, weight),
+          sequence = nextSequence
         )
+        evict(updated)
       }
     }
 
+    @tailrec
     private def evict(current: State[F, K, V]): State[F, K, V] =
       if current.entries.size <= maxEntries && current.weightBytes <= maxBytes then current
       else
-        current.entries.minByOption(_._2.lastAccess) match {
-          case Some((key, _)) =>
-            val entries = current.entries - key
-            evict(
-              current.copy(
-                entries = entries,
-                weightBytes = totalWeight(entries)
-              )
-            )
+        current.lru.headOption match {
+          case Some((seq, key)) =>
+            current.entries.get(key) match {
+              case Some(entry) => evict(removeEntry(current, key, entry))
+              case None => evict(current.copy(lru = current.lru - seq))
+            }
           case None => current.copy(weightBytes = 0L)
         }
 
-    private def prune(current: State[F, K, V], now: FiniteDuration): State[F, K, V] = {
-      val retained = current.entries.filter { case (_, entry) => now - entry.writtenAt <= staleTtl }
-      if retained.size == current.entries.size then current
-      else current.copy(entries = retained, weightBytes = totalWeight(retained))
+    private def hasExpired(current: State[F, K, V], now: FiniteDuration): Boolean =
+      current.expiries.headOption match {
+        case None => false
+        case Some((_, key)) =>
+          current.entries.get(key).forall(entry => now - entry.writtenAt > staleTtl)
+      }
+
+    @tailrec
+    private def prune(current: State[F, K, V], now: FiniteDuration): State[F, K, V] =
+      current.expiries.headOption match {
+        case None => current
+        case Some((expiryKey, key)) =>
+          current.entries.get(key) match {
+            case Some(entry) if now - entry.writtenAt > staleTtl =>
+              prune(removeEntry(current, key, entry), now)
+            case Some(_) => current
+            case None => prune(current.copy(expiries = current.expiries - expiryKey), now)
+          }
+      }
+
+    private def removeEntry(current: State[F, K, V], key: K, entry: Entry[V]): State[F, K, V] = {
+      val nextEntries = current.entries - key
+      val nextWeight =
+        if current.weightBytes == Long.MaxValue then totalWeight(nextEntries)
+        else math.max(0L, current.weightBytes - entry.weight)
+      current.copy(
+        entries = nextEntries,
+        lru = current.lru - entry.lastAccess,
+        expiries = current.expiries - ((entry.writtenAt.toNanos, entry.writtenSeq)),
+        weightBytes = nextWeight
+      )
     }
 
     private def totalWeight(entries: Map[K, Entry[V]]): Long =

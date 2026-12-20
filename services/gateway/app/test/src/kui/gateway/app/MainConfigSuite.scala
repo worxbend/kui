@@ -3,11 +3,21 @@ package kui.gateway.app
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 
+import scala.concurrent.duration.DurationInt
+
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
+import cats.syntax.all.*
+import sttp.client4.httpclient.fs2.HttpClientFs2Backend
+import sttp.client4.{asStringAlways, basicRequest}
+import sttp.model.Uri
 
-import kui.config.UrlPolicy
+import kui.config.{GatewayConfig, SafeUrl, ServerConfig, TelemetryConfig, UpstreamServiceConfig, UrlPolicy}
+import kui.gateway.api.GatewayApi
 import kui.http.principal.ProcessPrincipalCodec
+import kui.kernel.{Host, Port, PositiveInt, ServiceId}
+import kui.observability.{ContextKeys, Telemetry}
+import kui.security.PrincipalCodec
 import kui.testkit.KuiSuite
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -110,5 +120,62 @@ final class MainConfigSuite extends KuiSuite {
 
     val optedIn = env + (ProcessPrincipalCodec.AllowUnsignedVariable -> "true")
     assert(GatewayWiring.processPrincipals[IO](config, optedIn, logger).isRight)
+  }
+
+  test("Main.serverWithTelemetry wraps logger with spanAware (trace_id/span_id) and logs drainMs") {
+    val topicUpstream = UpstreamServiceConfig(
+      url = SafeUrl.unsafe("https://topic.example.com"),
+      timeout = 1.second,
+      maxConcurrent = PositiveInt.unsafe(1)
+    )
+    val config = GatewayServiceConfig.Default.copy(
+      server = ServerConfig(Host.unsafe("localhost"), Port.unsafe(0), "/"),
+      gateway = GatewayConfig.Default.copy(
+        services = Map(ServiceId.unsafe("topic") -> topicUpstream),
+        readinessInterval = 1.hour
+      )
+    )
+
+    val program = Telemetry.resource[IO](GatewayApi.ServiceName, TelemetryConfig.Default).use { telemetry =>
+      for {
+        logger <- FakeStructuredLogger[IO]
+        response <- (
+          Main.serverWithTelemetry(
+            config = config,
+            telemetry = telemetry,
+            logger = logger,
+            codec = PrincipalCodec.unsigned[IO],
+            drainTimeout = 10.millis
+          ),
+          HttpClientFs2Backend.resource[IO]()
+        ).tupled.use { (binding, backend) =>
+          basicRequest
+            .get(
+              Uri.unsafeParse(s"http://localhost:${binding.port}/api/v1/clusters/local/topics?pageSize=bad")
+            )
+            .response(asStringAlways)
+            .send(backend)
+        }
+        entries <- logger.entries
+      } yield (response, entries)
+    }
+
+    val (response, entries) = program.unsafeRunSync()
+    assertEquals(response.code.code, 400, response.body)
+
+    val tracedEntry = entries
+      .find(e => e.level == "warn" && e.context.contains(ContextKeys.TraceId))
+      .getOrElse(fail(s"expected a warn log entry with trace_id inside active span, got: $entries"))
+    val traceId = tracedEntry.context.getOrElse(ContextKeys.TraceId, "")
+    val spanId = tracedEntry.context.getOrElse(ContextKeys.SpanId, "")
+    assertEquals(traceId.length, 32, traceId)
+    assert(traceId.exists(_ != '0'), traceId)
+    assertEquals(spanId.length, 16, spanId)
+    assert(spanId.exists(_ != '0'), spanId)
+
+    val drainEntry = entries
+      .find(_.message.contains(s"${GatewayApi.ServiceName} stopped after draining for"))
+      .getOrElse(fail(s"expected drainMs shutdown log entry, got: ${entries.map(_.message)}"))
+    assert(drainEntry.context.contains("drainMs"), drainEntry.context.toString)
   }
 }

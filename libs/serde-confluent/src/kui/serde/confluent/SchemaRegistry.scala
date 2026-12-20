@@ -301,6 +301,13 @@ object SchemaRegistry {
             List(FieldError.of("subject", "must not be '.' or '..'"))
           )
         )
+      else if subject.exists(ch => ch == '/' || ch == '\\' || ch == '?' || ch == '#') then
+        Left(
+          ApplicationError.Invalid(
+            "schema registry subject must not contain '/', '\\', '?' or '#'",
+            List(FieldError.of("subject", "must not contain '/', '\\', '?' or '#'"))
+          )
+        )
       else if subject.exists(ch => ch < 0x20 || ch == 0x7f) then
         Left(
           ApplicationError.Invalid(

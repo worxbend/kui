@@ -35,12 +35,51 @@ final class KafkaRecordSourceSuite extends KuiIOSuite {
       BrowseTuning(pollTimeout = 1.milli, emptyPollsBeforeEnd = 0)
     )
 
-  private def growingSourceOver(
+  private def barrierGrowingSourceOver(
       log: Ref[IO, Map[PartitionId, Vector[RawRecord]]],
       closed: Ref[IO, Boolean],
+      planned: Deferred[IO, Unit],
+      readyToWrite: Deferred[IO, Unit],
+      emptyPollsBeforeWrite: Int,
       tuning: BrowseTuning = BrowseTuning(pollTimeout = 1.milli, emptyPollsBeforeEnd = 0)
   ): KafkaRecordSource[IO] =
-    new KafkaRecordSource[IO](FakeBrowseConsumer.openingGrowing(log, closed), tuning)
+    new KafkaRecordSource[IO](
+      (_, _) =>
+        Resource
+          .make(
+            for {
+              underlying <- FakeBrowseConsumer.of(log)
+              emptyCount <- Ref.of[IO, Int](0)
+              _ <- IO.whenA(emptyPollsBeforeWrite <= 0)(readyToWrite.complete(()).void)
+            } yield new BrowseConsumer[IO] {
+              def partitions(topic: TopicName) = underlying.partitions(topic)
+              def beginningOffsets(topic: TopicName, ids: List[PartitionId]) =
+                underlying.beginningOffsets(topic, ids)
+              def endOffsets(topic: TopicName, ids: List[PartitionId]) =
+                underlying.endOffsets(topic, ids).flatTap(_ => planned.complete(()).void)
+              def offsetsForTimes(topic: TopicName, ids: List[PartitionId], millis: Long) =
+                underlying.offsetsForTimes(topic, ids, millis)
+              def assign(topic: TopicName, ids: List[PartitionId]) = underlying.assign(topic, ids)
+              def seek(topic: TopicName, partition: PartitionId, offset: Long) =
+                underlying.seek(topic, partition, offset)
+              def positions = underlying.positions
+              def poll(timeout: FiniteDuration): IO[Either[KuiError, List[RawRecord]]] =
+                IO.sleep(timeout) *> underlying.poll(timeout).flatTap {
+                  case Right(Nil) =>
+                    planned.tryGet.flatMap {
+                      case Some(_) =>
+                        emptyCount.updateAndGet(_ + 1).flatMap { count =>
+                          IO.whenA(count >= emptyPollsBeforeWrite)(readyToWrite.complete(()).void)
+                        }
+                      case None => IO.unit
+                    }
+                  case _ => IO.unit
+                }
+            }
+          )(_ => closed.set(true))
+          .map(consumer => (consumer: BrowseConsumer[IO]).asRight[KuiError]),
+      tuning
+    )
 
   private def request(
       seek: SeekMode,
@@ -834,37 +873,52 @@ final class KafkaRecordSourceSuite extends KuiIOSuite {
 
   // ----------------------------------------------------------------------------------------- live
 
-  /** A tail over a log the test writes to while it is open.
+  /** A tail over a log the test writes to while it is open, driven deterministically under `TestControl`.
     *
     * `expected` records are taken and the stream is then let go, because a tail does not end by itself — that
-    * is the property under test, and a `compile.toList` over one would never return. The writes are made from
-    * a second fiber after a short pause so that they land *after* the browse has planned its windows, which
-    * is the only arrangement that distinguishes a tail from an ordinary forward read of a log that already
-    * contained them.
+    * is the property under test, and a `compile.toList` over one would never return. The consumer advances
+    * virtual time by `pollTimeout` on every poll and signals `planned` after `endOffsets` plus `readyToWrite`
+    * after `emptyPollsBeforeWrite` empty polls, eliminating wall-clock races and CPU spin-loops.
     */
   private def tail(
       initial: Map[PartitionId, Vector[RawRecord]],
       writes: List[RawRecord],
       of: BrowseRequest,
       expected: Int,
-      over: PollBudget = budget
-  ): IO[List[(Int, Long)]] =
-    for {
+      over: PollBudget = budget,
+      emptyPollsBeforeWrite: Int = 3,
+      waitAfterReady: FiniteDuration = Duration.Zero
+  ): IO[List[(Int, Long)]] = {
+    val program = for {
       log <- Ref.of[IO, Map[PartitionId, Vector[RawRecord]]](initial)
       closed <- Ref.of[IO, Boolean](false)
-      producing = IO.sleep(50.millis) *> writes.traverse_(record =>
-        log.update(current =>
-          current.updated(record.partition, current.getOrElse(record.partition, Vector.empty) :+ record)
-        )
-      )
-      reading = growingSourceOver(log, closed).browse(of, over).take(expected.toLong).compile.toList
+      planned <- Deferred[IO, Unit]
+      readyToWrite <- Deferred[IO, Unit]
+      producing =
+        planned.get *>
+          readyToWrite.get *>
+          IO.whenA(waitAfterReady > Duration.Zero)(IO.sleep(waitAfterReady)) *>
+          writes.traverse_(record =>
+            log.update(current =>
+              current.updated(record.partition, current.getOrElse(record.partition, Vector.empty) :+ record)
+            )
+          )
+      source = barrierGrowingSourceOver(log, closed, planned, readyToWrite, emptyPollsBeforeWrite)
+      reading = source.browse(of, over).take(expected.toLong).compile.toList
       records <- IO.both(reading, producing).map(_._1)
-    } yield offsets(records)
+      wasClosed <- closed.get
+    } yield (offsets(records), wasClosed)
+
+    TestControl.executeEmbed(program).map { case (seen, wasClosed) =>
+      assert(wasClosed, "the consumer was still open after the live browse finished taking records")
+      seen
+    }
+  }
 
   test("a live browse stays open past the end of the log and delivers what is written next") {
     // The defect this stands for: a tail that plans its window against the end of the log as it stood
     // when the browse started reads an empty range, delivers nothing and stops — which is exactly what
-    // the Follow live control did. Two records are written 50 ms after the browse begins.
+    // the Follow live control did. Two records are written after planning and empty polls complete.
     val initial = Map(FakeBrowseConsumer.partition(0, 3))
     val later = List(FakeBrowseConsumer.record(0, 3L), FakeBrowseConsumer.record(0, 4L))
 
@@ -884,15 +938,15 @@ final class KafkaRecordSourceSuite extends KuiIOSuite {
 
   test("a live browse does not end when several polls in a row come back empty") {
     // `emptyPollsBeforeEnd` is 0 in this suite, so a bounded read gives up on the very first empty poll.
-    // A quiet topic is the ordinary state of a tail rather than the end of one, and the 50 ms before the
-    // first write is many empty polls at a 1 ms poll timeout.
+    // A quiet topic is the ordinary state of a tail rather than the end of one.
     val initial = Map(FakeBrowseConsumer.partition(0, 0))
 
     tail(
       initial,
       List(FakeBrowseConsumer.record(0, 0L)),
       request(SeekMode.Beginning, Direction.Forward, limit = 10, live = true),
-      expected = 1
+      expected = 1,
+      emptyPollsBeforeWrite = 5
     ).map(seen => assertEquals(seen, List((0, 0L))))
   }
 
@@ -908,27 +962,37 @@ final class KafkaRecordSourceSuite extends KuiIOSuite {
       List(FakeBrowseConsumer.record(0, 1L)),
       request(SeekMode.Latest, Direction.Forward, limit = 10, live = true),
       expected = 1,
-      over = brief
+      over = brief,
+      emptyPollsBeforeWrite = 3,
+      waitAfterReady = brief.deadline + 10.millis
     ).map(seen => assertEquals(seen, List((0, 1L))))
   }
 
   test("cancelling a live browse closes the Kafka consumer") {
     // The one way a tail ends. Everything else about it is arranged so that it does not stop, which makes
     // this the only release path its consumer has.
-    for {
+    val program = for {
       log <- Ref.of[IO, Map[PartitionId, Vector[RawRecord]]](Map(FakeBrowseConsumer.partition(0, 1)))
       closed <- Ref.of[IO, Boolean](false)
+      planned <- Deferred[IO, Unit]
+      readyToWrite <- Deferred[IO, Unit]
       started <- Deferred[IO, Unit]
-      fiber <- growingSourceOver(log, closed)
+      source = barrierGrowingSourceOver(log, closed, planned, readyToWrite, emptyPollsBeforeWrite = 1)
+      fiber <- source
         .browse(request(SeekMode.Beginning, Direction.Forward, limit = 10, live = true), budget)
         .evalTap(_ => started.complete(()).void)
         .compile
         .drain
         .start
       _ <- started.get
+      _ <- readyToWrite.get
       _ <- fiber.cancel
       wasClosed <- closed.get
-    } yield assert(wasClosed, "the consumer was still open after the tail was cancelled")
+    } yield wasClosed
+
+    TestControl.executeEmbed(program).map { wasClosed =>
+      assert(wasClosed, "the consumer was still open after the tail was cancelled")
+    }
   }
 
   // --------------------------------------------------------------------------------- cancellation

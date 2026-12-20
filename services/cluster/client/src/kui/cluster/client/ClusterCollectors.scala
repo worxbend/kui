@@ -51,9 +51,13 @@ final class ClusterCollectors[F[_]: Async, P, K, A] private (
         }
       }
       remaining <- entries.get
-      missing = wanted.values.toList.filterNot(profile => remaining.contains(idOf(profile)))
-      _ <- missing.traverse_(registerOwned)
-      _ <- staleOutcomes.collectFirst { case Left(error) => error }.traverse_(Async[F].raiseError[Unit])
+      missing = wanted.values.toList
+        .filterNot(profile => remaining.contains(idOf(profile)))
+        .sortBy(idOf(_).value)
+      missingOutcomes <- missing.traverse(registerOwned(_).attempt)
+      _ <- (staleOutcomes ++ missingOutcomes)
+        .collectFirst { case Left(error) => error }
+        .traverse_(Async[F].raiseError[Unit])
     } yield ()
   }
 

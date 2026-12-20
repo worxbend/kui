@@ -10,7 +10,6 @@ import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.interceptor.Interceptor
 
 import kui.contracts.capability.{CapabilityState, ClusterCapability, ServiceCapabilities}
-import kui.http.ErrorInterceptor
 import kui.http.health.{HealthEndpoints, ReadinessCheck}
 import kui.http.principal.{PrincipalInterceptor, RbacGuard, RequestContext, SecuredRoutes}
 import kui.http.sse.{Sse, SseConfig}
@@ -20,7 +19,7 @@ import kui.message.application.produce.{ProduceUseCase, ResendLimits, ResendUseC
 import kui.message.application.purge.PurgeUseCase
 import kui.message.application.{BrowseUseCase, FilterUseCase, TrackUseCase}
 import kui.message.domain.{BrowseLimits, ProduceRequest}
-import kui.observability.{KuiInterceptors, Telemetry}
+import kui.observability.Telemetry
 import kui.security.PrincipalCodec
 
 /** Everything `kui-message-service` serves, and the one place a typed failure becomes an HTTP response.
@@ -204,20 +203,15 @@ object MessageApi {
       TrackRoutes[F](track, secured, limits.trackBudget)
   }
 
-  /** The cross-cutting chain, outermost first, in the order the cluster service fixed and every service
-    * copies: principal, then instrumentation, then the error envelope innermost.
+  /** The cross-cutting chain, outermost first, composed by [[PrincipalInterceptor.serviceInterceptors]]:
+    * instrumentation, then principal decode failure handling, then the error envelope innermost.
     */
   def interceptors[F[_]: Async](
       telemetry: Telemetry[F],
       rejections: Counter[F, Long],
       logger: StructuredLogger[F]
   ): F[List[Interceptor[F]]] =
-    KuiInterceptors
-      .serverInterceptors[F](telemetry, ServiceName)
-      .map(instrumentation =>
-        PrincipalInterceptor.interceptor[F](logger, rejections) ::
-          instrumentation ++ ErrorInterceptor.interceptors[F](logger)
-      )
+    PrincipalInterceptor.serviceInterceptors[F](telemetry, ServiceName, rejections, logger)
 
   /** Verification and failure handling, added to every route in one place.
     *

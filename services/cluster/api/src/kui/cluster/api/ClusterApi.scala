@@ -28,12 +28,11 @@ import kui.cluster.application.{
 }
 import kui.cluster.contract.{ClusterEndpoints, ClusterWriteEndpoints, ProfileEndpoints}
 import kui.contracts.capability.ServiceCapabilities
-import kui.http.ErrorInterceptor
 import kui.http.health.{HealthEndpoints, ReadinessCheck}
 import kui.http.principal.{PrincipalInterceptor, RbacGuard, RequestContext, SecuredRoutes}
 import kui.http.sse.{Sse, SseConfig}
 import kui.kernel.error.KuiError
-import kui.observability.{KuiInterceptors, Telemetry}
+import kui.observability.Telemetry
 import kui.security.PrincipalCodec
 import kui.security.rbac.RbacPolicy
 
@@ -181,14 +180,12 @@ object ClusterApi {
       ClusterWriteRoutes[F](write, probe, principals, rejections, logger, guard) ++
       UiSettingsRoutes[F](uiSettings, principals, rejections, logger, guard)
 
-  /** The cross-cutting chain, outermost first, exactly as `libs/http`'s server wants it.
+  /** The cross-cutting chain, outermost first, composed by [[PrincipalInterceptor.serviceInterceptors]]:
     *
-    * The order is the gateway's minus the edge concerns, and each position is load bearing:
-    *
-    *   1. [[PrincipalInterceptor]] first, so that a missing principal header becomes the same 401 as a forged
-    *      one before the shared handler can call it a 400;
-    *   1. `KuiInterceptors` next: correlation, then tracing, then metrics, so the id exists before anything
-    *      records it and a failing request is still inside a span and still records its duration;
+    *   1. `KuiInterceptors` first — correlation, tracing, metrics — so the id exists before anything records
+    *      it and missing-principal 401s still name their span and record `kui.http.server.duration`;
+    *   1. [[PrincipalInterceptor]] next, so a missing principal header becomes the same 401 as a forged one
+    *      before the shared handler can call it a 400;
     *   1. `ErrorInterceptor` last, so it is innermost and sees a failure closest to where it happened.
     */
   def interceptors[F[_]: Async](
@@ -196,12 +193,7 @@ object ClusterApi {
       rejections: Counter[F, Long],
       logger: StructuredLogger[F]
   ): F[List[Interceptor[F]]] =
-    KuiInterceptors
-      .serverInterceptors[F](telemetry, ServiceName)
-      .map(instrumentation =>
-        PrincipalInterceptor.interceptor[F](logger, rejections) ::
-          instrumentation ++ ErrorInterceptor.interceptors[F](logger)
-      )
+    PrincipalInterceptor.serviceInterceptors[F](telemetry, ServiceName, rejections, logger)
 
   // -----------------------------------------------------------------------------------------------
   // Binding an endpoint to a use case

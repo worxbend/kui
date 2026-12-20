@@ -5,8 +5,11 @@ import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
 
+import scala.concurrent.duration.Duration
+
 import cats.data.NonEmptyList
-import cats.effect.{IO, Ref, Resource}
+import cats.effect.testkit.TestControl
+import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
 import com.sun.net.httpserver.HttpServer
 import sttp.capabilities.StreamMaxLengthExceededException
@@ -962,6 +965,58 @@ final class ConnectHttpSuite extends KuiIOSuite {
         assertEquals(facts.connectors.map(_.name.value), List("healthy-sink"))
         assertEquals(facts.unreadable, List("bad/name", "broken-sink", "garbled-sink", "missing-sink"))
       case Left(error) => fail(s"isolated connector failures should degrade to unreadable, got $error")
+    }
+  }
+
+  test("perConnector immediately cancels blocked active sibling HTTP fibers on worker-wide failure") {
+    val listBody = """["c-1","c-2","c-3","c-4","c-5","c-6"]"""
+
+    TestControl.executeEmbed {
+      for {
+        entered <- Ref.of[IO, Int](0)
+        allThreeBlocked <- Deferred[IO, Unit]
+        canceled <- Ref.of[IO, Int](0)
+        allThreeCanceled <- Deferred[IO, Unit]
+        queuedStarted <- Ref.of[IO, Int](0)
+        backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+          .thenRespondF { request =>
+            val path = "/" + request.uri.path.mkString("/")
+            path match {
+              case "/connectors" =>
+                IO.pure(ResponseStub.adjust(listBody, StatusCode.Ok): sttp.client4.Response[StubBody])
+              case "/connectors/c-1/status" | "/connectors/c-2/status" | "/connectors/c-3/status" =>
+                (entered
+                  .updateAndGet(_ + 1)
+                  .flatMap(count => if count == 3 then allThreeBlocked.complete(()).void else IO.unit) >>
+                  IO.never[sttp.client4.Response[StubBody]])
+                  .onCancel(
+                    canceled
+                      .updateAndGet(_ + 1)
+                      .flatMap(count => if count == 3 then allThreeCanceled.complete(()).void else IO.unit)
+                  )
+              case "/connectors/c-4/status" =>
+                allThreeBlocked.get.as(
+                  ResponseStub.adjust(rebalanceBody, StatusCode.Conflict): sttp.client4.Response[StubBody]
+                )
+              case _ =>
+                queuedStarted
+                  .update(_ + 1)
+                  .as(ResponseStub.adjust("{}", StatusCode.Ok): sttp.client4.Response[StubBody])
+            }
+          }
+        client = new ConnectHttp[IO](backend, base, payments, ConnectCredentials.anonymous[IO])
+        timedResult <- client.connectors.timed
+        cancelTimed <- allThreeCanceled.get.timed
+        canceledCount <- canceled.get
+        queuedCount <- queuedStarted.get
+      } yield timedResult match {
+        case (elapsed, result) =>
+          assertEquals(elapsed, Duration.Zero)
+          assertEquals(cancelTimed._1, Duration.Zero)
+          assertEquals(result.left.map(_.code), Left(ErrorCode.ConnectRebalancing))
+          assertEquals(canceledCount, 3, "all three blocked active sibling HTTP requests must be canceled")
+          assertEquals(queuedCount, 0, "queued connector requests must never start after worker-wide abort")
+      }
     }
   }
 }

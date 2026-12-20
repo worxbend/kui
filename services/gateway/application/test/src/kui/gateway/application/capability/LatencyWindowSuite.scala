@@ -82,4 +82,50 @@ final class LatencyWindowSuite extends KuiSuite {
       }
     }
   }
+
+  private val windowGen: Gen[LatencyWindow] =
+    for {
+      size <- Gen.chooseNum(1, 20)
+      values <- samples
+    } yield windowOf(values, size)
+
+  property("equalityIsReflexiveAndHashCodeIsConsistent") {
+    Prop.forAll(windowGen) { window =>
+      window == window && window.hashCode() == window.hashCode()
+    }
+  }
+
+  property("identicallyPopulatedWindowsAreEqualAndShareHashCode") {
+    Prop.forAll(samples, Gen.chooseNum(1, 20)) { (values, size) =>
+      val left = windowOf(values, size)
+      val right = windowOf(values, size)
+      left == right && right == left && left.hashCode() == right.hashCode()
+    }
+  }
+
+  property("equalityIsSymmetricAndTransitive") {
+    Prop.forAll(samples, Gen.chooseNum(1, 20)) { (values, size) =>
+      val a = windowOf(values, size)
+      val b = windowOf(values, size)
+      val c = windowOf(values, size)
+      (a == b) == (b == a) && (!(a == b && b == c) || a == c)
+    }
+  }
+
+  test("windowsWithDifferentSizeOrSamplesAreNotEqual") {
+    val base = windowOf(List(10.millis, 20.millis), size = 5)
+    val sameUnit = windowOf(List(1000.millis), size = 5)
+    val equivalentUnit = windowOf(List(1.second), size = 5)
+    val differentSize = windowOf(List(10.millis, 20.millis), size = 6)
+    val differentSamples = windowOf(List(10.millis, 25.millis), size = 5)
+    val differentOrder = windowOf(List(20.millis, 10.millis), size = 5)
+
+    assertEquals(sameUnit, equivalentUnit)
+    assertEquals(sameUnit.hashCode(), equivalentUnit.hashCode())
+    assertNotEquals(base, differentSize)
+    assertNotEquals(base, differentSamples)
+    assertNotEquals(base, differentOrder)
+    assert(!base.equals("not a window"))
+    assert(base.toString.contains("LatencyWindow"))
+  }
 }

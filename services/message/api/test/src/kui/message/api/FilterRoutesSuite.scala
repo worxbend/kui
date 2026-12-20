@@ -16,18 +16,26 @@ import sttp.tapir.server.stub4.TapirStubInterpreter
 import kui.contracts.message.DecodedPayloadDto
 import kui.contracts.{ErrorEnvelope, KuiEndpoint}
 import kui.http.principal.{PrincipalVerification, RbacGuard, SecuredRoutes}
-import kui.kernel.error.{ErrorCode, KuiError}
-import kui.kernel.{ClusterId, Offset, PartitionId, Secret, UserName}
+import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
+import kui.kernel.{ClusterId, Offset, PartitionId, RoleName, Secret, UserName}
 import kui.message.application.FilterUseCase
-import kui.message.contract.{FilterTestDto, FilterTestResultDto, MessageDto}
+import kui.message.contract.{
+  FilterIdDto,
+  FilterRegistrationDto,
+  FilterTestDto,
+  FilterTestResultDto,
+  MessageDto
+}
 import kui.message.domain.ports.{FilterSample, FilterVerdict}
 import kui.observability.Telemetry
 import kui.security.*
+import kui.security.rbac.{ClusterFlags, RbacPolicy, Role}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 
 final class FilterRoutesSuite extends KuiIOSuite {
 
+  private val registerPath = "/internal/v1/clusters/local/messages/filters"
   private val path = "/internal/v1/clusters/local/messages/filters/test"
 
   private val codec = JwsPrincipalCodec
@@ -148,6 +156,145 @@ final class FilterRoutesSuite extends KuiIOSuite {
         Right(FilterTestResultDto(matched = true, None))
       )
       assertEquals(seen.map(_.timestampMs), List(timestamp.toEpochMilli))
+    }
+  }
+
+  private def backendWith(
+      filters: FilterUseCase[IO],
+      rbac: Option[RbacPolicy] = None
+  ): IO[Backend[IO]] =
+    for {
+      logger <- FakeStructuredLogger[IO]
+      meter <- MeterProvider.noop[IO].get("kui.message")
+      rejections <- PrincipalVerification.rejectionCounter[IO](meter)
+      interceptors <- MessageApi.interceptors[IO](Telemetry.noop[IO], rejections, logger)
+      guard = rbac.fold(RbacGuard.allowAll[IO])(policy =>
+        RbacGuard.fromPolicy[IO](policy, _ => ClusterFlags.Writable, logger)
+      )
+      secured = MessageApi.Securing[IO](codec, rejections, logger, guard)
+    } yield TapirStubInterpreter(interceptors, BackendStub[IO](summon))
+      .whenServerEndpointsRunLogic(FilterRoutes[IO](filters, secured))
+      .backend()
+
+  private def signedPost(
+      backend: Backend[IO],
+      targetPath: String,
+      signedBody: Array[Byte],
+      sentBody: String,
+      roles: Set[RoleName] = Set.empty
+  ): IO[Response[String]] =
+    for {
+      now <- IO.realTimeInstant
+      signed <- codec.sign(
+        PrincipalClaims(
+          subject = UserName.unsafe("alice"),
+          roles = roles,
+          kind = PrincipalKind.Session,
+          sessionRef = None,
+          issuedAt = now,
+          expiresAt = now.plusSeconds(60),
+          audience = MessageApi.Id,
+          requestDigest = RequestDigests.of("POST", targetPath, signedBody)
+        )
+      )
+      response <- basicRequest
+        .post(uri"${s"http://message$targetPath"}")
+        .header(KuiEndpoint.PrincipalHeader, signed.value)
+        .contentType("application/json")
+        .body(sentBody)
+        .response(asStringAlways)
+        .send(backend)
+    } yield response
+
+  test("testRoute maps DidNotMatch and Failed verdicts to their exact wire DTOs") {
+    val cases: List[(FilterVerdict, FilterTestResultDto)] = List(
+      FilterVerdict.DidNotMatch -> FilterTestResultDto(matched = false, error = None),
+      FilterVerdict.Failed("no such field 'status'") ->
+        FilterTestResultDto(matched = false, error = Some("no such field 'status'"))
+    )
+
+    val dto = FilterTestDto("record.value.status == 'PAID'", messageAt(Instant.parse("2026-09-06T10:00:00Z")))
+
+    cases.foldLeft(IO.unit) { case (acc, (verdict, expected)) =>
+      acc >> (for {
+        filters = new FilterUseCase[IO] {
+          def register(cluster: ClusterId, source: String) =
+            IO.raiseError(new AssertionError("register should not be called"))
+          def test(cluster: ClusterId, source: String, record: FilterSample) =
+            IO.pure(Right(verdict))
+        }
+        backend <- backendWith(filters)
+        resp <- signedPost(backend, path, SecuredRoutes.bodyBytes(dto), dto.asJson.noSpaces)
+      } yield {
+        assertEquals(resp.code.code, 200, resp.body)
+        assertEquals(decode[FilterTestResultDto](resp.body), Right(expected))
+      })
+    }
+  }
+
+  test("registerRoute forwards cluster and expression source and returns 200 FilterIdDto") {
+    val dto = FilterRegistrationDto("record.partition == 0", Some("partition-zero"))
+
+    for {
+      seen <- Ref.of[IO, List[(ClusterId, String)]](Nil)
+      filters = new FilterUseCase[IO] {
+        def register(cluster: ClusterId, source: String): IO[Either[KuiError, String]] =
+          seen.update(_ :+ (cluster, source)).as(Right("0123456789abcdef"))
+        def test(cluster: ClusterId, source: String, record: FilterSample) =
+          IO.raiseError(new AssertionError("test should not be called"))
+      }
+      backend <- backendWith(filters)
+      resp <- signedPost(backend, registerPath, SecuredRoutes.bodyBytes(dto), dto.asJson.noSpaces)
+      calls <- seen.get
+    } yield {
+      assertEquals(resp.code.code, 200, resp.body)
+      assertEquals(decode[FilterIdDto](resp.body), Right(FilterIdDto("0123456789abcdef")))
+      assertEquals(calls, List((ClusterId.unsafe("local"), "record.partition == 0")))
+    }
+  }
+
+  test("registerRoute surfaces compile errors, rejects tampered body with 401, and enforces RBAC 403") {
+    val compileError = ApplicationError.Refused(ErrorCode.FilterCompile, "line 1: syntax error")
+    val dto = FilterRegistrationDto("record.value.==", None)
+    val tampered = FilterRegistrationDto("record.value.ok == true", None)
+    val otherClusterRole = RoleName.unsafe("staging-only")
+    val rbacPolicy = RbacPolicy(
+      roles = List(Role(otherClusterRole, Set(ClusterId.unsafe("staging")), Nil, Nil)),
+      defaultRole = None
+    )
+
+    for {
+      calls <- Ref.of[IO, Int](0)
+      filters = new FilterUseCase[IO] {
+        def register(cluster: ClusterId, source: String): IO[Either[KuiError, String]] =
+          calls.update(_ + 1).as(Left(compileError))
+        def test(cluster: ClusterId, source: String, record: FilterSample) =
+          IO.raiseError(new AssertionError("test should not be called"))
+      }
+      openBackend <- backendWith(filters)
+      compileResp <- signedPost(openBackend, registerPath, SecuredRoutes.bodyBytes(dto), dto.asJson.noSpaces)
+      tamperedResp <- signedPost(
+        openBackend,
+        registerPath,
+        SecuredRoutes.bodyBytes(dto),
+        tampered.asJson.noSpaces
+      )
+      restrictedBackend <- backendWith(filters, rbac = Some(rbacPolicy))
+      forbiddenResp <- signedPost(
+        restrictedBackend,
+        registerPath,
+        SecuredRoutes.bodyBytes(dto),
+        dto.asJson.noSpaces,
+        roles = Set(otherClusterRole)
+      )
+      totalCalls <- calls.get
+    } yield {
+      assertEquals(compileResp.code.code, compileError.code.httpStatus, compileResp.body)
+      assertEquals(decode[ErrorEnvelope](compileResp.body).map(_.code), Right(ErrorCode.FilterCompile.wire))
+      assertEquals(tamperedResp.code.code, 401, tamperedResp.body)
+      assertEquals(forbiddenResp.code.code, 403, forbiddenResp.body)
+      assertEquals(decode[ErrorEnvelope](forbiddenResp.body).map(_.code), Right(ErrorCode.Forbidden.wire))
+      assertEquals(totalCalls, 1)
     }
   }
 }

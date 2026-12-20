@@ -1,5 +1,6 @@
 package kui.metrics.infrastructure.prometheus
 
+import java.nio.charset.StandardCharsets
 import java.time.Instant
 
 import scala.concurrent.duration.DurationInt
@@ -389,6 +390,92 @@ final class PrometheusResponseDecoderSuite extends FunSuite {
         defaultLimits.copy(maxLabelBytesPerSeries = 3)
       ),
       Left(PrometheusDecodeProblem.LimitExceeded(PrometheusDecodeLimit.LabelBytesPerSeries))
+    )
+  }
+
+  test(
+    "utf8ByteLength matches String.getBytes(UTF_8) across ASCII, BMP, surrogate pairs, and unpaired surrogates"
+  ) {
+    val samples = List(
+      "",
+      "ascii-label_0123",
+      "\u0000\u007f",
+      "\u0080\u07ffé",
+      "\u0800\ud7ff\ue000\uffff値€",
+      "\uD83D\uDE00", // 4-byte emoji surrogate pair
+      "a\uD83D\uDE00b",
+      "\uD800", // lone high surrogate
+      "\uDC00", // lone low surrogate
+      "\uDC00\uD800", // reversed surrogate pair
+      "\uD800\uD83D\uDE00", // lone high followed by valid pair
+      "\uD83D\uDE00\uDBFF" // valid pair followed by lone high
+    )
+
+    samples.foreach { value =>
+      assertEquals(
+        PrometheusResponseDecoder.utf8ByteLength(value),
+        value.getBytes(StandardCharsets.UTF_8).length.toLong,
+        clue = value.map(c => f"\\u${c.toInt}%04x").mkString
+      )
+    }
+  }
+
+  test(
+    "duplicate key detection handles escaped, unicode-escaped, and unescaped duplicates while leaving malformed control keys to JSON parsing"
+  ) {
+    val escapedCases = List(
+      """{"status":"success","data":{"resultType":"vector","result":[{
+        |"metric":{"a\"b":"1","a\u0022b":"2"},"value":[0,"1"]}]}}""".stripMargin,
+      """{"status":"success","data":{"resultType":"vector","result":[{
+        |"metric":{"a\\b":"1","a\u005cb":"2"},"value":[0,"1"]}]}}""".stripMargin,
+      """{"status":"success","data":{"resultType":"vector","result":[{
+        |"metric":{"":"1","":"2"},"value":[0,"1"]}]}}""".stripMargin
+    )
+    escapedCases.foreach { body =>
+      assertEquals(
+        PrometheusResponseDecoder.decodeInstant(body, retrievedAt, defaultLimits),
+        Left(PrometheusDecodeProblem.DuplicateObjectKey),
+        body
+      )
+    }
+
+    val rawControlKey =
+      "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"a\nb\":\"1\",\"a\nb\":\"2\"},\"value\":[0,\"1\"]}]}}"
+    assertEquals(
+      PrometheusResponseDecoder.decodeInstant(rawControlKey, retrievedAt, defaultLimits),
+      Left(PrometheusDecodeProblem.InvalidJson)
+    )
+  }
+
+  test("early-error precedence is preserved across range shape, label validation, and sample window checks") {
+    val mixedShape =
+      """{"status":"success","data":{"resultType":"matrix","result":[
+        |{"metric":{},"values":[[0,"1"],[60,"2"],[120,"3"]]},
+        |{"metric":{},"histogram":[0,{}]}
+        |]}}""".stripMargin
+    assertEquals(
+      PrometheusResponseDecoder.decodeRange(
+        mixedShape,
+        retrievedAt,
+        epochRange,
+        defaultLimits.copy(maxPointsPerSeries = 2)
+      ),
+      Left(PrometheusDecodeProblem.LimitExceeded(PrometheusDecodeLimit.PointsPerSeries))
+    )
+
+    // Non-monotonic earlier pair plus out-of-range later sample: SampleOutsideRange takes precedence.
+    val nonMonotonicAndOutside =
+      """{"status":"success","data":{"resultType":"matrix","result":[
+        |{"metric":{},"values":[[60,"1"],[0,"2"],[999,"3"]]}
+        |]}}""".stripMargin
+    assertEquals(
+      PrometheusResponseDecoder.decodeRange(
+        nonMonotonicAndOutside,
+        retrievedAt,
+        rangeQuery(Instant.EPOCH, Instant.EPOCH.plusSeconds(120), maxPoints = 3),
+        defaultLimits
+      ),
+      Left(PrometheusDecodeProblem.SampleOutsideRange)
     )
   }
 

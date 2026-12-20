@@ -65,6 +65,17 @@ final class DurableAlertStore[F[_]: Async] private (
       case Right(_) => Async[F].unit
     }
 
+  override def openCountResult(
+      cluster: ClusterId
+  )(using functor: Functor[F]): F[Either[KuiError, Int]] = {
+    val _ = functor
+    read(cluster).map(_.map(_.openCount)).flatTap {
+      case Left(error) =>
+        logger.error(s"${error.code.wire}: durable alert open-count read failed: ${error.message}")
+      case Right(_) => Async[F].unit
+    }
+  }
+
   private def readFeed(
       cluster: ClusterId,
       principal: Principal,

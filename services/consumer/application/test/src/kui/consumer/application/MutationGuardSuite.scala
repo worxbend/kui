@@ -1,15 +1,19 @@
 package kui.consumer.application
 
-import scala.concurrent.duration.DurationInt
+import java.time.Instant
+
+import scala.concurrent.duration.{Duration, DurationInt}
 
 import cats.effect.IO
 import cats.effect.kernel.{Deferred, Ref}
 import cats.effect.testkit.TestControl
 import cats.syntax.all.*
 
-import kui.cache.SnapshotCell
-import kui.kernel.ClusterId
+import kui.cache.{SnapshotCell, SnapshotStatus}
+import kui.consumer.domain.*
 import kui.kernel.error.KuiError
+import kui.kernel.group.GroupState
+import kui.kernel.{ClusterId, GroupId, Offset, TopicPartition}
 import kui.security.Principal
 import kui.security.audit.{AuditSink, MutationKind, MutationOutcome, MutationRecord}
 import kui.testkit.KuiIOSuite
@@ -178,5 +182,71 @@ final class MutationGuardSuite extends KuiIOSuite {
         Map.empty
       )(IO.pure("done".asRight[KuiError]))
     } yield assertEquals(result, Right("done"))
+  }
+
+  test("post-mutation invalidation does not block MutationGuard on a slow Kafka snapshot scrape") {
+    val beforeGroup = ConsumerRig.group("orders", committed = 10L, end = 100L)
+    val afterGroup = ConsumerRig.group("orders", committed = 100L, end = 100L)
+
+    TestControl.executeEmbed {
+      for {
+        listCalls <- Ref.of[IO, Int](0)
+        postMutationRefreshStarted <- Deferred[IO, Unit]
+        releaseRefresh <- Deferred[IO, Unit]
+        written <- audit
+        source <- profiles()
+        logger <- FakeStructuredLogger[IO]
+        port = new GroupAdminPort[IO] {
+          def list(states: Set[GroupState]): IO[Either[KuiError, GroupListingPage]] =
+            listCalls.getAndUpdate(_ + 1).flatMap {
+              case 0 => IO.pure(Right(ConsumerRig.listingOf(List(beforeGroup))))
+              case _ =>
+                postMutationRefreshStarted.complete(()).void >>
+                  releaseRefresh.get.as(Right(ConsumerRig.listingOf(List(afterGroup))))
+            }
+          def describe(ids: List[GroupId]): IO[Either[KuiError, Map[GroupId, ConsumerGroup]]] =
+            listCalls.get.map {
+              case 1 => Right(Map(beforeGroup.groupId -> beforeGroup))
+              case _ => Right(Map(afterGroup.groupId -> afterGroup))
+            }
+          def exists(id: GroupId) = IO.pure(Right(true))
+          def offsetWindow(group: GroupId, scope: ResetScope, at: Option[Instant]) =
+            IO.pure(Right(OffsetWindow.Empty))
+          def applyOffsets(group: GroupId, offsets: Map[TopicPartition, Offset]) = IO.pure(Right(()))
+          def deleteOffsets(group: GroupId, partitions: Set[TopicPartition]) = IO.pure(Right(()))
+          def deleteGroup(id: GroupId) = IO.pure(Right(()))
+        }
+        observed <- ConsumerRig.snapshots(port, source).use { snapshots =>
+          val guard = MutationGuard.make[IO](source, written, snapshots, logger)
+          for {
+            _ <- IO.sleep(1.second)
+            cell <- snapshots.of(Cluster).map(_.getOrElse(fail("missing cluster cell")))
+            preMutation <- cell.get
+            // MutationGuard must return immediately even though the replacement scrape is blocked.
+            timedResult <- guard
+              .guard(Principal.Anonymous, Cluster, MutationKind.ResetOffsets, Resource, Map.empty, Map.empty)(
+                IO.pure("applied".asRight[KuiError])
+              )
+              .timed
+            afterMutation <- cell.get
+            _ <- postMutationRefreshStarted.get
+            _ <- releaseRefresh.complete(())
+            _ <- IO.sleep(1.second)
+            afterRefresh <- cell.get
+            records <- written.written.get
+          } yield (preMutation, timedResult._1, timedResult._2, afterMutation, afterRefresh, records)
+        }
+      } yield observed match {
+        case (preMutation, elapsed, result, afterMutation, afterRefresh, records) =>
+          assertEquals(preMutation.status, SnapshotStatus.Online)
+          assertEquals(elapsed, Duration.Zero)
+          assertEquals(result, Right("applied"))
+          assertEquals(records.map(_.outcome), List(MutationOutcome.Succeeded))
+          assertEquals(afterMutation.value, None)
+          assertEquals(afterMutation.status, SnapshotStatus.Initializing)
+          assertEquals(afterRefresh.status, SnapshotStatus.Online)
+          assertEquals(afterRefresh.value.map(_.summaries.head.totalLag), Some(Some(0L)))
+      }
+    }
   }
 }

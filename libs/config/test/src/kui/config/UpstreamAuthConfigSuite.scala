@@ -28,8 +28,14 @@ final class UpstreamAuthConfigSuite extends KuiSuite {
     assert(!auth.describe.contains("bearer-canary"), auth.describe)
   }
 
-  test("Connect and ksqlDB reject bearer without disclosing the token") {
+  test("Schema Registry, Connect, and ksqlDB reject bearer without disclosing the token") {
     val documents = List(
+      legacyCluster("""      schemaRegistry:
+                      |        url: http://schema-registry:8081
+                      |        auth:
+                      |          type: bearer
+                      |          token: sr-token-canary
+                      |""".stripMargin),
       legacyCluster("""      connect:
                       |        - url: http://connect:8083
                       |          auth:

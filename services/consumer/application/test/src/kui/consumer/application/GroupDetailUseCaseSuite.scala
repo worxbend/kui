@@ -159,10 +159,15 @@ final class GroupDetailUseCaseSuite extends KuiIOSuite {
     }
   }
 
-  test("a cancelled leader releases its joiners with an upstream error and clears the slot") {
+  test("a cancelled leader lets healthy joiners coalesce onto a fresh describe and clears the slot") {
     TestControl.executeEmbed {
       for {
-        port <- scripted(call => if call == 1 then IO.never else answersSettled)
+        retryGate <- Deferred[IO, Unit]
+        port <- scripted {
+          case 1 => IO.never
+          case 2 => retryGate.get >> answersSettled
+          case _ => answersSettled
+        }
         seen <- lastSeen()
         useCase <- useCaseOver(port, seen)
         leader <- useCase.detail(ConsumerRig.Cluster, group).start
@@ -171,15 +176,20 @@ final class GroupDetailUseCaseSuite extends KuiIOSuite {
         _ <- IO.sleep(1.second)
         _ <- leader.cancel
         leaderOutcome <- leader.join
+        // All three healthy joiners wake and coalesce onto a single replacement describe.
+        _ <- IO.sleep(1.second)
+        callsWhileRetrying <- port.calls.get
+        _ <- retryGate.complete(())
         joined <- joiners.joinWithNever
-        // The slot is gone: the next caller starts its own describe rather than joining a dead one.
+        // The slot is gone: the next caller starts its own describe rather than joining a completed one.
         next <- useCase.detail(ConsumerRig.Cluster, group)
         total <- port.calls.get
       } yield {
         assert(leaderOutcome.isCanceled, s"the leader was not cancelled: $leaderOutcome")
-        assertEquals(joined, List.fill(3)(Upstream502))
+        assertEquals(callsWhileRetrying, 2, clue = "joiners did not coalesce onto a single retry describe")
+        assertEquals(joined.map(_.map(_.group.groupId)), List.fill(3)(Right(group)))
         assertEquals(next.map(_.group.groupId), Right(group))
-        assertEquals(total, 2)
+        assertEquals(total, 3)
       }
     }
   }

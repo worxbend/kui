@@ -1,11 +1,9 @@
 package kui.connect.app
 
-import cats.data.NonEmptyList
 import cats.effect.kernel.{Async, Resource}
 import cats.syntax.all.*
 import cats.{Functor, Monad, Parallel}
 import org.typelevel.log4cats.StructuredLogger
-import sttp.client4.Backend
 import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.interceptor.Interceptor
 
@@ -24,7 +22,7 @@ import kui.connect.infrastructure.*
 import kui.contracts.capability.ServiceCapabilities
 import kui.http.health.ReadinessCheck
 import kui.http.principal.{PrincipalVerification, RbacGuard}
-import kui.http.upstream.{HttpTls, UpstreamClient, UpstreamConfig}
+import kui.http.upstream.{HttpTls, UpstreamClient, UpstreamConfig, UpstreamCredentials}
 import kui.kernel.error.KuiError
 import kui.kernel.{ClusterId, ConnectName, PositiveInt}
 import kui.observability.Telemetry
@@ -117,11 +115,7 @@ object ConnectWiring {
     * refreshes and slow token refreshes never consume worker slots.
     */
   val TokenTransportCapacity: HttpTls.Capacity =
-    HttpTls.Capacity(
-      finite = 2,
-      streaming = 1,
-      queuedPerPool = 2
-    )
+    UpstreamCredentials.DefaultTokenTransportCapacity
 
   /** Builds everything except the listener.
     *
@@ -288,8 +282,13 @@ object ConnectWiring {
       logger: StructuredLogger[F]
   ): Resource[F, ConnectWorkerPort[F]] =
     for {
-      // This Connect cluster's own pool, released with its client.
-      transport <- HttpTls.resource[F](HttpTlsConfig.Default, policy, TransportCapacity)
+      // This Connect cluster's own finite pool, released with its client.
+      transport <- HttpTls.finiteResource[F](
+        HttpTlsConfig.Default,
+        policy,
+        TransportCapacity.finite,
+        TransportCapacity.queuedPerPool
+      )
       upstream <- UpstreamClient.resource[F](
         upstreamConfig(cluster, settings, policy),
         transport,
@@ -297,13 +296,7 @@ object ConnectWiring {
         ConnectApi.Id,
         logger
       )
-      tokenBackend <- tokenBackendFor[F](cluster, settings, policy, telemetry, logger)
-      credentials <- ConnectCredentials.fromConfig[F](
-        settings.auth,
-        tokenBackend,
-        logger,
-        settings.callTimeout
-      )
+      credentials <- credentialsFor[F](cluster, settings, policy, telemetry, logger)
       // The first URL only decides how each path is joined; which worker a request actually goes to is the
       // resilient backend's decision, because failover may send it to the second address. Every worker in
       // a Connect cluster serves the same REST API and forwards what it cannot answer itself, so a second
@@ -338,38 +331,36 @@ object ConnectWiring {
       urlPolicy = policy
     )
 
-  /** The transport for an OAuth token endpoint, which is **not** the worker's resilient backend.
-    *
-    * That one fails over between the Connect cluster's own addresses; a token request routed to a worker
-    * because the issuer was briefly slow would be a request carrying a client secret, sent to the wrong
-    * system. It gets its own upstream client, with the same protections and its own name.
-    *
-    * `None` for the two mechanisms that need no issuer, so a deployment using basic or no authentication
-    * opens nothing.
+  /** Credentials for a Connect cluster, using [[UpstreamCredentials.resilientResource]] for OAuth so the
+    * token issuer owns its own finite pool and single-endpoint [[UpstreamClient]] (never failing over a
+    * client secret onto a Connect worker).
     */
-  private def tokenBackendFor[F[_]: Async](
+  private def credentialsFor[F[_]: Async](
       cluster: ClusterId,
       settings: ConnectClusterSettings,
       policy: UrlPolicy,
       telemetry: Telemetry[F],
       logger: StructuredLogger[F]
-  ): Resource[F, Option[Backend[F]]] =
+  ): Resource[F, ConnectCredentials[F]] =
     settings.auth match {
-      case UpstreamAuthConfig.OAuth(endpoint, _, _, _) =>
-        HttpTls
-          .resource[F](HttpTlsConfig.Default, policy, TokenTransportCapacity)
-          .flatMap(tokenTransport =>
-            UpstreamClient
-              .resource[F](
-                tokenUpstreamConfig(cluster, settings, endpoint, policy),
-                tokenTransport,
-                telemetry,
-                ConnectApi.Id,
-                logger
-              )
-              .map(client => Some(client.backend))
+      case oauth @ UpstreamAuthConfig.OAuth(endpoint, _, _, _) =>
+        val tokenConfig = tokenUpstreamConfig(cluster, settings, endpoint, policy)
+        UpstreamCredentials
+          .resilientResource[F](
+            config = oauth,
+            upstreamName = tokenConfig.name,
+            telemetry = telemetry,
+            serviceName = ConnectApi.Id,
+            logger = logger,
+            settings = UpstreamCredentials.Settings(requestTimeout = tokenConfig.callTimeout),
+            policy = tokenConfig.urlPolicy,
+            maxConcurrent = tokenConfig.maxConcurrent.value,
+            maxQueued = TokenTransportCapacity.queuedPerPool,
+            maxRetries = tokenConfig.maxRetries
           )
-      case _ => Resource.pure(None)
+          .map(ConnectCredentials.fromOAuth[F](_, logger))
+      case other =>
+        ConnectCredentials.fromConfig[F](other, None, logger, settings.callTimeout)
     }
 
   /** The token endpoint's own upstream, as a value rather than as an expression inside a `Resource`.
@@ -385,15 +376,15 @@ object ConnectWiring {
       endpoint: SafeUrl,
       policy: UrlPolicy
   ): UpstreamConfig =
-    UpstreamConfig(
-      name = s"${ConnectCredentials.TokenUpstreamName}.${settings.name.value}.${cluster.value}",
-      urls = NonEmptyList.one(endpoint),
+    UpstreamCredentials.tokenUpstreamConfig(
+      upstreamName = s"${ConnectCredentials.TokenUpstreamName}.${settings.name.value}.${cluster.value}",
+      endpoint = endpoint,
       callTimeout = settings.callTimeout,
+      policy = policy,
       maxConcurrent = PositiveInt.unsafe(TokenTransportCapacity.finite),
       // A token request is a POST, and a duplicate one costs an extra token rather than an extra side
       // effect: issuers treat client-credentials grants as repeatable.
-      maxRetries = 1,
-      urlPolicy = policy
+      maxRetries = 1
     )
 
   /** One INFO line per Connect cluster an operator configured, and one that says when none is.

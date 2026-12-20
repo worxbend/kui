@@ -1,5 +1,7 @@
 package kui.gateway.api.static
 
+import io.circe.Json
+
 /** What the shell needs to know before its own code runs, and cannot know on its own: where KUI is mounted,
   * where its API is, and which build served the page.
   *
@@ -56,10 +58,15 @@ object IndexHtml {
     *   what to embed
     */
   def render(template: String, config: BootstrapConfig): String = {
-    val bootstrapJson =
-      s"""{"basePath":${quote(config.basePath)},"apiBase":${quote(config.apiBase)},"buildVersion":${quote(
-          config.buildVersion
-        )}}"""
+    val bootstrapJson = escapeForHtmlScript(
+      Json
+        .obj(
+          "basePath" -> Json.fromString(config.basePath),
+          "apiBase" -> Json.fromString(config.apiBase),
+          "buildVersion" -> Json.fromString(config.buildVersion)
+        )
+        .noSpaces
+    )
     val bootstrapScript =
       s"""<script id="$BootstrapElementId" type="application/json">$bootstrapJson</script>"""
     val baseHref = s"""<base href="${htmlAttribute(config.basePath)}/ui/">"""
@@ -69,18 +76,22 @@ object IndexHtml {
       .replace(BaseHrefPlaceholder, baseHref)
   }
 
-  /** A JSON string literal, safe to sit inside an HTML `<script>` element.
+  /** Escapes HTML/JS-sensitive characters inside an already RFC-8259-encoded JSON document so it is safe to
+    * sit directly inside an HTML `<script type="application/json">` element.
     *
-    * The three values this ever holds — a base path, an API prefix, a version — come from configuration and
-    * the build, never from a browser. Escaping them anyway is one line, and it turns "cannot happen" into
-    * "cannot happen, checked": a JSON string escapes a quote and a backslash, but an HTML parser terminates a
-    * `<script>` element on the literal text `</script`, wherever it appears — even inside a string a script's
-    * own language would consider unterminated. Escaping every `/` as `\/` (valid and a no-op in JSON,
-    * meaningless to HTML) is what stops a configured value that happened to contain `</script>` from ending
-    * the tag early.
+    * Circe handles RFC 8259 JSON string escaping (quotes, backslashes, and all control characters
+    * U+0000..U+001F). Post-escaping `/`, `<`, `>`, `&`, U+2028, and U+2029 using valid JSON escape sequences
+    * prevents HTML script-tag breakout (`</script>`, `<!--`, `-->`) and JS line-separator pitfalls while
+    * preserving exact JSON round-trip decoding.
     */
-  private def quote(raw: String): String =
-    "\"" + raw.replace("\\", "\\\\").replace("\"", "\\\"").replace("/", "\\/") + "\""
+  private def escapeForHtmlScript(json: String): String =
+    json
+      .replace("/", "\\/")
+      .replace("<", "\\u003c")
+      .replace(">", "\\u003e")
+      .replace("&", "\\u0026")
+      .replace("\u2028", "\\u2028")
+      .replace("\u2029", "\\u2029")
 
   /** A value safe to sit inside a double-quoted HTML attribute.
     *

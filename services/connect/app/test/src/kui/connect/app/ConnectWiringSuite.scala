@@ -515,15 +515,22 @@ final class ConnectWiringSuite extends KuiIOSuite {
           val running = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
           running.setExecutor(pool)
           running.createContext(
-            "/oauth/token",
+            "/",
             (exchange: HttpExchange) => {
               val _ = exchange.getRequestBody.readAllBytes()
-              val n = requests.incrementAndGet()
-              val body = s"""{"access_token":"tok-$n","expires_in":$expiresInSeconds}"""
-                .getBytes(StandardCharsets.UTF_8)
-              exchange.getResponseHeaders.add("Content-Type", "application/json")
-              exchange.sendResponseHeaders(200, body.length.toLong)
-              exchange.getResponseBody.write(body)
+              val path = exchange.getRequestURI.getPath
+              if path != "/oauth/token" then {
+                val msg = s"unexpected path $path".getBytes(StandardCharsets.UTF_8)
+                exchange.sendResponseHeaders(404, msg.length.toLong)
+                exchange.getResponseBody.write(msg)
+              } else {
+                val n = requests.incrementAndGet()
+                val body = s"""{"access_token":"tok-$n","expires_in":$expiresInSeconds}"""
+                  .getBytes(StandardCharsets.UTF_8)
+                exchange.getResponseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, body.length.toLong)
+                exchange.getResponseBody.write(body)
+              }
               exchange.close()
             }
           )

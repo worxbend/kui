@@ -90,23 +90,30 @@ object SubjectSummary {
 object SubjectCatalog {
 
   def page(subjects: List[Subject], query: SubjectQuery): Page[Subject] = {
-    val matching = query.search.map(_.trim).filter(_.nonEmpty) match {
-      case None => subjects
-      case Some(needle) =>
-        val lowered = needle.toLowerCase(Locale.ROOT)
-        subjects.filter(_.value.toLowerCase(Locale.ROOT).contains(lowered))
-    }
+    val needle = query.search.map(_.trim).filter(_.nonEmpty).map(_.toLowerCase(Locale.ROOT))
 
-    val sorted = query.order match {
-      case SortOrder.Asc => matching.sortBy(_.value)
-      case SortOrder.Desc => matching.sortBy(_.value).reverse
-    }
+    if query.countOnly then {
+      // A count-only request is still counted after filtering: the total is the whole point of it, and it is
+      // the same number the first page of the same query would have reported. The echoed page size is the zero
+      // that was asked for, which `PageInfo.pageCount` already reads as "one page" rather than dividing by it.
+      val total = needle match {
+        case None => subjects.size
+        case Some(lowered) => subjects.count(_.value.toLowerCase(Locale.ROOT).contains(lowered))
+      }
+      Page(Nil, query.page.page.value, 0, Some(total.toLong), None)
+    } else {
+      val matching = needle match {
+        case None => subjects
+        case Some(lowered) => subjects.filter(_.value.toLowerCase(Locale.ROOT).contains(lowered))
+      }
 
-    // A count-only request is still counted after filtering: the total is the whole point of it, and it is
-    // the same number the first page of the same query would have reported. The echoed page size is the zero
-    // that was asked for, which `PageInfo.pageCount` already reads as "one page" rather than dividing by it.
-    if query.countOnly then Page.of(sorted, query.page).copy(items = Nil, pageSize = 0)
-    else Page.of(sorted, query.page)
+      val sorted = query.order match {
+        case SortOrder.Asc => matching.sortBy(_.value)
+        case SortOrder.Desc => matching.sortBy(_.value)(using Ordering.String.reverse)
+      }
+
+      Page.of(sorted, query.page)
+    }
   }
 
   /** The subject a topic's keys or values are registered under, by the default `TopicNameStrategy`.

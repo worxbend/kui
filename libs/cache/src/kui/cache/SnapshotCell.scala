@@ -4,6 +4,7 @@ import java.time.Instant
 
 import scala.concurrent.duration.FiniteDuration
 
+import cats.Functor
 import cats.effect.kernel.Outcome
 import cats.effect.std.{Mutex, Supervisor}
 import cats.effect.syntax.all.*
@@ -48,6 +49,13 @@ trait SnapshotCell[F[_], A] {
     * Showing it greyed out would be showing another cluster's data.
     */
   def invalidate: F[Snapshot[A]]
+
+  /** Drops the value and returns immediately to `Initializing` without awaiting a reload.
+    *
+    * For callers that must drop pre-mutation data synchronously inside an uncancelable post-mutation tail
+    * while scheduling the replacement refresh asynchronously on a supervisor.
+    */
+  def clear(using Functor[F]): F[Unit] = invalidate.void
 
   /** Successful snapshots, for a caller that would rather react than poll.
     *
@@ -123,7 +131,13 @@ object SnapshotCell {
       // kill the periodic loop.
       _ <- Resource.eval(
         supervisor.supervise(
-          (cell.refresh.void.handleErrorWith(_ => Temporal[F].unit) >> Temporal[F].sleep(interval)).foreverM
+          (cell.refresh.void.handleErrorWith(error =>
+            log.traverse_(
+              _.warn(error)(
+                s"$name periodic refresh failed unexpectedly for cluster ${cluster.value}"
+              ).attempt.void
+            )
+          ) >> Temporal[F].sleep(interval)).foreverM
         )
       )
     } yield cell
@@ -138,6 +152,7 @@ object SnapshotCell {
       def get: F[Snapshot[A]] = snapshot.pure[F]
       def refresh: F[Snapshot[A]] = snapshot.pure[F]
       def invalidate: F[Snapshot[A]] = snapshot.pure[F]
+      override def clear(using Functor[F]): F[Unit] = Temporal[F].unit
       def updates: Stream[F, Snapshot[A]] = Stream.emit(snapshot)
     }
 
@@ -349,13 +364,20 @@ object SnapshotCell {
         }
       }
 
+    override def clear(using Functor[F]): F[Unit] = clearState
+
     def invalidate: F[Snapshot[A]] =
       Temporal[F].uncancelable { poll =>
+        clearState >> poll(refresh)
+      }
+
+    private def clearState: F[Unit] =
+      Temporal[F].uncancelable { _ =>
         lock.lock.surround {
           inFlight.getAndSet(None).flatMap { old =>
             state.set(Snapshot.initializing[A]) >> old.traverse_(_.complete(None).void)
           }
-        } >> poll(refresh)
+        }
       }
 
     def updates: Stream[F, Snapshot[A]] = hub.subscribe

@@ -274,19 +274,21 @@ object AlertsRoutes {
       cluster: ClusterId,
       principal: Principal,
       correlationId: CorrelationId
-  ): Stream[F, SseEvent] =
+  ): Stream[F, SseEvent] = {
+    val _ = principal
     store.changes
       .filter(_ == cluster)
       .evalMap(changed =>
         for {
           now <- Clock[F].realTimeInstant
-          feed <- store.feedResult(changed, principal, 0, None)
-        } yield feed.fold(
+          openCount <- store.openCountResult(changed)
+        } yield openCount.fold(
           error => SseEvent.error(ErrorEnvelope.of(error, correlationId, now)),
-          answer => frame(changed, answer.openCount, now)
+          count => frame(changed, count, now)
         )
       )
       .takeThrough(!_.isTerminal)
+  }
 
   private def frame(cluster: ClusterId, openCount: Int, at: Instant): SseEvent =
     SseEvent.data(AlertsStreamEndpoint.EventName, AlertChangeDto(cluster.value, openCount, at).asJson)

@@ -18,7 +18,7 @@ import kui.gateway.contract.dto.{AuthMeResponse, PermissionDto, PrincipalDto}
 import kui.http.ErrorInterceptor
 import kui.identity.contract.IdentityEndpoints
 import kui.identity.contract.dto.*
-import kui.kernel.error.{ApplicationError, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{CorrelationId, RoleName, UserName}
 import kui.security.rbac.{ClusterPermission, ClusterScope, Rbac, RbacPolicy}
 import kui.security.{Principal, PrincipalKind}
@@ -180,8 +180,13 @@ object AuthRoutes {
                 case Left(error) => error.asLeft[(LoginResponse, Option[CookieValueWithMeta])].pure[F]
 
                 case Right(LoginResponse.SignedIn(who)) =>
-                  signIn[F](store, req, principalOf(who), basePath, secureCookies)
-                    .map(cookie => (LoginResponse.SignedIn(who), Some(cookie)).asRight[KuiError])
+                  validatedPrincipalOf(who) match {
+                    case Left(error) =>
+                      error.asLeft[(LoginResponse, Option[CookieValueWithMeta])].pure[F]
+                    case Right(principal) =>
+                      signIn[F](store, req, principal, basePath, secureCookies)
+                        .map(cookie => (LoginResponse.SignedIn(who), Some(cookie)).asRight[KuiError])
+                  }
 
                 // A required password change grants no session at all, so the session the request arrived
                 // on is left exactly as it was — anonymous. Handing out a cookie here would be handing out
@@ -288,8 +293,15 @@ object AuthRoutes {
                     .flatMap {
                       case Left(error) => error.asLeft[(StatusCode, String, CookieValueWithMeta)].pure[F]
                       case Right(LoginResponse.SignedIn(who)) =>
-                        signIn[F](store, req, principalOf(who), basePath, secureCookies)
-                          .map(cookie => (StatusCode.Found, landingPage(basePath), cookie).asRight[KuiError])
+                        validatedPrincipalOf(who) match {
+                          case Left(error) =>
+                            error.asLeft[(StatusCode, String, CookieValueWithMeta)].pure[F]
+                          case Right(principal) =>
+                            signIn[F](store, req, principal, basePath, secureCookies)
+                              .map(cookie =>
+                                (StatusCode.Found, landingPage(basePath), cookie).asRight[KuiError]
+                              )
+                        }
                       case Right(LoginResponse.PasswordChangeRequired(_)) =>
                         // A provider sign-in cannot produce this: there is no KUI password behind it to
                         // change. Answering with the same refusal as an unusable callback keeps the failure
@@ -497,13 +509,35 @@ object AuthRoutes {
         )
     }
 
-  /** The principal the identity service decided on, as this process's own type.
+  private[auth] val InvalidIdentityPrincipal: KuiError =
+    InfrastructureError.Remote(
+      ErrorCode.UpstreamUnusable,
+      "the identity service returned an invalid principal",
+      Nil
+    )
+
+  /** Validates and converts the principal the identity service decided on into this process's own type.
     *
     * The roles come across the wire and are trusted *because of where they came from*: an internal call over
-    * a signed contract, from the one service that resolves them. `PrincipalKind.Session` is set here rather
-    * than read from the wire for the same reason the gateway never accepts `X-Kui-Principal` from a browser —
-    * how KUI came to believe an identity is this process's conclusion, not a caller's assertion.
+    * a signed contract, from the one service that resolves them. Even so, the wire strings are validated via
+    * [[UserName.from]] and [[RoleName.from]] before being stored in the session: a malformed name or role
+    * would otherwise poison the session and fail JWS verification on every downstream service call.
+    * `PrincipalKind.Session` is set here rather than read from the wire for the same reason the gateway never
+    * accepts `X-Kui-Principal` from a browser — how KUI came to believe an identity is this process's
+    * conclusion, not a caller's assertion.
     */
+  private[auth] def validatedPrincipalOf(who: IdentityPrincipalDto): Either[KuiError, Principal] =
+    for {
+      _ <- Either.cond(!who.name.isBlank, (), InvalidIdentityPrincipal)
+      name <- UserName.from(who.name).leftMap(_ => InvalidIdentityPrincipal)
+      roles <- who.roles.traverse { raw =>
+        Either
+          .cond(!raw.isBlank, raw, InvalidIdentityPrincipal)
+          .flatMap(RoleName.from(_).leftMap(_ => InvalidIdentityPrincipal))
+      }
+    } yield Principal(name, roles.toSet, PrincipalKind.Session)
+
+  /** Unchecked conversion retained for package-internal callers that have already validated `who`. */
   private[auth] def principalOf(who: IdentityPrincipalDto): Principal =
     Principal(
       UserName.unsafe(who.name),

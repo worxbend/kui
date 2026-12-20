@@ -143,7 +143,7 @@ object CelFilterEngine {
     */
   final private[filter] case class PreparedProgram(
       source: String,
-      prepared: Either[FilterError, CelRuntime.Program],
+      program: CelRuntime.Program,
       neededDynamicFields: Set[String]
   )
 
@@ -201,6 +201,16 @@ object CelFilterEngine {
   private val WarmUpRecord: FilterableRecord =
     FilterableRecord(0, 0L, 0L, "", "", Map.empty)
 
+  private def catchCompile[A](thunk: => A): Either[KuiError, A] =
+    Either
+      .catchNonFatal(thunk)
+      .leftMap(t =>
+        ApplicationError.FilterCompile(
+          Option(t.getMessage).getOrElse("the filter could not be compiled"),
+          Nil
+        )
+      )
+
   /** Compilation, as a pure function, so that the size and complexity rules are testable without an effect.
     *
     * The order matters. Size is checked **before** parsing, because parsing a megabyte of text to discover it
@@ -223,24 +233,16 @@ object CelFilterEngine {
       )
     else
       validated(compiler, source).flatMap { ast =>
-        Either
-          .catchNonFatal(CelNavigableAst.fromAst(ast).getRoot.allNodes().count())
-          .leftMap(t =>
-            ApplicationError.FilterCompile(
-              Option(t.getMessage).getOrElse("the filter could not be compiled"),
-              Nil
-            )
-          )
-          .flatMap { nodes =>
-            if nodes > limits.maxAstNodes then
-              Left(
-                ApplicationError.Invalid(
-                  s"the filter has $nodes expression nodes and the limit is ${limits.maxAstNodes}",
-                  List(FieldError.of("filterSource", s"at most ${limits.maxAstNodes} expression nodes"))
-                )
+        catchCompile(CelNavigableAst.fromAst(ast).getRoot.allNodes().count()).flatMap { nodes =>
+          if nodes > limits.maxAstNodes then
+            Left(
+              ApplicationError.Invalid(
+                s"the filter has $nodes expression nodes and the limit is ${limits.maxAstNodes}",
+                List(FieldError.of("filterSource", s"at most ${limits.maxAstNodes} expression nodes"))
               )
-            else Right(ast)
-          }
+            )
+          else Right(ast)
+        }
       }
   }
 
@@ -253,39 +255,23 @@ object CelFilterEngine {
       compiler: dev.cel.compiler.CelCompiler,
       source: String
   ): Either[KuiError, CelAbstractSyntaxTree] =
-    Either
-      .catchNonFatal(compiler.compile(source))
-      .leftMap(t =>
-        ApplicationError.FilterCompile(
-          Option(t.getMessage).getOrElse("the filter could not be compiled"),
-          Nil
-        )
-      )
-      .flatMap { result =>
-        if result.hasError then {
-          val issues = result.getErrors.asScala.toList
-          Left(
-            ApplicationError.FilterCompile(
-              issues.headOption.fold("the filter could not be compiled")(_.getMessage),
-              issues.map { issue =>
-                val at = issue.getSourceLocation
-                FieldError(
-                  Some("filterSource"),
-                  List(s"line ${at.getLine}, column ${at.getColumn}: ${issue.getMessage}")
-                )
-              }
-            )
-          )
-        } else
-          Either
-            .catchNonFatal(result.getAst)
-            .leftMap(t =>
-              ApplicationError.FilterCompile(
-                Option(t.getMessage).getOrElse("the filter could not be compiled"),
-                Nil
+    catchCompile(compiler.compile(source)).flatMap { result =>
+      if result.hasError then {
+        val issues = result.getErrors.asScala.toList
+        Left(
+          ApplicationError.FilterCompile(
+            issues.headOption.fold("the filter could not be compiled")(_.getMessage),
+            issues.map { issue =>
+              val at = issue.getSourceLocation
+              FieldError(
+                Some("filterSource"),
+                List(s"line ${at.getLine}, column ${at.getColumn}: ${issue.getMessage}")
               )
-            )
-      }
+            }
+          )
+        )
+      } else catchCompile(result.getAst)
+    }
 
   private def prepare(
       compiler: dev.cel.compiler.CelCompiler,
@@ -293,24 +279,20 @@ object CelFilterEngine {
       limits: FilterLimits,
       source: String
   ): Either[KuiError, PreparedProgram] =
-    compile(compiler, limits, source).map { ast =>
+    for {
+      ast <- compile(compiler, limits, source)
       // Build the `Program` and compute `neededDynamicFields` once on cache miss rather than on every
       // warm `predicate()` or `test()` call. Both are immutable and safe to reuse across fibers.
-      val prepared = Either
-        .catchNonFatal(runtime.createProgram(ast))
-        .leftMap(t => FilterError.Runtime(Option(t.getMessage).getOrElse(t.getClass.getSimpleName)))
-
+      compiledProgram <- catchCompile(runtime.createProgram(ast))
       // Computed once per compiled program rather than once per record, so a filter that never mentions
       // `record.key`/`record.value` — `record.partition == 0` being the obvious one — does not pay to parse
       // and convert either payload as JSON on every record of the browse. Falls back to converting both, the
       // pre-existing behaviour, if inspecting the AST itself ever fails; a failure here is a reason to do
       // the extra work, never a reason to skip a field a filter might actually need.
-      val neededDynamicFields = Either
+      neededDynamicFields = Either
         .catchNonFatal(CelEnvironment.referencedDynamicFields(ast))
         .getOrElse(CelEnvironment.AllDynamicFields)
-
-      PreparedProgram(source, prepared, neededDynamicFields)
-    }
+    } yield PreparedProgram(source, compiledProgram, neededDynamicFields)
 
   final private class Impl[F[_]: Async](
       limits: FilterLimits,
@@ -377,21 +359,22 @@ object CelFilterEngine {
         }
     }
 
+    private def runPrepare(source: String): F[Either[KuiError, PreparedProgram]] =
+      Sync[F].interruptible(prepare(compiler, runtime, limits, source)).flatTap {
+        case Left(_) => metrics.compiled("failure").attempt.void
+        case Right(_) => metrics.compiled("success").attempt.void
+      }
+
     private def compileLoad(source: String): F[PreparedProgram] =
-      Sync[F].interruptible(prepare(compiler, runtime, limits, source)).flatMap {
-        case Left(error) =>
-          metrics.compiled("failure").attempt.void *>
-            Async[F].raiseError[PreparedProgram](new CompileFailure(error))
-        case Right(preparedProgram) =>
-          metrics.compiled("success").attempt.void.as(preparedProgram)
+      runPrepare(source).flatMap {
+        case Left(error) => Async[F].raiseError[PreparedProgram](new CompileFailure(error))
+        case Right(preparedProgram) => Async[F].pure(preparedProgram)
       }
 
     private def compileAndPut(key: String, source: String): F[Either[KuiError, PreparedProgram]] =
-      Sync[F].interruptible(prepare(compiler, runtime, limits, source)).flatMap {
-        case Left(error) => metrics.compiled("failure").attempt.void.as(Left(error))
-        case Right(preparedProgram) =>
-          cache.put(key, preparedProgram) >>
-            metrics.compiled("success").attempt.void.as(Right(preparedProgram))
+      runPrepare(source).flatTap {
+        case Right(preparedProgram) => cache.put(key, preparedProgram)
+        case Left(_) => Async[F].unit
       }
 
     /** Wraps an already-prepared [[PreparedProgram]] as a `MessagePredicate` in O(1), with no AST traversal
@@ -411,18 +394,16 @@ object CelFilterEngine {
             // obligated to check for it. `maxJsonValueNodes` is what actually bounds the JSON half of this
             // call regardless (see `CelEnvironment`'s `## The limits`); nothing bounds the CEL half beyond
             // the AST node limit already applied at compile time.
-            preparedProgram.prepared.map(
-              _.eval(
-                CelEnvironment.activation(
-                  record,
-                  limits.maxJsonValueNodes,
-                  limits.maxJsonValueChars,
-                  preparedProgram.neededDynamicFields
-                )
+            preparedProgram.program.eval(
+              CelEnvironment.activation(
+                record,
+                limits.maxJsonValueNodes,
+                limits.maxJsonValueChars,
+                preparedProgram.neededDynamicFields
               )
             )
           }
-          .map(_.flatMap(asBoolean))
+          .map(asBoolean)
           .handleError(t =>
             Left(FilterError.Runtime(Option(t.getMessage).getOrElse(t.getClass.getSimpleName)))
           )

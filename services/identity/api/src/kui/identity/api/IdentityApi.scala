@@ -14,13 +14,12 @@ import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.interceptor.Interceptor
 
 import kui.contracts.capability.ServiceCapabilities
-import kui.http.ErrorInterceptor
 import kui.http.health.{HealthEndpoints, ReadinessCheck}
 import kui.http.principal.{PrincipalInterceptor, SecuredRoutes}
 import kui.identity.application.*
 import kui.identity.contract.IdentityEndpoints
 import kui.kernel.ServiceId
-import kui.observability.{KuiInterceptors, Telemetry}
+import kui.observability.Telemetry
 import kui.security.PrincipalCodec
 
 /** Everything `kui-identity-service` serves.
@@ -66,18 +65,15 @@ object IdentityApi {
       IdentityRoutes[F](settings, login, changePassword, permissions, oidc, secured)
   }
 
-  /** The cross-cutting chain, outermost first: principal, then instrumentation, then error translation. */
+  /** The cross-cutting chain, outermost first, composed by [[PrincipalInterceptor.serviceInterceptors]]:
+    * instrumentation, then principal decode failure handling, then error translation innermost.
+    */
   def interceptors[F[_]: Async](
       telemetry: Telemetry[F],
       rejections: Counter[F, Long],
       logger: StructuredLogger[F]
   ): F[List[Interceptor[F]]] =
-    KuiInterceptors
-      .serverInterceptors[F](telemetry, ServiceName)
-      .map(instrumentation =>
-        PrincipalInterceptor.interceptor[F](logger, rejections) ::
-          instrumentation ++ ErrorInterceptor.interceptors[F](logger)
-      )
+    PrincipalInterceptor.serviceInterceptors[F](telemetry, ServiceName, rejections, logger)
 
   type Securing[F[_]] = SecuredRoutes[F]
 

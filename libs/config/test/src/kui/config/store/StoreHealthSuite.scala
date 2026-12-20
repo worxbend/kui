@@ -195,4 +195,20 @@ final class StoreHealthSuite extends KuiIOSuite {
     val _ = cycleA.initCause(cycleB)
     assertEquals(StoreHealthRef.classify(cycleA), "unknown")
   }
+
+  test("classifyTreatsSslAndSaslExceptionsAsAuthenticationFailedDirectlyAndWrapped") {
+    val ssl = new javax.net.ssl.SSLHandshakeException("PKIX path building failed for broker-1:9093")
+    val sasl = new javax.security.sasl.SaslException("GSSAPI handshake failed")
+
+    assertEquals(StoreHealthRef.classify(ssl), "authentication failed")
+    assertEquals(StoreHealthRef.classify(sasl), "authentication failed")
+    assertEquals(
+      StoreHealthRef.classify(new RuntimeException("outer", ssl)),
+      "authentication failed"
+    )
+    assertEquals(
+      StoreHealthRef.classify(new java.util.concurrent.ExecutionException("wrapped", sasl)),
+      "authentication failed"
+    )
+  }
 }

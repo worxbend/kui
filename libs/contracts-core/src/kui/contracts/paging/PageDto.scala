@@ -2,7 +2,7 @@ package kui.contracts.paging
 
 import io.circe.syntax.*
 import io.circe.{Codec, Decoder, Encoder, HCursor, Json}
-import sttp.tapir.Schema
+import sttp.tapir.{FieldName, Schema, SchemaType}
 
 import kui.contracts.KernelCodecs.given
 import kui.contracts.KernelSchemas.given
@@ -75,9 +75,13 @@ object PageInfo {
       )
   )
 
-  given Schema[PageInfo] = Schema
-    .derived[PageInfo]
-    .description("Where this page sits in the list; pageCount is derived from totalItems and pageSize")
+  given Schema[PageInfo] = withComputedField(
+    Schema
+      .derived[PageInfo]
+      .description("Where this page sits in the list; pageCount is derived from totalItems and pageSize"),
+    FieldName("pageCount"),
+    Schema.schemaForOption[Int].description("Total number of pages, derived from totalItems and pageSize")
+  )(info => Some(info.pageCount))
 
   given CanEqual[PageInfo, PageInfo] = CanEqual.derived
 }
@@ -128,3 +132,19 @@ object PageDto {
 
   given [A] => CanEqual[PageDto[A], PageDto[A]] = CanEqual.derived
 }
+
+/** Appends a field to a product schema whose value is derived rather than stored. */
+private def withComputedField[T, F](
+    schema: Schema[T],
+    name: FieldName,
+    fieldSchema: Schema[F]
+)(get: T => Option[F]): Schema[T] =
+  schema.schemaType match {
+    case product: SchemaType.SProduct[T] =>
+      schema.copy(
+        schemaType = product.copy(
+          fields = product.fields :+ SchemaType.SProductField[T, F](name, fieldSchema, get)
+        )
+      )
+    case _ => schema
+  }

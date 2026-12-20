@@ -14,6 +14,7 @@ import org.typelevel.log4cats.StructuredLogger
 import kui.cluster.domain.{ClusterProfile, Connectivity, ConnectivityProbe}
 import kui.config.{SafeUrl, UrlPolicy}
 import kui.kafka.admin as adm
+import kui.kernel.cluster.ClusterConnection
 import kui.kernel.error.{ErrorCode, KuiError}
 
 /** "Can KUI talk to this cluster, and if not, what kind of no?"
@@ -52,27 +53,28 @@ final class ConnectivityProbeAdapter[F[_]] private (
     val bound = ConnectivityProbeAdapter.timeoutFor(profile)
 
     val runProbe: F[Connectivity] =
-      checkPolicy(profile).flatMap {
-        case ConnectivityProbeAdapter.PolicyVerdict.Refused =>
-          logger
-            .warn(Map("cluster.id" -> profile.id.value))(
-              "connectivity probe refused by URL policy"
-            )
-            .as(Connectivity.Unreachable(ConnectivityProbeAdapter.CouldNotConnect))
+      if !ConnectivityProbeAdapter.passesSyntacticPolicy(profile, urlPolicy) then policyRefused(profile)
+      else
+        withBulkhead {
+          checkResolvedPolicy(profile).flatMap {
+            case ConnectivityProbeAdapter.PolicyVerdict.Refused =>
+              policyRefused(profile)
 
-        case ConnectivityProbeAdapter.PolicyVerdict.Unresolvable =>
-          logger
-            .info(Map("cluster.id" -> profile.id.value))(
-              "connectivity probe could not resolve bootstrap host"
-            )
-            .as(Connectivity.Unreachable(ConnectivityProbeAdapter.CouldNotConnect))
+            case ConnectivityProbeAdapter.PolicyVerdict.Unresolvable =>
+              logger
+                .info(Map("cluster.id" -> profile.id.value))(
+                  "connectivity probe could not resolve bootstrap host"
+                )
+                .as(Connectivity.Unreachable(ConnectivityProbeAdapter.CouldNotConnect))
 
-        case ConnectivityProbeAdapter.PolicyVerdict.Allowed =>
-          withBulkhead(admin.use(_.describeCluster(ClusterProfileConnection.of(profile)))).flatMap {
-            case Right(_) => Async[F].pure(Connectivity.Reachable)
-            case Left(error) => refused(profile, bound, error)
+            case ConnectivityProbeAdapter.PolicyVerdict.Allowed =>
+              val connection = ConnectivityProbeAdapter.clampedConnection(profile, bound)
+              admin.use(_.describeCluster(connection)).flatMap {
+                case Right(_) => Async[F].pure(Connectivity.Reachable)
+                case Left(error) => refused(profile, bound, error)
+              }
           }
-      }
+        }
 
     runProbe
       .timeoutTo(bound, refused(profile, bound, ConnectivityProbeAdapter.timedOut(bound)))
@@ -91,38 +93,39 @@ final class ConnectivityProbeAdapter[F[_]] private (
       }
   }
 
+  private def policyRefused(profile: ClusterProfile): F[Connectivity] =
+    logger
+      .warn(Map("cluster.id" -> profile.id.value))(
+        "connectivity probe refused by URL policy"
+      )
+      .as(Connectivity.Unreachable(ConnectivityProbeAdapter.CouldNotConnect))
+
   private def withBulkhead[A](effect: F[A]): F[A] =
     bulkhead.fold(effect)(_.permit.use(_ => effect))
 
-  private def checkPolicy(profile: ClusterProfile): F[ConnectivityProbeAdapter.PolicyVerdict] =
+  private def checkResolvedPolicy(profile: ClusterProfile): F[ConnectivityProbeAdapter.PolicyVerdict] =
     if urlPolicy.allowLoopback && urlPolicy.allowPrivate then
       Async[F].pure(ConnectivityProbeAdapter.PolicyVerdict.Allowed)
     else
-      profile.bootstrap.hosts.foldM(
-        ConnectivityProbeAdapter.PolicyVerdict.Allowed: ConnectivityProbeAdapter.PolicyVerdict
-      ) {
-        case (ConnectivityProbeAdapter.PolicyVerdict.Allowed, entry) => checkEntry(entry)
-        case (denied, _) => Async[F].pure(denied)
-      }
-
-  private def checkEntry(entry: String): F[ConnectivityProbeAdapter.PolicyVerdict] = {
-    val rawHost = ConnectivityProbeAdapter.rawHostOf(entry)
-    val host = ConnectivityProbeAdapter.hostOf(entry)
-
-    if SafeUrl.from(s"http://$rawHost:9092", urlPolicy).isLeft then
-      Async[F].pure(ConnectivityProbeAdapter.PolicyVerdict.Refused)
-    else
-      Async[F]
-        .blocking(Try(resolve(host).toList).toOption)
-        .map {
-          case None => ConnectivityProbeAdapter.PolicyVerdict.Unresolvable
-          case Some(Nil) => ConnectivityProbeAdapter.PolicyVerdict.Unresolvable
-          case Some(addresses) =>
-            if addresses.forall(UrlPolicy.allowsAddress(_, urlPolicy)) then
-              ConnectivityProbeAdapter.PolicyVerdict.Allowed
-            else ConnectivityProbeAdapter.PolicyVerdict.Refused
+      profile.bootstrap.hosts
+        .map(ConnectivityProbeAdapter.hostOf)
+        .distinct
+        .foldM(ConnectivityProbeAdapter.PolicyVerdict.Allowed: ConnectivityProbeAdapter.PolicyVerdict) {
+          case (ConnectivityProbeAdapter.PolicyVerdict.Allowed, host) => checkResolvedHost(host)
+          case (denied, _) => Async[F].pure(denied)
         }
-  }
+
+  private def checkResolvedHost(host: String): F[ConnectivityProbeAdapter.PolicyVerdict] =
+    Async[F]
+      .blocking(Try(resolve(host).toList).toOption)
+      .map {
+        case None => ConnectivityProbeAdapter.PolicyVerdict.Unresolvable
+        case Some(Nil) => ConnectivityProbeAdapter.PolicyVerdict.Unresolvable
+        case Some(addresses) =>
+          if addresses.forall(UrlPolicy.allowsAddress(_, urlPolicy)) then
+            ConnectivityProbeAdapter.PolicyVerdict.Allowed
+          else ConnectivityProbeAdapter.PolicyVerdict.Refused
+      }
 
   private def refused(
       profile: ClusterProfile,
@@ -165,6 +168,27 @@ object ConnectivityProbeAdapter {
     Resource.eval(Semaphore[F](maxConcurrentProbes.toLong)).map { semaphore =>
       new ConnectivityProbeAdapter[F](admin, logger, Some(semaphore), urlPolicy, resolve)
     }
+  }
+
+  private[infrastructure] def passesSyntacticPolicy(
+      profile: ClusterProfile,
+      urlPolicy: UrlPolicy
+  ): Boolean =
+    (urlPolicy.allowLoopback && urlPolicy.allowPrivate) ||
+      profile.bootstrap.hosts.forall(entry =>
+        SafeUrl.from(s"http://${rawHostOf(entry)}:9092", urlPolicy).isRight
+      )
+
+  private[infrastructure] def clampedConnection(
+      profile: ClusterProfile,
+      bound: FiniteDuration
+  ): ClusterConnection = {
+    val connection = ClusterProfileConnection.of(profile)
+    val clampedAdmin = connection.admin.copy(
+      requestTimeout = connection.admin.requestTimeout.min(bound),
+      apiTimeout = connection.admin.apiTimeout.min(bound)
+    )
+    connection.copy(admin = clampedAdmin)
   }
 
   private[infrastructure] def rawHostOf(entry: String): String = {

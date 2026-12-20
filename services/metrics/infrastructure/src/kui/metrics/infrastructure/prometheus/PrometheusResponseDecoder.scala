@@ -1,6 +1,5 @@
 package kui.metrics.infrastructure.prometheus
 
-import java.nio.charset.StandardCharsets
 import java.time.Instant
 
 import scala.annotation.tailrec
@@ -32,7 +31,7 @@ object PrometheusResponseDecoder {
       _ <- requireSeriesLimit(payload.result, limits)
       _ <- requireTotalSampleLimit(payload.result.size.toLong, limits)
       series <- decodeAll(payload.result)(instantSeries(_, limits))
-      _ <- rejectDuplicateSeries(series.map(_.labels))
+      _ <- rejectDuplicateSeries(series)(_.labels)
     } yield QueryAnswer(InstantQueryResult(series), QueryFreshness.Fresh(retrievedAt), payload.diagnostics)
 
   def decodeRange(
@@ -47,7 +46,7 @@ object PrometheusResponseDecoder {
       _ <- requireSeriesLimit(payload.result, limits)
       _ <- validateRangeShape(payload.result, query, limits)
       series <- decodeAll(payload.result)(rangeSeries(_, query, limits))
-      _ <- rejectDuplicateSeries(series.map(_.labels))
+      _ <- rejectDuplicateSeries(series)(_.labels)
     } yield QueryAnswer(RangeQueryResult(series), QueryFreshness.Fresh(retrievedAt), payload.diagnostics)
 
   private def validateLimits(limits: PrometheusDecodeLimits): Either[PrometheusDecodeProblem, Unit] =
@@ -136,29 +135,58 @@ object PrometheusResponseDecoder {
       limits: PrometheusDecodeLimits
   ): Either[PrometheusDecodeProblem, MetricLabels] =
     series("metric").flatMap(_.asObject).toRight(PrometheusDecodeProblem.InvalidSeries).flatMap { labels =>
-      val entries = labels.toVector
-      if entries.size > limits.maxLabelsPerSeries then
+      if labels.size > limits.maxLabelsPerSeries then
         Left(PrometheusDecodeProblem.LimitExceeded(PrometheusDecodeLimit.LabelsPerSeries))
-      else
-        entries
-          .foldLeft[Either[PrometheusDecodeProblem, (Map[String, String], Long)]](Right(Map.empty -> 0L)) {
-            case (read, (name, value)) =>
-              for {
-                decoded <- read
-                label <- value.asString.toRight(PrometheusDecodeProblem.InvalidSeries)
-                bytes = decoded._2 + utf8Bytes(name) + utf8Bytes(label)
-                _ <- Either.cond(
-                  bytes <= limits.maxLabelBytesPerSeries.toLong,
-                  (),
-                  PrometheusDecodeProblem.LimitExceeded(PrometheusDecodeLimit.LabelBytesPerSeries)
-                )
-              } yield decoded._1.updated(name, label) -> bytes
+      else {
+        val maxBytes = limits.maxLabelBytesPerSeries.toLong
+        val iter = labels.toIterable.iterator
+        val out = Map.newBuilder[String, String]
+
+        @tailrec
+        def loop(totalBytes: Long): Either[PrometheusDecodeProblem, MetricLabels] =
+          if !iter.hasNext then Right(MetricLabels(out.result()))
+          else {
+            val entry = iter.next()
+            entry._2.asString match {
+              case None => Left(PrometheusDecodeProblem.InvalidSeries)
+              case Some(label) =>
+                val nextBytes = totalBytes + utf8ByteLength(entry._1) + utf8ByteLength(label)
+                if nextBytes > maxBytes then
+                  Left(PrometheusDecodeProblem.LimitExceeded(PrometheusDecodeLimit.LabelBytesPerSeries))
+                else {
+                  val _ = out += (entry._1 -> label)
+                  loop(nextBytes)
+                }
+            }
           }
-          .map(decoded => MetricLabels(decoded._1))
+
+        loop(0L)
+      }
     }
 
-  private def utf8Bytes(value: String): Long =
-    value.getBytes(StandardCharsets.UTF_8).length.toLong
+  /** Zero-allocation UTF-8 encoded byte length matching `String.getBytes(StandardCharsets.UTF_8).length`
+    * including supplementary surrogate pairs (4 bytes) and unpaired surrogates replaced by `'?'` (1 byte).
+    */
+  private[prometheus] def utf8ByteLength(value: String): Long = {
+    val len = value.length
+
+    @tailrec
+    def loop(index: Int, total: Long): Long =
+      if index >= len then total
+      else {
+        val c = value.charAt(index)
+        if c <= 0x7f then loop(index + 1, total + 1L)
+        else if c <= 0x7ff then loop(index + 1, total + 2L)
+        else if Character.isHighSurrogate(c) then
+          if index + 1 < len && Character.isLowSurrogate(value.charAt(index + 1)) then
+            loop(index + 2, total + 4L)
+          else loop(index + 1, total + 1L)
+        else if Character.isLowSurrogate(c) then loop(index + 1, total + 1L)
+        else loop(index + 1, total + 3L)
+      }
+
+    loop(0, 0L)
+  }
 
   private def rejectNativeHistogram(series: JsonObject): Either[PrometheusDecodeProblem, Unit] =
     Either.cond(
@@ -207,53 +235,101 @@ object PrometheusResponseDecoder {
       limits: PrometheusDecodeLimits
   ): Either[PrometheusDecodeProblem, Unit] = {
     val maximumPoints = math.min(query.expectedPoints, limits.maxPointsPerSeries)
-    result
-      .foldLeft[Either[PrometheusDecodeProblem, Long]](Right(0L)) { (counted, json) =>
-        for {
-          count <- counted
-          series <- json.asObject.toRight(PrometheusDecodeProblem.InvalidSeries)
-          _ <- rejectNativeHistogram(series)
-          values <- series("values").flatMap(_.asArray).toRight(PrometheusDecodeProblem.InvalidSeries)
-          _ <- Either.cond(
-            values.size <= maximumPoints,
-            (),
-            PrometheusDecodeProblem.LimitExceeded(PrometheusDecodeLimit.PointsPerSeries)
-          )
-          total = count + values.size.toLong
-          _ <- requireTotalSampleLimit(total, limits)
-        } yield total
-      }
-      .map(_ => ())
+    val maxTotalSamples = limits.maxTotalSamples.toLong
+    val size = result.size
+
+    @tailrec
+    def loop(index: Int, count: Long): Either[PrometheusDecodeProblem, Unit] =
+      if index >= size then Right(())
+      else
+        result(index).asObject match {
+          case None => Left(PrometheusDecodeProblem.InvalidSeries)
+          case Some(series) =>
+            if series.contains("histogram") || series.contains("histograms") then
+              Left(PrometheusDecodeProblem.NativeHistogramUnsupported)
+            else
+              series("values").flatMap(_.asArray) match {
+                case None => Left(PrometheusDecodeProblem.InvalidSeries)
+                case Some(values) =>
+                  if values.size > maximumPoints then
+                    Left(PrometheusDecodeProblem.LimitExceeded(PrometheusDecodeLimit.PointsPerSeries))
+                  else {
+                    val total = count + values.size.toLong
+                    if total > maxTotalSamples then
+                      Left(PrometheusDecodeProblem.LimitExceeded(PrometheusDecodeLimit.TotalSamples))
+                    else loop(index + 1, total)
+                  }
+              }
+        }
+
+    loop(0, 0L)
   }
 
   private def validateRangeSamples(
       samples: Vector[QuerySample],
       query: RangeQuery
   ): Either[PrometheusDecodeProblem, Unit] = {
-    val insideWindow = samples.forall(sample =>
-      !sample.at.instant.isBefore(query.from.instant) && !sample.at.instant.isAfter(query.to.instant)
-    )
-    val strictlyIncreasing = samples.iterator
-      .zip(samples.iterator.drop(1))
-      .forall { case (previous, next) => previous.at.instant.isBefore(next.at.instant) }
+    val size = samples.size
+    if size == 0 then Right(())
+    else {
+      val from = query.from.instant
+      val to = query.to.instant
+      val first = samples(0).at.instant
+      if first.isBefore(from) || first.isAfter(to) then Left(PrometheusDecodeProblem.SampleOutsideRange)
+      else {
+        @tailrec
+        def loop(index: Int, previous: Instant, monotonic: Boolean): Either[PrometheusDecodeProblem, Unit] =
+          if index >= size then
+            if monotonic then Right(()) else Left(PrometheusDecodeProblem.NonMonotonicSamples)
+          else {
+            val current = samples(index).at.instant
+            if current.isBefore(from) || current.isAfter(to) then
+              Left(PrometheusDecodeProblem.SampleOutsideRange)
+            else loop(index + 1, current, monotonic && previous.isBefore(current))
+          }
 
-    if !insideWindow then Left(PrometheusDecodeProblem.SampleOutsideRange)
-    else if !strictlyIncreasing then Left(PrometheusDecodeProblem.NonMonotonicSamples)
-    else Right(())
+        loop(1, first, monotonic = true)
+      }
+    }
   }
 
-  private def rejectDuplicateSeries(labels: Vector[MetricLabels]): Either[PrometheusDecodeProblem, Unit] =
-    Either.cond(labels.distinct.size == labels.size, (), PrometheusDecodeProblem.DuplicateSeries)
+  private def rejectDuplicateSeries[A](
+      series: Vector[A]
+  )(labelsOf: A => MetricLabels): Either[PrometheusDecodeProblem, Unit] = {
+    val size = series.size
+    if size <= 1 then Right(())
+    else {
+      val seen = scala.collection.mutable.HashSet.empty[MetricLabels]
+
+      @tailrec
+      def loop(index: Int): Either[PrometheusDecodeProblem, Unit] =
+        if index >= size then Right(())
+        else if !seen.add(labelsOf(series(index))) then Left(PrometheusDecodeProblem.DuplicateSeries)
+        else loop(index + 1)
+
+      loop(0)
+    }
+  }
 
   private def decodeAll[A](
       values: Vector[Json]
-  )(decode: Json => Either[PrometheusDecodeProblem, A]): Either[PrometheusDecodeProblem, Vector[A]] =
-    values.foldLeft[Either[PrometheusDecodeProblem, Vector[A]]](Right(Vector.empty)) { (read, value) =>
-      for {
-        decoded <- read
-        next <- decode(value)
-      } yield decoded :+ next
-    }
+  )(decode: Json => Either[PrometheusDecodeProblem, A]): Either[PrometheusDecodeProblem, Vector[A]] = {
+    val size = values.size
+    val out = Vector.newBuilder[A]
+
+    @tailrec
+    def loop(index: Int): Either[PrometheusDecodeProblem, Vector[A]] =
+      if index >= size then Right(out.result())
+      else
+        decode(values(index)) match {
+          case Left(problem) => Left(problem)
+          case Right(decoded) =>
+            val _ = out += decoded
+            loop(index + 1)
+        }
+
+    loop(0)
+  }
 
   final private case class SuccessPayload(result: Vector[Json], diagnostics: QueryDiagnostics)
 
@@ -283,19 +359,26 @@ object PrometheusResponseDecoder {
       else
         body.charAt(index) match {
           case '"' =>
-            stringEnd(body, index + 1, escaped = false) match {
-              case None => Right(()) // The JSON parser reports the malformed string.
-              case Some(end) =>
-                frames match {
-                  case ObjectFrame(keys, true) :: tail =>
+            val packed = scanStringEnd(body, index + 1, escaped = false, needsDecode = false)
+            if packed < 0L then Right(()) // The JSON parser reports the malformed string.
+            else {
+              val end = (packed >>> 1).toInt
+              val needsDecode = (packed & 1L) != 0L
+              frames match {
+                case ObjectFrame(keys, true) :: tail =>
+                  if !needsDecode then {
+                    val key = body.substring(index + 1, end)
+                    if keys.contains(key) then Left(PrometheusDecodeProblem.DuplicateObjectKey)
+                    else loop(body, end + 1, ObjectFrame(keys + key, false) :: tail)
+                  } else
                     decodeKey(body.substring(index, end + 1)) match {
                       case Some(key) if keys.contains(key) =>
                         Left(PrometheusDecodeProblem.DuplicateObjectKey)
                       case Some(key) => loop(body, end + 1, ObjectFrame(keys + key, false) :: tail)
                       case None => loop(body, end + 1, frames)
                     }
-                  case _ => loop(body, end + 1, frames)
-                }
+                case _ => loop(body, end + 1, frames)
+              }
             }
           case '{' => loop(body, index + 1, ObjectFrame(Set.empty, true) :: frames)
           case '[' => loop(body, index + 1, ArrayFrame :: frames)
@@ -309,15 +392,18 @@ object PrometheusResponseDecoder {
           case _ => loop(body, index + 1, frames)
         }
 
+    /** Packs `(endIndex, needsDecode)` into a primitive `Long` (`-1L` when unterminated) so string scanning
+      * avoids per-token allocations and invokes Circe key decoding only when escapes or control chars appear.
+      */
     @tailrec
-    private def stringEnd(body: String, index: Int, escaped: Boolean): Option[Int] =
-      if index >= body.length then None
+    private def scanStringEnd(body: String, index: Int, escaped: Boolean, needsDecode: Boolean): Long =
+      if index >= body.length then -1L
       else {
         val current = body.charAt(index)
-        if escaped then stringEnd(body, index + 1, escaped = false)
-        else if current == '\\' then stringEnd(body, index + 1, escaped = true)
-        else if current == '"' then Some(index)
-        else stringEnd(body, index + 1, escaped = false)
+        if escaped then scanStringEnd(body, index + 1, escaped = false, needsDecode = true)
+        else if current == '\\' then scanStringEnd(body, index + 1, escaped = true, needsDecode = true)
+        else if current == '"' then (index.toLong << 1) | (if needsDecode then 1L else 0L)
+        else scanStringEnd(body, index + 1, escaped = false, needsDecode = needsDecode || current < 0x20)
       }
 
     private def decodeKey(raw: String): Option[String] =

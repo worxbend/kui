@@ -79,10 +79,17 @@ object TopicCapabilityUseCase {
     */
   def fold(snapshot: Snapshot[TopicSnapshot]): TopicCapability =
     (snapshot.value, snapshot.status, snapshot.scrapedAt) match {
+      case (Some(_), SnapshotStatus.Online, Some(at)) =>
+        TopicCapability.Available(at)
       case (Some(_), SnapshotStatus.Offline(error, since), at) =>
         TopicCapability.Degraded(error.message, since, at)
-      case (_, SnapshotStatus.Offline(error, since), _) => TopicCapability.Unavailable(error.message, since)
-      case (Some(_), _, Some(at)) => TopicCapability.Available(at)
-      case _ => TopicCapability.Unavailable("the first scrape has not finished yet", Instant.EPOCH)
+      case (None, SnapshotStatus.Offline(error, since), _) =>
+        TopicCapability.Unavailable(error.message, since)
+      case (Some(_), SnapshotStatus.Initializing, at) =>
+        TopicCapability.Degraded("the first scrape has not finished yet", Instant.EPOCH, at)
+      case (None, SnapshotStatus.Initializing, _) =>
+        TopicCapability.Unavailable("the first scrape has not finished yet", Instant.EPOCH)
+      case (Some(_), SnapshotStatus.Online, None) | (None, SnapshotStatus.Online, _) =>
+        TopicCapability.Unavailable("the first scrape has not finished yet", Instant.EPOCH)
     }
 }

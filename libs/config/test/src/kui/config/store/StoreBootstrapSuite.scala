@@ -409,6 +409,10 @@ final class StoreBootstrapSuite extends KuiIOSuite {
       new RuntimeException("outer", new java.util.concurrent.TimeoutException("effect timed out"))
     val wrappedDisconnect =
       new RuntimeException("outer", new DisconnectException("refused"))
+    val wrappedSslException =
+      new RuntimeException("outer", new javax.net.ssl.SSLHandshakeException("bad handshake"))
+    val wrappedSaslException =
+      new RuntimeException("outer", new javax.security.sasl.SaslException("bad sasl"))
 
     val cycleA = new IllegalStateException("a")
     val cycleB = new IllegalStateException("b", cycleA)
@@ -422,6 +426,14 @@ final class StoreBootstrapSuite extends KuiIOSuite {
     )
     assertEquals(
       StoreBootstrap.classify(wrappedSsl, bootstrapServers),
+      StoreError.Unreachable(bootstrapServers, "authentication failed")
+    )
+    assertEquals(
+      StoreBootstrap.classify(wrappedSslException, bootstrapServers),
+      StoreError.Unreachable(bootstrapServers, "authentication failed")
+    )
+    assertEquals(
+      StoreBootstrap.classify(wrappedSaslException, bootstrapServers),
       StoreError.Unreachable(bootstrapServers, "authentication failed")
     )
     assertEquals(

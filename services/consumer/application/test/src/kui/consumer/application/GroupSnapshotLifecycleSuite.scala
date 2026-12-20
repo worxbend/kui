@@ -2,12 +2,15 @@ package kui.consumer.application
 
 import java.time.Instant
 
+import scala.concurrent.duration.*
+
 import cats.effect.kernel.Resource
 import cats.effect.std.{Queue, Supervisor}
+import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO, Ref}
 import fs2.Stream
 
-import kui.cache.{Snapshot, SnapshotCell}
+import kui.cache.{Snapshot, SnapshotCell, SnapshotStatus}
 import kui.consumer.domain.*
 import kui.kernel.error.KuiError
 import kui.kernel.group.GroupState
@@ -93,6 +96,7 @@ final class GroupSnapshotLifecycleSuite extends KuiIOSuite {
           _ <- queue.offer(Some(clusterA))
           _ <- queue.offer(Some(clusterB))
           _ <- syncedB.get
+          _ <- waitUntil(snapshots.of(clusterB).map(_.isDefined))
           _ <- queue.offer(None)
           cellB <- snapshots.of(clusterB)
         } yield cellB.isDefined
@@ -152,6 +156,7 @@ final class GroupSnapshotLifecycleSuite extends KuiIOSuite {
           _ <- currentProfiles.set(List(viewC))
           _ <- queue.offer(Some(clusterC))
           _ <- cStarted.get
+          _ <- waitUntil(snapshots.of(clusterC).map(_.isDefined))
           afterSyncReleased <- released.get
           hasC <- snapshots.of(clusterC).map(_.isDefined)
           _ = assert(
@@ -287,6 +292,184 @@ final class GroupSnapshotLifecycleSuite extends KuiIOSuite {
         clue =
           supervisorEntries.map(e => s"${e.level} ${e.context} ${e.throwable}: ${e.message}").mkString("\n")
       )
+    }
+  }
+
+  test("invalidate clears state immediately and runs replacement scrape asynchronously") {
+    val initialGroup = ConsumerRig.group("orders", committed = 100L, end = 200L)
+    val postMutationGroup = ConsumerRig.group("orders", committed = 200L, end = 200L)
+
+    TestControl.executeEmbed {
+      for {
+        listCalls <- Ref.of[IO, Int](0)
+        secondStarted <- Deferred[IO, Unit]
+        releaseSecond <- Deferred[IO, Unit]
+        profiles <- ConsumerRig.profiles()
+        port = new GroupAdminPort[IO] {
+          def list(states: Set[GroupState]): IO[Either[KuiError, GroupListingPage]] =
+            listCalls.getAndUpdate(_ + 1).flatMap {
+              case 0 => IO.pure(Right(ConsumerRig.listingOf(List(initialGroup))))
+              case _ =>
+                secondStarted.complete(()).void >>
+                  releaseSecond.get.as(Right(ConsumerRig.listingOf(List(postMutationGroup))))
+            }
+          def describe(ids: List[GroupId]): IO[Either[KuiError, Map[GroupId, ConsumerGroup]]] =
+            listCalls.get.map {
+              case 1 => Right(Map(initialGroup.groupId -> initialGroup))
+              case _ => Right(Map(postMutationGroup.groupId -> postMutationGroup))
+            }
+          def exists(id: GroupId) = IO.pure(Right(true))
+          def offsetWindow(group: GroupId, scope: ResetScope, at: Option[Instant]) =
+            IO.pure(Right(OffsetWindow.Empty))
+          def applyOffsets(group: GroupId, offsets: Map[TopicPartition, Offset]) = IO.pure(Right(()))
+          def deleteOffsets(group: GroupId, partitions: Set[TopicPartition]) = IO.pure(Right(()))
+          def deleteGroup(id: GroupId) = IO.pure(Right(()))
+        }
+        observed <- ConsumerRig.snapshots(port, profiles).use { snapshots =>
+          for {
+            _ <- IO.sleep(1.second)
+            cell <- snapshots.of(ConsumerRig.Cluster).map(_.getOrElse(fail("missing cell")))
+            before <- cell.get
+            invalidateTimed <- snapshots.invalidate(ConsumerRig.Cluster, "offset reset").timed
+            immediatelyAfter <- cell.get
+            previousImmediatelyAfter <- snapshots.previousOf(ConsumerRig.Cluster)
+            _ <- secondStarted.get
+            _ <- releaseSecond.complete(())
+            _ <- IO.sleep(1.second)
+            afterRefresh <- cell.get
+          } yield (before, invalidateTimed._1, immediatelyAfter, previousImmediatelyAfter, afterRefresh)
+        }
+      } yield observed match {
+        case (before, elapsed, immediatelyAfter, previousImmediatelyAfter, afterRefresh) =>
+          assertEquals(before.value.map(_.summaries.head.totalLag), Some(Some(100L)))
+          assertEquals(elapsed, Duration.Zero)
+          assertEquals(immediatelyAfter.value, None)
+          assertEquals(immediatelyAfter.status, SnapshotStatus.Initializing)
+          assertEquals(previousImmediatelyAfter, None)
+          assertEquals(afterRefresh.status, SnapshotStatus.Online)
+          assertEquals(afterRefresh.value.map(_.summaries.head.totalLag), Some(Some(0L)))
+      }
+    }
+  }
+
+  test(
+    "orphaned pre-invalidation loadOne finishing after post-invalidation refreshes cannot overwrite history"
+  ) {
+    val g1 = ConsumerRig.group("orders", committed = 100L, end = 600L)
+    val gStale = ConsumerRig.group("orders", committed = 200L, end = 600L)
+    val gPost1 = ConsumerRig.group("orders", committed = 500L, end = 600L)
+    val gPost2 = ConsumerRig.group("orders", committed = 550L, end = 600L)
+    val gPost3 = ConsumerRig.group("orders", committed = 580L, end = 600L)
+
+    TestControl.executeEmbed {
+      for {
+        listCalls <- Ref.of[IO, Int](0)
+        orphanedEntered <- Deferred[IO, Unit]
+        releaseOrphaned <- Deferred[IO, Unit]
+        post1Done <- Deferred[IO, Unit]
+        pass5Entered <- Deferred[IO, Unit]
+        releasePass5 <- Deferred[IO, Unit]
+        profiles <- ConsumerRig.profiles()
+        port = new GroupAdminPort[IO] {
+          private def groupFor(call: Int): ConsumerGroup = call match {
+            case 0 => g1
+            case 1 => gStale
+            case 2 => gPost1
+            case 3 => gPost2
+            case _ => gPost3
+          }
+
+          def list(states: Set[GroupState]): IO[Either[KuiError, GroupListingPage]] =
+            listCalls.getAndUpdate(_ + 1).flatMap { call =>
+              if call == 1 then
+                orphanedEntered.complete(()).void >>
+                  releaseOrphaned.get.as(Right(ConsumerRig.listingOf(List(gStale))))
+              else if call == 2 then
+                post1Done.complete(()).void.as(Right(ConsumerRig.listingOf(List(gPost1))))
+              else if call == 4 then
+                pass5Entered.complete(()).void >>
+                  releasePass5.get.as(Right(ConsumerRig.listingOf(List(gPost3))))
+              else IO.pure(Right(ConsumerRig.listingOf(List(groupFor(call)))))
+            }
+
+          def describe(ids: List[GroupId]): IO[Either[KuiError, Map[GroupId, ConsumerGroup]]] =
+            listCalls.get.map { count =>
+              val group = groupFor(math.max(0, count - 1))
+              Right(Map(group.groupId -> group))
+            }
+
+          def exists(id: GroupId) = IO.pure(Right(true))
+          def offsetWindow(group: GroupId, scope: ResetScope, at: Option[Instant]) =
+            IO.pure(Right(OffsetWindow.Empty))
+          def applyOffsets(group: GroupId, offsets: Map[TopicPartition, Offset]) = IO.pure(Right(()))
+          def deleteOffsets(group: GroupId, partitions: Set[TopicPartition]) = IO.pure(Right(()))
+          def deleteGroup(id: GroupId) = IO.pure(Right(()))
+        }
+        observed <- ConsumerRig.snapshots(port, profiles).use { snapshots =>
+          for {
+            // Pass 1 populates initial pre-mutation snapshot (version 1).
+            _ <- IO.sleep(1.second)
+            cell <- snapshots.of(ConsumerRig.Cluster).map(_.getOrElse(fail("missing cell")))
+            // Pass 2 starts pre-invalidation refresh and blocks mid-flight.
+            orphanedFiber <- cell.refresh.start
+            _ <- orphanedEntered.get
+            // Invalidate while Pass 2 is in flight; triggers post-invalidation Pass 3 (gPost1).
+            _ <- snapshots.invalidate(ConsumerRig.Cluster, "offset reset")
+            _ <- post1Done.get
+            _ <- IO.sleep(1.second)
+            afterPost1 <- cell.get
+            prevAfterPost1 <- snapshots.previousOf(ConsumerRig.Cluster)
+            // Pass 4 (post-invalidation #2, gPost2): previous becomes gPost1, current becomes gPost2.
+            _ <- IO.sleep(1.second)
+            afterPost2 <- cell.refresh
+            prevAfterPost2 <- snapshots.previousOf(ConsumerRig.Cluster)
+            // Let orphaned Pass 2 complete late with stale pre-invalidation data. Once its loadOne
+            // finishes, SnapshotCell retries Pass 5 and parks at `pass5Entered`, proving Pass 2's
+            // history commit path has already executed without overwriting post-invalidation state.
+            _ <- releaseOrphaned.complete(())
+            _ <- pass5Entered.get
+            afterOrphanedFinished <- cell.get
+            prevAfterOrphanedFinished <- snapshots.previousOf(ConsumerRig.Cluster)
+            // Unblock Pass 5: it must continue cleanly from post-invalidation history (version 2 -> 3).
+            _ <- IO.sleep(1.second)
+            _ <- releasePass5.complete(())
+            afterPost3 <- orphanedFiber.joinWithNever
+            prevAfterPost3 <- snapshots.previousOf(ConsumerRig.Cluster)
+          } yield (
+            afterPost1,
+            prevAfterPost1,
+            afterPost2,
+            prevAfterPost2,
+            afterOrphanedFinished,
+            prevAfterOrphanedFinished,
+            afterPost3,
+            prevAfterPost3
+          )
+        }
+      } yield observed match {
+        case (
+              afterPost1,
+              prevAfterPost1,
+              afterPost2,
+              prevAfterPost2,
+              afterOrphanedFinished,
+              prevAfterOrphanedFinished,
+              afterPost3,
+              prevAfterPost3
+            ) =>
+          assertEquals(afterPost1.value.map(_.version), Some(1L))
+          assertEquals(prevAfterPost1, None)
+          assertEquals(afterPost2.value.map(_.version), Some(2L))
+          assertEquals(prevAfterPost2.map(_.version), Some(1L))
+          // Neither current nor previous was corrupted by the orphaned pre-invalidation load.
+          assertEquals(afterOrphanedFinished.value.map(_.version), Some(2L))
+          assertEquals(prevAfterOrphanedFinished.map(_.version), Some(1L))
+          assertEquals(prevAfterOrphanedFinished.map(_.summaries.head.totalLag), Some(Some(100L)))
+          // Pass 5 advances cleanly from version 2 to version 3 with previous = version 2.
+          assertEquals(afterPost3.value.map(_.version), Some(3L))
+          assertEquals(prevAfterPost3.map(_.version), Some(2L))
+          assertEquals(prevAfterPost3.map(_.summaries.head.totalLag), Some(Some(50L)))
+      }
     }
   }
 

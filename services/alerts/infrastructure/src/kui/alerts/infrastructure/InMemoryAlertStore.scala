@@ -4,10 +4,10 @@ import java.time.Instant
 
 import scala.concurrent.duration.FiniteDuration
 
-import cats.Monad
 import cats.effect.kernel.{Async, Deferred, Ref, Resource}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
+import cats.{Functor, Monad}
 import fs2.{Chunk, Stream}
 
 import kui.alerts.application.{AlertFeed, AlertStore}
@@ -67,6 +67,13 @@ final class InMemoryAlertStore[F[_]: Async] private (
       // unrelated later fetch even though the marker has already moved.
       effectiveMarker = markRead.orElse(marker)
     } yield held.toFeed(limit, effectiveMarker)
+  }
+
+  override def openCountResult(
+      cluster: ClusterId
+  )(using functor: Functor[F]): F[Either[KuiError, Int]] = {
+    val _ = functor
+    state.get.map(clusters => Right(clusters.get(cluster).fold(0)(_.openCount)))
   }
 
   def acknowledge(

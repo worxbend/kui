@@ -236,7 +236,10 @@ object LiveTopicSnapshots {
         InfrastructureError.Timeout(s"kafka: $detail", 0L)
       case TopicError.Unreachable(detail, false) =>
         InfrastructureError.Unreachable("kafka", detail)
-      case other => InfrastructureError.Unreachable("kafka", other.message)
+      case other: (
+            TopicError.NotFound | TopicError.ClusterNotFound | TopicError.AlreadyExists | TopicError.Rejected
+          ) =>
+        InfrastructureError.Unreachable("kafka", other.message)
     }
 
   /** An empty snapshot, for a cluster that has been configured and never successfully scraped. */

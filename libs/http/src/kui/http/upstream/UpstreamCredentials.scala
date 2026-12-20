@@ -5,18 +5,21 @@ import java.util.Base64
 
 import scala.concurrent.duration.{DurationInt, DurationLong, FiniteDuration}
 
+import cats.data.NonEmptyList
 import cats.effect.Deferred
 import cats.effect.kernel.{Async, Clock, Outcome, Ref, Resource}
 import cats.effect.std.Supervisor
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import io.circe.parser
+import org.typelevel.log4cats.StructuredLogger
 import sttp.client4.*
 import sttp.model.{HeaderNames, Uri}
 
-import kui.config.{HttpTlsConfig, UpstreamAuthConfig, UrlPolicy}
-import kui.kernel.Secret
+import kui.config.{HttpTlsConfig, SafeUrl, UpstreamAuthConfig, UrlPolicy}
 import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
+import kui.kernel.{PositiveInt, Secret, ServiceId}
+import kui.observability.Telemetry
 
 /** Credentials applied to one upstream HTTP request.
   *
@@ -98,6 +101,14 @@ object UpstreamCredentials {
   val DefaultRefreshBefore: FiniteDuration = 30.seconds
   val MaxTokenLifetime: FiniteDuration = 365.days
 
+  /** Default pool budget for an isolated OAuth token-endpoint client.
+    *
+    * Token refresh is single-flight inside [[OAuthCredentials]], so a small dedicated finite pool keeps a
+    * stalled issuer isolated from the primary upstream pool without over-allocating sockets.
+    */
+  val DefaultTokenTransportCapacity: HttpTls.Capacity =
+    HttpTls.Capacity(finite = 2, streaming = 1, queuedPerPool = 2)
+
   def anonymous[F[_]: Async]: UpstreamCredentials[F] = new Anonymous[F]
 
   def basic[F[_]: Async](username: String, password: Secret[String]): UpstreamCredentials[F] = {
@@ -136,7 +147,7 @@ object UpstreamCredentials {
         InfrastructureError.Remote(ErrorCode.UpstreamAuth, s"$upstream: ${failure.message}", Nil)
     }
 
-  /** Credentials using a source-owned token transport with the JVM's default trust configuration. */
+  /** Credentials using a source-owned finite token transport with the JVM's default trust configuration. */
   def resource[F[_]: Async](
       config: UpstreamAuthConfig,
       settings: Settings = Settings(),
@@ -147,7 +158,69 @@ object UpstreamCredentials {
       case UpstreamAuthConfig.Basic(username, password) => Resource.pure(basic[F](username, password))
       case UpstreamAuthConfig.Bearer(token) => Resource.pure(bearer[F](token))
       case oauth: UpstreamAuthConfig.OAuth =>
-        HttpTls.resource[F](HttpTlsConfig.Default, policy).flatMap(withBackend(oauth, _, settings))
+        HttpTls.finiteResource[F](HttpTlsConfig.Default, policy).flatMap(withBackend(oauth, _, settings))
+    }
+
+  /** Builds the single-endpoint [[UpstreamConfig]] for an OAuth token issuer.
+    *
+    * Targets only `endpoint` so a client secret can never fail over onto a primary upstream replica.
+    */
+  def tokenUpstreamConfig(
+      upstreamName: String,
+      endpoint: SafeUrl,
+      callTimeout: FiniteDuration = DefaultRequestTimeout,
+      policy: UrlPolicy = UrlPolicy.Strict,
+      maxConcurrent: PositiveInt = PositiveInt.unsafe(DefaultTokenTransportCapacity.finite),
+      maxRetries: Int = 1
+  ): UpstreamConfig =
+    UpstreamConfig(
+      name = upstreamName,
+      urls = NonEmptyList.one(endpoint),
+      callTimeout = callTimeout,
+      maxConcurrent = maxConcurrent,
+      maxRetries = maxRetries,
+      urlPolicy = policy
+    )
+
+  /** Credentials backed by an isolated finite HTTP pool and single-endpoint [[UpstreamClient]] for OAuth.
+    *
+    * Static mechanisms (`Anonymous`, `Basic`, `Bearer`) open no HTTP pool and no upstream client. For
+    * `OAuth`, this owns a dedicated [[HttpTls.finiteResource]] pool (without allocating an unused streaming
+    * pool) and a single-endpoint [[UpstreamClient.resource]] targeting only `oauth.tokenEndpoint`, so stalled
+    * primary upstream requests cannot starve token refreshes and a client secret can never fail over onto a
+    * primary upstream replica.
+    */
+  def resilientResource[F[_]: Async](
+      config: UpstreamAuthConfig,
+      upstreamName: String,
+      telemetry: Telemetry[F],
+      serviceName: ServiceId,
+      logger: StructuredLogger[F],
+      settings: Settings = Settings(),
+      policy: UrlPolicy = UrlPolicy.Strict,
+      tls: HttpTlsConfig = HttpTlsConfig.Default,
+      maxConcurrent: Int = DefaultTokenTransportCapacity.finite,
+      maxQueued: Int = DefaultTokenTransportCapacity.queuedPerPool,
+      maxRetries: Int = 1
+  ): Resource[F, UpstreamCredentials[F]] =
+    config match {
+      case UpstreamAuthConfig.Anonymous => Resource.pure(anonymous[F])
+      case UpstreamAuthConfig.Basic(username, password) => Resource.pure(basic[F](username, password))
+      case UpstreamAuthConfig.Bearer(token) => Resource.pure(bearer[F](token))
+      case oauth: UpstreamAuthConfig.OAuth =>
+        val upstreamConfig = tokenUpstreamConfig(
+          upstreamName = upstreamName,
+          endpoint = oauth.tokenEndpoint,
+          callTimeout = settings.requestTimeout,
+          policy = policy,
+          maxConcurrent = PositiveInt.unsafe(math.max(1, maxConcurrent)),
+          maxRetries = maxRetries
+        )
+        for {
+          transport <- HttpTls.finiteResource[F](tls, policy, maxConcurrent, maxQueued)
+          upstream <- UpstreamClient.resource[F](upstreamConfig, transport, telemetry, serviceName, logger)
+          credentials <- withBackend[F](oauth, upstream.backend, settings)
+        } yield credentials
     }
 
   /** Test seam for the token endpoint transport. Production uses [[resource]] and JVM trust. */
@@ -447,6 +520,7 @@ object UpstreamCredentials {
           val form = Map("grant_type" -> "client_credentials") ++ config.scope.map("scope" -> _).toMap
           val sent = basicRequest
             .post(tokenUri)
+            .attribute(UpstreamClient.ExactEndpointPathTag, true)
             .auth
             .basic(config.clientId, config.clientSecret.value)
             .body(form)

@@ -27,9 +27,9 @@ object Deserializers {
   /** Runs a deserializer and converts **both** a returned `Left` and a thrown exception into a
     * `DeserializeFailure`.
     *
-    * The failure's `cause` is the exception's message, or its class name when the message is null — never its
-    * stack trace, which would travel to the browser on the record and put a server-side file path on a user's
-    * screen.
+    * The failure's `cause` for an unexpected exception is only its simple class name — never its message or
+    * stack trace, which could travel to the browser on the record and expose upstream URLs, credentials, or
+    * server-side file paths on a user's screen.
     */
   def attempt[F[_]: Sync](
       d: Deserializer[F],
@@ -69,7 +69,7 @@ object Deserializers {
         }
     }
 
-  /** An exception reduced to one safe line. */
+  /** An unexpected exception reduced to its simple class name alone, never echoing `getMessage`. */
   private def describe(t: Throwable): String =
-    Option(t.getMessage).filter(_.nonEmpty).getOrElse(t.getClass.getSimpleName)
+    Option(t.getClass.getSimpleName).filter(_.nonEmpty).getOrElse("Exception")
 }

@@ -2,8 +2,12 @@ package kui.message.contract
 
 import java.util.Locale
 
+import scala.collection.immutable.SortedSet
+
 import cats.data.NonEmptySet
-import munit.FunSuite
+import munit.ScalaCheckSuite
+import org.scalacheck.Gen
+import org.scalacheck.Prop.forAll
 import sttp.tapir.DecodeResult
 
 import kui.contracts.KernelDecodeFailure
@@ -17,7 +21,26 @@ import kui.message.contract.BrowseParams.given
   * Runs on both platforms. The browser builds these query strings and the service parses them; a suite that
   * ran on only one of the two would be testing half a seam.
   */
-final class BrowseParamsSuite extends FunSuite {
+final class BrowseParamsSuite extends ScalaCheckSuite {
+
+  private val partitionGen: Gen[PartitionId] = Gen.chooseNum(0, 256).map(PartitionId.unsafe)
+  private val offsetGen: Gen[Offset] = Gen.chooseNum(0L, Long.MaxValue).map(Offset.unsafe)
+  private val nonEmptySeekModeGen: Gen[SeekMode] =
+    Gen.oneOf(
+      Gen.const(SeekMode.Beginning),
+      Gen.const(SeekMode.Latest),
+      offsetGen.map(SeekMode.AtOffset.apply),
+      Gen.chooseNum(0L, Long.MaxValue).map(SeekMode.AtTimestamp.apply),
+      Gen.nonEmptyMap(Gen.zip(partitionGen, offsetGen)).map(SeekMode.AtOffsets.apply)
+    )
+  private val partitionSetGen: Gen[Option[NonEmptySet[PartitionId]]] =
+    Gen.option(
+      Gen
+        .nonEmptyListOf(partitionGen)
+        .map(ps =>
+          NonEmptySet.fromSetUnsafe(SortedSet.from(ps)(using BrowseParams.given_Order_PartitionId.toOrdering))
+        )
+    )
 
   private def seek(raw: String*): DecodeResult[SeekMode] =
     BrowseParams.seekModeCodec.decode(raw.toList)
@@ -246,5 +269,45 @@ final class BrowseParamsSuite extends FunSuite {
     // second answer, and the two would differ the first time either changed.
     assertEquals(SeekMode.defaultDirection(SeekMode.Latest), Direction.Backward)
     assertEquals(SeekMode.defaultDirection(SeekMode.Beginning), Direction.Forward)
+  }
+
+  property("seekModeCodecRoundTripsAllRepresentableModesInCanonicalOrder") {
+    forAll(nonEmptySeekModeGen) { mode =>
+      val encoded = BrowseParams.seekModeCodec.encode(mode)
+      assert(encoded.nonEmpty)
+      assertEquals(BrowseParams.seekModeCodec.decode(encoded), DecodeResult.Value(mode))
+      assertEquals(BrowseParams.optionalSeekModeCodec.decode(encoded), DecodeResult.Value(Some(mode)))
+      mode match {
+        case SeekMode.AtOffsets(perPartition) =>
+          val expectedOrder = perPartition.keys.toList.map(_.value).sorted
+          val encodedOrder = encoded.map(_.takeWhile(_ != ':').toInt)
+          assertEquals(encodedOrder, expectedOrder)
+        case _ => ()
+      }
+    }
+  }
+
+  property("optionalSeekModeCodecRoundTripsOptionSeekMode") {
+    forAll(Gen.option(nonEmptySeekModeGen)) { maybeMode =>
+      val encoded = BrowseParams.optionalSeekModeCodec.encode(maybeMode)
+      assertEquals(BrowseParams.optionalSeekModeCodec.decode(encoded), DecodeResult.Value(maybeMode))
+    }
+  }
+
+  property("partitionsCodecRoundTripsBothRepeatedAndCommaSeparatedInSortedOrder") {
+    forAll(partitionSetGen) { maybeSet =>
+      val encoded = BrowseParams.partitionsCodec.encode(maybeSet)
+      assertEquals(BrowseParams.partitionsCodec.decode(encoded), DecodeResult.Value(maybeSet))
+      maybeSet match {
+        case None => assertEquals(encoded, Nil)
+        case Some(set) =>
+          val expected = set.toSortedSet.toList.map(_.value)
+          assertEquals(encoded.map(_.toInt), expected)
+          assertEquals(
+            BrowseParams.partitionsCodec.decode(List(encoded.mkString(","))),
+            DecodeResult.Value(maybeSet)
+          )
+      }
+    }
   }
 }

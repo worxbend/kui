@@ -2,6 +2,12 @@ package kui.message.domain
 
 import java.time.Instant
 
+import scala.util.Random
+
+import munit.ScalaCheckSuite
+import org.scalacheck.Gen
+import org.scalacheck.Prop.forAll
+
 import kui.kernel.{Offset, PartitionId, TopicName}
 
 /** What a purge plan says before anything is deleted.
@@ -10,10 +16,26 @@ import kui.kernel.{Offset, PartitionId, TopicName}
   * partition that is already empty is not asked to delete anything" is true of a `curl`, of a future MCP tool
   * and of the screen, and a rule asserted only through a route is one the next caller walks around.
   */
-final class PurgePlanSuite extends munit.FunSuite {
+final class PurgePlanSuite extends ScalaCheckSuite {
 
   private val topic = TopicName.unsafe("orders.v1")
   private val at = Instant.parse("2026-09-04T09:00:00Z")
+
+  private val cleanupPolicyGen: Gen[Option[String]] =
+    Gen.oneOf(None, Some("delete"), Some("compact"), Some("compact,delete"), Some("delete,compact"))
+
+  private val uniquePartitionsGen: Gen[List[PlannedPurge]] =
+    for {
+      ids <- Gen.containerOf[Set, PartitionId](MessageGenerators.partitionId)
+      entries <- Gen.sequence[List[PlannedPurge], PlannedPurge](
+        ids.toList.map { id =>
+          for {
+            low <- Gen.oneOf(Gen.const(0L), Gen.chooseNum(0L, 10000L), Gen.const(Long.MaxValue - 10L))
+            high <- Gen.oneOf(Gen.const(low), Gen.chooseNum(0L, 20000L), Gen.const(Long.MaxValue))
+          } yield PlannedPurge(id, Offset.unsafe(low), Offset.unsafe(high))
+        }
+      )
+    } yield entries
 
   private def partition(id: Int, low: Long, high: Long): PlannedPurge =
     PlannedPurge(PartitionId.unsafe(id), Offset.unsafe(low), Offset.unsafe(high))
@@ -92,5 +114,47 @@ final class PurgePlanSuite extends munit.FunSuite {
     assert(!plan.isNoOp)
     assert(plan.warnings.map(_.code).contains(PurgeWarning.RecordsLost))
     assert(plan.warnings.map(_.code).contains(PurgeWarning.ConsumerOffsets))
+  }
+
+  property("purgePlanIsInvariantUnderInputPartitionPermutations") {
+    forAll(
+      MessageGenerators.topicName,
+      uniquePartitionsGen,
+      cleanupPolicyGen,
+      MessageGenerators.instant,
+      Gen.chooseNum(Long.MinValue, Long.MaxValue)
+    ) { (t, entries, policy, instant, seed) =>
+      val shuffled = new Random(seed).shuffle(entries)
+      val first = PurgePlan.of(t, entries, policy, instant)
+      val second = PurgePlan.of(t, shuffled, policy, instant)
+      assertEquals(first, second)
+    }
+  }
+
+  property("purgePlanInvariantsHoldForAllPartitionWindowsAndCleanupPolicies") {
+    forAll(
+      MessageGenerators.topicName,
+      uniquePartitionsGen,
+      cleanupPolicyGen,
+      MessageGenerators.instant
+    ) { (t, entries, policy, instant) =>
+      val plan = PurgePlan.of(t, entries, policy, instant)
+      val ids = plan.partitions.map(_.partition.value)
+      assertEquals(ids, ids.sorted)
+      assert(plan.records >= 0L, s"record count must be non-negative, got ${plan.records}")
+      assertEquals(plan.isNoOp, plan.records == 0L)
+      assertEquals(plan.deletions.isEmpty, plan.isNoOp)
+      assertEquals(
+        plan.deletions,
+        plan.partitions.filterNot(_.isEmpty).map(p => p.partition -> p.highWatermark).toMap
+      )
+
+      val warningCodes = plan.warnings.map(_.code).toSet
+      val expectDestructiveWarnings = plan.records > 0L
+      assertEquals(warningCodes.contains(PurgeWarning.RecordsLost), expectDestructiveWarnings)
+      assertEquals(warningCodes.contains(PurgeWarning.ConsumerOffsets), expectDestructiveWarnings)
+      val expectCompacted = policy.exists(p => p.contains("compact") && !p.contains("delete"))
+      assertEquals(warningCodes.contains(PurgeWarning.Compacted), expectCompacted)
+    }
   }
 }

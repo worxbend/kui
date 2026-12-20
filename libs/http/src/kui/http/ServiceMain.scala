@@ -170,11 +170,11 @@ object ServiceMain {
       wiring: Wiring,
       logger: StructuredLogger[IO]
   ): Resource[IO, KuiServer.ServerBinding] =
-    for {
-      codec <- principals
-      telemetry <- Telemetry.resource[IO](serviceName, process.telemetry)
-      binding <- serverWithTelemetry(serviceName, process, loaded, codec, telemetry, wiring, logger)
-    } yield binding
+    principals.flatMap { codec =>
+      serveWithLogger(serviceName, process.server, process.telemetry, logger) { (telemetry, tracedLogger) =>
+        wiring(loaded, telemetry, codec, tracedLogger)
+      }
+    }
 
   private[http] def serverWithTelemetry(
       serviceName: String,
@@ -186,17 +186,70 @@ object ServiceMain {
       logger: StructuredLogger[IO],
       drainTimeout: FiniteDuration = DrainTimeout
   ): Resource[IO, KuiServer.ServerBinding] =
+    serveWithTelemetry(serviceName, process.server, telemetry, logger, drainTimeout) { (tel, tracedLogger) =>
+      wiring(loaded, tel, codec, tracedLogger)
+    }
+
+  /** Runs the full KUI process shell without coupling to [[ProcessPrincipalCodec]]: selects the Logback
+    * format, creates the process logger, starts [[Telemetry.resource]], wraps the logger with
+    * [[KuiLogger.spanAware]], runs `wire`, binds [[KuiServer.resource]], and logs `drainMs` on shutdown.
+    */
+  def serve(
+      serviceName: String,
+      serverConfig: ServerConfig,
+      telemetryConfig: TelemetryConfig,
+      drainTimeout: FiniteDuration = DrainTimeout
+  )(
+      wire: (Telemetry[IO], StructuredLogger[IO]) => Resource[IO, Serving]
+  ): Resource[IO, KuiServer.ServerBinding] =
     for {
-      tracer <- Resource.eval(telemetry.tracer(s"kui.${KuiInterceptors.contextOf(serviceName)}"))
-      tracedLogger = {
-        given Tracer[IO] = tracer
-        KuiLogger.spanAware[IO](logger)
-      }
-      serving <- wiring(loaded, telemetry, codec, tracedLogger)
+      _ <- Resource.eval(LogbackSelection[IO](telemetryConfig.logFormat))
+      logger <- Resource.eval(KuiLogger.make[IO](serviceName))
+      binding <- serveWithLogger(serviceName, serverConfig, telemetryConfig, logger, drainTimeout)(wire)
+    } yield binding
+
+  /** Starts [[Telemetry.resource]] over an already-created base `logger`, wraps it with
+    * [[KuiLogger.spanAware]], runs `wire`, binds [[KuiServer.resource]], and logs `drainMs` on shutdown.
+    *
+    * Use when the process needs its logger before telemetry starts (for example to validate signing keys or
+    * log startup diagnostics before acquiring the server).
+    */
+  def serveWithLogger(
+      serviceName: String,
+      serverConfig: ServerConfig,
+      telemetryConfig: TelemetryConfig,
+      logger: StructuredLogger[IO],
+      drainTimeout: FiniteDuration = DrainTimeout
+  )(
+      wire: (Telemetry[IO], StructuredLogger[IO]) => Resource[IO, Serving]
+  ): Resource[IO, KuiServer.ServerBinding] =
+    Telemetry
+      .resource[IO](serviceName, telemetryConfig)
+      .flatMap(telemetry =>
+        serveWithTelemetry(serviceName, serverConfig, telemetry, logger, drainTimeout)(wire)
+      )
+
+  /** Composable server shell over an already-started [[Telemetry]] provider and base `logger`.
+    *
+    * Wraps `logger` with [[KuiLogger.spanAware]] so every log line inside an active span carries `trace_id`
+    * and `span_id`, invokes `wire`, binds [[KuiServer.resource]], and logs `drainMs` on shutdown.
+    */
+  def serveWithTelemetry(
+      serviceName: String,
+      serverConfig: ServerConfig,
+      telemetry: Telemetry[IO],
+      logger: StructuredLogger[IO],
+      drainTimeout: FiniteDuration = DrainTimeout
+  )(
+      wire: (Telemetry[IO], StructuredLogger[IO]) => Resource[IO, Serving]
+  ): Resource[IO, KuiServer.ServerBinding] =
+    for {
+      tracedLogger <- Resource.eval(spanAwareLogger(serviceName, telemetry, logger))
+      serving <- wire(telemetry, tracedLogger)
       binding <- drainLogged(
         serviceName,
         KuiServer.resource[IO](
-          process.server,
+          serverConfig,
           serving.routes,
           serving.interceptors,
           tracedLogger,
@@ -206,13 +259,24 @@ object ServiceMain {
       )
     } yield binding
 
+  /** Wraps `logger` with [[KuiLogger.spanAware]] over this process's tracer (`kui.<context>`). */
+  def spanAwareLogger(
+      serviceName: String,
+      telemetry: Telemetry[IO],
+      logger: StructuredLogger[IO]
+  ): IO[StructuredLogger[IO]] =
+    telemetry.tracer(s"kui.${KuiInterceptors.contextOf(serviceName)}").map { tracer =>
+      given Tracer[IO] = tracer
+      KuiLogger.spanAware[IO](logger)
+    }
+
   /** Wraps the server so that stopping it says how long the drain took.
     *
     * The number matters when a deployment is being tuned: a drain that regularly runs to the full timeout is
     * a service holding requests open longer than the orchestrator's grace period, and the only way anyone
     * finds that out is if the process says so on the way down.
     */
-  private def drainLogged(
+  def drainLogged(
       serviceName: String,
       server: Resource[IO, KuiServer.ServerBinding],
       logger: StructuredLogger[IO]

@@ -99,6 +99,22 @@ object GroupSnapshots {
 
   val CacheName: String = "consumer.groups"
 
+  final private case class SnapshotHistory(
+      current: Option[GroupSnapshot],
+      previous: Option[GroupSnapshot],
+      generation: Long
+  )
+
+  private object SnapshotHistory {
+    val Empty: SnapshotHistory = SnapshotHistory(current = None, previous = None, generation = 0L)
+  }
+
+  final private case class CellHandle[F[_]](
+      cell: SnapshotCell[F, GroupSnapshot],
+      previous: F[Option[GroupSnapshot]],
+      resetHistory: F[Unit]
+  )
+
   def resource[F[_]: Temporal](
       profiles: ClusterProfileSource[F],
       admin: ClusterId => GroupAdminPort[F],
@@ -106,16 +122,20 @@ object GroupSnapshots {
       metrics: CacheMetrics[F],
       logger: StructuredLogger[F]
   ): Resource[F, GroupSnapshots[F]] =
-    resourceWithCellFactory[F](
+    resourceWithHandles[F](
       profiles,
       cluster =>
         for {
-          current <- Resource.eval(Ref.of[F, Option[GroupSnapshot]](None))
-          previous <- Resource.eval(Ref.of[F, Option[GroupSnapshot]](None))
+          history <- Resource.eval(Ref.of[F, SnapshotHistory](SnapshotHistory.Empty))
           cell <- SnapshotCell.resource[F, GroupSnapshot](CacheName, cluster, refreshInterval, metrics)(
-            loadOne(admin, logger, cluster, current, previous)
+            loadOne(admin, logger, cluster, history)
           )
-        } yield (cell, previous),
+        } yield CellHandle(
+          cell = cell,
+          previous = history.get.map(_.previous),
+          resetHistory = history.update(state => SnapshotHistory(None, None, state.generation + 1L))
+        ),
+      Supervisor[F],
       logger
     )
 
@@ -129,6 +149,22 @@ object GroupSnapshots {
   private[application] def resourceWithSupervisor[F[_]: Temporal](
       profiles: ClusterProfileSource[F],
       makeCell: ClusterId => Resource[F, (SnapshotCell[F, GroupSnapshot], Ref[F, Option[GroupSnapshot]])],
+      makeSupervisor: Resource[F, Supervisor[F]],
+      logger: StructuredLogger[F]
+  ): Resource[F, GroupSnapshots[F]] =
+    resourceWithHandles[F](
+      profiles,
+      cluster =>
+        makeCell(cluster).map { (cell, previous) =>
+          CellHandle(cell = cell, previous = previous.get, resetHistory = previous.set(None))
+        },
+      makeSupervisor,
+      logger
+    )
+
+  private def resourceWithHandles[F[_]: Temporal](
+      profiles: ClusterProfileSource[F],
+      makeCell: ClusterId => Resource[F, CellHandle[F]],
       makeSupervisor: Resource[F, Supervisor[F]],
       logger: StructuredLogger[F]
   ): Resource[F, GroupSnapshots[F]] =
@@ -173,25 +209,37 @@ object GroupSnapshots {
   /** The cell's `load`. It raises rather than returns the failure, because `SnapshotCell` unwraps a
     * `SnapshotLoadFailure` back into the `KuiError` the adapter already classified.
     *
-    * The previous snapshot is held in its own `Ref` rather than read back from the cell: pace is computed
-    * between two *successful* passes, and a failed pass must not become one of the two.
+    * Current and previous snapshots are held together with a monotonic invalidation generation in one `Ref`
+    * so cancellation cannot tear the pair and an orphaned pre-invalidation load finishing late cannot
+    * overwrite post-invalidation history.
     */
   private def loadOne[F[_]: Temporal](
       admin: ClusterId => GroupAdminPort[F],
       logger: StructuredLogger[F],
       cluster: ClusterId,
-      current: Ref[F, Option[GroupSnapshot]],
-      previous: Ref[F, Option[GroupSnapshot]]
+      history: Ref[F, SnapshotHistory]
   ): F[GroupSnapshot] =
     for {
-      last <- current.get
-      result <- refreshOne(admin(cluster), last, logger, cluster)
+      before <- history.get
+      result <- refreshOne(admin(cluster), before.current, logger, cluster)
       snapshot <- result match {
         case Left(error) => Temporal[F].raiseError[GroupSnapshot](SnapshotLoadFailure(error))
-        // The pass that was current becomes the previous one only when a new pass succeeded. A
-        // failed refresh must not shift the pair along, or a lag delta would be computed against
-        // a snapshot two passes old and report movement that never happened.
-        case Right(value) => previous.set(last) >> current.set(Some(value)).as(value)
+        // The pass that was current becomes the previous one only when a new pass succeeded on the
+        // same generation and base snapshot. A failed refresh must not shift the pair along, and an
+        // orphaned load finishing after an invalidation must not overwrite post-invalidation state.
+        case Right(value) =>
+          history.modify { state =>
+            if state.generation == before.generation && state.current == before.current then
+              (
+                SnapshotHistory(
+                  current = Some(value),
+                  previous = before.current,
+                  generation = state.generation
+                ),
+                value
+              )
+            else (state, value)
+          }
       }
     } yield snapshot
 
@@ -292,12 +340,13 @@ object GroupSnapshots {
 
   final private case class Entry[F[_]](
       cell: SnapshotCell[F, GroupSnapshot],
-      previous: Ref[F, Option[GroupSnapshot]],
+      previous: F[Option[GroupSnapshot]],
+      resetHistory: F[Unit],
       release: F[Unit]
   )
 
   final private class Impl[F[_]: Temporal](
-      makeCell: ClusterId => Resource[F, (SnapshotCell[F, GroupSnapshot], Ref[F, Option[GroupSnapshot]])],
+      makeCell: ClusterId => Resource[F, CellHandle[F]],
       logger: StructuredLogger[F],
       supervisor: Supervisor[F],
       cells: Ref[F, Map[ClusterId, Entry[F]]],
@@ -311,7 +360,7 @@ object GroupSnapshots {
       cells.get.map(_.toList.sortBy(_._1.value).map((id, entry) => id -> entry.cell))
 
     def previousOf(cluster: ClusterId): F[Option[GroupSnapshot]] =
-      cells.get.flatMap(_.get(cluster).fold(Option.empty[GroupSnapshot].pure[F])(_.previous.get))
+      cells.get.flatMap(_.get(cluster).fold(Option.empty[GroupSnapshot].pure[F])(_.previous))
 
     def requestRefresh(cluster: ClusterId): F[Boolean] =
       of(cluster).flatMap {
@@ -339,12 +388,18 @@ object GroupSnapshots {
       }
 
     def invalidate(cluster: ClusterId, reason: String): F[Unit] =
-      of(cluster).flatMap {
+      cells.get.map(_.get(cluster)).flatMap {
         case None => Temporal[F].unit
-        case Some(cell) =>
-          logger.debug(Map("cluster.id" -> cluster.value))(
-            s"dropping the consumer-group snapshot for ${cluster.value}: $reason"
-          ) >> cell.invalidate.void
+        case Some(entry) =>
+          logger
+            .debug(Map("cluster.id" -> cluster.value))(
+              s"dropping the consumer-group snapshot for ${cluster.value}: $reason"
+            )
+            .handleError(_ => ()) >>
+            Temporal[F].uncancelable { _ =>
+              entry.resetHistory >> entry.cell.clear
+            } >>
+            requestRefresh(cluster).void
       }
 
     /** Starts cells for clusters that appeared and cancels cells for clusters that went away. */
@@ -370,8 +425,8 @@ object GroupSnapshots {
     private def start(cluster: ClusterId): F[Unit] =
       // No cancellation gap may exist between allocation and the owning map receiving the finalizer.
       Temporal[F].uncancelable { _ =>
-        makeCell(cluster).allocated.flatMap { case ((cell, previous), release) =>
-          val entry = Entry(cell, previous, release)
+        makeCell(cluster).allocated.flatMap { case (handle, release) =>
+          val entry = Entry(handle.cell, handle.previous, handle.resetHistory, release)
           cells
             .modify { current =>
               current.get(cluster) match {

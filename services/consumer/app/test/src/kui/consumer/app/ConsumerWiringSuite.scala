@@ -444,4 +444,159 @@ final class ConsumerWiringSuite extends CatsEffectSuite {
       assert(!java.util.Arrays.equals(first.value, second.value), "two generated keys were identical")
     }
   }
+
+  test("watchProfileConnections evicts on removal or connection change and ignores metadata-only edits") {
+    import cats.effect.{Deferred, Ref}
+    import cats.syntax.all.*
+    import org.apache.kafka.clients.admin.Admin
+
+    import kui.cache.SnapshotCell
+    import kui.cluster.client.{ClusterProfile, ClusterProfiles, ProfileChange, ProfileClientHealth}
+    import kui.consumer.application.{GroupSnapshot, GroupSnapshots}
+    import kui.kafka.AdminClientPool
+    import kui.kernel.ClusterId
+    import kui.kernel.cluster.{
+      AdminTuning,
+      BootstrapServers,
+      ClientProperties,
+      ClusterConnection,
+      ClusterSecurity
+    }
+
+    val alpha = ClusterId.unsafe("alpha")
+    val beta = ClusterId.unsafe("beta")
+
+    def profile(
+        id: ClusterId,
+        name: String,
+        readOnly: Boolean,
+        bootstrap: String,
+        version: Long
+    ): ClusterProfile =
+      ClusterProfile(
+        id = id,
+        name = name,
+        readOnly = readOnly,
+        connection = ClusterConnection(
+          id = id,
+          bootstrapServers = BootstrapServers.unsafe(bootstrap),
+          security = ClusterSecurity.Plaintext,
+          overrides = ClientProperties.empty,
+          admin = AdminTuning.default
+        ),
+        version = version
+      )
+
+    def waitUntil(check: IO[Boolean]): IO[Unit] =
+      check.flatMap {
+        case true => IO.unit
+        case false => IO.cede >> waitUntil(check)
+      }
+
+    for {
+      state <- Ref.of[IO, Map[ClusterId, ClusterProfile]](
+        Map(alpha -> profile(alpha, "Alpha", readOnly = false, "broker-a:9092", 1L))
+      )
+      handlers <- Ref.of[IO, Map[Int, ProfileChange => IO[Unit]]](Map.empty)
+      nextId <- Ref.of[IO, Int](0)
+      events <- Ref.of[IO, List[String]](Nil)
+      failEvictFor <- Ref.of[IO, Set[ClusterId]](Set.empty)
+      profiles = new ClusterProfiles[IO] {
+        def all: IO[Map[ClusterId, ClusterProfile]] = state.get
+        def get(id: ClusterId): IO[Option[ClusterProfile]] = state.get.map(_.get(id))
+        def onChange(handler: ProfileChange => IO[Unit]): IO[IO[Unit]] =
+          nextId
+            .getAndUpdate(_ + 1)
+            .flatMap(id => handlers.update(_ + (id -> handler)).as(handlers.update(_ - id)))
+        def health: IO[ProfileClientHealth] = IO.pure(ProfileClientHealth.initial)
+      }
+      emit = (change: ProfileChange) => handlers.get.flatMap(_.values.toList.traverse_(h => h(change)))
+      pool = new AdminClientPool[IO] {
+        def run[A](connection: ClusterConnection, operation: String)(call: Admin => IO[A]): IO[A] =
+          IO.raiseError(new UnsupportedOperationException("unused"))
+        def invalidate(id: ClusterId): IO[Unit] = IO.unit
+        def evict(id: ClusterId): IO[Unit] =
+          failEvictFor.get.flatMap { failing =>
+            if failing.contains(id) then IO.raiseError(new RuntimeException(s"evict failed for ${id.value}"))
+            else events.update(_ :+ s"evict:${id.value}")
+          }
+      }
+      snapshots = new GroupSnapshots[IO] {
+        def of(cluster: ClusterId): IO[Option[SnapshotCell[IO, GroupSnapshot]]] = IO.pure(None)
+        def all: IO[List[(ClusterId, SnapshotCell[IO, GroupSnapshot])]] = IO.pure(Nil)
+        def previousOf(cluster: ClusterId): IO[Option[GroupSnapshot]] = IO.pure(None)
+        def requestRefresh(cluster: ClusterId): IO[Boolean] = IO.pure(false)
+        def invalidate(cluster: ClusterId, reason: String): IO[Unit] =
+          events.update(_ :+ s"invalidate:${cluster.value}:$reason")
+      }
+      logger <- FakeStructuredLogger[IO]
+      observed <- ConsumerWiring.watchProfileConnections[IO](profiles, pool, snapshots, logger).use { _ =>
+        for {
+          // 1. Adding a new cluster neither evicts nor invalidates.
+          _ <- state.update(_ + (beta -> profile(beta, "Beta", readOnly = false, "broker-b:9092", 1L)))
+          _ <- emit(ProfileChange.Updated(beta, None, 1L))
+          // 2. Metadata-only change (name + readOnly) neither evicts nor invalidates.
+          _ <- state.update(
+            _.updated(alpha, profile(alpha, "Alpha Renamed", readOnly = true, "broker-a:9092", 2L))
+          )
+          _ <- emit(ProfileChange.Updated(alpha, Some(1L), 2L))
+          // 3. Connection change on alpha evicts admin client first, then invalidates snapshots.
+          _ <- state.update(
+            _.updated(alpha, profile(alpha, "Alpha Renamed", readOnly = true, "broker-a2:9092", 3L))
+          )
+          _ <- emit(ProfileChange.Updated(alpha, Some(2L), 3L))
+          _ <- waitUntil(events.get.map(_.contains("invalidate:alpha:cluster connection updated")))
+          afterConnectionChange <- events.get
+          // 4. Cluster removal evicts admin client without calling snapshots.invalidate.
+          _ <- state.update(_ - beta)
+          _ <- emit(ProfileChange.Removed(beta))
+          _ <- waitUntil(events.get.map(_.contains("evict:beta")))
+          afterRemoval <- events.get
+          // 5. A failing pool.evict is isolated: snapshots still invalidate and watcher stays alive.
+          _ <- failEvictFor.set(Set(alpha))
+          _ <- state.update(
+            _.updated(alpha, profile(alpha, "Alpha Renamed", readOnly = true, "broker-a3:9092", 4L))
+          )
+          _ <- emit(ProfileChange.Updated(alpha, Some(3L), 4L))
+          _ <- waitUntil(events.get.map(_.count(_ == "invalidate:alpha:cluster connection updated") == 2))
+          _ <- failEvictFor.set(Set.empty)
+          _ <- state.set(Map.empty)
+          _ <- emit(ProfileChange.Removed(alpha))
+          _ <- waitUntil(events.get.map(_.count(_ == "evict:alpha") == 2))
+          finalEvents <- events.get
+          done <- Deferred[IO, Unit].flatTap(_.complete(()))
+          _ <- done.get
+        } yield (afterConnectionChange, afterRemoval, finalEvents)
+      }
+      remainingHandlers <- handlers.get.map(_.size)
+      logEntries <- logger.entries
+    } yield observed match {
+      case (afterConnectionChange, afterRemoval, finalEvents) =>
+        assertEquals(
+          afterConnectionChange,
+          List("evict:alpha", "invalidate:alpha:cluster connection updated")
+        )
+        assertEquals(
+          afterRemoval,
+          List("evict:alpha", "invalidate:alpha:cluster connection updated", "evict:beta")
+        )
+        assertEquals(
+          finalEvents,
+          List(
+            "evict:alpha",
+            "invalidate:alpha:cluster connection updated",
+            "evict:beta",
+            "invalidate:alpha:cluster connection updated",
+            "evict:alpha"
+          )
+        )
+        assertEquals(remainingHandlers, 0)
+        assert(
+          logEntries.exists(entry =>
+            entry.level == "warn" && entry.context.get("cluster.id").contains(alpha.value)
+          ),
+          clue = logEntries.map(e => s"${e.level} ${e.context}: ${e.message}").mkString("\n")
+        )
+    }
+  }
 }

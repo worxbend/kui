@@ -65,6 +65,7 @@ object ClusterClientFixture {
       profiles: Map[ClusterId, ClusterProfileDto],
       listFails: Boolean = false,
       profileFails: Boolean = false,
+      failingProfiles: Set[ClusterId] = Set.empty,
       /** `None` means the change stream cannot be opened at all. */
       events: Option[Stream[IO, Byte]] = Some(Stream.never[IO]),
       streamStatus: StatusCode = StatusCode.Ok,
@@ -150,9 +151,10 @@ object ClusterClientFixture {
         }
       else if path.endsWith("/profile") then
         current.profileOverride.getOrElse {
-          if current.profileFails then IO.raiseError(new RuntimeException("connection refused"))
+          val id = ClusterId.unsafe(path.split('/').dropRight(1).last)
+          if current.profileFails || current.failingProfiles.contains(id) then
+            IO.raiseError(new RuntimeException("connection refused"))
           else {
-            val id = ClusterId.unsafe(path.split('/').dropRight(1).last)
             current.profiles.get(id) match {
               case None => IO.pure(ResponseStub.adjust(notFound.noSpaces, StatusCode.NotFound))
               case Some(dto) =>

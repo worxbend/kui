@@ -1,5 +1,7 @@
 package kui.gateway.api.openapi
 
+import java.util.Locale
+
 import cats.data.NonEmptyList
 import cats.syntax.all.*
 import sttp.apispec.openapi.{OpenAPI, Server}
@@ -56,9 +58,10 @@ object OpenApiMerge {
     for {
       ordered <- Right(docs.sortBy(_.service.value))
       _ <- duplicateOperationIds(ordered)
-      tagged <- ordered.traverse(prepared)
+      tagged <- ordered.traverse(doc => prepared(doc).map(endpoints => (doc.service, endpoints)))
+      _ <- duplicateRoutes(tagged)
       document = OpenAPIDocsInterpreter(DocsOptions)
-        .toOpenAPI(tagged.flatten, title, version)
+        .toOpenAPI(tagged.flatMap(_._2), title, version)
         .servers(servers.map(Server(_)))
     } yield document
 
@@ -100,6 +103,48 @@ object OpenApiMerge {
     NonEmptyList
       .fromList(duplicates.map(id => s"the operation id '$id' is claimed by more than one endpoint"))
       .toLeft(())
+  }
+
+  private val PathParamSegment = """\{[^/]+\}""".r
+
+  private def routeKey(endpoint: AnyEndpoint): (String, String) = {
+    val method = endpoint.method.map(_.method.toUpperCase(Locale.ROOT)).getOrElse("*")
+    val pathTemplate = endpoint.showPathTemplate(showQueryParam = None)
+    val normalizedPath = PathParamSegment.replaceAllIn(pathTemplate, "{}")
+    (method, normalizedPath)
+  }
+
+  /** A `(method, public path)` collision fails the *build*, not a request.
+    *
+    * Tapir builds the OpenAPI `paths` map by overwriting any earlier operation on the same method and path,
+    * so two endpoints claiming the same route (even with different `{paramName}` spellings) would otherwise
+    * silently lose one operation in the published document.
+    */
+  private def duplicateRoutes(
+      docs: List[(ServiceId, List[AnyEndpoint])]
+  ): Either[NonEmptyList[String], Unit] = {
+    val entries: List[((String, String), String)] =
+      for {
+        (service, endpoints) <- docs
+        endpoint <- endpoints
+      } yield {
+        val op = endpoint.info.name.getOrElse(endpoint.showShort)
+        routeKey(endpoint) -> s"$op (${service.value})"
+      }
+
+    val collisions: List[String] =
+      entries
+        .groupBy(_._1)
+        .toList
+        .collect {
+          case ((method, path), group) if group.sizeIs > 1 =>
+            val owners = group.map(_._2).sorted.mkString(", ")
+            ((method, path), s"the route '$method $path' is claimed by more than one endpoint: $owners")
+        }
+        .sortBy(_._1)
+        .map(_._2)
+
+    NonEmptyList.fromList(collisions).toLeft(())
   }
 
   /** The named schemas of a merged document, for the disambiguation assertion. */

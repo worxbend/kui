@@ -1,6 +1,6 @@
 package kui.http.principal
 
-import cats.effect.kernel.{Clock, Sync}
+import cats.effect.kernel.{Async, Clock, Sync}
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
 import org.typelevel.otel4s.Attribute
@@ -14,7 +14,8 @@ import sttp.tapir.{header, statusCode, EndpointIO, EndpointInput, EndpointOutput
 
 import kui.contracts.ErrorEnvelope.given
 import kui.contracts.{ErrorEnvelope, KuiEndpoint}
-import kui.observability.{Correlation, MetricNames}
+import kui.http.ErrorInterceptor
+import kui.observability.{Correlation, KuiInterceptors, MetricNames, Telemetry}
 import kui.security.PrincipalError
 
 /** Answering a request that carried no principal header with the same 401 as one that carried a forged one.
@@ -49,6 +50,28 @@ import kui.security.PrincipalError
   * differing in ways invisible from inside any one of them.
   */
 object PrincipalInterceptor {
+
+  /** The full cross-cutting interceptor chain every internal KUI service mounts, outermost first:
+    *
+    *   1. [[KuiInterceptors.serverInterceptors]] — correlation id, OpenTelemetry tracing, and HTTP server
+    *      duration metrics, outermost so missing-principal 401s still carry `correlation.id`, name the server
+    *      span (`kui.<context>.<operation>`), and record `kui.http.server.duration{status=401}`;
+    *   1. [[interceptor]] — ahead of [[ErrorInterceptor]] so a missing `X-Kui-Principal` header becomes the
+    *      same `401 KUI-UNAUTHENTICATED` as a forged one rather than a `400 KUI-VALIDATION`;
+    *   1. [[ErrorInterceptor.interceptors]] — innermost, translating all other decode failures and
+    *      exceptions.
+    */
+  def serviceInterceptors[F[_]: Async](
+      telemetry: Telemetry[F],
+      serviceName: String,
+      rejections: Counter[F, Long],
+      logger: StructuredLogger[F]
+  ): F[List[Interceptor[F]]] =
+    KuiInterceptors
+      .serverInterceptors[F](telemetry, serviceName)
+      .map(instrumentation =>
+        instrumentation ++ (interceptor[F](logger, rejections) :: ErrorInterceptor.interceptors[F](logger))
+      )
 
   /** The interceptor, ready to be placed ahead of the shared error handling. */
   def interceptor[F[_]: Sync](

@@ -75,6 +75,26 @@ final class AppInfoSuite extends FunSuite {
     }
   }
 
+  test("gatewayEndpointsAllCoversAllSixContractObjectsWithUniqueOperationIds") {
+    val expected =
+      InfoEndpoints.all ++
+        AuthEndpoints.all ++
+        CapabilityEndpoints.all ++
+        ClusterOverviewEndpoints.all ++
+        TopicOverviewEndpoints.all ++
+        SearchEndpoints.all
+
+    val actualIds = GatewayEndpoints.all.flatMap(_.info.name)
+    val expectedIds = expected.flatMap(_.info.name)
+
+    assertEquals(GatewayEndpoints.all.size, expected.size)
+    assertEquals(actualIds, expectedIds)
+    assertEquals(actualIds.distinct, actualIds)
+    assert(actualIds.contains("gateway.clusters.overview"), actualIds.mkString(", "))
+    assert(actualIds.contains("gateway.topic.overview"), actualIds.mkString(", "))
+    assert(actualIds.contains("gateway.search"), actualIds.mkString(", "))
+  }
+
   test("theInfoDocumentNamesServiceIdsAndNeverAddresses") {
     // The leak guard, stated at the level of the contract rather than of the route: this endpoint is
     // unauthenticated, so anything in the serialised document is public. `InfoRoutesSuite` asserts the same

@@ -122,9 +122,12 @@ final class AlertsPermissionsSuite extends KuiIOSuite {
       // A grant on the cluster named `alerts` does not — it is not the cluster in the path.
       assertEquals(forbidden(grantedOnAlerts), Left("KUI-FORBIDDEN"))
 
-      // The control: the decorator read the cluster off the `alerts` literal, so it got both backwards.
+      // The control: the decorator falls back to re-splitting the joined path, whose extra segment fails
+      // fixed-segment alignment in `EndpointAuthorization.pathValue` and fails closed — proving the lossy
+      // default still breaks legitimate `%2F` requests on `prod` that `AlertsWiring.permissionsOver`
+      // authorizes cleanly (and no longer mis-authorizes `alerts` either).
       assertEquals(forbidden(controlOnProd), Left("KUI-FORBIDDEN"))
-      assertEquals(controlOnAlerts, Right(()))
+      assertEquals(forbidden(controlOnAlerts), Left("KUI-FORBIDDEN"))
     }
   }
 

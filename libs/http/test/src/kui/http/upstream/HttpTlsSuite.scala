@@ -1,12 +1,13 @@
 package kui.http.upstream
 
+import java.net.InetAddress
 import java.security.KeyStore
 import java.util.Base64
 import javax.net.ssl.{SSLHandshakeException, TrustManagerFactory, X509KeyManager, X509TrustManager}
 
 import scala.concurrent.duration.DurationInt
 
-import cats.effect.IO
+import cats.effect.{IO, Ref}
 import cats.syntax.all.*
 import sttp.client4.{asStringAlways, basicRequest}
 import sttp.model.Uri
@@ -263,6 +264,92 @@ final class HttpTlsSuite extends KuiIOSuite {
 
         get(running.url, config).map(result => assertEquals(result, Right("200:ok"), clue = format.wireName))
       }
+    }
+  }
+
+  test("HttpTls.resource prepares SSLContext once rather than once per pool") {
+    HttpsUpstreamFixture.resource.use { materials =>
+      val config = HttpTlsConfig(
+        Some(materials.truststore(HttpStoreFormat.Pkcs12, inline = false)),
+        Some(materials.keystore(HttpStoreFormat.Pkcs12, inline = false))
+      )
+      for {
+        calls <- Ref.of[IO, Int](0)
+        _ <- HttpTls
+          .resourceWithPrepared[IO](
+            config,
+            UrlPolicy.Dev,
+            InetAddress.getAllByName,
+            HttpTls.Capacity(finite = 2, streaming = 1, queuedPerPool = 2),
+            cfg => calls.update(_ + 1) *> HttpTls.prepared[IO](cfg)
+          )
+          .use(_ => IO.unit)
+        count <- calls.get
+      } yield assertEquals(count, 1)
+    }
+  }
+
+  test(
+    "HttpTls.finiteResource prepares TLS once, serves finite HTTPS requests under cap, and closes cleanly"
+  ) {
+    HttpsUpstreamFixture.server(requireClientCertificate = true).use { running =>
+      val config = HttpTlsConfig(
+        Some(running.materials.truststore(HttpStoreFormat.Pkcs12, inline = false)),
+        Some(running.materials.keystore(HttpStoreFormat.Pkcs12, inline = false))
+      )
+      val target = Uri.unsafeParse(running.url)
+      for {
+        calls <- Ref.of[IO, Int](0)
+        releasedBackend <- HttpTls
+          .finiteResourceWithPrepared[IO](
+            config,
+            UrlPolicy.Dev,
+            InetAddress.getAllByName,
+            maxConcurrent = 2,
+            maxQueued = 1,
+            cfg => calls.update(_ + 1) *> HttpTls.prepared[IO](cfg)
+          )
+          .use { case (backend, slots, owners) =>
+            for {
+              before <- slots
+              responses <- List
+                .fill(3)(basicRequest.get(target).response(asStringAlways).send(backend))
+                .parSequence
+              after <- slots
+              remainingOwners <- owners
+            } yield {
+              assertEquals(before, 2L)
+              assertEquals(responses.map(_.code.code), List(200, 200, 200))
+              assertEquals(responses.map(_.body), List("ok", "ok", "ok"))
+              assertEquals(after, 2L)
+              assertEquals(remainingOwners, 0)
+              backend
+            }
+          }
+        count <- calls.get
+        afterClose <- basicRequest.get(target).send(releasedBackend).attempt
+      } yield {
+        assertEquals(count, 1)
+        assert(afterClose.isLeft, "finiteResource connection pool survived its Resource")
+      }
+    }
+  }
+
+  test("HttpTls.finiteResource rejects invalid capacities and disallowed URLs") {
+    val _ = intercept[IllegalArgumentException](
+      HttpTls.finiteResource[IO](HttpTlsConfig.Default, UrlPolicy.Dev, maxConcurrent = 0)
+    )
+    val _ = intercept[IllegalArgumentException](
+      HttpTls.finiteResource[IO](HttpTlsConfig.Default, UrlPolicy.Dev, maxQueued = -1)
+    )
+
+    HttpTls.finiteResource[IO](HttpTlsConfig.Default, UrlPolicy.Strict, maxConcurrent = 1, maxQueued = 0).use {
+      backend =>
+        basicRequest
+          .get(Uri.unsafeParse("http://127.0.0.1:8080/health"))
+          .send(backend)
+          .attempt
+          .map(result => assertEquals(result.left.toOption, Some(HttpTls.AddressRejected())))
     }
   }
 

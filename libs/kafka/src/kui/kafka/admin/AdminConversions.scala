@@ -109,19 +109,30 @@ object AdminConversions {
 
   /** One entry.
     *
-    * A sensitive entry keeps `isSensitive = true` and `value = None`, always: Kafka sends `null` for the
-    * value of a sensitive setting, and there is no path here that fabricates a placeholder.
+    * A sensitive entry keeps `isSensitive = true` and `value = None`, always, and strips synonym values too:
+    * standard Kafka sends `null` for sensitive values, and enforcing the invariant unconditionally here
+    * guarantees a non-standard broker or proxy cannot leak a secret through either the entry or its synonyms.
     */
-  def configEntry(raw: jadmin.ConfigEntry): ConfigEntry = ConfigEntry(
-    name = raw.name,
-    value = Option(raw.value),
-    source = configSource(raw.source),
-    isSensitive = raw.isSensitive,
-    isReadOnly = raw.isReadOnly,
-    isDefault = raw.isDefault,
-    documentation = Option(raw.documentation).filter(_.nonEmpty),
-    synonyms = Option(raw.synonyms).fold(List.empty[ConfigSynonym])(_.asScala.iterator.map(synonym).toList)
-  )
+  def configEntry(raw: jadmin.ConfigEntry): ConfigEntry = {
+    val sensitive = raw.isSensitive
+    val synonyms = Option(raw.synonyms).fold(List.empty[ConfigSynonym]) { list =>
+      list.asScala.iterator.map { rawSynonym =>
+        val converted = synonym(rawSynonym)
+        if sensitive then converted.copy(value = None) else converted
+      }.toList
+    }
+
+    ConfigEntry(
+      name = raw.name,
+      value = if sensitive then None else Option(raw.value),
+      source = configSource(raw.source),
+      isSensitive = sensitive,
+      isReadOnly = raw.isReadOnly,
+      isDefault = raw.isDefault,
+      documentation = Option(raw.documentation).filter(_.nonEmpty),
+      synonyms = synonyms
+    )
+  }
 
   /** A whole broker configuration, sorted by name. A table that reorders between refreshes is unusable, and
     * Kafka does not promise an order.

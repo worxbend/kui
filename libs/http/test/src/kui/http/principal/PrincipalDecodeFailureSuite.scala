@@ -18,7 +18,7 @@ import kui.contracts.{ErrorEnvelope, KuiEndpoint}
 import kui.http.ErrorInterceptor
 import kui.kernel.error.KuiError
 import kui.kernel.{RoleName, ServiceId, UserName}
-import kui.observability.{ContextKeys, Correlation, MetricNames}
+import kui.observability.{ContextKeys, Correlation, MetricNames, Telemetry}
 import kui.security.*
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -37,6 +37,7 @@ final class PrincipalDecodeFailureSuite extends CatsEffectSuite {
 
   private val securedEndpoint: Endpoint[SignedPrincipal, Option[Int], ErrorEnvelope, String, Any] =
     KuiEndpoint.internal.get
+      .name("listTopics")
       .in("internal" / "v1" / "topics")
       .in(query[Option[Int]]("limit"))
       .out(stringBody)
@@ -166,6 +167,63 @@ final class PrincipalDecodeFailureSuite extends CatsEffectSuite {
           .filter(_.getName == MetricNames.PrincipalRejected)
           .flatMap(_.getLongSumData.getPoints.asScala.toList)
         assertEquals(rejectedPoints, Nil, "a non-principal 400 must not increment kui.principal.rejected")
+      }
+    }
+  }
+
+  test(
+    "serviceInterceptors places PrincipalInterceptor inside KuiInterceptors so missing-principal 401s record server duration, rejection count, and named span with correlation.id"
+  ) {
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      val telemetry = Telemetry.fromProviders(testkit.tracerProvider, testkit.meterProvider)
+      for {
+        meter <- telemetry.meter("kui.topic")
+        counter <- PrincipalVerification.rejectionCounter[IO](meter)
+        logger <- FakeStructuredLogger[IO]
+        secured = new SecuredRoutes[IO](PrincipalCodec.inProcess[IO], Service, counter, logger)
+        interceptors <- PrincipalInterceptor.serviceInterceptors[IO](telemetry, "kui-topic", counter, logger)
+        backend = TapirStubInterpreter(interceptors, BackendStub[IO](summon))
+          .whenServerEndpointRunLogic(
+            secured(securedEndpoint)(_ => limit => s"limit=${limit.getOrElse(0)}".asRight[KuiError].pure[IO])
+          )
+          .backend()
+        response <- basicRequest
+          .get(uri"http://topic/internal/v1/topics")
+          .response(asStringAlways)
+          .send(backend)
+        metrics <- testkit.collectMetrics
+        spans <- testkit.finishedSpans
+      } yield {
+        assertEquals(response.code.code, 401)
+        val env = parse(response.body).flatMap(_.as[ErrorEnvelope]).fold(f => fail(f.toString), identity)
+        assertEquals(env.code, "KUI-UNAUTHENTICATED")
+        val corrId = response.header(Correlation.HeaderName).getOrElse(fail("missing correlation header"))
+        assertEquals(env.correlationId, corrId)
+
+        val statusKey = AttributeKey.longKey(MetricNames.Attr.Status)
+        val serviceKey = AttributeKey.stringKey(MetricNames.Attr.Service)
+        val routeKey = AttributeKey.stringKey(MetricNames.Attr.Route)
+        val durationPoints = metrics
+          .filter(_.getName == MetricNames.HttpServerDuration)
+          .flatMap(_.getHistogramData.getPoints.asScala.toList)
+        assertEquals(durationPoints.size, 1, s"expected 1 server duration point, got: $durationPoints")
+        assertEquals(durationPoints.head.getAttributes.get(statusKey), java.lang.Long.valueOf(401L))
+        assertEquals(durationPoints.head.getAttributes.get(serviceKey), "kui-topic")
+        assertEquals(durationPoints.head.getAttributes.get(routeKey), "/internal/v1/topics")
+
+        val reasonKey = AttributeKey.stringKey(MetricNames.Attr.Reason)
+        val rejectionCounts = metrics
+          .filter(_.getName == MetricNames.PrincipalRejected)
+          .flatMap(_.getLongSumData.getPoints.asScala.toList)
+          .map(point => point.getAttributes.get(reasonKey) -> point.getValue)
+          .toMap
+        assertEquals(rejectionCounts, Map("missing" -> 1L))
+
+        val corrKey = AttributeKey.stringKey(ContextKeys.CorrelationId)
+        val span = spans
+          .find(_.getName == "kui.topic.listTopics")
+          .getOrElse(fail(s"expected named span kui.topic.listTopics in: ${spans.map(_.getName)}"))
+        assertEquals(span.getAttributes.get(corrKey), corrId)
       }
     }
   }

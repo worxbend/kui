@@ -65,4 +65,32 @@ final class IndexHtmlSuite extends FunSuite {
     val decoded = decode[Map[String, String]](jsonText).fold(error => fail(s"$jsonText ($error)"), identity)
     assertEquals(decoded("basePath"), malicious)
   }
+
+  test("controlCharactersHtmlScriptSequencesAndLineSeparatorsAreSafelyEscapedAndRoundTrip") {
+    val withControls = "v1\nline2\r\t\u0000\u001f"
+    val withHtml = "<!--comment-->&</script><script>x"
+    val withSeparators = "a\u2028b\u2029c"
+    val config = BootstrapConfig(withHtml, withSeparators, withControls)
+
+    val rendered = IndexHtml.render(template, config)
+    val marker = s"""type="application/json">"""
+    val start = rendered.indexOf(marker) + marker.length
+    val end = rendered.indexOf("</script>", start)
+    val jsonText = rendered.substring(start, end)
+
+    assert(!jsonText.contains("<!--"), jsonText)
+    assert(!jsonText.contains("-->"), jsonText)
+    assert(!jsonText.contains("</script"), jsonText)
+    assert(!jsonText.contains("<"), jsonText)
+    assert(!jsonText.contains(">"), jsonText)
+    assert(!jsonText.contains("&"), jsonText)
+    assert(!jsonText.contains("\u2028"), jsonText)
+    assert(!jsonText.contains("\u2029"), jsonText)
+    assert(jsonText.forall(ch => ch >= 0x20), s"raw control character found in JSON: $jsonText")
+
+    val decoded = decode[Map[String, String]](jsonText).fold(error => fail(s"$jsonText ($error)"), identity)
+    assertEquals(decoded("basePath"), withHtml)
+    assertEquals(decoded("apiBase"), withSeparators)
+    assertEquals(decoded("buildVersion"), withControls)
+  }
 }

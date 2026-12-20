@@ -14,7 +14,6 @@ import sttp.tapir.server.interceptor.Interceptor
 
 import kui.contracts.ErrorEnvelope
 import kui.contracts.capability.ServiceCapabilities
-import kui.http.ErrorInterceptor
 import kui.http.health.{HealthEndpoints, ReadinessCheck}
 import kui.http.principal.{PrincipalInterceptor, RbacGuard, SecuredRoutes}
 import kui.http.sse.{Sse, SseConfig, SseEvent}
@@ -22,7 +21,7 @@ import kui.kernel.error.KuiError
 import kui.kernel.{CorrelationId, ServiceId}
 import kui.ksql.application.{KsqlService, KsqlUseCases}
 import kui.ksql.contract.{KsqlEndpoints, KsqlStreamEndpoint}
-import kui.observability.{KuiInterceptors, Telemetry}
+import kui.observability.Telemetry
 import kui.security.PrincipalCodec
 
 /** Everything `kui-ksql-service` serves, and the one place a typed failure becomes an HTTP response.
@@ -131,20 +130,15 @@ object KsqlApi {
       KsqlRoutes.stream[F](ksql, secured, instruments, logger, sse)
   }
 
-  /** The cross-cutting chain, outermost first, in the order `libs/http`'s server wants it: principal, then
-    * instrumentation, then error translation innermost.
+  /** The cross-cutting chain, outermost first, composed by [[PrincipalInterceptor.serviceInterceptors]]:
+    * instrumentation, then principal decode failure handling, then error translation innermost.
     */
   def interceptors[F[_]: Async](
       telemetry: Telemetry[F],
       rejections: Counter[F, Long],
       logger: StructuredLogger[F]
   ): F[List[Interceptor[F]]] =
-    KuiInterceptors
-      .serverInterceptors[F](telemetry, ServiceName)
-      .map(instrumentation =>
-        PrincipalInterceptor.interceptor[F](logger, rejections) ::
-          instrumentation ++ ErrorInterceptor.interceptors[F](logger)
-      )
+    PrincipalInterceptor.serviceInterceptors[F](telemetry, ServiceName, rejections, logger)
 
   /** Everything a route needs in order to be verified, authorized and to fail correctly, bundled once. The
     * mechanism is `kui.http.principal.SecuredRoutes`, shared by every service (ADR-020 Amendment 1).

@@ -256,4 +256,41 @@ final class TopicDetailFreshnessSuite extends KuiSuite {
     assertEquals(detail.partitions.map(_.partition.value), List(0, 1, 2))
     assertEquals(detail.partitions.map(_.partition), List(0, 1, 2).map(PartitionId.unsafe))
   }
+
+  test("Fresh.FromSnapshot equals, hashCode, and toString account for failure") {
+    val scrapedAt = Instant.parse("2026-09-04T10:00:00Z")
+    val retryable: TopicError.Unreachable = TopicError.Unreachable("Disconnect", retryable = true)
+    val permanent: TopicError.Unreachable = TopicError.Unreachable("Disconnect", retryable = false)
+
+    val a1 = Fresh.FromSnapshot.of("value", scrapedAt, retryable)
+    val a2 = Fresh.FromSnapshot.of("value", scrapedAt, retryable)
+    val b = Fresh.FromSnapshot.of("value", scrapedAt, permanent)
+    val legacy = Fresh.FromSnapshot("value", scrapedAt, retryable.message)
+
+    assertEquals(a1, a2)
+    assertEquals(a1.hashCode, a2.hashCode)
+    assertNotEquals(a1, b)
+    assertNotEquals(a1, legacy)
+    assertNotEquals(b, legacy)
+    assert(a1.toString.contains("Unreachable(Disconnect,true)"), a1.toString)
+    assert(b.toString.contains("Unreachable(Disconnect,false)"), b.toString)
+    assert(legacy.toString.contains("None"), legacy.toString)
+  }
+
+  test("Fresh.Live and Fresh.FromSnapshot are covariant and support strict equality") {
+    import scala.language.strictEquality
+
+    val scrapedAt = Instant.parse("2026-09-04T10:00:00Z")
+    val liveStr: Fresh.Live[String] = Fresh.Live("orders")
+    val liveCharSeq: Fresh.Live[CharSequence] = liveStr
+    val snapStr: Fresh.FromSnapshot[String] = Fresh.FromSnapshot("orders", scrapedAt, "timeout")
+    val snapCharSeq: Fresh.FromSnapshot[CharSequence] = snapStr
+    val asFreshLive: Fresh[String] = liveStr
+    val asFreshSnap: Fresh[String] = snapStr
+
+    assertEquals(liveCharSeq.value.toString, "orders")
+    assertEquals(snapCharSeq.value.toString, "orders")
+    assert(asFreshLive == Fresh.Live("orders"))
+    assert(asFreshLive != asFreshSnap)
+  }
 }

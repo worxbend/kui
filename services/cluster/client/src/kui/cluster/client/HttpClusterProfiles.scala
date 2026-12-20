@@ -1,10 +1,11 @@
 package kui.cluster.client
 
 import java.util.Locale
+import java.util.concurrent.CancellationException
 
-import scala.concurrent.duration.{DurationLong, FiniteDuration}
+import scala.concurrent.duration.{DurationInt, DurationLong, FiniteDuration}
 
-import cats.effect.kernel.{Async, Clock, Deferred, Ref, Resource}
+import cats.effect.kernel.{Async, Clock, Outcome, Poll, Ref, Resource}
 import cats.effect.std.Semaphore
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
@@ -25,7 +26,7 @@ import kui.http.sse.SseWire
 import kui.http.upstream.UpstreamClient
 import kui.kernel.error.{ErrorCode, FieldError, InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, UserName}
-import kui.observability.{MetricNames, Telemetry}
+import kui.observability.{MetricNames, Telemetry, UpstreamInstrumentation}
 import kui.security.{PrincipalClaims, PrincipalCodec, PrincipalKind, RequestDigest, SignedPrincipal}
 
 /** The HTTP implementation of [[ClusterProfiles]]: the one consumer of the cluster service's profile contract
@@ -151,6 +152,8 @@ object HttpClusterProfiles {
   final private case class State[F[_]](
       profiles: Map[ClusterId, ClusterProfile],
       etags: Map[ClusterId, String],
+      failedClusters: Map[ClusterId, KuiError],
+      listFailed: Option[KuiError],
       handlers: Map[Long, ProfileChange => F[Unit]],
       nextHandler: Long,
       health: ProfileClientHealth,
@@ -160,7 +163,16 @@ object HttpClusterProfiles {
 
   private object State {
     def empty[F[_]]: State[F] =
-      State[F](Map.empty, Map.empty, Map.empty, 0L, ProfileClientHealth.initial, disconnectLogged = false)
+      State[F](
+        Map.empty,
+        Map.empty,
+        Map.empty,
+        None,
+        Map.empty,
+        0L,
+        ProfileClientHealth.initial,
+        disconnectLogged = false
+      )
   }
 
   final private class Impl[F[_]: Async](
@@ -217,14 +229,14 @@ object HttpClusterProfiles {
         case Left(error) =>
           // No removals on a failed listing. This is behaviour 5, and it is the assertion that stops a
           // network blip from tearing down every Kafka client in the process.
-          recordFailure(error) *> logger.debug(
+          recordListFailure(error) *> logger.debug(
             Map("error" -> error.message)
           )("the cluster list could not be read; keeping the last known set")
         case Right(ids) =>
           for {
-            _ <- recordSuccess
-            _ <- ids.toList.traverse_(refreshOne)
+            _ <- ids.toList.sortBy(_.value).traverse_(refreshOne)
             _ <- forgetMissing(ids)
+            _ <- recordListSuccess
           } yield ()
       }
 
@@ -238,18 +250,18 @@ object HttpClusterProfiles {
           // Authoritative 404 KUI-CLUSTER-NOT-FOUND from the cluster service: evict the deleted profile
           // immediately without degrading service health. Non-envelope proxy 404s decode as
           // `UpstreamUnavailable` and stay in the generic failure path below.
-          countFetch("not_found") *> recordSuccess *> forget(id)
+          countFetch("not_found") *> recordClusterSuccess(id) *> forget(id)
 
         case Left(error) =>
-          countFetch("failed") *> recordFailure(error) *> logger.debug(
+          countFetch("failed") *> recordClusterFailure(id, error) *> logger.debug(
             Map("cluster" -> id.value, "error" -> error.message)
           )("a cluster profile could not be read; keeping the last known one")
 
         case Right(ProfileResult.NotModified(_)) =>
-          countFetch("not_modified") *> recordSuccess
+          countFetch("not_modified") *> recordClusterSuccess(id)
 
         case Right(ProfileResult.Current(etag, dto)) =>
-          countFetch("current") *> recordSuccess *> applyProfile(etag, dto)
+          countFetch("current") *> recordClusterSuccess(id) *> applyProfile(etag, dto)
       }
 
     /** Installs a freshly fetched profile and fires `Updated` when its effective settings or version moved.
@@ -298,7 +310,8 @@ object HttpClusterProfiles {
           val gone = current.profiles.keySet.diff(present)
           val updated = current.copy(
             profiles = current.profiles.removedAll(gone),
-            etags = current.etags.removedAll(gone)
+            etags = current.etags.removedAll(gone),
+            failedClusters = current.failedClusters.view.filterKeys(present.contains).toMap
           )
           (updated, gone.toList.sortBy(_.value))
         }
@@ -310,13 +323,15 @@ object HttpClusterProfiles {
     private def revalidateRemoval(id: ClusterId): F[Unit] =
       listClusters.flatMap {
         case Left(error) =>
-          recordFailure(error) *> logger.debug(
+          recordListFailure(error) *> logger.debug(
             Map("cluster" -> id.value, "error" -> error.message)
           )("a cluster removal could not be verified; keeping the last known profile")
         // A version-only ETag may belong to an earlier incarnation. An unconditional fetch is necessary
         // even when the version in the delayed event is older than our cache.
-        case Right(ids) if ids.contains(id) => refreshProfile(id, None)
-        case Right(_) => recordSuccess *> forget(id)
+        case Right(ids) if ids.contains(id) =>
+          refreshProfile(id, None) *> recordListSuccess
+        case Right(_) =>
+          recordClusterSuccess(id) *> recordListSuccess *> forget(id)
       }
 
     /** Drops one cluster after the current listing confirms its absence. */
@@ -324,7 +339,11 @@ object HttpClusterProfiles {
       state
         .modify(current =>
           (
-            current.copy(profiles = current.profiles.removed(id), etags = current.etags.removed(id)),
+            current.copy(
+              profiles = current.profiles.removed(id),
+              etags = current.etags.removed(id),
+              failedClusters = current.failedClusters.removed(id)
+            ),
             current.profiles.contains(id)
           )
         )
@@ -416,8 +435,8 @@ object HttpClusterProfiles {
         interpreter.toSecureRequest(ClusterEndpoints.listClusters, Some(baseUri)).apply(Placeholder).apply(())
       val uri = shape.uri
 
-      sign(shape.method.method, pathOf(uri))
-        .flatMap { token =>
+      sign(shape.method.method, pathOf(uri)).flatMap { token =>
+        val sent =
           basicRequest
             .method(shape.method, uri)
             .header(KuiEndpoint.PrincipalHeader, token.value)
@@ -427,11 +446,17 @@ object HttpClusterProfiles {
             .readTimeout(config.requestTimeout)
             .send(backend)
             .attempt
-        }
-        .map {
-          case Left(failure) => Left(unreachable(failure))
-          case Right(response) => listAnswer(response)
-        }
+            .map {
+              case Left(failure) => Left(unreachable(failure))
+              case Right(response) => listAnswer(response)
+            }
+
+        Async[F].timeoutTo(
+          sent,
+          config.requestTimeout,
+          Async[F].pure(Left(requestTimeoutError))
+        )
+      }
     }
 
     private def listAnswer(response: Response[String]): Either[KuiError, Set[ClusterId]] =
@@ -485,8 +510,8 @@ object HttpClusterProfiles {
     ): F[Either[KuiError, ProfileResult]] = {
       val uri = baseUri.addPath(profilePath(id))
 
-      sign("GET", pathOf(uri))
-        .flatMap { token =>
+      sign("GET", pathOf(uri)).flatMap { token =>
+        val sent =
           basicRequest
             .get(uri)
             .header(KuiEndpoint.PrincipalHeader, token.value)
@@ -497,11 +522,17 @@ object HttpClusterProfiles {
             .readTimeout(config.requestTimeout)
             .send(backend)
             .attempt
-        }
-        .map {
-          case Left(failure) => Left(unreachable(failure))
-          case Right(response) => profileAnswer(response)
-        }
+            .map {
+              case Left(failure) => Left(unreachable(failure))
+              case Right(response) => profileAnswer(response)
+            }
+
+        Async[F].timeoutTo(
+          sent,
+          config.requestTimeout,
+          Async[F].pure(Left(requestTimeoutError))
+        )
+      }
     }
 
     private def profileAnswer(response: Response[String]): Either[KuiError, ProfileResult] =
@@ -568,52 +599,94 @@ object HttpClusterProfiles {
       Stream
         .eval(sign("GET", pathOf(uri)))
         .flatMap { token =>
-          Stream.eval(Ref.of[F, Boolean](false)).flatMap { bodyEntered =>
-            Stream
-              .bracketFull[F, Response[Stream[F, Byte]]] { poll =>
-                poll(openStreamResponse(uri, token))
-              } { (response, _) =>
-                bodyEntered.get.flatMap { entered =>
-                  if entered then Async[F].unit
-                  else releaseUnenteredBody(response.body)
-                }
+          val openStreamResource =
+            Resource.makeFull[F, (Response[Stream[F, Byte]], Ref[F, Boolean])] { poll =>
+              Ref.of[F, Boolean](false).flatMap { bodyEntered =>
+                openStreamResponse(poll, uri, token).map(response => (response, bodyEntered))
               }
-              .flatMap { response =>
-                if isValidEventStream(response) then
-                  Stream
-                    .bracket(
-                      Async[F].uncancelable { _ =>
-                        opened.set(true) *> subscribed(true)
-                      }
-                    )(_ => subscribed(false))
-                    .flatMap { _ =>
-                      response.body
-                        .onFinalize(bodyEntered.set(true))
-                        .through(SseWire.parseBounded())
+            } { case (response, bodyEntered) =>
+              bodyEntered.get.flatMap { entered =>
+                if entered then Async[F].unit
+                else releaseUnenteredBody(response.body)
+              }
+            }
+
+          Stream
+            .resource(openStreamResource)
+            .flatMap { case (response, bodyEntered) =>
+              if isValidEventStream(response) then
+                Stream
+                  .bracket(
+                    Async[F].uncancelable { _ =>
+                      opened.set(true) *> subscribed(true)
                     }
-                else
-                  Stream.eval(drainUnexpectedBody(response.body, bodyEntered)) >>
-                    Stream.raiseError[F](unexpectedStreamError(response))
-              }
-          }
+                  )(_ => subscribed(false))
+                  .flatMap { _ =>
+                    response.body
+                      .onFinalize(bodyEntered.set(true))
+                      .through(SseWire.parseBounded())
+                  }
+              else
+                Stream.eval(drainUnexpectedBody(response.body, bodyEntered)) >>
+                  Stream.raiseError[F](unexpectedStreamError(response))
+            }
         }
     }
 
     private def openStreamResponse(
+        poll: Poll[F],
         uri: Uri,
         token: SignedPrincipal
-    ): F[Response[Stream[F, Byte]]] =
-      Async[F].timeoutTo(
-        basicRequest
-          .get(uri)
-          .header(KuiEndpoint.PrincipalHeader, token.value)
-          .followRedirects(false)
-          .readTimeout(config.requestTimeout)
-          .response(asStreamAlwaysUnsafe(Fs2Streams[F]))
-          .send(backend),
-        config.requestTimeout,
-        Async[F].raiseError(StreamOpenTimeout(config.requestTimeout))
-      )
+    ): F[Response[Stream[F, Byte]]] = {
+      val send = basicRequest
+        .get(uri)
+        .header(KuiEndpoint.PrincipalHeader, token.value)
+        .followRedirects(false)
+        .readTimeout(config.requestTimeout)
+        .response(asStreamAlwaysUnsafe(Fs2Streams[F]))
+        .send(backend)
+
+      Async[F]
+        .start(Async[F].defer(send))
+        .flatMap { sendFiber =>
+          def cleanupSend: F[Unit] =
+            sendFiber.cancel *> sendFiber.join.flatMap {
+              case Outcome.Succeeded(fa) => fa.flatMap(response => releaseUnenteredBody(response.body))
+              case Outcome.Errored(_) | Outcome.Canceled() => Async[F].unit
+            }
+
+          poll(Async[F].racePair(sendFiber.join, Async[F].sleep(config.requestTimeout)))
+            .onCancel(cleanupSend)
+            .flatMap {
+              case Left((joinOutcome, timerFiber)) =>
+                timerFiber.cancel *> (joinOutcome match {
+                  case Outcome.Succeeded(fa) =>
+                    fa.flatMap {
+                      case Outcome.Succeeded(fb) => fb
+                      case Outcome.Errored(error) => Async[F].raiseError(error)
+                      case Outcome.Canceled() =>
+                        poll(Async[F].canceled) *> Async[F].raiseError(
+                          new CancellationException("stream open canceled")
+                        )
+                    }
+                  case Outcome.Errored(error) => Async[F].raiseError(error)
+                  case Outcome.Canceled() =>
+                    poll(Async[F].canceled) *> Async[F].raiseError(
+                      new CancellationException("stream open canceled")
+                    )
+                })
+              case Right((joinFiber, _)) =>
+                joinFiber.cancel *> cleanupSend *> Async[F].raiseError(
+                  StreamOpenTimeout(config.requestTimeout)
+                )
+            }
+        }
+        .adaptError {
+          case timeout: StreamOpenTimeout => timeout
+          case error if UpstreamInstrumentation.isTimeoutCause(error) =>
+            StreamOpenTimeout(config.requestTimeout)
+        }
+    }
 
     private def isValidEventStream(response: Response[?]): Boolean =
       response.code == StatusCode.Ok &&
@@ -676,29 +749,84 @@ object HttpClusterProfiles {
     // Health, handlers and jitter
     // -------------------------------------------------------------------------------------------
 
-    private def recordSuccess: F[Unit] =
+    private def recordListSuccess: F[Unit] =
       Clock[F].realTimeInstant.flatMap(now =>
-        state.update(current =>
-          current.copy(health =
-            current.health.copy(lastSuccessAt = Some(now), lastError = None, failingSince = None)
+        state.update { current =>
+          val remaining = activeError(None, current.failedClusters, current.health.lastError)
+          current.copy(
+            listFailed = None,
+            health = remaining match {
+              case None =>
+                current.health.copy(lastSuccessAt = Some(now), lastError = None, failingSince = None)
+              case Some(error) =>
+                current.health.copy(
+                  lastSuccessAt = Some(now),
+                  lastError = Some(error),
+                  failingSince = current.health.failingSince.orElse(Some(now))
+                )
+            }
           )
-        )
+        }
+      )
+
+    private def recordClusterSuccess(id: ClusterId): F[Unit] =
+      Clock[F].realTimeInstant.flatMap(now =>
+        state.update { current =>
+          val remainingFailed = current.failedClusters.removed(id)
+          val remaining = activeError(current.listFailed, remainingFailed, current.health.lastError)
+          current.copy(
+            failedClusters = remainingFailed,
+            health = remaining match {
+              case None =>
+                current.health.copy(lastSuccessAt = Some(now), lastError = None, failingSince = None)
+              case Some(error) =>
+                current.health.copy(
+                  lastSuccessAt = Some(now),
+                  lastError = Some(error),
+                  failingSince = current.health.failingSince.orElse(Some(now))
+                )
+            }
+          )
+        }
       )
 
     /** `failingSince` is sticky: it is set on the first failure of a run and left alone by every failure
       * after it, because the question it answers is "how long has this been broken".
       */
-    private def recordFailure(error: KuiError): F[Unit] =
+    private def recordListFailure(error: KuiError): F[Unit] =
       Clock[F].realTimeInstant.flatMap(now =>
         state.update(current =>
-          current.copy(health =
-            current.health.copy(
+          current.copy(
+            listFailed = Some(error),
+            health = current.health.copy(
               lastError = Some(error),
               failingSince = current.health.failingSince.orElse(Some(now))
             )
           )
         )
       )
+
+    private def recordClusterFailure(id: ClusterId, error: KuiError): F[Unit] =
+      Clock[F].realTimeInstant.flatMap(now =>
+        state.update(current =>
+          current.copy(
+            failedClusters = current.failedClusters.updated(id, error),
+            health = current.health.copy(
+              lastError = Some(error),
+              failingSince = current.health.failingSince.orElse(Some(now))
+            )
+          )
+        )
+      )
+
+    private def activeError(
+        listFailed: Option[KuiError],
+        failedClusters: Map[ClusterId, KuiError],
+        currentLastError: Option[KuiError]
+    ): Option[KuiError] = {
+      val active = listFailed.toList ++ failedClusters.toList.sortBy(_._1.value).map(_._2)
+      currentLastError.filter(active.contains).orElse(active.headOption)
+    }
 
     /** A consumer's bad callback degrades that consumer, not this client and not the other handlers. */
     private def fire(change: ProfileChange): F[Unit] =
@@ -729,7 +857,11 @@ object HttpClusterProfiles {
     private def unreachable(failure: Throwable): KuiError =
       if UpstreamClient.isResponseLimitCause(failure) || UpstreamClient.isResponseLimitFailure(failure) then
         responseLimitError
+      else if UpstreamInstrumentation.isTimeoutCause(failure) then requestTimeoutError
       else InfrastructureError.Unreachable(ServiceName, UpstreamClient.safeFailureCause(failure))
+
+    private def requestTimeoutError: KuiError =
+      InfrastructureError.Timeout(ServiceName, config.requestTimeout.toMillis)
 
     private val responseLimitError: KuiError =
       InfrastructureError.Unreachable(ServiceName, "response exceeded its configured size limit")
@@ -762,17 +894,18 @@ object HttpClusterProfiles {
       extends RuntimeException(s"opening the cluster change stream timed out after $timeout")
       with scala.util.control.NoStackTrace
 
-  /** Enters and cancels a streaming response body whose normal consumer was never entered (for example
-    * because cancellation landed right after `send(backend)` returned) so its underlying transport slot is
-    * released without hanging on an infinite SSE stream. Synchronizes fiber entry via a `Deferred` latch and
-    * bounds consumption to a single `pull.uncons1` step before cancelling so transport finalizers always run.
+  /** Bounded grace window for closing an unconsumed unsafe streaming response body before abandoning reads.
+    */
+  private val CloseUnconsumedTimeout: FiniteDuration = 100.milliseconds
+
+  /** Enters and closes a streaming response body whose normal consumer was never entered (for example because
+    * timeout or cancellation landed right as `send(backend)` returned) so its underlying transport slot is
+    * released without hanging on an infinite SSE stream.
     */
   private[client] def releaseUnenteredBody[F[_]: Async](body: Stream[F, Byte]): F[Unit] =
-    Deferred[F, Unit]
-      .flatMap { entered =>
-        (entered.complete(()).void >> body.pull.uncons1.void.stream.compile.drain.attempt.void).start
-          .flatMap(fiber => entered.get >> Async[F].cede >> fiber.cancel)
-      }
+    Async[F]
+      .defer(body.take(1).compile.drain)
+      .timeoutTo(CloseUnconsumedTimeout, Async[F].unit)
       .attempt
       .void
 

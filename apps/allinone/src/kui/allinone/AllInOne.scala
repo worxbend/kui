@@ -1,13 +1,14 @@
 package kui.allinone
 
-import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.concurrent.duration.FiniteDuration
 
 import cats.effect.kernel.Clock
 import cats.effect.{ExitCode, IO, IOApp, Resource}
+import org.typelevel.log4cats.StructuredLogger
 
 import kui.config.{ConfigErrors, KuiConfig, KuiConfigSource, UrlPolicy}
-import kui.http.KuiServer
-import kui.observability.{KuiLogger, LogbackSelection, Telemetry}
+import kui.http.{KuiServer, ServiceMain}
+import kui.observability.Telemetry
 
 /** The all-in-one process: the whole product on one port.
   *
@@ -54,7 +55,7 @@ object AllInOne extends IOApp {
     * gateway *and* by a service at the same time, so cutting it off strands the same work two layers of the
     * product were in the middle of, and the number should not be the smaller of the two.
     */
-  val DrainTimeout: FiniteDuration = 15.seconds
+  val DrainTimeout: FiniteDuration = ServiceMain.DrainTimeout
 
   def run(args: List[String]): IO[ExitCode] =
     IO.delay(sys.env).flatMap { environment =>
@@ -95,24 +96,37 @@ object AllInOne extends IOApp {
     server(config, policy).useForever.as(ExitCode.Success)
 
   private def server(config: AllInOneConfig, policy: UrlPolicy): Resource[IO, KuiServer.ServerBinding] =
+    ServiceMain.serve(ServiceName, config.server, config.telemetry, DrainTimeout) {
+      (telemetry, tracedLogger) =>
+        wireServing(config, policy, telemetry, tracedLogger)
+    }
+
+  private[allinone] def serverWithTelemetry(
+      config: AllInOneConfig,
+      policy: UrlPolicy,
+      telemetry: Telemetry[IO],
+      logger: StructuredLogger[IO],
+      drainTimeout: FiniteDuration = DrainTimeout
+  ): Resource[IO, KuiServer.ServerBinding] =
+    ServiceMain.serveWithTelemetry(ServiceName, config.server, telemetry, logger, drainTimeout) {
+      (tel, tracedLogger) =>
+        wireServing(config, policy, tel, tracedLogger)
+    }
+
+  private def wireServing(
+      config: AllInOneConfig,
+      policy: UrlPolicy,
+      telemetry: Telemetry[IO],
+      tracedLogger: StructuredLogger[IO]
+  ): Resource[IO, ServiceMain.Serving] =
     for {
-      _ <- Resource.eval(LogbackSelection[IO](config.telemetry.logFormat))
-      logger <- Resource.eval(KuiLogger.make[IO](ServiceName))
       startedAt <- Resource.eval(Clock[IO].realTimeInstant)
-      telemetry <- Telemetry.resource[IO](ServiceName, config.telemetry)
-      gateway <- AllInOneWiring.resource[IO](config, telemetry, logger, Some(policy))
+      gateway <- AllInOneWiring.resource[IO](config, telemetry, tracedLogger, Some(policy))
       // Logged after wiring rather than before it, because the list of services this build actually
       // contains is a property of the wiring and not of the configuration — in this shape there is no
       // configured list to read, which is the whole point.
-      _ <- Resource.eval(AllInOneWiring.startupLog[IO](logger, config, startedAt))
-      binding <- KuiServer.resource[IO](
-        config.server,
-        gateway.routes,
-        gateway.interceptors,
-        logger,
-        DrainTimeout
-      )
-    } yield binding
+      _ <- Resource.eval(AllInOneWiring.startupLog[IO](tracedLogger, config, startedAt))
+    } yield ServiceMain.Serving(gateway.routes, gateway.interceptors)
 
   /** Every problem at once, on standard error, with a non-zero exit.
     *
@@ -122,8 +136,8 @@ object AllInOne extends IOApp {
     * format was going to be.
     */
   private def configProblems(errors: ConfigErrors): String =
-    s"$ServiceName cannot start; the configuration has problems:\n${errors.render}"
+    ServiceMain.configProblems(ServiceName, errors)
 
   private def refuseToStart(message: String): IO[ExitCode] =
-    IO.consoleForIO.errorln(message).as(ExitCode.Error)
+    ServiceMain.refuseToStart(message)
 }

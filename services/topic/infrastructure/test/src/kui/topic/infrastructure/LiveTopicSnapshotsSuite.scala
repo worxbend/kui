@@ -169,6 +169,27 @@ final class LiveTopicSnapshotsSuite extends KuiIOSuite {
       LiveTopicSnapshots.asKuiError(TopicError.Forbidden("TopicAuthorization")),
       ApplicationError.Forbidden("KUI is not authorized: TopicAuthorization")
     )
+    val notFound = TopicError.NotFound(orders)
+    val clusterNotFound = TopicError.ClusterNotFound(cluster)
+    val alreadyExists = TopicError.AlreadyExists(orders)
+    val rejected = TopicError.Rejected("refused")
+
+    assertEquals(
+      LiveTopicSnapshots.asKuiError(notFound),
+      InfrastructureError.Unreachable("kafka", notFound.message)
+    )
+    assertEquals(
+      LiveTopicSnapshots.asKuiError(clusterNotFound),
+      InfrastructureError.Unreachable("kafka", clusterNotFound.message)
+    )
+    assertEquals(
+      LiveTopicSnapshots.asKuiError(alreadyExists),
+      InfrastructureError.Unreachable("kafka", alreadyExists.message)
+    )
+    assertEquals(
+      LiveTopicSnapshots.asKuiError(rejected),
+      InfrastructureError.Unreachable("kafka", rejected.message)
+    )
   }
 
   test("scrapeTimeout cancels a hung scrape, fails with SnapshotLoadFailure(Timeout), and keeps previous") {

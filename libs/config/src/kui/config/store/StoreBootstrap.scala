@@ -1,11 +1,9 @@
 package kui.config.store
 
-import javax.net.ssl.SSLException
-import javax.security.sasl.SaslException
-
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
+import cats.data.EitherT
 import cats.effect.Async
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
@@ -13,17 +11,12 @@ import fs2.kafka.KafkaAdminClient
 import org.apache.kafka.clients.admin.NewTopic
 import org.apache.kafka.common.config.ConfigResource
 import org.apache.kafka.common.errors.{
-  AuthenticationException,
   ClusterAuthorizationException,
-  DisconnectException,
-  SaslAuthenticationException,
-  SslAuthenticationException,
-  TimeoutException as KafkaTimeoutException,
   TopicAuthorizationException,
   TopicExistsException,
   UnknownTopicOrPartitionException
 }
-import org.typelevel.log4cats.LoggerFactory
+import org.typelevel.log4cats.{Logger, LoggerFactory}
 
 import kui.config.StoreConfig
 
@@ -80,13 +73,7 @@ object StoreBootstrap {
     new BootstrapAdmin[F] {
 
       def describeTopic(name: String): F[Option[TopicShape]] =
-        admin
-          .describeTopics(List(name))
-          .map(_.get(name).map(TopicShape.of))
-          .recover {
-            // A topic that is not there is the normal first-start case, not a failure.
-            case error if hasCause[UnknownTopicOrPartitionException](error) => None
-          }
+        admin.describeTopics(List(name)).map(_.get(name).map(TopicShape.of))
 
       def createTopic(topic: StoreTopic, replicationFactor: Short): F[Unit] =
         admin.createTopic(
@@ -133,86 +120,23 @@ object StoreBootstrap {
     val logger = LoggerFactory[F].getLogger
     val wanted = topics.managedNow
 
-    def describe(names: List[String]): F[Either[StoreError, Map[String, TopicShape]]] =
-      names
-        .traverse(name =>
-          admin
-            .describeTopic(name)
-            .recover {
-              // A topic that is not there is the normal first-start case, not a failure.
-              case error if hasCause[UnknownTopicOrPartitionException](error) => None
-            }
-            .attempt
-            .map {
-              case Right(Some(shape)) => Right(List(name -> shape))
-              case Right(None) => Right(Nil)
-              case Left(error) => Left(classify(error, bootstrapServers))
-            }
-        )
-        .map(_.sequence.map(_.flatten.toMap))
-
-    /* Waits for topics this process has just created to become describable.
-     *
-     * Before this existed the symptom was a start-up failure that blamed the broker. The describe after a
-     * create found nothing, `validate` then asked `describeConfigs` about a topic no broker would admit to,
-     * and `classify`'s catch-all rendered the resulting `UnknownTopicOrPartitionException` as
-     * `Unreachable(bootstrapServers, ...)` — so KUI refused to start against a healthy cluster, citing a
-     * connection problem, over a topic it had itself created microseconds earlier.
-     *
-     * It is entered only after a create. A *first* describe that finds nothing is the ordinary first-start
-     * case and must not pay five seconds for it.
-     */
-    def awaitVisible(remaining: Int): F[Either[StoreError, Map[String, TopicShape]]] =
-      describe(wanted.map(_.name)).flatMap {
-        case Right(shapes) if wanted.exists(topic => !shapes.contains(topic.name)) =>
-          if remaining > 0 then Async[F].sleep(VisibilityDelay) *> awaitVisible(remaining - 1)
-          else Async[F].pure(Left(topicsNotSettled(bootstrapServers)))
-        case settled => Async[F].pure(settled)
-      }
-
-    val run: F[Either[StoreError, Unit]] =
+    val run: F[Either[StoreError, Unit]] = (
       for {
-        existing <- describe(wanted.map(_.name))
-        result <- existing match {
-          case Left(error) =>
-            logger.error(s"${error.code.wire}: ${error.message}").as(Left(error))
-          case Right(found) =>
-            for {
-              created <- wanted.filterNot(topic => found.contains(topic.name)).traverse { topic =>
-                create(admin, topic, replicationFactor, bootstrapServers).flatTap {
-                  case Right(()) =>
-                    logger.info(
-                      s"store topic created: topic=${topic.name} partitions=${topic.partitions} " +
-                        s"replicationFactor=$replicationFactor"
-                    )
-                  case Left(_) => Async[F].unit
-                }
-              }
-              // Re-describe after creating. A concurrent replica may have won the race, and the topic that
-              // now exists is not necessarily the one this replica asked for. `awaitVisible` rather than a
-              // bare `describe`, because a create is not a promise that the next describe will answer.
-              afterCreate <-
-                if created.exists(_.isLeft) then
-                  Async[F].pure(
-                    created
-                      .collectFirst { case Left(error) =>
-                        Left(error)
-                      }
-                      .getOrElse(Right(Map.empty[String, TopicShape]))
-                  )
-                else if created.isEmpty then Async[F].pure(Right(found))
-                else awaitVisible(VisibilityAttempts)
-              validated <- afterCreate match {
-                case Left(error) => Async[F].pure(Left(error))
-                case Right(shapes) => validate(admin, wanted, shapes, replicationFactor, bootstrapServers)
-              }
-              _ <- validated match {
-                case Right(_) => logger.info(s"store topics validated: ${wanted.map(_.name).mkString(", ")}")
-                case Left(error) => logger.error(s"${error.code.wire}: ${error.message}")
-              }
-            } yield validated
-        }
-      } yield result
+        existing <- EitherT(describeTopics(admin, wanted.map(_.name), bootstrapServers))
+        missing = wanted.filterNot(topic => existing.contains(topic.name))
+        _ <- EitherT(createMissingTopics(admin, missing, replicationFactor, bootstrapServers, logger))
+        // Re-describe after creating. A concurrent replica may have won the race, and the topic that
+        // now exists is not necessarily the one this replica asked for. `awaitTopicsVisible` rather than
+        // a bare `describeTopics`, because a create is not a promise that the next describe will answer.
+        shapes <-
+          if missing.isEmpty then EitherT.rightT[F, StoreError](existing)
+          else EitherT(awaitTopicsVisible(admin, wanted, bootstrapServers, VisibilityAttempts))
+        _ <- EitherT(validate(admin, wanted, shapes, replicationFactor, bootstrapServers))
+      } yield ()
+    ).value.flatTap {
+      case Right(()) => logger.info(s"store topics validated: ${wanted.map(_.name).mkString(", ")}")
+      case Left(error) => logger.error(s"${error.code.wire}: ${error.message}")
+    }
 
     run.timeoutTo(
       timeout, {
@@ -221,6 +145,74 @@ object StoreBootstrap {
       }
     )
   }
+
+  private def describeTopics[F[_]: Async](
+      admin: BootstrapAdmin[F],
+      names: List[String],
+      bootstrapServers: String
+  ): F[Either[StoreError, Map[String, TopicShape]]] =
+    names
+      .traverse(name =>
+        admin
+          .describeTopic(name)
+          .recover {
+            // A topic that is not there is the normal first-start case, not a failure.
+            case error if hasCause[UnknownTopicOrPartitionException](error) => None
+          }
+          .attempt
+          .map {
+            case Right(Some(shape)) => Right(List(name -> shape))
+            case Right(None) => Right(Nil)
+            case Left(error) => Left(classify(error, bootstrapServers))
+          }
+      )
+      .map(_.sequence.map(_.flatten.toMap))
+
+  private def createMissingTopics[F[_]: Async](
+      admin: BootstrapAdmin[F],
+      missing: List[StoreTopic],
+      replicationFactor: Short,
+      bootstrapServers: String,
+      logger: Logger[F]
+  ): F[Either[StoreError, Unit]] =
+    missing
+      .traverse { topic =>
+        create(admin, topic, replicationFactor, bootstrapServers).flatTap {
+          case Right(()) =>
+            logger.info(
+              s"store topic created: topic=${topic.name} partitions=${topic.partitions} " +
+                s"replicationFactor=$replicationFactor"
+            )
+          case Left(_) => Async[F].unit
+        }
+      }
+      .map(_.sequence.void)
+
+  /* Waits for topics this process has just created to become describable.
+   *
+   * Before this existed the symptom was a start-up failure that blamed the broker. The describe after a
+   * create found nothing, `validate` then asked `describeConfigs` about a topic no broker would admit to,
+   * and `classify`'s catch-all rendered the resulting `UnknownTopicOrPartitionException` as
+   * `Unreachable(bootstrapServers, ...)` — so KUI refused to start against a healthy cluster, citing a
+   * connection problem, over a topic it had itself created microseconds earlier.
+   *
+   * It is entered only after a create. A *first* describe that finds nothing is the ordinary first-start
+   * case and must not pay five seconds for it.
+   */
+  private def awaitTopicsVisible[F[_]: Async](
+      admin: BootstrapAdmin[F],
+      wanted: List[StoreTopic],
+      bootstrapServers: String,
+      remaining: Int
+  ): F[Either[StoreError, Map[String, TopicShape]]] =
+    describeTopics(admin, wanted.map(_.name), bootstrapServers).flatMap {
+      case Right(shapes) if wanted.exists(topic => !shapes.contains(topic.name)) =>
+        if remaining > 0 then
+          Async[F].sleep(VisibilityDelay) *>
+            awaitTopicsVisible(admin, wanted, bootstrapServers, remaining - 1)
+        else Async[F].pure(Left(topicsNotSettled(bootstrapServers)))
+      case settled => Async[F].pure(settled)
+    }
 
   /** Creates one topic. A concurrent `TopicExistsException` is a success: two KUI replicas starting together
     * is the normal case, not a race anybody has to lose.
@@ -348,7 +340,7 @@ object StoreBootstrap {
       .causeChain(error)
       .collectFirst {
         case _: UnknownTopicOrPartitionException =>
-          // Reached only when `awaitVisible` has already given up, so this is no longer the ordinary
+          // Reached only when `awaitTopicsVisible` has already given up, so this is no longer the ordinary
           // just-created race. Naming it is the point: the catch-all below would render it as a connection
           // failure, and an operator sent to check the network over a metadata-propagation problem is an
           // operator who stops believing the diagnosis.
@@ -365,24 +357,18 @@ object StoreBootstrap {
             "KUI's principal is not authorized on the store cluster; grant Create and Describe on the " +
               "__kui_* topics as described in docs/operations/metadata-store.md §4.1"
           )
-        case _: SaslAuthenticationException | _: SslAuthenticationException | _: AuthenticationException |
-            _: SaslException | _: SSLException =>
-          StoreError.Unreachable(bootstrapServers, "authentication failed")
-        case _: KafkaTimeoutException | _: java.util.concurrent.TimeoutException =>
-          StoreError.Unreachable(bootstrapServers, "connection timed out")
-        case _: DisconnectException | _: java.net.ConnectException =>
-          StoreError.Unreachable(bootstrapServers, "connection refused")
       }
-      .getOrElse(
+      .getOrElse {
+        val reason = StoreHealthRef.classify(error)
         // The class name, not the message: a client's exception message routinely carries hosts, ports
         // and occasionally a rendered property map.
         //
         // There is no `NonFatal` guard and no rethrow, because there is nothing left to guard against:
         // every caller reaches this through cats-effect's `attempt`, which does not hand over a fatal
         // error — those go to the runtime's uncaught-error handler and never become a value here.
-        StoreError.Unreachable(
-          bootstrapServers,
-          s"the admin client failed with ${error.getClass.getSimpleName}"
-        )
-      )
+        val detail =
+          if reason != "unknown" then reason
+          else s"the admin client failed with ${error.getClass.getSimpleName}"
+        StoreError.Unreachable(bootstrapServers, detail)
+      }
 }

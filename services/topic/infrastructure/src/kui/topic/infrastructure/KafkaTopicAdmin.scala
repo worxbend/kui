@@ -16,11 +16,7 @@ import org.apache.kafka.clients.admin.{
   TopicDescription
 }
 import org.apache.kafka.common.config.{ConfigException, ConfigResource}
-import org.apache.kafka.common.errors.{
-  SaslAuthenticationException,
-  SslAuthenticationException,
-  TimeoutException
-}
+import org.apache.kafka.common.errors.{AuthenticationException, TimeoutException}
 import org.apache.kafka.common.{Node, TopicCollection, TopicPartition, TopicPartitionInfo}
 import org.typelevel.log4cats.StructuredLogger
 
@@ -169,11 +165,29 @@ final class KafkaTopicAdmin[F[_]: Async](
   // ---------------------------------------------------------------------------------- Kafka calls
 
   private def listTopics(connection: ClusterConnection): F[Map[TopicName, Boolean]] =
-    pool.run(connection, "listTopics") { admin =>
-      KafkaFutures
-        .fromFuture(Async[F].delay(admin.listTopics(new ListTopicsOptions().listInternal(true)).listings()))
-        .map(_.asScala.iterator.map(listing => TopicName.unsafe(listing.name) -> listing.isInternal).toMap)
-    }
+    pool
+      .run(connection, "listTopics") { admin =>
+        KafkaFutures
+          .fromFuture(Async[F].delay(admin.listTopics(new ListTopicsOptions().listInternal(true)).listings()))
+          .map(_.asScala.toList)
+      }
+      .flatMap { listings =>
+        val valid = Map.newBuilder[TopicName, Boolean]
+        val malformed = List.newBuilder[Option[String]]
+        listings.foreach { listing =>
+          val rawName = Option(listing).flatMap(entry => Option(entry.name))
+          rawName.flatMap(TopicName.from(_).toOption) match {
+            case Some(name) =>
+              val _ = valid.addOne(name -> listing.isInternal)
+            case None =>
+              val _ = malformed.addOne(rawName)
+          }
+        }
+        val result = valid.result()
+        val dropped = malformed.result()
+        if dropped.isEmpty then result.pure[F]
+        else warnMalformedTopicNames(connection.id, "listTopics", dropped).as(result)
+      }
 
   /** Every topic, one future each, so that a topic KUI may not describe becomes a row in `incomplete` rather
     * than the failure of the whole list.
@@ -197,18 +211,24 @@ final class KafkaTopicAdmin[F[_]: Async](
                 admin.describeTopics(TopicCollection.ofTopicNames(batch.map(_.value).asJava))
               Option(result.topicNameValues).map(_.asScala.toList).getOrElse(Nil)
             } { (raw, future) =>
-              KafkaFutures
-                .fromFuture(Async[F].pure(future))
-                .map(description => Option(TopicName.unsafe(raw) -> description))
-                .handleErrorWith { failure =>
-                  if KafkaErrorMapper.suppressible(failure).isDefined then
-                    logger
-                      .debug(KafkaFutures.unwrap(failure))(
-                        s"topic '$raw' could not be described and is reported as incomplete"
-                      )
-                      .as(None)
-                  else Async[F].raiseError(failure)
-                }
+              parseTopicName(raw) match {
+                case Some(name) =>
+                  KafkaFutures
+                    .fromFuture(Async[F].pure(future))
+                    .map(description => Option(name -> description))
+                    .handleErrorWith { failure =>
+                      if KafkaErrorMapper.suppressible(failure).isDefined then
+                        logger
+                          .debug(KafkaFutures.unwrap(failure))(
+                            s"topic '${name.value}' could not be described and is reported as incomplete"
+                          )
+                          .as(None)
+                      else Async[F].raiseError(failure)
+                    }
+                case None =>
+                  warnMalformedTopicNames(connection.id, "describeTopics", List(Option(raw)))
+                    .as(Option.empty[(TopicName, TopicDescription)])
+              }
             }
           }
         }
@@ -418,18 +438,25 @@ final class KafkaTopicAdmin[F[_]: Async](
                 val result = admin.describeConfigs(resources.asJava, new DescribeConfigsOptions())
                 Option(result.values).map(_.asScala.toList).getOrElse(Nil)
               } { (resource, future) =>
-                KafkaFutures
-                  .fromFuture(Async[F].pure(future))
-                  .map(config => cleanupPolicyOf(config).map(TopicName.unsafe(resource.name) -> _))
-                  .handleErrorWith { failure =>
-                    if KafkaAdminSupport.isReconnectOrTimeout(failure) then Async[F].raiseError(failure)
-                    else
-                      logger
-                        .debug(KafkaFutures.unwrap(failure))(
-                          s"the cleanup policy of '${resource.name}' could not be read; its row reports none"
-                        )
-                        .as(None)
-                  }
+                val rawName = Option(resource).flatMap(r => Option(r.name))
+                rawName.flatMap(TopicName.from(_).toOption) match {
+                  case Some(name) =>
+                    KafkaFutures
+                      .fromFuture(Async[F].pure(future))
+                      .map(config => cleanupPolicyOf(config).map(name -> _))
+                      .handleErrorWith { failure =>
+                        if KafkaAdminSupport.isReconnectOrTimeout(failure) then Async[F].raiseError(failure)
+                        else
+                          logger
+                            .debug(KafkaFutures.unwrap(failure))(
+                              s"the cleanup policy of '${name.value}' could not be read; its row reports none"
+                            )
+                            .as(None)
+                      }
+                  case None =>
+                    warnMalformedTopicNames(connection.id, "describeConfigs.batch", List(rawName))
+                      .as(Option.empty[(TopicName, String)])
+                }
               }
             }
             .map(_.flatten),
@@ -471,6 +498,21 @@ final class KafkaTopicAdmin[F[_]: Async](
           "partition" -> warning.partitionId.toString
         )
       )(s"dropping malformed partition metadata reported by broker: ${warning.error.message}")
+    }
+
+  private def warnMalformedTopicNames(
+      cluster: ClusterId,
+      operation: String,
+      malformed: List[Option[String]]
+  ): F[Unit] =
+    malformed.traverse_ { raw =>
+      logger.warn(
+        Map(
+          "cluster.id" -> cluster.value,
+          "operation" -> operation,
+          "topic.raw" -> sanitizeTopicDiagnostic(raw)
+        )
+      )(s"dropping malformed topic name reported by broker: ${malformedTopicReason(raw)}")
     }
 
   /** Resolves the cluster, runs the call, logs the original exception with its stack trace, and turns
@@ -515,6 +557,27 @@ object KafkaTopicAdmin {
     "this topic could not be described; KUI may not be authorized to read it, or it was deleted during " +
       "the scrape"
 
+  private[infrastructure] def parseTopicName(raw: String): Option[TopicName] =
+    Option(raw).flatMap(TopicName.from(_).toOption)
+
+  private def sanitizeTopicDiagnostic(raw: Option[String]): String =
+    raw match {
+      case None => "<null>"
+      case Some(value) =>
+        val cleaned = value.map(ch => if Character.isISOControl(ch) then '?' else ch)
+        if cleaned.length <= 128 then cleaned else s"${cleaned.take(128)}...(${cleaned.length} chars)"
+    }
+
+  private def malformedTopicReason(raw: Option[String]): String =
+    raw match {
+      case None => "broker reported a null topic name"
+      case Some(value) if value.isEmpty => "topic name must not be empty"
+      case Some(value) if value == "." || value == ".." => "topic name must not be '.' or '..'"
+      case Some(value) if value.length > 249 =>
+        s"topic name length (${value.length}) exceeds 249 characters"
+      case Some(_) => "topic name contains characters outside [a-zA-Z0-9._-]"
+    }
+
   /** @param topic
     *   the topic the call was about, when it was about one. It is what lets `UnknownTopicOrPartition` become
     *   a `NotFound` that names the topic the user asked for; a scrape is about no topic in particular, so the
@@ -525,8 +588,7 @@ object KafkaTopicAdmin {
     val unwrapped = KafkaFutures.unwrap(failure)
 
     unwrapped match {
-      case _: SaslAuthenticationException | _: SslAuthenticationException | _: ConfigException |
-          _: KafkaClientConfigurationFailure =>
+      case _: AuthenticationException | _: ConfigException | _: KafkaClientConfigurationFailure =>
         dom.TopicError.Unreachable(KafkaAdminSupport.describe(unwrapped), retryable = false)
       case _: TimeoutException | _: java.util.concurrent.TimeoutException =>
         dom.TopicError.Unreachable(KafkaAdminSupport.describe(unwrapped), retryable = true)
@@ -540,7 +602,7 @@ object KafkaTopicAdmin {
             )
           case KafkaErrorMapper.FailureClass.Unsupported =>
             dom.TopicError.Unreachable(KafkaAdminSupport.describe(unwrapped), retryable = false)
-          case _ =>
+          case KafkaErrorMapper.FailureClass.Reconnect | KafkaErrorMapper.FailureClass.Request =>
             dom.TopicError.Unreachable(KafkaAdminSupport.describe(unwrapped), retryable = true)
         }
     }

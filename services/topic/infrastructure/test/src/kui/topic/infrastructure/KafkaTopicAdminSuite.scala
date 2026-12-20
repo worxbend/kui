@@ -7,9 +7,11 @@ import scala.jdk.CollectionConverters.*
 import org.apache.kafka.clients.admin.{Config, ConfigEntry, KuiTopicTestSynonyms}
 import org.apache.kafka.common.config.ConfigException
 import org.apache.kafka.common.errors.{
+  IllegalSaslStateException,
   SaslAuthenticationException,
   SslAuthenticationException,
-  TimeoutException
+  TimeoutException,
+  UnsupportedSaslMechanismException
 }
 import org.apache.kafka.common.{Node, TopicPartition, TopicPartitionInfo}
 
@@ -337,14 +339,39 @@ final class KafkaTopicAdminSuite extends KuiSuite {
       KafkaClientConfigurationFailure(InfrastructureError.AuthFailed("kafka")),
       None
     )
+    val unsupportedSasl = KafkaTopicAdmin.topicError(
+      new UnsupportedSaslMechanismException("SCRAM-SHA-512 rejected for User:CN=svc-kui"),
+      Some(topic)
+    )
+    val illegalSasl = KafkaTopicAdmin.topicError(
+      new IllegalSaslStateException("unexpected SASL state for secret.internal:9093"),
+      Some(topic)
+    )
 
     assertEquals(sasl, TopicError.Unreachable("SaslAuthentication", retryable = false))
     assertEquals(ssl, TopicError.Unreachable("SslAuthentication", retryable = false))
     assertEquals(config, TopicError.Unreachable("Config", retryable = false))
     assertEquals(clientConfig, TopicError.Unreachable("KafkaClientConfigurationFailure", retryable = false))
+    assertEquals(unsupportedSasl, TopicError.Unreachable("UnsupportedSaslMechanism", retryable = false))
+    assertEquals(illegalSasl, TopicError.Unreachable("IllegalSaslState", retryable = false))
     assert(!sasl.message.contains("svc-kui"))
     assert(!ssl.message.contains("secret-pass"))
     assert(!config.message.contains("secret.internal"))
+    assert(!unsupportedSasl.message.contains("svc-kui"))
+    assert(!illegalSasl.message.contains("secret.internal"))
+  }
+
+  test(
+    "parseTopicName validates broker-supplied topic names and rejects null, reserved, and illegal values"
+  ) {
+    assertEquals(KafkaTopicAdmin.parseTopicName("orders.v1"), Some(TopicName.unsafe("orders.v1")))
+    assertEquals(KafkaTopicAdmin.parseTopicName(null), None)
+    assertEquals(KafkaTopicAdmin.parseTopicName(""), None)
+    assertEquals(KafkaTopicAdmin.parseTopicName("."), None)
+    assertEquals(KafkaTopicAdmin.parseTopicName(".."), None)
+    assertEquals(KafkaTopicAdmin.parseTopicName("bad/topic"), None)
+    assertEquals(KafkaTopicAdmin.parseTopicName("bad topic"), None)
+    assertEquals(KafkaTopicAdmin.parseTopicName("a" * 250), None)
   }
 
   test("both Kafka and java.util.concurrent timeouts are classified as retryable") {

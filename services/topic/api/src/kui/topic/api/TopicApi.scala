@@ -14,12 +14,11 @@ import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.interceptor.Interceptor
 
 import kui.contracts.capability.ServiceCapabilities
-import kui.http.ErrorInterceptor
 import kui.http.health.{HealthEndpoints, ReadinessCheck}
 import kui.http.principal.{PrincipalInterceptor, RbacGuard, RequestContext, SecuredRoutes}
 import kui.kernel.ServiceId
 import kui.kernel.error.KuiError
-import kui.observability.{KuiInterceptors, Telemetry}
+import kui.observability.Telemetry
 import kui.security.PrincipalCodec
 import kui.topic.application.{
   TopicAdminUseCase,
@@ -103,27 +102,16 @@ object TopicApi {
       TopicRoutes[F](snapshots, detail, config, principals, rejections, logger, guard) ++
       TopicAdminRoutes[F](admin, Securing[F](principals, rejections, logger, guard))
 
-  /** The cross-cutting chain, outermost first, exactly as `libs/http`'s server wants it.
-    *
-    * The order is load bearing and it is the cluster service's:
-    *
-    *   1. [[PrincipalInterceptor]] first, so a missing principal header becomes the same 401 as a forged one
-    *      before the shared decode-failure handler can call it a 400;
-    *   1. `KuiInterceptors` next — correlation, tracing, metrics — so the id exists before anything records
-    *      it and a failing request is still inside a span and still records its duration;
-    *   1. `ErrorInterceptor` last, so it is innermost and sees a failure closest to where it happened.
+  /** The cross-cutting chain, outermost first, composed by [[PrincipalInterceptor.serviceInterceptors]]:
+    * instrumentation (correlation, tracing, metrics), then [[PrincipalInterceptor]], then `ErrorInterceptor`
+    * innermost.
     */
   def interceptors[F[_]: Async](
       telemetry: Telemetry[F],
       rejections: Counter[F, Long],
       logger: StructuredLogger[F]
   ): F[List[Interceptor[F]]] =
-    KuiInterceptors
-      .serverInterceptors[F](telemetry, ServiceName)
-      .map(instrumentation =>
-        PrincipalInterceptor.interceptor[F](logger, rejections) ::
-          instrumentation ++ ErrorInterceptor.interceptors[F](logger)
-      )
+    PrincipalInterceptor.serviceInterceptors[F](telemetry, ServiceName, rejections, logger)
 
   // -----------------------------------------------------------------------------------------------
   // Binding an endpoint to a use case

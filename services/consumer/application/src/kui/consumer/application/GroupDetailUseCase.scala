@@ -99,6 +99,12 @@ object GroupDetailUseCase {
 
   val Operation: String = "kui.consumer.detail"
 
+  private enum CoalescedResult {
+    case Done(value: Either[KuiError, Map[GroupId, ConsumerGroup]])
+    case Failed(error: KuiError)
+    case Canceled
+  }
+
   def make[F[_]: Async](
       snapshots: GroupSnapshots[F],
       admin: ClusterId => GroupAdminPort[F],
@@ -111,8 +117,7 @@ object GroupDetailUseCase {
         * one polling it — join the live coordinator round trip already running instead of each starting their
         * own.
         */
-      private val inFlight
-          : Ref[F, Map[(ClusterId, GroupId), Deferred[F, Either[KuiError, Map[GroupId, ConsumerGroup]]]]] =
+      private val inFlight: Ref[F, Map[(ClusterId, GroupId), Deferred[F, CoalescedResult]]] =
         Ref.unsafe(Map.empty)
 
       def detail(cluster: ClusterId, group: GroupId): F[Either[KuiError, GroupDetailView]] =
@@ -161,7 +166,7 @@ object GroupDetailUseCase {
           group: GroupId
       ): F[Either[KuiError, Map[GroupId, ConsumerGroup]]] =
         Async[F].uncancelable { poll =>
-          Deferred[F, Either[KuiError, Map[GroupId, ConsumerGroup]]].flatMap { gate =>
+          Deferred[F, CoalescedResult].flatMap { gate =>
             val key = (cluster, group)
             inFlight
               .modify { running =>
@@ -172,16 +177,35 @@ object GroupDetailUseCase {
               }
               .flatMap {
                 // Somebody else is already describing this group: wait for *their* result. `poll` keeps
-                // the wait itself cancellable, so a caller that gives up does not pin its fiber.
-                case Left(existing) => poll(existing.get)
+                // the wait itself cancellable, so a caller that gives up does not pin its fiber. If the
+                // leader was cancelled, retry so healthy joiners elect a new leader rather than failing.
+                case Left(existing) =>
+                  poll(existing.get).flatMap {
+                    case CoalescedResult.Done(value) => value.pure[F]
+                    case CoalescedResult.Failed(error) =>
+                      error.asLeft[Map[GroupId, ConsumerGroup]].pure[F]
+                    case CoalescedResult.Canceled => poll(describeCoalesced(cluster, group))
+                  }
                 case Right(mine) =>
                   Async[F].guaranteeCase(poll(admin(cluster).describe(List(group)))) { outcome =>
-                    // The slot is released and the waiters are woken on every path, cancellation
-                    // included, so a cancelled describe never leaves a joiner blocked forever.
-                    inFlight.update(_ - key) >> (outcome match {
-                      case Outcome.Succeeded(result) => result.flatMap(mine.complete).void
-                      case Outcome.Errored(_) | Outcome.Canceled() =>
-                        mine.complete(kui.kernel.error.InfrastructureError.Upstream("kafka", 502).asLeft).void
+                    // The slot is released (only if still ours) and the waiters are woken on every path,
+                    // cancellation included, so a cancelled describe never leaves a joiner blocked forever.
+                    inFlight.update { running =>
+                      if running.get(key).exists(_ eq mine) then running - key
+                      else running
+                    } >> (outcome match {
+                      case Outcome.Succeeded(result) =>
+                        result.flatMap(value => mine.complete(CoalescedResult.Done(value))).void
+                      case Outcome.Errored(_) =>
+                        mine
+                          .complete(
+                            CoalescedResult.Failed(
+                              kui.kernel.error.InfrastructureError.Upstream("kafka", 502)
+                            )
+                          )
+                          .void
+                      case Outcome.Canceled() =>
+                        mine.complete(CoalescedResult.Canceled).void
                     })
                   }
               }

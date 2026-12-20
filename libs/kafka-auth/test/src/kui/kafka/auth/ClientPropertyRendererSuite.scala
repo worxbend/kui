@@ -7,7 +7,7 @@ import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
 
 import kui.kernel.cluster.*
-import kui.kernel.{ClusterId, Secret}
+import kui.kernel.{ClusterId, Secret, ValidationError}
 import kui.testkit.{ClusterGenerators, KuiSuite, RedactionAssertions}
 
 /** What the renderer promises about the map it builds.
@@ -572,8 +572,177 @@ final class ClientPropertyRendererSuite extends KuiSuite {
         None
       ),
       List(secret, badPassword)
+    ),
+    // OAuth tokenEndpoint carrying embedded userinfo credentials
+    for {
+      secret <- genPemBodySecret
+      badUrl = s"https://user:$secret@idp.example.com/oauth/token"
+    } yield (
+      ClusterSecurity.Sasl(
+        SaslProtocol.SaslSsl,
+        SaslMechanism.OAuthBearer(badUrl, "client", Secret(secret), None),
+        None
+      ),
+      List(secret, badUrl)
     )
   )
+
+  test("azureEntraDefaultEndpointRejectsInvalidNamespaceAndRedactsValue") {
+    val invalidNamespaces = List(
+      "",
+      ".",
+      "..",
+      "tenant/evil",
+      "tenant@evil.com",
+      "tenant?api-version=1",
+      "tenant#fragment",
+      "tenant space",
+      "tenant\nline",
+      "tenant\tline",
+      "tenant\\path"
+    )
+
+    invalidNamespaces.foreach { badNamespace =>
+      val security = ClusterSecurity.Sasl(
+        SaslProtocol.SaslSsl,
+        SaslMechanism.AzureEntra(badNamespace, None),
+        None
+      )
+
+      ClientPropertyRenderer.render(connection(security), ClientPurpose.Admin, "kui-admin-prod") match {
+        case Right(props) =>
+          fail(s"expected invalid Azure namespace '$badNamespace' to fail, got ${props.render}")
+        case Left(errors) =>
+          assertEquals(errors.toList.map(_.fieldName), List("sasl.oauthbearer.token.endpoint.url"))
+          errors.toList.foreach {
+            case ValidationError.Format(field, _, got) =>
+              assertEquals(field, "sasl.oauthbearer.token.endpoint.url")
+              assertEquals(got, "<the configured value>")
+            case other => fail(s"expected ValidationError.Format, got $other")
+          }
+          if badNamespace.length >= 4 then
+            RedactionAssertions.assertNoLeak(errors.toList.map(_.message).mkString("\n"), badNamespace)
+      }
+    }
+
+    val valid = ClusterSecurity.Sasl(
+      SaslProtocol.SaslSsl,
+      SaslMechanism.AzureEntra("tenant_123-abc.servicebus.windows.net", None),
+      None
+    )
+    assertEquals(
+      values(valid).get("sasl.oauthbearer.token.endpoint.url"),
+      Some("https://login.microsoftonline.com/tenant_123-abc.servicebus.windows.net/oauth2/v2.0/token")
+    )
+  }
+
+  test("oauthAndAzureExplicitTokenEndpointRejectsUnsafeUrlsWithoutEchoingUrl") {
+    val secretToken = "kUiS3cr3t-urlpass"
+    val invalidUrls = List(
+      "file:///etc/passwd",
+      "ftp://idp.example.com/token",
+      "javascript:alert(1)",
+      "https:///token",
+      "http://",
+      s"https://user:$secretToken@idp.example.com/token",
+      "https://@idp.example.com/token",
+      "https://idp.example.com/token\r\nX-Injected: 1",
+      "https://idp.example.com/token\tfoo",
+      "https://idp.example.com/token with space",
+      "not a url at all"
+    )
+
+    invalidUrls.foreach { badUrl =>
+      val mechanisms = List(
+        SaslMechanism.OAuthBearer(badUrl, "kui-client", password, None),
+        SaslMechanism.AzureEntra("valid.servicebus.windows.net", Some(badUrl))
+      )
+
+      mechanisms.foreach { mechanism =>
+        val security = ClusterSecurity.Sasl(SaslProtocol.SaslSsl, mechanism, None)
+        ClientPropertyRenderer.render(connection(security), ClientPurpose.Admin, "kui-admin-prod") match {
+          case Right(props) =>
+            fail(s"expected invalid tokenEndpoint '$badUrl' to fail, got ${props.render}")
+          case Left(errors) =>
+            assertEquals(errors.toList.map(_.fieldName), List("sasl.oauthbearer.token.endpoint.url"))
+            errors.toList.foreach {
+              case ValidationError.Format(field, _, got) =>
+                assertEquals(field, "sasl.oauthbearer.token.endpoint.url")
+                assertEquals(got, "<the configured value>")
+              case other => fail(s"expected ValidationError.Format, got $other")
+            }
+            val rendered = errors.toList.map(e => s"${e.message} (${e.toString})").mkString("\n")
+            RedactionAssertions.assertNoLeak(rendered, secretToken)
+            RedactionAssertions.assertNoLeak(rendered, badUrl)
+        }
+      }
+    }
+
+    val validUrls = List(
+      "https://idp.example.com/oauth2/token",
+      "http://localhost:8080/realms/kui/protocol/openid-connect/token",
+      "HTTPS://idp.example.com:8443/token?api-version=2"
+    )
+    validUrls.foreach { validUrl =>
+      val oauth = ClusterSecurity.Sasl(
+        SaslProtocol.SaslSsl,
+        SaslMechanism.OAuthBearer(validUrl, "kui-client", password, None),
+        None
+      )
+      assertEquals(values(oauth).get("sasl.oauthbearer.token.endpoint.url"), Some(validUrl))
+
+      val azure = ClusterSecurity.Sasl(
+        SaslProtocol.SaslSsl,
+        SaslMechanism.AzureEntra("ignored-when-explicit", Some(validUrl)),
+        None
+      )
+      assertEquals(values(azure).get("sasl.oauthbearer.token.endpoint.url"), Some(validUrl))
+    }
+  }
+
+  test("gssapiServiceNameRejectsForbiddenControlCharacters") {
+    val badServiceNames = List("kafka\ninjected", "kafka\rinjected", "kafka\tinjected", "kafka\u0000null")
+    badServiceNames.foreach { badName =>
+      val security = ClusterSecurity.Sasl(
+        SaslProtocol.SaslSsl,
+        SaslMechanism.Gssapi(badName, "kui@EXAMPLE.COM", None, useTicketCache = false, storeKey = false),
+        None
+      )
+      ClientPropertyRenderer.render(connection(security), ClientPurpose.Admin, "kui-admin-prod") match {
+        case Right(props) =>
+          fail(s"expected invalid serviceName '$badName' to fail, got ${props.render}")
+        case Left(errors) =>
+          assertEquals(errors.toList.map(_.fieldName), List("sasl.kerberos.service.name"))
+          RedactionAssertions.assertNoLeak(errors.toList.map(_.message).mkString("\n"), badName)
+      }
+    }
+  }
+
+  test("renderSaslAccumulatesExtraPropertyAndJaasErrorsTogether") {
+    val badSecret = "kUiS3cr3t-jaas\nbad"
+    val oauth = ClusterSecurity.Sasl(
+      SaslProtocol.SaslSsl,
+      SaslMechanism.OAuthBearer("file:///etc/passwd", "client", Secret(badSecret), None),
+      None
+    )
+    ClientPropertyRenderer.render(connection(oauth), ClientPurpose.Admin, "kui-admin-prod") match {
+      case Right(props) => fail(s"expected combined validation errors, got ${props.render}")
+      case Left(errors) =>
+        assertEquals(
+          errors.toList.map(_.fieldName),
+          List("sasl.oauthbearer.token.endpoint.url", "sasl.jaas.config.clientSecret")
+        )
+        RedactionAssertions.assertNoLeak(errors.toList.map(_.message).mkString("\n"), "kUiS3cr3t-jaas")
+    }
+
+    val gssapi = ClusterSecurity.Sasl(
+      SaslProtocol.SaslSsl,
+      SaslMechanism
+        .Gssapi("kafka\nbad", "kui\nbad@EXAMPLE.COM", None, useTicketCache = false, storeKey = false),
+      None
+    )
+    assertEquals(render(gssapi), Left(List("sasl.kerberos.service.name", "sasl.jaas.config.principal")))
+  }
 
   property("validationErrorsNeverLeakSecrets") {
     forAll(genInvalidSecurityWithSecrets) { (security, extraSecrets) =>

@@ -1,5 +1,6 @@
 package kui.gateway.application.capability
 
+import scala.compiletime.asMatchable
 import scala.concurrent.duration.FiniteDuration
 
 /** The last `size` readiness-call durations for one service, and the p95 of them.
@@ -42,6 +43,18 @@ final class LatencyWindow private (private val samples: Vector[FiniteDuration], 
   def count: Int = samples.size
 
   def values: List[FiniteDuration] = samples.toList
+
+  override def equals(other: Any): Boolean =
+    other.asMatchable match {
+      case that: LatencyWindow =>
+        (this eq that) || (size == that.size && samples == that.samples)
+      case _ => false
+    }
+
+  override def hashCode(): Int = (size, samples).##
+
+  override def toString: String =
+    s"LatencyWindow(size = $size, samples = ${samples.mkString("[", ", ", "]")})"
 }
 
 object LatencyWindow {

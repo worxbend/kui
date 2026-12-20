@@ -8,7 +8,9 @@ import scala.concurrent.duration.*
 
 import cats.effect.{IO, Ref, Resource}
 import cats.syntax.all.*
+import dev.cel.common.CelAbstractSyntaxTree
 import dev.cel.compiler.CelCompiler
+import dev.cel.runtime.CelRuntime
 
 import kui.cache.{BoundedCache, CacheMetrics}
 import kui.kernel.ClusterId
@@ -700,7 +702,7 @@ final class CelFilterEngineSuite extends KuiIOSuite {
         val collidingAst = CelEnvironment.compiler.compile(collidingSource).getAst
         val collidingEntry = CelFilterEngine.PreparedProgram(
           source = collidingSource,
-          prepared = Right(CelEnvironment.runtime.createProgram(collidingAst)),
+          program = CelEnvironment.runtime.createProgram(collidingAst),
           neededDynamicFields = Set.empty
         )
         val port = CelFilterEngine.fromCache[IO](generous, FilterMetrics.noop[IO], cache)
@@ -859,6 +861,90 @@ final class CelFilterEngineSuite extends KuiIOSuite {
       assertEquals(outcome._2, Right(FilterId.of(source)))
       assertEquals(compileCalls.get(), 2, "failed compilation must not be cached")
       assertEquals(recorded, List("compiled" -> "failure", "compiled" -> "success"))
+    }
+  }
+
+  private def interceptingRuntime(
+      onCreateProgram: CelAbstractSyntaxTree => CelRuntime.Program
+  ): CelRuntime = {
+    val delegate = CelEnvironment.runtime
+    val handler = new InvocationHandler {
+      def invoke(proxy: Object, method: Method, args: Array[Object]): Object =
+        if method.getName == "createProgram" && args != null && args.length == 1 &&
+          args(0).isInstanceOf[CelAbstractSyntaxTree]
+        then onCreateProgram(args(0).asInstanceOf[CelAbstractSyntaxTree])
+        else method.invoke(delegate, args*)
+    }
+    Proxy
+      .newProxyInstance(classOf[CelRuntime].getClassLoader, Array(classOf[CelRuntime]), handler)
+      .asInstanceOf[CelRuntime]
+  }
+
+  test("runtime.createProgram failure fails honestly as FilterCompile and is never cached") {
+    val source = "record.partition == 3"
+    val id = FilterId.of(source)
+    val planCalls = new AtomicInteger(0)
+    val shouldFail = new AtomicBoolean(true)
+
+    val flakyRuntime = interceptingRuntime { ast =>
+      val _ = planCalls.incrementAndGet()
+      if shouldFail.get() then throw new IllegalStateException("program planning failed")
+      else CelEnvironment.runtime.createProgram(ast)
+    }
+
+    for {
+      count <- counting
+      outcome <- BoundedCache
+        .make[IO, String, CelFilterEngine.PreparedProgram](
+          "filter.programs",
+          cluster,
+          generous.cacheSize,
+          Some(generous.cacheTtl),
+          CacheMetrics.noop[IO]
+        )
+        .use { cache =>
+          val port =
+            CelFilterEngine
+              .fromCache[IO](generous, count.metrics, cache, CelEnvironment.compiler, flakyRuntime)
+          for {
+            failedRegister <- port.register(source)
+            failedPredicate <- port.predicate(id, Some(source))
+            failedTest <- port.test(source, record)
+            cachedAfterFailures <- cache.get(id.value)
+            _ <- IO(shouldFail.set(false))
+            succeededRegister <- port.register(source)
+            succeededTest <- port.test(source, record)
+          } yield (
+            failedRegister,
+            failedPredicate,
+            failedTest,
+            cachedAfterFailures,
+            succeededRegister,
+            succeededTest
+          )
+        }
+      recorded <- count.calls.get
+    } yield {
+      assertEquals(outcome._1.swap.toOption.map(_.code), Some(ErrorCode.FilterCompile))
+      assertEquals(outcome._2.swap.toOption.map(_.code), Some(ErrorCode.FilterCompile))
+      assertEquals(outcome._3.swap.toOption.map(_.code), Some(ErrorCode.FilterCompile))
+      assertEquals(outcome._4, None, "a failed createProgram must never be cached")
+      assertEquals(outcome._5, Right(id))
+      assertEquals(outcome._6, Right(true))
+      assertEquals(
+        planCalls.get(),
+        4,
+        "each failed call and the final succeeding call must invoke createProgram"
+      )
+      assertEquals(
+        recorded,
+        List(
+          "compiled" -> "failure",
+          "compiled" -> "failure",
+          "compiled" -> "failure",
+          "compiled" -> "success"
+        )
+      )
     }
   }
 }

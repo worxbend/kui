@@ -6,8 +6,8 @@ import munit.FunSuite
 import sttp.apispec.openapi.circe.*
 import sttp.tapir.*
 
-import kui.cluster.contract.ClusterEndpoints
 import kui.contracts.KuiEndpoint
+import kui.gateway.api.routing.ServiceContracts
 import kui.kernel.ServiceId
 
 /** That one URL documents the whole product, and that the document says the same thing twice running.
@@ -28,7 +28,7 @@ final class OpenApiMergeSuite extends FunSuite {
       .fold(problems => fail(problems.toList.mkString("; ")), identity)
 
   private val gatewayDoc = ServiceDoc(gateway, DocsRoutes.gatewayEndpoints[IO])
-  private val clusterDoc = ServiceDoc(cluster, ClusterEndpoints.all)
+  private val clusterDoc = ServiceDoc(cluster, ServiceContracts.proxied(cluster))
   private val topicDoc = ServiceDoc(ServiceId.unsafe("topic"), kui.topic.contract.TopicEndpoints.all)
 
   test("mergesGatewayAndServiceEndpoints") {
@@ -46,6 +46,7 @@ final class OpenApiMergeSuite extends FunSuite {
         "/api/v1/capabilities/stream",
         "/api/v1/capabilities/{service}/probe",
         "/api/v1/clusters",
+        "/api/v1/clusters/connection-test",
         "/api/v1/clusters/{clusterId}",
         "/api/v1/clusters/{clusterId}/alerts/stream",
         "/api/v1/clusters/{clusterId}/brokers",
@@ -85,13 +86,50 @@ final class OpenApiMergeSuite extends FunSuite {
     )
   }
 
-  test("noPathIsDeclaredByTwoServices") {
-    // Two services claiming one public path would merge into one document entry with whichever operation
-    // won, and an integrator would generate a client for an endpoint that does not exist. The gateway's own
-    // topic-overview path is in this comparison too, because it is the one most likely to collide.
-    val all = OpenApiMerge.paths(merged(List(gatewayDoc, clusterDoc, topicDoc)))
+  test("duplicateMethodAndPublicPathRoutesFailTheMerge") {
+    // Two services claiming the same (HTTP method, public path) would otherwise overwrite each other in
+    // Tapir's OpenAPI paths map — for example `gateway.clusters.overview` and the un-excluded `cluster.list`
+    // both claiming `GET /api/v1/clusters`.
+    val fullClusterDoc = ServiceDoc(cluster, kui.cluster.contract.ClusterEndpoints.all)
 
-    assertEquals(all.distinct, all)
+    OpenApiMerge.merge("KUI", "1.0", List("/"), List(gatewayDoc, fullClusterDoc)) match {
+      case Left(problems) =>
+        val joined = problems.toList.mkString("; ")
+        assert(joined.contains("GET /api/v1/clusters"), joined)
+        assert(joined.contains("cluster.list (cluster)"), joined)
+        assert(joined.contains("gateway.clusters.overview (gateway)"), joined)
+      case Right(_) =>
+        fail("two endpoints claiming the same HTTP method and public path must not merge")
+    }
+  }
+
+  test("duplicateRoutesWithRenamedPathParametersFailTheMerge") {
+    // Normalizing `{paramName}` segments to `{}` ensures that `/api/v1/clusters/{clusterId}` and
+    // `/api/v1/clusters/{id}` are caught as colliding routes even though their parameter names differ.
+    val colliding: AnyEndpoint =
+      KuiEndpoint.internal.get
+        .in("internal" / "v1" / "clusters" / path[String]("id"))
+        .name("topic.clusterAlias")
+        .summary("s")
+
+    OpenApiMerge.merge("KUI", "1.0", List("/"), List(clusterDoc, ServiceDoc(topic, List(colliding)))) match {
+      case Left(problems) =>
+        val joined = problems.toList.mkString("; ")
+        assert(joined.contains("GET /api/v1/clusters/{}"), joined)
+        assert(joined.contains("cluster.get (cluster)"), joined)
+        assert(joined.contains("topic.clusterAlias (topic)"), joined)
+      case Right(_) =>
+        fail("two endpoints claiming the same normalized route with renamed path parameters must not merge")
+    }
+  }
+
+  test("differentHttpMethodsOnTheSamePathAreAllowed") {
+    val document = merged(List(gatewayDoc, clusterDoc))
+    val clusterItem = document.paths.pathItems("/api/v1/clusters/{clusterId}")
+
+    assert(clusterItem.get.isDefined)
+    assert(clusterItem.put.isDefined)
+    assert(clusterItem.delete.isDefined)
   }
 
   test("usesPublicApiV1Paths") {
@@ -113,10 +151,10 @@ final class OpenApiMergeSuite extends FunSuite {
     // Operation ids become method names in a generated client, so a collision silently loses one of them
     // in whichever language the integrator used. It has to stop the build.
     val clash: AnyEndpoint =
-      KuiEndpoint.internal.get.in("internal" / "v1" / "clash").name("cluster.list").summary("s")
+      KuiEndpoint.internal.get.in("internal" / "v1" / "clash").name("cluster.get").summary("s")
 
     OpenApiMerge.merge("KUI", "1.0", List("/"), List(clusterDoc, ServiceDoc(topic, List(clash)))) match {
-      case Left(problems) => assert(problems.toList.exists(_.contains("cluster.list")), problems.toString)
+      case Left(problems) => assert(problems.toList.exists(_.contains("cluster.get")), problems.toString)
       case Right(_) => fail("two endpoints claiming one operation id must not merge")
     }
   }
@@ -124,9 +162,13 @@ final class OpenApiMergeSuite extends FunSuite {
   test("everyServicesEndpointsAreTaggedWithThatService") {
     // The tag is what groups the UI by service, which is the grouping an integrator finds useful.
     val document = merged(List(gatewayDoc, clusterDoc))
-    val clusters =
-      document.paths.pathItems("/api/v1/clusters").get.getOrElse(fail("no cluster list operation"))
-    assertEquals(clusters.tags, List("cluster"))
+    val clusterDetail =
+      document.paths.pathItems("/api/v1/clusters/{clusterId}").get.getOrElse(fail("no cluster get operation"))
+    assertEquals(clusterDetail.tags, List("cluster"))
+
+    val clustersOverview =
+      document.paths.pathItems("/api/v1/clusters").get.getOrElse(fail("no cluster overview operation"))
+    assert(clustersOverview.tags.contains("gateway"), clustersOverview.tags.toString)
   }
 
   test("serversEntryIncludesTheBasePath") {

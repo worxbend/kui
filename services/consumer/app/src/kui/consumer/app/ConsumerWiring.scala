@@ -6,8 +6,11 @@ import java.security.SecureRandom
 import scala.concurrent.duration.*
 
 import cats.Parallel
-import cats.effect.kernel.{Async, Resource}
+import cats.effect.kernel.{Async, Ref, Resource}
+import cats.effect.std.Queue
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
+import fs2.Stream
 import fs2.io.file.Files
 import org.typelevel.log4cats.StructuredLogger
 import sttp.tapir.server.ServerEndpoint
@@ -25,6 +28,7 @@ import kui.http.health.ReadinessCheck
 import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.kafka.admin.{GroupAdmin, KafkaGroupAdmin, OffsetLookup}
 import kui.kafka.{AdminClientPool, AdminMetrics}
+import kui.kernel.cluster.ClusterConnection
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.group.GroupState
 import kui.kernel.{ClusterId, GroupId, Offset, Secret, TopicPartition}
@@ -112,7 +116,8 @@ object ConsumerWiring {
       cursorKey = cursorKey,
       telemetry = telemetry,
       principals = principals,
-      logger = logger
+      logger = logger,
+      afterSnapshots = (_, _) => Resource.unit
     )
   }
 
@@ -139,7 +144,8 @@ object ConsumerWiring {
         cursorKey = cursorKey,
         telemetry = telemetry,
         principals = principals,
-        logger = logger
+        logger = logger,
+        afterSnapshots = (pool, snapshots) => watchProfileConnections[F](profiles, pool, snapshots, logger)
       )
     }
 
@@ -151,7 +157,8 @@ object ConsumerWiring {
       cursorKey: Option[Secret[String]],
       telemetry: Telemetry[F],
       principals: PrincipalCodec[F],
-      logger: StructuredLogger[F]
+      logger: StructuredLogger[F],
+      afterSnapshots: (AdminClientPool[F], GroupSnapshots[F]) => Resource[F, Unit]
   ): Resource[F, ConsumerServer[F]] =
     for {
       meter <- Resource.eval(telemetry.meter(Instrumentation))
@@ -166,6 +173,7 @@ object ConsumerWiring {
 
       cacheMetrics <- Resource.eval(CacheMetrics.otel4s[F](meter))
       snapshots <- GroupSnapshots.resource[F](profiles, ports, refreshInterval, cacheMetrics, logger)
+      _ <- afterSnapshots(pool, snapshots)
       lastSeen <- LastSeenAssignments
         .resource[F](AssignmentCacheScope, AssignmentCacheSize, AssignmentCacheTtl, cacheMetrics)
 
@@ -224,6 +232,102 @@ object ConsumerWiring {
       readiness = readiness,
       capabilities = ConsumerApi.capabilityDocument[F](capabilities, logger)
     )
+
+  /** Watches `ClusterProfiles` for cluster removals and connection changes so stale Kafka `Admin` clients and
+    * materialized keystores are evicted from `pool` promptly, and group snapshots are invalidated when a
+    * cluster's connection changes (excluding metadata-only `name`/`readOnly` updates).
+    *
+    * Acquired after `pool` and `snapshots` so LIFO release stops this watcher before either dependency
+    * closes.
+    */
+  private[app] def watchProfileConnections[F[_]: Async](
+      profiles: ClusterProfiles[F],
+      pool: AdminClientPool[F],
+      snapshots: GroupSnapshots[F],
+      logger: StructuredLogger[F]
+  ): Resource[F, Unit] =
+    for {
+      known <- Resource.eval(Ref.of[F, Map[ClusterId, ClusterConnection]](Map.empty))
+      wake <- Resource.eval(Queue.bounded[F, Unit](1))
+      // Register before reading the initial snapshot so changes arriving during startup still wake the loop.
+      _ <- Resource.make(profiles.onChange(_ => wake.tryOffer(()).void))(identity)
+      _ <- Resource.eval(
+        profiles.all
+          .flatMap(initial => known.set(initial.view.mapValues(_.connection).toMap))
+          .handleErrorWith(err =>
+            logger
+              .warn(err)("failed to read initial cluster connections for consumer admin-client watcher")
+              .handleError(_ => ())
+          )
+      )
+      _ <- Stream
+        .fromQueueUnterminated(wake)
+        .evalMap(_ => reconcileConnections(profiles, known, pool, snapshots, logger))
+        .compile
+        .drain
+        .background
+    } yield ()
+
+  private def reconcileConnections[F[_]: Async](
+      profiles: ClusterProfiles[F],
+      known: Ref[F, Map[ClusterId, ClusterConnection]],
+      pool: AdminClientPool[F],
+      snapshots: GroupSnapshots[F],
+      logger: StructuredLogger[F]
+  ): F[Unit] =
+    profiles.all
+      .flatMap { current =>
+        val next = current.view.mapValues(_.connection).toMap
+        known.getAndSet(next).flatMap { previous =>
+          val removed = previous.keySet.diff(next.keySet).toList.sortBy(_.value)
+          val changed = next.toList
+            .collect { case (id, connection) if previous.get(id).exists(_ != connection) => id }
+            .sortBy(_.value)
+
+          removed.traverse_(id => evictQuietly(pool, id, "cluster removed", logger)) >>
+            changed.traverse_ { id =>
+              evictQuietly(pool, id, "cluster connection updated", logger) >>
+                invalidateQuietly(snapshots, id, "cluster connection updated", logger)
+            }
+        }
+      }
+      .handleErrorWith(err =>
+        logger
+          .warn(err)("failed to reconcile cluster connections for consumer admin-client pool")
+          .handleError(_ => ())
+      )
+
+  private def evictQuietly[F[_]: Async](
+      pool: AdminClientPool[F],
+      id: ClusterId,
+      reason: String,
+      logger: StructuredLogger[F]
+  ): F[Unit] =
+    pool
+      .evict(id)
+      .handleErrorWith(err =>
+        logger
+          .warn(Map("cluster.id" -> id.value), err)(
+            s"failed to evict consumer admin client for ${id.value} ($reason)"
+          )
+          .handleError(_ => ())
+      )
+
+  private def invalidateQuietly[F[_]: Async](
+      snapshots: GroupSnapshots[F],
+      id: ClusterId,
+      reason: String,
+      logger: StructuredLogger[F]
+  ): F[Unit] =
+    snapshots
+      .invalidate(id, reason)
+      .handleErrorWith(err =>
+        logger
+          .warn(Map("cluster.id" -> id.value), err)(
+            s"failed to invalidate consumer-group snapshot for ${id.value} ($reason)"
+          )
+          .handleError(_ => ())
+      )
 
   /** The cluster label the assignment cache's metrics carry.
     *

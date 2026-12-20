@@ -11,6 +11,7 @@ import cats.syntax.all.*
 import kui.kernel.ClusterId
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError}
 import kui.testkit.KuiIOSuite
+import kui.testkit.fakes.FakeStructuredLogger
 
 /** The staleness contract, asserted against virtual time.
   *
@@ -26,9 +27,10 @@ final class SnapshotCellSuite extends KuiIOSuite {
   /** A cell whose load reads a `Ref`, so a test can make the upstream fail and recover. */
   private def cellOf(
       load: IO[String],
-      metrics: CacheMetrics[IO] = CacheMetrics.noop[IO]
+      metrics: CacheMetrics[IO] = CacheMetrics.noop[IO],
+      log: Option[org.typelevel.log4cats.Logger[IO]] = None
   ): Resource[IO, SnapshotCell[IO, String]] =
-    SnapshotCell.resource[IO, String](name, cluster, interval, metrics)(load)
+    SnapshotCell.resource[IO, String](name, cluster, interval, metrics, log)(load)
 
   test("initializingHasNoValueAndGetDoesNotBlockOnTheFirstLoad") {
     val program = cellOf(IO.sleep(10.seconds).as("v1")).use { cell =>
@@ -629,6 +631,109 @@ final class SnapshotCellSuite extends KuiIOSuite {
       val expectedTail =
         ((lastExpected - SnapshotCell.DefaultMaxQueued + 1) to lastExpected).map(n => s"v$n").toList
       assertEquals(seen.tail, expectedTail)
+    }
+  }
+
+  test("unexpectedPeriodicRefreshErrorsAreLoggedWithoutKillingTheBackgroundLoop") {
+    val metricsBoom = new RuntimeException("metrics backend crashed")
+    val brokenMetrics: CacheMetrics[IO] = new CacheMetrics[IO] {
+      def hit(cache: String, cluster: ClusterId): IO[Unit] = IO.unit
+      def miss(cache: String, cluster: ClusterId): IO[Unit] = IO.unit
+      def staleRead(cache: String, cluster: ClusterId): IO[Unit] = IO.unit
+      def refreshFailed(cache: String, cluster: ClusterId): IO[Unit] = throw metricsBoom
+    }
+
+    val program = for {
+      logger <- FakeStructuredLogger[IO]
+      failing <- Ref.of[IO, Boolean](true)
+      recovered <- cellOf(
+        failing.get.flatMap(broken =>
+          if broken then IO.raiseError(new RuntimeException("upstream down")) else IO.pure("recovered")
+        ),
+        metrics = brokenMetrics,
+        log = Some(logger)
+      ).use { cell =>
+        for {
+          _ <- IO.sleep(1.second)
+          _ <- failing.set(false)
+          _ <- IO.sleep(31.seconds)
+          after <- cell.get
+        } yield after
+      }
+      entries <- logger.entries
+    } yield (recovered, entries)
+
+    TestControl.executeEmbed(program).map { (recovered, entries) =>
+      assertEquals(recovered.status, SnapshotStatus.Online)
+      assertEquals(recovered.value, Some("recovered"))
+      val logged = entries.find(entry =>
+        entry.level == "warn" &&
+          entry.message.contains(s"$name periodic refresh failed unexpectedly for cluster ${cluster.value}")
+      )
+      assert(logged.isDefined, s"expected unexpected periodic refresh warning, got: $entries")
+      assertEquals(logged.flatMap(_.throwable), Some(metricsBoom))
+    }
+  }
+
+  test("clearDropsValueImmediatelyWithoutAwaitingLoadAndDiscardsInFlightRefresh") {
+    val program = for {
+      secondStarted <- Deferred[IO, Unit]
+      releaseSecond <- Deferred[IO, Unit]
+      loads <- Ref.of[IO, Int](0)
+      result <- cellOf(
+        loads.getAndUpdate(_ + 1).flatMap {
+          case 0 => IO.pure("v1")
+          case 1 => secondStarted.complete(()).void >> releaseSecond.get.as("stale-v2")
+          case _ => IO.pure("fresh-v3")
+        }
+      ).use { cell =>
+        for {
+          _ <- IO.sleep(1.second)
+          initial <- cell.get
+          // Start a blocked refresh without waiters and call `clear` directly.
+          inFlight <- cell.refresh.start
+          _ <- secondStarted.get
+          clearedTimed <- cell.clear.timed
+          afterClear <- cell.get
+          // Completing the orphaned in-flight load must not overwrite the cleared cell with stale data.
+          _ <- releaseSecond.complete(())
+          joined <- inFlight.joinWithNever
+          finalSnap <- cell.get
+        } yield (initial, clearedTimed._1, afterClear, joined, finalSnap)
+      }
+    } yield result
+
+    TestControl.executeEmbed(program).map { (initial, clearElapsed, afterClear, joined, finalSnap) =>
+      assertEquals(initial.value, Some("v1"))
+      assertEquals(clearElapsed, Duration.Zero)
+      assertEquals(afterClear.value, None)
+      assertEquals(afterClear.status, SnapshotStatus.Initializing)
+      // The original `refresh` caller retried once its generation was cleared and got the fresh load.
+      assertEquals(joined.value, Some("fresh-v3"))
+      assertEquals(finalSnap.value, Some("fresh-v3"))
+    }
+  }
+
+  test("clearWithNoInFlightLoadDoesNotTriggerRefresh") {
+    val program = for {
+      loads <- Ref.of[IO, Int](0)
+      result <- cellOf(loads.updateAndGet(_ + 1).map(n => s"v$n")).use { cell =>
+        for {
+          _ <- IO.sleep(1.second)
+          loadsBefore <- loads.get
+          clearedTimed <- cell.clear.timed
+          afterClear <- cell.get
+          loadsAfter <- loads.get
+        } yield (loadsBefore, clearedTimed._1, afterClear, loadsAfter)
+      }
+    } yield result
+
+    TestControl.executeEmbed(program).map { (loadsBefore, elapsed, afterClear, loadsAfter) =>
+      assertEquals(loadsBefore, 1)
+      assertEquals(elapsed, Duration.Zero)
+      assertEquals(afterClear.value, None)
+      assertEquals(afterClear.status, SnapshotStatus.Initializing)
+      assertEquals(loadsAfter, 1, "clear should not synchronously invoke load")
     }
   }
 }

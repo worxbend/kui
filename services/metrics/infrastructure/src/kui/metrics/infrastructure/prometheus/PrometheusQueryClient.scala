@@ -301,7 +301,7 @@ object PrometheusQueryClient {
       context.fold(Async[F].unit)(value =>
         metrics.response(
           value,
-          body.getBytes(StandardCharsets.UTF_8).length.toLong,
+          PrometheusResponseDecoder.utf8ByteLength(body),
           accepted.series,
           accepted.samples
         ) *> metrics.diagnostics(value, accepted.diagnostics)

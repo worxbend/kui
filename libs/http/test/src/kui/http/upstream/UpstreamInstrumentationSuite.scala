@@ -6,20 +6,23 @@ import scala.concurrent.duration.DurationInt
 import scala.jdk.CollectionConverters.*
 
 import cats.effect.kernel.Ref
+import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO}
+import io.opentelemetry.api.common.AttributeKey
 import io.opentelemetry.api.trace.SpanKind as OtelSpanKind
+import io.opentelemetry.sdk.metrics.data.MetricDataType
 import munit.CatsEffectSuite
 import org.typelevel.otel4s.metrics.MeterProvider
 import org.typelevel.otel4s.oteljava.testkit.metrics.MetricsTestkit
 import org.typelevel.otel4s.oteljava.testkit.trace.TracesTestkit
 import org.typelevel.otel4s.trace.TracerProvider
 import sttp.client4.impl.cats.implicits.*
-import sttp.client4.testing.{BackendStub, ResponseStub}
-import sttp.client4.{basicRequest, Backend, GenericRequest}
+import sttp.client4.testing.{BackendStub, ResponseStub, StubBody}
+import sttp.client4.{basicRequest, Backend, GenericRequest, Response}
 import sttp.model.{StatusCode, Uri}
 
-import kui.kernel.ServiceId
-import kui.observability.{Telemetry, UpstreamInstrumentation, UpstreamOutcome}
+import kui.kernel.{PositiveInt, ServiceId}
+import kui.observability.{MetricNames, Telemetry, UpstreamInstrumentation, UpstreamOutcome}
 import kui.testkit.fakes.FakeStructuredLogger
 
 /** The client-side half of the observability standard, which had no suite anywhere.
@@ -131,8 +134,10 @@ final class UpstreamInstrumentationSuite extends CatsEffectSuite {
           .use(client => basicRequest.get(target).send(client.backend).attempt)
         metrics <- testkit.collectMetrics
       } yield {
-        val counts =
-          metrics.map(m => m.getName -> m.getHistogramData.getPoints.asScala.map(_.getCount).sum).toMap
+        val counts = metrics
+          .filter(_.getType == MetricDataType.HISTOGRAM)
+          .map(m => m.getName -> m.getHistogramData.getPoints.asScala.map(_.getCount).sum)
+          .toMap
         assertEquals(counts.get("kui.upstream.duration"), Some(1L))
         assertEquals(counts.get("kui.upstream.attempt.duration"), Some(3L))
       }
@@ -224,6 +229,78 @@ final class UpstreamInstrumentationSuite extends CatsEffectSuite {
         sent.head.header(UpstreamInstrumentation.TraceparentHeader),
         Some(supplied)
       )
+    }
+  }
+
+  test("UpstreamClient.resource records kui.upstream.circuit.state across 0 -> 1 -> 2 -> 0 transitions") {
+    val upstreamKey = AttributeKey.stringKey(MetricNames.Attr.Upstream)
+
+    def circuitStateOf(
+        testkit: MetricsTestkit[IO],
+        upstream: String
+    ): IO[Option[Long]] =
+      testkit.collectMetrics.map { metrics =>
+        metrics
+          .filter(_.getName == MetricNames.UpstreamCircuitState)
+          .flatMap(_.getLongGaugeData.getPoints.asScala)
+          .find(_.getAttributes.get(upstreamKey) == upstream)
+          .map(_.getValue)
+      }
+
+    val program = MetricsTestkit.inMemory[IO]().use { testkit =>
+      val telemetry = Telemetry.fromProviders(TracerProvider.noop[IO], testkit.meterProvider)
+      val config = UpstreamFixture
+        .single()
+        .copy(
+          name = "schema-registry",
+          maxRetries = 0,
+          failureThreshold = PositiveInt.unsafe(1),
+          resetTimeout = 10.seconds
+        )
+
+      for {
+        logger <- FakeStructuredLogger[IO]
+        failNext <- Ref.of[IO, Boolean](true)
+        probeEntered <- Deferred[IO, Unit]
+        releaseProbe <- Deferred[IO, Unit]
+        backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+          .thenRespondF { _ =>
+            failNext.get.flatMap { shouldFail =>
+              if shouldFail then
+                IO.pure(ResponseStub.adjust("err", StatusCode.ServiceUnavailable): Response[StubBody])
+              else
+                probeEntered.complete(()).void >>
+                  releaseProbe.get.as(ResponseStub.adjust("ok", StatusCode.Ok): Response[StubBody])
+            }
+          }
+        observed <- UpstreamClient
+          .resource[IO](config, backend, telemetry, ServiceId.unsafe("kui-schema"), logger)
+          .use { client =>
+            for {
+              initial <- circuitStateOf(testkit, config.name)
+              _ <- basicRequest.get(target).send(client.backend).attempt
+              _ <- IO.sleep(100.millis)
+              afterOpen <- circuitStateOf(testkit, config.name)
+              _ <- failNext.set(false)
+              _ <- IO.sleep(10.seconds)
+              probeFiber <- basicRequest.get(target).send(client.backend).start
+              _ <- probeEntered.get
+              _ <- IO.sleep(100.millis)
+              whileHalfOpen <- circuitStateOf(testkit, config.name)
+              _ <- releaseProbe.complete(())
+              _ <- probeFiber.joinWithNever
+              _ <- IO.sleep(100.millis)
+              afterClose <- circuitStateOf(testkit, config.name)
+            } yield (initial, afterOpen, whileHalfOpen, afterClose)
+          }
+      } yield observed
+    }
+
+    TestControl.executeEmbed(program).map { case (initial, afterOpen, whileHalfOpen, afterClose) =>
+      assertEquals(initial, Some(CircuitState.Closed.code))
+      assertEquals(afterOpen, Some(CircuitState.Open.code))
+      assertEquals(whileHalfOpen, Some(CircuitState.HalfOpen.code))
+      assertEquals(afterClose, Some(CircuitState.Closed.code))
     }
   }
 }

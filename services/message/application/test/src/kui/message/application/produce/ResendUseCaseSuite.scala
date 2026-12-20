@@ -2,22 +2,30 @@ package kui.message.application.produce
 
 import java.time.Instant
 
-import cats.effect.IO
+import cats.effect.{IO, Ref}
+import fs2.Stream
 import munit.CatsEffectSuite
 
 import kui.kernel.browse.PollBudget
-import kui.kernel.error.ErrorCode
+import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.{Offset, OffsetRange, PartitionId}
-import kui.message.application.{RawHeader, RawRecord}
-import kui.message.domain.{Destination, ResendRequest, SourceRange, TimestampType}
+import kui.message.application.{RawHeader, RawRecord, RecordSource, ScanEvent}
+import kui.message.domain.{
+  BrowseRequest,
+  Destination,
+  ResendRequest,
+  ResendResult,
+  SourceRange,
+  TimestampType
+}
 import kui.security.audit.{MutationKind, MutationOutcome}
 
 /** Copying records into another topic.
   *
-  * The feature's whole claim is **byte for byte**, so that is what most of these assert: the bytes that come
-  * out of the source are the objects that go into the producer, headers included, and nothing decodes
-  * anything on the way. The last of those is asserted the only way it can be — with a serde source that has a
-  * counter on it, so that "never deserializes" is a number rather than a promise in a comment.
+  * The feature's whole claim is **byte for byte**, so that is what these assert: the exact raw key, value,
+  * and header byte arrays (including non-UTF-8 bytes, tombstones, and null-value headers) travel into the
+  * producer untouched, `CreateTime` timestamps are preserved while `LogAppendTime`/`NoTimestamp` timestamps
+  * are dropped, and failure/validation boundaries behave deterministically.
   */
 final class ResendUseCaseSuite extends CatsEffectSuite {
 
@@ -35,24 +43,32 @@ final class ResendUseCaseSuite extends CatsEffectSuite {
     */
   private val invalidUtf8: Array[Byte] = Array[Byte](0xc3.toByte, 0x28.toByte, 0xa0.toByte)
 
-  private def record(offset: Long, value: Array[Byte] = invalidUtf8): RawRecord =
+  private def record(
+      offset: Long,
+      value: Option[Array[Byte]] = Some(invalidUtf8),
+      key: Option[Array[Byte]] = Some(Array[Byte](1, 2, 3)),
+      headers: List[RawHeader] = List(RawHeader("trace", Some(Array[Byte](9, 9)))),
+      timestamp: Instant = Instant.parse("2026-09-04T09:00:00Z"),
+      timestampType: TimestampType = TimestampType.CreateTime
+  ): RawRecord =
     RawRecord(
       partition = PartitionId.unsafe(0),
       offset = Offset.unsafe(offset),
-      timestamp = Instant.parse("2026-09-04T09:00:00Z"),
-      timestampType = TimestampType.CreateTime,
-      key = Some(Array[Byte](1, 2, 3)),
-      value = Some(value),
-      headers = List(RawHeader("trace", Some(Array[Byte](9, 9)))),
-      keySize = 3,
-      valueSize = value.length,
-      headersSize = 7
+      timestamp = timestamp,
+      timestampType = timestampType,
+      key = key,
+      value = value,
+      headers = headers,
+      keySize = key.fold(0)(_.length),
+      valueSize = value.fold(0)(_.length),
+      headersSize = headers.map(h => h.key.length + h.value.fold(0)(_.length)).sum
     )
 
   private def requestOf(
       from: Long = 10L,
       until: Long = 13L,
-      keepHeaders: Boolean = true
+      keepHeaders: Boolean = true,
+      destinationPartition: Option[PartitionId] = None
   ): ResendRequest =
     ResendRequest
       .of(
@@ -62,7 +78,7 @@ final class ResendUseCaseSuite extends CatsEffectSuite {
           PartitionId.unsafe(0),
           OffsetRange.from(Offset.unsafe(from), Offset.unsafe(until)).getOrElse(fail("bad fixture range"))
         ),
-        destination = Destination(ReplayTopic, None),
+        destination = Destination(ReplayTopic, destinationPartition),
         keepHeaders = keepHeaders
       )
       .getOrElse(fail("the fixture request is not valid"))
@@ -71,65 +87,67 @@ final class ResendUseCaseSuite extends CatsEffectSuite {
       readOnly: Boolean = false,
       source: List[RawRecord] = List(record(10L), record(11L), record(12L)),
       limits: ResendLimits = ResendLimits.Default,
-      scanBudget: PollBudget = budget
-  ): IO[(ResendUseCase[IO], FakeProducers, RecordingAudit, FakeSerdes)] =
+      scanBudget: PollBudget = budget,
+      partitions: Either[KuiError, Int] = Right(4),
+      failFrom: Option[Int] = None,
+      recordSource: Option[RecordSource[IO]] = None
+  ): IO[(ResendUseCase[IO], FakeProducers, RecordingAudit)] =
     for {
-      producers <- FakeProducers.make()
-      serdes <- FakeSerdes.make()
+      producers <- FakeProducers.make(partitions = partitions, failFrom = failFrom)
       audit <- RecordingAudit.make
       guard <- guardFor(new Profiles(readOnly), audit)
+      records = recordSource.getOrElse(new FakeRecords(source))
     } yield (
-      ResendUseCase.make[IO](producers, new FakeRecords(source), guard, scanBudget, limits),
+      ResendUseCase.make[IO](producers, records, guard, scanBudget, limits),
       producers,
-      audit,
-      serdes
+      audit
     )
 
   // -----------------------------------------------------------------------------------------------
 
   test("an incomplete source scan writes nothing") {
     for {
-      (resend, producers, _, _) <- rig(scanBudget = budget.consume(999, 0))
+      (resend, producers, _) <- rig(scanBudget = budget.consume(999, 0))
       answer <- resend.resend(ProduceRig.Caller, requestOf())
       written <- producers.sent.get
     } yield {
-      assert(answer.isLeft)
+      assertEquals(answer.left.map(_.code), Left(ErrorCode.InvalidState))
       assertEquals(written, Nil)
     }
   }
 
   test("byte-budget exhaustion refuses the copy before any write") {
     for {
-      (resend, producers, _, _) <- rig(scanBudget = budget.consume(0, budget.bytesLeft - 1L))
+      (resend, producers, _) <- rig(scanBudget = budget.consume(0, budget.bytesLeft - 1L))
       answer <- resend.resend(ProduceRig.Caller, requestOf())
       written <- producers.sent.get
     } yield {
-      assert(answer.isLeft)
+      assertEquals(answer.left.map(_.code), Left(ErrorCode.InvalidState))
       assertEquals(written, Nil)
     }
   }
 
   test("a complete sparse range at the record budget remains copyable") {
     for {
-      (resend, producers, _, _) <- rig(
+      (resend, producers, _) <- rig(
         source = List(record(10L), record(12L)),
         scanBudget = budget.consume(998, 0)
       )
       answer <- resend.resend(ProduceRig.Caller, requestOf())
       written <- producers.sent.get
     } yield {
-      assertEquals(answer.map(_.produced), Right(2L))
+      assertEquals(answer, Right(ResendResult(read = 2L, produced = 2L, failures = Nil)))
       assertEquals(written.size, 2)
     }
   }
 
   test("copiesTheBytesExactly") {
     for {
-      (resend, producers, _, _) <- rig()
+      (resend, producers, _) <- rig()
       answer <- resend.resend(ProduceRig.Caller, requestOf())
       written <- producers.sent.get
     } yield {
-      assertEquals(answer.map(_.produced), Right(3L))
+      assertEquals(answer, Right(ResendResult(read = 3L, produced = 3L, failures = Nil)))
       assertEquals(written.length, 3)
       assert(
         written.forall(one => java.util.Arrays.equals(one.value.orNull, invalidUtf8)),
@@ -145,7 +163,7 @@ final class ResendUseCaseSuite extends CatsEffectSuite {
 
   test("headersTravelWithTheRecord") {
     for {
-      (resend, producers, _, _) <- rig()
+      (resend, producers, _) <- rig()
       _ <- resend.resend(ProduceRig.Caller, requestOf())
       written <- producers.sent.get
     } yield {
@@ -158,31 +176,175 @@ final class ResendUseCaseSuite extends CatsEffectSuite {
     // A real choice an operator makes: a replayed record often carries the retry counters and dead-letter
     // stamps of the machinery that failed it, and feeding those back in is how a record loops forever.
     for {
-      (resend, producers, _, _) <- rig()
+      (resend, producers, _) <- rig()
       _ <- resend.resend(ProduceRig.Caller, requestOf(keepHeaders = false))
       written <- producers.sent.get
     } yield assertEquals(written.head.headers, Nil)
   }
 
-  test("nothingIsEverDeserialized") {
-    // The serde source is handed in and never called. That is what makes a topic KUI has no serde for
-    // still copyable, and it is what makes masking structurally impossible on this path (ADR-023).
+  test("rawBytesTombstonesNullHeadersAndTimestampsFollowExactReplayRules") {
+    val nonUtf8Key = Array[Byte](0xff.toByte, 0xfe.toByte, 0x00.toByte)
+    val binaryHeader = Array[Byte](0x80.toByte, 0x81.toByte)
+    val createTs = Instant.parse("2026-09-04T09:00:01Z")
+    val appendTs = Instant.parse("2026-09-04T09:00:02Z")
+    val noTs = Instant.EPOCH
+
+    val source = List(
+      record(
+        offset = 10L,
+        key = Some(nonUtf8Key),
+        value = Some(invalidUtf8),
+        headers = List(RawHeader("bin", Some(binaryHeader)), RawHeader("empty-val", None)),
+        timestamp = createTs,
+        timestampType = TimestampType.CreateTime
+      ),
+      record(
+        offset = 11L,
+        key = Some(nonUtf8Key),
+        value = None, // tombstone
+        headers = Nil,
+        timestamp = appendTs,
+        timestampType = TimestampType.LogAppendTime
+      ),
+      record(
+        offset = 12L,
+        key = None,
+        value = Some(Array.emptyByteArray),
+        headers = List(RawHeader("blank", Some(Array.emptyByteArray))),
+        timestamp = noTs,
+        timestampType = TimestampType.NoTimestamp
+      )
+    )
+
     for {
-      (resend, _, _, serdes) <- rig()
-      _ <- resend.resend(ProduceRig.Caller, requestOf())
-      decodes <- serdes.decodes.get
-    } yield assertEquals(decodes, 0)
+      (resend, producers, _) <- rig(source = source)
+      answer <- resend.resend(ProduceRig.Caller, requestOf(from = 10L, until = 13L))
+      written <- producers.sent.get
+    } yield {
+      assertEquals(answer, Right(ResendResult(read = 3L, produced = 3L, failures = Nil)))
+      assertEquals(written.length, 3)
+
+      // Record 0: CreateTime preserves timestamp, binary key/value/headers and null header value preserved.
+      assert(written(0).key.exists(_ eq nonUtf8Key), "key byte array must be forwarded without re-encoding")
+      assert(
+        written(0).value.exists(_ eq invalidUtf8),
+        "value byte array must be forwarded without re-encoding"
+      )
+      assertEquals(written(0).timestamp, Some(createTs))
+      assertEquals(written(0).headers.map(_.key), List("bin", "empty-val"))
+      assert(written(0).headers(0).value.exists(_ eq binaryHeader))
+      assertEquals(written(0).headers(1).value, None)
+
+      // Record 1: tombstone value stays None; LogAppendTime drops timestamp.
+      assertEquals(written(1).value, None)
+      assertEquals(written(1).timestamp, None)
+
+      // Record 2: empty byte array stays Some(empty), distinct from tombstone; NoTimestamp drops timestamp.
+      assertEquals(written(2).key, None)
+      assert(written(2).value.exists(_.isEmpty))
+      assertEquals(written(2).timestamp, None)
+      assert(written(2).headers.head.value.exists(_.isEmpty))
+    }
+  }
+
+  test("partialPerRecordFailuresAreReportedBySourceOffsetBesideCommittedWrites") {
+    for {
+      (resend, producers, audit) <- rig(failFrom = Some(1))
+      answer <- resend.resend(ProduceRig.Caller, requestOf(from = 10L, until = 13L))
+      written <- producers.sent.get
+      entries <- audit.entries.get
+    } yield {
+      assertEquals(written.length, 3)
+      answer match {
+        case Right(result) =>
+          assertEquals(result.read, 3L)
+          assertEquals(result.produced, 1L)
+          assertEquals(result.failures.map(_.sourceOffset), List(Offset.unsafe(11L), Offset.unsafe(12L)))
+          assertEquals(result.failures.map(_.error.code), List(ErrorCode.Unsupported, ErrorCode.Unsupported))
+        case Left(error) => fail(s"expected partial ResendResult, got $error")
+      }
+      assertEquals(entries.map(_.outcome), List(MutationOutcome.Succeeded))
+    }
+  }
+
+  test("outOfRangeDestinationPartitionFailsBeforeReadingAnySourceRecords") {
+    for {
+      scans <- Ref.of[IO, Int](0)
+      countingSource = new RecordSource[IO] {
+        override def scan(
+            request: BrowseRequest,
+            budget: PollBudget,
+            upperOffsets: Map[PartitionId, Offset]
+        ): Stream[IO, ScanEvent] =
+          Stream.eval(scans.update(_ + 1)).drain
+        def browse(request: BrowseRequest, budget: PollBudget): Stream[IO, Either[KuiError, RawRecord]] =
+          Stream.empty
+        def assignedStarts(request: BrowseRequest): IO[Either[KuiError, Map[PartitionId, Offset]]] =
+          IO.pure(Right(Map.empty))
+      }
+      (resend, producers, _) <- rig(partitions = Right(4), recordSource = Some(countingSource))
+      answer <- resend.resend(
+        ProduceRig.Caller,
+        requestOf(destinationPartition = Some(PartitionId.unsafe(4)))
+      )
+      scanCount <- scans.get
+      written <- producers.sent.get
+    } yield {
+      assertEquals(answer.left.map(_.code), Left(ErrorCode.Validation))
+      assertEquals(answer.left.map(_.details.flatMap(_.field)), Left(List("partition")))
+      assertEquals(scanCount, 0)
+      assertEquals(written, Nil)
+    }
+  }
+
+  test("validExplicitDestinationPartitionIsForwardedToProducer") {
+    val targetPartition = PartitionId.unsafe(2)
+    for {
+      (resend, producers, _) <- rig(partitions = Right(4))
+      answer <- resend.resend(ProduceRig.Caller, requestOf(destinationPartition = Some(targetPartition)))
+      written <- producers.sent.get
+    } yield {
+      assertEquals(answer, Right(ResendResult(read = 3L, produced = 3L, failures = Nil)))
+      assertEquals(written.map(_.partition), List.fill(3)(Some(targetPartition)))
+    }
+  }
+
+  test("midScanFailureAbortsTheCopyAndWritesNothing") {
+    val boom: KuiError = ApplicationError.NotFound("topic", Topic.value, ErrorCode.TopicNotFound)
+    val failingSource = new RecordSource[IO] {
+      override def scan(
+          request: BrowseRequest,
+          budget: PollBudget,
+          upperOffsets: Map[PartitionId, Offset]
+      ): Stream[IO, ScanEvent] =
+        Stream.emits(List(ScanEvent.Record(record(10L)), ScanEvent.Failed(boom)))
+      def browse(request: BrowseRequest, budget: PollBudget): Stream[IO, Either[KuiError, RawRecord]] =
+        Stream.empty
+      def assignedStarts(request: BrowseRequest): IO[Either[KuiError, Map[PartitionId, Offset]]] =
+        IO.pure(Right(Map.empty))
+    }
+
+    for {
+      (resend, producers, audit) <- rig(recordSource = Some(failingSource))
+      answer <- resend.resend(ProduceRig.Caller, requestOf())
+      written <- producers.sent.get
+      entries <- audit.entries.get
+    } yield {
+      assertEquals(answer, Left(boom))
+      assertEquals(written, Nil)
+      assertEquals(entries.map(_.outcome), List(MutationOutcome.Refused))
+    }
   }
 
   test("recordsOutsideTheRequestedWindowAreNotCopied") {
     // The read is bounded by a limit, not by an offset, so retention or a chatty partition can hand back
     // more than was asked for. Copying those would replay records the operator did not name.
     for {
-      (resend, producers, _, _) <- rig(source = List(record(9L), record(10L), record(11L), record(99L)))
+      (resend, producers, _) <- rig(source = List(record(9L), record(10L), record(11L), record(99L)))
       answer <- resend.resend(ProduceRig.Caller, requestOf(from = 10L, until = 12L))
       written <- producers.sent.get
     } yield {
-      assertEquals(answer.map(_.produced), Right(2L))
+      assertEquals(answer, Right(ResendResult(read = 2L, produced = 2L, failures = Nil)))
       assertEquals(written.length, 2)
     }
   }
@@ -191,14 +353,14 @@ final class ResendUseCaseSuite extends CatsEffectSuite {
     // They differ whenever retention removed part of the source under the copy. Reporting only the second
     // would make "there was nothing left to copy" and "the copy did nothing" the same sentence.
     for {
-      (resend, _, _, _) <- rig(source = Nil)
+      (resend, _, _) <- rig(source = Nil)
       answer <- resend.resend(ProduceRig.Caller, requestOf())
-    } yield assertEquals(answer, Right(kui.message.domain.ResendResult(0L, 0L, Nil)))
+    } yield assertEquals(answer, Right(ResendResult(0L, 0L, Nil)))
   }
 
   test("aRangeAboveTheCeilingIsRefusedAndSaysTheNumber") {
     for {
-      (resend, producers, _, _) <- rig(limits = ResendLimits(maxRecords = 2L))
+      (resend, producers, _) <- rig(limits = ResendLimits(maxRecords = 2L))
       answer <- resend.resend(ProduceRig.Caller, requestOf(from = 0L, until = 500L))
       opened <- producers.opened.get
     } yield {
@@ -211,7 +373,7 @@ final class ResendUseCaseSuite extends CatsEffectSuite {
 
   test("readOnlyClusterIsRefusedBeforeAnythingIsReadOrOpened") {
     for {
-      (resend, producers, audit, _) <- rig(readOnly = true)
+      (resend, producers, audit) <- rig(readOnly = true)
       answer <- resend.resend(ProduceRig.Caller, requestOf())
       opened <- producers.opened.get
       written <- producers.sent.get
@@ -227,7 +389,7 @@ final class ResendUseCaseSuite extends CatsEffectSuite {
 
   test("theAuditRecordNamesTheSourcePartitionAndTheDestination") {
     for {
-      (resend, _, audit, _) <- rig()
+      (resend, _, audit) <- rig()
       _ <- resend.resend(ProduceRig.Caller, requestOf())
       entries <- audit.entries.get
     } yield {
@@ -253,6 +415,7 @@ final class ResendUseCaseSuite extends CatsEffectSuite {
       keepHeaders = true
     )
 
-    assert(same.isLeft, s"copying a partition onto itself must be refused: $same")
+    assertEquals(same.left.map(_.code), Left(ErrorCode.Validation))
+    assertEquals(same.left.map(_.details.flatMap(_.field)), Left(List("destination")))
   }
 }
